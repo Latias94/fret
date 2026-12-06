@@ -424,7 +424,7 @@ fn background(tree: &UiTree, node: NodeId, include_node: bool, backdrop: Color) 
     (result.a >= 1.0).then_some(result)
 }
 
-fn over(fg: Color, bg: Color) -> Color {
+pub(super) fn over(fg: Color, bg: Color) -> Color {
     let alpha = fg.a + bg.a * (1.0 - fg.a);
     if alpha <= 0.0 {
         return Color::TRANSPARENT;
@@ -438,8 +438,10 @@ fn over(fg: Color, bg: Color) -> Color {
     )
 }
 
-fn contrast_ratio(a: Color, b: Color) -> f32 {
-    let luminance = |c: Color| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+pub(super) fn contrast_ratio(a: Color, b: Color) -> f32 {
+    let luminance = |c: Color| {
+        0.2126 * c.r.clamp(0.0, 1.0) + 0.7152 * c.g.clamp(0.0, 1.0) + 0.0722 * c.b.clamp(0.0, 1.0)
+    };
     let [a, b] = [luminance(a), luminance(b)];
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }

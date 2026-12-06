@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use crate::{
     CliResult,
     add::{self, AddOptions},
-    author, check,
+    ai, author, check,
     files::{PinnedDirectory, Sources},
     next, patch,
     preview::{self, PreviewOptions},
@@ -211,6 +211,36 @@ impl Session {
                     &sources,
                 )?;
                 Ok((true, json!({"text": text})))
+            }
+            "fret_context_pack" => {
+                let args: ContextArgs = decode(arguments)?;
+                let input = args
+                    .source
+                    .as_deref()
+                    .map(|path| self.path(path))
+                    .transpose()?;
+                let pack = ai::context(&args.targets, input.as_deref(), &sources)?;
+                Ok((true, serde_json::to_value(&pack)?))
+            }
+            "fret_apply_and_verify" => {
+                let mut args: ai::VerifyArgs = decode(arguments)?;
+                args.entry = self.path(&args.entry)?;
+                let report = ai::verify(args, &sources, PreviewOptions::default().size);
+                Ok((report.successful(), serde_json::to_value(report)?))
+            }
+            "fret_fixes" => {
+                let args: FixArgs = decode(arguments)?;
+                Ok((true, ai::fixes(&self.path(&args.entry)?, &sources)?))
+            }
+            "fret_stress" => {
+                let args: PreviewArgs = decode(arguments)?;
+                let path = self.path(&args.entry)?;
+                let options = preview_options(args.options, args.template, args.data);
+                let (success, fixtures) = ai::stress(&path, &sources, &options)?;
+                Ok((
+                    success,
+                    json!({"schema_version": 1, "success": success, "fixtures": fixtures}),
+                ))
             }
             "patch_sandbox" => self.patch(decode(arguments)?, &sources),
             "preview_check" => {
@@ -444,6 +474,20 @@ struct DocsArgs {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ContextArgs {
+    #[serde(default)]
+    targets: Vec<String>,
+    source: Option<PathBuf>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FixArgs {
+    entry: PathBuf,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PatchArgs {
     entry: PathBuf,
     ops: Option<PatchBatch>,
@@ -505,6 +549,42 @@ fn tools() -> Vec<Value> {
             "Read live symbol and entry-contract documentation.",
             &["symbol"],
             json!({"symbol":string(), "entry":string(), "template":string()}),
+        ),
+        tool(
+            "fret_context_pack",
+            "Read a bounded @fret(1) reference for selected tags, project templates, or tokens.",
+            &[],
+            json!({"targets":{"type":"array","items":string()}, "source":string()}),
+        ),
+        tool(
+            "fret_apply_and_verify",
+            "Publish a revision-pinned source edit or Protocol 2 patch only after CPU verification passes.",
+            &["entry"],
+            json!({
+                "entry":string(), "template":string(), "data":object(),
+                "additional_entries":{"type":"array","items":string()},
+                "edits":{"type":"object","required":["files"],"additionalProperties":false,"properties":{
+                    "files":{"type":"array","items":{"type":"object","required":["uri","version","edits"],"additionalProperties":false,
+                        "properties":{"uri":string(),"version":string(),"edits":{"type":"array","items":{
+                            "type":"object","required":["start","end","replacement"],"additionalProperties":false,
+                            "properties":{"start":{"type":"integer","minimum":0},"end":{"type":"integer","minimum":0},"replacement":string()}
+                        }}}}}
+                }},
+                "ops":{"type":"object","required":["protocol","baseline","ops"],"additionalProperties":false,
+                    "properties":{"protocol":{"const":2},"baseline":string(),"ops":{"type":"array","items":object()}}}
+            }),
+        ),
+        tool(
+            "fret_fixes",
+            "Find revision-pinned machine fixes for common Fret authoring mistakes.",
+            &["entry"],
+            json!({"entry":string()}),
+        ),
+        tool(
+            "fret_stress",
+            "Synthesize data and run six headless CPU stress fixtures for an entry.",
+            &["entry"],
+            json!({"entry":string(), "template":string(), "data":object(), "options":object()}),
         ),
         tool(
             "patch_sandbox",

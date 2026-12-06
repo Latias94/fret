@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod add;
+mod ai;
 mod author;
 mod check;
 mod files;
@@ -12,6 +13,7 @@ mod skin;
 mod theme;
 mod tokens;
 mod transaction;
+mod upgrade;
 
 use std::{
     env,
@@ -51,6 +53,12 @@ fn main() -> ExitCode {
         Some("fmt") => author::fmt_run(args),
         Some("docs") => author::docs_run(args),
         Some("add") => add::run(args),
+        Some("diff") => upgrade::diff_run(args),
+        Some("upgrade") => upgrade::run(args),
+        Some("context-pack") => ai::context_run(args),
+        Some("apply-and-verify") => ai::verify_run(args),
+        Some("fixes") => ai::fixes_run(args),
+        Some("stress") => ai::stress_run(args),
         Some("mcp") => mcp::run(args),
         Some("patch") => patch::run(args),
         Some("preview") => preview::run(args),
@@ -100,6 +108,12 @@ fn print_help() {
         theme::USAGE,
         patch::USAGE,
         add::USAGE,
+        upgrade::DIFF_USAGE,
+        upgrade::USAGE,
+        ai::CONTEXT_USAGE,
+        ai::VERIFY_USAGE,
+        ai::FIXES_USAGE,
+        ai::STRESS_USAGE,
         mcp::USAGE,
         TOKENS_USAGE,
         l10n::USAGE,

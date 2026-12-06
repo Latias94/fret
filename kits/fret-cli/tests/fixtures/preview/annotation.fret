@@ -1,0 +1,53 @@
+@fret(1)
+
+template Annotation {
+    col {
+        width: 100%
+        height: 100%
+        padding: 24px
+        gap: 20px
+        bg: #192337
+        text("Fret layout audit") {
+            color: #fff
+            font-size: 24px
+        }
+        text &low_contrast("Low contrast on a solid surface") {
+            key: "low_contrast"
+            width: 290px
+            height: 44px
+            padding: 10px
+            bg: #fff
+            color: #aaa
+        }
+        box &clipping_panel {
+            key: "clipping_panel"
+            width: 222px
+            height: 44px
+            bg: #2b3c54
+            clip-children: true
+            text &clipped_label("This row exceeds its clipping panel") {
+                key: "clipped_label"
+                width: 294px
+                height: 40px
+                flex-shrink: 0
+                padding: 8px
+                color: #fff
+            }
+        }
+        text &overflow_label("Only part of this line fits") {
+            key: "overflow_label"
+            width: 116px
+            height: 34px
+            padding: 8px
+            white-space: "nowrap"
+            bg: #2b3c54
+            color: #fff
+        }
+        box &viewport_overflow {
+            key: "viewport_overflow"
+            width: 410px
+            height: 16px
+            bg: #596d8b
+        }
+    }
+}

@@ -5,10 +5,11 @@ use std::{collections::HashMap, fmt};
 use fret_base::BaseRuntime;
 use fret_core::{NodeId, NodeKind, UiTree, text::TextLayoutCache};
 use fret_data::{DataStore, UiBlueprint, patch::MountedBlueprint};
-use fret_render::Rect;
+use fret_render::{Color, Rect};
 use fret_tooling::oracle::{
     LayoutInput, LayoutIssueKind, LayoutPolicy, LayoutPosition, LayoutSource, OracleVerdict,
-    inspect_layout, public_key,
+    TextContrastInput, inspect_layout, inspect_layout_in_viewport, inspect_text_contrast,
+    public_key,
 };
 use serde::Serialize;
 
@@ -53,6 +54,8 @@ pub(super) struct LayoutFixture<'a> {
     pub blueprint: &'a UiBlueprint,
     pub root_font_size: f32,
     pub text_scale: f32,
+    pub audit_bounds: Option<Rect>,
+    pub high_contrast: bool,
 }
 
 pub(super) fn collect_layout(
@@ -64,20 +67,42 @@ pub(super) fn collect_layout(
     text: &mut TextLayoutCache,
     fixture: LayoutFixture<'_>,
 ) -> HashMap<NodeId, NodeLocation> {
-    let inspection = inspect_layout(LayoutInput {
+    let source = LayoutSource {
+        store,
+        mount: mounted,
+        blueprint: Some(fixture.blueprint),
+        uri: &report.uri,
+    };
+    let layout = LayoutInput {
         tree,
         root: mounted.root(),
-        source: Some(LayoutSource {
-            store,
-            mount: mounted,
-            blueprint: Some(fixture.blueprint),
-            uri: &report.uri,
-        }),
+        source: Some(source),
         text,
         root_font_size: fixture.root_font_size,
         scale_factor: report.fixture.scale,
         text_scale: fixture.text_scale,
         policy: LayoutPolicy::Preview,
+    };
+    let inspection = match fixture.audit_bounds {
+        Some(bounds) => inspect_layout_in_viewport(layout, bounds),
+        None => inspect_layout(layout),
+    };
+    let contrast = fixture.audit_bounds.map(|viewport| {
+        inspection
+            .nodes
+            .iter()
+            .filter_map(|node| {
+                inspect_text_contrast(TextContrastInput {
+                    tree,
+                    node: node.node,
+                    source: Some(source),
+                    viewport,
+                    backdrop: Color::TRANSPARENT,
+                    root_font_size: fixture.root_font_size,
+                    high_contrast: fixture.high_contrast,
+                })
+            })
+            .collect::<Vec<_>>()
     });
     report.phases.layout = Status::Passed;
     let mut locations = HashMap::new();
@@ -137,9 +162,9 @@ pub(super) fn collect_layout(
             && issue.finding.verdict == OracleVerdict::Fail
         {
             let message = match issue.kind {
-                ChildOverflow { container } => format!(
-                    "{} at {:?}",
-                    issue.finding.message, locations[&container].path
+                ChildOverflow { container } => locations.get(&container).map_or_else(
+                    || issue.finding.message.clone(),
+                    |location| format!("{} at {:?}", issue.finding.message, location.path),
                 ),
                 _ => issue.finding.message.clone(),
             };
@@ -155,6 +180,9 @@ pub(super) fn collect_layout(
         }
     }
     if let Some(finding) = inspection.text_scale {
+        report.record_oracle(finding);
+    }
+    for finding in contrast.into_iter().flatten() {
         report.record_oracle(finding);
     }
     locations

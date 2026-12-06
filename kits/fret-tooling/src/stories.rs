@@ -7,6 +7,8 @@ use serde_json::Value;
 
 #[path = "stories/fixtures.rs"]
 mod fixtures;
+#[path = "stories/snippets.rs"]
+mod snippets;
 
 pub use fixtures::{StoryFixture, StoryMotion};
 
@@ -138,12 +140,20 @@ pub struct Story<'source> {
     usages: BTreeMap<String, Range<usize>>,
 }
 
+/// The exact template text and its byte range in the original source asset.
+#[derive(Debug, PartialEq, Eq)]
+pub struct StorySnippet<'source> {
+    pub uri: &'source AssetUri,
+    pub span: Range<usize>,
+    pub text: &'source str,
+}
+
 impl Story<'_> {
     pub fn snippet(&self) -> &str {
         &self.source[self.entry.clone()]
     }
 
-    /// Extracts a template containing an authored use of the catalog symbol.
+    /// Finds a symbol use reachable within the standalone story source.
     pub fn snippet_for_symbol(&self, symbol: &str) -> Option<&str> {
         let candidate = self.catalog_symbol(symbol)?;
         let (_, local) = symbol_parts(candidate);
@@ -226,13 +236,17 @@ impl<'source> StoryCatalog<'source> {
 
 fn catalog_symbol<'a>(uri: &AssetUri, header: &'a StoryHeader, symbol: &str) -> Option<&'a str> {
     let (namespace, local) = symbol_parts(symbol);
-    let story_namespace = uri.rel_path().split_once('/').map(|(prefix, _)| prefix);
+    let story_namespace = story_namespace(uri);
     header.symbols.iter().find_map(|candidate| {
         let (declared, name) = symbol_parts(candidate);
         (namespace.is_none_or(|namespace| Some(namespace) == declared.or(story_namespace))
             && normalized_symbol(name).eq(normalized_symbol(local)))
         .then_some(candidate.as_str())
     })
+}
+
+fn story_namespace(uri: &AssetUri) -> Option<&str> {
+    uri.rel_path().split_once('/').map(|(prefix, _)| prefix)
 }
 
 fn symbol_parts(symbol: &str) -> (Option<&str>, &str) {
@@ -265,35 +279,12 @@ fn parse_story<'source>(
     if !entry.exported {
         return Err(StoryError::MissingEntry);
     }
-    let mut usages = BTreeMap::new();
-    for template in std::iter::once(entry).chain(
-        blueprint
-            .declarations
-            .iter()
-            .filter(|node| node.tag == "template" && node.span != entry.span),
-    ) {
-        let range = node_range(template);
-        let mut pending: Vec<_> = template.children.iter().collect();
-        while let Some(node) = pending.pop() {
-            let name = if node.tag == "use" {
-                node.entries.first().and_then(|entry| entry.as_str())
-            } else {
-                Some(node.tag.as_str())
-            };
-            if let Some(name) = name {
-                usages
-                    .entry(name.to_owned())
-                    .or_insert_with(|| range.clone());
-            }
-            pending.extend(&node.children);
-        }
-    }
     Ok(Story {
         uri: uri.clone(),
         header,
         source,
         entry: node_range(entry),
-        usages,
+        usages: snippets::local_usages(&blueprint, entry),
     })
 }
 

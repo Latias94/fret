@@ -340,6 +340,7 @@ pub(super) fn install_data(
             && kind.eq_ignore_ascii_case("bool")
             && host_path(path)
             && !supplied.contains(path)
+            && store.find_path(path).and_then(|id| store.get(id)).is_none()
         {
             let id = store.path(path);
             let _ = store.set(id, UiValue::Bool(false));

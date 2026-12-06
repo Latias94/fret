@@ -284,7 +284,17 @@ fn downstream_hud_patch_can_be_previewed_committed_and_rolled_back() {
     tools.sort_unstable();
     assert_eq!(
         tools,
-        ["add", "check", "docs", "patch_sandbox", "preview_check"]
+        [
+            "add",
+            "check",
+            "docs",
+            "fret_apply_and_verify",
+            "fret_context_pack",
+            "fret_fixes",
+            "fret_stress",
+            "patch_sandbox",
+            "preview_check"
+        ]
     );
     assert!(
         structured_content(docs)["text"]

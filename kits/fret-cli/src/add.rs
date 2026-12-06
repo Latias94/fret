@@ -1,5 +1,6 @@
 mod blueprints;
 mod path;
+mod projections;
 mod registry;
 mod source;
 
@@ -12,7 +13,9 @@ use std::{
 };
 
 use fret_tooling::{
-    registry_lock::{FRET_LOCK_FILE, FRET_LOCK_SCHEMA_VERSION, read_package_mappings},
+    registry_lock::{
+        FRET_LOCK_FILE, FRET_LOCK_SCHEMA_VERSION, read_package_mappings, read_projection_hashes,
+    },
     sha256,
 };
 use serde::{Deserialize, Serialize};
@@ -22,6 +25,7 @@ use self::{
         MAX_ASSET_BYTES, MAX_JSON_BYTES, join, package_path, portable_path, read_file,
         relative_output,
     },
+    projections::{capture, generation_directory, package_tree, projection_source, read_import},
     registry::{Recipe, valid_digest},
     source::{CommandTransport, Origin, Transport},
 };
@@ -32,6 +36,8 @@ use super::{
     transaction::{Write, publish_checked},
     utf8,
 };
+
+pub(super) use projections::{InstalledRegistry, STORE as UPGRADE_STORE};
 
 pub(super) const USAGE: &str = "Usage: fret add <recipe> [--from <source>] [--mode copy|import] \
 [--root <dir>] [--dest <dir>] [--force]
@@ -224,6 +230,56 @@ fn install_in(
         AddMode::Import => format!("{}/{}", selected.id, selected.entry),
     };
     let mut project = blueprints::project(&mut resolution, options.mode, &dest)?;
+    let mut active_files = BTreeMap::new();
+    let mut captures = Vec::new();
+    if options.mode == AddMode::Import {
+        for recipe in &resolution.recipes {
+            let directory = join(&dest, package_path(&recipe.id)?);
+            let base = package_tree(recipe, &directory, &project.files)?;
+            if let Some(active) = previous.packages.get(&recipe.id)
+                && lock.install_projections.contains_key(&recipe.id)
+            {
+                if previous.nominal_packages.get(&recipe.id) != Some(&directory) {
+                    return Err(format!(
+                        "{} already maps to {active}; choose a common --dest",
+                        recipe.id
+                    )
+                    .into());
+                }
+                let (state, snapshot) = read_import(
+                    workspace,
+                    &recipe.id,
+                    lock_before.as_deref().ok_or("missing registry lock")?,
+                )?;
+                if state.base != base
+                    || snapshot.source.version != recipe.version
+                    || snapshot.source.entry != recipe.entry
+                {
+                    return Err(format!(
+                        "{} has a different installed projection; use fret upgrade",
+                        recipe.id
+                    )
+                    .into());
+                }
+                for asset in &recipe.files {
+                    active_files.insert(
+                        join(&directory, &asset.path),
+                        (
+                            join(active, &asset.path),
+                            snapshot.installed_files.contains_key(&asset.path),
+                        ),
+                    );
+                }
+            } else {
+                captures.push((
+                    projection_source(recipe, &resolution.origin)?,
+                    base,
+                    directory,
+                ));
+            }
+        }
+    }
+    let capturing = !captures.is_empty();
     let record = LockedInstall {
         recipe: resolution.selected,
         mode: options.mode,
@@ -248,58 +304,90 @@ fn install_in(
         unchanged: Vec::new(),
         preserved: Vec::new(),
     };
-    lock.installs
-        .retain(|previous| !previous.same_install(&record));
-    lock.installs.push(record);
+    let existing = lock.installs.iter().find(|item| item.same_install(&record));
+    let reuse_record = record.mode == AddMode::Import
+        && !capturing
+        && existing.is_some_and(|item| {
+            item.recipes
+                .iter()
+                .map(|recipe| &recipe.id)
+                .eq(record.recipes.iter().map(|recipe| &recipe.id))
+        });
+    if !reuse_record {
+        lock.installs
+            .retain(|previous| !previous.same_install(&record));
+        lock.installs.push(record);
+    }
     lock.installs.sort_by(|left, right| {
         (left.mode, &left.dest, &left.recipe).cmp(&(right.mode, &right.dest, &right.recipe))
     });
     let next = lock.index()?;
     lock.packages
         .retain(|package, _| !previous.packages.contains_key(package));
-    for (package, directory) in next.packages {
+    for (package, directory) in &next.packages {
         if let Some(manual) = lock.packages.insert(package.clone(), directory.clone())
-            && manual != directory
+            && manual != *directory
         {
             return Err(
                 format!("{package} already maps to {manual}; choose a common --dest").into(),
             );
         }
     }
+    lock.validated_index()?;
     report.packages.clone_from(&lock.packages);
 
+    let output_path = |path: &str| {
+        active_files
+            .get(path)
+            .map_or_else(|| path.to_owned(), |(active, _)| active.clone())
+    };
     let mut pending = Vec::new();
+    let mut omitted = Vec::new();
     for (path, after) in &mut project.files {
         workspace.verify()?;
+        let output = output_path(path);
         let baseline = previous.files.get(path);
-        match read_file(root, path, MAX_ASSET_BYTES)? {
-            Some(before) if before == *after => report.unchanged.push(path.clone()),
+        match read_file(root, &output, MAX_ASSET_BYTES)? {
+            Some(before) if before == *after => report.unchanged.push(output),
+            None if !options.force
+                && active_files
+                    .get(path)
+                    .is_some_and(|(_, installed)| !installed) =>
+            {
+                omitted.push(path.clone());
+                report.preserved.push(output);
+            }
             Some(before)
                 if !options.force && baseline.is_none_or(|sha| sha256(&before) != *sha) =>
             {
-                if baseline.is_none() || baseline != next.files.get(path) {
+                if !active_files.contains_key(path)
+                    && (baseline.is_none() || baseline != next.files.get(path))
+                {
                     return Err(
-                        format!("{path} has local changes; use --force to overwrite it").into(),
+                        format!("{output} has local changes; use --force to overwrite it").into(),
                     );
                 }
                 *after = before;
-                report.preserved.push(path.clone());
+                report.preserved.push(output);
             }
             before => {
-                pending.push((path.clone(), before));
-                report.written.push(path.clone());
+                pending.push((path.clone(), output.clone(), before));
+                report.written.push(output);
             }
         }
+    }
+    for path in &omitted {
+        project.omit(path);
     }
     if !report.preserved.is_empty() {
         project
             .validate()
             .map_err(|error| format!("install with preserved local edits is invalid: {error}"))?;
     }
-    let mut writes = Vec::with_capacity(pending.len() + 1);
-    for (path, before) in pending {
+    let (mut lock_after, mut writes) = capture(workspace, &lock, captures, &project.files)?;
+    for (path, output, before) in pending {
         writes.push(Write {
-            path: root.join(&path),
+            path: root.join(output),
             before,
             after: project
                 .files
@@ -308,8 +396,12 @@ fn install_in(
         });
     }
 
-    let mut lock_after = serde_json::to_vec_pretty(&lock)?;
-    lock_after.push(b'\n');
+    if let Some(before) = &lock_before
+        && serde_json::from_slice::<serde_json::Value>(before)?
+            == serde_json::from_slice::<serde_json::Value>(&lock_after)?
+    {
+        lock_after.clone_from(before);
+    }
     if lock_after.len() > MAX_JSON_BYTES {
         return Err(format!("registry lock exceeds {MAX_JSON_BYTES} bytes").into());
     }
@@ -322,12 +414,22 @@ fn install_in(
             after: lock_after,
         });
         let recheck = || -> CliResult<()> {
-            if !report.preserved.is_empty() {
+            if capturing || !report.preserved.is_empty() {
                 for (path, expected) in &project.files {
                     workspace.verify()?;
-                    if read_file(root, path, MAX_ASSET_BYTES)?.as_deref() != Some(expected) {
+                    let output = output_path(path);
+                    if read_file(root, &output, MAX_ASSET_BYTES)?.as_deref() != Some(expected) {
                         return Err(format!(
-                            "{path}: unwritten install input changed during publication"
+                            "{output}: unwritten install input changed during publication"
+                        )
+                        .into());
+                    }
+                }
+                for path in &omitted {
+                    let output = output_path(path);
+                    if read_file(root, &output, MAX_ASSET_BYTES)?.is_some() {
+                        return Err(format!(
+                            "{output}: omitted install input appeared during publication"
                         )
                         .into());
                     }
@@ -346,6 +448,8 @@ fn install_in(
 struct RegistryLock {
     schema_version: u32,
     packages: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    install_projections: BTreeMap<String, String>,
     #[serde(default)]
     installs: Vec<LockedInstall>,
 }
@@ -355,6 +459,7 @@ impl Default for RegistryLock {
         Self {
             schema_version: FRET_LOCK_SCHEMA_VERSION,
             packages: BTreeMap::new(),
+            install_projections: BTreeMap::new(),
             installs: Vec::new(),
         }
     }
@@ -383,6 +488,8 @@ impl LockedInstall {
 #[derive(Default)]
 struct LockIndex {
     packages: BTreeMap<String, String>,
+    nominal_packages: BTreeMap<String, String>,
+    directories: Vec<String>,
     files: BTreeMap<String, String>,
 }
 
@@ -397,15 +504,18 @@ impl RegistryLock {
     fn read(root: &PinnedDirectory) -> CliResult<(Self, Option<Vec<u8>>)> {
         let before = read_lock(root)?;
         let lock = match &before {
-            Some(bytes) => {
-                let mut lock: Self = serde_json::from_slice(bytes)
-                    .map_err(|error| format!("invalid registry lock {FRET_LOCK_FILE}: {error}"))?;
-                lock.packages = read_package_mappings(bytes)?;
-                lock
-            }
+            Some(bytes) => Self::decode(bytes)?,
             None => Self::default(),
         };
         Ok((lock, before))
+    }
+
+    fn decode(bytes: &[u8]) -> CliResult<Self> {
+        let mut lock: Self = serde_json::from_slice(bytes)
+            .map_err(|error| format!("invalid registry lock {FRET_LOCK_FILE}: {error}"))?;
+        lock.packages = read_package_mappings(bytes)?;
+        lock.install_projections = read_projection_hashes(bytes)?;
+        Ok(lock)
     }
 
     fn validated_index(&self) -> CliResult<LockIndex> {
@@ -420,6 +530,19 @@ impl RegistryLock {
             )
             .into());
         }
+        let other_directories = self
+            .packages
+            .iter()
+            .filter(|(package, active)| index.nominal_packages.get(*package) != Some(*active))
+            .map(|(_, active)| active.as_str());
+        check_output_paths(
+            index
+                .directories
+                .iter()
+                .map(String::as_str)
+                .chain(other_directories)
+                .chain([FRET_LOCK_FILE, UPGRADE_STORE]),
+        )?;
         Ok(index)
     }
 
@@ -461,15 +584,36 @@ impl RegistryLock {
             for recipe in &install.recipes {
                 recipe.validate()?;
                 let directory = join(&install.dest, package_path(&recipe.id)?);
-                if let Some((existing, previous)) =
-                    locations.insert(directory.to_lowercase(), (directory.clone(), recipe))
-                    && (existing != directory || !same_package(previous, recipe))
+                projections::check_install_directory(&directory)?;
+                let mut active = &directory;
+                if install.mode == AddMode::Import
+                    && let Some(address) = self.install_projections.get(&recipe.id)
+                    && let Some(mapped) = self.packages.get(&recipe.id)
+                {
+                    if mapped != &directory && *mapped != generation_directory(&directory, address)
+                    {
+                        return Err(format!(
+                            "registry lock mapping for {} is outside its install directory ownership",
+                            recipe.id
+                        )
+                        .into());
+                    }
+                    active = mapped;
+                }
+                if let Some((existing, previous)) = locations.insert(
+                    directory.to_lowercase(),
+                    (directory.clone(), (install.mode, recipe)),
+                ) && (existing != directory
+                    || previous.0 != install.mode
+                    || previous.1.id != recipe.id
+                    || (active == &directory && !same_package(previous.1, recipe)))
                 {
                     return Err(format!("incompatible registry recipes share {directory}").into());
                 }
                 if install.mode == AddMode::Import
-                    && let Some(previous) =
-                        index.packages.insert(recipe.id.clone(), directory.clone())
+                    && let Some(previous) = index
+                        .nominal_packages
+                        .insert(recipe.id.clone(), directory.clone())
                     && previous != directory
                 {
                     return Err(format!(
@@ -478,6 +622,9 @@ impl RegistryLock {
                     )
                     .into());
                 }
+                if install.mode == AddMode::Import {
+                    index.packages.insert(recipe.id.clone(), active.clone());
+                }
                 for asset in &recipe.files {
                     let path = join(&directory, &asset.path);
                     let digest = install
@@ -485,7 +632,8 @@ impl RegistryLock {
                         .get(&path)
                         .filter(|hash| valid_digest(hash))
                         .ok_or_else(|| format!("missing installed checksum in lock for {path}"))?;
-                    if let Some(previous) = index.files.insert(path.clone(), digest.clone())
+                    if active == &directory
+                        && let Some(previous) = index.files.insert(path.clone(), digest.clone())
                         && previous != *digest
                     {
                         return Err(format!("incompatible registry file versions at {path}").into());
@@ -497,17 +645,10 @@ impl RegistryLock {
                 return Err("registry lock has unexpected or duplicate installed files".into());
             }
         }
-        for directory in locations.keys() {
-            if directory
-                .match_indices('/')
-                .any(|(end, _)| locations.contains_key(&directory[..end]))
-            {
-                return Err(format!(
-                    "registry package directory {directory} overlaps another package"
-                )
-                .into());
-            }
-        }
+        index.directories = locations
+            .into_values()
+            .map(|(directory, _)| directory)
+            .collect();
         check_output_paths(
             index
                 .files

@@ -496,6 +496,39 @@ fn docs_and_fmt_use_the_compiler_contract() {
 }
 
 #[test]
+fn docs_show_examples_from_the_original_story_helper() {
+    let temp = tempfile::tempdir().unwrap();
+    for (symbol, title, file, template, usage, source) in [
+        (
+            "Drawer",
+            "Control craft and overlays",
+            "_craft_page.fret",
+            "CraftPage",
+            "Drawer &bottom_drawer(",
+            include_str!("../../../registries/stories/app/_craft_page.fret"),
+        ),
+        (
+            "DataGrid",
+            "Exports and preview assets",
+            "_collections_page.fret",
+            "CollectionsPage",
+            "DataGrid &preview_grid(",
+            include_str!("../../../registries/stories/app/_collections_page.fret"),
+        ),
+    ] {
+        let output = fret(temp.path(), &["docs", symbol]);
+        assert_success(&output);
+        let docs = std::str::from_utf8(&output.stdout).unwrap();
+        let heading = format!("{title} (@fret-ui/stories/app/{file})\n\n```fret\n");
+        let (_, example) = docs.split_once(&heading).expect(docs);
+        let (snippet, _) = example.split_once("\n```").unwrap();
+        assert!(snippet.starts_with(&format!("export template {template} {{")));
+        assert!(snippet.contains(usage), "{snippet}");
+        assert!(source.contains(snippet), "{snippet}");
+    }
+}
+
+#[test]
 fn every_documented_control_skin_passes_check_and_cpu_preview() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("skin.fret");
