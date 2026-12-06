@@ -4,7 +4,10 @@ use fret_render::Rect;
 use parley::layout::BreakReason;
 use unicode_segmentation::UnicodeSegmentation;
 
-use super::{TextDirection, TextLayout, geometry::DisplayMap};
+use super::{
+    Affinity, Caret, DocRevision, TextDirection, TextLayout, Utf16Range, geometry::DisplayMap,
+};
+use crate::{NodeId, UiTree};
 
 /// A directional span of a laid-out line in logical text order.
 #[derive(Debug)]
@@ -18,6 +21,48 @@ pub struct SemanticTextRun {
     pub positions: Vec<f32>,
     pub widths: Vec<f32>,
     pub hard_break: bool,
+}
+
+impl UiTree {
+    /// Applies directed UTF-16 selection endpoints from a published editor revision.
+    /// The revision also identifies the editor incarnation. Both endpoints must be
+    /// grapheme boundaries in the current draft.
+    #[must_use]
+    pub fn validate_and_apply_text_selection(
+        &mut self,
+        id: NodeId,
+        doc_revision: DocRevision,
+        (anchor, anchor_affinity): (usize, Affinity),
+        (focus, focus_affinity): (usize, Affinity),
+    ) -> bool {
+        let units = Utf16Range::new(anchor.min(focus), anchor.max(focus));
+        let Some(bytes) = self
+            .current_text_edit(id)
+            .filter(|edit| edit.doc_revision() == doc_revision)
+            .and_then(|edit| edit.utf16_byte_range(units))
+        else {
+            return false;
+        };
+        let [anchor, focus] = if anchor <= focus {
+            [bytes.start, bytes.end]
+        } else {
+            [bytes.end, bytes.start]
+        };
+        self.set_visual_selection(
+            id,
+            [
+                Caret {
+                    byte: anchor,
+                    affinity: anchor_affinity,
+                },
+                Caret {
+                    byte: focus,
+                    affinity: focus_affinity,
+                },
+            ],
+            None,
+        )
+    }
 }
 
 struct LineRuns {
@@ -120,8 +165,8 @@ impl LineRuns {
         words: &mut Peekable<impl Iterator<Item = usize>>,
     ) {
         let direction = self.run.direction;
-        if self.run.bytes.end < end {
-            for grapheme in value[self.run.bytes.end..end].graphemes(true) {
+        if let Some(gap) = value.get(self.run.bytes.end..end) {
+            for grapheme in gap.graphemes(true) {
                 self.push(output, grapheme, direction, [self.x; 2], words);
             }
         }
@@ -212,12 +257,15 @@ pub(super) fn shape_runs(
                 let next = if rtl { pen - advance } else { pen + advance };
                 let edges = [pen, next].map(|x| origin.x + x / scale);
                 range.start = range.start.max(spans.run.bytes.end);
-                if !range.is_empty() {
+                if let Some(cluster) = value
+                    .get(range.clone())
+                    .filter(|cluster| !cluster.is_empty())
+                {
                     spans.fill_gap(&mut output, value, range.start, &mut words);
                     if std::mem::take(&mut split) {
                         spans.split(&mut output, direction);
                     }
-                    spans.push(&mut output, &value[range], direction, edges, &mut words);
+                    spans.push(&mut output, cluster, direction, edges, &mut words);
                     previous_visual = Some(visual_index);
                 }
                 pen = next;
@@ -240,4 +288,111 @@ pub(super) fn shape_runs(
         output.push(spans.finish(false));
     }
     output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        UiValue,
+        text::{TextLayoutCache, edit::tests::editor},
+    };
+
+    #[test]
+    fn selection_rejects_old_or_invalid_positions_and_keeps_rtl_affinities() {
+        let (mut tree, id) = editor("א😀e\u{301}ב");
+        let (mut other_tree, other_id) = editor("א😀e\u{301}ב");
+        let edit = tree.text_edit(id).unwrap();
+        let revision = edit.doc_revision();
+        let initial = edit.visual_selection();
+        let current = [(5, Affinity::Upstream), (1, Affinity::Downstream)];
+        assert!(
+            !other_tree
+                .validate_and_apply_text_selection(other_id, revision, current[0], current[1])
+        );
+        for invalid in [2, 4, 7, usize::MAX] {
+            assert!(!tree.validate_and_apply_text_selection(
+                id,
+                revision,
+                current[0],
+                (invalid, Affinity::Downstream)
+            ));
+            assert_eq!(tree.text_edit(id).unwrap().visual_selection(), initial);
+            assert_eq!(tree.text_edit(id).unwrap().doc_revision(), revision);
+        }
+        assert!(tree.validate_and_apply_text_selection(id, revision, current[0], current[1]));
+        let edit = tree.text_edit(id).unwrap();
+        let reversed = [
+            Caret {
+                byte: 9,
+                affinity: Affinity::Upstream,
+            },
+            Caret {
+                byte: 2,
+                affinity: Affinity::Downstream,
+            },
+        ];
+        assert_eq!(edit.visual_selection(), reversed);
+        assert!(edit.doc_revision() > revision);
+        assert!(!tree.validate_and_apply_text_selection(id, revision, current[1], current[0]));
+        assert_eq!(tree.text_edit(id).unwrap().visual_selection(), reversed);
+        assert!(tree.pending_actions().is_empty());
+    }
+
+    #[test]
+    fn run_epoch_tracks_reflow_bidi_and_text_with_stable_geometry_refreshes() {
+        let value = "שלום 123 e\u{301} 😀";
+        let (mut tree, id) = editor(value);
+        tree.set_text_input(
+            id,
+            Some(crate::text::TextEditConfig::default().with(|config| config.multiline = true)),
+        );
+        let set_width = |tree: &mut UiTree, width| {
+            tree.node_mut(id)
+                .unwrap()
+                .set_bounds(Rect::new(0., 0., width, 100.))
+                .unwrap();
+        };
+        set_width(&mut tree, 300.);
+        let mut cache = TextLayoutCache::new();
+        assert!(cache.register_font_bytes(ttf_noto_sans::REGULAR) > 0);
+        let epoch = |tree: &UiTree| tree.text_edit(id).unwrap().text_run_epoch();
+        let revision = tree.text_edit(id).unwrap().doc_revision();
+        cache.refresh_editor(&mut tree, id, id).unwrap();
+        let wide = epoch(&tree);
+        let runs = cache.semantic_runs(&tree, id).unwrap();
+        assert!(runs.iter().any(|run| run.direction == TextDirection::Rtl));
+        assert!(runs.iter().any(|run| run.direction == TextDirection::Ltr));
+        assert_eq!(
+            runs.iter()
+                .map(|run| &value[run.bytes.clone()])
+                .collect::<String>(),
+            value
+        );
+        cache.refresh_editor(&mut tree, id, id).unwrap();
+        assert_eq!(epoch(&tree), wide);
+        set_width(&mut tree, 42.);
+        cache.refresh_editor(&mut tree, id, id).unwrap();
+        let narrow = epoch(&tree);
+        assert!(narrow > wide);
+        assert!(
+            cache
+                .semantic_runs(&tree, id)
+                .unwrap()
+                .iter()
+                .any(|run| run.line > 0)
+        );
+        assert!(tree.apply_property(id, "text-direction", &UiValue::from("ltr")));
+        assert!(epoch(&tree) > narrow);
+        let styled = epoch(&tree);
+        assert!(cache.set_bidi_isolates(&mut tree, id, std::slice::from_ref(&(9..12))));
+        assert!(epoch(&tree) > styled);
+        assert_eq!(tree.text_edit(id).unwrap().doc_revision(), revision);
+
+        let isolated = epoch(&tree);
+        assert!(tree.set_text_selection_utf16(id, [0, 0]));
+        assert_eq!(epoch(&tree), isolated);
+        assert!(tree.paste_text(id, "字", crate::ChangeSource::Keyboard));
+        assert!(epoch(&tree) > isolated);
+    }
 }

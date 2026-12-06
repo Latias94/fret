@@ -52,6 +52,7 @@ pub(crate) struct FirstLine {
 }
 
 use crate::{
+    OccupantEpoch,
     layout::{DEFAULT_ROOT_FONT_SIZE, Direction, Length},
     tree::{accessors, parse_enum, records},
     value::{UiValue, update, update_str},
@@ -352,17 +353,28 @@ records! {
         pub caret_blink_interval_ms: Option<u32>,
         pub ime_purpose: ImePurpose,
     }
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    /// An editor document transaction. Revisions increase and are unique across incarnations.
+    pub struct DocRevision(pub u64);
+
+    #[derive(Clone, Copy)]
+    struct RevisionRange { editor_incarnation: u64, doc_revision: DocRevision, start: usize, end: usize }
     #[derive()]
-    struct Composition { marked: Range<usize>, replaced: String, selection: history::EditSelection }
-    #[derive(Default)]
+    struct Composition { owned: ime::ImeRange, replaced: SmolStr, selection: history::EditSelection }
+    #[derive()]
+    struct TextDocument {
+        draft: SmolStr, selection: history::EditSelection, revision: DocRevision,
+        content_revision: u64, composition: Option<Composition>, history: history::EditHistory,
+    }
+    #[derive()]
     /// Sparse editor state. Offsets in the draft are UTF-8 byte indices.
     pub struct TextEditState {
-        config: Option<TextEditConfig>, draft: SmolStr, original: Option<SmolStr>, selection: [usize; 2],
+        document: TextDocument, occupant_epoch: OccupantEpoch, editor_incarnation: u64,
+        config: Option<TextEditConfig>, original: Option<SmolStr>,
         selectable: bool, selection_gesture: Option<SelectionGesture>,
-        affinity: [Affinity; 2], preferred_x: Option<f32>,
-        composition: Option<Composition>, published: bool, viewport: EditViewport,
-        history: history::EditHistory, ime_commit: ime::ImeCommitState, ime_epoch: u64,
-        content_revision: u64, secret_baseline: Option<SecretBaseline>,
+        preferred_x: Option<f32>, published: bool, viewport: EditViewport,
+        ime_commit: ime::ImeCommitState, ime_epoch: u64, text_run_epoch: u64,
+        secret_baseline: Option<SecretBaseline>,
     }
 }
 

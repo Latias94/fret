@@ -606,7 +606,7 @@ impl UiTree {
         pub(crate) fn mark_semantic_geometry(&mut self, id: NodeId) -> () =
             self.a11y_changes.record(id, A11yChange::Transform);
         pub fn text_edit(&self, id: NodeId) -> Option<&TextEditState> = self.text_edits.get(id);
-        pub fn is_text_editing(&self, id: NodeId) -> bool = self.text_edit(id).is_some_and(TextEditState::is_editing);
+        pub fn is_text_editing(&self, id: NodeId) -> bool = self.current_text_edit(id).is_some_and(TextEditState::is_editing);
         pub fn drain_pseudo_dirty(&mut self, matches: impl FnMut(&NodeId) -> bool) -> impl Iterator<Item = NodeId> =
             self.drain_pseudo_changes(matches).map(|(id, _)| id);
         /// Drains dirty nodes and their watched state changes in order within each node.
@@ -629,7 +629,10 @@ impl UiTree {
         pub fn invalidate_text_measurements(&mut self) -> () = {
             let nodes: SmallVec<[_; 16]> = self.kinds.iter()
                 .filter_map(|(id, kind)| kind.text_content().is_some().then_some(id)).collect();
-            for id in nodes { self.mark_dirty(id, TEXT_LAYOUT | Dirty::A11Y); }
+            for id in nodes {
+                if let Some(edit) = self.text_edits.get_mut(id) { edit.invalidate_geometry(); }
+                self.mark_dirty(id, TEXT_LAYOUT | Dirty::A11Y);
+            }
         };
         pub(crate) fn invalidate_text_presentation(&mut self, root: NodeId) -> () = {
             let mut pending: SmallVec<[NodeId; 16]> = smallvec::smallvec![root];
@@ -642,7 +645,11 @@ impl UiTree {
             }
         };
         pub fn mark_dirty(&mut self, id: NodeId, flags: DirtyFlags) -> () = self.invalidate(id, flags, InvalidationCause::Mutation);
-        pub(crate) fn set_text(&mut self, id: NodeId, text: impl Into<SmolStr>) -> Result<(), TreeError> = self.set_kind(id, NodeKind::Text(text.into()));
+        pub(crate) fn set_text(&mut self, id: NodeId, text: impl Into<SmolStr>) -> Result<(), TreeError> = self.set_text_authoritative(id, text);
+        /// Replaces a node's text and retires its current composition and undo branch,
+        /// including when the draft already has the supplied bytes.
+        pub fn set_text_authoritative(&mut self, id: NodeId, text: impl Into<SmolStr>) -> Result<(), TreeError> =
+            self.set_kind(id, NodeKind::Text(text.into()));
         pub(crate) fn has_visual_transforms(&self) -> bool = !self.transforms.is_empty() || !self.scroll_offsets.is_empty() || !self.layer_projections.is_empty() || self.has_sticky_nodes() || self.scroll_motion.has_overshoot() || self.motion.flips.running();
         pub(crate) fn paint_order_revision(&self) -> u64 = self.paint_order_revision;
         pub(crate) fn invalidate_paint_order(&mut self) -> () = {
@@ -658,6 +665,7 @@ impl UiTree {
             let has_effect = style.as_ref().is_some_and(|style| style.text_effect.is_some());
             if update_sparse(&mut self.text_styles, id, style) {
                 self.track_text_effect(id, has_effect);
+                if needs_layout && let Some(edit) = self.text_edits.get_mut(id) { edit.invalidate_geometry(); }
                 self.mark_dirty(id, if needs_layout { TEXT_LAYOUT | Dirty::A11Y } else { Dirty::PAINT });
             }
             Ok(())
@@ -1006,16 +1014,19 @@ impl UiTree {
         Ok(())
     }
     pub(crate) fn set_kind(&mut self, id: NodeId, kind: NodeKind) -> Result<(), TreeError> {
+        self.refresh_text_occupant(id);
         if let NodeKind::Text(text) = &kind {
             if self.kind(id) == Some(&kind) {
-                if let Some(edit) = self.text_edits.get_mut(id)
-                    && edit.sync(text.clone())
-                {
+                if let Some(edit) = self.text_edits.get_mut(id) {
+                    edit.sync_external_authoritative(text.clone());
                     self.sync_text_draft(id);
                 }
                 return Ok(());
             }
-        } else if self.text_edit(id).is_some_and(TextEditState::composing) {
+        } else if self
+            .current_text_edit(id)
+            .is_some_and(TextEditState::composing)
+        {
             return Err(TreeError::TextComposing);
         }
         self.edit_kind(id, |current| {
@@ -1054,10 +1065,14 @@ impl UiTree {
             if let Some(state) = self.text_edits.get_mut(id) {
                 match kind {
                     NodeKind::Text(text) => {
-                        state.sync(text.clone());
+                        state.sync_external_authoritative(text.clone());
                     }
                     NodeKind::RichText(rich) if state.selectable() => {
-                        state.sync(rich.text.clone());
+                        if state.draft() == rich.text.as_str() {
+                            state.invalidate_geometry();
+                        } else {
+                            state.sync_external_authoritative(rich.text.clone());
+                        }
                     }
                     _ => {
                         self.text_edits.remove(id);
@@ -1189,14 +1204,13 @@ impl UiTree {
         let NodeKind::Text(next) = next else {
             return false;
         };
-        if self.text_edits[id].has_edit_baseline(&next) {
+        let edit = &mut self.text_edits[id];
+        if edit.is_controlled_text_echo(&next) {
             return false;
         }
-        let changed = self.text_edits[id].sync(next);
-        if changed {
-            self.sync_text_draft(id);
-        }
-        changed
+        edit.sync_external_authoritative(next);
+        self.sync_text_draft(id);
+        true
     }
 
     /// Applies a declarative property with exact invalidation and respects deferred text edits.
@@ -1230,10 +1244,17 @@ impl UiTree {
             return texture_fit(value, TextureFit::Fill)
                 .is_some_and(|fit| self.set_sprite_fit(id, fit));
         }
-        if prop == "value" && self.is_text_editing(id) {
-            return self.apply_live_text_value(id, value);
+        if prop == "value" {
+            self.refresh_text_occupant(id);
+            if self.is_text_editing(id) {
+                return self.apply_live_text_value(id, value);
+            }
         }
-        if prop == "material" && self.text_edit(id).is_some_and(TextEditState::composing) {
+        if prop == "material"
+            && self
+                .current_text_edit(id)
+                .is_some_and(TextEditState::composing)
+        {
             return false;
         }
         match self.edit_kind(id, |kind| kind.update_property(prop, value)) {
@@ -1324,6 +1345,11 @@ impl UiTree {
         }
         if prop == "text-effect" {
             self.track_text_effect(id, has_effect);
+        }
+        if flags.contains(TEXT_LAYOUT)
+            && let Some(edit) = self.text_edits.get_mut(id)
+        {
+            edit.invalidate_geometry();
         }
         self.mark_dirty(id, flags);
         true

@@ -1,7 +1,9 @@
 use std::{collections::VecDeque, ops::Range};
 
 use parley::Affinity;
+use smol_str::SmolStr;
 
+use super::edit::{is_grapheme_boundary, replacement};
 use crate::input::{KeyStroke, ShortcutPlatform};
 
 const MAX_ENTRIES: usize = 64;
@@ -19,6 +21,11 @@ impl EditSelection {
             bytes: [byte; 2],
             affinity: [Affinity::Downstream; 2],
         }
+    }
+
+    pub(super) fn range(self) -> Range<usize> {
+        let [anchor, focus] = self.bytes;
+        anchor.min(focus)..anchor.max(focus)
     }
 }
 
@@ -174,27 +181,61 @@ impl EditHistory {
     pub(super) fn step(
         &mut self,
         direction: HistoryDirection,
-    ) -> Option<(Range<usize>, &str, EditSelection)> {
-        self.stop_coalescing();
-        Some(match direction {
+        draft: &str,
+    ) -> Option<(SmolStr, EditSelection)> {
+        // The cursor selects the adjacent edit on the branch. An authoritative write
+        // clears the branch and a new edit drains the redo tail.
+        let (index, applied) = match direction {
             HistoryDirection::Undo => {
-                self.applied = self.applied.checked_sub(1)?;
-                let edit = &self.edits[self.applied];
-                (
-                    edit.start..edit.start + edit.inserted.len(),
-                    &edit.removed,
-                    edit.before,
-                )
+                let index = self.applied.checked_sub(1)?;
+                (index, index)
             }
-            HistoryDirection::Redo => {
-                let edit = self.edits.get(self.applied)?;
-                self.applied += 1;
-                (
-                    edit.start..edit.start + edit.removed.len(),
-                    &edit.inserted,
-                    edit.after,
-                )
-            }
-        })
+            HistoryDirection::Redo => (self.applied, self.applied.checked_add(1)?),
+        };
+        let edit = self.edits.get(index)?;
+        let (expected, inserted, selection) = match direction {
+            HistoryDirection::Undo => (&edit.inserted, &edit.removed, edit.before),
+            HistoryDirection::Redo => (&edit.removed, &edit.inserted, edit.after),
+        };
+        let range = edit.start..edit.start.checked_add(expected.len())?;
+        if draft.get(range.clone())? != expected {
+            return None;
+        }
+        let draft = replacement(draft, range, inserted)?;
+        if !selection
+            .bytes
+            .into_iter()
+            .all(|byte| is_grapheme_boundary(&draft, byte))
+        {
+            return None;
+        }
+        self.applied = applied;
+        self.stop_coalescing();
+        Some((draft, selection))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejected_history_steps_leave_cursor_and_group_untouched() {
+        use HistoryDirection::{Redo, Undo};
+        let mut history = EditHistory::default();
+        let before = EditSelection::at(2);
+        let after = EditSelection::at(6);
+        assert!(history.record(2, "字", "😀", [before, after], EditKind::Typing));
+        for draft in ["é", "a界xy", "é😃"] {
+            assert!(history.step(Undo, draft).is_none(), "{draft:?}");
+            assert_eq!(history.applied, 1);
+            assert_eq!(history.group, Some(EditKind::Typing));
+        }
+        assert_eq!(history.step(Undo, "é😀"), Some(("é字".into(), before)));
+        for draft in ["e", "a界x", "é界"] {
+            assert!(history.step(Redo, draft).is_none(), "{draft:?}");
+            assert_eq!(history.applied, 0);
+        }
+        assert_eq!(history.step(Redo, "é字"), Some(("é😀".into(), after)));
     }
 }
