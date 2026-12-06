@@ -1,8 +1,8 @@
 use std::time::Duration;
 
 use fret_core::{
-    ChangeSource, EventKind, FocusMode, InputEvent, KeyCode, KeyStroke, NodeId, PointerButton,
-    PointerId, PseudoState as P, SeatId, UiTree,
+    ChangeReason, ChangeSource, EditPhase, EventKind, FocusMode, InputEvent, KeyCode, KeyStroke,
+    NodeId, PointerButton, PointerId, PseudoState as P, SeatId, UiTree,
     behaviors::{FocusScope, Interaction},
     input::{ControlKeys, CueTrigger, NavDirection, PointerCapture},
     semantics::{Orientation, SemanticsRole as Role},
@@ -18,8 +18,8 @@ use smallvec::SmallVec;
 use super::{BaseRuntime, input::RoutedInput, next_roving, orientation, roving_keys, within};
 use crate::{
     ControlEvent, ControlId, ControlInput, ControlKind, ControlPartSpec, ControlPortSpec,
-    ControlProjector, ControlSpec, ControlState, EditKey, PartCardinality as Count, PortDelta,
-    PortKind, RowKey,
+    ControlProjector, ControlSpec, ControlState, EditKey, EditOrigin, EditProposal,
+    PartCardinality as Count, PortDelta, PortKind, RowKey, ValuePort,
     controls::Behavior,
     projector::{Projection, activatable, activation},
     registry::{INDICATOR, INPUT, ITEM, TRIGGER, action_port, project, schema_parts, value_ports},
@@ -548,7 +548,7 @@ impl Choices {
     }
 
     fn normalize(&self, tree: &UiTree, control: &ControlState) -> Option<UiValue> {
-        let value = control.accepted_value();
+        let value = control.controlled_value().accepted;
         match self.kind {
             ControlKind::Switch if value.as_bool().is_none() => {
                 Some(UiValue::Bool(self.last_switch))
@@ -587,9 +587,12 @@ impl Choices {
         seat: SeatId,
         target: NodeId,
     ) -> Option<UiValue> {
+        let current = control.controlled_value().accepted;
         if matches!(self.kind, ControlKind::Switch | ControlKind::Checkbox) {
-            return (control.part(TRIGGER) == Some(target))
-                .then(|| UiValue::Bool(control.accepted != UiValue::Bool(true)));
+            let checked = current
+                .as_bool()
+                .unwrap_or(self.kind == ControlKind::Switch && self.last_switch);
+            return (control.part(TRIGGER) == Some(target)).then_some(UiValue::Bool(!checked));
         }
         if !matches!(
             self.kind,
@@ -598,7 +601,6 @@ impl Choices {
         {
             return None;
         }
-        let current = control.accepted_value();
         if self.multiple {
             let values = current.as_list().unwrap_or_default();
             let mut selected: Vec<_> = values.to_vec();
@@ -669,11 +671,15 @@ impl Choices {
             root.semantics.orientation = Some(self.orientation);
             tree.set_control_keys(control.root, self.control_keys());
         }
-        let value = control.accepted_value();
+        let value = control.controlled_value().accepted;
         let selected = selection_keys(value);
         let mut writable_members = 0;
         let check = match self.kind {
-            ControlKind::Switch => Some(value.as_bool() == Some(true)),
+            ControlKind::Switch => Some(
+                value
+                    .as_bool()
+                    .unwrap_or(self.last_switch && !control.secret),
+            ),
             ControlKind::Checkbox => value.as_bool(),
             ControlKind::CheckboxGroup => {
                 let surface = tree.interaction_root(control.root);
@@ -728,6 +734,12 @@ impl Choices {
         }
         if let Some(trigger) = control.part(TRIGGER).or(standalone.then_some(control.root)) {
             activation(tree, trigger, FocusMode::All, self.activation_keys());
+            if matches!(
+                self.kind,
+                ControlKind::Switch | ControlKind::Checkbox | ControlKind::CheckboxGroup
+            ) {
+                tree.set_strict_pointer_tap(trigger, true);
+            }
             let mut projection = Projection {
                 pseudo: control.projected_state(),
                 ..Default::default()
@@ -872,6 +884,7 @@ impl Choices {
                 },
                 self.activation_keys(),
             );
+            tree.set_strict_pointer_tap(node, key.is_some());
             projector.project(tree, control.spec, node, Some(ITEM), projection);
         }
     }
@@ -1034,19 +1047,57 @@ impl BaseRuntime {
         {
             return self.confirm_hold(tree, id, surface, target, seat, source).1;
         }
-        let value = choices.selection(tree, control, surface, seat, target)?;
-        self.handle_with_reason(
+        self.commit_choice(
             tree,
             store,
-            surface,
-            ControlInput {
+            id,
+            EditOrigin {
                 target,
+                surface,
                 source,
                 seat,
-                event: ControlEvent::Commit(value),
             },
-            fret_core::ChangeReason::TriggerToggle,
+            ChangeReason::TriggerToggle,
         )
+    }
+
+    fn commit_choice(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        id: ControlId,
+        origin: EditOrigin,
+        reason: ChangeReason,
+    ) -> Option<EditKey> {
+        let control = self.controls.get(id)?;
+        let Behavior::Choices(choices) = &control.behavior else {
+            return None;
+        };
+        if !control.writable()
+            || control.port.is_secret(store)
+            || !tree.can_interact_for_seat(
+                origin.surface,
+                origin.seat,
+                origin.target,
+                Interaction::Edit,
+            )
+        {
+            return None;
+        }
+        let value = choices.selection(tree, control, origin.surface, origin.seat, origin.target)?;
+        if !control.accepts_edit(&value) {
+            return None;
+        }
+        let proposal = EditProposal::absolute(value, EditPhase::Commit, reason);
+        self.begin_edit(tree, id, origin, reason)?;
+        let committed = self
+            .preview_edit(tree, id, proposal)
+            .and_then(|_| self.submit(tree, store, id));
+        if committed.is_none() {
+            self.cancel_edit(tree, id, false, reason);
+            self.project(tree, id);
+        }
+        committed
     }
 
     pub(super) fn sync_choices(&mut self, tree: &mut UiTree, id: ControlId) {
@@ -1080,8 +1131,10 @@ impl BaseRuntime {
                 choices.last_switch = checked;
             }
         }
-        if let Behavior::Choices(choices) = &self.controls[id].behavior
-            && let Some(next) = choices.normalize(tree, &self.controls[id])
+        let control = &self.controls[id];
+        if matches!(control.port(), ValuePort::Local(_))
+            && let Behavior::Choices(choices) = &control.behavior
+            && let Some(next) = choices.normalize(tree, control)
         {
             let control = &mut self.controls[id];
             let previous = std::mem::replace(&mut control.accepted, next.clone());
@@ -1484,19 +1537,18 @@ impl BaseRuntime {
         if let Some(next) = next.filter(|node| Some(*node) != focused)
             && tree.navigate_focus_for_seat(surface, seat, next)
             && automatic
-            && let Some(value) = choices.selection(tree, control, surface, seat, next)
         {
-            self.handle_with_reason(
+            self.commit_choice(
                 tree,
                 store,
-                surface,
-                ControlInput {
+                id,
+                EditOrigin {
                     target: next,
+                    surface,
                     source,
                     seat,
-                    event: ControlEvent::Commit(value),
                 },
-                fret_core::ChangeReason::StepKey,
+                ChangeReason::StepKey,
             );
         }
         true

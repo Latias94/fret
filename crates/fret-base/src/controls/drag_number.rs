@@ -372,8 +372,12 @@ impl DragNumber {
 
     pub fn accepts(&self, value: &UiValue) -> bool {
         self.valid()
-            && (*value == UiValue::Null
-                || scalar(value).is_some_and(|value| !self.logarithmic || value > 0.0))
+            && (*value == UiValue::Null || scalar(value).is_some_and(|value| self.in_domain(value)))
+    }
+
+    fn in_domain(&self, value: f64) -> bool {
+        value.is_finite()
+            && (!self.logarithmic || (value > 0.0 && (self.min..=self.max).contains(&value)))
     }
 
     pub fn parse(&self, text: &str, accepted: &UiValue) -> Option<UiValue> {
@@ -386,8 +390,7 @@ impl DragNumber {
         }
         let mut arithmetic = Arithmetic(text.strip_suffix(self.unit.as_str()).unwrap_or(text));
         let value = arithmetic.sum(0)?;
-        (arithmetic.0.trim().is_empty() && (!self.logarithmic || value > 0.0))
-            .then(|| self.value(value))
+        (arithmetic.0.trim().is_empty() && self.in_domain(value)).then(|| self.value(value))
     }
 
     pub fn scrub_baseline(&self, value: &UiValue) -> Option<f64> {
