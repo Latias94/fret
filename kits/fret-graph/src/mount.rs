@@ -1,0 +1,244 @@
+//! Read-only projections for authored canvases and their companion controls.
+
+use std::collections::BTreeMap;
+
+use fret_base::{ControlProjector, MountedParts, Projection};
+use fret_core::{NodeId, PseudoState, TransactionSink, UiTree, semantics::SemanticsRole};
+use fret_data::{
+    DataStore, PathId, PathOrigin, UiValue,
+    patch::{CustomTagSpec, InstanceId, MountDelta, MountedBlueprint},
+    schema::ProjectionSpec,
+    store::StoreId,
+};
+
+use crate::{
+    ConnectionPreview, ConnectionTarget, GraphController, GraphHit, GraphLodTier, GraphTransaction,
+    PortRef,
+};
+
+const ROOT_PROJECTION: &[ProjectionSpec] = &[ProjectionSpec {
+    part: None,
+    role: SemanticsRole::Group,
+    pseudo_states: PseudoState::empty(),
+    state_attrs: &[
+        "data-graph-lod",
+        "data-graph-selection",
+        "data-graph-port-hover",
+        "data-graph-connection",
+    ],
+}];
+
+/// Register alongside `fret_base::CONTROL_TAGS` before compiling and attaching a mount.
+pub const GRAPH_CANVAS_TAG: CustomTagSpec = CustomTagSpec::new("graph_canvas", &[])
+    .with_parts(&[])
+    .with_control_metadata(&[], ROOT_PROJECTION)
+    .with_projected_contract("fret-graph", 1);
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct GraphProjection {
+    pub lod: GraphLodTier,
+    pub zoom: f64,
+    pub selection_count: usize,
+    pub hovered_port: Option<PortRef>,
+    pub preview: Option<ConnectionPreview>,
+}
+
+impl GraphProjection {
+    pub fn read(graph: &GraphController) -> Self {
+        Self {
+            lod: graph.lod(),
+            zoom: graph.view().zoom(),
+            selection_count: graph.selection().len(),
+            hovered_port: match graph.hover() {
+                GraphHit::Port(port) => Some(port),
+                _ => None,
+            },
+            preview: graph.connection_preview().cloned(),
+        }
+    }
+
+    /// One store value keeps all fields in the same publication revision.
+    pub fn to_value(&self) -> UiValue {
+        let preview = self.preview.as_ref().map_or(UiValue::Null, |preview| {
+            let target = preview.target.as_ref();
+            let reason = match target {
+                Some(ConnectionTarget::Rejected { reason, .. }) => {
+                    UiValue::from(reason.to_string())
+                }
+                _ => UiValue::Null,
+            };
+            object([
+                ("state", connection_state(preview).into()),
+                ("fixed", port_value(preview.fixed)),
+                (
+                    "target",
+                    target.map_or(UiValue::Null, |target| port_value(target.port())),
+                ),
+                (
+                    "replacing",
+                    preview
+                        .replacing
+                        .map_or(UiValue::Null, |edge| UiValue::U64(edge.0)),
+                ),
+                ("reason", reason),
+                (
+                    "cubic",
+                    UiValue::List(
+                        preview
+                            .cubic
+                            .map(|point| {
+                                UiValue::List(
+                                    point.map(|axis| UiValue::F64(f64::from(axis))).into(),
+                                )
+                            })
+                            .into(),
+                    ),
+                ),
+            ])
+        });
+        object([
+            ("lod", self.lod.as_str().into()),
+            ("zoom", UiValue::F64(self.zoom)),
+            ("selection_count", UiValue::U64(self.selection_count as u64)),
+            (
+                "hovered_port",
+                self.hovered_port.map_or(UiValue::Null, port_value),
+            ),
+            ("preview", preview),
+        ])
+    }
+}
+
+/// Attaches graph state to a live `graph_canvas` in a change-tracked Base mount.
+#[derive(Debug)]
+pub struct GraphMount {
+    parts: MountedParts,
+    projector: ControlProjector,
+    mount: InstanceId,
+    store: StoreId,
+    path: PathId,
+}
+
+impl GraphMount {
+    /// `path` is a host source for the graph view state. Attach the authored mount to
+    /// `BaseRuntime` as usual so companion controls and bindings share the same frame.
+    pub fn bind(
+        tree: &mut UiTree,
+        store: &DataStore,
+        mounted: &MountedBlueprint,
+        node: NodeId,
+        path: PathId,
+    ) -> Option<Self> {
+        if !mounted.tracks_changes(store)
+            || store.origin(path) != Some(PathOrigin::Host)
+            || store.public_value(path).is_none()
+            || !mounted
+                .module()
+                .custom_tags()
+                .iter()
+                .any(|tag| tag.is_compatible_with(&GRAPH_CANVAS_TAG))
+        {
+            return None;
+        }
+        let parts = MountedParts::new(tree, mounted, node, &GRAPH_CANVAS_TAG);
+        parts.owns(tree, node).then(|| Self {
+            parts,
+            projector: ControlProjector::with_channel(tree, "fret.graph"),
+            mount: mounted.root_instance(),
+            store: store.id(),
+            path,
+        })
+    }
+
+    /// Publishes state before the next `BaseRuntime::flush`. Returns whether the mount accepted it.
+    pub fn publish(
+        &self,
+        graph: &GraphController,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        mounted: &MountedBlueprint,
+    ) -> bool {
+        let root = self.parts.root();
+        if store.id() != self.store
+            || mounted.root_instance() != self.mount
+            || !mounted.tracks_changes(store)
+            || !self.parts.owns(tree, root)
+            || !mounted.is_live_node(root)
+            || mounted.tag(root) != Some(GRAPH_CANVAS_TAG.tag)
+        {
+            return false;
+        }
+        let state = GraphProjection::read(graph);
+        let value = state.to_value();
+        let Some(current) = store.public_value(self.path) else {
+            return false;
+        };
+        if current != &value && !store.set(self.path, value) {
+            return false;
+        }
+        let mut projection = Projection::default();
+        projection.attr("data-graph-lod", state.lod.as_str());
+        if state.selection_count != 0 {
+            projection.attr("data-graph-selection", "true");
+        }
+        if state.hovered_port.is_some() {
+            projection.attr("data-graph-port-hover", "true");
+        }
+        if let Some(preview) = &state.preview {
+            projection.attr("data-graph-connection", connection_state(preview));
+        }
+        self.projector
+            .project_part(tree, &self.parts, ROOT_PROJECTION, root, None, projection)
+    }
+
+    /// Consumes the deltas delivered by `BaseRuntime::flush_with_mount_deltas`. A retired or
+    /// reset canvas releases its captured gesture before rebinding the descriptor.
+    pub fn sync<S: TransactionSink<GraphTransaction> + ?Sized>(
+        &mut self,
+        graph: &mut GraphController,
+        tree: &mut UiTree,
+        mounted: &MountedBlueprint,
+        delta: &MountDelta,
+        sink: &mut S,
+    ) -> Result<bool, S::Rejection> {
+        if mounted.root_instance() != self.mount || mounted.tree_id() != tree.id() {
+            return Ok(false);
+        }
+        let root = self.parts.root();
+        let outcome = if delta.sessions_reset.contains(&root)
+            || !mounted.is_live_node(root)
+            || mounted.tag(root) != Some(GRAPH_CANVAS_TAG.tag)
+        {
+            graph.cancel_gesture(sink)
+        } else {
+            Ok(false)
+        };
+        let changed = self.parts.sync(tree, mounted, delta, &self.projector);
+        outcome.map(|_| changed)
+    }
+}
+
+fn connection_state(preview: &ConnectionPreview) -> &'static str {
+    match preview.target {
+        Some(ConnectionTarget::Valid { .. }) => "valid",
+        Some(ConnectionTarget::Rejected { .. }) => "rejected",
+        None => "dragging",
+    }
+}
+
+fn object<const N: usize>(fields: [(&str, UiValue); N]) -> UiValue {
+    UiValue::Object(
+        fields
+            .into_iter()
+            .map(|(key, value)| (key.into(), value))
+            .collect::<BTreeMap<_, _>>()
+            .into(),
+    )
+}
+
+fn port_value(port: PortRef) -> UiValue {
+    object([
+        ("node", UiValue::U64(port.node.0)),
+        ("port", UiValue::U64(port.port.0)),
+    ])
+}
