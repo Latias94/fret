@@ -12,7 +12,7 @@ use super::{
 use crate::{
     NodeId, UiTree,
     semantics::{SemanticsFlags, SemanticsNode, SemanticsRole},
-    tree::NodeLinks,
+    tree::{NodeLinks, next_identity},
 };
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -86,7 +86,7 @@ impl TextPresentation {
         edit: Option<&TextEditState>,
         semantics: Option<&'a SemanticsNode>,
     ) -> Option<&'a str> {
-        edit.filter(|edit| edit.config.is_some() && edit.draft.is_empty() && !edit.composing())?;
+        edit.filter(|edit| edit.config.is_some() && edit.draft().is_empty() && !edit.composing())?;
         semantics?.placeholder.as_deref().filter(|s| !s.is_empty())
     }
 }
@@ -332,7 +332,7 @@ pub(super) struct EditViewport {
     pub(super) last_reveal: Option<(Rect, [usize; 2], [Affinity; 2])>,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 /// A UTF-8 text position and the visual side it belongs to at an ambiguous boundary.
 pub struct Caret {
     pub byte: usize,
@@ -358,7 +358,32 @@ pub(super) struct EditorView {
     pub(super) scroll: [f32; 2],
 }
 
+impl TextEditState {
+    pub(super) fn set_geometry(&mut self, geometry: EditGeometry, scroll: [f32; 2]) {
+        if self
+            .viewport
+            .geometry
+            .as_ref()
+            .is_none_or(|old| !old.shares_run_mapping(&geometry))
+        {
+            self.text_run_epoch = next_identity();
+        }
+        self.viewport.geometry = Some(geometry);
+        self.viewport.edit_scroll = scroll;
+    }
+}
+
 impl EditGeometry {
+    fn shares_run_mapping(&self, other: &Self) -> bool {
+        // The cache replaces shared layouts when reshaping or reflowing them.
+        Arc::ptr_eq(&self.layout, &other.layout)
+            && match (&self.map, &other.map) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+
     pub(super) fn masked(&self) -> bool {
         matches!(self.map.as_deref(), Some(DisplayMap::Mask(_)))
     }
