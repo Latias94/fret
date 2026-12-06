@@ -1,0 +1,45 @@
+@fret(1)
+
+import "../tokens.fret"
+import "_primitives.fret"
+
+style (.game-curtain) {
+    position: "absolute"
+    inset-top: 0px
+    inset-left: 0px
+    width: 100vw
+    height: 100vh
+    padding: $(hud.space-lg) * $(view.scale)
+    gap: $(hud.space-md) * $(view.scale)
+    align-items: "center"
+    justify-content: "center"
+    bg: $(hud.curtain)
+    pointer-filter: "ignore-tree"
+    opacity: 1
+    @transition(opacity, 180ms, "ease-in-out")
+    :starting { opacity: $(env.reduced-motion) == true ? 1.0 : 0.0 }
+    :is(:ending, [data-state="closed"]) { opacity: 0 }
+}
+
+// Mount at the surface root, above the scene and HUD. Loading content is passive.
+export template TransitionCurtain {
+    param covered: Bool = false
+    param label: String = "Loading"
+    param tip: String = ""
+    forward root: Props<Layout, Paint, A11y>
+    col &curtain ...root export @part(root) {
+        key: "game-curtain"
+        class: "game-curtain"
+        layer: "persistent"
+        open: covered
+        role: "group"
+        aria-label: label
+        aria-busy: covered
+        if (tip != "") {
+            HudLabel(label: tip) {
+                root { width: $(hud.banner-width) * $(view.scale); max-width: 100%; text-align: "center" }
+            }
+        }
+        slot loading
+    }
+}

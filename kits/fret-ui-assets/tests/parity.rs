@@ -196,6 +196,7 @@ fn manifest_describes_the_static_bytes_and_revisions() {
             "@fret-ui/app",
             &["fret-base", "fret-grid", "fret-table"][..],
         ),
+        ("@fret-ui/game", &[][..]),
         ("@fret-ui/hud", &["fret-base"][..]),
         ("@fret-ui/icons", &[][..]),
         (

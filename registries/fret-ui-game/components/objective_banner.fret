@@ -1,0 +1,66 @@
+@fret(1)
+
+import "../tokens.fret"
+import "_primitives.fret"
+
+export enum ObjectiveUrgency { normal, urgent, complete }
+
+style (.game-objective) {
+    width: $(hud.banner-width) * $(view.scale)
+    align-self: "center"
+    pointer-filter: "ignore-tree"
+}
+style (.game-objective-header) {
+    gap: $(hud.space-sm) * $(view.scale)
+    align-items: "center"
+}
+
+// Place this banner at the top of the HUD's safe area.
+export template ObjectiveBanner {
+    param title: String = "Objective"
+    param progress: Number = 0
+    param urgency: ObjectiveUrgency = normal
+    param normal_label: String = "In progress"
+    param urgent_label: String = "Urgent"
+    param complete_label: String = "Complete"
+    forward root: Props<Layout, Paint, A11y>
+    let status = match (urgency) {
+        normal => normal_label,
+        urgent => urgent_label,
+        complete => complete_label,
+    }
+    let ink = match (urgency) {
+        normal => $(faction.friendly),
+        urgent => $(signal.warning),
+        complete => $(resource.health),
+    }
+    let fraction = match (urgency) {
+        normal | urgent => progress,
+        complete => 1.0,
+    }
+    col &objective ...root export @part(root) {
+        key: "game-objective"
+        class: "game-panel game-objective"
+        border-top-width: $(hud.track-height) * $(view.scale)
+        border-color: ink
+        role: "group"
+        aria-label: title
+        row {
+            class: "game-objective-header"
+            HudLabel(label: title, heading: true) {
+                root { role: "heading"; flex-basis: 0px; flex-grow: 1 }
+            }
+            HudLabel(label: status, budget: 12) {
+                root {
+                    role: "status"
+                    aria-live: "polite"
+                    color: ink
+                    font-weight: 700
+                    max-width: 40%
+                    text-align: "end"
+                }
+            }
+        }
+        HudProgress(label: title, progress: fraction, ink: ink)
+    }
+}
