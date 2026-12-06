@@ -6,8 +6,12 @@ use slotmap::SparseSecondaryMap;
 
 use super::OverscrollBehavior;
 use crate::{
-    EventKind, NodeId, PointerId, RoutingReason, ScrollDecision, UiTree, behaviors::Interaction,
-    input::ScrollPhase, tree::update_sparse,
+    EventKind, FrameDiagnosticRecord, InputDeviceId, InputResponse, Modifiers, NodeId, OccupantId,
+    PhysicalSequenceId, PointerId, RoutingReason, ScrollDecision, ScrollSample, ScrollSessionState,
+    ScrollSourceId, ScrollWriteLease, UiTree,
+    behaviors::Interaction,
+    input::{DispatchOptions, OwnerStamp, PointerPhase, ScrollPhase},
+    tree::update_sparse,
 };
 
 const DECAY: f32 = 7.5;
@@ -19,26 +23,137 @@ const PHASED_WHEEL_IDLE_SECONDS: f32 = 2.0;
 #[derive(Debug, Clone, Copy)]
 struct Rebound {
     start: f32,
+    velocity: f32,
     elapsed: f32,
 }
 
 impl Rebound {
     fn displacement(self) -> f32 {
         let t = self.elapsed * SPRING;
-        self.start * (1.0 + t) * (-t).exp()
+        (self.start * (1.0 + t) + self.velocity * self.elapsed) * (-t).exp()
     }
 }
 
 #[derive(Debug, Default, Clone, Copy)]
-struct ScrollTrack {
-    velocity: [f32; 2],
-    overshoot: [f32; 2],
-    rebound: [Option<Rebound>; 2],
+struct AxisMotion {
+    lease: Option<ScrollWriteLease>,
+    owner: Option<ScrollOwner>,
+    velocity: f32,
+    overshoot: f32,
+    rebound: Option<Rebound>,
     held: bool,
-    wheel: Option<WheelOwner>,
 }
 
-type WheelOwner = (NodeId, PointerId);
+impl AxisMotion {
+    fn release(&mut self) {
+        self.held = false;
+        if self.overshoot != 0.0 {
+            self.velocity = 0.0;
+            self.rebound = Some(Rebound {
+                start: self.overshoot,
+                velocity: 0.0,
+                elapsed: 0.0,
+            });
+        }
+    }
+
+    fn active(self) -> bool {
+        self.held || self.velocity != 0.0 || self.rebound.is_some()
+    }
+
+    fn tick_rebound(&mut self, dt: f32) {
+        if let Some(rebound) = &mut self.rebound {
+            rebound.elapsed = (rebound.elapsed + dt).min(1.0);
+            self.overshoot = rebound.displacement().clamp(-MAX_OVERSHOOT, MAX_OVERSHOOT);
+            if rebound.elapsed > SPRING.recip() && self.overshoot.abs() < 0.05 {
+                self.overshoot = 0.0;
+                self.rebound = None;
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AxisImpact {
+    velocity: f32,
+    time_left: f32,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct ScrollTrack {
+    axes: [AxisMotion; 2],
+}
+
+impl ScrollTrack {
+    fn overshoot(self) -> [f32; 2] {
+        self.axes.map(|axis| axis.overshoot)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct ScrollOwner {
+    root: NodeId,
+    source: ScrollSourceId,
+    legacy: bool,
+}
+
+impl ScrollOwner {
+    fn physical(root: NodeId, source: ScrollSourceId) -> Self {
+        Self {
+            root,
+            source,
+            legacy: false,
+        }
+    }
+
+    fn legacy(root: NodeId, pointer: PointerId) -> Self {
+        Self {
+            root,
+            source: ScrollSourceId {
+                device: InputDeviceId::DEFAULT,
+                pointer,
+                sequence: PhysicalSequenceId(0),
+            },
+            legacy: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AxisStep {
+    offset: f32,
+    overshoot: f32,
+    residual: f32,
+    contains: bool,
+}
+
+fn axis_step(limit: f32, offset: f32, mut overshoot: f32, delta: f32, contain: bool) -> AxisStep {
+    let delta = if delta.is_finite() { delta } else { 0.0 };
+    if limit == 0.0 {
+        return AxisStep {
+            offset: 0.0,
+            overshoot: 0.0,
+            residual: delta,
+            contains: false,
+        };
+    }
+    let unwind = if delta * overshoot < 0.0 {
+        delta.abs().min(overshoot.abs()).copysign(delta)
+    } else {
+        0.0
+    };
+    overshoot += unwind;
+    let step = delta - unwind;
+    let low = limit.min(0.0);
+    let high = limit.max(0.0);
+    let applied = step.clamp((low - offset).min(0.0), (high - offset).max(0.0));
+    AxisStep {
+        offset: (offset + applied).clamp(low, high),
+        overshoot,
+        residual: step - applied,
+        contains: contain && delta != 0.0,
+    }
+}
 
 pub(crate) enum WheelRoute {
     Locked(NodeId),
@@ -49,12 +164,12 @@ pub(crate) enum WheelRoute {
 enum WheelLock {
     #[default]
     Unlocked,
-    Target(NodeId, usize),
+    Target(OccupantId, usize),
     SwallowingUntilEnded(NodeId),
 }
 
 impl WheelLock {
-    fn target(self) -> Option<(NodeId, usize)> {
+    fn target(self) -> Option<(OccupantId, usize)> {
         match self {
             Self::Target(id, axis) => Some((id, axis)),
             _ => None,
@@ -79,10 +194,13 @@ impl WheelSequence {
 }
 
 #[derive(Debug)]
-struct WheelGesture {
+struct ScrollSession {
+    state: ScrollSessionState,
+    generation: u32,
+    pan: Option<TouchPan>,
     lock: WheelLock,
-    origin: Option<NodeId>,
-    boundary: Option<NodeId>,
+    origin: Option<OccupantId>,
+    boundary: Option<OccupantId>,
     sequence: WheelSequence,
     idle_left: f32,
     last_input: f64,
@@ -90,9 +208,12 @@ struct WheelGesture {
     direction: Option<(usize, bool)>,
 }
 
-impl WheelGesture {
-    fn new(sequence: WheelSequence, now: f64) -> Self {
+impl ScrollSession {
+    fn new(sequence: WheelSequence, now: f64, generation: u32) -> Self {
         Self {
+            state: ScrollSessionState::Direct,
+            generation,
+            pan: None,
             lock: WheelLock::Unlocked,
             origin: None,
             boundary: None,
@@ -126,6 +247,17 @@ impl WheelGesture {
                 .zip(self.direction)
                 .is_none_or(|(next, previous)| next == previous)
     }
+
+    fn targets(&self) -> impl Iterator<Item = OccupantId> {
+        [
+            self.boundary,
+            self.lock.target().map(|(target, _)| target),
+            self.origin,
+            self.pan.map(|pan| pan.origin),
+        ]
+        .into_iter()
+        .flatten()
+    }
 }
 
 fn wheel_direction(delta: [f32; 2]) -> Option<(usize, bool)> {
@@ -133,23 +265,14 @@ fn wheel_direction(delta: [f32; 2]) -> Option<(usize, bool)> {
     (delta[axis] != 0.0).then_some((axis, delta[axis] > 0.0))
 }
 
-impl ScrollTrack {
-    fn release(&mut self, velocity: [f32; 2]) {
-        self.held = false;
-        self.velocity = std::array::from_fn(|i| {
-            if self.overshoot[i] == 0.0 {
-                velocity[i]
-            } else {
-                0.0
-            }
-        });
-        self.rebound = self.overshoot.map(|start| {
-            (start != 0.0).then_some(Rebound {
-                start,
-                elapsed: 0.0,
-            })
-        });
-    }
+#[derive(Debug, Clone, Copy)]
+struct TouchPan {
+    origin: OccupantId,
+    receiver: NodeId,
+    last_input: f64,
+    velocity: [f32; 2],
+    point: [f32; 2],
+    sampled: bool,
 }
 
 #[derive(Debug, Default)]
@@ -157,26 +280,161 @@ pub(crate) struct ScrollMotion {
     tracks: FxHashMap<NodeId, ScrollTrack>,
     resting: FxHashMap<NodeId, ScrollTrack>,
     wheel_targets: SparseSecondaryMap<NodeId, NodeId>,
-    wheel_gestures: FxHashMap<WheelOwner, WheelGesture>,
+    sessions: FxHashMap<ScrollOwner, ScrollSession>,
+    sample: Option<ScrollSample>,
+    generation: u32,
 }
 
 impl ScrollMotion {
+    fn insert_session(
+        &mut self,
+        owner: ScrollOwner,
+        sequence: WheelSequence,
+        now: f64,
+    ) -> &mut ScrollSession {
+        self.sessions.entry(owner).or_insert_with(|| {
+            self.generation = self.generation.wrapping_add(1);
+            ScrollSession::new(sequence, now, self.generation)
+        })
+    }
+
     pub(crate) fn has_overshoot(&self) -> bool {
         self.tracks
             .values()
-            .any(|track| track.overshoot != [0.0; 2])
+            .any(|track| track.overshoot() != [0.0; 2])
     }
 
     pub(crate) fn running(&self) -> bool {
-        self.tracks.values().any(|track| !track.held)
-            || self.wheel_gestures.values().any(|gesture| {
-                gesture.sequence == WheelSequence::Implied
-                    && !matches!(gesture.lock, WheelLock::SwallowingUntilEnded(_))
+        self.tracks
+            .values()
+            .any(|track| track.axes.iter().any(|axis| !axis.held && axis.active()))
+            || self.sessions.values().any(|session| {
+                session.pan.is_none()
+                    && session.sequence == WheelSequence::Implied
+                    && session.state != ScrollSessionState::RetiredTail
             })
     }
 }
 
 impl UiTree {
+    /// Dispatches one precise scroll sample with its original device, sequence, and clock.
+    #[must_use]
+    pub fn dispatch_scroll_sample(&mut self, root: NodeId, sample: ScrollSample) -> InputResponse {
+        self.dispatch_scroll_sample_with_options(
+            root,
+            sample,
+            Modifiers::default(),
+            DispatchOptions::default(),
+        )
+    }
+
+    #[must_use]
+    pub fn dispatch_scroll_sample_with_options(
+        &mut self,
+        root: NodeId,
+        sample: ScrollSample,
+        modifiers: Modifiers,
+        options: DispatchOptions<'_>,
+    ) -> InputResponse {
+        let owner = ScrollOwner::physical(root, sample.source);
+        let prior = self.scroll_motion.sessions.get(&owner);
+        // A sample can be offered to multiple surfaces. Each receiver begins its own participation.
+        if (sample.phase == ScrollPhase::Started) == prior.is_some() {
+            return InputResponse {
+                consumed: prior.is_some() || sample.phase == ScrollPhase::Moved,
+                ..Default::default()
+            };
+        }
+        if matches!(sample.phase, ScrollPhase::Moved | ScrollPhase::Ended)
+            && let Some(prior) = prior
+            && prior.state != ScrollSessionState::RetiredTail
+            && prior.expired(sample.time_ns as f64 / 1e9)
+        {
+            let retired = prior.targets().next().map_or(root, |target| target.node);
+            self.retire_wheel_gesture(owner, retired);
+        }
+        let previous = self.scroll_motion.sample.replace(sample);
+        let response = self.dispatch(
+            root,
+            PointerPhase::TrackpadScroll(sample.delta, modifiers, sample.phase)
+                .at(sample.source.pointer, sample.point),
+            options,
+        );
+        self.scroll_motion.sample = previous;
+        response
+    }
+
+    pub fn scroll_session_state(
+        &self,
+        root: NodeId,
+        source: ScrollSourceId,
+    ) -> Option<ScrollSessionState> {
+        self.scroll_motion
+            .sessions
+            .get(&ScrollOwner::physical(root, source))
+            .map(|session| session.state)
+    }
+
+    fn wheel_owner(&self, root: NodeId, pointer: PointerId) -> ScrollOwner {
+        self.scroll_motion.sample.map_or_else(
+            || ScrollOwner::legacy(root, pointer),
+            |sample| ScrollOwner::physical(root, sample.source),
+        )
+    }
+
+    pub(crate) fn routing_scroll_sample(&self) -> bool {
+        self.scroll_motion.sample.is_some()
+    }
+
+    fn scroll_input_time(&self) -> f64 {
+        self.scroll_motion
+            .sample
+            .map_or_else(|| self.input_time(), |sample| sample.time_ns as f64 / 1e9)
+    }
+
+    pub(crate) fn scroll_handoff_open(last_ns: u64, now_ns: u64) -> bool {
+        (now_ns.saturating_sub(last_ns) as f64 / 1e9) < f64::from(WHEEL_IDLE_SECONDS)
+    }
+
+    pub fn scroll_write_lease(&self, node: NodeId, axis: u8) -> Option<ScrollWriteLease> {
+        let motion = self
+            .scroll_motion
+            .tracks
+            .get(&node)?
+            .axes
+            .get(usize::from(axis))?;
+        let lease = motion.lease?;
+        (motion.active() && self.occupant_epoch(node) == Some(lease.owner.occupant))
+            .then_some(lease)
+    }
+
+    fn session_scroll_lease(
+        &self,
+        owner: ScrollOwner,
+        node: NodeId,
+        axis: usize,
+    ) -> Option<ScrollWriteLease> {
+        Some(ScrollWriteLease {
+            node,
+            axis: axis as u8,
+            owner: OwnerStamp {
+                node,
+                occupant: self.occupant_epoch(node)?,
+                registration_gen: self.scroll_motion.sessions.get(&owner)?.generation,
+            },
+        })
+    }
+
+    pub(crate) fn scroll_chain_boundary(&self, root: NodeId, node: NodeId) -> bool {
+        node == root
+            || self.layers.contains(node)
+            || self
+                .styles
+                .flags
+                .get(node)
+                .is_none_or(|style| style.stops_scroll_bubble())
+    }
+
     /// Routes wheel input over a scrollbar part to its sibling scroll viewport.
     pub fn set_wheel_scroll_target(&mut self, part: NodeId, target: Option<NodeId>) {
         let target = target.filter(|&target| self.valid_wheel_target(part, target));
@@ -280,28 +538,45 @@ impl UiTree {
     }
 
     pub(crate) fn reclamp_scroll(&mut self, id: NodeId) {
-        if self.write_scroll(id, self.scroll_offset(id), self.scroll_limit(id)) {
-            self.stop_scroll_motion(id);
-        }
+        let previous = self.scroll_offset(id);
+        let limit = self.scroll_limit(id);
+        self.write_scroll(id, previous, limit);
+        let offset = self.scroll_offset(id);
+        self.stop_scroll_axes(
+            id,
+            std::array::from_fn(|axis| limit[axis] == 0.0 || previous[axis] != offset[axis]),
+        );
     }
 
     pub(crate) fn scroll_by(&mut self, id: NodeId, delta: [f32; 2], reveal: bool) -> bool {
-        let Some(style) = self.styles.flags.get(id).copied() else {
-            return false;
-        };
-        let previous = self.scroll_offset(id);
-        let sum = std::array::from_fn(|i| previous[i] + delta[i]);
-        let limit = self.measured_scroll_limit(id).unwrap_or_else(|| {
+        if reveal && self.measured_scroll_limit(id).is_none() {
+            let Some(style) = self.styles.flags.get(id) else {
+                return false;
+            };
             let axes = style.scroll_axes();
-            std::array::from_fn(|i| {
-                if axes[i] && reveal && sum[i].is_finite() {
-                    sum[i]
+            let previous = self.scroll_offset(id);
+            let sum = std::array::from_fn(|axis| previous[axis] + delta[axis]);
+            let limit = std::array::from_fn(|axis| {
+                if axes[axis] && sum[axis].is_finite() {
+                    sum[axis]
                 } else {
-                    previous[i]
+                    previous[axis]
                 }
-            })
+            });
+            return self.write_scroll(id, sum, limit);
+        }
+        self.step_scroll(id, delta).0
+    }
+
+    pub(super) fn write_anchored_scroll(&mut self, id: NodeId, delta: [f32; 2]) -> bool {
+        let delta = std::array::from_fn(|axis| {
+            if self.scroll_write_lease(id, axis as u8).is_none() {
+                delta[axis]
+            } else {
+                0.0
+            }
         });
-        self.write_scroll(id, sum, limit)
+        self.step_scroll(id, delta).0
     }
 
     pub(crate) fn stop_scroll_motion(&mut self, id: NodeId) -> bool {
@@ -309,8 +584,53 @@ impl UiTree {
             .scroll_motion
             .tracks
             .remove(&id)
-            .is_some_and(|track| track.overshoot != [0.0; 2]);
+            .is_some_and(|track| track.overshoot() != [0.0; 2]);
         self.scroll_geometry_changed(id, changed)
+    }
+
+    fn stop_scroll_axes(&mut self, id: NodeId, axes: [bool; 2]) -> bool {
+        let Some(track) = self.scroll_motion.tracks.get_mut(&id) else {
+            return false;
+        };
+        let before = track.overshoot();
+        for (axis, stop) in track.axes.iter_mut().zip(axes) {
+            if stop {
+                *axis = AxisMotion::default();
+            }
+        }
+        let changed = before != track.overshoot();
+        if !track.axes.iter().any(|axis| axis.active()) {
+            self.scroll_motion.tracks.remove(&id);
+        }
+        self.scroll_geometry_changed(id, changed)
+    }
+
+    /// Applies an instantaneous write, preempting motion on the requested axes.
+    /// Returns motion, per-axis residual, and which axes contained their residual.
+    pub(crate) fn step_scroll(
+        &mut self,
+        id: NodeId,
+        delta: [f32; 2],
+    ) -> (bool, [f32; 2], [bool; 2]) {
+        let limit = self.scroll_limit(id);
+        let axes = std::array::from_fn(|axis| {
+            limit[axis] != 0.0 && delta[axis] != 0.0 && delta[axis].is_finite()
+        });
+        let steps = self.scroll_steps(id, delta, None);
+        let changed = self.stop_scroll_axes(id, axes)
+            | self.write_scroll(id, steps.map(|step| step.offset), limit);
+        let contained = steps.map(|step| step.contains && step.residual != 0.0);
+        (
+            changed,
+            std::array::from_fn(|axis| {
+                if contained[axis] {
+                    0.0
+                } else {
+                    steps[axis].residual
+                }
+            }),
+            contained,
+        )
     }
 
     pub(crate) fn scroll_geometry_changed(&mut self, id: NodeId, changed: bool) -> bool {
@@ -323,7 +643,7 @@ impl UiTree {
     pub(crate) fn visual_scroll_offset(&self, id: NodeId) -> [f32; 2] {
         let offset = self.scroll_offset(id);
         match self.scroll_motion.tracks.get(&id) {
-            Some(track) => std::array::from_fn(|i| offset[i] + track.overshoot[i]),
+            Some(track) => std::array::from_fn(|i| offset[i] + track.axes[i].overshoot),
             None => offset,
         }
     }
@@ -335,23 +655,41 @@ impl UiTree {
     }
 
     pub(crate) fn contained_scroll_axes(&self, id: NodeId, delta: [f32; 2]) -> [bool; 2] {
-        let Some(style) = self.styles.flags.get(id) else {
-            return [false; 2];
-        };
-        if style.overscroll_behavior != OverscrollBehavior::Contain {
-            return [false; 2];
-        }
-        let axes = style.scroll_axes();
-        let limit = self.scroll_limit(id);
-        std::array::from_fn(|axis| {
-            axes[axis] && limit[axis] != 0.0 && delta[axis] != 0.0 && delta[axis].is_finite()
-        })
+        self.scroll_steps(id, delta, None).map(|step| step.contains)
     }
 
     pub(crate) fn scroll_can_move(&self, id: NodeId, axis: usize, delta: f32) -> bool {
         let offset = self.scroll_offset(id)[axis];
         let limit = self.scroll_limit(id)[axis];
-        delta > 0.0 && offset < limit.max(0.0) || delta < 0.0 && offset > limit.min(0.0)
+        axis_step(limit, offset, 0.0, delta, false).offset != offset
+    }
+
+    fn scroll_steps(
+        &self,
+        id: NodeId,
+        delta: [f32; 2],
+        owner: Option<ScrollOwner>,
+    ) -> [AxisStep; 2] {
+        let limit = self.scroll_limit(id);
+        let offset = self.scroll_offset(id);
+        let contain = self
+            .styles
+            .flags
+            .get(id)
+            .is_some_and(|style| style.overscroll_behavior == OverscrollBehavior::Contain);
+        let motion = self.scroll_motion.tracks.get(&id);
+        std::array::from_fn(|axis| {
+            let overshoot = motion.map_or(0.0, |track| {
+                let motion = track.axes[axis];
+                if owner.is_some() && motion.owner == owner && motion.held && !self.reduced_motion()
+                {
+                    motion.overshoot
+                } else {
+                    0.0
+                }
+            });
+            axis_step(limit[axis], offset[axis], overshoot, delta[axis], contain)
+        })
     }
 
     pub(crate) fn route_smooth_wheel<const TRACE: bool>(
@@ -370,19 +708,19 @@ impl UiTree {
             let mut decisions = [None; 2];
             if self.valid_smooth_wheel_target(root, id) {
                 let style = self.styles.flags[id];
+                let steps = self.scroll_steps(id, delta, None);
+                let limit = self.scroll_limit(id);
+                let offset = self.scroll_offset(id);
                 for axis in order {
                     if !style.scroll_axes()[axis] || targets[axis].is_some() || delta[axis] == 0.0 {
                         continue;
                     }
-                    if style.overscroll_behavior == OverscrollBehavior::Contain
-                        && self.scroll_limit(id)[axis] != 0.0
-                        || self.scroll_can_move(id, axis, delta[axis])
-                    {
+                    if steps[axis].contains || steps[axis].offset != offset[axis] {
                         targets[axis] = Some((index, id));
                         if TRACE {
                             decisions[axis] = Some(ScrollDecision::Eligible);
                         }
-                    } else if !self.reduced_motion() && self.scroll_limit(id)[axis] != 0.0 {
+                    } else if !self.reduced_motion() && limit[axis] != 0.0 {
                         fallback[axis].get_or_insert(id);
                         if TRACE {
                             decisions[axis] = Some(ScrollDecision::EdgeFallback);
@@ -399,7 +737,12 @@ impl UiTree {
                 break;
             }
         }
-        let axis = if targets[dominant].is_some() || fallback[dominant].is_some() {
+        let axis = if self.scroll_motion.sample.is_some()
+            && let [Some((horizontal, _)), Some((vertical, _))] = targets
+            && horizontal != vertical
+        {
+            usize::from(vertical < horizontal)
+        } else if targets[dominant].is_some() || fallback[dominant].is_some() {
             dominant
         } else {
             1 - dominant
@@ -416,13 +759,14 @@ impl UiTree {
         let Some(id) = target.map(|(_, id)| id).or(fallback[axis]) else {
             return false;
         };
-        let owner = (root, pointer);
-        let now = self.input_time();
+        let Some(target) = self.occupant_id(id) else {
+            return false;
+        };
+        let owner = self.wheel_owner(root, pointer);
+        let now = self.scroll_input_time();
         self.scroll_motion
-            .wheel_gestures
-            .entry(owner)
-            .or_insert_with(|| WheelGesture::new(WheelSequence::Implied, now))
-            .lock = WheelLock::Target(id, axis);
+            .insert_session(owner, WheelSequence::Implied, now)
+            .lock = WheelLock::Target(target, axis);
         self.chain_smooth_wheel::<TRACE>(root, pointer, id, delta, false);
         true
     }
@@ -431,136 +775,223 @@ impl UiTree {
         &mut self,
         root: NodeId,
         pointer: PointerId,
-        mut id: NodeId,
-        mut delta: [f32; 2],
-        mut latched: bool,
-    ) {
-        let mut chaining = false;
-        loop {
-            let axes = self.styles.flags[id].scroll_axes();
-            let overshoot = self
-                .scroll_motion
-                .tracks
-                .get(&id)
-                .map_or([0.0; 2], |track| {
-                    if track.wheel == Some((root, pointer)) {
-                        track.overshoot
-                    } else {
-                        [0.0; 2]
-                    }
-                });
-            let offset = self.scroll_offset(id);
-            let limit = self.scroll_limit(id);
-            let contained = self.contained_scroll_axes(id, delta);
-            let unused: [f32; 2] = std::array::from_fn(|axis| {
-                if contained[axis] {
-                    return 0.0;
-                }
-                if !axes[axis] {
-                    return if chaining { delta[axis] } else { 0.0 };
-                }
-                if limit[axis] == 0.0 {
-                    return delta[axis];
-                }
-                let unwind = if delta[axis] * overshoot[axis] < 0.0 {
-                    delta[axis]
-                        .abs()
-                        .min(overshoot[axis].abs())
-                        .copysign(delta[axis])
-                } else {
-                    0.0
-                };
-                let step = delta[axis] - unwind;
-                let room = if step > 0.0 {
-                    limit[axis].max(0.0) - offset[axis]
-                } else {
-                    offset[axis] - limit[axis].min(0.0)
-                };
-                (step.abs() - room).max(0.0).copysign(step)
-            });
-            let mut next = None;
-            let mut residual = [0.0; 2];
-            if unused != [0.0; 2] && id != root && !self.styles.flags[id].stops_scroll_bubble() {
-                for ancestor in self.ancestors(id).skip(1) {
-                    if self.valid_smooth_wheel_target(root, ancestor) {
-                        let ancestor_axes = self.styles.flags[ancestor].scroll_axes();
-                        let contains = self.contained_scroll_axes(ancestor, unused);
-                        for axis in 0..2 {
-                            if ancestor_axes[axis]
-                                && unused[axis] != 0.0
-                                && (contains[axis]
-                                    || self.scroll_can_move(ancestor, axis, unused[axis]))
-                            {
-                                next.get_or_insert(ancestor);
-                                residual[axis] = unused[axis];
-                            }
-                        }
-                    }
-                    if ancestor == root
-                        || self.styles.flags[ancestor].stops_scroll_bubble()
-                        || residual == unused
-                    {
-                        break;
-                    }
-                }
-            }
-            let local = std::array::from_fn(|axis| delta[axis] - residual[axis]);
-            self.apply_routed_smooth_wheel::<TRACE>(root, pointer, id, local, latched);
-            let Some(ancestor) = next else {
-                break;
-            };
-            id = ancestor;
-            delta = residual;
-            latched = true;
-            chaining = true;
-        }
-    }
-
-    fn apply_routed_smooth_wheel<const TRACE: bool>(
-        &mut self,
-        root: NodeId,
-        pointer: PointerId,
         id: NodeId,
         delta: [f32; 2],
         latched: bool,
     ) {
-        if TRACE {
-            let before = self.scroll_offset(id);
-            let visual_before = self.visual_scroll_offset(id);
-            self.apply_smooth_wheel(root, pointer, id, delta);
-            let offset = self.scroll_offset(id);
-            let visual = self.visual_scroll_offset(id);
-            let contained = self.contained_scroll_axes(
-                id,
-                std::array::from_fn(|axis| delta[axis] - (offset[axis] - before[axis])),
-            );
+        self.refresh_smooth_wheel(root, pointer);
+        let delta = if self.scroll_motion.sample.is_none() {
             let axes = self.styles.flags[id].scroll_axes();
-            let decisions = std::array::from_fn(|axis| {
-                (axes[axis] && delta[axis] != 0.0).then_some(if offset[axis] != before[axis] {
-                    ScrollDecision::Scrolled
-                } else if visual[axis] != visual_before[axis] {
-                    ScrollDecision::Overscrolled
-                } else if contained[axis] {
-                    ScrollDecision::Contained
-                } else {
-                    ScrollDecision::LockedBoundary
-                })
-            });
+            std::array::from_fn(|axis| if axes[axis] { delta[axis] } else { 0.0 })
+        } else {
+            delta
+        };
+        self.chain_scroll::<TRACE>(self.wheel_owner(root, pointer), id, delta, None, latched);
+    }
+
+    fn chain_scroll<const TRACE: bool>(
+        &mut self,
+        owner: ScrollOwner,
+        mut id: NodeId,
+        mut delta: [f32; 2],
+        point: Option<[f32; 2]>,
+        mut latched: bool,
+    ) -> Option<NodeId> {
+        let mut receiver = None;
+        while delta != [0.0; 2] {
+            let boundary = self.scroll_chain_boundary(owner.root, id);
+            if self.valid_smooth_wheel_target(owner.root, id) {
+                let local = self.scroll_local_delta(id, point, delta);
+                let steps = self.scroll_steps(id, local, Some(owner));
+                let mut residual = [0.0; 2];
+                let mut bounce = [false; 2];
+                for (axis, step) in steps.into_iter().enumerate() {
+                    if step.residual == 0.0 {
+                        continue;
+                    }
+                    let lane =
+                        self.scroll_surface_delta(id, point, axis_vector(axis, step.residual));
+                    if !boundary
+                        && !step.contains
+                        && (self.scroll_limit(id)[axis] == 0.0
+                            || self.ancestor_accepts_scroll(owner.root, id, lane, point))
+                    {
+                        for (total, value) in residual.iter_mut().zip(lane) {
+                            *total += value;
+                        }
+                    } else {
+                        bounce[axis] = true;
+                    }
+                }
+                if self.apply_session_steps::<TRACE>(owner, id, local, steps, bounce, latched)
+                    || steps.iter().any(|step| step.contains)
+                {
+                    receiver = Some(id);
+                }
+                delta = residual;
+                latched = true;
+            }
+            if boundary {
+                break;
+            }
+            let Some(parent) = self.route_parent(id) else {
+                break;
+            };
+            id = parent;
+        }
+        receiver
+    }
+
+    fn ancestor_accepts_scroll(
+        &self,
+        root: NodeId,
+        id: NodeId,
+        delta: [f32; 2],
+        point: Option<[f32; 2]>,
+    ) -> bool {
+        let mut ancestor = self.route_parent(id);
+        while let Some(node) = ancestor {
+            if self.valid_smooth_wheel_target(root, node) {
+                let local = self.scroll_local_delta(node, point, delta);
+                if (0..2).any(|axis| self.scroll_can_move(node, axis, local[axis]))
+                    || self.scroll_contains(node, local)
+                {
+                    return true;
+                }
+            }
+            if self.scroll_chain_boundary(root, node) {
+                break;
+            }
+            ancestor = self.route_parent(node);
+        }
+        false
+    }
+
+    fn scroll_local_delta(&self, id: NodeId, point: Option<[f32; 2]>, delta: [f32; 2]) -> [f32; 2] {
+        let Some([x, y]) = point else { return delta };
+        let Some(space) = self.node_to_surface(id) else {
+            return [0.0; 2];
+        };
+        if let Some(affine) = space.affine() {
+            return affine
+                .inverse(1e-6)
+                .map_or([0.0; 2], |inverse| affine_delta(inverse, delta));
+        }
+        let Some([a, b]) = space.unproject([x, y]) else {
+            return [0.0; 2];
+        };
+        let Some([c, d]) = space.unproject([x + delta[0], y + delta[1]]) else {
+            return [0.0; 2];
+        };
+        clean_delta([c - a, d - b])
+    }
+
+    fn scroll_surface_delta(
+        &self,
+        id: NodeId,
+        point: Option<[f32; 2]>,
+        delta: [f32; 2],
+    ) -> [f32; 2] {
+        let Some([x, y]) = point else { return delta };
+        let Some(space) = self.node_to_surface(id) else {
+            return [0.0; 2];
+        };
+        if let Some(affine) = space.affine() {
+            return affine_delta(affine, delta);
+        }
+        let Some([a, b]) = space.unproject([x, y]) else {
+            return [0.0; 2];
+        };
+        let Some([c, d]) = space.point([a + delta[0], b + delta[1]]) else {
+            return [0.0; 2];
+        };
+        clean_delta([c - x, d - y])
+    }
+
+    fn apply_session_steps<const TRACE: bool>(
+        &mut self,
+        owner: ScrollOwner,
+        id: NodeId,
+        delta: [f32; 2],
+        steps: [AxisStep; 2],
+        bounce: [bool; 2],
+        latched: bool,
+    ) -> bool {
+        let limit = self.scroll_limit(id);
+        let before = self.scroll_offset(id);
+        let visual_before = self.visual_scroll_offset(id);
+        let axes: [bool; 2] = std::array::from_fn(|axis| delta[axis] != 0.0 && limit[axis] != 0.0);
+        let reduced = self.reduced_motion();
+        let mut changed = false;
+        for axis in 0..2 {
+            if !axes[axis] {
+                continue;
+            }
+            let step = steps[axis];
+            let overshoot = if reduced {
+                0.0
+            } else if bounce[axis] {
+                (step.overshoot + step.residual * 0.28).clamp(-MAX_OVERSHOOT, MAX_OVERSHOOT)
+            } else {
+                step.overshoot
+            };
+            if let Some(lease) = self.session_scroll_lease(owner, id, axis) {
+                let track = &mut self.scroll_motion.tracks.entry(id).or_default().axes[axis];
+                changed |= track.overshoot != overshoot;
+                *track = AxisMotion {
+                    lease: Some(lease),
+                    owner: Some(owner),
+                    overshoot,
+                    held: true,
+                    ..Default::default()
+                };
+            }
+        }
+        changed = self.write_scroll(id, steps.map(|step| step.offset), limit)
+            | self.scroll_geometry_changed(id, changed);
+        let offset = self.scroll_offset(id);
+        let visual = self.visual_scroll_offset(id);
+        let decisions = std::array::from_fn(|axis| {
+            (axes[axis] || delta[axis] != 0.0).then_some(if offset[axis] != before[axis] {
+                ScrollDecision::Scrolled
+            } else if visual[axis] != visual_before[axis] {
+                ScrollDecision::Overscrolled
+            } else if steps[axis].contains {
+                ScrollDecision::Contained
+            } else if bounce[axis] {
+                ScrollDecision::LockedBoundary
+            } else {
+                ScrollDecision::Chained
+            })
+        });
+        let contained = steps
+            .into_iter()
+            .any(|step| step.contains && step.residual != 0.0);
+        if TRACE && axes.into_iter().any(|axis| axis) {
             if latched {
                 self.trace_scroll_candidate(id, id, decisions);
             } else {
                 self.trace_selected_scroll(id, decisions);
             }
-            if contained.into_iter().any(|axis| axis) {
+            if contained {
                 self.trace_decision(RoutingReason::Contained, Some(id), Some(id));
-            } else if visual != visual_before || offset != before {
+            } else if changed {
                 self.trace_decision(RoutingReason::Scrolled, None, Some(id));
             } else {
                 self.trace_decision(RoutingReason::LockedScrollBoundary, Some(id), Some(id));
             }
-        } else {
-            self.apply_smooth_wheel(root, pointer, id, delta);
         }
+        for (axis, decision) in decisions.into_iter().enumerate() {
+            if let Some(decision) = decision {
+                self.record_diagnostic(FrameDiagnosticRecord::ScrollDecision {
+                    node: id,
+                    source: owner.source,
+                    axis: axis as u8,
+                    decision,
+                });
+            }
+        }
+        changed
     }
 
     pub(crate) fn smooth_wheel_route(
@@ -569,16 +1000,23 @@ impl UiTree {
         pointer: PointerId,
         delta: [f32; 2],
     ) -> Option<WheelRoute> {
-        let owner = (root, pointer);
-        let gesture = self.scroll_motion.wheel_gestures.get(&owner)?;
-        if gesture.expired(self.input_time()) {
+        let owner = self.wheel_owner(root, pointer);
+        let gesture = self.scroll_motion.sessions.get(&owner)?;
+        if gesture.expired(self.scroll_input_time()) {
             self.finish_smooth_wheel(root, pointer, false);
             return None;
         }
-        let (id, axis) = gesture.lock.target()?;
-        if !self.valid_smooth_wheel_target(root, id) || !self.styles.flags[id].scroll_axes()[axis] {
+        let (target, axis) = gesture.lock.target()?;
+        let id = target.node;
+        if !target.is_live_in(self)
+            || !self.valid_smooth_wheel_target(root, id)
+            || !self.styles.flags[id].scroll_axes()[axis]
+        {
             self.retire_wheel_gesture(owner, id);
             return None;
+        }
+        if self.scroll_motion.sample.is_some() {
+            return Some(WheelRoute::Locked(id));
         }
         let axes = self.styles.flags[id].scroll_axes();
         if !axes
@@ -586,14 +1024,14 @@ impl UiTree {
             .zip(delta)
             .any(|(enabled, step)| enabled && step != 0.0)
         {
-            self.scroll_motion.wheel_gestures.get_mut(&owner)?.lock = WheelLock::Unlocked;
-            self.retire_scroll_tracks(|_, _, track| track.wheel == Some(owner));
+            self.scroll_motion.sessions.get_mut(&owner)?.lock = WheelLock::Unlocked;
+            self.stop_scroll_owner(owner);
             return None;
         }
         let limit = self.scroll_limit(id);
         if !(0..2).any(|axis| axes[axis] && delta[axis] != 0.0 && limit[axis] != 0.0) {
-            self.scroll_motion.wheel_gestures.get_mut(&owner)?.lock = WheelLock::Unlocked;
-            self.retire_scroll_tracks(|_, _, track| track.wheel == Some(owner));
+            self.scroll_motion.sessions.get_mut(&owner)?.lock = WheelLock::Unlocked;
+            self.stop_scroll_owner(owner);
             return Some(WheelRoute::Exhausted(id));
         }
         Some(WheelRoute::Locked(id))
@@ -608,19 +1046,26 @@ impl UiTree {
     }
 
     pub(crate) fn refresh_smooth_wheel(&mut self, root: NodeId, pointer: PointerId) {
-        let now = self.input_time();
-        if let Some(gesture) = self.scroll_motion.wheel_gestures.get_mut(&(root, pointer)) {
+        let now = self.scroll_input_time();
+        let owner = self.wheel_owner(root, pointer);
+        if let Some(gesture) = self.scroll_motion.sessions.get_mut(&owner) {
             let sequence = match gesture.sequence {
                 WheelSequence::Handoff => WheelSequence::Phased,
                 sequence => sequence,
             };
+            if gesture.state == ScrollSessionState::AwaitMomentum {
+                gesture.state = ScrollSessionState::NativeMomentum;
+            }
             gesture.refresh(sequence, now);
         }
     }
 
     pub(crate) fn refresh_overlay_wheel_boundary(&mut self, root: NodeId, pointer: PointerId) {
-        let now = self.input_time();
-        if let Some(gesture) = self.scroll_motion.wheel_gestures.get(&(root, pointer))
+        let now = self.scroll_input_time();
+        if let Some(gesture) = self
+            .scroll_motion
+            .sessions
+            .get(&self.wheel_owner(root, pointer))
             && gesture.boundary.is_some()
             && !gesture.expired(now)
         {
@@ -628,40 +1073,12 @@ impl UiTree {
         }
     }
 
-    fn apply_smooth_wheel(
-        &mut self,
-        root: NodeId,
-        pointer: PointerId,
-        id: NodeId,
-        delta: [f32; 2],
-    ) {
-        let owner = (root, pointer);
-        self.refresh_smooth_wheel(root, pointer);
-        if self
-            .scroll_motion
-            .tracks
-            .get(&id)
-            .is_some_and(|track| track.wheel != Some(owner))
-        {
-            self.stop_scroll_motion(id);
-        }
-        self.touch_scroll(id, delta);
-        let Some(track) = self.scroll_motion.tracks.get_mut(&id) else {
-            return;
-        };
-        if track.overshoot == [0.0; 2] {
-            self.scroll_motion.tracks.remove(&id);
-        } else {
-            track.wheel = Some(owner);
-        }
-    }
-
     pub(crate) fn begin_smooth_wheel(&mut self, root: NodeId, pointer: PointerId) -> bool {
         let released = self.finish_smooth_wheel(root, pointer, false);
-        self.scroll_motion.wheel_gestures.insert(
-            (root, pointer),
-            WheelGesture::new(WheelSequence::Phased, self.input_time()),
-        );
+        let owner = self.wheel_owner(root, pointer);
+        let now = self.scroll_input_time();
+        self.scroll_motion
+            .insert_session(owner, WheelSequence::Phased, now);
         released
     }
 
@@ -671,11 +1088,15 @@ impl UiTree {
     }
 
     pub(crate) fn wheel_tombstone(&self, root: NodeId, pointer: PointerId) -> Option<NodeId> {
-        let gesture = self.scroll_motion.wheel_gestures.get(&(root, pointer))?;
+        let gesture = self
+            .scroll_motion
+            .sessions
+            .get(&self.wheel_owner(root, pointer))?;
         match gesture.lock {
             WheelLock::SwallowingUntilEnded(id)
-                if gesture.sequence == WheelSequence::Phased
-                    || !gesture.expired(self.input_time()) =>
+                if self.scroll_motion.sample.is_some()
+                    || gesture.sequence == WheelSequence::Phased
+                    || !gesture.expired(self.scroll_input_time()) =>
             {
                 Some(id)
             }
@@ -690,7 +1111,8 @@ impl UiTree {
         point: [f32; 2],
         delta: [f32; 2],
     ) {
-        if let Some(gesture) = self.scroll_motion.wheel_gestures.get_mut(&(root, pointer)) {
+        let owner = self.wheel_owner(root, pointer);
+        if let Some(gesture) = self.scroll_motion.sessions.get_mut(&owner) {
             gesture.remember_sample(point, wheel_direction(delta));
         }
     }
@@ -703,22 +1125,23 @@ impl UiTree {
         delta: [f32; 2],
         phase: ScrollPhase,
     ) -> Option<NodeId> {
-        let now = self.input_time();
-        let owner = (root, pointer);
-        let gesture = self.scroll_motion.wheel_gestures.get_mut(&owner)?;
+        let now = self.scroll_input_time();
+        let owner = self.wheel_owner(root, pointer);
+        let gesture = self.scroll_motion.sessions.get_mut(&owner)?;
         let WheelLock::SwallowingUntilEnded(id) = gesture.lock else {
             return None;
         };
         let direction = wheel_direction(delta);
         if phase == ScrollPhase::Cancelled {
-            self.scroll_motion.wheel_gestures.remove(&owner);
+            self.scroll_motion.sessions.remove(&owner);
             return Some(id);
         }
-        if gesture.sequence != WheelSequence::Phased
+        if self.scroll_motion.sample.is_none()
+            && gesture.sequence != WheelSequence::Phased
             && (gesture.expired(now)
                 || phase == ScrollPhase::Moved && !gesture.continues_from(point, direction))
         {
-            self.scroll_motion.wheel_gestures.remove(&owner);
+            self.scroll_motion.sessions.remove(&owner);
             return None;
         }
         // The finger phase ends before momentum starts. Keep swallowing compatible samples
@@ -740,17 +1163,17 @@ impl UiTree {
         origin: Option<NodeId>,
         boundary: Option<NodeId>,
     ) {
-        let now = self.input_time();
-        let owner = (root, pointer);
+        let now = self.scroll_input_time();
+        let owner = self.wheel_owner(root, pointer);
+        let origin = origin.and_then(|id| self.occupant_id(id));
+        let boundary = boundary.and_then(|id| self.occupant_id(id));
         let gesture = if boundary.is_some() {
             Some(
                 self.scroll_motion
-                    .wheel_gestures
-                    .entry(owner)
-                    .or_insert_with(|| WheelGesture::new(WheelSequence::Implied, now)),
+                    .insert_session(owner, WheelSequence::Implied, now),
             )
         } else {
-            self.scroll_motion.wheel_gestures.get_mut(&owner)
+            self.scroll_motion.sessions.get_mut(&owner)
         };
         if let Some(gesture) = gesture {
             gesture.origin = origin;
@@ -763,23 +1186,34 @@ impl UiTree {
         root: NodeId,
         pointer: PointerId,
     ) -> (Option<NodeId>, Option<NodeId>) {
-        let owner = (root, pointer);
+        let owner = self.wheel_owner(root, pointer);
         if self
             .scroll_motion
-            .wheel_gestures
+            .sessions
             .get(&owner)
             .is_some_and(|gesture| {
                 !matches!(gesture.lock, WheelLock::SwallowingUntilEnded(_))
-                    && gesture.expired(self.input_time())
+                    && gesture.expired(self.scroll_input_time())
             })
         {
             self.finish_smooth_wheel(root, pointer, false);
         }
+        if let Some(retired) = self
+            .scroll_motion
+            .sessions
+            .get(&owner)
+            .and_then(|session| session.targets().find(|&target| !target.is_live_in(self)))
+        {
+            self.retire_wheel_gesture(owner, retired.node);
+        }
         self.scroll_motion
-            .wheel_gestures
+            .sessions
             .get_mut(&owner)
             .map_or((None, None), |gesture| {
-                (gesture.origin.take(), gesture.boundary)
+                (
+                    gesture.origin.take().map(|target| target.node),
+                    gesture.boundary.map(|target| target.node),
+                )
             })
     }
 
@@ -789,75 +1223,112 @@ impl UiTree {
         pointer: PointerId,
         retain_for_handoff: bool,
     ) -> bool {
-        let owner = (root, pointer);
-        let Some(mut gesture) = self.scroll_motion.wheel_gestures.remove(&owner) else {
+        let owner = self.wheel_owner(root, pointer);
+        let Some(mut session) = self.scroll_motion.sessions.remove(&owner) else {
             return false;
         };
         if retain_for_handoff
-            && (gesture.lock.target().is_some()
-                || gesture.boundary.is_some()
-                || matches!(gesture.lock, WheelLock::SwallowingUntilEnded(_)))
+            && (self.scroll_motion.sample.is_some()
+                || session.lock.target().is_some()
+                || session.boundary.is_some()
+                || session.state == ScrollSessionState::RetiredTail)
         {
-            if gesture.sequence != WheelSequence::Handoff {
-                gesture.refresh(WheelSequence::Handoff, self.input_time());
+            if self.scroll_motion.sample.is_some()
+                && session.state == ScrollSessionState::NativeMomentum
+            {
+                let retired = session.targets().next().map_or(root, |target| target.node);
+                session.state = ScrollSessionState::RetiredTail;
+                session.lock = WheelLock::SwallowingUntilEnded(retired);
+            } else if session.state != ScrollSessionState::RetiredTail {
+                session.state = ScrollSessionState::AwaitMomentum;
             }
-            self.scroll_motion.wheel_gestures.insert(owner, gesture);
+            session.refresh(WheelSequence::Handoff, self.scroll_input_time());
+            self.scroll_motion.sessions.insert(owner, session);
         }
+        self.release_scroll_owner(owner)
+    }
+
+    fn release_scroll_owner(&mut self, owner: ScrollOwner) -> bool {
         let mut released = false;
-        for track in self
-            .scroll_motion
-            .tracks
-            .values_mut()
-            .filter(|track| track.wheel == Some(owner))
-        {
-            track.wheel = None;
-            track.release([0.0; 2]);
-            released = true;
-        }
+        self.scroll_motion.tracks.retain(|_, track| {
+            for axis in &mut track.axes {
+                if axis.owner == Some(owner) && axis.held {
+                    axis.release();
+                    if !axis.active() {
+                        *axis = AxisMotion::default();
+                    }
+                    released = true;
+                }
+            }
+            track.axes.iter().any(|axis| axis.active())
+        });
         released
     }
 
-    pub(crate) fn cancel_smooth_wheel(&mut self, root: NodeId, pointer: PointerId) -> bool {
-        let owner = (root, pointer);
-        self.scroll_motion.wheel_gestures.remove(&owner);
-        self.retire_scroll_tracks(|_, _, track| track.wheel == Some(owner))
+    fn stop_scroll_owner(&mut self, owner: ScrollOwner) -> bool {
+        let stops: smallvec::SmallVec<[_; 8]> = self
+            .scroll_motion
+            .tracks
+            .iter()
+            .filter_map(|(&id, track)| {
+                let axes = track.axes.map(|axis| axis.owner == Some(owner));
+                (axes != [false; 2]).then_some((id, axes))
+            })
+            .collect();
+        let mut changed = false;
+        for (id, axes) in stops {
+            changed |= self.stop_scroll_axes(id, axes);
+        }
+        changed
     }
 
-    fn retire_wheel_gesture(&mut self, owner: WheelOwner, retired: NodeId) {
-        let Some(gesture) = self.scroll_motion.wheel_gestures.get_mut(&owner) else {
+    pub(crate) fn cancel_smooth_wheel(&mut self, root: NodeId, pointer: PointerId) -> bool {
+        self.cancel_scroll_owner(ScrollOwner::legacy(root, pointer))
+    }
+
+    pub(crate) fn cancel_scroll_phase(&mut self, root: NodeId, pointer: PointerId) -> bool {
+        self.cancel_scroll_owner(self.wheel_owner(root, pointer))
+    }
+
+    fn cancel_scroll_owner(&mut self, owner: ScrollOwner) -> bool {
+        self.scroll_motion.sessions.remove(&owner);
+        self.stop_scroll_owner(owner)
+    }
+
+    fn retire_wheel_gesture(&mut self, owner: ScrollOwner, retired: NodeId) {
+        let Some(gesture) = self.scroll_motion.sessions.get_mut(&owner) else {
             return;
         };
+        gesture.state = ScrollSessionState::RetiredTail;
         gesture.lock = WheelLock::SwallowingUntilEnded(retired);
         gesture.origin = None;
         gesture.boundary = None;
-        self.retire_scroll_tracks(|_, _, track| track.wheel == Some(owner));
+        self.stop_scroll_owner(owner);
     }
 
     pub(crate) fn retire_wheel_targets_in(&mut self, root: NodeId, subtree: bool) {
-        self.retire_wheel_gestures(|tree, _, id| id == root || subtree && tree.is_within(id, root));
-    }
-
-    pub(crate) fn retire_unavailable_wheel_targets(&mut self) {
-        self.retire_wheel_gestures(|tree, root, id| {
-            !tree.can_interact_in(root, id, Interaction::Pointer)
+        self.retire_sessions(|tree, _, target| {
+            target.node == root || subtree && tree.is_within(target.node, root)
         });
     }
 
-    fn retire_wheel_gestures(&mut self, retire: impl Fn(&Self, NodeId, NodeId) -> bool) {
+    pub(crate) fn retire_unavailable_wheel_targets(&mut self) {
+        self.retire_sessions(|tree, root, target| {
+            !target.is_live_in(tree)
+                || !tree.can_interact_in(root, target.node, Interaction::Pointer)
+        });
+    }
+
+    fn retire_sessions(&mut self, retire: impl Fn(&Self, NodeId, OccupantId) -> bool) {
         let retired: smallvec::SmallVec<[_; 4]> = self
             .scroll_motion
-            .wheel_gestures
+            .sessions
             .iter()
             .filter_map(|(&owner, gesture)| {
-                [
-                    gesture.boundary,
-                    gesture.lock.target().map(|(id, _)| id),
-                    gesture.origin,
-                ]
-                .into_iter()
-                .flatten()
-                .find(|&id| retire(self, owner.0, id))
-                .map(|id| (owner, id))
+                gesture
+                    .targets()
+                    .find(|&target| retire(self, owner.root, target))
+                    .map(|target| (owner, target.node))
             })
             .collect();
         for (owner, id) in retired {
@@ -865,192 +1336,432 @@ impl UiTree {
         }
     }
 
-    pub(crate) fn touch_scroll(&mut self, id: NodeId, delta: [f32; 2]) -> bool {
-        let Some(style) = self.styles.flags.get(id).copied() else {
-            return false;
+    pub(crate) fn start_touch_pan(&mut self, root: NodeId, origin: NodeId, sample: ScrollSample) {
+        let Some(target) = self.occupant_id(origin) else {
+            return;
         };
-        let axes = style.scroll_axes();
-        if self.reduced_motion() {
-            return self.scroll_by(id, delta, false);
-        }
-        let before = self.scroll_offset(id);
-        let limit = self.scroll_limit(id);
-        let track = self.scroll_motion.tracks.entry(id).or_default();
-        track.held = true;
-        track.wheel = None;
-        track.velocity = [0.0; 2];
-        track.rebound = [None; 2];
-        let previous = track.overshoot;
-        let delta = std::array::from_fn(|i| {
-            let step = delta[i];
-            if !axes[i] || limit[i] == 0.0 || !step.is_finite() {
-                track.overshoot[i] = 0.0;
-                return 0.0;
-            }
-            if step * track.overshoot[i] < 0.0 {
-                let unwind = step.abs().min(track.overshoot[i].abs()).copysign(step);
-                track.overshoot[i] += unwind;
-                step - unwind
-            } else {
-                step
-            }
+        let owner = ScrollOwner::physical(root, sample.source);
+        self.stop_scroll_owner(owner);
+        self.scroll_motion.sessions.remove(&owner);
+        let now = sample.time_ns as f64 / 1e9;
+        let session = self
+            .scroll_motion
+            .insert_session(owner, WheelSequence::Phased, now);
+        session.pan = Some(TouchPan {
+            origin: target,
+            receiver: origin,
+            last_input: now,
+            velocity: [0.0; 2],
+            point: sample.point,
+            sampled: false,
         });
-        let moved = self.scroll_by(id, delta, false);
-        let after = self.scroll_offset(id);
-        let track = self.scroll_motion.tracks.entry(id).or_default();
-        for i in 0..2 {
-            let remainder = delta[i] - (after[i] - before[i]);
-            track.overshoot[i] =
-                (track.overshoot[i] + remainder * 0.28).clamp(-MAX_OVERSHOOT, MAX_OVERSHOOT);
+        if let Some(receiver) =
+            self.chain_scroll::<false>(owner, origin, sample.delta, Some(sample.point), false)
+            && let Some(pan) = self
+                .scroll_motion
+                .sessions
+                .get_mut(&owner)
+                .and_then(|session| session.pan.as_mut())
+        {
+            pan.receiver = receiver;
         }
-        let changed = track.overshoot != previous;
-        moved | self.scroll_geometry_changed(id, changed)
     }
 
-    pub(crate) fn release_touch_scroll(&mut self, id: NodeId, velocity: [f32; 2]) {
-        let axes = self
-            .styles
-            .flags
-            .get(id)
-            .map_or([false; 2], |style| style.scroll_axes());
-        if self.reduced_motion() || !axes.into_iter().any(|scroll| scroll) {
-            self.stop_scroll_motion(id);
+    pub(crate) fn move_touch_pan(&mut self, root: NodeId, sample: ScrollSample) {
+        let owner = ScrollOwner::physical(root, sample.source);
+        let Some(pan) = self
+            .scroll_motion
+            .sessions
+            .get_mut(&owner)
+            .filter(|session| session.state == ScrollSessionState::Direct)
+            .and_then(|session| session.pan.as_mut())
+        else {
             return;
+        };
+        let now = sample.time_ns as f64 / 1e9;
+        let seconds = (now - pan.last_input) as f32;
+        let dt = if seconds > 0.0 {
+            seconds.clamp(0.004, 0.08)
+        } else {
+            1.0 / 60.0
+        };
+        let delta = sample
+            .delta
+            .map(|step| if step.is_finite() { step } else { 0.0 });
+        pan.velocity = std::array::from_fn(|axis| {
+            if seconds > 0.1 {
+                0.0
+            } else {
+                (pan.velocity[axis] * 0.28 + delta[axis] / dt * 0.72).clamp(-2400.0, 2400.0)
+            }
+        });
+        pan.last_input = now;
+        pan.point = sample.point;
+        pan.sampled = true;
+        let origin = pan.origin.node;
+        if let Some(receiver) =
+            self.chain_scroll::<false>(owner, origin, delta, Some(sample.point), true)
+            && let Some(pan) = self
+                .scroll_motion
+                .sessions
+                .get_mut(&owner)
+                .and_then(|session| session.pan.as_mut())
+        {
+            pan.receiver = receiver;
         }
-        let track = self.scroll_motion.tracks.entry(id).or_default();
-        track.wheel = None;
-        track.release(std::array::from_fn(
-            |i| if axes[i] { velocity[i] } else { 0.0 },
-        ));
-        if track.overshoot == [0.0; 2] && track.velocity == [0.0; 2] {
-            self.scroll_motion.tracks.remove(&id);
+    }
+
+    pub(crate) fn touch_pan_target(&self, root: NodeId, source: ScrollSourceId) -> Option<NodeId> {
+        self.scroll_motion
+            .sessions
+            .get(&ScrollOwner::physical(root, source))?
+            .pan
+            .map(|pan| pan.receiver)
+    }
+
+    pub(crate) fn finish_touch_pan(&mut self, root: NodeId, source: ScrollSourceId, time_ns: u64) {
+        let owner = ScrollOwner::physical(root, source);
+        let Some(pan) = self
+            .scroll_motion
+            .sessions
+            .get(&owner)
+            .filter(|session| session.state == ScrollSessionState::Direct)
+            .and_then(|session| session.pan)
+        else {
+            return;
+        };
+        let mut velocity = if !self.reduced_motion()
+            && pan.sampled
+            && time_ns as f64 / 1e9 - pan.last_input < 0.10
+        {
+            pan.velocity
+        } else {
+            [0.0; 2]
+        };
+        let mut node = pan.origin.is_live_in(self).then_some(pan.origin.node);
+        while let Some(id) = node {
+            let boundary = self.scroll_chain_boundary(root, id);
+            if velocity == [0.0; 2] {
+                break;
+            }
+            let mut local = self.scroll_local_delta(id, Some(pan.point), velocity);
+            let epoch = self.occupant_epoch(id);
+            if let Some(track) = self.scroll_motion.tracks.get_mut(&id) {
+                for (motion, delta) in track.axes.iter_mut().zip(&mut local) {
+                    if motion.owner == Some(owner)
+                        && motion.held
+                        && motion
+                            .lease
+                            .is_some_and(|lease| epoch == Some(lease.owner.occupant))
+                    {
+                        motion.velocity = std::mem::take(delta);
+                    }
+                }
+            }
+            if boundary {
+                break;
+            }
+            velocity = self.scroll_surface_delta(id, Some(pan.point), local);
+            node = self.route_parent(id);
         }
+        self.release_scroll_owner(owner);
+        if let Some(session) = self.scroll_motion.sessions.get_mut(&owner) {
+            session.state = ScrollSessionState::Fling;
+            session.idle_left = WHEEL_IDLE_SECONDS;
+        }
+    }
+
+    pub(crate) fn cancel_touch_pan(&mut self, root: NodeId, source: ScrollSourceId) -> bool {
+        self.cancel_scroll_owner(ScrollOwner::physical(root, source))
+    }
+
+    pub(crate) fn retire_scroll_occupant(&mut self, occupant: crate::OccupantId) {
+        if occupant.tree == self.id() {
+            self.retire_sessions(|_, _, target| target == occupant);
+            let owners = self
+                .scroll_motion
+                .tracks
+                .get(&occupant.node)
+                .map_or([None; 2], |track| {
+                    track.axes.map(|axis| {
+                        axis.lease
+                            .filter(|lease| lease.owner.occupant == occupant.epoch)
+                            .and(axis.owner)
+                    })
+                });
+            for owner in owners.into_iter().flatten() {
+                self.retire_wheel_gesture(owner, occupant.node);
+            }
+            self.stop_scroll_axes(occupant.node, owners.map(|owner| owner.is_some()));
+        }
+    }
+
+    pub(crate) fn stop_inertial_scroll_at(&mut self, id: NodeId) -> bool {
+        let Some(track) = self.scroll_motion.tracks.get(&id) else {
+            return false;
+        };
+        self.stop_scroll_axes(id, track.axes.map(|axis| !axis.held))
     }
 
     pub(crate) fn tick_scroll_motion(&mut self, dt: f32) -> bool {
-        if (self.scroll_motion.tracks.is_empty() && self.scroll_motion.wheel_gestures.is_empty())
+        if (self.scroll_motion.tracks.is_empty() && self.scroll_motion.sessions.is_empty())
             || dt <= 0.0 && !self.reduced_motion()
         {
             return false;
         }
-        for gesture in self.scroll_motion.wheel_gestures.values_mut() {
-            gesture.idle_left -= dt;
+        for session in self.scroll_motion.sessions.values_mut() {
+            session.idle_left -= dt;
         }
         let mut tracks = mem::take(&mut self.scroll_motion.tracks);
         let mut retained = mem::take(&mut self.scroll_motion.resting);
         let reduced = self.reduced_motion();
         let mut changed = false;
+        let mut impacts = smallvec::SmallVec::<[_; 8]>::new();
         for (id, mut track) in tracks.drain() {
-            let active = !reduced
-                && self
-                    .styles
-                    .flags
-                    .get(id)
-                    .is_some_and(|flags| flags.scrolls())
-                && self.is_available(id);
-            if !active {
-                changed |= self.spatial_changed(id, track.overshoot != [0.0; 2]);
-                continue;
-            }
-            let mut track_dt = dt;
-            if let Some(idle_left) = track
-                .wheel
-                .and_then(|owner| self.scroll_motion.wheel_gestures.get(&owner))
-                .map(|gesture| gesture.idle_left)
-                && idle_left <= 0.0
-            {
-                track_dt = -idle_left;
-                track.wheel = None;
-                track.release([0.0; 2]);
-            }
-            if !track.held {
-                let decay = (-DECAY * track_dt).exp();
-                let step = -(-DECAY * track_dt).exp_m1() / DECAY;
-                let before = self.scroll_offset(id);
-                let delta = track.velocity.map(|v| v * step);
-                changed |= self.scroll_by(id, delta, false);
-                let after = self.scroll_offset(id);
-                let old = track.overshoot;
-                for i in 0..2 {
-                    let rest = delta[i] - (after[i] - before[i]);
-                    // At a bound, transfer residual travel to the damped spring.
-                    if rest.abs() > 0.01 {
-                        track.rebound[i] = Some(Rebound {
-                            start: (rest * 0.12).clamp(-MAX_OVERSHOOT, MAX_OVERSHOOT),
-                            elapsed: 0.0,
-                        });
-                        track.velocity[i] = 0.0;
-                    }
-                    if let Some(rebound) = &mut track.rebound[i] {
-                        rebound.elapsed = (rebound.elapsed + track_dt).min(1.0);
-                        let distance = rebound.displacement();
-                        if distance.abs() < 0.05 {
-                            track.overshoot[i] = 0.0;
-                            track.rebound[i] = None;
-                        } else {
-                            track.overshoot[i] = distance;
-                        }
-                    }
-                    track.velocity[i] *= decay;
-                    if track.velocity[i].abs() < 8.0 {
-                        track.velocity[i] = 0.0;
-                    }
+            let limit = self.scroll_limit(id);
+            let mut offset = self.scroll_offset(id);
+            let old = track.overshoot();
+            for (index, axis) in track.axes.iter_mut().enumerate() {
+                if !axis.active() {
+                    continue;
                 }
-                changed |= self.spatial_changed(id, old != track.overshoot);
+                if limit[index] == 0.0
+                    || !self.is_available(id)
+                    || axis
+                        .lease
+                        .is_none_or(|lease| self.occupant_epoch(id) != Some(lease.owner.occupant))
+                {
+                    *axis = AxisMotion::default();
+                    continue;
+                }
+                if reduced {
+                    axis.velocity = 0.0;
+                    axis.overshoot = 0.0;
+                    axis.rebound = None;
+                }
+                let mut axis_dt = dt;
+                if axis.held
+                    && let Some(session) = axis
+                        .owner
+                        .and_then(|owner| self.scroll_motion.sessions.get(&owner))
+                    && session.pan.is_none()
+                    && session.idle_left <= 0.0
+                {
+                    axis_dt = (-session.idle_left).min(dt);
+                    axis.release();
+                }
+                if !axis.held {
+                    let (next, impact) =
+                        tick_fling_axis(axis, limit[index], offset[index], axis_dt);
+                    offset[index] = next;
+                    if let Some(impact) = impact
+                        && let (Some(owner), Some(lease)) = (axis.owner, axis.lease)
+                    {
+                        impacts.push((owner, lease, impact));
+                    }
+                    axis.tick_rebound(axis_dt);
+                }
             }
-            if track.held || track.overshoot != [0.0; 2] || track.velocity != [0.0; 2] {
+            changed |= self.write_scroll(id, offset, limit);
+            changed |= self.spatial_changed(id, old != track.overshoot());
+            if track.axes.iter().any(|axis| axis.active()) {
                 retained.insert(id, track);
             }
         }
         self.scroll_motion.tracks = retained;
         self.scroll_motion.resting = tracks;
+        impacts.sort_unstable_by_key(|(_, lease, _)| {
+            (lease.owner.registration_gen, lease.node, lease.axis)
+        });
+        for (owner, lease, impact) in impacts {
+            changed |= self.route_fling_impact(owner, lease, impact);
+        }
         if changed {
             self.refresh_sticky_offsets();
         }
-        self.scroll_motion.wheel_gestures.retain(|_, gesture| {
-            (matches!(gesture.lock, WheelLock::SwallowingUntilEnded(_))
-                && gesture.sequence == WheelSequence::Phased)
-                || gesture.idle_left > 0.0
+        let tracks = &self.scroll_motion.tracks;
+        self.scroll_motion.sessions.retain(|owner, session| {
+            match session.state {
+                ScrollSessionState::Direct if session.pan.is_some() => return true,
+                ScrollSessionState::Fling => {
+                    if tracks.values().any(|track| {
+                        track
+                            .axes
+                            .iter()
+                            .any(|axis| axis.owner == Some(*owner) && axis.active())
+                    }) {
+                        return true;
+                    }
+                    session.state = ScrollSessionState::RetiredTail;
+                    session.idle_left = WHEEL_IDLE_SECONDS;
+                }
+                ScrollSessionState::RetiredTail
+                    if owner.legacy && session.sequence == WheelSequence::Phased =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+            session.idle_left > 0.0
         });
         changed || self.scroll_motion.running()
     }
 
     pub(crate) fn cancel_surface_scroll(&mut self, root: NodeId) -> bool {
         self.scroll_motion
-            .wheel_gestures
-            .retain(|&(surface, _), _| surface != root);
+            .sessions
+            .retain(|owner, _| owner.root != root);
         self.stop_surface_scroll_tracks(root)
+    }
+
+    fn route_fling_impact(
+        &mut self,
+        owner: ScrollOwner,
+        lease: ScrollWriteLease,
+        impact: AxisImpact,
+    ) -> bool {
+        let Some(point) = self
+            .scroll_motion
+            .sessions
+            .get(&owner)
+            .and_then(|session| session.pan.map(|pan| pan.point))
+        else {
+            return false;
+        };
+        let mut changed = false;
+        let mut impacts = smallvec::SmallVec::<[_; 8]>::new();
+        impacts.push((lease, impact));
+        while let Some((lease, impact)) = impacts.pop() {
+            let node = lease.node;
+            let axis = usize::from(lease.axis);
+            if self.occupant_epoch(node) != Some(lease.owner.occupant) {
+                continue;
+            }
+            let velocity = axis_vector(axis, impact.velocity);
+            let contained = self.contained_scroll_axes(node, velocity)[axis];
+            let next = (!contained && !self.scroll_chain_boundary(owner.root, node))
+                .then(|| self.fling_receiver(owner.root, node, point, velocity))
+                .flatten();
+            if let Some((id, velocity)) = next {
+                let mut offset = self.scroll_offset(id);
+                let limit = self.scroll_limit(id);
+                for axis in 0..2 {
+                    if velocity[axis] == 0.0 {
+                        continue;
+                    }
+                    let Some(lease) = self.session_scroll_lease(owner, id, axis) else {
+                        continue;
+                    };
+                    let mut motion = AxisMotion {
+                        lease: Some(lease),
+                        owner: Some(owner),
+                        velocity: velocity[axis],
+                        ..Default::default()
+                    };
+                    let (next, impact) =
+                        tick_fling_axis(&mut motion, limit[axis], offset[axis], impact.time_left);
+                    offset[axis] = next;
+                    if let Some(impact) = impact {
+                        impacts.push((lease, impact));
+                    } else if motion.active() {
+                        self.scroll_motion.tracks.entry(id).or_default().axes[axis] = motion;
+                    }
+                }
+                changed |= self.write_scroll(id, offset, limit);
+            } else {
+                let mut motion = AxisMotion {
+                    lease: Some(lease),
+                    owner: Some(owner),
+                    rebound: Some(Rebound {
+                        start: 0.0,
+                        velocity: impact.velocity * 0.12,
+                        elapsed: 0.0,
+                    }),
+                    ..Default::default()
+                };
+                motion.tick_rebound(impact.time_left);
+                if motion.active() {
+                    changed |= self.spatial_changed(node, motion.overshoot != 0.0);
+                    self.scroll_motion.tracks.entry(node).or_default().axes[axis] = motion;
+                }
+            }
+        }
+        changed
+    }
+
+    fn fling_receiver(
+        &self,
+        root: NodeId,
+        from: NodeId,
+        point: [f32; 2],
+        velocity: [f32; 2],
+    ) -> Option<(NodeId, [f32; 2])> {
+        let velocity = self.scroll_surface_delta(from, Some(point), velocity);
+        let mut ancestor = self.route_parent(from);
+        while let Some(id) = ancestor {
+            if self.valid_smooth_wheel_target(root, id) {
+                let mut local = self.scroll_local_delta(id, Some(point), velocity);
+                let contained = self.contained_scroll_axes(id, local);
+                for axis in 0..2 {
+                    if self.scroll_write_lease(id, axis as u8).is_some()
+                        || !contained[axis] && !self.scroll_can_move(id, axis, local[axis])
+                    {
+                        local[axis] = 0.0;
+                    }
+                }
+                if local != [0.0; 2] {
+                    return Some((id, local));
+                }
+            }
+            if self.scroll_chain_boundary(root, id) {
+                break;
+            }
+            ancestor = self.route_parent(id);
+        }
+        None
     }
 
     pub(crate) fn blur_surface_scroll(&mut self, root: NodeId) -> bool {
         let retired: smallvec::SmallVec<[_; 4]> = self
             .scroll_motion
-            .wheel_gestures
+            .sessions
             .iter()
-            .filter_map(|(&owner, gesture)| (owner.0 == root).then_some((owner, gesture.boundary?)))
+            .filter_map(|(&owner, gesture)| {
+                (owner.root == root).then_some((owner, gesture.boundary?.node))
+            })
             .collect();
         let stopped = self.stop_surface_scroll_tracks(root);
         for (owner, boundary) in retired {
             self.retire_wheel_gesture(owner, boundary);
         }
-        self.scroll_motion
-            .wheel_gestures
-            .retain(|&(surface, _), gesture| {
-                surface != root || matches!(gesture.lock, WheelLock::SwallowingUntilEnded(_))
-            });
+        self.scroll_motion.sessions.retain(|owner, gesture| {
+            owner.root != root || matches!(gesture.lock, WheelLock::SwallowingUntilEnded(_))
+        });
         stopped
     }
 
     fn stop_surface_scroll_tracks(&mut self, root: NodeId) -> bool {
         self.retire_scroll_tracks(|tree, id, track| {
-            track.wheel.is_some_and(|(surface, _)| surface == root)
+            track
+                .axes
+                .iter()
+                .any(|axis| axis.owner.is_some_and(|owner| owner.root == root))
                 || tree.is_within(id, root)
                 || tree.layers.surface(tree.routed_root(id)) == Some(root)
         })
     }
 
     pub(crate) fn stop_unheld_scroll_in(&mut self, root: NodeId) {
-        self.retire_scroll_tracks(|tree, id, track| !track.held && tree.is_within(id, root));
+        let nodes: smallvec::SmallVec<[_; 8]> = self
+            .scroll_motion
+            .tracks
+            .keys()
+            .copied()
+            .filter(|&id| self.is_within(id, root))
+            .collect();
+        for id in nodes {
+            self.stop_inertial_scroll_at(id);
+        }
     }
 
     pub(crate) fn stop_blocked_scroll(&mut self, root: NodeId) {
@@ -1075,5 +1786,450 @@ impl UiTree {
             changed |= self.stop_scroll_motion(id);
         }
         changed
+    }
+}
+
+fn axis_vector(axis: usize, value: f32) -> [f32; 2] {
+    std::array::from_fn(|index| if index == axis { value } else { 0.0 })
+}
+
+fn clean_delta(delta: [f32; 2]) -> [f32; 2] {
+    let roundoff = f32::EPSILON * delta[0].abs().max(delta[1].abs());
+    delta.map(|step| if step.abs() <= roundoff { 0.0 } else { step })
+}
+
+fn affine_delta(transform: fret_render::Affine2d, [x, y]: [f32; 2]) -> [f32; 2] {
+    let [a, b, c, d, _, _] = transform.to_cols_array();
+    clean_delta([a * x + c * y, b * x + d * y])
+}
+
+fn tick_fling_axis(
+    axis: &mut AxisMotion,
+    limit: f32,
+    offset: f32,
+    dt: f32,
+) -> (f32, Option<AxisImpact>) {
+    if axis.velocity == 0.0 {
+        return (offset, None);
+    }
+    let speed = axis.velocity.abs();
+    let active_dt = dt.min((speed / 8.0).ln().max(0.0) / DECAY);
+    let delta = axis.velocity * -(-DECAY * active_dt).exp_m1() / DECAY;
+    let step = axis_step(limit, offset, 0.0, delta, false);
+    if step.residual != 0.0 {
+        let distance = (step.offset - offset).abs();
+        let collision = (-DECAY * distance / speed).ln_1p() / -DECAY;
+        let velocity = axis.velocity * (-DECAY * collision).exp();
+        axis.velocity = 0.0;
+        (
+            step.offset,
+            Some(AxisImpact {
+                velocity,
+                time_left: (dt - collision).max(0.0),
+            }),
+        )
+    } else {
+        axis.velocity = if active_dt < dt {
+            0.0
+        } else {
+            axis.velocity * (-DECAY * dt).exp()
+        };
+        (step.offset, None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        InputEvent, NodeKind, NodeStyle, PointerButton,
+        behaviors::{Layer, LayerKind},
+        layout::{LayoutPass, Length, Overflow, ViewportMetrics},
+    };
+
+    fn sized(width: f32, height: f32) -> NodeStyle {
+        NodeStyle {
+            width: Length::Px(width),
+            height: Length::Px(height),
+            flex_shrink: 0.0,
+            ..Default::default()
+        }
+    }
+
+    fn page() -> (UiTree, NodeId) {
+        let mut tree = UiTree::new();
+        let root = tree.spawn(
+            NodeKind::Box,
+            NodeStyle {
+                overflow_y: Overflow::Scroll,
+                ..sized(100.0, 100.0)
+            },
+        );
+        tree.spawn_child(root, NodeKind::Box, sized(100.0, 300.0))
+            .unwrap();
+        (tree, root)
+    }
+
+    fn layout(tree: &mut UiTree) {
+        tree.layout(LayoutPass::new(ViewportMetrics::new([100.0; 2])));
+    }
+
+    fn source(device: u64) -> ScrollSourceId {
+        ScrollSourceId {
+            device: InputDeviceId(device),
+            pointer: PointerId::Mouse,
+            sequence: PhysicalSequenceId(1),
+        }
+    }
+
+    fn scroll(
+        tree: &mut UiTree,
+        root: NodeId,
+        source: ScrollSourceId,
+        phase: ScrollPhase,
+        delta: [f32; 2],
+        time_ns: u64,
+    ) -> InputResponse {
+        tree.dispatch_scroll_sample(
+            root,
+            ScrollSample {
+                source,
+                phase,
+                delta,
+                point: [20.0; 2],
+                time_ns,
+            },
+        )
+    }
+
+    #[test]
+    fn retired_tail_does_not_clobber_or_leak_into_another_device_session() {
+        let (mut tree, root) = page();
+        let popup = tree.spawn(
+            NodeKind::Box,
+            NodeStyle {
+                overflow_y: Overflow::Scroll,
+                overscroll_behavior: OverscrollBehavior::Contain,
+                ..sized(80.0, 60.0)
+            },
+        );
+        tree.open_layer(root, Layer::new(popup, LayerKind::Persistent))
+            .unwrap();
+        tree.set_bounds(popup, Rect::new(0.0, 0.0, 80.0, 60.0));
+        layout(&mut tree);
+        let first = source(1);
+        let second = source(2);
+        assert!(scroll(&mut tree, root, first, ScrollPhase::Started, [0.0, 10.0], 0).consumed);
+        assert_eq!(tree.scroll_offset(root), [0.0; 2]);
+        assert!(tree.close_layer(popup));
+        assert_eq!(
+            tree.scroll_session_state(root, first),
+            Some(ScrollSessionState::RetiredTail)
+        );
+        assert!(
+            scroll(
+                &mut tree,
+                root,
+                second,
+                ScrollPhase::Started,
+                [0.0, 20.0],
+                1
+            )
+            .consumed
+        );
+        assert!(scroll(&mut tree, root, first, ScrollPhase::Ended, [0.0, 70.0], 2).consumed);
+        assert!(scroll(&mut tree, root, first, ScrollPhase::Moved, [0.0, 90.0], 3).consumed);
+        assert_eq!(tree.scroll_offset(root), [0.0, 20.0]);
+        assert_eq!(
+            tree.scroll_session_state(root, first),
+            Some(ScrollSessionState::RetiredTail)
+        );
+        assert_eq!(
+            tree.scroll_session_state(root, second),
+            Some(ScrollSessionState::Direct)
+        );
+        let _ = tree.dispatch(
+            root,
+            InputEvent::PointerCancel {
+                id: PointerId::Mouse,
+            },
+            Default::default(),
+        );
+        assert_eq!(
+            tree.scroll_session_state(root, second),
+            Some(ScrollSessionState::Direct)
+        );
+        assert!(scroll(&mut tree, root, second, ScrollPhase::Moved, [0.0, 5.0], 4).consumed);
+        assert_eq!(tree.scroll_offset(root), [0.0, 25.0]);
+        let _ = scroll(&mut tree, root, second, ScrollPhase::Ended, [0.0; 2], 5);
+        assert_eq!(
+            tree.scroll_session_state(root, second),
+            Some(ScrollSessionState::AwaitMomentum)
+        );
+        let _ = scroll(&mut tree, root, second, ScrollPhase::Moved, [0.0, 5.0], 6);
+        assert_eq!(
+            tree.scroll_session_state(root, second),
+            Some(ScrollSessionState::NativeMomentum)
+        );
+        assert_eq!(tree.scroll_offset(root), [0.0, 30.0]);
+    }
+
+    #[test]
+    fn mouse_cancel_cannot_reach_a_keyed_scroll_with_default_ids() {
+        let (mut tree, root) = page();
+        layout(&mut tree);
+        let source = ScrollSourceId {
+            device: InputDeviceId::DEFAULT,
+            pointer: PointerId::Mouse,
+            sequence: PhysicalSequenceId(0),
+        };
+        assert!(
+            scroll(
+                &mut tree,
+                root,
+                source,
+                ScrollPhase::Started,
+                [0.0, 10.0],
+                0
+            )
+            .consumed
+        );
+        let lease = tree.scroll_write_lease(root, 1).unwrap();
+        let _ = tree.dispatch(
+            root,
+            InputEvent::PointerCancel {
+                id: PointerId::Mouse,
+            },
+            Default::default(),
+        );
+        assert_eq!(tree.scroll_write_lease(root, 1), Some(lease));
+        assert!(scroll(&mut tree, root, source, ScrollPhase::Moved, [0.0, 10.0], 1).consumed);
+        assert_eq!(tree.scroll_offset(root), [0.0, 20.0]);
+    }
+
+    #[test]
+    fn a_recycled_scroller_cannot_receive_its_old_momentum() {
+        let (mut tree, root) = page();
+        layout(&mut tree);
+        let source = source(3);
+        let _ = scroll(
+            &mut tree,
+            root,
+            source,
+            ScrollPhase::Started,
+            [0.0, 10.0],
+            0,
+        );
+        let _ = scroll(&mut tree, root, source, ScrollPhase::Ended, [0.0; 2], 1);
+        let occupant = tree.occupant_id(root).unwrap();
+        assert!(tree.retire_occupant(root).is_some());
+        tree.cancel_gestures_for_occupant(occupant);
+        assert_eq!(
+            tree.scroll_session_state(root, source),
+            Some(ScrollSessionState::RetiredTail)
+        );
+        assert!(scroll(&mut tree, root, source, ScrollPhase::Moved, [0.0, 40.0], 2).consumed);
+        assert_eq!(tree.scroll_offset(root), [0.0, 10.0]);
+        assert_eq!(tree.scroll_write_lease(root, 1), None);
+    }
+
+    #[test]
+    fn scroll_writes_and_anchoring_resolve_leases_by_axis() {
+        let mut tree = UiTree::new();
+        let root = tree.spawn(
+            NodeKind::Box,
+            NodeStyle {
+                overflow_x: Overflow::Scroll,
+                overflow_y: Overflow::Scroll,
+                ..sized(100.0, 100.0)
+            },
+        );
+        tree.spawn_child(root, NodeKind::Box, sized(300.0, 300.0))
+            .unwrap();
+        layout(&mut tree);
+        let vertical = source(1);
+        let horizontal = source(2);
+        assert!(
+            scroll(
+                &mut tree,
+                root,
+                vertical,
+                ScrollPhase::Started,
+                [0.0, 10.0],
+                0
+            )
+            .consumed
+        );
+        let vertical_lease = tree.scroll_write_lease(root, 1).unwrap();
+        assert!(tree.write_anchored_scroll(root, [5.0; 2]));
+        assert_eq!(tree.scroll_offset(root), [5.0, 10.0]);
+        assert_eq!(tree.scroll_write_lease(root, 1), Some(vertical_lease));
+        assert!(
+            scroll(
+                &mut tree,
+                root,
+                horizontal,
+                ScrollPhase::Started,
+                [10.0, 0.0],
+                1
+            )
+            .consumed
+        );
+        let horizontal_lease = tree.scroll_write_lease(root, 0).unwrap();
+        assert!(tree.scroll_by(root, [0.0, 20.0], true));
+        assert_eq!(tree.scroll_offset(root), [15.0, 30.0]);
+        assert_eq!(tree.scroll_write_lease(root, 1), None);
+        assert_eq!(tree.scroll_write_lease(root, 0), Some(horizontal_lease));
+        let _ = scroll(&mut tree, root, horizontal, ScrollPhase::Ended, [0.0; 2], 2);
+        assert!(tree.scroll_motion.tracks.is_empty());
+    }
+
+    #[test]
+    fn contained_axis_and_zero_overflow_axis_resolve_independently() {
+        let mut tree = UiTree::new();
+        let root = tree.spawn(
+            NodeKind::Box,
+            NodeStyle {
+                overflow_x: Overflow::Scroll,
+                ..sized(100.0, 100.0)
+            },
+        );
+        let content = tree
+            .spawn_child(root, NodeKind::Box, sized(200.0, 100.0))
+            .unwrap();
+        let inner = tree
+            .spawn_child(
+                content,
+                NodeKind::Box,
+                NodeStyle {
+                    overflow_x: Overflow::Scroll,
+                    overflow_y: Overflow::Scroll,
+                    overscroll_behavior: OverscrollBehavior::Contain,
+                    ..sized(80.0, 60.0)
+                },
+            )
+            .unwrap();
+        tree.spawn_child(inner, NodeKind::Box, sized(80.0, 66.0))
+            .unwrap();
+        layout(&mut tree);
+        assert_eq!(tree.scroll_limit(inner), [0.0, 6.0]);
+        for touch in [false, true] {
+            let _ = tree.set_scroll_offset(root, [0.0; 2]);
+            let _ = tree.set_scroll_offset(inner, [0.0; 2]);
+            if touch {
+                let finger = PointerId::Touch(1);
+                let _ = tree.dispatch(
+                    root,
+                    PointerPhase::Down(PointerButton::Primary).at(finger, [40.0; 2]),
+                    Default::default(),
+                );
+                let _ = tree.dispatch(
+                    root,
+                    PointerPhase::Move([-20.0; 2]).at(finger, [20.0; 2]),
+                    Default::default(),
+                );
+                let _ = tree.dispatch(
+                    root,
+                    PointerPhase::Up(PointerButton::Primary).at(finger, [20.0; 2]),
+                    Default::default(),
+                );
+            } else {
+                assert!(
+                    scroll(
+                        &mut tree,
+                        root,
+                        source(1),
+                        ScrollPhase::Started,
+                        [20.0; 2],
+                        0
+                    )
+                    .consumed
+                );
+                let _ = scroll(
+                    &mut tree,
+                    root,
+                    source(1),
+                    ScrollPhase::Cancelled,
+                    [0.0; 2],
+                    1,
+                );
+            }
+            assert_eq!(tree.scroll_offset(inner), [0.0, 6.0]);
+            assert_eq!(tree.scroll_offset(root), [20.0, 0.0]);
+        }
+    }
+
+    #[test]
+    fn fling_and_rebound_match_across_tick_partitions() {
+        fn sample(chunks: &[f32], boundary: Option<OverscrollBehavior>) -> [f32; 4] {
+            let (mut tree, root) = page();
+            let scroller = boundary.map_or(root, |overscroll_behavior| {
+                let scroller = tree
+                    .spawn_child(
+                        tree.children(root)[0],
+                        NodeKind::Box,
+                        NodeStyle {
+                            overflow_y: Overflow::Scroll,
+                            overscroll_behavior,
+                            ..sized(100.0, 60.0)
+                        },
+                    )
+                    .unwrap();
+                tree.spawn_child(scroller, NodeKind::Box, sized(100.0, 85.0))
+                    .unwrap();
+                scroller
+            });
+            layout(&mut tree);
+            let finger = PointerId::Touch(5);
+            for (phase, point) in [
+                (PointerPhase::Down(PointerButton::Primary), [20.0, 60.0]),
+                (PointerPhase::Move([0.0, -9.0]), [20.0, 51.0]),
+                (PointerPhase::Move([0.0, -8.0]), [20.0, 43.0]),
+                (PointerPhase::Up(PointerButton::Primary), [20.0, 43.0]),
+            ] {
+                tree.tick_caret(0.008);
+                let _ = tree.dispatch(root, phase.at(finger, point), Default::default());
+            }
+            for &dt in chunks {
+                let _ = tree.tick_animations(dt);
+            }
+            [
+                tree.scroll_offset(scroller)[1],
+                tree.visual_scroll_offset(scroller)[1],
+                tree.scroll_offset(root)[1],
+                tree.visual_scroll_offset(root)[1],
+            ]
+        }
+        for boundary in [
+            None,
+            Some(OverscrollBehavior::Auto),
+            Some(OverscrollBehavior::Contain),
+        ] {
+            let once = sample(&[0.032], boundary);
+            let split = sample(&[0.008; 4], boundary);
+            assert!(
+                once.into_iter()
+                    .zip(split)
+                    .all(|(first, second)| (first - second).abs() < 0.0001),
+                "{once:?} != {split:?}"
+            );
+            match boundary {
+                Some(OverscrollBehavior::Contain) => {
+                    assert_eq!(once[0], 25.0);
+                    assert!(once[1] > once[0]);
+                    assert_eq!(once[2], 0.0);
+                }
+                Some(OverscrollBehavior::Auto) => {
+                    assert_eq!(once[0], 25.0);
+                    assert_eq!(once[0], once[1]);
+                    assert!(once[2] > 0.0);
+                    assert_eq!(once[2], once[3]);
+                }
+                _ => {
+                    assert!(once[0] > 17.0);
+                    assert_eq!(once[0], once[1]);
+                }
+            }
+        }
     }
 }
