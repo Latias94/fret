@@ -1141,19 +1141,14 @@ mod tests {
         assert!(!tree.validate_popup_hop(q_hop));
         assert!(tree.validate_popup_hop(reopened));
 
-        // The retained first hop still matches, but the next opener retired.
+        // Retiring the modal's opener immediately closes the detached popup chain and
+        // invalidates every hop credential in it.
         assert_ne!(
             tree.retire_occupant(p_opener),
             Some(p_hop.logical_opener.epoch)
         );
-        assert_eq!(
-            tree.layer_open_generation(p),
-            Some(p_hop.opening_generation)
-        );
-        assert_eq!(
-            tree.layer_open_generation(q),
-            Some(reopened.opening_generation)
-        );
+        assert_eq!(tree.layer_open_generation(p), None);
+        assert_eq!(tree.layer_open_generation(q), None);
         assert!(!tree.validate_popup_hop(p_hop));
         assert!(!tree.validate_popup_hop(reopened));
     }

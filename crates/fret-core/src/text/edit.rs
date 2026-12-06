@@ -1495,7 +1495,7 @@ pub(super) mod tests {
         redo: Vec<(Snapshot, Snapshot)>,
         baseline: String,
         editing: bool,
-        published: bool,
+        published: Option<String>,
         actions: Vec<(EditPhase, String)>,
     }
 
@@ -1509,15 +1509,15 @@ pub(super) mod tests {
                 redo: Vec::new(),
                 baseline: text.to_owned(),
                 editing: true,
-                published: false,
+                published: None,
                 actions: Vec::new(),
             }
         }
 
         fn publish(&mut self) {
-            if !self.published {
+            if self.published.is_none() {
                 self.actions.push((EditPhase::Begin, self.baseline.clone()));
-                self.published = true;
+                self.published = Some(self.baseline.clone());
             }
             self.actions
                 .push((EditPhase::Live, self.draft.text.clone()));
@@ -1634,7 +1634,9 @@ pub(super) mod tests {
                 Operation::AdoptPreedit => self.authoritative(&self.draft.text.clone()),
                 Operation::Retire => {
                     self.editing = false;
-                    self.published = false;
+                    if let Some(begin_baseline) = self.published.take() {
+                        self.actions.push((EditPhase::Cancel, begin_baseline));
+                    }
                     self.ime = RefIme::Retired;
                     self.authoritative(&self.baseline.clone());
                 }
@@ -1745,7 +1747,10 @@ pub(super) mod tests {
                     Retire => {
                         retired_revision = Some(revision);
                         assert!(tree.retire_occupant(id).is_some());
-                        assert!(tree.current_text_edit(id).is_none());
+                        assert!(
+                            tree.current_text_edit(id)
+                                .is_some_and(|edit| edit.editor_incarnation() > incarnation)
+                        );
                         assert!(tree.text_edit(id).unwrap().config().is_some());
                         assert!(!tree.is_text_editing(id));
                         assert!(!tree.validate_and_apply_text_selection(
@@ -1756,7 +1761,6 @@ pub(super) mod tests {
                         ));
                         assert!(!tree.discard_text_preedit(id, id));
                         assert!(!tree.commit_text(id, id, "late", ChangeSource::Keyboard));
-                        tree.retire_text_occupant(id);
                         true
                     }
                     Begin => {

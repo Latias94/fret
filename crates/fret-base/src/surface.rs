@@ -254,24 +254,62 @@ impl<'a> UiSurfaceRuntime<'a> {
         };
         self.metrics = None;
 
-        let mut deltas = SmallVec::<[_; 4]>::new();
-        for mount in &mounts {
+        let mut deltas = SmallVec::<[(usize, MountDelta); 4]>::new();
+        for (index, mount) in mounts.iter().enumerate() {
             let delta = mount.take_delta(store);
             self.controls
                 .sync_closing_controls(tree, store, mount, &delta.props_changed);
             self.controls.reconcile(tree, store, mount, &delta);
             if receive.is_some() && delta != MountDelta::default() {
-                deltas.push((*mount as &MountedBlueprint, delta));
+                deltas.push((index, delta));
             }
         }
         self.controls.retire_stale_edits(tree);
         self.controls.settle_logical_focus(tree);
+
+        loop {
+            let mut synced_outputs = false;
+            for mount in &mut mounts {
+                if mount.tree_id() == tree.id() {
+                    synced_outputs |= self.controls.sync_mount_controls(mount, store);
+                }
+            }
+            if !synced_outputs && !tree.has_dirty_visuals() {
+                break;
+            }
+            store.publish_surface_frame(
+                tree,
+                mounts.iter_mut().map(|mount| &mut **mount),
+                None,
+                false,
+            )?;
+            let mut reconciled = false;
+            for (index, mount) in mounts.iter().enumerate() {
+                let delta = mount.take_delta(store);
+                if delta != MountDelta::default() {
+                    self.controls
+                        .sync_closing_controls(tree, store, mount, &delta.props_changed);
+                    self.controls.reconcile(tree, store, mount, &delta);
+                    if receive.is_some() {
+                        deltas.push((index, delta));
+                    }
+                    reconciled = true;
+                }
+            }
+            if reconciled {
+                self.controls.retire_stale_edits(tree);
+                self.controls.settle_logical_focus(tree);
+            }
+            if !synced_outputs && !reconciled {
+                break;
+            }
+        }
         if let Some(clock) = self.clock {
             tree.flush_diagnostics(clock.frame_epoch, FrameStage::Publication);
         }
         if let Some(receive) = &mut receive {
-            for (mount, delta) in deltas {
-                receive(tree, store, mount, &delta);
+            for (index, delta) in deltas {
+                receive(tree, store, mounts[index], &delta);
             }
         }
         text.prune_removed(tree);

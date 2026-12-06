@@ -2022,11 +2022,11 @@ mod tests {
         let remaining = register(root, 0);
         assert!(tree.seal_pointer_sequence(id).is_empty());
         assert!(tree.retire_occupant(child).is_some());
-        assert_eq!(tree.cancel_gestures_for_occupant(retired), 1);
         assert_eq!(
             tree.gesture_arena().candidate_state(id, deepest),
             Some(CandidateState::Rejected)
         );
+        assert_eq!(tree.cancel_gestures_for_occupant(retired), 0);
         let events = tree.advance_pointer_sequence(key, [30.0, 10.0], 1);
         assert_eq!(events.last().unwrap().candidate, remaining);
         assert_eq!(

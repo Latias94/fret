@@ -573,11 +573,37 @@ fn recycled_row_revokes_consumer_actions_and_replaces_incremental_references() {
             .0,
         new_editor
     );
-    let watcher = get(access_id(watcher)).unwrap();
-    assert_eq!(watcher.data().active_descendant(), Some(new_editor));
-    assert_eq!(watcher.data().described_by(), [new_label]);
-    assert_eq!(watcher.data().controls(), [new_row]);
+    let watcher_node = get(access_id(watcher)).unwrap();
+    // Recycling the row retires the previous occupant's active-descendant reference while
+    // structural relations update incrementally to the replacement IDs.
+    assert_eq!(watcher_node.data().active_descendant(), None);
+    assert_eq!(watcher_node.data().described_by(), [new_label]);
+    assert_eq!(watcher_node.data().controls(), [new_row]);
     assert_eq!(consumer.state().focus().unwrap().locate().0, new_editor);
+
+    // Rebinding active_descendant to the replacement occupant updates incrementally too.
+    tree.node_mut(watcher)
+        .unwrap()
+        .set_semantics(Some(SemanticsNode::new(R::ComboBox).with(|sem| {
+            sem.active_descendant = Some(editor);
+            sem.described_by = Some(label);
+            sem.controls = vec![row];
+        })))
+        .unwrap();
+    let rebound_delta = publish(&mut projection, &tree);
+    assert!(rebound_delta.tree.is_none());
+    assert!(
+        !rebound_delta
+            .nodes
+            .iter()
+            .any(|(id, _)| *id == access_id(unrelated) || *id == ROOT)
+    );
+    consumer.update_and_process_changes(rebound_delta, &mut IgnoreChanges);
+    let get = |id| consumer.state().node_by_tree_local_id(id, TreeId::ROOT);
+    assert_eq!(
+        get(access_id(watcher)).unwrap().data().active_descendant(),
+        Some(new_editor)
+    );
 
     reject_stale(&projection, &mut tree);
     let fresh = request(&consumer, new_editor, Action::Click);
