@@ -29,7 +29,7 @@ surface snapshot. IME composition keeps its confirm and cancel keys. A portal
 uses its logical opener's command context across presentation reparenting.
 
 Layers inherit their opening context for display and capture a selection snapshot for
-execution, tied to the current `LayerStack` opening generation. This applies to the
+execution, tied to the current `ScopeTree` opening generation. This applies to the
 logical layer chain as well as standalone overlays. Evaluation and execution share argument
 resolution and availability rules. Before dispatch, recheck route and focus identity,
 fallback lifetimes, domain consistency, and host authorization. A closing selection

@@ -25,6 +25,8 @@ The host provides content, viewport dimensions, scroll offsets, and the visual s
 | `overscan` | `I64` | Nonnegative number of extra bands at each end of both windows. Defaults to `1`. |
 | `sticky-headers` | `Bool` | Enables responsive category push-off. Defaults to `true`. |
 | `anchor-end` | `Bool` | Follows the vertical end during extent changes when already at the end. Defaults to `false`. |
+| `multiple` | `Bool` | Enables range and additive selection. Defaults to `false` on mounted grids. |
+| `selection` | `Value?` | An optional `RowKey` or `null` in single mode, or a list of `RowKey`s in multiple mode. Signed integers, unsigned integers, and strings are distinct keys. |
 
 ```fret
 @fret(1)
@@ -43,8 +45,7 @@ template AssetGrid {
 }
 ```
 
-Configure the viewport size on the skin's box and give an empty drop target
-`pointer-filter: "pass"`. Use `GridMounts::get_mut` with its `NodeId`, then call
+Configure the viewport size on the skin's box. Use `GridMounts::get_mut` with its `NodeId`, then call
 `Grid::set_sections` with `GridSection` values for the asset list. Each section
 can carry a `GridCategory { key, label }`. Use `Grid::insert_cell` for matrix items.
 Items and categories use the shared `RowKey`; for example, use `"oak".into()`
@@ -60,8 +61,14 @@ pins active drag sources, including those temporarily detached for transfer.
 Within the same `z-index`, ordinary slots paint below the sticky header, which
 paints below skin siblings such as the marquee and scrollbars.
 
-For selection, call `Grid::handle_selection_input` after `UiTree::dispatch` and
-then sync the nodes again. Click replaces the selection, Shift extends it in
+For mounted selection, call `GridMounts::handle_selection_input` after
+`UiTree::dispatch`. An omitted `selection` belongs to the grid. A one-way binding
+keeps host membership and routes one `select(value)` request per change. A
+two-way binding settles selection through its connected path. Use
+`selection_edit_key` and `acknowledge_selection_write` to
+settle a host write, and continue delivering mount deltas for external updates.
+An independently constructed grid can call `Grid::handle_selection_input`
+and then sync its nodes. Click replaces the selection, Shift extends it in
 row-major order, and Ctrl or Command toggles it. Make the grid root focusable so
 Tab can establish the first active item without selecting it. Arrows move by
 occupied item, Home and End go to the current row's edges, and Ctrl+Home and
@@ -77,13 +84,16 @@ the gesture. Selection and the logical cursor follow item keys through reflow
 and recycling. When the active item is recycled, its active-descendant relation
 clears until the item returns. Keyboard movement still starts from its logical key.
 
-## Studio virtual AssetGrid
+## Studio AssetGrid
 
-The Studio `AssetGrid(virtual: true)` uses a Base `listbox` (`assets-listbox`)
-as its single collection Tab stop. `AssetTile` provides a keyed option when
-used in the default slot. Supply a unique `asset_key` per tile. Bind `selection`
-or listen to `AssetGrid`'s `select` event to receive keyboard selection as well
-as pointer selection. The standalone `AssetTile` retains its pointer event.
+The default Studio `AssetGrid` branch uses `GridMounts`. The `virtual: true`
+branch uses a Base `listbox` (`assets-listbox`) as its single collection Tab stop.
+Both forward `multiple` and `selection`, and one-way callers can handle
+`AssetGrid`'s `select` request from keyboard or pointer input. Arrow keys move
+the active item. Click or Space chooses an item in single mode and toggles it
+in multiple mode. Shift extends a multiple selection across presentation order.
+`AssetTile` provides a keyed virtual option when used in the default slot.
+Supply a unique `asset_key` per tile. The standalone `AssetTile` retains its pointer event.
 
 For a host-owned window, leave the default slot empty and call
 `BaseRuntime::set_collection_items` on `assets-listbox` with the full ordered
@@ -99,9 +109,9 @@ application policy. A host can carry a `DragSession` to another tree with
 and call `apply_drop` before rebinding the destination slots. The receiver checks
 the model key, target, and both layouts before moving the item. Responsive items
 offer Before, Inside, and After in horizontal thirds; Inside inserts after the
-item. A header appends to its category, and an empty responsive grid accepts a
-drop on its root. Matrix transfers require an empty cell. A reorder within one
-matrix can also swap occupied cells.
+item. A header appends to its category. An empty responsive grid accepts a drop
+through a dedicated destination in the viewport. Matrix transfers require an
+empty cell. A reorder within one matrix can also swap occupied cells.
 
 For grids registered in one `GridMounts`, call `GridMounts::apply_drop` with the
 origin and destination root nodes.

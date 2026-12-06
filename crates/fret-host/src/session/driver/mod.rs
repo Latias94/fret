@@ -1152,7 +1152,10 @@ mod publication_tests {
         calls: usize,
     }
 
-    impl TransactionSink for Sink {
+    impl TransactionSink<DocumentEdit> for Sink {
+        type Receipt = EditReceipt;
+        type Rejection = WriteRejection;
+
         fn apply(&mut self, edit: DocumentEdit) -> Result<EditReceipt, WriteRejection> {
             let [change] = edit.changes.as_slice() else {
                 panic!("expected one document edit");

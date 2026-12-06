@@ -10,7 +10,8 @@ use fret_a11y::{
 };
 use fret_base::{CONTROL_TAGS, TreeRow, TreeViewSkin};
 use fret_core::{
-    FocusMode, InputEvent, KeyCode, KeyStroke, NavDirection, NodeId, SeatId, UiValue,
+    FocusMode, InputEvent, KeyCode, KeyStroke, NavDirection, NodeId, PointerButton, PointerId,
+    SeatId, UiAction, UiValue, input::PointerPhase, semantics::SemanticsFlags,
     text::TextLayoutCache,
 };
 use fret_data::{
@@ -22,7 +23,7 @@ use fret_data::{
     patch::MountOptions,
 };
 use fret_grid::{
-    Cell, DATA_GRID_TAG, Grid, GridItem, GridLayout, GridMounts, GridSection, GridSlot,
+    Cell, DATA_GRID_TAG, Grid, GridItem, GridLayout, GridMounts, GridSection, GridSlot, RowKey,
 };
 use fret_table::{
     CellKey, ColumnDef, DATA_TABLE_TAG, Row, SelectionMode, SortColumn, SortDirection,
@@ -675,7 +676,10 @@ fn sync_grid(ui: &mut FretTester, grid: &mut Grid, viewport: NodeId) {
             ..
         } = change
         {
-            tree.node_mut(node).unwrap().set_text(key.as_str()).unwrap();
+            tree.node_mut(node)
+                .unwrap()
+                .set_text(key.as_str().unwrap())
+                .unwrap();
         }
     })
     .unwrap();
@@ -706,7 +710,7 @@ fn responsive_grid_skins_keep_listbox_options_after_selection() {
         let mut consumer = Consumer::new(&ui);
         assert_eq!(consumer.node(root_id).role(), Role::ListBox);
         assert_eq!(consumer.node(atlas).data().is_selected(), Some(false));
-        assert!(grid.select_item("atlas", Default::default()));
+        assert!(grid.select_item(&"atlas".into(), Default::default()));
         sync_grid(&mut ui, grid, viewport);
         #[cfg(feature = "registry-goldens")]
         capture_skin(&ui, key);
@@ -724,6 +728,152 @@ fn responsive_grid_skins_keep_listbox_options_after_selection() {
             ]
         );
     }
+}
+
+#[test]
+fn studio_asset_grid_branches_forward_the_same_typed_selection_request() {
+    let mut store = DataStore::new();
+    let picked = store.path("picked");
+    assert!(store.set(picked, UiValue::I64(7)));
+    let mut ui = mount_with_store(
+        r#"@fret(1)
+import "@fret-ui/studio/themes/light.fret"
+import "@fret-ui/studio/components/asset_grid.fret"
+extern picked: RowKey?
+action choice(Value?) = "choice"
+template Main {
+    col {
+        width: 300px
+        AssetGrid(selection: picked, tile_width: 48, tile_height: 32, view_height: 48) {
+            on select(key) => emit choice(key)
+        }
+        AssetGrid(virtual: true, selection: picked, view_height: 48, content_height: 48) {
+            on select(key) => emit choice(key)
+            slot default {
+                row {
+                    AssetTile(asset_key: 7, label: "Signed") {
+                        root { width: 60px; height: 48px }
+                    }
+                    AssetTile(asset_key: 7u64, label: "Unsigned") {
+                        root { width: 60px; height: 48px }
+                    }
+                }
+            }
+        }
+    }
+}
+"#,
+        store,
+    );
+    let mut grids = GridMounts::default();
+    let pump = |ui: &mut FretTester, grids: &mut GridMounts| {
+        ui.pump_with_mount_deltas(Duration::ZERO, |tree, store, mount, delta| {
+            let errors = grids.apply_delta(tree, store, Some(mount), delta, |_, _| {});
+            assert!(errors.is_empty(), "{errors:?}");
+        })
+        .unwrap();
+    };
+    pump(&mut ui, &mut grids);
+    let normal = keyed(&ui, "grid");
+    let virtual_grid = keyed(&ui, "assets-listbox");
+    let bounds = ui.tree.bounds(normal).unwrap();
+    let grid = grids.get_mut(normal).unwrap();
+    grid.set_viewport([f64::from(bounds.width), f64::from(bounds.height)])
+        .unwrap();
+    grid.set_sections(vec![GridSection {
+        category: None,
+        items: [RowKey::Int(7), RowKey::Uint(7)]
+            .map(|key| GridItem {
+                value: key.to_value(),
+                key,
+            })
+            .into(),
+    }])
+    .unwrap();
+    grid.sync_nodes(&mut ui.tree, normal, &[], |_, _| {})
+        .unwrap();
+    let [normal_signed, normal_unsigned] =
+        [RowKey::Int(7), RowKey::Uint(7)].map(|key| grid.node(&GridSlot::Item(key)).unwrap());
+    pump(&mut ui, &mut grids);
+
+    let mount = ui.mounted().unwrap();
+    let virtual_option = |label| {
+        mount
+            .live_nodes()
+            .find(|&node| {
+                mount.part(node) == Some("option")
+                    && ui
+                        .tree
+                        .semantic_node(node)
+                        .is_some_and(|sem| sem.label.as_deref() == Some(label))
+            })
+            .unwrap()
+    };
+    let virtual_signed = virtual_option("Signed");
+    let virtual_unsigned = virtual_option("Unsigned");
+    let selected = |ui: &FretTester, node| {
+        ui.tree
+            .semantic_flags(node)
+            .contains(SemanticsFlags::SELECTED)
+    };
+    for node in [normal, virtual_grid] {
+        assert!(!ui.tree.semantic_node(node).unwrap().multiselectable);
+    }
+    for (branch, signed, unsigned) in [
+        ("default", normal_signed, normal_unsigned),
+        ("virtual", virtual_signed, virtual_unsigned),
+    ] {
+        assert!(selected(&ui, signed));
+        assert!(!selected(&ui, unsigned));
+        let rect = ui.tree.visual_bounds(unsigned).unwrap();
+        let point = [rect.x + rect.width / 2.0, rect.y + rect.height / 2.0];
+        let hit = ui.tree.hit_test(ui.root(), point);
+        assert!(
+            hit.is_some_and(|mut target| loop {
+                if target == unsigned {
+                    break true;
+                }
+                let Some(parent) = ui.tree.parent(target) else {
+                    break false;
+                };
+                target = parent;
+            }),
+            "{branch} branch: {unsigned:?} is not hittable at {point:?}, hit {hit:?}"
+        );
+        for phase in [
+            PointerPhase::Down(PointerButton::Primary),
+            PointerPhase::Up(PointerButton::Primary),
+        ] {
+            let event = phase.at(PointerId::Mouse, point);
+            let mut response = ui.dispatch_raw(event.clone());
+            grids.handle_selection_input(
+                &mut ui.tree,
+                &mut ui.store,
+                normal,
+                &event,
+                &mut response,
+            );
+        }
+        let output = ui.take_output();
+        assert!(
+            matches!(
+                output.actions.as_slice(),
+                [UiAction::Trigger { action, payload: Some(UiValue::U64(7)), .. }]
+                    if ui.store.action_interner().resolve(*action) == Some("choice")
+            ),
+            "{branch} branch: {:?}",
+            output.actions
+        );
+        assert!(selected(&ui, signed));
+        assert!(!selected(&ui, unsigned));
+    }
+    assert!(ui.store.set(picked, UiValue::U64(7)));
+    pump(&mut ui, &mut grids);
+    assert!(!selected(&ui, normal_signed));
+    assert!(!selected(&ui, virtual_signed));
+    assert!(selected(&ui, normal_unsigned));
+    assert!(selected(&ui, virtual_unsigned));
+    assert!(ui.take_output().actions.is_empty());
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -803,7 +953,7 @@ fn matrix_grid_skins_replay_row_and_cell_coordinates_after_scrolling() {
         );
 
         grid.scroll_to([0.0, f64::MAX]);
-        assert!(grid.select_item("tail", Default::default()));
+        assert!(grid.select_item(&"tail".into(), Default::default()));
         sync_grid(&mut ui, grid, viewport);
         consumer.replay(&ui);
         assert!(consumer.get(start).is_none());
@@ -830,7 +980,7 @@ fn replay_grid_keys(source: &'static str, viewport_key: &str, ops: &[UiOp]) -> b
         match op {
             UiOp::ResetCursor => {
                 cursor = Some(0);
-                assert!(grid.select_item("start", Default::default()));
+                assert!(grid.select_item(&"start".into(), Default::default()));
             }
             UiOp::Move(direction) => {
                 let next = cursor.map_or(0, |index| match direction {
@@ -849,7 +999,9 @@ fn replay_grid_keys(source: &'static str, viewport_key: &str, ops: &[UiOp]) -> b
             }
         }
         sync_grid(&mut ui, grid, viewport);
-        if grid.selection_cursor().map(|key| key.as_str()) != cursor.map(|index| path[index]) {
+        if grid.selection_cursor().and_then(fret_grid::RowKey::as_str)
+            != cursor.map(|index| path[index])
+        {
             return false;
         }
     }
@@ -1187,7 +1339,7 @@ fn replay_grid_window(source: &'static str, viewport_key: &str, ops: &[WindowOp]
             WindowOp::Scroll(..) => grid.scroll_to([0.0, offset]),
             WindowOp::Refresh => grid.invalidate_content(),
             WindowOp::Reveal(index) => {
-                if !grid.focus_item(&mut ui.tree, root, SeatId::PRIMARY, &band_key(index)) {
+                if !grid.focus_item(&mut ui.tree, root, SeatId::PRIMARY, &band_key(index).into()) {
                     return false;
                 }
             }

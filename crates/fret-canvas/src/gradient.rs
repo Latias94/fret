@@ -2,7 +2,7 @@
 
 use fret_render::{Color, linear_srgb_to_oklab, oklab_to_linear_srgb};
 
-use super::{EditTransaction, SnapshotEdit};
+use super::{CanvasGesture, EditTransaction, SnapshotEdit};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GradientStopId(u64);
@@ -171,6 +171,16 @@ impl GradientRamp {
 
     pub fn begin_gesture(&mut self) -> bool {
         self.edit.begin()
+    }
+
+    /// The current instance and gesture identity, if an edit is open.
+    pub fn active_gesture(&self) -> Option<CanvasGesture> {
+        self.edit.active_gesture()
+    }
+
+    /// Whether the draft differs from the Begin snapshot, without cloning either.
+    pub fn gesture_changed(&self) -> bool {
+        self.edit.gesture_changed()
     }
 
     /// The immutable Begin snapshot of the active gesture.

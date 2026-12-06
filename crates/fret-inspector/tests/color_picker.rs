@@ -401,6 +401,87 @@ fn color_tracks_publish_slider_state_and_route_fine_steps_and_semantic_edits() {
 }
 
 #[test]
+fn color_plane_exposes_independent_numeric_axes_and_commits_each_adjustment_once() {
+    let mut skin = Skin::new();
+    assert!(skin.mount.check_ownership(&skin.tree).next().is_none());
+    let root = skin.mount.root();
+    let plane = skin.node("sheet");
+    assert_ne!(
+        skin.tree.semantic_node(plane).unwrap().role,
+        SemanticsRole::Slider
+    );
+    let find_axis = |label| {
+        skin.tree
+            .children(plane)
+            .iter()
+            .copied()
+            .find(|&node| {
+                skin.tree
+                    .semantic_node(node)
+                    .is_some_and(|node| node.label.as_deref() == Some(label))
+            })
+            .unwrap()
+    };
+    let saturation = find_axis("Saturation");
+    let value = find_axis("Value");
+    assert_ne!(
+        skin.tree.semantics_id(saturation),
+        skin.tree.semantics_id(value)
+    );
+    let _ = skin.events();
+    let numeric = |tree: &UiTree, node| {
+        let semantics = tree.semantic_node(node).unwrap();
+        assert_eq!(semantics.role, SemanticsRole::SpinButton);
+        assert!(
+            semantics
+                .actions
+                .contains(A::SET_VALUE | A::INCREMENT | A::DECREMENT)
+        );
+        let numeric = semantics.numeric.unwrap();
+        assert_eq!([numeric.min, numeric.max, numeric.step], [0.0, 1.0, 0.01]);
+        numeric.value
+    };
+    for (axis, unchanged, action, proposed, expected) in [
+        (saturation, value, A::SET_VALUE, Some(0.4), 0.4),
+        (value, saturation, A::SET_VALUE, Some(0.6), 0.6),
+        (saturation, value, A::INCREMENT, None, 0.41),
+        (value, saturation, A::DECREMENT, None, 0.59),
+    ] {
+        let before = skin.color();
+        let other = numeric(&skin.tree, unchanged);
+        let request = SemanticActionRequest::new(&skin.tree, axis, action, proposed);
+        assert!(
+            skin.picker
+                .dispatch_semantic(&mut skin.tree, &mut skin.store, root, request)
+                .unwrap()
+        );
+        close_to(numeric(&skin.tree, axis), expected, 1e-6);
+        close_to(numeric(&skin.tree, unchanged), other, 1e-6);
+        let events = skin.events();
+        let [ColorPickerEvent::Edit(receipt)] = events.as_slice() else {
+            panic!("expected one color edit receipt");
+        };
+        assert_eq!(receipt.phase, EditPhase::Commit);
+        assert_eq!((receipt.before, receipt.after), (before, skin.color()));
+        assert_eq!(receipt.after.a, before.a);
+    }
+    skin.click("perceptual");
+    assert_eq!(
+        skin.tree.semantic_node(value).unwrap().label.as_deref(),
+        Some("Lightness")
+    );
+    let stale = SemanticActionRequest::new(&skin.tree, value, A::SET_VALUE, Some(0.7));
+    skin.picker.close(&mut skin.tree, &mut skin.store).unwrap();
+    skin.picker.open(&mut skin.tree, &mut skin.store).unwrap();
+    assert!(
+        !skin
+            .picker
+            .dispatch_semantic(&mut skin.tree, &mut skin.store, root, stale)
+            .unwrap()
+    );
+}
+
+#[test]
 fn interactive_viewport_plane_claims_focused_arrow_keys_in_both_color_spaces() {
     let source = SKIN.replace(
         "box &sheet @part(plane) {",

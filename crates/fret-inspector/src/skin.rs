@@ -13,9 +13,9 @@ use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
 
 use crate::{
-    Consensus, DraftId, EditReceipt, FieldDraft, FieldKindId, FieldView, GroupId,
-    InspectorController, KeyframeMark, ListEdit, MapKeyDraft, OverrideState, TransactionSink,
-    WriteRejection, collections::payload_kind,
+    Consensus, DocumentEditSink, DraftId, EditReceipt, FieldDraft, FieldKindId, FieldView, GroupId,
+    InspectorController, KeyframeMark, ListEdit, MapKeyDraft, OverrideState, WriteRejection,
+    collections::payload_kind,
 };
 
 pub(crate) const TAG: &str = "reflection_inspector";
@@ -268,7 +268,7 @@ impl InspectorParts {
         store: &DataStore,
         mount: &MountedBlueprint,
         action: &UiAction,
-        sink: &mut dyn TransactionSink,
+        sink: &mut DocumentEditSink<'_>,
     ) -> InspectorAction {
         if !self.belongs_to(tree, store, mount) {
             return InspectorAction::Forward;

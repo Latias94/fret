@@ -5,7 +5,7 @@ use std::{
 
 use fret_base::{BaseRuntime, DraftPhase, EditKey};
 use fret_core::{
-    EditPhase, FrameDiagnosticRecord, FrameDiagnosticSink, FrameStage, GestureId, NodeId,
+    EditMode, EditPhase, FrameDiagnosticRecord, FrameDiagnosticSink, FrameStage, GestureId, NodeId,
     OccupantId, SeatId, SurfaceOrigin, TransactionId, TreeId, UiAction, UiTree,
     input::{ArenaCandidateId, PointerSequenceKey},
     value::VectorChannel,
@@ -114,6 +114,7 @@ impl ReplayAudit {
             surface,
             tx,
             phase,
+            ref mode,
             ..
         } = *action
         else {
@@ -179,6 +180,11 @@ impl ReplayAudit {
                 }
                 EditPhase::Begin => unreachable!(),
             }
+        } else {
+            assert!(
+                phase == EditPhase::Commit && matches!(mode, EditMode::Absolute(_)),
+                "{phase:?} without edit Begin for {tx:?}"
+            );
         }
     }
 
@@ -222,6 +228,46 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    #[should_panic(expected = "Live without edit Begin")]
+    fn a_dropped_begin_is_detected_before_live() {
+        observe_without_begin(EditPhase::Live);
+    }
+
+    #[test]
+    #[should_panic(expected = "Cancel without edit Begin")]
+    fn a_dropped_begin_is_detected_before_cancel() {
+        observe_without_begin(EditPhase::Cancel);
+    }
+
+    #[test]
+    fn a_standalone_absolute_commit_is_valid() {
+        observe_without_begin(EditPhase::Commit);
+    }
+
+    fn observe_without_begin(phase: EditPhase) {
+        let mut tree = UiTree::new();
+        let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let path = fret_data::DataStore::new().path("value");
+        let mut audit = ReplayAudit::start(&mut tree);
+        audit.observe_edit(
+            &tree,
+            &BaseRuntime::default(),
+            &UiAction::SetPath {
+                source: root,
+                path,
+                channel: None,
+                seat: SeatId::PRIMARY,
+                surface: tree.surface_origin(root),
+                tx: TransactionId::allocate(),
+                phase,
+                mode: EditMode::Absolute(1_i64.into()),
+                source_kind: fret_core::ChangeSource::Keyboard,
+                reason: fret_core::ChangeReason::Programmatic,
+            },
+        );
+    }
 
     #[test]
     #[should_panic(expected = "multiple gesture winners")]

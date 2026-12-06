@@ -1,16 +1,29 @@
 use std::collections::HashMap;
 
+use fret_base::{
+    ControlProjector, ControlledPort, DraftPhase, EditKey, EditOrigin, EditProposal, MountedParts,
+    PortMode, WriteOutcome,
+};
 use fret_core::{
-    NodeId, RemovalCursor, TreeId, UiAction, UiTree, UiValue, layout::Length,
-    semantics::SemanticsRole,
+    ChangeReason, EditPhase, InputEvent, InputResponse, NodeId, RemovalCursor, SeatSelectionCursor,
+    TransactionId, TreeId, UiAction, UiTree, UiValue, layout::Length, semantics::SemanticsRole,
 };
 use fret_data::{
     DataStore,
     patch::{CustomPropSpec, CustomTagSpec, MountDelta, MountedBlueprint},
+    schema::{ControlPortSpec, PortKind, PortPhase, PropSpec, PropType},
     value::ValueKind,
 };
 
-use crate::{Grid, GridError, GridLayout, GridOptions, PoolChange, ScrollAnchor};
+use crate::{Grid, GridError, GridLayout, GridOptions, PoolChange, RowKey, ScrollAnchor};
+
+const SELECTION: ControlPortSpec = ControlPortSpec {
+    phase: PortPhase::Value,
+    name: "selection",
+    kind: PortKind::Value,
+    default_prop: None,
+    request_action: Some("select"),
+};
 
 /// Compile with this spec for the `data_grid` skin tag and enable `MountOptions::track_changes`.
 pub const DATA_GRID_TAG: CustomTagSpec = CustomTagSpec::new(
@@ -24,8 +37,12 @@ pub const DATA_GRID_TAG: CustomTagSpec = CustomTagSpec::new(
         prop("overscan", ValueKind::I64),
         prop("sticky-headers", ValueKind::Bool),
         prop("anchor-end", ValueKind::Bool),
+        prop("multiple", ValueKind::Bool),
     ],
-);
+)
+.with_properties(&[PropSpec::new("selection", PropType::Any)])
+.with_control_metadata(&[SELECTION], &[])
+.with_value_events(&[("select", "Value?")]);
 
 const fn prop(name: &'static str, kind: ValueKind) -> CustomPropSpec {
     CustomPropSpec {
@@ -47,6 +64,62 @@ struct Entry {
     grid: Grid,
     authored_layout: GridLayout,
     authored_options: GridOptions,
+    multiple: bool,
+    parts: MountedParts,
+    selection: ControlledPort,
+    pending: Option<PendingSelection>,
+}
+
+#[derive(Debug)]
+struct PendingSelection {
+    key: EditKey,
+    value: UiValue,
+    cursor: SeatSelectionCursor<RowKey>,
+}
+
+impl Entry {
+    fn sync_selection(
+        &mut self,
+        tree: &mut UiTree,
+        store: &DataStore,
+        mounted: &MountedBlueprint,
+        delta: &MountDelta,
+    ) {
+        let projector = ControlProjector::with_channel(tree, "fret.grid");
+        self.parts.sync(tree, mounted, delta, &projector);
+        if !self.selection.sync(tree, store, mounted, &self.parts) {
+            return;
+        }
+        let bound = self.selection.port().mode() != PortMode::Local;
+        self.grid.configure_selection(self.multiple, bound);
+        if bound {
+            self.read_selection(tree);
+        } else {
+            self.pending = None;
+            self.grid.publish_selection(tree, self.parts.root());
+        }
+    }
+
+    fn read_selection(&mut self, tree: &mut UiTree) {
+        let rejected = self.selection.issue().is_some()
+            && (self.selection.port().mode() == PortMode::Controlled
+                || self.selection.draft_phase() == Some(DraftPhase::Editing));
+        if rejected {
+            self.pending = None;
+            self.selection.cancel(tree, ChangeReason::External, true);
+        }
+        let value = self.selection.view().accepted;
+        self.grid.read_selection(value);
+        if let Some(pending) = self
+            .pending
+            .take_if(|pending| self.selection.edit_key() != Some(pending.key))
+            && pending.value == *value
+        {
+            self.grid
+                .set_selection_anchor(pending.key.seat, pending.cursor);
+        }
+        self.grid.publish_selection(tree, self.parts.root());
+    }
 }
 
 impl GridMounts {
@@ -56,6 +129,126 @@ impl GridMounts {
 
     pub fn get_mut(&mut self, node: NodeId) -> Option<&mut Grid> {
         self.entries.get_mut(&node).map(|entry| &mut entry.grid)
+    }
+
+    /// Routes grid input after Core dispatch. An omitted selection is local. A one-way
+    /// selection proposes one `select` request. A two-way selection uses only its write route.
+    pub fn handle_selection_input(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        node: NodeId,
+        event: &InputEvent,
+        response: &mut InputResponse,
+    ) -> bool {
+        let Some(entry) = self.entries.get_mut(&node) else {
+            return false;
+        };
+        if !entry.parts.owns(tree, node) {
+            return false;
+        }
+        let seat = event.seat();
+        let bound = entry.selection.port().mode() != PortMode::Local;
+        let previous = bound.then(|| {
+            entry
+                .grid
+                .selected()
+                .cursor(seat)
+                .cloned()
+                .unwrap_or_default()
+        });
+        entry.grid.reset_selection_delta();
+        if !entry.grid.route_selection_input(tree, event, response) {
+            return false;
+        }
+        if let Some(previous) = previous.filter(|_| entry.grid.selection_changed()) {
+            let cursor = entry
+                .grid
+                .selected()
+                .cursor(seat)
+                .cloned()
+                .unwrap_or_default();
+            entry.grid.set_selection_anchor(seat, previous);
+            let value = entry.grid.selection_value();
+            let source = tree.active_input_device_for_seat(seat).source();
+            let reason = match event {
+                InputEvent::KeyDown { .. } | InputEvent::Navigate { .. } => ChangeReason::StepKey,
+                _ => ChangeReason::TriggerToggle,
+            };
+            let origin = EditOrigin {
+                target: node,
+                surface: tree.interaction_root(node),
+                seat,
+                source,
+            };
+            if let Some(key) = entry.selection.commit_once(
+                tree,
+                store,
+                &entry.parts,
+                origin,
+                EditProposal::absolute(value.clone(), EditPhase::Commit, reason),
+            ) {
+                entry.pending = Some(PendingSelection { key, value, cursor });
+            }
+            entry.read_selection(tree);
+        } else {
+            entry.grid.publish_selection(tree, node);
+        }
+        true
+    }
+
+    /// Looks up the pending selection proposal behind a dispatched request or host write.
+    pub fn selection_edit_key(&self, action: &UiAction) -> Option<EditKey> {
+        let (node, seat, tx) = match *action {
+            UiAction::SetPath {
+                source, seat, tx, ..
+            }
+            | UiAction::Trigger {
+                source, seat, tx, ..
+            } => (source, seat, tx),
+            _ => return None,
+        };
+        let key = self.entries.get(&node)?.pending.as_ref()?.key;
+        (key.seat == seat && TransactionId(key.tx) == tx).then_some(key)
+    }
+
+    /// Settles a selection using the host's canonical readback or rejection.
+    pub fn acknowledge_selection_write(
+        &mut self,
+        tree: &mut UiTree,
+        node: NodeId,
+        key: EditKey,
+        outcome: WriteOutcome,
+    ) -> bool {
+        let Some(entry) = self.entries.get_mut(&node) else {
+            return false;
+        };
+        if entry
+            .pending
+            .as_ref()
+            .is_none_or(|pending| pending.key != key)
+        {
+            return false;
+        }
+        if matches!(&outcome,
+            WriteOutcome::Accepted { canonical: value, .. }
+                | WriteOutcome::Conflict { current: value, .. }
+                if !entry.grid.valid_selection_value(value)
+        ) {
+            return false;
+        }
+        let accepted = matches!(outcome, WriteOutcome::Accepted { .. });
+        if !entry.selection.acknowledge_write(tree, key, outcome) {
+            return false;
+        }
+        if !accepted {
+            entry.pending = None;
+            entry
+                .selection
+                .cancel(tree, ChangeReason::Programmatic, true);
+        }
+        entry.read_selection(tree);
+        true
     }
 
     /// Applies a source `DragEnd` between grid roots. Pass the same root for a local reorder.
@@ -111,8 +304,12 @@ impl GridMounts {
                 .flat_map(Grid::slot_nodes),
         );
         for &node in &delta.sessions_reset {
-            if let Some(grid) = self.get_mut(node) {
-                grid.reset_sessions();
+            if let Some(entry) = self.entries.get_mut(&node) {
+                entry.grid.reset_sessions();
+                entry
+                    .selection
+                    .cancel(tree, ChangeReason::Programmatic, true);
+                entry.pending = None;
             }
         }
         let mut errors = Vec::new();
@@ -124,7 +321,7 @@ impl GridMounts {
                 continue;
             }
             if mounted.tag(node) == Some(DATA_GRID_TAG.tag) {
-                if let Err(error) = self.update(tree, store, mounted, node) {
+                if let Err(error) = self.update(tree, store, mounted, delta, node) {
                     errors.push((node, error));
                 }
             } else {
@@ -139,6 +336,14 @@ impl GridMounts {
                     grid.preserve_collection_role(node);
                 }
                 self.remove(tree, node, &mut on_remove);
+            }
+        }
+        for &node in &delta.sessions_reset {
+            if let Some(entry) = self.entries.get_mut(&node)
+                && !delta.spawned.contains(&node)
+                && !delta.props_changed.contains(&node)
+            {
+                entry.sync_selection(tree, store, mounted, delta);
             }
         }
         errors
@@ -173,9 +378,10 @@ impl GridMounts {
         tree: &mut UiTree,
         store: &DataStore,
         mounted: &MountedBlueprint,
+        delta: &MountDelta,
         node: NodeId,
     ) -> Result<(), GridError> {
-        let (layout, options) = read_props(store, mounted, node)?;
+        let (layout, options, multiple) = read_props(store, mounted, node)?;
         if let Some(entry) = self.entries.get_mut(&node) {
             let previous_options = entry.grid.options();
             let mut runtime_options = previous_options;
@@ -196,24 +402,35 @@ impl GridMounts {
                 entry.grid.set_options(previous_options);
                 return Err(error);
             }
+            if entry.authored_layout != layout || entry.authored_options != options {
+                entry.grid.invalidate_content();
+            }
             entry.authored_layout = layout;
             entry.authored_options = options;
-            entry.grid.invalidate_content();
-            entry.grid.publish_collection_semantics(tree, node);
+            if entry.multiple != multiple {
+                entry
+                    .selection
+                    .cancel(tree, ChangeReason::Programmatic, true);
+                entry.pending = None;
+            }
+            entry.multiple = multiple;
+            entry.sync_selection(tree, store, mounted, delta);
         } else {
             let mut grid = Grid::new(layout.clone())?;
             grid.set_options(options);
-            grid.publish_collection_semantics(tree, node);
+            let mut entry = Entry {
+                grid,
+                authored_layout: layout,
+                authored_options: options,
+                multiple,
+                parts: MountedParts::new(tree, mounted, node, &DATA_GRID_TAG),
+                selection: ControlledPort::new(node, SELECTION, UiValue::Null),
+                pending: None,
+            };
+            entry.sync_selection(tree, store, mounted, delta);
             self.removals
                 .get_or_insert_with(|| (tree.id(), tree.removal_cursor()));
-            self.entries.insert(
-                node,
-                Entry {
-                    grid,
-                    authored_layout: layout,
-                    authored_options: options,
-                },
-            );
+            self.entries.insert(node, entry);
         }
         Ok(())
     }
@@ -225,6 +442,7 @@ impl GridMounts {
         on_remove: &mut impl FnMut(&UiTree, NodeId),
     ) {
         if let Some(mut entry) = self.entries.remove(&node) {
+            entry.selection.unmount(tree);
             detach(tree, &mut entry.grid, on_remove);
             if self.entries.is_empty() {
                 self.removals = None;
@@ -245,7 +463,7 @@ fn read_props(
     store: &DataStore,
     mounted: &MountedBlueprint,
     node: NodeId,
-) -> Result<(GridLayout, GridOptions), GridError> {
+) -> Result<(GridLayout, GridOptions, bool), GridError> {
     let read = |name| mounted.active_prop(store, node, name);
     let tile_size = |name| {
         positive_size(&read(name).ok_or(GridError::InvalidProp(name))?)
@@ -288,7 +506,7 @@ fn read_props(
     if bool_prop("anchor-end", false)? {
         options.anchors[1] = ScrollAnchor::End;
     }
-    Ok((layout, options))
+    Ok((layout, options, bool_prop("multiple", false)?))
 }
 
 fn size_list(value: Option<UiValue>, name: &'static str) -> Result<Vec<f64>, GridError> {

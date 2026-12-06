@@ -382,6 +382,22 @@ export template ColorPickerPopover {
                         inset-top: picker_view.plane_y ?? cursor_y
                         pointer-filter: "ignore-tree"
                     }
+                    box @part(plane-saturation) {
+                        position: "absolute"
+                        width: 100%
+                        height: 50%
+                        inset-left: 0px
+                        inset-top: 0px
+                        pointer-filter: "ignore-tree"
+                    }
+                    box @part(plane-tone) {
+                        position: "absolute"
+                        width: 100%
+                        height: 50%
+                        inset-left: 0px
+                        inset-top: 50%
+                        pointer-filter: "ignore-tree"
+                    }
                 }
                 slider &color_picker_hue {
                     width: 234px

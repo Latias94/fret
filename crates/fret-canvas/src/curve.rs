@@ -2,7 +2,7 @@
 
 use std::ops::RangeInclusive;
 
-use super::{EditTransaction, SnapshotEdit};
+use super::{CanvasGesture, EditTransaction, SnapshotEdit};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CurveKeyId(u64);
@@ -244,6 +244,16 @@ impl BezierCurve {
 
     pub fn begin_gesture(&mut self) -> bool {
         self.edit.begin()
+    }
+
+    /// The current instance and gesture identity, if an edit is open.
+    pub fn active_gesture(&self) -> Option<CanvasGesture> {
+        self.edit.active_gesture()
+    }
+
+    /// Whether the draft differs from the Begin snapshot, without cloning either.
+    pub fn gesture_changed(&self) -> bool {
+        self.edit.gesture_changed()
     }
 
     /// The immutable Begin snapshot of the active gesture.

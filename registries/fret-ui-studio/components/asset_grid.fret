@@ -170,6 +170,10 @@ export template AssetGrid {
                 header-height: 24
                 sticky-headers: sticky_headers
                 labelled-by: "#title"
+                focusable: true
+                multiple: multiple
+                selection <=>? selection
+                on select(key) => emit self::select(key)
                 slot default
             }
         }

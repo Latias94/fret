@@ -29,7 +29,10 @@ impl HostApp for App {
     }
 }
 
-impl TransactionSink for Document {
+impl TransactionSink<DocumentEdit> for Document {
+    type Receipt = EditReceipt;
+    type Rejection = WriteRejection;
+
     fn apply(&mut self, edit: DocumentEdit) -> Result<EditReceipt, WriteRejection> {
         let [first, second] = edit.changes.as_slice() else {
             panic!("two targets per edit")

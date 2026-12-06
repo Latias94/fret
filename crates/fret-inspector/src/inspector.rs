@@ -2,6 +2,7 @@ mod structure;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use fret_canvas::CanvasGesture;
 use fret_core::{
     CoreEditProposal, EditMode, EditPhase, NodeId, OccupantId, SeatId, SurfaceOrigin,
     TransactionId, UiTree, input::ContextSlotValue, value::VectorChannel,
@@ -11,14 +12,14 @@ use fret_render::Color;
 use smol_str::SmolStr;
 
 use crate::{
-    Consensus, DocumentEdit, DocumentId, EditReceipt, EditValue, FieldDraft, FieldView,
-    FieldWidgetKind, FieldWidgetRegistry, GroupId, InspectorTargets, InspectorView, SchemaId,
-    SectionFolds, SectionView, TargetEdit, TargetId, TargetRef, TransactionSink, WriteRejection,
+    Consensus, DocumentEdit, DocumentEditSink, DocumentId, EditReceipt, EditValue, FieldDraft,
+    FieldView, FieldWidgetKind, FieldWidgetRegistry, GroupId, InspectorTargets, InspectorView,
+    SchemaId, SectionFolds, SectionView, TargetEdit, TargetId, TargetRef, WriteRejection,
     collections::{MapDrafts, payload_kind},
     color::{ColorEdit, ColorEditKind},
     transaction::rejection,
     view::{FieldSnapshot, Sample, component},
-    widgets::WidgetSnapshot,
+    widgets::widget_gesture_conflict,
 };
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -64,7 +65,7 @@ pub struct InspectorController {
     fields: HashMap<SmolStr, FieldSnapshot>,
     drafts: HashMap<(SmolStr, Option<VectorChannel>), DraftSession>,
     field_transactions: HashMap<(SmolStr, Option<VectorChannel>), TransactionId>,
-    widget_edits: HashMap<SmolStr, (WidgetSnapshot, FieldBaseline)>,
+    widget_edits: HashMap<SmolStr, (CanvasGesture, FieldBaseline)>,
     driven: HashSet<SmolStr>,
     map: MapDrafts,
     generation: u64,
@@ -318,7 +319,7 @@ impl InspectorController {
         path: &str,
         channel: Option<VectorChannel>,
         value: UiValue,
-        sink: &mut dyn TransactionSink,
+        sink: &mut DocumentEditSink<'_>,
     ) -> Result<EditReceipt, WriteRejection> {
         let key = (path.into(), channel);
         self.drafts
@@ -332,7 +333,7 @@ impl InspectorController {
         path: &str,
         catalog: &crate::asset::AssetCatalog,
         assignment: crate::asset::AssetAssignment,
-        sink: &mut dyn TransactionSink,
+        sink: &mut DocumentEditSink<'_>,
     ) -> Result<EditReceipt, WriteRejection> {
         let field = self.writable_field(path)?;
         let reference = catalog.resolve_assignment(&field.meta.kind, assignment)?;
@@ -344,7 +345,7 @@ impl InspectorController {
         &mut self,
         path: &str,
         picker: &crate::color::ColorPicker,
-        sink: &mut dyn TransactionSink,
+        sink: &mut DocumentEditSink<'_>,
     ) -> Result<EditReceipt, WriteRejection> {
         self.write_field(path, None, UiValue::Color(picker.linear()), sink)
     }
@@ -410,7 +411,7 @@ impl InspectorController {
         tree: &UiTree,
         mount: &MountedBlueprint,
         edit: ColorEdit,
-        sink: &mut dyn TransactionSink,
+        sink: &mut DocumentEditSink<'_>,
     ) -> Result<Option<EditReceipt>, WriteRejection> {
         if !self.color_target_is_current(target, tree, mount) {
             self.cancel_color_draft(target);
@@ -474,7 +475,7 @@ impl InspectorController {
         &mut self,
         path: &str,
         channel: Option<VectorChannel>,
-        sink: &mut dyn TransactionSink,
+        sink: &mut DocumentEditSink<'_>,
     ) -> Result<EditReceipt, WriteRejection> {
         let key = (path.into(), channel);
         let draft = self
@@ -509,7 +510,7 @@ impl InspectorController {
         (path, channel): (&str, Option<VectorChannel>),
         source: OccupantId,
         proposal: &CoreEditProposal,
-        sink: &mut dyn TransactionSink,
+        sink: &mut DocumentEditSink<'_>,
     ) -> Result<Option<EditReceipt>, WriteRejection> {
         let key = (path.into(), channel);
         let owner = EditOrigin {
@@ -685,45 +686,58 @@ impl InspectorController {
     pub(crate) fn begin_widget_edit(
         &mut self,
         path: &str,
-        begin: impl FnOnce() -> Option<WidgetSnapshot>,
-    ) -> bool {
+        begin: impl FnOnce() -> Option<CanvasGesture>,
+    ) -> Option<CanvasGesture> {
         if self.widget_edits.contains_key(path) {
-            return false;
+            return None;
         }
-        let Some(snapshot) = begin() else {
-            return false;
-        };
+        let gesture = begin()?;
         self.widget_edits
-            .insert(path.into(), (snapshot, self.field_baseline(path)));
-        true
+            .insert(path.into(), (gesture, self.field_baseline(path)));
+        Some(gesture)
     }
 
     pub(crate) fn prepare_widget_edit(
         &self,
         path: &str,
-        current: WidgetSnapshot,
+        gesture: CanvasGesture,
+        changed: bool,
         encode: impl FnOnce() -> UiValue,
     ) -> Result<Option<DocumentEdit>, WriteRejection> {
-        self.widget_edits
+        let (_, baseline) = self
+            .widget_edits
             .get(path)
-            .filter(|(before, _)| before != &current)
-            .map(|(_, baseline)| {
-                self.field_edit(path, None, baseline, &EditMode::Absolute(encode()), false)
-            })
+            .filter(|(began, _)| *began == gesture)
+            .ok_or_else(widget_gesture_conflict)?;
+        changed
+            .then(|| self.field_edit(path, None, baseline, &EditMode::Absolute(encode()), false))
             .transpose()
     }
 
-    pub(crate) fn finish_widget_edit(&mut self, path: &str, receipt: Option<&EditReceipt>) -> bool {
+    pub(crate) fn finish_widget_edit(
+        &mut self,
+        path: &str,
+        gesture: CanvasGesture,
+        receipt: Option<&EditReceipt>,
+    ) -> bool {
+        if self
+            .widget_edits
+            .get(path)
+            .is_none_or(|(began, _)| *began != gesture)
+        {
+            return false;
+        }
+        self.widget_edits.remove(path);
         if let Some(receipt) = receipt {
             self.observe_field_edit(path, receipt);
         }
-        self.widget_edits.remove(path).is_some()
+        true
     }
 
     pub fn revert_override(
         &self,
         path: &str,
-        sink: &mut dyn TransactionSink,
+        sink: &mut DocumentEditSink<'_>,
     ) -> Result<EditReceipt, WriteRejection> {
         let field = self.writable_field(path)?;
         let changes = field
@@ -746,7 +760,7 @@ impl InspectorController {
     pub fn toggle_keyframe(
         &self,
         path: &str,
-        sink: &mut dyn TransactionSink,
+        sink: &mut DocumentEditSink<'_>,
     ) -> Result<EditReceipt, WriteRejection> {
         let field = self.writable_field(path)?;
         let remove = field

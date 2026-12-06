@@ -715,6 +715,7 @@ mod tests {
             let (mut editor, mut scene, _, _) = HeadlessEditor::new()?;
             let stage = labelled(&scene, "Stage")?;
             let stage_key = STAGE.0.to_string();
+            let row_key = fret_grid::RowKey::from(stage_key.as_str());
             click(&mut editor, SCENE, &mut scene, stage)?;
             let selected = |editor: &HeadlessEditor| {
                 editor
@@ -723,7 +724,7 @@ mod tests {
                     .assets
                     .grid
                     .selected()
-                    .contains(stage_key.as_str())
+                    .contains(&row_key)
             };
             assert!(selected(&editor));
             assert_eq!(
@@ -876,7 +877,7 @@ mod tests {
             )?;
             let grid = &editor.app.workspace.assets.grid;
             assert_eq!(grid.selected().iter().count(), 2);
-            assert!(grid.selected().contains(stage_key.as_str()));
+            assert!(grid.selected().contains(&stage_key.as_str().into()));
             assert!(
                 scene
                     .tree
@@ -893,7 +894,7 @@ mod tests {
             )?;
             let grid = &editor.app.workspace.assets.grid;
             assert_eq!(grid.selected().iter().count(), 1);
-            assert!(grid.selected().contains(stage_key.as_str()));
+            assert!(grid.selected().contains(&stage_key.as_str().into()));
             assert!(
                 !scene
                     .tree

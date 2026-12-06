@@ -174,7 +174,7 @@ fn tag_delta_reconfigures_in_place_and_reclaims_slots_when_retagged() {
         } = change
         {
             tree.node_mut(node)
-                .and_then(|mut node| node.set_text(format!("Asset {key}")))
+                .and_then(|mut node| node.set_text(format!("Asset {}", key.as_str().unwrap())))
                 .unwrap();
         }
     })
@@ -227,7 +227,7 @@ fn tag_delta_reconfigures_in_place_and_reclaims_slots_when_retagged() {
     grid.sync_nodes(&mut tree, id, &[], |_, _| {}).unwrap();
     assert_eq!(grid.node(&GridSlot::Item("0".into())), Some(slot));
     assert_eq!(tree.kind(slot), Some(&NodeKind::Text("Asset 0".into())));
-    assert!(grid.selected().contains("0"));
+    assert!(grid.selected().contains(&"0".into()));
 
     let label = store.path("asset_label");
     let _ = store.set(label, UiValue::Str("Bound asset".into()));
@@ -364,7 +364,7 @@ template Inventory {
     let grid = runtime.get(id).unwrap();
     assert_eq!(grid.content_size(), [42.0, 18.0]);
     assert_eq!(grid.options(), updated_options);
-    assert_eq!(grid.item_at(stored).unwrap().key, "10");
+    assert_eq!(grid.item_at(stored).unwrap().key, "10".into());
 
     let _ = store.set(columns, authored_columns);
     mounted.flush(&mut tree, &mut store).unwrap();

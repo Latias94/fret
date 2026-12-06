@@ -24,8 +24,11 @@ origin, pen identity and optional stylus dynamics (`pressure`, `tilt`, `twist`,
 its confirm and cancel keys, including when the host delivers a commit before the key
 event.
 
-`LayerStack` tracks logical ancestry across overlay kinds and honors `OverlayHostScope`
-containment on world-space panels so 3D diegetic popups stay inside their local surface.
+`ScopeTree` derives each overlay's logical opener and owns its opening generation and
+its focus, modal, dismissal, and command ancestry. Ordinary nodes fall back to retained
+ancestry. `LayerStack` owns paint z-order and placement geometry, including panel-local
+containment for world-space popups. Placement, clip, and paint-order updates preserve
+the logical opening.
 Game and modal overlays project hostless `InputRoutePolicy` intents back to the host
 for scene camera or wheel passthrough rather than coupling to engine input internals.
 Opening generations scope dismissal and deferred input to a single presentation. Descendant hover and
@@ -52,6 +55,27 @@ its realized slot.
 Deferred host drops carry a destination receipt checked against the receiving tree.
 The host drains sensory `UiCue`s separately from application `UiAction`s. Routing and
 lifecycle guarantees live in the [core contracts](../contracts.md).
+
+### Credential lifetimes
+
+Validate each credential against its issuer and its own invalidation conditions.
+A retained `NodeId` can represent several occupants and openings over its lifetime.
+
+| Credential | Issuer and `TreeId` | Invalidated by |
+| --- | --- | --- |
+| `OccupantId` | Core `UiTree`, `(TreeId, NodeId, OccupantEpoch)` | Node removal or explicit occupant retirement, such as a pooled slot binding to a different key. Moves and style changes preserve a live occupant. |
+| `ScopeId` | Core `ScopeTree` in the owning `UiTree` | Scope unregister or occupant replacement. |
+| Layer opening generation | Core `ScopeTree` issues the opening in its `UiTree`. | Close, exit, a different opening, or loss of the registered surface or required opener. Reopening issues a fresh generation on the same occupant. |
+| `DismissAttempt` | Core issues a serial on the presenting `UiTree` and records the request on the open layer for that surface and seat. | Resolution, layer retirement, or replacement of the pending request. Resolve it through the issuing tree. |
+| `PopupHopCredential` | Core for an in-tree opening, native host for a window presentation. A native hop carries the child's `TreeId` and the opener's `OccupantId` in the parent tree. | A different opening, an unavailable presentation, or a stale or unauthorized opener. Validate every hop through its parent surface and modal branch, even if the leaf window still presents. |
+| `PointerSequenceKey`, `GestureId`, `OwnerStamp` | Input adapter issues the device/pointer/button/sequence key. The receiving tree's `GestureArena` issues the gesture and candidate registration. A transfer retains the source `OccupantId`. | Release or cancel ends the physical sequence. Retiring the registration or its occupant revokes that candidate without revoking other devices' sequences. |
+| `CommandContext` | Core command registry captures the routing tree's `TreeId`, seat, occupants, scope stamps, and opening stamps. | Seat or route retirement, changed scope lineage or slot authority, or a closed or replaced opening. |
+| Edit proposal and receipt key | Core and the mounted controller, scoped by `SurfaceOrigin.tree` and the origin, target, and surface occupants. | Terminal settlement or cancellation, occupant or port replacement, or loss of the pinned writer. An older receipt must not replace a newer observed value. |
+| `DocRevision` and IME session epoch | Core text editor issues both. Deferred input must also identify the editor's `OccupantId` in its tree. | A document edit invalidates offsets from the previous revision. An IME interruption or session retirement can invalidate composition ownership without removing the editor. |
+| Secret `SubmitGrant` and `SubmitReceipt` | Host grants a recipient through the mounted data runtime, which binds the grant to the route occupant's `TreeId` and store. | Permit revocation or loss of the route/editor. A receipt also expires when the draft, path revision, or privacy generation changes and is usable only once by its recipient. |
+| Virtual row write scope and `SlotToken` | The adapter supplies a source generation. The mounted pool issues its slot token in the pool's `TreeId`. | Provider replacement invalidates source generation. Recycling, parking, or releasing the pool revokes its slot token. Deferred row writes check both domains and the pinned binding. |
+| Semantic ID | Core supplies IDs in its tree. The accessibility projection issues its exposed IDs in the presenting tree or stitched window scope. | Removal or rebind ends a physical semantic identity. A logical projection can keep an exposed ID across physical slots while the same logical item remains continuously exposed. |
+| `DropDestination` and `DropReceipt` | Core captures the receiving tree in `SurfaceOrigin.tree`, stamps the destination identity, and attaches a registration lease to the receipt. | Target retirement revokes the destination. Registration replacement also revokes the receipt. An empty Grid uses a dedicated destination and registration generation to preserve neighboring occupants and their semantic IDs. |
 
 ## Consequences & Trade-offs
 
