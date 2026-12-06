@@ -6,7 +6,7 @@ use super::{
 };
 use crate::EventKind;
 use crate::{
-    NodeId, UiTree,
+    FrameDiagnosticRecord, InputRoutePolicy, NodeId, OccupantId, RoutingVerdict, UiTree,
     behaviors::{DismissReason, Interaction, LayerKind},
     semantics::SemanticsRole,
     tree::accessors,
@@ -18,8 +18,7 @@ const IME_CONFIRM_HANDOFF: Duration = Duration::from_millis(120);
 #[derive(Debug)]
 struct EndingComposition {
     session: (NodeId, SeatId),
-    editor: NodeId,
-    identity: u64,
+    editor: OccupantId,
     focus_revision: u64,
     deadline: f64,
     allow_escape: bool,
@@ -48,7 +47,7 @@ impl ImeOwnership {
 
     pub(super) fn remove_node(&mut self, node: NodeId) {
         self.forget_surface(node);
-        self.ending.retain(|ending| ending.editor != node);
+        self.ending.retain(|ending| ending.editor.node != node);
     }
 
     fn held_key(&self, root: NodeId, seat: SeatId, stroke: &KeyStroke) -> Option<usize> {
@@ -86,8 +85,8 @@ impl UiTree {
         }
         self.input.ime.ending.iter().find(|ending| {
             ending.session == (root, seat)
-                && ending.editor == editor
-                && ending.identity == self.semantics_id(editor)
+                && ending.editor.node == editor
+                && ending.editor.is_live_in(self)
                 && ending.focus_revision == self.focus_revision_for_seat(seat)
                 && self.input_time() < ending.deadline
         })
@@ -131,10 +130,10 @@ impl UiTree {
                 InputEvent::ImePreedit { text, .. } => text.is_empty() && composing,
                 _ => false,
             })
+            .and_then(|editor| self.occupant_id(editor))
             .map(|editor| EndingComposition {
                 session,
                 editor,
-                identity: self.semantics_id(editor),
                 focus_revision: self.focus_revision_for_seat(seat),
                 deadline: self.input_time() + IME_CONFIRM_HANDOFF.as_secs_f64(),
                 allow_escape: composing
@@ -197,13 +196,6 @@ impl UiTree {
         })
     }
 
-    pub(super) fn global_shortcuts_allowed(&self, root: NodeId, target: Option<NodeId>) -> bool {
-        !self.interactive_layers(root).any(|layer| {
-            self.layer_matches_mount(layer, target)
-                && (layer.block_shortcuts || layer.kind == LayerKind::Modal)
-        })
-    }
-
     fn shortcut_editor(&self, root: NodeId, seat: SeatId) -> Option<NodeId> {
         self.focused_for_seat(seat).filter(|&id| {
             seat == SeatId::PRIMARY
@@ -233,7 +225,7 @@ impl UiTree {
 
     accessors! {
         /// Reports whether the surface needs first refusal on keyboard input.
-        pub fn wants_keyboard(&self, root: NodeId) -> bool = self.pending_key_chord().is_some_and(|pending| pending.surface == root)
+        pub fn wants_keyboard(&self, root: NodeId) -> bool = self.pending_key_chords().any(|pending| pending.surface == root)
             || [self.layer_input_scope_for(root, self.focused()),
             self.focused().filter(|&id| self.is_text_editing(id) || self.interactive_viewport(id)
                 || self.is_text_input(id) && self.selection_edit(id).is_some()
@@ -277,8 +269,48 @@ impl UiTree {
         path: &mut InputPath,
         hit_filter: Option<&HitFilter<'_>>,
     ) -> InputResponse {
+        let seat = event.seat();
+        self.register_surface_scope(root);
+        let (verdict, response) = self.route_keyboard::<TRACE>(root, event, path, hit_filter);
+        self.input.keymap.last_routing_verdict = Some((root, seat, verdict));
+        if self.diagnostic_sink().is_some() {
+            self.record_diagnostic(FrameDiagnosticRecord::RoutingVerdict {
+                surface_root: root,
+                seat,
+                verdict,
+            });
+        }
+        response
+    }
+
+    /// The outcome of the most recently routed keyboard event.
+    pub fn last_routing_verdict(&self) -> Option<RoutingVerdict> {
+        self.input
+            .keymap
+            .last_routing_verdict
+            .map(|(_, _, verdict)| verdict)
+    }
+
+    /// The most recent keyboard outcome if it belongs to this surface and seat.
+    pub fn last_routing_verdict_for(
+        &self,
+        surface: NodeId,
+        seat: SeatId,
+    ) -> Option<RoutingVerdict> {
+        let (root, owner, verdict) = self.input.keymap.last_routing_verdict?;
+        ((root, owner) == (surface, seat)).then_some(verdict)
+    }
+
+    fn route_keyboard<const TRACE: bool>(
+        &mut self,
+        root: NodeId,
+        event: InputEvent,
+        path: &mut InputPath,
+        hit_filter: Option<&HitFilter<'_>>,
+    ) -> (RoutingVerdict, InputResponse) {
         use InputEvent::*;
         use KeyCode::{Arrow, Enter, Escape, Modifier, Space, Tab};
+        use RoutingVerdict::*;
         let seat = event.seat();
         let primary = seat == SeatId::PRIMARY;
         let available = self.is_available(root);
@@ -286,11 +318,25 @@ impl UiTree {
         if TRACE {
             self.trace_hit_path(root, self.focused_for_seat(seat));
         }
-        if matches!(event, KeyDown { .. } | KeyUp { .. }) && !(available && window_focused) {
+        if matches!(
+            event,
+            KeyDown { .. } | KeyUp { .. } | Confirm { .. } | Navigate { .. }
+        ) && !(available && window_focused)
+        {
             if TRACE {
                 self.trace_decision(RoutingReason::WindowInactive, Some(root), None);
             }
-            return InputResponse::default();
+            let mut released = false;
+            if let KeyUp { stroke } = &event {
+                released = self.release_control_space(root, stroke).is_some();
+                released |= self.owns_dismiss_key(root, &event);
+                if let Some(index) = self.input.ime.held_key(root, seat, stroke) {
+                    self.input.ime.held.swap_remove(index);
+                    released = true;
+                }
+            }
+            self.cancel_key_chord_for_mount(root, seat, None);
+            return (CleanupOnly, InputResponse::routed(None, released));
         }
         if let KeyDown { stroke, .. } | KeyUp { stroke } = &event {
             self.set_input_modifiers(stroke.modifiers);
@@ -307,10 +353,10 @@ impl UiTree {
             if TRACE {
                 self.trace_decision(RoutingReason::ImePreedit, response.target, response.target);
             }
-            return response;
+            return (Ime, response);
         }
         if self.owns_dismiss_key(root, &event) {
-            return InputResponse::routed(None, true);
+            return (CleanupOnly, InputResponse::routed(None, true));
         }
         let device = match &event {
             Navigate { device, .. } | Confirm { device, .. } | Cancel { device, .. } => {
@@ -361,9 +407,26 @@ impl UiTree {
                 self.trace_decision(RoutingReason::Capture, Some(intercepted), Some(intercepted));
             }
             if matches!(event, KeyDown { .. }) {
-                self.cancel_key_chord(root);
+                self.cancel_key_chord_for_mount(root, seat, None);
             }
-            return InputResponse::routed(Some(intercepted), true);
+            return (Capture, InputResponse::routed(Some(intercepted), true));
+        }
+        let route_policy = self.input_route_policy(root, target.or(scope).unwrap_or(root));
+        if route_policy == InputRoutePolicy::EngineOnly
+            && scope.is_none()
+            && matches!(
+                event,
+                KeyDown { .. } | KeyUp { .. } | Navigate { .. } | Confirm { .. } | Cancel { .. }
+            )
+            && available
+            && window_focused
+        {
+            self.cancel_key_chord_for_mount(root, seat, None);
+            return if released_space.is_some() {
+                (CleanupOnly, InputResponse::routed(target, true))
+            } else {
+                (PassToEngine, InputResponse::default())
+            };
         }
         let cancel = matches!(event, Cancel { .. })
             || matches!(&event,
@@ -377,6 +440,10 @@ impl UiTree {
                         .any(|&id| tree.emit_cue(id, CueTrigger::Confirm, source, seat, point))
             })
         };
+        let ime_input = matches!(event, ImePreedit { .. })
+            || matches!(event, TextCommit(_))
+                && editing.is_some_and(|id| self.text_commit_is_ime(id));
+        let cleanup = matches!(event, WindowFocus(_)) || released_space == Some(None);
         let mut accepts_text = false;
         let consumed = match event {
             WindowFocus(false) => {
@@ -395,7 +462,7 @@ impl UiTree {
             } if window_focused || text.is_empty() && composing => editing.is_some_and(|id| {
                 let changed = self.preedit_text(root, id, &text, selection_utf16);
                 if changed {
-                    self.cancel_key_chord(root);
+                    self.cancel_key_chord_for_mount(root, seat, None);
                 }
                 changed
             }),
@@ -403,7 +470,7 @@ impl UiTree {
                 let accepted = editing
                     .is_some_and(|id| self.commit_text(root, id, &text, ChangeSource::Keyboard));
                 if accepted {
-                    self.cancel_key_chord(root);
+                    self.cancel_key_chord_for_mount(root, seat, None);
                 }
                 accepted
             }
@@ -442,20 +509,24 @@ impl UiTree {
                     .or(scope)
                     .and_then(|node| self.mount_scope(node))
                     .filter(|_| self.active_modal(root).is_none());
-                let interrupted = primary
-                    && ((self.drag_surface() == Some(root)
-                        && self.drag_session().is_some_and(|drag| {
-                            mount.is_none_or(|mount| self.mount_scope(drag.source()) == Some(mount))
-                        })
-                        && self.cancel_drag())
-                        || available && self.cancel_key_chord_for_mount(root, mount)
-                        || if let Some(mount) = mount {
-                            self.cancel_mount_pointers(root, mount)
-                        } else {
-                            self.clear_pointers(root, true)
-                        }
-                        || !editor_overlay
-                            && editing.is_some_and(|id| self.cancel_text_draft(id, source)));
+                let chord_cancelled =
+                    available && self.cancel_key_chord_for_mount(root, seat, mount);
+                let interrupted = chord_cancelled
+                    || primary
+                        && ((self.drag_surface() == Some(root)
+                            && self.drag_session().is_some_and(|drag| {
+                                mount.is_none_or(|mount| {
+                                    self.mount_scope(drag.source()) == Some(mount)
+                                })
+                            })
+                            && self.cancel_drag())
+                            || if let Some(mount) = mount {
+                                self.cancel_mount_pointers(root, mount)
+                            } else {
+                                self.clear_pointers(root, true)
+                            }
+                            || !editor_overlay
+                                && editing.is_some_and(|id| self.cancel_text_draft(id, source)));
                 let dismiss = dismiss.filter(|_| !interrupted);
                 if !interrupted {
                     let closes_menu = dismiss.is_some_and(|layer| layer.kind == LayerKind::Menu);
@@ -465,7 +536,7 @@ impl UiTree {
                     let tooltip_closed =
                         primary && self.dismiss_visible_tooltip(root, target.or(scope));
                     if protected_child || tooltip_closed && !closes_menu {
-                        return InputResponse::routed(target, true);
+                        return (ControlDefault, InputResponse::routed(target, true));
                     }
                 }
                 if let Some(layer) = dismiss.filter(|layer| layer.needs_dismiss_receipt()) {
@@ -476,7 +547,7 @@ impl UiTree {
                             self.input.dismiss_keys.push(key);
                         }
                     }
-                    return InputResponse::routed(target, consumed);
+                    return (ControlDefault, InputResponse::routed(target, consumed));
                 }
                 let disengaged = self.gamepad_engaged_for_seat(seat);
                 self.set_gamepad_engaged_for_seat(seat, false);
@@ -524,7 +595,7 @@ impl UiTree {
                 if let Some(id) = selectable
                     && let Some(response) = self.clipboard_key(root, id, &stroke, repeat)
                 {
-                    return response;
+                    return (ControlDefault, response);
                 }
                 let owns_text_key = selectable.filter(|&id| {
                     editing.is_some()
@@ -532,8 +603,8 @@ impl UiTree {
                         || stroke.primary_letter_for(self.shortcut_platform(), b'a')
                 });
                 if editing.is_some() && self.claim_control_key(path, &stroke, true, true) {
-                    self.reset_key_chord();
-                    return InputResponse::routed(target, true);
+                    self.cancel_key_chord_for_mount(root, seat, None);
+                    return (ControlDefault, InputResponse::routed(target, true));
                 }
                 // A combobox's single-line search hands vertical arrows to its results.
                 if let Arrow(direction @ (NavDirection::Up | NavDirection::Down)) = stroke.key
@@ -555,17 +626,20 @@ impl UiTree {
                     && self.focus_list_option(root, seat, popup, from, direction)
                 {
                     self.input.navigation = Some(direction);
-                    self.reset_key_chord();
-                    return InputResponse::routed(self.focused_for_seat(seat), true);
+                    self.cancel_key_chord_for_mount(root, seat, None);
+                    return (
+                        ControlDefault,
+                        InputResponse::routed(self.focused_for_seat(seat), true),
+                    );
                 }
                 if editing.is_some_and(|id| self.edit_history_key(root, id, &stroke)) {
-                    self.reset_key_chord();
-                    return InputResponse::routed(target, true);
+                    self.cancel_key_chord_for_mount(root, seat, None);
+                    return (ControlDefault, InputResponse::routed(target, true));
                 }
                 if owns_text_key.is_some_and(|id| self.edit_text_key(root, id, &stroke)) {
-                    self.reset_key_chord();
+                    self.cancel_key_chord_for_mount(root, seat, None);
                     self.bubble(path, &EventKind::KeyDown, source);
-                    return InputResponse::routed(target, true);
+                    return (ControlDefault, InputResponse::routed(target, true));
                 }
                 if stroke.opens_context_menu()
                     && path.iter().any(|&id| {
@@ -583,24 +657,25 @@ impl UiTree {
                                     }))
                     })
                 {
-                    self.reset_key_chord();
-                    return InputResponse::routed(target, true);
+                    self.cancel_key_chord_for_mount(root, seat, None);
+                    return (ControlDefault, InputResponse::routed(target, true));
                 }
-                self.input.keymap_claimed = path.first().copied().is_some_and(|source| {
+                if let Some(verdict) = path.first().copied().and_then(|source| {
                     self.dispatch_keymap(root, target, source, &stroke, repeat, hit_filter)
-                });
-                if self.input.keymap_claimed
-                    || editing.is_none()
-                        && (target.is_some() && self.claim_control_key(path, &stroke, true, false)
-                            || stroke.modifiers.shift
-                                && matches!(stroke.key, Arrow(_) | KeyCode::Home | KeyCode::End)
-                                && owns_text_key.is_none()
-                                && selectable
-                                    .is_some_and(|id| self.edit_text_key(root, id, &stroke))
-                            || matches!(
-                                stroke.key,
-                                KeyCode::Home | KeyCode::End | KeyCode::PageUp | KeyCode::PageDown
-                            ) && self.scroll_key(path, &stroke))
+                }) {
+                    self.input.keymap_claimed = true;
+                    return (verdict, InputResponse::routed(target, true));
+                }
+                if editing.is_none()
+                    && (target.is_some() && self.claim_control_key(path, &stroke, true, false)
+                        || stroke.modifiers.shift
+                            && matches!(stroke.key, Arrow(_) | KeyCode::Home | KeyCode::End)
+                            && owns_text_key.is_none()
+                            && selectable.is_some_and(|id| self.edit_text_key(root, id, &stroke))
+                        || matches!(
+                            stroke.key,
+                            KeyCode::Home | KeyCode::End | KeyCode::PageUp | KeyCode::PageDown
+                        ) && self.scroll_key(path, &stroke))
                 {
                     true
                 } else {
@@ -619,7 +694,7 @@ impl UiTree {
                                 self.input.control_key = Some(menu.root);
                                 true
                             } else {
-                                self.tab_focus(root, stroke.modifiers.shift)
+                                self.tab_focus_for_seat(root, seat, stroke.modifiers.shift)
                             }
                         }
                         (Arrow(_), true, None)
@@ -672,14 +747,30 @@ impl UiTree {
             ),
             _ => false,
         };
-        InputResponse {
-            consumed: consumed || scope.is_some(),
-            accepts_text,
-            target: self
-                .focused_for_seat(seat)
-                .filter(|&id| self.can_interact_for_seat(root, seat, id, Interaction::Focus)),
-            ..Default::default()
-        }
+        let consumed = consumed || scope.is_some();
+        let verdict = if cleanup || !(available && window_focused) {
+            CleanupOnly
+        } else if ime_input {
+            if editing.is_some() { Ime } else { CleanupOnly }
+        } else if consumed {
+            ControlDefault
+        } else if route_policy == InputRoutePolicy::UiOnly {
+            CleanupOnly
+        } else {
+            PassToEngine
+        };
+        (
+            verdict,
+            InputResponse {
+                consumed: consumed
+                    || route_policy == InputRoutePolicy::UiOnly && available && window_focused,
+                accepts_text,
+                target: self
+                    .focused_for_seat(seat)
+                    .filter(|&id| self.can_interact_for_seat(root, seat, id, Interaction::Focus)),
+                ..Default::default()
+            },
+        )
     }
     pub(super) fn navigate_input(
         &mut self,
@@ -708,5 +799,204 @@ impl UiTree {
             let _ = self.emit_cue(id, CueTrigger::Boundary, source, seat, self.center(id));
         }
         navigated
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    use super::*;
+    use crate::{
+        ActionId, CommandAvailability, CommandDescriptor, FocusMode, FrameDiagnosticSink,
+        FrameStage, KeyBinding, KeyChord, NodeKind, NodeStyle, ShortcutPlatform, TreeId,
+        input::{CaptureRule, ControlKeys},
+    };
+
+    #[derive(Default)]
+    struct VerdictLog(Mutex<Vec<FrameDiagnosticRecord>>);
+
+    impl FrameDiagnosticSink for VerdictLog {
+        fn on_stage_boundary(
+            &self,
+            _: TreeId,
+            _: u64,
+            _: FrameStage,
+            records: &[FrameDiagnosticRecord],
+        ) {
+            self.0.lock().unwrap().extend_from_slice(records);
+        }
+    }
+
+    fn key_down(stroke: KeyStroke) -> InputEvent {
+        InputEvent::KeyDown {
+            stroke,
+            repeat: false,
+        }
+    }
+
+    #[test]
+    fn each_keyboard_event_publishes_one_verdict_from_its_winning_owner() {
+        use RoutingVerdict::*;
+
+        let mut tree = UiTree::new();
+        let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let style = || NodeStyle::default().with(|style| style.focus_mode = FocusMode::All);
+        let target = tree.spawn_child(root, NodeKind::Box, style()).unwrap();
+        let editor = tree
+            .spawn_child(root, NodeKind::Text("text".into()), style())
+            .unwrap();
+        assert!(tree.set_focus_in(root, target));
+        let log = Arc::new(VerdictLog::default());
+        tree.set_diagnostic_sink(Some(log.clone()));
+        let send = |tree: &mut UiTree, event: InputEvent, verdict| {
+            let response = tree.dispatch(root, event, Default::default());
+            assert_eq!(tree.last_routing_verdict(), Some(verdict));
+            assert_eq!(
+                tree.last_routing_verdict_for(root, SeatId::PRIMARY),
+                Some(verdict)
+            );
+            assert_eq!(tree.last_routing_verdict_for(root, SeatId(1)), None);
+            tree.flush_diagnostics(1, FrameStage::InputArbitration);
+            assert_eq!(
+                std::mem::take(&mut *log.0.lock().unwrap()),
+                [FrameDiagnosticRecord::RoutingVerdict {
+                    surface_root: root,
+                    seat: SeatId::PRIMARY,
+                    verdict
+                }]
+            );
+            response
+        };
+
+        let f2 = KeyStroke::logical(KeyCode::Function(2), Default::default());
+        assert!(!send(&mut tree, key_down(f2.clone()), PassToEngine).consumed);
+        tree.set_control_keys(target, ControlKeys::F2);
+        assert!(send(&mut tree, key_down(f2.clone()), ControlDefault).consumed);
+        assert_eq!(tree.input_control_key(), Some(target));
+        tree.set_capture_rules(
+            root,
+            &[CaptureRule {
+                events: CaptureIntercept::KEY,
+                action: None,
+                stop: true,
+            }],
+        );
+        assert_eq!(send(&mut tree, key_down(f2), Capture).target, Some(root));
+        tree.set_capture_rules(root, &[]);
+
+        let platform = ShortcutPlatform::Control;
+        tree.set_shortcut_platform(platform);
+        let close =
+            KeyStroke::logical(KeyCode::Character("w".into()), platform.primary_modifiers());
+        let command = ActionId(1);
+        tree.commands_mut()
+            .register(CommandDescriptor::new(command, "Test command"));
+        let live = Arc::new(AtomicBool::new(true));
+        let authorized = Arc::clone(&live);
+        tree.commands_mut().set_context_validator(move |_, _| {
+            authorized
+                .load(Ordering::Relaxed)
+                .then_some(())
+                .ok_or_else(|| "retired".into())
+        });
+        let chord = KeyChord::new([close.clone().into(), close.clone().into()]).unwrap();
+        tree.keymap_mut().bind(KeyBinding::new(chord, command));
+        assert!(send(&mut tree, key_down(close.clone()), ChordPrefix).consumed);
+        assert!(tree.input_keymap_claimed());
+        assert_eq!(tree.input_control_key(), None);
+        assert!(tree.pending_actions().is_empty());
+
+        live.store(false, Ordering::Relaxed);
+        assert!(send(&mut tree, key_down(close.clone()), Command).consumed);
+        assert!(tree.input_keymap_claimed());
+        assert!(tree.pending_key_chord().is_none());
+        assert!(tree.pending_actions().is_empty());
+        live.store(true, Ordering::Relaxed);
+
+        tree.keymap_mut().clear();
+        tree.commands_mut().register(
+            CommandDescriptor::new(command, "Disabled command").with_enablement(|_, _, _| false),
+        );
+        tree.keymap_mut()
+            .bind(KeyBinding::new(KeyChord::single(close.clone()), command));
+        assert!(send(&mut tree, key_down(close.clone()), Command).consumed);
+        assert!(tree.input_keymap_claimed());
+        assert_eq!(tree.input_control_key(), None);
+        assert!(matches!(
+            tree.input.shortcut_availability,
+            Some(CommandAvailability::Disabled { .. })
+        ));
+        assert!(tree.pending_actions().is_empty());
+
+        assert!(tree.set_focus_in(root, editor));
+        tree.set_text_editing(editor, true);
+        let preedit = InputEvent::ImePreedit {
+            text: "あ".into(),
+            selection_utf16: None,
+        };
+        assert!(send(&mut tree, preedit, Ime).consumed);
+        let enter = KeyStroke::logical(KeyCode::Enter, Default::default());
+        assert!(send(&mut tree, key_down(enter), Ime).ime_owned);
+        send(&mut tree, InputEvent::WindowFocus(false), CleanupOnly);
+        assert!(!send(&mut tree, key_down(close), CleanupOnly).consumed);
+    }
+
+    #[test]
+    fn active_stack_policy_controls_keyboard_handoff() {
+        let mut tree = UiTree::new();
+        let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let stack = tree
+            .spawn_child(root, NodeKind::Box, NodeStyle::default())
+            .unwrap();
+        let target = tree
+            .spawn_child(
+                stack,
+                NodeKind::Box,
+                NodeStyle::default().with(|style| style.focus_mode = FocusMode::All),
+            )
+            .unwrap();
+        tree.set_control_keys(target, ControlKeys::F2);
+        assert!(tree.set_focus_in(root, target));
+        for (policy, key, expected, consumed) in [
+            (
+                InputRoutePolicy::UiOnly,
+                3,
+                RoutingVerdict::CleanupOnly,
+                true,
+            ),
+            (
+                InputRoutePolicy::UiThenEngine,
+                3,
+                RoutingVerdict::PassToEngine,
+                false,
+            ),
+            (
+                InputRoutePolicy::UiThenEngine,
+                2,
+                RoutingVerdict::ControlDefault,
+                true,
+            ),
+            (
+                InputRoutePolicy::EngineOnly,
+                2,
+                RoutingVerdict::PassToEngine,
+                false,
+            ),
+        ] {
+            tree.set_active_stack_scope(stack, Some(policy)).unwrap();
+            let event = key_down(KeyStroke::logical(
+                KeyCode::Function(key),
+                Default::default(),
+            ));
+            assert_eq!(
+                tree.dispatch(root, event, Default::default()).consumed,
+                consumed
+            );
+            assert_eq!(tree.last_routing_verdict(), Some(expected));
+        }
     }
 }

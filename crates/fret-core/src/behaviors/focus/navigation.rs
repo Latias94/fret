@@ -237,10 +237,9 @@ impl UiTree {
         let mut next = None;
         let mut contained = trap.is_some();
         for group in self.ancestors(from) {
-            let rules = self.focus.rules.get(&group);
-            let edge = rules.is_some_and(|rules| rules.nav_trap.intersects(axis));
+            let edge = self.focus_scope_policy(group).dir_nav.intersects(axis);
             let boundary = group == scope;
-            let preferred = rules.is_some_and(|rules| rules.scope.is_some())
+            let preferred = self.focus_scope(group).is_some()
                 || (group != from && self.styles.flags[group].scrolls());
             if boundary || edge || preferred {
                 next = self.nearest_focus(

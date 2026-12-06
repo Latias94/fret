@@ -3,7 +3,7 @@ use std::sync::{Arc, Weak};
 use fret_render::{ClipBox, Homography2d, Rect};
 
 use super::{Layer, LayerKind, PlacementTarget, authored_within};
-use crate::{NodeId, SeatId, TreeError, TreeId, UiTree, UiValue, spatial::TransformSpace};
+use crate::{NodeId, OccupantId, SeatId, TreeError, UiTree, UiValue, spatial::TransformSpace};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PortalClip {
@@ -17,45 +17,31 @@ pub enum PortalModal {
     Surface,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct NodeStamp(NodeId, u64);
-
-impl NodeStamp {
-    fn capture(tree: &UiTree, node: NodeId) -> Option<Self> {
-        tree.kind(node)?;
-        Some(Self(node, tree.semantics_id(node)))
-    }
-
-    fn is_live(self, tree: &UiTree) -> bool {
-        Self::capture(tree, self.0) == Some(self) && tree.is_available(self.0)
-    }
-}
-
 /// A generation-stamped destination on one presenting surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PortalHost {
-    tree: TreeId,
-    surface: NodeStamp,
-    panel: NodeStamp,
+    surface: OccupantId,
+    panel: OccupantId,
     clip: PortalClip,
     modal: PortalModal,
 }
 
 impl PortalHost {
     pub fn panel(self) -> NodeId {
-        self.panel.0
+        self.panel.node
     }
 
     pub fn is_live(self, tree: &UiTree) -> bool {
-        self.tree == tree.id()
-            && self.surface.is_live(tree)
-            && self.panel.is_live(tree)
-            && tree.anchor_presents_on(self.surface.0, self.panel())
+        self.surface.is_live_in(tree)
+            && self.panel.is_live_in(tree)
+            && tree.is_available(self.surface.node)
+            && tree.is_available(self.panel.node)
+            && tree.anchor_presents_on(self.surface.node, self.panel())
             && tree.interaction_mount_live(self.panel())
     }
 
     fn admits(self, tree: &UiTree, node: NodeId) -> bool {
-        tree.anchor_presents_on(self.surface.0, node)
+        tree.anchor_presents_on(self.surface.node, node)
             && tree.same_interaction_mount(self.panel(), node)
             && tree.command_scope_owner(self.panel()) == tree.command_scope_owner(node)
             && tree.interaction_mount_live(node)
@@ -65,7 +51,7 @@ impl PortalHost {
 #[derive(Debug)]
 struct DomainHitSnapshot {
     host: PortalHost,
-    canvas: NodeStamp,
+    canvas: OccupantId,
     key: UiValue,
     generation: u64,
     canvas_to_panel: Homography2d,
@@ -110,24 +96,24 @@ impl DomainHit {
 impl DomainHitSnapshot {
     fn is_live(&self, tree: &UiTree) -> bool {
         self.host.is_live(tree)
-            && self.canvas.is_live(tree)
-            && self.host.admits(tree, self.canvas.0)
-            && authored_within(tree, self.canvas.0, self.host.panel())
-            && tree.canvas_to_panel(self.host, self.canvas.0) == Some(self.canvas_to_panel)
+            && self.canvas.is_live_in(tree)
+            && tree.is_available(self.canvas.node)
+            && self.host.admits(tree, self.canvas.node)
+            && authored_within(tree, self.canvas.node, self.host.panel())
+            && tree.canvas_to_panel(self.host, self.canvas.node) == Some(self.canvas_to_panel)
     }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Presentation {
     host: PortalHost,
-    opener: Option<NodeStamp>,
     hit: Option<DomainHit>,
-    local_modal: bool,
 }
 
 impl Presentation {
-    pub(super) fn modal_extent(&self) -> Option<NodeId> {
-        self.local_modal.then_some(self.host.panel())
+    pub(super) fn modal_extent(&self, layer: Layer) -> Option<NodeId> {
+        (layer.kind == LayerKind::Modal && self.host.modal == PortalModal::Local)
+            .then_some(self.host.panel())
     }
 
     pub(super) fn domain_hit(&self) -> Option<&DomainHit> {
@@ -135,11 +121,7 @@ impl Presentation {
     }
 
     fn is_live(&self, tree: &UiTree) -> bool {
-        self.host.is_live(tree)
-            && self
-                .opener
-                .is_none_or(|opener| opener.is_live(tree) && self.host.admits(tree, opener.0))
-            && self.hit.as_ref().is_none_or(|hit| hit.is_live(tree))
+        self.host.is_live(tree) && self.hit.as_ref().is_none_or(|hit| hit.is_live(tree))
     }
 }
 
@@ -152,9 +134,8 @@ impl UiTree {
         modal: PortalModal,
     ) -> Option<PortalHost> {
         let host = PortalHost {
-            tree: self.id(),
-            surface: NodeStamp::capture(self, surface)?,
-            panel: NodeStamp::capture(self, panel)?,
+            surface: self.occupant_id(surface)?,
+            panel: self.occupant_id(panel)?,
             clip,
             modal,
         };
@@ -195,7 +176,7 @@ impl UiTree {
         }
         let hit = DomainHitSnapshot {
             host,
-            canvas: NodeStamp::capture(self, canvas)?,
+            canvas: self.occupant_id(canvas)?,
             key,
             generation,
             canvas_to_panel: self.canvas_to_panel(host, canvas)?,
@@ -214,27 +195,24 @@ impl UiTree {
         hit: Option<&DomainHit>,
         seat: SeatId,
     ) -> Result<(), TreeError> {
-        let surface = host.surface.0;
+        let surface = host.surface.node;
         let root = layer.root;
         let target = if let Some(hit) = hit {
             let hit = hit.0.upgrade().ok_or(TreeError::InvalidLayer)?;
             if opener.is_some() || hit.host != host {
                 return Err(TreeError::InvalidLayer);
             }
-            Some(hit.canvas.0)
+            Some(hit.canvas.node)
         } else {
             opener
         };
         let portal = Presentation {
             host,
-            opener: target
-                .map(|node| NodeStamp::capture(self, node).ok_or(TreeError::InvalidLayer))
-                .transpose()?,
             hit: hit.cloned(),
-            local_modal: layer.kind == LayerKind::Modal && host.modal == PortalModal::Local,
         };
         let presenting = tree_layer_source(self, root);
         if !portal.is_live(self)
+            || target.is_some_and(|node| !self.is_available(node) || !host.admits(self, node))
             || !presenting.is_some_and(|node| host.admits(self, node))
             || !self.same_interaction_mount(root, host.panel())
             || self
@@ -246,11 +224,6 @@ impl UiTree {
                 && self.mount_scope(root).is_some())
         {
             return Err(TreeError::InvalidLayer);
-        }
-        if layer.parent_layer.is_none() {
-            layer.parent_layer = target
-                .or_else(|| self.parent(root))
-                .and_then(|node| self.containing_layer(node));
         }
         layer.anchor = target;
         layer.placement_target = Some(PlacementTarget::Point([0.0, 0.0]));
@@ -283,10 +256,6 @@ impl UiTree {
         Some(self.portal_host(root)?.panel())
     }
 
-    pub(crate) fn portal_modal_panel(&self, root: NodeId) -> Option<NodeId> {
-        self.layers.portals.get(&root)?.modal_extent()
-    }
-
     pub(crate) fn portal_modal_area(
         &self,
         root: NodeId,
@@ -301,10 +270,23 @@ impl UiTree {
     }
 
     pub(crate) fn portal_is_live(&self, root: NodeId) -> bool {
-        self.layers
-            .portals
-            .get(&root)
-            .is_none_or(|portal| portal.is_live(self) && portal.host.admits(self, root))
+        self.layers.portals.get(&root).is_none_or(|portal| {
+            let anchored = self
+                .layers
+                .layer(root)
+                .is_some_and(|layer| layer.anchor.is_some());
+            portal.is_live(self)
+                && portal.host.admits(self, root)
+                && self.stored_layer_opener(root).is_none_or(|opener| {
+                    opener.is_live_in(self)
+                        && self.is_available(opener.node)
+                        && if anchored {
+                            portal.host.admits(self, opener.node)
+                        } else {
+                            self.anchor_presents_on(portal.host.surface.node, opener.node)
+                        }
+                })
+        })
     }
 
     pub(crate) fn reap_portals(&mut self) {
@@ -341,7 +323,7 @@ impl UiTree {
         let Some((world, clip)) = self.portal_space(root) else {
             return false;
         };
-        self.placement_viewport(host.surface.0)
+        self.placement_viewport(host.surface.node)
             .is_some_and(|view| view.contains(point[0], point[1]))
             && clip.is_none_or(|clip| {
                 world
@@ -360,11 +342,11 @@ impl UiTree {
         let viewport = Rect::new(0.0, 0.0, bounds.width, bounds.height);
         let anchor = if let Some(hit) = &portal.hit {
             Some((hit.panel_rect()?, self.layout.direction(panel).is_rtl()))
-        } else if let Some(opener) = portal.opener {
-            let bounds = self.local_bounds(opener.0)?;
-            let to_panel = self.canvas_to_panel(portal.host, opener.0)?;
+        } else if let Some(anchor) = self.layers.layer(root)?.anchor {
+            let bounds = self.local_bounds(anchor)?;
+            let to_panel = self.canvas_to_panel(portal.host, anchor)?;
             let rect = to_panel.bounds(Rect::new(0.0, 0.0, bounds.width, bounds.height))?;
-            Some((rect, self.layout.direction(opener.0).is_rtl()))
+            Some((rect, self.layout.direction(anchor).is_rtl()))
         } else {
             None
         };
@@ -379,4 +361,82 @@ fn tree_layer_source(tree: &UiTree, root: NodeId) -> Option<NodeId> {
     } else {
         root
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{NodeKind, NodeStyle, ScopeKind};
+
+    #[test]
+    fn an_anchorless_portal_preserves_panel_placement_inside_a_popup() {
+        let mut tree = UiTree::new();
+        let surface = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let popup = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let panel = tree
+            .spawn_child(popup, NodeKind::Box, NodeStyle::default())
+            .unwrap();
+        tree.set_bounds(panel, Rect::new(10.0, 20.0, 40.0, 30.0));
+        tree.open_layer(surface, Layer::new(popup, LayerKind::Popover))
+            .unwrap();
+
+        let host = tree
+            .capture_portal_host(surface, panel, PortalClip::Panel, PortalModal::Local)
+            .unwrap();
+        for kind in [LayerKind::Popover, LayerKind::Persistent] {
+            let portal = tree
+                .spawn_child(panel, NodeKind::Box, NodeStyle::default())
+                .unwrap();
+            tree.open_portal(host, Layer::new(portal, kind), None, None, SeatId::PRIMARY)
+                .unwrap();
+            assert_eq!(tree.layer_logical_opener(portal), tree.occupant_id(popup));
+            assert_eq!(
+                tree.portal_placement(portal),
+                Some((Rect::new(0.0, 0.0, 40.0, 30.0), None))
+            );
+        }
+    }
+
+    #[test]
+    fn a_parked_root_can_switch_between_overlay_and_portal_presentations() {
+        let mut tree = UiTree::new();
+        let surface = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let opener = tree
+            .spawn_child(surface, NodeKind::Box, NodeStyle::default())
+            .unwrap();
+        let popup = tree
+            .spawn_child(surface, NodeKind::Box, NodeStyle::default())
+            .unwrap();
+        let host = tree
+            .capture_portal_host(surface, surface, PortalClip::Surface, PortalModal::Local)
+            .unwrap();
+        tree.park_layer(popup).unwrap();
+        let parked = tree
+            .scope_tree()
+            .scope_for(popup, ScopeKind::Overlay)
+            .unwrap();
+        assert!(!tree.scope_record(parked).unwrap().active);
+
+        let layer = Layer::new(popup, LayerKind::Popover).with(|layer| layer.anchor = Some(opener));
+        tree.open_portal(host, layer, Some(opener), None, SeatId::PRIMARY)
+            .unwrap();
+        let portal_scope = tree.nearest_scope(popup).unwrap();
+        assert_eq!(
+            tree.scope_record(portal_scope).unwrap().kind,
+            ScopeKind::Portal
+        );
+        assert!(tree.scope_tree().get(parked).is_none());
+        let portal_hop = tree.popup_hop_credential(surface, popup).unwrap();
+
+        assert!(tree.close_layer(popup));
+        tree.open_layer(surface, layer).unwrap();
+        let overlay_scope = tree.nearest_scope(popup).unwrap();
+        assert_eq!(
+            tree.scope_record(overlay_scope).unwrap().kind,
+            ScopeKind::Overlay
+        );
+        assert!(tree.scope_tree().get(portal_scope).is_none());
+        assert!(!tree.validate_popup_hop(portal_hop));
+        assert!(tree.popup_hop_credential(surface, popup).is_some());
+    }
 }

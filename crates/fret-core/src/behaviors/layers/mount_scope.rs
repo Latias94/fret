@@ -3,7 +3,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-use crate::{NodeId, TreeError, UiTree};
+use crate::{NodeId, TreeError, UiTree, behaviors::scope::ScopeKind};
 
 use super::{Layer, LayerKind};
 
@@ -28,11 +28,6 @@ pub(super) struct MountScope {
 }
 
 impl UiTree {
-    pub(crate) fn layer_local_extent(&self, root: NodeId) -> Option<NodeId> {
-        self.portal_modal_panel(root)
-            .or_else(|| self.layer_mount(root))
-    }
-
     /// Installs limits on a restricted mount root. The root identity is scoped to this tree.
     /// A reduced limit must accommodate existing reservations.
     #[doc(hidden)]
@@ -45,10 +40,16 @@ impl UiTree {
     ) -> Result<(), TreeError> {
         self.kind(root).ok_or(TreeError::MissingNode)?;
         self.check_mount_interaction_limits(root, max_overlays, max_timers)?;
+        self.register_retained_scope(
+            root,
+            ScopeKind::Mount,
+            Some(self.interaction_root(root)),
+            Default::default(),
+        );
         if !self.layers.mounts.contains_key(&root) {
             let active: smallvec::SmallVec<[_; 4]> = self.unscoped_layers_in(root).collect();
             for layer in &active {
-                self.layers.mount_owners.insert(*layer, root);
+                self.scope_tree.assign_layer_mount(*layer, root);
             }
             self.layers.mounts.insert(
                 root,
@@ -63,6 +64,7 @@ impl UiTree {
             .mounts
             .get_mut(&root)
             .expect("registered mount scope");
+        scope.retired = false;
         scope.lifetime = lifetime;
         scope.max_overlays = max_overlays;
         scope.max_timers = max_timers;
@@ -143,10 +145,12 @@ impl UiTree {
     /// Reports whether the restricted mount owning `node` still exists.
     pub fn interaction_mount_live(&self, node: NodeId) -> bool {
         self.mount_scope(node).is_none_or(|root| {
-            self.layers
-                .mounts
-                .get(&root)
-                .is_some_and(|scope| scope.lifetime.strong_count() != 0)
+            self.live_scope_at(root, ScopeKind::Mount).is_some()
+                && self
+                    .layers
+                    .mounts
+                    .get(&root)
+                    .is_some_and(|scope| scope.lifetime.strong_count() != 0)
         })
     }
 
@@ -173,6 +177,7 @@ impl UiTree {
             })
             .collect();
         for &root in &expired {
+            self.scope_tree.deactivate(root, ScopeKind::Mount);
             self.suspend_input(root);
         }
         !expired.is_empty()
@@ -180,6 +185,7 @@ impl UiTree {
 
     pub(crate) fn forget_mount_interaction_scope(&mut self, root: NodeId) {
         self.layers.mounts.remove(&root);
+        self.scope_tree.unregister(root, ScopeKind::Mount);
     }
 
     pub(super) fn layer_mount_owner(&self, layer: Layer) -> Option<NodeId> {
@@ -201,25 +207,6 @@ impl UiTree {
             }
         }
         Ok(())
-    }
-
-    pub(crate) fn layer_mount(&self, root: NodeId) -> Option<NodeId> {
-        if self.layers.mount_owners.is_empty() {
-            return None;
-        }
-        self.layers.mount_owners.get(&root).copied()
-    }
-
-    pub(crate) fn layer_matches_mount(&self, layer: Layer, target: Option<NodeId>) -> bool {
-        if let Some(panel) = self.portal_modal_panel(layer.root) {
-            return target.is_some_and(|node| {
-                self.surface_ancestors(node)
-                    .any(|ancestor| ancestor == panel)
-                    || self.layer_contains_hit(layer, node)
-            });
-        }
-        self.layer_mount(layer.root)
-            .is_none_or(|owner| target.and_then(|node| self.mount_scope(node)) == Some(owner))
     }
 
     /// Reports whether two nodes share the same restricted mount or are both trusted.
@@ -274,20 +261,13 @@ impl UiTree {
         self.portal_modal_at(surface, point)
     }
 
-    pub(crate) fn layer_applies_with_global_scope(&self, surface: NodeId, layer: Layer) -> bool {
-        self.layer_local_extent(layer.root).is_none()
-            || self
-                .active_modal(surface)
-                .is_none_or(|global| self.layer_contains_hit(global, layer.root))
-    }
-
     pub(crate) fn mount_pointer_target(
         &self,
         surface: NodeId,
         hit: Option<NodeId>,
         point: [f32; 2],
     ) -> Option<NodeId> {
-        if self.layers.mount_owners.is_empty() {
+        if self.layers.mounts.is_empty() {
             return hit;
         }
         let backdrop = self.dismissal_layers(surface).rev().find_map(|layer| {
@@ -308,18 +288,5 @@ impl UiTree {
             .then_some(owner)
         });
         backdrop.or(hit)
-    }
-
-    /// Returns the modal governing this target, including an enclosing surface-wide modal.
-    pub fn active_modal_for(&self, surface: NodeId, target: NodeId) -> Option<Layer> {
-        let global = self.active_modal(surface);
-        self.interactive_layers(surface)
-            .rfind(|layer| {
-                layer.kind == LayerKind::Modal
-                    && self.layer_local_extent(layer.root).is_some()
-                    && self.layer_matches_mount(*layer, Some(target))
-                    && global.is_none_or(|global| self.layer_contains_hit(global, layer.root))
-            })
-            .or(global)
     }
 }
