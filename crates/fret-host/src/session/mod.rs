@@ -52,10 +52,11 @@ use fret_core::paint::{PaintCache, PaintOverlay};
 use fret_core::semantics::{SemanticActionRequest, SemanticsActions};
 use fret_core::text::{ResolvedTextStyle, TextLayoutCache};
 use fret_core::{
-    ChangeSource, CursorIcon, CursorResolver, EventKind, InputEvent, InputResponse, NodeId,
-    NodeKind, PointerId, SeatId, ShortcutPlatform, SurfaceOrigin, UiAction, UiCue, UiTree,
+    ChangeSource, CursorIcon, CursorResolver, EventKind, FrameClockSample, InputEvent,
+    InputResponse, NodeId, NodeKind, PointerId, SeatId, ShortcutPlatform, SurfaceOrigin,
+    SurfaceWakeDemand, UiAction, UiCue, UiTree, WakeDemand,
 };
-use fret_data::frame::{SurfaceFrame, SurfaceFrameInput, SurfaceFrameResult};
+use fret_data::frame::{PublishedBatch, SurfaceFrame, SurfaceFrameInput, SurfaceFrameResult};
 use fret_data::patch::{MountDelta, MountedBlueprint};
 use fret_data::{BlueprintError, DataStore};
 use fret_render::{Color, DrawList, UiSurface};
@@ -336,29 +337,56 @@ impl HostedSurface {
             .checked_add(self.tree.key_chord_deadline()?)
     }
 
+    /// Samples redraw work using the same monotonic nanosecond domain as the frame clock.
+    pub fn wake_demand(&self, monotonic_ns: u64) -> SurfaceWakeDemand {
+        let mut wake = self.tree.surface_wake_demand(self.root, monotonic_ns);
+        if self.tree.kind(self.root).is_some()
+            && (self
+                .controls
+                .surface_has_timed_controls(&self.tree, self.root)
+                || self
+                    .store
+                    .has_pending_layout_feedback(&self.tree, self.root))
+        {
+            wake.demand = WakeDemand::ContinuousFrame;
+        }
+        wake
+    }
+
+    /// Returns the next one-shot wake in the native clock domain.
+    pub fn next_deadline(&self, now: Instant) -> Option<Instant> {
+        let elapsed = now.saturating_duration_since(self.shortcut_epoch);
+        let monotonic_ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+        let wake = self.wake_demand(monotonic_ns).demand.deadline_ns();
+        wake.and_then(|deadline| {
+            self.shortcut_epoch
+                .checked_add(std::time::Duration::from_nanos(deadline))
+        })
+        .into_iter()
+        .chain(self.shortcut_deadline())
+        .min()
+    }
+
     /// Resolves layout with caller-provided fonts and the default intrinsic sizes.
     pub fn layout(&mut self, surface: UiSurface, text: &mut TextLayoutCache) {
         let input = frame_input(self.root, surface, 0.0);
-        input.layout(&mut self.tree, text);
-        self.controls.sync_layout(&mut self.tree);
-        if self.input_layout_pending(input, text) {
-            input.layout(&mut self.tree, text);
-        }
+        self.control_frame(text)
+            .layout_for_input(input, SurfaceFrameInput::layout);
     }
 
     /// Resolves layout with the application's intrinsic measurement hook.
     pub fn layout_with_app(
         &mut self,
         surface: SurfaceId,
-        input: SurfaceFrameInput,
+        mut input: SurfaceFrameInput,
         text: &mut TextLayoutCache,
         app: &mut impl HostApp,
     ) {
-        self.solve_layout_with_app(surface, input, text, app);
-        self.controls.sync_layout(&mut self.tree);
-        if self.input_layout_pending(input, text) {
-            self.solve_layout_with_app(surface, input, text, app);
-        }
+        input.root = self.root;
+        self.control_frame(text)
+            .layout_for_input(input, |input, tree, text| {
+                input.layout_with_measure(tree, text, app_measure(app, surface));
+            });
     }
 
     fn solve_layout_with_app(
@@ -397,6 +425,16 @@ impl HostedSurface {
         Ok(())
     }
 
+    /// Publishes mounted changes and returns the ordered actions ready for host settlement.
+    pub fn publish_with_mount_deltas<'mount>(
+        &mut self,
+        text: &mut TextLayoutCache,
+        mounts: impl IntoIterator<Item = &'mount mut MountedBlueprint>,
+        receive: impl FnMut(&mut UiTree, &DataStore, &MountedBlueprint, &MountDelta),
+    ) -> Result<PublishedBatch, HostError> {
+        Ok(self.control_frame(text).publish(mounts, receive)?)
+    }
+
     /// Runs the same retained frame step as the window driver.
     pub fn step<'mount>(
         &mut self,
@@ -406,6 +444,21 @@ impl HostedSurface {
     ) -> Result<SurfaceFrameResult, HostError> {
         input.root = self.root;
         Ok(self.control_frame(text).step(input, mounts)?)
+    }
+
+    /// Presents using the monotonic clock sample shared by this tree's presenting roots.
+    pub fn step_with_clock<'mount>(
+        &mut self,
+        mut input: SurfaceFrameInput,
+        clock: FrameClockSample,
+        text: &mut TextLayoutCache,
+        mounts: impl IntoIterator<Item = &'mount mut MountedBlueprint>,
+    ) -> Result<SurfaceFrameResult, HostError> {
+        input.root = self.root;
+        Ok(self
+            .control_frame(text)
+            .with_clock(clock)
+            .step(input, mounts)?)
     }
 
     /// Runs the embedded frame with Base controls and application overlays in paint order.
@@ -460,7 +513,6 @@ impl HostedSurface {
         app: &mut impl HostApp,
     ) -> Result<SurfaceFrameResult, HostError> {
         input.root = self.root;
-        input.publish_metrics(&self.tree, &mut self.store);
         #[cfg(feature = "devtools")]
         let inspector = &mut self.inspector;
         #[cfg(feature = "devtools")]
@@ -475,9 +527,7 @@ impl HostedSurface {
             },
             &mut self.controls,
         );
-        runtime.advance(
-            std::time::Duration::try_from_secs_f32(input.delta_seconds).unwrap_or_default(),
-        );
+        runtime.set_frame_metrics(input);
         app.flush_surface_mounts(surface, &mut runtime)?;
         let layout = |app: &mut &mut _,
                       input: SurfaceFrameInput,
@@ -528,7 +578,10 @@ impl HostedSurface {
         text: &mut TextLayoutCache,
         app: &mut impl HostApp,
     ) -> Result<(), HostError> {
-        Ok(app.flush_surface_mounts(surface, &mut self.control_frame(text))?)
+        let mut runtime = self.control_frame(text);
+        app.flush_surface_mounts(surface, &mut runtime)?;
+        runtime.refresh_input_state();
+        Ok(())
     }
 
     fn control_frame<'a>(&'a mut self, text: &'a mut TextLayoutCache) -> UiSurfaceRuntime<'a> {

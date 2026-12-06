@@ -1,16 +1,17 @@
 use std::time::Duration;
 
 use fret_core::{
-    NodeId, NodeKind, UiTree,
+    FrameClockSample, FrameStage, NodeId, NodeKind, UiTree,
     layout::{AvailableSpace, LayoutPass, Size},
     paint::PaintOverlay,
     text::{ResolvedTextStyle, TextLayoutCache},
 };
 use fret_data::{
     BlueprintError, DataStore,
-    frame::{SurfaceFrame, SurfaceFrameInput, SurfaceFrameResult},
+    frame::{PublishedBatch, SurfaceFrame, SurfaceFrameInput, SurfaceFrameResult},
     patch::{MountDelta, MountedBlueprint},
 };
+use smallvec::SmallVec;
 
 use crate::BaseRuntime;
 
@@ -20,6 +21,8 @@ pub struct UiSurfaceRuntime<'a> {
     pub frame: SurfaceFrame<'a>,
     pub controls: &'a mut BaseRuntime,
     advanced: bool,
+    metrics: Option<SurfaceFrameInput>,
+    clock: Option<FrameClockSample>,
 }
 
 impl<'a> UiSurfaceRuntime<'a> {
@@ -28,19 +31,32 @@ impl<'a> UiSurfaceRuntime<'a> {
             frame,
             controls,
             advanced: false,
+            metrics: None,
+            clock: None,
         }
+    }
+
+    /// Supplies a clock sample shared by every projection of this tree frame.
+    pub fn with_clock(mut self, clock: FrameClockSample) -> Self {
+        self.clock = Some(clock);
+        self
+    }
+
+    /// Stages updated dimensions with the next mount publication.
+    pub fn set_frame_metrics(&mut self, input: SurfaceFrameInput) {
+        self.metrics = Some(input);
     }
 
     /// Advances the control clock once for this frame. Call before `flush` when
     /// driving a split frame so timed writes are visible to mounted bindings.
     pub fn advance(&mut self, dt: Duration) {
         if !self.advanced {
-            self.controls.advance(
-                self.frame.tree,
-                self.frame.store,
-                self.controls.frame_counter().saturating_add(1),
-                dt,
-            );
+            if let Some(clock) = self.clock {
+                self.controls
+                    .advance_for_frame(self.frame.tree, self.frame.store, clock);
+            } else {
+                advance_base(self.controls, self.frame.tree, self.frame.store, dt);
+            }
             self.advanced = true;
         }
     }
@@ -96,8 +112,7 @@ impl<'a> UiSurfaceRuntime<'a> {
         mut layout: impl FnMut(SurfaceFrameInput, &mut UiTree, &mut TextLayoutCache),
         overlay: Option<&mut dyn PaintOverlay>,
     ) -> Result<SurfaceFrameResult, BlueprintError> {
-        input.publish_metrics(self.frame.tree, self.frame.store);
-        self.advance(elapsed(input));
+        self.set_frame_metrics(input);
         flush(&mut self)?;
         Ok(self.finish_with_context(
             input,
@@ -146,7 +161,9 @@ impl<'a> UiSurfaceRuntime<'a> {
         self.flush_mounts(
             mounts,
             None::<fn(&mut UiTree, &DataStore, &MountedBlueprint, &MountDelta)>,
+            false,
         )
+        .map(|_| ())
     }
 
     /// Broadcasts tracked, nonempty mount changes to an external controller before layout.
@@ -156,47 +173,109 @@ impl<'a> UiSurfaceRuntime<'a> {
         mounts: impl IntoIterator<Item = &'mount mut MountedBlueprint>,
         receive: impl FnMut(&mut UiTree, &DataStore, &MountedBlueprint, &MountDelta),
     ) -> Result<(), BlueprintError> {
-        self.flush_mounts(mounts, Some(receive))
+        self.flush_mounts(mounts, Some(receive), false).map(|_| ())
+    }
+
+    /// Publishes pending authored edits and returns their host effects after commit.
+    pub fn publish<'mount>(
+        &mut self,
+        mounts: impl IntoIterator<Item = &'mount mut MountedBlueprint>,
+        receive: impl FnMut(&mut UiTree, &DataStore, &MountedBlueprint, &MountDelta),
+    ) -> Result<PublishedBatch, BlueprintError> {
+        self.flush_mounts(mounts, Some(receive), true)
+    }
+
+    /// Refreshes bindings, virtual rows, and hit geometry before dispatching input.
+    pub fn refresh_for_input<'mount>(
+        &mut self,
+        input: SurfaceFrameInput,
+        mounts: impl IntoIterator<Item = &'mount mut MountedBlueprint>,
+    ) -> Result<(), BlueprintError> {
+        self.set_frame_metrics(input);
+        self.flush(mounts)?;
+        self.layout_for_input(input, SurfaceFrameInput::layout);
+        Ok(())
+    }
+
+    /// Refreshes the pre-layout control projections after a caller's mount publication.
+    pub fn refresh_input_state(&mut self) {
+        self.controls.settle_logical_focus(self.frame.tree);
+        self.controls
+            .sync_tree_view_layout(self.frame.tree, self.frame.store);
+    }
+
+    /// Resolves hit geometry with caller-provided measurement after publication.
+    pub fn layout_for_input(
+        &mut self,
+        input: SurfaceFrameInput,
+        layout: impl FnMut(SurfaceFrameInput, &mut UiTree, &mut TextLayoutCache),
+    ) {
+        self.refresh_input_state();
+        solve_control_layout(
+            self.controls,
+            self.frame.tree,
+            self.frame.text,
+            input,
+            layout,
+        );
+        self.frame.tree.reconcile_active_pointer_hover();
     }
 
     fn flush_mounts<'mount>(
         &mut self,
         mounts: impl IntoIterator<Item = &'mount mut MountedBlueprint>,
         mut receive: Option<impl FnMut(&mut UiTree, &DataStore, &MountedBlueprint, &MountDelta)>,
-    ) -> Result<(), BlueprintError> {
+        publish_actions: bool,
+    ) -> Result<PublishedBatch, BlueprintError> {
         let SurfaceFrame {
             tree, store, text, ..
         } = &mut self.frame;
-        text.prune_removed(tree);
-        // Keep the usual single-mount frame allocation-free.
-        let mut mounts = mounts.into_iter();
-        let mut first = mounts.next();
-        let mut remaining: Vec<_> = mounts.collect();
-        let mut report =
-            |tree: &mut UiTree, store: &DataStore, mount: &MountedBlueprint, delta: &MountDelta| {
-                if let Some(receive) = &mut receive {
-                    receive(tree, store, mount, delta);
+        self.controls.check_owner(tree, store)?;
+        let mut mounts: SmallVec<[_; 4]> = mounts.into_iter().collect();
+        for mount in &mut mounts {
+            if mount.tree_id() == tree.id() {
+                self.controls.sync_mount_controls(mount, store);
+            }
+        }
+        let batch = store.publish_surface_frame(
+            tree,
+            mounts.iter_mut().map(|mount| &mut **mount),
+            self.metrics,
+            publish_actions,
+        );
+        let batch = match batch {
+            Ok(batch) => batch,
+            Err(error) => {
+                if let Some(clock) = self.clock {
+                    tree.flush_diagnostics(clock.frame_epoch, FrameStage::Publication);
                 }
-            };
-        for mount in first.iter_mut().chain(&mut remaining) {
-            self.controls
-                .flush_with_mount_deltas(tree, store, mount, &mut report)?;
-        }
-        store.flush(tree);
-        // Shared bindings and later mounts can affect mounts already visited.
-        for mount in first.into_iter().chain(remaining) {
-            let delta = crate::runtime::retire_missing_mount(tree, store, mount)
-                .unwrap_or_else(|| mount.take_delta(store));
-            let has_delta = delta != MountDelta::default();
-            if has_delta || mount.root() == NodeId::default() {
-                self.controls.reconcile(tree, store, mount, &delta);
+                return Err(error);
             }
-            if has_delta {
-                report(tree, store, mount, &delta);
+        };
+        self.metrics = None;
+
+        let mut deltas = SmallVec::<[_; 4]>::new();
+        for mount in &mounts {
+            let delta = mount.take_delta(store);
+            self.controls
+                .sync_closing_controls(tree, store, mount, &delta.props_changed);
+            self.controls.reconcile(tree, store, mount, &delta);
+            if receive.is_some() && delta != MountDelta::default() {
+                deltas.push((*mount as &MountedBlueprint, delta));
+            }
+        }
+        self.controls.retire_stale_edits(tree);
+        self.controls.settle_logical_focus(tree);
+        if let Some(clock) = self.clock {
+            tree.flush_diagnostics(clock.frame_epoch, FrameStage::Publication);
+        }
+        if let Some(receive) = &mut receive {
+            for (mount, delta) in deltas {
+                receive(tree, store, mount, &delta);
             }
         }
         text.prune_removed(tree);
-        Ok(())
+        Ok(batch)
     }
 
     /// Advances time and presents a frame after the caller has flushed its mounts.
@@ -231,36 +310,102 @@ impl<'a> UiSurfaceRuntime<'a> {
     /// a follow-up frame to update resident rows before painting them.
     pub fn finish_with_context<'overlay, T>(
         mut self,
-        input: SurfaceFrameInput,
+        mut input: SurfaceFrameInput,
         mut context: T,
         mut layout: impl FnMut(&mut T, SurfaceFrameInput, &mut UiTree, &mut TextLayoutCache),
         overlay: impl FnOnce(T) -> Option<&'overlay mut dyn PaintOverlay>,
     ) -> SurfaceFrameResult {
-        self.advance(elapsed(input));
-        self.controls.settle_logical_focus(self.frame.tree);
-        self.controls
-            .sync_tree_view_layout(self.frame.tree, self.frame.store);
-        let mut result = self.frame.finish(input, |input, tree, text| {
-            layout(&mut context, input, tree, text);
-            self.controls.sync_layout(tree);
-            let mut pass = LayoutPass::new(input.viewport)
-                .for_surface(input.render_surface())
-                .for_root(input.root, input.root_sizing)
-                .with_text(text, input.scale_factor());
-            if let Some(mapping) = input.mapping() {
-                pass = pass.with_mapping(mapping);
-            }
-            if tree.needs_layout(&pass) {
+        let previous_epoch = self.frame.tree.animation_frame_epoch();
+        if let Some(clock) = self.clock {
+            input = input.with_frame_epoch(clock.frame_epoch);
+            input.delta_seconds = clock.dt_seconds;
+        }
+        if self.clock.is_some() || previous_epoch.is_none() {
+            // Unkeyed frames keep the existing ordering of controller timers and layout.
+            // With no prior tree epoch, a first keyed frame can also advance here.
+            self.advance(elapsed(input));
+        }
+        self.refresh_input_state();
+        let ticks = self.frame.tree.animation_tick_count();
+        let frame = SurfaceFrame {
+            tree: self.frame.tree,
+            store: self.frame.store,
+            text: self.frame.text,
+            paint_cache: self.frame.paint_cache,
+            draw_list: self.frame.draw_list,
+        };
+        let mut result = frame.finish(input, |input, tree, text| {
+            solve_control_layout(self.controls, tree, text, input, |input, tree, text| {
                 layout(&mut context, input, tree, text);
-                self.controls.sync_layout(tree);
-            }
+            });
             if self.controls.tree_view_layout_changed(tree) {
                 tree.request_anim_frame(input.root);
             }
+            if let Some(clock) = self.clock
+                && tree.diagnostic_sink().is_some()
+            {
+                tree.record_surface_wake(input.root, clock.monotonic_ns);
+                tree.flush_diagnostics(clock.frame_epoch, FrameStage::LayoutAndMotion);
+            }
             overlay(context)
         });
+        if self.frame.tree.animation_tick_count() != ticks {
+            // A SurfaceFrameInput can share an epoch without supplying a full clock sample.
+            let epoch = self.frame.tree.animation_frame_epoch();
+            let admitted = epoch
+                .filter(|_| epoch != previous_epoch)
+                .is_none_or(|epoch| {
+                    self.controls
+                        .accept_frame_epoch(self.frame.tree.id(), epoch)
+                });
+            if admitted && !self.advanced {
+                advance_base(
+                    self.controls,
+                    self.frame.tree,
+                    self.frame.store,
+                    elapsed(input),
+                );
+                result.motion_busy |= self.frame.tree.has_dirty_surface_visuals(input.root);
+            }
+        }
+        if let Some(clock) = self.clock {
+            self.frame
+                .tree
+                .flush_diagnostics(clock.frame_epoch, FrameStage::ProjectionAndPresent);
+        }
         result.motion_busy |= self.controls.has_timed_controls();
         result
+    }
+}
+
+fn advance_base(
+    controls: &mut BaseRuntime,
+    tree: &mut UiTree,
+    store: &mut DataStore,
+    dt: Duration,
+) {
+    controls.advance(tree, store, controls.frame_counter().saturating_add(1), dt);
+}
+
+fn solve_control_layout(
+    controls: &mut BaseRuntime,
+    tree: &mut UiTree,
+    text: &mut TextLayoutCache,
+    input: SurfaceFrameInput,
+    mut layout: impl FnMut(SurfaceFrameInput, &mut UiTree, &mut TextLayoutCache),
+) {
+    layout(input, tree, text);
+    controls.sync_layout(tree);
+    let mut pass = LayoutPass::new(input.viewport)
+        .for_surface(input.render_surface())
+        .for_root(input.root, input.root_sizing)
+        .with_text(text, input.scale_factor());
+    if let Some(mapping) = input.mapping() {
+        pass = pass.with_mapping(mapping);
+    }
+    if tree.needs_layout(&pass) {
+        layout(input, tree, text);
+        controls.sync_layout(tree);
     }
 }
 

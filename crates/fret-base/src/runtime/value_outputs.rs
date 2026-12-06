@@ -2,7 +2,8 @@ use super::{BaseRuntime, ControlId, DataStore, MountedBlueprint, UiValue};
 
 impl BaseRuntime {
     pub(super) fn queue_value_output(&mut self, id: ControlId) {
-        if let Some(instance) = self.controls[id].output_mount {
+        let control = &self.controls[id];
+        if let Some(instance) = control.mount_instance.filter(|_| control.has_value_output) {
             self.pending_value_outputs
                 .entry(instance)
                 .or_default()
@@ -21,11 +22,9 @@ impl BaseRuntime {
         };
         let mut changed = false;
         for id in pending {
-            let Some(control) = self
-                .controls
-                .get(id)
-                .filter(|control| control.output_mount == Some(instance))
-            else {
+            let Some(control) = self.controls.get(id).filter(|control| {
+                control.mount_instance == Some(instance) && control.has_value_output
+            }) else {
                 continue;
             };
             let Some(port) = control.spec.value_port() else {

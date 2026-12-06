@@ -3,8 +3,9 @@ use fret_core::{
     SeatId, UiTree,
     behaviors::Interaction,
     input::{
-        DispatchOptions, HitFilter, InputOrigin, InputResponse, KeyCode, PointerButton,
-        PointerCapture, PointerLockCursor,
+        ArenaCandidateId, DispatchOptions, GestureAdmissionError, GestureEvents, GestureId,
+        GestureRegistration, GestureSpec, HitFilter, InputOrigin, InputResponse, KeyCode,
+        OwnerStamp, PointerButton, PointerCapture, PointerLockCursor, PointerSequenceKey,
     },
     semantics::{SemanticActionRequest, SemanticsActions, SemanticsFlags},
 };
@@ -123,6 +124,63 @@ fn input_source(tree: &UiTree, event: &InputEvent) -> ChangeSource {
 }
 
 impl BaseRuntime {
+    /// Registers a control root or bound part against a collecting physical sequence.
+    pub fn register_control_gesture(
+        &self,
+        tree: &mut UiTree,
+        gesture: GestureId,
+        control: ControlId,
+        target: NodeId,
+        spec: GestureSpec,
+        immediate: bool,
+    ) -> Result<ArenaCandidateId, GestureAdmissionError> {
+        let state = self
+            .state(control)
+            .ok_or(GestureAdmissionError::Unavailable)?;
+        if self.owner.is_none_or(|(owner, _)| owner != tree.id())
+            || !(state.root == target
+                || self
+                    .part_owner(target)
+                    .is_some_and(|owner| owner.control == control)
+                || state.decorator_anchor == Some(target))
+        {
+            return Err(GestureAdmissionError::Unavailable);
+        }
+        let occupant = tree
+            .occupant_epoch(target)
+            .ok_or(GestureAdmissionError::Unavailable)?;
+        let depth = std::iter::successors(tree.parent(target), |&node| tree.parent(node)).count();
+        tree.register_gesture_candidate(
+            gesture,
+            GestureRegistration {
+                owner: OwnerStamp {
+                    node: target,
+                    occupant,
+                    registration_gen: state.generation,
+                },
+                spec,
+                depth,
+                immediate,
+                strict_tap: matches!(spec, GestureSpec::Tap),
+            },
+        )
+    }
+
+    /// Advances the shared arena once for a physical move and returns its ordered deliveries.
+    pub fn advance_control_gestures(
+        &self,
+        tree: &mut UiTree,
+        sequence: PointerSequenceKey,
+        point: [f32; 2],
+        time_ns: u64,
+    ) -> GestureEvents {
+        if self.owner.is_some_and(|(owner, _)| owner == tree.id()) {
+            tree.advance_pointer_sequence(sequence, point, time_ns)
+        } else {
+            GestureEvents::new()
+        }
+    }
+
     pub fn capture_input(&self, tree: &UiTree, event: &InputEvent) -> ControlInputSnapshot {
         self.capture_input_with_origin(tree, event, InputOrigin::Real)
     }
@@ -400,6 +458,7 @@ impl BaseRuntime {
         if !self.owns(tree, store) {
             return None;
         }
+        self.retire_stale_edits(tree);
         if matches!(
             event,
             InputEvent::TextCommit(_) | InputEvent::ImePreedit { .. }

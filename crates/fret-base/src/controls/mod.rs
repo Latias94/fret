@@ -5,8 +5,10 @@ pub(crate) mod toggle;
 use fret_core::{NodeId, UiTree};
 use fret_data::{DataStore, PathId, UiValue, WriterAuthority};
 
+pub use fret_core::{CollectionTopology, NavDelegate, SelectionCore};
+
 use crate::{
-    ControlKind, ControlProjector, ControlReadView, ControlState, EditProposal, ValuePort,
+    ControlKind, ControlProjector, ControlReadView, ControlState, EditProposal,
     runtime::{
         choices::Choices, collection::Collection, disclosure::Disclosure, form::FormBehavior,
         layers::Layers, menus::Menus, range::Range, toasts::Feedback, tree_view::TreeView,
@@ -22,16 +24,8 @@ impl ControlState {
         if !self.writable() {
             return WriterAuthority::ReadOnly;
         }
-        match self.port() {
-            ValuePort::Local(_) => WriterAuthority::LocalSlot,
-            ValuePort::TwoWay { write, .. } => {
-                WriterAuthority::for_path(store, write.path, transactional_row_source)
-            }
-            // Controlled requests have their own event route.
-            ValuePort::Controlled { .. } | ValuePort::AuthoredControlled { .. } => {
-                WriterAuthority::ReadOnly
-            }
-        }
+        self.port()
+            .writer_authority(store, transactional_row_source)
     }
 }
 

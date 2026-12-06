@@ -17,9 +17,16 @@ mod typeahead;
 mod virtual_axis;
 mod write;
 
+pub use controls::{CollectionTopology, NavDelegate, SelectionCore};
+pub use fret_core::behaviors::selection::{GridNavDelegate, GridTopology, LinearNavDelegate};
+pub use fret_core::input::{
+    ArenaCandidateId, DragAxis, GestureAdmissionError, GestureDelivery, GestureEvent,
+    GestureEvents, GestureId, GestureSpec, PointerSequenceKey,
+};
 pub use fret_core::{
-    ChangeReason, FrameClockSample, FrameStage, OccupantEpoch, OccupantId, RoutingVerdict,
-    SurfaceWakeDemand, WakeDemand,
+    ChangeReason, ControlledValue, CoreEditProposal, EditSession, FrameClockSample, FrameStage,
+    ItemEligibility, OccupantEpoch, OccupantId, RoutingVerdict, SeatSelectionCursor,
+    SelectionDelta, SurfaceWakeDemand, WakeDemand,
 };
 pub use fret_data::WriterAuthority;
 pub use fret_data::schema::{ControlAttachError, ControlAttachErrorKind};

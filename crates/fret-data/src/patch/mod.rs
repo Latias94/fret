@@ -100,6 +100,27 @@ pub enum PublicationStage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PublishBatchId(pub u64);
 
+impl DataStore {
+    /// Stages surface metrics, all supplied mounts, and optionally pending input in one publication.
+    pub fn publish_surface_frame<'mount>(
+        &mut self,
+        tree: &mut fret_core::UiTree,
+        mounts: impl IntoIterator<Item = &'mount mut MountedBlueprint>,
+        metrics: Option<crate::frame::SurfaceFrameInput>,
+        publish_actions: bool,
+    ) -> crate::blueprint::Parsed<crate::frame::PublishedBatch> {
+        let mut mounts: SmallVec<[_; 4]> = mounts.into_iter().collect();
+        if mounts.len() > 1 {
+            // Publish outer mounts first so removal of a host slot retires its child
+            // mount inside the same guard, before the child can apply its plan.
+            mounts.sort_by_key(|mount| {
+                std::iter::successors(tree.parent(mount.root()), |&node| tree.parent(node)).count()
+            });
+        }
+        self.publish_mount_group(tree, mounts, metrics, publish_actions)
+    }
+}
+
 /// The writer selected for an edit against the winning port of a live occupant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WriterAuthority {
@@ -111,6 +132,7 @@ pub enum WriterAuthority {
         host: PathId,
     },
     HostPath(PathId),
+    ControlledRequest,
     ReadOnly,
 }
 
@@ -138,6 +160,28 @@ impl WriterAuthority {
             Some(PathOrigin::Host) => Self::HostPath(path),
             _ => Self::ReadOnly,
         }
+    }
+}
+
+impl EventRoute {
+    /// Dispatches an edit with its live occupant and the skin's declared payload.
+    pub fn dispatch_proposal(
+        self,
+        tree: &mut fret_core::UiTree,
+        owner: NodeId,
+        origin: NodeId,
+        kind: &fret_core::EventKind,
+        input: fret_core::input::AuthoredEventInput,
+        proposal: fret_core::CoreEditProposal,
+    ) -> bool {
+        let edit = crate::frame::AuthoredEdit {
+            tx: proposal.tx,
+            phase: proposal.phase,
+            mode: proposal.mode.clone(),
+            reason: proposal.reason,
+        };
+        self.dispatch_edit(tree, owner, origin, kind, input, edit)
+            && tree.stamp_queued_authored_edit(kind, proposal)
     }
 }
 
