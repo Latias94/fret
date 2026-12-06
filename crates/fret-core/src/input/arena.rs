@@ -67,10 +67,23 @@ pub enum SequencePhase {
 pub struct TransferDragHandoff {
     pub device: InputDeviceId,
     pub pointer: PointerId,
+    pub button: PointerButton,
     pub sequence: PhysicalSequenceId,
+    pub seat: SeatId,
     pub source: OccupantId,
     pub kind: DragKindId,
     pub effect: DragEffect,
+}
+
+impl TransferDragHandoff {
+    pub fn key(self) -> PointerSequenceKey {
+        PointerSequenceKey {
+            device: self.device,
+            pointer: self.pointer,
+            button: self.button,
+            sequence: self.sequence,
+        }
+    }
 }
 
 /// A press credential supplied by the input adapter. Pointer IDs may repeat across devices.
@@ -144,6 +157,17 @@ pub struct GestureEvent {
     pub delivery: GestureDelivery,
 }
 
+impl GestureEvent {
+    /// The winning candidate's delta in its owner's coordinates. Begin is cumulative
+    /// from the press, and Update is incremental from the previous sample.
+    pub fn local_delta(self) -> Option<[f32; 2]> {
+        match self.delivery {
+            GestureDelivery::Begin { delta } | GestureDelivery::Update { delta } => Some(delta),
+            _ => None,
+        }
+    }
+}
+
 pub type GestureEvents = SmallVec<[GestureEvent; CANDIDATE_CAPACITY + 2]>;
 
 #[derive(Debug, Clone, Copy)]
@@ -172,6 +196,7 @@ struct SequenceSlot {
     tap_slop: f32,
     legacy: bool,
     sampled: bool,
+    last_sample: Option<GestureEvent>,
     candidates: SmallVec<[Candidate; CANDIDATE_CAPACITY]>,
     transfer: Option<ActiveTransfer>,
 }
@@ -251,7 +276,29 @@ impl SequenceSlot {
         self.candidates[index].state = CandidateState::Claimed;
         self.sequence.phase = SequencePhase::Won;
         self.sequence.winner = Some(ArenaCandidateId(index as u32));
-        events.push(self.candidates[index].event(self.id, index, GestureDelivery::Begin { delta }));
+        let event = self.candidates[index].event(self.id, index, GestureDelivery::Begin { delta });
+        self.last_sample = Some(event);
+        events.push(event);
+    }
+
+    fn hold_deadline(&self) -> Option<u64> {
+        if self.sequence.phase != SequencePhase::Pending {
+            return None;
+        }
+        self.candidates
+            .iter()
+            .filter_map(|candidate| match candidate.registration.spec {
+                GestureSpec::Hold { min_duration_ms }
+                    if candidate.state == CandidateState::Pending =>
+                {
+                    Some(
+                        self.down_time_ns
+                            .saturating_add(min_duration_ms.saturating_mul(1_000_000)),
+                    )
+                }
+                _ => None,
+            })
+            .min()
     }
 
     fn choose(
@@ -333,6 +380,7 @@ impl GestureArena {
             tap_slop: slop.max(0.0),
             legacy: false,
             sampled: false,
+            last_sample: None,
             candidates: SmallVec::new(),
             transfer: None,
         };
@@ -347,17 +395,16 @@ impl GestureArena {
     pub(super) fn begin_legacy(
         &mut self,
         surface: NodeId,
-        pointer: PointerId,
-        button: PointerButton,
+        pointer: (InputDeviceId, PointerId, PointerButton),
         point: [f32; 2],
         time_ns: u64,
         slop: f32,
     ) -> Result<GestureId, GestureAdmissionError> {
         self.legacy_sequence = self.legacy_sequence.wrapping_add(1);
         let key = PointerSequenceKey {
-            device: InputDeviceId::DEFAULT,
-            pointer,
-            button,
+            device: pointer.0,
+            pointer: pointer.1,
+            button: pointer.2,
             sequence: PhysicalSequenceId(self.legacy_sequence),
         };
         self.begin(key, SeatId::PRIMARY, surface, point, time_ns, slop)
@@ -380,12 +427,23 @@ impl GestureArena {
         pointer: PointerId,
         button: PointerButton,
     ) -> Option<GestureId> {
+        self.legacy_id_for(surface, InputDeviceId::DEFAULT, pointer, button)
+    }
+
+    pub(super) fn legacy_id_for(
+        &self,
+        surface: NodeId,
+        device: InputDeviceId,
+        pointer: PointerId,
+        button: PointerButton,
+    ) -> Option<GestureId> {
         self.slots
             .iter()
             .find(|slot| {
                 slot.legacy
                     && slot.active()
                     && slot.sequence.surface == surface
+                    && slot.sequence.key.device == device
                     && slot.sequence.key.pointer == pointer
                     && slot.sequence.key.button == button
             })
@@ -401,6 +459,17 @@ impl GestureArena {
 
     pub fn sequence(&self, id: GestureId) -> Option<&PointerSequence> {
         self.slot(id).map(|slot| &slot.sequence)
+    }
+
+    /// Last winning Begin/Update sample delivered on this gesture, without replaying raw input.
+    pub fn last_sample(&self, id: GestureId) -> Option<GestureEvent> {
+        self.slot(id)?.last_sample
+    }
+
+    pub(super) fn hold_deadlines(&self) -> impl Iterator<Item = (GestureId, u64)> + '_ {
+        self.slots
+            .iter()
+            .filter_map(|slot| Some((slot.id, slot.hold_deadline()?)))
     }
 
     /// The winning registration, including after the sequence ends while its slot is retained.
@@ -536,7 +605,9 @@ impl GestureArena {
             let index = winner.0 as usize;
             let candidate = slot.candidates[index];
             if let Some(delta) = project(candidate.registration.owner, previous, sequence.last) {
-                events.push(candidate.event(id, index, GestureDelivery::Update { delta }));
+                let event = candidate.event(id, index, GestureDelivery::Update { delta });
+                slot.last_sample = Some(event);
+                events.push(event);
             }
         } else if sequence.phase == SequencePhase::Pending {
             slot.reject_excursion(&mut events);
@@ -544,7 +615,10 @@ impl GestureArena {
             let [dx, dy] = difference(sequence.down, sequence.last);
             let distance = dx.hypot(dy);
             let ready = slot.choose(|candidate| {
-                let delta = project(candidate.owner, sequence.down, sequence.last)?;
+                let delta =
+                    project(candidate.owner, sequence.down, sequence.last).or_else(|| {
+                        matches!(candidate.spec, GestureSpec::Hold { .. }).then_some([0.0; 2])
+                    })?;
                 gesture_ready(candidate.spec, delta, distance, slot.tap_slop, elapsed)
                     .then_some(delta)
             });

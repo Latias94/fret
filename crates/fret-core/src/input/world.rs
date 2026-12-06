@@ -3,9 +3,9 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use super::{
-    DispatchOptions, HoverTracking, InputEvent, InputResponse, InputSample, Modifiers,
-    PointerButton, PointerId, PointerPhase, ScrollPhase, ScrollSample, ScrollSessionState,
-    ScrollSourceId, TransferDragHandoff,
+    DispatchOptions, HoverTracking, InputDeviceId, InputEvent, InputResponse, InputSample,
+    Modifiers, PointerButton, PointerId, PointerPhase, ScrollPhase, ScrollSample,
+    ScrollSessionState, ScrollSourceId, TransferDragHandoff,
 };
 use crate::{NodeId, SurfaceMapping, UiTree};
 
@@ -165,19 +165,26 @@ impl UiTree {
         options: DispatchOptions<'_>,
     ) -> InputResponse {
         self.input.keymap_claimed = false;
-        let sample = sample.into();
+        let mut sample = sample.into();
         if self.suppress_emulated_input(&sample.event, sample.origin) {
-            return super::suppressed_input();
+            return self.finish_input_dispatch(
+                root,
+                sample.event.seat(),
+                super::suppressed_input(),
+            );
+        }
+        if let InputEvent::KeyedScrollCancel { sample, .. } = &mut sample.event {
+            sample.point = mapping.logical_point(sample.point);
         }
         let Some(pointer) = sample.event.pointer() else {
             return self.dispatch_classified_surface_pointer(root, sample.event, options);
         };
         let owned = match pointer.phase {
-            PointerPhase::Move(_) | PointerPhase::Up(_) => self
-                .input
-                .buttons
-                .iter()
-                .any(|press| press.key.0 == pointer.id && press.surface == Some(root)),
+            PointerPhase::Move(_) | PointerPhase::Up(_) => self.input.buttons.iter().any(|press| {
+                press.device == InputDeviceId::DEFAULT
+                    && press.key.0 == pointer.id
+                    && press.surface == Some(root)
+            }),
             PointerPhase::Down(PointerButton::Secondary) => {
                 self.capture(pointer.id)
                     .is_some_and(|capture| capture.surface == root)
@@ -196,7 +203,7 @@ impl UiTree {
             if matches!(pointer.phase, PointerPhase::Move(_)) {
                 self.forget_pointer_in(root, pointer.id);
             }
-            return InputResponse::default();
+            return self.finish_input_dispatch(root, sample.event.seat(), InputResponse::default());
         };
         let phase = match pointer.phase {
             PointerPhase::Move(delta) => PointerPhase::Move(delta.map(|px| px / mapping.scale())),
@@ -225,7 +232,11 @@ impl UiTree {
         self.input.keymap_claimed = false;
         let sample = sample.into();
         if self.suppress_emulated_input(&sample.event, sample.origin) {
-            return super::suppressed_input();
+            return self.finish_input_dispatch(
+                root,
+                sample.event.seat(),
+                super::suppressed_input(),
+            );
         }
         self.dispatch_classified_surface_pointer(root, sample.event, options)
     }
@@ -251,7 +262,9 @@ impl UiTree {
         {
             if let PointerPhase::Down(button) = pointer.phase {
                 self.input.buttons.retain(|press| {
-                    press.key != (pointer.id, button) || press.surface != Some(root)
+                    press.device != InputDeviceId::DEFAULT
+                        || press.key != (pointer.id, button)
+                        || press.surface != Some(root)
                 });
                 self.clear_outside_press(root, pointer.id, button);
             }
@@ -292,6 +305,11 @@ struct WorldScroll<S> {
     recipients: ScrollRecipients<S>,
     state: ScrollSessionState,
     last_input_ns: u64,
+}
+
+enum RouteFailure {
+    MissingPress,
+    Unprojectable,
 }
 
 impl<S: Copy + Eq> WorldPointerRouter<S> {
@@ -346,7 +364,8 @@ impl<S: Copy + Eq> WorldPointerRouter<S> {
     }
 
     /// Offers a scroll with its physical source and timestamp intact. The callback receives
-    /// the mapped event and its keyed sample. A simultaneous pointer cancellation carries no sample.
+    /// the mapped event and its keyed sample. A simultaneous pointer or legacy scroll
+    /// cancellation carries no sample. A keyed cancellation for another source carries that source.
     /// Start each source with `Started`. Momentum can continue with `Moved` after the first `Ended`.
     pub fn route_scroll_sample(
         &mut self,
@@ -380,33 +399,44 @@ impl<S: Copy + Eq> WorldPointerRouter<S> {
         } else {
             None
         };
-        let legacy = self.phased_scroll.take();
-        self.phased_scroll = recipients;
-        let result = self.route(
+        let mut recipients = recipients.unwrap_or_default();
+        let mut forward = |target, event, current_source| {
+            let local_sample = match event {
+                InputEvent::TrackpadScroll {
+                    point,
+                    delta,
+                    phase,
+                    ..
+                } if current_source => Some(ScrollSample {
+                    point,
+                    delta,
+                    phase,
+                    ..sample
+                }),
+                InputEvent::KeyedScrollCancel { sample, .. } => Some(sample),
+                _ => None,
+            };
+            dispatch(target, event, local_sample)
+        };
+        let result = self.route_pointer(
             PointerPhase::TrackpadScroll(sample.delta, modifiers, sample.phase),
             sample.point,
             ray,
             scene_distance,
             panels,
-            |target, event| {
-                let local_sample = match event {
-                    InputEvent::TrackpadScroll {
-                        point,
-                        delta,
-                        phase,
-                        ..
-                    } => Some(ScrollSample {
-                        point,
-                        delta,
-                        phase,
-                        ..sample
-                    }),
-                    _ => None,
-                };
-                dispatch(target, event, local_sample)
-            },
+            track_scroll_recipients(&mut recipients, |target, event| {
+                forward(target, event, true)
+            }),
         );
-        let recipients = std::mem::replace(&mut self.phased_scroll, legacy);
+        let result =
+            self.finish_pointer_route(result, |target, event| forward(target, event, false));
+        let recipients = self.finish_scroll_route(
+            result,
+            recipients,
+            sample.phase,
+            modifiers,
+            |target, event| forward(target, event, true),
+        );
         if result.is_some()
             && let Some(recipients) = recipients.or(ended)
         {
@@ -434,9 +464,20 @@ impl<S: Copy + Eq> WorldPointerRouter<S> {
         &mut self,
         surface: Option<WorldPointerTarget<S>>,
         time_ns: u64,
+        dispatch: impl FnMut(WorldPointerTarget<S>, ScrollSample),
+    ) {
+        self.cancel_keyed_scroll(surface, Some(time_ns), dispatch);
+    }
+
+    fn cancel_keyed_scroll(
+        &mut self,
+        surface: Option<WorldPointerTarget<S>>,
+        time_ns: Option<u64>,
         mut dispatch: impl FnMut(WorldPointerTarget<S>, ScrollSample),
     ) {
         self.scroll_sources.retain(|&source, scroll| {
+            let time_ns = time_ns.unwrap_or(scroll.last_input_ns);
+            let previous_count = scroll.recipients.len();
             scroll.recipients.retain(|entry| {
                 let (target, point) = *entry;
                 if surface.is_some_and(|surface| surface != target) {
@@ -454,7 +495,8 @@ impl<S: Copy + Eq> WorldPointerRouter<S> {
                 );
                 false
             });
-            !scroll.recipients.is_empty()
+            surface.is_some()
+                && (scroll.recipients.len() == previous_count || !scroll.recipients.is_empty())
         });
     }
 
@@ -473,58 +515,62 @@ impl<S: Copy + Eq> WorldPointerRouter<S> {
         panels: &[WorldUiPanel<S>],
         mut dispatch: impl FnMut(WorldPointerTarget<S>, InputEvent) -> bool,
     ) -> Option<WorldPointerTarget<S>> {
-        let PointerPhase::TrackpadScroll(_, modifiers, scroll_phase) = phase else {
-            return self.route_pointer(phase, screen, ray, scene_distance, panels, dispatch);
-        };
-        if scroll_phase == ScrollPhase::Started {
-            self.cancel_scroll(&mut dispatch);
+        if matches!(
+            phase,
+            PointerPhase::TrackpadScroll(_, _, ScrollPhase::Started)
+        ) {
+            self.cancel_phased_scroll(&mut dispatch);
             self.phased_scroll = Some(SmallVec::new());
         }
-        let Some(mut recipients) = self.phased_scroll.take() else {
-            return self.route_pointer(phase, screen, ray, scene_distance, panels, dispatch);
-        };
-        let terminal = matches!(scroll_phase, ScrollPhase::Ended | ScrollPhase::Cancelled);
-        let result = self.route_pointer(
-            phase,
-            screen,
-            ray,
-            scene_distance,
-            panels,
-            |target, event| {
-                if target != WorldPointerTarget::Scene
-                    && let Some(pointer) = event.pointer()
-                {
-                    let known = recipients.iter().position(|(prior, _)| *prior == target);
-                    match (terminal, known) {
-                        (true, Some(index)) => {
-                            recipients.swap_remove(index);
-                        }
-                        (false, Some(index)) => recipients[index].1 = pointer.point,
-                        (false, None) => {
-                            recipients.push((target, pointer.point));
-                            if scroll_phase == ScrollPhase::Moved {
-                                let started = PointerPhase::TrackpadScroll(
-                                    [0.0; 2],
-                                    modifiers,
-                                    ScrollPhase::Started,
-                                );
-                                dispatch(target, started.at(pointer.id, pointer.point));
-                            }
-                        }
-                        (true, None) => {}
-                    }
-                }
-                dispatch(target, event)
-            },
-        );
+        if let PointerPhase::TrackpadScroll(_, modifiers, scroll_phase) = phase
+            && let Some(mut recipients) = self.phased_scroll.take()
+        {
+            let result = self.route_pointer(
+                phase,
+                screen,
+                ray,
+                scene_distance,
+                panels,
+                track_scroll_recipients(&mut recipients, &mut dispatch),
+            );
+            let result = self.finish_pointer_route(result, &mut dispatch);
+            self.phased_scroll =
+                self.finish_scroll_route(result, recipients, scroll_phase, modifiers, dispatch);
+            result
+        } else {
+            let result =
+                self.route_pointer(phase, screen, ray, scene_distance, panels, &mut dispatch);
+            self.finish_pointer_route(result, dispatch)
+        }
+    }
+
+    fn finish_pointer_route(
+        &mut self,
+        result: Result<WorldPointerTarget<S>, RouteFailure>,
+        dispatch: impl FnMut(WorldPointerTarget<S>, InputEvent) -> bool,
+    ) -> Option<WorldPointerTarget<S>> {
+        if matches!(result, Err(RouteFailure::Unprojectable)) {
+            self.cancel(dispatch);
+        }
+        result.ok()
+    }
+
+    fn finish_scroll_route(
+        &self,
+        result: Option<WorldPointerTarget<S>>,
+        recipients: ScrollRecipients<S>,
+        phase: ScrollPhase,
+        modifiers: Modifiers,
+        mut dispatch: impl FnMut(WorldPointerTarget<S>, InputEvent) -> bool,
+    ) -> Option<ScrollRecipients<S>> {
         if result.is_none() {
             self.finish_scroll(recipients, ScrollPhase::Cancelled, modifiers, &mut dispatch);
-        } else if terminal {
-            self.finish_scroll(recipients, scroll_phase, modifiers, &mut dispatch);
+        } else if matches!(phase, ScrollPhase::Ended | ScrollPhase::Cancelled) {
+            self.finish_scroll(recipients, phase, modifiers, &mut dispatch);
         } else {
-            self.phased_scroll = Some(recipients);
+            return Some(recipients);
         }
-        result
+        None
     }
 
     fn route_pointer(
@@ -535,7 +581,7 @@ impl<S: Copy + Eq> WorldPointerRouter<S> {
         scene_distance: Option<f32>,
         panels: &[WorldUiPanel<S>],
         mut dispatch: impl FnMut(WorldPointerTarget<S>, InputEvent) -> bool,
-    ) -> Option<WorldPointerTarget<S>> {
+    ) -> Result<WorldPointerTarget<S>, RouteFailure> {
         use WorldPointerTarget::{Hud, Panel, Scene};
         let previous = self.owner();
         if previous == Some(Scene)
@@ -545,18 +591,19 @@ impl<S: Copy + Eq> WorldPointerRouter<S> {
             )
             && dispatch(Hud, self.event(Hud, phase, screen))
         {
-            return Some(Hud);
+            return Ok(Hud);
         }
         let released = match phase {
             PointerPhase::Up(button) => Some(
                 self.buttons
                     .iter()
-                    .position(|press| press.button == button)?,
+                    .position(|press| press.button == button)
+                    .ok_or(RouteFailure::MissingPress)?,
             ),
             PointerPhase::Down(button)
                 if self.buttons.iter().any(|press| press.button == button) =>
             {
-                return previous;
+                return previous.ok_or(RouteFailure::MissingPress);
             }
             _ => None,
         };
@@ -567,10 +614,7 @@ impl<S: Copy + Eq> WorldPointerRouter<S> {
                         .iter()
                         .find(|panel| panel.id == id)
                         .and_then(|panel| panel.quad.project_capture(ray));
-                    let Some(hit) = hit else {
-                        self.cancel(dispatch);
-                        return None;
-                    };
+                    let hit = hit.ok_or(RouteFailure::Unprojectable)?;
                     [hit.x, hit.y]
                 }
                 Hud | Scene => screen,
@@ -614,7 +658,7 @@ impl<S: Copy + Eq> WorldPointerRouter<S> {
             if previous == Some(target) {
                 self.update_hover(target, phase, point, &mut dispatch);
             }
-            return Some(recipient);
+            return Ok(recipient);
         }
 
         let mut offer = |target, point| {
@@ -638,15 +682,15 @@ impl<S: Copy + Eq> WorldPointerRouter<S> {
             }
         };
         if offer(Hud, screen) {
-            return Some(Hud);
+            return Ok(Hud);
         }
         for (id, hit) in visible_panel_hits(ray, scene_distance, panels) {
             if offer(Panel(id), [hit.x, hit.y]) {
-                return Some(Panel(id));
+                return Ok(Panel(id));
             }
         }
         offer(Scene, screen);
-        Some(Scene)
+        Ok(Scene)
     }
 
     fn update_hover(
@@ -726,7 +770,7 @@ impl<S: Copy + Eq> WorldPointerRouter<S> {
         }
     }
 
-    fn cancel_scroll(
+    fn cancel_phased_scroll(
         &mut self,
         dispatch: &mut impl FnMut(WorldPointerTarget<S>, InputEvent) -> bool,
     ) {
@@ -740,9 +784,27 @@ impl<S: Copy + Eq> WorldPointerRouter<S> {
         }
     }
 
+    fn dispatch_keyed_scroll_cancels(
+        &mut self,
+        surface: Option<WorldPointerTarget<S>>,
+        dispatch: &mut impl FnMut(WorldPointerTarget<S>, InputEvent) -> bool,
+    ) {
+        let (pointer, ray_id) = (self.pointer, self.ray_id);
+        self.cancel_keyed_scroll(surface, None, |target, sample| {
+            let id = if matches!(target, WorldPointerTarget::Panel(_)) {
+                PointerId::Ray(ray_id)
+            } else {
+                pointer
+            };
+            dispatch(target, InputEvent::KeyedScrollCancel { id, sample });
+        });
+    }
+
     /// End a gesture on focus loss, platform capture loss, or an unprojectable captured ray.
+    /// Keyed scrolls receive `KeyedScrollCancel` with their original source and last sample time.
     pub fn cancel(&mut self, mut dispatch: impl FnMut(WorldPointerTarget<S>, InputEvent) -> bool) {
-        self.cancel_scroll(&mut dispatch);
+        self.cancel_phased_scroll(&mut dispatch);
+        self.dispatch_keyed_scroll_cancels(None, &mut dispatch);
         if self.buttons.is_empty() {
             self.leave(dispatch);
             return;
@@ -772,6 +834,7 @@ impl<S: Copy + Eq> WorldPointerRouter<S> {
     }
 
     /// Call while the retiring surface and its controllers can still receive their terminal event.
+    /// Other surfaces that received the same scroll source remain active.
     pub fn remove_surface(
         &mut self,
         surface: WorldPointerTarget<S>,
@@ -788,6 +851,7 @@ impl<S: Copy + Eq> WorldPointerRouter<S> {
             );
             dispatch(surface, self.event(surface, phase, point));
         }
+        self.dispatch_keyed_scroll_cancels(Some(surface), &mut dispatch);
         let hovered = self.last.is_some_and(|(target, _)| target == surface);
         let pressed = self.buttons.len();
         self.buttons.retain(|press| press.owner != surface);
@@ -802,6 +866,37 @@ impl<S: Copy + Eq> WorldPointerRouter<S> {
         } else if hovered {
             self.clear_hover(&mut dispatch);
         }
+    }
+}
+
+fn track_scroll_recipients<S: Copy + Eq>(
+    recipients: &mut ScrollRecipients<S>,
+    mut dispatch: impl FnMut(WorldPointerTarget<S>, InputEvent) -> bool,
+) -> impl FnMut(WorldPointerTarget<S>, InputEvent) -> bool {
+    move |target, event| {
+        if target != WorldPointerTarget::Scene
+            && let Some(pointer) = event.pointer()
+            && let PointerPhase::TrackpadScroll(_, modifiers, phase) = pointer.phase
+        {
+            let known = recipients.iter().position(|(prior, _)| *prior == target);
+            let terminal = matches!(phase, ScrollPhase::Ended | ScrollPhase::Cancelled);
+            match (terminal, known) {
+                (true, Some(index)) => {
+                    recipients.swap_remove(index);
+                }
+                (false, Some(index)) => recipients[index].1 = pointer.point,
+                (false, None) => {
+                    recipients.push((target, pointer.point));
+                    if phase == ScrollPhase::Moved {
+                        let started =
+                            PointerPhase::TrackpadScroll([0.0; 2], modifiers, ScrollPhase::Started);
+                        dispatch(target, started.at(pointer.id, pointer.point));
+                    }
+                }
+                (true, None) => {}
+            }
+        }
+        dispatch(target, event)
     }
 }
 

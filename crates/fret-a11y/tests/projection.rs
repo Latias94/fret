@@ -514,7 +514,7 @@ fn recycled_row_revokes_consumer_actions_and_replaces_incremental_references() {
         assert!(tree.pending_actions().is_empty());
     };
 
-    tree.rotate_semantic_ids(row);
+    tree.retire_occupant(row).unwrap();
     reject_stale(&projection, &mut tree);
     bind_actions(&mut tree, 3, 4);
     reject_stale(&projection, &mut tree);
@@ -1070,6 +1070,79 @@ fn modal_scope_blocks_stale_background_requests_and_keeps_its_descendant_overlay
             .is_none()
     );
     assert!(projection.updates(&mut tree, root).is_empty());
+}
+
+#[test]
+fn mount_modal_suppresses_its_background_and_preserves_sibling_actions() {
+    use std::sync::Arc;
+
+    let mut tree = UiTree::new();
+    let root = box_node(&mut tree, None);
+    let left = box_node(&mut tree, Some(root));
+    let right = box_node(&mut tree, Some(root));
+    let left_button = box_node(&mut tree, Some(left));
+    let right_button = box_node(&mut tree, Some(right));
+    let lifetime = Arc::new(());
+    for (mount, button) in [(left, left_button), (right, right_button)] {
+        tree.set_mount_interaction_limits(mount, Arc::downgrade(&lifetime), 1, 1)
+            .unwrap();
+        tree.set_click_action(button, Some(ActionId(1)));
+    }
+    let dialog = box_node(&mut tree, Some(left));
+    let dialog_button = box_node(&mut tree, Some(dialog));
+    tree.set_click_action(dialog_button, Some(ActionId(2)));
+    tree.park_layer(dialog).unwrap();
+    let mut projection = Projection::new(TreeId::ROOT);
+    let mut consumer = Tree::new(projection.update(&mut tree, root), true);
+
+    tree.open_layer(root, Layer::new(dialog, LayerKind::Modal))
+        .unwrap();
+    assert_eq!(
+        tree.active_modal_for(root, left_button).unwrap().root,
+        dialog
+    );
+    assert!(tree.active_modal_for(root, right_button).is_none());
+    let activate = |projection: &Projection, tree: &mut UiTree, id| {
+        projection.act(tree, id, Action::Click, None)
+    };
+    assert_eq!(
+        activate(&projection, &mut tree, left_button),
+        ActionResult::Ignored
+    );
+    assert!(matches!(
+        activate(&projection, &mut tree, right_button),
+        ActionResult::Widget(request) if request.target == right_button
+    ));
+
+    let opened = projection.update(&mut tree, root);
+    assert!(node(&opened, access_id(dialog)).is_modal());
+    assert!(
+        opened
+            .nodes
+            .iter()
+            .all(|(id, _)| *id != access_id(right_button))
+    );
+    replay(&mut consumer, opened);
+    let published = |consumer: &Tree, id| {
+        consumer
+            .state()
+            .node_by_tree_local_id(access_id(id), TreeId::ROOT)
+            .is_some()
+    };
+    assert!(!published(&consumer, left_button));
+    assert!(published(&consumer, right_button));
+    for button in [dialog_button, right_button] {
+        assert!(matches!(
+            activate(&projection, &mut tree, button),
+            ActionResult::Widget(request) if request.target == button
+        ));
+    }
+
+    assert!(tree.close_layer(dialog));
+    replay(&mut consumer, projection.update(&mut tree, root));
+    assert!(!published(&consumer, dialog));
+    assert!(published(&consumer, left_button));
+    assert!(published(&consumer, right_button));
 }
 
 #[test]
@@ -1772,7 +1845,7 @@ fn flat_tree_item_keeps_model_metadata_and_rejects_a_recycled_disclosure_id() {
         ActionResult::Widget(request) if request.target == row && request.action == A::EXPAND
     ));
 
-    tree.rotate_semantic_ids(row);
+    tree.retire_occupant(row).unwrap();
     bind(&mut tree, 0, 1, 2, true);
     assert_eq!(
         projection.bridge.action(&mut tree, request.clone()),

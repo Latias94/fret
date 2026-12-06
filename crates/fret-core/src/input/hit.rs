@@ -149,7 +149,9 @@ impl UiTree {
                 self.layer_mount(layer.root).is_some()
                     && self.portal_modal_panel(layer.root).is_none()
                     && self.layer_matches_mount(*layer, Some(target))
-                    && layer.kind.traps_focus()
+                    && self
+                        .layer_scope_policy(layer.root)
+                        .is_some_and(|policy| policy.pointer)
                     && skipped_menu
                         .is_none_or(|menu| self.layers().menu_group(layer.root) != Some(menu))
             })
@@ -167,8 +169,12 @@ impl UiTree {
             {
                 continue;
             }
+            let blocks_pointer = !INSPECT
+                && self
+                    .layer_scope_policy(layer.root)
+                    .is_some_and(|policy| policy.pointer);
             if !INSPECT
-                && (!layer.occlude
+                && (!layer.occlude && !blocks_pointer
                     || !self.eligibility(layer.root).is_interaction_branch()
                     || skipped_menu
                         .is_some_and(|menu| self.layers().menu_group(layer.root) == Some(menu))
@@ -196,7 +202,7 @@ impl UiTree {
             {
                 continue;
             }
-            if !INSPECT && extent.is_none() && layer.kind.traps_focus() {
+            if blocks_pointer && extent.is_none() {
                 shield.get_or_insert(layer.root);
                 menu_group = self.layers().menu_group(layer.root);
             }

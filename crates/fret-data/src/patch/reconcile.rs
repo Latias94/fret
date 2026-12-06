@@ -1110,6 +1110,13 @@ impl MountedBlueprint {
         }
     }
 
+    pub(super) fn queue_focus_configuration(&self, store: &mut DataStore) {
+        let changes = store.mount_changes_mut(self.token);
+        for &node in self.focus_rules.keys() {
+            changes.queue_configuration(node);
+        }
+    }
+
     /// Cancels this mount's authored edits and reinitializes document and instance state
     /// from the current declarations. Tracked mounts report resets to attached controllers.
     pub fn hard_reset_state(&mut self, tree: &mut UiTree, store: &mut DataStore) -> Result<()> {
@@ -3681,6 +3688,7 @@ impl MountedBlueprint {
         }
         if self.layers.contains_key(&id)
             || self.drag_rules.contains_key(&id)
+            || occupant_retired && self.focus_rules.contains_key(&id)
             || store
                 .mount_changes(self.token)
                 .and_then(|c| c.prop(id, "layer"))

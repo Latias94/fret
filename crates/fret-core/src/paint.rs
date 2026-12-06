@@ -19,9 +19,11 @@ use crate::{NodeId, NodeKind, PseudoState, SurfaceMapping, UiTree};
 
 mod damage;
 mod isolation;
+mod sprites;
 mod text_runs;
 use damage::{PaintDamage, PaintKey};
 use isolation::Footprints;
+pub(crate) use sprites::AtlasSpritePaint;
 pub use text_runs::{TextGlyphRun, inspect_text_runs};
 
 type TextPaintSpans = Vec<(NodeId, Range<usize>)>;
@@ -62,7 +64,7 @@ enum Visit {
 #[derive(Debug, Default)]
 pub struct PaintCache {
     orders: FxHashMap<(TreeId, NodeId), PaintOrder>,
-    preview: (Option<(TreeId, NodeId)>, PaintOrder),
+    previews: PreviewCache,
     stack: Vec<Visit>,
     scopes: Vec<PaintScope>,
     footprints: Footprints,
@@ -95,6 +97,56 @@ impl PaintCache {
 struct PaintOrder {
     revision: Option<u64>,
     nodes: Vec<PaintNode>,
+}
+
+#[derive(Debug, Default)]
+struct PreviewCache {
+    orders: Vec<((TreeId, NodeId), PaintOrder)>,
+    active: Vec<ActivePreview>,
+}
+
+#[derive(Debug)]
+struct ActivePreview {
+    order: usize,
+    anchor: NodeId,
+    world: TransformSpace,
+}
+
+impl PreviewCache {
+    fn refresh(&mut self, tree: &UiTree, root: NodeId, stack: &mut Vec<Visit>) {
+        self.active.clear();
+        let mut used = 0;
+        for (subtree, anchor, world) in tree.drag_subtree_previews(root) {
+            let key = (tree.id(), subtree);
+            let index = self.orders[..used]
+                .iter()
+                .position(|(cached, _)| *cached == key)
+                .unwrap_or_else(|| {
+                    if let Some(offset) = self.orders[used..]
+                        .iter()
+                        .position(|(cached, _)| *cached == key)
+                    {
+                        self.orders.swap(used, used + offset);
+                    } else if let Some((cached, order)) = self.orders.get_mut(used) {
+                        *cached = key;
+                        order.revision = None;
+                    } else {
+                        self.orders.push((key, PaintOrder::default()));
+                    }
+                    let index = used;
+                    used += 1;
+                    self.orders[index].1.refresh(tree, subtree, stack, false);
+                    index
+                });
+            if !self.orders[index].1.nodes.is_empty() {
+                self.active.push(ActivePreview {
+                    order: index,
+                    anchor,
+                    world,
+                });
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -331,7 +383,7 @@ fn extract<const PUBLIC: bool>(
     out.set_font_scope(text_cache.font_scope());
     let PaintCache {
         orders,
-        preview: (preview_key, preview_order),
+        previews,
         stack,
         scopes,
         footprints,
@@ -348,21 +400,8 @@ fn extract<const PUBLIC: bool>(
     let order = orders.entry(key).or_default();
     order.refresh(tree, root, stack, true);
     let mut order = order.nodes.as_slice();
-    let mut preview = tree
-        .drag_subtree_preview(root)
-        .and_then(|(subtree, fallback, world)| {
-            let key = (tree.id(), subtree);
-            if preview_key.replace(key) != Some(key) {
-                preview_order.revision = None;
-            }
-            preview_order.refresh(tree, subtree, stack, false);
-            (!preview_order.nodes.is_empty()).then_some((
-                preview_order.nodes.as_slice(),
-                fallback,
-                world,
-            ))
-        });
-    let fallback = preview.map(|(_, fallback, _)| fallback);
+    previews.refresh(tree, root, stack);
+    let mut remaining_previews = previews.active.iter();
     scopes.clear();
     footprints.clear();
     let root_font_size = tree.layout_font_size(root);
@@ -378,7 +417,7 @@ fn extract<const PUBLIC: bool>(
         Some(shape.resolve(plain_snap).coarse_bounds(Affine2d::IDENTITY))
     });
     let has_transforms = tree.has_visual_transforms();
-    let plain_geometry = !has_transforms && hooks.overlay.is_none() && preview.is_none();
+    let plain_geometry = !has_transforms && hooks.overlay.is_none() && previews.active.is_empty();
     let styles = &tree.styles;
     let has_clip_paths = !styles.clip_paths.is_empty();
     let has_color_matrices = !tree.color_matrices.is_empty();
@@ -395,7 +434,7 @@ fn extract<const PUBLIC: bool>(
         layout_origin: None,
     };
     let mut index = 0;
-    let mut preview_root = None;
+    let mut preview = None;
     loop {
         while let Some(scope) = scopes.pop_if(|scope| scope.end == index) {
             ctx = scope.parent;
@@ -428,18 +467,19 @@ fn extract<const PUBLIC: bool>(
             out.extend_commands(pops.filter_map(|(cmd, pop)| pop.then_some(cmd)));
         }
         let Some(&node) = order.get(index) else {
-            if let Some((nodes, _, world)) = preview.take() {
-                out.push_transform(world.matrix());
+            if let Some(next) = remaining_previews.next() {
+                let nodes = previews.orders[next.order].1.nodes.as_slice();
+                out.push_transform(next.world.matrix());
                 scopes.push(PaintScope {
                     end: nodes.len(),
                     pops: [true, false, false, false, false, false],
                     parent: ctx,
                     overlay: None,
                 });
-                ctx.world = world;
+                ctx.world = next.world;
                 order = nodes;
                 index = 0;
-                preview_root = nodes.first().map(|node| node.id);
+                preview = nodes.first().map(|node| (node.id, next.anchor));
                 footprints.clear();
                 hooks = ExtractionHooks::default();
                 continue;
@@ -448,7 +488,10 @@ fn extract<const PUBLIC: bool>(
         };
         let PaintNode { id, end, .. } = node;
         index += 1;
-        if Some(id) == fallback {
+        if preview.is_none()
+            && ctx.layout_origin.is_none()
+            && previews.active.iter().any(|preview| preview.anchor == id)
+        {
             index = end;
             continue;
         }
@@ -461,14 +504,14 @@ fn extract<const PUBLIC: bool>(
             index = end;
             continue;
         }
-        if preview_root.is_none()
+        if preview.is_none()
             && let Some(index) = scrims.iter().position(|scrim| scrim.layer.root == id)
             && paint_modal_scrim(tree, &scrims[index..], out)
             && let Some(damage) = damage.as_mut()
         {
             damage.mark(PaintKey::Scrim(id), out);
         }
-        if preview_root.is_none() && tree.portal_host(id).is_some() {
+        if preview.is_none() && tree.portal_host(id).is_some() {
             let Some((world, panel_clip)) =
                 tree.portal_space(id).filter(|_| tree.portal_is_live(id))
             else {
@@ -588,7 +631,7 @@ fn extract<const PUBLIC: bool>(
             }
             hooks.record_text(id, text_start, out);
             if let Some(damage) = damage.as_mut() {
-                damage.mark(PaintKey::node(id, preview_root.is_some()), out);
+                damage.mark(PaintKey::node(id, preview.map(|(_, anchor)| anchor)), out);
             }
             continue;
         }
@@ -601,7 +644,7 @@ fn extract<const PUBLIC: bool>(
         let style = PaintStyle::new(tree, id);
         let mut child_clip = clips.then(|| tree.padding_clip(id, bounds, clip_axes));
         // The preview's outer transform already includes the source root's local transform.
-        let local = (has_transforms && Some(id) != preview_root)
+        let local = (has_transforms && Some(id) != preview.map(|(subtree, _)| subtree))
             .then(|| tree.space_for_bounds(id, bounds))
             .flatten();
         let world = local.map_or(ctx.world, |local| ctx.world.compose(local));
@@ -671,7 +714,7 @@ fn extract<const PUBLIC: bool>(
                     out.push(PopTransform);
                 }
                 if let Some(damage) = damage.as_mut() {
-                    damage.mark(PaintKey::node(id, preview_root.is_some()), out);
+                    damage.mark(PaintKey::node(id, preview.map(|(_, anchor)| anchor)), out);
                 }
                 index = end;
                 continue;
@@ -744,7 +787,7 @@ fn extract<const PUBLIC: bool>(
         }
         hooks.record_text(id, text_start, out);
         if let Some(damage) = damage.as_mut() {
-            damage.mark(PaintKey::node(id, preview_root.is_some()), out);
+            damage.mark(PaintKey::node(id, preview.map(|(_, anchor)| anchor)), out);
         }
         if let Some(child_clip) = child_clip {
             out.push(PushClip(ClipShape::Box(child_clip)));
@@ -1183,34 +1226,36 @@ fn paint_node(
         NodeKind::Sprite {
             texture,
             mut uv,
-            mut nine_slice,
+            nine_slice,
         } => {
             let Some(texture) = tree.texture_for_paint(id, Some(texture)) else {
                 paint_fallback(out);
                 return;
             };
-            if mirror_rtl(tree, id) {
+            let mirrored = mirror_rtl(tree, id);
+            let fit = tree.sprite_fit(id);
+            let mut paint = TexturePaint {
+                corners: style.visual.corners,
+                nine_slice,
+                nine_slice_style: tree.nine_slice_style(id),
+                radial_fill: tree.sprite_radial_fill(id),
+            };
+            if let Some(region) = tree.resolved_atlas_region(id) {
+                if let Some(atlas) = AtlasSpritePaint::new(region, bounds, fit, mirrored, paint) {
+                    atlas.push(out, texture, tint());
+                }
+                return;
+            }
+            if mirrored {
                 std::mem::swap(&mut uv.u0, &mut uv.u1);
-                if let Some(insets) = &mut nine_slice {
+                if let Some(insets) = &mut paint.nine_slice {
                     std::mem::swap(&mut insets.left, &mut insets.right);
                 }
             }
-            let nine_slice_style = tree.nine_slice_style(id);
-            out.push_fitted_sprite(
-                bounds,
-                texture,
-                uv,
-                tint(),
-                TexturePaint {
-                    corners: style.visual.corners,
-                    nine_slice: nine_slice.filter(|insets| {
-                        insets.to_array() != [0.0; 4] || nine_slice_style != Default::default()
-                    }),
-                    nine_slice_style,
-                    radial_fill: tree.sprite_radial_fill(id),
-                },
-                tree.sprite_fit(id),
-            );
+            paint.nine_slice = paint.nine_slice.filter(|insets| {
+                insets.to_array() != [0.0; 4] || paint.nine_slice_style != Default::default()
+            });
+            out.push_fitted_sprite(bounds, texture, uv, tint(), paint, fit);
         }
         NodeKind::Viewport { texture, uv, .. } => {
             if let Some(texture) = tree.texture_for_paint(id, texture) {

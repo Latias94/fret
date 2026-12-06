@@ -6,7 +6,7 @@ use super::{
 };
 use crate::EventKind;
 use crate::{
-    FrameDiagnosticRecord, InputRoutePolicy, NodeId, OccupantId, RoutingVerdict, UiTree,
+    InputRoutePolicy, NodeId, OccupantId, RoutingVerdict, UiTree,
     behaviors::{DismissReason, Interaction, LayerKind},
     semantics::SemanticsRole,
     tree::accessors,
@@ -211,7 +211,9 @@ impl UiTree {
                 .captures
                 .iter()
                 .any(|capture| capture.surface == root)
-            && self.drag_surface() != Some(root)
+            && !self
+                .active_transfer_drags()
+                .any(|transfer| transfer.surface == root)
             && !self
                 .shortcut_editor(root, seat)
                 .and_then(|id| self.selection_edit(id))
@@ -269,21 +271,12 @@ impl UiTree {
         path: &mut InputPath,
         hit_filter: Option<&HitFilter<'_>>,
     ) -> InputResponse {
-        let seat = event.seat();
         self.register_surface_scope(root);
         let (verdict, response) = self.route_keyboard::<TRACE>(root, event, path, hit_filter);
-        self.input.keymap.last_routing_verdict = Some((root, seat, verdict));
-        if self.diagnostic_sink().is_some() {
-            self.record_diagnostic(FrameDiagnosticRecord::RoutingVerdict {
-                surface_root: root,
-                seat,
-                verdict,
-            });
-        }
-        response
+        response.with_verdict(verdict)
     }
 
-    /// The outcome of the most recently routed keyboard event.
+    /// The most recent dispatch outcome. Prefer the event's own [`InputResponse::verdict`].
     pub fn last_routing_verdict(&self) -> Option<RoutingVerdict> {
         self.input
             .keymap
@@ -291,7 +284,7 @@ impl UiTree {
             .map(|(_, _, verdict)| verdict)
     }
 
-    /// The most recent keyboard outcome if it belongs to this surface and seat.
+    /// The most recent dispatch outcome if it belongs to this surface and seat.
     pub fn last_routing_verdict_for(
         &self,
         surface: NodeId,
@@ -513,20 +506,12 @@ impl UiTree {
                     available && self.cancel_key_chord_for_mount(root, seat, mount);
                 let interrupted = chord_cancelled
                     || primary
-                        && ((self.drag_surface() == Some(root)
-                            && self.drag_session().is_some_and(|drag| {
-                                mount.is_none_or(|mount| {
-                                    self.mount_scope(drag.source()) == Some(mount)
-                                })
-                            })
-                            && self.cancel_drag())
-                            || if let Some(mount) = mount {
-                                self.cancel_mount_pointers(root, mount)
-                            } else {
-                                self.clear_pointers(root, true)
-                            }
-                            || !editor_overlay
-                                && editing.is_some_and(|id| self.cancel_text_draft(id, source)));
+                        && ((if let Some(mount) = mount {
+                            self.cancel_mount_pointers(root, mount)
+                        } else {
+                            self.clear_pointers(root, true)
+                        }) || !editor_overlay
+                            && editing.is_some_and(|id| self.cancel_text_draft(id, source)));
                 let dismiss = dismiss.filter(|_| !interrupted);
                 if !interrupted {
                     let closes_menu = dismiss.is_some_and(|layer| layer.kind == LayerKind::Menu);
@@ -811,8 +796,9 @@ mod tests {
 
     use super::*;
     use crate::{
-        ActionId, CommandAvailability, CommandDescriptor, FocusMode, FrameDiagnosticSink,
-        FrameStage, KeyBinding, KeyChord, NodeKind, NodeStyle, ShortcutPlatform, TreeId,
+        ActionId, CommandAvailability, CommandDescriptor, FocusMode, FrameDiagnosticRecord,
+        FrameDiagnosticSink, FrameStage, KeyBinding, KeyChord, NodeKind, NodeStyle,
+        ShortcutPlatform, TreeId,
         input::{CaptureRule, ControlKeys},
     };
 
@@ -854,6 +840,7 @@ mod tests {
         tree.set_diagnostic_sink(Some(log.clone()));
         let send = |tree: &mut UiTree, event: InputEvent, verdict| {
             let response = tree.dispatch(root, event, Default::default());
+            assert_eq!(response.verdict, verdict);
             assert_eq!(tree.last_routing_verdict(), Some(verdict));
             assert_eq!(
                 tree.last_routing_verdict_for(root, SeatId::PRIMARY),

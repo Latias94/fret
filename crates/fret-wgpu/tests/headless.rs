@@ -305,6 +305,11 @@ fn drag_reports_a_clipped_start_and_dispatches_a_real_drop() {
     ui.pump(Duration::ZERO);
     ui.drag(&finder, delta, true).unwrap();
     let surface = ui.tree.surface_origin(root);
+    let destination = ui
+        .tree
+        .capture_drop_destination(root, target, DropZone::Inside)
+        .unwrap()
+        .destination();
     assert_eq!(
         ui.tree.drain_actions().collect::<Vec<_>>(),
         [
@@ -321,12 +326,7 @@ fn drag_reports_a_clipped_start_and_dispatches_a_real_drop() {
                 payload,
                 source_kind: ChangeSource::Mouse,
                 surface,
-                destination: fret_core::DropDestination {
-                    surface,
-                    target,
-                    target_identity: ui.tree.semantics_id(target),
-                    zone: DropZone::Inside
-                },
+                destination,
             }
         ]
     );

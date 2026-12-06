@@ -448,6 +448,262 @@ fn escape_reports_the_reason_for_a_text_session_cancel() {
     assert_eq!(draft(&tree, id), "original");
 }
 
+#[test]
+fn secret_escape_in_a_modal_is_not_a_draft_or_emptiness_oracle() {
+    use fret_core::{
+        CueId, CueTrigger,
+        input::CueSpec,
+        semantics::{SemanticsFlags, SemanticsNode},
+    };
+
+    for clear_on_escape in [false, true] {
+        for secret in ["", "x", "e\u{301}👩‍🚀"] {
+            let mut tree = UiTree::new();
+            let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+            let modal = tree.spawn(NodeKind::Box, NodeStyle::default());
+            let id = field(&mut tree, "", false);
+            tree.append_child(modal, id).unwrap();
+            tree.node_mut(id)
+                .unwrap()
+                .set_semantics(Some(SemanticsNode::default().with(|node| {
+                    node.flags = SemanticsFlags::SECRET;
+                })))
+                .unwrap();
+            tree.set_text_input(
+                id,
+                Some(TextEditConfig::default().with(|config| {
+                    config.clear_on_escape = clear_on_escape;
+                })),
+            );
+            tree.open_layer(
+                root,
+                Layer::new(modal, LayerKind::Modal).with(|layer| {
+                    layer.dismiss_on_escape = true;
+                    layer.initial_focus = Some(id);
+                }),
+            )
+            .unwrap();
+            commit(&mut tree, root, secret);
+            tree.set_cue_capacity(8);
+            tree.set_cue(
+                id,
+                CueTrigger::ValueChange,
+                Some(CueSpec {
+                    cue: CueId("value".into()),
+                    haptic: Default::default(),
+                    param: None,
+                }),
+            );
+            press(&mut tree, root, KeyCode::Escape);
+            assert!(tree.drain_dismiss_attempts().next().is_none());
+            assert_eq!(draft(&tree, id), "");
+            assert_eq!(tree.is_text_editing(id), clear_on_escape);
+            assert_eq!(
+                tree.drain_cues().map(|cue| cue.trigger).collect::<Vec<_>>(),
+                if clear_on_escape {
+                    vec![CueTrigger::ValueChange]
+                } else {
+                    vec![]
+                },
+            );
+        }
+    }
+}
+
+#[test]
+fn masked_edit_cues_depend_on_accepted_actions_not_changed_bytes_or_history() {
+    use fret_core::{
+        CueId, CueTrigger,
+        input::CueSpec,
+        semantics::{SemanticsFlags, SemanticsNode},
+    };
+
+    for private in [false, true] {
+        for (text, changed) in [("", false), ("e\u{301}👩‍🚀", true)] {
+            let mut tree = UiTree::new();
+            let id = field(&mut tree, text, false);
+            if private {
+                tree.node_mut(id)
+                    .unwrap()
+                    .set_semantics(Some(SemanticsNode::default().with(|node| {
+                        node.flags = SemanticsFlags::SECRET;
+                    })))
+                    .unwrap();
+            }
+            assert!(tree.set_focus_in(id, id));
+            tree.set_cue_capacity(8);
+            tree.set_cue(
+                id,
+                CueTrigger::ValueChange,
+                Some(CueSpec {
+                    cue: CueId("value".into()),
+                    haptic: Default::default(),
+                    param: None,
+                }),
+            );
+            press(&mut tree, id, KeyCode::Backspace);
+            undo(&mut tree, id);
+            redo(&mut tree, id);
+            let unchanged = draft(&tree, id).to_owned();
+            assert!(tree.set_text_selection_utf16(id, [0, unchanged.encode_utf16().count()]));
+            commit(&mut tree, id, &unchanged);
+            let count = if private {
+                4
+            } else if changed {
+                3
+            } else {
+                0
+            };
+            assert_eq!(
+                tree.drain_cues().map(|cue| cue.trigger).collect::<Vec<_>>(),
+                vec![CueTrigger::ValueChange; count],
+            );
+        }
+    }
+}
+
+fn clipboard_shortcut(
+    tree: &mut UiTree,
+    id: NodeId,
+    letter: &str,
+) -> fret_core::input::ClipboardRequest {
+    let modifiers = tree.shortcut_platform().primary_modifiers();
+    let response = tree.dispatch(
+        id,
+        InputEvent::KeyDown {
+            stroke: KeyStroke::logical(KeyCode::Character(letter.into()), modifiers),
+            repeat: false,
+        },
+        Default::default(),
+    );
+    assert!(response.consumed);
+    response.clipboard.unwrap()
+}
+
+#[test]
+fn clipboard_completions_cannot_replay_across_document_revisions_with_the_same_selection() {
+    for change in 0..6 {
+        let mut tree = UiTree::new();
+        let id = field(&mut tree, "four tail", false);
+        assert!(tree.set_focus_in(id, id));
+        assert!(tree.set_text_selection_utf16(id, [0, 4]));
+        let [copy, cut, paste] =
+            ["c", "x", "v"].map(|letter| clipboard_shortcut(&mut tree, id, letter));
+        let edit = tree.text_edit(id).unwrap();
+        let before = edit.doc_revision();
+        let range = edit.selection();
+        assert_eq!(tree.clipboard_text(copy), Some("four"));
+        assert_eq!(tree.clipboard_text(cut), Some("four"));
+
+        match change {
+            0 => tree.set_text_authoritative(id, "five tail").unwrap(),
+            1 => tree.set_text_authoritative(id, "four tail").unwrap(),
+            2 => {
+                assert!(tree.set_text_selection_utf16(id, [1, 3]));
+                assert!(tree.set_text_selection_utf16(id, [4, 0]));
+            }
+            3 => {
+                preedit(&mut tree, id, "編");
+                assert!(tree.discard_text_preedit(id, id));
+            }
+            4 => {
+                tree.set_text_editing(id, false);
+                assert!(!tree.is_text_editing(id));
+                tree.set_text_editing(id, true);
+                assert!(tree.is_text_editing(id));
+            }
+            _ => {
+                assert!(tree.retire_occupant(id).is_some());
+                assert!(tree.set_focus_in(id, id));
+                tree.set_text_editing(id, true);
+                assert!(tree.is_text_editing(id));
+                assert!(tree.set_text_selection_utf16(id, [0, 4]));
+            }
+        }
+        let edit = tree.text_edit(id).unwrap();
+        assert!(edit.doc_revision() > before);
+        assert_eq!(edit.selection(), range);
+        assert_eq!(tree.clipboard_text(copy), None);
+        assert_eq!(tree.clipboard_text(cut), None);
+        assert!(!tree.confirm_clipboard_cut(cut));
+        assert!(!tree.apply_clipboard_paste(paste, "stale"));
+
+        let current = clipboard_shortcut(&mut tree, id, "x");
+        assert!(tree.clipboard_text(current).is_some());
+        assert!(tree.confirm_clipboard_cut(current));
+        let current = clipboard_shortcut(&mut tree, id, "v");
+        assert!(tree.apply_clipboard_paste(current, "new"));
+        assert!(!tree.apply_clipboard_paste(current, "stale"));
+        assert_eq!(draft(&tree, id), "new tail");
+    }
+}
+
+#[test]
+fn clipboard_paste_cannot_replay_a_byte_identical_replacement() {
+    let mut tree = UiTree::new();
+    let id = field(&mut tree, "text", false);
+    assert!(tree.set_focus_in(id, id));
+    let revision = tree.text_edit(id).unwrap().content_revision();
+    let paste = clipboard_shortcut(&mut tree, id, "v");
+    assert!(tree.apply_clipboard_paste(paste, ""));
+    assert_eq!(tree.text_edit(id).unwrap().content_revision(), revision);
+    assert!(!tree.apply_clipboard_paste(paste, "stale"));
+    assert_eq!(draft(&tree, id), "text");
+}
+
+#[test]
+fn equal_semantic_set_value_commits_only_an_active_draft() {
+    for policy in [
+        CommitPolicy::Change,
+        CommitPolicy::Blur,
+        CommitPolicy::Enter,
+        CommitPolicy::Session,
+    ] {
+        let mut tree = UiTree::new();
+        let id = field(&mut tree, "value", false);
+        bind(&mut tree, id, policy);
+        let revision = tree.text_edit(id).unwrap().doc_revision();
+        assert!(tree.set_semantic_text_value(id, id, "value\n"));
+        assert_eq!(tree.text_edit(id).unwrap().doc_revision(), revision);
+        assert!(!tree.is_text_editing(id));
+        assert!(tree.pending_actions().is_empty());
+
+        assert!(tree.set_focus_in(id, id));
+        let edit = tree.text_edit(id).unwrap();
+        let revision = edit.doc_revision();
+        let content = edit.content_revision();
+        assert!(tree.set_semantic_text_value(id, id, "value"));
+        let edit = tree.text_edit(id).unwrap();
+        assert_eq!(edit.content_revision(), content);
+        assert!(edit.doc_revision() > revision);
+        assert_actions(
+            &mut tree,
+            id,
+            &[(EditPhase::Commit, "value", ChangeSource::Programmatic)],
+        );
+    }
+}
+
+#[test]
+fn semantic_set_value_finishes_the_existing_session_transaction() {
+    let mut tree = UiTree::new();
+    let id = field(&mut tree, "base", false);
+    bind(&mut tree, id, CommitPolicy::Session);
+    assert!(tree.set_focus_in(id, id));
+    commit(&mut tree, id, " draft");
+    assert!(tree.set_semantic_text_value(id, id, "base draft"));
+    let [begin, live, commit]: [UiAction; 3] =
+        tree.drain_actions().collect::<Vec<_>>().try_into().unwrap();
+    let transaction = |action| match action {
+        UiAction::SetPath { tx, phase, .. } => (tx, phase),
+        other => panic!("unexpected action: {other:?}"),
+    };
+    let (tx, phase) = transaction(begin);
+    assert_eq!(phase, EditPhase::Begin);
+    assert_eq!(transaction(live), (tx, EditPhase::Live));
+    assert_eq!(transaction(commit), (tx, EditPhase::Commit));
+}
+
 fn assert_actions(tree: &mut UiTree, id: NodeId, changes: &[(EditPhase, &str, ChangeSource)]) {
     let actions: Vec<_> = tree.drain_actions().collect();
     assert_eq!(actions.len(), changes.len());

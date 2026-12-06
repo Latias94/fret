@@ -372,17 +372,18 @@ pub(super) struct EditorView {
 }
 
 impl TextEditState {
-    pub(super) fn set_geometry(&mut self, geometry: EditGeometry, scroll: [f32; 2]) {
-        if self
+    pub(super) fn set_geometry(&mut self, geometry: EditGeometry, scroll: [f32; 2]) -> bool {
+        let mapping_changed = self
             .viewport
             .geometry
             .as_ref()
-            .is_none_or(|old| !old.shares_run_mapping(&geometry))
-        {
+            .is_none_or(|old| !old.shares_run_mapping(&geometry));
+        if mapping_changed {
             self.text_run_epoch = next_identity();
         }
         self.viewport.geometry = Some(geometry);
         self.viewport.edit_scroll = scroll;
+        mapping_changed
     }
 }
 

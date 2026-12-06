@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Weak};
 
-use fret_render::{Color, MaterialId, TextureId};
+use fret_render::{Color, MaterialId, NineSliceInsets, TextureId, UvRect};
 
 use crate::{DirtyFlags, NodeId, NodeKind, TreeError, UiTree};
 
@@ -99,6 +99,53 @@ impl TextureResource {
     }
 }
 
+/// The packed region of an atlas page supplied through [`TextureResolution::Ready`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AtlasRegion {
+    /// Normalized, increasing UVs on the registered page.
+    pub uv: UvRect,
+    /// Original, unrotated image size in pixels.
+    pub source_size: [u32; 2],
+    /// Top-left of the visible pixels in the original image.
+    pub trim_offset: [u32; 2],
+    /// Size of the visible pixels before packing rotation.
+    pub visible_size: [u32; 2],
+    /// Whether the visible pixels were packed 90 degrees clockwise.
+    /// Repeated slices start at the packed axis edge, including after rotation.
+    pub rotated: bool,
+    /// Default caps measured in packed-axis texels from the edges of `uv`.
+    /// Authored nonzero caps replace these defaults. An authored inset scale alone applies to them.
+    pub nine_slice: Option<NineSliceInsets>,
+}
+
+impl AtlasRegion {
+    fn is_valid(self) -> bool {
+        let UvRect { u0, v0, u1, v1 } = self.uv;
+        if !(0.0 <= u0 && u0 < u1 && u1 <= 1.0 && 0.0 <= v0 && v0 < v1 && v1 <= 1.0) {
+            return false;
+        }
+        let fits = |axis: usize| {
+            let extent = self.visible_size[axis];
+            extent > 0
+                && self.trim_offset[axis]
+                    .checked_add(extent)
+                    .is_some_and(|edge| edge <= self.source_size[axis])
+        };
+        fits(0)
+            && fits(1)
+            && self.nine_slice.is_none_or(|insets| {
+                let [left, right, top, bottom] = insets.to_array().map(f64::from);
+                let [width, height] = self.visible_size.map(f64::from);
+                let [width, height] = if self.rotated {
+                    [height, width]
+                } else {
+                    [width, height]
+                };
+                insets == insets.sanitized() && left + right < width && top + bottom < height
+            })
+    }
+}
+
 impl UiTree {
     /// Invalidates cached paint when the host registry changes. The rejected
     /// lease stays attached so its node cannot fall back to an unmanaged ID.
@@ -161,6 +208,45 @@ impl UiTree {
 
     pub fn resource_status(&self, id: NodeId) -> Option<ResourceStatus> {
         self.texture_resource(id)?.status()
+    }
+
+    /// Sets an atlas region for a sprite without changing its authored kind.
+    ///
+    /// Publish its registered page through [`Self::set_texture_resource`].
+    /// Only a nonzero `Ready` resolution uses this region. Loading, error, and direct
+    /// textures use the authored UVs and insets instead. Pass `None` when replacing
+    /// the atlas binding with a regular texture resource.
+    ///
+    /// Fit uses the original image size, then places the visible trim in that rectangle.
+    pub fn set_atlas_region(
+        &mut self,
+        id: NodeId,
+        region: Option<AtlasRegion>,
+    ) -> Result<bool, TreeError> {
+        if !matches!(
+            self.kind(id).ok_or(TreeError::MissingNode)?,
+            NodeKind::Sprite { .. }
+        ) {
+            return Err(TreeError::NotSprite);
+        }
+        if region.is_some_and(|region| !region.is_valid()) {
+            return Err(TreeError::InvalidAtlasRegion);
+        }
+        let changed = crate::tree::update_sparse(&mut self.atlas_regions, id, region);
+        if changed {
+            self.mark_dirty(id, DirtyFlags::PAINT | DirtyFlags::HIT);
+        }
+        Ok(changed)
+    }
+
+    /// Returns the retained metadata even while the atlas page is unresolved.
+    pub fn atlas_region(&self, id: NodeId) -> Option<&AtlasRegion> {
+        self.atlas_regions.get(id)
+    }
+
+    pub(crate) fn resolved_atlas_region(&self, id: NodeId) -> Option<AtlasRegion> {
+        let region = *self.atlas_region(id)?;
+        (self.resource_status(id) == Some(ResourceStatus::Ready)).then_some(region)
     }
 }
 

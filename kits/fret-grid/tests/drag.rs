@@ -364,6 +364,7 @@ fn mapped_payload_changes_and_disabling_revoke_transferred_drags() {
         grid.set_drag_payload_mapper(move |_| replacement.map(asset_drag_payload));
         layout(&mut grid, &mut origin, root);
         assert!(!receiver.drag_session().unwrap().is_live());
+        assert!(receiver.active_transfer_drags().next().is_none());
         let _ = receiver.dispatch(
             target,
             PointerPhase::Up(PRIMARY).at(POINTER, point),

@@ -6,9 +6,10 @@ use slotmap::SparseSecondaryMap;
 
 use super::OverscrollBehavior;
 use crate::{
-    EventKind, FrameDiagnosticRecord, InputDeviceId, InputResponse, Modifiers, NodeId, OccupantId,
-    PhysicalSequenceId, PointerId, RoutingReason, ScrollDecision, ScrollSample, ScrollSessionState,
-    ScrollSourceId, ScrollWriteLease, UiTree,
+    EventKind, FrameDiagnosticRecord, GestureId, InputDeviceId, InputResponse, InputRoutingVerdict,
+    Modifiers, NodeId, OccupantId, PhysicalSequenceId, PointerButton, PointerId, RoutingReason,
+    ScrollDecision, ScrollSample, ScrollSessionState, ScrollSourceId, ScrollWriteLease, SeatId,
+    UiTree,
     behaviors::Interaction,
     input::{DispatchOptions, OwnerStamp, PointerPhase, ScrollPhase},
     tree::update_sparse,
@@ -37,7 +38,7 @@ impl Rebound {
 #[derive(Debug, Default, Clone, Copy)]
 struct AxisMotion {
     lease: Option<ScrollWriteLease>,
-    owner: Option<ScrollOwner>,
+    owner: Option<AxisOwner>,
     velocity: f32,
     overshoot: f32,
     rebound: Option<Rebound>,
@@ -115,6 +116,40 @@ impl ScrollOwner {
                 sequence: PhysicalSequenceId(0),
             },
             legacy: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EdgeScrollSequence {
+    Gesture(GestureId),
+    Capture(InputDeviceId, PointerId, PointerButton),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EdgeScrollOwner {
+    pub root: NodeId,
+    pub sequence: EdgeScrollSequence,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AxisOwner {
+    Session(ScrollOwner),
+    Edge(EdgeScrollOwner),
+}
+
+impl AxisOwner {
+    fn session(self) -> Option<ScrollOwner> {
+        match self {
+            Self::Session(owner) => Some(owner),
+            Self::Edge(_) => None,
+        }
+    }
+
+    fn root(self) -> NodeId {
+        match self {
+            Self::Session(owner) => owner.root,
+            Self::Edge(owner) => owner.root,
         }
     }
 }
@@ -340,10 +375,22 @@ impl UiTree {
         let prior = self.scroll_motion.sessions.get(&owner);
         // A sample can be offered to multiple surfaces. Each receiver begins its own participation.
         if (sample.phase == ScrollPhase::Started) == prior.is_some() {
-            return InputResponse {
-                consumed: prior.is_some() || sample.phase == ScrollPhase::Moved,
-                ..Default::default()
-            };
+            let consumed = prior.is_some()
+                || sample.phase == ScrollPhase::Moved
+                    && !self.wheel_hits_engine_only(root, sample.point, options.hit_filter);
+            return self.finish_input_dispatch(
+                root,
+                SeatId::PRIMARY,
+                InputResponse {
+                    consumed,
+                    verdict: if consumed {
+                        InputRoutingVerdict::CleanupOnly
+                    } else {
+                        InputRoutingVerdict::PassToEngine
+                    },
+                    ..Default::default()
+                },
+            );
         }
         if matches!(sample.phase, ScrollPhase::Moved | ScrollPhase::Ended)
             && let Some(prior) = prior
@@ -414,13 +461,26 @@ impl UiTree {
         node: NodeId,
         axis: usize,
     ) -> Option<ScrollWriteLease> {
+        self.new_scroll_lease(
+            node,
+            axis,
+            self.scroll_motion.sessions.get(&owner)?.generation,
+        )
+    }
+
+    fn new_scroll_lease(
+        &self,
+        node: NodeId,
+        axis: usize,
+        generation: u32,
+    ) -> Option<ScrollWriteLease> {
         Some(ScrollWriteLease {
             node,
             axis: axis as u8,
             owner: OwnerStamp {
                 node,
                 occupant: self.occupant_epoch(node)?,
-                registration_gen: self.scroll_motion.sessions.get(&owner)?.generation,
+                registration_gen: generation,
             },
         })
     }
@@ -633,6 +693,104 @@ impl UiTree {
         )
     }
 
+    pub(crate) fn can_chain_edge_scroll(
+        &self,
+        owner: EdgeScrollOwner,
+        from: NodeId,
+        axis: usize,
+        delta: f32,
+    ) -> bool {
+        self.next_edge_scroll_step(owner, from, axis, delta)
+            .is_some()
+    }
+
+    fn next_edge_scroll_step(
+        &self,
+        owner: EdgeScrollOwner,
+        mut id: NodeId,
+        axis: usize,
+        delta: f32,
+    ) -> Option<(NodeId, AxisStep)> {
+        loop {
+            if !self.can_interact_in(owner.root, id, Interaction::Pointer) {
+                return None;
+            }
+            let limit = self.scroll_limit(id)[axis];
+            if limit != 0.0 {
+                let offset = self.scroll_offset(id)[axis];
+                let contain =
+                    self.styles.flags[id].overscroll_behavior == OverscrollBehavior::Contain;
+                let step = axis_step(limit, offset, 0.0, delta, contain);
+                let leased_by_other = self.scroll_write_lease(id, axis as u8).is_some()
+                    && self.scroll_motion.tracks[&id].axes[axis].owner
+                        != Some(AxisOwner::Edge(owner));
+                if step.offset != offset && !leased_by_other {
+                    return Some((id, step));
+                }
+                if step.contains {
+                    return None;
+                }
+            }
+            if self.scroll_chain_boundary(owner.root, id) {
+                return None;
+            }
+            id = self.route_parent(id)?;
+        }
+    }
+
+    pub(crate) fn chain_edge_scroll(
+        &mut self,
+        owner: EdgeScrollOwner,
+        mut from: NodeId,
+        axis: usize,
+        mut delta: f32,
+    ) -> bool {
+        let mut changed = false;
+        while let Some((id, step)) = self.next_edge_scroll_step(owner, from, axis, delta) {
+            if self.scroll_write_lease(id, axis as u8).is_none() {
+                self.scroll_motion.generation = self.scroll_motion.generation.wrapping_add(1);
+                let Some(lease) = self.new_scroll_lease(id, axis, self.scroll_motion.generation)
+                else {
+                    break;
+                };
+                self.scroll_motion.tracks.entry(id).or_default().axes[axis] = AxisMotion {
+                    lease: Some(lease),
+                    owner: Some(AxisOwner::Edge(owner)),
+                    held: true,
+                    ..Default::default()
+                };
+            }
+            let mut offset = self.scroll_offset(id);
+            offset[axis] = step.offset;
+            changed |= self.write_scroll(id, offset, self.scroll_limit(id));
+            if step.residual == 0.0 || step.contains || self.scroll_chain_boundary(owner.root, id) {
+                break;
+            }
+            let Some(parent) = self.route_parent(id) else {
+                break;
+            };
+            from = parent;
+            delta = step.residual;
+        }
+        changed
+    }
+
+    pub(crate) fn retire_edge_scroll_owners(&mut self, matches: impl Fn(EdgeScrollOwner) -> bool) {
+        if self.scroll_motion.tracks.is_empty() {
+            return;
+        }
+        self.scroll_motion.tracks.retain(|_, track| {
+            for axis in &mut track.axes {
+                if let Some(AxisOwner::Edge(owner)) = axis.owner
+                    && matches(owner)
+                {
+                    *axis = AxisMotion::default();
+                }
+            }
+            track.axes.iter().any(|axis| axis.active())
+        });
+    }
+
     pub(crate) fn scroll_geometry_changed(&mut self, id: NodeId, changed: bool) -> bool {
         if self.spatial_changed(id, changed) {
             self.refresh_sticky_offsets();
@@ -681,7 +839,10 @@ impl UiTree {
         std::array::from_fn(|axis| {
             let overshoot = motion.map_or(0.0, |track| {
                 let motion = track.axes[axis];
-                if owner.is_some() && motion.owner == owner && motion.held && !self.reduced_motion()
+                if owner.is_some()
+                    && motion.owner.and_then(AxisOwner::session) == owner
+                    && motion.held
+                    && !self.reduced_motion()
                 {
                     motion.overshoot
                 } else {
@@ -940,7 +1101,7 @@ impl UiTree {
                 changed |= track.overshoot != overshoot;
                 *track = AxisMotion {
                     lease: Some(lease),
-                    owner: Some(owner),
+                    owner: Some(AxisOwner::Session(owner)),
                     overshoot,
                     held: true,
                     ..Default::default()
@@ -1252,7 +1413,7 @@ impl UiTree {
         let mut released = false;
         self.scroll_motion.tracks.retain(|_, track| {
             for axis in &mut track.axes {
-                if axis.owner == Some(owner) && axis.held {
+                if axis.owner == Some(AxisOwner::Session(owner)) && axis.held {
                     axis.release();
                     if !axis.active() {
                         *axis = AxisMotion::default();
@@ -1271,7 +1432,9 @@ impl UiTree {
             .tracks
             .iter()
             .filter_map(|(&id, track)| {
-                let axes = track.axes.map(|axis| axis.owner == Some(owner));
+                let axes = track
+                    .axes
+                    .map(|axis| axis.owner == Some(AxisOwner::Session(owner)));
                 (axes != [false; 2]).then_some((id, axes))
             })
             .collect();
@@ -1291,8 +1454,7 @@ impl UiTree {
     }
 
     fn cancel_scroll_owner(&mut self, owner: ScrollOwner) -> bool {
-        self.scroll_motion.sessions.remove(&owner);
-        self.stop_scroll_owner(owner)
+        self.scroll_motion.sessions.remove(&owner).is_some() | self.stop_scroll_owner(owner)
     }
 
     fn retire_wheel_gesture(&mut self, owner: ScrollOwner, retired: NodeId) {
@@ -1448,7 +1610,7 @@ impl UiTree {
             let epoch = self.occupant_epoch(id);
             if let Some(track) = self.scroll_motion.tracks.get_mut(&id) {
                 for (motion, delta) in track.axes.iter_mut().zip(&mut local) {
-                    if motion.owner == Some(owner)
+                    if motion.owner == Some(AxisOwner::Session(owner))
                         && motion.held
                         && motion
                             .lease
@@ -1489,7 +1651,7 @@ impl UiTree {
                             .and(axis.owner)
                     })
                 });
-            for owner in owners.into_iter().flatten() {
+            for owner in owners.into_iter().flatten().filter_map(AxisOwner::session) {
                 self.retire_wheel_gesture(owner, occupant.node);
             }
             self.stop_scroll_axes(occupant.node, owners.map(|owner| owner.is_some()));
@@ -1543,6 +1705,7 @@ impl UiTree {
                 if axis.held
                     && let Some(session) = axis
                         .owner
+                        .and_then(AxisOwner::session)
                         .and_then(|owner| self.scroll_motion.sessions.get(&owner))
                     && session.pan.is_none()
                     && session.idle_left <= 0.0
@@ -1555,7 +1718,8 @@ impl UiTree {
                         tick_fling_axis(axis, limit[index], offset[index], axis_dt);
                     offset[index] = next;
                     if let Some(impact) = impact
-                        && let (Some(owner), Some(lease)) = (axis.owner, axis.lease)
+                        && let (Some(AxisOwner::Session(owner)), Some(lease)) =
+                            (axis.owner, axis.lease)
                     {
                         impacts.push((owner, lease, impact));
                     }
@@ -1585,10 +1749,9 @@ impl UiTree {
                 ScrollSessionState::Direct if session.pan.is_some() => return true,
                 ScrollSessionState::Fling => {
                     if tracks.values().any(|track| {
-                        track
-                            .axes
-                            .iter()
-                            .any(|axis| axis.owner == Some(*owner) && axis.active())
+                        track.axes.iter().any(|axis| {
+                            axis.owner == Some(AxisOwner::Session(*owner)) && axis.active()
+                        })
                     }) {
                         return true;
                     }
@@ -1654,7 +1817,7 @@ impl UiTree {
                     };
                     let mut motion = AxisMotion {
                         lease: Some(lease),
-                        owner: Some(owner),
+                        owner: Some(AxisOwner::Session(owner)),
                         velocity: velocity[axis],
                         ..Default::default()
                     };
@@ -1671,7 +1834,7 @@ impl UiTree {
             } else {
                 let mut motion = AxisMotion {
                     lease: Some(lease),
-                    owner: Some(owner),
+                    owner: Some(AxisOwner::Session(owner)),
                     rebound: Some(Rebound {
                         start: 0.0,
                         velocity: impact.velocity * 0.12,
@@ -1745,7 +1908,7 @@ impl UiTree {
             track
                 .axes
                 .iter()
-                .any(|axis| axis.owner.is_some_and(|owner| owner.root == root))
+                .any(|axis| axis.owner.is_some_and(|owner| owner.root() == root))
                 || tree.is_within(id, root)
                 || tree.layers.surface(tree.routed_root(id)) == Some(root)
         })

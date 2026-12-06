@@ -322,6 +322,6 @@ fn authored_context_menu_inherits_the_hit_row_over_the_event_anchor() {
         ContextLookup::Found("color")
     );
     assert!(context.is_valid_in(&tree));
-    tree.rotate_semantic_ids(row);
+    tree.retire_occupant(row).unwrap();
     assert!(!context.is_valid_in(&tree));
 }

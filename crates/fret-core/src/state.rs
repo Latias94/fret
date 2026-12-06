@@ -2,7 +2,7 @@ use std::{
     fmt,
     iter::successors,
     num::NonZeroU64,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
 use bitflags::bitflags;
@@ -104,14 +104,23 @@ impl OccupantTable {
     }
 
     pub(crate) fn advance(&mut self, node: NodeId) -> OccupantEpoch {
-        let serial = self.next_semantic_serial;
-        assert!(serial <= u64::MAX >> 2, "semantic ID space exhausted");
         let epoch =
             OccupantEpoch(NonZeroU64::new(self.next_epoch).expect("nonzero occupant epoch"));
         self.next_epoch = self
             .next_epoch
             .checked_add(1)
             .expect("occupant epoch space exhausted");
+        self.assign_semantics_id(node, epoch);
+        epoch
+    }
+
+    pub(crate) fn rotate_semantic_id(&mut self, node: NodeId) {
+        self.assign_semantics_id(node, self.epoch(node));
+    }
+
+    fn assign_semantics_id(&mut self, node: NodeId, epoch: OccupantEpoch) {
+        let serial = self.next_semantic_serial;
+        assert!(serial <= u64::MAX >> 2, "semantic ID space exhausted");
         self.next_semantic_serial += 1;
 
         let low_bits = SEMANTICS_GENERATION_BIT - 1;
@@ -126,7 +135,6 @@ impl OccupantTable {
             self.by_semantics_id.remove(&previous.semantics_id);
         }
         self.by_semantics_id.insert(semantics_id, node);
-        epoch
     }
 
     pub(crate) fn remove(&mut self, node: NodeId) {
@@ -223,18 +231,95 @@ pub trait FrameDiagnosticSink: Send + Sync {
     /// Receives a sealed stage batch in decision order. The callback may reenter diagnostics.
     fn on_stage_boundary(
         &self,
+        _tree: TreeId,
+        _frame_epoch: u64,
+        _stage: FrameStage,
+        _records: &[FrameDiagnosticRecord],
+    ) {
+    }
+
+    /// Receives the batch and the number of records dropped since the previous stage boundary.
+    /// The default forwards the kept records to [`Self::on_stage_boundary`].
+    fn on_stage_boundary_with_dropped(
+        &self,
         tree: TreeId,
         frame_epoch: u64,
         stage: FrameStage,
         records: &[FrameDiagnosticRecord],
-    );
+        _dropped: u64,
+    ) {
+        self.on_stage_boundary(tree, frame_epoch, stage, records);
+    }
 }
 
 const FRAME_DIAGNOSTIC_LIMIT: usize = 1024;
 
+#[derive(Debug)]
+pub(crate) struct BoundaryBuffer<Record, Summary>(Mutex<PendingBoundary<Record, Summary>>);
+
+#[derive(Debug)]
+pub(crate) struct PendingBoundary<Record, Summary> {
+    pub(crate) records: Vec<Record>,
+    pub(crate) summary: Summary,
+}
+
+impl<Record, Summary: Default> Default for BoundaryBuffer<Record, Summary> {
+    fn default() -> Self {
+        Self(Mutex::new(PendingBoundary {
+            records: Vec::new(),
+            summary: Summary::default(),
+        }))
+    }
+}
+
+impl<Record, Summary> BoundaryBuffer<Record, Summary> {
+    pub(crate) fn get_mut(&mut self) -> &mut PendingBoundary<Record, Summary> {
+        self.0.get_mut().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn lock(&self) -> MutexGuard<'_, PendingBoundary<Record, Summary>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn seal<Output>(
+        &self,
+        take_summary: impl FnOnce(&mut Summary) -> Output,
+    ) -> (SealedBoundary<'_, Record, Summary>, Output) {
+        let mut pending = self.lock();
+        let summary = take_summary(&mut pending.summary);
+        let records = std::mem::take(&mut pending.records);
+        (
+            SealedBoundary {
+                buffer: self,
+                records,
+            },
+            summary,
+        )
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct SealedBoundary<'a, Record, Summary> {
+    buffer: &'a BoundaryBuffer<Record, Summary>,
+    pub(crate) records: Vec<Record>,
+}
+
+impl<Record, Summary> Drop for SealedBoundary<'_, Record, Summary> {
+    fn drop(&mut self) {
+        if self.records.capacity() == 0 {
+            return;
+        }
+        self.records.clear();
+        let mut pending = self.buffer.lock();
+        if pending.records.is_empty() && pending.records.capacity() < self.records.capacity() {
+            std::mem::swap(&mut pending.records, &mut self.records);
+        }
+    }
+}
+
 pub(crate) struct DiagnosticBuffer {
     sink: Arc<dyn FrameDiagnosticSink>,
-    pending: Mutex<Vec<FrameDiagnosticRecord>>,
+    pending: BoundaryBuffer<FrameDiagnosticRecord, u64>,
 }
 
 impl fmt::Debug for DiagnosticBuffer {
@@ -290,7 +375,7 @@ impl UiTree {
     pub fn set_diagnostic_sink(&mut self, sink: Option<Arc<dyn FrameDiagnosticSink>>) {
         self.diagnostics = sink.map(|sink| DiagnosticBuffer {
             sink,
-            pending: Mutex::default(),
+            pending: BoundaryBuffer::default(),
         });
     }
 
@@ -298,32 +383,34 @@ impl UiTree {
         self.diagnostics.as_ref().map(|buffer| &buffer.sink)
     }
 
-    /// Stages a record if enabled. The first 1,024 records are kept between flushes.
+    /// Stages a record if enabled. Keeps the first 1,024 and counts subsequent drops.
     pub fn record_diagnostic(&mut self, record: FrameDiagnosticRecord) {
         if let Some(buffer) = &mut self.diagnostics {
-            let pending = buffer
-                .pending
-                .get_mut()
-                .unwrap_or_else(PoisonError::into_inner);
-            if pending.len() < FRAME_DIAGNOSTIC_LIMIT {
-                pending.push(record);
+            let pending = buffer.pending.get_mut();
+            if pending.records.len() < FRAME_DIAGNOSTIC_LIMIT {
+                pending.records.push(record);
+            } else {
+                pending.summary = pending.summary.saturating_add(1);
             }
         }
     }
 
-    /// Delivers and clears the staged batch, including an empty batch at a stage boundary.
-    /// The batch is detached before the callback and stays drained if the callback panics.
+    /// Delivers invalidations and the sealed diagnostic batch at a settled stage boundary.
+    /// Batches are detached before application callbacks. A panic does not replay them.
     pub fn flush_diagnostics(&self, frame_epoch: u64, stage: FrameStage) {
-        if let Some(buffer) = &self.diagnostics {
-            let records = std::mem::take(
-                &mut *buffer
-                    .pending
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner),
+        let diagnostics = self
+            .diagnostics
+            .as_ref()
+            .map(|buffer| (&buffer.sink, buffer.pending.seal(std::mem::take)));
+        self.flush_observer_invalidations();
+        if let Some((sink, (batch, dropped))) = diagnostics {
+            sink.on_stage_boundary_with_dropped(
+                self.id(),
+                frame_epoch,
+                stage,
+                &batch.records,
+                dropped,
             );
-            buffer
-                .sink
-                .on_stage_boundary(self.id(), frame_epoch, stage, &records);
         }
     }
 }
@@ -1071,23 +1158,24 @@ mod tests {
     use crate::{NodeKind, NodeStyle};
 
     #[derive(Debug, PartialEq, Eq)]
-    struct StageBatch(TreeId, u64, FrameStage, Vec<FrameDiagnosticRecord>);
+    struct StageBatch(TreeId, u64, FrameStage, Vec<FrameDiagnosticRecord>, u64);
 
     #[derive(Default)]
     struct RecordingSink(Mutex<Vec<StageBatch>>);
 
     impl FrameDiagnosticSink for RecordingSink {
-        fn on_stage_boundary(
+        fn on_stage_boundary_with_dropped(
             &self,
             tree: TreeId,
             epoch: u64,
             stage: FrameStage,
             records: &[FrameDiagnosticRecord],
+            dropped: u64,
         ) {
             self.0
                 .lock()
                 .unwrap()
-                .push(StageBatch(tree, epoch, stage, records.to_vec()));
+                .push(StageBatch(tree, epoch, stage, records.to_vec(), dropped));
         }
     }
 
@@ -1135,11 +1223,11 @@ mod tests {
         tree.flush_diagnostics(1, FrameStage::Publication);
 
         tree.rotate_semantic_ids(root);
-        let rotated = [root, child].map(|node| tree.occupant_id(node).unwrap());
-        assert!(rebound[1].epoch < rotated[0].epoch && rotated[0].epoch < rotated[1].epoch);
-        for (previous, id) in rebound.into_iter().zip(rebound_ids) {
-            assert!(!previous.is_live_in(&tree));
+        let rotated_ids = [root, child].map(|node| tree.semantics_id(node));
+        for ((previous, id), rotated_id) in rebound.into_iter().zip(rebound_ids).zip(rotated_ids) {
+            assert!(previous.is_live_in(&tree));
             assert_eq!(tree.node_for_semantics_id(id), None);
+            assert_eq!(tree.node_for_semantics_id(rotated_id), Some(previous.node));
         }
         tree.flush_diagnostics(2, FrameStage::Publication);
 
@@ -1156,20 +1244,20 @@ mod tests {
                         new_epoch: new.epoch,
                     })
                     .collect(),
+                0,
             )
         };
         assert_eq!(
             *sink.0.lock().unwrap(),
             [
                 stage_batch(1, initial, rebound),
-                stage_batch(2, rebound, rotated)
+                StageBatch(tree.id(), 2, FrameStage::Publication, Vec::new(), 0),
             ]
         );
 
-        let rotated_ids = [root, child].map(|node| tree.semantics_id(node));
         assert!(tree.remove_subtree(root));
         assert_eq!(tree.retire_occupant(root), None);
-        for (occupant, id) in rotated.into_iter().zip(rotated_ids) {
+        for (occupant, id) in rebound.into_iter().zip(rotated_ids) {
             assert!(!occupant.is_live_in(&tree));
             assert_eq!(tree.occupant_epoch(occupant.node), None);
             assert_eq!(tree.node_for_semantics_id(id), None);
@@ -1207,6 +1295,7 @@ mod tests {
         assert_eq!(sink.0.lock().unwrap().len(), 1);
         tree.flush_diagnostics(1, FrameStage::Publication);
         tree.record_diagnostic(publication(42));
+        tree.flush_diagnostics(1, FrameStage::LayoutAndMotion);
         tree.flush_diagnostics(2, FrameStage::Publication);
         tree.set_diagnostic_sink(None);
         tree.flush_diagnostics(3, FrameStage::Publication);
@@ -1215,16 +1304,59 @@ mod tests {
         assert_eq!(
             *sink.0.lock().unwrap(),
             [
-                StageBatch(id, 1, FrameStage::InputArbitration, vec![]),
+                StageBatch(id, 1, FrameStage::InputArbitration, vec![], 0),
                 StageBatch(
                     id,
                     1,
                     FrameStage::Publication,
-                    (0..limit).map(publication).collect()
+                    (0..limit).map(publication).collect(),
+                    3,
                 ),
-                StageBatch(id, 2, FrameStage::Publication, vec![publication(42)]),
+                StageBatch(id, 1, FrameStage::LayoutAndMotion, vec![publication(42)], 0),
+                StageBatch(id, 2, FrameStage::Publication, vec![], 0),
             ]
         );
+    }
+
+    #[test]
+    fn diagnostics_reuse_capacity_after_saturation_and_a_callback_panic() {
+        struct PanicOnce(Mutex<bool>);
+
+        impl FrameDiagnosticSink for PanicOnce {
+            fn on_stage_boundary(
+                &self,
+                _: TreeId,
+                _: u64,
+                _: FrameStage,
+                records: &[FrameDiagnosticRecord],
+            ) {
+                assert_eq!(records.len(), FRAME_DIAGNOSTIC_LIMIT);
+                let should_panic = std::mem::take(&mut *self.0.lock().unwrap());
+                assert!(!should_panic, "application sink failure");
+            }
+        }
+
+        let mut tree = UiTree::new();
+        tree.set_diagnostic_sink(Some(Arc::new(PanicOnce(Mutex::new(true)))));
+        let populate = |tree: &mut UiTree| {
+            for serial in 0..FRAME_DIAGNOSTIC_LIMIT as u64 + 10 {
+                tree.record_diagnostic(publication(serial));
+            }
+        };
+        populate(&mut tree);
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| {
+                tree.flush_diagnostics(1, FrameStage::Publication);
+            }))
+            .is_err()
+        );
+        let warmed = allocation_counter::measure(|| {
+            for epoch in [2, 3] {
+                populate(&mut tree);
+                tree.flush_diagnostics(epoch, FrameStage::Publication);
+            }
+        });
+        assert_eq!(warmed.count_total, 0);
     }
 
     #[test]
@@ -1243,7 +1375,8 @@ mod tests {
                 stage: FrameStage,
                 records: &[FrameDiagnosticRecord],
             ) {
-                self.received.on_stage_boundary(tree, epoch, stage, records);
+                self.received
+                    .on_stage_boundary_with_dropped(tree, epoch, stage, records, 0);
                 if epoch == 1 && stage == FrameStage::Publication {
                     self.tree
                         .get()
@@ -1276,9 +1409,9 @@ mod tests {
         assert_eq!(
             *sink.received.0.lock().unwrap(),
             [
-                StageBatch(id, 1, FrameStage::Publication, vec![publication(1)]),
-                StageBatch(id, 1, FrameStage::LayoutAndMotion, vec![]),
-                StageBatch(id, 2, FrameStage::Publication, vec![publication(2)]),
+                StageBatch(id, 1, FrameStage::Publication, vec![publication(1)], 0),
+                StageBatch(id, 1, FrameStage::LayoutAndMotion, vec![], 0),
+                StageBatch(id, 2, FrameStage::Publication, vec![publication(2)], 0),
             ]
         );
     }

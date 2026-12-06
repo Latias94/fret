@@ -917,9 +917,7 @@ mod tests {
         use crate::GuardedVirtualDrop;
         use fret_core::{
             UiAction,
-            input::{
-                ChangeSource, DragKindId, DragPayload, DropDestination, DropZone, SurfaceOrigin,
-            },
+            input::{ChangeSource, DragKindId, DragPayload, DropZone, SurfaceOrigin},
         };
 
         let program = parse_blueprint(
@@ -957,7 +955,7 @@ mod tests {
         let (mut target_tree, mut target_store, mut target_mount, target_viewport) = mount();
         let source = source_tree.children(source_viewport)[0];
         let target = target_tree.children(target_viewport)[0];
-        let action = |source_tree: &UiTree, target_tree: &UiTree| UiAction::DragEnd {
+        let action = |source_tree: &UiTree, target_tree: &mut UiTree| UiAction::DragEnd {
             source,
             payload: DragPayload {
                 kind: DragKindId(1),
@@ -970,20 +968,19 @@ mod tests {
                 tree: source_tree.id(),
                 root: source_tree.interaction_root(source),
             },
-            destination: DropDestination {
-                surface: SurfaceOrigin {
-                    tree: target_tree.id(),
-                    root: target_tree.interaction_root(target),
-                },
-                target,
-                target_identity: target_tree.semantics_id(target),
-                zone: DropZone::Inside,
-            },
+            destination: target_tree
+                .capture_drop_destination(
+                    target_tree.interaction_root(target),
+                    target,
+                    DropZone::Inside,
+                )
+                .unwrap()
+                .destination(),
         };
         let capture = |source_mount: &crate::patch::MountedBlueprint,
                        source_tree: &UiTree,
                        target_mount: &crate::patch::MountedBlueprint,
-                       target_tree: &UiTree| {
+                       target_tree: &mut UiTree| {
             GuardedVirtualDrop::capture(
                 action(source_tree, target_tree),
                 (source_mount, source_tree),
@@ -991,12 +988,12 @@ mod tests {
             )
             .unwrap()
         };
-        let valid = capture(&source_mount, &source_tree, &target_mount, &target_tree);
+        let valid = capture(&source_mount, &source_tree, &target_mount, &mut target_tree);
         assert_eq!(
             valid.into_valid_action((&source_mount, &source_tree), (&target_mount, &target_tree)),
-            Some(action(&source_tree, &target_tree)),
+            Some(action(&source_tree, &mut target_tree)),
         );
-        let stale_target = capture(&source_mount, &source_tree, &target_mount, &target_tree);
+        let stale_target = capture(&source_mount, &source_tree, &target_mount, &mut target_tree);
         target_mount
             .set_virtual_adapter("bounded", write_row(2, 1, vec![]))
             .unwrap();
@@ -1010,7 +1007,7 @@ mod tests {
                 .is_none()
         );
 
-        let stale_source = capture(&source_mount, &source_tree, &target_mount, &target_tree);
+        let stale_source = capture(&source_mount, &source_tree, &target_mount, &mut target_tree);
         for (revision, row) in [(2, 1), (3, 0)] {
             source_mount
                 .set_virtual_adapter("bounded", write_row(revision, row, vec![]))

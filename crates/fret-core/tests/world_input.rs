@@ -1,7 +1,8 @@
 use fret_core::{
-    ActionId, CursorIcon, EventKind, InputEvent, NodeId, NodeKind, NodeStyle, PointerButton,
-    PointerFilter, PointerId, PseudoState, Ray3, UiAction, UiTree, WorldPointerRouter,
-    WorldPointerTarget, WorldUiFace, WorldUiPanel, WorldUiQuad, input::PointerPhase,
+    ActionId, CursorIcon, EventKind, InputDeviceId, InputEvent, NodeId, NodeKind, NodeStyle,
+    PhysicalSequenceId, PointerButton, PointerFilter, PointerId, PseudoState, Ray3, ScrollSample,
+    ScrollSessionState, ScrollSourceId, UiAction, UiTree, WorldPointerRouter, WorldPointerTarget,
+    WorldUiFace, WorldUiPanel, WorldUiQuad, input::PointerPhase,
 };
 use fret_render::{Rect, UiSurface};
 
@@ -90,6 +91,65 @@ fn aspect_contained_hud_maps_points_and_routes_letterbox_to_the_scene() {
         tree.drain_actions().collect::<Vec<_>>().as_slice(),
         [UiAction::Trigger { action: CLICK, .. }]
     ));
+}
+
+#[test]
+fn early_world_and_keyed_scroll_returns_publish_their_verdict() {
+    use fret_core::{InputOrigin, RoutingVerdict, ScrollPhase, SeatId, SurfaceMapping};
+
+    let mut surface = Surface::new(PointerFilter::Pass);
+    let (tree, root) = (&mut surface.tree, surface.root);
+    let mapping = SurfaceMapping::new(
+        [100.0, 80.0],
+        Rect::new(0.0, 0.0, 100.0, 80.0),
+        1.0,
+        1.0,
+        [0.0; 4],
+    );
+    for phase in [DOWN, UP] {
+        let event = phase.at(PointerId::Touch(1), [10.0; 2]);
+        let _ = tree.dispatch_surface_pointer(root, event, Default::default());
+    }
+    for mapped in [false, true] {
+        let sample = DOWN
+            .at(PointerId::Mouse, [10.0; 2])
+            .with_origin(InputOrigin::TouchEmulated);
+        let suppressed = if mapped {
+            tree.dispatch_mapped_surface_pointer(root, mapping, sample, Default::default())
+        } else {
+            tree.dispatch_surface_pointer(root, sample, Default::default())
+        };
+        assert!(suppressed.suppressed);
+        assert_eq!(suppressed.verdict, RoutingVerdict::CleanupOnly);
+        assert_eq!(
+            tree.last_routing_verdict_for(root, SeatId::PRIMARY),
+            Some(suppressed.verdict)
+        );
+    }
+    let letterbox = tree.dispatch_mapped_surface_pointer(
+        root,
+        mapping,
+        DOWN.at(PointerId::Mouse, [102.0, 10.0]),
+        Default::default(),
+    );
+    assert_eq!(letterbox.verdict, RoutingVerdict::PassToEngine);
+    assert_eq!(
+        tree.last_routing_verdict_for(root, SeatId::PRIMARY),
+        Some(letterbox.verdict)
+    );
+    let orphan = tree.dispatch_scroll_sample(
+        root,
+        ScrollSample {
+            phase: ScrollPhase::Moved,
+            ..keyed_scroll_started(4, 10)
+        },
+    );
+    assert!(orphan.consumed);
+    assert_eq!(orphan.verdict, RoutingVerdict::CleanupOnly);
+    assert_eq!(
+        tree.last_routing_verdict_for(root, SeatId::PRIMARY),
+        Some(orphan.verdict)
+    );
 }
 
 #[test]
@@ -815,6 +875,216 @@ fn an_unprojectable_scroll_cancels_both_the_panel_press_and_its_scroll() {
     scene.events.clear();
     router.cancel(|target, event| scene.dispatch(target, event));
     assert!(scene.events.is_empty());
+}
+
+fn keyed_scroll_started(device: u64, time_ns: u64) -> ScrollSample {
+    ScrollSample {
+        source: ScrollSourceId {
+            device: InputDeviceId(device),
+            pointer: PointerId::Mouse,
+            sequence: PhysicalSequenceId(1),
+        },
+        phase: fret_core::ScrollPhase::Started,
+        delta: [0.0; 2],
+        point: [12.0, 16.0],
+        time_ns,
+    }
+}
+
+#[test]
+fn world_surface_removal_cancels_both_scroll_kinds_only_on_that_surface() {
+    use fret_core::ScrollPhase;
+
+    let mut scene = Scene::new();
+    let mut router = router();
+    let hud = Target::Hud;
+    let panel = Target::Panel(1);
+    let panels = [scene.presented[1]];
+    let started = keyed_scroll_started(5, 10);
+    let moved = ScrollSample {
+        phase: ScrollPhase::Moved,
+        point: [14.0, 19.0],
+        time_ns: 20,
+        ..started
+    };
+    let independent = keyed_scroll_started(6, 30);
+    let legacy_started =
+        PointerPhase::TrackpadScroll([0.0; 2], Default::default(), ScrollPhase::Started);
+    assert_eq!(
+        router.route(
+            legacy_started,
+            [10.0; 2],
+            ray(0.0),
+            None,
+            &panels,
+            |target, event| {
+                let _ = scene.dispatch(target, event);
+                target == panel
+            }
+        ),
+        Some(panel)
+    );
+    for (sample, ray, claim) in [
+        (started, ray(0.0), panel),
+        (moved, ray(0.25), panel),
+        (independent, ray(0.0), hud),
+    ] {
+        assert_eq!(
+            router.route_scroll_sample(
+                sample,
+                Default::default(),
+                ray,
+                None,
+                &panels,
+                |target, _, sample| {
+                    let surface = match target {
+                        Target::Hud => &mut scene.hud,
+                        Target::Panel(index) => &mut scene.panels[index],
+                        Target::Scene => unreachable!(),
+                    };
+                    let _ = surface
+                        .tree
+                        .dispatch_scroll_sample(surface.root, sample.unwrap());
+                    target == claim
+                }
+            ),
+            Some(claim)
+        );
+    }
+
+    let legacy_cancel =
+        PointerPhase::TrackpadScroll([0.0; 2], Default::default(), ScrollPhase::Cancelled);
+    let keyed_cancel = |id, sample: ScrollSample| InputEvent::KeyedScrollCancel {
+        id,
+        sample: ScrollSample {
+            phase: ScrollPhase::Cancelled,
+            ..sample
+        },
+    };
+    scene.events.clear();
+    router.remove_surface(panel, |target, event| scene.dispatch(target, event));
+    assert_eq!(
+        scene.events,
+        [
+            (panel, legacy_cancel.at(RAY, [50.0, 40.0])),
+            (
+                panel,
+                keyed_cancel(
+                    RAY,
+                    ScrollSample {
+                        point: [62.5, 40.0],
+                        ..moved
+                    }
+                ),
+            ),
+        ]
+    );
+    let removed = &scene.panels[1];
+    assert_eq!(
+        removed
+            .tree
+            .scroll_session_state(removed.root, started.source),
+        None
+    );
+    for source in [started.source, independent.source] {
+        assert_eq!(
+            scene.hud.tree.scroll_session_state(scene.hud.root, source),
+            Some(ScrollSessionState::Direct)
+        );
+    }
+
+    scene.events.clear();
+    router.cancel(|target, event| scene.dispatch(target, event));
+    assert_eq!(scene.events.len(), 3);
+    assert!(
+        scene
+            .events
+            .contains(&(hud, legacy_cancel.at(PointerId::Mouse, [10.0; 2])))
+    );
+    let surface = &scene.hud;
+    for sample in [moved, independent] {
+        assert!(
+            scene
+                .events
+                .contains(&(hud, keyed_cancel(PointerId::Mouse, sample)))
+        );
+        assert_eq!(
+            surface
+                .tree
+                .scroll_session_state(surface.root, sample.source),
+            None
+        );
+    }
+    scene.events.clear();
+    router.cancel(|target, event| scene.dispatch(target, event));
+    assert!(scene.events.is_empty());
+}
+
+#[test]
+fn unprojectable_keyed_scroll_cancels_other_sources_without_relabeling_legacy() {
+    use fret_core::ScrollPhase;
+
+    let mut scene = Scene::new();
+    let mut router = router();
+    let panel = Target::Panel(1);
+    let panels = [scene.presented[1]];
+    assert_eq!(scene.route(&mut router, DOWN, ray(0.0), None), Some(panel));
+    let legacy = PointerPhase::TrackpadScroll([0.0; 2], Default::default(), ScrollPhase::Started);
+    let _ = scene.route(&mut router, legacy, ray(0.0), None);
+    let other = keyed_scroll_started(3, 10);
+    let current = keyed_scroll_started(9, 20);
+    for sample in [other, current] {
+        assert_eq!(
+            router.route_scroll_sample(
+                sample,
+                Default::default(),
+                ray(0.0),
+                None,
+                &panels,
+                |_, _, _| true
+            ),
+            Some(panel)
+        );
+    }
+
+    let mut reports = Vec::new();
+    assert_eq!(
+        router.route_scroll_sample(
+            ScrollSample {
+                phase: ScrollPhase::Moved,
+                time_ns: 30,
+                ..current
+            },
+            Default::default(),
+            Ray3 {
+                dir: [1.0, 0.0, 0.0],
+                ..ray(0.0)
+            },
+            None,
+            &panels,
+            |target, event, sample| {
+                assert_eq!(target, panel);
+                reports.push((event, sample));
+                true
+            }
+        ),
+        None
+    );
+    assert!(matches!(
+        reports.as_slice(),
+        [
+            (InputEvent::TrackpadScroll { phase: ScrollPhase::Cancelled, .. }, None),
+            (InputEvent::KeyedScrollCancel { id: RAY, sample: keyed }, Some(other_report)),
+            (InputEvent::PointerCancel { id: RAY }, None),
+            (InputEvent::TrackpadScroll { phase: ScrollPhase::Cancelled, .. }, Some(current_report)),
+        ] if keyed == other_report
+            && other_report.source == other.source
+            && other_report.phase == ScrollPhase::Cancelled
+            && other_report.time_ns == other.time_ns
+            && current_report.source == current.source
+            && current_report.phase == ScrollPhase::Cancelled
+            && current_report.time_ns == 30
+    ));
 }
 
 #[test]

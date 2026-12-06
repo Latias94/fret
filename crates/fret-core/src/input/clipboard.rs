@@ -1,6 +1,6 @@
-use crate::{NodeId, UiTree, behaviors::Interaction};
+use crate::{NodeId, OccupantId, SeatId, UiTree, behaviors::Interaction, text::DocRevision};
 
-use super::{ChangeSource, InputResponse, KeyStroke, SurfaceOrigin};
+use super::{ChangeSource, InputResponse, KeyStroke};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClipboardIntent {
@@ -9,14 +9,14 @@ pub enum ClipboardIntent {
     Paste,
 }
 
-/// A keyboard request for the presenter to service with its clipboard implementation.
+/// A keyboard request bound to a focused editor's current document revision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClipboardRequest {
     intent: ClipboardIntent,
-    target: NodeId,
-    surface: SurfaceOrigin,
-    identity: u64,
-    selection: [usize; 2],
+    occupant: OccupantId,
+    surface_root: NodeId,
+    focus_revision: u64,
+    doc_revision: DocRevision,
 }
 
 impl ClipboardRequest {
@@ -25,7 +25,7 @@ impl ClipboardRequest {
     }
 
     pub fn target(self) -> NodeId {
-        self.target
+        self.occupant.node
     }
 }
 
@@ -58,16 +58,16 @@ impl UiTree {
         {
             return None;
         }
-        let selection = editor.selection();
+        let occupant = self.occupant_id(id)?;
         let request = (!repeat
             && !editor.composing()
             && (intent == ClipboardIntent::Paste || self.copy_selection(root).is_some()))
         .then(|| ClipboardRequest {
             intent,
-            target: id,
-            surface: self.surface_origin(root),
-            identity: self.semantics_id(id),
-            selection: [selection.start, selection.end],
+            occupant,
+            surface_root: root,
+            focus_revision: self.focus_revision_for_seat(SeatId::PRIMARY),
+            doc_revision: editor.doc_revision(),
         });
         self.cancel_key_chord(root);
         Some(InputResponse {
@@ -82,19 +82,22 @@ impl UiTree {
         interaction: Interaction,
     ) -> bool {
         let ClipboardRequest {
-            target,
-            surface,
-            identity,
-            selection,
+            occupant,
+            surface_root,
+            focus_revision,
+            doc_revision,
             ..
         } = request;
-        surface == self.surface_origin(surface.root)
+        let target = occupant.node;
+        occupant.is_live_in(self)
             && self.focused() == Some(target)
-            && self.window_has_focus(surface.root)
-            && self.can_interact_in(surface.root, target, interaction)
-            && self.semantics_id(target) == identity
+            && self.focus_revision_for_seat(SeatId::PRIMARY) == focus_revision
+            && self.window_has_focus(surface_root)
+            && self.can_interact_in(surface_root, target, interaction)
             && self.selection_edit(target).is_some_and(|edit| {
-                !edit.composing() && edit.selection() == (selection[0]..selection[1])
+                edit.doc_revision() == doc_revision
+                    && !edit.composing()
+                    && (interaction == Interaction::Read || edit.is_editing())
             })
     }
 
@@ -106,7 +109,7 @@ impl UiTree {
             ClipboardIntent::Paste => return None,
         };
         self.clipboard_request_is_current(request, interaction)
-            .then(|| self.copy_selection(request.surface.root))
+            .then(|| self.copy_selection(request.surface_root))
             .flatten()
     }
 
@@ -116,7 +119,7 @@ impl UiTree {
         request.intent == ClipboardIntent::Cut
             && self.clipboard_request_is_current(request, Interaction::Edit)
             && self
-                .cut_selection(request.surface.root, ChangeSource::Keyboard)
+                .cut_selection(request.surface_root, ChangeSource::Keyboard)
                 .is_some()
     }
 
@@ -125,6 +128,6 @@ impl UiTree {
     pub fn apply_clipboard_paste(&mut self, request: ClipboardRequest, text: &str) -> bool {
         request.intent == ClipboardIntent::Paste
             && self.clipboard_request_is_current(request, Interaction::Edit)
-            && self.paste_text(request.surface.root, text, ChangeSource::Keyboard)
+            && self.paste_text(request.surface_root, text, ChangeSource::Keyboard)
     }
 }

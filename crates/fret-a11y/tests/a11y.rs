@@ -374,24 +374,30 @@ fn accesskit_round_trips_both_affinities_at_a_soft_wrap_boundary() {
     );
     let mut bridge = Accessibility::default();
     bridge.set_active(true);
-    let initial = update(&mut bridge, &tree, root, &mut text);
-    let input = node(&initial, access_id(field));
-    let first = input.children()[0];
-    let second = input.children()[1];
+    let mut published = update(&mut bridge, &tree, root, &mut text);
     let boundary = tree.text_edit(field).unwrap().caret_utf16();
-    let upstream = TextPosition {
-        node: first,
-        character_index: node(&initial, first).character_lengths().len(),
+    let position = |update: &TreeUpdate, affinity| {
+        let runs = node(update, access_id(field)).children();
+        match affinity {
+            Affinity::Upstream => TextPosition {
+                node: runs[0],
+                character_index: node(update, runs[0]).character_lengths().len(),
+            },
+            Affinity::Downstream => TextPosition {
+                node: runs[1],
+                character_index: 0,
+            },
+        }
     };
-    let downstream = TextPosition {
-        node: second,
-        character_index: 0,
-    };
-    assert_eq!(input.text_selection().unwrap().focus, upstream);
-    for (position, affinity) in [
-        (downstream, Affinity::Downstream),
-        (upstream, Affinity::Upstream),
-    ] {
+    assert_eq!(
+        node(&published, access_id(field))
+            .text_selection()
+            .unwrap()
+            .focus,
+        position(&published, Affinity::Upstream)
+    );
+    for affinity in [Affinity::Downstream, Affinity::Upstream] {
+        let current = position(&published, affinity);
         assert_eq!(
             bridge.action(
                 &mut tree,
@@ -399,8 +405,8 @@ fn accesskit_round_trips_both_affinities_at_a_soft_wrap_boundary() {
                     field,
                     Action::SetTextSelection,
                     Some(ActionData::SetTextSelection(TextSelection {
-                        anchor: position,
-                        focus: position,
+                        anchor: current,
+                        focus: current,
                     }))
                 )
             ),
@@ -409,13 +415,13 @@ fn accesskit_round_trips_both_affinities_at_a_soft_wrap_boundary() {
         let edit = tree.text_edit(field).unwrap();
         assert_eq!(edit.caret_utf16(), boundary);
         assert_eq!(edit.visual_selection()[1].affinity, affinity);
-        let delta = update(&mut bridge, &tree, root, &mut text);
+        published = update(&mut bridge, &tree, root, &mut text);
         assert_eq!(
-            node(&delta, access_id(field))
+            node(&published, access_id(field))
                 .text_selection()
                 .unwrap()
                 .focus,
-            position
+            position(&published, affinity)
         );
     }
 }
@@ -2023,10 +2029,26 @@ fn splits_visual_lines_into_grapheme_runs_and_round_trips_selection() {
     );
     assert_eq!(tree.text_edit(input).unwrap().caret_utf16(), 252);
     let delta = update(&mut bridge, &tree, root, &mut text);
-    assert_eq!(delta.nodes.len(), 1);
+    let updated = node(&delta, access_id(input));
+    let &[new_first, new_second, new_last] = updated.children() else {
+        panic!("expected three republished text runs")
+    };
+    assert_eq!(delta.nodes.len(), 4);
+    assert_ne!(new_first, first);
+    assert_ne!(new_second, second);
+    assert_ne!(new_last, last);
     assert_eq!(
-        node(&delta, access_id(input)).text_selection(),
-        Some(&reversed)
+        updated.text_selection(),
+        Some(&TextSelection {
+            anchor: TextPosition {
+                node: new_last,
+                ..reversed.anchor
+            },
+            focus: TextPosition {
+                node: new_first,
+                ..reversed.focus
+            },
+        })
     );
 }
 

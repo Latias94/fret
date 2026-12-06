@@ -1317,8 +1317,9 @@ impl TextLayoutCache {
         let EditorView {
             geometry, scroll, ..
         } = self.editor_view(tree, root, id)?;
-        let edit = tree.text_edits.get_mut(id)?;
-        edit.set_geometry(geometry, scroll);
+        if tree.text_edits.get_mut(id)?.set_geometry(geometry, scroll) {
+            tree.mark_semantics(id);
+        }
         Some(())
     }
 
@@ -1338,8 +1339,12 @@ impl TextLayoutCache {
         let Some(edit) = tree.text_edits.get_mut(id) else {
             return;
         };
-        edit.set_geometry(geometry, scroll);
-        if let Some(caret) = edit.caret_to_reveal(origin) {
+        let mapping_changed = edit.set_geometry(geometry, scroll);
+        let caret = edit.caret_to_reveal(origin);
+        if mapping_changed {
+            tree.mark_semantics(id);
+        }
+        if let Some(caret) = caret {
             tree.reveal_in_scroll_ancestors(root, id, caret);
             tree.reconcile_active_pointer_hover();
         }

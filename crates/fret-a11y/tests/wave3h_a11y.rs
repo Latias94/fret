@@ -9,7 +9,7 @@ use fret_core::{
     Utf16Range,
     behaviors::{Layer, LayerKind},
     layout::{LayoutPass, Length, ViewportMetrics},
-    semantics::{SemanticsFlags, SemanticsNode, SemanticsNumeric, SemanticsRole},
+    semantics::{A11yChange, SemanticsFlags, SemanticsNode, SemanticsNumeric, SemanticsRole},
     text::{TextEditConfig, TextLayoutCache},
 };
 use fret_data::{DataStore, UiValue, parse_blueprint};
@@ -149,7 +149,7 @@ fn select_all(node: NodeRef<'_>) -> ActionRequest {
 }
 
 #[test]
-fn selection_checks_the_published_revision_with_unchanged_run_ids() {
+fn selection_rejects_old_run_positions_before_and_after_cursor_republication() {
     let mut editor = Editor::new("a😀e\u{301}z", false);
     editor.layout();
     let mut consumer = Tree::new(editor.publish(), true);
@@ -164,11 +164,12 @@ fn selection_checks_the_published_revision_with_unchanged_run_ids() {
     let edit = editor.tree.text_edit(editor.id).unwrap();
     assert_ne!(edit.doc_revision(), revision);
     assert_eq!(edit.text_run_epoch(), epoch);
-    editor.reject(old);
+    editor.reject(old.clone());
 
     editor.update(&mut consumer);
+    editor.reject(old);
     let node = editor.node(&consumer);
-    assert_eq!(node.data().children(), runs);
+    assert!(runs.iter().all(|&id| lookup(&consumer, id).is_none()));
     assert_eq!(editor.act(select_all(node)), ActionResult::Handled);
     assert_eq!(
         editor.tree.selected_range_utf16(editor.id),
@@ -279,13 +280,33 @@ fn reflow_in_a_caller_managed_layout_retires_a_changed_mapping_on_publication() 
 }
 
 #[test]
-fn installed_geometry_refresh_rotates_runs_without_a_layout_change() {
+fn installed_geometry_refresh_journals_only_the_affected_editor() {
     let mut editor = Editor::new("same text and bounds", false);
+    let siblings: Vec<_> = (0..128)
+        .map(|_| {
+            let id = editor
+                .tree
+                .spawn_child(
+                    editor.root,
+                    NodeKind::Text("unchanged editor".into()),
+                    NodeStyle::default(),
+                )
+                .unwrap();
+            editor.tree.set_text_input(id, Some(Default::default()));
+            id
+        })
+        .collect();
     let mut consumer = Tree::new(editor.publish(), true);
+    for id in siblings {
+        let id = AccessId(editor.tree.semantics_id(id));
+        assert!(lookup(&consumer, id).unwrap().supports_text_ranges());
+    }
     let node = editor.node(&consumer);
     let runs = node.data().children().to_vec();
     let stale = select_all(node);
     let epoch = editor.tree.text_edit(editor.id).unwrap().text_run_epoch();
+    let mut cursor = editor.tree.subscribe_a11y();
+    editor.tree.clear_dirty();
 
     editor
         .text
@@ -297,9 +318,33 @@ fn installed_geometry_refresh_rotates_runs_without_a_layout_change() {
     );
     editor.reject(stale.clone());
 
-    editor.update(&mut consumer);
+    assert_eq!(
+        cursor.pull(&editor.tree).unwrap().collect::<Vec<_>>(),
+        [(editor.id, A11yChange::Full)]
+    );
+    let delta = editor.publish();
+    assert!(delta.tree.is_none());
+    let current = AccessId(editor.tree.semantics_id(editor.id));
+    assert_eq!(delta.nodes.len(), 2);
+    assert!(
+        delta
+            .nodes
+            .iter()
+            .all(|(id, node)| *id == current || node.role() == Role::TextRun)
+    );
+    consumer.update_and_process_changes(delta, &mut IgnoreChanges);
     assert!(runs.iter().all(|&id| lookup(&consumer, id).is_none()));
     editor.reject(stale);
+    editor
+        .text
+        .refresh_editor(&mut editor.tree, editor.root, editor.id)
+        .unwrap();
+    assert!(!cursor.has_pending(&editor.tree));
+    editor
+        .bridge
+        .update_if_active(&editor.tree, editor.root, &mut editor.text, TARGET, |_| {
+            panic!("unchanged geometry must not request a publication")
+        });
     assert_eq!(
         editor.act(select_all(editor.node(&consumer))),
         ActionResult::Handled
@@ -570,6 +615,63 @@ fn public_single_and_multiline_editors_accept_consumer_text_actions() {
         editor.update(&mut consumer);
         assert_eq!(editor.node(&consumer).document_range().text(), expected);
     }
+}
+
+#[test]
+fn native_set_value_commits_an_equal_session_draft_and_leaves_an_idle_value_alone() {
+    use fret_core::{CommitPolicy, EditPhase, InputEvent, PathId, UiAction, WriteBinding};
+
+    let mut editor = Editor::new("before", false);
+    editor.tree.set_write_bindings(
+        editor.id,
+        &[(
+            "value".into(),
+            WriteBinding {
+                path: PathId(7),
+                commit: CommitPolicy::Session,
+            },
+        )],
+    );
+    let consumer = Tree::new(editor.publish(), true);
+    let revision = editor.tree.text_edit(editor.id).unwrap().doc_revision();
+    let idle = text_request(editor.node(&consumer), Action::SetValue, "before");
+    assert_eq!(editor.act(idle), ActionResult::Handled);
+    assert_eq!(
+        editor.tree.text_edit(editor.id).unwrap().doc_revision(),
+        revision
+    );
+    assert!(editor.tree.pending_actions().is_empty());
+
+    assert!(editor.tree.set_focus_in(editor.root, editor.id));
+    assert!(
+        editor
+            .tree
+            .dispatch(
+                editor.root,
+                InputEvent::TextCommit(" draft".into()),
+                Default::default()
+            )
+            .consumed
+    );
+    let unchanged_draft = text_request(editor.node(&consumer), Action::SetValue, "before draft");
+    assert_eq!(
+        editor.act(unchanged_draft),
+        ActionResult::TextEdited(editor.id)
+    );
+    let [begin, live, commit]: [UiAction; 3] = editor
+        .tree
+        .drain_actions()
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    let stage = |action| match action {
+        UiAction::SetPath { tx, phase, .. } => (tx, phase),
+        _ => panic!("expected text session action"),
+    };
+    let (tx, phase) = stage(begin);
+    assert_eq!(phase, EditPhase::Begin);
+    assert_eq!(stage(live), (tx, EditPhase::Live));
+    assert_eq!(stage(commit), (tx, EditPhase::Commit));
 }
 
 #[test]

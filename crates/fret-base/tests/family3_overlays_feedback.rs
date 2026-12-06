@@ -1131,7 +1131,7 @@ fn an_anchored_callout_restores_to_a_reattached_anchor_with_the_same_identity() 
 
     scene.tree.detach_subtree(anchor).unwrap();
     scene.base.sync_overlay_layout(&mut scene.tree, surface);
-    scene.tree.rotate_semantic_ids(anchor);
+    scene.tree.retire_occupant(anchor).unwrap();
     scene.tree.append_child(parent, anchor).unwrap();
     scene.pump(0);
     assert!(!scene.presented(popover));
@@ -1242,7 +1242,7 @@ fn run_anchor(ops: &[AnchorOp]) -> Result<(), &'static str> {
                     .set_scroll_offset(scroll, [0.0, if clipped { 110.0 } else { 0.0 }]);
             }
             AnchorOp::Recycle => {
-                scene.tree.rotate_semantic_ids(anchor);
+                scene.tree.retire_occupant(anchor).unwrap();
                 recycled = true;
             }
             AnchorOp::Idle => {}

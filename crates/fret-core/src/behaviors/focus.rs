@@ -569,10 +569,12 @@ impl UiTree {
             self.scope_tree.unregister(node, ScopeKind::FocusScope);
             return;
         }
+        let pointer = scope.is_some_and(|scope| scope.trap_pointer);
         let policy = ScopePolicy {
             dir_nav,
             traps_tab: scope.is_some_and(|scope| scope.trap),
-            pointer: scope.is_some_and(|scope| scope.trap_pointer),
+            pointer,
+            wheel: pointer,
             ..ScopePolicy::default()
         };
         self.register_retained_scope(
@@ -581,6 +583,21 @@ impl UiTree {
             Some(self.interaction_root(node)),
             policy,
         );
+    }
+
+    pub(crate) fn retire_focus_scope(&mut self, node: NodeId) {
+        if let Some(rules) = self.focus.rules.get_mut(&node)
+            && let Some(scope) = rules.scope.take()
+        {
+            rules.roving_members.clear();
+            rules.remembered = None;
+            rules.scope_return = None;
+            self.focus.seats.forget_scope(node);
+            self.prune_focus_rules(node);
+            if scope.trap_pointer {
+                self.invalidate_pointer_geometry();
+            }
+        }
     }
 
     fn focus_rules_mut(&mut self, id: NodeId, create: bool) -> Option<&mut FocusRules> {

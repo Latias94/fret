@@ -1311,13 +1311,7 @@ impl Grid {
                 .root_drop
                 .is_some_and(|(owner, old)| owner.is_live_in(tree) && old != generation)
             {
-                tree.rotate_semantic_ids(parent);
-                self.slots.parent = tree.occupant_id(parent);
-                if let Some(root) = self.slots.collection.as_mut()
-                    && let Some(owner) = self.slots.parent
-                {
-                    root.owner = owner;
-                }
+                tree.invalidate_drop_destination(parent);
             }
             self.slots.root_drop = self.slots.parent.map(|owner| (owner, generation));
         }

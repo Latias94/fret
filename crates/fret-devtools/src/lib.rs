@@ -677,6 +677,7 @@ impl DevTools {
         if session.view == DevToolsView::Elements {
             session.panel.flush(tree, store)?;
         }
+        tree.flush_observer_invalidations();
         let model = match session.view {
             DevToolsView::Elements => session.project_elements(tree, store, mounts)?,
             DevToolsView::Cascade => session.project_cascade(tree, store, mounts),

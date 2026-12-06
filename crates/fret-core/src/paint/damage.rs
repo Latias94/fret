@@ -18,17 +18,16 @@ use super::quad_outsets;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum PaintKey {
     Node(NodeId),
-    Preview(NodeId),
+    Preview { anchor: NodeId, node: NodeId },
     Overlay(NodeId),
     Scrim(NodeId),
 }
 
 impl PaintKey {
-    pub(super) fn node(id: NodeId, preview: bool) -> Self {
-        if preview {
-            Self::Preview(id)
-        } else {
-            Self::Node(id)
+    pub(super) fn node(node: NodeId, preview: Option<NodeId>) -> Self {
+        match preview {
+            Some(anchor) => Self::Preview { anchor, node },
+            None => Self::Node(node),
         }
     }
 }
@@ -140,7 +139,7 @@ impl super::PaintCache {
             let (RecordKey::Paint(key, _) | RecordKey::Layer(key, _)) = record.key;
             let node = match key {
                 PaintKey::Node(node)
-                | PaintKey::Preview(node)
+                | PaintKey::Preview { node, .. }
                 | PaintKey::Overlay(node)
                 | PaintKey::Scrim(node) => node,
             };

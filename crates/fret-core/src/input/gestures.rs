@@ -1,7 +1,8 @@
 use smallvec::SmallVec;
 
 use super::{
-    Capture, EventKind, Modifiers, PointerId, Press, ScrollPhase, ScrollSample,
+    Capture, EventKind, GestureCollection, InputDeviceId, Modifiers, PointerButton, PointerId,
+    Press, ScrollPhase, ScrollSample,
     arena::{
         ArenaCandidateId, GestureAdmissionError, GestureArena, GestureDelivery, GestureEvents,
         GestureId, GestureRegistration, GestureSpec, OwnerStamp, PointerSequenceKey, SequencePhase,
@@ -15,7 +16,8 @@ const CLICK_WINDOW: f64 = 0.5;
 #[derive(Debug, Default)]
 pub(super) struct GestureClock {
     now: f64,
-    last_click: Option<Click>,
+    advanced_ns: u64,
+    clicks: SmallVec<[Click; 4]>,
     blink_elapsed: f32,
     modifiers: Modifiers,
     inactive_windows: SmallVec<[NodeId; 2]>,
@@ -25,25 +27,62 @@ pub(super) struct GestureClock {
 struct Click {
     at: f64,
     surface: NodeId,
+    device: InputDeviceId,
     pointer: PointerId,
+    button: PointerButton,
     press: Press,
 }
 
 impl GestureClock {
     pub(super) fn remove_node(&mut self, id: NodeId) {
         self.inactive_windows.retain(|window| *window != id);
-        if self
-            .last_click
-            .is_some_and(|click| click.surface == id || click.press.owner == id)
-        {
-            self.last_click = None;
-        }
+        self.clicks
+            .retain(|click| click.surface != id && click.press.owner != id);
+    }
+}
+
+/// The registration window of a routed primary pointer press.
+pub struct GestureCollector<'a> {
+    tree: &'a mut UiTree,
+    gesture: GestureId,
+    target: NodeId,
+}
+
+impl std::fmt::Debug for GestureCollector<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("GestureCollector")
+            .field("gesture", &self.gesture)
+            .field("target", &self.target)
+            .finish_non_exhaustive()
+    }
+}
+
+impl GestureCollector<'_> {
+    pub fn tree(&self) -> &UiTree {
+        self.tree
+    }
+
+    pub fn gesture(&self) -> GestureId {
+        self.gesture
+    }
+
+    pub fn target(&self) -> NodeId {
+        self.target
+    }
+
+    pub fn register(
+        &mut self,
+        candidate: GestureRegistration,
+    ) -> Result<ArenaCandidateId, GestureAdmissionError> {
+        self.tree
+            .register_gesture_candidate(self.gesture, candidate)
     }
 }
 
 impl UiTree {
     pub(super) fn input_time_ns(&self) -> u64 {
-        (self.input_time() * 1e9) as u64
+        ((self.input_time() * 1e9) as u64).max(self.input.gestures.advanced_ns)
     }
 
     /// Collects candidates for one host-identified press. Seal the sequence before routing moves.
@@ -82,6 +121,19 @@ impl UiTree {
         self.input.arena.legacy_id(surface, pointer, button)
     }
 
+    /// Identifies an arena sequence opened by dispatch for a specific physical device.
+    pub fn pointer_gesture_for_device(
+        &self,
+        surface: NodeId,
+        device: InputDeviceId,
+        pointer: PointerId,
+        button: PointerButton,
+    ) -> Option<GestureId> {
+        self.input
+            .arena
+            .legacy_id_for(surface, device, pointer, button)
+    }
+
     /// Registers a controller during collection or immediately after a dispatched press.
     /// A sampled, resolved, or cancelled sequence is closed to controller registrations.
     pub fn register_control_gesture_candidate(
@@ -112,7 +164,7 @@ impl UiTree {
             && let Some(sequence) = self.input.arena.sequence(id)
             && matches!(sequence.key.pointer, PointerId::Touch(_))
             && !self.input.arena.has_scroll_candidate(id)
-            && let Some(capture) = self.capture(sequence.key.pointer)
+            && let Some(capture) = self.capture_for(sequence.key.device, sequence.key.pointer)
         {
             // An editor normally reserves touch for selection. Its axis drag shares
             // the same press with ancestor pans so cross-axis motion can scroll.
@@ -132,6 +184,8 @@ impl UiTree {
             .sequence(id)
             .ok_or(GestureAdmissionError::Unavailable)?;
         if self.occupant_epoch(owner.node) != Some(owner.occupant)
+            || self.input_route_policy(sequence.surface, owner.node)
+                == crate::InputRoutePolicy::EngineOnly
             || !self.can_interact_for_seat(
                 sequence.surface,
                 sequence.seat,
@@ -237,6 +291,7 @@ impl UiTree {
         let mut events = self.validate_gesture(id);
         let released = self.input.arena.release(id, point, time_ns, allow_tap);
         self.publish_gesture_events(&released, [0.0; 2]);
+        self.retire_edge_scroll_gesture(id);
         events.extend(released);
         events
     }
@@ -247,6 +302,8 @@ impl UiTree {
             tree.is_available(sequence.surface)
                 && (foreign
                     || tree.occupant_epoch(owner.node) == Some(owner.occupant)
+                        && tree.input_route_policy(sequence.surface, owner.node)
+                            != crate::InputRoutePolicy::EngineOnly
                         && tree.can_interact_for_seat(
                             sequence.surface,
                             sequence.seat,
@@ -260,6 +317,63 @@ impl UiTree {
                     _ => true,
                 }
         })
+    }
+
+    /// Advances a locked pointer with relative surface-logical movement.
+    pub fn advance_pointer_sequence_relative(
+        &mut self,
+        key: PointerSequenceKey,
+        delta: [f32; 2],
+        time_ns: u64,
+    ) -> GestureEvents {
+        self.input
+            .arena
+            .active_id(key)
+            .map_or_else(GestureEvents::new, |id| {
+                self.advance_gesture_relative(id, delta, time_ns)
+            })
+    }
+
+    pub(super) fn advance_gesture_relative(
+        &mut self,
+        id: GestureId,
+        delta: [f32; 2],
+        time_ns: u64,
+    ) -> GestureEvents {
+        let Some(sequence) = self.input.arena.sequence(id) else {
+            return GestureEvents::new();
+        };
+        let point = [sequence.last[0] + delta[0], sequence.last[1] + delta[1]];
+        self.advance_gesture(id, point, time_ns)
+    }
+
+    /// Earliest pending Hold deadline, in the input adapter's monotonic nanoseconds.
+    pub fn next_gesture_deadline(&self) -> Option<u64> {
+        self.input
+            .arena
+            .hold_deadlines()
+            .map(|(_, deadline)| deadline)
+            .min()
+    }
+
+    /// Resolves due Hold candidates even when no pointer movement arrives.
+    pub fn advance_gestures(&mut self, time_ns: u64) -> GestureEvents {
+        let time_ns = time_ns.max(self.input_time_ns());
+        self.input.gestures.advanced_ns = time_ns;
+        self.input.gestures.now = self.input_time().max(time_ns as f64 / 1e9);
+        let due: SmallVec<[_; GestureArena::MAX_SEQUENCES]> = self
+            .input
+            .arena
+            .hold_deadlines()
+            .filter_map(|(id, deadline)| (deadline <= time_ns).then_some(id))
+            .collect();
+        let mut events = GestureEvents::new();
+        for id in due {
+            if let Some(sequence) = self.input.arena.sequence(id) {
+                events.extend(self.advance_gesture(id, sequence.last, time_ns));
+            }
+        }
+        events
     }
 
     /// Withdraws one registration while preserving any competing candidates on the press.
@@ -298,6 +412,7 @@ impl UiTree {
             .sequence(id)
             .is_some_and(|sequence| sequence.phase == SequencePhase::Cancelled)
         {
+            self.retire_edge_scroll_gesture(id);
             self.cancel_transfer(id);
         }
         events
@@ -353,6 +468,7 @@ impl UiTree {
     pub(super) fn cancel_gesture(&mut self, id: GestureId) -> GestureEvents {
         let events = self.input.arena.cancel(id);
         self.publish_gesture_events(&events, [0.0; 2]);
+        self.retire_edge_scroll_gesture(id);
         if !events.is_empty() {
             self.cancel_transfer(id);
         }
@@ -402,17 +518,26 @@ impl UiTree {
         crate::tree::update_sparse(&mut self.input.arena.strict_taps, node, epoch);
     }
 
-    pub(super) fn collect_legacy_gestures(&mut self, capture: Capture, point: [f32; 2]) -> bool {
+    pub(super) fn install_pointer_gestures(
+        &mut self,
+        capture: Capture,
+        point: [f32; 2],
+        collector: Option<&mut GestureCollection<'_>>,
+    ) -> bool {
         let root = capture.surface;
+        let device = capture.device;
         let pointer = capture.spec.id;
         let button = capture.spec.button;
-        if let Some(old) = self.input.arena.legacy_id(root, pointer, button) {
+        if let Some(old) = self
+            .input
+            .arena
+            .legacy_id_for(root, device, pointer, button)
+        {
             let _ = self.cancel_gesture(old);
         }
         let Ok(id) = self.input.arena.begin_legacy(
             root,
-            pointer,
-            button,
+            (device, pointer, button),
             point,
             self.input_time_ns(),
             self.gesture_slop(pointer),
@@ -461,6 +586,14 @@ impl UiTree {
                     }))
         {
             self.collect_scroll_gestures(id, root, target);
+        }
+        self.set_capture_for(device, pointer, Some(capture));
+        if let Some(collect) = collector {
+            collect(&mut GestureCollector {
+                tree: self,
+                gesture: id,
+                target,
+            });
         }
         let _ = self.seal_pointer_sequence(id);
         true
@@ -528,13 +661,10 @@ impl UiTree {
             }
             match event.delivery {
                 Cancel => {
-                    if event.spec == GestureSpec::Tap {
-                        self.clear_gesture_press(event.gesture, sequence.surface, pointer);
-                    }
                     if pan {
                         self.cancel_touch_pan(sequence.surface, source);
                     }
-                    if let Some(capture) = self.capture(pointer)
+                    if let Some(capture) = self.capture_for(sequence.key.device, pointer)
                         && capture.mode
                             == super::CaptureMode::GestureEdit(event.gesture, event.candidate)
                     {
@@ -542,9 +672,13 @@ impl UiTree {
                             .winner
                             .is_some_and(|winner| winner != event.candidate)
                         {
-                            self.set_capture(pointer, None);
+                            self.set_capture_for(sequence.key.device, pointer, None);
                         } else {
-                            let _ = self.release_pointer_capture(pointer, capture.spec.target);
+                            let _ = self.release_pointer_capture_for(
+                                sequence.key.device,
+                                pointer,
+                                capture.spec.target,
+                            );
                         }
                     }
                     if self.occupant_epoch(event.owner.node) == Some(event.owner.occupant)
@@ -564,8 +698,13 @@ impl UiTree {
                     }
                 }
                 SuppressClick => {
-                    self.clear_gesture_press(event.gesture, sequence.surface, pointer);
-                    self.break_click_sequence_in(sequence.surface);
+                    self.clear_gesture_press(event.gesture, sequence);
+                    self.break_pointer_clicks(
+                        sequence.surface,
+                        sequence.key.device,
+                        pointer,
+                        Some(sequence.key.button),
+                    );
                 }
                 Begin { .. } if matches!(event.spec, GestureSpec::TransferDrag { .. }) => {
                     self.start_transfer(event.gesture, sequence, event.owner);
@@ -600,14 +739,17 @@ impl UiTree {
         }
     }
 
-    fn clear_gesture_press(&mut self, id: GestureId, root: NodeId, pointer: PointerId) {
+    fn clear_gesture_press(&mut self, id: GestureId, sequence: super::arena::PointerSequence) {
+        let key = sequence.key;
         if self.input.arena.is_legacy(id)
-            && let Some(mut capture) = self
-                .capture(pointer)
-                .filter(|capture| capture.surface == root && capture.press.is_some())
+            && let Some(mut capture) = self.capture_for(key.device, key.pointer).filter(|capture| {
+                capture.surface == sequence.surface
+                    && capture.spec.button == key.button
+                    && capture.press.is_some()
+            })
         {
             capture.press = None;
-            self.set_capture(pointer, Some(capture));
+            self.set_capture_for(key.device, key.pointer, Some(capture));
         }
     }
 
@@ -664,25 +806,26 @@ impl UiTree {
     pub(super) fn new_press(
         &mut self,
         root: NodeId,
+        device: InputDeviceId,
         pointer: PointerId,
+        button: PointerButton,
         owner: NodeId,
         point: [f32; 2],
     ) -> Press {
         let radius = self.gesture_slop(pointer);
         let shifted = self.input_modifiers().shift;
         let gestures = &mut self.input.gestures;
-        let count = gestures
-            .last_click
-            .take()
-            .filter(|click| {
-                !shifted
-                    && click.surface == root
-                    && click.pointer == pointer
-                    && click.press.owner == owner
-                    && gestures.now - click.at <= CLICK_WINDOW
-                    && distance(point, click.press.point) <= radius
-            })
-            .map_or(1, |click| click.press.count % 3 + 1);
+        let count = take_by(&mut gestures.clicks, |click| {
+            (click.surface, click.device, click.pointer, click.button)
+                == (root, device, pointer, button)
+        })
+        .filter(|click| {
+            !shifted
+                && click.press.owner == owner
+                && gestures.now - click.at <= CLICK_WINDOW
+                && distance(point, click.press.point) <= radius
+        })
+        .map_or(1, |click| click.press.count % 3 + 1);
         Press {
             point,
             owner,
@@ -694,7 +837,9 @@ impl UiTree {
     pub(super) fn finish_click(
         &mut self,
         root: NodeId,
+        device: InputDeviceId,
         pointer: PointerId,
+        button: PointerButton,
         press: Press,
         point: [f32; 2],
     ) -> bool {
@@ -705,24 +850,48 @@ impl UiTree {
             return false;
         }
         let gestures = &mut self.input.gestures;
-        gestures.last_click = Some(Click {
+        gestures.clicks.retain(|click| {
+            gestures.now - click.at <= CLICK_WINDOW
+                && (click.surface, click.device, click.pointer, click.button)
+                    != (root, device, pointer, button)
+        });
+        if gestures.clicks.len() == GestureArena::MAX_SEQUENCES
+            && let Some((oldest, _)) = gestures
+                .clicks
+                .iter()
+                .enumerate()
+                .min_by(|(_, left), (_, right)| left.at.total_cmp(&right.at))
+        {
+            gestures.clicks.swap_remove(oldest);
+        }
+        gestures.clicks.push(Click {
             at: gestures.now,
             surface: root,
+            device,
             pointer,
+            button,
             press,
         });
         press.count == 2
     }
 
     pub(crate) fn break_click_sequence_in(&mut self, root: NodeId) {
-        if self
-            .input
-            .gestures
-            .last_click
-            .is_some_and(|click| click.surface == root || self.is_within(click.press.owner, root))
-        {
-            self.input.gestures.last_click = None;
-        }
+        let mut clicks = std::mem::take(&mut self.input.gestures.clicks);
+        clicks.retain(|click| click.surface != root && !self.is_within(click.press.owner, root));
+        self.input.gestures.clicks = clicks;
+    }
+
+    pub(super) fn break_pointer_clicks(
+        &mut self,
+        surface: NodeId,
+        device: InputDeviceId,
+        pointer: PointerId,
+        button: Option<PointerButton>,
+    ) {
+        self.input.gestures.clicks.retain(|click| {
+            (click.surface, click.device, click.pointer) != (surface, device, pointer)
+                || button.is_some_and(|button| button != click.button)
+        });
     }
 
     /// Advances the virtual click and caret clock in seconds. Returns whether the caret changed visibility.

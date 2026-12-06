@@ -9,9 +9,9 @@ use fret_render::{Affine2d, Color, Rect};
 
 use super::{
     ButtonPress, ButtonState, CueTrigger, DispatchOptions, DragEffect, DragKindId, DragPayload,
-    DropDestination, DropHit, DropTarget, DropZone, DropZones, EventKind, HitFilter, InputFilters,
-    InputResponse, Modifiers, PointerId, PointerInput, PointerPhase, SeatId, SurfaceOrigin,
-    UiAction,
+    DropDestination, DropHit, DropTarget, DropZone, DropZones, EventKind, HitFilter, InputDeviceId,
+    InputFilters, InputResponse, Modifiers, PointerId, PointerInput, PointerPhase, SeatId,
+    SurfaceOrigin, UiAction,
     arena::{
         ArenaCandidateId, GestureAdmissionError, GestureArena, GestureId, GestureRegistration,
         GestureSpec, OwnerStamp, PointerSequence, PointerSequenceKey, TransferDragHandoff,
@@ -19,8 +19,8 @@ use super::{
     take_by,
 };
 use crate::{
-    DirtyFlags, NodeId, NodeKind, NodeStyle, OccupantId, PointerFilter, PseudoState, Transform2d,
-    UiTree,
+    DirtyFlags, InputRoutePolicy, NodeId, NodeKind, NodeStyle, OccupantId, PointerFilter,
+    RoutingVerdict, Transform2d, UiTree,
     behaviors::{Interaction, Layer, LayerKind},
     layout::{LayoutDirection, Length},
     semantics::{SemanticsFlags, SemanticsNode},
@@ -49,11 +49,109 @@ records! {
     #[derive()]
     /// An in-flight drag that can be moved to another tree by the host.
     pub struct DragSession {
-        origin: SurfaceOrigin, source: OccupantId, key: PointerSequenceKey,
+        origin: SurfaceOrigin, source: OccupantId, key: PointerSequenceKey, seat: SeatId,
         payload: DragPayload, default_effect: DragEffect, effect_override: Option<DragEffect>,
-        modifiers: Modifiers, preview: Option<Arc<DragPreview>>, subtree: Option<(NodeId, u64)>,
-        lifetime: DragLifetime, finished: bool,
+        modifiers: Modifiers, preview: Option<Arc<DragPreview>>, subtree: Option<OccupantId>,
+        lifetime: DragLifetime, finished: bool, validator: Option<DropValidation>,
     }
+}
+
+/// Ordered drag handles. Up to four stay inline and larger lists share storage on clone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DragHandles(HandleStorage);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HandleStorage {
+    Inline(SmallVec<[u64; 4]>),
+    Shared(Arc<Vec<u64>>),
+}
+
+impl DragHandles {
+    pub fn as_slice(&self) -> &[u64] {
+        match &self.0 {
+            HandleStorage::Inline(handles) => handles,
+            HandleStorage::Shared(handles) => handles,
+        }
+    }
+
+    pub fn spilled(&self) -> bool {
+        matches!(self.0, HandleStorage::Shared(_))
+    }
+
+    pub fn push(&mut self, handle: u64) {
+        match &mut self.0 {
+            HandleStorage::Inline(handles) if handles.len() < 4 => handles.push(handle),
+            HandleStorage::Inline(handles) => {
+                handles.push(handle);
+                self.0 = HandleStorage::Shared(Arc::new(std::mem::take(handles).into_vec()));
+            }
+            HandleStorage::Shared(handles) => Arc::make_mut(handles).push(handle),
+        }
+    }
+}
+
+impl Default for DragHandles {
+    fn default() -> Self {
+        Self(HandleStorage::Inline(SmallVec::new()))
+    }
+}
+
+impl From<SmallVec<[u64; 4]>> for DragHandles {
+    fn from(handles: SmallVec<[u64; 4]>) -> Self {
+        if handles.len() > 4 {
+            Self(HandleStorage::Shared(Arc::new(handles.into_vec())))
+        } else {
+            Self(HandleStorage::Inline(SmallVec::from_slice(&handles)))
+        }
+    }
+}
+
+impl FromIterator<u64> for DragHandles {
+    fn from_iter<T: IntoIterator<Item = u64>>(iter: T) -> Self {
+        Self::from(iter.into_iter().collect::<SmallVec<[u64; 4]>>())
+    }
+}
+
+impl std::ops::Deref for DragHandles {
+    type Target = [u64];
+
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl serde::Serialize for DragHandles {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.as_slice().serialize(serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for DragHandles {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        SmallVec::<[u64; 4]>::deserialize(deserializer).map(Self::from)
+    }
+}
+
+/// A transfer's optional domain-level acceptance rule, evaluated for hover and delivery.
+pub type TransferDropValidator =
+    dyn Fn(&UiTree, Option<NodeId>, NodeId, &DragPayload, DropZone) -> bool + Send + Sync;
+
+struct DropValidation(Arc<TransferDropValidator>);
+
+impl std::fmt::Debug for DropValidation {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("DropValidation")
+    }
+}
+
+/// An attached transfer, including its current presentation and accepted hover target.
+#[derive(Debug, Clone, Copy)]
+pub struct ActiveTransferDrag<'a> {
+    pub key: PointerSequenceKey,
+    pub gesture_id: GestureId,
+    pub surface: NodeId,
+    pub over: Option<(NodeId, DropZone)>,
+    pub session: &'a DragSession,
 }
 
 #[derive(Debug)]
@@ -117,7 +215,6 @@ impl DragCompletions {
 #[derive(Debug)]
 struct DragLifetime {
     registration: u64,
-    entity: u64,
     slot: usize,
     generation: u64,
     inbox: Weak<DragCompletions>,
@@ -150,8 +247,9 @@ pub(super) struct ActiveTransfer {
 #[derive(Debug)]
 struct CompletedDrag {
     action: UiAction,
+    seat: SeatId,
+    source: OccupantId,
     registration: u64,
-    entity: u64,
     target_lifetime: Option<Weak<()>>,
 }
 
@@ -162,7 +260,18 @@ pub struct DropReceipt {
     lifetime: Weak<()>,
 }
 
+#[derive(Debug)]
+pub(super) struct DropStamp {
+    generation: u64,
+    lifetime: Option<Arc<()>>,
+}
+
 impl DropReceipt {
+    /// The stamped destination for a deferred drop.
+    pub fn destination(&self) -> DropDestination {
+        self.destination
+    }
+
     /// Whether the receiving tree still owns the captured target identity.
     pub fn is_live(&self) -> bool {
         self.lifetime.strong_count() != 0
@@ -170,11 +279,15 @@ impl DropReceipt {
 }
 
 impl DropDestination {
-    /// Checks the target identity in the receiving tree before applying a deferred drop.
+    /// Checks the drop credential in the receiving tree before applying a deferred drop.
     pub fn is_valid_in(&self, tree: &UiTree) -> bool {
         self.surface.tree == tree.id()
             && tree.kind(self.target).is_some()
-            && tree.semantics_id(self.target) == self.target_identity
+            && tree
+                .input
+                .pending_drop_targets
+                .get(&self.target)
+                .is_some_and(|stamp| stamp.generation == self.target_identity)
     }
 }
 
@@ -238,6 +351,7 @@ impl DragSession {
     accessors! {
         pub fn pointer(&self) -> PointerId = self.key.pointer;
         pub fn pointer_sequence(&self) -> PointerSequenceKey = self.key;
+        pub fn seat(&self) -> SeatId = self.seat;
         pub fn payload(&self) -> &DragPayload = &self.payload;
         pub fn origin(&self) -> SurfaceOrigin = self.origin;
         /// The source node in the origin tree's namespace.
@@ -248,6 +362,11 @@ impl DragSession {
     pub fn set_modifiers(&mut self, modifiers: Modifiers) {
         self.modifiers = modifiers;
         self.update_effect();
+    }
+
+    /// Sets or clears the domain-level acceptance rule on this detached transfer.
+    pub fn set_drop_validator(&mut self, validator: Option<Arc<TransferDropValidator>>) {
+        self.validator = validator.map(DropValidation);
     }
 
     fn update_effect(&mut self) {
@@ -264,7 +383,9 @@ impl DragSession {
         TransferDragHandoff {
             device: self.key.device,
             pointer: self.key.pointer,
+            button: self.key.button,
             sequence: self.key.sequence,
+            seat: self.seat,
             source: self.source,
             kind: self.payload.kind,
             effect: self.payload.effect,
@@ -298,8 +419,9 @@ impl DragSession {
         };
         CompletedDrag {
             action,
+            seat: self.seat,
+            source: self.source,
             registration: self.lifetime.registration,
-            entity: self.lifetime.entity,
             target_lifetime,
         }
     }
@@ -334,11 +456,8 @@ impl DragSession {
     }
 
     fn local_preview_subtree(&self, tree: &UiTree) -> Option<NodeId> {
-        let (node, identity) = self.subtree?;
-        (self.origin.tree == tree.id()
-            && tree.kind(node).is_some()
-            && tree.semantics_id(node) == identity)
-            .then_some(node)
+        let occupant = self.subtree?;
+        occupant.is_live_in(tree).then_some(occupant.node)
     }
 }
 
@@ -349,14 +468,31 @@ impl Drop for DragSession {
 }
 
 impl UiTree {
-    /// The first attached transfer, for hosts using the single-pointer drag view.
+    /// Enumerates all live transfers without picking a single active pointer.
+    pub fn active_transfer_drags(&self) -> impl Iterator<Item = ActiveTransferDrag<'_>> + '_ {
+        self.input
+            .arena
+            .transfers()
+            .filter_map(|(gesture_id, transfer)| {
+                let session = &transfer.session;
+                session.is_live().then_some(ActiveTransferDrag {
+                    key: session.key,
+                    gesture_id,
+                    surface: transfer.root,
+                    over: transfer.over,
+                    session,
+                })
+            })
+    }
+
+    /// The first attached transfer, for a single-pointer presenter. Use
+    /// [`Self::active_transfer_drags`] when more than one transfer can be active.
     pub fn drag_session(&self) -> Option<&DragSession> {
         self.input
             .arena
             .transfers()
             .next()
             .map(|(_, transfer)| &transfer.session)
-            .or(self.input.drag.as_ref())
     }
 
     pub fn transfer_drag(&self, key: PointerSequenceKey) -> Option<&DragSession> {
@@ -387,30 +523,39 @@ impl UiTree {
     }
 
     pub fn drag_over(&self) -> Option<(NodeId, DropZone)> {
-        self.input.drag_over
+        self.active_transfer_drags()
+            .find_map(|transfer| transfer.over)
+    }
+
+    pub(super) fn has_transfer_over(&self, target: NodeId) -> bool {
+        self.input
+            .arena
+            .transfers()
+            .any(|(_, transfer)| transfer.over.is_some_and(|hit| hit.0 == target))
     }
 
     pub(super) fn legacy_transfer(
         &self,
         pointer: PointerId,
     ) -> Option<(GestureId, &ActiveTransfer)> {
-        self.input
-            .arena
-            .transfers()
-            .find(|(_, transfer)| transfer.legacy && transfer.session.pointer() == pointer)
+        self.legacy_transfer_for(InputDeviceId::DEFAULT, pointer)
+    }
+
+    pub(super) fn legacy_transfer_for(
+        &self,
+        device: InputDeviceId,
+        pointer: PointerId,
+    ) -> Option<(GestureId, &ActiveTransfer)> {
+        self.input.arena.transfers().find(|(_, transfer)| {
+            transfer.legacy
+                && transfer.session.key.device == device
+                && transfer.session.pointer() == pointer
+        })
     }
 
     pub(super) fn pointer_drag(&self, pointer: PointerId) -> Option<&DragSession> {
         self.legacy_transfer(pointer)
             .map(|(_, transfer)| &transfer.session)
-    }
-
-    pub(crate) fn drag_surface(&self) -> Option<NodeId> {
-        self.input
-            .arena
-            .transfers()
-            .next()
-            .map(|(_, transfer)| transfer.root)
     }
 
     fn local_drag_source(&self, drag: &DragSession) -> Option<NodeId> {
@@ -434,9 +579,22 @@ impl UiTree {
         }
     }
 
-    /// Overrides the effect of the active drag. `None` restores modifier-based resolution.
+    /// Overrides the effect when exactly one transfer is attached.
+    #[deprecated(note = "Use set_transfer_drag_effect_override with a PointerSequenceKey")]
     pub fn set_drag_effect_override(&mut self, effect: Option<DragEffect>) -> bool {
-        let Some(id) = self.first_transfer_id() else {
+        let Some(key) = self.single_transfer_key() else {
+            return false;
+        };
+        self.set_transfer_drag_effect_override(key, effect)
+    }
+
+    /// Overrides an exact transfer. `None` restores modifier-based resolution.
+    pub fn set_transfer_drag_effect_override(
+        &mut self,
+        key: PointerSequenceKey,
+        effect: Option<DragEffect>,
+    ) -> bool {
+        let Some(id) = self.input.arena.active_id(key) else {
             return false;
         };
         let Some(transfer) = self.input.arena.transfer_mut(id) else {
@@ -444,7 +602,34 @@ impl UiTree {
         };
         transfer.session.effect_override = effect;
         transfer.session.update_effect();
+        self.refresh_transfer_validation(id);
         true
+    }
+
+    /// Sets or clears the validator for an attached physical transfer.
+    pub fn set_transfer_drop_validator(
+        &mut self,
+        key: PointerSequenceKey,
+        validator: Option<Arc<TransferDropValidator>>,
+    ) -> bool {
+        let Some(id) = self.input.arena.active_id(key) else {
+            return false;
+        };
+        let Some(transfer) = self.input.arena.transfer_mut(id) else {
+            return false;
+        };
+        transfer.session.set_drop_validator(validator);
+        self.refresh_transfer_validation(id);
+        true
+    }
+
+    fn refresh_transfer_validation(&mut self, id: GestureId) {
+        if let Some(transfer) = self.input.arena.transfer(id)
+            && let Some((target, zone)) = transfer.over
+            && !self.transfer_drop_allowed(&transfer.session, target, zone)
+        {
+            self.set_transfer_over(id, None);
+        }
     }
 
     pub(super) fn refresh_drag_effect(&mut self) {
@@ -454,44 +639,45 @@ impl UiTree {
             if let Some(transfer) = self.input.arena.transfer_mut(id) {
                 transfer.session.set_modifiers(modifiers);
             }
+            self.refresh_transfer_validation(id);
         }
     }
 
-    fn first_transfer_id(&self) -> Option<GestureId> {
-        self.input.arena.transfers().next().map(|(id, _)| id)
+    fn single_transfer_key(&self) -> Option<PointerSequenceKey> {
+        let mut transfers = self.input.arena.transfers();
+        let key = transfers.next()?.1.session.pointer_sequence();
+        transfers.next().is_none().then_some(key)
     }
 
     pub(super) fn transfer_ids(&self) -> SmallVec<[GestureId; GestureArena::MAX_SEQUENCES]> {
         self.input.arena.transfers().map(|(id, _)| id).collect()
     }
 
-    pub(crate) fn drag_subtree_preview(
+    pub(crate) fn drag_subtree_previews(
         &self,
         root: NodeId,
-    ) -> Option<(NodeId, NodeId, TransformSpace)> {
-        let transfer = self
-            .input
+    ) -> impl Iterator<Item = (NodeId, NodeId, TransformSpace)> + '_ {
+        self.input
             .arena
             .transfers()
-            .map(|(_, transfer)| transfer)
-            .find(|transfer| {
-                transfer.root == root
-                    && transfer.session.is_live()
-                    && transfer.session.local_preview_subtree(self).is_some()
-            })?;
-        let subtree = transfer.session.local_preview_subtree(self)?;
-        let preview = transfer.preview;
-        let anchor = self.visual_bounds(preview)?;
-        let from = self.visual_bounds(subtree)?;
-        let offset = TransformSpace::Affine(Affine2d::translation([
-            anchor.x - from.x,
-            anchor.y - from.y,
-        ]));
-        Some((
-            subtree,
-            preview,
-            offset.compose(self.node_to_surface(subtree)?),
-        ))
+            .filter_map(move |(_, transfer)| {
+                if transfer.root != root || !transfer.session.is_live() {
+                    return None;
+                }
+                let subtree = transfer.session.local_preview_subtree(self)?;
+                let preview = transfer.preview;
+                let anchor = self.visual_bounds(preview)?;
+                let from = self.visual_bounds(subtree)?;
+                let offset = TransformSpace::Affine(Affine2d::translation([
+                    anchor.x - from.x,
+                    anchor.y - from.y,
+                ]));
+                Some((
+                    subtree,
+                    preview,
+                    offset.compose(self.node_to_surface(subtree)?),
+                ))
+            })
     }
 
     pub(crate) fn invalidate_recycled_drag_preview(&mut self, id: NodeId) {
@@ -508,7 +694,7 @@ impl UiTree {
                     && transfer
                         .session
                         .subtree
-                        .is_some_and(|(subtree, _)| subtree == id)
+                        .is_some_and(|subtree| subtree.node == id)
             })
             .map(|(_, transfer)| transfer.preview)
             .collect();
@@ -517,10 +703,10 @@ impl UiTree {
         }
     }
 
-    /// Detaches the drag for transfer. Hover can resume before the originating window sees release.
+    /// Detaches the single attached transfer. Use [`Self::take_transfer_drag`] for concurrent transfers.
     pub fn take_drag_session(&mut self) -> Option<DragSession> {
-        let id = self.first_transfer_id()?;
-        self.take_transfer(id)
+        self.take_transfer_drag(self.single_transfer_key()?)
+            .map(|(_, session)| session)
     }
 
     /// Detaches the transfer belonging to a specific physical press.
@@ -537,10 +723,14 @@ impl UiTree {
         let transfer = self.detach_transfer(id, false, true)?;
         if transfer.legacy {
             let key = (transfer.session.pointer(), transfer.session.key.button);
-            take_by(&mut self.input.buttons, |entry| entry.key == key);
+            let device = transfer.session.key.device;
+            take_by(&mut self.input.buttons, |entry| {
+                entry.device == device && entry.key == key
+            });
             if !matches!(key.0, PointerId::Touch(_)) {
                 self.input.buttons.push(ButtonPress {
                     key,
+                    device,
                     state: ButtonState::AwaitRelease,
                     surface: Some(transfer.root),
                 });
@@ -710,7 +900,11 @@ impl UiTree {
         drag: DragSession,
         point: [f32; 2],
     ) -> Result<(), DragSession> {
-        if self.pointer_drag(drag.pointer()).is_some() {
+        if self
+            .legacy_transfer_for(drag.key.device, drag.pointer())
+            .is_some()
+            || self.capture_for(drag.key.device, drag.pointer()).is_some()
+        {
             return Err(drag);
         }
         self.resume_transfer(root, drag, point, true)
@@ -746,13 +940,9 @@ impl UiTree {
         if !drag.is_live() || !self.is_available(root) {
             return Some(drag);
         }
-        let Ok(id) = self.begin_pointer_sequence(
-            root,
-            SeatId::PRIMARY,
-            drag.key,
-            point,
-            self.input_time_ns(),
-        ) else {
+        let Ok(id) =
+            self.begin_pointer_sequence(root, drag.seat, drag.key, point, self.input_time_ns())
+        else {
             return Some(drag);
         };
         let registered = self.input.arena.register(
@@ -831,6 +1021,7 @@ impl UiTree {
         self.set_bounds(preview, bounds);
         let pointer = drag.pointer();
         let button = drag.key.button;
+        let device = drag.key.device;
         // Attach the transfer before opening the preview layer so hover reconciliation
         // recognizes cross-tree transfers as foreign instead of revoking them.
         self.input.arena.attach_transfer(
@@ -857,26 +1048,20 @@ impl UiTree {
             return Some(transfer.session);
         }
         if legacy {
-            self.set_capture(pointer, None);
-            self.track_button(root, pointer, PointerPhase::Down(button));
+            if self
+                .capture_for(device, pointer)
+                .is_some_and(|capture| capture.surface == root && capture.spec.button == button)
+            {
+                self.set_capture_for(device, pointer, None);
+            }
+            self.track_button_for(root, device, pointer, PointerPhase::Down(button));
         }
         let position = self.drag_pointer_at(root, point, DispatchOptions::default());
         if let Some(transfer) = self.input.arena.transfer_mut(id) {
             transfer.position = Some(position);
         }
-        self.sync_drag_view();
         self.move_drag_preview(id, point);
         None
-    }
-
-    fn sync_drag_view(&mut self) {
-        let mut transfers = self.input.arena.transfers().map(|(_, transfer)| transfer);
-        let first = transfers.next();
-        self.input.drag_preview = first.map(|transfer| transfer.preview);
-        self.input.drag_pointer = first.and_then(|transfer| transfer.position);
-        self.input.drag_over = first
-            .and_then(|transfer| transfer.over)
-            .or_else(|| transfers.find_map(|transfer| transfer.over));
     }
 
     fn detach_transfer(
@@ -886,10 +1071,11 @@ impl UiTree {
         remove_preview: bool,
     ) -> Option<ActiveTransfer> {
         let transfer = self.input.arena.detach_transfer(id, cancelled)?;
-        self.sync_drag_view();
+        self.retire_edge_scroll_gesture(id);
         self.refresh_transfer_highlight(transfer.over, None);
         if cancelled && transfer.legacy {
-            self.retire_button(transfer.session.pointer(), transfer.session.key.button);
+            let key = transfer.session.key;
+            self.retire_button_for(key.device, key.pointer, key.button);
         }
         if remove_preview {
             let _ = self.remove_subtree(transfer.preview);
@@ -897,9 +1083,12 @@ impl UiTree {
         Some(transfer)
     }
 
-    pub(crate) fn cancel_drag(&mut self) -> bool {
-        self.first_transfer_id()
-            .is_some_and(|id| self.cancel_transfer(id))
+    pub(crate) fn cancel_transfers_over(&mut self, reset: &rustc_hash::FxHashSet<NodeId>) {
+        self.cancel_transfers_where(|_, transfer| {
+            transfer
+                .over
+                .is_some_and(|(target, _)| reset.contains(&target))
+        });
     }
 
     pub(super) fn cancel_transfer(&mut self, id: GestureId) -> bool {
@@ -963,31 +1152,51 @@ impl UiTree {
         target: NodeId,
         zone: DropZone,
     ) -> Option<DropReceipt> {
-        self.kind(root)?;
-        self.kind(target)?;
-        let destination = self.drop_destination(root, target, zone);
+        let destination = self.drop_destination(root, target, zone)?;
         Some(self.track_drop(destination))
     }
 
-    fn drop_destination(&self, root: NodeId, target: NodeId, zone: DropZone) -> DropDestination {
-        DropDestination {
+    fn drop_destination(
+        &mut self,
+        root: NodeId,
+        target: NodeId,
+        zone: DropZone,
+    ) -> Option<DropDestination> {
+        self.kind(root)?;
+        self.kind(target)?;
+        let stamp = self
+            .input
+            .pending_drop_targets
+            .entry(target)
+            .or_insert_with(|| DropStamp {
+                generation: next_identity(),
+                lifetime: None,
+            });
+        let target_identity = stamp.generation;
+        Some(DropDestination {
             surface: self.surface_origin(root),
             target,
-            target_identity: self.semantics_id(target),
+            target_identity,
             zone,
-        }
+        })
     }
 
     fn track_drop(&mut self, destination: DropDestination) -> DropReceipt {
-        let targets = &mut self.input.pending_drop_targets;
-        let lifetime = targets.entry(destination.target).or_default();
+        let lifetime = self
+            .input
+            .pending_drop_targets
+            .get_mut(&destination.target)
+            .expect("fresh drop destination")
+            .lifetime
+            .get_or_insert_with(Default::default);
         DropReceipt {
             destination,
             lifetime: Arc::downgrade(lifetime),
         }
     }
 
-    pub(crate) fn invalidate_drop_destination(&mut self, node: NodeId) {
+    /// Revokes deferred drops on this target, without retiring its occupant or accessibility IDs.
+    pub fn invalidate_drop_destination(&mut self, node: NodeId) {
         self.input.pending_drop_targets.remove(&node);
     }
 
@@ -1014,6 +1223,7 @@ impl UiTree {
     }
 
     fn publish_drag_completion(&mut self, completed: CompletedDrag) {
+        let source_live = completed.source.is_live_in(self);
         let target_revoked = completed
             .target_lifetime
             .is_some_and(|lifetime| lifetime.strong_count() == 0);
@@ -1024,9 +1234,9 @@ impl UiTree {
                 destination,
                 source_kind,
                 surface,
-            } if target_revoked
-                || destination.surface.tree == self.id() && !destination.is_valid_in(self)
-                || self.kind(source).is_some() && self.semantics_id(source) != completed.entity =>
+            } if !source_live
+                || target_revoked
+                || destination.surface.tree == self.id() && !destination.is_valid_in(self) =>
             {
                 UiAction::DragCancel {
                     source,
@@ -1056,8 +1266,8 @@ impl UiTree {
             source.registration == completed.registration && route_is_live(&source.owner)
         });
         self.emit_action(action);
-        if registered && self.semantics_id(source) == completed.entity {
-            self.with_input_origin(surface.root, SeatId::PRIMARY, |tree| {
+        if registered && source_live {
+            self.with_input_origin(surface.root, completed.seat, |tree| {
                 let _ = tree.trigger(source, &route, source_kind);
             });
         }
@@ -1084,21 +1294,9 @@ impl UiTree {
         }
     }
 
-    pub(super) fn set_drag_over(&mut self, over: Option<DropHit>) {
-        if let Some(id) = self.first_transfer_id() {
-            if self.input.drag_pointer.is_none()
-                && let Some(transfer) = self.input.arena.transfer_mut(id)
-            {
-                transfer.position = None;
-            }
-            self.set_transfer_over(id, over);
-        }
-    }
-
     fn set_transfer_over(&mut self, id: GestureId, over: Option<DropHit>) {
         if let Some(transfer) = self.input.arena.transfer_mut(id) {
             let old = std::mem::replace(&mut transfer.over, over);
-            self.sync_drag_view();
             self.refresh_transfer_highlight(old, over);
         }
     }
@@ -1106,20 +1304,53 @@ impl UiTree {
     fn refresh_transfer_highlight(&mut self, old: Option<DropHit>, new: Option<DropHit>) {
         let old = old.map(|hit| hit.0);
         let new = new.map(|hit| hit.0);
-        if old == new {
-            return;
-        }
         self.update_drop_highlight(old, new);
-        for node in [old, new].into_iter().flatten() {
-            if self
-                .input
-                .arena
-                .transfers()
-                .any(|(_, transfer)| transfer.over.is_some_and(|(id, _)| id == node))
-            {
-                self.set_pseudo_state(node, PseudoState::DRAG_OVER, true);
-            }
+    }
+
+    /// Clears a transfer's hover on this surface without ending the physical press.
+    pub fn leave_transfer_drag(&mut self, root: NodeId, key: PointerSequenceKey) -> bool {
+        self.input
+            .arena
+            .active_id(key)
+            .is_some_and(|id| self.leave_transfer(root, id))
+    }
+
+    fn leave_transfer(&mut self, root: NodeId, id: GestureId) -> bool {
+        let Some(transfer) = self
+            .input
+            .arena
+            .transfer_mut(id)
+            .filter(|transfer| transfer.root == root)
+        else {
+            return false;
+        };
+        transfer.position = None;
+        self.set_transfer_over(id, None);
+        self.retire_edge_scroll_gesture(id);
+        true
+    }
+
+    pub(super) fn leave_transfer_pointer(
+        &mut self,
+        root: NodeId,
+        device: InputDeviceId,
+        pointer: PointerId,
+    ) -> bool {
+        let ids: SmallVec<[_; GestureArena::MAX_SEQUENCES]> = self
+            .input
+            .arena
+            .transfers()
+            .filter(|(_, transfer)| {
+                transfer.root == root
+                    && transfer.session.pointer() == pointer
+                    && transfer.session.key.device == device
+            })
+            .map(|(id, _)| id)
+            .collect();
+        for &id in &ids {
+            self.leave_transfer(root, id);
         }
+        !ids.is_empty()
     }
 
     pub(super) fn clear_transfer_overs(&mut self, matches: impl Fn(&Self, NodeId) -> bool) {
@@ -1246,12 +1477,13 @@ impl UiTree {
         };
         let preview = config.preview.clone();
         let subtree = match preview.as_deref().map(|preview| &preview.content) {
-            Some(DragPreviewContent::Subtree(node)) => Some((*node, self.semantics_id(*node))),
+            Some(DragPreviewContent::Subtree(node)) => self.occupant_id(*node),
             _ => None,
         };
         let mut drag = DragSession {
             source,
             key: sequence.key,
+            seat: sequence.seat,
             default_effect: config.payload.effect,
             payload: config.payload.clone(),
             effect_override: None,
@@ -1261,13 +1493,13 @@ impl UiTree {
             origin: self.surface_origin(root),
             lifetime: DragLifetime {
                 registration: config.registration,
-                entity: self.semantics_id(source.node),
                 slot,
                 generation,
                 inbox: Arc::downgrade(inbox),
                 owner: config.owner.clone(),
             },
             finished: false,
+            validator: None,
         };
         drag.update_effect();
         let legacy = self.input.arena.is_legacy(id);
@@ -1308,9 +1540,15 @@ impl UiTree {
         kind: DragKindId,
         allowed: impl Fn(NodeId, DropZone, &DropTarget) -> bool,
     ) -> Option<DropHit> {
+        if self.input_route_policy(root, hit) == InputRoutePolicy::EngineOnly {
+            return None;
+        }
         let drop_hit = |id| {
             let target = self.drop_target(id)?;
-            if !target.accepts.contains(&kind) || self.eligibility(id).is_disabled() {
+            if !target.accepts.contains(&kind)
+                || self.eligibility(id).is_disabled()
+                || self.input_route_policy(root, id) == InputRoutePolicy::EngineOnly
+            {
                 return None;
             }
             let [left, top] = self.layout_point(id, point)?;
@@ -1368,6 +1606,25 @@ impl UiTree {
         }
     }
 
+    /// Re-evaluates the accepted hover target for one physical transfer.
+    pub fn reconcile_transfer_drag_over(
+        &mut self,
+        root: NodeId,
+        key: PointerSequenceKey,
+        point: [f32; 2],
+        options: DispatchOptions<'_>,
+    ) {
+        if let Some(id) = self.input.arena.active_id(key)
+            && self
+                .input
+                .arena
+                .transfer(id)
+                .is_some_and(|transfer| transfer.root == root)
+        {
+            self.reconcile_transfer_over(id, point, options);
+        }
+    }
+
     pub(super) fn reconcile_transfer_over(
         &mut self,
         id: GestureId,
@@ -1419,9 +1676,12 @@ impl UiTree {
         point: [f32; 2],
         options: DispatchOptions<'_>,
     ) -> DragPointer {
+        let hit = self.layer_hit::<false>(root, point, options.hit_filter).0;
         DragPointer {
             point,
-            hit: self.layer_hit::<false>(root, point, options.hit_filter).0,
+            hit: hit.filter(|&target| {
+                self.input_route_policy(root, target) != InputRoutePolicy::EngineOnly
+            }),
             needs_rehit: false,
             hit_filtered: options.hit_filter.is_some(),
             drop_filtered: options.drop_allowed.is_some(),
@@ -1445,21 +1705,38 @@ impl UiTree {
                 !source.is_some_and(|source| {
                     source == target
                         || (!config.allow_ui_descendant && self.is_within(target, source))
-                }) && options
-                    .drop_allowed
-                    .is_none_or(|allowed| allowed(self, source, target, &drag.payload, zone))
+                }) && self.transfer_drop_allowed(drag, target, zone)
+                    && options
+                        .drop_allowed
+                        .is_none_or(|allowed| allowed(self, source, target, &drag.payload, zone))
             },
         )
+    }
+
+    fn transfer_drop_allowed(&self, drag: &DragSession, target: NodeId, zone: DropZone) -> bool {
+        drag.validator.as_ref().is_none_or(|validator| {
+            (validator.0)(
+                self,
+                self.local_drag_source(drag),
+                target,
+                &drag.payload,
+                zone,
+            )
+        })
     }
 
     pub(super) fn route_drag(
         &mut self,
         root: NodeId,
         event: PointerInput,
-        filters: InputFilters<'_>,
+        filters: &InputFilters<'_, '_>,
     ) -> Option<InputResponse> {
-        let (id, transfer) = self.legacy_transfer(event.id)?;
-        (transfer.root == root).then(|| {
+        let (id, transfer) =
+            self.legacy_transfer_for(filters.pointer.device.unwrap_or_default(), event.id)?;
+        (transfer.root == root
+            && matches!(event.phase, PointerPhase::Move(_) | PointerPhase::Up(_))
+            && !matches!(event.phase, PointerPhase::Up(button) if button != transfer.session.key.button))
+        .then(|| {
             self.route_transfer(
                 id,
                 event.phase,
@@ -1482,24 +1759,28 @@ impl UiTree {
         point: [f32; 2],
         options: DispatchOptions<'_>,
     ) -> InputResponse {
-        if matches!(phase, PointerPhase::Up(button) if button != key.button) {
-            return InputResponse::default();
-        }
-        let Some(id) = self.input.arena.active_id(key) else {
-            return InputResponse::default();
-        };
-        if !self
-            .input
-            .arena
-            .transfer(id)
-            .is_some_and(|transfer| transfer.root == root)
+        if let Some(id) = self.input.arena.active_id(key)
+            && let Some(transfer) = self
+                .input
+                .arena
+                .transfer(id)
+                .filter(|transfer| transfer.root == root)
         {
-            return InputResponse::default();
+            let seat = transfer.session.seat;
+            let response = if matches!(phase, PointerPhase::Move(_))
+                || matches!(phase, PointerPhase::Up(button) if button == key.button)
+            {
+                self.refresh_affines();
+                self.with_input_origin(root, seat, |tree| {
+                    tree.route_transfer(id, phase, point, options)
+                })
+            } else {
+                InputResponse::default()
+            };
+            self.finish_input_dispatch(root, seat, response)
+        } else {
+            self.finish_input_dispatch(root, SeatId::PRIMARY, InputResponse::default())
         }
-        self.refresh_affines();
-        self.with_input_origin(root, SeatId::PRIMARY, |tree| {
-            tree.route_transfer(id, phase, point, options)
-        })
     }
 
     fn route_transfer(
@@ -1514,10 +1795,11 @@ impl UiTree {
         };
         if !transfer.session.is_live() {
             self.cancel_transfer(id);
-            return InputResponse::routed(None, true);
+            return InputResponse::routed(None, true).with_verdict(RoutingVerdict::CleanupOnly);
         }
         let root = transfer.root;
         let key = transfer.session.key;
+        let seat = transfer.session.seat;
         let over = match phase {
             PointerPhase::Move(_) => {
                 let _ = self.advance_gesture(id, point, self.input_time_ns());
@@ -1534,10 +1816,11 @@ impl UiTree {
                 let source = self.local_drag_source(&transfer.session);
                 let _ = self.release_gesture(id, point, self.input_time_ns(), false);
                 let Some(transfer) = self.detach_transfer(id, false, true) else {
-                    return InputResponse::default();
+                    return InputResponse::routed(None, true)
+                        .with_verdict(RoutingVerdict::CleanupOnly);
                 };
                 let destination =
-                    over.map(|(target, zone)| self.drop_destination(root, target, zone));
+                    over.and_then(|(target, zone)| self.drop_destination(root, target, zone));
                 if let Some(DropDestination {
                     target,
                     zone,
@@ -1555,21 +1838,17 @@ impl UiTree {
                         source_kind: key.pointer.source(),
                         surface,
                     });
-                    let _ = self.trigger(target, &EventKind::Drop, key.pointer.source());
-                    let _ = self.emit_cue(
-                        target,
-                        CueTrigger::Drop,
-                        key.pointer.source(),
-                        SeatId::PRIMARY,
-                        point,
-                    );
+                    let _ =
+                        self.trigger_for_seat(target, &EventKind::Drop, key.pointer.source(), seat);
+                    let _ =
+                        self.emit_cue(target, CueTrigger::Drop, key.pointer.source(), seat, point);
                 }
                 self.finish_drag(transfer.session, destination);
                 over
             }
             _ => transfer.over,
         };
-        InputResponse::routed(over.map(|over| over.0), true)
+        InputResponse::routed(over.map(|over| over.0), true).with_verdict(RoutingVerdict::Capture)
     }
 }
 
@@ -1588,7 +1867,7 @@ fn same_owner(left: &Option<Weak<()>>, right: &Option<Weak<()>>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{InputDeviceId, PhysicalSequenceId, PointerButton};
+    use crate::{InputDeviceId, PhysicalSequenceId, PointerButton, PseudoState};
 
     const TRANSFER_KIND: DragKindId = DragKindId(21);
     const HANDLES: [u64; 3] = [11, 22, 33];
@@ -1755,11 +2034,20 @@ mod tests {
     }
 
     #[test]
-    fn warmed_cross_tree_transfer_with_three_handles_does_not_allocate() {
+    fn warmed_cross_tree_transfer_does_not_allocate_for_inline_or_shared_handles() {
+        for handles in [&HANDLES[..], &[1, 2, 3, 4, 5, 6][..]] {
+            assert_transfer_allocation_budget(handles);
+        }
+    }
+
+    fn assert_transfer_allocation_budget(handles: &[u64]) {
         let (mut origin, source) = transfer_tree();
         origin.set_drag_source(
             source,
-            Some(DragPayload::with_handles(TRANSFER_KIND, HANDLES)),
+            Some(DragPayload::with_handles(
+                TRANSFER_KIND,
+                handles.iter().copied(),
+            )),
         );
         let (mut receiver, target) = transfer_tree();
         receiver.set_drop_target(target, Some(DropTarget::new(TRANSFER_KIND)));
@@ -1767,7 +2055,8 @@ mod tests {
             let key = physical_key(1, serial);
             start_transfer(&mut origin, source, key);
             let (handoff, drag) = origin.take_transfer_drag(key).unwrap();
-            assert!(!drag.payload().handles.spilled());
+            let spilled = handles.len() > 4;
+            assert_eq!(drag.payload().handles.spilled(), spilled);
             receiver
                 .resume_transfer_drag(target, handoff, drag, [15.0; 2])
                 .unwrap();
@@ -1797,11 +2086,11 @@ mod tests {
             );
             assert!(
                 matches!(receiver.drain_actions().next(), Some(UiAction::DragDrop { payload, .. })
-                if payload.handles.as_slice() == HANDLES && !payload.handles.spilled())
+                if payload.handles.as_slice() == handles && payload.handles.spilled() == spilled)
             );
             assert!(
                 matches!(origin.drain_actions().next(), Some(UiAction::DragEnd { payload, .. })
-                if payload.handles.as_slice() == HANDLES && !payload.handles.spilled())
+                if payload.handles.as_slice() == handles && payload.handles.spilled() == spilled)
             );
         };
         round(0);

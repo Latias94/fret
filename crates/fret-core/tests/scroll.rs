@@ -1,10 +1,14 @@
-use fret_core::input::{CaptureIntercept, CaptureRule, PointerPhase, ScrollPhase};
+use fret_core::input::{
+    CaptureIntercept, CaptureRule, DragKindId, DragPayload, PointerCapture, PointerPhase,
+    ScrollPhase,
+};
 use fret_core::layout::{
     LayoutPass, Length, Overflow, OverscrollBehavior, Position, ViewportMetrics,
 };
 use fret_core::{
-    ActionId, EventKind, InputEvent, Modifiers, NodeId, NodeKind, NodeStyle, PointerButton,
-    PointerFilter, PointerId, Transform2d, UiAction, UiTree,
+    ActionId, EventKind, InputDeviceId, InputEvent, Modifiers, NodeId, NodeKind, NodeStyle,
+    PhysicalSequenceId, PointerButton, PointerFilter, PointerId, ScrollSample, ScrollSourceId,
+    Transform2d, UiAction, UiTree,
 };
 use fret_core::{
     paint::{PaintCache, extract_draw_list},
@@ -228,6 +232,174 @@ fn nested_viewports(behavior: OverscrollBehavior) -> (UiTree, NodeId, NodeId, No
         .unwrap();
     layout(&mut tree);
     (tree, root, inner, row)
+}
+
+fn capture_near_edge(
+    tree: &mut UiTree,
+    root: NodeId,
+    target: NodeId,
+    pointer: PointerId,
+    point: [f32; 2],
+) {
+    let button = PointerButton::Primary;
+    let _ = tree.dispatch(
+        root,
+        PointerPhase::Down(button).at(pointer, [20.0, 20.0]),
+        Default::default(),
+    );
+    assert!(tree.capture_pointer(PointerCapture {
+        id: pointer,
+        button,
+        target,
+        pointer_lock: false,
+        cancel_on_escape: false,
+    }));
+    let _ = tree.dispatch(
+        root,
+        PointerPhase::Move([0.0; 2]).at(pointer, point),
+        Default::default(),
+    );
+}
+
+#[test]
+fn edge_scroll_cannot_take_a_live_trackpad_lease_but_can_write_the_free_axis() {
+    let mut tree = UiTree::new();
+    let root = viewport(&mut tree, 100.0, 100.0);
+    let row = tree
+        .spawn_child(root, NodeKind::Box, box_size(300.0, 300.0))
+        .unwrap();
+    layout(&mut tree);
+    capture_near_edge(&mut tree, root, row, PointerId::Mouse, [96.0; 2]);
+    let scroll = ScrollSample {
+        source: ScrollSourceId {
+            device: InputDeviceId(7),
+            pointer: PointerId::Mouse,
+            sequence: PhysicalSequenceId(2),
+        },
+        phase: ScrollPhase::Started,
+        delta: [0.0, 12.0],
+        point: [20.0; 2],
+        time_ns: 100_000_000,
+    };
+    assert!(tree.dispatch_scroll_sample(root, scroll).consumed);
+    let vertical = tree.scroll_write_lease(root, 1).unwrap();
+    assert_eq!(tree.scroll_write_lease(root, 0), None);
+
+    assert!(tree.tick_animations(0.04));
+    let horizontal = tree.scroll_write_lease(root, 0).unwrap();
+    assert!(tree.scroll_offset(root)[0] > 0.0);
+    assert_eq!(tree.scroll_offset(root)[1], 12.0);
+    assert_eq!(tree.scroll_write_lease(root, 1), Some(vertical));
+    assert!(tree.tick_animations(0.04));
+    assert_eq!(tree.scroll_write_lease(root, 0), Some(horizontal));
+    assert_eq!(tree.scroll_offset(root)[1], 12.0);
+
+    let _ = tree.dispatch(
+        root,
+        PointerPhase::Up(PointerButton::Primary).at(PointerId::Mouse, [96.0; 2]),
+        Default::default(),
+    );
+    assert_eq!(tree.scroll_write_lease(root, 0), None);
+    assert_eq!(tree.scroll_write_lease(root, 1), Some(vertical));
+}
+
+#[test]
+fn edge_scroll_routes_only_the_unused_delta_past_an_inner_viewport() {
+    for behavior in [OverscrollBehavior::Auto, OverscrollBehavior::Contain] {
+        let (mut tree, root, inner, row) = nested_viewports(behavior);
+        assert!(tree.set_scroll_offset(inner, [0.0, 25.0]));
+        capture_near_edge(&mut tree, root, row, PointerId::Mouse, [20.0, 68.0]);
+
+        assert!(tree.tick_animations(0.05));
+        assert_eq!(tree.scroll_offset(inner), [0.0, 30.0]);
+        assert!(tree.scroll_write_lease(inner, 1).is_some());
+        let expected = if behavior == OverscrollBehavior::Auto {
+            28.0
+        } else {
+            0.0
+        };
+        assert!((tree.scroll_offset(root)[1] - expected).abs() < 0.001);
+        assert_eq!(tree.scroll_write_lease(root, 1).is_some(), expected != 0.0);
+
+        let _ = tree.dispatch(
+            root,
+            InputEvent::PointerLeave {
+                id: PointerId::Mouse,
+            },
+            Default::default(),
+        );
+        assert_eq!(tree.scroll_write_lease(inner, 1), None);
+        assert_eq!(tree.scroll_write_lease(root, 1), None);
+    }
+}
+
+#[test]
+fn ending_one_edge_scroll_capture_leaves_the_other_capture_lease_live() {
+    let mut tree = UiTree::new();
+    let root = viewport(&mut tree, 100.0, 100.0);
+    let row = tree
+        .spawn_child(root, NodeKind::Box, box_size(300.0, 300.0))
+        .unwrap();
+    layout(&mut tree);
+    let ray = PointerId::Ray(7);
+    capture_near_edge(&mut tree, root, row, PointerId::Mouse, [96.0, 50.0]);
+    capture_near_edge(&mut tree, root, row, ray, [50.0, 96.0]);
+    assert!(tree.tick_animations(0.04));
+    assert!(tree.scroll_write_lease(root, 0).is_some());
+    let vertical = tree.scroll_write_lease(root, 1).unwrap();
+
+    let _ = tree.dispatch(
+        root,
+        InputEvent::PointerCancel {
+            id: PointerId::Mouse,
+        },
+        Default::default(),
+    );
+    assert_eq!(tree.scroll_write_lease(root, 0), None);
+    assert_eq!(tree.scroll_write_lease(root, 1), Some(vertical));
+    let before = tree.scroll_offset(root);
+    assert!(tree.tick_animations(0.04));
+    assert_eq!(tree.scroll_offset(root)[0], before[0]);
+    assert!(tree.scroll_offset(root)[1] > before[1]);
+    assert!(tree.release_pointer_capture(ray, row));
+    assert_eq!(tree.scroll_write_lease(root, 1), None);
+}
+
+#[test]
+fn transfer_edge_scroll_retires_its_lease_on_leave_and_cancel() {
+    let (mut tree, root, inner, row) = nested_viewports(OverscrollBehavior::Auto);
+    let pointer = PointerId::Mouse;
+    let point = [20.0, 68.0];
+    tree.set_drag_source(row, Some(DragPayload::new(DragKindId(1), 2)));
+    let _ = tree.dispatch(
+        root,
+        PointerPhase::Down(PointerButton::Primary).at(pointer, [20.0; 2]),
+        Default::default(),
+    );
+    let movement = PointerPhase::Move([0.0, 48.0]).at(pointer, point);
+    let _ = tree.dispatch(root, movement.clone(), Default::default());
+    assert!(tree.drag_session().is_some());
+    assert!(tree.tick_animations(0.01));
+    let first = tree.scroll_write_lease(inner, 1).unwrap();
+
+    let _ = tree.dispatch(
+        root,
+        InputEvent::PointerLeave { id: pointer },
+        Default::default(),
+    );
+    assert_eq!(tree.scroll_write_lease(inner, 1), None);
+    assert!(tree.drag_session().is_some());
+
+    let _ = tree.dispatch(root, movement, Default::default());
+    assert!(tree.tick_animations(0.01));
+    assert_ne!(tree.scroll_write_lease(inner, 1).unwrap(), first);
+    let _ = tree.dispatch(
+        root,
+        InputEvent::PointerCancel { id: pointer },
+        Default::default(),
+    );
+    assert_eq!(tree.scroll_write_lease(inner, 1), None);
+    assert!(tree.drag_session().is_none());
 }
 
 fn trackpad(phase: ScrollPhase, delta: f32, point: [f32; 2]) -> InputEvent {

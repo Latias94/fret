@@ -45,6 +45,75 @@ fn observer_can_reenter_frame_reporting_and_does_not_poison_the_tree() {
     assert_eq!(observer.calls.load(Ordering::Relaxed), 4);
 }
 
+#[test]
+fn invalidation_panic_happens_after_the_mutation_and_does_not_replay_the_batch() {
+    use std::{
+        panic::{AssertUnwindSafe, catch_unwind},
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    #[derive(Default)]
+    struct PanickingObserver(AtomicUsize);
+
+    impl UiObserver for PanickingObserver {
+        fn on_frame(&self, _stats: CoreFrameStats) {}
+
+        fn on_invalidation(&self, _node: NodeId, _flags: DirtyFlags, _cause: InvalidationCause) {
+            if self.0.fetch_add(1, Ordering::Relaxed) == 0 {
+                panic!("application observer failure");
+            }
+        }
+    }
+
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let first = tree
+        .spawn_child(root, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    let second = tree
+        .spawn_child(root, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    let observer = Arc::new(PanickingObserver::default());
+    tree.set_observer(Some(observer.clone()));
+    assert_eq!(tree.remove_children(root), Ok(2));
+    assert!(tree.children(root).is_empty());
+    assert!(tree.kind(first).is_none() && tree.kind(second).is_none());
+    tree.mark_dirty(root, DirtyFlags::PAINT);
+    assert_eq!(observer.0.load(Ordering::Relaxed), 0);
+
+    let list = DrawList::new();
+    assert!(catch_unwind(AssertUnwindSafe(|| tree.observe_frame(&list))).is_err());
+    tree.observe_frame(&list);
+    assert_eq!(observer.0.load(Ordering::Relaxed), 1);
+    tree.mark_dirty(root, DirtyFlags::PAINT);
+    tree.observe_frame(&list);
+    assert_eq!(observer.0.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn a_stage_boundary_delivers_invalidations_in_order_without_clearing_frame_counters() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let trace = Arc::new(Mutex::new(Trace::default()));
+    tree.set_observer(Some(Arc::new(Observer(trace.clone()))));
+    tree.mark_dirty(root, DirtyFlags::PAINT);
+    tree.node_mut(root)
+        .and_then(|mut node| {
+            node.set_semantics(Some(SemanticsNode::default().with(|node| {
+                node.label = Some("Settled".into());
+            })))
+        })
+        .unwrap();
+    assert!(trace.lock().unwrap().causes.is_empty());
+    tree.flush_diagnostics(1, fret_core::FrameStage::Publication);
+    let expected = [InvalidationCause::Mutation, InvalidationCause::Semantics];
+    assert_eq!(trace.lock().unwrap().causes, expected);
+    tree.observe_frame(&DrawList::new());
+    let trace = trace.lock().unwrap();
+    assert_eq!(trace.causes, expected);
+    assert_eq!(trace.frames[0].invalidations, expected.len());
+}
+
 use fret_core::observe::{CoreFrameStats, InvalidationCause, SnapshotMode, UiObserver};
 use fret_core::paint::{PaintCache, extract_draw_list, extract_draw_list_unobserved};
 use fret_core::semantics::{SemanticsActions, SemanticsFlags, SemanticsNode, SemanticsRole};
@@ -115,10 +184,8 @@ fn semantics_fingerprint_requires_observer_opt_in() {
 }
 
 #[test]
-fn snapshot_filters_private_nodes_and_frame_fingerprints_expose_stale_paint() {
+fn snapshot_filters_private_nodes() {
     let mut tree = UiTree::new();
-    let trace = Arc::new(Mutex::new(Trace::default()));
-    tree.set_observer(Some(Arc::new(Observer(trace.clone()))));
     let root = tree.spawn(
         NodeKind::Box,
         NodeStyle::default().with(|style| {
@@ -160,7 +227,20 @@ fn snapshot_filters_private_nodes_and_frame_fingerprints_expose_stale_paint() {
     assert!(public.nodes[1].semantics.description.is_none());
     assert!(public.nodes[1].semantics.test_id.is_none());
     assert_eq!(tree.snapshot(SnapshotMode::Inspector).nodes.len(), 3);
+}
 
+#[test]
+fn public_frame_fingerprints_expose_stale_paint() {
+    let mut tree = UiTree::new();
+    let trace = Arc::new(Mutex::new(Trace::default()));
+    tree.set_observer(Some(Arc::new(Observer(trace.clone()))));
+    let root = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|style| style.background = Color::BLACK),
+    );
+    tree.node_mut(root)
+        .and_then(|mut node| node.set_bounds(Rect::new(0.0, 0.0, 100.0, 100.0)))
+        .unwrap();
     let mut out = DrawList::new();
     let mut text = TextLayoutCache::new();
     let mut paint = PaintCache::new();
@@ -183,13 +263,125 @@ fn snapshot_filters_private_nodes_and_frame_fingerprints_expose_stale_paint() {
     };
     assert_eq!(
         (initial.spawned, initial.live_nodes, initial.draw_commands),
-        (3, 3, 1)
+        (1, 1, 1)
     );
     assert_eq!(stale.draw_list_fingerprint, initial.draw_list_fingerprint);
     assert_ne!(stale.semantics_fingerprint, initial.semantics_fingerprint);
     assert_eq!(stale.semantics_fingerprint, current.semantics_fingerprint);
     assert_ne!(current.draw_list_fingerprint, stale.draw_list_fingerprint);
     assert!(trace.causes.contains(&InvalidationCause::Semantics));
+}
+
+#[test]
+fn reported_frames_do_not_expose_masked_text_placeholder_caret_or_selection() {
+    use fret_core::{
+        FocusMode,
+        layout::{LayoutPass, Length, ViewportMetrics},
+        text::TextEditConfig,
+    };
+
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let private = tree
+        .spawn_child(root, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    tree.node_mut(private)
+        .unwrap()
+        .set_semantics(Some(SemanticsNode::default().with(|node| {
+            node.flags = SemanticsFlags::SECRET;
+        })))
+        .unwrap();
+    let field = tree
+        .spawn_child(
+            private,
+            NodeKind::Text("".into()),
+            NodeStyle::default().with(|style| {
+                style.focus_mode = FocusMode::All;
+                style.background = Color::BLACK;
+                style.width = Length::Px(120.0);
+                style.height = Length::Px(42.0);
+            }),
+        )
+        .unwrap();
+    tree.set_text_input(field, Some(TextEditConfig::default()));
+    assert!(tree.set_text_placeholder(field, Some("Hint".into())));
+    assert!(tree.set_focus_in(root, field));
+    let public = tree
+        .spawn_child(root, NodeKind::Text("Public".into()), NodeStyle::default())
+        .unwrap();
+    let trace = Arc::new(Mutex::new(Trace::default()));
+    tree.set_observer(Some(Arc::new(Observer(trace.clone()))));
+    let mut text = TextLayoutCache::new();
+    assert!(text.register_font_bytes(ttf_noto_sans::REGULAR) > 0);
+    let mut paint = PaintCache::new();
+    let mut list = DrawList::new();
+    let mut local_fingerprints = Vec::new();
+    let mut sample = |tree: &mut UiTree| {
+        tree.layout(
+            LayoutPass::new(ViewportMetrics::new([300.0, 150.0])).with_text(&mut text, 1.0),
+        );
+        extract_draw_list(tree, root, &mut text, &mut paint, 1.0, &mut list);
+        let live = list.fingerprint();
+        tree.observe_frame(&list);
+        let trace = trace.lock().unwrap();
+        let [fresh, reused] = trace.frames[trace.frames.len() - 2..] else {
+            unreachable!()
+        };
+        assert_eq!(
+            (
+                fresh.draw_commands,
+                fresh.glyphs,
+                fresh.draw_list_fingerprint,
+                fresh.semantics_fingerprint
+            ),
+            (
+                reused.draw_commands,
+                reused.glyphs,
+                reused.draw_list_fingerprint,
+                reused.semantics_fingerprint
+            ),
+        );
+        (fresh, live)
+    };
+    let _ = sample(&mut tree);
+    let mut baseline = None;
+    for secret in ["", "", "x", "é", "a long secret that scrolls", "e\u{301}👩‍🚀"] {
+        tree.set_text_authoritative(field, secret).unwrap();
+        assert!(tree.set_text_selection_utf16(field, [0, secret.encode_utf16().count()]));
+        let (stats, live) = sample(&mut tree);
+        assert_eq!(&stats, baseline.get_or_insert(stats));
+        local_fingerprints.push(live);
+    }
+    assert!(local_fingerprints.windows(2).any(|pair| pair[0] != pair[1]));
+
+    tree.set_text_authoritative(public, "Different public text")
+        .unwrap();
+    let (stats, _) = sample(&mut tree);
+    let semantics = baseline.unwrap().semantics_fingerprint;
+    assert_eq!(
+        (
+            stats.draw_commands,
+            stats.glyphs,
+            stats.draw_list_fingerprint
+        ),
+        (0, 0, 0),
+    );
+    assert_ne!(stats.semantics_fingerprint, semantics);
+
+    assert!(tree.remove_subtree(private));
+    tree.set_observer(None);
+    tree.set_observer(Some(Arc::new(Observer(trace.clone()))));
+    tree.observe_frame(&list);
+    let frames = &trace.lock().unwrap().frames;
+    let stale = frames.last().unwrap();
+    assert_eq!(
+        (
+            stale.draw_commands,
+            stale.glyphs,
+            stale.draw_list_fingerprint
+        ),
+        (0, 0, 0),
+    );
 }
 
 #[test]

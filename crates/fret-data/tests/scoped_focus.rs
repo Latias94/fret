@@ -260,7 +260,7 @@ fn explicit_seat_focus_reaches_timeline_markers_without_an_intermediate_animatio
 }
 
 #[test]
-fn authored_tooltips_detach_after_anchor_recycling_unless_explicitly_pinned() {
+fn tooltips_survive_semantic_rotation_but_close_when_their_anchor_is_recycled() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let mounted = mount(
@@ -296,6 +296,11 @@ fn authored_tooltips_detach_after_anchor_recycling_unless_explicitly_pinned() {
 
     tree.rotate_semantic_ids(anchor);
 
-    assert!(!tree.layers().contains(hint));
+    assert!(tree.layers().contains(hint));
     assert!(tree.layers().contains(pinned));
+
+    tree.retire_occupant(anchor).unwrap();
+
+    assert!(!tree.layers().contains(hint));
+    assert!(!tree.layers().contains(pinned));
 }

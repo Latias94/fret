@@ -5,7 +5,7 @@ use std::iter::successors;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
-use super::{Layer, LayerKind, NavTrap, PlacementTarget};
+use super::{DismissReason, Layer, LayerKind, NavTrap, PlacementTarget};
 use crate::{
     CommandContext, NodeId, OccupantEpoch, OccupantId, PseudoState, TreeError, TreeId, UiTree,
     tree::next_identity,
@@ -42,9 +42,9 @@ pub struct ScopePolicy {
     pub dir_nav: NavTrap,
     /// Contains pointer routing within the boundary.
     pub pointer: bool,
-    /// Contains wheel routing within the boundary.
+    /// Keeps UI-routed wheel input picked by this boundary from passing to the engine.
     pub wheel: bool,
-    /// Participates in routed dismissal.
+    /// Allows this boundary to initiate at least one routed dismissal reason.
     pub dismiss: bool,
     /// Contains shortcut routing within the boundary.
     pub shortcut: bool,
@@ -52,15 +52,17 @@ pub struct ScopePolicy {
 }
 
 /// The single owner or outcome chosen for a routed input event.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RoutingVerdict {
     Ime,
     Capture,
     ChordPrefix,
     Command,
     ControlDefault,
+    #[default]
     PassToEngine,
     CleanupOnly,
+    ConsumedByUi,
 }
 
 /// Host-issued credential for one native popup presentation. Validate each hop along
@@ -660,12 +662,15 @@ impl UiTree {
                 NavTrap::empty()
             },
             pointer: traps_tab,
-            wheel: traps_tab,
-            dismiss: interactive
-                && (layer.dismiss_on_escape
-                    || layer.dismiss_on_backdrop
-                    || layer.dismiss_on_blur
-                    || layer.dismiss_on_wheel),
+            wheel: layer.occlude || layer.kind == LayerKind::Modal,
+            dismiss: [
+                DismissReason::Backdrop,
+                DismissReason::Escape,
+                DismissReason::Blur,
+                DismissReason::Wheel,
+            ]
+            .into_iter()
+            .any(|reason| layer.allows_dismiss(reason)),
             shortcut: interactive && (layer.block_shortcuts || layer.kind == LayerKind::Modal),
             ..ScopePolicy::default()
         }
@@ -830,8 +835,9 @@ impl UiTree {
             .or(global)
     }
 
-    pub(super) fn layer_scope_policy(&self, root: NodeId) -> Option<ScopePolicy> {
-        Some(self.scope_tree.presentation(root)?.policy)
+    pub(crate) fn layer_scope_policy(&self, root: NodeId) -> Option<ScopePolicy> {
+        let scope = self.scope_tree.presentation(root)?;
+        scope.active.then_some(scope.policy)
     }
 
     pub(crate) fn active_modal(&self, surface: NodeId) -> Option<Layer> {

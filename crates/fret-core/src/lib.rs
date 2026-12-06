@@ -30,27 +30,31 @@ pub use behaviors::{
 pub use eligibility::NodeEligibility;
 pub use fret_render::SurfaceMapping;
 pub use input::{
-    ActionId, ActionInterner, ActiveInputDevice, ArenaCandidateId, AuthoredEvent, CandidateState,
-    CaptureIntercept, CaptureRule, ChangeReason, ChangeSource, ClipboardIntent, ClipboardRequest,
-    CommandAvailability, CommandContext, CommandDescriptor, CommandRegistry, CommandRoute,
-    CommitPolicy, ContextDomain, ContextFallback, ContextKey, ContextLookup, ContextOrigin,
-    ContextSlotValue, ContextTag, CueId, CueTrigger, CursorIcon, CursorResolver, DispatchOptions,
-    DragAxis, DragEffect, DragPreview, DragPreviewContent, DropDestination, EditMode, EditPhase,
-    EventKind, FallbackLayerId, FocusOnPointer, GamepadAxis, GestureAdmissionError, GestureArena,
-    GestureDelivery, GestureEvent, GestureEvents, GestureId, GestureRegistration, GestureSlop,
-    GestureSpec, HapticKind, HitFilter, InputDeviceId, InputEvent, InputOrigin, InputResponse,
-    InputSample, KeyBinding, KeyChord, KeyCode, KeyRoutePolicy, KeyStroke, Keymap, LockOwner,
-    Modifiers, NavDirection, OwnerStamp, PendingKeyChord, PhysicalKey, PhysicalSequenceId,
-    PointerButton, PointerId, PointerSequenceKey, Ray3, RoutingEvent, RoutingOutcome,
-    RoutingReason, RoutingTrace, RoutingTraceEntry, RoutingTraceSubscription, ScrollCandidate,
-    ScrollDecision, ScrollPhase, ScrollSample, ScrollSessionState, ScrollSourceId,
-    ScrollWriteLease, SeatId, SequencePhase, ShortcutPlatform, ShortcutStroke, SkippedHit,
-    SurfaceOrigin, TransactionId, TransferDragHandoff, UiAction, UiCue, UndoPolicy, ValueEdit,
+    ActionId, ActionInterner, ActiveInputDevice, ActiveTransferDrag, ArenaCandidateId,
+    AuthoredEvent, CandidateState, CaptureIntercept, CaptureRule, ChangeReason, ChangeSource,
+    ClipboardIntent, ClipboardRequest, CommandAvailability, CommandContext, CommandDescriptor,
+    CommandRegistry, CommandRoute, CommitPolicy, ContextDomain, ContextFallback, ContextKey,
+    ContextLookup, ContextOrigin, ContextSlotValue, ContextTag, CueId, CueTrigger, CursorIcon,
+    CursorResolver, DispatchOptions, DragAxis, DragEffect, DragHandles, DragPreview,
+    DragPreviewContent, DropDestination, EditMode, EditPhase, EventKind, FallbackLayerId,
+    FocusOnPointer, GamepadAxis, GestureAdmissionError, GestureArena, GestureCollection,
+    GestureCollector, GestureDelivery, GestureEvent, GestureEvents, GestureId, GestureRegistration,
+    GestureSlop, GestureSpec, HapticKind, HitFilter, InputDeviceId, InputEvent, InputOrigin,
+    InputResponse, InputRoutingVerdict, InputSample, KeyBinding, KeyChord, KeyCode, KeyRoutePolicy,
+    KeyStroke, Keymap, LockOwner, Modifiers, NavDirection, OwnerStamp, PendingKeyChord,
+    PhysicalKey, PhysicalSequenceId, PointerButton, PointerDispatchOptions, PointerId,
+    PointerSequenceKey, Ray3, RoutingEvent, RoutingOutcome, RoutingReason, RoutingTrace,
+    RoutingTraceEntry, RoutingTraceSubscription, ScrollCandidate, ScrollDecision, ScrollPhase,
+    ScrollSample, ScrollSessionState, ScrollSourceId, ScrollWriteLease, SeatId, SequencePhase,
+    ShortcutPlatform, ShortcutStroke, SkippedHit, SurfaceOrigin, TransactionId,
+    TransferDragHandoff, TransferDropValidator, UiAction, UiCue, UndoPolicy, ValueEdit,
     WorldPointerRouter, WorldPointerTarget, WorldUiFace, WorldUiHit, WorldUiPanel, WorldUiQuad,
     WriteBinding,
 };
 pub use removals::{RemovalCursor, RemovalLagged};
-pub use resource::{MaterialPaintLease, ResourceStatus, TextureResolution, TextureResource};
+pub use resource::{
+    AtlasRegion, MaterialPaintLease, ResourceStatus, TextureResolution, TextureResource,
+};
 pub use state::{
     AttrChannel, FrameClockSample, FrameDiagnosticRecord, FrameDiagnosticSink, FrameStage,
     OccupantEpoch, OccupantId, SurfaceWakeDemand, WakeDemand,

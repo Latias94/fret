@@ -24,7 +24,7 @@ use crate::text::{
 };
 use crate::tree::{DirtyFlags, NodeId, NodeKind, UiTree, accessors, records, style::StyleColumns};
 use crate::{
-    SurfaceMapping,
+    OccupantId, SurfaceMapping,
     behaviors::{LayerStack, PlacementConstraints, PlacementSide},
 };
 #[cfg(any(test, feature = "test-support"))]
@@ -841,7 +841,7 @@ pub(crate) struct LayoutState {
     sticky_nodes: SparseSecondaryMap<NodeId, [f32; 2]>,
     resize_observers: SparseSecondaryMap<NodeId, Option<Rect>>,
     resized_nodes: Vec<(NodeId, Rect)>,
-    pending_layer_reveals: FxHashMap<NodeId, (u64, NodeId, u64)>,
+    pending_layer_reveals: FxHashMap<NodeId, (u64, OccupantId)>,
     applying_feedback: bool,
     feedback_revision: u64,
     settled_revision: u64,
@@ -1649,24 +1649,24 @@ impl UiTree {
     pub fn reveal_after_layout(&mut self, layer: NodeId, row: NodeId) {
         if self.is_within(row, layer)
             && let Some(generation) = self.layer_open_generation(layer)
+            && let Some(occupant) = self.occupant_id(row)
         {
-            let identity = self.semantics_id(row);
             self.layout
                 .pending_layer_reveals
-                .insert(layer, (generation, row, identity));
+                .insert(layer, (generation, occupant));
         }
     }
 
     fn settle_layer_reveals(&mut self, scope: &LayoutScope) {
         let mut ready = smallvec::SmallVec::<[_; 4]>::new();
         let mut pending = std::mem::take(&mut self.layout.pending_layer_reveals);
-        pending.retain(|&layer, &mut (generation, row, identity)| {
+        pending.retain(|&layer, &mut (generation, row)| {
             if self.layer_open_generation(layer) != Some(generation)
-                || self.semantics_id(row) != identity
+                || !row.is_live_in(self)
                 || self
                     .pseudo_state(layer)
                     .contains(crate::PseudoState::EXITING)
-                || !self.is_within(row, layer)
+                || !self.is_within(row.node, layer)
             {
                 return false;
             }
@@ -1674,7 +1674,7 @@ impl UiTree {
                 return true;
             }
             if let Some(surface) = self.layer_surface(layer) {
-                ready.push((surface, row));
+                ready.push((surface, row.node));
             }
             false
         });
