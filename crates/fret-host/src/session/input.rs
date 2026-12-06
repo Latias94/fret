@@ -2,10 +2,14 @@ use std::collections::HashMap;
 use std::iter::successors;
 use std::time::{Duration, Instant};
 
-use fret_core::input::{PointerPhase as Mouse, ScrollPhase};
+use fret_core::input::{
+    InputDeviceId, PhysicalSequenceId, PointerPhase as Mouse, ScrollPhase, ScrollSample,
+    ScrollSessionState, ScrollSourceId,
+};
 use fret_core::layout::LayoutPass;
 use fret_core::{
-    ClipboardIntent, CursorIcon, InputEvent, InputOrigin, InputResponse, PointerButton, PointerId,
+    ClipboardIntent, CursorIcon, InputEvent, InputOrigin, InputResponse, Modifiers, PointerButton,
+    PointerId,
 };
 use fret_data::frame::SurfaceFrameInput;
 use winit::dpi::PhysicalPosition;
@@ -16,7 +20,7 @@ use winit::window::CursorIcon as WinitCursor;
 #[cfg(test)]
 use super::SurfaceCoordinates;
 use super::{HostApp, HostError, HostedSurface};
-use crate::{SurfaceId, accessors};
+use crate::{HostWindowId, SurfaceId, accessors};
 
 accessors! {
     pub(super) fn cursor_icon(icon: CursorIcon) -> Option<WinitCursor> = Some(match icon {
@@ -66,7 +70,126 @@ pub(super) fn native_ime_process_key(key: &Key) -> bool {
     matches!(key, Key::Named(NamedKey::Process))
 }
 
-const MOMENTUM_HANDOFF_WINDOW: Duration = Duration::from_millis(120);
+pub(super) const MOMENTUM_HANDOFF_WINDOW: Duration = Duration::from_millis(120);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct PhysicalPress {
+    pub(super) device: InputDeviceId,
+    pub(super) pointer: PointerId,
+    pub(super) sequence: PhysicalSequenceId,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct NativePress {
+    pub(super) id: PhysicalPress,
+    pub(super) window: HostWindowId,
+}
+
+#[derive(Default)]
+pub(in crate::session) struct NativeInput {
+    devices: HashMap<DeviceId, InputDeviceId>,
+    presses: HashMap<(InputDeviceId, PointerId, PointerButton), NativePress>,
+    releases: Vec<NativePress>,
+    serial: u64,
+    epoch: Option<Instant>,
+}
+
+impl NativeInput {
+    pub(super) fn device(&mut self, device: DeviceId) -> InputDeviceId {
+        let index = self.devices.len() as u64 + 1;
+        *self.devices.entry(device).or_insert(InputDeviceId(index))
+    }
+
+    pub(super) fn sequence(&mut self) -> PhysicalSequenceId {
+        self.serial += 1;
+        PhysicalSequenceId(self.serial)
+    }
+
+    pub(super) fn time_ns(&mut self, now: Instant) -> u64 {
+        let epoch = *self.epoch.get_or_insert(now);
+        u64::try_from(now.saturating_duration_since(epoch).as_nanos()).unwrap_or(u64::MAX)
+    }
+
+    pub(super) fn instant_at(&self, time_ns: u64) -> Option<Instant> {
+        self.epoch?.checked_add(Duration::from_nanos(time_ns))
+    }
+
+    pub(super) fn begin_press(
+        &mut self,
+        device: InputDeviceId,
+        pointer: PointerId,
+        button: PointerButton,
+        window: HostWindowId,
+    ) -> NativePress {
+        let id = PhysicalPress {
+            device,
+            pointer,
+            sequence: self.sequence(),
+        };
+        let press = NativePress { id, window };
+        self.presses.insert((device, pointer, button), press);
+        press
+    }
+
+    pub(super) fn primary_press(&self, device: InputDeviceId) -> Option<NativePress> {
+        self.presses
+            .get(&(device, PointerId::Mouse, PointerButton::Primary))
+            .copied()
+    }
+
+    pub(super) fn another_mouse_press(&self, device: InputDeviceId, window: HostWindowId) -> bool {
+        self.presses.values().any(|press| {
+            press.id.device != device
+                && press.id.pointer == PointerId::Mouse
+                && press.window == window
+        })
+    }
+
+    pub(super) fn end_press(
+        &mut self,
+        device: InputDeviceId,
+        pointer: PointerId,
+        button: PointerButton,
+    ) -> Option<NativePress> {
+        self.presses.remove(&(device, pointer, button))
+    }
+
+    pub(super) fn note_primary_release(&mut self, device: InputDeviceId) {
+        if let Some(press) = self.primary_press(device)
+            && !self.releases.iter().any(|pending| pending.id == press.id)
+        {
+            self.releases.push(press);
+        }
+    }
+
+    pub(super) fn take_releases(&mut self) -> Vec<NativePress> {
+        std::mem::take(&mut self.releases)
+    }
+
+    /// A native window release or a subsequent press can supersede a raw release.
+    pub(super) fn reconcile_release(&mut self, released: NativePress) -> Option<NativePress> {
+        let press = released.id;
+        let key = (press.device, press.pointer, PointerButton::Primary);
+        if self.presses.get(&key)?.id != press {
+            return None;
+        }
+        self.presses.remove(&key)
+    }
+
+    pub(super) fn forget_window(&mut self, window: HostWindowId) {
+        self.presses.retain(|_, press| press.window != window);
+        self.releases.retain(|press| press.window != window);
+    }
+
+    pub(super) fn forget_uncaptured_presses(
+        &mut self,
+        window: HostWindowId,
+        retained: impl Fn(PhysicalPress) -> bool,
+    ) {
+        self.presses
+            .retain(|_, press| press.window != window || retained(press.id));
+    }
+}
 
 #[cfg(test)]
 #[test]
@@ -154,7 +277,7 @@ enum TrackpadState {
     Ended(EndedWheel),
     AwaitingDirection(EndedWheel),
     Momentum,
-    SwallowingRetired,
+    RetiredTail(Instant),
     Restart,
 }
 
@@ -166,14 +289,211 @@ pub(super) struct TrackpadOutcome {
 
 #[derive(Debug, Default)]
 pub(super) struct TrackpadHandoff {
+    streams: HashMap<(InputDeviceId, PointerId), TrackpadStream>,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct TrackpadStream {
     state: TrackpadState,
-    device: Option<DeviceId>,
+    sequence: Option<PhysicalSequenceId>,
     interrupted: bool,
     cursor_displaced: bool,
     pane_handoff_target: Option<crate::SurfaceId>,
 }
 
 impl TrackpadHandoff {
+    pub(super) fn retire(&mut self, now: Instant) {
+        self.streams.retain(|_, stream| {
+            if stream.sequence.is_none() {
+                return false;
+            }
+            stream.retire(now);
+            true
+        });
+    }
+
+    pub(super) fn retire_source(&mut self, source: ScrollSourceId, now: Instant) {
+        if let Some(stream) = self.streams.get_mut(&(source.device, source.pointer))
+            && stream.sequence == Some(source.sequence)
+        {
+            stream.retire(now);
+        }
+    }
+
+    pub(super) fn block_sample(
+        &mut self,
+        input: &mut NativeInput,
+        key: (InputDeviceId, PointerId),
+        phase: TouchPhase,
+        now: Instant,
+    ) {
+        if matches!(phase, TouchPhase::Ended | TouchPhase::Cancelled) {
+            self.streams.remove(&key);
+            return;
+        }
+        let stream = self.streams.entry(key).or_default();
+        if phase == TouchPhase::Started || stream.sequence.is_none() {
+            stream.sequence = Some(input.sequence());
+        }
+        stream.state = TrackpadState::RetiredTail(now);
+    }
+
+    pub(super) fn interrupt(&mut self) {
+        for stream in self.streams.values_mut() {
+            stream.interrupt();
+        }
+    }
+
+    pub(super) fn cursor_moved(
+        &mut self,
+        device: InputDeviceId,
+        position: PhysicalPosition<f64>,
+        mapping: fret_render::SurfaceMapping,
+    ) {
+        if let Some(stream) = self.streams.get_mut(&(device, PointerId::Mouse)) {
+            stream.cursor_moved(position, mapping);
+        }
+    }
+
+    pub(super) fn pane_switched(&mut self, previous: SurfaceId, target: SurfaceId) {
+        for stream in self.streams.values_mut() {
+            stream.pane_switched(previous, target);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn sample(
+        &mut self,
+        input: &mut NativeInput,
+        (device, pointer): (InputDeviceId, PointerId),
+        phase: Mouse,
+        point: [f32; 2],
+        surface: Option<SurfaceId>,
+        now: Instant,
+        infer_momentum: bool,
+        retired_overlay: impl Fn(Option<SurfaceId>) -> bool,
+    ) -> Option<NativeScroll> {
+        let key = (device, pointer);
+        let (sequence, phase, delta, modifiers, state) = match phase {
+            Mouse::Wheel(delta, modifiers) => {
+                (input.sequence(), ScrollPhase::Moved, delta, modifiers, None)
+            }
+            Mouse::TrackpadScroll(delta, modifiers, phase) => {
+                let stream = self.streams.entry(key).or_default();
+                let phase = if infer_momentum
+                    || matches!(stream.state, TrackpadState::RetiredTail(_))
+                {
+                    let outcome = stream.phase(phase, delta, point, surface, now, retired_overlay);
+                    if outcome.swallow {
+                        if stream.sequence.is_none() {
+                            self.streams.remove(&key);
+                        }
+                        return None;
+                    }
+                    outcome.phase
+                } else {
+                    phase
+                };
+                let sequence = match (phase, stream.sequence) {
+                    (ScrollPhase::Started, _) | (ScrollPhase::Moved, None) => input.sequence(),
+                    (_, Some(sequence)) => sequence,
+                    _ => return None,
+                };
+                let phase = if phase == ScrollPhase::Moved && stream.sequence.is_none() {
+                    ScrollPhase::Started
+                } else {
+                    phase
+                };
+                let state = match stream.state {
+                    TrackpadState::Ended(_) | TrackpadState::AwaitingDirection(_) => {
+                        ScrollSessionState::AwaitMomentum
+                    }
+                    TrackpadState::Momentum => ScrollSessionState::NativeMomentum,
+                    _ => ScrollSessionState::Direct,
+                };
+                if matches!(phase, ScrollPhase::Started | ScrollPhase::Moved)
+                    || state == ScrollSessionState::AwaitMomentum
+                {
+                    stream.sequence = Some(sequence);
+                } else {
+                    self.streams.remove(&key);
+                }
+                (sequence, phase, delta, modifiers, Some(state))
+            }
+            _ => return None,
+        };
+        Some(NativeScroll {
+            sample: ScrollSample {
+                source: ScrollSourceId {
+                    device,
+                    pointer,
+                    sequence,
+                },
+                phase,
+                delta,
+                point,
+                time_ns: input.time_ns(now),
+            },
+            modifiers,
+            state,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct NativeScroll {
+    pub(super) sample: ScrollSample,
+    pub(super) modifiers: Modifiers,
+    /// `None` denotes a discrete wheel tick.
+    pub(super) state: Option<ScrollSessionState>,
+}
+
+impl NativeScroll {
+    pub(super) fn event(self) -> InputEvent {
+        let ScrollSample {
+            source,
+            phase,
+            delta,
+            point,
+            ..
+        } = self.sample;
+        match self.state {
+            None => Mouse::Wheel(delta, self.modifiers),
+            Some(_) => Mouse::TrackpadScroll(delta, self.modifiers, phase),
+        }
+        .at(source.pointer, point)
+    }
+
+    pub(super) fn routed(mut self, event: &InputEvent) -> Self {
+        match *event {
+            InputEvent::Wheel { point, delta, .. } => {
+                self.sample.point = point;
+                self.sample.delta = delta;
+            }
+            InputEvent::TrackpadScroll {
+                point,
+                delta,
+                phase,
+                ..
+            } => {
+                self.sample.point = point;
+                self.sample.delta = delta;
+                self.sample.phase = phase;
+            }
+            _ => {}
+        }
+        self
+    }
+}
+
+impl TrackpadStream {
+    fn retire(&mut self, now: Instant) {
+        if !matches!(self.state, TrackpadState::RetiredTail(_)) {
+            self.state = TrackpadState::RetiredTail(now);
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn reset(&mut self) {
         self.state = match self.state {
             TrackpadState::Ended(_)
@@ -223,10 +543,8 @@ impl TrackpadHandoff {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn phase(
         &mut self,
-        device: DeviceId,
         phase: ScrollPhase,
         delta: [f32; 2],
         point: [f32; 2],
@@ -235,32 +553,21 @@ impl TrackpadHandoff {
         retired_overlay: impl Fn(Option<crate::SurfaceId>) -> bool,
     ) -> TrackpadOutcome {
         use TrackpadState::*;
-        if self
-            .device
-            .replace(device)
-            .is_some_and(|last| last != device)
-        {
-            self.state = Restart;
-            self.interrupted = false;
-            self.cursor_displaced = false;
-            self.pane_handoff_target = None;
-        }
         let direction = WheelDirection::from_delta(delta);
         match (phase, self.state) {
-            (ScrollPhase::Moved, SwallowingRetired) => TrackpadOutcome {
-                phase,
-                swallow: true,
-            },
-            (ScrollPhase::Ended, SwallowingRetired) => {
-                self.state = Restart;
-                self.interrupted = false;
+            (ScrollPhase::Moved, RetiredTail(last)) => {
+                if now.saturating_duration_since(last) >= MOMENTUM_HANDOFF_WINDOW {
+                    return self.begin_fingers(direction);
+                }
+                self.state = RetiredTail(now);
                 TrackpadOutcome {
                     phase,
                     swallow: true,
                 }
             }
-            (ScrollPhase::Cancelled, SwallowingRetired) => {
-                self.state = Idle;
+            (ScrollPhase::Ended | ScrollPhase::Cancelled, RetiredTail(_)) => {
+                self.state = Restart;
+                self.sequence = None;
                 self.interrupted = false;
                 TrackpadOutcome {
                     phase,
@@ -287,7 +594,7 @@ impl TrackpadHandoff {
                 self.state = if direction.is_none() {
                     AwaitingDirection(ended)
                 } else if cross_surface {
-                    SwallowingRetired
+                    RetiredTail(now)
                 } else {
                     Momentum
                 };
@@ -359,12 +666,12 @@ pub(super) struct WheelOverlay {
 
 #[cfg(any(target_os = "windows", test))]
 #[derive(Debug, Default)]
-pub(super) struct FractionalWheelTail(Option<(DeviceId, EndedWheel, WheelOverlay)>);
+pub(super) struct FractionalWheelTail(HashMap<DeviceId, (EndedWheel, WheelOverlay)>);
 
 #[cfg(any(target_os = "windows", test))]
 impl FractionalWheelTail {
-    pub(super) fn clear(&mut self) {
-        self.0 = None;
+    pub(super) fn clear(&mut self, device: DeviceId) {
+        self.0.remove(&device);
     }
 
     pub(super) fn swallow(
@@ -375,16 +682,17 @@ impl FractionalWheelTail {
         now: Instant,
         overlay_live: impl FnOnce(WheelOverlay) -> bool,
     ) -> bool {
-        let compatible = self.0.is_some_and(|(owner, last, _)| {
-            owner == device
-                && now.saturating_duration_since(last.at) < MOMENTUM_HANDOFF_WINDOW
+        let compatible = self.0.get(&device).is_some_and(|(last, _)| {
+            now.saturating_duration_since(last.at) < MOMENTUM_HANDOFF_WINDOW
                 && last.near(point)
                 && WheelDirection::from_delta(delta) == Some(last.direction)
         });
         if !compatible {
-            self.clear();
+            self.clear(device);
         }
-        self.0.is_some_and(|(_, _, overlay)| !overlay_live(overlay))
+        self.0
+            .get(&device)
+            .is_some_and(|&(_, overlay)| !overlay_live(overlay))
     }
 
     pub(super) fn record(
@@ -395,11 +703,10 @@ impl FractionalWheelTail {
         now: Instant,
         overlay: Option<WheelOverlay>,
     ) {
-        self.0 = overlay
-            .zip(WheelDirection::from_delta(delta))
-            .map(|(overlay, direction)| {
+        if let Some((overlay, direction)) = overlay.zip(WheelDirection::from_delta(delta)) {
+            self.0.insert(
+                device,
                 (
-                    device,
                     EndedWheel {
                         at: now,
                         point,
@@ -407,8 +714,11 @@ impl FractionalWheelTail {
                         surface: Some(overlay.surface),
                     },
                     overlay,
-                )
-            });
+                ),
+            );
+        } else {
+            self.clear(device);
+        }
     }
 }
 
@@ -1136,8 +1446,10 @@ fn wheel_input_synchronizes_virtual_rows_before_the_next_hit_test() {
         ui.tree.scroll_limit(viewport)
     );
     let motion = Mouse::Move([0.0, 1.0]).at(PointerId::Mouse, [10.0, 10.0]);
+    let frame = ui.controls.frame_counter();
     ui.prepare_input_layout(SurfaceId::ROOT, &motion, input, &mut text, &mut app)
         .unwrap();
+    assert_eq!(ui.controls.frame_counter(), frame);
     let view = ui.controls.tree_view(id).unwrap();
     assert_eq!(view.row_node("row-0"), None);
     let last = view.row_node("row-99").unwrap();

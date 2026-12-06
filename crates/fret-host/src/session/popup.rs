@@ -1,9 +1,9 @@
 use std::iter::successors;
 
-use fret_core::behaviors::{Layer, LayerKind, Placement, compute_placement};
+use fret_core::behaviors::{Layer, LayerKind, Placement, PopupHopCredential, compute_placement};
 use fret_core::layout::RootSizing;
 use fret_core::semantics::SemanticsFlags;
-use fret_core::{NodeId, PseudoState, TreeId};
+use fret_core::{NodeId, OccupantId, PseudoState, TreeId};
 use fret_data::frame::SurfaceFrameInput;
 use fret_render::{Rect, UiSurface};
 use winit::dpi::{PhysicalPosition, PhysicalSize};
@@ -101,14 +101,113 @@ struct Target {
 pub(super) struct PopupWindow {
     request: NativePopup,
     owner_surface: SurfaceId,
+    credential: PopupHopCredential,
     target: Target,
     frame: Frame,
     pub(super) dpi_resize_pending: bool,
 }
 
 impl PopupWindow {
-    pub(super) fn ownership(&self) -> (HostWindowId, SurfaceId) {
-        (self.request.owner, self.owner_surface)
+    pub(super) fn mark_presented(&mut self, id: HostWindowId, ui: &HostedSurface) {
+        self.credential.presented = matches_popup_surface(self.credential, id, ui);
+    }
+}
+
+fn matches_popup_surface(edge: PopupHopCredential, id: HostWindowId, ui: &HostedSurface) -> bool {
+    edge.opening_generation == id.0
+        && edge.tree == ui.tree.id()
+        && edge.surface_root == ui.root
+        && ui.tree.is_available(ui.root)
+}
+
+fn live_opener_bounds(ui: &HostedSurface, opener: OccupantId) -> Option<Rect> {
+    opener.is_live_in(&ui.tree).then_some(())?;
+    anchor_bounds(ui, opener.node)
+}
+
+pub(super) fn authorizes_popup_hop(
+    edge: PopupHopCredential,
+    id: HostWindowId,
+    child: &HostedSurface,
+    parent: &HostedSurface,
+) -> bool {
+    if !edge.presented
+        || !matches_popup_surface(edge, id, child)
+        || live_opener_bounds(parent, edge.logical_opener).is_none()
+    {
+        return false;
+    }
+    modal_branch_allows(parent, edge.logical_opener.node)
+}
+
+pub(super) fn modal_branch_allows(parent: &HostedSurface, opener: NodeId) -> bool {
+    let tree = &parent.tree;
+    if !tree.is_available(opener) {
+        return false;
+    }
+    let Some(modal) = tree
+        .active_modal_for(parent.root, opener)
+        .or_else(|| tree.active_modal_for(parent.root, parent.root))
+    else {
+        return true;
+    };
+    let mut layer_root = successors(Some(opener), |&node| tree.parent(node))
+        .find(|&node| tree.layers().is_layer_root(node));
+    while let Some(root) = layer_root {
+        let Some(layer) = tree
+            .surface_layers(parent.root)
+            .find(|layer| layer.root == root && tree.layer_open_generation(root).is_some())
+        else {
+            return false;
+        };
+        if layer.root == modal.root {
+            return true;
+        }
+        layer_root = layer.parent_layer;
+    }
+    false
+}
+
+impl super::HostSession {
+    pub(super) fn authorized_popup_owner(
+        &self,
+        id: HostWindowId,
+    ) -> Option<(HostWindowId, SurfaceId)> {
+        let window = self.windows.get(&id).filter(|window| !window.retiring)?;
+        let popup = window.popup.as_ref()?;
+        let parent = self.popup_parent(popup)?;
+        let child = &self.surfaces.get(&popup.request.surface)?.0;
+        (window.active == Some(popup.request.surface)
+            && window.window.is_minimized() != Some(true)
+            && authorizes_popup_hop(popup.credential, id, child, parent))
+        .then_some((popup.request.owner, popup.owner_surface))
+    }
+
+    pub(super) fn popup_route_is_live(&self, mut id: HostWindowId) -> bool {
+        while let Some(window) = self.windows.get(&id).filter(|window| !window.retiring) {
+            if window.popup.is_none() {
+                return true;
+            }
+            let Some((owner, _)) = self.authorized_popup_owner(id) else {
+                return false;
+            };
+            if owner >= id {
+                return false;
+            }
+            id = owner;
+        }
+        false
+    }
+
+    fn popup_parent(&self, popup: &PopupWindow) -> Option<&HostedSurface> {
+        let owner = self.windows.get(&popup.request.owner)?;
+        if owner.retiring
+            || owner.active != Some(popup.owner_surface)
+            || owner.window.is_minimized() == Some(true)
+        {
+            return None;
+        }
+        Some(&self.surfaces.get(&popup.owner_surface)?.0)
     }
 }
 
@@ -241,6 +340,9 @@ impl<A: HostApp> Driver<A> {
         event_loop: &ActiveEventLoop,
         request: NativePopup,
     ) -> Result<(), HostError> {
+        if self.session.modal_blocks_target(request.owner, None) {
+            return Err(HostError::PopupUnavailable);
+        }
         let host = &self.session;
         if host.window_for_surface(request.surface).is_some()
             || host.windows.iter().any(|(&id, window)| {
@@ -266,6 +368,14 @@ impl<A: HostApp> Driver<A> {
             .filter(|owner| !owner.retiring && owner.window.is_minimized() != Some(true))
             .ok_or(HostError::PopupUnavailable)?;
         let owner_surface = owner.active.ok_or(HostError::PopupUnavailable)?;
+        let owner_ui = &host
+            .surfaces
+            .get(&owner_surface)
+            .ok_or(HostError::PopupUnavailable)?
+            .0;
+        if !modal_branch_allows(owner_ui, request.anchor) {
+            return Err(HostError::PopupUnavailable);
+        }
         if host
             .surfaces
             .get(&owner_surface)
@@ -310,11 +420,16 @@ impl<A: HostApp> Driver<A> {
             .get(&owner_surface)
             .ok_or(HostError::PopupUnavailable)?
             .0;
+        let logical_opener = owner_ui
+            .tree
+            .occupant_id(request.anchor)
+            .ok_or(HostError::PopupUnavailable)?;
         let target = popup_target(
             owner,
             owner_ui,
             origin,
             request,
+            logical_opener,
             None,
             #[cfg(target_os = "linux")]
             host.x11.get().as_deref(),
@@ -380,10 +495,18 @@ impl<A: HostApp> Driver<A> {
             .windows
             .get_mut(&id)
             .expect("popup window created");
+        let (ui, _) = &self.session.surfaces[&request.surface];
         window.coordinates.set_zoom(zoom);
         window.popup = Some(PopupWindow {
             request,
             owner_surface,
+            credential: PopupHopCredential {
+                presented: false,
+                tree: ui.tree.id(),
+                surface_root: ui.root,
+                logical_opener,
+                opening_generation: id.0,
+            },
             target,
             frame,
             dpi_resize_pending: false,
@@ -527,16 +650,22 @@ impl<A: HostApp> Driver<A> {
         let Some(popup) = window.popup.as_ref() else {
             return Ok(());
         };
-        let owner = host
-            .windows
-            .get(&popup.request.owner)
-            .filter(|owner| !owner.retiring && owner.active == Some(popup.owner_surface))
+        let owner_ui = host
+            .popup_parent(popup)
             .ok_or(HostError::PopupUnavailable)?;
-        let owner_ui = &host
+        let owner = &host.windows[&popup.request.owner];
+        let ui = &host
             .surfaces
-            .get(&popup.owner_surface)
+            .get(&popup.request.surface)
             .ok_or(HostError::PopupUnavailable)?
             .0;
+        if window.pending.or(window.active) != Some(popup.request.surface)
+            || !matches_popup_surface(popup.credential, id, ui)
+            || !host.popup_route_is_live(popup.request.owner)
+            || !modal_branch_allows(owner_ui, popup.credential.logical_opener.node)
+        {
+            return Err(HostError::PopupUnavailable);
+        }
         let target = popup_target(
             owner,
             owner_ui,
@@ -545,6 +674,7 @@ impl<A: HostApp> Driver<A> {
                 .inner_position()
                 .map_err(|_| HostError::PopupUnavailable)?,
             popup.request,
+            popup.credential.logical_opener,
             Some(&popup.target),
             #[cfg(target_os = "linux")]
             host.x11.get().as_deref(),
@@ -716,10 +846,11 @@ fn popup_target(
     ui: &HostedSurface,
     origin: PhysicalPosition<i32>,
     request: NativePopup,
+    logical_opener: OccupantId,
     previous: Option<&Target>,
     #[cfg(target_os = "linux")] x11: Option<&super::files::X11Connection>,
 ) -> Option<Target> {
-    let mut anchor = anchor_bounds(ui, request.anchor)?;
+    let mut anchor = live_opener_bounds(ui, logical_opener)?;
     if let Some(pane) = owner.pane_placement {
         anchor = anchor.translated([pane.layout_bounds.x, pane.layout_bounds.y]);
         anchor = anchor.intersection(pane.clip)?;
@@ -773,11 +904,12 @@ fn anchor_bounds(ui: &HostedSurface, anchor: NodeId) -> Option<Rect> {
     let routed_root = successors(Some(anchor), |&node| tree.parent(node))
         .find(|&node| node == ui.root || tree.layers().is_layer_root(node))?;
     (routed_root == ui.root
-        || tree
-            .surface_layers(ui.root)
-            .any(|layer| layer.root == routed_root))
+        || tree.surface_layers(ui.root).any(|layer| {
+            layer.root == routed_root && tree.layer_open_generation(routed_root).is_some()
+        }))
     .then_some(())?;
-    if tree.semantic_flags(ui.root).intersects(flags)
+    if !tree.is_available(anchor)
+        || tree.semantic_flags(ui.root).intersects(flags)
         || tree.semantic_flags(anchor).intersects(flags)
     {
         return None;

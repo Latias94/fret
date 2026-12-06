@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 
 use dockspace::host::{LogicalPaintOutcome, SurfaceDisplayList};
 use dockspace::runtime::{DockspaceFocusTarget, DockspacePaneFocusObservation};
+use fret_core::InputResponse;
 use fret_core::text::TextLayoutCache;
-use fret_core::{InputResponse, PointerButton, input::PointerPhase};
 use fret_data::frame::{SurfaceFrameInput, SurfaceFrameResult};
 #[cfg(feature = "backend-cpu")]
 use fret_render::DamageRegion;
@@ -17,14 +17,13 @@ use super::super::docking::{DOCK_SURFACE, DockContainer};
 #[cfg(feature = "vello")]
 use super::super::gpu::VectorFrame;
 use super::super::gpu::gpu_error;
-use super::super::window::{NativeWindow, WindowGpu, live_window, native_drop_target};
+use super::super::window::{NativeWindow, WindowGpu, live_window};
 use super::super::{
     DeviceErrorState, FrameRequests, HostApp, HostError, HostedSurface, RedrawPolicy,
     SurfacePaintIdentity, Surfaces,
 };
 use super::Driver;
 use super::dock_paint::{Painter, compose_pane, compose_surface};
-use super::drag::{ActiveDrag, Drag};
 use super::input::redraw_after_input;
 #[cfg(feature = "backend-cpu")]
 use crate::cpu::PresentFrame;
@@ -122,8 +121,9 @@ fn begin_window_frame(
     let mut input = window.frame_input(ui, dt);
     window.sync_surface_environment(surface, ui, app, &mut input);
     input.force_extract = window.extracted != Some(ui.paint_identity(surface));
+    // Admit pending mount changes before preparing application frame resources.
+    ui.flush_mounts_with_app(surface, text, app)?;
     if input.force_extract && window.popup.is_none() {
-        ui.flush_mounts_with_app(surface, text, app)?;
         ui.layout_with_app(surface, input, text, app);
     }
     Ok(input)
@@ -274,6 +274,11 @@ impl<A: HostApp> Driver<A> {
             .is_some()
         {
             let previous = window.show(Some(surface), &mut host.surfaces, Instant::now());
+            if let Some(popup) = &mut window.popup
+                && let Some((ui, _)) = host.surfaces.get(&surface)
+            {
+                popup.mark_presented(id, ui);
+            }
             if let Some(previous) = previous.filter(|previous| *previous != surface) {
                 self.suspend(event_loop, previous);
             }
@@ -350,14 +355,19 @@ impl<A: HostApp> Driver<A> {
         };
         #[cfg(not(feature = "backend-cpu"))]
         let result = self.redraw_gpu(event_loop, id);
+        let blocked = self.session.modal_blocks_target(id, None);
         let host = &mut self.session;
         if result.is_ok()
             && let Some(window) = live_window(&mut host.windows, id)
         {
             let ui = window
                 .active
-                .and_then(|surface| host.surfaces.get(&surface).map(|(ui, _)| ui.as_ref()));
-            window.settle_ime(ui, &mut host.text);
+                .and_then(|surface| host.surfaces.get_mut(&surface).map(|(ui, _)| ui.as_mut()));
+            if blocked {
+                window.retire_ime_session(ui);
+            } else {
+                window.settle_ime(ui, &mut host.text);
+            }
         }
         result
     }
@@ -1048,6 +1058,8 @@ impl<A: HostApp> Driver<A> {
         siblings: Vec<SurfaceId>,
         presentation: PresentedFrame,
     ) {
+        let mut settled = false;
+        let mut admitted = true;
         if !finish_presentation(
             self,
             |driver| driver.settle_frame(event_loop, id, surface),
@@ -1058,17 +1070,24 @@ impl<A: HostApp> Driver<A> {
                     .flatten()
             },
             |driver, response| {
-                driver.actions(event_loop, id, None, response);
+                settled = true;
+                admitted = !driver.actions(event_loop, id, None, response).suppressed;
             },
         ) {
             return;
         }
-        if self
-            .session
-            .active_mut(id)
-            .is_some_and(|(_, _, ui, _)| ui.tree.has_input_output())
+        if !settled
+            && self
+                .session
+                .active_mut(id)
+                .is_some_and(|(_, _, ui, _)| ui.tree.has_input_output())
         {
-            self.actions(event_loop, id, None, InputResponse::default());
+            admitted = !self
+                .actions(event_loop, id, None, InputResponse::default())
+                .suppressed;
+        }
+        if !admitted {
+            return;
         }
         self.sync_popups(event_loop, id);
         let mut commands = match presentation {
@@ -1162,40 +1181,30 @@ impl<A: HostApp> Driver<A> {
 
     pub(super) fn wait(&mut self, event_loop: &ActiveEventLoop) {
         self.flush_mouse_motion(event_loop);
-        if self
-            .session
-            .dock
-            .as_mut()
-            .is_some_and(|dock| std::mem::take(&mut dock.device_release))
-        {
-            self.cancel_dock_mouse(event_loop, HostWindowId::PRIMARY);
-        }
+        self.flush_native_releases(event_loop);
+        let now = Instant::now();
+        self.retire_blocked_scrolls(event_loop, now);
+        self.expire_dock_scroll(event_loop, now);
         // A popup can gain focus in the same event batch that its owner loses it.
         // Use native focus here even if the app intercepted the focus event.
         if std::mem::take(&mut self.check_popup_lifetimes) {
             self.dismiss_inactive_popups(event_loop);
         }
         let hovering_files = self.dispatch_file_batch(event_loop);
-        let host = &self.session;
-        if host.drag.released
-            && host.drag.is_transferable()
-            && let Some(active) = &host.drag.active
-        {
-            self.route_transfer(
-                event_loop,
-                PointerPhase::Up(PointerButton::Primary),
-                native_drop_target(host, active.window),
-            );
-            self.cancel_drag(event_loop);
-        } else if host.drag.active.is_some()
-            && (host.drag.released
-                || !host.drag_has_window()
-                || matches!(host.drag.active, Some(ActiveDrag { surface, state: Drag::Attached { .. }, .. })
-                    if host.surfaces.get(&surface).is_none_or(|(ui, _)| ui.tree.drag_session().is_none())))
-        {
-            self.cancel_drag(event_loop);
-        }
+        self.settle_native_drags(event_loop);
         self.drain_transferred_drag_events(event_loop);
+        let modal = self.session.modal_input_lock();
+        let blocked_ime: Vec<_> = self
+            .session
+            .windows
+            .iter()
+            .filter_map(|(&id, window)| {
+                (!self.session.popup_route_is_live(id)
+                    || modal
+                        .is_some_and(|lock| lock.blocks_target(&self.session, id, window.active)))
+                .then_some(id)
+            })
+            .collect();
         let host = &mut self.session;
         for (&id, window) in &mut host.windows {
             if !(window.retiring || id == HostWindowId::PRIMARY && host.dock.is_some()) {
@@ -1209,8 +1218,13 @@ impl<A: HostApp> Driver<A> {
             }
             let ui = window
                 .active
-                .and_then(|surface| host.surfaces.get(&surface).map(|(ui, _)| ui.as_ref()));
-            window.settle_inactive_ime(ui);
+                .and_then(|surface| host.surfaces.get_mut(&surface).map(|(ui, _)| ui.as_mut()));
+            if blocked_ime.contains(&id) {
+                window.retire_ime_session(ui);
+            } else {
+                window.validate_ime_session(ui);
+            }
+            window.finish_ime_event_batch();
         }
         if let Some(gpu) = self
             .session
@@ -1248,10 +1262,17 @@ impl<A: HostApp> Driver<A> {
             .gpu_recovery
             .deadline()
             .filter(|_| !self.session.exiting);
+        let dock_scroll = self.session.dock.as_ref().and_then(|dock| {
+            self.session
+                .drag
+                .native
+                .instant_at(dock.scroll.deadline_ns()?)
+        });
         let mut deadline = interval
             .map(|ms| now + Duration::from_millis(ms))
             .into_iter()
             .chain(gpu_retry)
+            .chain(dock_scroll)
             .chain(self.session.shutdown_deadline)
             .min();
         let modal = self.session.modal_input_lock();

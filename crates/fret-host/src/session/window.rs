@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use accesskit_winit::Adapter;
 use fret_core::{
-    CursorIcon, ImePurpose, ImeQuery, InputEvent, KeyCode, LockOwner, NodeId, SeatId,
+    CursorIcon, ImePurpose, ImeQuery, InputEvent, KeyCode, LockOwner, NodeId, OccupantId, SeatId,
     SurfaceMapping, TreeId, UiScalePolicy, UiScaleSnap, behaviors::Interaction, layout::Edges,
     semantics::SemanticsFlags,
 };
@@ -297,6 +297,13 @@ struct ImeTarget {
     epoch: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ImeSessionStamp {
+    surface: SurfaceId,
+    occupant: OccupantId,
+    ime_session_epoch: u64,
+}
+
 impl ImeTarget {
     fn current(surface: SurfaceId, ui: &HostedSurface) -> Option<Self> {
         let tree = &ui.tree;
@@ -388,6 +395,9 @@ struct ImeCache {
     last_ime_allowed: bool,
     events: ImeEventState,
     target: Option<ImeTarget>,
+    occupant: Option<OccupantId>,
+    ime_session_epoch: u64,
+    draining: bool,
     last_ime_purpose: WinitIme,
     last_sent_ime_area: Option<[f64; 4]>,
     escape: ImeEscape,
@@ -407,6 +417,7 @@ impl ImeCache {
                 .is_some_and(|query| query.purpose != ImePurpose::Password)
         });
         if self.target != target {
+            self.ime_session_epoch += 1;
             self.sync(None, 1.0, &mut send);
             self.target = target;
         }
@@ -474,7 +485,7 @@ impl ImeCache {
     }
 
     fn accepts_event(&mut self, event: &Ime) -> bool {
-        if !self.last_ime_allowed {
+        if !self.last_ime_allowed || self.draining {
             return false;
         }
         let next = match (self.events, event) {
@@ -500,15 +511,103 @@ impl ImeCache {
     }
 
     fn native_disabled(&mut self, target: ImeTarget) {
-        if self
-            .target
-            .is_some_and(|previous| previous.epoch != target.epoch)
-            && let ImeEventState::Disabled { allow_commit, .. } = &mut self.events
-        {
-            *allow_commit = false;
+        if self.target != Some(target) {
+            self.ime_session_epoch += 1;
+            if let ImeEventState::Disabled { allow_commit, .. } = &mut self.events {
+                *allow_commit = false;
+            }
         }
         self.target = Some(target);
         self.invalidate_cursor_area();
+    }
+
+    fn stamp(&self, surface: SurfaceId, ui: &HostedSurface) -> Option<ImeSessionStamp> {
+        let target = self.target?;
+        let occupant = self.occupant?;
+        (!self.draining
+            && self.last_ime_allowed
+            && occupant.node == target.node
+            && occupant.tree == target.tree
+            && occupant.is_live_in(&ui.tree)
+            && ImeTarget::current(surface, ui) == Some(target))
+        .then_some(ImeSessionStamp {
+            surface,
+            occupant,
+            ime_session_epoch: self.ime_session_epoch,
+        })
+    }
+
+    fn admit_event(
+        &mut self,
+        surface: SurfaceId,
+        ui: &HostedSurface,
+        event: &Ime,
+    ) -> Option<ImeSessionStamp> {
+        let stamp = self.stamp(surface, ui)?;
+        self.accepts_event(event).then_some(stamp)
+    }
+
+    fn retire(&mut self, mut send: impl FnMut(ImeUpdate)) {
+        self.draining |= self.last_ime_allowed;
+        if self.target.take().is_some() {
+            self.ime_session_epoch += 1;
+        }
+        self.occupant = None;
+        self.escape.ending = None;
+        self.sync(None, 1.0, &mut send);
+    }
+
+    fn validate_target(
+        &mut self,
+        active: Option<(SurfaceId, &mut HostedSurface)>,
+        send: impl FnMut(ImeUpdate),
+    ) -> bool {
+        if self.target.is_none()
+            || active
+                .as_ref()
+                .is_some_and(|(surface, ui)| self.stamp(*surface, ui).is_some())
+        {
+            return false;
+        }
+        if let Some((_, ui)) = active {
+            self.discard_retired_preedit(ui);
+        }
+        self.retire(send);
+        true
+    }
+
+    fn settle_target(
+        &mut self,
+        active: Option<(SurfaceId, &HostedSurface)>,
+        query: Option<ImeQuery>,
+        mapping: SurfaceMapping,
+        send: impl FnMut(ImeUpdate),
+    ) {
+        if self.draining {
+            return;
+        }
+        let target = active.and_then(|(surface, ui)| ImeTarget::current(surface, ui));
+        // A pending layout can temporarily make the candidate rectangle unavailable.
+        if target.is_some() && target == self.target && query.is_none() {
+            return;
+        }
+        self.occupant = active.and_then(|(_, ui)| ui.tree.occupant_id(target?.node));
+        self.sync_target(target, query, mapping, send);
+    }
+
+    fn finish_event_batch(&mut self) -> bool {
+        // Winit events carry no IME serial. Drain the disabled input context
+        // before enabling a replacement target on a subsequent redraw.
+        std::mem::take(&mut self.draining)
+    }
+
+    fn discard_retired_preedit(&self, ui: &mut HostedSurface) {
+        if let Some(target) = self.target
+            && self.occupant.is_some_and(|id| id.is_live_in(&ui.tree))
+            && ui.tree.text_ime_epoch(target.node) == Some(target.epoch)
+        {
+            let _ = ui.tree.discard_text_preedit(ui.root, target.node);
+        }
     }
 
     fn disable_editor(&mut self, target: ImeTarget, ui: &mut HostedSurface, os: &str) {
@@ -543,6 +642,139 @@ impl ImeCache {
             ui.tree.finish_ime_key_sequence(ui.root);
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod ime_session_tests {
+    use fret_core::{FocusMode, NodeKind, NodeStyle, UiTree, text::TextLayoutCache};
+
+    use super::*;
+    use crate::session::input::surface_input;
+
+    const SURFACE: SurfaceId = SurfaceId::ROOT;
+
+    fn editors() -> (HostedSurface, TextLayoutCache, [NodeId; 2]) {
+        let mut tree = UiTree::new();
+        let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let editors = ["first", "second"].map(|label| {
+            let editor = tree
+                .spawn_child(
+                    root,
+                    NodeKind::Text(label.into()),
+                    NodeStyle::default().with(|style| style.focus_mode = FocusMode::All),
+                )
+                .unwrap();
+            tree.set_text_input(editor, Some(Default::default()));
+            editor
+        });
+        tree.set_focus(Some(editors[0]));
+        let mut ui = HostedSurface::new(tree, Default::default(), Default::default(), root);
+        let mut text = TextLayoutCache::new();
+        assert!(text.register_font_bytes(ttf_noto_sans::REGULAR) > 0);
+        ui.layout(
+            SurfaceCoordinates::new([240, 80], 1.0, 1.0).surface(),
+            &mut text,
+        );
+        (ui, text, editors)
+    }
+
+    fn settle(
+        cache: &mut ImeCache,
+        ui: &HostedSurface,
+        text: &mut TextLayoutCache,
+    ) -> Vec<ImeUpdate> {
+        let mut updates = Vec::new();
+        cache.settle_target(
+            Some((SURFACE, ui)),
+            ui.tree.ime_query(ui.root, text),
+            SurfaceCoordinates::new([240, 80], 1.0, 1.0).mapping(),
+            |update| updates.push(update),
+        );
+        updates
+    }
+
+    fn enable(cache: &mut ImeCache, ui: &mut HostedSurface) -> ImeSessionStamp {
+        let stamp = cache.admit_event(SURFACE, ui, &Ime::Enabled).unwrap();
+        ui.tree.resume_text_ime(ui.root, stamp.occupant.node);
+        stamp
+    }
+
+    #[test]
+    fn changing_editors_and_refocusing_retires_admitted_and_unstamped_commits() {
+        let (mut ui, mut text, [first, second]) = editors();
+        let mut cache = ImeCache::default();
+        let late = Ime::Commit("late".into());
+        let late_preedit = Ime::Preedit("late".into(), None);
+        assert!(settle(&mut cache, &ui, &mut text).contains(&ImeUpdate::Allowed(true)));
+        let initial = enable(&mut cache, &mut ui);
+        assert_eq!(cache.admit_event(SURFACE, &ui, &late), Some(initial));
+
+        for target in [second, first] {
+            ui.tree.set_focus(Some(target));
+            assert!(cache.admit_event(SURFACE, &ui, &late).is_none());
+            let mut updates = Vec::new();
+            assert!(cache.validate_target(Some((SURFACE, &mut ui)), |update| updates.push(update)));
+            assert_eq!(updates, [ImeUpdate::Allowed(false)]);
+            assert!(settle(&mut cache, &ui, &mut text).is_empty());
+            assert!(cache.admit_event(SURFACE, &ui, &Ime::Enabled).is_none());
+            assert!(cache.admit_event(SURFACE, &ui, &late).is_none());
+
+            assert!(cache.finish_event_batch());
+            assert!(settle(&mut cache, &ui, &mut text).contains(&ImeUpdate::Allowed(true)));
+            assert!(cache.admit_event(SURFACE, &ui, &late_preedit).is_none());
+            assert!(cache.admit_event(SURFACE, &ui, &late).is_none());
+            let stamp = enable(&mut cache, &mut ui);
+            assert_eq!(stamp.occupant.node, target);
+            assert_ne!(cache.stamp(SURFACE, &ui), Some(initial));
+        }
+
+        let reopened = cache.stamp(SURFACE, &ui).unwrap();
+        assert_eq!(reopened.occupant, initial.occupant);
+        assert!(reopened.ime_session_epoch > initial.ime_session_epoch);
+        let fresh = Ime::Commit("fresh".into());
+        assert_eq!(cache.admit_event(SURFACE, &ui, &fresh), Some(reopened));
+        assert!(surface_input(&mut ui, &ime_input(fresh).unwrap(), |_| None).consumed);
+        assert!(ui.tree.text_edit(first).unwrap().draft().contains("fresh"));
+        assert_eq!(ui.tree.text_edit(second).unwrap().draft(), "second");
+    }
+
+    #[test]
+    fn recycled_editor_slot_rejects_its_previous_occupants_commit() {
+        let (mut ui, mut text, [node, _]) = editors();
+        let mut cache = ImeCache::default();
+        settle(&mut cache, &ui, &mut text);
+        let initial = enable(&mut cache, &mut ui);
+        let late = Ime::Commit("retired".into());
+        assert_eq!(cache.admit_event(SURFACE, &ui, &late), Some(initial));
+
+        ui.tree.retire_occupant(node).unwrap();
+        assert_eq!(ui.tree.focused(), Some(node));
+        assert!(cache.admit_event(SURFACE, &ui, &late).is_none());
+        let mut updates = Vec::new();
+        assert!(cache.validate_target(Some((SURFACE, &mut ui)), |update| updates.push(update)));
+        assert_eq!(updates, [ImeUpdate::Allowed(false)]);
+
+        assert!(cache.finish_event_batch());
+        settle(&mut cache, &ui, &mut text);
+        assert!(cache.admit_event(SURFACE, &ui, &late).is_none());
+        assert_eq!(ui.tree.text_edit(node).unwrap().draft(), "first");
+
+        let current = enable(&mut cache, &mut ui);
+        assert_eq!(current.occupant.node, initial.occupant.node);
+        assert_ne!(current.occupant.epoch, initial.occupant.epoch);
+        assert!(current.ime_session_epoch > initial.ime_session_epoch);
+        assert_ne!(cache.stamp(SURFACE, &ui), Some(initial));
+        let fresh = Ime::Commit("replacement".into());
+        assert_eq!(cache.admit_event(SURFACE, &ui, &fresh), Some(current));
+        assert!(surface_input(&mut ui, &ime_input(fresh).unwrap(), |_| None).consumed);
+        assert!(
+            ui.tree
+                .text_edit(node)
+                .unwrap()
+                .draft()
+                .contains("replacement")
+        );
     }
 }
 
@@ -643,16 +875,18 @@ impl NativeWindow {
         let mut previous_ui = self.active_surface(surfaces).map(|(_, ui)| ui);
         self.in_tree_popups.close_all(previous_ui.as_deref_mut());
         if let Some(ui) = previous_ui {
+            self.ime.discard_retired_preedit(ui);
             self.caret_clock.tick(ui, now);
         } else {
             self.caret_clock = CaretClock::new(now);
         }
+        self.invalidate_ime_session();
         self.a11y.reset();
         if self.dock_mapping.is_none() {
             self.touches.clear();
             self.files = FileDrag::default();
             self.mouse_press = None;
-            self.trackpad.reset();
+            self.trackpad.retire(now);
         }
         self.pane_placement = None;
         self.set_lock(LockOwner::None);
@@ -933,12 +1167,16 @@ impl NativeWindow {
 
     pub(super) fn settle_ime(
         &mut self,
-        ui: Option<&HostedSurface>,
+        mut ui: Option<&mut HostedSurface>,
         text: &mut fret_core::text::TextLayoutCache,
     ) {
-        let active = self.active.zip(ui).filter(|_| !self.retiring);
-        let target = active.and_then(|(surface, ui)| ImeTarget::current(surface, ui));
-        let query = active.and_then(|(_, ui)| {
+        self.validate_ime_session(ui.as_deref_mut());
+        if self.ime.draining {
+            return;
+        }
+        let active = self.active.zip(ui.as_deref()).filter(|_| !self.retiring);
+        let query = active.and_then(|(surface, ui)| {
+            let target = ImeTarget::current(surface, ui);
             ui.tree.ime_query(ui.root, text).and_then(|mut query| {
                 if target.is_none() && query.purpose != ImePurpose::Password {
                     return None;
@@ -950,27 +1188,40 @@ impl NativeWindow {
                 Some(query)
             })
         });
-        if target.is_some() && target == self.ime.target && query.is_none() {
-            return;
-        }
-        self.sync_ime(target, query);
+        let mapping = self.input_mapping();
+        let window = &self.window;
+        self.ime.settle_target(active, query, mapping, |update| {
+            send_ime_update(window, update)
+        });
     }
 
-    pub(super) fn settle_inactive_ime(&mut self, ui: Option<&HostedSurface>) {
-        if self.ime.last_ime_allowed
-            && (self.retiring
-                || self
-                    .active
-                    .zip(ui)
-                    .is_none_or(|(surface, ui)| ImeTarget::current(surface, ui).is_none()))
+    pub(super) fn validate_ime_session(&mut self, ui: Option<&mut HostedSurface>) {
+        let active = self.active.zip(ui).filter(|_| !self.retiring);
+        let window = &self.window;
+        if self
+            .ime
+            .validate_target(active, |update| send_ime_update(window, update))
         {
-            self.sync_ime(None, None);
+            self.window.request_redraw();
         }
     }
 
     pub(super) fn invalidate_ime_session(&mut self) {
-        self.ime.target = None;
-        self.ime.escape = ImeEscape::default();
+        let window = &self.window;
+        self.ime.retire(|update| send_ime_update(window, update));
+    }
+
+    pub(super) fn retire_ime_session(&mut self, ui: Option<&mut HostedSurface>) {
+        if let Some(ui) = ui {
+            self.ime.discard_retired_preedit(ui);
+        }
+        self.invalidate_ime_session();
+    }
+
+    pub(super) fn finish_ime_event_batch(&mut self) {
+        if self.ime.finish_event_batch() && self.active.is_some() {
+            self.window.request_redraw();
+        }
     }
 
     pub(super) fn clear_ime_escape_handoff(&mut self) {
@@ -983,19 +1234,16 @@ impl NativeWindow {
         ui: &mut HostedSurface,
         event: &InputEvent,
     ) -> bool {
+        self.validate_ime_session(Some(ui));
         let owned = self.ime.owns_key(surface, ui, event, Instant::now());
-        if owned && !self.matches_ime_target(surface, ui) {
-            self.window.request_redraw();
+        if owned {
+            self.validate_ime_session(Some(ui));
         }
         owned
     }
 
-    pub(super) fn matches_ime_target(&self, surface: SurfaceId, ui: &HostedSurface) -> bool {
-        self.active == Some(surface)
-            && self
-                .ime
-                .target
-                .is_some_and(|target| ImeTarget::current(surface, ui) == Some(target))
+    pub(super) fn matches_ime_session(&self, stamp: ImeSessionStamp, ui: &HostedSurface) -> bool {
+        self.active == Some(stamp.surface) && self.ime.stamp(stamp.surface, ui) == Some(stamp)
     }
 
     pub(super) fn ime_event(
@@ -1003,15 +1251,10 @@ impl NativeWindow {
         surface: SurfaceId,
         ui: &mut HostedSurface,
         event: Ime,
-    ) -> Option<InputEvent> {
-        if !self.matches_ime_target(surface, ui) {
-            self.window.request_redraw();
-            return None;
-        }
+    ) -> Option<(InputEvent, ImeSessionStamp)> {
+        self.validate_ime_session(Some(ui));
+        let stamp = self.ime.admit_event(surface, ui, &event)?;
         let target = self.ime.target?;
-        if !self.ime.accepts_event(&event) {
-            return None;
-        }
         self.ime.escape.observe(
             target,
             &event,
@@ -1031,23 +1274,20 @@ impl NativeWindow {
                 self.window.request_redraw();
                 None
             }
-            _ => ime_input(event),
+            _ => ime_input(event).map(|event| (event, stamp)),
         }
     }
 
     pub(super) fn invalidate_ime_area(&mut self) -> bool {
         self.ime.invalidate_cursor_area()
     }
+}
 
-    fn sync_ime(&mut self, target: Option<ImeTarget>, query: Option<ImeQuery>) {
-        let mapping = self.input_mapping();
-        let window = &self.window;
-        self.ime
-            .sync_target(target, query, mapping, |update| match update {
-                ImeUpdate::Allowed(allowed) => window.set_ime_allowed(allowed),
-                ImeUpdate::Purpose(purpose) => window.set_ime_purpose(purpose),
-                ImeUpdate::CursorArea(area) => set_ime_area(window, area),
-            });
+fn send_ime_update(window: &Window, update: ImeUpdate) {
+    match update {
+        ImeUpdate::Allowed(allowed) => window.set_ime_allowed(allowed),
+        ImeUpdate::Purpose(purpose) => window.set_ime_purpose(purpose),
+        ImeUpdate::CursorArea(area) => set_ime_area(window, area),
     }
 }
 
@@ -1384,6 +1624,7 @@ impl HostSession {
     records! {
         pub(super) fn retire(&mut self, event_loop: &ActiveEventLoop, id: HostWindowId) {
             self.clear_drag(event_loop, Some(id));
+            self.drag.native.forget_window(id);
             let Some(window) = live_window(&mut self.windows, id) else { return; };
             window.show(None, &mut self.surfaces, Instant::now());
             window.pending = None;
