@@ -1,16 +1,20 @@
 //! Read-only QA for settled headless surfaces. Callers supply their own frame clock and assets.
 
+mod annotate;
 pub mod baseline;
+mod contrast;
 mod geometry;
 mod layout;
 mod text_scale;
 mod visual;
 mod wake;
 
+pub use annotate::{OverlayMark, append_overlay, overlay_marks};
+pub use contrast::{TextContrastInput, inspect_text_contrast};
 pub use geometry::inspect_geometry;
 pub use layout::{
     LayoutInput, LayoutInspection, LayoutIssue, LayoutIssueKind, LayoutNode, LayoutPolicy,
-    LayoutPosition, LayoutSource, inspect_layout,
+    LayoutPosition, LayoutSource, inspect_layout, inspect_layout_in_viewport,
 };
 pub use text_scale::{TextScaleSample, inspect_text_scale};
 pub use visual::{FocusBaseline, inspect_focus, inspect_resting_border};
@@ -135,6 +139,11 @@ pub struct OracleFinding {
     pub message: String,
     pub node_key: Option<String>,
     pub node_id: Option<NodeId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visual_bounds: Option<Rect>,
+    /// Logical pixels beyond the left, top, right, and bottom clip edges.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overflow_px: Option<[f32; 4]>,
     pub related_spans: Vec<RelatedSpan>,
     pub applicability: Applicability,
     pub measurements: Measurements,
@@ -174,6 +183,8 @@ impl OracleFinding {
             message: message.into(),
             node_key: None,
             node_id: None,
+            visual_bounds: None,
+            overflow_px: None,
             related_spans: Vec::new(),
             applicability: Applicability::Unspecified,
             measurements,
@@ -186,6 +197,9 @@ impl OracleFinding {
     fn at(mut self, tree: &UiTree, node: NodeId) -> Self {
         self.node_key = public_key(tree, node).map(str::to_owned);
         self.node_id = Some(node);
+        self.visual_bounds = tree
+            .visual_bounds(node)
+            .filter(|bounds| valid_bounds(*bounds));
         self
     }
 
@@ -214,6 +228,21 @@ impl OracleFinding {
         }
         finding
     }
+}
+
+fn valid_bounds(rect: Rect) -> bool {
+    [
+        rect.x,
+        rect.y,
+        rect.width,
+        rect.height,
+        rect.x + rect.width,
+        rect.y + rect.height,
+    ]
+    .into_iter()
+    .all(f32::is_finite)
+        && rect.width >= 0.0
+        && rect.height >= 0.0
 }
 
 pub fn public_key(tree: &UiTree, node: NodeId) -> Option<&str> {

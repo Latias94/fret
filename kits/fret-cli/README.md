@@ -28,6 +28,13 @@ Set the fixture with `--theme light|dark|high-contrast`, `--size WxH`, `--scale 
 and pixel results. A limited phase identifies unavailable host resources, controller coverage,
 or skipped CPU draws. Build with `--features gpu` to use `--backend gpu` on a host with a GPU.
 
+Add `--oracle` to measure viewport overflow and contrast against supported solid backdrops.
+`--overlay audit.png --format json` enables the same audit and writes a CPU-rendered PNG.
+The numbered boxes match the `overlay` array, whose `finding` indexes `oracle.findings`.
+Box positions are in physical image pixels and `overflow_px` gives left, top, right, and bottom
+overrun in logical pixels. Use `--check` to exit nonzero on enforced failures and still write the PNG.
+Exported PNGs omit secret input text, masks, selections, and carets.
+
 Source commands resolve relative input paths under `--root`, or use the input file's directory by
 default. The nearest `fret-lock.json` supplies installed package directories. Imports resolve
 relative to the declaring file. Repeat `--package @org/pkg=<dir>` to
@@ -69,6 +76,30 @@ the batch and its source revisions. Use the digest with `--commit` and repeat `-
 source file to publish. Use `--ops -` to read the batch from stdin. `--data mock.json` supplies
 transient host values for both previews. `--preview-out` saves the candidate as a PNG.
 
+## Get context, fix, and verify
+
+```sh
+fret context-pack text_input select '$(space.md)' --format json
+fret context-pack --source ui/settings.fret Settings --format json
+fret fixes ui/settings.fret --format json
+fret apply-and-verify ui/settings.fret --edits fixes.json --format json
+fret stress ui/settings.fret --size 800x600 --format json
+```
+
+The context pack fits a 1,200-token estimate in both text and compact JSON. It includes grammar,
+contracts, and selected tag, template, or token information. `truncated` indicates omitted detail.
+`fixes` reports byte-span edits, source versions, and confidence. To apply a fix, put its `uri`,
+`version`, and `edits` into a `{ "files": [...] }` batch. Combine nonoverlapping edits from the
+same source version in one file record and review edits whose confidence is `needs_review`.
+
+`apply-and-verify` also accepts the Protocol 2 batch through `--ops`. It compiles, lints, mounts,
+and runs CPU and oracle checks on an in-memory candidate before publishing the changed files.
+A failed check leaves every file unchanged. Use `--verify <entry.fret>` for additional entry
+files and `--data <mock.json>` when host values are required. Every edited source must be loaded
+by a verified entry. `stress` needs no fixture file. It supplies typed inputs to parameterized
+templates in memory and runs Empty, Dense, Overflow, RTL, 2× text, and High Contrast cases. The
+report identifies any limits to synthesized data or preview coverage.
+
 ## Install a registry recipe
 
 ```sh
@@ -90,14 +121,29 @@ into editable sources under `ui/<org>/<pkg>` by default. Import mode installs pa
 records the source, dependency versions, checksums, and import mappings. Reruns preserve local
 changes by default. Use `--force` to replace them explicitly.
 
+```sh
+fret diff @fret-ui/app --format json
+fret upgrade @fret-ui/app --plan --from ./new-registry --format json
+fret upgrade @fret-ui/app --apply --from ./new-registry
+fret upgrade @fret-ui/app --rollback
+```
+
+`diff` compares an Import-mode install with its pinned baseline. `upgrade` merges against the new
+registry projection, preserving nonconflicting local edits. Plans and unresolved conflicts do not
+change the install or lockfile. Rollback restores the last applied upgrade when its published state
+is still unchanged. For an older Import lock without a stored baseline, rerun `add --mode import`
+against the originally pinned registry version.
+
 ## Local MCP
 
 Start `fret mcp --workspace <dir>` for newline-delimited JSON-RPC over stdio. It exposes `check`,
-`docs`, `patch_sandbox`, `preview_check`, and `add`. `tools/list` describes the arguments.
+`docs`, `patch_sandbox`, `preview_check`, `add`, `fret_context_pack`, `fret_fixes`,
+`fret_apply_and_verify`, and `fret_stress`. `tools/list` describes the arguments.
 `preview_check` uses the active in-memory draft. Call `patch_sandbox` with the same entry and
 `"rollback": true` to restore the previous draft. Its `audit_history` records applied batches
-and rollbacks for the entry during the session. Publish an approved batch through the CLI
-using its approval digest and pass the server's workspace as `--root` for a nested entry. Launch with
+and rollbacks for the entry during the session. `fret_apply_and_verify` publishes a verified batch
+to the workspace. To publish an approved sandbox batch instead, pass its approval digest to the CLI
+and pass the server's workspace as `--root` for a nested entry. Launch with
 `--allow-add` to permit registry installation. [Fret authoring skill](../../skills/fret-authoring/SKILL.md)
 
 Send the following requests after substituting the source baseline as above.

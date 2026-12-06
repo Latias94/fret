@@ -108,17 +108,21 @@ pub(super) fn docs(
             docs
         })
         .or_else(|| project_symbol_docs(&schema, symbol, &tags));
-    let assets = BuiltinAssetProvider::new();
+    let mut assets = BuiltinAssetProvider::new();
     let catalog = StoryCatalog::discover_symbol(assets.story_sources(), symbol)?;
     let mut examples = String::new();
     for story in catalog.for_symbol(symbol) {
-        let Some(snippet) = story.snippet_for_symbol(symbol) else {
+        let LoadOutcome::Ready(blueprint) = load_blueprint(&mut assets, &story.uri)? else {
+            return Err(format!("{}: story imports are pending", story.uri).into());
+        };
+        let compiled = blueprint.compile(&tags)?;
+        let Some(snippet) = story.linked_snippet_for_symbol(symbol, &compiled)? else {
             continue;
         };
         writeln!(
             examples,
             "\n{} ({})\n\n```fret\n{}\n```",
-            story.header.title, story.uri, snippet,
+            story.header.title, snippet.uri, snippet.text,
         )?;
     }
     if text.is_none() && examples.is_empty() && sources.builtin {

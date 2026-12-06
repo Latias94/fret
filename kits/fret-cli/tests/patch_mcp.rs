@@ -428,7 +428,17 @@ fn mcp_exposes_five_tools_and_rolls_back_sequential_draft_batches() {
         .collect();
     assert_eq!(
         names,
-        ["check", "docs", "patch_sandbox", "preview_check", "add"]
+        [
+            "check",
+            "docs",
+            "fret_context_pack",
+            "fret_apply_and_verify",
+            "fret_fixes",
+            "fret_stress",
+            "patch_sandbox",
+            "preview_check",
+            "add",
+        ]
     );
     for result in &responses[2..7] {
         assert_eq!(result["result"]["isError"], false, "{result}");

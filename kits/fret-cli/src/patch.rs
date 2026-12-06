@@ -13,7 +13,10 @@ use fret_data::{
 use fret_tooling::{
     Source, SourceOverlay,
     catalog::{TagScope, standard_descriptor_catalog},
-    patch::{PatchBatch, PatchImport, PatchSnapshot, plan_patch_checked, preview_patch_impact},
+    patch::{
+        PatchBatch, PatchImport, PatchPlan, PatchSnapshot, plan_patch_checked, preview_patch_impact,
+    },
+    plan_patch,
     semantic::DocumentIndex,
     sha256, standard_tags,
 };
@@ -418,6 +421,27 @@ pub(super) fn execute(options: Options<'_>) -> CliResult<ResultReport> {
 
 type BackingPaths = BTreeMap<AssetUri, Option<PathBuf>>;
 
+pub(super) fn plan_for_verification(
+    files: &Files,
+    provider: &mut dyn AssetProvider,
+    uri: &AssetUri,
+    batch: &PatchBatch,
+) -> CliResult<(PatchSnapshot, PatchPlan)> {
+    if batch.ops.len() > SandboxLimits::default().max_patch_ops_per_batch {
+        return Err("patch batch exceeds the maximum operation count".into());
+    }
+    let blueprint = load(provider, uri)?;
+    let snapshot = snapshot(
+        files,
+        provider,
+        uri,
+        &blueprint,
+        &backing_paths(files, &blueprint),
+    )?;
+    let plan = plan_patch(&snapshot, batch, None)?;
+    Ok((snapshot, plan))
+}
+
 fn backing_path(files: &Files, uri: &AssetUri) -> Option<PathBuf> {
     files.disk_path(uri)?.canonicalize().ok()
 }
@@ -566,13 +590,17 @@ fn load(provider: &mut dyn AssetProvider, uri: &AssetUri) -> CliResult<UiBluepri
     }
 }
 
-fn read_ops(path: &Path) -> CliResult<PatchBatch> {
+pub(super) fn read_edit_input(path: &Path) -> CliResult<Vec<u8>> {
     let bytes = if path == Path::new("-") {
         read_json(io::stdin().lock())?
     } else {
         read_json(fs::File::open(path)?)?
     };
-    Ok(serde_json::from_slice(&bytes)?)
+    Ok(bytes)
+}
+
+fn read_ops(path: &Path) -> CliResult<PatchBatch> {
+    Ok(serde_json::from_slice(&read_edit_input(path)?)?)
 }
 
 fn read_json(reader: impl Read) -> CliResult<Vec<u8>> {

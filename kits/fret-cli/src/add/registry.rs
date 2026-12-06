@@ -189,7 +189,10 @@ pub(super) fn valid_digest(digest: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-fn select<'a>(requested: &str, recipes: &BTreeMap<&'a str, &Recipe>) -> CliResult<&'a str> {
+pub(super) fn select<'a>(
+    requested: &str,
+    recipes: &BTreeMap<&'a str, &Recipe>,
+) -> CliResult<&'a str> {
     if let Some((&id, _)) = recipes.get_key_value(requested) {
         return Ok(id);
     }

@@ -30,6 +30,11 @@ struct Module {
 }
 
 impl Project {
+    pub(super) fn omit(&mut self, path: &str) {
+        self.files.remove(path);
+        self.modules.retain(|module| module.path != path);
+    }
+
     pub(super) fn validate(&self) -> CliResult<()> {
         let mut provider = MemoryAssetProvider::new(self.roots.clone());
         let mut policy = SandboxPolicy::default();

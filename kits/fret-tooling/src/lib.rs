@@ -3,10 +3,13 @@
 
 pub mod catalog;
 mod compiler_diagnostics;
+pub mod context_pack;
 pub mod diagnostics;
 pub mod docs;
+pub mod edit_batch;
 pub mod format;
 mod lint;
+pub mod machine_fix;
 pub mod oracle;
 mod overlay;
 mod parts;
@@ -17,6 +20,7 @@ mod schema;
 pub mod semantic;
 mod source;
 pub mod stories;
+pub mod stress;
 pub mod upgrade;
 
 pub use catalog::{

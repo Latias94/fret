@@ -79,6 +79,163 @@ fn official_app_form_renders_reproducibly_at_the_requested_dpi() {
 }
 
 #[test]
+fn exported_password_pixels_do_not_disclose_presence_or_length() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("password.fret");
+    let png = temp.path().join("public.png");
+    let template = r##"@fret(1)
+template Main {
+    text_input &password_input {
+        width: 240px
+        height: 44px
+        bg: #fff
+        color: #000
+        secret: true
+        placeholder: "Password"
+        aria-label: "Password"
+        value: REPLACE_DRAFT
+    }
+}
+"##;
+    let mut images = Vec::new();
+    for value in ["", "a", "a substantially longer password with e\u{301}"] {
+        fs::write(
+            &source,
+            template.replace("REPLACE_DRAFT", &json!(value).to_string()),
+        )
+        .unwrap();
+        let report = preview(
+            &[
+                source.to_str().unwrap(),
+                "--size=300x100",
+                "-o",
+                png.to_str().unwrap(),
+            ],
+            true,
+        );
+        assert_eq!(phase(&report, "pixels"), "passed");
+        assert!(report["cpu"]["commands_drawn"].as_u64().unwrap() > 0);
+        images.push(fs::read(&png).unwrap());
+    }
+    assert!(images.windows(2).all(|pair| pair[0] == pair[1]));
+}
+
+#[test]
+fn cpu_annotation_matches_numbered_oracle_findings_and_pixels() {
+    let temp = tempfile::tempdir().unwrap();
+    let png = temp.path().join("annotated.png");
+    let args = [
+        "annotation.fret",
+        "--size=380x265",
+        "--scale=1.5",
+        "--check",
+        "--overlay",
+        png.to_str().unwrap(),
+    ];
+    let report = preview(&args, false);
+    let legend = report["overlay"].as_array().unwrap();
+    let findings = report["oracle"]["findings"].as_array().unwrap();
+    for rule in ["text_contrast", "clipped_child", "truncated_text"] {
+        assert!(
+            legend.iter().any(|mark| mark["rule_id"] == rule),
+            "{rule}: {report}"
+        );
+    }
+    let overflow = findings
+        .iter()
+        .find(|finding| finding["node_key"] == "viewport_overflow")
+        .unwrap();
+    assert!(overflow["overflow_px"][2].as_f64().unwrap() >= 50.0);
+
+    let image = fs::read(&png).unwrap();
+    let mut reader = png::Decoder::new(Cursor::new(&image)).read_info().unwrap();
+    let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+    reader.next_frame(&mut pixels).unwrap();
+    let (width, height) = reader.info().size();
+    assert_eq!((width, height), (570, 398));
+    let region_pixel = |rect: &Value, search: [u8; 4]| {
+        let rect: [u32; 4] = serde_json::from_value(rect.clone()).unwrap();
+        let [left, top, w, h] = rect;
+        (top..top + h).any(|row| {
+            (left..left + w).any(|col| {
+                let start = (4 * (row * width + col)) as usize;
+                pixels[start..start + 4] == search
+            })
+        })
+    };
+    for (index, mark) in legend.iter().enumerate() {
+        assert_eq!(mark["id"], format!("#{}", index + 1));
+        let finding = &findings[mark["finding"].as_u64().unwrap() as usize];
+        assert_eq!(finding["rule_id"], mark["rule_id"]);
+        assert_eq!(finding["verdict"], "fail");
+        assert!(region_pixel(&mark["pixel_box"], [255, 0, 0, 255]));
+        assert!(region_pixel(&mark["badge_box"], [255, 255, 255, 255]));
+    }
+    assert_eq!(preview(&args, false), report);
+    assert_eq!(fs::read(png).unwrap(), image);
+}
+
+#[test]
+#[ignore = "measure in a release build on the CPU host"]
+fn cpu_annotation_latency() {
+    use std::time::{Duration, Instant};
+
+    use fret_core::text::TextLayoutCache;
+    use fret_cpu::{CpuTarget, CpuUiRenderer};
+    use fret_render::{DamageRegion, DrawList};
+    use fret_tooling::oracle::{OracleFinding, append_overlay, overlay_marks};
+
+    let report = preview(
+        &[
+            "annotation.fret",
+            "--size=380x265",
+            "--scale=1.5",
+            "--oracle",
+        ],
+        true,
+    );
+    let size: [u32; 2] = serde_json::from_value(report["fixture"]["pixel_size"].clone()).unwrap();
+    let findings: Vec<OracleFinding> =
+        serde_json::from_value(report["oracle"]["findings"].clone()).unwrap();
+    assert!(overlay_marks(&findings, size, 1.5).len() >= 4);
+    let mut list = DrawList::new();
+    let mut renderer = CpuUiRenderer::new();
+    let text = TextLayoutCache::new();
+    let mut pixels = vec![0; (size[0] * size[1] * 4) as usize];
+    let mut render = || {
+        list.clear();
+        let marks = overlay_marks(&findings, size, 1.5);
+        append_overlay(&mut list, &marks, 1.5);
+        renderer
+            .render(
+                &list,
+                CpuTarget {
+                    pixels: &mut pixels,
+                    width: size[0],
+                    height: size[1],
+                    stride: size[0] as usize * 4,
+                    format: Default::default(),
+                    scale_factor: 1.5,
+                },
+                DamageRegion::FULL,
+                &text,
+            )
+            .unwrap()
+    };
+    assert!(render().commands_drawn > 0);
+    let mut samples = [Duration::ZERO; 101];
+    for sample in &mut samples {
+        let start = Instant::now();
+        std::hint::black_box(render());
+        *sample = start.elapsed();
+    }
+    samples.sort_unstable();
+    let median = samples[50];
+    eprintln!("CPU annotation-only pass median {median:?}");
+    assert!(median < Duration::from_millis(1));
+}
+
+#[test]
 fn studio_panel_renders_all_three_palettes() {
     let temp = tempfile::tempdir().unwrap();
     let png = temp.path().join("studio.png");

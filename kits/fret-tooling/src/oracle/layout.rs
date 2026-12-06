@@ -7,7 +7,9 @@ use fret_core::{
 use fret_data::{DataStore, UiBlueprint, UiValue, patch::MountedBlueprint};
 use fret_render::Rect;
 
-use super::{CoverageLimit, Measurements, OracleFinding, OracleStatus, OracleVerdict};
+use super::{
+    CoverageLimit, Measurements, OracleFinding, OracleStatus, OracleVerdict, valid_bounds,
+};
 use crate::RelatedSpan;
 
 const TOLERANCE: f32 = 0.01;
@@ -68,7 +70,12 @@ pub struct LayoutSource<'a> {
 }
 
 impl LayoutSource<'_> {
-    fn related(self, node: NodeId, property: Option<&str>, message: &str) -> Option<RelatedSpan> {
+    pub(super) fn related(
+        self,
+        node: NodeId,
+        property: Option<&str>,
+        message: &str,
+    ) -> Option<RelatedSpan> {
         let span = property
             .and_then(|prop| self.mount.property_source(node, prop))
             .or_else(|| self.mount.source_span(node))?;
@@ -112,9 +119,19 @@ struct Clip {
     bounds: Rect,
     axes: [bool; 2],
     intentional: [bool; 2],
+    surface: bool,
 }
 
 pub fn inspect_layout(input: LayoutInput<'_>) -> LayoutInspection {
+    inspect(input, None)
+}
+
+/// Includes the actual surface edge in overflow checks, independent of the root box size.
+pub fn inspect_layout_in_viewport(input: LayoutInput<'_>, viewport: Rect) -> LayoutInspection {
+    inspect(input, Some(viewport))
+}
+
+fn inspect(input: LayoutInput<'_>, viewport: Option<Rect>) -> LayoutInspection {
     let LayoutInput {
         tree,
         root,
@@ -130,15 +147,15 @@ pub fn inspect_layout(input: LayoutInput<'_>) -> LayoutInspection {
     } else {
         ViewportMetrics::new([0.0; 2]).root_font_size
     };
-    let surface_clip = (text_scale == 2.0)
-        .then(|| tree.bounds(root))
-        .flatten()
-        .filter(|rect| valid_rect(*rect))
+    let surface_clip = viewport
+        .or_else(|| (text_scale == 2.0).then(|| tree.bounds(root)).flatten())
+        .filter(|rect| valid_bounds(*rect))
         .map(|bounds| Clip {
             node: root,
             bounds,
             axes: [true; 2],
             intentional: [false; 2],
+            surface: viewport.is_some(),
         });
     let visit = |node, position| Visit {
         node,
@@ -203,12 +220,12 @@ pub fn inspect_layout(input: LayoutInput<'_>) -> LayoutInspection {
         let intentional = std::array::from_fn(|axis| scroll[axis] || reveals[axis].is_some());
         let mut zero_axes = intentional_zero;
         if inspect && style.display != Display::Contents {
-            let mut issue = |kind, measurements| {
-                result
-                    .issues
-                    .push(layout_issue(tree, source, node, kind, measurements));
+            let mut issue = |kind, measurements, overflow_px| {
+                let mut issue = layout_issue(tree, source, node, kind, measurements);
+                issue.finding.overflow_px = overflow_px;
+                result.issues.push(issue);
             };
-            if let Some(rect) = bounds.filter(|rect| valid_rect(*rect)) {
+            if let Some(rect) = bounds.filter(|rect| valid_bounds(*rect)) {
                 let local = tree.local_bounds(node).unwrap_or(rect);
                 let collapsed = [local.width <= 0.0, local.height <= 0.0];
                 let dimensions = [style.width, style.height];
@@ -239,12 +256,12 @@ pub fn inspect_layout(input: LayoutInput<'_>) -> LayoutInspection {
                     zero_axes[axis] = collapsed[axis]
                         && (intentional_zero[axis] || explicit_zero(dimensions[axis]));
                     if expects_size && collapsed[axis] && !zero_axes[axis] {
-                        issue(kind, Measurements::Geometry { bounds, clip: None });
+                        issue(kind, Measurements::Geometry { bounds, clip: None }, None);
                     }
                 }
                 if !collapsed.contains(&true) {
-                    if let Some(clip) =
-                        clipping_ancestor(rect, &clips).filter(|clip| clip.node != node)
+                    if let Some((clip, overflow_px)) = clipping_ancestor(rect, &clips)
+                        .filter(|(clip, _)| clip.surface || clip.node != node)
                     {
                         issue(
                             LayoutIssueKind::ChildOverflow {
@@ -254,6 +271,7 @@ pub fn inspect_layout(input: LayoutInput<'_>) -> LayoutInspection {
                                 bounds,
                                 clip: Some(clip.bounds),
                             },
+                            Some(overflow_px),
                         );
                     }
                     if let LayoutPosition::Child { parent, .. } = position
@@ -263,6 +281,7 @@ pub fn inspect_layout(input: LayoutInput<'_>) -> LayoutInspection {
                         issue(
                             LayoutIssueKind::ConcentricRadius { container: parent },
                             measurements,
+                            None,
                         );
                     }
                     if !flags.contains(SemanticsFlags::SECRET)
@@ -303,7 +322,7 @@ pub fn inspect_layout(input: LayoutInput<'_>) -> LayoutInspection {
                             ),
                             (root_font_size, scale_factor),
                         ) {
-                            issue(LayoutIssueKind::TextTruncation, measurements);
+                            issue(LayoutIssueKind::TextTruncation, measurements, None);
                         }
                     }
                 }
@@ -314,6 +333,7 @@ pub fn inspect_layout(input: LayoutInput<'_>) -> LayoutInspection {
                         bounds: None,
                         clip: None,
                     },
+                    None,
                 );
             }
         }
@@ -326,6 +346,7 @@ pub fn inspect_layout(input: LayoutInput<'_>) -> LayoutInspection {
                 bounds: boxes.padding,
                 axes,
                 intentional,
+                surface: false,
             });
         }
         let first = pending.len();
@@ -461,14 +482,6 @@ fn layout_issue(
     }
 }
 
-fn valid_rect(rect: Rect) -> bool {
-    [rect.x, rect.y, rect.width, rect.height]
-        .into_iter()
-        .all(f32::is_finite)
-        && rect.width >= 0.0
-        && rect.height >= 0.0
-}
-
 fn explicit_zero(length: Length) -> bool {
     matches!(
         length,
@@ -489,7 +502,7 @@ fn edges(rect: Rect) -> [[f32; 2]; 2] {
     ]
 }
 
-fn clipping_ancestor(rect: Rect, clips: &[Clip]) -> Option<Clip> {
+fn clipping_ancestor(rect: Rect, clips: &[Clip]) -> Option<(Clip, [f32; 4])> {
     let mut visible = edges(rect);
     for &clip in clips.iter().rev() {
         let bounds = edges(clip.bounds);
@@ -502,13 +515,18 @@ fn clipping_ancestor(rect: Rect, clips: &[Clip]) -> Option<Clip> {
                 }
             }
         }
-        if (0..2).any(|axis| {
-            clip.axes[axis]
-                && !clip.intentional[axis]
-                && (visible[axis][0] < bounds[axis][0] - TOLERANCE
-                    || visible[axis][1] > bounds[axis][1] + TOLERANCE)
-        }) {
-            return Some(clip);
+        let overflow = std::array::from_fn(|edge| {
+            let axis = edge % 2;
+            if !clip.axes[axis] || clip.intentional[axis] {
+                0.0
+            } else if edge < 2 {
+                (bounds[axis][0] - visible[axis][0]).max(0.0)
+            } else {
+                (visible[axis][1] - bounds[axis][1]).max(0.0)
+            }
+        });
+        if overflow.into_iter().any(|excess| excess > TOLERANCE) {
+            return Some((clip, overflow));
         }
     }
     None

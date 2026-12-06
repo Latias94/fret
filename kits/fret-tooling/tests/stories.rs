@@ -1,4 +1,6 @@
-use fret_data::asset::{AssetUri, PackageRoots};
+use fret_data::asset::{
+    AssetBytes, AssetUri, LoadOutcome, MemoryAssetProvider, PackageRoots, load_blueprint,
+};
 use fret_tooling::stories::{StoryCatalog, StoryError, StoryFixture, parse_story_header};
 
 const SOURCE: &str = r#"// fret-story {"schema":1,"id":"app.workspace","title":"Workspace","symbols":["NumberField"],"viewport":[960,720],"fixture":"app.workspace"}
@@ -63,6 +65,104 @@ fn header_and_template_spans_follow_fret_line_endings_and_utf8_bytes() {
             prefix.len()..prefix.len() + body.len()
         );
     }
+}
+
+#[test]
+fn standalone_snippets_only_search_templates_called_from_story() {
+    let source = r#"// fret-story {"schema":1,"id":"standalone","title":"Standalone","symbols":["Text","Chip"],"viewport":[320,240]}
+@fret(1)
+template Unused { Chip() }
+template Chip { box }
+template Helper { text("Reachable") }
+export template Story { Helper() }
+"#;
+    let catalog = StoryCatalog::discover([(uri("standalone"), source)]).unwrap();
+    let story = catalog.get("standalone").unwrap();
+    assert_eq!(story.snippet(), "export template Story { Helper() }");
+    assert_eq!(
+        story.snippet_for_symbol("text"),
+        Some(r#"template Helper { text("Reachable") }"#)
+    );
+    assert!(story.snippet_for_symbol("Chip").is_none());
+    assert_eq!(catalog.for_symbol("Chip").count(), 1);
+}
+
+#[test]
+fn linked_snippets_resolve_the_reachable_same_named_helper_and_its_original_span() {
+    let source = r#"// fret-story {"schema":1,"id":"linked","title":"Linked","symbols":["Chip","Unused"],"viewport":[320,240]}
+@fret(1)
+import "_unused.fret" as spare
+import "_live.fret" as scene
+import "@fret-ui/studio/chip.fret" as other
+export template Story {
+    other::Chip()
+    scene::Page()
+}
+"#;
+    let live = concat!(
+        "@fret(1)\r\n",
+        "import \"@fret-ui/app/index.fret\" as widgets\r\n",
+        "// Préambule 🎨\r\n",
+        "export template Page { Details() }\r\n",
+        "template Details {\r\n    widgets::Chip &live\r\n}",
+        "\r\n"
+    );
+    let unused = r#"@fret(1)
+import "@fret-ui/app/index.fret" as widgets
+export template Page { Details() }
+template Details {
+    widgets::Chip &unused
+    widgets::Unused()
+}
+"#;
+    let mut roots = PackageRoots::new();
+    for package in ["@fret-ui/stories", "@fret-ui/app", "@fret-ui/studio"] {
+        roots.insert(package).unwrap();
+    }
+    let mut provider = MemoryAssetProvider::new(roots);
+    for (asset, text) in [
+        ("@fret-ui/stories/app/linked.fret", source),
+        ("@fret-ui/stories/app/_live.fret", live),
+        ("@fret-ui/stories/app/_unused.fret", unused),
+        (
+            "@fret-ui/app/index.fret",
+            "@fret(1)\nexport import \"components.fret\"\n",
+        ),
+        (
+            "@fret-ui/app/components.fret",
+            "@fret(1)\nexport template Chip { box }\nexport template Unused { box }\n",
+        ),
+        (
+            "@fret-ui/studio/chip.fret",
+            "@fret(1)\nexport template Chip { box }\n",
+        ),
+    ] {
+        provider
+            .insert(asset, AssetBytes::Static(text.as_bytes()))
+            .unwrap();
+    }
+    let entry = uri("linked");
+    let catalog = StoryCatalog::discover([(entry.clone(), source)]).unwrap();
+    let story = catalog.get("linked").unwrap();
+    let LoadOutcome::Ready(blueprint) = load_blueprint(&mut provider, &entry).unwrap() else {
+        panic!("memory provider returned pending");
+    };
+    let compiled = blueprint.compile(&[]).unwrap();
+    let snippet = story
+        .linked_snippet_for_symbol("app::chip", &compiled)
+        .unwrap()
+        .unwrap();
+    let expected = "template Details {\r\n    widgets::Chip &live\r\n}";
+    let start = live.find(expected).unwrap();
+    assert_eq!(snippet.uri, &uri("_live"));
+    assert_eq!(snippet.span, start..start + expected.len());
+    assert_eq!(snippet.text, expected);
+    assert!(
+        story
+            .linked_snippet_for_symbol("Unused", &compiled)
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]

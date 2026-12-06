@@ -16,7 +16,11 @@ use std::{
 
 use fret_a11y::{Accessibility, GraftTarget, accesskit::TreeId};
 use fret_base::BaseRuntime;
-use fret_core::{UiTree, layout::ViewportMetrics, paint::PaintCache};
+use fret_core::{
+    UiTree,
+    layout::ViewportMetrics,
+    paint::{PaintCache, extract_public_draw_list},
+};
 use fret_data::{
     BlueprintError, DataStore, MountId, UiBlueprint,
     asset::{AssetProvider, AssetUri, LoadOutcome, load_blueprint},
@@ -29,6 +33,7 @@ use fret_render::{Color, DrawList, Rect, UiSurface};
 use fret_tooling::oracle::baseline::{AUDIT_BASELINE_FILE_NAME, AuditBaseline, AuditDate};
 use fret_tooling::oracle::{self, OracleFinding, OracleReport, OracleRepro, OracleVerdict};
 use fret_tooling::patch::PatchPreview;
+use fret_tooling::stress::{self, StressLimit, StressVariant};
 use fret_tooling::{Diagnostic, Severity, check_error, standard_tags};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -41,6 +46,7 @@ pub(super) const USAGE: &str = "Usage: fret preview <source.fret> [--entry <temp
 [-o|--output|--out <preview.png>] [--format human|json] [--theme light|dark|high-contrast] \
 [--size <width>x<height>] [--scale <dpi-scale>] [--rtl] [--pseudo-l10n] [--data <mock.json>] \
 [--text-scale <factor>] [--focus <key>] [--resting-border <key>] \
+[--oracle] [--overlay <annotated.png>] \
 [--backend cpu|gpu] [--root <dir>] [--package @org/pkg=<dir>]... [--builtin]";
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize)]
@@ -73,6 +79,11 @@ pub(super) struct PreviewOptions {
     pub data: Option<Value>,
     pub backend: PreviewBackend,
     pub png: bool,
+    pub audit: bool,
+    #[serde(skip)]
+    pub overlay: bool,
+    #[serde(skip)]
+    pub stress_variant: Option<StressVariant>,
     pub text_scale: f32,
     pub focus: Option<String>,
     pub resting_border: Option<String>,
@@ -92,6 +103,9 @@ impl Default for PreviewOptions {
             data: None,
             backend: PreviewBackend::default(),
             png: false,
+            audit: false,
+            overlay: false,
+            stress_variant: None,
             text_scale: 1.0,
             focus: None,
             resting_border: None,
@@ -113,6 +127,10 @@ pub(super) struct PreviewReport {
     backend: PreviewBackend,
     fixture: Fixture,
     oracle: OracleReport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    overlay: Option<Vec<oracle::OverlayMark>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    synthesis: Option<Synthesis>,
     phases: Phases,
     diagnostics: Vec<Diagnostic>,
     issues: Vec<Issue>,
@@ -127,6 +145,12 @@ pub(super) struct PreviewReport {
     text_sample: Option<oracle::TextScaleSample>,
     #[serde(skip)]
     story: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct Synthesis {
+    host_paths: usize,
+    limits: Vec<StressLimit>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -232,6 +256,8 @@ impl PreviewReport {
             backend: options.backend,
             fixture: Fixture::new(options)?,
             oracle: OracleReport::default(),
+            overlay: None,
+            synthesis: None,
             phases: Phases::default(),
             diagnostics: Vec::new(),
             issues: Vec::new(),
@@ -255,6 +281,21 @@ impl PreviewReport {
     pub(super) fn has_runtime_limits(&self) -> bool {
         [self.phases.mount, self.phases.layout, self.phases.semantics].contains(&Status::Limited)
             || self.phases.interaction == Some(Status::Limited)
+            || self
+                .synthesis
+                .as_ref()
+                .is_some_and(|report| !report.limits.is_empty())
+    }
+
+    pub(super) fn pixels_limited(&self) -> bool {
+        self.phases.pixels == Status::Limited
+    }
+
+    pub(super) fn verified(&self) -> bool {
+        !self.has_failures()
+            && !self.has_runtime_limits()
+            && self.phases.pixels == Status::Passed
+            && self.diagnostics.is_empty()
     }
 
     pub(super) fn unprovided_parameters(
@@ -454,6 +495,11 @@ impl PreviewReport {
         if let Some(cpu) = &self.cpu {
             cpu.write_text(out)?;
         }
+        if let Some(overlay) = &self.overlay {
+            for mark in overlay {
+                writeln!(out, "{} {} {:?}", mark.id, mark.rule_id, mark.pixel_box)?;
+            }
+        }
         Ok(())
     }
 }
@@ -504,7 +550,33 @@ pub(super) fn preview_uri(
 ) -> CliResult<PreviewResult> {
     let tags = standard_tags();
     match load_blueprint(provider, uri) {
-        Ok(LoadOutcome::Ready(blueprint)) => preview_blueprint(provider, uri, &blueprint, options),
+        Ok(LoadOutcome::Ready(blueprint)) => {
+            if options.stress_variant.is_some()
+                && let Ok(entry) = entry_name(
+                    &blueprint,
+                    options.entry.as_deref().or_else(|| {
+                        story_header(&blueprint).map(|_| fret_tooling::stories::STORY_ENTRY)
+                    }),
+                )
+                && let Some((fixture, source)) = stress::parameter_fixture(&blueprint, entry)
+            {
+                let mut overlay = fret_tooling::SourceOverlay {
+                    provider,
+                    sources: &[(source.uri().to_owned(), source)].into(),
+                };
+                let mut result = preview_uri(
+                    &mut overlay,
+                    uri,
+                    &PreviewOptions {
+                        entry: Some(fixture),
+                        ..options.clone()
+                    },
+                )?;
+                result.report.entry = Some(entry.to_owned());
+                return Ok(result);
+            }
+            preview_blueprint(provider, uri, &blueprint, options)
+        }
         Ok(LoadOutcome::Pending { uris, .. }) => {
             let mut report = PreviewReport::new(uri, options)?;
             report.fail(
@@ -613,18 +685,20 @@ fn preview_candidate(
     let mut report = PreviewReport::new(uri, options)?;
     let tags = standard_tags();
     let blueprint = candidate.source();
-    report.story = blueprint
-        .source_snapshot(0)
-        .and_then(|source| std::str::from_utf8(source.bytes()).ok())
-        .and_then(|source| fret_tooling::stories::parse_story_header(source).ok())
-        .map(|header| header.id);
+    report.story = story_header(blueprint).map(|header| header.id);
     let (compiled, diagnostics) = crate::check::inspect_blueprint(blueprint, provider, &tags);
     let has_errors = diagnostics
         .iter()
         .any(|item| item.severity == Severity::Error);
     report.diagnostics = diagnostics;
     let png = if let Some(compiled) = compiled.filter(|_| !has_errors) {
-        match entry_name(blueprint, options.entry.as_deref()) {
+        let entry = options.entry.as_deref().or_else(|| {
+            report
+                .story
+                .is_some()
+                .then_some(fret_tooling::stories::STORY_ENTRY)
+        });
+        match entry_name(blueprint, entry) {
             Ok(entry) => match compiled.manifest(entry) {
                 Ok(manifest) => {
                     report.entry = Some(entry.to_owned());
@@ -635,6 +709,7 @@ fn preview_candidate(
                         let control_options = PreviewOptions {
                             text_scale: 1.0,
                             png: false,
+                            overlay: false,
                             ..options.clone()
                         };
                         let mut control = PreviewReport::new(uri, &control_options)?;
@@ -646,11 +721,14 @@ fn preview_candidate(
                             &manifest,
                             &control_options,
                             None,
-                            RenderMode::Preview { text_scale: true },
+                            RenderMode::Preview {
+                                text_scale: true,
+                                unscaled: None,
+                            },
                         )?;
                         unscaled = control.text_sample;
                     }
-                    let png = render_entry(
+                    render_entry(
                         &mut report,
                         &candidate,
                         &compiled,
@@ -659,29 +737,9 @@ fn preview_candidate(
                         patch_mount,
                         RenderMode::Preview {
                             text_scale: check_text_scale,
+                            unscaled: unscaled.as_ref(),
                         },
-                    )?;
-                    if let (Some(unscaled), Some(scaled)) = (unscaled, report.text_sample.take()) {
-                        let layout_failures = report
-                            .issues
-                            .iter()
-                            .filter(|issue| issue.phase == Phase::Layout)
-                            .count();
-                        let mut finding =
-                            oracle::inspect_text_scale(&unscaled, &scaled, layout_failures);
-                        let mut repro = report.fixture.oracle_repro();
-                        repro.steps.push(
-                            "Present a separate 1× control fixture before checking 2×".into(),
-                        );
-                        finding.repro = Some(repro);
-                        report.record_oracle(finding);
-                    } else if check_text_scale && report.phases.mount == Status::Passed {
-                        report.oracle.limit(
-                            oracle::CoverageLimit::SurfaceUnavailable,
-                            "The 1× control fixture could not be presented for comparison",
-                        );
-                    }
-                    png
+                    )?
                 }
                 Err(error) => {
                     report.blueprint_error(Phase::Static, &error, &tags);
@@ -699,6 +757,11 @@ fn preview_candidate(
     };
     report.finish_runtime();
     Ok(PreviewResult { report, png })
+}
+
+fn story_header(blueprint: &UiBlueprint) -> Option<fret_tooling::stories::StoryHeader> {
+    let source = blueprint.source_snapshot(0)?;
+    fret_tooling::stories::parse_story_header(std::str::from_utf8(source.bytes()).ok()?).ok()
 }
 
 pub(super) fn skin_entry(
@@ -751,8 +814,13 @@ fn entry_name<'a>(
 }
 
 enum RenderMode<'a> {
-    Preview { text_scale: bool },
-    SkinSuite { mount_entry: &'a str },
+    Preview {
+        text_scale: bool,
+        unscaled: Option<&'a oracle::TextScaleSample>,
+    },
+    SkinSuite {
+        mount_entry: &'a str,
+    },
 }
 
 fn render_entry(
@@ -770,15 +838,6 @@ fn render_entry(
     let warmup = fixture.frames;
     let blueprint = candidate.source();
     let locale = fixture.install_locale(&mut tree, &mut store);
-    let mock = fixture::install_data(&mut store, blueprint, manifest, options.data.as_ref())?;
-    let mut viewport = ViewportMetrics::new(options.size.map(|n| n as f32));
-    viewport.root_font_size *= options.text_scale;
-    let mut mount = MountOptions {
-        track_changes: true,
-        environment: EnvironmentScope::Initial(fixture.environment(viewport)),
-        ..MountOptions::default()
-    };
-    let mut base = BaseRuntime::default();
     let entry = match mode {
         RenderMode::Preview { .. } => report
             .entry
@@ -787,6 +846,37 @@ fn render_entry(
         RenderMode::SkinSuite { mount_entry } => mount_entry,
     };
     let tags = compiled.custom_tags();
+    let stress = match options.stress_variant {
+        Some(variant) => match stress::synthesize(compiled, entry, variant) {
+            Ok(fixture) => Some(fixture),
+            Err(error) => {
+                report.blueprint_error(Phase::Mount, &error, tags);
+                return Ok(None);
+            }
+        },
+        None => None,
+    };
+    let mut mock = stress
+        .as_ref()
+        .map_or_else(BTreeSet::new, |stress| stress.install_host_data(&mut store));
+    report.synthesis = stress.as_ref().map(|stress| Synthesis {
+        host_paths: mock.len(),
+        limits: stress.limits.clone(),
+    });
+    mock.extend(fixture::install_data(
+        &mut store,
+        blueprint,
+        manifest,
+        options.data.as_ref(),
+    )?);
+    let mut viewport = ViewportMetrics::new(options.size.map(|n| n as f32));
+    viewport.root_font_size *= options.text_scale;
+    let mut mount = MountOptions {
+        track_changes: true,
+        environment: EnvironmentScope::Initial(fixture.environment(viewport)),
+        ..MountOptions::default()
+    };
+    let mut base = BaseRuntime::default();
     let mounted = match candidate {
         Candidate::Source(_) => compiled.mount(&mut tree, &mut store, entry, mount),
         Candidate::Draft {
@@ -807,6 +897,13 @@ fn render_entry(
         }
     };
     let mut mounted = match mounted.and_then(|mut mounted| {
+        if let Some(stress) = &stress
+            && let Some(synthesis) = &mut report.synthesis
+        {
+            synthesis
+                .limits
+                .extend(stress.install_local_state(&mounted, &mut store));
+        }
         fixture.apply_named_themes(blueprint, &mut mounted, &mut tree, &mut store)?;
         base.attach(&mut tree, &mut store, &mounted)?;
         Ok(mounted)
@@ -922,7 +1019,13 @@ fn render_entry(
         }
     }
     report.phases.mount = Status::Passed;
-    if matches!(mode, RenderMode::Preview { text_scale: true }) {
+    if matches!(
+        mode,
+        RenderMode::Preview {
+            text_scale: true,
+            ..
+        }
+    ) {
         report.text_sample = Some(oracle::TextScaleSample::capture(
             probe.runtime.tree,
             root,
@@ -945,10 +1048,35 @@ fn render_entry(
             blueprint,
             root_font_size: viewport.root_font_size,
             text_scale: options.text_scale,
+            audit_bounds: options.audit.then(|| Rect::new(0.0, 0.0, width, height)),
+            high_contrast: matches!(options.theme, PreviewTheme::HighContrast),
         },
     );
     for finding in oracle::inspect_geometry(probe.runtime.tree, root, probe.base) {
         report.record_oracle(finding);
+    }
+    if let RenderMode::Preview { unscaled, .. } = mode
+        && options.text_scale == 2.0
+    {
+        if let (Some(unscaled), Some(scaled)) = (unscaled, report.text_sample.take()) {
+            let layout_failures = report
+                .issues
+                .iter()
+                .filter(|issue| issue.phase == Phase::Layout)
+                .count();
+            let mut finding = oracle::inspect_text_scale(unscaled, &scaled, layout_failures);
+            let mut repro = report.fixture.oracle_repro();
+            repro
+                .steps
+                .push("Present a separate 1× control fixture before checking 2×".into());
+            finding.repro = Some(repro);
+            report.record_oracle(finding);
+        } else {
+            report.oracle.limit(
+                oracle::CoverageLimit::SurfaceUnavailable,
+                "The 1× control fixture could not be presented for comparison",
+            );
+        }
     }
     let mut accessibility = Accessibility::default();
     accessibility.set_active(true);
@@ -980,7 +1108,25 @@ fn render_entry(
         report.limit(PIXEL_PHASE, "headless_suite", "rasterization", None);
         return Ok(None);
     }
-    let png = pixels::capture(report, surface, &mut draw_list, &text, options.png);
+    let mut public_draw_list = DrawList::new();
+    extract_public_draw_list(
+        &tree,
+        root,
+        &mut text,
+        &mut PaintCache::new(),
+        options.scale,
+        &mut public_draw_list,
+    );
+    if options.overlay {
+        let marks = oracle::overlay_marks(
+            &report.oracle.findings,
+            report.fixture.pixel_size,
+            options.scale,
+        );
+        oracle::append_overlay(&mut public_draw_list, &marks, options.scale);
+        report.overlay = Some(marks);
+    }
+    let png = pixels::capture(report, surface, &mut public_draw_list, &text, options.png);
     if let Some(patch_mount) = patch_mount {
         *patch_mount = Some(PatchPreview {
             tree,
@@ -1027,6 +1173,12 @@ pub(super) fn run_with_defaults(
             Some("-o" | "--output" | "--out") => {
                 set_once(&mut output, PathBuf::from(value()?), "--output")?;
             }
+            Some("--overlay") => {
+                set_once(&mut output, PathBuf::from(value()?), "--overlay/--output")?;
+                options.overlay = true;
+                options.audit = true;
+            }
+            Some("--oracle") => options.audit = true,
             Some("--data") => set_once(&mut data, PathBuf::from(value()?), "--data")?,
             Some("--check") => check = true,
             Some("--suite") if skin_check => {
@@ -1080,6 +1232,9 @@ pub(super) fn run_with_defaults(
     let input = input.ok_or(USAGE)?;
     options.data = data.as_deref().map(read_mock).transpose()?;
     options.png = output.is_some();
+    if options.overlay && matches!(options.backend, PreviewBackend::Gpu) {
+        return Err("--overlay requires --backend cpu".into());
+    }
     let (files, input) = sources.resolve(&input)?;
     let uri = files.project_uri(&input)?;
     if suite.is_some() {
@@ -1150,13 +1305,13 @@ fn load_audit_baseline(
     )))
 }
 
-fn read_mock(path: &Path) -> CliResult<Value> {
+pub(super) fn read_mock(path: &Path) -> CliResult<Value> {
     let file = fs::File::open(path)?;
     serde_json::from_reader(io::BufReader::new(file))
         .map_err(|error| format!("{}: {error}", path.display()).into())
 }
 
-fn logical_size(input: &str) -> CliResult<[u32; 2]> {
+pub(super) fn logical_size(input: &str) -> CliResult<[u32; 2]> {
     let (width, height) = input
         .split_once('x')
         .ok_or("expected --size WIDTHxHEIGHT")?;
