@@ -655,6 +655,7 @@ dependencies = [
  "fret-canvas",
  "fret-core",
  "fret-data",
+ "fret-game",
  "fret-render",
  "fret-test",
  "fret-wgpu",
