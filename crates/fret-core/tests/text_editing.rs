@@ -1,4 +1,4 @@
-use fret_core::layout::{LayoutPass, Length, ViewportMetrics};
+use fret_core::layout::{AlignItems, FlexDirection, LayoutPass, Length, ViewportMetrics};
 use fret_core::paint::{PaintCache, extract_draw_list};
 use fret_core::semantics::{SemanticsFlags, SemanticsNode};
 use fret_core::text::{TextEditConfig, TextLayoutCache, TextStyle};
@@ -185,6 +185,85 @@ fn editor_colors_reach_caret_selection_and_placeholder_paint() {
             .iter()
             .any(|command| matches!(command, DrawCmd::SdfQuad { fill, .. } if *fill == caret))
     );
+}
+
+#[test]
+fn secret_intrinsic_width_preserves_sibling_layout_and_hit_positions() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|style| {
+            style.flex_direction = FlexDirection::Row;
+            style.gap = Length::Px(8.0);
+            style.align_items = AlignItems::START;
+        }),
+    );
+    let input = tree
+        .spawn_child(
+            root,
+            NodeKind::Text("".into()),
+            NodeStyle::default().with(|style| {
+                style.flex_shrink = 0.0;
+            }),
+        )
+        .unwrap();
+    let sibling = tree
+        .spawn_child(
+            root,
+            NodeKind::Box,
+            NodeStyle::default().with(|style| {
+                style.width = Length::Px(40.0);
+                style.height = Length::Px(24.0);
+            }),
+        )
+        .unwrap();
+    tree.set_text_input(input, Some(TextEditConfig::default()));
+    tree.node_mut(input)
+        .unwrap()
+        .set_semantics(Some(
+            SemanticsNode::default().with(|node| node.flags = SemanticsFlags::SECRET),
+        ))
+        .unwrap();
+    let mut text = TextLayoutCache::new();
+    assert_eq!(text.register_font_bytes(ttf_noto_sans::REGULAR), 1);
+    let mut without_hint = None;
+    for hint in [None, Some("Enter your password".into())] {
+        tree.set_text_placeholder(input, hint);
+        tree.set_text_authoritative(input, "").unwrap();
+        solve(&mut tree, &mut text);
+        let input_box = tree.visual_bounds(input).unwrap();
+        let sibling_box = tree.visual_bounds(sibling).unwrap();
+        let hit = [sibling_box.x + 1.0, sibling_box.y + 1.0];
+        assert_eq!(tree.hit_test(root, hit), Some(sibling));
+        assert!(input_box.height > 0.0);
+        if let Some(width) = without_hint.replace(input_box.width) {
+            assert!(
+                input_box.width > width,
+                "the placeholder supplies an intrinsic width"
+            );
+        }
+        for value in [
+            "",
+            "x",
+            "a long password that fills the editor",
+            "a\u{301}\u{327}",
+        ] {
+            tree.set_text_authoritative(input, value).unwrap();
+            solve(&mut tree, &mut text);
+            assert_eq!(tree.visual_bounds(input), Some(input_box), "{value:?}");
+            assert_eq!(tree.visual_bounds(sibling), Some(sibling_box), "{value:?}");
+            assert_eq!(tree.hit_test(root, hit), Some(sibling), "{value:?}");
+        }
+    }
+
+    tree.node_mut(input).unwrap().set_semantics(None).unwrap();
+    tree.set_text_authoritative(input, "").unwrap();
+    solve(&mut tree, &mut text);
+    let x = tree.visual_bounds(sibling).unwrap().x;
+    tree.set_text_authoritative(input, "a long public value that fills the editor")
+        .unwrap();
+    solve(&mut tree, &mut text);
+    assert!(tree.visual_bounds(sibling).unwrap().x > x);
 }
 
 #[test]

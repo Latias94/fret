@@ -8,6 +8,8 @@ mod lists;
 mod model;
 mod palette;
 mod scene;
+#[cfg(test)]
+mod stack_gate;
 mod studio;
 mod vector;
 
@@ -600,8 +602,8 @@ struct Editor {
     console_mount: MountedBlueprint,
     preview: Preview,
     paint_surface: SurfaceId,
-    parked_console: Option<HostedSurface>,
-    parked_preview: Option<HostedSurface>,
+    parked_console: Option<Box<HostedSurface>>,
+    parked_preview: Option<Box<HostedSurface>>,
     console_floating: bool,
     preview_floating: bool,
     dock_items: Option<docking::PaneItems>,
@@ -1292,13 +1294,13 @@ impl HostApp for Editor {
         let mut tree = UiTree::new();
         let root = tree.spawn(NodeKind::Box, NodeStyle::default());
         let placeholder = HostedSurface::new(tree, DataStore::new(), Default::default(), root);
-        *retained = Some(std::mem::replace(ui, placeholder));
+        *retained = Some(Box::new(std::mem::replace(ui, placeholder)));
     }
 
     fn restore_tab(&mut self, id: SurfaceId) -> Option<HostedSurface> {
         match id {
-            CONSOLE => self.parked_console.take(),
-            PREVIEW => self.parked_preview.take(),
+            CONSOLE => self.parked_console.take().map(|surface| *surface),
+            PREVIEW => self.parked_preview.take().map(|surface| *surface),
             OVERFLOW
                 if self
                     .smoke

@@ -22,7 +22,7 @@ pub fn inspect_text_runs(
     }
     let mut spans = Vec::new();
     let mut replay = DrawList::new();
-    extract(
+    extract::<false>(
         tree,
         root,
         text,

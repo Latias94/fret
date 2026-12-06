@@ -3,13 +3,16 @@ use fret_a11y::accesskit::{
     Action, ActionData, ActionRequest, NodeId as AccessId, Role, TreeId, TreeUpdate,
 };
 use fret_a11y::{Accessibility, ActionResult, GraftTarget};
+use fret_base::{BaseRuntime, WriteIssue};
 use fret_core::{
-    ActionId, FocusMode, NodeId, NodeKind, NodeStyle, PseudoState, UiTree, Utf16Range,
+    ActionId, ChangeSource, FocusMode, NodeId, NodeKind, NodeStyle, PseudoState, SeatId, UiTree,
+    Utf16Range,
     behaviors::{Layer, LayerKind},
     layout::{LayoutPass, Length, ViewportMetrics},
     semantics::{SemanticsFlags, SemanticsNode, SemanticsNumeric, SemanticsRole},
     text::{TextEditConfig, TextLayoutCache},
 };
+use fret_data::{DataStore, UiValue, parse_blueprint};
 use fret_render::Rect;
 
 const TARGET: GraftTarget = GraftTarget {
@@ -367,6 +370,101 @@ fn recycling_a_b_a_retires_actions_and_run_ids_from_both_prior_occupants() {
     assert_eq!(
         editor.act(select_all(editor.node(&consumer))),
         ActionResult::Handled
+    );
+}
+
+#[test]
+fn native_set_value_validates_the_logarithmic_number_domain() {
+    let source = r#"
+        @fret(1)
+        template Main {
+            drag_number &number {
+                key: "number"
+                default-value: 20.0
+                log-scale: true
+                min: 1
+                max: 100
+                text_input @part(input) { key: "editor"; width: 100px; height: 24px; }
+            }
+        }
+    "#;
+    let mut base = BaseRuntime::default();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mount = base
+        .mount(
+            &mut tree,
+            &mut store,
+            parse_blueprint(source).unwrap(),
+            "Main",
+            Default::default(),
+        )
+        .unwrap();
+    let root = mount.root();
+    let editor = tree.find_by_key(root, "editor").unwrap();
+    let control = base
+        .control(tree.find_by_key(root, "number").unwrap())
+        .unwrap();
+    let mut text = TextLayoutCache::new();
+    tree.layout(LayoutPass::new(ViewportMetrics::new([240.0, 120.0])).with_text(&mut text, 1.0));
+    let mut bridge = Accessibility::default();
+    bridge.set_active(true);
+    let [update]: [_; 1] = bridge
+        .update(&tree, root, &mut text, TARGET)
+        .try_into()
+        .unwrap();
+    let consumer = Tree::new(update, true);
+    let node = lookup(&consumer, AccessId(tree.semantics_id(editor))).unwrap();
+    assert_eq!(node.role(), Role::SpinButton);
+    assert!(node.data().supports_action(Action::SetValue));
+
+    let mut set_value = |data| {
+        let handled = match bridge.action(&mut tree, request(node, Action::SetValue, Some(data))) {
+            ActionResult::Widget(request) => base
+                .dispatch_semantic(&mut tree, &mut store, root, SeatId::PRIMARY, request)
+                .is_some(),
+            ActionResult::TextEdited(target) => {
+                assert_eq!(target, editor);
+                base.notify_text_edited(
+                    &mut tree,
+                    &mut store,
+                    root,
+                    target,
+                    ChangeSource::Programmatic,
+                );
+                !matches!(
+                    base.state(control).unwrap().issue(),
+                    Some(WriteIssue::Rejected(rejection)) if rejection.code == "invalid-number"
+                )
+            }
+            ActionResult::Ignored => false,
+            result => panic!("unexpected native action result: {result:?}"),
+        };
+        (
+            handled,
+            base.state(control).unwrap().accepted_value().clone(),
+        )
+    };
+
+    for value in [0.0, -5.0, 0.5, 101.0, f64::NAN] {
+        assert_eq!(
+            set_value(ActionData::NumericValue(value)),
+            (false, UiValue::F64(20.0))
+        );
+    }
+    for value in ["0", "-5", "0.5", "101"] {
+        assert_eq!(
+            set_value(ActionData::Value(value.into())),
+            (false, UiValue::F64(20.0))
+        );
+    }
+    assert_eq!(
+        set_value(ActionData::NumericValue(50.0)),
+        (true, UiValue::F64(50.0))
+    );
+    assert_eq!(
+        set_value(ActionData::Value("100".into())),
+        (true, UiValue::F64(100.0))
     );
 }
 

@@ -86,6 +86,34 @@ impl UiTree {
         skipped_menu: Option<NodeId>,
         skipped: &impl Fn(NodeId, RoutingReason),
     ) -> (Option<NodeId>, Option<NodeId>) {
+        if self.observer().is_none() {
+            return self.pick_layers::<INSPECT, TRACE>(
+                root,
+                point,
+                filter,
+                skipped_menu,
+                skipped,
+                &|| {},
+            );
+        }
+        let visits = std::cell::Cell::new(0);
+        let result =
+            self.pick_layers::<INSPECT, TRACE>(root, point, filter, skipped_menu, skipped, &|| {
+                visits.set(visits.get() + 1)
+            });
+        self.observe_hit_visits(visits.get());
+        result
+    }
+
+    fn pick_layers<const INSPECT: bool, const TRACE: bool>(
+        &self,
+        root: NodeId,
+        point: [f32; 2],
+        filter: Option<&HitFilter<'_>>,
+        skipped_menu: Option<NodeId>,
+        skipped: &impl Fn(NodeId, RoutingReason),
+        visit: &impl Fn(),
+    ) -> (Option<NodeId>, Option<NodeId>) {
         if !point.into_iter().all(f32::is_finite)
             || self.surface_mapping(root).is_some_and(|mapping| {
                 mapping.has_letterbox() && !mapping.contains_logical_point(point)
@@ -104,7 +132,8 @@ impl UiTree {
                 })
             })
         };
-        let hit = |id| self.hit_branch_in::<INSPECT, TRACE>(id, point, filter, scope, skipped);
+        let hit =
+            |id| self.hit_branch_in::<INSPECT, TRACE>(id, point, filter, scope, skipped, visit);
         let modal = if INSPECT {
             None
         } else {
@@ -218,7 +247,7 @@ impl UiTree {
         point: [f32; 2],
         filter: Option<&HitFilter<'_>>,
     ) -> Option<NodeId> {
-        self.hit_branch_in::<INSPECT, false>(root, point, filter, None, &|_, _| {})
+        self.hit_branch_in::<INSPECT, false>(root, point, filter, None, &|_, _| {}, &|| {})
     }
 
     fn hit_branch_in<const INSPECT: bool, const TRACE: bool>(
@@ -228,6 +257,7 @@ impl UiTree {
         filter: Option<&HitFilter<'_>>,
         scope: Option<NodeId>,
         skipped: &impl Fn(NodeId, RoutingReason),
+        count_visit: &impl Fn(),
     ) -> Option<NodeId> {
         enum Visit {
             Branch(NodeId, Rect, TransformSpace),
@@ -261,6 +291,7 @@ impl UiTree {
             Some(Visit::Branch(child, bounds, world))
         };
         while let Some(visit) = pending.pop() {
+            count_visit();
             let (id, bounds, world) = match visit {
                 Visit::Branch(id, bounds, world) => (id, bounds, world),
                 Visit::Sibling(parent, end, origin, space) => {

@@ -172,3 +172,25 @@ fn anchor_matched_overlay_reflows_with_its_anchor() {
     let (_, observed) = stateful_ui(include_bytes!("../corpus/stateful_ui/overlay-anchor-width"));
     assert_eq!(observed.overlay_anchor_width_resizes, 2);
 }
+
+#[test]
+fn gesture_storms_settle_each_edit_once_and_retire_stale_leases() {
+    use fret_test::stateful::UiOp::GestureStorm;
+
+    let (ops, observed) = stateful_ui(include_bytes!("../corpus/stateful_ui/gesture-storms"));
+    assert_eq!(
+        ops,
+        [
+            GestureStorm(0),
+            GestureStorm(1),
+            GestureStorm(2),
+            GestureStorm(3)
+        ]
+    );
+    assert_eq!(observed.gesture_storms, 4);
+    assert_eq!(observed.gesture_winners, 4);
+    assert_eq!(observed.edit_begins, 4);
+    assert_eq!(observed.edit_commits, 2);
+    assert_eq!(observed.edit_cancels, 2);
+    assert_eq!(observed.retired_edit_occupants, 2);
+}

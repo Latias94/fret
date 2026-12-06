@@ -2,6 +2,8 @@
 
 mod dock_paint;
 mod drag;
+#[cfg(test)]
+mod hostile;
 mod input;
 mod redraw;
 

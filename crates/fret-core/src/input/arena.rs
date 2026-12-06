@@ -171,6 +171,7 @@ struct SequenceSlot {
     down_time_ns: u64,
     tap_slop: f32,
     legacy: bool,
+    sampled: bool,
     candidates: SmallVec<[Candidate; CANDIDATE_CAPACITY]>,
     transfer: Option<ActiveTransfer>,
 }
@@ -184,12 +185,28 @@ impl SequenceSlot {
     }
 
     fn observe(&mut self, point: [f32; 2], time_ns: u64) {
+        self.sampled = true;
         if point.into_iter().all(f32::is_finite) {
             self.sequence.last = point;
             let [x, y] = difference(self.sequence.down, point);
             self.sequence.max_excursion = self.sequence.max_excursion.max(x.hypot(y));
         }
         self.sequence.time_ns = self.sequence.time_ns.max(time_ns);
+    }
+
+    fn register(
+        &mut self,
+        registration: GestureRegistration,
+    ) -> Result<ArenaCandidateId, GestureAdmissionError> {
+        let index = self.candidates.len();
+        if index == CANDIDATE_CAPACITY {
+            return Err(GestureAdmissionError::Full);
+        }
+        self.candidates.push(Candidate {
+            registration,
+            state: CandidateState::Pending,
+        });
+        Ok(ArenaCandidateId(index as u32))
     }
 
     fn reject(&mut self, index: usize, events: &mut GestureEvents, suppress: bool) {
@@ -315,6 +332,7 @@ impl GestureArena {
             down_time_ns: time_ns,
             tap_slop: slop.max(0.0),
             legacy: false,
+            sampled: false,
             candidates: SmallVec::new(),
             transfer: None,
         };
@@ -385,6 +403,32 @@ impl GestureArena {
         self.slot(id).map(|slot| &slot.sequence)
     }
 
+    /// The winning registration, including after the sequence ends while its slot is retained.
+    pub fn winner_registration(&self, id: GestureId) -> Option<GestureRegistration> {
+        self.candidate_registration(id, self.sequence(id)?.winner?)
+    }
+
+    pub(super) fn candidate_registration(
+        &self,
+        id: GestureId,
+        candidate: ArenaCandidateId,
+    ) -> Option<GestureRegistration> {
+        Some(
+            self.slot(id)?
+                .candidates
+                .get(candidate.0 as usize)?
+                .registration,
+        )
+    }
+
+    pub(super) fn has_scroll_candidate(&self, id: GestureId) -> bool {
+        self.slot(id).is_some_and(|slot| {
+            slot.candidates.iter().any(|candidate| {
+                matches!(candidate.registration.spec, GestureSpec::ScrollPan { .. })
+            })
+        })
+    }
+
     pub fn candidate_state(
         &self,
         id: GestureId,
@@ -419,15 +463,41 @@ impl GestureArena {
         if slot.sequence.phase != SequencePhase::Collecting {
             return Err(GestureAdmissionError::Sealed);
         }
-        let index = slot.candidates.len();
-        if index == CANDIDATE_CAPACITY {
-            return Err(GestureAdmissionError::Full);
+        slot.register(registration)
+    }
+
+    pub(super) fn register_control(
+        &mut self,
+        id: GestureId,
+        registration: GestureRegistration,
+    ) -> Result<(ArenaCandidateId, bool), GestureAdmissionError> {
+        let slot = self
+            .slot_mut(id)
+            .ok_or(GestureAdmissionError::Unavailable)?;
+        if slot.sampled {
+            return Err(GestureAdmissionError::Sealed);
         }
-        slot.candidates.push(Candidate {
-            registration,
-            state: CandidateState::Pending,
-        });
-        Ok(ArenaCandidateId(index as u32))
+        if slot.sequence.phase == SequencePhase::Collecting {
+            return slot.register(registration).map(|id| (id, false));
+        }
+        if !slot.legacy || slot.sequence.phase != SequencePhase::Pending {
+            return Err(GestureAdmissionError::Sealed);
+        }
+        let candidate = slot.register(registration)?;
+        if matches!(
+            registration.spec,
+            GestureSpec::AxisDrag { .. } | GestureSpec::FreeDrag { .. }
+        ) {
+            for candidate in &mut slot.candidates {
+                if candidate.registration.spec == GestureSpec::Tap {
+                    candidate.registration.strict_tap = true;
+                }
+            }
+        }
+        if registration.immediate {
+            slot.sequence.phase = SequencePhase::Collecting;
+        }
+        Ok((candidate, registration.immediate))
     }
 
     pub fn seal(&mut self, id: GestureId) -> GestureEvents {
@@ -532,20 +602,22 @@ impl GestureArena {
     pub(super) fn revoke_invalid(
         &mut self,
         id: GestureId,
-        mut valid: impl FnMut(GestureRegistration) -> bool,
+        mut valid: impl FnMut(ArenaCandidateId, GestureRegistration) -> bool,
     ) -> GestureEvents {
         let mut events = GestureEvents::new();
         let Some(slot) = self.slot_mut(id).filter(|slot| slot.active()) else {
             return events;
         };
         if let Some(winner) = slot.sequence.winner
-            && !valid(slot.candidates[winner.0 as usize].registration)
+            && !valid(winner, slot.candidates[winner.0 as usize].registration)
         {
             return self.cancel(id);
         }
         for index in 0..slot.candidates.len() {
             let candidate = slot.candidates[index];
-            if candidate.state == CandidateState::Pending && !valid(candidate.registration) {
+            if candidate.state == CandidateState::Pending
+                && !valid(ArenaCandidateId(index as u32), candidate.registration)
+            {
                 slot.reject(index, &mut events, true);
             }
         }

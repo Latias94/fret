@@ -1,17 +1,17 @@
-use super::layers::overlay::ControlledOverlay;
 use std::{iter::successors, ops::Range, sync::Arc};
 
 use fret_core::{
-    ActionId, ChangeSource, CollectionTopology, CommandAvailability, EditPhase, FocusMode,
-    InputEvent, ItemEligibility, NodeEligibility, NodeId, NodeKind, PointerId, PseudoState as P,
-    SeatId, SeatSelectionCursor, SelectionCore, SelectionDelta, TransactionId, UiTree,
+    ActionId, ChangeSource, CollectionTopology, CommandAvailability, EditMode, EditPhase,
+    FocusMode, InputEvent, ItemEligibility, NodeEligibility, NodeId, NodeKind, PointerId,
+    PseudoState as P, SeatId, SeatSelectionCursor, SelectionCore, SelectionDelta, TransactionId,
+    UiTree,
     behaviors::{
         Interaction, Layer, LayerKind, Placement, PlacementSize, PlacementTarget, SelectionMode,
         SelectionOp, selection::LinearNavDelegate,
     },
     input::{
         ControlKeys, CueTrigger, FocusOnPointer, KeyCode, Modifiers, NavDirection, PointerButton,
-        PointerCapture,
+        PointerCapture, ValueEdit,
     },
     semantics::{HasPopup, Orientation, SemanticsFlags as F, SemanticsRole as Role},
 };
@@ -24,13 +24,14 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 
-use super::{BaseRuntime, RoutedInput, presenting_root, within};
+use super::{BaseRuntime, RoutedInput, layers::delegate_dismiss, presenting_root, within};
 use crate::{
     ControlId, ControlKind, ControlPartSpec, ControlPortSpec, ControlProjector, ControlSpec,
     ControlState, DismissAttempt, EditKey, EditProposal, OverlayOpenState,
     PartCardinality as Count, PartId, PartOwner, PortKind, RowKey, Typeahead,
     controls::Behavior,
     fuzzy::{FuzzyMatch, fuzzy_is_match, fuzzy_match_aliases},
+    port::ValuePort,
     projector::{Projection, activatable, activation},
     registry::{CONTENT, INPUT, TRIGGER, project, schema_parts, value_ports},
 };
@@ -424,7 +425,6 @@ pub struct Collection {
     embedded: bool,
     authored_open: Option<bool>,
     observed_open: Option<bool>,
-    open_binding: Option<fret_core::input::WriteBinding>,
     bound_query: Option<SmolStr>,
     query_read_pending: bool,
     embedded_context: Option<Arc<fret_core::CommandContext>>,
@@ -433,7 +433,7 @@ pub struct Collection {
     reveal_after_layout: bool,
     execution_frame: Option<u64>,
     open_proposal: Option<(u64, bool)>,
-    open_request: Option<crate::port::ValuePort>,
+    open_port: Option<ValuePort>,
     open_seat: Option<SeatId>,
     wheel_remainder: f32,
     scrim_color: Option<fret_render::Color>,
@@ -489,7 +489,6 @@ impl Collection {
             embedded: false,
             authored_open: None,
             observed_open: None,
-            open_binding: None,
             bound_query: None,
             query_read_pending: false,
             embedded_context: None,
@@ -498,7 +497,7 @@ impl Collection {
             reveal_after_layout: false,
             execution_frame: None,
             open_proposal: None,
-            open_request: None,
+            open_port: None,
             open_seat: None,
             wheel_remainder: 0.0,
             scrim_color: None,
@@ -1918,14 +1917,12 @@ impl BaseRuntime {
         }
         collection.parts = parts;
         if collection.popup() {
-            collection.open_binding = mount.write_binding(control.root, "open");
-            let port =
-                crate::port::ValuePort::resolve_live(tree, mount, control.root, id, VISIBILITY);
-            collection.open_request = port.request_route().is_some().then_some(port);
+            let port = ValuePort::resolve_live(tree, mount, control.root, id, VISIBILITY);
             // Optional two-way bindings can have a destination before their first value.
-            if collection.open_binding.is_some() && collection.authored_open.is_none() {
+            if matches!(port, ValuePort::TwoWay { .. }) && collection.authored_open.is_none() {
                 collection.authored_open = Some(false);
             }
+            collection.open_port = Some(port);
         }
         if collection.external {
             return;
@@ -2495,7 +2492,7 @@ impl BaseRuntime {
         if embedded {
             tree.set_control_hidden(content, false);
             collection.open.set_presented(true);
-        } else if !ControlledOverlay::present(&mut collection.open, tree, surface, layer) {
+        } else if collection.open.present(tree, surface, layer).is_err() {
             collection.open.set_requested_open(false);
             return false;
         } else {
@@ -2570,7 +2567,7 @@ impl BaseRuntime {
             if collection.open_proposal == Some((frame, false)) {
                 return tree.resolve_dismiss_attempt(attempt, false);
             }
-            let _ = ControlledOverlay::delegate(
+            let _ = delegate_dismiss(
                 tree,
                 attempt.root,
                 attempt.seat,
@@ -2758,21 +2755,24 @@ impl BaseRuntime {
         collection.open_proposal = Some((frame, open));
         collection.open_seat = open.then_some(seat);
         let value = UiValue::Bool(open);
-        if let Some(binding) = collection.open_binding {
-            return ControlledOverlay::request_bound_open(
-                tree,
-                root,
-                surface,
-                seat,
-                open,
-                source,
-                binding.commit,
-            );
+        if let Some(ValuePort::TwoWay { write, .. }) = collection.open_port {
+            return tree.with_input_origin(surface, seat, |tree| {
+                tree.edit_bound_value(
+                    root,
+                    VISIBILITY.name,
+                    ValueEdit {
+                        mode: EditMode::Absolute(value),
+                        phase: EditPhase::Commit,
+                        trigger: write.commit,
+                        source_kind: source,
+                    },
+                )
+            });
         }
         collection
-            .open_request
+            .open_port
             .as_ref()
-            .and_then(crate::port::ValuePort::request_route)
+            .and_then(ValuePort::request_route)
             .is_some_and(|route| {
                 route.dispatch_request(
                     tree,
@@ -4054,7 +4054,7 @@ impl Collection {
             if self.embedded {
                 tree.set_control_hidden(content, true);
             } else {
-                let _ = ControlledOverlay::retire(tree, content, false);
+                let _ = tree.retire_layer(content);
             }
             self.exiting = tree.pseudo_state(content).contains(P::EXITING);
         }

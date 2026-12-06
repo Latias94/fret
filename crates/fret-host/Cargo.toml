@@ -95,6 +95,7 @@ accesskit_consumer = "0.39.2"
 allocation-counter = "0.8"
 bytemuck = { workspace = true }
 fret-canvas = { workspace = true }
+fret-cpu = { workspace = true }
 fret-devtools = { workspace = true }
 fret-grid = { path = "../../kits/fret-grid" }
 fret-inspector = { workspace = true }

@@ -442,6 +442,8 @@ impl PortTransaction<'_> {
         self.control.reason = reason;
         draft.session.cancel(TransactionId(draft.key.tx));
         tree.cancel_authored_transaction(self.root, TransactionId(draft.key.tx));
+        let mut retracted_commit = false;
+        let mut queued_cancel = false;
         tree.retain_actions(|action| match action {
             UiAction::SetPath {
                 source,
@@ -450,15 +452,22 @@ impl PortTransaction<'_> {
                 phase,
                 ..
             } => {
-                *phase == EditPhase::Cancel
-                    || (*source, *seat, tx.0) != (self.root, draft.key.seat, draft.key.tx)
+                let owned = (*source, *seat, tx.0) == (self.root, draft.key.seat, draft.key.tx);
+                retracted_commit |= owned && *phase == EditPhase::Commit;
+                queued_cancel |= owned && *phase == EditPhase::Cancel;
+                *phase == EditPhase::Cancel || !owned
             }
             UiAction::Trigger {
                 source, seat, tx, ..
             } => (*source, *seat, tx.0) != (self.root, draft.key.seat, draft.key.tx),
             _ => true,
         });
-        if let Some(target) = draft.host_target {
+        // A pending receipt can be abandoned after the host has received the Commit.
+        // A Commit still in the queue is replaced by a Cancel.
+        if let Some(target) = draft.host_target
+            && !queued_cancel
+            && (draft.phase == DraftPhase::Editing || retracted_commit)
+        {
             let mode = match draft.mode {
                 EditMode::RelativeDelta(_) => EditMode::RelativeDelta(0.0),
                 _ => EditMode::Absolute(UiValue::Null),
@@ -1237,13 +1246,6 @@ impl BaseRuntime {
         (key.seat == seat && key.tx == tx.0).then_some(key)
     }
 
-    /// Returns the original edit mode for a controller request awaiting its receipt.
-    pub fn submitted_edit_mode(&self, action: &UiAction) -> Option<&EditMode> {
-        let key = self.edit_key_for_action(action)?;
-        let draft = self.controls.get(key.control)?.draft.as_ref()?;
-        (draft.phase != DraftPhase::Editing).then_some(&draft.mode)
-    }
-
     /// Returns the admitted proposal behind a pending controller action.
     pub fn proposal_for_action(
         &self,
@@ -1551,19 +1553,6 @@ impl BaseRuntime {
         );
         affected.sort_unstable();
         affected.dedup();
-        if !affected.is_empty() {
-            tree.retain_actions(|action| {
-                matches!(
-                    action,
-                    UiAction::SetPath {
-                        phase: EditPhase::Cancel,
-                        ..
-                    }
-                ) || self
-                    .edit_key_for_action(action)
-                    .is_none_or(|key| affected.binary_search(&key.control).is_err())
-            });
-        }
         for id in affected {
             self.cancel(tree, id, true);
             self.project(tree, id);
@@ -1615,8 +1604,8 @@ impl BaseRuntime {
         let control = &self.controls[id];
         self.delta.cancelled.push(draft.key);
         if let Some(scrub) = &draft.scrub {
-            self.scrubs.remove(&scrub.pointer);
-            let _ = tree.release_pointer_capture(scrub.pointer, scrub.target);
+            self.scrubs.remove(&scrub.press.pointer);
+            tree.cancel_gesture_candidate(scrub.press.gesture, scrub.press.candidate);
         }
         if let Some(input) = control.part(INPUT) {
             let _ = tree.cancel_text_editing(input);
@@ -1639,5 +1628,6 @@ fn queue_path_edit(
         channel,
         draft.source,
         proposal,
+        draft.host_target.is_some(),
     )
 }

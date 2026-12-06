@@ -66,8 +66,10 @@ use crate::{
 };
 
 mod edits;
-pub use edits::{AuthoredEvent, CompletionStamps};
-pub use edits::{AuthoredEventInput, AuthoredInputRoute, InputRoleBinding};
+pub use edits::{
+    AuthoredActionStamp, AuthoredEvent, AuthoredEventInput, AuthoredInputRoute, CompletionStamps,
+    InputRoleBinding,
+};
 
 records! {
     #[derive(Clone, PartialEq, Serialize, Deserialize, Copy, Eq, Hash, Default)]
@@ -674,7 +676,7 @@ records! {
     #[derive(Clone, Copy)]
     struct Capture { spec: PointerCapture, surface: NodeId, press: Option<Press>, touch_scroll: Option<capture::TouchScroll>, mode: CaptureMode, lock_cursor: PointerLockCursor, point: Option<[f32; 2]>, token: Option<TransactionId> }
     #[derive(Clone, Copy, PartialEq, Eq)]
-    enum CaptureMode { Pointer, BoundEdit, ControllerEdit }
+    enum CaptureMode { Pointer, BoundEdit, ControllerEdit, GestureEdit(GestureId, ArenaCandidateId) }
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum ButtonState { Held, Suppressed, AwaitRelease, }
     #[derive(Clone, Copy)]
@@ -795,7 +797,8 @@ impl UiTree {
     }
 
     /// Queues a path proposal with its captured occupant while preserving the `SetPath` wire form.
-    /// A terminal cancellation can still release a writer after the originating occupant retires.
+    /// Set `began_session` when a Begin was already queued for this transaction. Retirement
+    /// replaces an undelivered Commit for that session with a Cancel.
     pub fn queue_path_proposal(
         &mut self,
         writer: crate::OccupantId,
@@ -803,6 +806,7 @@ impl UiTree {
         channel: Option<VectorChannel>,
         source_kind: ChangeSource,
         proposal: crate::CoreEditProposal,
+        began_session: bool,
     ) -> bool {
         let surface_occupant = self.occupant_id(proposal.surface.root);
         let cancel = proposal.phase == EditPhase::Cancel;
@@ -844,6 +848,7 @@ impl UiTree {
                 origin_occupant: proposal.occupant,
                 surface_occupant,
                 tx: Some(proposal.tx),
+                session_commit: began_session && proposal.phase == EditPhase::Commit,
                 edit: Some(proposal),
             });
             actions.push(action);

@@ -226,6 +226,7 @@ impl AuthoredEvent {
             surface_occupant: self.surface_occupant,
             tx: Some(self.tx),
             edit: self.edit.clone(),
+            session_commit: false,
         })
     }
 }
@@ -271,6 +272,7 @@ pub struct AuthoredActionStamp {
     pub surface_occupant: Option<OccupantId>,
     pub tx: Option<TransactionId>,
     pub edit: Option<CoreEditProposal>,
+    pub(super) session_commit: bool,
 }
 
 fn source_is_current(
@@ -337,18 +339,18 @@ impl Handlers {
     pub(super) fn retain_actions(
         &mut self,
         actions: &mut Vec<UiAction>,
-        mut keep: impl FnMut(&UiAction, Option<&AuthoredActionStamp>) -> bool,
+        mut keep: impl FnMut(&mut UiAction, &mut Option<AuthoredActionStamp>) -> bool,
     ) {
         let mut events = self.pending.iter_mut().peekable();
         let mut stamps = std::mem::take(&mut self.stamps).into_iter().peekable();
         let mut original = 0;
         let mut retained = 0;
-        actions.retain(|action| {
+        actions.retain_mut(|action| {
             while let Some((offset, _)) = events.next_if(|(offset, _)| *offset <= original) {
                 *offset = retained;
             }
-            let stamp = stamps.next_if(|stamp| stamp.offset == original);
-            let keep = keep(action, stamp.as_ref());
+            let mut stamp = stamps.next_if(|stamp| stamp.offset == original);
+            let keep = keep(action, &mut stamp);
             if keep && let Some(mut stamp) = stamp {
                 stamp.offset = retained;
                 self.stamps.push(stamp);
@@ -376,6 +378,7 @@ impl UiTree {
         {
             handlers.retain_actions(&mut self.input.actions, |_, stamp| {
                 stamp
+                    .as_ref()
                     .is_none_or(|stamp| stamp.node != node || stamp.transition_epoch != Some(epoch))
             });
         }
@@ -409,6 +412,7 @@ impl UiTree {
                 surface_occupant,
                 tx: action_transaction(action),
                 edit: None,
+                session_commit: false,
             };
             self.input.handlers.stamps.push(stamp);
         }
@@ -455,55 +459,94 @@ impl UiTree {
                     .is_none_or(|owner| !nodes.contains(&owner.node))
         });
         let tree = self.id();
+        self.retain_retired_output(|action, stamp| {
+            if let UiAction::SetPath {
+                phase: EditPhase::Cancel,
+                ..
+            } = action
+            {
+                return true;
+            }
+            if stamp.is_some_and(|stamp| stamp.is_retired_by(nodes)) {
+                return false;
+            }
+            match action {
+                UiAction::Trigger {
+                    source,
+                    command_context,
+                    ..
+                } => {
+                    !nodes.contains(source)
+                        && command_context.as_ref().is_none_or(|context| {
+                            std::iter::successors(Some(context.as_ref()), |context| {
+                                context.opener()
+                            })
+                            .all(|context| {
+                                !nodes.contains(&context.target())
+                                    && context.focus().is_none_or(|focus| !nodes.contains(&focus))
+                            })
+                        })
+                }
+                UiAction::SetPath { source, .. } => !nodes.contains(source),
+                UiAction::DragDrop { source, target, .. } => {
+                    !nodes.contains(target) && source.is_none_or(|source| !nodes.contains(&source))
+                }
+                UiAction::DragEnd {
+                    source,
+                    destination,
+                    ..
+                } => {
+                    !nodes.contains(source)
+                        && (destination.surface.tree != tree
+                            || !nodes.contains(&destination.target))
+                }
+                UiAction::ExternalFileDrop { target, .. } => !nodes.contains(target),
+                UiAction::DragCancel { .. } => true,
+            }
+        });
+    }
+
+    /// Retracts queued writes for a retiring mount or row while settling any open
+    /// host transaction whose Commit was still queued.
+    #[doc(hidden)]
+    pub fn retire_queued_path_edits(&mut self, retires: impl Fn(NodeId, PathId) -> bool) {
+        self.retain_retired_output(|action, _| {
+            !matches!(action,
+                UiAction::SetPath { source, path, phase, .. }
+                if *phase != EditPhase::Cancel && retires(*source, *path)
+            )
+        });
+    }
+
+    fn retain_retired_output(
+        &mut self,
+        mut keep: impl FnMut(&UiAction, Option<&AuthoredActionStamp>) -> bool,
+    ) {
         self.input
             .handlers
             .retain_actions(&mut self.input.actions, |action, stamp| {
-                if let UiAction::SetPath {
-                    phase: EditPhase::Cancel,
-                    ..
-                } = action
-                {
+                if keep(action, stamp.as_ref()) {
                     return true;
                 }
-                if stamp.is_some_and(|stamp| stamp.is_retired_by(nodes)) {
-                    return false;
+                if let UiAction::SetPath {
+                    phase,
+                    mode,
+                    reason,
+                    ..
+                } = action
+                    && *phase == EditPhase::Commit
+                    && stamp.as_ref().is_some_and(|stamp| stamp.session_commit)
+                {
+                    *phase = EditPhase::Cancel;
+                    *mode = match mode {
+                        EditMode::RelativeDelta(_) => EditMode::RelativeDelta(0.0),
+                        EditMode::Absolute(_) => EditMode::Absolute(UiValue::Null),
+                    };
+                    *reason = ChangeReason::Programmatic;
+                    *stamp = None;
+                    return true;
                 }
-                match action {
-                    UiAction::Trigger {
-                        source,
-                        command_context,
-                        ..
-                    } => {
-                        !nodes.contains(source)
-                            && command_context.as_ref().is_none_or(|context| {
-                                std::iter::successors(Some(context.as_ref()), |context| {
-                                    context.opener()
-                                })
-                                .all(|context| {
-                                    !nodes.contains(&context.target())
-                                        && context
-                                            .focus()
-                                            .is_none_or(|focus| !nodes.contains(&focus))
-                                })
-                            })
-                    }
-                    UiAction::SetPath { source, .. } => !nodes.contains(source),
-                    UiAction::DragDrop { source, target, .. } => {
-                        !nodes.contains(target)
-                            && source.is_none_or(|source| !nodes.contains(&source))
-                    }
-                    UiAction::DragEnd {
-                        source,
-                        destination,
-                        ..
-                    } => {
-                        !nodes.contains(source)
-                            && (destination.surface.tree != tree
-                                || !nodes.contains(&destination.target))
-                    }
-                    UiAction::ExternalFileDrop { target, .. } => !nodes.contains(target),
-                    UiAction::DragCancel { .. } => true,
-                }
+                false
             });
     }
 
@@ -946,6 +989,7 @@ impl UiTree {
                         surface_occupant: original.and_then(|stamp| stamp.surface_occupant),
                         tx,
                         edit: original.and_then(|stamp| stamp.edit.clone()),
+                        session_commit: original.is_some_and(|stamp| stamp.session_commit),
                     }
                 })
                 .collect();
@@ -965,7 +1009,24 @@ impl UiTree {
     ) {
         let actions = std::mem::take(&mut self.input.actions);
         let stamps = std::mem::take(&mut self.input.handlers.stamps);
-        (self.input.actions, self.input.handlers.stamps) = resolve(self, actions, stamps);
+        let (actions, stamps) = resolve(self, actions, stamps);
+        // A resolver can return a completion captured before its slot was rebound.
+        let stale: SmallVec<[usize; 2]> = stamps
+            .iter()
+            .filter(|stamp| stamp.transition_epoch.is_some() && !stamp.occupants_are_current(self))
+            .map(|stamp| stamp.offset)
+            .collect();
+        (self.input.actions, self.input.handlers.stamps) = (actions, stamps);
+        if !stale.is_empty() {
+            let mut stale = stale.into_iter().peekable();
+            self.input
+                .handlers
+                .retain_actions(&mut self.input.actions, |_, stamp| {
+                    stamp
+                        .as_ref()
+                        .is_none_or(|stamp| stale.next_if_eq(&stamp.offset).is_none())
+                });
+        }
     }
 
     pub(super) fn retire_authored_input(&mut self, node: NodeId) {

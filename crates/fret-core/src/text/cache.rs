@@ -1700,6 +1700,22 @@ impl TextLayoutCache {
         presentation: TextPresentation,
         placeholder: Option<&str>,
     ) -> ((f32, f32), Option<FirstLine>) {
+        if presentation.is_masked() {
+            // Intrinsic layout depends on public editor metrics and the authored hint.
+            // Keep this probe in the placeholder cache so it leaves the editor geometry intact.
+            let baseline = self.measure_presented(
+                key,
+                placeholder.unwrap_or_default().into(),
+                style,
+                (width, scale),
+                TextPresentation {
+                    mask: None,
+                    ..presentation
+                },
+                true,
+            );
+            return (baseline.size, baseline.first_line);
+        }
         let draft =
             self.measure_presented(key, content, style, (width, scale), presentation, false);
         let Some(hint) = placeholder else {

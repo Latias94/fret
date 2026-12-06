@@ -1,6 +1,3 @@
-#[path = "overlay.rs"]
-pub(super) mod overlay;
-
 use std::time::Duration;
 
 use fret_core::{
@@ -1130,7 +1127,6 @@ impl BaseRuntime {
         let release = layers.release.take();
         layers.recover_swipe(tree, release);
         if control.edit_key() == Some(pending.key) {
-            tree.retain_actions(|action| self.edit_key_for_action(action) != Some(pending.key));
             self.cancel(tree, id, false);
             if blocked {
                 self.controls[id].issue =
@@ -1979,7 +1975,7 @@ fn has_dismiss_delegate(tree: &UiTree, content: NodeId) -> bool {
     tree.has_node_event(content, &EventKind::Dismiss)
 }
 
-fn can_delegate_dismiss(
+pub(super) fn can_delegate_dismiss(
     control: &ControlState,
     store: &DataStore,
     tree: &UiTree,
@@ -1988,7 +1984,7 @@ fn can_delegate_dismiss(
     !control.writable() && !control.port.is_secret(store) && has_dismiss_delegate(tree, content)
 }
 
-fn dismiss_change_reason(reason: DismissReason) -> ChangeReason {
+pub(super) fn dismiss_change_reason(reason: DismissReason) -> ChangeReason {
     match reason {
         DismissReason::Backdrop => ChangeReason::OutsidePress,
         DismissReason::Escape => ChangeReason::Escape,
@@ -1997,7 +1993,7 @@ fn dismiss_change_reason(reason: DismissReason) -> ChangeReason {
     }
 }
 
-fn delegate_dismiss(
+pub(super) fn delegate_dismiss(
     tree: &mut UiTree,
     content: NodeId,
     seat: SeatId,

@@ -30,6 +30,76 @@ fn actions(tree: &mut UiTree) -> Vec<(NodeId, ActionId)> {
 }
 
 #[test]
+fn controller_registration_closes_at_the_first_pointer_sample() {
+    use fret_core::{
+        CandidateState, GestureAdmissionError, GestureSpec, OwnerStamp, SequencePhase,
+    };
+
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let target = child(&mut tree, root, Rect::new(0.0, 0.0, 40.0, 40.0));
+    let owner = OwnerStamp {
+        node: target,
+        occupant: tree.occupant_epoch(target).unwrap(),
+        registration_gen: 1,
+    };
+    let pointer = PointerId::Mouse;
+    let button = PointerButton::Primary;
+    let origin = [10.0, 10.0];
+    let moved = [24.0, 10.0];
+    let spec = GestureSpec::FreeDrag { slop: 6.0 };
+    let _ = tree.dispatch(
+        root,
+        PointerPhase::Down(button).at(pointer, origin),
+        Default::default(),
+    );
+    let gesture = tree.pointer_gesture(root, pointer, button).unwrap();
+    assert_eq!(
+        tree.gesture_arena().sequence(gesture).unwrap().phase,
+        SequencePhase::Pending
+    );
+    let candidate = tree
+        .register_control_gesture_candidate(gesture, owner, spec, false)
+        .unwrap();
+
+    let _ = tree.dispatch(
+        root,
+        PointerPhase::Move([0.0; 2]).at(pointer, origin),
+        Default::default(),
+    );
+    assert_eq!(
+        tree.gesture_arena().candidate_state(gesture, candidate),
+        Some(CandidateState::Pending)
+    );
+    assert_eq!(
+        tree.register_control_gesture_candidate(gesture, owner, spec, true),
+        Err(GestureAdmissionError::Sealed)
+    );
+    let _ = tree.dispatch(
+        root,
+        PointerPhase::Move([14.0, 0.0]).at(pointer, moved),
+        Default::default(),
+    );
+    assert_eq!(
+        tree.gesture_arena().sequence(gesture).unwrap().winner,
+        Some(candidate)
+    );
+    assert_eq!(
+        tree.register_control_gesture_candidate(gesture, owner, spec, true),
+        Err(GestureAdmissionError::Sealed)
+    );
+    let _ = tree.dispatch(
+        root,
+        PointerPhase::Up(button).at(pointer, moved),
+        Default::default(),
+    );
+    assert_eq!(
+        tree.gesture_arena().sequence(gesture).unwrap().phase,
+        SequencePhase::Ended
+    );
+}
+
+#[test]
 fn window_blur_releases_pointer_lock_and_capture_and_clears_modifiers() {
     use fret_core::input::PointerCapture;
 

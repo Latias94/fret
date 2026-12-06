@@ -647,6 +647,8 @@ impl ImeCache {
 
 #[cfg(test)]
 mod ime_session_tests {
+    mod recycle;
+
     use fret_core::{FocusMode, NodeKind, NodeStyle, UiTree, text::TextLayoutCache};
 
     use super::*;

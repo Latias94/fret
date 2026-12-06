@@ -81,9 +81,11 @@ template Main {
     Some(result)
 }
 
-/// Replays a bounded operation stream and returns the decoded operations and observed transitions.
+/// Replays a bounded operation stream, including its edit teardown, and returns the
+/// decoded operations and the transitions validated by the stateful oracles.
+#[must_use]
 pub fn stateful_ui(input: &[u8]) -> (Vec<UiOp>, Observations) {
-    let operations = decode_ops(input);
+    let operations = decode_ops(&input[..input.len().min(MAX_INPUT_BYTES)]);
     let observed = if operations.is_empty() {
         Observations::default()
     } else {

@@ -5,7 +5,10 @@ use fret_core::{
     NavDirection, NodeId, PointerButton, PointerFilter, PointerId, PseudoState as P, SeatId,
     TransactionId, UiTree,
     behaviors::Interaction,
-    input::{ControlKeys, PointerCapture},
+    input::{
+        ArenaCandidateId, CandidateState, ControlKeys, DragAxis, GestureId, GestureSpec,
+        PointerCapture, PointerLockCursor, SequencePhase,
+    },
     layout::{FlexDirection, Length, Position},
     semantics::{
         Orientation, SemanticActionRequest, SemanticsActions as A, SemanticsNumeric,
@@ -705,30 +708,26 @@ struct Drag {
     base: f64,
     grab: f64,
     point: [f32; 2],
-    pending_capture: Option<PendingCapture>,
+    gesture: GestureId,
+    candidate: ArenaCandidateId,
+    capture: RangeCapture,
     viewport: Option<(NodeId, u64)>,
     track: NodeId,
 }
 
 impl Drag {
     fn capture_target(self) -> NodeId {
-        match self.pending_capture {
-            Some(
-                PendingCapture::Split(target) | PendingCapture::HorizontalTouch { target, .. },
-            ) => target,
-            None => self.target,
+        match self.capture {
+            RangeCapture::Pending { target, .. } => target,
+            RangeCapture::Editing => self.target,
         }
-    }
-
-    fn displacement(self, point: [f32; 2]) -> [f32; 2] {
-        [point[0] - self.point[0], point[1] - self.point[1]]
     }
 }
 
 #[derive(Clone, Copy, Debug)]
-enum PendingCapture {
-    Split(NodeId),
-    HorizontalTouch { target: NodeId, track_tap: bool },
+enum RangeCapture {
+    Pending { target: NodeId, track_tap: bool },
+    Editing,
 }
 
 #[derive(Clone, Copy)]
@@ -1198,7 +1197,8 @@ impl Range {
         let mut projection = Projection {
             pseudo: control.projected_state(),
             active: self.drag.is_some_and(|drag| {
-                drag.pending_capture.is_none() && part.is_none_or(|part| part == drag.target)
+                matches!(drag.capture, RangeCapture::Editing)
+                    && part.is_none_or(|part| part == drag.target)
             }),
             ..Default::default()
         };
@@ -2057,7 +2057,7 @@ impl BaseRuntime {
             } => self.begin_range_drag(input, id, point),
             InputEvent::PointerMove { id, point, .. } if self.range_drags.contains_key(&id) => {
                 if self.captured_range_target(input.tree, id).is_some() {
-                    self.move_range_drag(input, id, point, true);
+                    self.move_range_drag(input, id, point);
                 } else {
                     self.finish_range_drag(input, id, false);
                 }
@@ -2192,35 +2192,30 @@ impl BaseRuntime {
                 .edit_range(input, id, target, value, pointer.source())
                 .is_some();
         }
-        let pending_capture = if split || horizontal_touch {
-            let Some(capture) = input.tree.pointer_capture(pointer) else {
-                return false;
-            };
-            Some(if split {
-                PendingCapture::Split(capture.target)
-            } else {
-                PendingCapture::HorizontalTouch {
-                    target: capture.target,
-                    track_tap: hit != target.node,
-                }
-            })
-        } else {
-            if !self.claim_range_edit(
-                input.tree,
-                input.store,
-                input.surface,
-                pointer,
-                target.node,
-                viewport_scroll,
-            ) {
-                return false;
-            }
-            None
-        };
-        let Behavior::Range(range) = &mut self.controls[id].behavior else {
+        let (Some(gesture), Some(capture)) = (
+            input
+                .tree
+                .pointer_gesture(input.surface, pointer, PointerButton::Primary),
+            input.tree.pointer_capture(pointer),
+        ) else {
             return false;
         };
-        range.drag = Some(Drag {
+        let slop = input.tree.gesture_slop(pointer);
+        let spec = if horizontal_touch {
+            GestureSpec::AxisDrag {
+                axis: DragAxis::Horizontal,
+                slop,
+            }
+        } else {
+            GestureSpec::FreeDrag { slop }
+        };
+        let immediate = !split && !horizontal_touch;
+        let Ok(candidate) =
+            self.register_control_gesture(input.tree, gesture, id, target.node, spec, immediate)
+        else {
+            return false;
+        };
+        let mut drag = Drag {
             pointer,
             target: target.node,
             original_target: target.node,
@@ -2228,10 +2223,22 @@ impl BaseRuntime {
             base: numeric.value,
             grab,
             point,
-            pending_capture,
+            gesture,
+            candidate,
+            capture: RangeCapture::Pending {
+                target: capture.target,
+                track_tap: horizontal_touch && hit != target.node,
+            },
             viewport,
             track: geometry.node,
-        });
+        };
+        if immediate && !self.claim_range_edit(input, &mut drag) {
+            return false;
+        }
+        let Behavior::Range(range) = &mut self.controls[id].behavior else {
+            return false;
+        };
+        range.drag = Some(drag);
         self.range_drags.insert(pointer, id);
         if horizontal_touch {
             return true;
@@ -2241,7 +2248,7 @@ impl BaseRuntime {
                 .tree
                 .set_focus_for_seat(input.surface, SeatId::PRIMARY, target.node);
         }
-        if hit != target.node {
+        if immediate && hit != target.node {
             self.preview_range_drag(input, id, point, true);
         } else {
             self.project(input.tree, id);
@@ -2249,92 +2256,43 @@ impl BaseRuntime {
         true
     }
 
-    fn claim_range_edit(
-        &mut self,
-        tree: &mut UiTree,
-        store: &mut DataStore,
-        surface: NodeId,
-        pointer: PointerId,
-        target: NodeId,
-        viewport_scroll: bool,
-    ) -> bool {
-        if !tree.capture_controller_edit_pointer(PointerCapture {
-            id: pointer,
-            button: PointerButton::Primary,
-            target,
-            pointer_lock: false,
-            cancel_on_escape: true,
-        }) {
-            return false;
-        }
-        if viewport_scroll
-            || self
-                .handle_with_reason(
-                    tree,
-                    store,
-                    surface,
-                    ControlInput {
-                        target,
-                        source: pointer.source(),
-                        seat: SeatId::PRIMARY,
-                        event: ControlEvent::Begin,
-                    },
-                    fret_core::ChangeReason::Drag,
-                )
-                .is_some()
+    fn claim_range_edit(&mut self, input: &mut RoutedInput<'_>, drag: &mut Drag) -> bool {
+        let captured = input.tree.capture_gesture_edit_pointer(
+            drag.gesture,
+            drag.candidate,
+            PointerCapture {
+                id: drag.pointer,
+                button: PointerButton::Primary,
+                target: drag.target,
+                pointer_lock: false,
+                cancel_on_escape: true,
+            },
+            PointerLockCursor::Hidden,
+        );
+        if captured
+            && (drag.viewport.is_some()
+                || self
+                    .handle_with_reason(
+                        input.tree,
+                        input.store,
+                        input.surface,
+                        ControlInput {
+                            target: drag.target,
+                            source: drag.pointer.source(),
+                            seat: SeatId::PRIMARY,
+                            event: ControlEvent::Begin,
+                        },
+                        ChangeReason::Drag,
+                    )
+                    .is_some())
         {
+            drag.capture = RangeCapture::Editing;
             return true;
         }
-        let _ = tree.release_pointer_capture(pointer, target);
+        input
+            .tree
+            .cancel_gesture_candidate(drag.gesture, drag.candidate);
         false
-    }
-
-    pub(super) fn pre_range_touch(
-        &mut self,
-        tree: &mut UiTree,
-        store: &mut DataStore,
-        surface: NodeId,
-        event: &InputEvent,
-    ) {
-        let InputEvent::PointerMove {
-            id: pointer @ PointerId::Touch(_),
-            point,
-            ..
-        } = *event
-        else {
-            return;
-        };
-        let Some(drag) = self.range_drag(pointer) else {
-            return;
-        };
-        if !matches!(
-            drag.pending_capture,
-            Some(PendingCapture::HorizontalTouch { .. })
-        ) || tree.interaction_root(drag.target) != surface
-        {
-            return;
-        }
-        let [dx, dy] = drag.displacement(point);
-        let distance = dx.hypot(dy);
-        if !distance.is_finite() || distance <= tree.gesture_slop(pointer) {
-            return;
-        }
-        let id = self.range_drags[&pointer];
-        if dx.abs() > dy.abs()
-            && tree.pointer_press_count(pointer).is_some()
-            && self.captured_range_target(tree, pointer).is_some()
-            && self.claim_range_edit(tree, store, surface, pointer, drag.target, false)
-        {
-            if let Behavior::Range(range) = &mut self.controls[id].behavior {
-                range.drag = Some(Drag {
-                    pending_capture: None,
-                    ..drag
-                });
-            }
-            let _ = tree.set_focus_for_seat(surface, SeatId::PRIMARY, drag.target);
-        } else {
-            let _ = self.clear_range_drag(id);
-        }
     }
 
     fn release_range_drag(
@@ -2345,6 +2303,13 @@ impl BaseRuntime {
     ) -> bool {
         let release = self.range_drag(pointer).filter(|&drag| {
             self.valid_range_drag(input.tree, self.range_drags[&pointer], drag)
+                && input
+                    .tree
+                    .gesture_arena()
+                    .sequence(drag.gesture)
+                    .is_some_and(|sequence| {
+                        sequence.phase == SequencePhase::Ended && sequence.surface == input.surface
+                    })
                 && input.target == Some(drag.capture_target())
                 && input.capture_before.is_some_and(|capture| {
                     capture.target == drag.capture_target()
@@ -2352,10 +2317,18 @@ impl BaseRuntime {
                 })
         });
         if let Some(drag) = release {
-            if let Some(PendingCapture::HorizontalTouch { track_tap, .. }) = drag.pending_capture {
-                return self.finish_slider_touch_tap(input, drag, point, track_tap);
+            match drag.capture {
+                RangeCapture::Pending {
+                    track_tap: true, ..
+                } => {
+                    return self.finish_slider_touch_tap(input, drag, point);
+                }
+                RangeCapture::Pending { .. } => {}
+                RangeCapture::Editing if point != drag.point => {
+                    self.preview_range_drag(input, self.range_drags[&pointer], point, false);
+                }
+                RangeCapture::Editing => {}
             }
-            self.move_range_drag(input, pointer, point, false);
         }
         self.finish_range_drag(input, pointer, release.is_some());
         true
@@ -2366,13 +2339,15 @@ impl BaseRuntime {
         input: &mut RoutedInput<'_>,
         drag: Drag,
         point: [f32; 2],
-        track_tap: bool,
     ) -> bool {
         let id = self.range_drags[&drag.pointer];
-        let _ = self.clear_range_drag(id);
-        let [dx, dy] = drag.displacement(point);
-        let distance = dx.hypot(dy);
-        if !track_tap || !distance.is_finite() || distance > input.tree.gesture_slop(drag.pointer) {
+        let _ = self.take_range_drag(input.tree, id);
+        if input
+            .tree
+            .gesture_arena()
+            .winner_registration(drag.gesture)
+            .is_none_or(|winner| winner.spec != GestureSpec::Tap)
+        {
             return false;
         }
         let control = &self.controls[id];
@@ -2437,6 +2412,13 @@ impl BaseRuntime {
         let capture = tree.pointer_capture(pointer)?;
         (capture.target == drag.capture_target()
             && capture.button == PointerButton::Primary
+            && tree.pointer_gesture(tree.interaction_root(drag.target), pointer, capture.button)
+                == Some(drag.gesture)
+            && matches!(
+                tree.gesture_arena()
+                    .candidate_state(drag.gesture, drag.candidate),
+                Some(CandidateState::Pending | CandidateState::Claimed)
+            )
             && self.valid_range_drag(tree, self.range_drags[&pointer], drag))
         .then_some(drag.target)
     }
@@ -2464,34 +2446,32 @@ impl BaseRuntime {
         input: &mut RoutedInput<'_>,
         pointer: PointerId,
         point: [f32; 2],
-        captured: bool,
     ) {
         let Some(mut drag) = self.range_drag(pointer).filter(|drag| drag.point != point) else {
             return;
         };
         let id = self.range_drags[&pointer];
-        if let Some(pending) = drag.pending_capture {
-            let [dx, dy] = drag.displacement(point);
-            if !matches!(pending, PendingCapture::Split(_))
-                || !captured
-                || dx.hypot(dy) <= input.tree.gesture_slop(pointer)
-                || !self.claim_range_edit(
-                    input.tree,
-                    input.store,
-                    input.surface,
-                    pointer,
-                    drag.target,
-                    false,
-                )
+        if matches!(drag.capture, RangeCapture::Pending { .. }) {
+            if input
+                .tree
+                .gesture_arena()
+                .candidate_state(drag.gesture, drag.candidate)
+                != Some(CandidateState::Claimed)
             {
                 return;
             }
+            if !self.claim_range_edit(input, &mut drag) {
+                self.finish_range_drag(input, pointer, false);
+                return;
+            }
             if let Behavior::Range(range) = &mut self.controls[id].behavior {
-                drag.pending_capture = None;
                 range.drag = Some(drag);
             }
+            let _ = input
+                .tree
+                .set_focus_for_seat(input.surface, SeatId::PRIMARY, drag.target);
         }
-        self.preview_range_drag(input, id, point, captured);
+        self.preview_range_drag(input, id, point, true);
     }
 
     fn preview_range_drag(
@@ -2606,17 +2586,12 @@ impl BaseRuntime {
     }
 
     fn take_range_drag(&mut self, tree: &mut UiTree, id: ControlId) -> Option<Drag> {
-        let drag = self.clear_range_drag(id)?;
-        let _ = tree.release_pointer_capture(drag.pointer, drag.capture_target());
-        Some(drag)
-    }
-
-    fn clear_range_drag(&mut self, id: ControlId) -> Option<Drag> {
         let Behavior::Range(range) = &mut self.controls.get_mut(id)?.behavior else {
             return None;
         };
         let drag = range.drag.take()?;
         self.range_drags.remove(&drag.pointer);
+        tree.cancel_gesture_candidate(drag.gesture, drag.candidate);
         Some(drag)
     }
 

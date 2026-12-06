@@ -6,14 +6,6 @@ use crate::{
     state::SEMANTICS_GENERATION_BIT,
 };
 
-// The accessibility cursor still delegates cleanup here. UiTree owns the rebound records.
-#[derive(Debug, Default)]
-pub(super) struct ReboundIds;
-
-impl ReboundIds {
-    pub(super) fn remove(&mut self, _node: NodeId) {}
-}
-
 impl UiTree {
     /// Returns the current occupant epoch of a live node, including its implicit initial epoch.
     pub fn occupant_epoch(&self, node: NodeId) -> Option<OccupantEpoch> {
@@ -114,6 +106,7 @@ impl UiTree {
         self.cancel_path_edits(node);
         self.retire_text_occupant(node);
         self.retire_flip_occupant(node);
+        self.retire_anim_frame_request(node);
         self.scope_tree.retire_node(node);
         if self.focused_seats().any(|(_, target)| target == node) {
             // Live focus follows the slot. History entries carry the retired epoch and

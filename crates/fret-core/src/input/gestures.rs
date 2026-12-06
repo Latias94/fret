@@ -68,7 +68,64 @@ impl UiTree {
         id: GestureId,
         candidate: GestureRegistration,
     ) -> Result<ArenaCandidateId, GestureAdmissionError> {
-        let owner = candidate.owner;
+        self.gesture_registration_surface(id, candidate.owner)?;
+        self.input.arena.register(id, candidate)
+    }
+
+    /// Identifies the sequence opened by ordinary pointer dispatch for this press.
+    pub fn pointer_gesture(
+        &self,
+        surface: NodeId,
+        pointer: PointerId,
+        button: super::PointerButton,
+    ) -> Option<GestureId> {
+        self.input.arena.legacy_id(surface, pointer, button)
+    }
+
+    /// Registers a controller during collection or immediately after a dispatched press.
+    /// A sampled, resolved, or cancelled sequence is closed to controller registrations.
+    pub fn register_control_gesture_candidate(
+        &mut self,
+        id: GestureId,
+        owner: OwnerStamp,
+        spec: GestureSpec,
+        immediate: bool,
+    ) -> Result<ArenaCandidateId, GestureAdmissionError> {
+        let surface = self.gesture_registration_surface(id, owner)?;
+        let depth = self.routed_ancestors(surface, owner.node).count();
+        let (candidate, reseal) = self.input.arena.register_control(
+            id,
+            GestureRegistration {
+                owner,
+                spec,
+                depth,
+                immediate,
+                strict_tap: spec == GestureSpec::Tap,
+            },
+        )?;
+        if reseal {
+            let _ = self.seal_pointer_sequence(id);
+        }
+        if !immediate
+            && matches!(spec, GestureSpec::AxisDrag { .. })
+            && self.input.arena.is_legacy(id)
+            && let Some(sequence) = self.input.arena.sequence(id)
+            && matches!(sequence.key.pointer, PointerId::Touch(_))
+            && !self.input.arena.has_scroll_candidate(id)
+            && let Some(capture) = self.capture(sequence.key.pointer)
+        {
+            // An editor normally reserves touch for selection. Its axis drag shares
+            // the same press with ancestor pans so cross-axis motion can scroll.
+            self.collect_scroll_gestures(id, surface, capture.spec.target);
+        }
+        Ok(candidate)
+    }
+
+    fn gesture_registration_surface(
+        &self,
+        id: GestureId,
+        owner: OwnerStamp,
+    ) -> Result<NodeId, GestureAdmissionError> {
         let sequence = self
             .input
             .arena
@@ -84,7 +141,7 @@ impl UiTree {
         {
             return Err(GestureAdmissionError::Unavailable);
         }
-        self.input.arena.register(id, candidate)
+        Ok(sequence.surface)
     }
 
     pub fn seal_pointer_sequence(&mut self, id: GestureId) -> GestureEvents {
@@ -185,7 +242,7 @@ impl UiTree {
     }
 
     fn validate_gesture(&mut self, id: GestureId) -> GestureEvents {
-        self.revoke_gesture_candidates(id, |tree, sequence, candidate, foreign, attached| {
+        self.revoke_gesture_candidates(id, |tree, sequence, _, candidate, foreign, attached| {
             let owner = candidate.owner;
             tree.is_available(sequence.surface)
                 && (foreign
@@ -205,10 +262,22 @@ impl UiTree {
         })
     }
 
+    /// Withdraws one registration while preserving any competing candidates on the press.
+    pub fn cancel_gesture_candidate(&mut self, id: GestureId, candidate: ArenaCandidateId) {
+        let _ = self.revoke_gesture_candidates(id, |_, _, index, _, _, _| index != candidate);
+    }
+
     fn revoke_gesture_candidates(
         &mut self,
         id: GestureId,
-        valid: impl Fn(&Self, &super::arena::PointerSequence, GestureRegistration, bool, bool) -> bool,
+        valid: impl Fn(
+            &Self,
+            &super::arena::PointerSequence,
+            ArenaCandidateId,
+            GestureRegistration,
+            bool,
+            bool,
+        ) -> bool,
     ) -> GestureEvents {
         let Some(sequence) = self.input.arena.sequence(id).copied() else {
             return GestureEvents::new();
@@ -218,8 +287,8 @@ impl UiTree {
         let foreign = transfer.is_some_and(|transfer| transfer.session.origin().tree != self.id());
         let live = transfer.is_none_or(|transfer| transfer.session.is_live());
         let mut arena = std::mem::take(&mut self.input.arena);
-        let events = arena.revoke_invalid(id, |candidate| {
-            live && valid(self, &sequence, candidate, foreign, attached)
+        let events = arena.revoke_invalid(id, |index, candidate| {
+            live && valid(self, &sequence, index, candidate, foreign, attached)
         });
         self.input.arena = arena;
         self.publish_gesture_events(&events, [0.0; 2]);
@@ -303,9 +372,10 @@ impl UiTree {
             matches(self, sequence, owner, foreign)
         });
         for &id in &ids {
-            let _ = self.revoke_gesture_candidates(id, |tree, sequence, candidate, foreign, _| {
-                !matches(tree, sequence, candidate.owner, foreign)
-            });
+            let _ =
+                self.revoke_gesture_candidates(id, |tree, sequence, _, candidate, foreign, _| {
+                    !matches(tree, sequence, candidate.owner, foreign)
+                });
         }
         ids.len()
     }
@@ -390,46 +460,50 @@ impl UiTree {
                                 .is_some_and(|input| input.touch_drag)
                     }))
         {
-            let mut node = Some(target);
-            let mut depth = depth;
-            while let Some(scroller) = node {
-                let [horizontal, vertical] = self.scroll_limit(scroller).map(|limit| limit != 0.0);
-                if (horizontal || vertical)
-                    && self.can_interact_in(root, scroller, Interaction::Pointer)
-                    && let Some(occupant) = self.occupant_epoch(scroller)
-                    && self
-                        .input
-                        .arena
-                        .register(
-                            id,
-                            GestureRegistration {
-                                owner: OwnerStamp {
-                                    node: scroller,
-                                    occupant,
-                                    registration_gen: 0,
-                                },
-                                spec: GestureSpec::ScrollPan {
-                                    horizontal,
-                                    vertical,
-                                },
-                                depth,
-                                immediate: false,
-                                strict_tap: false,
-                            },
-                        )
-                        .is_err()
-                {
-                    break;
-                }
-                if self.scroll_chain_boundary(root, scroller) {
-                    break;
-                }
-                node = self.route_parent(scroller);
-                depth = depth.saturating_sub(1);
-            }
+            self.collect_scroll_gestures(id, root, target);
         }
         let _ = self.seal_pointer_sequence(id);
         true
+    }
+
+    fn collect_scroll_gestures(&mut self, id: GestureId, root: NodeId, target: NodeId) {
+        let mut node = Some(target);
+        let mut depth = self.routed_ancestors(root, target).count();
+        while let Some(scroller) = node {
+            let [horizontal, vertical] = self.scroll_limit(scroller).map(|limit| limit != 0.0);
+            if (horizontal || vertical)
+                && self.can_interact_in(root, scroller, Interaction::Pointer)
+                && let Some(occupant) = self.occupant_epoch(scroller)
+                && self
+                    .input
+                    .arena
+                    .register_control(
+                        id,
+                        GestureRegistration {
+                            owner: OwnerStamp {
+                                node: scroller,
+                                occupant,
+                                registration_gen: 0,
+                            },
+                            spec: GestureSpec::ScrollPan {
+                                horizontal,
+                                vertical,
+                            },
+                            depth,
+                            immediate: false,
+                            strict_tap: false,
+                        },
+                    )
+                    .is_err()
+            {
+                break;
+            }
+            if self.scroll_chain_boundary(root, scroller) {
+                break;
+            }
+            node = self.route_parent(scroller);
+            depth = depth.saturating_sub(1);
+        }
     }
 
     pub(super) fn publish_gesture_events(
@@ -445,6 +519,13 @@ impl UiTree {
             let pointer = sequence.key.pointer;
             let pan = matches!(event.spec, GestureSpec::ScrollPan { .. });
             let source = sequence.key.scroll_source();
+            if matches!(event.delivery, Begin { .. }) {
+                self.record_diagnostic(crate::FrameDiagnosticRecord::GestureClaim {
+                    key: sequence.key,
+                    gesture: event.gesture,
+                    candidate: event.candidate,
+                });
+            }
             match event.delivery {
                 Cancel => {
                     if event.spec == GestureSpec::Tap {
@@ -452,6 +533,19 @@ impl UiTree {
                     }
                     if pan {
                         self.cancel_touch_pan(sequence.surface, source);
+                    }
+                    if let Some(capture) = self.capture(pointer)
+                        && capture.mode
+                            == super::CaptureMode::GestureEdit(event.gesture, event.candidate)
+                    {
+                        if sequence
+                            .winner
+                            .is_some_and(|winner| winner != event.candidate)
+                        {
+                            self.set_capture(pointer, None);
+                        } else {
+                            let _ = self.release_pointer_capture(pointer, capture.spec.target);
+                        }
                     }
                     if self.occupant_epoch(event.owner.node) == Some(event.owner.occupant)
                         && self
