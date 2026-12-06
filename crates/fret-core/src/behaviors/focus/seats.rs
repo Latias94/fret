@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
-use crate::{ActiveInputDevice, NodeId, SeatId, UiTree};
+use crate::{ActiveInputDevice, NodeId, OccupantId, SeatId, UiTree};
 
 use super::{FocusCause, navigation::NavManifold};
 
@@ -44,8 +44,8 @@ pub(super) struct SeatFocus {
     pub device: ActiveInputDevice,
     gamepad_glyphs: Option<ControllerGlyphFamily>,
     pub manifold: Option<NavManifold>,
-    pub history: SmallVec<[NodeId; 8]>,
-    pub remembered: FxHashMap<NodeId, NodeId>,
+    pub history: SmallVec<[OccupantId; 8]>,
+    pub remembered: FxHashMap<NodeId, OccupantId>,
 }
 
 #[derive(Debug, Default)]
@@ -76,10 +76,12 @@ impl FocusSeats {
             .chain(self.additional.iter().map(|(&seat, focus)| (seat, focus)))
     }
 
-    pub fn remove_node(&mut self, id: NodeId) {
+    pub fn retire_occupant(&mut self, id: NodeId) {
         for focus in std::iter::once(&mut self.primary).chain(self.additional.values_mut()) {
-            focus.history.retain(|old| *old != id);
-            focus.remembered.remove(&id);
+            focus.history.retain(|old| old.node != id);
+            focus
+                .remembered
+                .retain(|scope, occupant| *scope != id && occupant.node != id);
             if focus.target == Some(id) {
                 focus.revision = focus.revision.wrapping_add(1);
                 focus.target = None;
@@ -90,6 +92,11 @@ impl FocusSeats {
             if focus.manifold.is_some_and(|manifold| manifold.scope == id) {
                 focus.manifold = None;
             }
+        }
+    }
+
+    pub fn remove_surface(&mut self, id: NodeId) {
+        for focus in std::iter::once(&mut self.primary).chain(self.additional.values_mut()) {
             if focus.surface == Some(id) {
                 focus.surface = None;
                 focus.manifold = None;
@@ -157,6 +164,7 @@ impl UiTree {
     pub fn disconnect_gamepad_seat(&mut self, seat: SeatId) {
         self.forget_gamepad_axes(seat);
         self.retire_input_seat(seat);
+        self.cancel_key_chords_for_seat(seat);
         if seat == SeatId::PRIMARY {
             self.focus.seats.primary.gamepad_glyphs = None;
             if self.active_input_device() == ActiveInputDevice::Gamepad {
@@ -185,7 +193,7 @@ mod tests {
         seat.surface = Some(surface);
         seat.target = Some(target);
 
-        seats.remove_node(target);
+        seats.retire_occupant(target);
 
         let seat = seats.get(SeatId(1)).unwrap();
         assert_eq!(seat.target, None);

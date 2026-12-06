@@ -5,10 +5,13 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 
-use super::{LayerKind, rect_axes};
+use super::{
+    LayerKind, rect_axes,
+    scope::{ScopeKind, ScopePolicy},
+};
 use crate::tree::style::NodeFlags;
 use crate::{
-    ActionId, ActiveInputDevice, FocusMode, NodeId, PseudoState, SeatId, UiTree,
+    ActionId, ActiveInputDevice, FocusMode, NodeId, OccupantId, PseudoState, SeatId, UiTree,
     input::{ChangeSource, CueTrigger, KeyStroke},
     layout::Display,
     semantics::SemanticsRole,
@@ -52,8 +55,9 @@ records! {
     #[derive(Default)]
     struct FocusRules {
         scope: Option<FocusScope>, roving_members: FxHashSet<NodeId>,
-        recovery: Option<NodeId>, neighbors: Option<NavNeighbors>,
-        nav_trap: NavTrap, forward: Option<NavTarget>, text_clear_target: Option<NodeId>,
+        recovery: Option<OccupantId>, neighbors: Option<NavNeighbors>,
+        remembered: Option<OccupantId>, scope_return: Option<OccupantId>,
+        forward: Option<NavTarget>, text_clear_target: Option<NodeId>,
     }
     #[derive(Default)]
     pub(crate) struct FocusState {
@@ -69,15 +73,14 @@ records! {
 struct SpacePress {
     surface: NodeId,
     target: NodeId,
-    identity: u64,
+    occupant: OccupantId,
     stroke: KeyStroke,
 }
 
 #[derive(Debug, Clone)]
 struct LogicalFocusItem {
-    owner: NodeId,
-    owner_identity: u64,
-    identity: u64,
+    owner: OccupantId,
+    occupant: OccupantId,
     row: LogicalFocusRow,
 }
 
@@ -90,7 +93,7 @@ pub struct LogicalFocusRow {
 
 #[derive(Debug, Default)]
 struct LogicalFocusCursors {
-    identity: u64,
+    occupant: Option<OccupantId>,
     fallback: Option<LogicalFocusRow>,
     seats: SmallVec<[(SeatId, LogicalFocusRow); 1]>,
 }
@@ -98,8 +101,8 @@ struct LogicalFocusCursors {
 #[derive(Debug, Clone)]
 pub(super) struct FocusAddress {
     pub(super) node: NodeId,
-    pub(super) identity: u64,
-    scopes: SmallVec<[(NodeId, u64); 2]>,
+    occupant: Option<OccupantId>,
+    scopes: SmallVec<[OccupantId; 2]>,
     rect: Option<Rect>,
     logical: Option<LogicalFocusItem>,
 }
@@ -112,16 +115,34 @@ pub struct LogicalFocusRestore {
     pub key: SmolStr,
     pub previous_index: usize,
     pub previous_parent: Option<SmolStr>,
-    owner_identity: u64,
+    occupant: OccupantId,
 }
 
 impl LogicalFocusRestore {
     pub fn is_current(&self, tree: &UiTree) -> bool {
-        tree.kind(self.owner).is_some()
-            && tree.semantics_id(self.owner) == self.owner_identity
+        self.occupant.is_live_in(tree)
             && tree.focused_for_seat(self.seat) == Some(self.owner)
             && tree.focus_surface(self.seat) == Some(self.surface)
             && tree.can_interact_for_seat(self.surface, self.seat, self.owner, Interaction::Restore)
+    }
+}
+
+impl FocusAddress {
+    pub(super) fn live_node(&self, tree: &UiTree) -> Option<NodeId> {
+        self.occupant
+            .filter(|occupant| occupant.is_live_in(tree))
+            .map(|occupant| occupant.node)
+    }
+}
+
+impl FocusState {
+    /// Discards retained addresses after lifecycle handling clears or recovers live focus.
+    pub(crate) fn retire_occupant(&mut self, node: NodeId) {
+        self.logical_items.remove(&node);
+        self.logical_cursors.remove(&node);
+        self.restores
+            .retain(|request| request.owner != node && request.surface != node);
+        self.seats.retire_occupant(node);
     }
 }
 
@@ -181,10 +202,13 @@ impl UiTree {
         {
             return false;
         }
+        let Some(occupant) = self.occupant_id(target) else {
+            return false;
+        };
         self.focus.space_press = Some(SpacePress {
             surface,
             target,
-            identity: self.semantics_id(target),
+            occupant,
             stroke: stroke.clone(),
         });
         self.refresh_pressed_pseudo(target);
@@ -241,7 +265,7 @@ impl UiTree {
         self.refresh_pressed_pseudo(press.target);
         Some(
             (self.focused() == Some(press.target)
-                && self.semantics_id(press.target) == press.identity
+                && press.occupant.is_live_in(self)
                 && self.can_interact_in(root, press.target, Interaction::Edit))
             .then_some(press.target),
         )
@@ -267,13 +291,14 @@ impl UiTree {
     }
 
     pub fn set_logical_focus_row(&mut self, node: NodeId, owner: NodeId, row: LogicalFocusRow) {
-        if self.kind(node).is_some() && self.kind(owner).is_some() {
+        if let Some(occupant) = self.occupant_id(node)
+            && let Some(owner) = self.occupant_id(owner)
+        {
             self.focus.logical_items.insert(
                 node,
                 LogicalFocusItem {
                     owner,
-                    owner_identity: self.semantics_id(owner),
-                    identity: self.semantics_id(node),
+                    occupant,
                     row,
                 },
             );
@@ -290,9 +315,9 @@ impl UiTree {
         fallback: Option<LogicalFocusRow>,
         seats: impl IntoIterator<Item = (SeatId, LogicalFocusRow)>,
     ) {
-        let identity = self.semantics_id(owner);
+        let occupant = self.occupant_id(owner);
         let cursors = self.focus.logical_cursors.entry(owner).or_default();
-        cursors.identity = identity;
+        cursors.occupant = occupant;
         cursors.fallback = fallback;
         cursors.seats.clear();
         cursors.seats.extend(seats);
@@ -319,7 +344,7 @@ impl UiTree {
     }
 
     pub(super) fn focus_address(&self, node: NodeId, seat: SeatId) -> FocusAddress {
-        let identity = self.semantics_id(node);
+        let occupant = self.occupant_id(node);
         let logical =
             if self.focus.logical_items.is_empty() && self.focus.logical_cursors.is_empty() {
                 None
@@ -329,18 +354,15 @@ impl UiTree {
                     .cloned()
                     .or_else(|| {
                         let cursors = self.focus.logical_cursors.get(&node)?;
-                        if cursors.identity != identity {
-                            return None;
-                        }
+                        let owner = occupant.filter(|&id| cursors.occupant == Some(id))?;
                         let row = cursors
                             .seats
                             .iter()
                             .find_map(|(candidate, row)| (*candidate == seat).then_some(row))
                             .or(cursors.fallback.as_ref())?;
                         Some(LogicalFocusItem {
-                            owner: node,
-                            owner_identity: identity,
-                            identity,
+                            owner,
+                            occupant: owner,
                             row: row.clone(),
                         })
                     })
@@ -351,12 +373,12 @@ impl UiTree {
             };
         FocusAddress {
             node,
-            identity,
+            occupant,
             scopes: self
                 .route_parent(node)
                 .into_iter()
                 .flat_map(|parent| self.scopes(parent))
-                .map(|(scope, _)| (scope, self.semantics_id(scope)))
+                .filter_map(|(scope, _)| self.occupant_id(scope))
                 .collect(),
             rect: self.visual_bounds(node),
             logical,
@@ -367,7 +389,7 @@ impl UiTree {
         self.focus
             .logical_items
             .get(&node)
-            .filter(|item| item.identity == self.semantics_id(node))
+            .filter(|item| item.occupant.is_live_in(self) && item.owner.is_live_in(self))
     }
 
     accessors! {
@@ -415,34 +437,37 @@ impl UiTree {
         };
         pub(crate) fn focus_layer(&mut self, surface: NodeId, scope: NodeId, seat: SeatId, allowed: impl Fn(&Self, NodeId) -> bool) -> () = {
             let eligible = |id| self.is_restorable_focus(surface, seat, id, &|id| allowed(self, id));
-            let remembered = self.focus_scope(scope).and_then(|rule| {
-                if seat == SeatId::PRIMARY { rule.last_focused }
-                else { self.focus.seats.get(seat)?.remembered.get(&scope).copied().filter(|_| rule.remember_last) }
-            });
+            let remembered = self.remembered_focus(scope, seat);
             let next = remembered.filter(|&id| self.is_focusable(id, scope, surface, seat) && eligible(id))
                 .or_else(|| self.tab_candidate(scope, None, false, true, seat, &eligible));
             self.focus_in(surface, seat, next, FocusCause::Restored);
         };
         pub fn set_focus_scope(&mut self, id: NodeId, mut scope: Option<FocusScope>) -> () = {
             let previous = self.focus_scope(id);
-            let return_focus = if scope.is_none() { previous.and_then(|scope| scope.return_focus) } else { None };
+            let return_focus = scope.is_none().then(|| self.scope_return_target(id)).flatten();
+            let axes = self.focus_scope_policy(id).dir_nav;
             let pointer_changed = previous.is_some_and(|scope| scope.trap_pointer)
                 != scope.as_ref().is_some_and(|scope| scope.trap_pointer);
             if let Some(scope) = scope.as_mut().filter(|scope| scope.remember_last || scope.roving) {
                 scope.last_focused = self.focused_in(id, SeatId::PRIMARY)
                     .filter(|child| !scope.roving || scope.tab_order.contains(child))
                     .or(scope.last_focused)
-                    .or_else(|| self.focus_scope(id)?.last_focused);
+                    .or_else(|| self.remembered_focus(id, SeatId::PRIMARY));
             } else {
                 self.focus.seats.forget_scope(id);
             }
+            let remembered = scope.as_ref().and_then(|scope| self.occupant_id(scope.last_focused?));
+            let scope_return = scope.as_ref().and_then(|scope| self.occupant_id(scope.return_focus?));
             if let Some(rules) = self.focus_rules_mut(id, scope.is_some()) {
                 rules.roving_members.clear();
                 if let Some(scope) = scope.as_ref().filter(|scope| scope.roving) {
                     rules.roving_members.extend(scope.tab_order.iter().copied());
                 }
                 rules.scope = scope;
+                rules.remembered = remembered;
+                rules.scope_return = scope_return;
             }
+            self.sync_focus_scope(id, axes);
             self.prune_focus_rules(id);
             if pointer_changed { self.invalidate_pointer_geometry(); }
             if let Some(target) = return_focus {
@@ -458,8 +483,9 @@ impl UiTree {
             }
         };
         pub fn set_focus_recovery(&mut self, id: NodeId, recovery: FocusRecovery) -> () = {
-            if let Some(rules) = self.focus_rules_mut(id, recovery.target.is_some()) {
-                rules.recovery = recovery.target;
+            let target = recovery.target.and_then(|target| self.occupant_id(target));
+            if let Some(rules) = self.focus_rules_mut(id, target.is_some()) {
+                rules.recovery = target;
                 self.prune_focus_rules(id);
             }
         };
@@ -471,10 +497,7 @@ impl UiTree {
         };
         /// Contains automatic spatial navigation on the selected axes at this node's edge.
         pub fn set_nav_trap(&mut self, id: NodeId, axes: NavTrap) -> () = {
-            if let Some(rules) = self.focus_rules_mut(id, !axes.is_empty()) {
-                rules.nav_trap = axes;
-                self.prune_focus_rules(id);
-            }
+            self.sync_focus_scope(id, axes);
         };
         /// Forwards focus to an eligible descendant. `None` clears forwarding.
         pub fn set_forward_focus(&mut self, id: NodeId, target: Option<NavTarget>) -> () = {
@@ -496,8 +519,68 @@ impl UiTree {
             }
         };
         pub(crate) fn text_clear_target(&self, id: NodeId) -> Option<NodeId> = self.focus.rules.get(&id)?.text_clear_target;
-        pub(super) fn focus_scope(&self, id: NodeId) -> Option<&FocusScope> = self.focus.rules.get(&id)?.scope.as_ref();
+        pub(super) fn focus_scope(&self, id: NodeId) -> Option<&FocusScope> = {
+            let scope = self.focus.rules.get(&id)?.scope.as_ref()?;
+            self.live_scope_at(id, ScopeKind::FocusScope)?;
+            Some(scope)
+        };
         fn scopes(&self, id: NodeId) -> impl Iterator<Item = (NodeId, &FocusScope)> = self.ancestors(id).filter_map(|id| Some((id, self.focus_scope(id)?)));
+    }
+
+    pub(super) fn scope_return_target(&self, node: NodeId) -> Option<NodeId> {
+        self.focus_scope(node)?;
+        self.focus
+            .rules
+            .get(&node)?
+            .scope_return
+            .filter(|occupant| occupant.is_live_in(self))
+            .map(|occupant| occupant.node)
+    }
+
+    fn remembered_focus(&self, node: NodeId, seat: SeatId) -> Option<NodeId> {
+        let rule = self.focus_scope(node)?;
+        let primary = self.focus.rules.get(&node)?.remembered;
+        let occupant = if seat == SeatId::PRIMARY {
+            primary
+        } else if rule.roving || rule.remember_last {
+            self.focus
+                .seats
+                .get(seat)
+                .and_then(|focus| focus.remembered.get(&node).copied())
+                .or(primary)
+        } else {
+            None
+        }?;
+        occupant.is_live_in(self).then_some(occupant.node)
+    }
+
+    fn focus_scope_policy(&self, node: NodeId) -> ScopePolicy {
+        self.live_scope_at(node, ScopeKind::FocusScope)
+            .map_or_else(ScopePolicy::default, |scope| scope.policy)
+    }
+
+    fn sync_focus_scope(&mut self, node: NodeId, dir_nav: NavTrap) {
+        let scope = self
+            .focus
+            .rules
+            .get(&node)
+            .and_then(|rules| rules.scope.as_ref());
+        if scope.is_none() && dir_nav.is_empty() {
+            self.scope_tree.unregister(node, ScopeKind::FocusScope);
+            return;
+        }
+        let policy = ScopePolicy {
+            dir_nav,
+            traps_tab: scope.is_some_and(|scope| scope.trap),
+            pointer: scope.is_some_and(|scope| scope.trap_pointer),
+            ..ScopePolicy::default()
+        };
+        self.register_retained_scope(
+            node,
+            ScopeKind::FocusScope,
+            Some(self.interaction_root(node)),
+            policy,
+        );
     }
 
     fn focus_rules_mut(&mut self, id: NodeId, create: bool) -> Option<&mut FocusRules> {
@@ -514,7 +597,6 @@ impl UiTree {
             rules.scope.is_none()
                 && rules.recovery.is_none()
                 && rules.neighbors.is_none()
-                && rules.nav_trap.is_empty()
                 && rules.forward.is_none()
                 && rules.text_clear_target.is_none()
         }) {
@@ -722,6 +804,14 @@ impl UiTree {
         };
         let primary = seat == SeatId::PRIMARY;
         let live_root = self.kind(root).is_some();
+        if id.is_some()
+            && self
+                .scope_tree
+                .scope_for(root, ScopeKind::Surface)
+                .is_none()
+        {
+            self.register_surface_scope(root);
+        }
         let editor = id.is_some_and(|id| self.is_text_input(id));
         let focus = self.focus.seats.get_mut(seat);
         let old = std::mem::replace(&mut focus.target, id);
@@ -767,12 +857,14 @@ impl UiTree {
                     if primary {
                         tree.blur_text(old, source);
                     }
-                    let history = &mut tree.focus.seats.get_mut(seat).history;
-                    history.retain(|id| *id != old);
-                    if history.len() == history.inline_size() {
-                        history.remove(0);
+                    if let Some(occupant) = tree.occupant_id(old) {
+                        let history = &mut tree.focus.seats.get_mut(seat).history;
+                        history.retain(|entry| entry.node != old);
+                        if history.len() == history.inline_size() {
+                            history.remove(0);
+                        }
+                        history.push(occupant);
                     }
-                    history.push(old);
                 }
             }
             if let Some(id) = id {
@@ -860,12 +952,16 @@ impl UiTree {
     }
 
     fn remember_focus(&mut self, seat: SeatId, id: NodeId) {
+        let Some(occupant) = self.occupant_id(id) else {
+            return;
+        };
         let mut next = Some(id);
         while let Some(root) = next {
             next = self.route_parent(root);
             if let Some(FocusRules {
                 scope: Some(scope),
                 roving_members,
+                remembered,
                 ..
             }) = self.focus.rules.get_mut(&root)
                 && (scope.roving && roving_members.contains(&id)
@@ -873,8 +969,13 @@ impl UiTree {
             {
                 if seat == SeatId::PRIMARY {
                     scope.last_focused = Some(id);
+                    *remembered = Some(occupant);
                 } else {
-                    self.focus.seats.get_mut(seat).remembered.insert(root, id);
+                    self.focus
+                        .seats
+                        .get_mut(seat)
+                        .remembered
+                        .insert(root, occupant);
                 }
             }
         }
@@ -888,8 +989,8 @@ impl UiTree {
         pub fn can_interact_for_seat(&self, root: NodeId, seat: SeatId, id: NodeId, intent: Interaction) -> bool = {
             let scope = match intent {
                 Interaction::Pointer => None,
-                Interaction::Restore => self.keyboard_layer(root, Some(id)),
-                _ => self.focus_trap_in(root, self.keyboard_layer(root, Some(id)), seat, Some(id)),
+                Interaction::Restore => self.keyboard_layer_after_close(root, Some(id), &[]),
+                _ => self.focus_trap_in(root, self.keyboard_layer_after_close(root, Some(id), &[]), self.focused_for_seat(seat), Some(id)),
             };
             if intent == Interaction::Pointer && !self.pointer_layer_allows(root, id) { return false; }
             let anchor = intent == Interaction::Activate && self.top_interactive_overlay_for(root, Some(id))
@@ -897,83 +998,60 @@ impl UiTree {
             self.can_interact_in_scope(root, id, intent, scope.filter(|_| !anchor))
         };
         fn can_interact_in_scope(&self, root: NodeId, id: NodeId, intent: Interaction, scope: Option<NodeId>) -> bool = {
-            let (mut reachable, mut scoped) = (false, scope.is_none());
+            let mut reachable = false;
             (intent != Interaction::Edit || !self.eligibility(root).is_read_only())
                 && (!matches!(intent, Interaction::Focus | Interaction::Restore) || self.eligibility(id).is_focus_eligible())
                 && self.is_available(root) && self.interaction_mount_live(id) && self.ancestors(id).all(|node| {
                 reachable |= node == root || self.layers.surface(node) == Some(root);
-                scoped |= scope == Some(node);
-                self.eligibility(node).allows(intent) && self.portal_is_live(node)
-            }) && reachable && scoped
+                self.eligibility(node).allows(intent)
+                    && (!self.layers.is_layer_root(node) || self.layer_presentation_is_live(node))
+            }) && reachable && scope.is_none_or(|scope| self.scope_contains(scope, id))
         };
         fn pointer_layer_allows(&self, root: NodeId, id: NodeId) -> bool = {
             let overlay = self.interactive_layers(root).rfind(|layer| self.layer_matches_mount(*layer, Some(id))
                 && self.layer_applies_with_global_scope(root, *layer)
-                && (layer.kind.traps_focus() || self.is_within(id, layer.root)));
+                && (self.layer_scope_policy(layer.root).is_some_and(|policy| policy.pointer) || self.is_within(id, layer.root)));
             overlay.is_none_or(|layer| self.layer_contains_hit(layer, id)
                 || layer.kind == LayerKind::Menu && self.is_menu_toggle_opener(layer.root, id))
                 && self.pointer_scope(root).is_none_or(|scope| self.is_within(id, scope))
         };
         pub(crate) fn pointer_scope(&self, root: NodeId) -> Option<NodeId> = {
             let blocking = self.interactive_layers(root).rfind(|layer| self.layer_local_extent(layer.root).is_none()
-                && (layer.kind.traps_focus() || self.scope_traps_pointer(layer.root)));
+                && (self.layer_scope_policy(layer.root).is_some_and(|policy| policy.pointer) || self.scope_traps_pointer(layer.root)));
             let scope = self.focused().filter(|&id| {
                 (self.is_within(id, root) || self.layers.surface(self.routed_root(id)) == Some(root))
                     && self.is_available(id) && blocking.is_none_or(|layer| self.layer_contains_hit(layer, id))
                     && self.mount_scope(id).is_none()
                     && self.portal_modal_panel(self.routed_root(id)).is_none()
-            }).and_then(|id| self.scopes(id).find(|&(scope, rule)| rule.trap_pointer
+            }).and_then(|id| self.scopes(id).find(|&(scope, _)| self.scope_traps_pointer(scope)
                 && (self.is_within(scope, root) || self.layers.surface(self.routed_root(scope)) == Some(root)))).map(|(id, _)| id);
             scope.or_else(|| blocking.filter(|layer| self.scope_traps_pointer(layer.root)).map(|layer| layer.root))
         };
-        fn scope_traps_pointer(&self, id: NodeId) -> bool = self.focus_scope(id).is_some_and(|scope| scope.trap_pointer);
-        pub(crate) fn focus_trap(&self, root: NodeId, seat: SeatId) -> Option<NodeId> =
-            self.focus_trap_in(root, self.keyboard_layer(root, self.focused_for_seat(seat)), seat, self.focused_for_seat(seat));
-        fn top_popover(&self, root: NodeId, target: Option<NodeId>) -> Option<NodeId> = {
-            let target = target?;
-            let layer = self.layers.layer(self.routed_root(target))?;
-            (layer.kind.is_popover() && !layer.block_shortcuts
-                && self.layers.surface(layer.root) == Some(root)
-                && self.layer_input_scope_for(root, Some(target)).is_none_or(|scope| {
-                    self.layers.layer(scope).is_some_and(|blocking| self.layer_contains_hit(blocking, layer.root))
-                })
-                && !self.pseudo_state(layer.root).contains(PseudoState::EXITING)).then_some(layer.root)
-        };
-        fn keyboard_layer(&self, root: NodeId, target: Option<NodeId>) -> Option<NodeId> = {
-            let blocking = self.layer_input_scope_for(root, target)?;
-            Some(self.top_popover(root, target).unwrap_or(blocking))
+        fn scope_traps_pointer(&self, id: NodeId) -> bool = self.focus_scope_policy(id).pointer;
+        pub(crate) fn focus_trap(&self, root: NodeId, seat: SeatId) -> Option<NodeId> = {
+            let focused = self.focused_for_seat(seat);
+            self.focus_trap_in(root, self.keyboard_layer_after_close(root, focused, &[]), focused, focused)
         };
         pub(crate) fn can_restore_command_target(&self, root: NodeId, target: NodeId, closing: &[NodeId]) -> bool = {
-            if closing.is_empty() { return self.can_interact_in(root, target, Interaction::Restore); }
-            if self.surface_ancestors(target).chain(self.surface_ancestors(root)).any(|node| closing.contains(&node)) {
+            if !closing.is_empty()
+                && (self.surface_ancestors(target).chain(self.surface_ancestors(root)).any(|node| closing.contains(&node))
+                    || self.containing_layer(target).is_some_and(|layer| self.logical_layer_ancestors(layer).any(|parent| closing.contains(&parent)))) {
                 return false;
             }
-            let layers = || self.interactive_layers(root).filter(|layer| !closing.contains(&layer.root)
-                && self.layer_matches_mount(*layer, Some(target)));
-            let blocking = || layers().filter(|layer| layer.block_shortcuts || layer.kind.traps_focus());
-            let global = blocking().rfind(|layer| self.layer_local_extent(layer.root).is_none());
-            let scope = blocking().rfind(|layer| self.layer_local_extent(layer.root).is_some()
-                && global.is_none_or(|global| self.layer_contains_hit(global, layer.root)))
-                .or(global).map(|blocking| {
-                layers().rfind(|layer| layer.kind.is_popover() && !layer.block_shortcuts
-                    && self.is_within(target, layer.root) && self.layer_contains_hit(blocking, layer.root))
-                    .map_or(blocking.root, |layer| layer.root)
-            });
-            self.can_interact_in_scope(root, target, Interaction::Restore, scope)
+            self.can_interact_in_scope(root, target, Interaction::Restore,
+                self.keyboard_layer_after_close(root, Some(target), closing))
         };
-        fn focus_trap_in(&self, root: NodeId, layer: Option<NodeId>, seat: SeatId, target: Option<NodeId>) -> Option<NodeId> = {
+        fn focus_trap_in(&self, root: NodeId, layer: Option<NodeId>, focused: Option<NodeId>, target: Option<NodeId>) -> Option<NodeId> = {
             if !self.is_available(root) { return None; }
-            self.focused_for_seat(seat).filter(|&id| self.is_within(id, root) || self.layers.surface(self.routed_root(id)) == Some(root))
-                .filter(|&id| layer.is_none_or(|scope| self.is_within(id, scope)
-                    || self.top_popover(root, Some(id)).is_some_and(|popup|
-                        self.layers.layer(scope).is_some_and(|blocking| self.layer_contains_hit(blocking, popup)))))
+            focused.filter(|&id| self.anchor_presents_on(root, id))
+                .filter(|&id| layer.is_none_or(|scope| self.scope_contains(scope, id)))
                 .filter(|&id| self.ancestors(id).all(|node| self.available_style(node).is_some()))
-                .and_then(|id| self.scopes(id).find(|&(scope, rule)| rule.trap
+                .and_then(|id| self.scopes(id).find(|&(scope, _)| self.focus_scope_policy(scope).traps_tab
                     && self.layers.layer(self.routed_root(scope)).is_none_or(|owner| {
                         self.portal_modal_panel(owner.root).is_none() || self.layer_matches_mount(owner, target)
                     })
                     && self.mount_scope(scope).is_none_or(|owner| target.and_then(|node| self.mount_scope(node)) == Some(owner))
-                    && (self.is_within(scope, root) || self.layers.surface(self.routed_root(scope)) == Some(root))))
+                    && self.anchor_presents_on(root, scope)))
                 .map(|(id, _)| id).or(layer)
         };
         fn available_style(&self, id: NodeId) -> Option<&NodeFlags> =
@@ -989,16 +1067,20 @@ impl UiTree {
     }
     /// Advances the primary seat's sequential focus without dispatching a key event.
     pub fn tab_focus(&mut self, root: NodeId, backwards: bool) -> bool {
-        let seat = SeatId::PRIMARY;
+        self.tab_focus_for_seat(root, SeatId::PRIMARY, backwards)
+    }
+
+    /// Advances one seat's sequential focus within its live tab boundary.
+    pub fn tab_focus_for_seat(&mut self, root: NodeId, seat: SeatId, backwards: bool) -> bool {
         let focused = self.focused_for_seat(seat);
-        let eligible = |id| self.can_interact_in(root, id, Interaction::Focus);
+        let eligible = |id| self.can_interact_for_seat(root, seat, id, Interaction::Focus);
         let anchored = focused.filter(|_| !backwards).and_then(|opener| {
             self.interactive_layers(root).rfind(|layer| {
                 layer.kind == LayerKind::Popover
                     && !layer.block_shortcuts
-                    && layer
-                        .anchor
-                        .is_some_and(|anchor| self.is_within(opener, anchor))
+                    && self
+                        .layer_logical_opener(layer.root)
+                        .is_some_and(|anchor| self.is_within(opener, anchor.node))
             })
         });
         if let Some(popup) = anchored
@@ -1014,7 +1096,7 @@ impl UiTree {
             {
                 return self.navigate_to(root, seat, Some(next));
             }
-            let anchor = self.layers.layer(panel).and_then(|layer| layer.anchor);
+            let anchor = self.layer_logical_opener(panel).map(|opener| opener.node);
             current = self
                 .layers
                 .return_target(self, panel, seat)
@@ -1034,7 +1116,7 @@ impl UiTree {
         let trap = self.focus_trap_in(
             root,
             self.layer_input_scope_for(root, current),
-            seat,
+            focused,
             current,
         );
         let scope = trap.unwrap_or(root);
@@ -1128,7 +1210,14 @@ impl UiTree {
         let allowed = |tree: &Self, id| !reset(tree, id) && !tree.is_within(id, unavailable);
         let explicit = self
             .scope_return_targets(old, unavailable)
-            .chain(self.focus.rules.get(&old).and_then(|rules| rules.recovery))
+            .chain(
+                self.focus
+                    .rules
+                    .get(&old)
+                    .and_then(|rules| rules.recovery)
+                    .filter(|occupant| occupant.is_live_in(self))
+                    .map(|occupant| occupant.node),
+            )
             .find(|&target| self.is_restorable_focus(root, seat, target, &|id| allowed(self, id)));
         let address = self.focus_address(old, seat);
         if self.try_restore_focus_address(root, seat, explicit, &[&address], allowed) {
@@ -1146,14 +1235,12 @@ impl UiTree {
         allowed: impl Fn(&Self, NodeId) -> bool,
     ) -> bool {
         let live = openers.iter().filter_map(|address| {
-            let node = address.node;
-            (self.kind(node).is_some()
-                && self.semantics_id(node) == address.identity
-                && address
-                    .logical
-                    .as_ref()
-                    .is_none_or(|item| item.owner != node))
-            .then_some(node)
+            let node = address.live_node(self)?;
+            address
+                .logical
+                .as_ref()
+                .is_none_or(|item| item.owner.node != node)
+                .then_some(node)
         });
         let target = explicit
             .into_iter()
@@ -1168,27 +1255,31 @@ impl UiTree {
             .iter()
             .filter_map(|address| address.logical.as_ref())
             .find(|item| {
-                self.kind(item.owner).is_some()
-                    && self.semantics_id(item.owner) == item.owner_identity
-                    && allowed(self, item.owner)
-                    && self.accepts_focus_cause(item.owner, FocusCause::Restored)
-                    && self.can_interact_for_seat(surface, seat, item.owner, Interaction::Restore)
+                item.owner.is_live_in(self)
+                    && allowed(self, item.owner.node)
+                    && self.accepts_focus_cause(item.owner.node, FocusCause::Restored)
+                    && self.can_interact_for_seat(
+                        surface,
+                        seat,
+                        item.owner.node,
+                        Interaction::Restore,
+                    )
             });
         let Some(item) = logical else {
             return false;
         };
-        if !self.restore_focus_directly(surface, seat, item.owner) {
+        if !self.restore_focus_directly(surface, seat, item.owner.node) {
             return false;
         }
         self.focus.restores.retain(|request| request.seat != seat);
         self.focus.restores.push(LogicalFocusRestore {
             surface,
             seat,
-            owner: item.owner,
+            owner: item.owner.node,
             key: item.row.key.clone(),
             previous_index: item.row.index,
             previous_parent: item.row.parent.clone(),
-            owner_identity: item.owner_identity,
+            occupant: item.owner,
         });
         self.request_anim_frame(surface);
         true
@@ -1212,9 +1303,9 @@ impl UiTree {
             .filter(|_| unavailable != old)
             .into_iter()
             .flat_map(|parent| self.scopes(parent));
-        let captured_scopes = address.scopes.iter().filter_map(|&(scope, identity)| {
-            let rule = self.focus_scope(scope)?;
-            (unavailable == old && self.semantics_id(scope) == identity).then_some((scope, rule))
+        let captured_scopes = address.scopes.iter().filter_map(|occupant| {
+            let rule = self.focus_scope(occupant.node)?;
+            (unavailable == old && occupant.is_live_in(self)).then_some((occupant.node, rule))
         });
         let scopes = current_scopes
             .chain(captured_scopes)
@@ -1266,7 +1357,8 @@ impl UiTree {
                         .history
                         .iter()
                         .rev()
-                        .copied()
+                        .filter(|occupant| occupant.is_live_in(self))
+                        .map(|occupant| occupant.node)
                         .find(|&id| eligible(id))
                 })
                 .or_else(|| (self.is_modal_container(scope) && eligible(scope)).then_some(scope));
@@ -1285,21 +1377,18 @@ impl UiTree {
     ) -> impl Iterator<Item = NodeId> + '_ {
         self.scopes(from)
             .take_while(move |&(scope, _)| self.is_within(scope, boundary))
-            .filter_map(|(_, scope)| scope.return_focus)
+            .filter_map(|(node, _)| self.scope_return_target(node))
     }
     pub(crate) fn remove_focus_node(&mut self, id: NodeId) {
         self.layers.roots.remove(&id);
         self.layers.next_command_openers.remove(&id);
         self.layers.outside_exempt.remove(&id);
-        self.clear_logical_focus_item(id);
-        self.clear_logical_focus_cursors(id);
-        self.focus
-            .restores
-            .retain(|request| request.owner != id && request.surface != id);
+        self.scope_tree.retire_node(id);
+        self.focus.retire_occupant(id);
         self.focus.candidates.remove(&id);
         self.focus.autofocus.remove(&id);
         self.focus.rules.remove(&id);
-        self.focus.seats.remove_node(id);
+        self.focus.seats.remove_surface(id);
     }
 
     fn has_role(&self, id: NodeId, role: SemanticsRole) -> bool {
@@ -1334,7 +1423,7 @@ impl UiTree {
                     .find(|&id| self.pseudo_state(id).contains(PseudoState::CHECKED));
                 visit(id, rank, active.or(first));
             } else if let Some(rules) = self.focus.rules.get(&id)
-                && let Some(scope) = rules.scope.as_ref()
+                && let Some(scope) = self.focus_scope(id)
                 && (scope.roving || !scope.tab_order.is_empty())
             {
                 let available = |child| {
@@ -1344,15 +1433,7 @@ impl UiTree {
                         && (self.can_focus(child) || self.forwarded_focus(child, eligible) != child)
                 };
                 if scope.roving {
-                    let active = if seat == SeatId::PRIMARY {
-                        scope.last_focused
-                    } else {
-                        self.focus
-                            .seats
-                            .get(seat)
-                            .and_then(|focus| focus.remembered.get(&id).copied())
-                            .or(scope.last_focused)
-                    };
+                    let active = self.remembered_focus(id, seat);
                     let radio = self
                         .control_semantics
                         .get(id)
@@ -1574,7 +1655,150 @@ impl UiTree {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{NodeKind, NodeStyle};
+    use crate::{InputEvent, KeyCode, Modifiers, NodeKind, NodeStyle, behaviors::Layer};
+
+    fn focusable(tree: &mut UiTree, parent: NodeId) -> NodeId {
+        tree.spawn_child(
+            parent,
+            NodeKind::Box,
+            NodeStyle::default().with(|style| style.focus_mode = FocusMode::All),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn tab_crosses_a_popover_in_both_directions_and_wraps_inside_its_modal() {
+        let mut tree = UiTree::new();
+        let surface = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let background = focusable(&mut tree, surface);
+        let modal = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let opener = focusable(&mut tree, modal);
+        let next = focusable(&mut tree, modal);
+        let popup = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let first = focusable(&mut tree, popup);
+        let last = focusable(&mut tree, popup);
+
+        tree.open_layer(surface, Layer::new(modal, LayerKind::Modal))
+            .unwrap();
+        assert!(tree.set_focus_in(surface, opener));
+        tree.open_layer(
+            surface,
+            Layer::new(popup, LayerKind::Popover).with(|layer| layer.anchor = Some(opener)),
+        )
+        .unwrap();
+        assert!(tree.set_focus_for_seat(surface, SeatId(1), next));
+
+        for (shift, expected) in [
+            (false, first),
+            (false, last),
+            (true, first),
+            (true, opener),
+            (true, next),
+            (false, opener),
+            (false, first),
+            (false, last),
+            (false, next),
+            (false, opener),
+            (false, first),
+        ] {
+            let tab = InputEvent::KeyDown {
+                stroke: KeyStroke::logical(
+                    KeyCode::Tab,
+                    Modifiers {
+                        shift,
+                        ..Default::default()
+                    },
+                ),
+                repeat: false,
+            };
+            assert!(tree.dispatch(surface, tab, Default::default()).consumed);
+            assert_eq!(tree.focused(), Some(expected));
+            assert_eq!(tree.focused_for_seat(SeatId(1)), Some(next));
+            assert!(!tree.can_interact_in(surface, background, Interaction::Focus));
+        }
+        assert!(tree.close_layer(popup));
+        assert_eq!(tree.focused(), Some(opener));
+        assert_eq!(tree.focused_for_seat(SeatId(1)), Some(next));
+    }
+
+    #[test]
+    fn mount_and_surface_modal_boundaries_stop_blocking_as_soon_as_exit_starts() {
+        let mut tree = UiTree::new();
+        let surface = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let mount = tree
+            .spawn_child(surface, NodeKind::Box, NodeStyle::default())
+            .unwrap();
+        let inside = focusable(&mut tree, mount);
+        let outside = focusable(&mut tree, surface);
+        let local = tree
+            .spawn_child(mount, NodeKind::Box, NodeStyle::default())
+            .unwrap();
+        let local_item = focusable(&mut tree, local);
+        let global = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let lifetime = std::sync::Arc::new(());
+        tree.set_mount_interaction_limits(mount, std::sync::Arc::downgrade(&lifetime), 1, 1)
+            .unwrap();
+        assert!(tree.set_focus_in(surface, inside));
+        assert!(tree.set_focus_for_seat(surface, SeatId(1), outside));
+        tree.open_layer(surface, Layer::new(local, LayerKind::Modal))
+            .unwrap();
+        assert_eq!(tree.active_modal_for(surface, inside).unwrap().root, local);
+        assert!(tree.active_modal_for(surface, outside).is_none());
+        assert_eq!(tree.focused(), Some(local_item));
+        assert_eq!(tree.focused_for_seat(SeatId(1)), Some(outside));
+        for intent in [Interaction::Focus, Interaction::Pointer] {
+            assert!(!tree.can_interact_in(surface, inside, intent));
+            assert!(tree.can_interact_in(surface, outside, intent));
+        }
+        assert!(!tree.can_restore_command_target(surface, inside, &[]));
+        assert!(tree.can_restore_command_target(surface, inside, &[local]));
+
+        tree.set_exit_transition(local, true);
+        assert!(tree.start_exit(local));
+        assert!(tree.layers().contains(local));
+        assert_eq!(tree.focused(), Some(inside));
+        assert!(tree.active_modal_for(surface, inside).is_none());
+        assert!(tree.can_interact_in(surface, inside, Interaction::Pointer));
+
+        tree.open_layer(surface, Layer::new(global, LayerKind::Modal))
+            .unwrap();
+        assert_eq!(tree.active_modal_for(surface, inside).unwrap().root, global);
+        assert_eq!(
+            tree.active_modal_for(surface, outside).unwrap().root,
+            global
+        );
+        assert!(!tree.can_restore_command_target(surface, inside, &[local]));
+        assert!(!tree.can_interact_in(surface, outside, Interaction::Pointer));
+        tree.set_exit_transition(global, true);
+        assert!(tree.start_exit(global));
+        assert!(tree.layers().contains(global));
+        assert!(tree.can_interact_in(surface, inside, Interaction::Pointer));
+        assert!(tree.can_interact_in(surface, outside, Interaction::Pointer));
+        assert_eq!(tree.focused(), Some(inside));
+        assert_eq!(tree.focused_for_seat(SeatId(1)), Some(outside));
+    }
+
+    #[test]
+    fn closing_a_modal_restores_each_seat_without_using_a_recycled_return_address() {
+        let mut tree = UiTree::new();
+        let surface = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let recycled = focusable(&mut tree, surface);
+        let stable = focusable(&mut tree, surface);
+        let modal = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let item = focusable(&mut tree, modal);
+        let second = SeatId(1);
+        assert!(tree.set_focus_in(surface, recycled));
+        assert!(tree.set_focus_for_seat(surface, second, stable));
+        tree.open_layer(surface, Layer::new(modal, LayerKind::Modal))
+            .unwrap();
+        assert_eq!(tree.focused(), Some(item));
+        assert_eq!(tree.focused_for_seat(second), Some(item));
+
+        assert!(tree.retire_occupant(recycled).is_some());
+        assert!(tree.close_layer(modal));
+        assert_eq!(tree.focused(), Some(stable));
+        assert_eq!(tree.focused_for_seat(second), Some(stable));
+    }
 
     #[test]
     fn clearing_rules_releases_the_sparse_entry_only_after_the_last_rule() {

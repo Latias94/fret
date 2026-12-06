@@ -5,7 +5,10 @@ use smallvec::SmallVec;
 use smol_str::SmolStr;
 
 use super::{CommandRegistry, ContextTag, KeyContextId, SeatId, SurfaceOrigin};
-use crate::{NodeId, TreeId, UiTree, UiValue, behaviors::Interaction, tree::next_identity};
+use crate::{
+    NodeId, OccupantEpoch, OccupantId, TreeId, UiTree, UiValue, behaviors::Interaction,
+    tree::next_identity,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -184,6 +187,8 @@ struct ScopeStamp {
     node: NodeId,
     parent: Option<NodeId>,
     identity: u64,
+    #[serde(default)]
+    occupant: Option<OccupantEpoch>,
     lifetime: u64,
     slots_revision: u64,
     owned_slots: usize,
@@ -204,6 +209,7 @@ impl ScopeStamp {
             node,
             parent: tree.state_parent(node),
             identity: tree.semantics_id(node),
+            occupant: tree.occupant_epoch(node),
             lifetime: scope.map_or(0, |scope| scope.lifetime),
             slots_revision: scope.map_or(0, |scope| scope.slots_revision),
             owned_slots: registry
@@ -231,12 +237,25 @@ impl ScopeStamp {
 
     fn scope_is_live(&self, tree: &UiTree) -> bool {
         let scope = tree.commands().scopes.get(self.node);
-        tree.kind(self.node).is_some()
+        occupant_matches(tree, self.node, self.occupant, self.identity)
             && self.parent == tree.state_parent(self.node)
-            && self.identity == tree.semantics_id(self.node)
             && self.lifetime == scope.map_or(0, |scope| scope.lifetime)
             && ContextOwner::is_live(scope.and_then(|scope| scope.owner.as_ref()))
     }
+}
+
+fn occupant_matches(
+    tree: &UiTree,
+    node: NodeId,
+    epoch: Option<OccupantEpoch>,
+    legacy_id: u64,
+) -> bool {
+    tree.occupant_epoch(node).is_some_and(|current| {
+        epoch.map_or_else(
+            || tree.semantics_id(node) == legacy_id,
+            |epoch| current == epoch,
+        )
+    })
 }
 
 type Scope = SmallVec<[ScopeStamp; 4]>;
@@ -262,6 +281,10 @@ pub struct CommandContext {
     pub(in crate::input) surface: NodeId,
     pub(in crate::input) seat: SeatId,
     focus: Option<(NodeId, u64)>,
+    #[serde(default)]
+    focus_epoch: Option<OccupantEpoch>,
+    #[serde(default)]
+    seat_generation: u64,
     pub(in crate::input) target: NodeId,
     route: CommandRoute,
     scope: Scope,
@@ -271,6 +294,8 @@ pub struct CommandContext {
     pub(in crate::input) tags: SmallVec<[ContextTag; 4]>,
     pub(in crate::input) tag_sources: SmallVec<[KeyContextId; 4]>,
     pub(in crate::input) layer: Option<NodeId>,
+    #[serde(default)]
+    layer_generation: Option<u64>,
     pub(in crate::input) global_shortcuts: bool,
     opener: Option<Arc<CommandContext>>,
     opening: Option<LayerOpening>,
@@ -328,12 +353,15 @@ impl CommandContext {
         self.target
     }
 
-    pub(crate) fn target_identity(&self) -> Option<(NodeId, u64)> {
+    pub(crate) fn target_occupant(&self, tree: &UiTree) -> Option<OccupantId> {
         let stamp = self
             .scope
             .first()
             .filter(|stamp| stamp.node == self.target)?;
-        Some((stamp.node, stamp.identity))
+        (self.tree == tree.id()
+            && occupant_matches(tree, stamp.node, stamp.occupant, stamp.identity))
+        .then(|| tree.occupant_id(stamp.node))
+        .flatten()
     }
 
     pub fn route(&self) -> CommandRoute {
@@ -385,6 +413,18 @@ impl CommandContext {
         }
     }
 
+    /// The pinned domain, or the domain of the resolved, unmasked context values.
+    pub fn domain(&self) -> Option<&ContextDomain> {
+        self.domain.as_ref().or_else(|| {
+            self.slots
+                .iter()
+                .find_map(|slot| match (&slot.value, &slot.domain) {
+                    (ContextSlotValue::Value(_), SlotDomain::Scoped(domain)) => Some(domain),
+                    _ => None,
+                })
+        })
+    }
+
     fn resolved_slot(&self, key: &str) -> Option<&ResolvedSlot> {
         self.slots.iter().find(|slot| slot.key.0 == key)
     }
@@ -401,11 +441,13 @@ impl CommandContext {
 
     pub(super) fn is_live(&self, tree: &UiTree) -> bool {
         self.tree == tree.id()
+            && self.seat_generation == tree.input_seat_generation(self.seat)
             && self.fallback_revision == tree.commands().fallback_revision
             && tree.is_available(self.surface)
             && tree.is_available(self.target)
+            && tree.interaction_mount_live(self.target)
             && self.focus.is_none_or(|(node, identity)| {
-                tree.kind(node).is_some() && tree.semantics_id(node) == identity
+                occupant_matches(tree, node, self.focus_epoch, identity)
             })
             && (self.route != CommandRoute::Hover
                 || (tree.eligibility(self.target).is_pointer_hittable()
@@ -417,9 +459,14 @@ impl CommandContext {
                 .first()
                 .is_some_and(|stamp| stamp.node == self.target)
             && self.scope.iter().all(|stamp| stamp.is_live(tree))
+            && tree
+                .routed_layer_scope(self.surface, self.target)
+                .map(|scope| scope.node)
+                == self.layer
             && self.layer.is_none_or(|layer| {
-                tree.layer_surface(layer) == Some(self.surface)
-                    && tree.portal_is_live(layer)
+                self.layer_generation
+                    .is_none_or(|generation| tree.layer_open_generation(layer) == Some(generation))
+                    && tree.layer_opener_is_live(layer)
                     && tree
                         .portal_domain_hit(layer)
                         .is_none_or(|hit| self.opener().and_then(Self::domain_hit) == Some(hit))
@@ -623,8 +670,16 @@ impl UiTree {
         let slots = &mut self.input.keymap.commands.context_slots;
         if slots.get(node).and_then(|slots| slots.domain.as_ref()) != domain.as_ref() {
             slots.entry(node).expect("live node").or_default().domain = domain;
+            self.sync_key_context_scope(node);
             self.command_slots_changed(node);
         }
+    }
+
+    pub(in crate::input) fn command_context_has_domain(&self, node: NodeId) -> bool {
+        self.commands()
+            .context_slots
+            .get(node)
+            .is_some_and(|slots| slots.domain.is_some())
     }
 
     fn command_slots_changed(&mut self, node: NodeId) {
@@ -747,7 +802,7 @@ impl UiTree {
         let mut tags = SmallVec::new();
         let mut tag_sources = SmallVec::new();
         let mut providers = SmallVec::<[NodeId; 8]>::new();
-        let mut layer = None;
+        let layer = self.routed_layer_scope(surface, target);
         for node in self.routed_ancestors(surface, target) {
             if let Some((tag, source)) = self.key_context(node) {
                 tags.push(tag.clone());
@@ -756,12 +811,9 @@ impl UiTree {
             if self.commands().context_slots.contains_key(node) {
                 providers.push(node);
             }
-            if self.layer_surface(node) == Some(surface) {
-                layer = Some(node);
-            }
         }
         let opener = layer
-            .and_then(|root| self.layer_command_context(root, seat))
+            .and_then(|scope| self.layer_command_context(scope.node, seat))
             .cloned();
         let origin = self.surface_origin(surface);
         let mut slots = SmallVec::new();
@@ -819,7 +871,7 @@ impl UiTree {
             .map(|node| ScopeStamp::capture(self, node))
             .collect();
         if let Some(layer) = layer {
-            for node in std::iter::successors(self.parent(layer), |&node| self.parent(node)) {
+            for node in std::iter::successors(self.parent(layer.node), |&node| self.parent(node)) {
                 if self
                     .commands()
                     .scopes
@@ -835,6 +887,7 @@ impl UiTree {
             tree: self.id(),
             surface,
             seat,
+            seat_generation: self.input_seat_generation(seat),
             target,
             route,
             scope,
@@ -843,12 +896,49 @@ impl UiTree {
             fallback_revision: self.commands().fallback_revision,
             tags,
             tag_sources,
-            layer,
+            layer: layer.map(|scope| scope.node),
+            layer_generation: layer.map(|scope| scope.opening_generation),
             opener,
             opening: None,
             domain_hit: None,
             focus: focus.map(|focus| (focus, self.semantics_id(focus))),
+            focus_epoch: focus.and_then(|focus| self.occupant_epoch(focus)),
             global_shortcuts: self.global_shortcuts_allowed(surface, Some(target)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{FocusMode, NodeKind, NodeStyle};
+
+    #[test]
+    fn retiring_either_the_target_or_captured_focus_invalidates_the_context() {
+        for retire_focus in [false, true] {
+            let mut tree = UiTree::new();
+            let surface = tree.spawn(NodeKind::Box, NodeStyle::default());
+            let style = NodeStyle::default().with(|style| style.focus_mode = FocusMode::All);
+            let focus = tree.spawn_child(surface, NodeKind::Box, style).unwrap();
+            let target = tree
+                .spawn_child(surface, NodeKind::Box, NodeStyle::default())
+                .unwrap();
+            assert!(tree.set_focus_in(surface, focus));
+            let capture = |tree: &UiTree| {
+                tree.capture_command_context(surface, SeatId::PRIMARY, Some(target))
+                    .unwrap()
+            };
+            let context = capture(&tree);
+            assert_eq!(context.target(), target);
+            assert_eq!(context.focus(), Some(focus));
+            assert!(context.is_valid_in(&tree));
+
+            let retired = if retire_focus { focus } else { target };
+            let old = tree.occupant_id(retired).unwrap();
+            assert_ne!(tree.retire_occupant(retired), Some(old.epoch));
+            assert_eq!(tree.parent(retired), Some(surface));
+            assert!(!context.is_valid_in(&tree));
+            assert!(capture(&tree).is_valid_in(&tree));
         }
     }
 }

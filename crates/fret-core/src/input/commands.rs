@@ -250,7 +250,10 @@ impl UiTree {
         &mut self.input.keymap.commands
     }
 
-    fn validate_command_context(&self, context: &CommandContext) -> Result<(), Option<SmolStr>> {
+    pub(super) fn validate_command_context(
+        &self,
+        context: &CommandContext,
+    ) -> Result<(), Option<SmolStr>> {
         if !context.is_live(self) {
             return Err(None);
         }
