@@ -21,7 +21,9 @@ export template Story {
         gap: 12px
         bg: $(surface.base)
         AlertDialog(open <=> alert_open, title: "Remove draft?")
-        CommandPalette(open: true, presentation: "embedded", items: commands)
+        CommandPalette(open: true, presentation: "embedded", items: commands) {
+            on select(key) => set selection = key
+        }
         ContextMenu(label: "Project actions", items: [
             { id: "save", label: "Save draft" },
             { id: "export", label: "Export" },

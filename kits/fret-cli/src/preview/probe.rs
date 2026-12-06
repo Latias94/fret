@@ -1,11 +1,15 @@
 use fret_base::{BaseRuntime, UiSurfaceRuntime};
-use fret_core::{InputEvent, InputResponse, KeyCode, KeyStroke};
+use fret_core::{
+    InputEvent, InputResponse, KeyCode, KeyStroke,
+    paint::{PaintCache, extract_public_draw_list},
+};
 use fret_data::{
     BlueprintError,
     frame::{SurfaceFrame, SurfaceFrameInput},
     patch::MountedBlueprint,
 };
-use fret_tooling::oracle::{OracleFinding, WakeObservation, wake_finding};
+use fret_render::DrawList;
+use fret_tooling::oracle::{OracleFinding, WakeObservation, presents_public_text, wake_finding};
 
 pub(super) struct PreviewProbe<'a> {
     pub(super) runtime: SurfaceFrame<'a>,
@@ -20,6 +24,17 @@ pub(super) struct Settlement {
 }
 
 impl PreviewProbe<'_> {
+    pub(super) fn extract_public(&mut self, paint: &mut PaintCache, draw: &mut DrawList) {
+        extract_public_draw_list(
+            self.runtime.tree,
+            self.input.root,
+            self.runtime.text,
+            paint,
+            self.input.scale_factor(),
+            draw,
+        );
+    }
+
     fn surface_runtime<'a>(
         runtime: &'a mut SurfaceFrame<'_>,
         base: &'a mut BaseRuntime,
@@ -37,20 +52,36 @@ impl PreviewProbe<'_> {
     }
 
     fn step(&mut self) -> Result<WakeObservation, BlueprintError> {
-        self.runtime.tree.tick_caret(self.input.delta_seconds);
+        let root = self.input.root;
+        let tree = &mut *self.runtime.tree;
+        let was_dirty = tree.has_dirty_surface_visuals(root);
+        let private_blink = tree.tick_caret(self.input.delta_seconds)
+            && !was_dirty
+            && tree
+                .focused()
+                .is_some_and(|node| !presents_public_text(tree, node));
+        // A private caret can invalidate live paint while the public frame stays identical.
+        let before = private_blink.then(|| {
+            let mut paint = PaintCache::new();
+            let mut draw = DrawList::new();
+            self.extract_public(&mut paint, &mut draw);
+            let fingerprint = draw.fingerprint();
+            (paint, draw, fingerprint)
+        });
         let frame = Self::surface_runtime(&mut self.runtime, self.base)
             .step(self.input, [&mut *self.mounted])?;
-        let observed = WakeObservation::capture(
-            self.runtime.tree,
-            self.input.root,
-            frame.repainted,
-            frame.motion_busy,
-        )
-        .with_layout_feedback(
-            self.runtime
-                .store
-                .has_pending_layout_feedback(self.runtime.tree, self.input.root),
-        );
+        let repainted = frame.repainted
+            && before.is_none_or(|(mut paint, mut draw, fingerprint)| {
+                self.extract_public(&mut paint, &mut draw);
+                draw.fingerprint() != fingerprint
+            });
+        let observed =
+            WakeObservation::capture(self.runtime.tree, root, repainted, frame.motion_busy)
+                .with_layout_feedback(
+                    self.runtime
+                        .store
+                        .has_pending_layout_feedback(self.runtime.tree, root),
+                );
         // As on-demand hosts do, consume the request after presentation. The
         // observation must keep the request even though the tree no longer does.
         let _ = self.runtime.tree.take_anim_frame_request();
@@ -144,9 +175,8 @@ impl PreviewProbe<'_> {
 
 #[cfg(test)]
 mod tests {
-    use fret_core::{UiTree, layout::ViewportMetrics, paint::PaintCache, text::TextLayoutCache};
+    use fret_core::{UiTree, layout::ViewportMetrics, text::TextLayoutCache};
     use fret_data::{DataStore, parse_blueprint};
-    use fret_render::DrawList;
     use fret_tooling::oracle::{OracleVerdict, inspect_idle};
 
     use super::*;

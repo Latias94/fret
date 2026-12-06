@@ -12,24 +12,48 @@ use fret_ui_assets::BuiltinAssetProvider;
 let mut assets = BuiltinAssetProvider::new();
 let uri = assets.package_roots().resolve("@fret-ui/app/gallery.fret")?;
 let gallery = load_blueprint(&mut assets, &uri)?;
-let manifest_json = assets.manifest().to_json()?;
+let manifest = assets.manifest();
 ```
 
-Import a matching theme alongside the App or Studio catalog. Both catalogs use
-`fret-base` controls alongside the table and grid kits.
+Import a matching theme alongside the App or Studio catalog. Register the controller tags
+from the package's `required_kits`. The full App catalog uses `fret-base`, `fret-grid`, and
+`fret-table`. The Studio public catalog uses `fret-base`, `fret-grid`, and `fret-inspector`.
+The Stories package uses these five kits in total, including `fret-devtools`.
 
 ```rust
 let tags: Vec<_> = fret_base::CONTROL_TAGS.iter().copied()
-    .chain([fret_table::DATA_TABLE_TAG, fret_grid::DATA_GRID_TAG])
+    .chain([fret_grid::DATA_GRID_TAG, fret_table::DATA_TABLE_TAG])
     .collect();
 ```
 
-Pass `&tags` to blueprint compilation and attach `fret_base::BaseRuntime` to the
-change-tracked mount to drive the controls. Add the inspector and DevTools descriptors
-when loading their Studio skins.
+This tag list compiles the full App catalog. Attach `fret_base::BaseRuntime` to a
+change-tracked mount to drive Base controls.
 To substitute assets, use a `CompositeAssetProvider` with a memory or filesystem provider
 first and `BuiltinAssetProvider` as the fallback. Register the same package root in the
 overlay when replacing files in an embedded package.
+
+## App core
+
+`@fret-ui/app/core.fret` exposes the App components that use Fret primitives and `fret-base`
+controls. The full `@fret-ui/app/index.fret` also exports `DataTable` and `DataGrid`.
+
+```fret
+@fret(1)
+import "@fret-ui/app/core.fret" as app
+theme dark {
+    import "@fret-ui/app/themes/dark.fret" as app
+}
+
+template Main { app::Button(label: "Apply") }
+```
+
+Enable `app-core` to use `fret_ui_assets::app_core::CONTROL_TAGS` for linking,
+`app_core::descriptor_catalog()` for authoring tools, and `app_core::BaseRuntime` for control
+attachment. The feature adds `fret-base` to the provider's dependencies.
+
+```toml
+fret-ui-assets = { version = "0.2", default-features = false, features = ["app-core"] }
+```
 
 ## Icons
 
@@ -61,8 +85,13 @@ derived from the first eight digest bytes in big-endian order. `sprite_uris` cov
 images and atlas descriptors. `cue_uris` also lists logical cues for which the application
 supplies audio or haptics. The provider serves the files listed in `assets`.
 
+`BuiltinAssetProvider::manifest()` always provides the typed Rust manifest. The default
+`manifest-json` feature enables Serde and `AssetBundleManifest::to_json()`. Set
+`default-features = false` on the dependency to use the Rust manifest alone.
+
 When updating a registry, copy the new source bytes to the matching crate-local asset
-directory. The parity suite checks both file lists and exact bytes.
+directory. The parity suite checks file lists and exact bytes, mounts the Studio public
+catalog and tools story with their declared kits, and mounts App core with Base controls.
 
 ## Registry tests
 

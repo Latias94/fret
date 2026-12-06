@@ -84,12 +84,23 @@ layer components {
         color: $(text.secondary)
     }
     style (.studio-asset-picker-row) {
+        width: 100%
+        min-width: 0px
         align-items: "center"
         padding-start: $(space.sm)
         padding-end: $(space.sm)
     }
     style (.studio-asset-picker-row:selected) {
         bg: $(accent.subtle)
+    }
+    style (.studio-asset-picker-row[data-active="true"]) {
+        inset-shadow-color: $(border.focus)
+        inset-shadow-spread: 2px
+    }
+    style (.studio-asset-picker-results:focus-visible) {
+        ring-color: $(border.focus)
+        ring-width: 2
+        ring-offset: 1
     }
 }
 export template AssetPickerPopover {
@@ -153,6 +164,7 @@ export template AssetPickerPopover {
             }
             tree_view &asset_picker_results {
                 key: "asset_picker_results"
+                class: "studio-asset-picker-results"
                 width: 100%
                 min-height: 0px
                 flex-direction: "column"

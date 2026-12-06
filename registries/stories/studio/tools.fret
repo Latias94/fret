@@ -20,6 +20,7 @@ theme high_contrast {
 
 state selection: RowKey = "None"
 state palette_open: Bool = false
+state snap: Bool = true
 state query: String = ""
 state commands: List<CommandItem> = [
     { id: "save", label: "Save scene" },
@@ -42,13 +43,19 @@ export template Story {
         box {
             gap: 8px
             IconButton(label: "Save", icon: $(icons::icon.pin))
-            ToggleButton(label: "Snap", icon: $(icons::icon.pin), checked: true)
+            ToggleButton(label: "Snap", icon: $(icons::icon.pin), checked <=> snap)
         }
         CommandPalette(
             open <=> palette_open,
             query <=> query,
             commands: commands,
-        )
+        ) {
+            on open => set palette_open = true
+            on select(key) => {
+                set selection = key
+                set palette_open = false
+            }
+        }
         ContextMenu(label: "Asset actions", items: [
             { id: "save", label: "Save scene" },
             { id: "export", label: "Export" },

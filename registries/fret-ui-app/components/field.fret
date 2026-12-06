@@ -34,7 +34,7 @@ layer base {
     export style (.app-input-group) {
         width: 100%
         min-width: 0px
-        height: $(control.height)
+        min-height: $(control.height)
         align-items: "center"
         padding-start: $(space.md)
         padding-end: $(space.sm)
@@ -51,7 +51,7 @@ layer base {
     export style (.app-field-control) {
         width: 0px
         min-width: 0px
-        height: 100%
+        align-self: "stretch"
         flex-grow: 1
         vertical-align: "center"
         color: $(text.primary)
@@ -67,7 +67,6 @@ layer base {
     // A single-line input can also own the frame, including Base Field's :invalid state.
     export style (.app-field-control.app-input-group) {
         width: 100%
-        height: $(control.height)
         flex-grow: 0
     }
     export style (.app-field-control.numeric) {
@@ -77,6 +76,7 @@ layer base {
         color: $(text.secondary)
         font-family: $(font.ui)
         font-size: $(font.size-sm)
+        padding-y: $(space.xs)
     }
     style (.app-number-step-icon) {
         width: 14px

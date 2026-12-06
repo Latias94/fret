@@ -63,23 +63,23 @@ export style (.app-command-result) {
     cursor: "pointer"
     @transition(bg, 80.0ms, "ease-out")
 }
-export style (.app-command-result:hover:not(:disabled)) {
+export style (.app-command-result:hover:not(:disabled, [data-disabled="true"])) {
     bg: $(surface.hover)
     inset-shadow-color: $(border.strong)
     inset-shadow-spread: $(env.high-contrast) == true ? 1px : 0px
 }
-export style (.app-command-result[data-active="true"]:not(:disabled)) {
+export style (.app-command-result[data-active="true"]:not(:disabled, [data-disabled="true"])) {
     bg: $(accent.subtle)
     inset-shadow-color: $(border.focus)
     inset-shadow-spread: 2px
 }
-export style (.app-command-result:active:not(:disabled)) {
+export style (.app-command-result:active:not(:disabled, [data-disabled="true"])) {
     bg: $(surface.pressed)
     inset-shadow-color: $(border.strong)
     inset-shadow-spread: $(env.high-contrast) == true ? 2px : 0px
     @transition(bg, 0.0ms, "linear")
 }
-export style (.app-command-result:disabled) {
+export style (.app-command-result:is(:disabled, [data-disabled="true"])) {
     bg: alpha($(surface.raised), 0)
     inset-shadow-spread: 0px
     color: $(text.disabled)
@@ -104,10 +104,10 @@ export style (.app-command-result-shortcut) {
     text-box-trim: "cap-alphabetic"
     pointer-filter: "ignore-tree"
 }
-export style (.app-command-result-label:disabled) {
+export style (.app-command-result-label:is(:disabled, [data-disabled="true"])) {
     color: $(text.disabled)
 }
-export style (.app-command-result-shortcut:disabled) {
+export style (.app-command-result-shortcut:is(:disabled, [data-disabled="true"])) {
     color: $(text.disabled)
 }
 template AppRegisteredCommand {

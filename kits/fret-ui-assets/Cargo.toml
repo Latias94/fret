@@ -10,12 +10,16 @@ readme = "README.md"
 exclude = ["/tests/"]
 
 [features]
+default = ["manifest-json"]
+app-core = ["dep:fret-base"]
+manifest-json = ["dep:serde", "dep:serde_json"]
 registry-goldens = ["fret-test/golden"]
 
 [dependencies]
+fret-base = { workspace = true, optional = true }
 fret-data.workspace = true
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
 
 [build-dependencies]
 fret-data.workspace = true

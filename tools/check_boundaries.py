@@ -64,7 +64,7 @@ KIT_DEPS: dict[str, set[str]] = {
         "fret-base", "fret-core", "fret-data", "fret-devtools", "fret-grid", "fret-inspector", "fret-render",
         "fret-syntax", "fret-table",
     },
-    "fret-ui-assets": {"fret-data", "fret-syntax"},
+    "fret-ui-assets": {"fret-base", "fret-data", "fret-syntax"},
 }
 
 PROC_MACRO_DEPS = {"syn", "quote", "proc-macro2"}

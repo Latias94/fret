@@ -20,7 +20,7 @@ use fret_render::{
     Color, DrawCmd, DrawList, GlyphRunSource, IconStyle, Rect, StrokeLineCap, StrokeLineJoin,
 };
 use fret_table::DATA_TABLE_TAG;
-use fret_ui_assets::{AssetBundleManifest, AssetKind, BuiltinAssetProvider, PackageManifest};
+use fret_ui_assets::{AssetKind, BuiltinAssetProvider, PackageManifest};
 
 #[path = "../build/classification.rs"]
 mod classification;
@@ -33,17 +33,47 @@ mod app_live;
 const ICONS: &str = "@fret-ui/icons/index.fret";
 
 fn tags() -> Vec<CustomTagSpec> {
-    fret_base::CONTROL_TAGS
+    [
+        "fret-base",
+        "fret-table",
+        "fret-grid",
+        "fret-inspector",
+        "fret-devtools",
+    ]
+    .into_iter()
+    .flat_map(kit_tags)
+    .copied()
+    .collect()
+}
+
+fn kit_tags(kit: &str) -> &'static [CustomTagSpec] {
+    static INSPECTOR_TAGS: [CustomTagSpec; 3] = [
+        fret_inspector::ModelInspectorParts::TAG_SPEC,
+        fret_inspector::color::ColorPickerParts::tag("hdr_color_picker"),
+        fret_inspector::asset::ASSET_PICKER_TAG,
+    ];
+    match kit {
+        "fret-base" => fret_base::CONTROL_TAGS,
+        "fret-table" => &[DATA_TABLE_TAG],
+        "fret-grid" => &[DATA_GRID_TAG],
+        "fret-inspector" => &INSPECTOR_TAGS,
+        "fret-devtools" => fret_devtools::DevToolsParts::TAGS,
+        _ => panic!("unknown kit {kit} in builtin asset manifest"),
+    }
+}
+
+fn manifest_tags(assets: &BuiltinAssetProvider, package_id: &str) -> Vec<CustomTagSpec> {
+    let package = assets
+        .manifest()
+        .packages
         .iter()
+        .find(|package| package.package_id == package_id)
+        .unwrap_or_else(|| panic!("missing package {package_id} in builtin asset manifest"));
+    package
+        .required_kits
+        .iter()
+        .flat_map(|kit| kit_tags(kit))
         .copied()
-        .chain([
-            DATA_TABLE_TAG,
-            DATA_GRID_TAG,
-            fret_inspector::ModelInspectorParts::TAG_SPEC,
-            fret_inspector::color::ColorPickerParts::tag("hdr_color_picker"),
-            fret_inspector::asset::ASSET_PICKER_TAG,
-        ])
-        .chain(fret_devtools::DevToolsParts::TAGS.iter().copied())
         .collect()
 }
 
@@ -178,18 +208,6 @@ fn manifest_describes_the_static_bytes_and_revisions() {
     assert_eq!(manifest.schema_version, 1);
     assert_eq!(manifest.bundle_id, "fret-ui-assets");
     assert_eq!(manifest.version, env!("CARGO_PKG_VERSION"));
-    let json = manifest.to_json().unwrap();
-    assert_eq!(
-        json,
-        BuiltinAssetProvider::default()
-            .manifest()
-            .to_json()
-            .unwrap()
-    );
-    assert_eq!(
-        serde_json::from_str::<AssetBundleManifest>(&json).unwrap(),
-        *manifest
-    );
 
     let packages = [
         (
@@ -201,9 +219,18 @@ fn manifest_describes_the_static_bytes_and_revisions() {
         ("@fret-ui/icons", &[][..]),
         (
             "@fret-ui/stories",
-            &["fret-base", "fret-grid", "fret-table"][..],
+            &[
+                "fret-base",
+                "fret-devtools",
+                "fret-grid",
+                "fret-inspector",
+                "fret-table",
+            ][..],
         ),
-        ("@fret-ui/studio", &["fret-grid"][..]),
+        (
+            "@fret-ui/studio",
+            &["fret-base", "fret-grid", "fret-inspector"][..],
+        ),
     ];
     assert_eq!(
         assets.package_roots().iter().collect::<Vec<_>>(),
@@ -249,6 +276,112 @@ fn manifest_describes_the_static_bytes_and_revisions() {
     let outside = "@fret-ui/icons/../app/index.fret";
     assert!(matches!(assets.fetch(outside), AssetStatus::Error(_)));
     assert_eq!(assets.revision(outside), None);
+}
+
+#[test]
+fn studio_publications_mount_with_manifest_required_kits() {
+    const STUDIO_FIXTURE: &str = "studio-public.fret";
+    let mut assets = overlay();
+    assets
+        .primary_mut()
+        .insert(
+            STUDIO_FIXTURE,
+            AssetBytes::Static(
+                br#"@fret(1)
+import "@fret-ui/studio/index.fret" as studio
+theme dark { import "@fret-ui/studio/themes/dark.fret" as studio }
+
+template Main {
+    state color_open: Bool = true
+    col {
+        studio::AssetGrid
+        studio::ColorPickerPopover(open <=> color_open)
+    }
+}
+"#,
+            ),
+        )
+        .unwrap();
+
+    for (package, source, template) in [
+        ("@fret-ui/studio", STUDIO_FIXTURE, "Main"),
+        (
+            "@fret-ui/stories",
+            "@fret-ui/stories/studio/tools.fret",
+            "Story",
+        ),
+    ] {
+        let tags = manifest_tags(assets.fallback_mut(), package);
+        load(&mut assets, source)
+            .and_then(|blueprint| blueprint.compile(&tags))
+            .and_then(|module| {
+                module.mount(
+                    &mut UiTree::new(),
+                    &mut DataStore::new(),
+                    template,
+                    MountOptions::default(),
+                )
+            })
+            .unwrap_or_else(|error| panic!("{source}: {error}"));
+    }
+}
+
+#[test]
+fn app_core_mounts_with_base_controls() {
+    #[cfg(not(feature = "app-core"))]
+    use fret_base::{BaseRuntime, CONTROL_TAGS, builtin_descriptor_catalog as descriptor_catalog};
+    #[cfg(feature = "app-core")]
+    use fret_ui_assets::app_core::{BaseRuntime, CONTROL_TAGS, ENTRY, descriptor_catalog};
+
+    #[cfg(not(feature = "app-core"))]
+    const ENTRY: &str = "@fret-ui/app/core.fret";
+    const FIXTURE: &str = "app-core.fret";
+    let source = format!(
+        r#"@fret(1)
+import "{ENTRY}" as app
+theme light {{ import "@fret-ui/app/themes/light.fret" as app }}
+
+template Main {{ app::Button(label: "Apply") }}
+"#,
+    );
+    let mut assets = overlay();
+    assets
+        .primary_mut()
+        .insert(FIXTURE, AssetBytes::Shared(Arc::from(source.into_bytes())))
+        .unwrap();
+
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mounted = load(&mut assets, FIXTURE)
+        .unwrap()
+        .compile(CONTROL_TAGS)
+        .unwrap()
+        .mount(
+            &mut tree,
+            &mut store,
+            "Main",
+            MountOptions {
+                track_changes: true,
+                ..MountOptions::default()
+            },
+        )
+        .unwrap();
+    let mut controls = BaseRuntime::default();
+    controls.attach(&mut tree, &mut store, &mounted).unwrap();
+    let button = mounted
+        .live_nodes()
+        .find(|&node| mounted.tag(node) == Some("base_button"))
+        .unwrap();
+    assert!(controls.control(button).is_some());
+
+    let button_tag = CONTROL_TAGS
+        .iter()
+        .find(|tag| tag.tag == "base_button")
+        .unwrap();
+    descriptor_catalog()
+        .unwrap()
+        .validate_runtime(button_tag, "fret-base")
+        .unwrap();
 }
 
 #[test]
@@ -478,6 +611,25 @@ template Shell { box &shell { app::Gallery(show_palette: false); } }
     }
 }
 
+#[cfg(feature = "manifest-json")]
+#[test]
+fn manifest_json_is_stable_and_round_trips() {
+    let manifest = BuiltinAssetProvider::new().manifest();
+    let json = manifest.to_json().unwrap();
+    assert_eq!(
+        json,
+        BuiltinAssetProvider::default()
+            .manifest()
+            .to_json()
+            .unwrap()
+    );
+    assert_eq!(
+        serde_json::from_str::<fret_ui_assets::AssetBundleManifest>(&json).unwrap(),
+        *manifest
+    );
+}
+
+#[cfg(feature = "manifest-json")]
 #[test]
 fn manifest_revision_is_a_lossless_decimal_string() {
     let mut entry = BuiltinAssetProvider::new().manifest().packages[0].assets[0].clone();

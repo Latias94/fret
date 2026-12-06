@@ -18,6 +18,8 @@ warnings in human, compact, or JSON format. `--fix` stages versioned, mechanical
 publishes them after the candidate passes the check. `--deny-warnings` makes warnings fail the check.
 `--schema-json` writes the live compiler and project schema to stdout or to a supplied file.
 `docs` reads that same schema for controls, props, expressions, tokens, and entry contracts.
+With `--entry`, it also looks up exported enums, structs, themes, and keyframes by name,
+including names qualified by an import alias.
 Save a control's minimal skin snippet to a `.fret` file and preview it with `--entry MinimalSkin`.
 `fmt` edits Native sources in place and preserves comments. `--check` lists sources
 that need formatting.
@@ -27,6 +29,8 @@ Set the fixture with `--theme light|dark|high-contrast`, `--size WxH`, `--scale 
 `--pseudo-l10n`, or `--data mock.json`. JSON reports separate static, mount, layout, semantic,
 and pixel results. A limited phase identifies unavailable host resources, controller coverage,
 or skipped CPU draws. Build with `--features gpu` to use `--backend gpu` on a host with a GPU.
+Both backends use public paint extraction. Password fields retain their chrome while the
+preview redacts their text, placeholders, selections, and carets.
 
 Source commands resolve relative input paths under `--root`, or use the input file's directory by
 default. The nearest `fret-lock.json` supplies installed package directories. Imports resolve

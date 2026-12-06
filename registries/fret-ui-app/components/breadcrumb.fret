@@ -22,9 +22,6 @@ style (.app-breadcrumb-caption.current) {
     color: $(text.primary)
     font-weight: 600
 }
-style (.app-breadcrumb-chevron:rtl) {
-    rotation: 3.141593
-}
 style (.app-breadcrumb-chevron) {
     width: 12px
     height: 12px

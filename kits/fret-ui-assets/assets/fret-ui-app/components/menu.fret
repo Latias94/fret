@@ -10,10 +10,15 @@ export struct MenuItem {
     variant: String = "default"
     disabled: Bool = false
     checked: Bool? = null
+    default_checked: Bool? = null
     group: String? = null
     kind: "item" | "checkbox" | "radio" | "heading" = "item"
     separator: Bool = false
     items: List<Value>? = null
+}
+export struct MenuCheckRequest {
+    key: RowKey
+    checked: Bool
 }
 
 style (.app-menu) {
@@ -230,39 +235,47 @@ template AppMenuCaption {
         }
     }
 }
-template AppMenuCheck {
+template AppMenuCheckable {
     param item: Value
+    param inout checked: Bool? = null
+    param check_request: Action<MenuCheckRequest>? = null
     event select(RowKey)
-    menu_item_checkbox &menu_check @part(entry) @class(destructive, item.variant == "destructive") {
-        key: "menu_check"
-        class: "app-menu-option"
-        item-key: item.id
-        aria-label: item.label
-        aria-keyshortcuts: item.shortcut
-        disabled: item.disabled == true
-        default-value: item.checked == true
-        on click => emit self::select(item.id)
-        AppMenuCaption(item: item)
-    }
-}
-template AppMenuRadio {
-    param item: Value
-    event select(RowKey)
-    menu_item_radio &menu_radio @part(entry) @class(destructive, item.variant == "destructive") {
-        class: "app-menu-option"
-        item-key: item.id
-        aria-label: item.label
-        aria-keyshortcuts: item.shortcut
-        group: item.group ?? ""
-        disabled: item.disabled == true
-        default-value: item.checked == true
-        on click => emit self::select(item.id)
-        AppMenuCaption(item: item, radio: true)
+    state initial_checked: Bool = item.default_checked == true
+    if (item.kind == "radio") {
+        menu_item_radio &menu_radio @part(entry) @class(destructive, item.variant == "destructive") {
+            class: "app-menu-option"
+            item-key: item.id
+            aria-label: item.label
+            aria-keyshortcuts: item.shortcut
+            group: item.group ?? ""
+            host-owned-group: item.checked != null
+            disabled: item.disabled == true
+            value <=>? checked
+            default-value: initial_checked
+            on change(next) => emit (check_request)({ key: item.id, checked: next })
+            on click => emit self::select(item.id)
+            AppMenuCaption(item: item, radio: true)
+        }
+    } else {
+        menu_item_checkbox &menu_check @part(entry) @class(destructive, item.variant == "destructive") {
+            key: "menu_check"
+            class: "app-menu-option"
+            item-key: item.id
+            aria-label: item.label
+            aria-keyshortcuts: item.shortcut
+            disabled: item.disabled == true
+            value <=>? checked
+            default-value: initial_checked
+            on change(next) => emit (check_request)({ key: item.id, checked: next })
+            on click => emit self::select(item.id)
+            AppMenuCaption(item: item)
+        }
     }
 }
 template AppMenuItem {
     param item: Value
     param selected: RowKey?
+    param check_request: Action<MenuCheckRequest>?
     event select(RowKey)
     if (item.separator == true) {
         box &menu_separator @part(separator) {
@@ -277,12 +290,12 @@ template AppMenuItem {
             value: item.label
             flex-shrink: 0
         }
-    } else if (item.kind == "radio") {
-        AppMenuRadio &menu_radio_entry(item: item) {
+    } else if (item.checked != null) {
+        AppMenuCheckable &controlled_check(item: item, checked: item.checked, check_request: check_request) {
             on select(key) => emit self::select(key)
         }
-    } else if (item.kind == "checkbox" || item.checked != null) {
-        AppMenuCheck &menu_check_entry(item: item) {
+    } else if (item.kind == "radio" || item.kind == "checkbox" || item.default_checked != null) {
+        AppMenuCheckable &local_check(item: item) {
             on select(key) => emit self::select(key)
         }
     } else {
@@ -331,6 +344,7 @@ template AppSubmenuFrame {
 template AppMenuLeaves {
     param items: List<Value>?
     param selected: RowKey?
+    param check_request: Action<MenuCheckRequest>?
     event select(RowKey)
     for child in (items) key (child.id) {
         if (len(child.items) > 0) {
@@ -342,7 +356,7 @@ template AppMenuLeaves {
                 AppMenuCaption(item: child, submenu: true)
             }
         } else {
-            AppMenuItem(item: child, selected: selected) {
+            AppMenuItem(item: child, selected: selected, check_request: check_request) {
                 on select(key) => emit self::select(key)
             }
         }
@@ -351,18 +365,19 @@ template AppMenuLeaves {
 template AppMenuNestedItems {
     param items: List<Value>?
     param selected: RowKey?
+    param check_request: Action<MenuCheckRequest>?
     event select(RowKey)
     for child in (items) key (child.id) {
         if (len(child.items) > 0) {
             AppSubmenuFrame(item: child) {
                 slot items {
-                    AppMenuLeaves(items: child.items, selected: selected) {
+                    AppMenuLeaves(items: child.items, selected: selected, check_request: check_request) {
                         on select(key) => emit self::select(key)
                     }
                 }
             }
         } else {
-            AppMenuItem(item: child, selected: selected) {
+            AppMenuItem(item: child, selected: selected, check_request: check_request) {
                 on select(key) => emit self::select(key)
             }
         }
@@ -371,6 +386,7 @@ template AppMenuNestedItems {
 export template Submenu {
     param item: MenuItem
     param selected: RowKey? = null
+    param check_request: Action<MenuCheckRequest>? = null
     event select(RowKey)
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
     AppSubmenuFrame(item: item) ...root {
@@ -385,13 +401,13 @@ export template Submenu {
                     if (len(child.items) > 0) {
                         AppSubmenuFrame(item: child) {
                             slot items {
-                                AppMenuNestedItems(items: child.items, selected: selected) {
+                                AppMenuNestedItems(items: child.items, selected: selected, check_request: check_request) {
                                     on select(key) => emit self::select(key)
                                 }
                             }
                         }
                     } else {
-                        AppMenuItem(item: child, selected: selected) {
+                        AppMenuItem(item: child, selected: selected, check_request: check_request) {
                             on select(key) => emit self::select(key)
                         }
                     }
@@ -403,26 +419,28 @@ export template Submenu {
 template AppMenuItems {
     param items: List<MenuItem>?
     param selected: RowKey?
+    param check_request: Action<MenuCheckRequest>?
     event select(RowKey)
     for item in (items) key (item.id) {
         if (len(item.items) > 0) {
-            Submenu &submenu(item: item, selected: selected) {
+            Submenu &submenu(item: item, selected: selected, check_request: check_request) {
                 on select(key) => emit self::select(key)
             }
         } else {
-            AppMenuItem &menu_entry(item: item, selected: selected) {
+            AppMenuItem &menu_entry(item: item, selected: selected, check_request: check_request) {
                 on select(key) => emit self::select(key)
             }
         }
     }
 }
-// Items use unique string ids and can include a shortcut, disabled state, a
-// separator flag, an initial checked value, or an items list for a submenu.
-// Selection is supplied by the caller. The select event reports an activated item id.
+// For local checkbox/radio state, use default_checked. A supplied checked value
+// is host-owned; check_request proposes changes for the host to settle and publish.
+// The select event reports an activated item id.
 // The items slot accepts Base `item` and `entry` parts for custom menus.
 export template Menu {
     param items: List<MenuItem>? = null
     param selected: RowKey? = null
+    param check_request: Action<MenuCheckRequest>? = null
     param inout open: Bool? = null
     param part: "root" | "entry" = "root"
     param title: String = ""
@@ -466,7 +484,7 @@ export template Menu {
                 }
             }
             slot items {
-                AppMenuItems &menu_entries(items: items, selected: selected) {
+                AppMenuItems &menu_entries(items: items, selected: selected, check_request: check_request) {
                     on select(key) => emit self::select(key)
                 }
             }
@@ -476,6 +494,7 @@ export template Menu {
 export template ContextMenu {
     param items: List<MenuItem>? = null
     param selected: RowKey? = null
+    param check_request: Action<MenuCheckRequest>? = null
     param label: String = "Context menu"
     event select(RowKey)
     event dismiss()
@@ -511,6 +530,7 @@ export template ContextMenu {
                 AppMenuItems &context_menu_entries(
                     items: items,
                     selected: selected,
+                    check_request: check_request,
                 ) {
                     on select(key) => emit self::select(key)
                 }

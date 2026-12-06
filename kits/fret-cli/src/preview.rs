@@ -821,9 +821,6 @@ fn render_entry(
     let mut text = fixture::text_cache();
     let mut paint_cache = PaintCache::new();
     let skin_suite = matches!(mode, RenderMode::SkinSuite { .. });
-    if options.focus.is_some() || options.probe_first_focus || skin_suite {
-        paint_cache.enable_damage_tracking();
-    }
     let mut draw_list = DrawList::new();
     let [width, height] = viewport.size;
     let surface = UiSurface::Offscreen {
@@ -867,6 +864,7 @@ fn render_entry(
             );
         }
     }
+    let mut focus_sample = None;
     if options.focus.is_some() || options.probe_first_focus {
         let baseline = oracle::FocusBaseline::capture_with_dpi(
             probe.runtime.tree,
@@ -889,9 +887,14 @@ fn render_entry(
                 }
             };
             report.fixture.sampled_frames = settled.sampled_frames;
+            let tree = &*probe.runtime.tree;
+            let key = tree
+                .focused()
+                .and_then(|node| oracle::public_key(tree, node))
+                .filter(|&key| options.focus.as_deref() == Some(key));
             let repro = OracleRepro {
                 steps: vec![
-                    options.focus.as_ref().map_or_else(
+                    key.map_or_else(
                         || "Move keyboard focus using Tab".into(),
                         |key| format!("Move keyboard focus to {key:?} using Tab"),
                     ),
@@ -902,24 +905,34 @@ fn render_entry(
             let mut finding = settled.wake;
             finding.repro = Some(repro.clone());
             report.record_oracle(finding);
-            let evidence = oracle::inspect_focus(
-                probe.runtime.tree,
-                root,
-                Rect::new(0.0, 0.0, width, height),
-                &baseline,
-                probe.runtime.paint_cache,
-                Color::TRANSPARENT,
-            );
-            if let Some(mut finding) = evidence {
-                finding.repro = Some(repro);
-                report.record_oracle(finding);
-            }
+            focus_sample = Some((baseline, repro));
         } else if options.focus.is_some() {
             report.oracle.cannot_satisfy(
                 vec!["keyboard_focus".into(), "focus_indicator".into()],
                 "The requested focus target could not receive keyboard focus",
             );
         }
+    }
+    let mut public_paint = PaintCache::new();
+    let mut public_draw = DrawList::new();
+    if focus_sample.is_some() {
+        public_paint.enable_damage_tracking();
+    }
+    if !skin_suite || focus_sample.is_some() {
+        probe.extract_public(&mut public_paint, &mut public_draw);
+    }
+    if let Some((baseline, repro)) = focus_sample
+        && let Some(mut finding) = oracle::inspect_focus(
+            probe.runtime.tree,
+            root,
+            Rect::new(0.0, 0.0, width, height),
+            &baseline,
+            &public_paint,
+            Color::TRANSPARENT,
+        )
+    {
+        finding.repro = Some(repro);
+        report.record_oracle(finding);
     }
     report.phases.mount = Status::Passed;
     if matches!(mode, RenderMode::Preview { text_scale: true }) {
@@ -980,7 +993,7 @@ fn render_entry(
         report.limit(PIXEL_PHASE, "headless_suite", "rasterization", None);
         return Ok(None);
     }
-    let png = pixels::capture(report, surface, &mut draw_list, &text, options.png);
+    let png = pixels::capture(report, surface, &mut public_draw, &text, options.png);
     if let Some(patch_mount) = patch_mount {
         *patch_mount = Some(PatchPreview {
             tree,

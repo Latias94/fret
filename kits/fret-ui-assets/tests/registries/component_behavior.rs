@@ -1,8 +1,8 @@
 use std::time::Duration;
 
 use fret_core::{
-    EditMode, InputEvent, KeyCode, KeyStroke, NavDirection, NodeId, NodeKind, PointerButton,
-    PointerId, PseudoState, UiAction, UiValue,
+    ChangeReason, ChangeSource, EditMode, InputEvent, KeyCode, KeyStroke, NavDirection, NodeId,
+    NodeKind, PointerButton, PointerId, PseudoState, UiAction, UiValue,
     behaviors::LayerKind,
     input::{CursorIcon, PointerPhase},
     layout::Length,
@@ -15,7 +15,10 @@ use fret_render::{DrawCmd, GlyphRunSource};
 use fret_table::{ColumnDef, Row, TableRowKey, Tables, WindowRequest};
 use fret_test::{Finder, FretTester};
 
-use super::{contrast_over, mount_registry_fixture, record, token, visual_qa::quad};
+use super::{
+    ExpectedWrite, accept_write, contrast_over, mount_registry_fixture, record, token,
+    visual_qa::quad,
+};
 
 fn mount(
     registry: &'static str,
@@ -540,7 +543,14 @@ fn inspector_disclosure_uses_local_state_or_a_writable_host_path() {
         .tree
         .parent(tester.tree.parent(controlled_button).unwrap())
         .unwrap();
-    super::accept_write(&mut tester, controlled_section, expanded, true);
+    accept_write(
+        &mut tester,
+        controlled_section,
+        expanded,
+        true,
+        ExpectedWrite::AtomicBase,
+        (ChangeSource::Mouse, ChangeReason::TriggerToggle),
+    );
     assert_expanded(&tester, &controlled, true);
 }
 

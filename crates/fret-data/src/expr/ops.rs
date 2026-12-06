@@ -32,6 +32,7 @@ macro_rules! instructions {
         #[derive(Debug, Clone, PartialEq)]
         pub(super) enum ExprOp {
             Path(PathId), Metric(SelfMetric), Literal(UiValue), Nested(Arc<CompiledExpr>), Field(SmolStr), Channel(VectorChannel), Index,
+            NodeRef(usize, Arc<str>), ScopedNodeRef(Arc<[UiValue; 3]>),
             LengthOr(bool), ClassList(usize), Coerce(ValueKind), FormatPrecision(u8),
             JumpIfFalse(usize), JumpIfNotNull(usize), Jump(usize), Try(usize),
             MatchPayload(usize, super::ExprType),

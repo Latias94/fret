@@ -214,9 +214,11 @@ pub fn inspect_layout(input: LayoutInput<'_>) -> LayoutInspection {
                 let dimensions = [style.width, style.height];
                 let tag = source.and_then(|source| source.mount.tag(node));
                 let kind = tree.kind(node);
-                let empty_label = matches!(kind.and_then(NodeKind::text_content),
-                    Some(TextContent::Plain(value)) if value.trim().is_empty())
-                    && tree.text_edit(node).is_none();
+                let content = kind.and_then(NodeKind::text_content);
+                let secret = flags.contains(SemanticsFlags::SECRET);
+                let empty_label = content.is_some_and(|text| {
+                    secret || matches!(text, TextContent::Plain(value) if value.trim().is_empty())
+                }) && tree.text_edit(node).is_none();
                 // A decorative host projection can have no extent, such as
                 // the guide slot on a depth-zero outliner row.
                 let passive_host_slot_wrapper = style.pointer_filter == PointerFilter::IgnoreTree
@@ -265,9 +267,9 @@ pub fn inspect_layout(input: LayoutInput<'_>) -> LayoutInspection {
                             measurements,
                         );
                     }
-                    if !flags.contains(SemanticsFlags::SECRET)
+                    if !secret
                         && !reveals.into_iter().flatten().any(|ratio| ratio < 1.0)
-                        && let Some(content) = tree.kind(node).and_then(NodeKind::text_content)
+                        && let Some(content) = content
                         && !match content {
                             TextContent::Plain(value) => value,
                             TextContent::Rich(value) => &value.text,

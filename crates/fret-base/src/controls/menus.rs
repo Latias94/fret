@@ -31,7 +31,7 @@ use super::{
 use crate::{
     ControlEvent, ControlId, ControlInput, ControlKind, ControlPartSpec, ControlPortSpec,
     ControlProjector, ControlSpec, ControlState, DismissAttempt, EditKey, EditOrigin, EditProposal,
-    OverlayOpenState, PartCardinality as Count, PartId, PortDelta, PortKind, Typeahead,
+    OverlayOpenState, PartCardinality as Count, PartId, PortDelta, PortKind, PortMode, Typeahead,
     controls::{Behavior, drag_number::scalar},
     projector::{Projection, activation},
     registry::{CONTENT, ITEM, TRIGGER, action_port, project, schema_parts, value_ports},
@@ -177,6 +177,7 @@ pub(crate) const MENU_ITEM_RADIO: ControlSpec = ControlSpec {
         CHECKED.value_properties()[0],
         CHECKED.value_properties()[1],
         PropSpec::new("group", PropType::Text),
+        PropSpec::new("host-owned-group", PropType::Bool),
         CLOSE_ON_SELECT,
     ],
     projections: &[
@@ -266,6 +267,7 @@ pub(crate) struct Menus {
     focus_order: SmallVec<[NodeId; 12]>,
     composite_trigger: bool,
     group: SmolStr,
+    host_owned_group: bool,
     radio_group: Option<RadioGroupId>,
     superseded_radio_writes: SmallVec<[(EditKey, u64); 1]>,
     deadzone: f32,
@@ -304,6 +306,7 @@ impl Menus {
             focus_order: SmallVec::new(),
             composite_trigger: false,
             group: SmolStr::default(),
+            host_owned_group: false,
             radio_group: None,
             superseded_radio_writes: SmallVec::new(),
             deadzone: 12.0,
@@ -323,6 +326,8 @@ impl Menus {
             .as_str()
             .map(SmolStr::new)
             .unwrap_or_default();
+        self.host_owned_group = self.kind == ControlKind::MenuItemRadio
+            && prop("host-owned-group").as_bool().unwrap_or_default();
         self.deadzone = scalar(&prop("deadzone"))
             .unwrap_or(12.0)
             .clamp(0.0, f64::from(f32::MAX)) as f32;
@@ -1297,6 +1302,11 @@ impl BaseRuntime {
             return;
         };
         if menu.kind != ControlKind::MenuItemRadio {
+            return;
+        }
+        // The skin may give the host ownership of the group's checked values.
+        if control.port.mode() == PortMode::Controlled && menu.host_owned_group {
+            self.unregister_menu_radio(id);
             return;
         }
         let checked = control.accepted == UiValue::Bool(true);

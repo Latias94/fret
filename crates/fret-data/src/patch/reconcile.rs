@@ -36,6 +36,7 @@ use crate::blueprint::{
     BlueprintEntry as Entry, BlueprintNode, Parsed as Result, SourceSpan as Span, SpanCheck,
     UiBlueprint, invalid,
 };
+use crate::expr::NodeRefEpoch;
 use crate::macros::{accessors, data_records};
 use crate::sandbox::{Checked, Sandbox, ValidationIssue, ValidationKind};
 use crate::schema::{context_slot_key, edge_targets};
@@ -481,6 +482,7 @@ struct PreparedTree {
     watched: FxHashSet<PathId>,
     watched_rows: FxHashSet<PathId>,
     has_links: bool,
+    node_ref_epoch: Option<NodeRefEpoch>,
     instances: Instances,
     root_theme: ThemeScope,
     retired_tokens: Vec<PathId>,
@@ -2000,7 +2002,7 @@ impl MountedBlueprint {
         tree.layers().contains(id)
     }
 
-    fn refresh_semantics(&self, tree: &mut UiTree, store: &mut DataStore) -> (usize, bool) {
+    fn refresh_semantics(&mut self, tree: &mut UiTree, store: &mut DataStore) -> (usize, bool) {
         let changes = store.mount_changes_mut(self.token);
         if changes.semantics.is_empty() {
             return (0, false);
@@ -2019,7 +2021,7 @@ impl MountedBlueprint {
     }
 
     fn apply_semantics(
-        &self,
+        &mut self,
         tree: &mut UiTree,
         id: NodeId,
         fields: &[SemanticProperty],
@@ -2029,6 +2031,9 @@ impl MountedBlueprint {
             .nodes
             .get(id)
             .and_then(|node| self.program.tag_semantics(&node.tag));
+        if let Some(links) = &mut self.links {
+            links.track_relations(tree, id, fields, changes);
+        }
         semantics::apply(tree, id, fields, changes, self.links.as_deref(), defaults)
     }
 
@@ -2493,6 +2498,7 @@ impl MountedBlueprint {
                     watched: expansion.watched,
                     watched_rows: expansion.watched_rows,
                     has_links: expansion.has_links,
+                    node_ref_epoch: expansion.node_ref_epoch,
                     instances: expansion.instances,
                     root_theme: expansion.root_theme,
                     retired_tokens,
@@ -2664,6 +2670,7 @@ impl MountedBlueprint {
                 watched,
                 watched_rows,
                 has_links,
+                node_ref_epoch,
                 instances,
                 root_theme,
                 retired_tokens,
@@ -2716,7 +2723,7 @@ impl MountedBlueprint {
                 self.links.get_or_insert_with(Box::default);
             }
             if let Some(links) = &mut self.links {
-                links.begin_rebuild();
+                links.begin_rebuild(node_ref_epoch, store.mount_changes_mut(self.token));
             }
             let candidate = replacement.as_ref().unwrap_or(&self.program).clone();
             self.attachment_handles.clear();
@@ -4706,5 +4713,92 @@ mod tests {
             let delta = mount.take_delta(&mut store);
             assert!(delta.spawned.is_empty() && delta.removed.is_empty());
         }
+    }
+
+    #[test]
+    fn forwarded_lexical_semantic_refs_follow_target_scope_and_lifetime() {
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let show_hint = store.key::<bool>("show_hint");
+        assert!(store.set_typed(show_hint, true));
+        let mut mount = tracked(
+            r##"
+            @fret(1)
+
+            extern readonly show_hint: Bool
+
+            template Editor {
+                param hint_ref: NodeRef? = null
+                box &receiver {
+                    text &hint { value: "Local hint" }
+                    text_input &entry {
+                        described-by: hint_ref
+                        labelled-by: "#hint"
+                    }
+                }
+            }
+            template Field {
+                param show: Bool
+                box &field {
+                    if (show) @key("hint-branch") {
+                        text &hint { value: "Field hint" }
+                    }
+                    slot control(hint_ref: &hint)
+                }
+            }
+            template ProjectedField {
+                param show: Bool
+                Field(show: show) {
+                    slot control(hint_ref) {
+                        Editor(hint_ref: hint_ref)
+                    }
+                }
+            }
+            template Main {
+                ProjectedField &first(show: show_hint)
+                ProjectedField &second(show: true)
+            }
+            "##,
+            &mut tree,
+            &mut store,
+        );
+        let [first, second]: [_; 2] = tree.children(mount.root()).try_into().unwrap();
+        let [first_hint, first_receiver]: [_; 2] = tree.children(first).try_into().unwrap();
+        let [second_hint, second_receiver]: [_; 2] = tree.children(second).try_into().unwrap();
+        let [first_local, first_entry]: [_; 2] = tree.children(first_receiver).try_into().unwrap();
+        let [second_local, second_entry]: [_; 2] =
+            tree.children(second_receiver).try_into().unwrap();
+        let assert_relations = |tree: &UiTree, first, second| {
+            for (entry, local, target) in [
+                (first_entry, first_local, first),
+                (second_entry, second_local, second),
+            ] {
+                let semantics = tree.authored_semantics(entry).unwrap();
+                assert_eq!(semantics.described_by, target);
+                assert_eq!(semantics.labelled_by, Some(local));
+            }
+        };
+        assert_relations(&tree, Some(first_hint), Some(second_hint));
+
+        assert!(tree.retire_occupant(first_hint).is_some());
+        mount.flush(&mut tree, &mut store).unwrap();
+        assert_eq!(tree.children(first), [first_hint, first_receiver]);
+        assert_relations(&tree, None, Some(second_hint));
+
+        assert!(store.set_typed(show_hint, false));
+        mount.flush(&mut tree, &mut store).unwrap();
+        assert_eq!(tree.children(first), [first_receiver]);
+        assert_relations(&tree, None, Some(second_hint));
+
+        assert!(store.set_typed(show_hint, true));
+        mount.flush(&mut tree, &mut store).unwrap();
+        let [replacement, retained_receiver]: [_; 2] = tree.children(first).try_into().unwrap();
+        assert_ne!(replacement, first_hint);
+        assert_eq!(retained_receiver, first_receiver);
+        assert_relations(&tree, Some(replacement), Some(second_hint));
+
+        assert!(tree.remove_subtree(second_hint));
+        mount.flush(&mut tree, &mut store).unwrap();
+        assert_relations(&tree, Some(replacement), None);
     }
 }

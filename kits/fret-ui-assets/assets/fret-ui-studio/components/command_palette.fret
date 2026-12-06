@@ -84,26 +84,27 @@ layer components {
         text-overflow: "ellipsis"
         radius: $(radius.xs)
     }
-    style (.studio-palette-option:hover:not(:disabled)) {
+    style (.studio-palette-option:hover:not(:disabled, [data-disabled="true"])) {
         bg: $(surface.hover)
         inset-shadow-color: $(border.strong)
         inset-shadow-spread: $(env.high-contrast) == true ? 1px : 0px
     }
-    style (.studio-palette-option[data-active="true"]:not(:disabled)) {
+    style (.studio-palette-option[data-active="true"]:not(:disabled, [data-disabled="true"])) {
         bg: $(accent.subtle)
         inset-shadow-color: $(border.focus)
         inset-shadow-spread: 2px
     }
-    style (.studio-palette-option:active:not(:disabled)) {
+    style (.studio-palette-option:active:not(:disabled, [data-disabled="true"])) {
         bg: $(surface.pressed)
         inset-shadow-color: $(border.strong)
         inset-shadow-spread: $(env.high-contrast) == true ? 2px : 0px
         @transition(bg, 0.0ms, "linear")
     }
-    style (.studio-palette-option:disabled) {
+    style (.studio-palette-option:is(:disabled, [data-disabled="true"])) {
         bg: alpha($(surface.raised), 0)
         inset-shadow-spread: 0px
         color: $(text.disabled)
+        cursor: "auto"
     }
     style (.studio-palette-trigger) {
         min-height: $(density.row)

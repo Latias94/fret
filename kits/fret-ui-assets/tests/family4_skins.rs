@@ -379,7 +379,7 @@ fn mount(source: &'static str, orientation: &str) -> FretTester {
                 ("label".into(), label.into()),
                 ("kind".into(), kind.into()),
                 (
-                    "checked".into(),
+                    "default_checked".into(),
                     if kind == command {
                         UiValue::Null
                     } else {

@@ -308,13 +308,29 @@ template WorkbenchScalar {
             value: match (scalar.text) { Same(value) => value, _ => null }
             disabled: !scalar.editable
             on change(value) => emit (edit_request)({ channel: scalar.id, value: value })
-            box @part(trigger) {
+            button @part(trigger) {
                 class: "workbench-input"
+                width: 100%
                 aria-label: label
                 described-by: reason_ref
-                text(match (scalar.text) { Same(value) => value, SameNull => "Unset", Mixed => "Mixed", Unavailable(reason) => reason })
+                text(match (scalar.text) { Same(value) => value, SameNull => "Unset", Mixed => "Mixed", Unavailable(reason) => reason }) {
+                    width: 100%
+                    color: $(text.primary)
+                    font-family: $(font.ui)
+                    font-size: $(font.size-sm)
+                    vertical-align: "center"
+                    wrap: false
+                    text-overflow: "ellipsis"
+                    pointer-filter: "ignore-tree"
+                }
             }
-            col @part(content) {
+            scroll_view @part(content) {
+                flex-direction: "column"
+                scroll-axis: "vertical"
+                overscroll-behavior: "contain"
+                focusable: false
+                min-height: 0px
+                max-height: 220px
                 bg: $(surface.panel)
                 border-width: 1
                 border-color: $(border.control)

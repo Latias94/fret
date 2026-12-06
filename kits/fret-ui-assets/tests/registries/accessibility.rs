@@ -2,13 +2,13 @@
 
 use std::time::Duration;
 
-use super::{accept_write, mount_registry_fixture};
+use super::{ExpectedWrite, accept_write, mount_registry_fixture};
 use fret_a11y::{
     Accessibility, GraftTarget,
     accesskit::{self, Action, Live, Orientation, Role, Toggled, TreeId, TreeUpdate},
 };
 use fret_core::{
-    ChangeSource, InputEvent, KeyCode, KeyStroke, NodeId, UiAction, UiValue,
+    ChangeReason, ChangeSource, InputEvent, KeyCode, KeyStroke, NodeId, UiAction, UiValue,
     input::{Modifiers, NavDirection, PointerButton, PointerId, PointerPhase},
     semantics::SemanticsRole,
     text::TextLayoutCache,
@@ -194,7 +194,14 @@ fn radio_group_tabs_to_the_checked_item_and_arrows_commit_the_next_enabled_item(
         Modifiers::default(),
     );
     assert_eq!(ui.tree.focused(), Some(draft));
-    accept_write(&mut ui, group, selected, "draft");
+    accept_write(
+        &mut ui,
+        group,
+        selected,
+        "draft",
+        ExpectedWrite::Base("high".into()),
+        (ChangeSource::Keyboard, ChangeReason::StepKey),
+    );
     assert_eq!(
         ui.store.get(selected).and_then(UiValue::as_str),
         Some("draft")
@@ -218,7 +225,14 @@ fn radio_group_tabs_to_the_checked_item_and_arrows_commit_the_next_enabled_item(
         Modifiers::default(),
     );
     assert_eq!(ui.tree.focused(), Some(high));
-    accept_write(&mut ui, group, selected, "high");
+    accept_write(
+        &mut ui,
+        group,
+        selected,
+        "high",
+        ExpectedWrite::Base("draft".into()),
+        (ChangeSource::Keyboard, ChangeReason::StepKey),
+    );
 
     let pressed = one(&ui, Finder::Key("pressed_color"));
     let bounds = ui.tree.visual_bounds(high).unwrap();
@@ -318,11 +332,25 @@ fn search_clear_returns_focus_and_escape_gives_ime_first_refusal() {
     assert_eq!(ui.tree.focused(), Some(input));
     assert_eq!(ui.tree.text_edit(input).unwrap().draft(), "");
     assert_eq!(ui.store.get(query).and_then(UiValue::as_str), Some("png"));
-    accept_write(&mut ui, input, query, "");
+    accept_write(
+        &mut ui,
+        input,
+        query,
+        "",
+        ExpectedWrite::Native,
+        (ChangeSource::Mouse, ChangeReason::Typing),
+    );
     assert_eq!(ui.tree.focused(), Some(input));
     assert!(Finder::Key("search_clear").find(&ui.snapshot()).is_empty());
     assert!(ui.dispatch(InputEvent::TextCommit("jpeg".into())).consumed);
-    accept_write(&mut ui, input, query, "jpeg");
+    accept_write(
+        &mut ui,
+        input,
+        query,
+        "jpeg",
+        ExpectedWrite::Native,
+        (ChangeSource::Keyboard, ChangeReason::Typing),
+    );
 
     assert!(
         ui.dispatch(InputEvent::ImePreedit {
@@ -335,20 +363,41 @@ fn search_clear_returns_focus_and_escape_gives_ime_first_refusal() {
     assert!(ui.take_output().actions.is_empty());
     assert_eq!(ui.tree.text_edit(input).unwrap().draft(), "jpeg");
     key(&mut ui, KeyCode::Escape, Modifiers::default());
-    accept_write(&mut ui, input, query, "");
+    accept_write(
+        &mut ui,
+        input,
+        query,
+        "",
+        ExpectedWrite::Native,
+        (ChangeSource::Keyboard, ChangeReason::Typing),
+    );
     assert_eq!(ui.tree.focused(), Some(input));
     assert_eq!(ui.tree.text_edit(input).unwrap().draft(), "");
     key(&mut ui, KeyCode::Escape, Modifiers::default());
     assert!(ui.take_output().actions.is_empty());
 
     assert!(ui.dispatch(InputEvent::TextCommit("webp".into())).consumed);
-    accept_write(&mut ui, input, query, "webp");
+    accept_write(
+        &mut ui,
+        input,
+        query,
+        "webp",
+        ExpectedWrite::Native,
+        (ChangeSource::Keyboard, ChangeReason::Typing),
+    );
     let clear = one(&ui, Finder::Key("search_clear"));
     key(&mut ui, KeyCode::Tab, Modifiers::default());
     assert_eq!(ui.tree.focused(), Some(clear));
     key(&mut ui, KeyCode::Enter, Modifiers::default());
     assert_eq!(ui.tree.focused(), Some(input));
-    accept_write(&mut ui, input, query, "");
+    accept_write(
+        &mut ui,
+        input,
+        query,
+        "",
+        ExpectedWrite::Native,
+        (ChangeSource::Keyboard, ChangeReason::Typing),
+    );
 }
 
 #[test]
@@ -371,7 +420,14 @@ fn confirm_dialog_projects_an_alert_dialog_and_default_cancel_writes_closed() {
     assert_eq!(ui.tree.focused(), Some(cancel));
     ui.click(&Finder::Key("confirm_dialog_cancel"), true)
         .unwrap();
-    accept_write(&mut ui, controller, open, false);
+    accept_write(
+        &mut ui,
+        controller,
+        open,
+        false,
+        ExpectedWrite::Base(true.into()),
+        (ChangeSource::Mouse, ChangeReason::TriggerToggle),
+    );
     settle(&mut ui);
     assert_eq!(ui.store.get(open).and_then(UiValue::as_bool), Some(false));
     assert!(
@@ -468,7 +524,14 @@ fn text_area_commits_on_blur_and_shows_an_outer_ring_for_pointer_and_keyboard_fo
 
     key(&mut ui, KeyCode::Tab, Modifiers::default());
     assert_eq!(ui.tree.focused(), Some(after));
-    accept_write(&mut ui, editor, notes, "updated\nnotes");
+    accept_write(
+        &mut ui,
+        editor,
+        notes,
+        "updated\nnotes",
+        ExpectedWrite::Native,
+        (ChangeSource::Keyboard, ChangeReason::Blur),
+    );
     key(
         &mut ui,
         KeyCode::Tab,
