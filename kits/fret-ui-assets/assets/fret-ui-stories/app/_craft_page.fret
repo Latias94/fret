@@ -168,7 +168,7 @@ export template CraftPage {
                             title: "Output options",
                             trigger_label: "Drawer",
                         ) {
-                            Switch(label: "Embed metadata", checked: include_metadata)
+                            Switch(label: "Embed metadata", checked <=> include_metadata)
                         }
                         Button &profile_trigger(label: "Profile", variant: outline, size: sm)
                         HoverCard &profile_preview(

@@ -22,7 +22,7 @@ state project_name: String = "Atlas"
 state samples: Number = 8.0
 state show_grid: Bool = false
 state autosave: Bool = true
-state preview_scale: Int = 50
+state preview_scale: Number = 50.0
 state quality: RowKey? = "Balanced"
 state export_open: Bool = false
 state confirm_open: Bool = false
@@ -124,7 +124,7 @@ export template WorkspacePage {
                             }
                             Slider &preview_slider(
                                 label: t("Preview scale", fallback: "Preview scale"),
-                                value: preview_scale,
+                                value <=> preview_scale,
                                 min: 25,
                                 max: 100,
                             )
