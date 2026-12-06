@@ -1,15 +1,16 @@
 use std::time::Duration;
 
 use fret_core::{
-    ChangeReason, EditPhase, FocusMode, NodeId, PointerFilter, PointerId, PseudoState, SeatId,
-    UiTree,
-    behaviors::{FocusScope, KeepLifecycle, LogicalFocusRow},
-    input::{ControlKeys, KeyCode},
+    ChangeReason, CollectionTopology, EditPhase, FocusMode, ItemEligibility, NodeId, OccupantId,
+    PointerFilter, PointerId, PseudoState, SelectionCore, SelectionDelta, UiTree,
+    behaviors::{FocusScope, KeepLifecycle, LogicalFocusRow, SelectionMode},
+    input::ControlKeys,
     layout::{Length, Position},
     semantics::{Orientation, SemanticsRole as Role},
 };
 use fret_data::{
-    DataStore, SandboxTags, UiValue,
+    DataStore, PathId, SandboxTags, UiValue, WriterAuthority,
+    expr::VectorChannel,
     patch::MountedBlueprint,
     schema::{PropSpec, PropType},
 };
@@ -20,7 +21,7 @@ use smol_str::SmolStr;
 use crate::{
     ControlKind, ControlPartSpec, ControlPortSpec, ControlProjector, ControlReadView, ControlSpec,
     ControlState, EditKey, EditOrigin, EditProposal, EffectOp, PartBinding,
-    PartCardinality as Count, PortKind, RowKey, StepOutput,
+    PartCardinality as Count, PortKind, RowKey, StepOutput, ValuePort,
     projector::{Projection, activatable, activation},
     registry::{
         CLOSE, INDICATOR, PANEL, STRIP, TAB, action_port, project, schema_parts, value_ports,
@@ -136,7 +137,9 @@ pub(crate) struct Tabs {
     pub orientation: Orientation,
     pub automatic: bool,
     pub roving: Option<NodeId>,
-    pub selected: Option<RowKey>,
+    selection: SelectionCore<RowKey>,
+    selection_delta: SelectionDelta<RowKey>,
+    pub path_writer: Option<TabPathWriter>,
     pub recent: SmallVec<[RowKey; 4]>,
     pub lifecycle: KeepLifecycle,
     pub indicator: Indicator,
@@ -146,7 +149,7 @@ pub(crate) struct Tabs {
 pub(crate) struct FallbackRequest {
     pub stale: RowKey,
     pub order: SmallVec<[RowKey; 4]>,
-    pub requested: Option<(fret_data::UiValue, EditKey)>,
+    pub requested: Option<(UiValue, EditKey, OccupantId)>,
 }
 
 #[derive(Debug)]
@@ -154,7 +157,37 @@ pub(crate) struct QueuedActivation {
     pub after: EditKey,
     pub origin: EditOrigin,
     pub key: RowKey,
-    pub identity: u64,
+    pub header: OccupantId,
+    pub surface: OccupantId,
+}
+
+/// A two-way route captured during mount reconciliation for storeless projection requests.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TabPathWriter {
+    path: PathId,
+    authority: WriterAuthority,
+    row_source: Option<PathId>,
+    pub vector: Option<(PathId, VectorChannel)>,
+}
+
+impl TabPathWriter {
+    pub fn authority(
+        self,
+        port: &ValuePort,
+        transactional_row_source: Option<PathId>,
+    ) -> WriterAuthority {
+        if !matches!(port, ValuePort::TwoWay { write, .. } if write.path == self.path) {
+            return WriterAuthority::ReadOnly;
+        }
+        if let WriterAuthority::MountedLocalPath(local) = self.authority
+            && let Some(host) = self
+                .row_source
+                .filter(|host| Some(*host) == transactional_row_source)
+        {
+            return WriterAuthority::ProjectedHostPath { local, host };
+        }
+        self.authority
+    }
 }
 
 impl Default for Tabs {
@@ -171,7 +204,9 @@ impl Default for Tabs {
             orientation: Orientation::Horizontal,
             automatic: true,
             roving: None,
-            selected: None,
+            selection: SelectionCore::new(SelectionMode::Single),
+            selection_delta: SelectionDelta::default(),
+            path_writer: None,
             recent: SmallVec::new(),
             lifecycle: KeepLifecycle::Keep,
             indicator: Indicator::default(),
@@ -258,6 +293,17 @@ impl Tabs {
         store: &DataStore,
         parts: &[PartBinding],
     ) {
+        self.path_writer = mount.write_binding(root, VALUE.name).map(|write| {
+            let path = write.path;
+            let vector = store.vector_projection(path);
+            let base = vector.map_or(path, |(base, _)| base);
+            TabPathWriter {
+                path,
+                authority: WriterAuthority::for_path(store, path, None),
+                row_source: store.row_projection(base).map(|(source, ..)| source),
+                vector,
+            }
+        });
         let keys = &self.keys;
         std::mem::swap(&mut self.tabs, &mut self.previous_order);
         self.tabs.clear();
@@ -343,30 +389,31 @@ impl Tabs {
     }
 
     pub fn active_panel(&self) -> Option<NodeId> {
-        let selected = self.selected.as_ref()?;
-        self.tabs.iter().find(|tab| &tab.row_key == selected)?.panel
+        self.selected_tab()?.panel
     }
 
-    pub fn navigate(
-        &self,
-        tree: &UiTree,
-        surface: NodeId,
-        seat: SeatId,
-        target: NodeId,
-        key: &KeyCode,
-    ) -> Option<NodeId> {
-        if tree.focused_for_seat(seat) != Some(target) {
-            return None;
+    pub fn selected_key(&self) -> Option<&RowKey> {
+        self.selection.iter().next()
+    }
+
+    pub fn selected_tab(&self) -> Option<&Tab> {
+        let selected = self.selected_key()?;
+        self.tabs.iter().find(|tab| &tab.row_key == selected)
+    }
+
+    pub fn set_selected(&mut self, tree: &UiTree, selected: Option<&RowKey>) {
+        if self.selected_key() == selected {
+            return;
         }
-        crate::runtime::next_roving(
-            tree,
-            surface,
-            seat,
-            self.tabs.iter().map(|tab| tab.header),
-            Some(target),
-            key,
-            self.orientation,
-        )
+        if let Some(key) = selected {
+            self.selection.add(
+                key,
+                &TabTopology::new(tree, &self.tabs),
+                &mut self.selection_delta,
+            );
+        } else {
+            self.selection.clear(&mut self.selection_delta);
+        }
     }
 
     pub fn project(&self, projector: &ControlProjector, tree: &mut UiTree, control: &ControlState) {
@@ -401,9 +448,10 @@ impl Tabs {
             projector.project(tree, spec, node, part, projection);
         }
 
-        let accepted = self.selected.as_ref();
-        let displayed = RowKey::from_value(control.displayed_value());
-        let selected = self.tabs.iter().find(|tab| Some(&tab.row_key) == accepted);
+        let accepted = self.selected_key();
+        let value = control.controlled_value();
+        let displayed = RowKey::from_value(value.draft.unwrap_or(value.accepted));
+        let selected = self.selected_tab();
         if let Some(scope) = strip {
             // Core records focus within a roving scope from its member list. Keep the
             // sequential entry anchored to the selection while arrows visit every header.
@@ -568,9 +616,51 @@ impl Tabs {
     }
 }
 
-pub(crate) fn selection_eligible(tree: &UiTree, node: NodeId) -> bool {
+fn selection_eligible(tree: &UiTree, node: NodeId) -> bool {
     tree.eligibility(node).is_focus_eligible()
         && !tree.pseudo_state(node).contains(PseudoState::DISABLED)
+}
+
+pub(crate) struct TabTopology<'a> {
+    tree: &'a UiTree,
+    tabs: &'a [Tab],
+}
+
+impl<'a> TabTopology<'a> {
+    pub fn new(tree: &'a UiTree, tabs: &'a [Tab]) -> Self {
+        Self { tree, tabs }
+    }
+
+    pub fn selectable(&self, key: &RowKey) -> Option<&'a Tab> {
+        self.tabs
+            .iter()
+            .find(|tab| &tab.row_key == key && selection_eligible(self.tree, tab.header))
+    }
+
+    pub fn first_selectable(&self) -> Option<&'a Tab> {
+        self.tabs
+            .iter()
+            .find(|tab| selection_eligible(self.tree, tab.header))
+    }
+}
+
+impl CollectionTopology<RowKey> for TabTopology<'_> {
+    fn eligibility(&self, key: &RowKey) -> ItemEligibility {
+        if self.selectable(key).is_some() {
+            ItemEligibility::EXISTS | ItemEligibility::VISIBLE | ItemEligibility::SELECTABLE
+        } else if self.tabs.iter().any(|tab| &tab.row_key == key) {
+            ItemEligibility::EXISTS
+        } else {
+            ItemEligibility::empty()
+        }
+    }
+
+    fn presentation_order<'a>(&'a self) -> impl DoubleEndedIterator<Item = &'a RowKey>
+    where
+        RowKey: 'a,
+    {
+        self.tabs.iter().map(|tab| &tab.row_key)
+    }
 }
 
 pub(crate) fn clear_part_focus(tree: &mut UiTree, node: NodeId, part: crate::PartId) {

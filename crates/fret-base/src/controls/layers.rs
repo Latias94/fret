@@ -1,15 +1,11 @@
 #[path = "overlay.rs"]
 pub(super) mod overlay;
 
-use overlay::ControlledOverlay;
-use std::{
-    sync::{Arc, Weak},
-    time::Duration,
-};
+use std::time::Duration;
 
 use fret_core::{
-    ChangeSource, CommandContext, EventKind, FocusMode, InputEvent, KeyCode, NodeId, PointerButton,
-    PointerId, PseudoState as P, SeatId, UiTree,
+    ChangeReason, ChangeSource, EditPhase, EventKind, FocusMode, InputEvent, KeyCode, NodeId,
+    OccupantId, PointerButton, PointerId, PseudoState as P, SeatId, UiTree,
     behaviors::{
         Interaction, Layer, LayerKind, Placement, PlacementAdjustments, PlacementAlign,
         PlacementSide, PlacementSize, PlacementTarget, SpringState,
@@ -29,9 +25,10 @@ use smol_str::SmolStr;
 use super::{BaseRuntime, RoutedInput, within};
 use crate::{
     ControlId, ControlKind, ControlPartSpec, ControlPortSpec, ControlProjector, ControlSpec,
-    ControlState, DismissAttempt, EditKey, OverlayOpenState, PartCardinality as Count, PartId,
-    PortDelta, PortKind,
+    ControlState, DismissAttempt, DismissReason, EditKey, EditProposal, OverlayOpenState,
+    PartCardinality as Count, PartId, PortDelta, PortKind,
     controls::{Behavior, drag_number::scalar},
+    overlay::present_managed_layer,
     projector::{Projection, activatable, activation},
     registry::{CONTENT, HANDLE, TRIGGER, project, schema_parts, value_ports},
 };
@@ -417,7 +414,7 @@ pub(crate) struct Layers {
     kind: ControlKind,
     requested_open: bool,
     content: Option<NodeId>,
-    trigger: Option<(NodeId, u64)>,
+    trigger: Option<OccupantId>,
     retired: bool,
     opening_generation: Option<u64>,
     pending_close: Option<PendingClose>,
@@ -451,31 +448,19 @@ pub(crate) struct Layers {
 #[derive(Debug)]
 struct PendingClose {
     key: EditKey,
-    opening_generation: Option<u64>,
-    opening_context: Option<Weak<CommandContext>>,
-    content_identity: (NodeId, u64),
+    opening_generation: u64,
+    content: OccupantId,
     attempt: Option<DismissAttempt>,
     previous_source: ChangeSource,
     previous_reason: fret_core::ChangeReason,
 }
 
 impl PendingClose {
-    fn matches_opening(
-        &self,
-        tree: &UiTree,
-        layers: &Layers,
-        surface: NodeId,
-        content: NodeId,
-    ) -> bool {
-        self.opening_generation == layers.opening_generation
-            && self.content_identity == (content, tree.semantics_id(content))
+    fn matches_opening(&self, tree: &UiTree, surface: NodeId, content: NodeId) -> bool {
+        self.content.node == content
+            && self.content.is_live_in(tree)
+            && Some(self.opening_generation) == tree.layer_open_generation(content)
             && tree.layer_surface(content) == Some(surface)
-            && layer_live(tree, content)
-            && self.opening_context.as_ref().is_none_or(|opening| {
-                tree.layer_command_context(content, self.key.seat)
-                    .or_else(|| tree.layer_command_context(content, SeatId::PRIMARY))
-                    .is_some_and(|current| opening.as_ptr() == Arc::as_ptr(current))
-            })
     }
 }
 
@@ -633,7 +618,12 @@ impl Layers {
 
     fn recover_swipe(&mut self, tree: &UiTree, previous: Option<Swipe>) {
         self.recovery = previous
-            .filter(|swipe| swipe.claimed && swipe.offset != 0.0 && !tree.reduced_motion())
+            .filter(|swipe| {
+                swipe.is_live(tree)
+                    && swipe.claimed
+                    && swipe.offset != 0.0
+                    && !tree.reduced_motion()
+            })
             .map(|swipe| SpringState::new(swipe.offset, 0.0));
     }
 
@@ -804,7 +794,7 @@ impl Layers {
                 let delegated = tree.has_node_event(binding.node, &EventKind::Click)
                     || self
                         .content
-                        .is_some_and(|content| ControlledOverlay::has_delegate(tree, content));
+                        .is_some_and(|content| has_dismiss_delegate(tree, content));
                 next.semantics.actions = activatable(presented && (writable || delegated));
                 next.pseudo.set(P::DISABLED, !writable && !delegated);
             }
@@ -882,11 +872,11 @@ impl BaseRuntime {
             let content = control.part(CONTENT);
             let trigger = control.part(TRIGGER);
             let anchor_changed = !layers.modal()
-                && (layers.trigger != trigger.map(|node| (node, tree.semantics_id(node)))
+                && (layers.trigger != trigger.and_then(|node| tree.occupant_id(node))
                     || trigger.is_some_and(|node| !anchor_visible(tree, surface, node)));
             if layers.content != content
                 || anchor_changed
-                || !content.is_some_and(|node| pending.matches_opening(tree, layers, surface, node))
+                || !content.is_some_and(|node| pending.matches_opening(tree, surface, node))
                 || tree
                     .semantic_flags(control.root)
                     .intersects(Flags::HIDDEN | Flags::DISABLED)
@@ -904,7 +894,7 @@ impl BaseRuntime {
         let safe = control
             .part(SAFE_ACTION)
             .filter(|&node| content.is_some_and(|content| within(tree, node, content)));
-        let mut requested = control.accepted == UiValue::Bool(true);
+        let mut requested = control.controlled_value().accepted.as_bool() == Some(true);
         let revision = control.revision;
         let key = control.edit_key();
         let issue = control.issue.is_some();
@@ -929,12 +919,12 @@ impl BaseRuntime {
             return;
         };
         let surface = tree.interaction_root(root);
-        let trigger_identity = trigger.map(|node| (node, tree.semantics_id(node)));
+        let trigger_identity = trigger.and_then(|node| tree.occupant_id(node));
         let live = tree.layer_surface(content) == Some(surface) && layer_live(tree, content);
         if let Some(pending) = &layers.pending_close
             && (key != Some(pending.key) || issue || !live)
         {
-            let same_opening = pending.matches_opening(tree, layers, surface, content);
+            let same_opening = pending.matches_opening(tree, surface, content);
             let accepted = key.is_none() && !requested && !issue;
             let accept = accepted && same_opening;
             let committed = if let Some(attempt) = pending.attempt {
@@ -1021,7 +1011,7 @@ impl BaseRuntime {
         }
         let has_exit = !layers.modal()
             || writable
-            || ControlledOverlay::has_delegate(tree, content)
+            || has_dismiss_delegate(tree, content)
                 && (layers.dismiss_escape
                     || layers.dismisses_on_backdrop(layers.alert(tree, content)))
             || control.parts.iter().any(|binding| {
@@ -1044,13 +1034,14 @@ impl BaseRuntime {
             let mut layer = layers.spec(tree, surface, content, trigger, safe);
             if layers.modal()
                 && layers.delegate_open
-                && tree.has_node_event(content, &EventKind::Dismiss)
+                && has_dismiss_delegate(tree, content)
                 && bound
             {
                 layer.dismiss_open_target = Some(root);
             }
             if live {
                 let _ = tree.update_open_layer(surface, layer);
+                layers.opening_generation = tree.layer_open_generation(content);
             } else {
                 if tree
                     .layer_surface(content)
@@ -1058,12 +1049,8 @@ impl BaseRuntime {
                 {
                     let _ = tree.close_layer(content);
                 }
-                let mut opening = OverlayOpenState {
-                    requested_open: true,
-                    presented: false,
-                };
-                if ControlledOverlay::present(&mut opening, tree, surface, layer) {
-                    layers.opening_generation = Some(fret_core::TransactionId::allocate().0);
+                if present_managed_layer(tree, surface, layer).is_ok() {
+                    layers.opening_generation = tree.layer_open_generation(content);
                     layers.trigger = trigger_identity;
                     if layers.hover_kind() {
                         layers.hover.shown_for = Duration::ZERO;
@@ -1072,7 +1059,7 @@ impl BaseRuntime {
                 }
             }
         } else {
-            let exiting = live && !requested && ControlledOverlay::retire(tree, content, false);
+            let exiting = live && !requested && tree.retire_layer(content);
             if !exiting && (live || !tree.layers().is_layer_root(content)) {
                 let _ = tree.park_layer(content);
             }
@@ -1173,8 +1160,8 @@ impl BaseRuntime {
                     return None;
                 }
                 let content = control.part(CONTENT);
-                let current = content
-                    .is_some_and(|content| pending.matches_opening(tree, layers, surface, content));
+                let current =
+                    content.is_some_and(|content| pending.matches_opening(tree, surface, content));
                 let blocked = current
                     && layers.modal()
                     && content.is_some_and(|node| top_modal(tree, surface, node) != Some(node));
@@ -1237,9 +1224,12 @@ impl BaseRuntime {
                 let trigger = control
                     .part(TRIGGER)
                     .filter(|&node| tree.kind(node).is_some());
-                (layers.presented(tree) != layers.opening_generation.is_some()
+                let generation = layers
+                    .content
+                    .and_then(|content| tree.layer_open_generation(content));
+                (generation != layers.opening_generation
                     || layers.trigger.is_some_and(|identity| {
-                        Some(identity) != trigger.map(|node| (node, tree.semantics_id(node)))
+                        Some(identity) != trigger.and_then(|node| tree.occupant_id(node))
                     })
                     || layers.anchor_hidden
                         != trigger.is_some_and(|node| !anchor_visible(tree, owner, node)))
@@ -1279,7 +1269,7 @@ impl BaseRuntime {
         let control = self.controls.get_mut(id)?;
         let can_delegate = control
             .part(CONTENT)
-            .is_some_and(|content| ControlledOverlay::can_delegate(control, store, tree, content));
+            .is_some_and(|content| can_delegate_dismiss(control, store, tree, content));
         let Behavior::Layers(layers) = &mut control.behavior else {
             return None;
         };
@@ -1318,7 +1308,7 @@ impl BaseRuntime {
         }
         if !open && (layers.delegate_dismiss || can_delegate) {
             if let Some(content) = layers.content.filter(|&node| layer_live(tree, node)) {
-                let _ = ControlledOverlay::delegate(tree, content, seat, source, None);
+                let _ = delegate_dismiss(tree, content, seat, source, None);
             }
             return None;
         }
@@ -1356,10 +1346,9 @@ impl BaseRuntime {
         }
         let allowed = layers.presented(tree) && tree.is_current_dismiss_attempt(attempt);
         if allowed
-            && (layers.delegate_dismiss
-                || ControlledOverlay::can_delegate(control, store, tree, attempt.root))
+            && (layers.delegate_dismiss || can_delegate_dismiss(control, store, tree, attempt.root))
         {
-            let _ = ControlledOverlay::delegate(
+            let _ = delegate_dismiss(
                 tree,
                 attempt.root,
                 attempt.seat,
@@ -1381,7 +1370,7 @@ impl BaseRuntime {
                         source: attempt.source,
                         open: false,
                         attempt: Some(attempt),
-                        reason: ControlledOverlay::dismiss_reason(attempt.reason),
+                        reason: dismiss_change_reason(attempt.reason),
                     },
                 )
                 .is_none()
@@ -1398,7 +1387,8 @@ impl BaseRuntime {
         request: LayerWrite,
     ) -> Option<EditKey> {
         let control = self.controls.get(request.id)?;
-        if !ControlledOverlay::can_propose(control, store)
+        if !control.writable()
+            || control.port.is_secret(store)
             || tree
                 .semantic_flags(control.root)
                 .intersects(Flags::HIDDEN | Flags::DISABLED | Flags::READ_ONLY)
@@ -1420,29 +1410,38 @@ impl BaseRuntime {
             },
             request.reason,
         )?;
+        self.preview_edit(
+            tree,
+            request.id,
+            EditProposal::absolute(
+                UiValue::Bool(request.open),
+                EditPhase::Commit,
+                request.reason,
+            ),
+        )?;
         let control = &mut self.controls[request.id];
         let previous_source = control.source;
         let previous_reason = control.reason;
-        ControlledOverlay::stage_open(control, request.open, request.reason);
         if let Behavior::Layers(layers) = &mut control.behavior {
-            layers.pending_close =
-                layers
-                    .content
-                    .filter(|_| !request.open)
-                    .map(|content| PendingClose {
-                        key,
-                        opening_generation: layers.opening_generation,
-                        opening_context: tree
-                            .layer_command_context(content, request.seat)
-                            .or_else(|| tree.layer_command_context(content, SeatId::PRIMARY))
-                            .map(Arc::downgrade),
-                        content_identity: (content, tree.semantics_id(content)),
-                        attempt: request.attempt,
-                        previous_source,
-                        previous_reason,
-                    });
+            layers.pending_close = layers.content.filter(|_| !request.open).and_then(|node| {
+                Some(PendingClose {
+                    key,
+                    opening_generation: tree.layer_open_generation(node)?,
+                    content: tree.occupant_id(node)?,
+                    attempt: request.attempt,
+                    previous_source,
+                    previous_reason,
+                })
+            });
         }
-        self.submit(tree, store, request.id)
+        let submitted = self.submit(tree, store, request.id);
+        if submitted.is_none() {
+            self.cancel_layer_close(tree, request.id, false);
+            if self.controls[request.id].edit_key() == Some(key) {
+                self.cancel_edit(tree, request.id, false, request.reason);
+            }
+        }
+        submitted
     }
 
     pub(super) fn route_layers(&mut self, input: &mut RoutedInput<'_>) -> bool {
@@ -1541,7 +1540,7 @@ impl BaseRuntime {
                 && layers.release.is_none()
             {
                 let previous = layers.swipe;
-                let owner = previous.map(|swipe| swipe.owner).unwrap_or_else(|| {
+                let owner = previous.map(Swipe::owner).unwrap_or_else(|| {
                     if matches!(
                         input.event,
                         InputEvent::PointerDown {
@@ -1697,15 +1696,9 @@ impl BaseRuntime {
                 })
             {
                 if layers.delegate_dismiss
-                    || ControlledOverlay::can_delegate(control, input.store, input.tree, content)
+                    || can_delegate_dismiss(control, input.store, input.tree, content)
                 {
-                    consumed |= ControlledOverlay::delegate(
-                        input.tree,
-                        content,
-                        seat,
-                        input.source(),
-                        None,
-                    );
+                    consumed |= delegate_dismiss(input.tree, content, seat, input.source(), None);
                     continue;
                 }
                 consumed |= self
@@ -1979,7 +1972,43 @@ impl BaseRuntime {
 }
 
 fn layer_live(tree: &UiTree, node: NodeId) -> bool {
-    tree.layers().contains(node) && !tree.pseudo_state(node).contains(P::EXITING)
+    tree.layer_open_generation(node).is_some()
+}
+
+fn has_dismiss_delegate(tree: &UiTree, content: NodeId) -> bool {
+    tree.has_node_event(content, &EventKind::Dismiss)
+}
+
+fn can_delegate_dismiss(
+    control: &ControlState,
+    store: &DataStore,
+    tree: &UiTree,
+    content: NodeId,
+) -> bool {
+    !control.writable() && !control.port.is_secret(store) && has_dismiss_delegate(tree, content)
+}
+
+fn dismiss_change_reason(reason: DismissReason) -> ChangeReason {
+    match reason {
+        DismissReason::Backdrop => ChangeReason::OutsidePress,
+        DismissReason::Escape => ChangeReason::Escape,
+        DismissReason::Blur => ChangeReason::Blur,
+        DismissReason::Wheel => ChangeReason::Wheel,
+    }
+}
+
+fn delegate_dismiss(
+    tree: &mut UiTree,
+    content: NodeId,
+    seat: SeatId,
+    source: ChangeSource,
+    attempt: Option<DismissAttempt>,
+) -> bool {
+    // The authored handler can request a close while the current opening stays live.
+    if attempt.is_some_and(|attempt| !tree.resolve_dismiss_attempt(attempt, false)) {
+        return false;
+    }
+    tree.trigger_for_seat(content, &EventKind::Dismiss, source, seat)
 }
 
 fn interactive_modal_close(tree: &UiTree, node: NodeId, content: NodeId) -> bool {
@@ -2140,8 +2169,9 @@ impl SwipeDirection {
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Swipe {
     pointer: PointerId,
-    pub(super) owner: NodeId,
-    pressed: NodeId,
+    owner: OccupantId,
+    pressed: OccupantId,
+    surface: OccupantId,
     origin: [f32; 2],
     sample_elapsed: Duration,
     sample_distance: f32,
@@ -2152,26 +2182,42 @@ pub(super) struct Swipe {
 }
 
 impl Swipe {
+    pub(super) fn owner(self) -> NodeId {
+        self.owner.node
+    }
+
+    fn is_live(self, tree: &UiTree) -> bool {
+        self.owner.is_live_in(tree)
+            && self.pressed.is_live_in(tree)
+            && self.surface.is_live_in(tree)
+    }
+
     pub(super) fn advance_sample(&mut self, elapsed: Duration) {
         self.sample_elapsed = self.sample_elapsed.saturating_add(elapsed);
     }
 
     pub(super) fn has_capture(self, tree: &UiTree) -> bool {
         let target = if self.claimed {
-            self.owner
+            self.owner.node
         } else {
-            self.pressed
+            self.pressed.node
         };
-        tree.pointer_capture(self.pointer)
-            .is_some_and(|capture| capture.target == target)
+        self.is_live(tree) && self.captures(tree, target)
+    }
+
+    fn captures(self, tree: &UiTree, target: NodeId) -> bool {
+        tree.pointer_capture(self.pointer).is_some_and(|capture| {
+            capture.target == target && capture.button == PointerButton::Primary
+        }) && tree.controller_capture_token(self.pointer).is_none()
     }
 
     fn scroll_capture(self, tree: &UiTree) -> bool {
-        !self.claimed
+        self.is_live(tree)
+            && !self.claimed
             && matches!(self.pointer, PointerId::Touch(_))
             && tree.pointer_capture(self.pointer).is_some_and(|capture| {
-                within(tree, capture.target, self.owner)
-                    && within(tree, self.pressed, capture.target)
+                within(tree, capture.target, self.owner.node)
+                    && within(tree, self.pressed.node, capture.target)
                     && tree.scroll_viewport_rect(capture.target).is_some()
             })
     }
@@ -2191,8 +2237,14 @@ impl Swipe {
 }
 
 pub(super) fn cancel_swipe(tree: &mut UiTree, swipe: &mut Option<Swipe>) {
-    if let Some(swipe) = swipe.take().filter(|swipe| swipe.claimed) {
-        let _ = tree.release_pointer_capture(swipe.pointer, swipe.owner);
+    if let Some(swipe) = swipe.take()
+        && swipe.claimed
+        && swipe.owner.is_live_in(tree)
+        && swipe.surface.is_live_in(tree)
+        && swipe.captures(tree, swipe.owner.node)
+        && tree.pointer_press_count(swipe.pointer).is_none()
+    {
+        let _ = tree.release_pointer_capture(swipe.pointer, swipe.owner.node);
     }
 }
 
@@ -2226,11 +2278,17 @@ pub(super) fn route_swipe(
             && let Some(capture) = tree.pointer_capture(id)
             && capture.target == pressed
             && tree.pointer_press_count(id).is_some()
+            && let (Some(owner_occupant), Some(pressed_occupant), Some(surface)) = (
+                tree.occupant_id(owner),
+                tree.occupant_id(pressed),
+                tree.occupant_id(input.surface),
+            )
         {
             *swipe = Some(Swipe {
                 pointer: id,
-                owner,
-                pressed,
+                owner: owner_occupant,
+                pressed: pressed_occupant,
+                surface,
                 origin: point,
                 offset: 0.0,
                 claimed: false,
@@ -2249,6 +2307,16 @@ pub(super) fn route_swipe(
     let Some(mut gesture) = *swipe else {
         return SwipeResult::default();
     };
+    if !gesture.is_live(tree)
+        || gesture.owner.node != owner
+        || gesture.surface.node != input.surface
+    {
+        cancel_swipe(tree, swipe);
+        return SwipeResult {
+            changed: true,
+            ..Default::default()
+        };
+    }
     let cancelled = matches!(
         input.event,
         InputEvent::WindowFocus(false) | InputEvent::Cancel { .. }
@@ -2264,9 +2332,9 @@ pub(super) fn route_swipe(
         let (distance, cross, sign) =
             direction.axes([point[0] - gesture.origin[0], point[1] - gesture.origin[1]]);
         let target = if gesture.claimed {
-            gesture.owner
+            gesture.owner.node
         } else {
-            gesture.pressed
+            gesture.pressed.node
         };
         let held = input
             .capture_before
@@ -2298,7 +2366,7 @@ pub(super) fn route_swipe(
         };
     }
     let scrolling = scroll_handoff && gesture.scroll_capture(tree);
-    if cancelled || (!gesture.has_capture(tree) && !scrolling) || gesture.owner != owner {
+    if cancelled || (!gesture.has_capture(tree) && !scrolling) {
         cancel_swipe(tree, swipe);
         return SwipeResult {
             changed: true,
@@ -2318,7 +2386,8 @@ pub(super) fn route_swipe(
         if !gesture.claimed {
             if scroll_handoff {
                 let had_room = gesture.scroll_has_room;
-                gesture.scroll_has_room = !at_scroll_edge(tree, gesture.pressed, owner, direction);
+                gesture.scroll_has_room =
+                    !at_scroll_edge(tree, gesture.pressed.node, owner, direction);
                 if gesture.scroll_has_room || scrolling && had_room {
                     gesture.origin = point;
                     gesture.sample_elapsed = Duration::ZERO;
