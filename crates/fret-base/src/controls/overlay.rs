@@ -1,13 +1,14 @@
 use fret_core::{
-    ChangeReason, ChangeSource, CommitPolicy, EventKind, NodeId, SeatId, UiTree,
+    ChangeReason, ChangeSource, CommitPolicy, NodeId, SeatId, UiTree,
     behaviors::{DismissReason, Layer},
     input::ValueEdit,
 };
 use fret_data::{DataStore, UiValue};
 
+use super::{can_delegate_dismiss, delegate_dismiss, dismiss_change_reason};
 use crate::{ControlState, DismissAttempt, OverlayOpenState};
 
-/// Shared policy for the open port and the lifetime of a managed presentation.
+/// Compatibility entry points for menus and collections until their open ports migrate.
 #[derive(Debug, Clone, Copy)]
 pub(in crate::runtime) struct ControlledOverlay;
 
@@ -22,14 +23,9 @@ impl ControlledOverlay {
         reason: fret_core::ChangeReason,
     ) {
         if let Some(draft) = control.draft.as_mut() {
+            draft.set_absolute(UiValue::Bool(open));
             draft.reason = reason;
-            draft.value = UiValue::Bool(open);
-            draft.mode = fret_core::EditMode::Absolute(draft.value.clone());
         }
-    }
-
-    pub(in crate::runtime) fn has_delegate(tree: &UiTree, content: NodeId) -> bool {
-        tree.has_node_event(content, &EventKind::Dismiss)
     }
 
     pub(in crate::runtime) fn can_delegate(
@@ -38,16 +34,11 @@ impl ControlledOverlay {
         tree: &UiTree,
         content: NodeId,
     ) -> bool {
-        !control.writable() && !control.port.is_secret(store) && Self::has_delegate(tree, content)
+        can_delegate_dismiss(control, store, tree, content)
     }
 
     pub(in crate::runtime) fn dismiss_reason(reason: DismissReason) -> ChangeReason {
-        match reason {
-            DismissReason::Backdrop => ChangeReason::OutsidePress,
-            DismissReason::Escape => ChangeReason::Escape,
-            DismissReason::Blur => ChangeReason::Blur,
-            DismissReason::Wheel => ChangeReason::Wheel,
-        }
+        dismiss_change_reason(reason)
     }
 
     pub(in crate::runtime) fn menu_trigger(
@@ -65,10 +56,7 @@ impl ControlledOverlay {
         source: fret_core::ChangeSource,
         attempt: Option<DismissAttempt>,
     ) -> bool {
-        if attempt.is_some_and(|attempt| !tree.resolve_dismiss_attempt(attempt, false)) {
-            return false;
-        }
-        tree.trigger_for_seat(content, &EventKind::Dismiss, source, seat)
+        delegate_dismiss(tree, content, seat, source, attempt)
     }
 
     pub(in crate::runtime) fn present(

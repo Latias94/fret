@@ -24,16 +24,10 @@ impl OverlayOpenState {
         &mut self,
         tree: &mut UiTree,
         surface: NodeId,
-        mut layer: Layer,
+        layer: Layer,
     ) -> Result<(), TreeError> {
         if self.requested_open {
-            layer.managed_dismissal = true;
-            if let Err(error) = tree.open_layer(surface, layer) {
-                if matches!(error, TreeError::MountOverlayLimit(_)) {
-                    let _ = tree.park_layer(layer.root);
-                }
-                return Err(error);
-            }
+            present_managed_layer(tree, surface, layer)?;
             self.presented = true;
         }
         Ok(())
@@ -56,4 +50,17 @@ impl OverlayOpenState {
         }
         resolved
     }
+}
+
+pub(crate) fn present_managed_layer(
+    tree: &mut UiTree,
+    surface: NodeId,
+    mut layer: Layer,
+) -> Result<(), TreeError> {
+    layer.managed_dismissal = true;
+    let result = tree.open_layer(surface, layer);
+    if matches!(result, Err(TreeError::MountOverlayLimit(_))) {
+        let _ = tree.park_layer(layer.root);
+    }
+    result
 }

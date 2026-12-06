@@ -1,26 +1,113 @@
 use std::{iter::successors, time::Duration};
 
 use fret_core::{
-    ChangeReason, ChangeSource, EditMode, EditPhase, InputEvent, KeyCode, NodeId, PointerButton,
-    PointerId, SeatId, UiAction, UiTree,
-    behaviors::{Interaction, KeepLifecycle},
+    ChangeReason, ChangeSource, CollectionTopology, EditPhase, InputEvent, ItemEligibility,
+    KeyCode, NavDirection, NodeId, PointerId, SeatId, UiTree,
+    behaviors::{Interaction, KeepLifecycle, selection::LinearNavDelegate},
     input::TransactionId,
+    semantics::Orientation,
 };
 use fret_data::{
-    DataStore, UiValue,
+    DataStore, PathId, UiValue, WriterAuthority,
+    expr::VectorChannel,
     patch::{MountDelta, MountedBlueprint, SubtreeBindings},
 };
 
-use super::{BaseRuntime, RoutedInput, within};
+use super::{BaseRuntime, RoutedInput, rtl, within};
 use crate::{
-    ControlId, DraftPhase, EditKey, EditOrigin, EditProposal, RowKey, ValuePort,
+    ControlId, DraftPhase, EditKey, EditOrigin, EditProposal, RowKey,
     controls::{
         Behavior,
-        tabs::{FallbackRequest, QueuedActivation, selection_eligible, sync_panel_focus},
+        tabs::{FallbackRequest, QueuedActivation, TabTopology, Tabs, sync_panel_focus},
     },
+    port::WriteRoute,
     registry::{CLOSE, INDICATOR, PANEL, TAB, TRIGGER},
     write::InFlightWrite,
 };
+
+struct HeaderTopology<'nodes, I> {
+    tree: &'nodes UiTree,
+    surface: NodeId,
+    seat: SeatId,
+    order: I,
+}
+
+impl<'nodes, I> CollectionTopology<NodeId> for HeaderTopology<'nodes, I>
+where
+    I: DoubleEndedIterator<Item = &'nodes NodeId> + Clone,
+{
+    fn eligibility(&self, key: &NodeId) -> ItemEligibility {
+        if self
+            .tree
+            .can_interact_for_seat(self.surface, self.seat, *key, Interaction::Focus)
+        {
+            ItemEligibility::EXISTS | ItemEligibility::VISIBLE | ItemEligibility::FOCUSABLE
+        } else {
+            ItemEligibility::empty()
+        }
+    }
+
+    fn presentation_order<'a>(&'a self) -> impl DoubleEndedIterator<Item = &'a NodeId>
+    where
+        NodeId: 'a,
+    {
+        self.order.clone().map(|node| -> &'a NodeId { node })
+    }
+}
+
+pub(super) fn navigate_headers<'nodes>(
+    tree: &'nodes UiTree,
+    surface: NodeId,
+    seat: SeatId,
+    order: impl DoubleEndedIterator<Item = &'nodes NodeId> + Clone,
+    current: NodeId,
+    key: &KeyCode,
+    orientation: Orientation,
+) -> Option<NodeId> {
+    let key = match key {
+        KeyCode::Arrow(NavDirection::Left) if rtl(tree, current) => {
+            &KeyCode::Arrow(NavDirection::Right)
+        }
+        KeyCode::Arrow(NavDirection::Right) if rtl(tree, current) => {
+            &KeyCode::Arrow(NavDirection::Left)
+        }
+        KeyCode::Arrow(_) | KeyCode::Home | KeyCode::End => key,
+        _ => return None,
+    };
+    let topology = HeaderTopology {
+        tree,
+        surface,
+        seat,
+        order,
+    };
+    LinearNavDelegate::new(orientation, true, 1)
+        .navigate_key(&topology, Some(&current), key)
+        .copied()
+}
+
+impl Tabs {
+    pub(super) fn navigate(
+        &self,
+        tree: &UiTree,
+        surface: NodeId,
+        seat: SeatId,
+        target: NodeId,
+        key: &KeyCode,
+    ) -> Option<NodeId> {
+        if tree.focused_for_seat(seat) != Some(target) {
+            return None;
+        }
+        navigate_headers(
+            tree,
+            surface,
+            seat,
+            self.tabs.iter().map(|tab| &tab.header),
+            target,
+            key,
+            self.orientation,
+        )
+    }
+}
 
 impl BaseRuntime {
     pub(super) fn route_tabs_close(&mut self, input: &mut RoutedInput<'_>) -> bool {
@@ -106,20 +193,9 @@ impl BaseRuntime {
             }
             return true;
         }
-        let (pointer, point) = match *input.event {
-            InputEvent::PointerDown {
-                id,
-                button: PointerButton::Middle,
-                point,
-            }
-            | InputEvent::PointerUp {
-                id,
-                button: PointerButton::Middle,
-                point,
-            } => (id, point),
+        match *input.event {
             InputEvent::PointerCancel { id } => {
-                self.take_tab_press_key(id);
-                return false;
+                self.cancel_tab_press(id);
             }
             InputEvent::WindowFocus(false) => {
                 let affected: smallvec::SmallVec<[_; 2]> = self
@@ -133,40 +209,12 @@ impl BaseRuntime {
                     })
                     .collect();
                 for pointer in affected {
-                    self.take_tab_press_key(pointer);
+                    self.cancel_tab_press(pointer);
                 }
-                return false;
             }
-            _ => return false,
-        };
-        let previous = self.take_tab_press_key(pointer);
-        let hit = input.tree.hit_test(input.surface, point);
-        let Some((id, target)) =
-            successors(hit, |&node| input.tree.parent(node)).find_map(|node| {
-                let owner = self.part_owner(node)?;
-                matches!(owner.part, TAB | CLOSE).then_some((owner.control, node))
-            })
-        else {
-            return false;
-        };
-        let Some(tab) = self.closable_tab(input.tree, input.surface, id, target, seat) else {
-            return false;
-        };
-        let press = (id, tab.header, input.tree.semantics_id(tab.header));
-        if matches!(input.event, InputEvent::PointerDown { .. }) {
-            let key = tab.row_key.clone();
-            self.tab_close_presses.insert(pointer, press);
-            if let Behavior::Tabs(tabs) = &mut self.controls[id].behavior {
-                tabs.press_keys
-                    .insert(pointer, (input.surface, press.1, key));
-            }
-            return false;
+            _ => {}
         }
-        previous.is_some_and(|(credential, surface, key)| {
-            credential == press && surface == input.surface && key == tab.row_key
-        }) && self
-            .request_tab_close(input.tree, input.surface, id, target, seat, input.source())
-            .is_some()
+        false
     }
 
     fn tab_close_shortcut_target(
@@ -182,11 +230,8 @@ impl BaseRuntime {
             let target = match owner.part {
                 TAB | CLOSE => node,
                 PANEL => {
-                    let selected = tabs.selected.as_ref()?;
-                    tabs.tabs
-                        .iter()
-                        .find(|tab| tab.panel == Some(node) && &tab.row_key == selected)?
-                        .header
+                    let selected = tabs.selected_tab()?;
+                    (selected.panel == Some(node)).then_some(selected.header)?
                 }
                 _ => return None,
             };
@@ -211,16 +256,18 @@ impl BaseRuntime {
         {
             // Rejection reopens the previous draft. Its receipt must stay retired
             // once a distinct activation is ready to replace it.
-            self.controls[id].draft = None;
-            self.active_edits.remove(&id);
+            self.cancel_edit(tree, id, false, reason);
         }
-        if self.begin_edit(tree, id, origin, reason).is_some() {
-            self.preview_edit(
-                tree,
-                id,
-                EditProposal::absolute(value, EditPhase::Commit, reason),
-            );
-            self.submit(tree, store, id);
+        if let Some(key) = self.begin_edit(tree, id, origin, reason) {
+            let proposal = EditProposal::absolute(value, EditPhase::Commit, reason);
+            if self
+                .preview_edit(tree, id, proposal)
+                .and_then(|_| self.submit(tree, store, id))
+                .is_none()
+                && self.controls[id].edit_key() == Some(key)
+            {
+                self.cancel_edit(tree, id, false, reason);
+            }
         }
     }
 
@@ -243,7 +290,7 @@ impl BaseRuntime {
             return None;
         }
         let pending = control.edit_key().filter(|_| control.waiting_for_receipt());
-        let accepted = &control.value_state.accepted;
+        let accepted = control.value_state.controlled_value().accepted;
         let Behavior::Tabs(tabs) = &mut control.behavior else {
             return None;
         };
@@ -256,7 +303,8 @@ impl BaseRuntime {
                 after,
                 origin,
                 key: tab.row_key.clone(),
-                identity: tree.semantics_id(tab.header),
+                header: tree.occupant_id(tab.header)?,
+                surface: tree.occupant_id(origin.surface)?,
             });
             return None;
         }
@@ -280,7 +328,8 @@ impl BaseRuntime {
         else {
             return;
         };
-        if tree.semantics_id(queued.origin.target) != queued.identity
+        if !queued.header.is_live_in(tree)
+            || !queued.surface.is_live_in(tree)
             || !tabs
                 .tabs
                 .iter()
@@ -306,16 +355,13 @@ impl BaseRuntime {
         }
     }
 
-    fn take_tab_press_key(
-        &mut self,
-        pointer: PointerId,
-    ) -> Option<((ControlId, NodeId, u64), NodeId, RowKey)> {
-        let credential = self.tab_close_presses.remove(&pointer)?;
-        let Behavior::Tabs(tabs) = &mut self.controls.get_mut(credential.0)?.behavior else {
-            return None;
-        };
-        let (surface, _, key) = tabs.press_keys.remove(&pointer)?;
-        Some((credential, surface, key))
+    fn cancel_tab_press(&mut self, pointer: PointerId) {
+        if let Some((id, ..)) = self.tab_close_presses.remove(&pointer)
+            && let Some(control) = self.controls.get_mut(id)
+            && let Behavior::Tabs(tabs) = &mut control.behavior
+        {
+            tabs.press_keys.remove(&pointer);
+        }
     }
 
     fn closable_tab(
@@ -373,11 +419,8 @@ impl BaseRuntime {
             return;
         };
         let restored = tree.take_logical_focus_restores(|owner| owner == control.root);
-        let available = |key: &RowKey| {
-            tabs.tabs
-                .iter()
-                .find(|tab| &tab.row_key == key && selection_eligible(tree, tab.header))
-        };
+        let topology = TabTopology::new(tree, &tabs.tabs);
+        let available = |key: &RowKey| topology.selectable(key);
         let adjacent = |key: &RowKey| {
             let index = tabs
                 .previous_order
@@ -388,7 +431,7 @@ impl BaseRuntime {
                 .chain(tabs.previous_order[..index].iter().rev())
                 .find_map(|candidate| available(&candidate.row_key))
         };
-        let accepted = RowKey::from_value(&control.value_state.accepted);
+        let accepted = RowKey::from_value(control.value_state.controlled_value().accepted);
         let removed = accepted
             .as_ref()
             .filter(|key| !tabs.tabs.iter().any(|tab| &tab.row_key == *key));
@@ -430,20 +473,15 @@ impl BaseRuntime {
                     .and_then(|fallback| fallback.order.iter().find_map(&available))
             })
             .or_else(|| {
-                tabs.selected
-                    .as_ref()
+                tabs.selected_key()
                     .filter(|selected| Some(*selected) == accepted.as_ref())
                     .and_then(adjacent)
             })
-            .or_else(|| tabs.selected.as_ref().and_then(available))
-            .or_else(|| {
-                tabs.tabs
-                    .iter()
-                    .find(|tab| selection_eligible(tree, tab.header))
-            });
+            .or_else(|| tabs.selected_key().and_then(available))
+            .or_else(|| topology.first_selectable());
         let header = selection.map(|entry| entry.header);
         let selected = selection.map(|entry| entry.row_key.clone());
-        let previous = std::mem::replace(&mut tabs.selected, selected.clone());
+        let previous = tabs.selected_key().cloned();
         let surface = tree.interaction_root(control.root);
         let repairs: smallvec::SmallVec<[_; 2]> = tree
             .focused_seats()
@@ -486,6 +524,7 @@ impl BaseRuntime {
                 (request.surface, request.seat, target)
             })
             .collect();
+        tabs.set_selected(tree, selected.as_ref());
         for (surface, seat, target) in logical_repairs {
             if let Some(target) = target {
                 let _ = tree.set_focus_for_seat(surface, seat, target);
@@ -513,14 +552,14 @@ impl BaseRuntime {
             fallback
                 .requested
                 .as_ref()
-                .is_none_or(|(value, _)| *value != actual)
+                .is_none_or(|(value, _, target)| *value != actual || !target.is_live_in(tree))
         });
         let previous_request = tabs
             .fallback_request
             .as_ref()
-            .and_then(|fallback| fallback.requested.as_ref().map(|(_, key)| *key));
+            .and_then(|fallback| fallback.requested.as_ref().map(|(_, key, _)| *key));
         let fallback = control.initialized
-            && matches!(control.port, ValuePort::Local(_))
+            && matches!(control.port, crate::ValuePort::Local(_))
             && control.accepted != actual;
         let revision = control.revision.wrapping_add(1);
         let indicator = control.part(INDICATOR).is_some();
@@ -530,12 +569,23 @@ impl BaseRuntime {
             if previous_request.is_some() && self.controls[id].edit_key() == previous_request {
                 self.cancel_edit(tree, id, false, ChangeReason::Programmatic);
             }
-            if let Some(key) =
-                self.propose_tabs_value(tree, id, surface, &actual, ChangeReason::Programmatic)
+            if let Some(target) = tree.occupant_id(header.unwrap_or(self.controls[id].root))
+                && let Some(key) = self.propose_tabs_value(
+                    tree,
+                    id,
+                    EditOrigin {
+                        target: target.node,
+                        surface,
+                        seat: SeatId::PRIMARY,
+                        source: ChangeSource::Programmatic,
+                    },
+                    &actual,
+                    ChangeReason::Programmatic,
+                )
                 && let Behavior::Tabs(tabs) = &mut self.controls[id].behavior
                 && let Some(fallback) = &mut tabs.fallback_request
             {
-                fallback.requested = Some((actual, key));
+                fallback.requested = Some((actual, key, target));
             }
         }
         if indicator {
@@ -551,75 +601,106 @@ impl BaseRuntime {
         &mut self,
         tree: &mut UiTree,
         id: ControlId,
-        surface: NodeId,
+        origin: EditOrigin,
         value: &UiValue,
         reason: ChangeReason,
     ) -> Option<EditKey> {
         let control = &self.controls[id];
-        let port = control.port.clone();
+        let Behavior::Tabs(tabs) = &control.behavior else {
+            return None;
+        };
+        if control.edit_key().is_some() {
+            return None;
+        }
+        let writer = tabs.path_writer;
+        let authority = if control.port.request_route().is_some() {
+            WriterAuthority::ControlledRequest
+        } else {
+            writer.map_or(WriterAuthority::ReadOnly, |writer| {
+                writer.authority(control.port(), self.transactional_row_source)
+            })
+        };
+        self.submit_queued_commit(
+            tree,
+            id,
+            origin,
+            EditProposal::absolute(value.clone(), EditPhase::Commit, reason),
+            authority,
+            writer.and_then(|writer| writer.vector),
+        )
+    }
+
+    /// Stages a discrete commit for Data or Host to settle at the publication boundary.
+    pub(super) fn submit_queued_commit(
+        &mut self,
+        tree: &mut UiTree,
+        id: ControlId,
+        origin: EditOrigin,
+        proposal: EditProposal,
+        authority: WriterAuthority,
+        vector: Option<(PathId, VectorChannel)>,
+    ) -> Option<EditKey> {
+        let control = &self.controls[id];
+        let route = control.port.route_for(authority)?;
         let root = control.root;
-        let source_kind = ChangeSource::Programmatic;
-        let seat = SeatId::PRIMARY;
-        if control.edit_key().is_some()
-            || !control.writable()
-            || !control.accepts_edit(value)
-            || !tree.can_interact_for_seat(surface, seat, root, Interaction::Edit)
+        if !control.writable()
+            || !control.accepts_edit(proposal.value())
+            || !tree.can_interact_for_seat(
+                origin.surface,
+                origin.seat,
+                origin.target,
+                Interaction::Edit,
+            )
         {
             return None;
         }
-        let key = self.begin_edit(
-            tree,
-            id,
-            EditOrigin {
-                target: root,
-                surface,
-                seat,
-                source: source_kind,
-            },
-            reason,
-        )?;
-        self.preview_edit(
-            tree,
-            id,
-            EditProposal::absolute(value.clone(), EditPhase::Commit, reason),
-        )?;
-        let surface = tree.surface_origin(surface);
-        let tx = TransactionId(key.tx);
-        let submitted = match port {
-            ValuePort::TwoWay { write, .. } => tree.try_emit_action(UiAction::SetPath {
-                source: root,
-                path: write.path,
-                mode: EditMode::Absolute(value.clone()),
-                phase: EditPhase::Commit,
-                source_kind,
-                reason,
-                seat,
-                surface,
-                tx,
-                channel: None,
-            }),
-            _ => port.request_route()?.dispatch_request(
+        let reason = proposal.reason;
+        if control.draft.as_ref().is_some_and(|draft| {
+            draft.phase == DraftPhase::Editing && draft.target != origin.target
+        }) {
+            self.cancel_edit(tree, id, false, reason);
+        }
+        let key = self.begin_edit(tree, id, origin, reason)?;
+        self.preview_edit(tree, id, proposal)?;
+        let draft = self.controls[id].draft.as_mut()?;
+        draft.writer = Some(authority);
+        let proposal = draft.proposal(tree, EditPhase::Commit, draft.mode.clone());
+        let submitted = match route {
+            WriteRoute::LocalPath(path) | WriteRoute::HostPath(path) => {
+                let (path, channel) =
+                    vector.map_or((path, None), |(base, channel)| (base, Some(channel)));
+                tree.queue_path_proposal(
+                    draft.control_occupant,
+                    path,
+                    channel,
+                    origin.source,
+                    proposal,
+                )
+            }
+            _ => route.dispatch_proposal(
                 tree,
                 root,
                 fret_core::input::AuthoredEventInput {
-                    payload: Some(value.clone()),
-                    source_kind,
-                    seat,
-                    surface,
-                    tx,
+                    payload: Some(draft.value.clone()),
+                    source_kind: origin.source,
+                    seat: origin.seat,
+                    surface: draft.surface,
+                    tx: TransactionId(key.tx),
                     point: None,
                     command_context: None,
                 },
+                proposal,
             ),
         };
         if !submitted {
             self.cancel_edit(tree, id, false, reason);
             return None;
         }
-        self.controls[id].draft.as_mut()?.phase = DraftPhase::Settling;
+        draft.phase = DraftPhase::Settling;
+        self.controls[id].issue = None;
         self.in_flight_writes.push(InFlightWrite {
             key,
-            expected: value.clone(),
+            expected: self.controls[id].draft.as_ref()?.value.clone(),
             submitted_frame: self.frame,
             acknowledged_revision: None,
         });
@@ -645,17 +726,14 @@ impl BaseRuntime {
         let surface = tree
             .focus_surface(SeatId::PRIMARY)
             .unwrap_or_else(|| tree.interaction_root(header));
-        if let Some(value) = self.focused_tab_value(
-            tree,
-            id,
-            EditOrigin {
-                target: header,
-                surface,
-                seat: SeatId::PRIMARY,
-                source: ChangeSource::Programmatic,
-            },
-        ) {
-            if matches!(self.controls[id].port, ValuePort::Local(_)) {
+        let origin = EditOrigin {
+            target: header,
+            surface,
+            seat: SeatId::PRIMARY,
+            source: ChangeSource::Programmatic,
+        };
+        if let Some(value) = self.focused_tab_value(tree, id, origin) {
+            if matches!(self.controls[id].port, crate::ValuePort::Local(_)) {
                 let revision = self.controls[id].revision().wrapping_add(1);
                 self.publish_value_with_reason(
                     id,
@@ -665,7 +743,7 @@ impl BaseRuntime {
                     ChangeReason::TriggerToggle,
                 );
             } else {
-                self.propose_tabs_value(tree, id, surface, &value, ChangeReason::TriggerToggle);
+                self.propose_tabs_value(tree, id, origin, &value, ChangeReason::TriggerToggle);
             }
         }
         self.project(tree, id);
@@ -774,11 +852,7 @@ impl BaseRuntime {
         let Behavior::Tabs(tabs) = &mut control.behavior else {
             return;
         };
-        let header = tabs
-            .selected
-            .as_ref()
-            .and_then(|key| tabs.tabs.iter().find(|tab| &tab.row_key == key))
-            .map(|tab| tab.header);
+        let header = tabs.selected_tab().map(|tab| tab.header);
         let valid = header
             .and_then(|header| tabs.indicator.update(tree, node, header, tabs.orientation))
             .is_some();

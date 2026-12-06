@@ -1,26 +1,25 @@
 use std::{collections::hash_map::Entry, time::Duration};
 
 use fret_core::{
-    ChangeReason, ChangeSource, EditMode, EditPhase, FocusMode, NodeId, NodeStyle,
-    PseudoState as P, SeatId, UiAction, UiTree,
-    behaviors::Interaction,
-    input::{ControlKeys, TransactionId},
+    ChangeReason, ChangeSource, CollectionTopology, EditPhase, FocusMode, ItemEligibility, NodeId,
+    NodeStyle, OccupantEpoch, PseudoState as P, SeatId, SelectionCore, SelectionDelta, UiTree,
+    behaviors::SelectionMode,
+    input::ControlKeys,
     layout::Length,
     semantics::{Orientation, SemanticsActions as A, SemanticsRole as R},
 };
 use fret_data::{
-    DataStore, SandboxTags, UiValue,
+    DataStore, SandboxTags, UiValue, WriterAuthority,
     schema::{PropSpec, PropType},
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::{BaseRuntime, RoutedInput, next_roving, orientation, within};
+use super::{BaseRuntime, RoutedInput, orientation, tabs::navigate_headers, within};
 use crate::{
     ControlEvent, ControlId, ControlInput, ControlKind, ControlPartSpec, ControlPortSpec,
-    ControlProjector, ControlSpec, ControlState, EditKey, PartCardinality as Count, PartId,
-    PortDelta, PortKind, RowKey,
+    ControlProjector, ControlSpec, ControlState, EditKey, EditOrigin, EditProposal, PartBinding,
+    PartCardinality as Count, PartId, PortDelta, PortKind, RowKey,
     controls::Behavior,
-    port::WriteRoute,
     projector::{Projection, activation},
     registry::{CONTENT, TRIGGER, project, schema_parts, value_ports},
 };
@@ -117,6 +116,8 @@ pub(crate) struct Disclosure {
     triggers: FxHashMap<RowKey, NodeId>,
     counterparts: FxHashMap<NodeId, NodeId>,
     duplicates: FxHashSet<NodeId>,
+    selection: SelectionCore<RowKey>,
+    selection_delta: SelectionDelta<RowKey>,
     last_accepted: Option<UiValue>,
     panels: FxHashMap<NodeId, Reveal>,
     moving: FxHashSet<NodeId>,
@@ -124,6 +125,7 @@ pub(crate) struct Disclosure {
 
 #[derive(Debug)]
 struct Reveal {
+    occupant: OccupantEpoch,
     progress: f32,
     start: (f32, f32),
     open: bool,
@@ -184,6 +186,17 @@ impl FrozenSize {
 }
 
 impl Reveal {
+    fn new(occupant: OccupantEpoch, open: bool) -> Self {
+        let progress = f32::from(open);
+        Self {
+            occupant,
+            progress,
+            start: (progress, progress),
+            open,
+            frozen: None,
+        }
+    }
+
     fn eased(&self) -> f32 {
         let end = f32::from(self.open);
         if !self.moving() {
@@ -275,6 +288,8 @@ impl Disclosure {
             triggers: FxHashMap::default(),
             counterparts: FxHashMap::default(),
             duplicates: FxHashSet::default(),
+            selection: SelectionCore::new(SelectionMode::Single),
+            selection_delta: SelectionDelta::default(),
             last_accepted: None,
             panels: FxHashMap::default(),
             moving: FxHashSet::default(),
@@ -283,7 +298,15 @@ impl Disclosure {
 
     pub(crate) fn configure(&mut self, prop: impl Fn(&str) -> UiValue) {
         self.orientation = orientation(&prop("orientation"), Orientation::Vertical);
-        self.multiple = prop("multiple") == UiValue::Bool(true);
+        let multiple = prop("multiple") == UiValue::Bool(true);
+        if self.multiple != multiple {
+            self.multiple = multiple;
+            self.selection = SelectionCore::new(if multiple {
+                SelectionMode::Multiple
+            } else {
+                SelectionMode::Single
+            });
+        }
         self.collapsible = prop("collapsible") != UiValue::Bool(false);
         self.atomic_change = prop("atomic-change").as_bool() == Some(true);
         let level = prop("heading-level");
@@ -393,6 +416,22 @@ impl Disclosure {
             .unwrap_or_else(|| std::slice::from_ref(value))
     }
 
+    fn sync_selection(&mut self, value: &UiValue, parts: &[PartBinding]) {
+        if !self.accordion || self.last_accepted.as_ref() == Some(value) {
+            return;
+        }
+        let topology = SectionTopology {
+            parts,
+            keys: &self.keys,
+            triggers: &self.triggers,
+        };
+        self.selection.clear(&mut self.selection_delta);
+        for key in Self::members(value).iter().filter_map(RowKey::from_value) {
+            self.selection
+                .add(&key, &topology, &mut self.selection_delta);
+        }
+    }
+
     fn sync_parts(&mut self, tree: &mut UiTree, parts: &[crate::PartBinding]) {
         self.parts_dirty = false;
         self.triggers.clear();
@@ -437,9 +476,11 @@ impl Disclosure {
             if panels.contains(node) {
                 return true;
             }
-            reveal.open = true;
-            reveal.progress = 1.0;
-            reveal.update(tree, *node, self.orientation);
+            if tree.occupant_epoch(*node) == Some(reveal.occupant) {
+                reveal.open = true;
+                reveal.progress = 1.0;
+                reveal.update(tree, *node, self.orientation);
+            }
             false
         });
         self.moving.retain(|node| panels.contains(node));
@@ -458,31 +499,28 @@ impl Disclosure {
         if !self.accordion {
             return *value == UiValue::Bool(true);
         }
-        key.is_some_and(|key| {
-            Self::members(value)
-                .iter()
-                .any(|item| Self::key_matches(item, key))
-        })
+        key.is_some_and(|key| self.selection.contains(key))
     }
 
     fn proposal(&self, control: &ControlState, trigger: NodeId) -> Option<UiValue> {
-        let value = control.accepted_value();
+        let value = control.controlled_value().accepted;
         if !self.accordion {
             return Some(UiValue::Bool(!self.open(value, None)));
         }
         let key = self.keys.get(&trigger)?;
-        if self.duplicates.contains(&trigger) || self.locked(self.open(value, Some(key))) {
+        let open = self.selection.contains(key);
+        if self.duplicates.contains(&trigger) || self.locked(open) {
             return None;
         }
         if self.multiple {
             let mut values = value.as_list().unwrap_or_default().to_vec();
-            if self.open(value, Some(key)) {
+            if open {
                 values.retain(|item| !Self::key_matches(item, key));
             } else {
                 values.push(key.to_value());
             }
             Some(UiValue::List(values.into()))
-        } else if self.open(value, Some(key)) {
+        } else if open {
             Some(UiValue::Null)
         } else {
             Some(key.to_value())
@@ -514,7 +552,8 @@ impl Disclosure {
                 continue;
             }
             let duplicate = self.duplicates.contains(&node);
-            let open = !duplicate && self.open(&control.accepted, self.keys.get(&node));
+            let open =
+                !duplicate && self.open(control.controlled_value().accepted, self.keys.get(&node));
             let mut projection = Projection {
                 pseudo: control.projected_state(),
                 state: Some(if open { "open" } else { "closed" }),
@@ -563,6 +602,36 @@ impl Disclosure {
     }
 }
 
+struct SectionTopology<'a> {
+    parts: &'a [PartBinding],
+    keys: &'a FxHashMap<NodeId, RowKey>,
+    triggers: &'a FxHashMap<RowKey, NodeId>,
+}
+
+impl CollectionTopology<RowKey> for SectionTopology<'_> {
+    fn eligibility(&self, key: &RowKey) -> ItemEligibility {
+        // External selections may expand disabled sections. Input separately checks the trigger.
+        if self.triggers.contains_key(key) {
+            ItemEligibility::EXISTS | ItemEligibility::VISIBLE | ItemEligibility::SELECTABLE
+        } else {
+            ItemEligibility::empty()
+        }
+    }
+
+    fn presentation_order<'a>(&'a self) -> impl DoubleEndedIterator<Item = &'a RowKey>
+    where
+        RowKey: 'a,
+    {
+        self.parts.iter().filter_map(|part| {
+            if part.owner.part != TRIGGER {
+                return None;
+            }
+            let key = self.keys.get(&part.node)?;
+            (self.triggers.get(key) == Some(&part.node)).then_some(key)
+        })
+    }
+}
+
 impl BaseRuntime {
     pub(super) fn sync_disclosure(&mut self, tree: &mut UiTree, id: ControlId) {
         let control = &mut self.controls[id];
@@ -572,24 +641,28 @@ impl BaseRuntime {
         if disclosure.parts_dirty {
             disclosure.sync_parts(tree, &control.parts);
         }
-        let fallback = || {
-            let mut triggers = control.parts.iter().filter(|part| {
-                part.owner.part == TRIGGER
-                    && disclosure.keys.contains_key(&part.node)
-                    && !disclosure.duplicates.contains(&part.node)
-            });
-            triggers
-                .clone()
-                .find(|part| !tree.pseudo_state(part.node).contains(P::DISABLED))
-                .or_else(|| triggers.next())
-                .and_then(|part| disclosure.keys.get(&part.node))
-        };
-        let accepted = &mut control.value_state.accepted;
         let canonical = if control.value_state.secret {
             UiValue::Null
         } else {
-            disclosure.normalize(accepted, fallback)
+            disclosure.normalize(control.value_state.controlled_value().accepted, || {
+                let topology = SectionTopology {
+                    parts: &control.parts,
+                    keys: &disclosure.keys,
+                    triggers: &disclosure.triggers,
+                };
+                topology
+                    .presentation_order()
+                    .find(|&key| {
+                        !tree
+                            .pseudo_state(disclosure.triggers[key])
+                            .contains(P::DISABLED)
+                    })
+                    .or_else(|| topology.presentation_order().next())
+                    .and_then(|key| disclosure.triggers.get_key_value(key).map(|(key, _)| key))
+            })
         };
+        disclosure.sync_selection(&canonical, &control.parts);
+        let accepted = &mut control.value_state.accepted;
         if *accepted != canonical {
             let raw = std::mem::replace(accepted, canonical.clone());
             if let Some(PortDelta::ValueChanged {
@@ -627,17 +700,26 @@ impl BaseRuntime {
             .filter(|part| part.owner.part == CONTENT)
         {
             let node = part.node;
+            let Some(occupant) = tree.occupant_epoch(node) else {
+                continue;
+            };
             let key = disclosure.keys.get(&node);
             let open = !disclosure.duplicates.contains(&node)
                 && disclosure.open(&control.value_state.accepted, key);
             let entry = disclosure.panels.entry(node);
-            let added = matches!(entry, Entry::Vacant(_));
-            let reveal = entry.or_insert(Reveal {
-                progress: f32::from(open),
-                start: (f32::from(open), f32::from(open)),
-                open,
-                frozen: None,
-            });
+            let added = match &entry {
+                Entry::Vacant(_) => true,
+                Entry::Occupied(entry) => entry.get().occupant != occupant,
+            };
+            let reveal = entry.or_insert_with(|| Reveal::new(occupant, open));
+            if reveal.occupant != occupant {
+                if let Some(frozen) = reveal.frozen.take()
+                    && let Ok(mut slot) = tree.node_mut(node)
+                {
+                    let _ = slot.edit_style(|style| frozen.restore(style));
+                }
+                *reveal = Reveal::new(occupant, open);
+            }
             let changed = reveal.open != open;
             if reveal.open && !open {
                 if let Some(&trigger) = disclosure.counterparts.get(&node) {
@@ -699,10 +781,15 @@ impl BaseRuntime {
         } else {
             (elapsed.as_secs_f32() / disclosure.duration.as_secs_f32()).clamp(0.0, 1.0)
         };
+        let mut retired = false;
         disclosure.moving.retain(|node| {
             let Some(reveal) = disclosure.panels.get_mut(node) else {
                 return false;
             };
+            if tree.occupant_epoch(*node) != Some(reveal.occupant) {
+                retired = true;
+                return false;
+            }
             reveal.progress = if reveal.open {
                 (reveal.progress + travel).min(1.0)
             } else {
@@ -711,7 +798,9 @@ impl BaseRuntime {
             reveal.update(tree, *node, disclosure.orientation);
             reveal.moving()
         });
-        if disclosure.moving.is_empty() {
+        if retired {
+            self.project(tree, id);
+        } else if disclosure.moving.is_empty() {
             self.timed.remove(&id);
         } else {
             tree.request_anim_frame(control.root);
@@ -738,39 +827,23 @@ impl BaseRuntime {
         }
         let value = disclosure.proposal(control, target)?;
         if disclosure.atomic_change
-            && let Some(WriteRoute::HostPath(path)) = control
-                .port
-                .write_route(store, self.transactional_row_source)
+            && let authority @ (WriterAuthority::HostPath(path)
+            | WriterAuthority::ProjectedHostPath { local: path, .. }) =
+                control.writer_authority(store, self.transactional_row_source)
         {
-            if !control.writable()
-                || control.port.is_secret(store)
-                || !tree.can_interact_for_seat(surface, seat, target, Interaction::Edit)
-            {
-                return None;
-            }
-            let (path, channel) = store
-                .vector_projection(path)
-                .map_or((path, None), |(path, channel)| (path, Some(channel)));
-            let tx = TransactionId::allocate();
-            return tree
-                .try_emit_action(UiAction::SetPath {
-                    source: control.root,
-                    path,
-                    mode: EditMode::Absolute(value),
-                    phase: EditPhase::Commit,
-                    source_kind: source,
-                    reason: ChangeReason::TriggerToggle,
+            return self.submit_queued_commit(
+                tree,
+                id,
+                EditOrigin {
+                    target,
+                    surface,
                     seat,
-                    surface: tree.surface_origin(surface),
-                    tx,
-                    channel,
-                })
-                .then_some(EditKey {
-                    control: id,
-                    generation: control.generation,
-                    seat,
-                    tx: tx.0,
-                });
+                    source,
+                },
+                EditProposal::absolute(value, EditPhase::Commit, ChangeReason::TriggerToggle),
+                authority,
+                store.vector_projection(path),
+            );
         }
         self.handle_with_reason(
             tree,
@@ -810,13 +883,13 @@ impl BaseRuntime {
             .filter(|part| {
                 part.owner.part == TRIGGER && !disclosure.duplicates.contains(&part.node)
             })
-            .map(|part| part.node);
-        next_roving(
+            .map(|part| &part.node);
+        navigate_headers(
             input.tree,
             input.surface,
             seat,
             triggers,
-            Some(target),
+            target,
             &key,
             disclosure.orientation,
         )
