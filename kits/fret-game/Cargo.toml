@@ -1,0 +1,35 @@
+[package]
+name = "fret-game"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository = "https://github.com/Latias94/fret"
+description = "Hostless game UI mechanics and HUD telemetry controllers for Fret"
+readme = "README.md"
+exclude = ["/tests/"]
+
+[features]
+default = []
+graph = ["dep:fret-canvas"]
+
+[dependencies]
+bitflags.workspace = true
+fret-base.workspace = true
+fret-canvas = { workspace = true, optional = true }
+fret-core.workspace = true
+fret-data.workspace = true
+fret-render.workspace = true
+rustc-hash.workspace = true
+smallvec.workspace = true
+smol_str.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+accesskit_consumer.workspace = true
+fret-a11y.workspace = true
+fret-test.workspace = true
+fret-ui-assets.workspace = true
+
+[lints]
+workspace = true

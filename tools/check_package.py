@@ -19,6 +19,7 @@ REGISTRIES = (
     ("fret-ui-app", "fret-ui-app"),
     ("fret-ui-studio", "fret-ui-studio"),
     ("fret-ui-icons", "fret-ui-icons"),
+    ("fret-ui-game", "fret-ui-game"),
     ("stories", "fret-ui-stories"),
     ("recipes/hud", "fret-ui-hud"),
 )
@@ -122,15 +123,19 @@ def check_kits(archive_dir: Path) -> None:
     path = archive_dir / f"{package['name']}-{package['version']}.crate"
     check_archive(path, expected, check_assets=True)
     print(f"Verified {path.name}")
-    licensed = {"fret-dockspace", "fret-lsp", "fret-tooling"}
+    licensed = {"fret-datetime", "fret-dockspace", "fret-game", "fret-graph", "fret-lsp", "fret-timeline", "fret-tooling"}
     for name in (
         "fret-bindgen",
         "fret-cli",
+        "fret-datetime",
         "fret-dockspace",
+        "fret-game",
+        "fret-graph",
         "fret-grid",
         "fret-lsp",
         "fret-table",
         "fret-test",
+        "fret-timeline",
         "fret-tooling",
     ):
         package = packages[name]

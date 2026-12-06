@@ -1,0 +1,27 @@
+[package]
+name = "fret-timeline"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository = "https://github.com/Latias94/fret"
+description = "Hostless timeline, dope sheet, and curve editor shell for Fret"
+readme = "README.md"
+exclude = ["/tests/"]
+
+[dependencies]
+fret-base.workspace = true
+fret-canvas.workspace = true
+fret-core.workspace = true
+fret-data.workspace = true
+fret-render.workspace = true
+rustc-hash.workspace = true
+smallvec.workspace = true
+smol_str.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+fret-test.workspace = true
+
+[lints]
+workspace = true

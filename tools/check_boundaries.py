@@ -48,9 +48,12 @@ KIT_DEPS: dict[str, set[str]] = {
         "fret-a11y", "fret-base", "fret-bindgen", "fret-core", "fret-cpu", "fret-data",
         "fret-render", "fret-tooling", "fret-ui-assets", "fret-wgpu",
     },
+    "fret-datetime": {"fret-base", "fret-core", "fret-data", "fret-render"},
     "fret-derive": set(),
     "fret-dockspace": {"fret-base", "fret-core", "fret-data", "fret-render"},
     "fret-fluent": {"fret-core", "fret-data"},
+    "fret-game": {"fret-base", "fret-canvas", "fret-core", "fret-data", "fret-render"},
+    "fret-graph": {"fret-base", "fret-canvas", "fret-core", "fret-data", "fret-render"},
     "fret-grid": {"fret-base", "fret-core", "fret-data", "fret-render"},
     "fret-lsp": {
         "fret-base", "fret-bindgen", "fret-data", "fret-devtools", "fret-grid",
@@ -60,6 +63,7 @@ KIT_DEPS: dict[str, set[str]] = {
     "fret-test": {
         "fret-a11y", "fret-base", "fret-core", "fret-cpu", "fret-data", "fret-render", "fret-tooling", "fret-wgpu",
     },
+    "fret-timeline": {"fret-base", "fret-canvas", "fret-core", "fret-data", "fret-render"},
     "fret-tooling": {
         "fret-base", "fret-core", "fret-data", "fret-devtools", "fret-grid", "fret-inspector", "fret-render",
         "fret-syntax", "fret-table",
@@ -77,8 +81,8 @@ HOST_DEPS = {
 HOSTLESS = {
     "fret-syntax",
     "fret-render", "fret-core", "fret-cpu", "fret-data", "fret-dockspace", "fret-base", "fret-canvas",
-    "fret-inspector", "fret-devtools", "fret-fluent", "fret-grid", "fret-table", "fret-tooling",
-    "fret-ui-assets", "fret-lsp",
+    "fret-inspector", "fret-devtools", "fret-datetime", "fret-fluent", "fret-game", "fret-graph",
+    "fret-grid", "fret-table", "fret-timeline", "fret-tooling", "fret-ui-assets", "fret-lsp",
 }
 
 FORBIDDEN_EXTERNAL_DEPS: dict[str, set[str]] = {
@@ -111,7 +115,10 @@ ALLOWED_EXTERNAL_DEPS = {
 
 DOCKSPACE_OWNERS = {Path("crates/fret-host/Cargo.toml"), Path("kits/fret-dockspace/Cargo.toml")}
 BANNED_PACKAGES = {"chrono", "fret-dock"}
-MINIMAL_ROOTS = {"fret-syntax", "fret-core", "fret-data", "fret-base", "fret-render", "fret-cpu", "fret-dockspace"}
+MINIMAL_ROOTS = {
+    "fret-syntax", "fret-core", "fret-data", "fret-base", "fret-render", "fret-cpu",
+    "fret-dockspace", "fret-datetime", "fret-game", "fret-graph", "fret-timeline",
+}
 CI_TARGETS = (
     "x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc", "aarch64-apple-darwin", "wasm32-unknown-unknown",
 )
@@ -284,6 +291,8 @@ def first_dependency_chain(
 def check_dependency_closures(manifest: str, packages: set[str], errors: list[str]) -> None:
     for label, roots, forbidden, families in (
         ("minimal embedding", MINIMAL_ROOTS, MINIMAL_FORBIDDEN, MINIMAL_FORBIDDEN_FAMILIES),
+        ("datetime civil-only", {"fret-datetime"}, {"jiff-tzdb", "jiff-static", "jiff-tzdb-platform"}, set()),
+        ("game default features", {"fret-game"}, {"fret-canvas"}, set()),
         ("LSP", {"fret-lsp"}, LSP_FORBIDDEN, LSP_FORBIDDEN_FAMILIES),
         ("headless tooling", {"fret-tooling"}, LSP_FORBIDDEN | {"png"}, LSP_FORBIDDEN_FAMILIES),
     ):

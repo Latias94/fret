@@ -1,0 +1,31 @@
+[package]
+name = "fret-graph"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository = "https://github.com/Latias94/fret"
+description = "Hostless node graph and state machine canvas shell for Fret"
+readme = "README.md"
+exclude = ["/tests/"]
+
+[dependencies]
+fret-base.workspace = true
+fret-canvas.workspace = true
+fret-core.workspace = true
+fret-data.workspace = true
+fret-render.workspace = true
+rustc-hash.workspace = true
+smallvec.workspace = true
+smol_str.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+fret-test.workspace = true
+fret-wgpu.workspace = true
+pollster.workspace = true
+ttf-noto-sans.workspace = true
+wgpu.workspace = true
+
+[lints]
+workspace = true

@@ -64,7 +64,8 @@ jobs:
           cargo check --target wasm32-unknown-unknown -p fret-syntax -p fret-render -p fret-core -p fret-cpu -p fret-data -p fret-base -p fret-canvas -p fret-inspector -p fret-devtools -p fret-wgpu -p fret-a11y
           cargo check --target wasm32-unknown-unknown -p fret-wgpu --features vello
           cargo check --target wasm32-unknown-unknown -p fret-wgpu --example embedded_3d_sandbox
-          cargo check --locked --manifest-path kits/Cargo.toml --target wasm32-unknown-unknown -p fret-dockspace -p fret-table -p fret-grid -p fret-fluent -p fret-tooling -p fret-ui-assets
+          cargo check --locked --manifest-path kits/Cargo.toml --target wasm32-unknown-unknown -p fret-datetime -p fret-dockspace -p fret-game -p fret-graph -p fret-table -p fret-timeline -p fret-grid -p fret-fluent -p fret-tooling -p fret-ui-assets
+          cargo check --locked --manifest-path kits/Cargo.toml --target wasm32-unknown-unknown -p fret-game --features graph
 
       - name: Check rustdoc (zero warnings)
         env:
@@ -120,7 +121,7 @@ jobs:
       - name: Run companion kits and registry CPU goldens
         env:
           FRET_GOLDEN_ARTIFACT_DIR: ${{ runner.temp }}/fret-golden-artifacts
-        run: cargo test --locked --manifest-path kits/Cargo.toml -p fret-dockspace -p fret-table -p fret-grid -p fret-derive -p fret-bindgen -p fret-cli -p fret-fluent -p fret-lsp -p fret-tooling -p fret-ui-assets
+        run: cargo test --locked --manifest-path kits/Cargo.toml -p fret-datetime -p fret-dockspace -p fret-game -p fret-graph -p fret-table -p fret-timeline -p fret-grid -p fret-derive -p fret-bindgen -p fret-cli -p fret-fluent -p fret-lsp -p fret-tooling -p fret-ui-assets
 
       - name: Run harness CPU goldens and stateful properties
         env:
@@ -183,7 +184,7 @@ jobs:
           cargo package --workspace --locked --no-verify --target-dir target/ci-package \
             --config 'patch.crates-io.fret-dockspace.path="kits/fret-dockspace"'
           # The core crates are unpublished until the release. Resolve the normalized kit manifest locally.
-          cargo package --manifest-path kits/Cargo.toml -p fret-dockspace -p fret-ui-assets -p fret-bindgen -p fret-cli -p fret-lsp -p fret-table -p fret-grid -p fret-test -p fret-tooling \
+          cargo package --manifest-path kits/Cargo.toml -p fret-datetime -p fret-dockspace -p fret-game -p fret-graph -p fret-timeline -p fret-ui-assets -p fret-bindgen -p fret-cli -p fret-lsp -p fret-table -p fret-grid -p fret-test -p fret-tooling \
             --locked --no-verify --target-dir target/ci-package-kits \
             --config 'patch.crates-io.fret-base.path="crates/fret-base"' \
             --config 'patch.crates-io.fret-a11y.path="crates/fret-a11y"' \
