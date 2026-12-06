@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+use fret_core::{EditSession, TransactionId};
+
 pub mod curve;
 mod geometry;
 pub mod gradient;
@@ -33,28 +35,85 @@ pub use routing::{
 pub use selection::{SelectionLasso, SelectionMatch, SelectionRect};
 pub use stroke::{StrokeBatch, StrokeDash, StrokeMesh, StrokeOptions, StrokePaint, StrokeVertex};
 
-/// One committed edit. The caller decides where to store and replay it.
+/// One edit's Begin baseline and proposed result. The caller owns acceptance and history.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EditTransaction<Snapshot> {
     pub before: Snapshot,
     pub after: Snapshot,
 }
 
-fn begin_edit<Snapshot: Clone>(before: &mut Option<Snapshot>, current: &Snapshot) -> bool {
-    if before.is_some() {
-        return false;
-    }
-    *before = Some(current.clone());
-    true
+#[derive(Debug)]
+struct SnapshotEdit<Snapshot> {
+    current: Snapshot,
+    // Live edits mutate the displayed draft in place. The session owns the Begin snapshot.
+    session: EditSession<Snapshot, ()>,
 }
 
-fn commit_edit<Snapshot: Clone + PartialEq>(
-    before: &mut Option<Snapshot>,
-    current: &Snapshot,
-) -> Option<EditTransaction<Snapshot>> {
-    let before = before.take()?;
-    (before != *current).then(|| EditTransaction {
-        before,
-        after: current.clone(),
-    })
+impl<Snapshot: Clone + PartialEq> SnapshotEdit<Snapshot> {
+    fn new(current: Snapshot) -> Self {
+        Self {
+            current,
+            session: EditSession::default(),
+        }
+    }
+
+    fn current_mut(&mut self) -> &mut Snapshot {
+        if let Some(tx) = self.session.active_tx() {
+            self.session.update_live(tx, ());
+        }
+        &mut self.current
+    }
+
+    fn begin(&mut self) -> bool {
+        !self.session.is_active()
+            && self
+                .session
+                .begin(TransactionId::allocate(), self.current.clone(), ())
+    }
+
+    fn baseline(&self) -> Option<&Snapshot> {
+        self.session.baseline()
+    }
+
+    fn pending_transaction(&self) -> Option<EditTransaction<Snapshot>> {
+        let before = self.baseline()?;
+        (before != &self.current).then(|| EditTransaction {
+            before: before.clone(),
+            after: self.current.clone(),
+        })
+    }
+
+    fn finish(&mut self) -> Option<Snapshot> {
+        let (baseline, ()) = self.session.commit(self.session.active_tx()?)?;
+        Some(baseline)
+    }
+
+    fn commit(&mut self) -> Option<EditTransaction<Snapshot>> {
+        let before = self.finish()?;
+        (before != self.current).then(|| EditTransaction {
+            before,
+            after: self.current.clone(),
+        })
+    }
+
+    fn cancel(&mut self) -> Option<Snapshot> {
+        self.session.cancel(self.session.active_tx()?)
+    }
+
+    fn rollback(&mut self) -> bool {
+        let Some(baseline) = self.cancel() else {
+            return false;
+        };
+        self.current = baseline;
+        true
+    }
+
+    fn restore(&mut self, snapshot: &Snapshot) {
+        let _ = self.cancel();
+        self.current.clone_from(snapshot);
+    }
+
+    fn can_replay(&self, edit: &EditTransaction<Snapshot>) -> bool {
+        !self.session.is_active() && (self.current == edit.after || self.current == edit.before)
+    }
 }

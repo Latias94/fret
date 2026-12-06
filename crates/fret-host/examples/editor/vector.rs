@@ -5,7 +5,7 @@ use fret_canvas::{
 };
 use fret_core::{
     DirtyFlags, InputEvent, KeyCode, NavDirection, NodeId, NodeStyle, PointerButton, PointerId,
-    UiTree,
+    TransactionSink, UiTree,
     behaviors::Interaction,
     input::{KeyStroke, PointerCapture},
     paint::{PaintOverlay, PaintOverlayContext},
@@ -263,7 +263,9 @@ impl CanvasEditors {
                 (distance <= HIT_RADIUS).then_some((target, data, distance))
             })
             .min_by(|a, b| a.2.total_cmp(&b.2));
-        self.curve.begin_gesture();
+        if !self.curve.begin_gesture() {
+            return None;
+        }
         let target = if let Some((target, data, _)) = hit {
             Some((
                 target,
@@ -275,7 +277,7 @@ impl CanvasEditors {
                 .map(|id| (CurvePoint::Key(id), [0.0; 2]))
         };
         let Some((target, offset)) = target else {
-            self.curve.cancel_gesture();
+            self.curve.rollback_gesture();
             return None;
         };
         self.curve_selection = Some(target);
@@ -298,14 +300,16 @@ impl CanvasEditors {
                 distance(a.offset).total_cmp(&distance(b.offset))
             })
             .copied();
-        self.gradient.begin_gesture();
+        if !self.gradient.begin_gesture() {
+            return None;
+        }
         let target = if let Some(stop) = hit {
             Some((stop.id, stop.offset - offset))
         } else {
             self.gradient.add_stop(offset).map(|id| (id, 0.0))
         };
         let Some((target, offset)) = target else {
-            self.gradient.cancel_gesture();
+            self.gradient.rollback_gesture();
             return None;
         };
         self.stop_selection = Some(target);
@@ -431,16 +435,8 @@ impl CanvasEditors {
             return;
         };
         match (capture.drag, commit) {
-            (Drag::Curve(..), true) => self.curve_history.record(self.curve.commit_gesture()),
-            (Drag::Gradient(..), true) => {
-                self.gradient_history.record(self.gradient.commit_gesture())
-            }
-            (Drag::Curve(..), false) => {
-                self.curve.cancel_gesture();
-            }
-            (Drag::Gradient(..), false) => {
-                self.gradient.cancel_gesture();
-            }
+            (Drag::Curve(..), _) => self.settle_curve_edit(commit),
+            (Drag::Gradient(..), _) => self.settle_gradient_edit(commit),
             (Drag::Pan, true) => {
                 self.view.panner.end_pan(capture.id, capture.button);
             }
@@ -449,6 +445,32 @@ impl CanvasEditors {
             }
         }
         self.reconcile_selection();
+    }
+
+    fn settle_curve_edit(&mut self, commit: bool) {
+        if commit
+            && self
+                .curve
+                .pending_transaction()
+                .is_none_or(|edit| self.curve_history.apply(edit).is_ok())
+        {
+            self.curve.finalize_gesture();
+        } else {
+            self.curve.rollback_gesture();
+        }
+    }
+
+    fn settle_gradient_edit(&mut self, commit: bool) {
+        if commit
+            && self
+                .gradient
+                .pending_transaction()
+                .is_none_or(|edit| self.gradient_history.apply(edit).is_ok())
+        {
+            self.gradient.finalize_gesture();
+        } else {
+            self.gradient.rollback_gesture();
+        }
     }
 
     fn reconcile_selection(&mut self) {
@@ -519,7 +541,9 @@ impl CanvasEditors {
         {
             return false;
         }
-        self.curve.begin_gesture();
+        if !self.curve.begin_gesture() {
+            return false;
+        }
         if let Some(delta) = delta {
             let selected = curve_points(&self.curve, self.curve_selection)
                 .find(|(target, _)| Some(*target) == self.curve_selection);
@@ -561,7 +585,7 @@ impl CanvasEditors {
                 self.curve.set_tangent_mode(id, mode);
             }
         }
-        self.curve_history.record(self.curve.commit_gesture());
+        self.settle_curve_edit(true);
         true
     }
 
@@ -582,7 +606,9 @@ impl CanvasEditors {
         {
             return false;
         }
-        self.gradient.begin_gesture();
+        if !self.gradient.begin_gesture() {
+            return false;
+        }
         if let Some(delta) = delta {
             if let Some(stop) = self
                 .gradient
@@ -613,7 +639,7 @@ impl CanvasEditors {
             };
             self.gradient.set_interpolation(mode);
         }
-        self.gradient_history.record(self.gradient.commit_gesture());
+        self.settle_gradient_edit(true);
         true
     }
 }
@@ -893,18 +919,31 @@ impl<T> Default for History<T> {
     }
 }
 
-impl<T> History<T> {
-    fn record(&mut self, edit: Option<EditTransaction<T>>) {
-        if let Some(edit) = edit {
-            self.edits.truncate(self.cursor);
-            if self.edits.len() == MAX_EDITS {
-                self.edits.remove(0);
-            }
-            self.edits.push(edit);
-            self.cursor = self.edits.len();
-        }
-    }
+impl<T: PartialEq> TransactionSink<EditTransaction<T>> for History<T> {
+    type Receipt = ();
+    type Rejection = ();
 
+    fn apply(&mut self, edit: EditTransaction<T>) -> Result<(), ()> {
+        let current = if self.cursor == 0 {
+            self.edits.first().map(|first| &first.before)
+        } else {
+            Some(&self.edits[self.cursor - 1].after)
+        };
+        if current.is_some_and(|current| current != &edit.before) {
+            return Err(());
+        }
+
+        self.edits.truncate(self.cursor);
+        if self.edits.len() == MAX_EDITS {
+            self.edits.remove(0);
+        }
+        self.edits.push(edit);
+        self.cursor = self.edits.len();
+        Ok(())
+    }
+}
+
+impl<T> History<T> {
     fn step(&mut self, redo: bool) -> Option<&T> {
         if redo {
             let edit = self.edits.get(self.cursor)?;
@@ -1222,6 +1261,43 @@ mod tests {
         scene.key(KeyCode::Character("z".into()), undo);
         assert_eq!(scene.canvas.gradient.stops()[1], original);
         assert_eq!(scene.canvas.gradient.stops()[2], added);
+    }
+
+    #[test]
+    fn rejected_gradient_drag_restores_begin_and_preserves_redo() {
+        let mut scene = Scene::new();
+        let ramp = scene.canvas.gradient_ramp;
+        let bounds = scene.tree.bounds(ramp).unwrap();
+        let track = gradient_track(bounds).translated([bounds.x, bounds.y]);
+        let point = |offset| [stop_x(track, offset), track.y + track.height + 8.0];
+        let down = PointerPhase::Down(PointerButton::Primary);
+        let up = PointerPhase::Up(PointerButton::Primary);
+        let start = point(scene.canvas.gradient.stops()[1].offset);
+        let end = point(0.8);
+
+        assert_eq!(scene.pointer(down, start), Some(ramp));
+        assert_eq!(scene.pointer(up, end), Some(ramp));
+        let accepted = scene.canvas.gradient.snapshot();
+        let undo = scene.tree.shortcut_platform().primary_modifiers();
+        assert_eq!(scene.key(KeyCode::Character("z".into()), undo), Some(ramp));
+
+        scene
+            .canvas
+            .gradient
+            .set_interpolation(GradientInterpolation::Step);
+        let begin = scene.canvas.gradient.snapshot();
+        assert_eq!(scene.pointer(down, start), Some(ramp));
+        assert_eq!(
+            scene.pointer(PointerPhase::Move([end[0] - start[0], 0.0]), end),
+            Some(ramp)
+        );
+        assert_ne!(scene.canvas.gradient.snapshot(), begin);
+        assert_eq!(scene.pointer(up, end), Some(ramp));
+        assert_eq!(scene.canvas.gradient.snapshot(), begin);
+        assert_eq!(scene.canvas.gradient_history.cursor, 0);
+        assert_eq!(scene.canvas.gradient_history.edits.len(), 1);
+        assert_eq!(scene.canvas.gradient_history.edits[0].after, accepted);
+        assert!(scene.tree.pointer_capture(PointerId::Mouse).is_none());
     }
 
     #[test]

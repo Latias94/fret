@@ -2,7 +2,7 @@
 
 use fret_render::{Color, linear_srgb_to_oklab, oklab_to_linear_srgb};
 
-use super::{EditTransaction, begin_edit, commit_edit};
+use super::{EditTransaction, SnapshotEdit};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GradientStopId(u64);
@@ -32,15 +32,14 @@ pub type GradientTransaction = EditTransaction<GradientSnapshot>;
 
 #[derive(Debug)]
 pub struct GradientRamp {
-    current: GradientSnapshot,
-    before: Option<GradientSnapshot>,
+    edit: SnapshotEdit<GradientSnapshot>,
     next_id: u64,
 }
 
 impl GradientRamp {
     pub fn new(start: Color, end: Color) -> Option<Self> {
         Some(Self {
-            current: GradientSnapshot {
+            edit: SnapshotEdit::new(GradientSnapshot {
                 stops: vec![
                     GradientStop {
                         id: GradientStopId(0),
@@ -54,23 +53,22 @@ impl GradientRamp {
                     },
                 ],
                 interpolation: GradientInterpolation::default(),
-            },
-            before: None,
+            }),
             next_id: 2,
         })
     }
 
     /// Sorted by offset, then by ID at coincident stops.
     pub fn stops(&self) -> &[GradientStop] {
-        &self.current.stops
+        &self.edit.current.stops
     }
 
     pub fn interpolation(&self) -> GradientInterpolation {
-        self.current.interpolation
+        self.edit.current.interpolation
     }
 
     pub fn set_interpolation(&mut self, interpolation: GradientInterpolation) {
-        self.current.interpolation = interpolation;
+        self.edit.current_mut().interpolation = interpolation;
     }
 
     pub fn add_stop(&mut self, offset: f32) -> Option<GradientStopId> {
@@ -82,7 +80,8 @@ impl GradientRamp {
         let id = GradientStopId(self.next_id);
         self.next_id = self.next_id.checked_add(1)?;
         let index = self.stops().partition_point(|stop| stop.offset <= offset);
-        self.current
+        self.edit
+            .current_mut()
             .stops
             .insert(index, GradientStop { id, offset, color });
         Some(id)
@@ -95,7 +94,7 @@ impl GradientRamp {
         let Some(index) = self.index(id) else {
             return false;
         };
-        self.current.stops.remove(index);
+        self.edit.current_mut().stops.remove(index);
         true
     }
 
@@ -103,12 +102,12 @@ impl GradientRamp {
         let Some(index) = self.index(id).filter(|_| offset.is_finite()) else {
             return false;
         };
-        let mut stop = self.current.stops.remove(index);
+        let stops = &mut self.edit.current_mut().stops;
+        let mut stop = stops.remove(index);
         stop.offset = offset.clamp(0.0, 1.0);
-        let insertion = self
-            .stops()
-            .partition_point(|other| (other.offset, other.id) < (stop.offset, stop.id));
-        self.current.stops.insert(insertion, stop);
+        let insertion =
+            stops.partition_point(|other| (other.offset, other.id) < (stop.offset, stop.id));
+        stops.insert(insertion, stop);
         true
     }
 
@@ -131,7 +130,7 @@ impl GradientRamp {
         let Some((index, color)) = self.index(id).zip(valid_color(color)) else {
             return false;
         };
-        self.current.stops[index].color = color;
+        self.edit.current_mut().stops[index].color = color;
         true
     }
 
@@ -158,7 +157,7 @@ impl GradientRamp {
     }
 
     pub fn snapshot(&self) -> GradientSnapshot {
-        self.current.clone()
+        self.edit.current.clone()
     }
 
     /// Replays a snapshot from this editor and retires any in-flight gesture.
@@ -167,24 +166,51 @@ impl GradientRamp {
             .stops
             .iter()
             .fold(self.next_id, |next, stop| next.max(stop.id.0 + 1));
-        self.current.clone_from(snapshot);
-        self.before = None;
+        self.edit.restore(snapshot);
     }
 
     pub fn begin_gesture(&mut self) -> bool {
-        begin_edit(&mut self.before, &self.current)
+        self.edit.begin()
     }
 
+    /// The immutable Begin snapshot of the active gesture.
+    pub fn session_baseline(&self) -> Option<&GradientSnapshot> {
+        self.edit.baseline()
+    }
+
+    /// Clones a changed proposal while keeping the baseline and draft available.
+    pub fn pending_transaction(&self) -> Option<GradientTransaction> {
+        self.edit.pending_transaction()
+    }
+
+    /// Retires the active gesture after the caller accepts its current draft.
+    /// Returns `true` if a gesture ended, including an unchanged gesture.
+    pub fn finalize_gesture(&mut self) -> bool {
+        self.edit.finish().is_some()
+    }
+
+    /// Commits locally and transfers one changed transaction to the caller.
     pub fn commit_gesture(&mut self) -> Option<GradientTransaction> {
-        commit_edit(&mut self.before, &self.current)
+        self.edit.commit()
+    }
+
+    /// Restores the Begin snapshot and retires the gesture after rejection.
+    pub fn rollback_gesture(&mut self) -> bool {
+        self.edit.rollback()
     }
 
     /// Use on Escape or pointer-capture loss.
     pub fn cancel_gesture(&mut self) -> bool {
-        let Some(before) = self.before.take() else {
+        self.rollback_gesture()
+    }
+
+    /// Applies the result to a matching baseline. An already-applied result also succeeds.
+    /// Returns `false` on an active gesture or a snapshot conflict.
+    pub fn replay_transaction(&mut self, edit: &GradientTransaction) -> bool {
+        if !self.edit.can_replay(edit) {
             return false;
-        };
-        self.current = before;
+        }
+        self.restore(&edit.after);
         true
     }
 

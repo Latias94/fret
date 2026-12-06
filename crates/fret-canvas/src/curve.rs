@@ -2,7 +2,7 @@
 
 use std::ops::RangeInclusive;
 
-use super::{EditTransaction, begin_edit, commit_edit};
+use super::{EditTransaction, SnapshotEdit};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CurveKeyId(u64);
@@ -42,8 +42,7 @@ pub type CurveTransaction = EditTransaction<CurveSnapshot>;
 
 #[derive(Debug)]
 pub struct BezierCurve {
-    current: CurveSnapshot,
-    before: Option<CurveSnapshot>,
+    edit: SnapshotEdit<CurveSnapshot>,
     next_id: u64,
 }
 
@@ -53,18 +52,17 @@ impl BezierCurve {
             .into_iter()
             .all(|range| range.start().is_finite() && range.end().is_finite() && !range.is_empty());
         valid.then_some(Self {
-            current: CurveSnapshot {
+            edit: SnapshotEdit::new(CurveSnapshot {
                 domain,
                 values,
                 keys: Vec::new(),
-            },
-            before: None,
+            }),
             next_id: 0,
         })
     }
 
     pub fn keys(&self) -> &[CurveKey] {
-        &self.current.keys
+        &self.edit.current.keys
     }
 
     pub fn add_key(&mut self, position: [f32; 2]) -> Option<CurveKeyId> {
@@ -81,7 +79,7 @@ impl BezierCurve {
         }
         let id = CurveKeyId(self.next_id);
         self.next_id = self.next_id.checked_add(1)?;
-        self.current.keys.insert(
+        self.edit.current_mut().keys.insert(
             index,
             CurveKey {
                 id,
@@ -98,7 +96,7 @@ impl BezierCurve {
         let Some(index) = self.index(id) else {
             return false;
         };
-        self.current.keys.remove(index);
+        self.edit.current_mut().keys.remove(index);
         true
     }
 
@@ -109,17 +107,17 @@ impl BezierCurve {
         };
         let min = index
             .checked_sub(1)
-            .map_or(*self.current.domain.start(), |previous| {
+            .map_or(*self.edit.current.domain.start(), |previous| {
                 self.keys()[previous].position[0].next_up()
             });
         let max = self
             .keys()
             .get(index + 1)
-            .map_or(*self.current.domain.end(), |next| {
+            .map_or(*self.edit.current.domain.end(), |next| {
                 next.position[0].next_down()
             });
         position[0] = position[0].clamp(min, max);
-        self.current.keys[index].position = position;
+        self.edit.current_mut().keys[index].position = position;
         true
     }
 
@@ -131,24 +129,21 @@ impl BezierCurve {
         let Some(index) = self.index(id) else {
             return false;
         };
-        let current = self.keys()[index];
-        if current.mode == mode {
+        let mut key = self.keys()[index];
+        if key.mode == mode {
             return true;
         }
         if matches!(mode, TangentMode::Linked | TangentMode::Broken) {
-            if matches!(current.mode, TangentMode::Auto | TangentMode::Linear) {
-                let incoming = index
+            if matches!(key.mode, TangentMode::Auto | TangentMode::Linear) {
+                key.in_tangent = index
                     .checked_sub(1)
                     .map_or([0.0; 2], |previous| self.handle(index, previous));
-                let outgoing = self
+                key.out_tangent = self
                     .keys()
                     .get(index + 1)
                     .map_or([0.0; 2], |_| self.handle(index, index + 1));
-                self.current.keys[index].in_tangent = incoming;
-                self.current.keys[index].out_tangent = outgoing;
             }
             if mode == TangentMode::Linked {
-                let key = &mut self.current.keys[index];
                 if key.out_tangent == [0.0; 2] {
                     key.out_tangent = mirrored(key.in_tangent, key.out_tangent);
                 } else {
@@ -156,7 +151,8 @@ impl BezierCurve {
                 }
             }
         }
-        self.current.keys[index].mode = mode;
+        key.mode = mode;
+        self.edit.current_mut().keys[index] = key;
         true
     }
 
@@ -171,12 +167,15 @@ impl BezierCurve {
         let Some(index) = self.index(id) else {
             return false;
         };
-        let key = &mut self.current.keys[index];
         if !offset.into_iter().all(f64::is_finite)
-            || !matches!(key.mode, TangentMode::Linked | TangentMode::Broken)
+            || !matches!(
+                self.keys()[index].mode,
+                TangentMode::Linked | TangentMode::Broken
+            )
         {
             return false;
         }
+        let key = &mut self.edit.current_mut().keys[index];
         let limit = 2.0 * f64::from(f32::MAX);
         offset = offset.map(|coord| coord.clamp(-limit, limit));
         let (handle, opposite) = match side {
@@ -231,7 +230,7 @@ impl BezierCurve {
     }
 
     pub fn snapshot(&self) -> CurveSnapshot {
-        self.current.clone()
+        self.edit.current.clone()
     }
 
     /// Replays a snapshot from this editor and retires any in-flight gesture.
@@ -240,24 +239,51 @@ impl BezierCurve {
             .keys
             .iter()
             .fold(self.next_id, |next, key| next.max(key.id.0 + 1));
-        self.current.clone_from(snapshot);
-        self.before = None;
+        self.edit.restore(snapshot);
     }
 
     pub fn begin_gesture(&mut self) -> bool {
-        begin_edit(&mut self.before, &self.current)
+        self.edit.begin()
     }
 
+    /// The immutable Begin snapshot of the active gesture.
+    pub fn session_baseline(&self) -> Option<&CurveSnapshot> {
+        self.edit.baseline()
+    }
+
+    /// Clones a changed proposal while keeping the baseline and draft available.
+    pub fn pending_transaction(&self) -> Option<CurveTransaction> {
+        self.edit.pending_transaction()
+    }
+
+    /// Retires the active gesture after the caller accepts its current draft.
+    /// Returns `true` if a gesture ended, including an unchanged gesture.
+    pub fn finalize_gesture(&mut self) -> bool {
+        self.edit.finish().is_some()
+    }
+
+    /// Commits locally and transfers one changed transaction to the caller.
     pub fn commit_gesture(&mut self) -> Option<CurveTransaction> {
-        commit_edit(&mut self.before, &self.current)
+        self.edit.commit()
+    }
+
+    /// Restores the Begin snapshot and retires the gesture after rejection.
+    pub fn rollback_gesture(&mut self) -> bool {
+        self.edit.rollback()
     }
 
     /// Use on Escape or pointer-capture loss.
     pub fn cancel_gesture(&mut self) -> bool {
-        let Some(before) = self.before.take() else {
+        self.rollback_gesture()
+    }
+
+    /// Applies the result to a matching baseline. An already-applied result also succeeds.
+    /// Returns `false` on an active gesture or a snapshot conflict.
+    pub fn replay_transaction(&mut self, edit: &CurveTransaction) -> bool {
+        if !self.edit.can_replay(edit) {
             return false;
-        };
-        self.current = before;
+        }
+        self.restore(&edit.after);
         true
     }
 
@@ -268,14 +294,20 @@ impl BezierCurve {
     fn clamp_position(&self, [x, y]: [f32; 2]) -> Option<[f32; 2]> {
         (x.is_finite() && y.is_finite()).then(|| {
             [
-                x.clamp(*self.current.domain.start(), *self.current.domain.end()),
+                x.clamp(
+                    *self.edit.current.domain.start(),
+                    *self.edit.current.domain.end(),
+                ),
                 self.clamp_value(y),
             ]
         })
     }
 
     fn clamp_value(&self, value: f32) -> f32 {
-        value.clamp(*self.current.values.start(), *self.current.values.end())
+        value.clamp(
+            *self.edit.current.values.start(),
+            *self.edit.current.values.end(),
+        )
     }
 
     fn segment_at(&self, left: usize) -> [[f64; 2]; 4] {
