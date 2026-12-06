@@ -1028,6 +1028,99 @@ template Main {
 }
 
 #[test]
+fn disabling_a_wrapped_editor_rebinds_the_field_to_the_second_editor() {
+    let source = r#"
+@fret(1)
+extern title: String = "title"
+state first_disabled: Bool = false
+action save() = "save"
+template Main {
+    form {
+        flex-direction: "column"
+        on submit => emit save()
+        field &field { key: "field"; required: true
+            value <=> title using enter
+            box @part(input) {
+                text_input &first { key: "first"; width: 100px; height: 28px
+                    disabled: first_disabled
+                }
+            }
+            box @part(input) {
+                text_input &second { key: "second"; width: 100px; height: 28px }
+            }
+        }
+        button &save @part(trigger) { key: "save"; width: 100px; height: 28px }
+    }
+}
+"#;
+    let mut store = DataStore::new();
+    let title = store.path("title");
+    assert!(store.set(title, "Initial".into()));
+    let mut ui = Ui::with_store(source, store);
+    let first = ui.node("first");
+    let second = ui.node("second");
+    assert_eq!(ui.tree.text_edit(first).unwrap().draft(), "Initial");
+    assert_eq!(ui.tree.text_edit(second).unwrap().draft(), "");
+    let field = ui.base.control(ui.node("field")).unwrap();
+    let validation = ui.base.begin_field_validation(&mut ui.tree, field).unwrap();
+
+    ui.set("first_disabled", true.into());
+    assert!(ui.tree.pseudo_state(first).contains(PseudoState::DISABLED));
+    let rebound_text = ui.tree.text_edit(second).unwrap().draft().to_owned();
+    let rebound_target = ui.tree.semantic_node(ui.node("field")).unwrap().controls;
+    let validation_is_stale = !ui
+        .base
+        .resolve_field_validation(&mut ui.tree, validation, Ok(()));
+    ui.replace_text("second", "Updated");
+    ui.key(KeyCode::Enter, false);
+    let actions = ui.store.drain_actions(&mut ui.tree);
+    let [
+        UiAction::SetPath {
+            phase: EditPhase::Begin,
+            tx,
+            ..
+        },
+        UiAction::SetPath {
+            path,
+            source,
+            phase: EditPhase::Commit,
+            tx: commit_tx,
+            mode: EditMode::Absolute(value),
+            ..
+        },
+    ] = actions.as_slice()
+    else {
+        panic!("expected a host write from the second editor, got {actions:?}");
+    };
+    assert_eq!((*path, *source, *commit_tx), (title, ui.node("field"), *tx));
+    assert_eq!(value.as_str(), Some("Updated"));
+    assert!(ui.store.set(*path, value.clone()));
+    assert_eq!(
+        ui.store.get(title).and_then(UiValue::as_str),
+        Some("Updated")
+    );
+    assert_eq!(rebound_text, "Initial");
+    assert_eq!(rebound_target, [second]);
+    assert!(validation_is_stale);
+    let edit = ui.base.edit_key_for_action(&actions[1]).unwrap();
+    let revision = ui.store.revision(title).unwrap();
+    assert!(ui.base.acknowledge_write(
+        &mut ui.tree,
+        &mut ui.store,
+        edit,
+        WriteOutcome::Accepted {
+            canonical: value.clone(),
+            revision
+        },
+    ));
+    ui.base
+        .flush(&mut ui.tree, &mut ui.store, &mut ui.mount)
+        .unwrap();
+    assert_eq!(ui.state("field").accepted_value().as_str(), Some("Updated"));
+    assert!(ui.submit());
+}
+
+#[test]
 fn required_field_searches_every_input_wrapper_before_submitting() {
     let source = r#"
 @fret(1)
@@ -1059,6 +1152,140 @@ template Main {
             Some("valueMissing")
         );
     }
+}
+
+#[test]
+fn deeply_nested_fields_find_the_first_disabled_and_enabled_targets() {
+    use std::{sync::mpsc, thread, time::Duration};
+
+    let (finished, result) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        let depth = 28;
+        let nested = format!(
+            "{}{}{}",
+            "box @part(input) { field {\n".repeat(depth),
+            r#"
+                text_input @part(input) { key: "disabled-leaf"; disabled: true }
+                text_input @part(input) { key: "later-disabled"; disabled: true }
+            "#,
+            "} }\n".repeat(depth),
+        );
+        let source = r#"
+@fret(1)
+state later_disabled: Bool = true
+action save() = "save"
+template Main {
+    form {
+        on submit => emit save()
+        field { key: "field"; required: true
+            NESTED_FIELDS
+            box @part(input) {
+                text_input { key: "enabled"; disabled: later_disabled }
+                text_input { key: "later-enabled"; disabled: later_disabled }
+            }
+        }
+        button @part(trigger) { key: "save" }
+    }
+}
+"#;
+        let mut ui = Ui::new(&source.replace("NESTED_FIELDS", &nested));
+        let field = ui.node("field");
+        assert_eq!(
+            ui.tree.semantic_node(field).unwrap().controls,
+            [ui.node("disabled-leaf")]
+        );
+        assert!(ui.submit());
+
+        ui.set("later_disabled", false.into());
+        assert_eq!(
+            ui.tree.semantic_node(field).unwrap().controls,
+            [ui.node("enabled")]
+        );
+        assert!(!ui.submit());
+        assert_eq!(ui.tree.focused(), Some(ui.node("enabled")));
+        assert_eq!(
+            ui.tree.state_attr(field, "data-error-code"),
+            Some("valueMissing")
+        );
+        finished.send(()).unwrap();
+    });
+    // Bound the exponential failure without tying the test to a microbenchmark.
+    let result = result.recv_timeout(Duration::from_secs(5));
+    if result == Err(mpsc::RecvTimeoutError::Timeout) {
+        panic!("nested Field target resolution did not finish within 5 seconds");
+    }
+    worker.join().unwrap();
+    result.unwrap();
+}
+
+#[test]
+fn required_portaled_field_blocks_submit_under_a_disabled_structural_parent() {
+    use fret_core::behaviors::{Layer, LayerKind, PortalClip, PortalModal};
+
+    let mut ui = Ui::new(
+        r#"
+@fret(1)
+action save() = "save"
+template Main {
+    form {
+        flex-direction: "column"
+        on submit => emit save()
+        box { key: "panel"; width: 120px; height: 40px }
+        box { key: "disabled-parent"; disabled: true
+            box { key: "popup"
+                field { key: "field"; required: true
+                    text_input @part(input) { key: "editor"; width: 100px; height: 28px }
+                }
+            }
+        }
+        button @part(trigger) { key: "save"; width: 100px; height: 28px }
+    }
+}
+"#,
+    );
+    let surface = ui.mount.root();
+    let popup = ui.node("popup");
+    let disabled_parent = ui.node("disabled-parent");
+    let editor = ui.node("editor");
+    assert!(ui.tree.pseudo_state(editor).contains(PseudoState::DISABLED));
+    let host = ui
+        .tree
+        .capture_portal_host(
+            surface,
+            ui.node("panel"),
+            PortalClip::Surface,
+            PortalModal::Local,
+        )
+        .unwrap();
+    ui.tree
+        .open_portal(
+            host,
+            Layer::new(popup, LayerKind::Persistent),
+            None,
+            None,
+            SeatId::PRIMARY,
+        )
+        .unwrap();
+    ui.layout();
+
+    assert_eq!(ui.tree.parent(popup), Some(disabled_parent));
+    assert!(
+        ui.tree
+            .pseudo_state(disabled_parent)
+            .contains(PseudoState::DISABLED)
+    );
+    assert!(!ui.tree.pseudo_state(editor).contains(PseudoState::DISABLED));
+    assert!(
+        !ui.submit(),
+        "an empty portaled required Field must block submit"
+    );
+    assert_eq!(ui.tree.focused(), Some(editor));
+    assert_eq!(
+        ui.tree.state_attr(ui.node("field"), "data-error-code"),
+        Some("valueMissing")
+    );
+    ui.replace_text("editor", "Ready");
+    assert!(ui.submit());
 }
 
 #[test]

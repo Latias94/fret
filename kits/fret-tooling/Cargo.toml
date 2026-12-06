@@ -16,7 +16,7 @@ fret-data.workspace = true
 fret-devtools.workspace = true
 fret-grid.workspace = true
 fret-inspector.workspace = true
-fret-render.workspace = true
+fret-render = { workspace = true, features = ["raster"] }
 fret-syntax.workspace = true
 fret-table.workspace = true
 serde.workspace = true

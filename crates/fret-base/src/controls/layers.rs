@@ -38,6 +38,7 @@ use crate::{
 
 const SAFE_ACTION: PartId = PartId("safe-action");
 const CLOSE: PartId = PartId("close");
+const AUTHORED_CLOSE: PartId = PartId("authored-close");
 const OPEN: ControlPortSpec = ControlPortSpec {
     phase: fret_data::schema::PortPhase::Presence,
     name: "open",
@@ -103,6 +104,13 @@ const ALERT_PARTS: [ControlPartSpec; 4] = [
         ..ControlPartSpec::new(SAFE_ACTION.0, Count::ZeroOrOne)
     },
 ];
+const DIALOG_PARTS: [ControlPartSpec; 5] = [
+    ALERT_PARTS[0],
+    ALERT_PARTS[1],
+    ALERT_PARTS[2],
+    ALERT_PARTS[3],
+    ControlPartSpec::new(AUTHORED_CLOSE.0, Count::ZeroOrMore),
+];
 const DRAWER_PARTS: [ControlPartSpec; 4] = [
     MODAL_PARTS[0],
     MODAL_PARTS[1],
@@ -153,14 +161,15 @@ const DIALOG_PROJECTIONS: &[crate::ProjectionSpec] = &[ROOT, BUTTON, DISMISS, DI
 pub(crate) const DIALOG: ControlSpec = overlay_spec(
     "dialog",
     ControlKind::Dialog,
-    &ALERT_PARTS,
-    &schema_parts(ALERT_PARTS),
+    &DIALOG_PARTS,
+    &schema_parts(DIALOG_PARTS),
     &[
         ROOT,
         BUTTON,
         DISMISS,
         DIALOG_CONTENT,
         project(Some(SAFE_ACTION), Role::Button, P::empty(), ATTRS),
+        project(Some(AUTHORED_CLOSE), Role::Button, P::empty(), ATTRS),
     ],
 );
 pub(crate) const ALERT_DIALOG: ControlSpec = overlay_spec(
@@ -787,6 +796,10 @@ impl Layers {
                 next.semantics.controls.extend(self.content);
                 next.semantics.actions =
                     activatable(!self.trigger_wrapper && (writable || self.delegate_open));
+            } else if part == AUTHORED_CLOSE {
+                let actionable = tree.has_node_event(binding.node, &EventKind::Click);
+                next.semantics.actions = activatable(presented && actionable);
+                next.pseudo.set(P::DISABLED, !actionable);
             } else if matches!(part, CLOSE | SAFE_ACTION) {
                 let delegated = tree.has_node_event(binding.node, &EventKind::Click)
                     || self
@@ -1000,7 +1013,9 @@ impl BaseRuntime {
                         node.edit_style(|style| style.focus_mode = FocusMode::All)
                     });
                 }
-                CLOSE => activation(tree, binding.node, FocusMode::All, ControlKeys::empty()),
+                CLOSE | AUTHORED_CLOSE => {
+                    activation(tree, binding.node, FocusMode::All, ControlKeys::empty());
+                }
                 _ => {}
             }
         }
@@ -1010,7 +1025,7 @@ impl BaseRuntime {
                 && (layers.dismiss_escape
                     || layers.dismisses_on_backdrop(layers.alert(tree, content)))
             || control.parts.iter().any(|binding| {
-                matches!(binding.owner.part, CLOSE | SAFE_ACTION)
+                matches!(binding.owner.part, CLOSE | AUTHORED_CLOSE | SAFE_ACTION)
                     && interactive_modal_close(tree, binding.node, content)
             });
         if requested

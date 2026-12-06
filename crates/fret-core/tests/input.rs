@@ -256,6 +256,59 @@ fn touch_cooldown_filters_only_explicitly_emulated_samples() {
 }
 
 #[test]
+fn suppressed_mouse_input_clears_the_previous_keymap_claim() {
+    use fret_core::InputOrigin;
+    use fret_render::SurfaceMapping;
+
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let bounds = Rect::new(0.0, 0.0, 80.0, 80.0);
+    tree.node_mut(root).unwrap().set_bounds(bounds).unwrap();
+    tree.keymap_mut().bind(KeyBinding {
+        args: None,
+        chord: KeyChord::single(character("k")),
+        context: None,
+        action: ActionId(1),
+        layer: 0,
+        allow_in_text_input: false,
+        repeat: false,
+        route: Default::default(),
+    });
+    let touch = PointerId::Touch(1);
+    for event in [down(touch, 10.0, 10.0), up(touch, 10.0, 10.0)] {
+        let _ = tree.dispatch(root, event, Default::default());
+    }
+    let mapping = SurfaceMapping::new([80.0, 80.0], bounds, 1.0, 1.0, [0.0; 4]);
+    for entry in ["dispatch", "surface", "mapped", "letterbox"] {
+        let _ = tree.dispatch(
+            root,
+            InputEvent::KeyDown {
+                stroke: character("k"),
+                repeat: false,
+            },
+            Default::default(),
+        );
+        assert!(tree.input_keymap_claimed());
+        let sample = down(PointerId::Mouse, 10.0, 10.0).with_origin(InputOrigin::TouchEmulated);
+        let response = match entry {
+            "dispatch" => tree.dispatch(root, sample, Default::default()),
+            "surface" => tree.dispatch_surface_pointer(root, sample, Default::default()),
+            "mapped" => {
+                tree.dispatch_mapped_surface_pointer(root, mapping, sample, Default::default())
+            }
+            _ => tree.dispatch_mapped_surface_pointer(
+                root,
+                mapping,
+                down(PointerId::Mouse, 81.0, 10.0),
+                Default::default(),
+            ),
+        };
+        assert_eq!(response.suppressed, entry != "letterbox");
+        assert!(!tree.input_keymap_claimed(), "after {entry}");
+    }
+}
+
+#[test]
 fn admitted_emulated_press_keeps_its_release_or_cancel_after_a_touch() {
     use fret_core::{InputOrigin, input::PointerPhase};
 

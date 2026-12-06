@@ -73,6 +73,117 @@ fn modal_cleanup(event: &mut InputEvent) -> bool {
     }
 }
 
+fn modal_window_cleanup(event: &mut WindowEvent) -> bool {
+    match event {
+        WindowEvent::Touch(touch)
+            if matches!(touch.phase, TouchPhase::Ended | TouchPhase::Cancelled) =>
+        {
+            // Native touch routing only cancels contacts that this window is tracking.
+            touch.phase = TouchPhase::Cancelled;
+        }
+        WindowEvent::MouseWheel {
+            delta: MouseScrollDelta::PixelDelta(delta),
+            phase,
+            ..
+        } if matches!(phase, TouchPhase::Ended | TouchPhase::Cancelled) => {
+            *phase = TouchPhase::Cancelled;
+            *delta = PhysicalPosition::new(0.0, 0.0);
+        }
+        WindowEvent::PinchGesture { phase, delta, .. }
+            if matches!(phase, TouchPhase::Ended | TouchPhase::Cancelled) =>
+        {
+            *phase = TouchPhase::Cancelled;
+            *delta = 0.0;
+        }
+        WindowEvent::RotationGesture { phase, delta, .. }
+            if matches!(phase, TouchPhase::Ended | TouchPhase::Cancelled) =>
+        {
+            *phase = TouchPhase::Cancelled;
+            *delta = 0.0;
+        }
+        _ => return false,
+    }
+    true
+}
+
+#[test]
+fn blocked_native_popup_touch_end_cancels_its_original_capture() {
+    use super::ModalInputLock;
+    use crate::session::input::TouchPositions;
+    use fret_core::{ActionId, NodeKind, NodeStyle};
+    use fret_render::Rect;
+    use winit::event::Touch;
+
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.node_mut(root)
+        .unwrap()
+        .set_bounds(Rect::new(0.0, 0.0, 80.0, 40.0))
+        .unwrap();
+    tree.set_click_action(root, Some(ActionId(1)));
+    let mut popup = HostedSurface::new(tree, Default::default(), Default::default(), root);
+    let mut touches = TouchPositions::default();
+    let mapping = SurfaceCoordinates::new([80, 40], 1.0, 1.0).mapping();
+    let location = PhysicalPosition::new(20.0, 10.0);
+    let contact = |id, phase| Touch {
+        id,
+        phase,
+        location,
+        device_id: DeviceId::dummy(),
+        force: None,
+    };
+    let id = 7;
+    let pointer = PointerId::Touch(id);
+    let start = touches
+        .route(mapping, contact(id, TouchPhase::Started))
+        .unwrap();
+    surface_input_with_origin(&mut popup, &start, InputOrigin::Real, |_| None);
+    assert_eq!(popup.active_touches, [pointer]);
+    assert_eq!(popup.tree.pointer_capture(pointer).unwrap().target, root);
+    assert!(popup.tree.window_has_focus(root));
+
+    let primary = HostWindowId::PRIMARY;
+    let popup_window = HostWindowId(2);
+    let lock = ModalInputLock {
+        window: primary,
+        pane: Some(SurfaceId(3)),
+    };
+    assert!(lock.blocks_window(popup_window, |window| {
+        (window == popup_window).then_some((primary, SurfaceId::ROOT))
+    }));
+    for phase in [TouchPhase::Started, TouchPhase::Moved] {
+        assert!(!modal_window_cleanup(&mut WindowEvent::Touch(contact(
+            id, phase
+        ))));
+    }
+    let mut end = WindowEvent::Touch(contact(id, TouchPhase::Ended));
+    assert!(
+        modal_window_cleanup(&mut end),
+        "blocked touch end must reach native touch routing"
+    );
+    let WindowEvent::Touch(end) = end else {
+        unreachable!()
+    };
+    let mut event = touches.route(mapping, end).unwrap();
+    assert!(matches!(event, InputEvent::PointerCancel { id } if id == pointer));
+    assert!(modal_cleanup(&mut event));
+    surface_input_with_origin(&mut popup, &event, InputOrigin::Real, |_| None);
+    assert!(popup.active_touches.is_empty());
+    assert!(popup.tree.pointer_capture(pointer).is_none());
+    assert!(popup.tree.pending_actions().is_empty());
+    assert!(popup.tree.window_has_focus(root));
+    assert!(
+        touches
+            .route(mapping, contact(id, TouchPhase::Moved))
+            .is_none()
+    );
+    assert!(
+        touches
+            .route(mapping, contact(id + 1, TouchPhase::Cancelled))
+            .is_none()
+    );
+}
+
 #[test]
 fn a_blocked_trackpad_end_cleans_up_without_applying_its_final_delta() {
     let mut end = Mouse::TrackpadScroll([0.0, 3.0], Modifiers::default(), ScrollPhase::Ended)
@@ -2814,31 +2925,8 @@ impl<A: HostApp> Driver<A> {
             } else {
                 self.session.modal_blocks_window(id)
             };
-            if blocked {
-                match &mut event {
-                    WindowEvent::Touch(touch) if touch.phase == TouchPhase::Cancelled => {}
-                    WindowEvent::MouseWheel {
-                        delta: MouseScrollDelta::PixelDelta(delta),
-                        phase,
-                        ..
-                    } if matches!(phase, TouchPhase::Ended | TouchPhase::Cancelled) => {
-                        *phase = TouchPhase::Cancelled;
-                        *delta = PhysicalPosition::new(0.0, 0.0);
-                    }
-                    WindowEvent::PinchGesture { phase, delta, .. }
-                        if matches!(phase, TouchPhase::Ended | TouchPhase::Cancelled) =>
-                    {
-                        *phase = TouchPhase::Cancelled;
-                        *delta = 0.0;
-                    }
-                    WindowEvent::RotationGesture { phase, delta, .. }
-                        if matches!(phase, TouchPhase::Ended | TouchPhase::Cancelled) =>
-                    {
-                        *phase = TouchPhase::Cancelled;
-                        *delta = 0.0;
-                    }
-                    _ => return,
-                }
+            if blocked && !modal_window_cleanup(&mut event) {
+                return;
             }
         }
         if live_window(&mut self.session.windows, id).is_some_and(|window| {

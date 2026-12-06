@@ -162,6 +162,7 @@ impl UiTree {
         sample: impl Into<InputSample>,
         options: DispatchOptions<'_>,
     ) -> InputResponse {
+        self.input.keymap_claimed = false;
         let sample = sample.into();
         if self.suppress_emulated_input(&sample.event, sample.origin) {
             return super::suppressed_input();
@@ -217,6 +218,7 @@ impl UiTree {
         sample: impl Into<InputSample>,
         options: DispatchOptions<'_>,
     ) -> InputResponse {
+        self.input.keymap_claimed = false;
         let sample = sample.into();
         if self.suppress_emulated_input(&sample.event, sample.origin) {
             return super::suppressed_input();

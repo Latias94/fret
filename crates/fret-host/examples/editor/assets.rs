@@ -135,15 +135,23 @@ impl AssetBrowser {
         self.grid.select_item(key, modifiers);
     }
 
-    pub fn replace_selection(&mut self, keys: &[UiValue]) {
-        self.grid.clear_selection();
-        let add = Modifiers {
+    pub fn merge_visible_selection(&mut self, store: &DataStore, keys: &[UiValue]) {
+        let Some(tiles) = store
+            .find_path("editor.grid_tiles")
+            .and_then(|path| store.get(path))
+            .and_then(UiValue::as_list)
+        else {
+            return;
+        };
+        let toggle = Modifiers {
             ctrl: true,
             ..Default::default()
         };
-        for key in keys.iter().filter_map(UiValue::as_str) {
-            if !self.grid.selected().contains(key) {
-                self.grid.select_item(key, add);
+        // The listbox proposes selection only for its mounted window.
+        for key in tiles.iter().filter_map(asset_key) {
+            let requested = keys.iter().any(|value| value.as_str() == Some(key));
+            if self.grid.selected().contains(key) != requested {
+                self.grid.select_item(key, toggle);
             }
         }
     }

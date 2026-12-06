@@ -32,8 +32,8 @@ use fret_core::paint::{PaintOverlay, PaintOverlayContext};
 use fret_core::semantics::SemanticActionRequest;
 use fret_core::text::{Blob, TextLayoutCache};
 use fret_core::{
-    EditMode, EditPhase, InputEvent, InputResponse, NodeId, NodeKind, NodeStyle, UiAction, UiCue,
-    UiTree, UiValue,
+    ChangeSource, EditMode, EditPhase, InputEvent, InputResponse, NodeId, NodeKind, NodeStyle,
+    UiAction, UiCue, UiTree, UiValue,
 };
 use fret_data::asset::{
     AssetBytes, AssetUri, CompositeAssetProvider, LoadOutcome, MemoryAssetProvider, load_blueprint,
@@ -239,7 +239,11 @@ impl Workspace {
         }
         let edit_key = ui.controls.edit_key_for_action(&action);
         let UiAction::Trigger {
-            action, payload, ..
+            action,
+            payload,
+            source,
+            source_kind,
+            ..
         } = action
         else {
             return Ok(());
@@ -325,13 +329,27 @@ impl Workspace {
             Some("editor.asset_zoom_out") => self.assets.zoom_by(-1)?,
             Some("editor.select_asset") => {
                 if let Some(key) = key {
-                    self.assets.select(key, ui.tree.input_modifiers());
                     set_label(&mut ui.store, "editor.active_asset", key);
                 }
             }
             Some("editor.select_assets") => {
                 if let Some(keys) = payload.as_ref().and_then(UiValue::as_list) {
-                    self.assets.replace_selection(keys);
+                    if matches!(
+                        source_kind,
+                        ChangeSource::Mouse
+                            | ChangeSource::Touch
+                            | ChangeSource::Pen
+                            | ChangeSource::Ray3D
+                    ) && let Some(key) = ui
+                        .controls
+                        .control(source)
+                        .and_then(|id| ui.controls.collection(id))
+                        .and_then(fret_base::Collection::highlighted_key)
+                    {
+                        self.assets.select(key, ui.tree.input_modifiers());
+                    } else {
+                        self.assets.merge_visible_selection(&ui.store, keys);
+                    }
                     let canonical = self.assets.selection_value();
                     let path = ui.store.path("editor.grid_selection");
                     let _ = ui.store.set(path, canonical.clone());

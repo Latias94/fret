@@ -177,6 +177,137 @@ fn cross_window_drag_forwards_native_modifier_changes_to_live_session() {
 }
 
 #[test]
+fn pane_drag_transfer_clears_origin_hover_and_delivers_drag_end() {
+    let mut origin = surface();
+    let root = origin.root;
+    let pointer = PointerId::Mouse;
+    origin
+        .tree
+        .set_drag_source(root, Some(DragPayload::new(KIND, 42)));
+    let _ = origin.tree.dispatch(
+        root,
+        Mouse::Move([0.0, 0.0]).at(pointer, [5.0, 5.0]),
+        Default::default(),
+    );
+    start(&mut origin);
+    let mut surfaces = Surfaces::from([(ORIGIN, (Box::new(origin), KeepLifecycle::Keep))]);
+    let attached = ActiveDrag {
+        window: HostWindowId::PRIMARY,
+        surface: ORIGIN,
+        state: Drag::Attached { transferable: true },
+    };
+    assert!(surfaces[&ORIGIN].0.tree.pointer_hovers(pointer, root));
+    let session = attached.detach(&mut surfaces).unwrap();
+    let mut mouse = MouseDrag {
+        active: Some(ActiveDrag {
+            state: Drag::Transfer(session),
+            ..attached
+        }),
+        ..Default::default()
+    };
+    let mut receiver = surface();
+    receiver
+        .tree
+        .set_drop_target(receiver.root, Some(DropTarget::new(KIND)));
+    assert!(mouse.attach_transfer(HostWindowId::PRIMARY, RECEIVER, &mut receiver, [5.0, 5.0]));
+
+    let origin = &mut surfaces.get_mut(&ORIGIN).unwrap().0;
+    assert!(
+        !origin.tree.pointer_hovers(pointer, root),
+        "the previous pane still has mouse hover"
+    );
+    origin.tree.reconcile_pointer_hover(root);
+    assert_eq!(origin.tree.pointer_hit_in(root, pointer), None);
+    assert!(!origin.tree.pointer_hovers(pointer, root));
+
+    let _ = receiver.tree.dispatch(
+        receiver.root,
+        Mouse::Up(PointerButton::Primary).at(pointer, [5.0, 5.0]),
+        Default::default(),
+    );
+    assert!(receiver.tree.drain_actions().any(|action| matches!(action,
+        UiAction::DragDrop { target, .. } if target == receiver.root
+    )));
+    origin.tree.flush_drag_events();
+    let completions: Vec<_> = origin
+        .tree
+        .drain_actions()
+        .filter(|action| {
+            matches!(
+                action,
+                UiAction::DragEnd { .. } | UiAction::DragCancel { .. }
+            )
+        })
+        .collect();
+    assert!(
+        matches!(completions.as_slice(), [UiAction::DragEnd { source, destination, .. }]
+        if *source == root && destination.target == receiver.root && destination.is_valid_in(&receiver.tree))
+    );
+}
+
+#[test]
+fn pane_drag_end_and_cancel_sync_window_modifiers_to_active_pane() {
+    for complete_drop in [true, false] {
+        let mut origin = surface();
+        let root = origin.root;
+        origin
+            .tree
+            .set_drag_source(root, Some(DragPayload::new(KIND, 42)));
+        let held = super::input_modifiers(ModifiersState::CONTROL.into());
+        origin.tree.set_input_modifiers(held);
+        start(&mut origin);
+        let mut mouse = MouseDrag {
+            active: Some(ActiveDrag {
+                window: HostWindowId::PRIMARY,
+                surface: ORIGIN,
+                state: Drag::Transfer(origin.tree.take_drag_session().unwrap()),
+            }),
+            ..Default::default()
+        };
+        let mut receiver = surface();
+        receiver
+            .tree
+            .set_drop_target(receiver.root, Some(DropTarget::new(KIND)));
+        assert!(mouse.attach_transfer(HostWindowId::PRIMARY, RECEIVER, &mut receiver, [5.0, 5.0]));
+        let mut surfaces = Surfaces::from([
+            (ORIGIN, (Box::new(origin), KeepLifecycle::Keep)),
+            (RECEIVER, (Box::new(receiver), KeepLifecycle::Keep)),
+        ]);
+        let latest = ModifiersState::empty().into();
+        assert_eq!(
+            mouse.set_modifiers(&mut surfaces, latest, true),
+            Some(HostWindowId::PRIMARY)
+        );
+        assert_eq!(
+            surfaces[&RECEIVER].0.tree.input_modifiers(),
+            Default::default()
+        );
+        assert_eq!(surfaces[&ORIGIN].0.tree.input_modifiers(), held);
+
+        if complete_drop {
+            let receiver = &mut surfaces.get_mut(&RECEIVER).unwrap().0;
+            let _ = receiver.tree.dispatch(
+                receiver.root,
+                Mouse::Up(PointerButton::Primary).at(PointerId::Mouse, [5.0, 5.0]),
+                Default::default(),
+            );
+        }
+        let active = mouse.take(None).unwrap();
+        assert!(
+            active
+                .cancel(&mut surfaces, Some((ORIGIN, latest)))
+                .is_some()
+        );
+        assert!(surfaces[&RECEIVER].0.tree.drag_session().is_none());
+        assert_eq!(
+            surfaces[&ORIGIN].0.tree.input_modifiers(),
+            Default::default(),
+            "active pane has stale modifiers after drag settlement (drop: {complete_drop})"
+        );
+    }
+}
+
+#[test]
 fn closing_drag_origin_flushes_cancel_before_destroying_the_surface() {
     use fret_data::{DataStore, parse_blueprint, patch::mount_blueprint};
 
@@ -269,7 +400,7 @@ fn closing_drag_origin_flushes_cancel_before_destroying_the_surface() {
                 HostWindowId::PRIMARY
             }
         );
-        assert!(closing.cancel(&mut surfaces).is_some());
+        assert!(closing.cancel(&mut surfaces, None).is_some());
         assert!(mouse.active.is_none());
         assert!(surfaces[&RECEIVER].0.tree.drag_session().is_none());
         assert!(surfaces[&RECEIVER].0.tree.drag_over().is_none());
@@ -425,7 +556,7 @@ impl crate::session::driver::Driver<()> {
         use crate::session::driver::Driver;
         use dockspace::host::PointerClearance;
         use dockspace::model::{DockspaceAxis, DockspaceLayout, DockspaceNode, ItemId};
-        use fret_core::{InputEvent, layout::Length};
+        use fret_core::{InputEvent, behaviors::PlacementTarget, layout::Length};
         use winit::event::{ElementState, WindowEvent};
 
         const PRIMARY: HostWindowId = HostWindowId::PRIMARY;
@@ -517,30 +648,85 @@ impl crate::session::driver::Driver<()> {
             let [x, y] = mapping.physical_point(point);
             PhysicalPosition::new(f64::from(x), f64::from(y))
         };
+        let destination = Some((PRIMARY, cursor([rx + 24.0, ry + 16.0])));
+        let ui = &mut driver.session.surfaces.get_mut(&ORIGIN).unwrap().0;
+        let modal = ui.tree.spawn(
+            NodeKind::Box,
+            NodeStyle::default().with(|style| {
+                style.width = Length::Px(100.0);
+                style.height = Length::Px(60.0);
+            }),
+        );
+        let mut layer = Layer::new(modal, LayerKind::Modal);
+        layer.placement_target = Some(PlacementTarget::ViewportCenter);
+        ui.tree.open_layer(ui.root, layer).unwrap();
+        ui.tree
+            .set_drag_source(modal, Some(DragPayload::new(KIND, 42)));
+        driver.native_test_event(events, PRIMARY, WindowEvent::RedrawRequested);
+        let bounds = driver.session.surfaces[&ORIGIN]
+            .0
+            .tree
+            .visual_bounds(modal)
+            .unwrap();
+        driver.native_test_move(events, [ox + bounds.x + 5.0, oy + bounds.y + 20.0]);
+        driver.native_test_button(events, ElementState::Pressed);
+        driver.native_test_move(events, [ox + bounds.x + 25.0, oy + bounds.y + 20.0]);
+        assert!(driver.session.drag.attached_at(PRIMARY, ORIGIN));
+        let drag = driver.session.surfaces[&ORIGIN]
+            .0
+            .tree
+            .drag_session()
+            .unwrap();
+        assert!(drag.is_live());
+        assert_eq!(drag.source(), modal);
+
+        driver.app.clearance.clear();
+        driver.route_transfer(events, Mouse::Move([20.0, 0.0]), destination);
+        assert!(!driver.session.drag.attached_at(PRIMARY, RECEIVER));
+        assert!(
+            driver.session.surfaces[&RECEIVER]
+                .0
+                .tree
+                .drag_session()
+                .is_none()
+        );
+        assert!(driver.app.clearance.is_empty());
+        assert!(driver.app.drops.is_empty());
+        let drag = driver.session.drag.active.as_ref().unwrap();
+        assert!(drag.session(&driver.session.surfaces).unwrap().is_live());
+        driver.cancel_drag(events);
+        driver.native_test_button(events, ElementState::Released);
+        assert!(driver.session.drag.active.is_none());
+
+        let ui = &mut driver.session.surfaces.get_mut(&ORIGIN).unwrap().0;
+        assert!(ui.tree.close_layer(modal));
+        driver.native_test_event(
+            events,
+            PRIMARY,
+            WindowEvent::ModifiersChanged(ModifiersState::CONTROL.into()),
+        );
         driver.native_test_move(events, [ox + 5.0, oy + 20.0]);
         driver.native_test_button(events, ElementState::Pressed);
         driver.native_test_move(events, [ox + 25.0, oy + 20.0]);
         assert!(driver.session.drag.attached_at(PRIMARY, ORIGIN));
-
-        let destination = Some((PRIMARY, cursor([rx + 24.0, ry + 16.0])));
         let ui = &mut driver.session.surfaces.get_mut(&ORIGIN).unwrap().0;
-        let modal = ui.tree.spawn(NodeKind::Box, NodeStyle::default());
-        ui.tree
-            .open_layer(ui.root, Layer::new(modal, LayerKind::Modal))
-            .unwrap();
-        driver.app.clearance.clear();
-        driver.route_transfer(events, Mouse::Move([20.0, 0.0]), destination);
-        assert!(!driver.session.drag.attached_at(PRIMARY, RECEIVER));
-        assert!(driver.app.clearance.is_empty());
-
-        let ui = &mut driver.session.surfaces.get_mut(&ORIGIN).unwrap().0;
-        assert!(ui.tree.close_layer(modal));
         ui.tree
             .open_layer(ui.root, Layer::new(modal, LayerKind::Popover))
             .unwrap();
+        let ui = &driver.session.surfaces[&ORIGIN].0;
+        let drag = ui.tree.drag_session().unwrap();
+        assert!(drag.is_live());
+        assert_eq!(drag.source(), ui.root);
+        assert!(ui.tree.pointer_hovers(PointerId::Mouse, ui.root));
+
+        driver.app.clearance.clear();
+        driver.app.releases.clear();
         driver.route_transfer(events, Mouse::Move([20.0, 0.0]), destination);
         assert!(driver.session.drag.attached_at(PRIMARY, RECEIVER));
         assert_eq!(driver.session.windows[&PRIMARY].active, Some(ORIGIN));
+        let ui = &driver.session.surfaces[&ORIGIN].0;
+        assert!(!ui.tree.pointer_hovers(PointerId::Mouse, ui.root));
+        assert_eq!(ui.tree.pointer_hit_in(ui.root, PointerId::Mouse), None);
         let receiver_root = driver.session.surfaces[&RECEIVER].0.root;
         assert_eq!(
             driver.session.surfaces[&RECEIVER]
@@ -551,8 +737,27 @@ impl crate::session::driver::Driver<()> {
             Some(receiver_root)
         );
 
+        driver.native_test_event(
+            events,
+            PRIMARY,
+            WindowEvent::ModifiersChanged(ModifiersState::empty().into()),
+        );
+        assert!(
+            driver.session.surfaces[&ORIGIN]
+                .0
+                .tree
+                .input_modifiers()
+                .ctrl
+        );
         driver.route_transfer(events, Mouse::Up(PointerButton::Primary), destination);
         assert!(driver.session.drag.active.is_none());
+        assert!(
+            !driver.session.surfaces[&ORIGIN]
+                .0
+                .tree
+                .input_modifiers()
+                .ctrl
+        );
         assert_eq!(driver.app.drops, [RECEIVER]);
         assert_eq!(driver.app.clearance.len(), 2);
         assert_eq!(driver.app.releases.len(), 1);

@@ -2,11 +2,12 @@
 
 use dockspace::host::PointerClearance;
 use fret_core::input::{DragSession, PointerPhase as Mouse};
-use fret_core::{InputEvent, InputResponse, PointerButton, PointerId, SurfaceMapping};
+use fret_core::{InputEvent, InputOrigin, InputResponse, PointerButton, PointerId, SurfaceMapping};
 use winit::dpi::PhysicalPosition;
 use winit::event::Modifiers as NativeModifiers;
 use winit::event_loop::{ActiveEventLoop, DeviceEvents};
 
+use super::super::input::surface_input_with_origin;
 use super::super::{HostApp, HostSession, HostedSurface, LockOwner, Surfaces};
 use super::super::{
     key::input_modifiers,
@@ -45,16 +46,41 @@ records! {
     }
 }
 impl ActiveDrag {
-    fn cancel(self, surfaces: &mut Surfaces) -> Option<InputResponse> {
-        drop(self.state);
+    fn detach(&self, surfaces: &mut Surfaces) -> Option<DragSession> {
         let (ui, _) = surfaces.get_mut(&self.surface)?;
-        Some(ui.controls.dispatch(
-            &mut ui.tree,
-            &mut ui.store,
-            ui.root,
-            MOUSE_CANCEL,
-            Default::default(),
-        ))
+        let session = ui.tree.take_drag_session()?;
+        surface_input_with_origin(
+            ui,
+            &InputEvent::PointerLeave {
+                id: PointerId::Mouse,
+            },
+            InputOrigin::Real,
+            |_| None,
+        );
+        Some(session)
+    }
+
+    fn cancel(
+        self,
+        surfaces: &mut Surfaces,
+        window_input: Option<(SurfaceId, NativeModifiers)>,
+    ) -> Option<InputResponse> {
+        drop(self.state);
+        let response = surfaces.get_mut(&self.surface).map(|(ui, _)| {
+            ui.controls.dispatch(
+                &mut ui.tree,
+                &mut ui.store,
+                ui.root,
+                MOUSE_CANCEL,
+                Default::default(),
+            )
+        });
+        if let Some((surface, modifiers)) = window_input
+            && let Some((ui, _)) = surfaces.get_mut(&surface)
+        {
+            ui.tree.set_input_modifiers(input_modifiers(modifiers));
+        }
+        response
     }
 
     fn session<'a>(&'a self, surfaces: &'a Surfaces) -> Option<&'a DragSession> {
@@ -196,7 +222,7 @@ impl<A: HostApp> Driver<A> {
     }
     pub(super) fn detach_drag(&mut self, event_loop: &ActiveEventLoop, id: HostWindowId) {
         let host = &mut self.session;
-        let Some(ActiveDrag { surface, .. }) = host
+        let Some(active) = host
             .drag
             .active
             .as_ref()
@@ -204,12 +230,8 @@ impl<A: HostApp> Driver<A> {
         else {
             return;
         };
-        let surface = *surface;
-        let Some(drag) = host
-            .surfaces
-            .get_mut(&surface)
-            .and_then(|(ui, _)| ui.tree.take_drag_session())
-        else {
+        let surface = active.surface;
+        let Some(drag) = active.detach(&mut host.surfaces) else {
             host.clear_drag(event_loop, Some(id));
             return;
         };
@@ -433,13 +455,12 @@ impl HostSession {
         fn cancel_active_drag(&mut self, event_loop: &ActiveEventLoop, drag: ActiveDrag) -> Option<(HostWindowId, SurfaceId, InputResponse)> {
             let id = drag.window;
             let surface = drag.surface;
-            let attached = matches!(drag.state, Drag::Attached { .. });
             event_loop.listen_device_events(DeviceEvents::WhenFocused);
-            let response = drag.cancel(&mut self.surfaces);
+            let window_input = self.windows.get(&id).and_then(|window| {
+                Some((window.active?, window.modifiers))
+            });
+            let response = drag.cancel(&mut self.surfaces, window_input);
             if let Some(window) = self.windows.get_mut(&id) {
-                if attached && window.active == Some(surface) {
-                    window.set_modifiers(window.modifiers, &mut self.surfaces);
-                }
                 if response.as_ref().is_some_and(|response| response.pointer_lock == Some(false)) {
                     window.pointer_lock(false, true, PointerCaptureFallback::Cancel);
                 }

@@ -1,6 +1,6 @@
 //! Extracts surface-local paint commands from retained nodes and cached text layout.
 
-use std::cmp::Reverse;
+use std::{cmp::Reverse, ops::Range};
 
 use fret_render::DrawCmd::{PopClip, PopLayer, PopTransform, PushClip, PushLayer};
 use fret_render::{
@@ -19,8 +19,34 @@ use crate::{NodeId, NodeKind, PseudoState, SurfaceMapping, UiTree};
 
 mod damage;
 mod isolation;
+mod text_runs;
 use damage::{PaintDamage, PaintKey};
 use isolation::Footprints;
+pub use text_runs::{TextGlyphRun, inspect_text_runs};
+
+type TextPaintSpans = Vec<(NodeId, Range<usize>)>;
+
+#[derive(Default)]
+struct ExtractionHooks<'a> {
+    overlay: Option<&'a mut dyn PaintOverlay>,
+    text_spans: Option<&'a mut TextPaintSpans>,
+}
+
+impl ExtractionHooks<'_> {
+    fn text_start(&self, out: &DrawList) -> Option<(usize, usize)> {
+        self.text_spans
+            .is_some()
+            .then(|| (out.commands().len(), out.glyphs().len()))
+    }
+
+    fn record_text(&mut self, node: NodeId, start: Option<(usize, usize)>, out: &DrawList) {
+        if let Some((spans, (command, glyph))) = self.text_spans.as_deref_mut().zip(start)
+            && out.glyphs().len() > glyph
+        {
+            spans.push((node, command..out.commands().len()));
+        }
+    }
+}
 
 #[derive(Debug)]
 enum Visit {
@@ -230,7 +256,15 @@ pub fn extract_draw_list_unobserved(
     scale_factor: f32,
     out: &mut DrawList,
 ) {
-    extract(tree, root, text_cache, paint_cache, scale_factor, out, None);
+    extract(
+        tree,
+        root,
+        text_cache,
+        paint_cache,
+        scale_factor,
+        out,
+        ExtractionHooks::default(),
+    );
 }
 
 /// Extracts and observes one frame, borrowing a post-children overlay for this extraction only.
@@ -251,7 +285,10 @@ pub fn extract_draw_list_with_overlay(
         paint_cache,
         scale_factor,
         out,
-        Some(overlay),
+        ExtractionHooks {
+            overlay: Some(overlay),
+            ..Default::default()
+        },
     );
     tree.observe_frame(out);
 }
@@ -263,7 +300,7 @@ fn extract(
     paint_cache: &mut PaintCache,
     scale_factor: f32,
     out: &mut DrawList,
-    mut overlay: Option<&mut dyn PaintOverlay>,
+    mut hooks: ExtractionHooks<'_>,
 ) {
     out.clear();
     let mapping = tree.surface_mapping(root);
@@ -319,7 +356,7 @@ fn extract(
         Some(shape.resolve(plain_snap).coarse_bounds(Affine2d::IDENTITY))
     });
     let has_transforms = tree.has_visual_transforms();
-    let plain_geometry = !has_transforms && overlay.is_none() && preview.is_none();
+    let plain_geometry = !has_transforms && hooks.overlay.is_none() && preview.is_none();
     let styles = &tree.styles;
     let has_clip_paths = !styles.clip_paths.is_empty();
     let has_color_matrices = !tree.color_matrices.is_empty();
@@ -354,7 +391,7 @@ fn extract(
             .into_iter()
             .zip(scope.pops);
             if let Some(context) = scope.overlay
-                && let Some(overlay) = overlay.as_deref_mut()
+                && let Some(overlay) = hooks.overlay.as_deref_mut()
             {
                 out.extend_commands(
                     pops.by_ref()
@@ -382,7 +419,7 @@ fn extract(
                 index = 0;
                 preview_root = nodes.first().map(|node| node.id);
                 footprints.clear();
-                overlay = None;
+                hooks = ExtractionHooks::default();
                 continue;
             }
             break;
@@ -451,6 +488,7 @@ fn extract(
         let path = has_clip_paths.then(|| styles.box_clip_path(id)).flatten();
         let layout_origin = Some([bounds.x, bounds.y]);
         let color_matrix = has_color_matrices.then(|| tree.color_matrix(id)).flatten();
+        let text_start = hooks.text_start(out);
         if plain_geometry
             && ctx.world == TransformSpace::IDENTITY
             && !clips
@@ -516,6 +554,7 @@ fn extract(
                     );
                 }
             }
+            hooks.record_text(id, text_start, out);
             if let Some(damage) = damage.as_mut() {
                 damage.mark(PaintKey::node(id, preview_root.is_some()), out);
             }
@@ -557,9 +596,10 @@ fn extract(
             .map(|v| TransformSpace::Affine(Affine2d::translation(v.map(|v| -v))));
         let offset = translation.unwrap_or_default();
         let child_world = scroll.map_or(world, |scroll| world.compose(scroll));
-        let paints_overlay = overlay_bounds(overlay.as_deref(), id, bounds).is_some_and(|rect| {
-            active_clip.is_none_or(|clip| clip.intersection(rect.translated(offset)).is_some())
-        });
+        let paints_overlay =
+            overlay_bounds(hooks.overlay.as_deref(), id, bounds).is_some_and(|rect| {
+                active_clip.is_none_or(|clip| clip.intersection(rect.translated(offset)).is_some())
+            });
         let isolated = flags.isolation == Isolation::Isolate
             || flags.blend_mode != BlendMode::SrcOver
             || color_matrix.is_some()
@@ -570,7 +610,7 @@ fn extract(
                         order,
                         (id, bounds),
                         index..end,
-                        (has_transforms, overlay.as_deref()),
+                        (has_transforms, hooks.overlay.as_deref()),
                         [(active_clip, world), (descendant_clip, child_world)],
                     ));
 
@@ -669,6 +709,7 @@ fn extract(
                 out,
             );
         }
+        hooks.record_text(id, text_start, out);
         if let Some(damage) = damage.as_mut() {
             damage.mark(PaintKey::node(id, preview_root.is_some()), out);
         }

@@ -46,7 +46,7 @@ impl TransformSpace {
         }
     }
 
-    fn snap_affine(self) -> Option<Affine2d> {
+    pub(crate) fn snap_affine(self) -> Option<Affine2d> {
         match self {
             Self::Affine(affine) => Some(affine),
             Self::Projective([x, y, _, offset])
@@ -227,6 +227,12 @@ impl UiTree {
     /// Projects the node-local Z=0 plane to the surface, including inherited scroll and transforms.
     pub fn world_homography(&self, id: NodeId) -> Option<Homography2d> {
         Some(self.world_space(id)?.homography())
+    }
+
+    /// Physical pixels per local unit on the node's snapped axes, including portal host scaling.
+    /// `scale` is the density of the presenting surface before local transforms.
+    pub fn presentation_pixel_density(&self, id: NodeId, scale: f32) -> Option<[f32; 2]> {
+        PixelSnap::new(scale, self.world_space(id)?.snap_affine()?).map(PixelSnap::density)
     }
 
     pub(crate) fn world_space(&self, id: NodeId) -> Option<TransformSpace> {

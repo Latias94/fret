@@ -25,6 +25,7 @@ use fret_ui_assets::BuiltinAssetProvider;
 const IMPORTS: &str = r#"
 
 import "@fret-ui/app/themes/light.fret"
+import "@fret-ui/app/components/button.fret"
 import "@fret-ui/app/components/dialog.fret"
 import "@fret-ui/app/components/confirm_dialog.fret"
 import "@fret-ui/app/components/edge_overlays.fret"
@@ -528,6 +529,43 @@ fn dialog_close_and_dismiss_use_single_events_in_all_delegation_modes() {
             );
         }
     }
+}
+
+#[test]
+fn one_way_dialog_closes_once_from_a_custom_footer_button() {
+    let mut ui = mount(
+        r#"
+        Dialog(open: shown, request_close: false, request_dismiss: false) {
+            on close => {
+                set shown = false
+                emit closed()
+            }
+            slot footer { Button(label: "Done", part: "close") }
+        }
+        "#,
+        true,
+    );
+    set(&mut ui, "shown", UiValue::Bool(true));
+    pump(&mut ui, 180);
+    let dialog = controller(&ui, "dialog");
+    assert!(ui.base.overlay_state(&ui.tree, dialog).unwrap().presented);
+    let footer_button = find(&ui, "button");
+    let position = point(&ui, footer_button);
+    ui.take_output();
+    for phase in [
+        PointerPhase::Down(PointerButton::Primary),
+        PointerPhase::Up(PointerButton::Primary),
+    ] {
+        ui.dispatch(phase.at(PointerId::Mouse, position));
+    }
+    pump(&mut ui, 180);
+    let output = ui.take_output();
+    let closed = output.actions.iter().filter(|action| {
+        matches!(action, UiAction::Trigger { action, .. }
+            if ui.store.action_interner().resolve(*action) == Some("closed"))
+    });
+    assert_eq!(closed.count(), 1);
+    assert!(!ui.base.overlay_state(&ui.tree, dialog).unwrap().presented);
 }
 
 #[test]

@@ -1239,25 +1239,17 @@ impl UiTree {
         event: impl Into<InputSample>,
         options: DispatchOptions<'_>,
     ) -> InputResponse {
-        self.dispatch_input(root, event.into(), options, HoverTracking::Surface)
+        self.input.keymap_claimed = false;
+        let sample = event.into();
+        if self.suppress_emulated_input(&sample.event, sample.origin) {
+            return suppressed_input();
+        }
+        self.dispatch_classified_input(root, sample.event, options, HoverTracking::Surface)
     }
 
     pub(crate) fn end_input_frame(&mut self) {
         let now = self.input_time();
         self.input.ime.next_frame(now);
-    }
-
-    fn dispatch_input(
-        &mut self,
-        root: NodeId,
-        sample: InputSample,
-        options: DispatchOptions<'_>,
-        hover: HoverTracking,
-    ) -> InputResponse {
-        if self.suppress_emulated_input(&sample.event, sample.origin) {
-            return suppressed_input();
-        }
-        self.dispatch_classified_input(root, sample.event, options, hover)
     }
 
     fn dispatch_classified_input(
@@ -1304,7 +1296,6 @@ impl UiTree {
         self.input.control_key = None;
         self.input.navigation = None;
         self.input.shortcut_availability = None;
-        self.input.keymap_claimed = false;
         self.reconcile_active_pointer_hover();
         self.refresh_affines();
         let mut path = std::mem::take(&mut self.input.ancestor_path);

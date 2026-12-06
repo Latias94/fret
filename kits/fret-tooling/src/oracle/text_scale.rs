@@ -1,13 +1,13 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashSet};
 
 use fret_core::{
-    NodeId, UiTree,
-    layout::Length,
-    paint::{PaintCache, extract_draw_list_unobserved},
-    semantics::SemanticsFlags,
+    NodeId, UiTree, layout::Length, paint::inspect_text_runs, semantics::SemanticsFlags,
     text::TextLayoutCache,
 };
-use fret_render::{DrawList, Rect};
+use fret_render::{
+    DrawList, FontResolver, Rect,
+    raster::{GlyphRaster, GlyphRasterizer, MAX_MASK_EXTENT},
+};
 
 use super::{CoverageLimit, Measurements, OracleFinding, OracleStatus, OracleVerdict};
 
@@ -31,7 +31,7 @@ struct TextSample {
 pub struct TextScaleSample {
     nodes: BTreeMap<NodePath, TextSample>,
     has_glyphs: bool,
-    overlaps: BTreeMap<(NodeId, NodeId), Rect>,
+    overlaps: BTreeMap<(NodePath, NodePath), (NodeId, Rect)>,
 }
 
 impl TextScaleSample {
@@ -45,14 +45,8 @@ impl TextScaleSample {
         dpi: f32,
     ) -> Self {
         let mut nodes = BTreeMap::new();
-        let mut presented = HashMap::<_, usize>::new();
-        let mut presented_sizes = BTreeSet::new();
-        for glyph in draw.glyphs() {
-            presented_sizes.insert(glyph.key.size_px_q4);
-            *presented.entry(glyph.key).or_default() += 1;
-        }
-        let mut local_draw = DrawList::new();
-        let mut local_paint = PaintCache::new();
+        let dpi = tree.surface_mapping(root).map_or(dpi, |map| map.scale());
+        let presented = visible_glyph_sizes(tree, root, text, draw, dpi);
         let mut siblings = BTreeMap::<_, Vec<_>>::new();
         for node in tree.node_ids() {
             if tree.interaction_root(node) != root
@@ -90,6 +84,9 @@ impl TextScaleSample {
             if lines.is_empty() {
                 continue;
             }
+            let Some(path) = node_path(tree, root, node) else {
+                continue;
+            };
             let font_size = tree.text_style(node).map(|style| style.font_size);
             let rem = matches!(font_size, Some(Length::Rem(size)) if size > 0.0);
             let size = match font_size {
@@ -98,51 +95,31 @@ impl TextScaleSample {
                 _ => 0.0,
             };
             let ppem = (size * dpi * 16.0).round() as u16;
-            if ppem > 0 && presented_sizes.contains(&ppem) {
-                // Probe this node's laid-out subtree so a same-size glyph on a
-                // sibling cannot stand in for a missing or unscaled label.
-                extract_draw_list_unobserved(
-                    tree,
-                    node,
-                    text,
-                    &mut local_paint,
-                    dpi,
-                    &mut local_draw,
+            if presented.contains(&(node, ppem)) {
+                nodes.insert(
+                    path.clone(),
+                    TextSample {
+                        node,
+                        key: super::public_key(tree, node).map(str::to_owned),
+                        rem,
+                        ppem,
+                    },
                 );
-                if let Some(path) = node_path(tree, root, node)
-                    && local_draw.glyphs().iter().any(|glyph| {
-                        if glyph.key.size_px_q4 == ppem
-                            && let Some(remaining) = presented.get_mut(&glyph.key)
-                            && *remaining > 0
-                        {
-                            *remaining -= 1;
-                            return true;
-                        }
-                        false
-                    })
-                {
-                    nodes.insert(
-                        path,
-                        TextSample {
-                            node,
-                            key: super::public_key(tree, node).map(str::to_owned),
-                            rem,
-                            ppem,
-                        },
-                    );
-                }
             }
             if let Some(parent) = tree.parent(node)
                 && !tree.layers().is_layer_root(node)
             {
-                siblings.entry(parent).or_default().push((node, rem, lines));
+                siblings
+                    .entry(parent)
+                    .or_default()
+                    .push((path, node, rem, lines));
             }
         }
         let mut overlaps = BTreeMap::new();
         for lines in siblings.values_mut() {
-            lines.sort_unstable_by_key(|(node, _, _)| *node);
-            for (index, (first, first_rem, first_lines)) in lines.iter().enumerate() {
-                for (second, second_rem, second_lines) in &lines[index + 1..] {
+            lines.sort_unstable_by(|(a, ..), (b, ..)| a.cmp(b));
+            for (index, (first, node, first_rem, first_lines)) in lines.iter().enumerate() {
+                for (second, _, second_rem, second_lines) in &lines[index + 1..] {
                     if (*first_rem || *second_rem)
                         && let Some(intersection) = first_lines.iter().find_map(|first| {
                             second_lines.iter().find_map(|second| {
@@ -152,7 +129,7 @@ impl TextScaleSample {
                             })
                         })
                     {
-                        overlaps.insert((*first, *second), intersection);
+                        overlaps.insert((first.clone(), second.clone()), (*node, intersection));
                     }
                 }
             }
@@ -163,6 +140,55 @@ impl TextScaleSample {
             overlaps,
         }
     }
+}
+
+fn visible_glyph_sizes(
+    tree: &UiTree,
+    root: NodeId,
+    text: &mut TextLayoutCache,
+    draw: &DrawList,
+    dpi: f32,
+) -> HashSet<(NodeId, u16)> {
+    let mut sizes = HashSet::new();
+    let mut rasterizer = GlyphRasterizer::default();
+    let mut image = Default::default();
+    inspect_text_runs(tree, root, text, draw, dpi, |node, run, fonts| {
+        let raster = run
+            .affine()
+            .and_then(|affine| GlyphRaster::screen(dpi, affine))
+            .unwrap_or(GlyphRaster {
+                scale: dpi,
+                zoom: 1.0,
+                offset: [0.0; 2],
+                snap: false,
+            });
+        for &glyph in run.glyphs {
+            let size = (node, glyph.key.size_px_q4);
+            if sizes.contains(&size) {
+                continue;
+            }
+            let mut glyph = glyph;
+            glyph.x += run.offset[0];
+            glyph.y += run.offset[1];
+            let bounds = raster
+                .placement(glyph, run.stroke_width)
+                .and_then(|placement| {
+                    let font = fonts.resolve_font(glyph.key.font_id)?;
+                    let mut scaled = rasterizer.scale(
+                        draw.font_scope(),
+                        font,
+                        placement.variant,
+                        MAX_MASK_EXTENT,
+                    )?;
+                    let bitmap = scaled.render_into(&mut image)?;
+                    Some(placement.bounds(bitmap.bounds))
+                });
+            if bounds.is_some_and(|bounds| run.reaches_clip(bounds)) {
+                sizes.insert(size);
+            }
+        }
+    });
+    sizes
 }
 
 fn node_path(tree: &UiTree, root: NodeId, mut node: NodeId) -> Option<NodePath> {
@@ -261,14 +287,14 @@ pub fn inspect_text_scale(
         Measurements::TextScalePair {
             physical_ppem: observed,
             expected_sizes,
-            new_overlap: new_overlap.map(|(_, bounds)| *bounds),
+            new_overlap: new_overlap.map(|(_, (_, bounds))| *bounds),
             layout_failures,
         },
     );
     finding.coverage_limit = limit;
     finding.node_id = missing
         .map(|sample| sample.node)
-        .or_else(|| new_overlap.map(|((node, _), _)| *node));
+        .or_else(|| new_overlap.map(|(_, (node, _))| *node));
     finding.node_key = missing.and_then(|sample| sample.key.clone());
     finding
 }
