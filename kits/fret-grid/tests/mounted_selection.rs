@@ -230,6 +230,7 @@ fn one_way_multiple_selection_sends_one_typed_request_without_optimistic_members
                     ..
                 },
             edit: Some(edit),
+            ..
         },
     ] = events.as_slice()
     else {

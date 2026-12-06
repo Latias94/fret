@@ -269,7 +269,7 @@ impl InspectorParts {
         store: &DataStore,
         mount: &MountedBlueprint,
         published: &PublishedAction,
-        sink: &mut dyn TransactionSink,
+        sink: &mut DocumentEditSink<'_>,
     ) -> InspectorAction {
         if !published.is_deliverable_in(tree) || controller.cancel_published_edit(published) {
             return InspectorAction::Handled;

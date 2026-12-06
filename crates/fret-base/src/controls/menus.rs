@@ -1368,7 +1368,7 @@ impl BaseRuntime {
         }
         // The skin may give the host ownership of the group's checked values.
         if control.port.mode() == PortMode::Controlled && menu.host_owned_group {
-            self.unregister_menu_radio(id);
+            self.unregister_menu_radio(tree, id);
             return;
         }
         let checked = control.accepted == UiValue::Bool(true);
