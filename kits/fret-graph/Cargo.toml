@@ -21,6 +21,7 @@ smol_str.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+fret-game = { path = "../fret-game" }
 fret-test.workspace = true
 fret-wgpu.workspace = true
 pollster.workspace = true
