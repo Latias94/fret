@@ -1,8 +1,14 @@
 use std::collections::{BTreeMap, HashMap};
 
-use fret_core::{EditMode, NodeId, TreeId, UiAction, UiTree, value::VectorChannel};
+use fret_base::{BaseRuntime, ControlKind, ControlState, DraftPhase, EditKey, ValuePort};
+use fret_core::{
+    ChangeReason, ChangeSource, CoreEditProposal, EditMode, EditPhase, EventKind, InputEvent,
+    NodeId, OccupantId, TransactionId, TreeId, UiAction, UiTree, input::AuthoredEventInput,
+    value::VectorChannel,
+};
 use fret_data::{
-    DataStore, PathPrivacy, UiValue, ValueKind,
+    DataStore, PathPrivacy, UiValue, ValueKind, WriterAuthority,
+    frame::PublishedAction,
     patch::{CustomTagSpec, MountedBlueprint},
     reflect::FieldKind,
     schema::{
@@ -17,7 +23,7 @@ use smol_str::{SmolStr, format_smolstr};
 use crate::{
     Consensus, DocumentId, FieldView, InspectorAction, InspectorController, InspectorPin,
     InspectorSkinError, TargetId, TransactionSink,
-    skin::{TAG, find_part, within},
+    skin::{TAG, edit_result, find_part, within},
 };
 
 const MODEL: &str = "model";
@@ -184,6 +190,14 @@ struct ChannelRoute {
     numeric: bool,
 }
 
+#[derive(Debug)]
+struct NumberEdit {
+    control: OccupantId,
+    source_kind: ChangeSource,
+    proposal: CoreEditProposal,
+    payload: UiValue,
+}
+
 /// Publishes typed rows from a mounted `reflection_inspector` and settles its requests.
 #[derive(Debug)]
 pub struct ModelInspectorParts {
@@ -194,6 +208,7 @@ pub struct ModelInspectorParts {
     model: UiValue,
     request: UiValue,
     routes: HashMap<SmolStr, ChannelRoute>,
+    number_edits: HashMap<EditKey, NumberEdit>,
 }
 
 impl ModelInspectorParts {
@@ -227,6 +242,7 @@ impl ModelInspectorParts {
             model: UiValue::Null,
             request: UiValue::Null,
             routes: HashMap::new(),
+            number_edits: HashMap::new(),
         })
     }
 
@@ -255,6 +271,9 @@ impl ModelInspectorParts {
             controller.clear_selection();
         }
         controller.refresh(targets);
+        controller.retire_dead_input(tree, |node| {
+            mount.is_live_node(node) && within(tree, self.sections, node)
+        });
 
         let mut rows = Vec::new();
         let mut routes = HashMap::new();
@@ -279,21 +298,146 @@ impl ModelInspectorParts {
         self.model = model;
         self.request = request;
         self.routes = routes;
+        controller.retire_dead_input(tree, |node| {
+            mount.is_live_node(node) && within(tree, self.sections, node)
+        });
         Ok(())
     }
 
-    /// Resolves the authored request by channel ID and commits one reflected transaction.
-    /// Pass [`fret_base::BaseRuntime::submitted_edit_mode`] for the action before
-    /// acknowledging its write so numeric scrubs preserve the offset between targets.
-    #[allow(clippy::too_many_arguments)]
+    /// Queues Begin, Live and Cancel for Studio's controlled numbers after Base routes input.
+    /// Base queues the Commit on the same authored route. Publish the frame before delivering
+    /// any of these effects with [`Self::handle_action`].
+    pub fn queue_number_edits(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        mount: &MountedBlueprint,
+        base: &BaseRuntime,
+        event: &InputEvent,
+    ) {
+        if !self.belongs_to(tree, store, mount) {
+            return;
+        }
+        self.number_edits.retain(|key, edit| {
+            if !edit.control.is_live_in(tree) {
+                return false;
+            }
+            let state = base.state(key.control);
+            match state
+                .filter(|state| state.edit_key() == Some(*key))
+                .and_then(ControlState::draft_phase)
+            {
+                Some(DraftPhase::Editing) => true,
+                Some(_) => false,
+                None => {
+                    edit.proposal.phase = EditPhase::Cancel;
+                    edit.proposal.reason =
+                        state.map_or(ChangeReason::CaptureLost, ControlState::reason);
+                    edit.proposal.occupant = Some(edit.control);
+                    edit.dispatch(tree, mount);
+                    false
+                }
+            }
+        });
+
+        let capture = event
+            .pointer_id()
+            .and_then(|pointer| tree.pointer_capture(pointer));
+        let Some(target) = capture
+            .map(|capture| capture.target)
+            .or_else(|| tree.focused_for_seat(event.seat()))
+        else {
+            return;
+        };
+        let Some(control) = base
+            .part_owner(target)
+            .and_then(|owner| base.state(owner.control))
+        else {
+            return;
+        };
+        let Some((key, occupant)) = control.edit_key().zip(tree.occupant_id(control.node())) else {
+            return;
+        };
+        if control.spec().kind != ControlKind::DragNumber
+            || !matches!(
+                control.port(),
+                ValuePort::AuthoredControlled {
+                    request: "change",
+                    ..
+                }
+            )
+            || control.draft_phase() != Some(DraftPhase::Editing)
+            || !mount.is_live_node(occupant.node)
+            || !within(tree, self.sections, occupant.node)
+            || base.resolve_writer_authority(tree, store, occupant)
+                != WriterAuthority::ControlledRequest
+        {
+            return;
+        }
+        let (Some(request), Some(payload), Some(baseline)) = (
+            self.request.as_str(),
+            control
+                .draft_value()
+                .filter(|value| finite_number(value).is_some()),
+            control.edit_baseline(key),
+        ) else {
+            return;
+        };
+        let source_kind = capture.zip(event.pointer_id()).map_or_else(
+            || tree.active_input_device_for_seat(key.seat).source(),
+            |(_, pointer)| pointer.source(),
+        );
+        let action = UiAction::Trigger {
+            source: occupant.node,
+            action: store.action_interner_mut().intern(request),
+            payload: None,
+            source_kind,
+            seat: key.seat,
+            surface: tree.surface_origin(tree.interaction_root(target)),
+            tx: TransactionId(key.tx),
+            point: None,
+            command_context: None,
+        };
+        let Some(mut proposal) = base.proposal_for_action(tree, &action) else {
+            return;
+        };
+        let edit = match self.number_edits.entry(key) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let mut begin = proposal.clone();
+                begin.phase = EditPhase::Begin;
+                begin.mode = match begin.mode {
+                    EditMode::RelativeDelta(_) => EditMode::RelativeDelta(0.0),
+                    EditMode::Absolute(_) => EditMode::Absolute(baseline.clone()),
+                };
+                let edit = NumberEdit {
+                    control: occupant,
+                    source_kind,
+                    proposal: begin,
+                    payload: payload.clone(),
+                };
+                if !edit.dispatch(tree, mount) {
+                    return;
+                }
+                entry.insert(edit)
+            }
+        };
+        if proposal.mode != edit.proposal.mode {
+            proposal.phase = EditPhase::Live;
+            edit.proposal = proposal;
+            edit.payload = payload.clone();
+            edit.dispatch(tree, mount);
+        }
+    }
+
+    /// Settles a request from a published frame, using its gesture metadata and authored channel ID.
     pub fn handle_action(
         &self,
         controller: &mut InspectorController,
         tree: &UiTree,
         store: &DataStore,
         mount: &MountedBlueprint,
-        action: &UiAction,
-        mode: Option<&EditMode>,
+        published: &PublishedAction,
         sink: &mut dyn TransactionSink,
     ) -> InspectorAction {
         let UiAction::Trigger {
@@ -301,8 +445,10 @@ impl ModelInspectorParts {
             action,
             payload,
             surface,
+            seat,
+            tx,
             ..
-        } = action
+        } = &published.action
         else {
             return InspectorAction::Forward;
         };
@@ -333,19 +479,43 @@ impl ModelInspectorParts {
         if controller.row_generation(&route.path) != route.generation {
             return InspectorAction::Handled;
         }
-        let mode = match mode {
-            Some(EditMode::RelativeDelta(delta)) if route.numeric => {
-                delta.is_finite().then_some(EditMode::RelativeDelta(*delta))
+        let (phase, reason, mode) = match &published.edit {
+            Some(edit) if edit.tx == *tx => {
+                let mode = match &edit.mode {
+                    EditMode::RelativeDelta(delta) if route.numeric && delta.is_finite() => {
+                        Some(edit.mode.clone())
+                    }
+                    EditMode::RelativeDelta(_) => None,
+                    EditMode::Absolute(_)
+                        if matches!(edit.phase, EditPhase::Begin | EditPhase::Cancel) =>
+                    {
+                        Some(edit.mode.clone())
+                    }
+                    EditMode::Absolute(value) if route.numeric => route.edit_mode(value),
+                    EditMode::Absolute(_) => route.edit_mode(value),
+                };
+                (edit.phase, edit.reason, mode)
             }
-            _ => route.edit_mode(value),
+            Some(_) => return InspectorAction::Handled,
+            None => (
+                EditPhase::Commit,
+                ChangeReason::Programmatic,
+                route.edit_mode(value),
+            ),
         };
         let Some(mode) = mode else {
             return InspectorAction::Handled;
         };
-        match controller.apply_edit_request(&route.path, route.channel, mode, sink) {
-            Ok(receipt) => InspectorAction::Applied(receipt),
-            Err(issue) => InspectorAction::Rejected(issue),
-        }
+        let Some(source) = tree.occupant_id(*source) else {
+            return InspectorAction::Handled;
+        };
+        let proposal = CoreEditProposal::new(*tx, phase, mode, reason, *seat, *surface);
+        edit_result(controller.route_field_edit(
+            (&route.path, route.channel),
+            source,
+            &proposal,
+            sink,
+        ))
     }
 
     fn belongs_to(&self, tree: &UiTree, store: &DataStore, mount: &MountedBlueprint) -> bool {
@@ -357,6 +527,31 @@ impl ModelInspectorParts {
             && mount.is_live_node(self.sections)
             && mount.part(self.sections) == Some("sections")
             && within(tree, self.root, self.sections)
+    }
+}
+
+impl NumberEdit {
+    fn dispatch(&self, tree: &mut UiTree, mount: &MountedBlueprint) -> bool {
+        let source = self.control.node;
+        let kind = EventKind::named("change");
+        mount.event_route(tree, source, &kind).is_some_and(|route| {
+            route.dispatch_proposal(
+                tree,
+                source,
+                source,
+                &kind,
+                AuthoredEventInput {
+                    source_kind: self.source_kind,
+                    seat: self.proposal.seat,
+                    surface: self.proposal.surface,
+                    tx: self.proposal.tx,
+                    point: None,
+                    command_context: None,
+                    payload: Some(self.payload.clone()),
+                },
+                self.proposal.clone(),
+            )
+        })
     }
 }
 

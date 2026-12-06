@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 
-use fret_core::{EditMode, EditPhase, NodeId, TreeId, UiAction, UiTree, value::VectorChannel};
+use fret_core::{
+    CoreEditProposal, EditMode, EditPhase, NodeId, TreeId, UiAction, UiTree, value::VectorChannel,
+};
 use fret_data::{
     BlueprintError, DataStore, FieldKind, PathId, PathOrigin, UiValue, ValueKey,
     patch::{CustomTagSpec, MountedBlueprint},
@@ -13,7 +15,7 @@ use thiserror::Error;
 use crate::{
     Consensus, DraftId, EditReceipt, FieldDraft, FieldKindId, FieldView, GroupId,
     InspectorController, KeyframeMark, ListEdit, MapKeyDraft, OverrideState, TransactionSink,
-    WriteRejection, collections::payload_kind, inspector::EditOrigin,
+    WriteRejection, collections::payload_kind,
 };
 
 pub(crate) const TAG: &str = "reflection_inspector";
@@ -115,6 +117,14 @@ pub enum InspectorAction {
     Rejected(WriteRejection),
 }
 
+pub(crate) fn edit_result(result: Result<Option<EditReceipt>, WriteRejection>) -> InspectorAction {
+    match result {
+        Ok(Some(receipt)) => InspectorAction::Applied(receipt),
+        Ok(None) => InspectorAction::Handled,
+        Err(issue) => InspectorAction::Rejected(issue),
+    }
+}
+
 #[derive(Debug)]
 enum RowAddress {
     Section(GroupId),
@@ -188,6 +198,18 @@ impl InspectorParts {
         self.root
     }
 
+    /// Identifies query and row writes that belong to the Inspector's action consumer.
+    pub fn owns_write_path(&self, store: &DataStore, path: PathId) -> bool {
+        let base = store.vector_projection(path).map_or(path, |(base, _)| base);
+        self.store == store.id()
+            && (base == self.query
+                || store
+                    .row_projection(base)
+                    .is_some_and(|(list, key, _, field)| {
+                        list == self.rows && key == "id" && matches!(field, "value" | "editor")
+                    }))
+    }
+
     /// Publishes an authored row model. Keyed loops preserve field and map-key editor identity.
     pub fn publish(
         &mut self,
@@ -199,7 +221,7 @@ impl InspectorParts {
         if !self.belongs_to(tree, store, mount) {
             return Err(InspectorSkinError::ForeignMount);
         }
-        controller.retire_dead_input(|node| mount.is_live_node(node) && tree.kind(node).is_some());
+        controller.retire_dead_input(tree, |node| mount.is_live_node(node));
         loop {
             let mut projection = Projection {
                 controller,
@@ -232,9 +254,7 @@ impl InspectorParts {
             )?;
             mount.flush(tree, store)?;
             self.routes = projection.routes;
-            if !controller
-                .retire_dead_input(|node| mount.is_live_node(node) && tree.kind(node).is_some())
-            {
+            if !controller.retire_dead_input(tree, |node| mount.is_live_node(node)) {
                 return Ok(());
             }
         }
@@ -263,6 +283,7 @@ impl InspectorParts {
                 surface,
                 tx,
                 channel,
+                reason,
                 ..
             } if surface.tree == self.tree && mount.is_live_node(*source) => {
                 if *source == self.filter && *path == self.query && channel.is_none() {
@@ -289,18 +310,28 @@ impl InspectorParts {
                         path,
                         channel: row_channel,
                         ..
-                    } => controller.route_field_edit(
-                        (path, row_channel.or(*channel)),
-                        EditOrigin {
-                            source: *source,
-                            surface: *surface,
-                            seat: *seat,
-                            tx: *tx,
-                        },
-                        *phase,
-                        mode,
-                        sink,
-                    ),
+                    } => {
+                        if *surface != tree.surface_origin(tree.interaction_root(*source)) {
+                            return InspectorAction::Handled;
+                        }
+                        let Some(source) = tree.occupant_id(*source) else {
+                            return InspectorAction::Handled;
+                        };
+                        let proposal = CoreEditProposal::new(
+                            *tx,
+                            *phase,
+                            mode.clone(),
+                            *reason,
+                            *seat,
+                            *surface,
+                        );
+                        controller.route_field_edit(
+                            (path, row_channel.or(*channel)),
+                            source,
+                            &proposal,
+                            sink,
+                        )
+                    }
                     RowAddress::MapKey(id) => match (phase, mode) {
                         (EditPhase::Cancel, _) => {
                             controller.cancel_map_key(*id);
@@ -405,11 +436,7 @@ impl InspectorParts {
             }
             _ => return InspectorAction::Forward,
         };
-        match result {
-            Ok(Some(receipt)) => InspectorAction::Applied(receipt),
-            Ok(None) => InspectorAction::Handled,
-            Err(issue) => InspectorAction::Rejected(issue),
-        }
+        edit_result(result)
     }
 
     fn belongs_to(&self, tree: &UiTree, store: &DataStore, mount: &MountedBlueprint) -> bool {

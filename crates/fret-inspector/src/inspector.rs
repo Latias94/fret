@@ -3,8 +3,8 @@ mod structure;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use fret_core::{
-    EditMode, EditPhase, NodeId, SeatId, SurfaceOrigin, TransactionId, UiTree,
-    input::ContextSlotValue, value::VectorChannel,
+    CoreEditProposal, EditMode, EditPhase, NodeId, OccupantId, SeatId, SurfaceOrigin,
+    TransactionId, UiTree, input::ContextSlotValue, value::VectorChannel,
 };
 use fret_data::{FieldKind, UiValue, patch::MountedBlueprint};
 use fret_render::Color;
@@ -18,6 +18,7 @@ use crate::{
     color::{ColorEdit, ColorEditKind},
     transaction::rejection,
     view::{FieldSnapshot, Sample, component},
+    widgets::WidgetSnapshot,
 };
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -44,7 +45,9 @@ impl ColorEditTarget {
     }
 
     fn owns(&self, origin: EditOrigin) -> bool {
-        self.source == origin.source && self.surface == origin.surface && self.floor.0 < origin.tx.0
+        self.source == origin.source.node
+            && self.surface == origin.surface
+            && self.floor.0 < origin.tx.0
     }
 }
 
@@ -60,6 +63,8 @@ pub struct InspectorController {
     groups: Vec<(GroupId, Vec<SmolStr>)>,
     fields: HashMap<SmolStr, FieldSnapshot>,
     drafts: HashMap<(SmolStr, Option<VectorChannel>), DraftSession>,
+    field_transactions: HashMap<(SmolStr, Option<VectorChannel>), TransactionId>,
+    widget_edits: HashMap<SmolStr, (WidgetSnapshot, FieldBaseline)>,
     driven: HashSet<SmolStr>,
     map: MapDrafts,
     generation: u64,
@@ -71,25 +76,36 @@ pub struct InspectorController {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct EditOrigin {
-    pub(crate) source: NodeId,
-    pub(crate) surface: SurfaceOrigin,
-    pub(crate) seat: SeatId,
-    pub(crate) tx: TransactionId,
+struct EditOrigin {
+    source: OccupantId,
+    surface: SurfaceOrigin,
+    seat: SeatId,
+    tx: TransactionId,
 }
 
 #[derive(Debug)]
 struct DraftSession {
-    baseline: Vec<DraftSample>,
-    generation: (u64, u64),
-    owner: Option<EditOrigin>,
+    baseline: FieldBaseline,
     origin: Option<EditOrigin>,
     rgb_only: bool,
     draft: FieldDraft,
 }
 
+impl DraftSession {
+    fn owner(&self) -> Option<EditOrigin> {
+        self.origin.filter(|_| self.draft.issue.is_none())
+    }
+}
+
+#[derive(Debug)]
+struct FieldBaseline {
+    generation: (u64, u64),
+    samples: Vec<DraftSample>,
+}
+
 #[derive(Debug)]
 struct DraftSample {
+    target: TargetRef,
     value: Option<UiValue>,
     local_override: Option<Option<UiValue>>,
 }
@@ -159,6 +175,7 @@ impl InspectorController {
         self.groups.clear();
         self.fields.clear();
         self.drafts.clear();
+        self.field_transactions.clear();
         self.driven.clear();
         self.map.rows.clear();
         self.list_revisions.clear();
@@ -378,7 +395,7 @@ impl InspectorController {
     fn cancel_color_draft(&mut self, target: &ColorEditTarget) {
         let key = (target.path.clone(), None);
         if self.drafts.get(&key).is_some_and(|draft| {
-            draft.generation == target.generation
+            draft.baseline.generation == target.generation
                 && draft.origin.is_some_and(|origin| target.owns(origin))
         }) {
             self.drafts.remove(&key);
@@ -402,34 +419,48 @@ impl InspectorController {
         if edit.tx.0 <= target.floor.0 {
             return Ok(None);
         }
+        let Some(source) = tree.occupant_id(target.source) else {
+            return Ok(None);
+        };
         let path = target.path();
         let key = (target.path.clone(), None);
-        let active = self.drafts.get(&key).and_then(|draft| draft.owner);
+        let active = self.drafts.get(&key).and_then(DraftSession::owner);
         let owner = EditOrigin {
-            source: target.source,
+            source,
             surface: target.surface,
             seat: SeatId::PRIMARY,
             tx: edit.tx,
         };
-        let value = UiValue::Color(edit.after);
+        let proposal = CoreEditProposal::absolute(
+            edit.tx,
+            edit.phase,
+            UiValue::Color(edit.after),
+            fret_core::ChangeReason::Programmatic,
+            owner.seat,
+            owner.surface,
+        );
         let result = match (edit.kind, edit.phase) {
             (ColorEditKind::OneShot, EditPhase::Commit) if active.is_none() => {
-                self.write_field(path, None, value, sink).map(Some)
+                self.route_field_edit((path, None), source, &proposal, sink)
             }
             (ColorEditKind::Session | ColorEditKind::Eyedropper, EditPhase::Begin)
                 if active.is_none() =>
             {
-                self.writable_field(path)?;
-                let mut draft = self.new_draft(path, Some(owner), EditMode::Absolute(value));
-                draft.rgb_only = edit.kind == ColorEditKind::Eyedropper;
-                self.drafts.insert(key.clone(), draft);
-                Ok(None)
+                let result = self.route_field_edit((path, None), source, &proposal, sink);
+                if let Some(draft) = self
+                    .drafts
+                    .get_mut(&key)
+                    .filter(|draft| draft.owner() == Some(owner))
+                {
+                    draft.rgb_only = edit.kind == ColorEditKind::Eyedropper;
+                }
+                result
             }
-            (ColorEditKind::Session | ColorEditKind::Eyedropper, phase)
+            (ColorEditKind::Session | ColorEditKind::Eyedropper, _)
                 if active == Some(owner)
                     && self.drafts[&key].rgb_only == (edit.kind == ColorEditKind::Eyedropper) =>
             {
-                self.route_field_edit((path, None), owner, phase, &EditMode::Absolute(value), sink)
+                self.route_field_edit((path, None), source, &proposal, sink)
             }
             _ => return Ok(None),
         };
@@ -451,15 +482,21 @@ impl InspectorController {
             .get(&key)
             .ok_or_else(|| rejection("edit.missing", "No active field draft"))?;
         let result = self
-            .field_edit(path, channel, draft)
+            .field_edit(
+                path,
+                channel,
+                &draft.baseline,
+                &draft.draft.mode,
+                draft.rgb_only,
+            )
             .and_then(|edit| sink.apply(edit));
         match &result {
-            Ok(_) => {
+            Ok(receipt) => {
+                self.observe_field_edit(path, receipt);
                 self.drafts.remove(&key);
             }
             Err(issue) => {
                 if let Some(session) = self.drafts.get_mut(&key) {
-                    session.owner = None;
                     session.draft.issue = Some(issue.clone());
                 }
             }
@@ -470,32 +507,44 @@ impl InspectorController {
     pub(crate) fn route_field_edit(
         &mut self,
         (path, channel): (&str, Option<VectorChannel>),
-        owner: EditOrigin,
-        phase: EditPhase,
-        mode: &EditMode,
+        source: OccupantId,
+        proposal: &CoreEditProposal,
         sink: &mut dyn TransactionSink,
     ) -> Result<Option<EditReceipt>, WriteRejection> {
         let key = (path.into(), channel);
-        let current_owner = self.drafts.get(&key).and_then(|session| session.owner);
-        if current_owner.is_some_and(|active| active != owner) {
-            return Ok(None);
+        let owner = EditOrigin {
+            source,
+            surface: proposal.surface,
+            seat: proposal.seat,
+            tx: proposal.tx,
+        };
+        let phase = proposal.phase;
+        let mode = &proposal.mode;
+        let current_owner = self.drafts.get(&key).and_then(DraftSession::owner);
+        if current_owner != Some(owner) {
+            if current_owner.is_some()
+                || self
+                    .field_transactions
+                    .get(&key)
+                    .is_some_and(|tx| tx.0 >= owner.tx.0)
+                || !matches!(
+                    (phase, mode),
+                    (EditPhase::Begin, _) | (EditPhase::Commit, EditMode::Absolute(_))
+                )
+            {
+                return Ok(None);
+            }
+            self.writable_field(path)?;
+            self.field_transactions.insert(key.clone(), owner.tx);
+            self.drafts
+                .insert(key.clone(), self.new_draft(path, Some(owner), mode.clone()));
         }
         match phase {
-            EditPhase::Begin if current_owner.is_none() => {
-                self.drafts
-                    .insert(key, self.new_draft(path, Some(owner), mode.clone()));
-            }
-            EditPhase::Cancel if current_owner == Some(owner) => {
+            EditPhase::Begin => {}
+            EditPhase::Cancel => {
                 self.drafts.remove(&key);
             }
             EditPhase::Live | EditPhase::Commit => {
-                if current_owner.is_none() {
-                    if phase == EditPhase::Live || matches!(mode, EditMode::RelativeDelta(_)) {
-                        return Ok(None);
-                    }
-                    self.drafts
-                        .insert(key.clone(), self.new_draft(path, Some(owner), mode.clone()));
-                }
                 if let Some(draft) = self.drafts.get_mut(&key) {
                     draft.draft.mode = mode.clone();
                     draft.draft.issue = None;
@@ -504,23 +553,18 @@ impl InspectorController {
                     return self.commit_field_draft(path, channel, sink).map(Some);
                 }
             }
-            _ => {}
         }
         Ok(None)
     }
 
-    /// Settles a one-shot channel request against the latest accepted snapshot. A receipt
-    /// advances that snapshot before the next request is handled, even within one action drain.
-    pub(crate) fn apply_edit_request(
-        &mut self,
-        path: &SmolStr,
-        channel: Option<VectorChannel>,
-        mode: EditMode,
-        sink: &mut dyn TransactionSink,
-    ) -> Result<EditReceipt, WriteRejection> {
-        let draft = self.new_draft(path, None, mode);
-        let receipt = sink.apply(self.field_edit(path, channel, &draft)?)?;
-        if let Some(field) = self.fields.get_mut(path) {
+    /// Advances reflected values between refreshes. List snapshots wait for refresh
+    /// so it can detect index changes and retire the old row identities.
+    fn observe_field_edit(&mut self, path: &str, receipt: &EditReceipt) {
+        if let Some(field) = self
+            .fields
+            .get_mut(path)
+            .filter(|field| !matches!(payload_kind(&field.meta.kind), FieldKind::List(_)))
+        {
             let accepted: HashMap<_, _> = receipt
                 .applied
                 .changes
@@ -538,27 +582,31 @@ impl InspectorController {
                 }
             }
         }
-        Ok(receipt)
     }
 
-    fn new_draft(&self, path: &str, owner: Option<EditOrigin>, mode: EditMode) -> DraftSession {
-        let baseline = self
-            .fields
-            .get(path)
-            .into_iter()
-            .flat_map(|field| &field.samples)
-            .map(|sample| DraftSample {
-                value: sample.value.as_ref().ok().cloned(),
-                local_override: sample.local_override.clone(),
-            })
-            .collect();
+    fn new_draft(&self, path: &str, origin: Option<EditOrigin>, mode: EditMode) -> DraftSession {
         DraftSession {
-            baseline,
-            generation: self.row_generation(path),
-            owner,
-            origin: owner,
+            baseline: self.field_baseline(path),
+            origin,
             rgb_only: false,
             draft: FieldDraft { mode, issue: None },
+        }
+    }
+
+    fn field_baseline(&self, path: &str) -> FieldBaseline {
+        FieldBaseline {
+            generation: self.row_generation(path),
+            samples: self
+                .fields
+                .get(path)
+                .into_iter()
+                .flat_map(|field| &field.samples)
+                .map(|sample| DraftSample {
+                    target: sample.id,
+                    value: sample.value.as_ref().ok().cloned(),
+                    local_override: sample.local_override.clone(),
+                })
+                .collect(),
         }
     }
 
@@ -566,11 +614,13 @@ impl InspectorController {
         &self,
         path: &str,
         channel: Option<VectorChannel>,
-        draft: &DraftSession,
+        baseline: &FieldBaseline,
+        mode: &EditMode,
+        rgb_only: bool,
     ) -> Result<DocumentEdit, WriteRejection> {
         let field = self.writable_field(path)?;
-        if draft.generation != self.row_generation(path)
-            || draft.baseline.len() != field.samples.len()
+        if baseline.generation != self.row_generation(path)
+            || baseline.samples.len() != field.samples.len()
         {
             return Err(edit_conflict());
         }
@@ -583,18 +633,19 @@ impl InspectorController {
         let changes = field
             .samples
             .iter()
-            .zip(&draft.baseline)
+            .zip(&baseline.samples)
             .map(|(sample, baseline)| {
                 let current = sample_value(sample)?;
-                if baseline.local_override != sample.local_override {
+                if baseline.target != sample.id || baseline.local_override != sample.local_override
+                {
                     return Err(edit_conflict());
                 }
-                let next = match &draft.draft.mode {
+                let next = match mode {
                     EditMode::Absolute(value) => {
                         if baseline.value.as_ref() != Some(current) {
                             return Err(edit_conflict());
                         }
-                        if draft.rgb_only && matches!(kind, FieldKind::Color) {
+                        if rgb_only && matches!(kind, FieldKind::Color) {
                             let alpha = current.as_color().ok_or_else(invalid_value)?.a;
                             let rgb = value.as_color().ok_or_else(invalid_value)?;
                             UiValue::Color(fret_render::Color { a: alpha, ..rgb })
@@ -629,6 +680,44 @@ impl InspectorController {
             })
             .collect::<Result<Vec<_>, _>>()?;
         Ok(document_edit(field, changes))
+    }
+
+    pub(crate) fn begin_widget_edit(
+        &mut self,
+        path: &str,
+        begin: impl FnOnce() -> Option<WidgetSnapshot>,
+    ) -> bool {
+        if self.widget_edits.contains_key(path) {
+            return false;
+        }
+        let Some(snapshot) = begin() else {
+            return false;
+        };
+        self.widget_edits
+            .insert(path.into(), (snapshot, self.field_baseline(path)));
+        true
+    }
+
+    pub(crate) fn prepare_widget_edit(
+        &self,
+        path: &str,
+        current: WidgetSnapshot,
+        encode: impl FnOnce() -> UiValue,
+    ) -> Result<Option<DocumentEdit>, WriteRejection> {
+        self.widget_edits
+            .get(path)
+            .filter(|(before, _)| before != &current)
+            .map(|(_, baseline)| {
+                self.field_edit(path, None, baseline, &EditMode::Absolute(encode()), false)
+            })
+            .transpose()
+    }
+
+    pub(crate) fn finish_widget_edit(&mut self, path: &str, receipt: Option<&EditReceipt>) -> bool {
+        if let Some(receipt) = receipt {
+            self.observe_field_edit(path, receipt);
+        }
+        self.widget_edits.remove(path).is_some()
     }
 
     pub fn revert_override(
@@ -727,11 +816,17 @@ impl InspectorController {
             .ok_or_else(|| rejection("field.widget", "The field has a different widget"))
     }
 
-    pub(crate) fn retire_dead_input(&mut self, is_live: impl Fn(NodeId) -> bool) -> bool {
+    pub(crate) fn retire_dead_input(
+        &mut self,
+        tree: &UiTree,
+        is_live: impl Fn(NodeId) -> bool,
+    ) -> bool {
         let previous = self.drafts.len();
         self.drafts.retain(|(path, _), draft| {
-            draft.generation == row_generation(self.generation, &self.list_revisions, path)
-                && draft.origin.is_none_or(|origin| is_live(origin.source))
+            draft.baseline.generation == row_generation(self.generation, &self.list_revisions, path)
+                && draft.origin.is_none_or(|origin| {
+                    origin.source.is_live_in(tree) && is_live(origin.source.node)
+                })
         });
         previous != self.drafts.len()
     }
