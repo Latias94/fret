@@ -1,0 +1,221 @@
+@fret(1)
+
+struct TrackRow {
+    id: String,
+    label: String,
+    top: Length,
+    height: Length,
+    group: Bool,
+    child: Bool,
+    collapsed: Bool,
+    muted: Bool,
+    locked: Bool,
+    selected: Bool,
+}
+
+struct Tick {
+    id: String,
+    x: Length,
+    major: Bool,
+    label: String,
+}
+
+extern readonly timeline_rows: List<TrackRow> = "timeline.rows"
+extern readonly timeline_ruler: List<Tick> = "timeline.ruler"
+extern readonly timeline_mode: String = "timeline.mode"
+extern readonly timeline_playhead: Number = "timeline.playhead"
+extern readonly timeline_selection: Number = "timeline.selection_count"
+extern readonly timeline_zoom: Number = "timeline.zoom"
+
+style (.heading) {
+    font-size: 12px
+    font-weight: 700
+    color: #dce5f0
+    vertical-align: "center"
+}
+
+style (.muted) {
+    color: #98a7bd
+    font-size: 11px
+    vertical-align: "center"
+}
+
+style (.readout) {
+    bg: #252e3d
+    color: #c7d6e8
+    font-size: 11px
+    height: 25px
+    padding-x: 9px
+    radius: 4px
+    vertical-align: "center"
+    wrap: false
+}
+
+style (.rail) {
+    width: 118px
+    flex-shrink: 0
+    bg: #1f2633
+}
+
+export template TimelineSplit {
+    col {
+        width: 100vw
+        height: 100vh
+        min-width: 0px
+        padding: 16px
+        gap: 12px
+        bg: #141923
+
+        grid @container(axis: inline) {
+            key: "toolbar"
+            width: 100%
+            min-width: 0px
+            flex-shrink: 0
+            grid-template-columns: $(self.width) >= 640px ? "minmax(0, 1fr) 106px 165px" : "minmax(0, 1fr) 165px"
+            gap: 6px
+            align-items: "center"
+            text("Motion timeline") {
+                key: "title"
+                class: "heading"
+                font-size: 18px
+                height: 28px
+                wrap: false
+            }
+            text(f"{timeline_mode} view") { key: "view-mode"; class: "readout" }
+            text(f"{timeline_playhead:.2} s  /  24 fps") { key: "time-readout"; class: "readout" }
+        }
+
+        grid @container(axis: inline) {
+            key: "workspace"
+            width: 100%
+            min-width: 0px
+            flex-shrink: 0
+            grid-template-columns: $(self.width) >= 640px ? "minmax(0, 1fr) 168px" : "minmax(0, 1fr)"
+            align-items: "start"
+            gap: 12px
+
+            col {
+                min-width: 0px
+                gap: 2px
+                bg: #303a4a
+
+                row {
+                    height: 24px
+                    bg: #1f2633
+                    text("Dope Sheet") { class: "heading rail"; padding-x: 10px }
+                    box {
+                        key: "ruler"
+                        clip-children: true
+                        flex-grow: 1
+                        min-width: 0px
+                        for tick in (timeline_ruler) key (tick.id) {
+                            box {
+                                position: "absolute"
+                                inset-start: tick.x
+                                inset-top: 0px
+                                width: 1px
+                                height: 24px
+                                box {
+                                    position: "absolute"
+                                    inset-bottom: 0px
+                                    width: 1px
+                                    height: tick.major ? 6px : 3px
+                                    bg: #62738a
+                                }
+                                if (tick.major) {
+                                    text(tick.label) {
+                                        class: "muted"
+                                        position: "absolute"
+                                        inset-start: 4px
+                                        inset-top: 0px
+                                        width: 76px
+                                        height: 20px
+                                        wrap: false
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                split_pane &panes {
+                    key: "split-panes"
+                    orientation: "vertical"
+                    height: 354px
+                    default-value: 0.4
+                    min-first: 80
+                    min-second: 110
+                    row @part(first) {
+                        min-height: 0px
+                        box {
+                            class: "rail"
+                            clip-children: true
+                            key: "track-labels"
+                            for track in (timeline_rows) key (track.id) {
+                                text(track.label) {
+                                    class: "muted"
+                                    position: "absolute"
+                                    inset-top: track.top
+                                    inset-start: 0px
+                                    width: 100%
+                                    height: track.height
+                                    padding-start: track.child ? 20px : 10px
+                                    color: track.group ? #e1e9f3 : #acbbce
+                                    wrap: false
+                                }
+                            }
+                        }
+                        timeline_dope_sheet {
+                            key: "dope-sheet"
+                            height: 100%
+                            flex-grow: 1
+                            min-width: 0px
+                            bg: #141822
+                            aria-label: "Keyframe tracks"
+                        }
+                    }
+
+                    box @part(handle) {
+                        key: "pane-divider"
+                        height: 4px
+                        flex-shrink: 0
+                        cursor: "row-resize"
+                        aria-label: "Resize timeline panes"
+                        bg: #303a4a
+                    }
+
+                    row @part(second) {
+                        min-height: 0px
+                        col {
+                            class: "rail"
+                            padding: 10px
+                            gap: 4px
+                            text("Curve Editor") { class: "heading" }
+                            text("Value") { class: "muted" }
+                        }
+                        timeline_curve_editor {
+                            key: "curve-editor"
+                            height: 100%
+                            flex-grow: 1
+                            min-width: 0px
+                            bg: #141822
+                            aria-label: "Value curves"
+                        }
+                    }
+                }
+            }
+
+            col {
+                key: "inspector"
+                min-width: 0px
+                gap: 8px
+                padding: 12px
+                bg: #1f2633
+                radius: 5px
+                text("Keyframe inspector") { class: "heading"; height: 20px }
+                text(f"{timeline_selection} selected") { key: "selection-count"; class: "muted" }
+                text(f"{timeline_zoom:.0} px/s") { key: "zoom-readout"; class: "muted" }
+            }
+        }
+    }
+}

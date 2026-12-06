@@ -1,0 +1,24 @@
+[package]
+name = "fret-timeline-offscreen-tests"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[[test]]
+name = "pixels"
+path = "pixels.rs"
+
+[dev-dependencies]
+fret-base = { path = "../../../../crates/fret-base" }
+fret-canvas = { path = "../../../../crates/fret-canvas" }
+fret-core = { path = "../../../../crates/fret-core" }
+fret-cpu = { path = "../../../../crates/fret-cpu" }
+fret-data = { path = "../../../../crates/fret-data" }
+fret-render = { path = "../../../../crates/fret-render" }
+fret-test = { path = "../../../fret-test" }
+fret-timeline = { path = "../.." }
+
+[lints.rust]
+unsafe_code = "forbid"
