@@ -620,9 +620,34 @@ fn same_length_secret_edits_invalidate_validation_and_can_restore_the_baseline()
         .runtime
         .begin_field_validation(&mut ui.tree, field)
         .unwrap();
+    let secret_path = ui.store.path("secret.title");
+    assert!(ui.store.set(secret_path, "abc".into()));
+    assert!(
+        ui.store
+            .set_privacy(secret_path, fret_data::PathPrivacy::Secret)
+    );
+    let dirty_grant = ui
+        .mount
+        .authorize_secret_field_attr(
+            &ui.tree,
+            &ui.store,
+            (editor, secret_path),
+            root,
+            "data-dirty",
+        )
+        .unwrap();
     for (text, dirty) in [("xyz", Some("true")), ("abc", None)] {
         assert!(ui.tree.set_text_selection_utf16(editor, [0, 3]));
         assert!(ui.dispatch(InputEvent::TextCommit(text.into())).consumed);
+        assert_eq!(ui.tree.state_attr(root, "data-dirty"), None);
+        assert!(ui.runtime.publish_secret_field_attr(
+            &mut ui.tree,
+            &ui.store,
+            field,
+            (editor, secret_path),
+            "data-dirty",
+            Some(&dirty_grant),
+        ));
         assert_eq!(ui.tree.state_attr(root, "data-dirty"), dirty);
         assert_eq!(ui.tree.state_attr(root, "data-validating"), None);
         assert!(

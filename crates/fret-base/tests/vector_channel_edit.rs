@@ -136,7 +136,7 @@ fn escape_cancels_a_slider_channel_edit_and_preserves_a_concurrent_host_edit() {
         );
         let draft = controls.state(controls.control(slider).unwrap()).unwrap();
         assert_eq!(draft.draft_value(), Some(&UiValue::F64(y)));
-        assert!(store.drain_actions(&mut tree).is_empty());
+        drain_edit(&mut tree, &mut store, EditPhase::Live, UiValue::F64(y));
         assert_eq!(store.get(position), Some(&original));
     }
 

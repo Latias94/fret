@@ -138,6 +138,8 @@ fn accept_write(
     assert_eq!(*value, expected.into());
     assert!(ui.store.set(path, value.clone()));
     let revision = ui.store.revision(path).unwrap();
+    let expects_receipt = ui.base.edit_key_for_action(action).is_some();
+    assert!(expects_receipt || output.actions.len() <= 1);
     let acknowledged = ui.acknowledge_base_write(
         action,
         fret_base::WriteOutcome::Accepted {
@@ -145,7 +147,7 @@ fn accept_write(
             revision,
         },
     );
-    assert_eq!(acknowledged, output.actions.len() > 1);
+    assert_eq!(acknowledged, expects_receipt);
     ui.pump(Duration::ZERO).unwrap();
 }
 
@@ -3598,16 +3600,16 @@ fn studio_inspector_discloses_locally_and_through_the_host_binding() {
         )
         .unwrap();
     assert!(
-        matches!(tester.take_output().actions.as_slice(), [UiAction::SetPath { path, mode: fret_core::EditMode::Absolute(UiValue::Bool(true)), .. }] if *path == expanded)
-    );
-    assert!(
         tester
             .tree
             .semantic_flags(host)
             .contains(SemanticsFlags::COLLAPSED)
     );
-    assert!(tester.store.set(expanded, true.into()));
-    tester.pump(Duration::ZERO).unwrap();
+    let controlled_section = tester
+        .tree
+        .parent(tester.tree.parent(host).unwrap())
+        .unwrap();
+    accept_write(&mut tester, controlled_section, expanded, true);
     assert!(
         tester
             .tree

@@ -92,14 +92,6 @@ impl ValuePort {
         matches!(self, Self::TwoWay { write, .. } if store.origin(write.path) == Some(PathOrigin::Local))
     }
 
-    pub(crate) fn write_route(
-        &self,
-        store: &DataStore,
-        transactional_row_source: Option<PathId>,
-    ) -> Option<WriteRoute> {
-        self.route_for(self.writer_authority(store, transactional_row_source))
-    }
-
     pub(crate) fn writer_authority(
         &self,
         store: &DataStore,

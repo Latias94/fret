@@ -682,6 +682,27 @@ fn radio_enter_on_selected_item_closes_and_group_writes_back_the_loser() {
     assert!(ui.acknowledge(key, true, 10));
     let one = ui.store.path("one");
     let two = ui.store.path("two");
+    // Host-owned radio losers settle through their own EditProposal instead of direct store.set.
+    assert_eq!(ui.store.get(one), Some(&UiValue::Bool(true)));
+    let loser_key = ui
+        .base
+        .state(ui.base.control(ui.node("one")).unwrap())
+        .unwrap()
+        .edit_key()
+        .unwrap();
+    let loser_actions = ui.store.drain_actions(&mut ui.tree);
+    assert!(loser_actions.iter().any(|action| matches!(
+        action,
+        UiAction::SetPath {
+            path,
+            phase: EditPhase::Commit,
+            mode: EditMode::Absolute(UiValue::Bool(false)),
+            tx,
+            ..
+        } if *path == one && tx.0 == loser_key.tx
+    )));
+    ui.set("one", false);
+    assert!(ui.acknowledge(loser_key, false, 11));
     assert_eq!(ui.store.get(one), Some(&UiValue::Bool(false)));
     assert_eq!(ui.store.get(two), Some(&UiValue::Bool(true)));
     assert_eq!(ui.value("one"), &UiValue::Bool(false));

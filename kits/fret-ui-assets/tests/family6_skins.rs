@@ -1205,7 +1205,16 @@ fn replay_grid_window(source: &'static str, viewport_key: &str, ops: &[WindowOp]
                 Role::ListBoxOption,
                 node,
             )
-            || matches!(op, WindowOp::Reveal(index) if ui.tree.focused() != node(index))
+            || matches!(
+                op,
+                WindowOp::Reveal(index)
+                    if ui.tree.focused() != Some(viewport)
+                        || ui
+                            .tree
+                            .semantic_node(viewport)
+                            .and_then(|node| node.active_descendant)
+                            != node(index)
+            )
         {
             return false;
         }

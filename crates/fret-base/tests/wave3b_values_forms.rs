@@ -405,8 +405,9 @@ fn secret_field_grants_are_scoped_to_one_attribute_and_current_occupants() {
     };
     assert!(ui.tree.set_focus_in(ui.mount.root(), editor));
     let pending = ui.base.begin_field_validation(&mut ui.tree, id).unwrap();
-    assert_eq!(ui.tree.state_attr(field, "data-validating"), None);
+    assert_eq!(ui.tree.state_attr(field, "data-validating"), Some("true"));
     ui.replace_text(editor, "xyz");
+    assert_eq!(ui.tree.state_attr(field, "data-validating"), None);
     assert!(
         !ui.base
             .resolve_field_validation(&mut ui.tree, pending, Ok(()))
@@ -432,8 +433,13 @@ fn secret_field_grants_are_scoped_to_one_attribute_and_current_occupants() {
             message: "Private validation feedback".into(),
         })
     ));
-    assert_eq!(ui.tree.state_attr(field, "data-error"), None);
-    assert_eq!(ui.tree.state_attr(form, "data-invalid"), None);
+    assert_eq!(
+        ui.tree.state_attr(field, "data-error"),
+        Some("Private validation feedback")
+    );
+    assert_eq!(ui.tree.state_attr(form, "data-invalid"), Some("true"));
+    assert_eq!(ui.tree.state_attr(field, "data-filled"), None);
+    assert_eq!(ui.tree.state_attr(field, "data-dirty"), None);
     assert!(publish(&mut ui, "data-filled", &filled));
     ui.tree.retire_occupant(editor).unwrap();
     assert!(!publish(&mut ui, "data-filled", &filled));

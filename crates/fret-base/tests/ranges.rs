@@ -488,8 +488,9 @@ fn slider_collision_modes_keep_the_gap_and_one_host_transaction() {
         assert!(
             matches!(actions.as_slice(), [
             UiAction::SetPath { phase: EditPhase::Begin, tx: begin, .. },
+            UiAction::SetPath { phase: EditPhase::Live, tx: live, mode: EditMode::Absolute(preview), .. },
             UiAction::SetPath { phase: EditPhase::Commit, tx: commit, mode: EditMode::Absolute(value), .. },
-        ] if begin.0 == key.tx && commit == begin && value == &values(&expected)),
+        ] if begin.0 == key.tx && live == begin && commit == begin && preview == &values(&expected) && value == &values(&expected)),
             "{mode}: {actions:?}"
         );
         let canonical = values(&expected);

@@ -182,8 +182,6 @@ impl Field {
             FieldStatus {
                 dirty: false,
                 filled: false,
-                valid: None,
-                validating: false,
                 ..self.status
             }
         } else {
@@ -191,8 +189,8 @@ impl Field {
         }
     }
 
-    fn public_issue(&self, private: bool) -> Option<&WriteRejection> {
-        self.issue.as_ref().filter(|_| !private)
+    fn public_issue(&self, _private: bool) -> Option<&WriteRejection> {
+        self.issue.as_ref()
     }
 }
 
@@ -607,8 +605,12 @@ fn primary_multiline_enabled(tree: &UiTree, node: NodeId) -> bool {
         .is_some_and(|config| config.multiline && config.submit_on_primary_enter)
 }
 
-fn field_issue(field: &Field, issue: Option<WriteRejection>) -> Option<WriteRejection> {
-    let missing = field.required && !field.status.filled && !field.status.disabled;
+fn field_issue(
+    field: &Field,
+    issue: Option<WriteRejection>,
+    private: bool,
+) -> Option<WriteRejection> {
+    let missing = !private && field.required && !field.status.filled && !field.status.disabled;
     issue
         .or_else(|| field.external_error.clone())
         .or_else(|| match &field.validation {
@@ -1199,12 +1201,12 @@ impl BaseRuntime {
         field.status.focused = focused;
         field.status.disabled = disabled;
         field.status.validating = matches!(field.validation, FieldValidationState::Pending(_));
-        let next_issue = field_issue(field, issue);
+        let next_issue = field_issue(field, issue, private);
         let issue_changed = field.issue != next_issue;
         field.issue = next_issue;
         field.status.valid = if field.issue.is_some() || field.external_valid == Some(false) {
             Some(false)
-        } else if field.required && !disabled {
+        } else if !private && field.required && !disabled {
             field.status.filled.then_some(true)
         } else if field.validation == FieldValidationState::Valid {
             Some(true)
@@ -1440,8 +1442,7 @@ impl BaseRuntime {
                 continue;
             }
             invalid = true;
-            if !state.private
-                && let Some(owner) = state.target.map(|target| target.owner)
+            if let Some(owner) = state.target.map(|target| target.owner)
                 && tree
                     .semantic_flags(owner)
                     .contains(SemanticsFlags::FOCUSABLE)

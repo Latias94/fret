@@ -874,6 +874,18 @@ impl Collection {
         (!tree.semantic_flags(node).contains(F::HIDDEN)).then_some(node)
     }
 
+    fn sync_row_visibility(&self, tree: &mut UiTree) {
+        if self.registered_palette() {
+            return;
+        }
+        for &row in &self.rows {
+            if self.live_row(tree, row) {
+                let visible = self.position(self.row_index(row)).is_some();
+                tree.set_control_hidden(row.node, !visible);
+            }
+        }
+    }
+
     fn bound_node(&self, tree: &UiTree, index: usize) -> Option<NodeId> {
         let row = *self.mounted.get(&index)?;
         self.live_row(tree, row).then_some(row.node)
@@ -2154,6 +2166,7 @@ impl BaseRuntime {
                 collection.leave_focus(tree, owner, seat);
             }
         }
+        collection.sync_row_visibility(tree);
         if !collection.registered_palette()
             && (collection.focus_seat.is_some() || collection.open.presented)
             && collection.pending_focus_index(tree).is_none()
@@ -2485,8 +2498,11 @@ impl BaseRuntime {
         } else if !ControlledOverlay::present(&mut collection.open, tree, surface, layer) {
             collection.open.set_requested_open(false);
             return false;
-        } else if !palette {
-            self.anchored_overlays.insert(id);
+        } else {
+            tree.set_control_hidden(content, false);
+            if !palette {
+                self.anchored_overlays.insert(id);
+            }
         }
         collection.embedded_context = embedded_context;
         collection.opening_seat = if palette && !embedded && !capture_context {
@@ -2501,6 +2517,7 @@ impl BaseRuntime {
             seat
         };
         collection.sync_bound_query(tree);
+        collection.sync_row_visibility(tree);
         collection.active = collection
             .selected_index(tree, &control.value_state.accepted)
             .or_else(|| collection.initial_active(tree));

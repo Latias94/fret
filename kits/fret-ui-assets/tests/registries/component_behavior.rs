@@ -535,12 +535,12 @@ fn inspector_disclosure_uses_local_state_or_a_writable_host_path() {
     tester.click(&controlled, true).unwrap();
     tester.pump(Duration::ZERO).unwrap();
     assert_expanded(&tester, &controlled, false);
-    assert!(matches!(
-        tester.take_output().actions.as_slice(),
-        [UiAction::SetPath { path, mode: EditMode::Absolute(UiValue::Bool(true)), .. }] if *path == expanded
-    ));
-    assert!(tester.store.set(expanded, true.into()));
-    tester.pump(Duration::ZERO).unwrap();
+    let controlled_button = only(&tester, &controlled);
+    let controlled_section = tester
+        .tree
+        .parent(tester.tree.parent(controlled_button).unwrap())
+        .unwrap();
+    super::accept_write(&mut tester, controlled_section, expanded, true);
     assert_expanded(&tester, &controlled, true);
 }
 
