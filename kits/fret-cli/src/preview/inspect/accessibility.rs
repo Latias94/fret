@@ -1,10 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use fret_a11y::{
-    Accessibility, GraftTarget,
-    accesskit::{Action, Node, NodeId as AccessId, Role, TreeId, TreeUpdate},
-};
-use fret_core::{NodeId, UiTree, semantics::SemanticsFlags, text::TextLayoutCache};
+use fret_a11y::accesskit::{Action, Node, NodeId as AccessId, Role, TreeUpdate};
+use fret_core::{NodeId, UiTree, semantics::SemanticsFlags};
 use fret_data::{DataStore, patch::MountedBlueprint};
 use fret_tooling::oracle::OracleFinding;
 use serde::Serialize;
@@ -116,27 +113,15 @@ impl NameBindings<'_> {
 pub(in crate::preview) fn collect_accessibility(
     report: &mut PreviewReport,
     tree: &UiTree,
-    root: NodeId,
-    text: &mut TextLayoutCache,
     locations: &HashMap<NodeId, NodeLocation>,
     bindings: NameBindings<'_>,
+    updates: &[TreeUpdate],
 ) {
-    let mut accessibility = Accessibility::default();
-    accessibility.set_active(true);
-    let updates = accessibility.update(
-        tree,
-        root,
-        text,
-        GraftTarget {
-            tree_id: TreeId::ROOT,
-            scale: f64::from(report.fixture.scale),
-        },
-    );
     let location = |id: AccessId| {
         tree.node_for_semantics_id(id.0)
             .and_then(|id| locations.get(&id))
     };
-    let [update] = updates.as_slice() else {
+    let [update] = updates else {
         fail(
             report,
             tree,

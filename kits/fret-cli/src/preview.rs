@@ -1,5 +1,6 @@
 mod fixture;
 mod inspect;
+mod interaction;
 mod pixels;
 mod probe;
 
@@ -13,6 +14,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use fret_a11y::{Accessibility, GraftTarget, accesskit::TreeId};
 use fret_base::BaseRuntime;
 use fret_core::{UiTree, layout::ViewportMetrics, paint::PaintCache};
 use fret_data::{
@@ -118,6 +120,8 @@ pub(super) struct PreviewReport {
     layout: BTreeMap<String, inspect::LayoutNode>,
     semantics: BTreeMap<String, inspect::SemanticNode>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    interaction: Option<interaction::Report>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     cpu: Option<CpuReport>,
     #[serde(skip)]
     text_sample: Option<oracle::TextScaleSample>,
@@ -141,6 +145,7 @@ enum Phase {
     Mount,
     Layout,
     Semantics,
+    Interaction,
     Pixels,
 }
 
@@ -159,6 +164,7 @@ impl Phase {
             Self::Mount => "mount",
             Self::Layout => "layout",
             Self::Semantics => "semantics",
+            Self::Interaction => "interaction",
             Self::Pixels => "pixels",
         }
     }
@@ -171,6 +177,8 @@ struct Phases {
     mount: Status,
     layout: Status,
     semantics: Status,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    interaction: Option<Status>,
     pixels: Status,
 }
 
@@ -181,6 +189,7 @@ impl Phases {
             Phase::Mount => &mut self.mount,
             Phase::Layout => &mut self.layout,
             Phase::Semantics => &mut self.semantics,
+            Phase::Interaction => self.interaction.get_or_insert(Status::Limited),
             Phase::Pixels => &mut self.pixels,
         }
     }
@@ -229,6 +238,7 @@ impl PreviewReport {
             coverage: Vec::new(),
             layout: BTreeMap::new(),
             semantics: BTreeMap::new(),
+            interaction: None,
             cpu: None,
             text_sample: None,
             story: None,
@@ -239,6 +249,29 @@ impl PreviewReport {
         self.oracle.failed()
             || self.phases.cannot_preview()
             || [self.phases.layout, self.phases.semantics].contains(&Status::Failed)
+            || self.phases.interaction == Some(Status::Failed)
+    }
+
+    pub(super) fn has_runtime_limits(&self) -> bool {
+        [self.phases.mount, self.phases.layout, self.phases.semantics].contains(&Status::Limited)
+            || self.phases.interaction == Some(Status::Limited)
+    }
+
+    pub(super) fn unprovided_parameters(
+        uri: &AssetUri,
+        entry: &str,
+        options: &PreviewOptions,
+        parameters: &[&str],
+    ) -> CliResult<Self> {
+        let mut report = Self::new(uri, options)?;
+        report.entry = Some(entry.into());
+        report.phases.static_check = Status::Passed;
+        report.phases.interaction = Some(Status::Limited);
+        for &param in parameters {
+            report.limit(&[Phase::Mount], "required_parameter", param, None);
+        }
+        report.finish_runtime();
+        Ok(report)
     }
 
     fn record_oracle(&mut self, mut finding: OracleFinding) {
@@ -332,19 +365,50 @@ impl PreviewReport {
         }
     }
 
+    fn finish_runtime(&mut self) {
+        self.apply_coverage();
+        if self.phases.mount != Status::Passed {
+            self.oracle.limit(
+                oracle::CoverageLimit::SurfaceUnavailable,
+                "Static checks or mounting prevented a runtime inspection",
+            );
+        } else if self.coverage.iter().any(|limit| {
+            limit
+                .phases
+                .iter()
+                .any(|phase| matches!(phase, Phase::Layout | Phase::Semantics))
+        }) {
+            self.oracle.limit(
+                oracle::CoverageLimit::HostFixtureIncomplete,
+                "Host data, localization, or controllers limit the inspected fixture",
+            );
+        }
+        for finding in &mut self.oracle.findings {
+            finding
+                .repro
+                .get_or_insert_with(|| self.fixture.oracle_repro());
+        }
+    }
+
     fn blueprint_error(&mut self, phase: Phase, error: &BlueprintError, tags: &[CustomTagSpec]) {
         *self.phases.status(phase) = Status::Failed;
         self.diagnostics.extend(check_error(error, &self.uri, tags));
     }
 
-    fn write_text(&mut self, out: &mut impl Write) -> io::Result<()> {
-        for phase in Phase::ALL {
+    pub(super) fn write_text(&mut self, out: &mut impl Write) -> io::Result<()> {
+        let phases = Phase::ALL
+            .into_iter()
+            .chain(self.phases.interaction.map(|_| Phase::Interaction));
+        for phase in phases {
             let status = match self.phases.status(phase) {
                 Status::Passed => "passed",
                 Status::Failed => "failed",
                 Status::Limited => "limited",
             };
             writeln!(out, "{} {status}", phase.name())?;
+        }
+        if let Some(interaction) = &self.interaction {
+            interaction.write_text(out)?;
         }
         for diagnostic in &self.diagnostics {
             writeln!(out, "{diagnostic}")?;
@@ -582,7 +646,7 @@ fn preview_candidate(
                             &manifest,
                             &control_options,
                             None,
-                            true,
+                            RenderMode::Preview { text_scale: true },
                         )?;
                         unscaled = control.text_sample;
                     }
@@ -593,7 +657,9 @@ fn preview_candidate(
                         &manifest,
                         options,
                         patch_mount,
-                        check_text_scale,
+                        RenderMode::Preview {
+                            text_scale: check_text_scale,
+                        },
                     )?;
                     if let (Some(unscaled), Some(scaled)) = (unscaled, report.text_sample.take()) {
                         let layout_failures = report
@@ -631,29 +697,33 @@ fn preview_candidate(
         report.phases.static_check = Status::Failed;
         None
     };
-    report.apply_coverage();
-    if report.phases.mount != Status::Passed {
-        report.oracle.limit(
-            oracle::CoverageLimit::SurfaceUnavailable,
-            "Static checks or mounting prevented a runtime inspection",
-        );
-    } else if report.coverage.iter().any(|limit| {
-        limit
-            .phases
-            .iter()
-            .any(|phase| matches!(phase, Phase::Layout | Phase::Semantics))
-    }) {
-        report.oracle.limit(
-            oracle::CoverageLimit::HostFixtureIncomplete,
-            "Host data, localization, or controllers limit the inspected fixture",
-        );
-    }
-    for finding in &mut report.oracle.findings {
-        finding
-            .repro
-            .get_or_insert_with(|| report.fixture.oracle_repro());
-    }
+    report.finish_runtime();
     Ok(PreviewResult { report, png })
+}
+
+pub(super) fn skin_entry(
+    uri: &AssetUri,
+    compiled: &Arc<CompiledModule>,
+    entry: &str,
+    mount_entry: &str,
+    options: &PreviewOptions,
+) -> CliResult<PreviewReport> {
+    let mut report = PreviewReport::new(uri, options)?;
+    report.entry = Some(entry.into());
+    report.phases.static_check = Status::Passed;
+    report.phases.interaction = Some(Status::Limited);
+    let manifest = compiled.manifest(mount_entry)?;
+    render_entry(
+        &mut report,
+        &Candidate::Source(compiled.documents()),
+        compiled,
+        &manifest,
+        options,
+        None,
+        RenderMode::SkinSuite { mount_entry },
+    )?;
+    report.finish_runtime();
+    Ok(report)
 }
 
 fn entry_name<'a>(
@@ -680,6 +750,11 @@ fn entry_name<'a>(
     }
 }
 
+enum RenderMode<'a> {
+    Preview { text_scale: bool },
+    SkinSuite { mount_entry: &'a str },
+}
+
 fn render_entry(
     report: &mut PreviewReport,
     candidate: &Candidate<'_>,
@@ -687,7 +762,7 @@ fn render_entry(
     manifest: &BlueprintManifest,
     options: &PreviewOptions,
     patch_mount: Option<&mut Option<PatchPreview>>,
-    capture_text_scale: bool,
+    mode: RenderMode<'_>,
 ) -> CliResult<Option<Vec<u8>>> {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
@@ -704,10 +779,13 @@ fn render_entry(
         ..MountOptions::default()
     };
     let mut base = BaseRuntime::default();
-    let entry = report
-        .entry
-        .as_deref()
-        .expect("the entry has been validated");
+    let entry = match mode {
+        RenderMode::Preview { .. } => report
+            .entry
+            .as_deref()
+            .expect("the entry has been validated"),
+        RenderMode::SkinSuite { mount_entry } => mount_entry,
+    };
     let tags = compiled.custom_tags();
     let mounted = match candidate {
         Candidate::Source(_) => compiled.mount(&mut tree, &mut store, entry, mount),
@@ -742,7 +820,8 @@ fn render_entry(
 
     let mut text = fixture::text_cache();
     let mut paint_cache = PaintCache::new();
-    if options.focus.is_some() || options.probe_first_focus {
+    let skin_suite = matches!(mode, RenderMode::SkinSuite { .. });
+    if options.focus.is_some() || options.probe_first_focus || skin_suite {
         paint_cache.enable_damage_tracking();
     }
     let mut draw_list = DrawList::new();
@@ -843,46 +922,64 @@ fn render_entry(
         }
     }
     report.phases.mount = Status::Passed;
-    if capture_text_scale {
+    if matches!(mode, RenderMode::Preview { text_scale: true }) {
         report.text_sample = Some(oracle::TextScaleSample::capture(
-            &tree,
+            probe.runtime.tree,
             root,
-            &mut text,
-            &draw_list,
+            probe.runtime.text,
+            probe.runtime.draw_list,
             viewport.root_font_size,
             options.scale,
         ));
     }
-    let missing = fixture::missing_host_data(manifest, &store, &mock);
+    let missing = fixture::missing_host_data(manifest, probe.runtime.store, &mock);
     fixture::report_limits(report, &missing, &locale);
     let locations = inspect::collect_layout(
         report,
-        &tree,
-        &store,
-        &mounted,
-        &base,
-        &mut text,
+        probe.runtime.tree,
+        probe.runtime.store,
+        probe.mounted,
+        probe.base,
+        probe.runtime.text,
         inspect::LayoutFixture {
             blueprint,
             root_font_size: viewport.root_font_size,
             text_scale: options.text_scale,
         },
     );
-    for finding in oracle::inspect_geometry(&tree, root, &base) {
+    for finding in oracle::inspect_geometry(probe.runtime.tree, root, probe.base) {
         report.record_oracle(finding);
     }
+    let mut accessibility = Accessibility::default();
+    accessibility.set_active(true);
+    let target = GraftTarget {
+        tree_id: TreeId::ROOT,
+        scale: f64::from(options.scale),
+    };
+    let updates = accessibility.update(probe.runtime.tree, root, probe.runtime.text, target);
     inspect::collect_accessibility(
         report,
-        &tree,
-        root,
-        &mut text,
+        probe.runtime.tree,
         &locations,
         inspect::NameBindings {
-            store: &store,
-            mounted: &mounted,
+            store: probe.runtime.store,
+            mounted: probe.mounted,
             missing: &missing,
         },
+        &updates,
     );
+    if skin_suite {
+        interaction::inspect(
+            report,
+            &mut probe,
+            &locations,
+            accessibility,
+            target,
+            updates,
+        );
+        report.limit(PIXEL_PHASE, "headless_suite", "rasterization", None);
+        return Ok(None);
+    }
     let png = pixels::capture(report, surface, &mut draw_list, &text, options.png);
     if let Some(patch_mount) = patch_mount {
         *patch_mount = Some(PatchPreview {
@@ -912,10 +1009,14 @@ pub(super) fn run_with_defaults(
     let mut data = None;
     let mut check = skin_check;
     let mut json = false;
+    let mut suite = None;
     while let Some(arg) = args.next() {
         let mut value = || next(&mut args, &arg);
         match arg.to_str() {
             Some("-h" | "--help") => {
+                if skin_check {
+                    println!("{}", crate::skin::USAGE);
+                }
                 println!("{USAGE}");
                 return Ok(true);
             }
@@ -928,6 +1029,14 @@ pub(super) fn run_with_defaults(
             }
             Some("--data") => set_once(&mut data, PathBuf::from(value()?), "--data")?,
             Some("--check") => check = true,
+            Some("--suite") if skin_check => {
+                let name = utf8(value()?)?;
+                if name != "l1-l2" {
+                    return Err("expected --suite l1-l2".into());
+                }
+                set_once(&mut suite, name, "--suite")?;
+            }
+            Some("--json") if skin_check => json = true,
             Some("--rtl") => options.rtl = true,
             Some("--pseudo-l10n") => options.pseudo_l10n = true,
             Some("--size") => options.size = logical_size(&utf8(value()?)?)?,
@@ -973,6 +1082,16 @@ pub(super) fn run_with_defaults(
     options.png = output.is_some();
     let (files, input) = sources.resolve(&input)?;
     let uri = files.project_uri(&input)?;
+    if suite.is_some() {
+        if options.png || matches!(options.backend, PreviewBackend::Gpu) {
+            return Err(
+                "--suite l1-l2 requires headless checking without --output or --backend gpu".into(),
+            );
+        }
+        options.probe_first_focus = false;
+        let mut provider = files.into_provider()?;
+        return crate::skin::check_suite(&mut *provider, &uri, &options, json);
+    }
     let baseline = if check {
         load_audit_baseline(&files, &uri)?
     } else {

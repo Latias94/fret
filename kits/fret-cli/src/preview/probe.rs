@@ -1,5 +1,5 @@
 use fret_base::{BaseRuntime, UiSurfaceRuntime};
-use fret_core::{InputEvent, KeyCode, KeyStroke};
+use fret_core::{InputEvent, InputResponse, KeyCode, KeyStroke};
 use fret_data::{
     BlueprintError,
     frame::{SurfaceFrame, SurfaceFrameInput},
@@ -90,36 +90,7 @@ impl PreviewProbe<'_> {
         }
         let mut visited = std::collections::HashSet::new();
         loop {
-            let stroke = KeyStroke::logical(KeyCode::Tab, Default::default());
-            for event in [
-                InputEvent::KeyDown {
-                    stroke: stroke.clone(),
-                    repeat: false,
-                },
-                InputEvent::KeyUp { stroke },
-            ] {
-                self.base.dispatch(
-                    self.runtime.tree,
-                    self.runtime.store,
-                    root,
-                    event,
-                    Default::default(),
-                );
-                let attempts = self.runtime.tree.take_matching_dismiss_attempts(|attempt| {
-                    self.base
-                        .part_owner(attempt.root)
-                        .is_some_and(|owner| self.base.collection(owner.control).is_some())
-                });
-                for attempt in attempts {
-                    self.base.resolve_collection_dismissal(
-                        self.runtime.tree,
-                        self.runtime.store,
-                        attempt,
-                        true,
-                    );
-                }
-            }
-            Self::surface_runtime(&mut self.runtime, self.base).flush([&mut *self.mounted])?;
+            self.key(KeyCode::Tab)?;
             let tree = &self.runtime.tree;
             let current = tree.focused();
             if current.is_some() && target.is_none_or(|target| current == Some(target)) {
@@ -133,6 +104,41 @@ impl PreviewProbe<'_> {
                 return Ok(false);
             }
         }
+    }
+
+    pub(super) fn key(&mut self, code: KeyCode) -> Result<(), BlueprintError> {
+        let stroke = KeyStroke::logical(code, Default::default());
+        self.dispatch(InputEvent::KeyDown {
+            stroke: stroke.clone(),
+            repeat: false,
+        });
+        self.dispatch(InputEvent::KeyUp { stroke });
+        Self::surface_runtime(&mut self.runtime, self.base).flush([&mut *self.mounted])?;
+        Ok(())
+    }
+
+    pub(super) fn dispatch(&mut self, event: InputEvent) -> InputResponse {
+        let response = self.base.dispatch(
+            self.runtime.tree,
+            self.runtime.store,
+            self.input.root,
+            event,
+            Default::default(),
+        );
+        let attempts = self.runtime.tree.take_matching_dismiss_attempts(|attempt| {
+            self.base
+                .part_owner(attempt.root)
+                .is_some_and(|owner| self.base.collection(owner.control).is_some())
+        });
+        for attempt in attempts {
+            self.base.resolve_collection_dismissal(
+                self.runtime.tree,
+                self.runtime.store,
+                attempt,
+                true,
+            );
+        }
+        response
     }
 }
 
