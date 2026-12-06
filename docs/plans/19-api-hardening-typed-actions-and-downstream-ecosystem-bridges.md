@@ -3,7 +3,7 @@
 - **Priority**: P1 (executes strictly after Plan 18 clears all architectural and state-machine debt).
 - **Status**: Planned ([execution index](README.md#plan-index-by-priority))
 - **Owning ADRs**: [ADR-0001](../adr/0001-hostless-runtime.md), [ADR-0002](../adr/0002-capability-placement.md), [ADR-0003](../adr/0003-fret-source-model.md), [ADR-0006](../adr/0006-reactive-state.md), [ADR-0011](../adr/0011-host-settled-edits.md), [ADR-0021](../adr/0021-shared-drawlist.md), [ADR-0024](../adr/0024-validated-tooling.md)
-- **Crates & Paths**: All root `crates/*`, `kits/fret-bindgen`, `kits/fret-tooling`, `kits/fret-cli`, `kits/fret-lsp`, `docs/contracts.md`, `docs/engine-integration.md` (plus separate external bridge repositories)
+- **Crates & Paths**: All root `crates/*`, `kits/fret-derive`, `kits/fret-bindgen`, `kits/fret-tooling`, `kits/fret-cli`, `kits/fret-lsp`, `docs/contracts.md`, `docs/engine-integration.md` (plus separate external bridge repositories)
 
 ---
 
@@ -26,9 +26,10 @@ Lock down Fret's public Rust APIs, `.fret` grammar/ABI, and `DrawList` binary la
   4. Publish one canonical author type-name table shared across source lowering, descriptors, and `fret-bindgen` (resolving `I64/U64/F64` vs `Int/u64/Number` duality), and promote `try_set_field -> Result<(), FieldRejection>` as the primary reflection write seam.
   5. Share wire-value validation and JSON key-order/escaping primitives across `fret-data` and `fret-bindgen`; generate expression intrinsic docs and VS Code tag highlights from the single authoritative compiler/catalog metadata; make `@story` the single source of story identity (removing duplicate JSON comment metadata).
 
-### Track `19b` — Typed Action Wire Envelopes & Bindgen Decoders (`fret-bindgen` + `fret-lsp`)
+### Track `19b` — Typed Action Wire Envelopes, Bindgen Decoders & Optional `UiViewModel` Derive (`kits/fret-bindgen`, `kits/fret-derive`, `kits/fret-lsp`)
 - Harden Native `.fret` typed `action` declarations and the exact `ActionWireEnvelope` contract (`NoPayload` vs `Payload(Null)` vs `Payload(value)` + `{"$u64": "..."}` exact unsigned wire encoding) end-to-end across `fret-data`, `fret-tooling`, `fret-lsp`, and `kits/fret-bindgen`.
 - Generate strongly-typed zero-overhead Rust decoders, dispatch enums, and grouped single-source ViewModel path binders in `kits/fret-bindgen` (preventing large-app glue-code explosion across 500+ fields and eliminating incentives to bypass typed paths with raw JSON strings) while preserving 100% dynamic `UiValue` host interoperability and identifier collision diagnostics.
+- Preserve the strict three-tier reflection boundary — neutral `UiSchema`/`UiReflect` contract in `fret-data`, optional proc-macros in `kits/fret-derive`, and external engine reflection bridges (e.g., `bevy_reflect` in `fret-bevy`, never coupling engine ECS components to Fret macros) — and complement `.fret -> Rust` `fret-bindgen` with a **separate** optional `#[derive(UiViewModel)]` macro in `kits/fret-derive` (kept strictly distinct from `#[derive(UiReflect)]` so HUDs and fixed panels never pay dynamic Inspector `UiSchema`/`FieldMeta` overhead): generating prefix-scoped `sync_to_store` batch binders over `UiValueCodec`/`PathKey<T>` with value-equality short-circuiting / per-field dirty checks (so per-frame game HUD calls incur zero downstream propagation or recomputation on unchanged fields) and exporting a static `extern` schema manifest verifiable by `fret check` and `fret-lsp`.
 
 ### Track `19c` — Non-`wgpu` C ABI (`fret-ffi`) & External Downstream Ecosystem Bridges
 - **Non-`wgpu` engine embedding (`fret-ffi` dedicated C ABI boundary crate over DX12 / Vulkan / RDG)**:
