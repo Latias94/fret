@@ -1,7 +1,7 @@
 use std::{hash::Hash, iter::successors, sync::Arc};
 
 use fret_core::{
-    NodeId, TreeError, TreeId, UiAction, UiTree,
+    NodeId, OccupantEpoch, OccupantId, TreeError, TreeId, UiAction, UiTree,
     input::SurfaceOrigin,
     layout::{Display, FlexDirection, RootSizing},
 };
@@ -298,7 +298,20 @@ pub struct SlotId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SlotToken {
     pub slot: SlotId,
-    pub generation: u32,
+    /// The owning tree's occupant epoch for this slot.
+    pub generation: OccupantEpoch,
+    tree: TreeId,
+    root: NodeId,
+}
+
+impl SlotToken {
+    pub fn occupant(self) -> OccupantId {
+        OccupantId {
+            tree: self.tree,
+            node: self.root,
+            epoch: self.generation,
+        }
+    }
 }
 
 /// An action and the identities of its pooled endpoints when first captured.
@@ -326,8 +339,6 @@ pub enum VirtualRowPoolError {
     InvalidValue(SmolStr),
     #[error("a pooled row template must have a fixed structure")]
     DynamicTemplate,
-    #[error("row slot generation is exhausted")]
-    GenerationExhausted,
     #[error(transparent)]
     Blueprint(#[from] BlueprintError),
     #[error(transparent)]
@@ -338,7 +349,7 @@ pub enum VirtualRowPoolError {
 struct Slot<K> {
     mount: MountedBlueprint,
     current_key: Option<K>,
-    generation: u32,
+    epoch: OccupantEpoch,
     fields: Box<[PathId]>,
     defaults: Box<[(PathId, UiValue)]>,
 }
@@ -464,8 +475,17 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
     pub fn accepts_slot_token(&self, token: SlotToken) -> bool {
         token.slot.pool == self.id
             && self.slots.get(token.slot.index).is_some_and(|slot| {
-                slot.current_key.is_some() && token.generation == slot.generation
+                slot.current_key.is_some() && self.token(token.slot.index) == token
             })
+    }
+
+    /// Also checks liveness when the caller can borrow the owning tree.
+    pub fn accepts_slot_token_in(&self, tree: &UiTree, token: SlotToken) -> bool {
+        self.accepts_slot_token(token)
+            && token.occupant().is_live_in(tree)
+            && self
+                .owner
+                .is_some_and(|owner| tree.parent(token.root) == Some(owner.container))
     }
 
     /// Writes an owned row-local source if the slot still represents the captured row.
@@ -560,18 +580,21 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
                 tokens.push(token);
             }
         }
-        (!tokens.is_empty()).then_some(GuardedRowAction { action, tokens })
+        (!tokens.is_empty()
+            && tokens
+                .iter()
+                .all(|&token| self.accepts_slot_token_in(tree, token)))
+        .then_some(GuardedRowAction { action, tokens })
     }
 
     /// Releases a deferred action for routing after checking every captured slot identity.
     pub fn validate_action(&self, tree: &UiTree, guarded: GuardedRowAction) -> Option<UiAction> {
         let owner = self.owner?;
         if owner.tree != tree.id()
-            || guarded.tokens.iter().any(|&token| {
-                !self.accepts_slot_token(token)
-                    || tree.parent(self.slots[token.slot.index].mount.root())
-                        != Some(owner.container)
-            })
+            || guarded
+                .tokens
+                .iter()
+                .any(|&token| !self.accepts_slot_token_in(tree, token))
         {
             return None;
         }
@@ -649,9 +672,6 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
             {
                 available.push(index);
                 if slot.current_key.is_some() {
-                    if slot.generation == u32::MAX {
-                        return Err(VirtualRowPoolError::GenerationExhausted);
-                    }
                     retiring.push(index);
                 }
             }
@@ -692,8 +712,9 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
         for index in retiring {
             let slot = &mut self.slots[index];
             let root = slot.mount.root();
-            tree.rotate_semantic_ids(root);
-            slot.generation += 1;
+            slot.epoch = tree
+                .retire_occupant(root)
+                .ok_or(VirtualRowPoolError::Detached)?;
             if let Some(key) = slot.current_key.take() {
                 self.live.remove(&key);
             }
@@ -837,7 +858,7 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
                     fields,
                     defaults,
                     current_key: None,
-                    generation: 0,
+                    epoch: OccupantEpoch::INITIAL,
                 });
                 Ok(())
             }
@@ -849,12 +870,15 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
     }
 
     fn token(&self, index: usize) -> SlotToken {
+        let slot = &self.slots[index];
         SlotToken {
             slot: SlotId {
                 pool: self.id,
                 index,
             },
-            generation: self.slots[index].generation,
+            generation: slot.epoch,
+            tree: slot.mount.tree_id(),
+            root: slot.mount.root(),
         }
     }
 }
@@ -891,4 +915,83 @@ fn set_visible(tree: &mut UiTree, root: NodeId, visible: bool) -> Result<(), Tre
             Display::None
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fret_core::{FrameDiagnosticRecord, FrameDiagnosticSink, FrameStage, NodeKind, NodeStyle};
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct Diagnostics(Mutex<Vec<FrameDiagnosticRecord>>);
+
+    impl FrameDiagnosticSink for Diagnostics {
+        fn on_stage_boundary(
+            &self,
+            _: TreeId,
+            _: u64,
+            _: FrameStage,
+            records: &[FrameDiagnosticRecord],
+        ) {
+            self.0.lock().unwrap().extend_from_slice(records);
+        }
+    }
+
+    #[test]
+    fn recycled_slot_rotates_its_occupant_and_semantic_identity_once() {
+        let program = crate::parse_blueprint("@fret(1)\ntemplate Row { text { value: \"row\"; } }")
+            .unwrap()
+            .compile(&[])
+            .unwrap();
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let diagnostics = Arc::new(Diagnostics::default());
+        tree.set_diagnostic_sink(Some(diagnostics.clone()));
+        let container = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let mut pool = VirtualRowPool::new(program, "Row", 1, std::iter::empty::<&str>());
+        let mut tokens = Vec::new();
+        let mut identities = Vec::new();
+        for key in ["A", "B", "A"] {
+            pool.reconcile(&mut tree, &mut store, container, [(key, [].as_slice())])
+                .unwrap();
+            let token = pool.slot_token(&key).unwrap();
+            assert!(pool.accepts_slot_token_in(&tree, token));
+            for &previous in &tokens {
+                assert!(!pool.accepts_slot_token_in(&tree, previous));
+                assert!(previous.generation < token.generation);
+            }
+            tokens.push(token);
+            identities.push(tree.semantics_id(token.root));
+        }
+        assert!(
+            tokens
+                .iter()
+                .all(|token| token.slot == tokens[0].slot && token.root == tokens[0].root)
+        );
+        assert_eq!(identities.into_iter().collect::<FxHashSet<_>>().len(), 3);
+        tree.flush_diagnostics(1, FrameStage::Publication);
+        let records = diagnostics.0.lock().unwrap();
+        let rotations: Vec<_> = records
+            .iter()
+            .filter_map(|record| match *record {
+                FrameDiagnosticRecord::OccupantRetired {
+                    node,
+                    old_epoch,
+                    new_epoch,
+                } if node == tokens[0].root => Some((old_epoch, new_epoch)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            rotations,
+            [
+                (tokens[0].generation, tokens[1].generation),
+                (tokens[1].generation, tokens[2].generation)
+            ]
+        );
+        drop(records);
+        pool.unmount(&mut tree, &mut store).unwrap();
+        assert!(!pool.accepts_slot_token(tokens[2]));
+    }
 }

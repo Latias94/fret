@@ -3,10 +3,13 @@ use std::{
     sync::{Arc, Mutex, PoisonError, Weak},
 };
 
-use fret_core::{EventKind, NodeId, TransactionId, UiTree};
+use fret_core::{EventKind, NodeId, OccupantId, TransactionId, UiTree};
 use smol_str::SmolStr;
 
-use super::{EventRoute, InstanceId, MountedBlueprint};
+use super::{
+    EditorSubmitProvenance, EventRoute, InstanceId, MountedBlueprint,
+    text_config::{editor_matches_path, editor_provenance, is_secret_editor},
+};
 use crate::{DataStore, PathId, PathPrivacy, UiValue, store::StoreId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -33,18 +36,16 @@ pub struct SubmitGrant {
 pub struct SubmitReceipt {
     permit: Weak<SubmitPermit>,
     tx: TransactionId,
-    draft_rev: u64,
-    privacy_gen: u64,
+    stamp: SubmitStamp,
     claimed: bool,
 }
 
 #[derive(Debug)]
 struct SubmitRoute {
-    node: NodeId,
+    occupant: OccupantId,
     event: EventKind,
     route: EventRoute,
     instance: InstanceId,
-    occupant_gen: u64,
     store: StoreId,
     path: PathId,
 }
@@ -54,7 +55,8 @@ const MAX_PENDING: usize = 32;
 #[derive(Debug)]
 pub(super) struct SubmitPermit {
     generation: u64,
-    occupant: u64,
+    occupant: OccupantId,
+    editor: Option<EditorSubmitProvenance>,
     path: PathId,
     recipient: SmolStr,
     accepted: Mutex<AcceptedTransactions>,
@@ -63,27 +65,45 @@ pub(super) struct SubmitPermit {
 #[derive(Debug, Default)]
 struct AcceptedTransactions {
     latest: Option<u64>,
-    pending: BTreeMap<u64, (u64, u64)>,
+    pending: BTreeMap<u64, SubmitStamp>,
     issued: VecDeque<u64>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct SubmitStamp {
+    editor: Option<EditorSubmitProvenance>,
+    path_revision: u64,
+    privacy_generation: u64,
+}
+
 impl SubmitPermit {
-    pub(super) fn accept(
+    pub(super) fn stamp_event(
         &self,
+        tree: &UiTree,
         store: &DataStore,
         generation: u64,
-        occupant: u64,
-        tx: TransactionId,
-    ) {
+        node: NodeId,
+    ) -> Option<SubmitStamp> {
         if self.generation != generation
-            || self.occupant != occupant
+            || self.occupant.node != node
+            || !self.occupant.is_live_in(tree)
             || store.privacy(self.path) != Some(PathPrivacy::Secret)
         {
-            return;
+            return None;
         }
-        let Some(revision) = store.revision(self.path) else {
-            return;
-        };
+        if let Some(editor) = self.editor
+            && editor_provenance(tree, store, editor.editor, self.path) != Some(editor)
+        {
+            return None;
+        }
+        Some(SubmitStamp {
+            editor: self.editor,
+            path_revision: store.revision(self.path)?,
+            privacy_generation: store.privacy_generation(),
+        })
+    }
+
+    pub(super) fn accept(&self, tx: TransactionId, stamp: SubmitStamp) {
         let mut accepted = self.accepted.lock().unwrap_or_else(PoisonError::into_inner);
         if accepted.latest.is_some_and(|latest| latest >= tx.0) {
             return;
@@ -92,12 +112,10 @@ impl SubmitPermit {
         if accepted.pending.len() == MAX_PENDING {
             accepted.pending.pop_first();
         }
-        accepted
-            .pending
-            .insert(tx.0, (revision, store.privacy_generation()));
+        accepted.pending.insert(tx.0, stamp);
     }
 
-    fn claim(&self, tx: TransactionId, stamp: (u64, u64)) -> Result<(), SubmitReceiptError> {
+    fn claim(&self, tx: TransactionId, stamp: SubmitStamp) -> Result<(), SubmitReceiptError> {
         let mut accepted = self.accepted.lock().unwrap_or_else(PoisonError::into_inner);
         if accepted.issued.contains(&tx.0) {
             return Err(SubmitReceiptError::Used);
@@ -125,37 +143,95 @@ impl MountedBlueprint {
         path: PathId,
         recipient: impl Into<SmolStr>,
     ) -> Result<SubmitGrant, SubmitReceiptError> {
-        let Some(route @ EventRoute::Authored(generation)) = self.event_route(tree, node, &event)
-        else {
-            return Err(SubmitReceiptError::Expired);
+        let mut editors = self
+            .owned_subtree(tree, self.root())
+            .filter(|&editor| is_secret_editor(tree, editor));
+        let editor = if is_secret_editor(tree, node) {
+            Some(node)
+        } else if let Some(first) = editors.next() {
+            let mut matches = std::iter::once(first)
+                .chain(editors)
+                .filter(|&editor| editor_matches_path(self, editor, path));
+            let editor = matches.next().ok_or(SubmitReceiptError::Expired)?;
+            if matches.next().is_some() {
+                return Err(SubmitReceiptError::Mismatch);
+            }
+            Some(editor)
+        } else {
+            None
         };
-        let occupant = tree.semantics_id(node);
+        self.grant_submit_route(tree, store, (node, event), editor, path, recipient.into())
+    }
+
+    /// Grants submission of a specific retained password editor and its current draft.
+    /// Use this when more than one editor can submit to the same host path.
+    pub fn grant_editor_submit(
+        &self,
+        tree: &UiTree,
+        store: &mut DataStore,
+        submit: (NodeId, EventKind),
+        (editor, path): (NodeId, PathId),
+        recipient: impl Into<SmolStr>,
+    ) -> Result<SubmitGrant, SubmitReceiptError> {
+        self.grant_submit_route(tree, store, submit, Some(editor), path, recipient.into())
+    }
+
+    fn grant_submit_route(
+        &self,
+        tree: &UiTree,
+        store: &mut DataStore,
+        (node, event): (NodeId, EventKind),
+        editor: Option<NodeId>,
+        path: PathId,
+        recipient: SmolStr,
+    ) -> Result<SubmitGrant, SubmitReceiptError> {
+        if !self.owns_live_node(tree, node) {
+            return Err(SubmitReceiptError::Expired);
+        }
+        let route @ EventRoute::Authored(generation) = self
+            .event_route(tree, node, &event)
+            .ok_or(SubmitReceiptError::Expired)?;
+        let occupant = tree.occupant_id(node).ok_or(SubmitReceiptError::Expired)?;
+        let editor = editor
+            .map(|editor| {
+                if !self.owns_live_node(tree, editor) || !editor_matches_path(self, editor, path) {
+                    return Err(SubmitReceiptError::Expired);
+                }
+                tree.occupant_id(editor)
+                    .and_then(|editor| editor_provenance(tree, store, editor, path))
+                    .ok_or(SubmitReceiptError::Expired)
+            })
+            .transpose()?;
         let permit = Arc::new(SubmitPermit {
             generation,
             occupant,
+            editor,
             path,
-            recipient: recipient.into(),
+            recipient,
             accepted: Mutex::default(),
         });
         let grant = SubmitGrant {
             route: SubmitRoute {
-                node,
+                occupant,
                 event,
                 route,
                 instance: self.instance(node).unwrap_or_else(|| self.root_instance()),
-                occupant_gen: occupant,
                 store: store.id(),
                 path,
             },
             permit: Some(permit.clone()),
         };
-        grant.revision(self, tree, store)?;
+        grant.stamp(self, tree, store)?;
         store.register_submit(tree, node, &permit)?;
         Ok(grant)
     }
 }
 
 impl SubmitGrant {
+    pub fn editor_provenance(&self) -> Option<EditorSubmitProvenance> {
+        self.permit.as_ref()?.editor
+    }
+
     pub fn revoke(&mut self) {
         self.permit = None;
     }
@@ -167,15 +243,13 @@ impl SubmitGrant {
         store: &mut DataStore,
         tx: TransactionId,
     ) -> Result<SubmitReceipt, SubmitReceiptError> {
-        let draft_rev = self.revision(mount, tree, store)?;
+        let stamp = self.stamp(mount, tree, store)?;
         let permit = self.permit.as_ref().ok_or(SubmitReceiptError::Expired)?;
-        let privacy_gen = store.privacy_generation();
-        permit.claim(tx, (draft_rev, privacy_gen))?;
+        permit.claim(tx, stamp)?;
         Ok(SubmitReceipt {
             permit: Arc::downgrade(permit),
             tx,
-            draft_rev,
-            privacy_gen,
+            stamp,
             claimed: false,
         })
     }
@@ -199,9 +273,7 @@ impl SubmitGrant {
         {
             return Err(SubmitReceiptError::Mismatch);
         }
-        if self.revision(mount, tree, store)? != receipt.draft_rev
-            || store.privacy_generation() != receipt.privacy_gen
-        {
+        if self.stamp(mount, tree, store)? != receipt.stamp {
             return Err(SubmitReceiptError::Expired);
         }
         store
@@ -209,28 +281,247 @@ impl SubmitGrant {
             .ok_or(SubmitReceiptError::Expired)
     }
 
-    fn revision(
+    fn stamp(
         &self,
         mount: &MountedBlueprint,
         tree: &UiTree,
         store: &DataStore,
-    ) -> Result<u64, SubmitReceiptError> {
+    ) -> Result<SubmitStamp, SubmitReceiptError> {
         let route = &self.route;
-        if self.permit.is_none()
-            || mount.ensure_mounted(store).is_err()
+        let permit = self.permit.as_ref().ok_or(SubmitReceiptError::Expired)?;
+        let node = route.occupant.node;
+        if mount.ensure_mounted(store).is_err()
             || route.store != store.id()
-            || mount.event_route(tree, route.node, &route.event) != Some(route.route)
-            || tree.semantics_id(route.node) != route.occupant_gen
+            || !mount.owns_live_node(tree, node)
+            || mount.event_route(tree, node, &route.event) != Some(route.route)
             || mount
-                .instance(route.node)
+                .instance(node)
                 .unwrap_or_else(|| mount.root_instance())
                 != route.instance
-            || store.privacy(route.path) != Some(PathPrivacy::Secret)
+            || permit.editor.is_some_and(|editor| {
+                !mount.owns_live_node(tree, editor.editor.node)
+                    || !editor_matches_path(mount, editor.editor.node, route.path)
+            })
         {
             return Err(SubmitReceiptError::Expired);
         }
-        store
-            .revision(route.path)
+        permit
+            .stamp_event(tree, store, permit.generation, node)
             .ok_or(SubmitReceiptError::Expired)
+    }
+}
+
+impl SubmitReceipt {
+    pub fn editor_provenance(&self) -> Option<EditorSubmitProvenance> {
+        self.stamp.editor
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{parse_blueprint, patch::MountOptions};
+    use fret_core::{ChangeSource, UiAction};
+
+    struct Form {
+        tree: UiTree,
+        store: DataStore,
+        mount: MountedBlueprint,
+        editor: NodeId,
+        submit: NodeId,
+        path: PathId,
+    }
+
+    impl Form {
+        fn new() -> Self {
+            let mut tree = UiTree::new();
+            let mut store = DataStore::new();
+            let path = store.path("draft");
+            assert!(store.set(path, "first".into()));
+            let mount = parse_blueprint(
+                r#"@fret(1)
+                extern secret draft: String
+                action save()
+                template Main {
+                    text_input { key: "editor"; secret: true; value: "first"; }
+                    button { key: "submit"; on click => emit save(); }
+                    host_slot { key: "attachment"; }
+                }"#,
+            )
+            .unwrap()
+            .compile(&[])
+            .unwrap()
+            .mount(&mut tree, &mut store, "Main", MountOptions::default())
+            .unwrap();
+            let editor = tree.find_by_key(mount.root(), "editor").unwrap();
+            let submit = tree.find_by_key(mount.root(), "submit").unwrap();
+            Self {
+                tree,
+                store,
+                mount,
+                editor,
+                submit,
+                path,
+            }
+        }
+
+        fn grant(&mut self) -> SubmitGrant {
+            self.mount
+                .grant_editor_submit(
+                    &self.tree,
+                    &mut self.store,
+                    (self.submit, EventKind::Click),
+                    (self.editor, self.path),
+                    "recipient",
+                )
+                .unwrap()
+        }
+
+        fn issue(&mut self, grant: &mut SubmitGrant) -> (TransactionId, SubmitReceipt) {
+            assert!(
+                self.tree
+                    .trigger(self.submit, &EventKind::Click, ChangeSource::Programmatic)
+            );
+            let batch = self
+                .store
+                .publish_frame(&mut self.tree, [&mut self.mount])
+                .unwrap();
+            let [
+                UiAction::Trigger {
+                    tx, payload: None, ..
+                },
+            ]: [UiAction; 1] = batch.into_actions().collect::<Vec<_>>().try_into().unwrap()
+            else {
+                panic!("expected one submit trigger");
+            };
+            let receipt = grant
+                .issue(&self.mount, &self.tree, &mut self.store, tx)
+                .unwrap();
+            (tx, receipt)
+        }
+
+        fn consume(
+            &self,
+            grant: &SubmitGrant,
+            receipt: &mut SubmitReceipt,
+            recipient: &str,
+            tx: TransactionId,
+        ) -> Result<&UiValue, SubmitReceiptError> {
+            grant.consume(receipt, &self.mount, &self.tree, &self.store, recipient, tx)
+        }
+    }
+
+    #[test]
+    fn receipt_expires_on_editor_recycle_or_draft_only_change() {
+        for recycle in [false, true] {
+            let mut form = Form::new();
+            let mut grant = form.grant();
+            let (tx, mut receipt) = form.issue(&mut grant);
+            let before = grant.editor_provenance().unwrap();
+            assert_eq!(receipt.editor_provenance(), Some(before));
+            let submit = form.tree.occupant_id(form.submit).unwrap();
+            if recycle {
+                form.tree.retire_occupant(form.editor).unwrap();
+                assert!(!before.editor.is_live_in(&form.tree));
+            } else {
+                form.tree
+                    .node_mut(form.editor)
+                    .unwrap()
+                    .set_text("second")
+                    .unwrap();
+                assert!(before.editor.is_live_in(&form.tree));
+                assert_ne!(
+                    form.tree.text_edit(form.editor).unwrap().content_revision(),
+                    before.draft_revision
+                );
+            }
+            assert!(submit.is_live_in(&form.tree));
+            assert_eq!(form.store.revision(form.path), Some(before.path_revision));
+            assert_eq!(
+                form.consume(&grant, &mut receipt, "recipient", tx),
+                Err(SubmitReceiptError::Expired)
+            );
+        }
+    }
+
+    #[test]
+    fn editor_receipt_authenticates_recipient_and_is_single_use() {
+        let mut form = Form::new();
+        let mut grant = form.grant();
+        let (tx, mut receipt) = form.issue(&mut grant);
+        assert_eq!(
+            form.consume(&grant, &mut receipt, "another", tx),
+            Err(SubmitReceiptError::Mismatch)
+        );
+        assert_eq!(
+            form.consume(&grant, &mut receipt, "recipient", tx),
+            Err(SubmitReceiptError::Used)
+        );
+        let (tx, mut receipt) = form.issue(&mut grant);
+        assert_eq!(
+            form.consume(&grant, &mut receipt, "recipient", tx),
+            Ok(&"first".into())
+        );
+        assert_eq!(
+            form.consume(&grant, &mut receipt, "recipient", tx),
+            Err(SubmitReceiptError::Used)
+        );
+    }
+
+    #[test]
+    fn derived_secret_attributes_require_current_mount_owned_grants() {
+        let mut form = Form::new();
+        let slot = form
+            .tree
+            .find_by_key(form.mount.root(), "attachment")
+            .unwrap();
+        let nested = parse_blueprint("@fret(1)\ntemplate Main { text { key: \"nested\"; } }")
+            .unwrap()
+            .compile(&[])
+            .unwrap()
+            .mount(
+                &mut form.tree,
+                &mut form.store,
+                "Main",
+                MountOptions::default(),
+            )
+            .unwrap();
+        form.tree.append_child(slot, nested.root()).unwrap();
+        assert!(
+            form.mount
+                .owned_subtree(&form.tree, form.mount.root())
+                .any(|node| node == slot)
+        );
+        assert!(!form.mount.owns_live_node(&form.tree, nested.root()));
+        let field = (form.editor, form.path);
+        assert!(
+            form.mount
+                .authorize_secret_field_attr(
+                    &form.tree,
+                    &form.store,
+                    field,
+                    nested.root(),
+                    "data-filled"
+                )
+                .is_none()
+        );
+        let grant = form
+            .mount
+            .authorize_secret_field_attr(&form.tree, &form.store, field, form.submit, "data-filled")
+            .unwrap();
+        let allowed = |form: &Form, attribute, grant| {
+            form.store.allows_derived_field_attr(
+                &form.tree,
+                (form.editor, Some(form.path)),
+                form.submit,
+                attribute,
+                grant,
+            )
+        };
+        assert!(!allowed(&form, "data-filled", None));
+        assert!(allowed(&form, "data-filled", Some(&grant)));
+        assert!(!allowed(&form, "data-dirty", Some(&grant)));
+        form.tree.retire_occupant(form.editor).unwrap();
+        assert!(!allowed(&form, "data-filled", Some(&grant)));
     }
 }

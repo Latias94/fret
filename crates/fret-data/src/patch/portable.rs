@@ -13,7 +13,7 @@ use crate::{
     BlueprintNode, MountId, SandboxPolicy, SourceSpan, UiBlueprint, UiValue,
     blueprint::{PropExpr, source_span},
     expr::{
-        CompiledExpr, ExprType, VectorChannel,
+        CompiledExpr, ExprType, SelfMetric, VectorChannel,
         wire::{Expression, portable_literal},
     },
     sandbox::Sandbox,
@@ -173,9 +173,14 @@ impl CompiledModule {
                             self.expression(entry).ok_or(FretbError::Unsupported)?,
                         )?)
                     }
-                    PropExpr::Expression(_) => Operand::Eval(encode(
-                        self.expression(entry).ok_or(FretbError::Unsupported)?,
-                    )?),
+                    PropExpr::Expression(source) => {
+                        let expression = self.expression(entry).ok_or(FretbError::Unsupported)?;
+                        Operand::Eval(if expression.self_metrics() == 0 {
+                            encode(expression)?
+                        } else {
+                            encode_geometry_expression(self, source)?
+                        })
+                    }
                     _ => return Err(FretbError::Unsupported),
                 };
                 Ok(ExecutableEntry {
@@ -297,6 +302,7 @@ impl CompiledIr {
             policy,
             seed: CompiledModule {
                 portable_expressions: true,
+                custom_tags: tags.to_vec(),
                 ..Default::default()
             },
             proof: Proof::default(),
@@ -311,6 +317,7 @@ impl CompiledIr {
         verifier.seed.type_tables =
             crate::lowering::types::portable_link(&blueprint).map_err(invalid)?;
         verifier.validate_dataflow(&blueprint)?;
+        super::admission::verify_container_axes(&verifier.seed, &blueprint).map_err(invalid)?;
         Ok((blueprint, verifier.seed, verifier.proof))
     }
 }
@@ -338,6 +345,119 @@ fn check_manifest(
         return Err(FretbError::Manifest);
     }
     Ok(())
+}
+
+// The expression wire already represents named reads. Encode geometry operands as
+// reserved read names, then turn them back into node-local operands during verification.
+fn encode_geometry_expression(
+    program: &CompiledModule,
+    source: &str,
+) -> Result<Expression, FretbError> {
+    let mut text = format!("({source})");
+    let parsed = fret_syntax::parse_expr(&text);
+    if !parsed.is_ok() {
+        return Err(FretbError::Unsupported);
+    }
+    let mut reads = Vec::new();
+    let mut pending = vec![parsed.root()];
+    while let Some(node) = pending.pop() {
+        if node.kind() == fret_syntax::SyntaxKind::Query
+            && let Some(name) = crate::expr::query_path(&node).map_err(invalid)?
+            && let Some(metric) = SelfMetric::parse(&name)
+        {
+            let index = reads.len();
+            let mut placeholder = format!("fret_geometry_operand_{index}");
+            while program.symbols.id(&placeholder).is_some() {
+                placeholder.push('_');
+            }
+            reads.push((node.range(), placeholder, metric));
+        }
+        pending.extend(node.children());
+    }
+    reads.sort_unstable_by_key(|(range, ..)| std::cmp::Reverse(range.start));
+    for (range, placeholder, _) in &reads {
+        text.replace_range(range.start as usize..range.end as usize, placeholder);
+    }
+    let mut symbols = program.symbols.clone();
+    let metric = |name: &str| {
+        reads
+            .iter()
+            .find_map(|(_, placeholder, metric)| (placeholder == name).then_some(*metric))
+    };
+    let expression = CompiledExpr::compile_expr_with_match_domains(
+        &text,
+        |path| {
+            Ok(crate::expr::PathAccess::whole(symbols.intern(
+                metric(path).map_or(path, |metric| GEOMETRY_READS[metric as usize].0),
+            )))
+        },
+        |path| {
+            metric(path)
+                .map(|metric| {
+                    ExprType::new(
+                        crate::ValueKind::F64,
+                        matches!(
+                            metric,
+                            SelfMetric::AvailableWidth | SelfMetric::AvailableHeight
+                        ),
+                    )
+                })
+                .or_else(|| {
+                    program
+                        .externs
+                        .get(path)
+                        .map(|(contract, _)| ExprType::new(contract.kind, contract.nullable))
+                })
+                .or_else(|| {
+                    program
+                        .path_kinds
+                        .get(path)
+                        .copied()
+                        .map(|kind| ExprType::new(kind, false))
+                })
+        },
+        Default::default(),
+        |_| None,
+    )
+    .map_err(invalid)?;
+    Expression::encode(&expression, &symbols).ok_or(FretbError::Unsupported)
+}
+
+const GEOMETRY_READS: [(&str, &str); 6] = [
+    ("$self.width", "$(self.width)"),
+    ("$self.height", "$(self.height)"),
+    ("$self.content-width", "$(self.content-width)"),
+    ("$self.content-height", "$(self.content-height)"),
+    ("$self.available-width", "$(self.available-width)"),
+    ("$self.available-height", "$(self.available-height)"),
+];
+
+fn bind_geometry_reads(
+    expression: CompiledExpr,
+    symbols: &crate::value::PathInterner,
+) -> CompiledExpr {
+    let index = |path| {
+        symbols
+            .resolve(path)
+            .and_then(SelfMetric::parse)
+            .map(|metric| metric as usize)
+    };
+    if !expression.dependencies().any(|path| index(path).is_some()) {
+        return expression;
+    }
+    static OPERANDS: std::sync::OnceLock<[CompiledExpr; GEOMETRY_READS.len()]> =
+        std::sync::OnceLock::new();
+    let operands = OPERANDS.get_or_init(|| {
+        GEOMETRY_READS.map(|(_, builtin)| {
+            CompiledExpr::compile_expr(builtin, |_| {
+                unreachable!("built-in metric has no path reads")
+            })
+            .expect("built-in geometry operand")
+        })
+    });
+    expression.substitute(&mut |path| {
+        index(path).map_or(CompiledExpr::Direct(path), |index| operands[index].clone())
+    })
 }
 
 fn invalid(error: impl std::fmt::Display) -> FretbError {
@@ -427,11 +547,12 @@ impl Verifier<'_> {
                 return Err(invalid("IR field admission limit exceeded"));
             }
             if let Some(name) = &entry.name {
-                if !seen.insert(name) {
+                // The source form can request both axes with two distinct directives.
+                if !seen.insert(name) && name != "@container-axis" {
                     return Err(invalid("duplicate IR site field"));
                 }
                 if element {
-                    if !matches!(name.as_str(), "@handle") {
+                    if !matches!(name.as_str(), "@handle" | "@container-axis") {
                         let property = name.strip_prefix("bind:").unwrap_or(name);
                         if property.starts_with("on-") || matches!(property, "cue" | "haptic") {
                             return Err(FretbError::Unsupported);
@@ -471,7 +592,11 @@ impl Verifier<'_> {
                 }
                 Operand::Eval(expression) => {
                     let reference: SmolStr = format!("ir:{}", span.start).into();
-                    self.expression(expression, ExprMode::Value, reference.clone(), span)?;
+                    let linked =
+                        self.expression(expression, ExprMode::Value, reference.clone(), span)?;
+                    if linked.self_metrics() != 0 && !element {
+                        return Err(invalid("IR geometry reads require a node property"));
+                    }
                     PropExpr::Expression(reference)
                 }
                 Operand::Binding(expression)
@@ -547,6 +672,7 @@ impl Verifier<'_> {
                 limits.max_string_bytes,
             )
             .ok_or_else(|| invalid("invalid or over-budget IR expression"))?;
+        let linked = bind_geometry_reads(linked, &self.seed.symbols);
         self.proof.binding_records += 1;
         self.proof.expression_ops += linked.op_count(&mut |_| 1);
         if self.proof.binding_records > limits.max_bindings {
@@ -897,8 +1023,13 @@ template Main {
 }
 "#;
         let module = parse_blueprint(source).unwrap().compile(&[]).unwrap();
+        let manifest = manifest(&module);
+        (module, manifest)
+    }
+
+    fn manifest(module: &CompiledModule) -> EngineSchemaManifest {
         let digest = "0".repeat(64);
-        let manifest = module
+        module
             .engine_schema_manifest(
                 1,
                 EngineRegistryPins {
@@ -909,8 +1040,7 @@ template Main {
                     reflection: digest,
                 },
             )
-            .unwrap();
-        (module, manifest)
+            .unwrap()
     }
 
     fn change_payload(bytes: &[u8], edit: impl FnOnce(&mut serde_json::Value)) -> Vec<u8> {
@@ -923,6 +1053,111 @@ template Main {
         bytes[20..HEADER_BYTES].copy_from_slice(sha256::digest(&payload).as_bytes());
         bytes.extend(payload);
         bytes
+    }
+
+    #[test]
+    fn container_axis_is_proved_from_executable_geometry() {
+        use fret_core::layout::{LayoutPass, ViewportMetrics};
+
+        let (_, manifest) = fixture();
+        let module = parse_blueprint(
+            r#"@fret(1)
+            template Main {
+                text @container(axis: inline) {
+                    key: "probe"; width: 180px; height: $(self.width); value: f"{$(self.height)}";
+                }
+            }"#,
+        )
+        .unwrap()
+        .compile(&[])
+        .unwrap();
+        let bytes = module
+            .compiled_ir()
+            .unwrap()
+            .0
+            .to_fretb(&manifest, &[])
+            .unwrap();
+        let load = |bytes: &[u8]| {
+            CompiledIr::load_fretb(bytes, &manifest, &[], &SandboxPolicy::trusted(), None)
+        };
+        let port = load(&bytes).unwrap();
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let mut mount = port
+            .mount(&mut tree, &mut store, "Main", MountOptions::default())
+            .unwrap();
+        let node = tree.find_by_key(mount.root(), "probe").unwrap();
+        for _ in 0..3 {
+            tree.layout(LayoutPass::new(ViewportMetrics::new([200.0; 2])));
+            mount.flush(&mut tree, &mut store).unwrap();
+        }
+        assert_eq!(tree.layout_metrics(node)[..2], [180.0, 180.0]);
+        assert_eq!(
+            tree.kind(node),
+            Some(&fret_core::NodeKind::Text("180".into()))
+        );
+
+        for strip_annotation in [false, true] {
+            let tampered = change_payload(&bytes, |payload| {
+                let entries = payload["executable"]["declarations"][0]["children"][0]["entries"]
+                    .as_array_mut()
+                    .unwrap();
+                let width = entries
+                    .iter_mut()
+                    .find(|entry| entry["name"] == "width")
+                    .unwrap();
+                width["value"] = serde_json::json!({"Eval": {"Read": "$self.width"}});
+                if strip_annotation {
+                    entries.retain(|entry| entry["name"] != "@container-axis");
+                }
+            });
+            assert!(
+                matches!(load(&tampered), Err(FretbError::Invalid(message)) if message.contains("@container"))
+            );
+        }
+    }
+
+    #[test]
+    fn container_axis_rejects_a_gutter_or_cross_axis_constraint_in_the_ir() {
+        use fret_core::layout::Overflow::{Auto, Visible};
+        let tags = [CustomTagSpec::new("scroller", &[]).with_default_overflow(Visible, Auto)];
+        let module = parse_blueprint(
+            r#"@fret(1)
+            template Main {
+                scroller {
+                    width: 180px; scroll-mode: "reserve"; aspect-ratio: null;
+                    box @container(axis: inline) {
+                        width: 100%; min-width: 0px; height: $(self.width);
+                    }
+                }
+            }"#,
+        )
+        .unwrap()
+        .compile(&tags)
+        .unwrap();
+        let manifest = manifest(&module);
+        let bytes = module
+            .compiled_ir()
+            .unwrap()
+            .0
+            .to_fretb(&manifest, &tags)
+            .unwrap();
+        for (property, value) in [("scroll-mode", "auto"), ("aspect-ratio", "2 / 1")] {
+            let changed = change_payload(&bytes, |payload| {
+                let entries = payload["executable"]["declarations"][0]["children"][0]["entries"]
+                    .as_array_mut()
+                    .unwrap();
+                entries
+                    .iter_mut()
+                    .find(|entry| entry["name"] == property)
+                    .unwrap()["value"] = serde_json::json!({"Literal": UiValue::from(value)});
+            });
+            let result =
+                CompiledIr::load_fretb(&changed, &manifest, &tags, &SandboxPolicy::trusted(), None);
+            assert!(
+                matches!(result, Err(FretbError::Invalid(message)) if message.contains("@container"))
+            );
+        }
     }
 
     #[test]

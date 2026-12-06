@@ -1,14 +1,51 @@
 //! Hostless frame processing shared by embedded surfaces and headless harnesses.
 
 use fret_core::{
-    NodeId, NodeKind, SurfaceMapping, UiTree,
+    ChangeReason, EditMode, EditPhase, NodeId, NodeKind, SurfaceMapping, TransactionId, UiAction,
+    UiTree,
     layout::{AvailableSpace, LayoutPass, RootSizing, Size, ViewportMetrics},
     paint::{PaintCache, PaintOverlay, extract_draw_list, extract_draw_list_with_overlay},
     text::{ResolvedTextStyle, TextLayoutCache},
 };
 use fret_render::{DrawList, UiSurface};
 
-use crate::{BlueprintError, DataStore, SurfaceEnvironment, patch::MountedBlueprint};
+use crate::{
+    BlueprintError, DataStore, SurfaceEnvironment,
+    patch::{MountedBlueprint, PublicationStage, PublishBatchId},
+};
+
+/// Actions ready for host delivery after a successful atomic publication.
+#[derive(Debug)]
+pub struct PublishedBatch {
+    pub id: PublishBatchId,
+    pub actions: Vec<PublishedAction>,
+}
+
+impl PublishedBatch {
+    pub const fn stage(&self) -> PublicationStage {
+        PublicationStage::PostPublishHostEffects
+    }
+
+    pub fn into_actions(self) -> impl Iterator<Item = UiAction> {
+        self.actions.into_iter().map(|action| action.action)
+    }
+}
+
+/// An edit carried by a controller's authored event, independent of its authored payload.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AuthoredEdit {
+    pub mode: EditMode,
+    pub phase: EditPhase,
+    pub reason: ChangeReason,
+    pub tx: TransactionId,
+}
+
+/// An action and the authored event edit that caused it, when present.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PublishedAction {
+    pub action: UiAction,
+    pub edit: Option<AuthoredEdit>,
+}
 
 /// Layout and time inputs for one surface frame.
 #[derive(Debug, Clone, Copy)]
@@ -151,22 +188,29 @@ impl SurfaceFrame<'_> {
         mounts: impl IntoIterator<Item = &'mount mut MountedBlueprint>,
     ) -> Result<(), BlueprintError> {
         self.text.prune_removed(self.tree);
-        for mount in mounts {
-            mount.flush(self.tree, self.store)?;
-        }
-        self.store.flush(self.tree);
+        self.store.flush_mounts(self.tree, mounts)?;
         Ok(())
+    }
+
+    /// Publishes queued edits and mounts. The caller can deliver the returned actions to the host.
+    pub fn publish<'mount>(
+        &mut self,
+        mounts: impl IntoIterator<Item = &'mount mut MountedBlueprint>,
+    ) -> Result<PublishedBatch, BlueprintError> {
+        self.text.prune_removed(self.tree);
+        self.store.publish_frame(self.tree, mounts)
     }
 
     /// Flushes bindings, runs controller cleanup, advances time, then lays out and paints.
     pub fn step<'mount>(
-        mut self,
+        self,
         input: SurfaceFrameInput,
         mounts: impl IntoIterator<Item = &'mount mut MountedBlueprint>,
         prune_controllers: impl FnOnce(&mut UiTree),
     ) -> Result<SurfaceFrameResult, BlueprintError> {
-        input.publish_metrics(self.tree, self.store);
-        self.flush(mounts)?;
+        self.text.prune_removed(self.tree);
+        self.store
+            .publish_mount_group(self.tree, mounts, Some(input), false)?;
         prune_controllers(self.tree);
         Ok(self.finish(input, |input, tree, text| {
             input.layout(tree, text);
@@ -185,13 +229,9 @@ impl SurfaceFrame<'_> {
             &mut TextLayoutCache,
         ) -> Option<&'overlay mut dyn PaintOverlay>,
     ) -> SurfaceFrameResult {
-        let motion_busy = if let Some(epoch) = input.frame_epoch {
-            self.tree
-                .tick_animations_for_frame(epoch, input.delta_seconds)
-        } else {
-            self.tree.tick_animations(input.delta_seconds)
-        };
-        let motion_busy = self.store.advance_choreography(self.tree) || motion_busy;
+        let motion_busy =
+            self.store
+                .advance_frame(self.tree, input.frame_epoch, input.delta_seconds);
         let overlay = layout(input, self.tree, self.text);
         self.store.sync_material_paint(self.tree);
         self.tree.reconcile_active_pointer_hover();
@@ -227,5 +267,57 @@ impl SurfaceFrame<'_> {
             // Initial placement can start an entrance after the animation tick.
             motion_busy: motion_busy || self.tree.has_active_animations(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fret_core::NodeStyle;
+
+    #[test]
+    fn geometry_refresh_and_shared_surface_epochs_advance_time_once() {
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let mut text = TextLayoutCache::new();
+        let mut paint_cache = PaintCache::default();
+        let mut draw_list = DrawList::default();
+        let roots = [(); 2].map(|_| tree.spawn(NodeKind::Box, NodeStyle::default()));
+        let viewport = ViewportMetrics::new([120.0, 80.0]);
+        let initial_time = tree.motion_time();
+        for (index, root) in roots.into_iter().enumerate() {
+            let input = SurfaceFrameInput::new(root, viewport, 1.0, 0.125).with_frame_epoch(1);
+            let before = tree.motion_time();
+            let mut frame = SurfaceFrame {
+                tree: &mut tree,
+                store: &mut store,
+                text: &mut text,
+                paint_cache: &mut paint_cache,
+                draw_list: &mut draw_list,
+            };
+            frame.flush(std::iter::empty()).unwrap();
+            input.layout(frame.tree, frame.text);
+            assert_eq!(frame.tree.motion_time(), before);
+            frame.step(input, std::iter::empty(), |_| {}).unwrap();
+            assert_eq!(
+                (tree.motion_time() - initial_time).as_millis(),
+                125,
+                "surface {index}"
+            );
+        }
+        SurfaceFrame {
+            tree: &mut tree,
+            store: &mut store,
+            text: &mut text,
+            paint_cache: &mut paint_cache,
+            draw_list: &mut draw_list,
+        }
+        .step(
+            SurfaceFrameInput::new(roots[0], viewport, 1.0, 0.125).with_frame_epoch(2),
+            std::iter::empty(),
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!((tree.motion_time() - initial_time).as_millis(), 250);
     }
 }
