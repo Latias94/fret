@@ -5,13 +5,13 @@ use fret_base::{
     EditKey, PartId, WriteOutcome,
 };
 use fret_core::{
-    EditPhase, InputEvent, InputResponse, NodeId, NodeKind, PointerButton, PointerId, SeatId,
-    UiAction, UiTree, UiValue,
+    ActionId, EditPhase, InputEvent, InputResponse, NodeId, NodeKind, OccupantId, PointerButton,
+    PointerId, SeatId, UiAction, UiTree, UiValue,
     layout::Length,
     semantics::{SemanticActionRequest, SemanticsActions},
 };
 use fret_data::{
-    BlueprintError, DataStore, FieldKind, PathId, UiBlueprint,
+    BlueprintError, DataStore, FieldKind, PathId, UiBlueprint, WriterAuthority,
     patch::{CompiledModule, EnvironmentScope, MountOptions, MountedBlueprint},
 };
 use fret_host::session::HostedSurface;
@@ -33,6 +33,7 @@ use super::{
 
 const COLOR_TAG: &str = "hdr_color_picker";
 const NUMBER_INPUT: PartId = PartId("input");
+const ROW_WRITE: &str = "editor.inspector_row_write";
 
 pub(super) fn compile_skin(
     skin: UiBlueprint,
@@ -70,6 +71,19 @@ struct ColorBinding {
     target: ColorEditTarget,
     active: bool,
     sample: Option<EyedropperRequest>,
+}
+
+struct RowWrite {
+    action: UiAction,
+    writer: OccupantId,
+    origin: Option<OccupantId>,
+    receipt: Option<(EditKey, PathId)>,
+}
+
+impl RowWrite {
+    fn is_live(&self, tree: &UiTree) -> bool {
+        self.writer.is_live_in(tree) && self.origin.is_none_or(|origin| origin.is_live_in(tree))
+    }
 }
 
 impl WorkbenchInspector {
@@ -368,12 +382,28 @@ impl WorkbenchInspector {
         ui: &mut HostedSurface,
         document: &mut Document,
     ) -> Result<(bool, Vec<UiAction>)> {
+        let marker = ui.store.action_interner_mut().intern(ROW_WRITE);
+        let mut writes = self.stage_row_writes(ui, marker);
+        let batch = ui.store.publish_frame(&mut ui.tree, [&mut self.mount])?;
         let mut changed = self.apply_color_events(ui, document)?;
-        ui.store
-            .resolve_authored_events(&mut ui.tree, |_, _, _| false);
-        let actions: Vec<_> = ui.tree.drain_actions().collect();
         let mut forwarded = Vec::new();
-        for action in actions {
+        for action in batch.into_actions() {
+            let (action, receipt, claimed) = match action {
+                UiAction::Trigger {
+                    action,
+                    payload: Some(UiValue::U64(index)),
+                    ..
+                } if action == marker => {
+                    let Some(write) = writes.get_mut(index as usize).and_then(Option::take) else {
+                        continue;
+                    };
+                    if !write.is_live(&ui.tree) {
+                        continue;
+                    }
+                    (write.action, write.receipt, true)
+                }
+                action => (action, None, false),
+            };
             if self.handle_picker_action(ui, &action, document)? {
                 changed |= self.apply_color_events(ui, document)?;
                 continue;
@@ -384,14 +414,6 @@ impl WorkbenchInspector {
                 self.toggle_pin(ui, document)?;
                 continue;
             }
-            let receipt = self.base.edit_key_for_action(&action).zip(match action {
-                UiAction::SetPath {
-                    path,
-                    phase: EditPhase::Commit,
-                    ..
-                } => Some(path),
-                _ => None,
-            });
             let result = document.edit(|sink| {
                 self.parts.handle_action(
                     &mut self.controller,
@@ -404,7 +426,9 @@ impl WorkbenchInspector {
             });
             match result {
                 InspectorAction::Forward => {
-                    forwarded.extend(ui.store.route_action(ui.tree.id(), action));
+                    if !claimed {
+                        forwarded.push(action);
+                    }
                     continue;
                 }
                 InspectorAction::Handled => {
@@ -456,6 +480,141 @@ impl WorkbenchInspector {
         }
         self.flush(ui)?;
         Ok((changed, forwarded))
+    }
+
+    /// Keeps Inspector-owned local paths out of Data's local writer while preserving
+    /// their order relative to other actions in the published batch.
+    fn stage_row_writes(&self, ui: &mut HostedSurface, marker: ActionId) -> Vec<Option<RowWrite>> {
+        ui.tree.flush_drag_events();
+        let store = &ui.store;
+        let mut writes = Vec::new();
+        ui.tree
+            .resolve_action_queue_with_provenance(|tree, mut actions, stamps| {
+                for action in &mut actions {
+                    let UiAction::SetPath {
+                        source,
+                        path,
+                        seat,
+                        surface,
+                        source_kind,
+                        tx,
+                        ..
+                    } = *action
+                    else {
+                        continue;
+                    };
+                    if !self.parts.owns_write_path(store, path)
+                        && !self.color.as_ref().is_some_and(|color| {
+                            self.mount.tag(source) == Some("text_input")
+                                && self
+                                    .mount
+                                    .write_binding(source, "value")
+                                    .is_some_and(|write| write.path == path)
+                                && successors(Some(source), |&node| tree.parent(node))
+                                    .any(|node| node == color.controller.parts().root())
+                        })
+                    {
+                        continue;
+                    }
+                    let intent = UiAction::Trigger {
+                        source,
+                        action: marker,
+                        payload: Some(UiValue::U64(writes.len() as u64)),
+                        source_kind,
+                        seat,
+                        surface,
+                        tx,
+                        point: None,
+                        command_context: None,
+                    };
+                    writes.push(self.admit_row_write(
+                        tree,
+                        store,
+                        std::mem::replace(action, intent),
+                    ));
+                }
+                (actions, stamps)
+            });
+        writes
+    }
+
+    fn admit_row_write(
+        &self,
+        tree: &UiTree,
+        store: &DataStore,
+        action: UiAction,
+    ) -> Option<RowWrite> {
+        let UiAction::SetPath {
+            source,
+            path,
+            phase,
+            surface,
+            source_kind,
+            channel,
+            ..
+        } = action
+        else {
+            return None;
+        };
+        let writer = tree
+            .occupant_id(source)
+            .filter(|_| self.mount.is_live_node(source))?;
+        if surface != tree.surface_origin(tree.interaction_root(source)) {
+            return None;
+        }
+        let origin = if let Some(proposal) = self.base.proposal_for_action(tree, &action) {
+            let WriterAuthority::ProjectedHostPath { local, host } =
+                self.base.resolve_writer_authority(tree, store, writer)
+            else {
+                return None;
+            };
+            if host != self.parts.rows || !matches_port(store, local, path) {
+                return None;
+            }
+            let receipt = (phase == EditPhase::Commit)
+                .then(|| {
+                    self.base
+                        .edit_key_for_action(&action)
+                        .map(|key| (key, local))
+                })
+                .flatten();
+            let action = UiAction::SetPath {
+                source,
+                path,
+                source_kind,
+                channel,
+                mode: proposal.mode,
+                phase: proposal.phase,
+                reason: proposal.reason,
+                seat: proposal.seat,
+                surface: proposal.surface,
+                tx: proposal.tx,
+            };
+            return Some(RowWrite {
+                action,
+                writer,
+                origin: proposal.occupant,
+                receipt,
+            });
+        } else if phase != EditPhase::Cancel {
+            let binding = self.mount.write_binding(source, "value")?;
+            if self.mount.tag(source) != Some("text_input")
+                || !matches_port(store, binding.path, path)
+                || WriterAuthority::for_path(store, binding.path, Some(self.parts.rows))
+                    == WriterAuthority::ReadOnly
+            {
+                return None;
+            }
+            Some(writer)
+        } else {
+            None
+        };
+        Some(RowWrite {
+            action,
+            writer,
+            origin,
+            receipt: None,
+        })
     }
 
     fn reject_number(&mut self, ui: &mut HostedSurface, key: EditKey, issue: WriteRejection) {
@@ -774,6 +933,13 @@ impl WorkbenchInspector {
     }
 }
 
+fn matches_port(store: &DataStore, port: PathId, path: PathId) -> bool {
+    port == path
+        || store
+            .vector_projection(port)
+            .is_some_and(|(base, _)| base == path)
+}
+
 fn selected_color(
     controller: &InspectorController,
     path: &str,
@@ -904,9 +1070,11 @@ fn add_numeric_caps(
 
 #[cfg(test)]
 mod tests {
-    use super::super::model::TINT;
+    use super::super::model::{POSITION, TINT};
     use super::*;
-    use fret_core::{ChangeSource, EventKind};
+    use fret_core::{
+        ChangeSource, EditMode, EventKind, Modifiers, input::PointerPhase, value::VectorChannel,
+    };
 
     fn opened() -> (HostedSurface, WorkbenchInspector, Document) {
         let mut text = super::super::editor_fonts(false);
@@ -956,6 +1124,120 @@ mod tests {
             bounds.x + bounds.width * 0.5,
             bounds.y + bounds.height * 0.5,
         ]
+    }
+
+    #[test]
+    fn projected_scrub_settles_once_and_only_after_publication() -> Result<()> {
+        super::super::with_workbench_stack(|| {
+            for (external_change, invalid_publication) in
+                [(false, false), (true, false), (false, true)]
+            {
+                let mut text = super::super::editor_fonts(false);
+                let (editor, mut ui, _, _) = super::super::Editor::new(&mut text)?;
+                let mut inspector = editor.workspace.inspector;
+                let mut document = editor.workspace.document;
+                document.targets.objects[0].position[1] = 10.0;
+                document.targets.objects[1].position[1] = 30.0;
+                inspector.set_selection(&mut ui, &document, &[TargetId(0), TargetId(1)])?;
+                let values = |document: &Document| {
+                    [0, 1].map(|index| document.targets.objects[index].position[1])
+                };
+                let input = inspector
+                    .mount
+                    .live_nodes()
+                    .find(|&node| {
+                        ui.tree
+                            .semantic_node(node)
+                            .is_some_and(|semantic| semantic.label.as_deref() == Some("Position Y"))
+                    })
+                    .ok_or("Missing Position Y input")?;
+                let owner = inspector.base.part_owner(input).unwrap();
+                let control = inspector.base.state(owner.control).unwrap();
+                let handle = control.part(PartId("handle")).unwrap();
+                let path = inspector
+                    .mount
+                    .write_binding(control.node(), "value")
+                    .unwrap()
+                    .path;
+                ui.layout(super::super::screen(super::super::SIZE), &mut text);
+                let _ = ui.tree.scroll_into_view(ui.root, handle);
+                ui.layout(super::super::screen(super::super::SIZE), &mut text);
+                let start = center(&ui.tree, handle);
+                assert_eq!(ui.tree.hit_test(ui.root, start), Some(handle));
+                ui.tree.set_input_modifiers(Modifiers {
+                    ctrl: true,
+                    ..Default::default()
+                });
+                let point_at = |total| [start[0] + total, start[1]];
+                let id = PointerId::Mouse;
+                let button = PointerButton::Primary;
+                pointer(
+                    &mut ui,
+                    &mut inspector,
+                    PointerPhase::Down(button).at(id, start),
+                );
+                for (distance, total, delta) in [(167.0, 167.0, 2.0), (250.0, 417.0, 5.0)] {
+                    pointer(
+                        &mut ui,
+                        &mut inspector,
+                        PointerPhase::Move([distance, 0.0]).at(id, point_at(total)),
+                    );
+                    assert!(!inspector.drain_actions(&mut ui, &mut document)?.0);
+                    assert_eq!(
+                        inspector
+                            .controller
+                            .draft(POSITION, Some(VectorChannel::Y))
+                            .unwrap()
+                            .mode,
+                        EditMode::RelativeDelta(delta)
+                    );
+                    assert_eq!(values(&document), [10.0, 30.0]);
+                    assert_eq!(ui.store.get(path), Some(&UiValue::Null));
+                    assert_eq!(document.history.undo_len(), 0);
+                }
+                if external_change {
+                    document.targets.objects[1].position[1] = 40.0;
+                    inspector.refresh(&mut ui, &document)?;
+                }
+                pointer(
+                    &mut ui,
+                    &mut inspector,
+                    PointerPhase::Up(button).at(id, point_at(417.0)),
+                );
+                let commit = ui.tree.pending_actions().iter()
+                    .find(|action| matches!(action, UiAction::SetPath { phase: EditPhase::Commit, path: candidate, .. } if *candidate == path))
+                    .expect("an admitted projected write").clone();
+                if invalid_publication {
+                    let mut rows = ui
+                        .store
+                        .get(inspector.parts.rows)
+                        .and_then(UiValue::as_list)
+                        .unwrap()
+                        .to_vec();
+                    rows.push(rows[0].clone());
+                    assert!(
+                        ui.store
+                            .set(inspector.parts.rows, UiValue::List(rows.into()))
+                    );
+                    assert!(inspector.drain_actions(&mut ui, &mut document).is_err());
+                    assert_eq!(values(&document), [10.0, 30.0]);
+                    assert_eq!(document.history.undo_len(), 0);
+                } else if external_change {
+                    assert!(!inspector.drain_actions(&mut ui, &mut document)?.0);
+                    assert_eq!(values(&document), [10.0, 40.0]);
+                    assert_eq!(document.history.undo_len(), 0);
+                } else {
+                    assert!(inspector.drain_actions(&mut ui, &mut document)?.0);
+                    assert_eq!(values(&document), [15.0, 35.0]);
+                    assert_eq!(document.history.undo_len(), 1);
+                    ui.tree.emit_action(commit);
+                    assert!(!inspector.drain_actions(&mut ui, &mut document)?.0);
+                    assert_eq!(values(&document), [15.0, 35.0]);
+                    assert_eq!(document.history.undo_len(), 1);
+                }
+            }
+            Ok(())
+        })
     }
 
     #[test]

@@ -139,6 +139,31 @@ impl DocumentEdit {
                 .collect(),
         }
     }
+
+    fn preflight(&self, targets: &dyn InspectorTargets) -> Result<(), WriteRejection> {
+        let path = self.path.as_str();
+        let mut seen = HashSet::with_capacity(self.changes.len());
+        for change in &self.changes {
+            if !seen.insert(change.target) || !change.before.same_location(&change.after) {
+                return Err(rejection("edit.invalid", "Invalid document edit"));
+            }
+            let object = targets
+                .resolve(change.target)
+                .ok_or_else(target_unavailable)?;
+            if change.before.read_like(object, path).as_ref() != Some(&change.before) {
+                return Err(field_conflict());
+            }
+            if change.before != change.after && !change.after.write_spec().preflight(object, path) {
+                return Err(rejection(
+                    "field.rejected",
+                    object.read_only_reason(path).unwrap_or_else(|| {
+                        format_smolstr!("The field does not accept this edit: {path}")
+                    }),
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The canonical applied edit. An empty change list represents a successful no-op.
@@ -165,32 +190,8 @@ impl std::fmt::Debug for ReflectedSink<'_> {
 
 impl TransactionSink for ReflectedSink<'_> {
     fn apply(&mut self, mut edit: DocumentEdit) -> Result<EditReceipt, WriteRejection> {
+        edit.preflight(self.0)?;
         let path = edit.path.as_str();
-        let mut seen = HashSet::with_capacity(edit.changes.len());
-        for change in &edit.changes {
-            if !seen.insert(change.target) || !change.before.same_location(&change.after) {
-                return Err(rejection("edit.invalid", "Invalid document edit"));
-            }
-            let object = self
-                .0
-                .resolve(change.target)
-                .ok_or_else(target_unavailable)?;
-            if change.before.read_like(object, path).as_ref() != Some(&change.before) {
-                return Err(rejection(
-                    "edit.conflict",
-                    "The field changed during the edit",
-                ));
-            }
-            if change.before != change.after && !change.after.write_spec().preflight(object, path) {
-                return Err(rejection(
-                    "field.rejected",
-                    object.read_only_reason(path).unwrap_or_else(|| {
-                        format_smolstr!("The field does not accept this edit: {path}")
-                    }),
-                ));
-            }
-        }
-
         let mut canonical = Vec::<TargetEdit>::with_capacity(edit.changes.len());
         for mut change in std::mem::take(&mut edit.changes) {
             if change.before == change.after {
@@ -203,10 +204,7 @@ impl TransactionSink for ReflectedSink<'_> {
                 .ok_or_else(target_unavailable)
                 .and_then(|object| {
                     if change.before.read_like(object, path).as_ref() != Some(&change.before) {
-                        return Err(rejection(
-                            "edit.conflict",
-                            "The field changed during the edit",
-                        ));
+                        return Err(field_conflict());
                     }
                     change.after.apply(object, path)?;
                     written = true;
@@ -550,4 +548,8 @@ pub(crate) fn rejection(code: &str, message: impl Into<SmolStr>) -> WriteRejecti
 
 pub(crate) fn target_unavailable() -> WriteRejection {
     rejection("target.unavailable", "The target or document is closed")
+}
+
+fn field_conflict() -> WriteRejection {
+    rejection("edit.conflict", "The field changed during the edit")
 }

@@ -1,4 +1,12 @@
 use super::*;
+use fret_base::{BaseRuntime, CONTROL_TAGS, PartId, WriteOutcome};
+use fret_core::{
+    PointerButton, PointerId, input::PointerPhase, layout::RootSizing, value::VectorChannel,
+};
+use fret_data::{
+    asset::{AssetBytes, AssetUri, LoadOutcome, MemoryAssetProvider, load_blueprint},
+    frame::PublishedAction,
+};
 
 pub(super) const SKIN: &str = r#"@fret(1)
 extern readonly selection: InspectorModel = "selection"
@@ -36,6 +44,390 @@ template Main {
     }
 }
 "#;
+
+struct StudioInspector {
+    tree: UiTree,
+    store: DataStore,
+    mount: MountedBlueprint,
+    parts: ModelInspectorParts,
+    base: BaseRuntime,
+    inspector: InspectorController,
+    entries: Entries,
+    history: EditHistory<DocumentEdit>,
+    handle: NodeId,
+    input: NodeId,
+    start: [f32; 2],
+}
+
+impl StudioInspector {
+    fn new() -> Self {
+        let mut assets = MemoryAssetProvider::default();
+        for (path, bytes) in [
+            ("test.fret", &br#"@fret(1)
+                import "@fret-ui/studio/components/workbench_inspector.fret"
+                import "@fret-ui/studio/themes/dark.fret"
+                action edit(InspectorEditRequest)
+                template Main {
+                    PropertyInspector(model: { document: 5u64, targets: [1u64, 2u64] }, edit_request: edit) {
+                        root { width: 1000px; height: 1000px }
+                    }
+                }
+            "#[..]),
+            ("@fret-ui/studio/components/workbench_inspector.fret", &include_bytes!("../../../../registries/fret-ui-studio/components/workbench_inspector.fret")[..]),
+            ("@fret-ui/studio/components/property_row.fret", &include_bytes!("../../../../registries/fret-ui-studio/components/property_row.fret")[..]),
+            ("@fret-ui/studio/themes/dark.fret", &include_bytes!("../../../../registries/fret-ui-studio/themes/dark.fret")[..]),
+            ("@fret-ui/icons/index.fret", &include_bytes!("../../../../registries/fret-ui-icons/index.fret")[..]),
+        ] {
+            assets.insert(path, AssetBytes::Static(bytes)).unwrap();
+        }
+        let LoadOutcome::Ready(blueprint) =
+            load_blueprint(&mut assets, &AssetUri::new("test.fret").unwrap()).unwrap()
+        else {
+            panic!("expected the Studio registry to load");
+        };
+        let mut tags = CONTROL_TAGS.to_vec();
+        tags.push(ModelInspectorParts::TAG_SPEC);
+        let (mut tree, mut store) = (UiTree::new(), DataStore::new());
+        let mount = blueprint
+            .compile(&tags)
+            .unwrap()
+            .mount(
+                &mut tree,
+                &mut store,
+                "Main",
+                fret_data::patch::MountOptions {
+                    track_changes: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let panel = tree
+            .find_by_key(mount.root(), "property-inspector")
+            .unwrap();
+        let parts = ModelInspectorParts::attach(&tree, &store, &mount, panel).unwrap();
+        let inspector = InspectorController::default();
+        let entries = Entries(BTreeMap::from([
+            (target(A), Entry::new()),
+            (target(B), Entry::new()),
+        ]));
+        let mut ui = Self {
+            tree,
+            store,
+            mount,
+            parts,
+            base: BaseRuntime::default(),
+            inspector,
+            entries,
+            history: EditHistory::default(),
+            handle: NodeId::default(),
+            input: NodeId::default(),
+            start: [0.0; 2],
+        };
+        ui.set_positions([10.0, 30.0]);
+        ui.refresh();
+        ui.base
+            .attach(&mut ui.tree, &mut ui.store, &ui.mount)
+            .unwrap();
+        ui.layout();
+        ui.input = ui
+            .mount
+            .live_nodes()
+            .find(|&node| {
+                ui.tree
+                    .semantic_node(node)
+                    .is_some_and(|sem| sem.label.as_deref() == Some("Position Y"))
+            })
+            .unwrap();
+        let owner = ui.base.part_owner(ui.input).unwrap();
+        ui.handle = ui
+            .base
+            .state(owner.control)
+            .unwrap()
+            .part(PartId("handle"))
+            .unwrap();
+        let _ = ui.tree.scroll_into_view(ui.mount.root(), ui.handle);
+        ui.layout();
+        let rect = ui.tree.visual_bounds(ui.handle).unwrap();
+        ui.start = [rect.x + rect.width / 2.0, rect.y + rect.height / 2.0];
+        assert_eq!(
+            ui.tree.hit_test(ui.mount.root(), ui.start),
+            Some(ui.handle),
+            "handle {rect:?}, root {:?}",
+            ui.tree.visual_bounds(ui.mount.root())
+        );
+        ui
+    }
+
+    fn layout(&mut self) {
+        self.tree.layout(
+            LayoutPass::new(ViewportMetrics::new([1000.0, 1000.0]))
+                .for_root(self.mount.root(), RootSizing::Surface),
+        );
+    }
+
+    fn set_positions(&mut self, values: [f32; 2]) {
+        for (id, [x, y, z]) in [A, B]
+            .into_iter()
+            .zip([[1.0, values[0], 3.0], [4.0, values[1], 9.0]])
+        {
+            self.entries
+                .0
+                .get_mut(&target(id))
+                .unwrap()
+                .values
+                .insert("position", UiValue::Vec3([x, y, z]));
+        }
+    }
+
+    fn refresh(&mut self) {
+        self.parts
+            .publish(
+                &mut self.inspector,
+                &self.entries,
+                &mut self.tree,
+                &mut self.store,
+                &mut self.mount,
+            )
+            .unwrap();
+    }
+
+    fn positions(&self) -> [UiValue; 2] {
+        [A, B].map(|id| self.entries.0[&target(id)].values["position"].clone())
+    }
+
+    fn dispatch(&mut self, event: InputEvent) -> Vec<PublishedAction> {
+        self.base.dispatch(
+            &mut self.tree,
+            &mut self.store,
+            self.mount.root(),
+            event.clone(),
+            Default::default(),
+        );
+        self.parts.queue_number_edits(
+            &mut self.tree,
+            &mut self.store,
+            &self.mount,
+            &self.base,
+            &event,
+        );
+        self.store
+            .publish_frame(&mut self.tree, [&mut self.mount])
+            .unwrap()
+            .actions
+    }
+
+    fn drag(&mut self, phase: PointerPhase, dx: f32) -> Vec<PublishedAction> {
+        self.dispatch(phase.at(PointerId::Mouse, [self.start[0] + dx, self.start[1]]))
+    }
+
+    fn deliver(&mut self, published: &PublishedAction) -> InspectorAction {
+        self.parts.handle_action(
+            &mut self.inspector,
+            &self.tree,
+            &self.store,
+            &self.mount,
+            published,
+            &mut self
+                .history
+                .recording(&mut ReflectedSink(&mut self.entries)),
+        )
+    }
+
+    fn scrub(&mut self, dx: f32, total: f32) -> Vec<PublishedAction> {
+        let actions = self.drag(PointerPhase::Move([dx, 0.0]), total);
+        for action in &actions {
+            assert_eq!(self.deliver(action), InspectorAction::Handled);
+        }
+        actions
+    }
+}
+
+#[test]
+fn studio_scrub_applies_a_cumulative_delta_once_to_every_target() {
+    let mut ui = StudioInspector::new();
+    let before = ui.positions();
+    assert!(
+        ui.drag(PointerPhase::Down(PointerButton::Primary), 0.0)
+            .is_empty()
+    );
+    let mut actions = ui.scrub(200.0, 200.0);
+    actions.extend(ui.scrub(300.0, 500.0));
+    assert_eq!(ui.positions(), before);
+    assert_eq!(ui.history.undo_len(), 0);
+    let [commit]: [_; 1] = ui
+        .drag(PointerPhase::Up(PointerButton::Primary), 500.0)
+        .try_into()
+        .unwrap();
+    let proposal = ui
+        .base
+        .proposal_for_action(&ui.tree, &commit.action)
+        .unwrap();
+    let key = ui.base.edit_key_for_action(&commit.action).unwrap();
+    assert_eq!(
+        ui.base.state(key.control).unwrap().edit_baseline(key),
+        Some(&UiValue::Null)
+    );
+    assert_eq!(proposal.phase, EditPhase::Commit);
+    assert_eq!(proposal.mode, EditMode::RelativeDelta(5.0));
+    actions.push(commit.clone());
+    let phases: Vec<_> = actions
+        .iter()
+        .map(|action| {
+            let edit = action.edit.as_ref().unwrap();
+            assert_eq!(edit.tx, proposal.tx);
+            assert_eq!(edit.reason, proposal.reason);
+            (edit.phase, edit.mode.clone())
+        })
+        .collect();
+    assert_eq!(
+        phases,
+        [
+            (EditPhase::Begin, EditMode::RelativeDelta(0.0)),
+            (EditPhase::Live, EditMode::RelativeDelta(2.0)),
+            (EditPhase::Live, EditMode::RelativeDelta(5.0)),
+            (EditPhase::Commit, EditMode::RelativeDelta(5.0)),
+        ]
+    );
+    let InspectorAction::Applied(receipt) = ui.deliver(&commit) else {
+        panic!("expected a canonical edit receipt");
+    };
+    assert_eq!(receipt.applied.changes.len(), 2);
+    let after = [
+        UiValue::Vec3([1.0, 15.0, 3.0]),
+        UiValue::Vec3([4.0, 35.0, 9.0]),
+    ];
+    assert_eq!(ui.positions(), after);
+    assert_eq!(ui.history.undo_len(), 1);
+    ui.refresh();
+    let outcome = WriteOutcome::Accepted {
+        canonical: UiValue::Null,
+        revision: ui.base.state(key.control).unwrap().revision(),
+    };
+    assert!(
+        ui.base
+            .acknowledge_write(&mut ui.tree, &mut ui.store, key, outcome.clone())
+    );
+    assert!(
+        !ui.base
+            .acknowledge_write(&mut ui.tree, &mut ui.store, key, outcome)
+    );
+    for action in &actions {
+        assert_eq!(ui.deliver(action), InspectorAction::Handled);
+    }
+    assert_eq!(ui.positions(), after);
+    assert_eq!(ui.history.undo_len(), 1);
+    assert!(
+        ui.history
+            .try_undo(|edits| ReflectedSink(&mut ui.entries)
+                .apply(edits[0].reversed())
+                .map(drop))
+            .unwrap()
+    );
+    assert_eq!(ui.positions(), before);
+}
+
+#[test]
+fn studio_scrub_conflicts_on_a_target_changed_after_begin() {
+    for refresh in [false, true] {
+        let mut ui = StudioInspector::new();
+        assert!(
+            ui.drag(PointerPhase::Down(PointerButton::Primary), 0.0)
+                .is_empty()
+        );
+        let first_move = ui.scrub(200.0, 200.0);
+        assert_eq!(first_move.len(), 2);
+        ui.set_positions([10.0, 40.0]);
+        if refresh {
+            ui.refresh();
+        }
+        let next_move = ui.scrub(300.0, 500.0);
+        assert_eq!(next_move.len(), 1);
+        let [commit]: [_; 1] = ui
+            .drag(PointerPhase::Up(PointerButton::Primary), 500.0)
+            .try_into()
+            .unwrap();
+        let InspectorAction::Rejected(issue) = ui.deliver(&commit) else {
+            panic!("expected a Begin-baseline conflict");
+        };
+        assert_eq!(issue.code, "edit.conflict");
+        assert_eq!(
+            ui.positions(),
+            [
+                UiValue::Vec3([1.0, 10.0, 3.0]),
+                UiValue::Vec3([4.0, 40.0, 9.0])
+            ]
+        );
+        assert_eq!(ui.history.undo_len(), 0);
+    }
+}
+
+#[test]
+fn studio_scrub_cancels_without_writing_and_typed_input_is_absolute() {
+    let mut ui = StudioInspector::new();
+    let before = ui.positions();
+    ui.drag(PointerPhase::Down(PointerButton::Primary), 0.0);
+    let first_move = ui.scrub(200.0, 200.0);
+    assert!(
+        ui.inspector
+            .draft("position", Some(VectorChannel::Y))
+            .is_some()
+    );
+    let [cancel]: [_; 1] = ui
+        .dispatch(InputEvent::PointerCancel {
+            id: PointerId::Mouse,
+        })
+        .try_into()
+        .unwrap();
+    let edit = cancel.edit.as_ref().unwrap();
+    assert_eq!(edit.phase, EditPhase::Cancel);
+    assert_eq!(edit.tx, first_move[0].edit.as_ref().unwrap().tx);
+    assert_eq!(ui.deliver(&cancel), InspectorAction::Handled);
+    assert!(
+        ui.inspector
+            .draft("position", Some(VectorChannel::Y))
+            .is_none()
+    );
+    assert_eq!(ui.positions(), before);
+    assert_eq!(ui.history.undo_len(), 0);
+    assert!(ui.tree.set_focus_in(ui.mount.root(), ui.input));
+    ui.tree.set_text_editing(ui.input, true);
+    let text = UiValue::F64(12.0);
+    let [begin, live]: [_; 2] = ui
+        .dispatch(InputEvent::TextCommit("12".into()))
+        .try_into()
+        .unwrap();
+    for (action, phase, mode) in [
+        (&begin, EditPhase::Begin, EditMode::Absolute(UiValue::Null)),
+        (&live, EditPhase::Live, EditMode::Absolute(text.clone())),
+    ] {
+        let edit = action.edit.as_ref().unwrap();
+        assert_eq!((edit.phase, &edit.mode), (phase, &mode));
+        assert_eq!(ui.deliver(action), InspectorAction::Handled);
+    }
+    let [commit]: [_; 1] = ui
+        .dispatch(InputEvent::KeyDown {
+            stroke: KeyStroke::logical(KeyCode::Enter, Default::default()),
+            repeat: false,
+        })
+        .try_into()
+        .unwrap();
+    let edit = commit.edit.as_ref().unwrap();
+    assert_eq!(edit.tx, begin.edit.unwrap().tx);
+    assert_eq!(edit.tx, live.edit.unwrap().tx);
+    assert_eq!(
+        (edit.phase, &edit.mode),
+        (EditPhase::Commit, &EditMode::Absolute(text))
+    );
+    assert!(matches!(ui.deliver(&commit), InspectorAction::Applied(_)));
+    assert_eq!(
+        ui.positions(),
+        [
+            UiValue::Vec3([1.0, 12.0, 3.0]),
+            UiValue::Vec3([4.0, 12.0, 9.0])
+        ]
+    );
+    assert_eq!(ui.history.undo_len(), 1);
+}
 
 #[test]
 fn native_descriptor_owns_model_rows_and_edit_requests() {
@@ -162,7 +554,10 @@ fn native_channel_loops_and_requests_use_live_model_and_latest_accepted_value() 
     for node in [x, y] {
         assert!(tree.trigger(node, &EventKind::Click, ChangeSource::Keyboard));
     }
-    let requests = store.drain_actions(&mut tree);
+    let requests = store
+        .publish_frame(&mut tree, [&mut mount])
+        .unwrap()
+        .actions;
     assert_eq!(requests.len(), 2);
     for request in &requests {
         let result = parts.handle_action(
@@ -171,7 +566,6 @@ fn native_channel_loops_and_requests_use_live_model_and_latest_accepted_value() 
             &store,
             &mount,
             request,
-            None,
             &mut ReflectedSink(&mut entries),
         );
         assert!(matches!(result, InspectorAction::Applied(_)), "{result:?}");
@@ -195,7 +589,6 @@ fn native_channel_loops_and_requests_use_live_model_and_latest_accepted_value() 
             &store,
             &mount,
             &requests[0],
-            None,
             &mut ReflectedSink(&mut entries),
         ),
         InspectorAction::Handled,
@@ -210,7 +603,6 @@ fn native_channel_loops_and_requests_use_live_model_and_latest_accepted_value() 
         &store,
         &mount,
         &requests[0],
-        None,
         &mut ReflectedSink(&mut entries),
     );
     assert!(!matches!(result, InspectorAction::Applied(_)));

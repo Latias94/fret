@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use fret_canvas::{BezierCurve, GradientRamp};
+use fret_canvas::{BezierCurve, CurveSnapshot, GradientRamp, GradientSnapshot};
 use fret_data::{FieldKind, UiValue};
 use smol_str::SmolStr;
 
@@ -134,8 +134,28 @@ impl FieldWidgetRegistry {
     }
 }
 
+#[derive(Debug, PartialEq)]
+pub(crate) enum WidgetSnapshot {
+    Curve(CurveSnapshot),
+    Gradient(GradientSnapshot),
+}
+
 impl InspectorController {
-    /// Converts one complete canvas gesture through the host's reflected value representation.
+    /// Captures the curve and the selected fields before the first live update.
+    pub fn begin_curve(
+        &mut self,
+        path: &str,
+        curve: &mut BezierCurve,
+    ) -> Result<bool, WriteRejection> {
+        self.require_widget(path, FieldWidgetKind::Curve1D)?;
+        Ok(self.begin_widget_edit(path, || {
+            curve
+                .begin_gesture()
+                .then(|| WidgetSnapshot::Curve(curve.snapshot()))
+        }))
+    }
+
+    /// Submits a gesture started by [`Self::begin_curve`]. Rejection keeps it available for retry or cancel.
     pub fn commit_curve(
         &mut self,
         path: &str,
@@ -144,13 +164,42 @@ impl InspectorController {
         sink: &mut dyn TransactionSink,
     ) -> Result<Option<EditReceipt>, WriteRejection> {
         self.require_widget(path, FieldWidgetKind::Curve1D)?;
-        curve
-            .commit_gesture()
-            .map(|_| self.write_field(path, None, encode(curve), sink))
-            .transpose()
+        let edit =
+            self.prepare_widget_edit(path, WidgetSnapshot::Curve(curve.snapshot()), || {
+                encode(curve)
+            })?;
+        let receipt = edit.map(|edit| sink.apply(edit)).transpose()?;
+        if self.finish_widget_edit(path, receipt.as_ref()) {
+            if receipt.is_some() {
+                curve.commit_gesture();
+            } else {
+                curve.cancel_gesture();
+            }
+        }
+        Ok(receipt)
     }
 
-    /// Routes one ramp gesture through the same transaction path as a numeric or text edit.
+    /// Cancels the curve gesture and discards its Inspector baseline.
+    pub fn cancel_curve(&mut self, path: &str, curve: &mut BezierCurve) -> bool {
+        self.finish_widget_edit(path, None);
+        curve.cancel_gesture()
+    }
+
+    /// Captures the ramp and the selected fields before the first live update.
+    pub fn begin_gradient(
+        &mut self,
+        path: &str,
+        gradient: &mut GradientRamp,
+    ) -> Result<bool, WriteRejection> {
+        self.require_widget(path, FieldWidgetKind::Gradient)?;
+        Ok(self.begin_widget_edit(path, || {
+            gradient
+                .begin_gesture()
+                .then(|| WidgetSnapshot::Gradient(gradient.snapshot()))
+        }))
+    }
+
+    /// Submits a gesture started by [`Self::begin_gradient`]. Rejection keeps it available for retry or cancel.
     pub fn commit_gradient(
         &mut self,
         path: &str,
@@ -159,9 +208,24 @@ impl InspectorController {
         sink: &mut dyn TransactionSink,
     ) -> Result<Option<EditReceipt>, WriteRejection> {
         self.require_widget(path, FieldWidgetKind::Gradient)?;
-        gradient
-            .commit_gesture()
-            .map(|_| self.write_field(path, None, encode(gradient), sink))
-            .transpose()
+        let edit =
+            self.prepare_widget_edit(path, WidgetSnapshot::Gradient(gradient.snapshot()), || {
+                encode(gradient)
+            })?;
+        let receipt = edit.map(|edit| sink.apply(edit)).transpose()?;
+        if self.finish_widget_edit(path, receipt.as_ref()) {
+            if receipt.is_some() {
+                gradient.commit_gesture();
+            } else {
+                gradient.cancel_gesture();
+            }
+        }
+        Ok(receipt)
+    }
+
+    /// Cancels the ramp gesture and discards its Inspector baseline.
+    pub fn cancel_gradient(&mut self, path: &str, gradient: &mut GradientRamp) -> bool {
+        self.finish_widget_edit(path, None);
+        gradient.cancel_gesture()
     }
 }

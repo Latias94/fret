@@ -149,6 +149,8 @@ struct Entry {
     animated: bool,
     rejects_title: bool,
     rejects_item: bool,
+    rejects_widget: bool,
+    widget_writes: usize,
     weight_locked: bool,
     tint_locked: bool,
 }
@@ -185,6 +187,8 @@ impl Entry {
             animated: false,
             rejects_title: false,
             rejects_item: false,
+            rejects_widget: false,
+            widget_writes: 0,
             weight_locked: false,
             tint_locked: false,
         }
@@ -264,6 +268,15 @@ impl UiReflect for Entry {
                 message: "Choose another fabric name".into(),
             });
         }
+        if matches!(path, "curve" | "ramp") {
+            if self.rejects_widget {
+                return Err(FieldRejection {
+                    code: "widget.rejected".into(),
+                    message: "The target rejected the widget draft".into(),
+                });
+            }
+            self.widget_writes += 1;
+        }
         self.set_field(path, value)
             .then_some(())
             .ok_or_else(|| FieldRejection {
@@ -318,6 +331,88 @@ impl UiReflect for Entry {
         }
         true
     }
+}
+
+#[test]
+fn rejected_canvas_gestures_keep_the_live_drafts_and_begin_snapshots() {
+    let mut ui = Harness::new();
+    ui.inspector.set_selection(DOCUMENT, [A, B]);
+    ui.entries.0.get_mut(&target(B)).unwrap().rejects_widget = true;
+    ui.refresh();
+    for (path, kind) in [
+        ("curve", FieldWidgetKind::Curve1D),
+        ("ramp", FieldWidgetKind::Gradient),
+    ] {
+        ui.inspector.widgets.register_tag(
+            path,
+            FieldWidget {
+                part: path.into(),
+                kind,
+            },
+        );
+        ui.inspector
+            .widgets
+            .tag_field(SchemaId("Entry".into()), path, path);
+    }
+    let mut history = EditHistory::<DocumentEdit>::default();
+    let mut curve = BezierCurve::new(0.0..=1.0, 0.0..=1.0).unwrap();
+    let key = curve.add_key([0.5, 0.2]).unwrap();
+    let curve_baseline = curve.snapshot();
+    assert!(ui.inspector.begin_curve("curve", &mut curve).unwrap());
+    assert!(curve.drag_key(key, [0.7, 0.6]));
+    let curve_live = curve.snapshot();
+    let mut ramp = GradientRamp::new(Color::WHITE, Color::TRANSPARENT).unwrap();
+    let ramp_baseline = ramp.snapshot();
+    assert!(ui.inspector.begin_gradient("ramp", &mut ramp).unwrap());
+    ramp.add_stop(0.4).unwrap();
+    let ramp_live = ramp.snapshot();
+
+    let before = ["curve", "ramp"].map(|path| ui.entries.0[&target(A)].values[path].clone());
+    let mut sink = ReflectedSink(&mut ui.entries);
+    let mut recording = history.recording(&mut sink);
+    let curve_error = ui
+        .inspector
+        .commit_curve(
+            "curve",
+            &mut curve,
+            |curve| {
+                UiValue::List(
+                    curve
+                        .keys()
+                        .iter()
+                        .map(|key| UiValue::Vec2(key.position))
+                        .collect(),
+                )
+            },
+            &mut recording,
+        )
+        .unwrap_err();
+    let ramp_error = ui
+        .inspector
+        .commit_gradient(
+            "ramp",
+            &mut ramp,
+            |ramp| UiValue::List(ramp.stops().iter().map(|stop| stop.color.into()).collect()),
+            &mut recording,
+        )
+        .unwrap_err();
+    assert_eq!(curve_error.code, "widget.rejected");
+    assert_eq!(ramp_error.code, "widget.rejected");
+    assert_eq!(history.undo_len(), 0);
+    assert_eq!(ui.entries.0[&target(A)].widget_writes, 4);
+    assert_eq!(ui.entries.0[&target(B)].widget_writes, 0);
+    for id in [A, B] {
+        assert_eq!(
+            ["curve", "ramp"].map(|path| ui.entries.0[&target(id)].values[path].clone()),
+            before
+        );
+    }
+    assert_eq!(curve.snapshot(), curve_live);
+    assert_eq!(ramp.snapshot(), ramp_live);
+    assert!(ui.inspector.cancel_curve("curve", &mut curve));
+    assert!(ui.inspector.cancel_gradient("ramp", &mut ramp));
+    assert_eq!(curve.snapshot(), curve_baseline);
+    assert_eq!(ramp.snapshot(), ramp_baseline);
 }
 
 #[derive(Default)]
@@ -853,6 +948,7 @@ fn mixed_channel_scrub_preserves_offsets_and_absolute_entry_replaces_them() {
                     .is_some_and(|sem| sem.test_id.as_deref() == Some(test_id))
             })
             .unwrap();
+        let mut inputs = Vec::new();
         if scrub {
             let bounds = tree.visual_bounds(node).unwrap();
             let start = [bounds.x + 10.0, bounds.y + 8.0];
@@ -867,63 +963,77 @@ fn mixed_channel_scrub_preserves_offsets_and_absolute_entry_replaces_them() {
                     [end[0] + 2.0, end[1]],
                 ),
             ] {
-                let _ = base.dispatch(
-                    &mut tree,
-                    &mut store,
-                    surface,
-                    phase.at(PointerId::Mouse, point),
-                    Default::default(),
-                );
+                inputs.push(phase.at(PointerId::Mouse, point));
             }
         } else {
             assert!(tree.set_focus_in(surface, node));
             tree.set_text_editing(node, true);
             let len = tree.text_edit(node).unwrap().draft().encode_utf16().count();
             assert!(tree.set_text_selection_utf16(node, [0, len]));
-            for event in [
+            inputs.extend([
                 InputEvent::TextCommit("12".into()),
                 InputEvent::KeyDown {
                     stroke: KeyStroke::logical(KeyCode::Enter, Default::default()),
                     repeat: false,
                 },
-            ] {
-                let _ = base.dispatch(&mut tree, &mut store, surface, event, Default::default());
+            ]);
+        }
+        let mut delta = None;
+        for event in inputs {
+            base.dispatch(
+                &mut tree,
+                &mut store,
+                surface,
+                event.clone(),
+                Default::default(),
+            );
+            parts.queue_number_edits(&mut tree, &mut store, &mount, &base, &event);
+            for request in store
+                .publish_frame(&mut tree, [&mut mount])
+                .unwrap()
+                .actions
+            {
+                let proposal = request.edit.as_ref().unwrap();
+                let result = parts.handle_action(
+                    &mut controller,
+                    &tree,
+                    &store,
+                    &mount,
+                    &request,
+                    &mut ReflectedSink(entries),
+                );
+                if proposal.phase != EditPhase::Commit {
+                    assert_eq!(result, InspectorAction::Handled);
+                    continue;
+                }
+                let InspectorAction::Applied(receipt) = result else {
+                    panic!("expected an applied edit, got {result:?}");
+                };
+                assert_eq!(receipt.applied.changes.len(), 2);
+                delta = Some(if scrub {
+                    let EditMode::RelativeDelta(delta) = proposal.mode else {
+                        panic!("expected the actual drag delta");
+                    };
+                    assert!(delta > 0.0);
+                    delta
+                } else {
+                    assert_eq!(proposal.mode, EditMode::Absolute(UiValue::F64(12.0)));
+                    0.0
+                });
+                let key = base.edit_key_for_action(&request.action).unwrap();
+                let revision = base.state(key.control).unwrap().revision();
+                assert!(base.acknowledge_write(
+                    &mut tree,
+                    &mut store,
+                    key,
+                    WriteOutcome::Accepted {
+                        canonical: UiValue::Null,
+                        revision
+                    },
+                ));
             }
         }
-        let [request]: [_; 1] = store.drain_actions(&mut tree).try_into().unwrap();
-        let mode = base.submitted_edit_mode(&request);
-        let delta = if scrub {
-            let Some(EditMode::RelativeDelta(delta)) = mode else {
-                panic!("expected the actual drag delta")
-            };
-            assert!(*delta > 0.0);
-            *delta
-        } else {
-            assert_eq!(mode, Some(&EditMode::Absolute(UiValue::F64(12.0))));
-            0.0
-        };
-        let result = parts.handle_action(
-            &mut controller,
-            &tree,
-            &store,
-            &mount,
-            &request,
-            mode,
-            &mut ReflectedSink(entries),
-        );
-        let InspectorAction::Applied(receipt) = result else {
-            panic!("expected an applied edit, got {result:?}");
-        };
-        assert_eq!(receipt.applied.changes.len(), 2);
-        if let Some(key) = base.edit_key_for_action(&request) {
-            let state = base.state(key.control).unwrap();
-            let outcome = WriteOutcome::Accepted {
-                canonical: UiValue::Null,
-                revision: state.revision(),
-            };
-            assert!(base.acknowledge_write(&mut tree, &mut store, key, outcome));
-        }
-        delta
+        delta.expect("expected a published Commit")
     };
     let mut expected = [2.0_f32, 8.0];
     for _ in 0..2 {
@@ -1227,7 +1337,7 @@ fn option_list_and_canvas_transactions_share_the_same_document_sink() {
     let mut curve = BezierCurve::new(0.0..=1.0, 0.0..=1.0).unwrap();
     let key = curve.add_key([0.5, 0.2]).unwrap();
     let mut curve_history = EditHistory::<DocumentEdit>::default();
-    assert!(curve.begin_gesture());
+    assert!(ui.inspector.begin_curve("curve", &mut curve).unwrap());
     assert!(curve.drag_key(key, [0.6, 0.4]));
     assert!(curve.drag_key(key, [0.7, 0.6]));
     ui.inspector
@@ -1267,7 +1377,7 @@ fn option_list_and_canvas_transactions_share_the_same_document_sink() {
 
     let mut gradient = GradientRamp::new(Color::WHITE, Color::TRANSPARENT).unwrap();
     let mut ramp_history = EditHistory::<DocumentEdit>::default();
-    assert!(gradient.begin_gesture());
+    assert!(ui.inspector.begin_gradient("ramp", &mut gradient).unwrap());
     let stop = gradient.add_stop(0.3).unwrap();
     assert!(gradient.set_offset(stop, 0.6));
     assert!(gradient.set_color(stop, Color::from_linear(2.0, 0.5, 0.25, 0.4)));
