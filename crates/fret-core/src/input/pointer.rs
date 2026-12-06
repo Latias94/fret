@@ -803,12 +803,18 @@ impl UiTree {
         let matches = |tree: &Self, id| id == root || subtree && tree.is_within(id, root);
         self.clear_space_press_where(|tree, _, target| matches(tree, target));
         self.cancel_transfers_where(|tree, transfer| {
-            matches(tree, transfer.root)
+            subtree && matches(tree, transfer.root)
                 || transfer.session.handoff().source.is_live_in(tree)
                     && matches(tree, transfer.session.source())
         });
         self.clear_transfer_overs(matches);
-        self.cancel_gestures_for_node(root, subtree);
+        if subtree {
+            self.cancel_gestures_for_node(root, true);
+        } else {
+            self.revoke_gestures_where(|tree, _, owner, foreign| {
+                !foreign && matches(tree, owner.node)
+            });
+        }
         self.retire_drag_sources(root, subtree);
         self.cancel_captures(
             |tree, c| matches(tree, c.spec.target),

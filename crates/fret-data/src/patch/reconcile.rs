@@ -602,7 +602,7 @@ impl DataStore {
                 && !mount.retire_if_lost(tree, self)
             {
                 mount.publish_apply(tree, self, plan);
-                mount.reap_frame_exits(tree, self);
+                mount.reap_frame_exits(tree, self, false);
             }
         }
         self.flush(tree);
@@ -1362,13 +1362,22 @@ impl MountedBlueprint {
         }
         let themes = self.next_theme_stack(&self.program, store, &self.theme_overrides);
         let stats = self.apply(tree, store, None, themes, ApplyMode::Update, Some(settle))?;
-        self.reap_frame_exits(tree, store);
+        self.reap_frame_exits(tree, store, true);
         Ok(stats)
     }
 
-    fn reap_frame_exits(&mut self, tree: &mut UiTree, store: &mut DataStore) {
+    fn reap_frame_exits(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        advance_choreography: bool,
+    ) {
         if store.choreography.contains(self.tree, self.token) {
             let mut choreography = store.choreography.take(self.tree, self.token);
+            if advance_choreography {
+                let privacy_generation = store.privacy_generation();
+                choreography.advance(tree, store.action_interner_mut(), privacy_generation);
+            }
             for id in choreography.take_released() {
                 self.forget_node(tree, store, id);
             }

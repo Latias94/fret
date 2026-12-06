@@ -78,7 +78,7 @@ impl TextEditState {
         let ime_state = match self.ime_commit {
             ImeCommitState::Retired => Some(ImeCommitState::Retired),
             ImeCommitState::Idle if !self.composing() => None,
-            _ => Some(ImeCommitState::Cancelled),
+            _ => Some(ImeCommitState::Superseded),
         };
         self.reset_document(text);
         if let Some(state) = ime_state {
@@ -1480,9 +1480,17 @@ pub(super) mod tests {
         Begin,
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum RefIme {
+        Idle,
+        Superseded,
+        Retired,
+    }
+
     struct ReferenceEditor {
         draft: Snapshot,
         marked: Option<(Snapshot, Range<usize>)>,
+        ime: RefIme,
         undo: Vec<(Snapshot, Snapshot)>,
         redo: Vec<(Snapshot, Snapshot)>,
         baseline: String,
@@ -1496,6 +1504,7 @@ pub(super) mod tests {
             Self {
                 draft: Snapshot::new(text),
                 marked: None,
+                ime: RefIme::Idle,
                 undo: Vec::new(),
                 redo: Vec::new(),
                 baseline: text.to_owned(),
@@ -1523,10 +1532,14 @@ pub(super) mod tests {
         }
 
         fn authoritative(&mut self, text: &str) {
+            let had_mark = self.marked.is_some();
             let previous = self
                 .marked
                 .take()
                 .map_or(self.draft.selection, |(before, _)| before.selection);
+            if had_mark && self.ime != RefIme::Retired {
+                self.ime = RefIme::Superseded;
+            }
             self.baseline = text.to_owned();
             self.draft = Snapshot::new(text);
             if self.editing {
@@ -1571,24 +1584,35 @@ pub(super) mod tests {
                     self.record(before);
                 }
                 Operation::Preedit(text) => {
+                    if self.ime == RefIme::Retired {
+                        return (false, false);
+                    }
                     let (before, span) = self
                         .marked
                         .take()
                         .unwrap_or_else(|| (self.draft.clone(), self.draft.span()));
                     self.marked = Some((before, self.draft.splice(span, text)));
+                    self.ime = RefIme::Idle;
                 }
                 Operation::CommitIme(text) => {
-                    let Some((before, span)) = self.marked.take() else {
+                    if let Some((before, span)) = self.marked.take() {
+                        self.draft.splice(span, text);
+                        self.record(before);
+                        self.ime = RefIme::Idle;
+                    } else if self.editing && self.ime == RefIme::Idle {
+                        let before = self.draft.clone();
+                        self.draft.splice(before.span(), text);
+                        self.record(before);
+                    } else {
                         return (false, false);
-                    };
-                    self.draft.splice(span, text);
-                    self.record(before);
+                    }
                 }
                 Operation::CancelIme => {
                     let Some((before, _)) = self.marked.take() else {
                         return (false, false);
                     };
                     self.draft = before;
+                    self.ime = RefIme::Idle;
                 }
                 Operation::Undo => {
                     let Some((before, after)) = self.undo.pop() else {
@@ -1611,6 +1635,7 @@ pub(super) mod tests {
                 Operation::Retire => {
                     self.editing = false;
                     self.published = false;
+                    self.ime = RefIme::Retired;
                     self.authoritative(&self.baseline.clone());
                 }
                 Operation::Begin => {
@@ -1652,7 +1677,8 @@ pub(super) mod tests {
                 Redo,
                 Preedit("試"),
                 CancelIme,
-                CommitIme("late"),
+                CommitIme("typed"),
+                Undo,
                 Preedit("文"),
                 AdoptPreedit,
                 CancelIme,

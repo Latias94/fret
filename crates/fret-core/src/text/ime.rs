@@ -42,8 +42,9 @@ pub(super) enum ImeCommitState {
     #[default]
     Idle,
     Pending(ImeRange),
-    /// A new preedit can start a composition for this editor.
-    Cancelled,
+    /// An authoritative external sync interrupted an active composition on this occupant;
+    /// reject late commits while still permitting a new preedit to start.
+    Superseded,
     /// A replacement editor waits for focus, keyboard input, or native IME enable.
     Retired,
 }
@@ -68,14 +69,14 @@ impl TextEditState {
 
     pub(super) fn retire_pending_ime(&mut self) {
         if matches!(self.ime_commit, ImeCommitState::Pending(_)) {
-            self.advance_ime_epoch(ImeCommitState::Cancelled);
+            self.advance_ime_epoch(ImeCommitState::Idle);
         }
     }
 
     pub(super) fn resume_ime(&mut self) {
         match self.ime_commit {
             ImeCommitState::Pending(_) => self.advance_ime_epoch(ImeCommitState::Idle),
-            ImeCommitState::Cancelled | ImeCommitState::Retired => {
+            ImeCommitState::Superseded | ImeCommitState::Retired => {
                 self.ime_commit = ImeCommitState::Idle
             }
             ImeCommitState::Idle => {}
@@ -263,11 +264,11 @@ impl UiTree {
             if pending_commit {
                 edit.ime_commit = ImeCommitState::Pending(edit.stamp_ime_range(edit.selection()));
             } else {
-                edit.advance_ime_epoch(ImeCommitState::Cancelled);
+                edit.advance_ime_epoch(ImeCommitState::Idle);
             }
         } else if !pending_commit && edit.pending_ime_range().is_some() {
             edit.apply_document(None, edit.selection_state());
-            edit.advance_ime_epoch(ImeCommitState::Cancelled);
+            edit.advance_ime_epoch(ImeCommitState::Idle);
         } else {
             return false;
         }
@@ -291,7 +292,7 @@ impl UiTree {
             match edit.ime_commit {
                 ImeCommitState::Pending(_) => (edit.pending_ime_range(), ChangeReason::ImeCommit),
                 ImeCommitState::Idle => (Some(edit.selection()), ChangeReason::Typing),
-                ImeCommitState::Cancelled | ImeCommitState::Retired => return false,
+                ImeCommitState::Superseded | ImeCommitState::Retired => return false,
             }
         };
         let Some(range) = range else {
@@ -315,7 +316,7 @@ impl UiTree {
             if self.focused() == Some(id) && self.window_has_focus(root)
                 && self.can_interact_in(root, id, Interaction::Edit)
                 && let Some(edit) = self.text_edit_mut(id)
-                && matches!(edit.ime_commit, ImeCommitState::Cancelled | ImeCommitState::Retired)
+                && matches!(edit.ime_commit, ImeCommitState::Superseded | ImeCommitState::Retired)
             {
                 edit.resume_ime();
             }
@@ -632,6 +633,7 @@ mod tests {
     fn escape_owns_repeat_and_release_after_cancelling_preedit() {
         let (mut tree, id) = editor("base");
         assert!(preedit(&mut tree, id, "仮", None));
+        let epoch_before = tree.text_ime_epoch(id).unwrap();
         let stroke = KeyStroke::logical(KeyCode::Escape, Default::default());
         for event in [
             InputEvent::KeyDown {
@@ -650,8 +652,10 @@ mod tests {
             assert!(tree.marked_range_utf16(id).is_none());
             assert!(tree.pending_actions().is_empty());
         }
-        assert!(!tree.commit_text(id, id, "late", ChangeSource::Keyboard));
+        assert!(tree.text_ime_epoch(id).unwrap() > epoch_before);
+        assert!(!tree.text_commit_is_ime(id));
         assert!(preedit(&mut tree, id, "新", None));
         assert!(tree.commit_text(id, id, "新", ChangeSource::Keyboard));
+        assert_eq!(tree.text_edit(id).unwrap().draft(), "base新");
     }
 }

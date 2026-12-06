@@ -756,6 +756,7 @@ mod ime_session_tests {
         assert_eq!(updates, [ImeUpdate::Allowed(false)]);
 
         assert!(cache.finish_event_batch());
+        ui.tree.set_text_editing(node, true);
         settle(&mut cache, &ui, &mut text);
         assert!(cache.admit_event(SURFACE, &ui, &late).is_none());
         assert_eq!(ui.tree.text_edit(node).unwrap().draft(), "first");

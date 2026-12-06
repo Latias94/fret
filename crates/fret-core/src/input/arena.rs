@@ -627,6 +627,38 @@ impl GestureArena {
             slot.candidates[0].state = CandidateState::Claimed;
         }
     }
+
+    pub(super) fn refresh_legacy_transfer_candidate(
+        &mut self,
+        node: NodeId,
+        occupant: OccupantEpoch,
+        registration_gen: u32,
+        kind: DragKindId,
+    ) {
+        for slot in &mut self.slots {
+            if !slot.legacy
+                || !matches!(
+                    slot.sequence.phase,
+                    SequencePhase::Collecting | SequencePhase::Pending
+                )
+                || slot.transfer.is_some()
+            {
+                continue;
+            }
+            for candidate in &mut slot.candidates {
+                if candidate.state == CandidateState::Pending
+                    && candidate.registration.owner.node == node
+                    && candidate.registration.owner.occupant == occupant
+                    && let GestureSpec::TransferDrag {
+                        kind: spec_kind, ..
+                    } = &mut candidate.registration.spec
+                {
+                    candidate.registration.owner.registration_gen = registration_gen;
+                    *spec_kind = kind;
+                }
+            }
+        }
+    }
 }
 
 impl SequenceSlot {

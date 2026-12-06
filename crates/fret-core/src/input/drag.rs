@@ -583,27 +583,44 @@ impl UiTree {
         {
             return;
         }
+        let same_source_owner = self
+            .input
+            .drag_sources
+            .get(&id)
+            .is_some_and(|existing| same_owner(&existing.owner, &owner));
         self.cancel_transfers_where(|tree, transfer| {
             tree.local_drag_source(&transfer.session) == Some(id)
         });
         self.retire_drag_sources(id, false);
         if let Some(payload) = payload {
+            let kind = payload.kind;
             self.input
                 .drag_completions
                 .get_or_insert_with(Default::default);
-            if let Some(source) = self.input.drag_sources.get_mut(&id) {
+            let registration = if let Some(source) = self.input.drag_sources.get_mut(&id) {
                 source.payload = payload;
                 source.owner = owner;
                 source.registration = next_identity();
+                source.registration
             } else {
+                let registration = next_identity();
                 self.input.drag_sources.insert(
                     id,
                     DragSource {
                         payload,
                         preview: None,
                         owner,
-                        registration: next_identity(),
+                        registration,
                     },
+                );
+                registration
+            };
+            if same_source_owner && let Some(occupant) = self.occupant_epoch(id) {
+                self.input.arena.refresh_legacy_transfer_candidate(
+                    id,
+                    occupant,
+                    registration as u32,
+                    kind,
                 );
             }
         } else {
@@ -812,29 +829,41 @@ impl UiTree {
             }),
         );
         self.set_bounds(preview, bounds);
-        if self
-            .open_layer(root, Layer::new(preview, LayerKind::Persistent))
-            .is_err()
-        {
-            let _ = self.remove_subtree(preview);
-            return Some(drag);
-        }
-        if legacy {
-            self.set_capture(drag.pointer(), None);
-            self.track_button(root, drag.pointer(), PointerPhase::Down(drag.key.button));
-        }
-        let position = self.drag_pointer_at(root, point, DispatchOptions::default());
+        let pointer = drag.pointer();
+        let button = drag.key.button;
+        // Attach the transfer before opening the preview layer so hover reconciliation
+        // recognizes cross-tree transfers as foreign instead of revoking them.
         self.input.arena.attach_transfer(
             id,
             ActiveTransfer {
                 root,
                 session: drag,
-                position: Some(position),
+                position: None,
                 over: None,
                 preview,
                 legacy,
             },
         );
+        if self
+            .open_layer(root, Layer::new(preview, LayerKind::Persistent))
+            .is_err()
+        {
+            let transfer = self
+                .input
+                .arena
+                .detach_transfer(id, true)
+                .expect("attached transfer");
+            let _ = self.remove_subtree(preview);
+            return Some(transfer.session);
+        }
+        if legacy {
+            self.set_capture(pointer, None);
+            self.track_button(root, pointer, PointerPhase::Down(button));
+        }
+        let position = self.drag_pointer_at(root, point, DispatchOptions::default());
+        if let Some(transfer) = self.input.arena.transfer_mut(id) {
+            transfer.position = Some(position);
+        }
         self.sync_drag_view();
         self.move_drag_preview(id, point);
         None
@@ -1873,5 +1902,55 @@ mod tests {
         );
         assert!(tree.drag_session().is_none());
         assert!(sources.iter().all(|&id| tree.drag_source_active(id)));
+    }
+
+    #[test]
+    fn child_source_transfer_survives_preview_layer_open_on_foreign_tree() {
+        let (mut origin, root) = transfer_tree();
+        let child = origin
+            .spawn_child(root, NodeKind::Box, NodeStyle::default())
+            .unwrap();
+        origin.set_bounds(child, Rect::new(0.0, 0.0, 40.0, 40.0));
+        origin.set_drag_source(child, Some(DragPayload::new(TRANSFER_KIND, 7)));
+
+        let pointer = PointerId::Mouse;
+        let primary = PointerButton::Primary;
+        let _ = origin.dispatch(
+            root,
+            PointerPhase::Down(primary).at(pointer, [5.0, 5.0]),
+            Default::default(),
+        );
+        let _ = origin.dispatch(
+            root,
+            PointerPhase::Move([12.0, 0.0]).at(pointer, [17.0, 5.0]),
+            Default::default(),
+        );
+        let session = origin.take_drag_session().unwrap();
+
+        let (mut receiver, target) = transfer_tree();
+        receiver.set_drop_target(target, Some(DropTarget::new(TRANSFER_KIND)));
+        assert!(receiver.kind(child).is_none());
+        receiver
+            .resume_drag_session(target, session, [10.0, 10.0])
+            .unwrap();
+        let _ = receiver.dispatch(
+            target,
+            PointerPhase::Move([2.0, 0.0]).at(pointer, [12.0, 10.0]),
+            Default::default(),
+        );
+        assert_eq!(receiver.drag_over(), Some((target, DropZone::Inside)));
+        let _ = receiver.dispatch(
+            target,
+            PointerPhase::Up(primary).at(pointer, [12.0, 10.0]),
+            Default::default(),
+        );
+        assert!(matches!(
+            receiver.pending_actions(),
+            [UiAction::DragDrop {
+                source: None,
+                target: drop_target,
+                ..
+            }] if *drop_target == target
+        ));
     }
 }
