@@ -3,7 +3,10 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
 };
 
-use fret_core::UiValue;
+use fret_core::{
+    UiValue,
+    behaviors::{CollectionTopology, ItemEligibility},
+};
 use fret_data::ValueKey;
 
 use crate::{ColumnKey, RowKey, TableError};
@@ -258,6 +261,7 @@ impl RawRows {
             if let Some(key) = group {
                 let expanded = !toggled.contains(key);
                 order.groups.push(order.rows.len());
+                order.group_positions.insert(key.clone(), order.rows.len());
                 order.rows.push(TableRow {
                     key: key.clone(),
                     depth: 0,
@@ -312,18 +316,71 @@ pub(crate) struct RowOrder {
     pub selectable: Vec<RowKey>,
     // Projection index followed by the data-only selection index.
     pub positions: HashMap<RowKey, (usize, usize)>,
+    group_positions: HashMap<TableRowKey, usize>,
 }
 
 impl RowOrder {
     pub fn index(&self, key: &TableRowKey) -> Option<usize> {
         match key {
             TableRowKey::Data(key) => self.positions.get(key).map(|&(index, _)| index),
-            TableRowKey::Group { .. } => self
-                .groups
-                .iter()
-                .copied()
-                .find(|&index| &self.rows[index].key == key),
+            TableRowKey::Group { .. } => self.group_positions.get(key).copied(),
         }
+    }
+
+    pub fn selection<'a, F: Fn(&RowKey) -> bool + 'a>(
+        &'a self,
+        raw: &'a RawRows,
+        eligible: F,
+    ) -> impl CollectionTopology<RowKey> + 'a {
+        RowSelection {
+            order: self,
+            raw,
+            eligible,
+        }
+    }
+}
+
+struct RowSelection<'a, F> {
+    order: &'a RowOrder,
+    raw: &'a RawRows,
+    eligible: F,
+}
+
+impl<F: Fn(&RowKey) -> bool> CollectionTopology<RowKey> for RowSelection<'_, F> {
+    fn eligibility(&self, key: &RowKey) -> ItemEligibility {
+        use ItemEligibility as E;
+        if self.order.positions.contains_key(key) {
+            let mut flags = E::EXISTS | E::VISIBLE;
+            flags.set(E::SELECTABLE | E::FOCUSABLE, (self.eligible)(key));
+            flags
+        } else if self.raw.get(key).is_some() {
+            E::EXISTS
+        } else {
+            E::empty()
+        }
+    }
+
+    fn presentation_order<'a>(&'a self) -> impl DoubleEndedIterator<Item = &'a RowKey>
+    where
+        RowKey: 'a,
+    {
+        self.order.selectable.iter()
+    }
+
+    fn presentation_index(&self, key: &RowKey) -> Option<usize> {
+        self.order.positions.get(key).map(|&(_, index)| index)
+    }
+
+    fn range<'a>(&'a self, anchor: &RowKey, head: &RowKey) -> impl Iterator<Item = &'a RowKey>
+    where
+        RowKey: Eq + 'a,
+    {
+        let range = self
+            .presentation_index(anchor)
+            .zip(self.presentation_index(head));
+        range
+            .into_iter()
+            .flat_map(|(a, b)| self.order.selectable[a.min(b)..=a.max(b)].iter())
     }
 }
 

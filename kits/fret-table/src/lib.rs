@@ -13,8 +13,14 @@ use std::{
     ops::Range,
 };
 
-use fret_base::{ReadingAnchor, ScrollAlign, SizeModel, VirtualAxis};
-use fret_core::{behaviors::SelectionModel, input::DropZone};
+use fret_base::{ReadingAnchor, SizeModel, VirtualAxis};
+use fret_core::{
+    SeatId,
+    behaviors::{
+        CollectionTopology, ItemEligibility, SeatSelectionCursor, SelectionCore, SelectionDelta,
+    },
+    input::DropZone,
+};
 use thiserror::Error;
 
 pub use fret_base::{PoolChange, ScrollAnchor};
@@ -93,6 +99,8 @@ pub struct TableWindow {
     /// Add to the requested scroll position before presenting this window.
     pub scroll_delta: [f64; 2],
     center_clip: Range<f64>,
+    sticky_groups: bool,
+    sticky_inset: f64,
     row_count: usize,
     column_count: usize,
 }
@@ -138,8 +146,11 @@ pub struct Table {
     variable_rows: bool,
     row_sizes: HashMap<RowKey, f32>,
     pending_row_sizes: HashSet<RowKey>,
-    selected_rows: SelectionModel,
-    selected_cells: SelectionModel<CellKey>,
+    selected_rows: SelectionCore<RowKey>,
+    selected_cells: SelectionCore<CellKey>,
+    row_selection_delta: SelectionDelta<RowKey>,
+    cell_selection_delta: SelectionDelta<CellKey>,
+    cell_selection_keys: Vec<CellKey>,
     binding_revision: u64,
     focus_revision: u64,
 }
@@ -164,8 +175,11 @@ impl Default for Table {
             variable_rows: false,
             row_sizes: HashMap::new(),
             pending_row_sizes: HashSet::new(),
-            selected_rows: SelectionModel::default(),
-            selected_cells: SelectionModel::default(),
+            selected_rows: SelectionCore::default(),
+            selected_cells: SelectionCore::default(),
+            row_selection_delta: SelectionDelta::default(),
+            cell_selection_delta: SelectionDelta::default(),
+            cell_selection_keys: Vec::new(),
             binding_revision: 0,
             focus_revision: 0,
         }
@@ -183,16 +197,16 @@ impl Table {
     /// Replaces the dataset atomically. Expansion follows application keys, and selection
     /// retains keys still present in the dataset.
     pub fn set_rows(&mut self, rows: Vec<Row>) -> Result<(), TableError> {
-        self.raw = RawRows::new(rows)?;
+        let raw = RawRows::new(rows)?;
+        self.prepare_rows();
+        self.raw = raw;
         let raw = &self.raw;
         raw.retain_expansion_keys(&mut self.toggled);
         self.row_sizes.retain(|key, _| raw.get(key).is_some());
-        self.selected_rows.retain(|key| raw.get(key).is_some());
-        self.selected_cells
-            .retain(|key| raw.get(&key.row).is_some());
         self.refresh_bindings();
         self.invalidate_focus_requests();
         self.invalidate_projection();
+        self.rebuild_row_order(true);
         Ok(())
     }
 
@@ -211,10 +225,16 @@ impl Table {
 
     /// Replaces columns and removes selections for deleted columns.
     pub fn set_columns(&mut self, columns: Vec<ColumnDef>) -> Result<(), TableError> {
-        self.columns = Columns::new(columns)?;
-        let columns = &self.columns;
-        self.selected_cells
-            .retain(|key| columns.get(&key.column).is_some());
+        let columns = Columns::new(columns)?;
+        self.prepare_rows();
+        let previous = std::mem::replace(&mut self.columns, columns);
+        retain_selected_cells(
+            &mut self.selected_cells,
+            &mut self.cell_selection_delta,
+            &self.raw,
+            (&self.order, &previous),
+            (&self.order, &self.columns),
+        );
         Ok(())
     }
 
@@ -365,18 +385,39 @@ impl Table {
     }
 
     fn prepare_rows(&mut self) {
-        if std::mem::take(&mut self.rows_dirty) {
-            let projection = self.projection.get_or_insert_with(|| {
-                self.raw
-                    .project(&self.filters, &self.sort, self.group_by.as_ref())
-            });
-            let order = self.raw.flatten(projection, &self.toggled);
-            let previous = std::mem::replace(&mut self.order, order);
-            if self.row_axis.is_some() && self.previous_order.is_none() {
-                self.previous_order = Some(previous);
-            }
-            self.rebuild_axis = true;
+        if self.rows_dirty {
+            self.rebuild_row_order(false);
         }
+    }
+
+    fn rebuild_row_order(&mut self, replaced: bool) {
+        let projection = self.projection.get_or_insert_with(|| {
+            self.raw
+                .project(&self.filters, &self.sort, self.group_by.as_ref())
+        });
+        let order = self.raw.flatten(projection, &self.toggled);
+        let previous = std::mem::replace(&mut self.order, order);
+        if replaced {
+            self.selected_rows.retain_with_topology(
+                &previous.selection(&self.raw, |_| true),
+                &self.order.selection(&self.raw, |_| true),
+                &mut self.row_selection_delta,
+                |_, _| true,
+            );
+            self.row_selection_delta.clear();
+            retain_selected_cells(
+                &mut self.selected_cells,
+                &mut self.cell_selection_delta,
+                &self.raw,
+                (&previous, &self.columns),
+                (&self.order, &self.columns),
+            );
+        }
+        if self.row_axis.is_some() && self.previous_order.is_none() {
+            self.previous_order = Some(previous);
+        }
+        self.rows_dirty = false;
+        self.rebuild_axis = true;
     }
 
     /// Reorders projected siblings in source order. A configured sort, a cross-group move,
@@ -416,46 +457,68 @@ impl Table {
     }
 
     pub fn set_selection_mode(&mut self, rows: SelectionMode, cells: SelectionMode) {
-        if self.selected_rows.mode != rows {
-            self.selected_rows = SelectionModel::new(rows);
+        if self.selected_rows.mode() != rows {
+            self.selected_rows = SelectionCore::new(rows);
         }
-        if self.selected_cells.mode != cells {
-            self.selected_cells = SelectionModel::new(cells);
+        if self.selected_cells.mode() != cells {
+            self.selected_cells = SelectionCore::new(cells);
         }
     }
 
-    pub fn row_selection(&self) -> &SelectionModel {
+    pub fn row_selection(&self) -> &SelectionCore<RowKey> {
         &self.selected_rows
     }
 
     pub fn select_all_rows(&mut self) -> bool {
+        self.select_all_rows_for_seat(SeatId::PRIMARY, |_| true)
+    }
+
+    fn select_all_rows_for_seat(
+        &mut self,
+        seat: SeatId,
+        eligible: impl Fn(&RowKey) -> bool,
+    ) -> bool {
         self.prepare_rows();
-        if self.selected_rows.mode != SelectionMode::Multiple {
+        if self.selected_rows.mode() != SelectionMode::Multiple {
             return false;
         }
-        let Some(first) = self.order.selectable.first() else {
+        let topology = self.order.selection(&self.raw, eligible);
+        let Some(first) = topology
+            .presentation_order()
+            .find(|key| topology.eligibility(key).is_selectable())
+        else {
             return false;
         };
-        if self.selected_rows.anchor().is_none() {
-            self.selected_rows
-                .select(first.clone(), &[], SelectionOp::Replace);
-        }
+        seed_anchor(&mut self.selected_rows, seat, first);
         self.selected_rows
-            .extend_to(first.clone(), self.order.selectable.iter().cloned());
+            .select_all(&topology, &mut self.row_selection_delta);
+        self.row_selection_delta.clear();
         true
     }
 
     /// Selects a projected data row, using the current presentation order for a range.
     pub fn select_row(&mut self, row: &str, extend: bool, toggle: bool) -> bool {
+        self.select_projected_row(SeatId::PRIMARY, row, selection_op(extend, toggle), |_| true)
+    }
+
+    fn select_projected_row(
+        &mut self,
+        seat: SeatId,
+        row: &str,
+        op: SelectionOp,
+        eligible: impl Fn(&RowKey) -> bool,
+    ) -> bool {
         self.prepare_rows();
-        let Some(&(_, index)) = self.order.positions.get(row) else {
+        let Some((key, _)) = self.order.positions.get_key_value(row) else {
             return false;
         };
-        self.selected_rows.select(
-            self.order.selectable[index].clone(),
-            &self.order.selectable,
-            selection_op(extend, toggle),
-        );
+        let topology = self.order.selection(&self.raw, eligible);
+        if !topology.eligibility(key).is_selectable() {
+            return false;
+        }
+        self.selected_rows
+            .select(seat, key, op, &topology, &mut self.row_selection_delta);
+        self.row_selection_delta.clear();
         true
     }
 
@@ -478,24 +541,41 @@ impl Table {
 
     /// Extending a cell selection selects a rectangle in the projected rows and visible columns.
     pub fn select_cell(&mut self, row: &str, column: &str, extend: bool, toggle: bool) -> bool {
-        self.prepare_rows();
-        let (Some(&(_, row_index)), Some(column_index)) =
-            (self.order.positions.get(row), self.columns.rank(column))
-        else {
+        let (Some(row), Some(column)) = (self.raw.get(row), self.columns.get(column)) else {
             return false;
         };
         let key = CellKey {
-            row: self.order.selectable[row_index].clone(),
-            column: self
-                .columns
-                .keys(column_index..column_index + 1)
-                .next()
-                .expect("visible column")
-                .clone(),
+            row: row.key.clone(),
+            column: column.key.clone(),
         };
-        if extend
-            && self.selected_cells.mode == SelectionMode::Multiple
-            && let Some(anchor) = self.selected_cells.anchor()
+        self.select_projected_cell(SeatId::PRIMARY, &key, selection_op(extend, toggle), |_| {
+            true
+        })
+    }
+
+    fn select_projected_cell(
+        &mut self,
+        seat: SeatId,
+        key: &CellKey,
+        op: SelectionOp,
+        eligible: impl Fn(&CellKey) -> bool,
+    ) -> bool {
+        self.prepare_rows();
+        let (Some(&(_, row_index)), Some(column_index)) = (
+            self.order.positions.get(&key.row),
+            self.columns.rank(&key.column),
+        ) else {
+            return false;
+        };
+        if !eligible(key) {
+            return false;
+        }
+        if op == SelectionOp::Extend
+            && self.selected_cells.mode() == SelectionMode::Multiple
+            && let Some(anchor) = self
+                .selected_cells
+                .cursor(seat)
+                .and_then(|cursor| cursor.anchor.as_ref())
             && let Some(&(_, first_row)) = self.order.positions.get(&anchor.row)
             && let Some(first_column) = self.columns.rank(&anchor.column)
         {
@@ -509,23 +589,33 @@ impl Table {
                         column: column.clone(),
                     })
             });
-            self.selected_cells.extend_to(key, range);
-        } else {
-            self.selected_cells
-                .select(key, &[], selection_op(false, toggle));
+            self.cell_selection_keys.extend(range);
         }
+        let keys = if self.cell_selection_keys.is_empty() {
+            std::slice::from_ref(key)
+        } else {
+            &self.cell_selection_keys
+        };
+        let topology = CellSelection {
+            keys,
+            eligibility: |key: &CellKey| {
+                let mut flags = ItemEligibility::EXISTS | ItemEligibility::VISIBLE;
+                flags.set(ItemEligibility::SELECTABLE, eligible(key));
+                flags
+            },
+        };
+        self.selected_cells
+            .select(seat, key, op, &topology, &mut self.cell_selection_delta);
+        self.cell_selection_keys.clear();
+        self.cell_selection_delta.clear();
         true
     }
 
     pub fn clear_selection(&mut self) {
-        self.selected_rows.clear();
-        self.selected_cells.clear();
-    }
-
-    fn reveal_row(&self, index: usize, offset: f64, viewport: f64) -> Option<f64> {
-        self.row_axis
-            .as_ref()?
-            .scroll_to_index(index, ScrollAlign::Nearest, offset, viewport)
+        self.selected_rows.clear(&mut self.row_selection_delta);
+        self.selected_cells.clear(&mut self.cell_selection_delta);
+        self.row_selection_delta.clear();
+        self.cell_selection_delta.clear();
     }
 
     fn page_row(&self, index: usize, viewport: f64, forward: bool) -> Option<usize> {
@@ -540,15 +630,58 @@ impl Table {
         Some(next.min(axis.band_count().saturating_sub(1)))
     }
 
+    fn update_row_axis(&mut self) {
+        let default_height = self.row_height;
+        let size =
+            |key: &str| f64::from(self.row_sizes.get(key).copied().unwrap_or(default_height));
+        if std::mem::take(&mut self.rebuild_axis)
+            || self.row_axis.is_none()
+            || (!self.pending_row_sizes.is_empty() && !self.variable_rows)
+        {
+            self.variable_rows = !self.row_sizes.is_empty();
+            self.row_axis = Some(if self.variable_rows {
+                variable_axis(
+                    self.order
+                        .rows
+                        .iter()
+                        .map(|row| match &row.key {
+                            TableRowKey::Data(key) => size(key),
+                            TableRowKey::Group { .. } => f64::from(default_height),
+                        })
+                        .collect(),
+                )
+            } else {
+                VirtualAxis::new(
+                    self.order.rows.len(),
+                    1,
+                    SizeModel::Uniform(f64::from(default_height)),
+                )
+                .expect("positive finite row height")
+            });
+            self.pending_row_sizes.clear();
+        }
+        let axis = self.row_axis.as_mut().expect("initialized row axis");
+        for key in self.pending_row_sizes.drain() {
+            if let Some(&(index, _)) = self.order.positions.get(&key) {
+                axis.resize(index, size(&key));
+            }
+        }
+    }
+
+    fn prepare_row_axis_for_reveal(&mut self) {
+        if self.rebuild_axis || self.row_axis.is_none() || !self.pending_row_sizes.is_empty() {
+            // A reveal supplies its own scroll origin in the new projection.
+            self.previous_order = None;
+            self.update_row_axis();
+        }
+    }
+
     /// Plans both axes and computes sticky positions. Feed the resolved scroll back on the next frame.
     pub fn window(&mut self, request: WindowRequest<'_>) -> TableWindow {
         self.prepare_rows();
         let viewport = request.viewport.map(|size| finite(size).max(0.0));
         let scroll = request.scroll.map(finite);
         let count = self.order.rows.len();
-        let default_height = self.row_height;
-        let size =
-            |key: &str| f64::from(self.row_sizes.get(key).copied().unwrap_or(default_height));
         let previous_order = self.previous_order.take();
         let anchor = previous_order.as_ref().and_then(|previous| {
             let axis = self.row_axis.as_ref()?;
@@ -572,34 +705,9 @@ impl Table {
             .as_ref()
             .filter(|_| previous_order.is_none())
             .map(|axis| axis.begin_frame(scroll[1], viewport[1], request.row_anchor));
-        if std::mem::take(&mut self.rebuild_axis)
-            || self.row_axis.is_none()
-            || (!self.pending_row_sizes.is_empty() && !self.variable_rows)
-        {
-            self.variable_rows = !self.row_sizes.is_empty();
-            self.row_axis = Some(if self.variable_rows {
-                variable_axis(
-                    self.order
-                        .rows
-                        .iter()
-                        .map(|row| match &row.key {
-                            TableRowKey::Data(key) => size(key),
-                            TableRowKey::Group { .. } => f64::from(default_height),
-                        })
-                        .collect(),
-                )
-            } else {
-                VirtualAxis::new(count, 1, SizeModel::Uniform(f64::from(default_height)))
-                    .expect("positive finite row height")
-            });
-            self.pending_row_sizes.clear();
-        }
-        let axis = self.row_axis.as_mut().expect("initialized row axis");
-        for key in self.pending_row_sizes.drain() {
-            if let Some(&(index, _)) = self.order.positions.get(&key) {
-                axis.resize(index, size(&key));
-            }
-        }
+        self.update_row_axis();
+        let axis = self.row_axis.as_ref().expect("initialized row axis");
+        let default_height = self.row_height;
         let frame = old_frame.unwrap_or_else(|| {
             let y = anchor.as_ref().map_or(scroll[1], |anchor| {
                 let previous = previous_order
@@ -633,24 +741,42 @@ impl Table {
         };
         let row_plan = axis.plan(&frame, request.overscan[1], sticky_headers, &pinned);
         self.row_scroll = Some(row_plan.scroll_offset);
-        let mut rows: Vec<_> = row_plan
-            .indices()
+        let split_pins = row_plan
+            .pinned_indices
+            .partition_point(|&index| index < row_plan.window.start);
+        let (before, after) = row_plan.pinned_indices.split_at(split_pins);
+        let mut next_index = usize::MAX;
+        let mut start = 0.0;
+        let rows = before
+            .iter()
+            .copied()
+            .chain(row_plan.window.clone())
+            .chain(after.iter().copied())
             .map(|index| {
+                if index != next_index {
+                    start = axis.prefix(index);
+                }
+                let row = &self.order.rows[index];
+                let height = match &row.key {
+                    TableRowKey::Data(key) => {
+                        f64::from(self.row_sizes.get(key).copied().unwrap_or(default_height))
+                    }
+                    TableRowKey::Group { .. } => f64::from(default_height),
+                };
                 let sticky = row_plan.sticky.filter(|header| header.index == index);
-                VisibleRow {
-                    row: self.order.rows[index].clone(),
+                let visible = VisibleRow {
+                    row: row.clone(),
                     index,
-                    y: sticky
-                        .map_or_else(|| axis.prefix(index) - row_plan.scroll_offset, |h| h.offset),
-                    height: axis.prefix(index + 1) - axis.prefix(index),
+                    y: sticky.map_or(start - row_plan.scroll_offset, |header| header.offset),
+                    height,
                     sticky: sticky.is_some(),
                     visible: sticky.is_some() || row_plan.visible.contains(&index),
-                }
+                };
+                next_index = index + 1;
+                start += height;
+                visible
             })
             .collect();
-        if !row_plan.pinned_indices.is_empty() {
-            rows.sort_unstable_by_key(|row| row.index);
-        }
         let columns = self
             .columns
             .window(viewport[0], scroll[0], request.overscan[0]);
@@ -665,6 +791,10 @@ impl Table {
                 row_plan.scroll_offset - scroll[1],
             ],
             center_clip: columns.clip,
+            sticky_groups: request.sticky_groups,
+            sticky_inset: row_plan.sticky.map_or(0.0, |header| {
+                (header.offset + f64::from(default_height)).clamp(0.0, viewport[1])
+            }),
             row_count: count,
             column_count: columns.count,
         }
@@ -680,6 +810,121 @@ impl Table {
             sticky: false,
             visible: false,
         })
+    }
+}
+
+// A cell operation borrows only its rectangle or the selected reanchor candidates.
+struct CellSelection<'a, F> {
+    keys: &'a [CellKey],
+    eligibility: F,
+}
+
+impl<F: Fn(&CellKey) -> ItemEligibility> CollectionTopology<CellKey> for CellSelection<'_, F> {
+    fn eligibility(&self, key: &CellKey) -> ItemEligibility {
+        (self.eligibility)(key)
+    }
+
+    fn presentation_order<'a>(&'a self) -> impl DoubleEndedIterator<Item = &'a CellKey>
+    where
+        CellKey: 'a,
+    {
+        self.keys.iter()
+    }
+
+    fn range<'a>(&'a self, anchor: &CellKey, head: &CellKey) -> impl Iterator<Item = &'a CellKey>
+    where
+        CellKey: Eq + 'a,
+    {
+        let len = if self.keys.contains(anchor) && self.keys.contains(head) {
+            self.keys.len()
+        } else {
+            0
+        };
+        self.keys[..len].iter()
+    }
+}
+
+// Cell ranges are materialized only for a selection operation. On replacement,
+// reanchor among surviving selected cells in their previous presentation order.
+fn retain_selected_cells(
+    selection: &mut SelectionCore<CellKey>,
+    delta: &mut SelectionDelta<CellKey>,
+    raw: &RawRows,
+    previous: (&RowOrder, &Columns),
+    current: (&RowOrder, &Columns),
+) {
+    let position = |(rows, columns): (&RowOrder, &Columns), key: &CellKey| {
+        let &(_, row) = rows.positions.get(&key.row)?;
+        Some((row, columns.rank(&key.column)?))
+    };
+    let candidates = |order| {
+        let mut keys: Vec<_> = selection
+            .iter()
+            .filter(|key| position(order, key).is_some())
+            .cloned()
+            .collect();
+        keys.sort_unstable_by_key(|key| position(order, key));
+        keys
+    };
+    let previous_keys = candidates(previous);
+    let current_keys = candidates(current);
+    let eligibility = |key: &CellKey| {
+        use ItemEligibility as E;
+        if position(current, key).is_some() {
+            E::EXISTS | E::VISIBLE | E::SELECTABLE
+        } else if raw.get(&key.row).is_some() && current.1.get(&key.column).is_some() {
+            E::EXISTS
+        } else {
+            E::empty()
+        }
+    };
+    let previous = CellSelection {
+        keys: &previous_keys,
+        eligibility,
+    };
+    let current = CellSelection {
+        keys: &current_keys,
+        eligibility,
+    };
+    selection.retain_with_topology(&previous, &current, delta, |_, _| true);
+    delta.clear();
+}
+
+fn seed_anchor<K: Clone>(selection: &mut SelectionCore<K>, seat: SeatId, key: &K) {
+    if selection.mode() == SelectionMode::Multiple
+        && selection
+            .cursor(seat)
+            .is_none_or(|cursor| cursor.anchor.is_none())
+    {
+        selection.set_cursor(
+            seat,
+            SeatSelectionCursor {
+                anchor: Some(key.clone()),
+                range_head: Some(key.clone()),
+            },
+        );
+    }
+}
+
+fn reveal_insets(
+    axis: &VirtualAxis,
+    offset: f64,
+    viewport: f64,
+    insets: [f64; 2],
+    reveal: impl Fn(f64, f64, [f64; 2]) -> Option<f64>,
+) -> Option<f64> {
+    let visible = (viewport - insets[0] - insets[1]).max(0.0);
+    if visible == 0.0 {
+        return None;
+    }
+    let next = reveal(offset, viewport, insets)?;
+    if visible < viewport && next == axis.scroll_limit(viewport) {
+        // The shared reveal clamps against the original viewport. Table offsets
+        // are relative to the unobscured edge, whose limit includes the insets.
+        // Resolve that limit before publishing a single scroll write.
+        reveal(offset, visible, [0.0; 2])
+    } else {
+        Some(next)
     }
 }
 

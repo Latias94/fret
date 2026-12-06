@@ -3,7 +3,7 @@ use std::{collections::HashMap, ops::Range};
 use fret_base::{ScrollAlign, ScrollAnchor, SegmentTree, SizeModel, VirtualAxis};
 use serde::{Deserialize, Serialize};
 
-use crate::{ColumnKey, TableError, finite};
+use crate::{ColumnKey, TableError, finite, reveal_insets};
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -150,21 +150,32 @@ impl Columns {
         &self.defs[self.order[index]].key
     }
 
-    pub fn reveal(&self, key: &str, scroll: f64, viewport: f64) -> f64 {
+    pub fn reveal(&mut self, key: &str, scroll: f64, viewport: f64) -> f64 {
         let Some(rank) = self
             .rank(key)
             .filter(|&rank| (self.left_count..self.center_end).contains(&rank))
         else {
             return scroll;
         };
-        self.center
-            .scroll_to_index(
-                rank - self.left_count,
-                ScrollAlign::Nearest,
-                scroll,
-                (viewport - self.left_width - self.right_width).max(0.0),
-            )
-            .unwrap_or(scroll)
+        self.apply_pending_sizes();
+        let clip = self.center_clip(viewport);
+        reveal_insets(
+            &self.center,
+            scroll,
+            viewport,
+            [clip.start, viewport - clip.end],
+            |offset, viewport, [leading, trailing]| {
+                self.center.scroll_to_band_with_insets(
+                    rank - self.left_count,
+                    ScrollAlign::Nearest,
+                    offset,
+                    viewport,
+                    leading,
+                    trailing,
+                )
+            },
+        )
+        .unwrap_or(scroll)
     }
 
     pub fn set_visible(&mut self, key: &str, visible: bool) -> bool {
@@ -267,22 +278,29 @@ impl Columns {
         true
     }
 
-    pub fn window(&mut self, width: f64, scroll: f64, overscan: usize) -> ColumnWindow {
+    fn center_clip(&self, width: f64) -> Range<f64> {
         let left_end = self.left_width.min(width);
-        let right_start = (width - self.right_width).max(left_end);
-        let clip = left_end..right_start;
         // Left columns take precedence if the pinned regions fill the viewport.
+        left_end..(width - self.right_width).max(left_end)
+    }
+
+    fn apply_pending_sizes(&mut self) {
+        for (index, size) in self.pending_sizes.drain() {
+            self.center.resize(index, size);
+        }
+    }
+
+    pub fn window(&mut self, width: f64, scroll: f64, overscan: usize) -> ColumnWindow {
+        let clip = self.center_clip(width);
         let mut columns = Vec::new();
-        self.pinned(&mut columns, 0..self.left_count, 0.0, 0.0..left_end);
+        self.pinned(&mut columns, 0..self.left_count, 0.0, 0.0..clip.start);
         let scroll = finite(scroll);
         let viewport = clip.end - clip.start;
         let anchor = (self.scroll == Some(scroll)).then(|| {
             self.center
                 .begin_frame(scroll, viewport, ScrollAnchor::Start)
         });
-        for (index, size) in self.pending_sizes.drain() {
-            self.center.resize(index, size);
-        }
+        self.apply_pending_sizes();
         let frame = anchor.unwrap_or_else(|| {
             self.center
                 .begin_frame(scroll, viewport, ScrollAnchor::Start)
@@ -290,23 +308,26 @@ impl Columns {
         let plan = self.center.plan(&frame, overscan, &[], &[]);
         let scroll = plan.scroll_offset;
         self.scroll = Some(scroll);
+        let mut x = clip.start + self.center.prefix(plan.window.start) - scroll;
         for band in plan.window {
             let index = self.left_count + band;
             let column = &self.defs[self.order[index]];
+            let width = f64::from(column.size);
             columns.push(VisibleColumn {
                 key: column.key.clone(),
                 index,
                 pin: column.pin,
-                x: clip.start + self.center.prefix(band) - scroll,
-                width: f64::from(column.size),
+                x,
+                width,
                 visible: plan.visible.contains(&band),
             });
+            x += width;
         }
         self.pinned(
             &mut columns,
             self.center_end..self.order.len(),
             width - self.right_width,
-            right_start..width,
+            clip.end..width,
         );
         ColumnWindow {
             columns,

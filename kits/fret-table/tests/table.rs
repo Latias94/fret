@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use fret_core::UiValue;
+use fret_core::{SeatId, UiValue};
 use fret_data::ValueKey;
 use fret_table::{
     ColumnDef, ColumnPin, Filter, GroupValue, Row, RowKey, ScrollAnchor, SelectionMode, SortColumn,
@@ -527,7 +527,10 @@ fn replacing_data_prunes_deleted_keys_from_selection() {
     assert_eq!(table.row_selection().len(), 1);
     assert!(table.row_selection().contains("stay"));
     assert_eq!(
-        table.row_selection().anchor().map(RowKey::as_str),
+        table
+            .row_selection()
+            .cursor(SeatId::PRIMARY)
+            .and_then(|cursor| cursor.anchor.as_deref()),
         Some("stay")
     );
     assert_eq!(
@@ -553,4 +556,28 @@ fn replacing_data_prunes_deleted_keys_from_selection() {
     assert!(!table.row_selection().contains("gone"));
     assert!(!table.cell_selected("gone", "kept"));
     assert!(!table.cell_selected("stay", "removed"));
+}
+
+#[test]
+fn a_deleted_anchor_reanchors_to_the_nearest_projected_neighbor() {
+    let mut table = Table::default();
+    table.set_selection_mode(SelectionMode::Multiple, SelectionMode::Single);
+    table
+        .set_rows(["a", "deleted", "z", "last"].map(Row::new).into())
+        .unwrap();
+    assert!(table.select_row("deleted", false, false));
+    assert!(table.select_row("last", true, false));
+    assert!(!table.row_selection().contains("a"));
+    table
+        .set_rows(["last", "z", "a"].map(Row::new).into())
+        .unwrap();
+    assert!(table.select_row("last", true, false));
+    assert_eq!(
+        table
+            .row_selection()
+            .iter()
+            .map(RowKey::as_str)
+            .collect::<HashSet<_>>(),
+        HashSet::from(["last", "z"])
+    );
 }
