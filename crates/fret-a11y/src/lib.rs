@@ -16,7 +16,7 @@ use accesskit::{
     TreeInfo, TreeUpdate,
 };
 use fret_core::{
-    NodeEligibility, NodeId, SeatId, UiTree,
+    NodeEligibility, NodeId, OccupantEpoch, SeatId, UiTree,
     behaviors::{Interaction, Layer, LayerKind},
     semantics::{
         A11yAnnouncementCursor, A11yChange, A11yCursor, AriaCurrent, LiveRegion,
@@ -321,9 +321,26 @@ pub enum ActionResult {
     /// Dispatch a validated request to the application's widget controllers.
     Widget(SemanticActionRequest),
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Exposure {
+    id: AccessId,
+    occupant_epoch: OccupantEpoch,
+}
+
+impl Exposure {
+    fn current(tree: &UiTree, id: NodeId) -> Option<Self> {
+        let occupant_epoch = tree.occupant_epoch(id)?;
+        Some(Self {
+            id: access_id(tree, id),
+            occupant_epoch,
+        })
+    }
+}
+
 #[derive(Debug)]
 struct PublishedNode {
-    id: AccessId,
+    exposure: Exposure,
     parent: Option<NodeId>,
     children: Vec<NodeId>,
     flags: F,
@@ -356,8 +373,7 @@ impl FocusGuard<'_> {
         let parent = |id| self.scope.parent(self.tree, id);
         for id in successors(Some(target), |&id| parent(id)) {
             let published = self.published.get(&id).filter(|node| {
-                self.tree.kind(id).is_some()
-                    && node.id == access_id(self.tree, id)
+                Some(node.exposure) == Exposure::current(self.tree, id)
                     && node.parent == parent(id)
                     && (NodeEligibility::semantics_allow_interaction(node.flags)
                         || id == target
@@ -365,7 +381,7 @@ impl FocusGuard<'_> {
                             && NodeEligibility::projects_semantics(node.flags))
             });
             if let Some(node) = published {
-                candidate.get_or_insert(node.id);
+                candidate.get_or_insert(node.exposure.id);
             } else {
                 candidate = None;
             }
@@ -402,6 +418,7 @@ pub struct Accessibility {
     scale: f64,
     origin: [f64; 2],
     nodes: HashMap<NodeId, PublishedNode>,
+    editors: HashSet<NodeId>,
     link_users: HashMap<NodeId, HashSet<NodeId>>,
     next_synthetic: u64,
 }
@@ -519,6 +536,19 @@ impl Accessibility {
         self.source_tree == Some(tree.id()) && self.scope == Some((root, tree_id))
     }
 
+    // Installing editor geometry can advance its run epoch without a cursor update.
+    fn editors_with_stale_runs<'a>(
+        &'a self,
+        tree: &'a UiTree,
+    ) -> impl Iterator<Item = NodeId> + 'a {
+        self.editors.iter().copied().filter(|&id| {
+            self.nodes
+                .get(&id)
+                .and_then(|node| node.text.as_ref())
+                .is_some_and(|text| text.selection_revision(tree.text_edit(id)).is_none())
+        })
+    }
+
     fn needs_update(
         &self,
         tree: &UiTree,
@@ -540,7 +570,8 @@ impl Accessibility {
                 || self
                     .cursor
                     .as_ref()
-                    .is_none_or(|cursor| cursor.has_pending(tree)))
+                    .is_none_or(|cursor| cursor.has_pending(tree))
+                || self.editors_with_stale_runs(tree).next().is_some())
     }
 
     /// Builds updates for an active consumer. Submit them in order to the same adapter.
@@ -587,7 +618,7 @@ impl Accessibility {
         let roots_changed = scope.roots != self.roots
             || scope.roots.iter().any(|&id| {
                 self.nodes.get(&id).is_some_and(|old| {
-                    old.id != access_id(tree, id)
+                    Some(old.exposure) != Exposure::current(tree, id)
                         || old.parent.is_none() != scope.parent(tree, id).is_none()
                 })
             });
@@ -700,6 +731,9 @@ impl Accessibility {
         let tree = pass.tree;
         let scope = pass.scope;
         let mut work = ProjectionWork::default();
+        if !snapshot {
+            work.rebuild(self.editors_with_stale_runs(tree));
+        }
         let mut transforms = Vec::new();
         for (id, change) in changes {
             if let Some(users) = self.link_users.get(&id)
@@ -737,8 +771,9 @@ impl Accessibility {
             let published = self.nodes.get(&id);
             if snapshot
                 || published.map(|old| old.flags) != flags
-                || published
-                    .is_some_and(|old| old.parent != parent || old.id != access_id(tree, id))
+                || published.is_some_and(|old| {
+                    old.parent != parent || Some(old.exposure) != Exposure::current(tree, id)
+                })
             {
                 work.rebuild([id]);
             } else if parent.is_some() || tree.parent(id).is_some() {
@@ -747,9 +782,18 @@ impl Accessibility {
         }
         let mut output = Vec::new();
         while let Some(id) = work.pending.pop() {
-            let external = access_id(tree, id);
+            let exposure = Exposure::current(tree, id);
             let old = self.nodes.remove(&id);
-            let rotated = old.as_ref().is_some_and(|old| old.id != external);
+            if old
+                .as_ref()
+                .and_then(|old| old.text.as_ref())
+                .is_some_and(PublishedText::has_editor)
+            {
+                self.editors.remove(&id);
+            }
+            let rotated = old
+                .as_ref()
+                .is_some_and(|old| Some(old.exposure) != exposure);
             let semantic = pass.node(id);
             let links = semantic
                 .as_ref()
@@ -822,7 +866,7 @@ impl Accessibility {
                         .map_or_else(|| children.contains(child), |set| set.contains(child))
                 }));
             }
-            let Some(semantic) = semantic else {
+            let (Some(semantic), Some(exposure)) = (semantic, exposure) else {
                 continue;
             };
             let inherited_actions =
@@ -862,17 +906,17 @@ impl Accessibility {
             let published_text =
                 self.project_text(tree, id, text, &semantic, previous.and_then(|old| old.text));
             let text = published_text.map(|(text, runs)| {
-                if let Some(edit) = tree
-                    .text_edit(id)
-                    .filter(|edit| edit.draft() == text.value.as_ref())
-                {
-                    node.set_text_selection(text.selection(edit));
+                if let Some(selection) = tree.text_edit(id).and_then(|edit| text.selection(edit)) {
+                    node.set_text_selection(selection);
                     if NodeEligibility::semantics_allow_interaction(semantic.flags)
                         && (semantic.actions.contains(A::EDIT_TEXT)
                             || semantic.flags.contains(F::READ_ONLY))
                     {
                         node.add_action(Action::SetTextSelection);
                     }
+                }
+                if text.has_editor() {
+                    self.editors.insert(id);
                 }
                 child_ids.extend(text.ids());
                 output.extend(runs);
@@ -904,11 +948,11 @@ impl Accessibility {
                 node.set_children(child_ids);
                 None
             };
-            output.push((external, node.clone()));
+            output.push((exposure.id, node.clone()));
             self.nodes.insert(
                 id,
                 PublishedNode {
-                    id: external,
+                    exposure,
                     parent,
                     children,
                     flags,
@@ -948,7 +992,7 @@ impl Accessibility {
                 || old.shell.bounds() != Some(bounds(rect))
             {
                 place(&mut old.shell, (rect, transform));
-                output.push((old.id, old.shell.clone()));
+                output.push((old.exposure.id, old.shell.clone()));
             }
             if let Some((scroll, projection)) = &mut old.scroll {
                 let content = content_transform(tree, id);
@@ -1016,6 +1060,7 @@ impl Accessibility {
         Some(PublishedText::build(
             value,
             runs,
+            tree.text_edit(id),
             old,
             &mut self.next_synthetic,
         ))
@@ -1036,10 +1081,14 @@ impl Accessibility {
             .scope
             .filter(|&(_, tree_id)| tree_id == request.target_tree)?;
         let id = tree.node_for_semantics_id(request.target_node.0)?;
+        let exposure = Exposure {
+            id: request.target_node,
+            occupant_epoch: tree.occupant_epoch(id)?,
+        };
         let published = self
             .nodes
             .get(&id)
-            .filter(|node| node.id == request.target_node)?;
+            .filter(|node| node.exposure == exposure)?;
         // The layer stack can change before the platform has consumed its next update.
         let semantic = ProjectionScope::new(tree, root, &mut tree.semantics_projection())
             .semantic(tree, id)?;
@@ -1054,8 +1103,13 @@ impl Accessibility {
         if static_separator(&semantic) && capability.intersects(ADJUST_VALUE) {
             return None;
         }
+        if semantic.flags.contains(F::SECRET) && capability.intersects(A::EDIT_TEXT | ADJUST_VALUE)
+        {
+            return None;
+        }
         let allowed = if request.action == Action::SetTextSelection {
-            !semantic.flags.contains(F::SECRET) && tree.can_interact_in(root, id, Interaction::Read)
+            NodeEligibility::semantics_allow_interaction(semantic.flags)
+                && tree.can_interact_in(root, id, Interaction::Read)
         } else {
             tree.semantic_action_allowed(root, id, capability)
         };
@@ -1068,11 +1122,10 @@ impl Accessibility {
         {
             return None;
         }
-        let semantics_id = tree.semantics_id(id);
         let widget = |action, numeric| {
             Some(ActionResult::Widget(SemanticActionRequest {
                 target: id,
-                semantics_id,
+                semantics_id: exposure.id.0,
                 action,
                 numeric,
             }))
@@ -1103,14 +1156,11 @@ impl Accessibility {
                 applied
             }
             (Action::SetTextSelection, Some(ActionData::SetTextSelection(selection))) => {
-                let edit = tree.text_edit(id)?;
-                let text = published
-                    .text
-                    .as_ref()
-                    .filter(|text| edit.draft() == text.value.as_ref())?;
+                let text = published.text.as_ref()?;
+                let revision = text.selection_revision(tree.text_edit(id))?;
                 let anchor = text.utf16(selection.anchor)?;
                 let focus = text.utf16(selection.focus)?;
-                tree.set_visual_text_selection_utf16(id, [anchor, focus])
+                tree.validate_and_apply_text_selection(id, revision, anchor, focus)
             }
             (
                 action @ (Action::ReplaceSelectedText | Action::SetValue),
