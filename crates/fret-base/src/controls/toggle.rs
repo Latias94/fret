@@ -62,7 +62,7 @@ pub(crate) fn step(_state: (), event: Event, view: ControlReadView<'_>) -> StepO
     match event {
         Event::Activate => StepOutput {
             proposal: Some(EditProposal::absolute(
-                UiValue::Bool(*view.displayed != UiValue::Bool(true)),
+                UiValue::Bool(*view.accepted != UiValue::Bool(true)),
                 EditPhase::Commit,
                 ChangeReason::TriggerToggle,
             )),
@@ -72,7 +72,7 @@ pub(crate) fn step(_state: (), event: Event, view: ControlReadView<'_>) -> StepO
 }
 
 pub(crate) fn project(projector: &ControlProjector, tree: &mut UiTree, control: &ControlState) {
-    let pressed = control.accepted == UiValue::Bool(true);
+    let pressed = *control.controlled_value().accepted == UiValue::Bool(true);
     let state = if pressed { "checked" } else { "unchecked" };
     for (node, part) in std::iter::once((control.root, None))
         .chain(control.part(TRIGGER).map(|node| (node, Some(TRIGGER))))
@@ -85,6 +85,7 @@ pub(crate) fn project(projector: &ControlProjector, tree: &mut UiTree, control: 
         projection.pseudo.set(PseudoState::CHECKED, pressed);
         if part.is_some() {
             activation(tree, node, FocusMode::All, ControlKeys::SPACE);
+            tree.set_strict_pointer_tap(node, true);
             projection.semantics.actions = activatable(control.writable());
             projection.semantics.pressed = Some(pressed);
             projection.attr("data-pressed", if pressed { "true" } else { "false" });

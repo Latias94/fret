@@ -2,15 +2,16 @@ use std::sync::Arc;
 
 use fret_core::{
     ChangeReason, ChangeSource, CommitPolicy, EventKind, FocusMode, InputEvent, KeyCode, NodeId,
-    NodeKind, PseudoState as P, SeatId, UiTree,
+    NodeKind, OccupantId, PseudoState as P, SeatId, UiTree,
     behaviors::Interaction,
     input::ControlKeys,
     semantics::{ControlSemantics, SemanticsFlags, SemanticsProperties, SemanticsRole as Role},
 };
 use fret_data::{
-    DataStore, SandboxTags, UiValue,
+    DataStore, PathId, SandboxTags, UiValue,
     patch::MountedBlueprint,
     schema::{PropSpec, PropType},
+    store::SecretFieldAttrGrant,
 };
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -143,6 +144,8 @@ pub(crate) struct Field {
     validation: FieldValidationState,
     binding_generation: u32,
     target: Option<FieldTarget>,
+    editor_occupant: Option<OccupantId>,
+    private: bool,
     feedback: Option<FieldFeedback>,
     validation_generation: u64,
     validated_value: Option<Box<FieldValue>>,
@@ -172,6 +175,24 @@ impl Field {
         self.validation_generation = self.validation_generation.wrapping_add(1);
         self.validation = FieldValidationState::Idle;
         self.validated_value = None;
+    }
+
+    fn public_status(&self, private: bool) -> FieldStatus {
+        if private {
+            FieldStatus {
+                dirty: false,
+                filled: false,
+                valid: None,
+                validating: false,
+                ..self.status
+            }
+        } else {
+            self.status
+        }
+    }
+
+    fn public_issue(&self, private: bool) -> Option<&WriteRejection> {
+        self.issue.as_ref().filter(|_| !private)
     }
 }
 
@@ -325,7 +346,17 @@ impl FormBehavior {
         control: &ControlState,
     ) {
         let (status, issue) = match self {
-            Self::Field(field) => (field.status, field.issue.as_ref()),
+            Self::Field(field) => {
+                let private = field.private
+                    || control.secret
+                    || field
+                        .target
+                        .and_then(|target| target.editor)
+                        .is_some_and(|editor| {
+                            tree.semantic_flags(editor).contains(SemanticsFlags::SECRET)
+                        });
+                (field.public_status(private), field.public_issue(private))
+            }
             Self::Group(group) => (group.status(), None),
         };
         let mut labels: SmallVec<[NodeId; 4]> = tree
@@ -659,6 +690,57 @@ impl BaseRuntime {
         Some(&field.validation)
     }
 
+    /// Publishes one authorized attribute on a secret Field root for the current projection.
+    /// Call after reconciliation. A subsequent Field projection clears the disclosure.
+    pub fn publish_secret_field_attr(
+        &mut self,
+        tree: &mut UiTree,
+        store: &DataStore,
+        id: ControlId,
+        (editor, path): (NodeId, PathId),
+        attribute: &str,
+        authorization: Option<&SecretFieldAttrGrant>,
+    ) -> bool {
+        if !self.owns(tree, store)
+            || !matches!(attribute, "data-filled" | "data-dirty")
+            || self.live_field(tree, id).is_none()
+        {
+            return false;
+        }
+        self.refresh_field(tree, id, false, false);
+        let root = self.controls[id].root;
+        let Some((field, _)) = self.live_field(tree, id) else {
+            return false;
+        };
+        if !field.private {
+            return false;
+        }
+        let allowed = field
+            .target
+            .is_some_and(|target| target.editor == Some(editor))
+            && tree.semantic_flags(editor).contains(SemanticsFlags::SECRET)
+            && store.allows_derived_field_attr(
+                tree,
+                (editor, Some(path)),
+                root,
+                attribute,
+                authorization,
+            );
+        let enabled = match attribute {
+            "data-filled" => field.status.filled,
+            _ => field.status.dirty,
+        };
+        if let Some(projector) = &self.projector {
+            tree.set_state_attr(
+                root,
+                projector.channel(),
+                attribute,
+                (allowed && enabled).then_some("true"),
+            );
+        }
+        allowed
+    }
+
     fn live_field(&mut self, tree: &UiTree, id: ControlId) -> Option<(&mut Field, u32)> {
         let control = self.controls.get_mut(id)?;
         if self.owner.is_none_or(|owner| owner.0 != tree.id())
@@ -981,16 +1063,16 @@ impl BaseRuntime {
         tree: &UiTree,
         target: NodeId,
         nested: Option<&ControlState>,
+        private: bool,
     ) -> (Option<FieldValue>, Option<WriteRejection>, bool) {
-        let secret = tree.semantic_flags(target).contains(SemanticsFlags::SECRET);
         let value = tree.marked_range_utf16(target).is_none().then(|| {
-            if let Some(control) = nested.filter(|control| !control.secret && !secret) {
+            if let Some(control) = nested.filter(|_| !private) {
                 FieldValue::Value(control.displayed_value().clone())
             } else if let Some(text) = tree
                 .text_edit(target)
                 .filter(|edit| edit.config().is_some())
             {
-                if secret {
+                if private {
                     FieldValue::Secret {
                         revision: text.content_revision(),
                         filled: !text.draft().is_empty(),
@@ -1040,6 +1122,12 @@ impl BaseRuntime {
         let nested =
             target.and_then(|target| target.control.map(|control| &self.controls[control.id]));
         let editor = target.and_then(|target| target.editor).unwrap_or(root);
+        let editor_occupant = target
+            .and_then(|target| target.editor)
+            .and_then(|editor| tree.occupant_id(editor));
+        let private = tree.semantic_flags(editor).contains(SemanticsFlags::SECRET)
+            || control.secret
+            || nested.is_some_and(|control| control.secret);
         let error_part = control.part(ERROR);
         let label_part = control.part(LABEL);
         let disabled = target.map_or_else(
@@ -1047,7 +1135,8 @@ impl BaseRuntime {
             |target| target.is_disabled(tree),
         );
         let managed = self.text_field_input(id).map(|_| control);
-        let (value, issue, nested_edit) = Self::observe_field(tree, editor, managed.or(nested));
+        let (value, issue, nested_edit) =
+            Self::observe_field(tree, editor, managed.or(nested), private);
         let Behavior::Form(behavior) = &mut self.controls[id].behavior else {
             return;
         };
@@ -1056,9 +1145,13 @@ impl BaseRuntime {
         };
         let previous = field.status;
         let previous_target = std::mem::replace(&mut field.target, target);
+        let previous_editor = std::mem::replace(&mut field.editor_occupant, editor_occupant);
+        let was_private = std::mem::replace(&mut field.private, private);
         let rebound = field.input != input
             || field.binding_generation != binding_generation
-            || previous_target.map(FieldTarget::binding) != target.map(FieldTarget::binding);
+            || previous_target.map(FieldTarget::binding) != target.map(FieldTarget::binding)
+            || previous_editor != editor_occupant
+            || was_private != private;
         if rebound {
             field.status = FieldStatus::default();
             field.previous = None;
@@ -1118,7 +1211,9 @@ impl BaseRuntime {
         } else {
             field.external_valid
         };
-        let status = field.status;
+        let status_changed = previous != field.status;
+        let status = field.public_status(private);
+        let public_issue = field.public_issue(private);
         let feedback = target.map(|target| {
             let authored = tree.authored_semantics(root);
             let mut labelled_by = SmallVec::new();
@@ -1141,10 +1236,8 @@ impl BaseRuntime {
                 owner: target.owner,
                 required: field.required,
                 invalid: status.valid == Some(false),
-                error: error_part.filter(|_| field.issue.is_some()),
-                description: field
-                    .issue
-                    .as_ref()
+                error: error_part.filter(|_| public_issue.is_some()),
+                description: public_issue
                     .filter(|_| error_part.is_none())
                     .map(|issue| issue.message.clone()),
                 described_by: authored
@@ -1160,7 +1253,7 @@ impl BaseRuntime {
         }
         let old_containers = (field.containers != containers)
             .then(|| std::mem::replace(&mut field.containers, containers.clone()));
-        if (rebound || previous != status || issue_changed || previous_target != target)
+        if (rebound || status_changed || issue_changed || previous_target != target)
             && let Some(projector) = &self.projector
         {
             let control = &self.controls[id];
@@ -1347,7 +1440,8 @@ impl BaseRuntime {
                 continue;
             }
             invalid = true;
-            if let Some(owner) = state.target.map(|target| target.owner)
+            if !state.private
+                && let Some(owner) = state.target.map(|target| target.owner)
                 && tree
                     .semantic_flags(owner)
                     .contains(SemanticsFlags::FOCUSABLE)

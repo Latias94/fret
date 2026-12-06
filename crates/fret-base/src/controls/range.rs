@@ -1,8 +1,9 @@
 use std::time::Duration;
 
 use fret_core::{
-    ChangeSource, CursorIcon, FocusMode, InputEvent, KeyCode, NavDirection, NodeId, PointerButton,
-    PointerFilter, PointerId, PseudoState as P, SeatId, TransactionId, UiTree,
+    ChangeReason, ChangeSource, CursorIcon, EditPhase, FocusMode, InputEvent, KeyCode,
+    NavDirection, NodeId, PointerButton, PointerFilter, PointerId, PseudoState as P, SeatId,
+    TransactionId, UiTree,
     behaviors::Interaction,
     input::{ControlKeys, PointerCapture},
     layout::{FlexDirection, Length, Position},
@@ -23,7 +24,7 @@ use super::{
 };
 use crate::{
     ControlId, ControlKind, ControlPartSpec, ControlPortSpec, ControlProjector, ControlSpec,
-    EditKey, PartCardinality as Count, PartId, PartPlacement, PortKind,
+    EditKey, EditProposal, PartCardinality as Count, PartId, PartPlacement, PortKind,
     controls::{Behavior, drag_number::scalar},
     projector::Projection,
     registry::{HANDLE, project, schema_parts, value_ports},
@@ -2505,6 +2506,17 @@ impl BaseRuntime {
             return;
         };
         let Some(mut drag) = range.drag else { return };
+        if !control.writable()
+            || control.port.is_secret(input.store)
+            || !input.tree.can_interact_for_seat(
+                input.surface,
+                SeatId::PRIMARY,
+                drag.target,
+                Interaction::Edit,
+            )
+        {
+            return;
+        }
         let Some((next, value)) = range.pointer_value(input.tree, control, drag, point) else {
             return;
         };
@@ -2543,19 +2555,15 @@ impl BaseRuntime {
             };
             self.write_viewport_scroll(input.tree, id, target, &value);
             self.project(input.tree, id);
-        } else {
-            self.handle_with_reason(
+        } else if self
+            .preview_edit(
                 input.tree,
-                input.store,
-                input.surface,
-                ControlInput {
-                    target: drag.target,
-                    source: drag.pointer.source(),
-                    seat: SeatId::PRIMARY,
-                    event: ControlEvent::Preview(value),
-                },
-                fret_core::ChangeReason::Drag,
-            );
+                id,
+                EditProposal::absolute(value, EditPhase::Live, ChangeReason::Drag),
+            )
+            .is_some()
+        {
+            self.project(input.tree, id);
         }
     }
 
