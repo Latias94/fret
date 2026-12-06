@@ -274,8 +274,8 @@ fn pooled_visual_links_follow_the_new_key_after_recycling() {
 }
 
 #[test]
-fn invalid_first_row_leaves_the_unassigned_slot_without_visual_links() {
-    use fret_core::{NodeKind, NodeStyle, PseudoState};
+fn invalid_first_row_leaves_no_resident_slot() {
+    use fret_core::{NodeKind, NodeStyle};
     use fret_data::patch::{VirtualRowPool, VirtualRowPoolError};
 
     let module = parse_blueprint(
@@ -303,17 +303,16 @@ fn invalid_first_row_leaves_the_unassigned_slot_without_visual_links() {
         pool.reconcile(&mut tree, &mut store, root, [("bad", &["invalid".into()][..])]),
         Err(VirtualRowPoolError::InvalidValue(field)) if field == "selected"
     ));
-    let source = tree.find_by_key(root, "source").unwrap();
-    let target = tree.find_by_key(root, "decoration").unwrap();
-    let attr = "data-visual-selected";
-    assert_eq!(tree.state_attr(target, attr), None);
-    tree.set_pseudo_state(source, PseudoState::SELECTED, true);
-    assert_eq!(tree.state_attr(target, attr), None);
+    assert_eq!(pool.resident_slots(), 0);
+    assert!(tree.children(root).is_empty());
 
     pool.reconcile(&mut tree, &mut store, root, [("valid", &[true.into()][..])])
         .unwrap();
-    assert_eq!(tree.find_by_key(root, "decoration"), Some(target));
-    assert_eq!(tree.state_attr(target, attr), Some("true"));
+    let target = tree.find_by_key(root, "decoration").unwrap();
+    assert_eq!(
+        tree.state_attr(target, "data-visual-selected"),
+        Some("true")
+    );
 }
 
 #[test]

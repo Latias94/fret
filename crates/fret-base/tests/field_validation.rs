@@ -1,13 +1,23 @@
-use fret_base::{BaseRuntime, ControlEvent, ControlId, ControlInput, WriteOutcome, WriteRejection};
+use fret_base::{
+    BaseRuntime, ControlEvent, ControlId, ControlInput, UiSurfaceRuntime, WriteOutcome,
+    WriteRejection,
+};
 use fret_core::{
-    ChangeSource, InputEvent, InputResponse, KeyCode, KeyStroke, NodeId, NodeKind, PointerButton,
-    PointerId, PseudoState, SeatId, UiAction, UiTree, Utf16Range,
+    ChangeSource, EditMode, EditPhase, InputEvent, InputResponse, KeyCode, KeyStroke, NodeId,
+    NodeKind, PointerButton, PointerId, PseudoState, SeatId, TransactionId, UiAction, UiTree,
+    Utf16Range,
     input::ShortcutPlatform,
     layout::{LayoutPass, ViewportMetrics},
+    paint::PaintCache,
     semantics::{HasPopup, SemanticsActions, SemanticsFlags, SemanticsRole},
     text::TextLayoutCache,
 };
-use fret_data::{DataStore, UiValue, parse_blueprint, patch::MountedBlueprint};
+use fret_data::{
+    DataStore, UiValue,
+    frame::{PublishedBatch, SettlementOutcome, SurfaceFrame},
+    parse_blueprint,
+    patch::MountedBlueprint,
+};
 
 const FORM: &str = r#"
 @fret(1)
@@ -116,6 +126,21 @@ impl Harness {
             .filter(|action| matches!(action, UiAction::Trigger { .. }))
             .count()
     }
+
+    fn publish(&mut self) -> PublishedBatch {
+        UiSurfaceRuntime::new(
+            SurfaceFrame {
+                tree: &mut self.tree,
+                store: &mut self.store,
+                text: &mut self.text,
+                paint_cache: &mut PaintCache::default(),
+                draw_list: &mut Default::default(),
+            },
+            &mut self.runtime,
+        )
+        .publish([&mut self.mount], |_, _, _, _| {})
+        .unwrap()
+    }
 }
 
 fn duplicate() -> WriteRejection {
@@ -174,6 +199,7 @@ fn only_canonical_field_value_replacement_retires_preedit() {
     ui.layout();
     let editor = ui.node("editor");
     let field = ui.field();
+    let root = ui.node("title");
     assert!(ui.tree.set_focus_in(ui.mount.root(), editor));
     let path = ui.store.path("title");
     for canonical in ["🦀", "界"] {
@@ -209,6 +235,11 @@ fn only_canonical_field_value_replacement_retires_preedit() {
             .unwrap();
         assert_eq!(ui.tree.marked_range_utf16(editor), None);
         assert_eq!(ui.tree.text_edit(editor).unwrap().draft(), canonical);
+        assert_eq!(ui.tree.state_attr(root, "data-validating"), None);
+        assert!(
+            !ui.runtime
+                .resolve_field_validation(&mut ui.tree, validation.unwrap(), Ok(()))
+        );
         assert!(!ui.dispatch(InputEvent::TextCommit("stale".into())).consumed);
         assert_eq!(ui.tree.text_edit(editor).unwrap().draft(), canonical);
     }
@@ -258,12 +289,66 @@ fn primary_enter_submits_multiline_field_after_its_controlled_receipt() {
 }
 
 #[test]
-fn primary_enter_commits_a_blur_bound_editor_before_form_submit() {
-    let source = FORM.replace("value <=> title using enter", "").replace(
-        "text_input &editor @part(input) { key: \"editor\";",
-        "text_area &editor @part(input) { key: \"editor\"; primary-enter-submit: true;\n                value <=> title using blur",
+fn pasted_field_text_survives_entering_read_only_while_its_commit_is_pending() {
+    let source = FORM.replace(
+        "key: \"editor\";",
+        "key: \"editor\"; middle-mouse-paste: true;",
     );
     let mut ui = Harness::with_source(&source);
+    ui.layout();
+    let surface = ui.mount.root();
+    let field = ui.field();
+    let editor = ui.node("editor");
+    assert!(ui.tree.set_focus_in(surface, editor));
+    let validation = ui
+        .runtime
+        .begin_field_validation(&mut ui.tree, field)
+        .unwrap();
+    assert!(ui.tree.set_text_selection_utf16(editor, [5, 5]));
+    assert!(ui.tree.paste_primary_selection(surface, editor, " title"));
+    ui.runtime.notify_text_edited(
+        &mut ui.tree,
+        &mut ui.store,
+        surface,
+        editor,
+        ChangeSource::Mouse,
+    );
+    let control = ui.runtime.state(field).unwrap();
+    assert_eq!(control.accepted_value().as_str(), Some("Draft"));
+    assert_eq!(
+        control.draft_value().and_then(UiValue::as_str),
+        Some("Draft title")
+    );
+    assert_eq!(ui.tree.text_edit(editor).unwrap().draft(), "Draft title");
+    assert!(
+        ui.tree
+            .pseudo_state(editor)
+            .contains(PseudoState::READ_ONLY)
+    );
+    assert!(
+        !ui.runtime
+            .resolve_field_validation(&mut ui.tree, validation, Ok(()))
+    );
+}
+
+fn native_text_area_form() -> String {
+    FORM.replace("value <=> title using enter", "").replace(
+        "text_input &editor @part(input) { key: \"editor\";",
+        "text_area &editor @part(input) { key: \"editor\"; primary-enter-submit: true;\n                value <=> title using blur",
+    )
+}
+
+fn local_text_area_form() -> String {
+    native_text_area_form()
+        .replace(
+            "action save()",
+            "state notes: String = \"Draft\"\naction save(String)",
+        )
+        .replace("emit save()", "emit save(notes)")
+        .replace("title using blur", "notes using blur")
+}
+
+fn commit_native_text_area(ui: &mut Harness) {
     ui.layout();
     let editor = ui.node("editor");
     assert!(ui.tree.set_focus_in(ui.mount.root(), editor));
@@ -282,14 +367,154 @@ fn primary_enter_commits_a_blur_bound_editor_before_form_submit() {
         })
         .consumed
     );
-    let actions = ui.store.drain_actions(&mut ui.tree);
+}
+
+#[test]
+fn primary_enter_commits_a_blur_bound_editor_before_form_submit() {
+    for rejection in [
+        None,
+        Some(SettlementOutcome::Rejected),
+        Some(SettlementOutcome::Superseded),
+        Some(SettlementOutcome::Retired),
+    ] {
+        let mut ui = Harness::with_source(&native_text_area_form());
+        commit_native_text_area(&mut ui);
+        let editor = ui.tree.occupant_id(ui.node("editor")).unwrap();
+        let actions = ui.store.drain_actions(&mut ui.tree);
+        let [
+            UiAction::SetPath {
+                source,
+                path,
+                mode: EditMode::Absolute(value),
+                phase: EditPhase::Commit,
+                tx,
+                ..
+            },
+        ] = actions.as_slice()
+        else {
+            panic!("expected the editor commit to precede Form submit, got {actions:?}");
+        };
+        assert_eq!(*source, editor.node);
+        assert!(!ui.runtime.settle_native_text_commit(
+            &mut ui.tree,
+            editor,
+            TransactionId::allocate(),
+            SettlementOutcome::Rejected,
+        ));
+        assert_eq!(ui.submit_actions(), 0);
+
+        let outcome = rejection.unwrap_or_else(|| {
+            assert!(ui.store.set(*path, value.clone()));
+            ui.runtime
+                .flush(&mut ui.tree, &mut ui.store, &mut ui.mount)
+                .unwrap();
+            SettlementOutcome::Applied {
+                revision: ui.store.revision(*path).unwrap(),
+            }
+        });
+        assert!(
+            ui.runtime
+                .settle_native_text_commit(&mut ui.tree, editor, *tx, outcome)
+        );
+        assert_eq!(ui.submit_actions(), usize::from(rejection.is_none()));
+        assert!(
+            !ui.runtime
+                .settle_native_text_commit(&mut ui.tree, editor, *tx, outcome)
+        );
+        assert_eq!(ui.submit_actions(), 0);
+    }
+}
+
+#[test]
+fn native_text_area_local_commit_and_submit_publish_in_the_same_batch() {
+    let mut ui = Harness::with_source(&local_text_area_form());
+    commit_native_text_area(&mut ui);
+    let editor = ui.tree.occupant_id(ui.node("editor")).unwrap();
+    let batch = ui.publish();
+    assert!(batch.settlements.iter().any(|receipt| {
+        receipt.occupant == editor && matches!(receipt.outcome, SettlementOutcome::Applied { .. })
+    }));
+    let [submit] = batch.actions.as_slice() else {
+        panic!(
+            "expected the Form submit in the publication, got {:?}",
+            batch.actions
+        );
+    };
     assert!(
-        matches!(actions.as_slice(), [
-        UiAction::SetPath { source, phase: fret_core::EditPhase::Commit, .. },
-        UiAction::Trigger { .. },
-    ] if *source == editor),
-        "{actions:?}"
+        matches!(&submit.action, UiAction::Trigger { payload: Some(value), .. }
+        if value.as_str() == Some("Draft changed")),
+        "{:?}",
+        submit.action
     );
+    assert!(ui.publish().actions.is_empty());
+}
+
+#[test]
+fn retiring_the_local_editor_with_its_commit_cancels_the_dependent_submit() {
+    let source = local_text_area_form()
+        .replace(
+            "text_area &editor @part(input)",
+            "box @part(input) { if (notes == \"Draft\") { text_area &editor",
+        )
+        .replace(
+            "text &feedback @part(error)",
+            "} } text &feedback @part(error)",
+        );
+    let mut ui = Harness::with_source(&source);
+    commit_native_text_area(&mut ui);
+    let editor = ui.tree.occupant_id(ui.node("editor")).unwrap();
+    let batch = ui.publish();
+    assert!(!editor.is_live_in(&ui.tree));
+    assert!(batch.settlements.iter().any(|receipt| {
+        receipt.occupant == editor && receipt.outcome == SettlementOutcome::Retired
+    }));
+    assert!(batch.actions.is_empty());
+    assert!(ui.publish().actions.is_empty());
+}
+
+#[test]
+fn a_split_flush_keeps_the_local_editor_receipt_for_the_subsequent_submit() {
+    let mut ui = Harness::with_source(&local_text_area_form());
+    commit_native_text_area(&mut ui);
+    ui.runtime
+        .flush(&mut ui.tree, &mut ui.store, &mut ui.mount)
+        .unwrap();
+    let batch = ui.publish();
+    let [submit] = batch.actions.as_slice() else {
+        panic!("expected the deferred submit, got {:?}", batch.actions);
+    };
+    assert!(
+        matches!(&submit.action, UiAction::Trigger { payload: Some(value), .. }
+        if value.as_str() == Some("Draft changed"))
+    );
+    assert!(ui.publish().actions.is_empty());
+}
+
+#[test]
+fn native_receipt_for_a_rebound_editor_cannot_submit_the_form() {
+    let source = native_text_area_form();
+    let mut ui = Harness::with_source(&source);
+    commit_native_text_area(&mut ui);
+    let editor = ui.tree.occupant_id(ui.node("editor")).unwrap();
+    let actions = ui.store.drain_actions(&mut ui.tree);
+    let [UiAction::SetPath { tx, .. }] = actions.as_slice() else {
+        panic!("expected one editor commit, got {actions:?}");
+    };
+    ui.runtime
+        .reload(
+            &mut ui.tree,
+            &mut ui.store,
+            &mut ui.mount,
+            parse_blueprint(&source.replace("title using blur", "alternate using blur")).unwrap(),
+        )
+        .unwrap();
+    assert!(!ui.runtime.settle_native_text_commit(
+        &mut ui.tree,
+        editor,
+        *tx,
+        SettlementOutcome::Applied { revision: 1 },
+    ));
+    assert_eq!(ui.submit_actions(), 0);
 }
 
 #[test]

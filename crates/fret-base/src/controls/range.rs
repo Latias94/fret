@@ -2,12 +2,13 @@ use std::time::Duration;
 
 use fret_core::{
     ChangeReason, ChangeSource, CursorIcon, EditPhase, FocusMode, InputEvent, KeyCode,
-    NavDirection, NodeId, PointerButton, PointerFilter, PointerId, PseudoState as P, SeatId,
-    TransactionId, UiTree,
+    NavDirection, NodeId, OccupantId, PointerButton, PointerFilter, PointerId, PseudoState as P,
+    ScrollWriteLease, SeatId, TransactionId, UiTree,
     behaviors::Interaction,
     input::{
-        ArenaCandidateId, CandidateState, ControlKeys, DragAxis, GestureId, GestureSpec,
-        PointerCapture, PointerLockCursor, SequencePhase,
+        ArenaCandidateId, CandidateState, ControlKeys, DragAxis, GestureCollector, GestureId,
+        GestureRegistration, GestureSpec, OwnerStamp, PointerCapture, PointerLockCursor,
+        SequencePhase,
     },
     layout::{FlexDirection, Length, Position},
     semantics::{
@@ -17,6 +18,7 @@ use fret_core::{
 };
 use fret_data::{
     DataStore, SandboxTags, UiValue,
+    frame::SettlementOutcome,
     schema::{PropSpec, PropType},
 };
 use fret_render::Rect;
@@ -27,11 +29,10 @@ use super::{
 };
 use crate::{
     ControlId, ControlKind, ControlPartSpec, ControlPortSpec, ControlProjector, ControlSpec,
-    EditKey, EditProposal, PartCardinality as Count, PartId, PartPlacement, PortKind,
+    EditKey, EditOrigin, EditProposal, PartCardinality as Count, PartId, PartPlacement, PortKind,
     controls::{Behavior, drag_number::scalar},
     projector::Projection,
     registry::{HANDLE, project, schema_parts, value_ports},
-    write::Draft,
 };
 
 const TRACK: PartId = PartId("track");
@@ -326,10 +327,10 @@ struct Slider {
 struct SwapFocus {
     key: EditKey,
     surface: NodeId,
-    original: NodeId,
+    original: OccupantId,
+    focus_revision: u64,
     proposed: NodeId,
     proposal: UiValue,
-    dragging: bool,
 }
 
 impl Slider {
@@ -712,6 +713,7 @@ struct Drag {
     candidate: ArenaCandidateId,
     capture: RangeCapture,
     viewport: Option<(NodeId, u64)>,
+    scroll_lease: Option<ScrollWriteLease>,
     track: NodeId,
 }
 
@@ -734,6 +736,47 @@ enum RangeCapture {
 struct Target {
     node: NodeId,
     axis: Orientation,
+}
+
+struct RangePress {
+    hit: NodeId,
+    target: Target,
+    track: NodeId,
+    base: f64,
+    grab: f64,
+    viewport: Option<(NodeId, u64)>,
+    spec: GestureSpec,
+    immediate: bool,
+    track_tap: bool,
+}
+
+impl RangePress {
+    fn drag(
+        self,
+        pointer: PointerId,
+        point: [f32; 2],
+        gesture: GestureId,
+        candidate: ArenaCandidateId,
+    ) -> Drag {
+        Drag {
+            pointer,
+            target: self.target.node,
+            original_target: self.target.node,
+            axis: self.target.axis,
+            base: self.base,
+            grab: self.grab,
+            point,
+            gesture,
+            candidate,
+            capture: RangeCapture::Pending {
+                target: self.hit,
+                track_tap: self.track_tap,
+            },
+            viewport: self.viewport,
+            scroll_lease: None,
+            track: self.track,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1282,14 +1325,11 @@ impl Range {
                 },
             );
         }
-        let touch_drag = match &self.model {
-            Model::Slider(slider) => {
-                axis == Orientation::Vertical
-                    && slider.domain.min < slider.domain.max
-                    && (adjustable || role == TRACK)
-            }
-            _ => adjustable || role == TRACK || AREA_TRACKS.contains(&role),
-        };
+        let slider = matches!(self.model, Model::Slider(_));
+        if slider && matches!(role, THUMB | TRACK) {
+            tree.set_strict_pointer_tap(part, true);
+        }
+        let touch_drag = !slider && (adjustable || role == TRACK || AREA_TRACKS.contains(&role));
         tree.set_touch_drag(part, control.writable() && touch_drag);
         projector.project(tree, control.spec, part, Some(role), projection);
     }
@@ -1652,14 +1692,14 @@ impl Range {
         control: &ControlState,
         target: NodeId,
         request: SemanticActionRequest,
-    ) -> Option<UiValue> {
+    ) -> Option<(NodeId, UiValue)> {
         let target = self.target(control, target)?;
         let numeric = self.numeric(target, &control.accepted)?;
         let value = match (request.action, request.numeric) {
             (A::INCREMENT | A::DECREMENT, Some(value)) if value.is_finite() => value,
             _ => numeric.action_value(request.action, request.numeric)?,
         };
-        self.adjust(control, target, value).map(|(_, value)| value)
+        self.adjust(control, target, value)
     }
 }
 
@@ -1946,46 +1986,13 @@ impl BaseRuntime {
         let Behavior::Range(range) = &mut control.behavior else {
             return;
         };
-        let draft = control.value_state.draft.as_ref();
-        let has_issue = control.value_state.issue.is_some();
-        if let Model::Slider(slider) = &mut range.model
-            && slider.pending_focus.as_ref().is_some_and(|focus| {
-                draft.is_none_or(|draft| {
-                    draft.key != focus.key || has_issue && draft.phase == crate::DraftPhase::Editing
-                })
-            })
-            && let Some(focus) = slider.pending_focus.take()
-            && control.value_state.generation == focus.key.generation
-        {
-            let accepted =
-                draft.is_none() && !has_issue && !self.delta.cancelled.contains(&focus.key);
-            let focused = if focus.dragging {
-                focus.proposed
-            } else {
-                focus.original
-            };
-            let next = if accepted {
-                slider.canonical_thumb(&focus, &control.value_state.accepted)
-            } else {
-                Some(focus.original)
-            };
-            if let Some(next) = next.filter(|next| *next != focused && slider.thumbs.contains(next))
-                && tree.focused_for_seat(focus.key.seat) == Some(focused)
-            {
-                let _ = tree.set_focus_for_seat(focus.surface, focus.key.seat, next);
-            }
-        }
         if let Model::Split(split) = &mut range.model
             && let Some(ratio) = scalar(&control.value_state.accepted)
         {
             split.observe(control.value_state.generation, ratio, range.step);
         }
-        let value = control
-            .value_state
-            .draft
-            .as_ref()
-            .and_then(Draft::preview)
-            .map_or(&control.value_state.accepted, |draft| &draft.value);
+        let value = control.value_state.controlled_value();
+        let value = value.draft.unwrap_or(value.accepted);
         range.sync(tree, control.root, &control.parts, value);
         if range
             .overlay
@@ -2082,6 +2089,11 @@ impl BaseRuntime {
             _ if !input.composing => self.route_range_key(input),
             _ => false,
         };
+        self.cleanup_range_drags(input);
+        consumed
+    }
+
+    pub(super) fn cleanup_range_drags(&mut self, input: &mut RoutedInput<'_>) {
         let interrupted: SmallVec<[_; 2]> = self
             .range_drags
             .keys()
@@ -2091,7 +2103,6 @@ impl BaseRuntime {
         for pointer in interrupted {
             self.finish_range_drag(input, pointer, false);
         }
-        consumed
     }
 
     fn sync_routed_scrollbars(&mut self, input: &mut RoutedInput<'_>) {
@@ -2112,62 +2123,45 @@ impl BaseRuntime {
         }
     }
 
-    fn begin_range_drag(
-        &mut self,
-        input: &mut RoutedInput<'_>,
+    fn range_press(
+        &self,
+        tree: &UiTree,
+        store: &DataStore,
+        surface: NodeId,
+        raw_hit: NodeId,
         pointer: PointerId,
         point: [f32; 2],
-    ) -> bool {
-        if self.range_drags.contains_key(&pointer) {
-            return false;
-        }
-        let Some((id, hit)) = input.target.and_then(|node| self.target(input.tree, node)) else {
-            return false;
-        };
+    ) -> Option<(ControlId, RangePress)> {
+        let (id, hit) = self.target(tree, raw_hit)?;
         let control = &self.controls[id];
         let Behavior::Range(range) = &control.behavior else {
-            return false;
+            return None;
         };
-        let Some(target) = range.pick(input.tree, control, hit, point, input.surface) else {
-            return false;
-        };
-        let Some(numeric) = range.numeric(target, control.displayed_value()) else {
-            return false;
-        };
-        let viewport = control
-            .part(VIEWPORT)
-            .map(|node| (node, input.tree.semantics_id(node)));
-        let viewport_scroll = viewport.is_some();
-        let split = matches!(range.model, Model::Split(_));
-        let horizontal_touch = matches!(range.model, Model::Slider(_))
-            && target.axis == Orientation::Horizontal
-            && matches!(pointer, PointerId::Touch(_));
         if range.drag.is_some()
-            || control.draft.is_some()
-            || numeric.min >= numeric.max
+            || control.draft.is_some() && !self.can_replace_rejected_draft(id, SeatId::PRIMARY)
             || !control.writable()
-            || control.port.is_secret(input.store)
-            || !input.tree.can_interact_for_seat(
-                input.surface,
-                SeatId::PRIMARY,
-                target.node,
-                Interaction::Edit,
-            )
+            || control.port.is_secret(store)
         {
-            return false;
+            return None;
         }
-        let Some(geometry) = range.geometry(input.tree, control, target) else {
-            return false;
-        };
-        let Some(coordinate) = geometry.coordinate(input.tree, target.axis, point) else {
-            return false;
-        };
+        let target = range.pick(tree, control, hit, point, surface)?;
+        let numeric = range.numeric(target, &control.accepted)?;
+        if numeric.min >= numeric.max
+            || !tree.can_interact_for_seat(surface, SeatId::PRIMARY, target.node, Interaction::Edit)
+        {
+            return None;
+        }
+        let geometry = range.geometry(tree, control, target)?;
+        let coordinate = geometry.coordinate(tree, target.axis, point)?;
+        let split = matches!(range.model, Model::Split(_));
+        let slider_touch =
+            matches!(range.model, Model::Slider(_)) && matches!(pointer, PointerId::Touch(_));
         let grab = if split {
             coordinate
         } else if hit == target.node {
             let fraction = if let Model::Slider(slider) = &range.model {
                 let fraction = slider.domain.fraction(numeric.value);
-                if range.reversed(input.tree, geometry.node) {
+                if range.reversed(tree, geometry.node) {
                     1.0 - fraction
                 } else {
                     fraction
@@ -2179,76 +2173,181 @@ impl BaseRuntime {
         } else {
             0.0
         };
-        let reset = match &range.model {
-            Model::Split(split) if input.tree.pointer_press_count(pointer) == Some(2) => {
-                Some(split.reset)
-            }
-            _ => None,
-        };
-        if let Some(value) =
-            reset.and_then(|value| range.adjust(control, target, value).map(|(_, value)| value))
-        {
-            return self
-                .edit_range(input, id, target, value, pointer.source())
-                .is_some();
-        }
-        let (Some(gesture), Some(capture)) = (
-            input
-                .tree
-                .pointer_gesture(input.surface, pointer, PointerButton::Primary),
-            input.tree.pointer_capture(pointer),
-        ) else {
-            return false;
-        };
-        let slop = input.tree.gesture_slop(pointer);
-        let spec = if horizontal_touch {
-            GestureSpec::AxisDrag {
-                axis: DragAxis::Horizontal,
-                slop,
-            }
+        let slop = tree.gesture_slop(pointer);
+        let spec = if slider_touch {
+            let axis = match target.axis {
+                Orientation::Horizontal => DragAxis::Horizontal,
+                Orientation::Vertical => DragAxis::Vertical,
+            };
+            GestureSpec::AxisDrag { axis, slop }
         } else {
             GestureSpec::FreeDrag { slop }
         };
-        let immediate = !split && !horizontal_touch;
-        let Ok(candidate) =
-            self.register_control_gesture(input.tree, gesture, id, target.node, spec, immediate)
+        Some((
+            id,
+            RangePress {
+                hit: raw_hit,
+                target,
+                track: geometry.node,
+                base: numeric.value,
+                grab,
+                viewport: control
+                    .part(VIEWPORT)
+                    .map(|node| (node, tree.semantics_id(node))),
+                spec,
+                immediate: !split && !slider_touch,
+                track_tap: slider_touch && hit != target.node,
+            },
+        ))
+    }
+
+    pub(super) fn collect_slider_gesture(
+        &mut self,
+        collect: &mut GestureCollector<'_>,
+        store: &DataStore,
+    ) {
+        let tree = collect.tree();
+        let gesture = collect.gesture();
+        let Some(sequence) = tree.gesture_arena().sequence(gesture).copied() else {
+            return;
+        };
+        let pointer = sequence.key.pointer;
+        if self.range_drags.contains_key(&pointer) {
+            return;
+        }
+        let Some((id, press)) = self.range_press(
+            tree,
+            store,
+            sequence.surface,
+            collect.target(),
+            pointer,
+            sequence.down,
+        ) else {
+            return;
+        };
+        let control = &self.controls[id];
+        if !matches!(&control.behavior, Behavior::Range(range) if matches!(range.model, Model::Slider(_)))
+        {
+            return;
+        }
+        let target = press.target.node;
+        let Some(occupant) = tree.occupant_epoch(target) else {
+            return;
+        };
+        let depth = std::iter::successors(Some(target), |&node| tree.parent(node))
+            .take_while(|&node| node != sequence.surface)
+            .count()
+            + 1;
+        let Ok(candidate) = collect.register(GestureRegistration {
+            owner: OwnerStamp {
+                node: target,
+                occupant,
+                registration_gen: control.generation,
+            },
+            spec: press.spec,
+            depth,
+            immediate: press.immediate,
+            strict_tap: false,
+        }) else {
+            return;
+        };
+        self.store_range_drag(id, press.drag(pointer, sequence.down, gesture, candidate));
+    }
+
+    fn store_range_drag(&mut self, id: ControlId, drag: Drag) {
+        if let Behavior::Range(range) = &mut self.controls[id].behavior {
+            range.drag = Some(drag);
+            self.range_drags.insert(drag.pointer, id);
+        }
+    }
+
+    fn begin_range_drag(
+        &mut self,
+        input: &mut RoutedInput<'_>,
+        pointer: PointerId,
+        point: [f32; 2],
+    ) -> bool {
+        let Some(hit) = input.target else {
+            return false;
+        };
+        let Some(capture) = input
+            .tree
+            .pointer_capture(pointer)
+            .filter(|capture| capture.target == hit)
         else {
             return false;
         };
-        let mut drag = Drag {
-            pointer,
-            target: target.node,
-            original_target: target.node,
-            axis: target.axis,
-            base: numeric.value,
-            grab,
-            point,
-            gesture,
-            candidate,
-            capture: RangeCapture::Pending {
-                target: capture.target,
-                track_tap: horizontal_touch && hit != target.node,
-            },
-            viewport,
-            track: geometry.node,
+        let (id, mut drag) = if let Some(drag) = self.range_drag(pointer) {
+            if drag.capture_target() != capture.target
+                || self.captured_range_target(input.tree, pointer).is_none()
+            {
+                return false;
+            }
+            (self.range_drags[&pointer], drag)
+        } else {
+            let Some((id, press)) =
+                self.range_press(input.tree, input.store, input.surface, hit, pointer, point)
+            else {
+                return false;
+            };
+            let control = &self.controls[id];
+            let Behavior::Range(range) = &control.behavior else {
+                return false;
+            };
+            match &range.model {
+                Model::Slider(_) => return false,
+                Model::Split(split) if input.tree.pointer_press_count(pointer) == Some(2) => {
+                    return range
+                        .adjust(control, press.target, split.reset)
+                        .is_some_and(|(next, value)| {
+                            self.edit_range(input, id, press.target, next, value, pointer.source())
+                                .is_some()
+                        });
+                }
+                _ => {}
+            }
+            let Some(gesture) =
+                input
+                    .tree
+                    .pointer_gesture(input.surface, pointer, PointerButton::Primary)
+            else {
+                return false;
+            };
+            let Ok(candidate) = self.register_control_gesture(
+                input.tree,
+                gesture,
+                id,
+                press.target.node,
+                press.spec,
+                press.immediate,
+            ) else {
+                return false;
+            };
+            (id, press.drag(pointer, point, gesture, candidate))
         };
-        if immediate && !self.claim_range_edit(input, &mut drag) {
+        let immediate = input
+            .tree
+            .gesture_arena()
+            .candidate_state(drag.gesture, drag.candidate)
+            == Some(CandidateState::Claimed);
+        if immediate && !self.claim_range_edit(input, id, &mut drag) {
+            let _ = self.take_range_drag(input.tree, id);
             return false;
         }
-        let Behavior::Range(range) = &mut self.controls[id].behavior else {
-            return false;
-        };
-        range.drag = Some(drag);
-        self.range_drags.insert(pointer, id);
-        if horizontal_touch {
+        self.store_range_drag(id, drag);
+        if !immediate && matches!(pointer, PointerId::Touch(_)) {
             return true;
         }
-        if !viewport_scroll || pointer != PointerId::Mouse {
+        if drag.viewport.is_none() || pointer != PointerId::Mouse {
             let _ = input
                 .tree
-                .set_focus_for_seat(input.surface, SeatId::PRIMARY, target.node);
+                .set_focus_for_seat(input.surface, SeatId::PRIMARY, drag.target);
         }
-        if immediate && hit != target.node {
+        if immediate
+            && self
+                .target(input.tree, hit)
+                .is_some_and(|(_, node)| node != drag.target)
+        {
             self.preview_range_drag(input, id, point, true);
         } else {
             self.project(input.tree, id);
@@ -2256,7 +2355,12 @@ impl BaseRuntime {
         true
     }
 
-    fn claim_range_edit(&mut self, input: &mut RoutedInput<'_>, drag: &mut Drag) -> bool {
+    fn claim_range_edit(
+        &mut self,
+        input: &mut RoutedInput<'_>,
+        id: ControlId,
+        drag: &mut Drag,
+    ) -> bool {
         let captured = input.tree.capture_gesture_edit_pointer(
             drag.gesture,
             drag.candidate,
@@ -2269,25 +2373,40 @@ impl BaseRuntime {
             },
             PointerLockCursor::Hidden,
         );
-        if captured
-            && (drag.viewport.is_some()
-                || self
-                    .handle_with_reason(
-                        input.tree,
-                        input.store,
-                        input.surface,
-                        ControlInput {
-                            target: drag.target,
-                            source: drag.pointer.source(),
-                            seat: SeatId::PRIMARY,
-                            event: ControlEvent::Begin,
-                        },
-                        ChangeReason::Drag,
-                    )
-                    .is_some())
-        {
-            drag.capture = RangeCapture::Editing;
-            return true;
+        if captured {
+            let started = if let Some((viewport, _)) = drag.viewport {
+                drag.scroll_lease = input.tree.acquire_scroll_write_lease(
+                    input.surface,
+                    viewport,
+                    axis_index(drag.axis) as u8,
+                );
+                drag.scroll_lease.is_some()
+            } else {
+                if self.can_replace_rejected_draft(id, SeatId::PRIMARY) {
+                    if let Behavior::Range(range) = &mut self.controls[id].behavior {
+                        range.drag = None;
+                    }
+                    self.range_drags.remove(&drag.pointer);
+                    self.cancel_edit(input.tree, id, false, ChangeReason::Drag);
+                }
+                self.handle_with_reason(
+                    input.tree,
+                    input.store,
+                    input.surface,
+                    ControlInput {
+                        target: drag.target,
+                        source: drag.pointer.source(),
+                        seat: SeatId::PRIMARY,
+                        event: ControlEvent::Begin,
+                    },
+                    ChangeReason::Drag,
+                )
+                .is_some()
+            };
+            if started {
+                drag.capture = RangeCapture::Editing;
+                return true;
+            }
         }
         input
             .tree
@@ -2371,28 +2490,14 @@ impl BaseRuntime {
         {
             return false;
         }
-        let focus_value = (next != drag.target).then(|| value.clone());
-        let Some(key) = self.edit_range(input, id, target, value, drag.pointer.source()) else {
-            return false;
-        };
+        if self.can_replace_rejected_draft(id, SeatId::PRIMARY) {
+            self.cancel_edit(input.tree, id, false, ChangeReason::Drag);
+        }
         let _ = input
             .tree
             .set_focus_for_seat(input.surface, SeatId::PRIMARY, drag.target);
-        if let Some(proposal) = focus_value {
-            self.defer_slider_focus(
-                id,
-                SwapFocus {
-                    key,
-                    surface: input.surface,
-                    original: drag.target,
-                    proposed: next,
-                    proposal,
-                    dragging: false,
-                },
-            );
-            self.project(input.tree, id);
-        }
-        true
+        self.edit_range(input, id, target, next, value, drag.pointer.source())
+            .is_some()
     }
 
     fn range_drag(&self, pointer: PointerId) -> Option<Drag> {
@@ -2439,6 +2544,9 @@ impl BaseRuntime {
             && drag.viewport.is_none_or(|(node, _)| {
                 tree.kind(node).is_some() && tree.scroll_limit(node)[axis_index(drag.axis)] != 0.0
             })
+            && drag
+                .scroll_lease
+                .is_none_or(|lease| tree.scroll_write_lease(lease.node, lease.axis) == Some(lease))
     }
 
     fn move_range_drag(
@@ -2460,13 +2568,11 @@ impl BaseRuntime {
             {
                 return;
             }
-            if !self.claim_range_edit(input, &mut drag) {
+            if !self.claim_range_edit(input, id, &mut drag) {
                 self.finish_range_drag(input, pointer, false);
                 return;
             }
-            if let Behavior::Range(range) = &mut self.controls[id].behavior {
-                range.drag = Some(drag);
-            }
+            self.store_range_drag(id, drag);
             let _ = input
                 .tree
                 .set_focus_for_seat(input.surface, SeatId::PRIMARY, drag.target);
@@ -2500,7 +2606,6 @@ impl BaseRuntime {
         let Some((next, value)) = range.pointer_value(input.tree, control, drag, point) else {
             return;
         };
-        let viewport_scroll = control.part(VIEWPORT).is_some();
         if next != drag.target {
             let eligible = control
                 .draft
@@ -2515,9 +2620,6 @@ impl BaseRuntime {
             if !eligible || captured && !input.tree.transfer_pointer_capture(drag.pointer, next) {
                 return;
             }
-            let _ = input
-                .tree
-                .set_focus_for_seat(input.surface, SeatId::PRIMARY, next);
             if let Some(draft) = self.controls[id].draft.as_mut() {
                 draft.target = next;
                 draft.target_identity = input.tree.semantics_id(next);
@@ -2528,12 +2630,10 @@ impl BaseRuntime {
             drag.point = point;
             range.drag = Some(drag);
         }
-        if viewport_scroll {
-            let target = Target {
-                node: drag.target,
-                axis: drag.axis,
-            };
-            self.write_viewport_scroll(input.tree, id, target, &value);
+        if let Some(lease) = drag.scroll_lease {
+            if let Some(value) = scalar(&value) {
+                input.tree.write_leased_scroll(lease, value as f32);
+            }
             self.project(input.tree, id);
         } else if self
             .preview_edit(
@@ -2562,19 +2662,23 @@ impl BaseRuntime {
             };
             self.cancel_edit(input.tree, id, false, reason);
         } else {
-            if let Some(drag) = self.take_range_drag(input.tree, id)
-                && drag.target != drag.original_target
-                && let Some(draft) = self.controls[id].draft.as_ref()
-            {
-                let focus = SwapFocus {
-                    key: draft.key,
-                    surface: input.surface,
-                    original: drag.original_target,
-                    proposed: drag.target,
-                    proposal: draft.value.clone(),
-                    dragging: true,
-                };
-                self.defer_slider_focus(id, focus);
+            if let Some(drag) = self.take_range_drag(input.tree, id) {
+                if let Some(lease) = drag.scroll_lease {
+                    input.tree.release_scroll_write_lease(lease);
+                }
+                if let (Some(draft), Some(value)) = (
+                    self.controls[id].draft.as_ref(),
+                    self.controls[id].draft_value(),
+                ) {
+                    self.defer_slider_focus(
+                        input.tree,
+                        draft.key,
+                        input.surface,
+                        drag.original_target,
+                        drag.target,
+                        value.clone(),
+                    );
+                }
             }
             if self.controls[id].draft.is_some()
                 && self.submit(input.tree, input.store, id).is_none()
@@ -2599,36 +2703,12 @@ impl BaseRuntime {
         let Some(drag) = self.take_range_drag(tree, id) else {
             return;
         };
-        if drag.target != drag.original_target && tree.focused() == Some(drag.target) {
-            let surface = tree
-                .focus_surface(SeatId::PRIMARY)
-                .unwrap_or_else(|| tree.interaction_root(drag.target));
-            let _ = tree.set_focus_for_seat(surface, SeatId::PRIMARY, drag.original_target);
+        if let Some(lease) = drag.scroll_lease {
+            if self.valid_range_drag(tree, id, drag) {
+                tree.write_leased_scroll(lease, drag.base as f32);
+            }
+            tree.release_scroll_write_lease(lease);
         }
-        if drag.viewport.is_some() && self.valid_range_drag(tree, id, drag) {
-            let target = Target {
-                node: drag.target,
-                axis: drag.axis,
-            };
-            self.write_viewport_scroll(tree, id, target, &UiValue::F64(drag.base));
-        }
-    }
-
-    fn write_viewport_scroll(
-        &self,
-        tree: &mut UiTree,
-        id: ControlId,
-        target: Target,
-        value: &UiValue,
-    ) -> bool {
-        let control = &self.controls[id];
-        let (Some(viewport), Some(value)) = (control.part(VIEWPORT), scalar(value)) else {
-            return false;
-        };
-        let mut offset = tree.scroll_offset(viewport);
-        offset[axis_index(target.axis)] = value as f32;
-        let _ = tree.set_scroll_offset(viewport, offset);
-        true
     }
 
     fn edit_range(
@@ -2636,6 +2716,7 @@ impl BaseRuntime {
         input: &mut RoutedInput<'_>,
         id: ControlId,
         target: Target,
+        next: NodeId,
         value: UiValue,
         source: ChangeSource,
     ) -> Option<EditKey> {
@@ -2645,6 +2726,7 @@ impl BaseRuntime {
             input.surface,
             id,
             target,
+            next,
             input.event.seat(),
             source,
             value,
@@ -2668,6 +2750,7 @@ impl BaseRuntime {
         surface: NodeId,
         id: ControlId,
         target: Target,
+        next: NodeId,
         seat: SeatId,
         source: ChangeSource,
         value: UiValue,
@@ -2679,10 +2762,16 @@ impl BaseRuntime {
         };
         if range.drag.is_some()
             || !tree.can_interact_for_seat(surface, seat, target.node, Interaction::Edit)
+            || !tree.can_interact_for_seat(surface, seat, next, Interaction::Edit)
         {
             return None;
         }
-        if self.write_viewport_scroll(tree, id, target, &value) {
+        if let Some(viewport) = control.part(VIEWPORT) {
+            let value = scalar(&value)?;
+            let lease =
+                tree.acquire_scroll_write_lease(surface, viewport, axis_index(target.axis) as u8)?;
+            let applied = tree.write_leased_scroll(lease, value as f32);
+            tree.release_scroll_write_lease(lease);
             let key = EditKey {
                 control: id,
                 generation: control.generation,
@@ -2690,20 +2779,36 @@ impl BaseRuntime {
                 tx: TransactionId::allocate().0,
             };
             self.project(tree, id);
-            return Some(key);
+            return applied.then_some(key);
         }
-        self.handle_with_reason(
+        if !control.writable() || control.port.is_secret(store) || !control.accepts_edit(&value) {
+            return None;
+        }
+        let key = self.begin_edit(
             tree,
-            store,
-            surface,
-            ControlInput {
-                target: target.node,
+            id,
+            EditOrigin {
+                target: next,
+                surface,
                 source,
                 seat,
-                event: ControlEvent::Commit(value),
             },
             reason,
-        )
+        )?;
+        self.defer_slider_focus(tree, key, surface, target.node, next, value.clone());
+        let submitted = self
+            .preview_edit(
+                tree,
+                id,
+                EditProposal::absolute(value, EditPhase::Commit, reason),
+            )
+            .and_then(|_| self.submit(tree, store, id));
+        if submitted.is_none() {
+            self.settle_range_focus(tree, key, SettlementOutcome::Retired);
+            self.cancel_edit(tree, id, false, reason);
+            self.project(tree, id);
+        }
+        submitted
     }
 
     fn route_range_key(&mut self, input: &mut RoutedInput<'_>) -> bool {
@@ -2730,42 +2835,57 @@ impl BaseRuntime {
         let Some((next, value)) = range.key_value(input.tree, control, target, &key, shift) else {
             return false;
         };
-        if next != node
-            && !input.tree.can_interact_for_seat(
-                input.surface,
-                input.event.seat(),
-                next,
-                Interaction::Edit,
-            )
-        {
-            return false;
-        }
-        let focus_value = (next != node).then(|| value.clone());
-        let Some(edit) = self.edit_range(input, id, target, value, input.source()) else {
-            return false;
-        };
-        if let Some(value) = focus_value {
-            self.defer_slider_focus(
-                id,
-                SwapFocus {
-                    key: edit,
-                    surface: input.surface,
-                    original: node,
-                    proposed: next,
-                    proposal: value,
-                    dragging: false,
-                },
-            );
-            self.project(input.tree, id);
-        }
-        true
+        self.edit_range(input, id, target, next, value, input.source())
+            .is_some()
     }
 
-    fn defer_slider_focus(&mut self, id: ControlId, focus: SwapFocus) {
-        if let Behavior::Range(range) = &mut self.controls[id].behavior
+    fn defer_slider_focus(
+        &mut self,
+        tree: &UiTree,
+        key: EditKey,
+        surface: NodeId,
+        original: NodeId,
+        proposed: NodeId,
+        proposal: UiValue,
+    ) {
+        if original != proposed
+            && tree.focused_for_seat(key.seat) == Some(original)
+            && let Some(original) = tree.occupant_id(original)
+            && let Behavior::Range(range) = &mut self.controls[key.control].behavior
             && let Model::Slider(slider) = &mut range.model
         {
-            slider.pending_focus = Some(focus);
+            slider.pending_focus = Some(SwapFocus {
+                key,
+                surface,
+                original,
+                focus_revision: tree.focus_revision_for_seat(key.seat),
+                proposed,
+                proposal,
+            });
+        }
+    }
+
+    pub(super) fn settle_range_focus(
+        &mut self,
+        tree: &mut UiTree,
+        key: EditKey,
+        outcome: SettlementOutcome,
+    ) {
+        let Some(control) = self.controls.get_mut(key.control) else {
+            return;
+        };
+        if let Behavior::Range(range) = &mut control.behavior
+            && let Model::Slider(slider) = &mut range.model
+            && let Some(focus) = slider.pending_focus.take_if(|focus| focus.key == key)
+            && matches!(outcome, SettlementOutcome::Applied { .. })
+            && control.value_state.generation == key.generation
+            && focus.original.is_live_in(tree)
+            && tree.focus_revision_for_seat(key.seat) == focus.focus_revision
+            && tree.focused_for_seat(key.seat) == Some(focus.original.node)
+            && let Some(next) = slider.canonical_thumb(&focus, &control.value_state.accepted)
+            && tree.can_interact_for_seat(focus.surface, key.seat, next, Interaction::Edit)
+        {
+            let _ = tree.set_focus_for_seat(focus.surface, key.seat, next);
         }
     }
 
@@ -2783,10 +2903,10 @@ impl BaseRuntime {
         let Some(target) = range.target(control, node) else {
             return false;
         };
-        let Some((_, value)) = range.adjust(control, target, split.reset) else {
+        let Some((next, value)) = range.adjust(control, target, split.reset) else {
             return false;
         };
-        self.edit_range(input, id, target, value, input.source())
+        self.edit_range(input, id, target, next, value, input.source())
             .is_some()
     }
 
@@ -2808,13 +2928,14 @@ impl BaseRuntime {
             return None;
         };
         let target = range.target(control, request.target)?;
-        let value = range.semantic(control, target.node, request)?;
+        let (next, value) = range.semantic(control, target.node, request)?;
         self.commit_range(
             tree,
             store,
             surface,
             id,
             target,
+            next,
             seat,
             ChangeSource::Programmatic,
             value,

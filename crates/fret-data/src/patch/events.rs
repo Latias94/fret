@@ -1,11 +1,11 @@
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Weak};
 
 use fret_core::{
-    ActionId, AuthoredEvent, ChangeReason, EditMode, EditPhase, EventKind, NodeId, TransactionId,
-    TreeId, UiAction, UiTree, UiValue,
-    input::{AuthoredActionStamp, AuthoredEventInput},
+    ActionId, AuthoredEvent, EditMode, EditPhase, EventKind, NodeId, TransactionId, TreeId,
+    UiAction, UiTree, UiValue,
+    input::{AuthoredActionStamp, AuthoredEventInput, EditReceiptDependency},
 };
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 use super::{
@@ -14,7 +14,9 @@ use super::{
 };
 use crate::blueprint::{Parsed, PropExpr, SpanCheck, invalid};
 use crate::expr::{CompiledExpr, PathAccess};
-use crate::frame::{AuthoredEdit, PublishedAction};
+use crate::frame::{
+    AuthoredEdit, ConfirmationRequest, EditSettlement, PublishedAction, SettlementOutcome,
+};
 use crate::sandbox::{Checked, SandboxLimit};
 use crate::store::{DataStore, MountToken, StagedEvalError, StagedWrites, next_id};
 use crate::{BlueprintEntry, BlueprintNode, PathId, PathOrigin, PathPrivacy, SourceSpan};
@@ -41,6 +43,24 @@ impl EventRoute {
         }
     }
 
+    /// Queues an authored route whose handler reads the settled result of an editor commit.
+    #[doc(hidden)]
+    pub fn dispatch_after_edit(
+        self,
+        tree: &mut UiTree,
+        owner: NodeId,
+        origin: NodeId,
+        kind: &EventKind,
+        input: AuthoredEventInput,
+        receipt: EditReceiptDependency,
+    ) -> bool {
+        match self {
+            Self::Authored(generation) => tree.queue_scoped_authored_event_after_edit(
+                owner, origin, kind, generation, input, receipt,
+            ),
+        }
+    }
+
     /// Queues an authored edit with the controller transaction and the original skin payload.
     pub fn dispatch_edit(
         self,
@@ -48,106 +68,15 @@ impl EventRoute {
         owner: NodeId,
         origin: NodeId,
         kind: &EventKind,
-        mut input: AuthoredEventInput,
+        input: AuthoredEventInput,
         edit: AuthoredEdit,
     ) -> bool {
-        if input.tx != edit.tx
-            || [owner, origin].into_iter().any(|node| {
-                tree.semantic_flags(node)
-                    .contains(fret_core::semantics::SemanticsFlags::SECRET)
-            })
-        {
+        if input.tx != edit.tx {
             return false;
         }
-        let Some(reason) = EDIT_REASONS
-            .iter()
-            .position(|reason| *reason == edit.reason)
-        else {
-            return false;
-        };
-        let phase = EDIT_PHASES
-            .iter()
-            .position(|phase| *phase == edit.phase)
-            .unwrap();
-        let (relative, value) = match edit.mode {
-            EditMode::Absolute(value) => (false, value),
-            EditMode::RelativeDelta(delta) if delta.is_finite() => (true, UiValue::F64(delta)),
-            EditMode::RelativeDelta(_) => return false,
-        };
-        // Keep the metadata in the queued event through Core's payload-only ingress.
-        // Authored handlers receive the original payload after the envelope is decoded.
-        input.payload = Some(UiValue::List(Arc::new([
-            UiValue::List(edit_envelope_tag().clone()),
-            UiValue::List(input.payload.into_iter().collect()),
-            UiValue::U64(phase as u64),
-            UiValue::Bool(relative),
-            value,
-            UiValue::U64(reason as u64),
-        ])));
-        self.dispatch(tree, owner, origin, kind, input)
+        let proposal = input.edit_proposal(edit.phase, edit.mode, edit.reason);
+        self.dispatch_proposal(tree, owner, origin, kind, input, proposal)
     }
-}
-
-fn edit_envelope_tag() -> &'static Arc<[UiValue]> {
-    static TAG: OnceLock<Arc<[UiValue]>> = OnceLock::new();
-    TAG.get_or_init(|| Arc::new([UiValue::Null]))
-}
-
-const EDIT_PHASES: [EditPhase; 4] = [
-    EditPhase::Begin,
-    EditPhase::Live,
-    EditPhase::Commit,
-    EditPhase::Cancel,
-];
-const EDIT_REASONS: [ChangeReason; 12] = [
-    ChangeReason::Escape,
-    ChangeReason::OutsidePress,
-    ChangeReason::TriggerToggle,
-    ChangeReason::Programmatic,
-    ChangeReason::Drag,
-    ChangeReason::Typing,
-    ChangeReason::ImeCommit,
-    ChangeReason::StepKey,
-    ChangeReason::Wheel,
-    ChangeReason::Blur,
-    ChangeReason::CaptureLost,
-    ChangeReason::External,
-];
-
-fn take_authored_edit(event: &mut AuthoredEvent) -> Option<AuthoredEdit> {
-    let [
-        UiValue::List(tag),
-        UiValue::List(payload),
-        UiValue::U64(phase),
-        UiValue::Bool(relative),
-        value,
-        UiValue::U64(reason),
-    ] = event.payload.as_ref()?.as_list()?
-    else {
-        return None;
-    };
-    if !Arc::ptr_eq(tag, edit_envelope_tag()) {
-        return None;
-    }
-    let payload = match payload.as_ref() {
-        [] => None,
-        [payload] => Some(payload.clone()),
-        _ => return None,
-    };
-    let mode = if *relative {
-        EditMode::RelativeDelta(value.as_f64().filter(|value| value.is_finite())?)
-    } else {
-        EditMode::Absolute(value.clone())
-    };
-    let phase = *EDIT_PHASES.get(usize::try_from(*phase).ok()?)?;
-    let reason = *EDIT_REASONS.get(usize::try_from(*reason).ok()?)?;
-    event.payload = payload;
-    Some(AuthoredEdit {
-        mode,
-        phase,
-        reason,
-        tx: event.tx,
-    })
 }
 
 #[cfg(test)]
@@ -157,7 +86,7 @@ mod tests {
         parse_blueprint,
         patch::{CustomTagSpec, MountOptions},
     };
-    use fret_core::{ChangeSource, SeatId};
+    use fret_core::{ChangeReason, ChangeSource, SeatId};
 
     #[test]
     fn authored_edits_keep_the_skin_record_and_share_the_intent_transaction() {
@@ -195,7 +124,12 @@ mod tests {
         ]));
         let tx = TransactionId::allocate();
         let surface = tree.surface_origin(mount.root());
-        for phase in EDIT_PHASES {
+        for phase in [
+            EditPhase::Begin,
+            EditPhase::Live,
+            EditPhase::Commit,
+            EditPhase::Cancel,
+        ] {
             let edit = AuthoredEdit {
                 mode: EditMode::RelativeDelta(3.5),
                 phase,
@@ -391,9 +325,16 @@ pub(super) fn target(node: &BlueprintNode) -> Parsed<BlueprintEntry> {
 pub(crate) struct RegisteredEvents {
     pub mount: MountToken,
     program: Arc<CompiledModule>,
-    handlers: Vec<(u64, Handler)>,
+    handlers: Vec<(u64, Arc<Handler>)>,
     retired_epoch: Option<u64>,
     submit_permits: Vec<Weak<SubmitPermit>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RouteInstall {
+    Update,
+    Restyle,
+    Reset,
 }
 
 impl RegisteredEvents {
@@ -403,6 +344,21 @@ impl RegisteredEvents {
 }
 
 impl Operation {
+    fn delivers(&self) -> bool {
+        match self {
+            Self::Set { .. } => true,
+            Self::Emit { action, .. } => action
+                .constant()
+                .is_none_or(|value| *value != UiValue::Null && value.as_str() != Some("")),
+            Self::If { test, yes, no, .. } => match test.constant().and_then(UiValue::as_bool) {
+                Some(true) => yes.iter().any(Self::delivers),
+                Some(false) => no.iter().any(Self::delivers),
+                None => yes.iter().chain(no).any(Self::delivers),
+            },
+            _ => false,
+        }
+    }
+
     fn span(&self) -> SourceSpan {
         match self {
             Self::Payload { span, .. }
@@ -434,13 +390,309 @@ impl Operation {
     }
 }
 
-type ActionInterceptor<'a> = dyn FnMut(&UiTree, &DataStore, &UiAction) -> bool + 'a;
+type ActionInterceptor<'a> = dyn FnMut(&UiTree, &DataStore, &PublishedAction) -> bool + 'a;
+type Confirm<'a> = dyn FnMut(&AuthoredEvent, ActionId, &str) -> bool + 'a;
+
+impl PublishedAction {
+    fn new(tree: &UiTree, action: UiAction, stamp: Option<AuthoredActionStamp>) -> Self {
+        let edit = stamp.as_ref().and_then(|stamp| stamp.edit.as_ref());
+        let source = match action {
+            UiAction::SetPath { source, .. }
+            | UiAction::Trigger { source, .. }
+            | UiAction::DragEnd { source, .. } => Some(source),
+            UiAction::DragDrop { source, .. } => source,
+            _ => None,
+        };
+        let target_node = match action {
+            UiAction::DragDrop { target, .. } | UiAction::ExternalFileDrop { target, .. } => {
+                Some(target)
+            }
+            _ => None,
+        };
+        let surface_node = match action {
+            UiAction::SetPath { surface, .. }
+            | UiAction::Trigger { surface, .. }
+            | UiAction::DragDrop { surface, .. }
+            | UiAction::DragEnd { surface, .. }
+            | UiAction::ExternalFileDrop { surface, .. }
+                if surface.tree == tree.id() =>
+            {
+                Some(surface.root)
+            }
+            _ => None,
+        };
+        let target = target_node.and_then(|id| tree.occupant_id(id));
+        let surface = stamp
+            .as_ref()
+            .and_then(|stamp| stamp.surface_occupant)
+            .or_else(|| surface_node.and_then(|id| tree.occupant_id(id)));
+        let occupant = stamp
+            .as_ref()
+            .and_then(|stamp| stamp.occupant)
+            .or_else(|| source.and_then(|id| tree.occupant_id(id)));
+        let missing_occupant = source.is_some() && occupant.is_none()
+            || target_node.is_some() && target.is_none()
+            || surface_node.is_some() && surface.is_none();
+        Self {
+            action,
+            edit: edit.map(AuthoredEdit::from),
+            writer: edit.and_then(|edit| edit.writer),
+            occupant,
+            stamp,
+            target,
+            surface,
+            missing_occupant,
+        }
+    }
+
+    fn tx(&self) -> Option<TransactionId> {
+        match self.action {
+            UiAction::SetPath { tx, .. } | UiAction::Trigger { tx, .. } => Some(tx),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_live(&self, tree: &UiTree) -> bool {
+        !self.missing_occupant
+            && self
+                .stamp
+                .as_ref()
+                .is_none_or(|stamp| stamp.occupants_are_current(tree))
+            && self.occupant.is_none_or(|occupant| {
+                occupant.is_live_in(tree)
+                    || self
+                        .stamp
+                        .as_ref()
+                        .is_some_and(|stamp| stamp.transition_epoch.is_some())
+            })
+            && self.target.is_none_or(|occupant| occupant.is_live_in(tree))
+            && self
+                .surface
+                .is_none_or(|occupant| occupant.is_live_in(tree))
+            && match self.action {
+                UiAction::DragEnd { destination, .. } if destination.surface.tree == tree.id() => {
+                    destination.is_valid_in(tree)
+                }
+                _ => true,
+            }
+    }
+
+    fn cancel(mut self) -> Self {
+        let action_mode = match &self.action {
+            UiAction::SetPath { mode, .. } => Some(mode),
+            _ => None,
+        };
+        let mode = match self.edit.as_ref().map(|edit| &edit.mode).or(action_mode) {
+            Some(EditMode::RelativeDelta(_)) => EditMode::RelativeDelta(0.0),
+            _ => EditMode::Absolute(UiValue::Null),
+        };
+        if let UiAction::SetPath {
+            phase,
+            mode: action_mode,
+            reason,
+            ..
+        } = &mut self.action
+        {
+            *phase = EditPhase::Cancel;
+            *action_mode = mode.clone();
+            *reason = fret_core::ChangeReason::CaptureLost;
+        }
+        if let Some(edit) = &mut self.edit {
+            edit.phase = EditPhase::Cancel;
+            edit.mode = mode;
+            edit.reason = fret_core::ChangeReason::CaptureLost;
+        }
+        self.stamp = None;
+        self
+    }
+
+    fn cancel_with(self, terminal: Option<&Self>) -> Self {
+        let mut cancel = self.cancel();
+        if let Some(terminal) = terminal {
+            cancel.action = terminal.action.clone();
+            if let Some(edit) = &terminal.edit {
+                cancel.edit = Some(edit.clone());
+            } else if let (Some(edit), UiAction::SetPath { mode, reason, .. }) =
+                (&mut cancel.edit, &cancel.action)
+            {
+                edit.mode = mode.clone();
+                edit.reason = *reason;
+            }
+        }
+        cancel
+    }
+
+    fn cancels(&self, begin: &Self) -> bool {
+        match (&self.action, &begin.action) {
+            (
+                UiAction::SetPath {
+                    source,
+                    path,
+                    channel,
+                    tx,
+                    phase: EditPhase::Cancel,
+                    ..
+                },
+                UiAction::SetPath {
+                    source: owner,
+                    path: address,
+                    channel: axis,
+                    tx: transaction,
+                    ..
+                },
+            ) => (source, path, channel, tx) == (owner, address, axis, transaction),
+            (
+                UiAction::Trigger {
+                    source, action, tx, ..
+                },
+                UiAction::Trigger {
+                    source: owner,
+                    action: route,
+                    tx: transaction,
+                    ..
+                },
+            ) => {
+                self.edit_phase() == Some(EditPhase::Cancel)
+                    && (source, action, tx) == (owner, route, transaction)
+            }
+            _ => false,
+        }
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct StagedActions {
     pub(crate) actions: Vec<PublishedAction>,
-    submits: Vec<(Arc<SubmitPermit>, TransactionId, SubmitStamp)>,
+    pub(crate) confirmations: Vec<ConfirmationRequest>,
+    pub(crate) settlements: Vec<EditSettlement>,
+    settlement_stamps: SmallVec<[(usize, AuthoredActionStamp); 4]>,
+    submits: Vec<(
+        Arc<SubmitPermit>,
+        TransactionId,
+        SubmitStamp,
+        AuthoredActionStamp,
+    )>,
     retired: SmallVec<[((TreeId, NodeId), u64); 2]>,
+}
+
+impl StagedActions {
+    fn push_settlement(&mut self, settlement: EditSettlement, stamp: Option<&AuthoredActionStamp>) {
+        if let Some(stamp) = stamp {
+            self.settlement_stamps
+                .push((self.settlements.len(), stamp.clone()));
+        }
+        self.settlements.push(settlement);
+    }
+
+    pub(crate) fn retire_settlements(&mut self, tree: &UiTree) {
+        for settlement in &mut self.settlements {
+            if !settlement.occupant.is_live_in(tree) {
+                settlement.outcome = SettlementOutcome::Retired;
+            }
+        }
+        for (index, stamp) in &self.settlement_stamps {
+            if !stamp.occupants_are_current(tree) {
+                self.settlements[*index].outcome = SettlementOutcome::Retired;
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct ResolveActions<'a> {
+    confirm: Option<&'a mut Confirm<'a>>,
+    intercept: Option<&'a mut ActionInterceptor<'a>>,
+    /// Leave trailing ordinary actions to the caller of `resolve_authored_events`.
+    keep_actions: bool,
+    local_only: bool,
+}
+
+type LocalProposal<'a> = (&'a UiAction, &'a AuthoredActionStamp);
+
+#[derive(Default)]
+struct LocalEditGroup<'a> {
+    proposals: SmallVec<[LocalProposal<'a>; 4]>,
+    cancelled_peer: bool,
+    keep_queued: bool,
+}
+
+fn local_edit_groups<'a>(
+    actions: &'a [UiAction],
+    stamps: &'a [AuthoredActionStamp],
+    keep_from: Option<usize>,
+) -> FxHashMap<TransactionId, LocalEditGroup<'a>> {
+    use EditPhase::{Cancel, Commit};
+    let proposals = || {
+        stamps
+            .iter()
+            .filter(|stamp| DataStore::is_mounted_local_proposal(stamp))
+            .filter_map(|stamp| Some((actions.get(stamp.offset)?, stamp)))
+    };
+    let mut commits = proposals().filter_map(|(action, _)| match *action {
+        UiAction::SetPath {
+            tx,
+            source,
+            phase: Commit,
+            ..
+        } => Some((tx, source)),
+        _ => None,
+    });
+    let Some((first_tx, first_source)) = commits.next() else {
+        return FxHashMap::default();
+    };
+    let cancels = || {
+        actions.iter().filter_map(|action| match *action {
+            UiAction::SetPath {
+                tx,
+                source,
+                phase: Cancel,
+                ..
+            } => Some((tx, source)),
+            _ => None,
+        })
+    };
+    if commits.next().is_none()
+        && !cancels().any(|(tx, source)| tx == first_tx && source != first_source)
+    {
+        return FxHashMap::default();
+    }
+    let mut groups = FxHashMap::<_, LocalEditGroup<'_>>::default();
+    for (action, stamp) in proposals() {
+        if let UiAction::SetPath { tx, .. } = action {
+            groups
+                .entry(*tx)
+                .or_default()
+                .proposals
+                .push((action, stamp));
+        }
+    }
+    // Core retains a Cancel when a queued session Commit loses its occupant. That
+    // Cancel can shed its stamp while its surviving peer still has a typed Commit.
+    for (tx, source) in cancels() {
+        if let Some(group) = groups.get_mut(&tx)
+            && group.proposals.iter().any(|(action, stamp)| {
+                stamp.node != source && matches!(action, UiAction::SetPath { phase: Commit, .. })
+            })
+        {
+            group.cancelled_peer = true;
+        }
+    }
+    groups.retain(|_, group| {
+        group.keep_queued = !group.cancelled_peer
+            && keep_from.is_some_and(|offset| {
+                group
+                    .proposals
+                    .last()
+                    .is_some_and(|(_, stamp)| stamp.offset >= offset)
+            });
+        let mut commits = group.proposals.iter().filter_map(|(action, stamp)| {
+            matches!(action, UiAction::SetPath { phase: Commit, .. }).then_some(stamp.node)
+        });
+        commits
+            .next()
+            .is_some_and(|first| group.cancelled_peer || commits.any(|node| node != first))
+    });
+    groups
 }
 
 impl DataStore {
@@ -451,26 +703,41 @@ impl DataStore {
         (mount, lifetime): (MountToken, &Arc<()>),
         program: &Arc<CompiledModule>,
         handlers: Option<Box<[Handler]>>,
-        reset: bool,
+        mode: RouteInstall,
     ) -> bool {
         let key = (tree.id(), node);
         let Some(handlers) = handlers else {
             return self.retire_node_events(tree, node);
         };
-        if !reset
+        if mode != RouteInstall::Reset
             && let Some(previous) = self.events.get_mut(&key)
-            && Arc::ptr_eq(&previous.program, program)
-            && previous
-                .handlers
-                .iter()
-                .map(|(_, handler)| handler)
-                .eq(handlers.iter())
         {
-            return false;
+            let existing = || {
+                previous
+                    .handlers
+                    .iter()
+                    .map(|(_, handler)| handler.as_ref())
+            };
+            if Arc::ptr_eq(&previous.program, program) && existing().eq(handlers.iter()) {
+                return false;
+            }
+            if mode == RouteInstall::Restyle
+                && existing()
+                    .map(|handler| (&handler.event, &handler.action_target))
+                    .eq(handlers
+                        .iter()
+                        .map(|handler| (&handler.event, &handler.action_target)))
+            {
+                previous.program = Arc::clone(program);
+                for ((_, old), updated) in previous.handlers.iter_mut().zip(handlers) {
+                    *old = Arc::new(updated);
+                }
+                return false;
+            }
         }
         let handlers: Vec<_> = handlers
             .into_iter()
-            .map(|handler| (next_id(), handler))
+            .map(|handler| (next_id(), Arc::new(handler)))
             .collect();
         let ids: SmallVec<[_; 1]> = handlers
             .iter()
@@ -534,44 +801,269 @@ impl DataStore {
         }
     }
 
-    /// Evaluates queued authored handlers in order. The caller decides required confirmations
-    /// before any local write or action from the whole handler chain is visible. UI-local edits
-    /// queued ahead of an event take effect before its handler evaluates.
+    /// Whether a mounted event has a deliverable operation after template forwarding.
+    pub fn has_deliverable_event(&self, tree: &UiTree, node: NodeId, event: &EventKind) -> bool {
+        tree.authored_handler(node, event)
+            .is_some_and(|generation| {
+                self.events.get(&(tree.id(), node)).is_some_and(|routes| {
+                    routes.handlers.iter().any(|(id, handler)| {
+                        *id == generation
+                            && handler.blocks.iter().flatten().any(Operation::delivers)
+                    })
+                })
+            })
+    }
+
+    /// Evaluates queued authored handlers in order using the caller's confirmation decision.
     pub fn resolve_authored_events(
         &mut self,
         tree: &mut UiTree,
-        confirm: impl FnMut(&AuthoredEvent, ActionId, &str) -> bool,
+        mut confirm: impl FnMut(&AuthoredEvent, ActionId, &str) -> bool,
     ) {
-        self.resolve_action_queue_with(tree, confirm, None, None);
+        tree.flush_drag_events();
+        self.retire_local_edit_occupants(tree);
+        self.release_delivered_projections(tree);
+        let events = tree.take_authored_events();
+        if events.is_empty() {
+            return;
+        }
+        tree.resolve_action_queue_with_provenance(|tree, actions, stamps| {
+            let staged = self.resolve_queued(
+                tree,
+                &events,
+                &actions,
+                &stamps,
+                ResolveActions {
+                    confirm: Some(&mut confirm),
+                    keep_actions: true,
+                    ..Default::default()
+                },
+            );
+            self.accept_event_effects(tree, &staged);
+            self.remember_local_receipts(tree, &staged.settlements);
+            let mut stamps = SmallVec::new();
+            let actions = staged
+                .actions
+                .into_iter()
+                .enumerate()
+                .map(|(offset, resolved)| {
+                    if let Some(mut stamp) = resolved.stamp {
+                        stamp.offset = offset;
+                        stamps.push(stamp);
+                    }
+                    resolved.action
+                })
+                .collect();
+            (actions, stamps)
+        });
     }
 
-    /// Drains actions while allowing controllers to claim their edits before local store routing.
-    /// Returning `true` consumes an action. A deferred authored handler sees any earlier local
-    /// writes that the controller leaves for the store.
+    /// Lets a legacy controller claim actions with their edit metadata before local routing.
+    /// Returning `true` consumes the action. Frame publishers should use `publish_frame`.
     pub fn drain_actions_intercepting(
         &mut self,
         tree: &mut UiTree,
-        confirm: impl FnMut(&AuthoredEvent, ActionId, &str) -> bool,
-        mut intercept: impl FnMut(&UiTree, &Self, &UiAction) -> bool,
-    ) -> Vec<UiAction> {
-        self.resolve_action_queue_with(tree, confirm, Some(&mut intercept), None)
-            .into_iter()
-            .map(|published| published.action)
-            .collect()
+        mut confirm: impl FnMut(&AuthoredEvent, ActionId, &str) -> bool,
+        mut intercept: impl FnMut(&UiTree, &Self, &PublishedAction) -> bool,
+    ) -> Vec<PublishedAction> {
+        tree.flush_drag_events();
+        self.retire_local_edit_occupants(tree);
+        self.release_delivered_projections(tree);
+        let (events, stamps) = tree.queued_authored_input();
+        let staged = self.resolve_queued(
+            tree,
+            events,
+            tree.pending_actions(),
+            stamps,
+            ResolveActions {
+                confirm: Some(&mut confirm),
+                intercept: Some(&mut intercept),
+                ..Default::default()
+            },
+        );
+        tree.take_authored_events();
+        tree.drain_actions().count();
+        let (actions, _, settlements) = self.finish_frame_actions(tree, staged);
+        self.remember_local_receipts(tree, &settlements);
+        actions
     }
 
-    pub(crate) fn stage_frame_actions(&mut self, tree: &mut UiTree) -> StagedActions {
-        let mut staged = StagedActions::default();
-        staged.actions =
-            self.resolve_action_queue_with(tree, |_, _, _| false, None, Some(&mut staged));
-        staged
+    pub(crate) fn stage_frame_actions(&mut self, tree: &UiTree, keep_host: bool) -> StagedActions {
+        let (events, stamps) = tree.queued_authored_input();
+        self.resolve_queued(
+            tree,
+            events,
+            tree.pending_actions(),
+            stamps,
+            ResolveActions {
+                local_only: keep_host,
+                ..Default::default()
+            },
+        )
     }
 
-    pub(crate) fn finish_frame_actions(&mut self, staged: StagedActions) -> Vec<PublishedAction> {
-        for (permit, tx, stamp) in staged.submits {
-            permit.accept(tx, stamp);
+    /// Queues an approved request for the next publication. Its original route, occupants and
+    /// confirmation requirements are checked again against that publication's inputs.
+    pub fn approve_confirmation(&mut self, tree: &UiTree, request: ConfirmationRequest) -> bool {
+        self.resolve_confirmation(tree, request, true)
+    }
+
+    /// Records a host confirmation decision for the next atomic publication.
+    pub fn resolve_confirmation(
+        &mut self,
+        tree: &UiTree,
+        request: ConfirmationRequest,
+        accepted: bool,
+    ) -> bool {
+        if !request.event.input_is_current(tree)
+            || self.confirmation_decisions.iter().any(|(pending, _)| {
+                pending.event.source_occupant() == request.event.source_occupant()
+                    && pending.event.tx == request.event.tx
+                    && pending.event.handler == request.event.handler
+            })
+        {
+            return false;
         }
-        for (key, epoch) in staged.retired {
+        self.confirmation_decisions.push((request, accepted));
+        true
+    }
+
+    pub(crate) fn finish_frame_actions(
+        &mut self,
+        tree: &mut UiTree,
+        mut staged: StagedActions,
+    ) -> (
+        Vec<PublishedAction>,
+        Vec<ConfirmationRequest>,
+        Vec<crate::frame::EditSettlement>,
+    ) {
+        use crate::frame::SettlementOutcome::Retired;
+        staged.retire_settlements(tree);
+        self.accept_event_effects(tree, &staged);
+        self.confirmation_decisions
+            .retain(|(request, _)| request.event.source_occupant().tree != tree.id());
+        let mut stale = FxHashSet::default();
+        for action in &staged.actions {
+            if action.edit_phase() != Some(EditPhase::Cancel)
+                && !action.is_live(tree)
+                && let Some(tx) = action.tx()
+            {
+                stale.insert(tx);
+            }
+        }
+        let input_stamps = tree.queued_authored_input().1;
+        let phase_b_cancels: SmallVec<[_; 4]> = tree
+            .pending_actions()
+            .iter()
+            .enumerate()
+            .filter_map(|(offset, action)| {
+                let UiAction::SetPath {
+                    tx,
+                    phase: EditPhase::Cancel,
+                    ..
+                } = action
+                else {
+                    return None;
+                };
+                self.published_begins
+                    .contains_key(&(tree.id(), *tx))
+                    .then(|| {
+                        let stamp = input_stamps
+                            .binary_search_by_key(&offset, |stamp| stamp.offset)
+                            .ok()
+                            .map(|index| input_stamps[index].clone());
+                        PublishedAction::new(tree, action.clone(), stamp)
+                    })
+            })
+            .collect();
+        let cancelled_in_phase_b = |tx| phase_b_cancels.iter().any(|item| item.tx() == Some(tx));
+        if !phase_b_cancels.is_empty() {
+            tree.retain_actions(|action| {
+                !matches!(action, UiAction::SetPath {
+                tx, phase: EditPhase::Cancel, ..
+            } if cancelled_in_phase_b(*tx))
+            });
+        }
+        let rejected = |tx| {
+            staged.settlements.iter().any(|receipt| {
+                receipt.tx == tx
+                    && !matches!(
+                        receipt.outcome,
+                        crate::frame::SettlementOutcome::Applied { .. }
+                    )
+            })
+        };
+        let mut actions = Vec::new();
+        let mut cancelled = FxHashSet::default();
+        self.published_begins.retain(|&(id, tx), begins| {
+            if id != tree.id() {
+                return true;
+            }
+            if stale.contains(&tx) || begins.iter().any(|action| !action.is_live(tree)) {
+                stale.insert(tx);
+            }
+            if stale.contains(&tx) || cancelled_in_phase_b(tx) || rejected(tx) {
+                cancelled.insert(tx);
+                actions.extend(begins.drain(..).map(|begin| {
+                    let terminal = staged
+                        .actions
+                        .iter()
+                        .chain(&phase_b_cancels)
+                        .find(|action| action.cancels(&begin));
+                    begin.cancel_with(terminal)
+                }));
+                return false;
+            }
+            true
+        });
+        let mut terminals = SmallVec::<[_; 4]>::new();
+        for action in staged.actions {
+            if !action.is_deliverable_in(tree)
+                || action.tx().is_some_and(|tx| {
+                    cancelled.contains(&tx)
+                        || action.edit_phase() != Some(EditPhase::Cancel)
+                            && (stale.contains(&tx) || rejected(tx))
+                })
+            {
+                continue;
+            }
+            if let Some(tx) = action.tx() {
+                match action.edit_phase() {
+                    Some(EditPhase::Begin) => self
+                        .published_begins
+                        .entry((tree.id(), tx))
+                        .or_default()
+                        .push(action.clone()),
+                    Some(EditPhase::Commit | EditPhase::Cancel) => terminals.push(tx),
+                    _ => {}
+                }
+            }
+            actions.push(action);
+        }
+        for tx in terminals {
+            self.published_begins.remove(&(tree.id(), tx));
+        }
+        let confirmations = staged
+            .confirmations
+            .into_iter()
+            .filter(|request| request.event.input_is_current(tree))
+            .collect();
+        let mut settlements = staged.settlements;
+        for settlement in &mut settlements {
+            if !settlement.occupant.is_live_in(tree) || stale.contains(&settlement.tx) {
+                settlement.outcome = Retired;
+            }
+        }
+        (actions, confirmations, settlements)
+    }
+
+    fn accept_event_effects(&mut self, tree: &UiTree, staged: &StagedActions) {
+        for (permit, tx, stamp, route) in &staged.submits {
+            if route.occupants_are_current(tree) {
+                permit.accept(*tx, *stamp);
+            }
+        }
+        for &(key, epoch) in &staged.retired {
             if self
                 .events
                 .get(&key)
@@ -580,146 +1072,434 @@ impl DataStore {
                 self.events.remove(&key);
             }
         }
-        staged.actions
     }
 
-    fn resolve_action_queue_with(
+    fn resolve_queued(
         &mut self,
-        tree: &mut UiTree,
-        mut confirm: impl FnMut(&AuthoredEvent, ActionId, &str) -> bool,
-        mut intercept: Option<&mut ActionInterceptor<'_>>,
-        mut staged: Option<&mut StagedActions>,
-    ) -> Vec<PublishedAction> {
-        let staging = staged.is_some();
-        if !staging {
-            tree.flush_drag_events();
-            self.release_delivered_projections(tree);
+        tree: &UiTree,
+        events: &[(usize, AuthoredEvent)],
+        actions: &[UiAction],
+        stamps: &[AuthoredActionStamp],
+        mut resolve: ResolveActions<'_>,
+    ) -> StagedActions {
+        let mut staged = StagedActions::default();
+        let keep_from = resolve
+            .keep_actions
+            .then(|| events.last().map_or(0, |(offset, _)| *offset));
+        let groups = local_edit_groups(actions, stamps, keep_from);
+        if resolve.local_only {
+            for stamp in stamps
+                .iter()
+                .filter(|stamp| Self::is_mounted_local_proposal(stamp))
+            {
+                if let Some(action) = actions.get(stamp.offset) {
+                    self.resolve_ordinary_action(
+                        tree,
+                        (action, Some(stamp)),
+                        false,
+                        &groups,
+                        &mut resolve,
+                        &mut staged,
+                    );
+                }
+            }
+            return staged;
         }
-        let events = tree.take_authored_events();
-        let drain = staging || intercept.is_some();
-        if events.is_empty() && !drain {
-            return Vec::new();
+        let approved = if resolve.confirm.is_none() && !resolve.keep_actions {
+            self.confirmation_decisions
+                .iter()
+                .filter(|(request, _)| request.event.source_occupant().tree == tree.id())
+                .cloned()
+                .collect::<SmallVec<[_; 2]>>()
+        } else {
+            SmallVec::new()
+        };
+        for (request, accepted) in approved {
+            if accepted {
+                self.resolve_event(
+                    tree,
+                    &request.event,
+                    &mut resolve,
+                    Some(&request),
+                    &mut staged,
+                );
+            } else if let Some(edit) = request.event.edit_proposal()
+                && edit.phase == EditPhase::Commit
+            {
+                staged.push_settlement(
+                    EditSettlement {
+                        tx: edit.tx,
+                        occupant: request.event.source_occupant(),
+                        outcome: SettlementOutcome::Rejected,
+                    },
+                    Some(&request.event.publication_stamp(0)),
+                );
+            }
         }
-        if !events.is_empty() {
-            self.reap_dropped_mounts();
+        let mut stamps = stamps.iter().peekable();
+        let mut ordinary = actions
+            .iter()
+            .enumerate()
+            .map(|(offset, action)| {
+                let stamp = stamps.next_if(|stamp| stamp.offset == offset);
+                (offset, action, stamp)
+            })
+            .peekable();
+        for (offset, event) in events {
+            while let Some((_, action, stamp)) = ordinary.next_if(|(index, _, _)| index < offset) {
+                self.resolve_ordinary_action(
+                    tree,
+                    (action, stamp),
+                    true,
+                    &groups,
+                    &mut resolve,
+                    &mut staged,
+                );
+            }
+            self.resolve_event(tree, event, &mut resolve, None, &mut staged);
         }
-        let mut forwarded = Vec::new();
-        tree.resolve_action_queue_with_provenance(|tree, actions, stamps| {
-            let mut deliver = |store: &mut Self, action, before_event| {
-                if let Some(intercept) = &mut intercept {
-                    if intercept(tree, store, &action) {
-                        return None;
-                    }
-                    store.route_action(tree.id(), action)
-                } else if staging || before_event
-                    && matches!(&action, UiAction::SetPath { path, .. } if store.origin(*path) == Some(PathOrigin::Local))
-                {
-                    store.route_action(tree.id(), action)
-                } else {
-                    Some(action)
-                }
-            };
-            let mut output = Vec::with_capacity(actions.len());
-            let mut edits = Vec::new();
-            let mut output_stamps = SmallVec::new();
-            let mut append = |action: UiAction, stamp: Option<AuthoredActionStamp>, edit: Option<&AuthoredEdit>| {
-                if !drain && let Some(mut stamp) = stamp {
-                    stamp.offset = output.len();
-                    output_stamps.push(stamp);
-                }
-                if drain && let Some(edit) = edit {
-                    edits.push((output.len(), edit.clone()));
-                }
-                output.push(action);
-            };
-            let mut stamps = stamps.into_iter().peekable();
-            let mut ordinary = actions.into_iter().enumerate().map(|(index, action)| {
-                let stamp = stamps.next_if(|stamp| stamp.offset == index);
-                (index, action, stamp)
-            }).peekable();
-            let mut retired = SmallVec::<[_; 2]>::new();
-            for (offset, mut event) in events {
-                while let Some((_, action, stamp)) = ordinary.next_if(|(index, _, _)| *index < offset) {
-                    if let Some(action) = deliver(self, action, true) {
-                        append(action, stamp, None);
-                    }
-                }
-                let key = (tree.id(), event.source);
-                let Some(mut routes) = self.events.remove(&key) else { continue; };
-                let live = event.source_occupant().is_live_in(tree);
-                let current = match event.transition_epoch {
-                    Some(epoch) if routes.retired_epoch == Some(epoch) => {
-                        retired.push((key, epoch));
-                        true
-                    }
-                    Some(epoch) => live && tree.transition_epoch(event.source) == Some(epoch),
-                    None => live,
-                };
-                if current && event.input_is_current(tree) && let Some((_, handler)) = routes.handlers.iter().find(|(id, _)| *id == event.handler) {
-                    let edit = take_authored_edit(&mut event);
-                    let batch_size = handler.blocks.len().max(1);
-                    for blocks in handler.blocks.chunks(batch_size) {
-                        let prepared = self.with_event_action_checkpoint(|store| {
-                            Prepared::evaluate(store, tree, &routes.program, (blocks, handler.action_target.as_ref()), (&event, edit.as_ref()), &mut confirm, routes.mount)
-                        });
-                        if let Ok(prepared) = prepared {
-                            self.publish_staged_writes(prepared.locals);
-                            for action in prepared.actions {
-                                let Some(action) = deliver(self, action, false) else { continue; };
-                                if live && event.transition_epoch.is_none()
-                                    && matches!(&action, UiAction::Trigger { .. }) {
-                                    let mut accept = |permit: Arc<SubmitPermit>| {
-                                        if let Some(stamp) = permit.stamp_event(tree, self, event.handler, event.source) {
-                                            if let Some(staged) = &mut staged {
-                                                staged.submits.push((permit, event.tx, stamp));
-                                            } else {
-                                                permit.accept(event.tx, stamp);
-                                            }
-                                        }
-                                    };
-                                    let mut accept_live = |permit: &Weak<SubmitPermit>| {
-                                        let Some(permit) = permit.upgrade() else {
-                                            return false;
-                                        };
-                                        accept(permit);
-                                        true
-                                    };
-                                    if staging {
-                                        routes.submit_permits.iter().for_each(|permit| { accept_live(permit); });
-                                    } else {
-                                        routes.submit_permits.retain(accept_live);
-                                    }
-                                }
-                                append(action, (!drain).then(|| event.action_stamp(0)).flatten(), edit.as_ref());
+        for (_, action, stamp) in ordinary {
+            self.resolve_ordinary_action(
+                tree,
+                (action, stamp),
+                false,
+                &groups,
+                &mut resolve,
+                &mut staged,
+            );
+        }
+        staged
+    }
+
+    fn resolve_ordinary_action(
+        &mut self,
+        tree: &UiTree,
+        (action, stamp): (&UiAction, Option<&AuthoredActionStamp>),
+        before_event: bool,
+        groups: &FxHashMap<TransactionId, LocalEditGroup<'_>>,
+        resolve: &mut ResolveActions<'_>,
+        staged: &mut StagedActions,
+    ) {
+        if let Some(stamp) = stamp.filter(|stamp| Self::is_mounted_local_proposal(stamp))
+            && let Some(group) = stamp.tx.and_then(|tx| groups.get(&tx))
+        {
+            if group.keep_queued {
+                staged.actions.push(PublishedAction::new(
+                    tree,
+                    action.clone(),
+                    Some(stamp.clone()),
+                ));
+            } else if group
+                .proposals
+                .last()
+                .is_some_and(|(_, last)| last.offset == stamp.offset)
+            {
+                // Authored handlers between members see the pre-edit selection.
+                self.resolve_local_edit_group(tree, group, resolve, staged);
+            }
+            return;
+        }
+        self.resolve_action(
+            tree,
+            action.clone(),
+            stamp.cloned(),
+            before_event,
+            resolve,
+            staged,
+        );
+    }
+
+    fn resolve_local_edit_group(
+        &mut self,
+        tree: &UiTree,
+        group: &LocalEditGroup<'_>,
+        resolve: &mut ResolveActions<'_>,
+        staged: &mut StagedActions,
+    ) {
+        use EditPhase::{Begin, Cancel, Commit, Live};
+        use SettlementOutcome::{Applied, Rejected, Retired, Superseded};
+        let actions: SmallVec<[_; 4]> = group
+            .proposals
+            .iter()
+            .map(|&(action, stamp)| PublishedAction::new(tree, action.clone(), Some(stamp.clone())))
+            .collect();
+        let mut intercepted = false;
+        if let Some(intercept) = &mut resolve.intercept {
+            for action in &actions {
+                intercepted |= intercept(tree, self, action);
+            }
+        }
+        let outcomes = if group.cancelled_peer || actions.iter().any(|action| !action.is_live(tree))
+        {
+            Err(Retired)
+        } else if intercepted {
+            Err(Rejected)
+        } else {
+            self.with_local_edit_checkpoint(|store| {
+                let mut outcomes = SmallVec::<[_; 2]>::new();
+                // Acquire both leases against the pre-edit values before either Commit.
+                for phase in [Begin, Live, Commit] {
+                    for action in actions
+                        .iter()
+                        .filter(|action| action.edit_phase() == Some(phase))
+                    {
+                        let (forwarded, outcome) = store.route_publication_action(
+                            tree,
+                            action,
+                            action.stamp.as_ref().and_then(|stamp| stamp.edit.as_ref()),
+                        );
+                        if forwarded.is_some() {
+                            return Err(Rejected);
+                        }
+                        match (phase, outcome) {
+                            (_, Some(failure @ (Rejected | Retired | Superseded))) => {
+                                return Err(failure);
                             }
+                            (Commit, Some(applied @ Applied { .. })) => outcomes.push(applied),
+                            (Commit, None) => return Err(Rejected),
+                            _ => {}
                         }
                     }
                 }
-                self.events.insert(key, routes);
+                Ok(outcomes)
+            })
+        };
+        let mut applied = outcomes.as_deref().unwrap_or_default().iter().copied();
+        for mut action in actions
+            .into_iter()
+            .filter(|action| matches!(action.edit_phase(), Some(Commit | Cancel)))
+        {
+            let (Some(tx), Some(occupant)) = (action.tx(), action.occupant) else {
+                continue;
+            };
+            let stamp = action.stamp.take();
+            let outcome = match &outcomes {
+                Ok(_) => applied.next().expect("successful local group Commit"),
+                Err(outcome) => {
+                    // A Begin can predate this queue. Release only this member's own lease.
+                    self.route_publication_action(
+                        tree,
+                        &action.cancel(),
+                        stamp.as_ref().and_then(|stamp| stamp.edit.as_ref()),
+                    );
+                    *outcome
+                }
+            };
+            staged.push_settlement(
+                EditSettlement {
+                    tx,
+                    occupant,
+                    outcome,
+                },
+                stamp.as_ref(),
+            );
+        }
+    }
+
+    fn resolve_action(
+        &mut self,
+        tree: &UiTree,
+        action: UiAction,
+        stamp: Option<AuthoredActionStamp>,
+        before_event: bool,
+        resolve: &mut ResolveActions<'_>,
+        staged: &mut StagedActions,
+    ) {
+        let mut action = PublishedAction::new(tree, action, stamp);
+        if let UiAction::SetPath { path, .. } = &action.action
+            && action.writer.is_none_or(|writer| {
+                matches!(writer, fret_core::WriterAuthority::ControlledRequest)
+            })
+        {
+            action.writer = Some(self.writer_authority(*path));
+        }
+        if resolve
+            .intercept
+            .as_mut()
+            .is_some_and(|intercept| intercept(tree, self, &action))
+        {
+            return;
+        }
+        if let UiAction::SetPath { path, phase, .. } = &action.action {
+            let valid_cancel = *phase == EditPhase::Cancel;
+            if !valid_cancel && !action.is_live(tree) {
+                return;
             }
-            for (_, action, stamp) in ordinary {
-                if let Some(action) = deliver(self, action, false) {
-                    append(action, stamp, None);
+            if !resolve.keep_actions
+                || before_event && self.origin(*path) == Some(PathOrigin::Local)
+            {
+                let routed = self.route_publication_action(
+                    tree,
+                    &action,
+                    action.stamp.as_ref().and_then(|stamp| stamp.edit.as_ref()),
+                );
+                if let Some(outcome) = routed.1
+                    && let (Some(tx), Some(occupant)) = (action.tx(), action.occupant)
+                {
+                    staged.push_settlement(
+                        EditSettlement {
+                            tx,
+                            occupant,
+                            outcome,
+                        },
+                        action.stamp.as_ref(),
+                    );
+                }
+                let Some(routed) = routed.0 else {
+                    return;
+                };
+                action.action = routed;
+            }
+        }
+        staged.actions.push(action);
+    }
+
+    pub(crate) fn is_mounted_local_proposal(stamp: &AuthoredActionStamp) -> bool {
+        stamp.edit.as_ref().is_some_and(|edit| {
+            matches!(
+                edit.writer,
+                Some(fret_core::WriterAuthority::MountedLocalPath(_))
+            )
+        })
+    }
+
+    fn resolve_event(
+        &mut self,
+        tree: &UiTree,
+        event: &AuthoredEvent,
+        resolve: &mut ResolveActions<'_>,
+        approved: Option<&ConfirmationRequest>,
+        staged: &mut StagedActions,
+    ) {
+        let key = (tree.id(), event.source);
+        let Some(routes) = self.events.get(&key) else {
+            return;
+        };
+        let live = event.source_occupant().is_live_in(tree);
+        let current = match event.transition_epoch {
+            Some(epoch) if routes.retired_epoch == Some(epoch) => {
+                staged.retired.push((key, epoch));
+                true
+            }
+            Some(epoch) => live && tree.transition_epoch(event.source) == Some(epoch),
+            None => live,
+        };
+        if !current || !event.input_is_current(tree) {
+            return;
+        }
+        if let Some(EditReceiptDependency { occupant, tx }) = event.edit_dependency() {
+            let outcome = staged
+                .settlements
+                .iter()
+                .rev()
+                .find(|receipt| (receipt.occupant, receipt.tx) == (occupant, tx))
+                .copied()
+                .or_else(|| self.edit_settlement_for(occupant, tx));
+            if !outcome
+                .is_some_and(|receipt| matches!(receipt.outcome, SettlementOutcome::Applied { .. }))
+            {
+                return;
+            }
+        }
+        let Some((_, handler)) = routes.handlers.iter().find(|(id, _)| *id == event.handler) else {
+            return;
+        };
+        let handler = Arc::clone(handler);
+        let program = Arc::clone(&routes.program);
+        let mount = routes.mount;
+        let edit = event.edit_proposal();
+        let prepared = self.with_event_action_checkpoint(|store| {
+            let prepared = Prepared::evaluate(
+                store,
+                tree,
+                &program,
+                (&handler.blocks, handler.action_target.as_ref()),
+                event,
+                mount,
+            )?;
+            if let Some(confirm) = &mut resolve.confirm {
+                for (action, prompt) in &prepared.confirmations {
+                    SourceSpan::default()
+                        .ensure(confirm(event, *action, prompt), "event action was declined")?;
                 }
             }
-            if let Some(staged) = &mut staged {
-                staged.retired = retired;
-            } else {
-                for (key, _) in retired {
-                    self.events.remove(&key);
-                }
-            }
-            if drain {
-                let mut edits = edits.into_iter().peekable();
-                forwarded = output.into_iter().enumerate().map(|(index, action)| PublishedAction {
-                    action,
-                    edit: edits.next_if(|(offset, _)| *offset == index).map(|(_, edit)| edit),
-                }).collect();
-                return (Vec::new(), SmallVec::new());
-            }
-            (output, output_stamps)
+            Ok(prepared)
         });
-        forwarded
+        let first_action = staged.actions.len();
+        let first_settlement = staged.settlements.len();
+        let mut readback = None;
+        if let Ok(prepared) = prepared {
+            if !prepared.confirmations.is_empty()
+                && resolve.confirm.is_none()
+                && approved.is_none_or(|request| request.actions != prepared.confirmations)
+            {
+                staged.confirmations.push(ConfirmationRequest {
+                    event: event.clone(),
+                    actions: prepared.confirmations,
+                });
+                return;
+            }
+            // Continuous request events can expose their typed intent, but only Commit settles
+            // the handler's UI-local state.
+            if edit.is_none_or(|edit| edit.phase == EditPhase::Commit) {
+                if let Some(path) = edit.and_then(|edit| edit.readback_path)
+                    && self.changes_request_readback(
+                        &prepared.locals,
+                        path,
+                        (mount, tree, event.seat, event.surface.root),
+                    )
+                {
+                    readback = Some(path);
+                }
+                self.publish_staged_writes(prepared.locals);
+            }
+            for action in prepared.actions {
+                if live
+                    && event.transition_epoch.is_none()
+                    && matches!(action, UiAction::Trigger { .. })
+                {
+                    let stamp = event.publication_stamp(0);
+                    for permit in self.events[&key]
+                        .submit_permits
+                        .iter()
+                        .filter_map(Weak::upgrade)
+                    {
+                        if let Some(submit) =
+                            permit.stamp_event(tree, self, event.handler, event.source)
+                        {
+                            staged
+                                .submits
+                                .push((permit, event.tx, submit, stamp.clone()));
+                        }
+                    }
+                }
+                self.resolve_action(
+                    tree,
+                    action,
+                    Some(event.publication_stamp(0)),
+                    false,
+                    resolve,
+                    staged,
+                );
+            }
+        }
+        if edit.is_some_and(|edit| edit.phase == EditPhase::Commit)
+            && first_settlement == staged.settlements.len()
+            && !resolve.keep_actions
+            && (readback.is_some() || first_action == staged.actions.len())
+        {
+            use crate::frame::SettlementOutcome::{Applied, Rejected};
+            staged.push_settlement(
+                EditSettlement {
+                    tx: event.tx,
+                    occupant: event.source_occupant(),
+                    outcome: readback
+                        .and_then(|path| self.revision(path))
+                        .map_or(Rejected, |revision| Applied { revision }),
+                },
+                Some(&event.publication_stamp(0)),
+            );
+        }
     }
 
     pub(super) fn register_submit(
@@ -750,6 +1530,7 @@ pub(super) fn is_exit_completion(event: &EventKind) -> bool {
 struct Prepared {
     locals: StagedWrites,
     actions: SmallVec<[UiAction; 4]>,
+    confirmations: SmallVec<[(ActionId, smol_str::SmolStr); 2]>,
 }
 
 impl Prepared {
@@ -758,8 +1539,7 @@ impl Prepared {
         tree: &UiTree,
         program: &CompiledModule,
         (blocks, action_target): (&[Vec<Operation>], Option<&UiValue>),
-        (event, edit): (&AuthoredEvent, Option<&AuthoredEdit>),
-        confirm: &mut impl FnMut(&AuthoredEvent, ActionId, &str) -> bool,
+        event: &AuthoredEvent,
         mount: MountToken,
     ) -> Checked<Self> {
         {
@@ -804,7 +1584,7 @@ impl Prepared {
             }
             let mut evaluate = |expr: &CompiledExpr, span| {
                 for path in expr.dependencies() {
-                    access(store, program, path, false, span)?;
+                    access(store, program, mount, path, false, span)?;
                 }
                 let value = store
                     .evaluate_staged(
@@ -895,40 +1675,29 @@ impl Prepared {
                     let span = *span;
                     let value = evaluate(value, span)?;
                     let path = target.base;
-                    let (base, origin) = access(store, program, path, true, span)?;
+                    let (base, origin) = access(store, program, mount, path, true, span)?;
+                    let host = matches!(
+                        store.writer_authority(path),
+                        fret_core::WriterAuthority::HostPath(_)
+                            | fret_core::WriterAuthority::ProjectedHostPath { .. }
+                    );
                     if let Some(host_intent) = host_intent {
                         span.ensure(
                             if *host_intent {
-                                origin == PathOrigin::Host
+                                host
                             } else {
-                                origin == PathOrigin::Local
+                                origin == PathOrigin::Local && !host
                             },
                             "set requires a UI-local route and write_intent requires a host route",
                         )?;
                     }
                     let rejected = |_| invalid(span, "event target rejects the value");
-                    if origin == PathOrigin::Host {
+                    if host {
                         store
                             .stage_event_write(&mut hosts, *target, value.clone())
                             .map_err(rejected)?;
                         host_writes.insert(base);
-                        actions.push(UiAction::SetPath {
-                            source: event.origin,
-                            path,
-                            mode: match edit.map(|edit| &edit.mode) {
-                                Some(EditMode::RelativeDelta(delta)) => {
-                                    EditMode::RelativeDelta(*delta)
-                                }
-                                _ => EditMode::Absolute(value),
-                            },
-                            phase: edit.map_or(EditPhase::Commit, |edit| edit.phase),
-                            source_kind: event.source_kind,
-                            reason: edit.map_or(ChangeReason::Programmatic, |edit| edit.reason),
-                            seat: event.seat,
-                            surface: event.surface,
-                            tx: event.tx,
-                            channel: target.channel,
-                        });
+                        actions.push(event.path_edit(target.base, value, target.channel));
                     } else {
                         store
                             .stage_event_write(&mut locals, *target, value)
@@ -977,7 +1746,7 @@ impl Prepared {
                                 .ok_or_else(|| {
                                     invalid(span, "action confirmation is unavailable")
                                 })?;
-                            confirmations.push((action, smol_str::SmolStr::new(prompt), span));
+                            confirmations.push((action, smol_str::SmolStr::new(prompt)));
                         }
                         actions.push(UiAction::Trigger {
                             source: event.origin,
@@ -1015,16 +1784,18 @@ impl Prepared {
                 actions.iter().all(|action| tree.accepts_action(action)),
                 "event output is unavailable",
             )?;
-        for (action, prompt, span) in confirmations {
-            span.ensure(confirm(event, action, &prompt), "event action was declined")?;
-        }
-        Ok(Self { locals, actions })
+        Ok(Self {
+            locals,
+            actions,
+            confirmations,
+        })
     }
 }
 
 fn access(
     store: &DataStore,
     program: &CompiledModule,
+    mount: MountToken,
     path: PathId,
     write: bool,
     span: SourceSpan,
@@ -1042,7 +1813,10 @@ fn access(
     if let Some(sandbox) = &program.sandbox
         && let Some(name) = store.resolve_path(base)
     {
-        sandbox.access(store, name, origin, write, span)?;
+        let namespace = store
+            .mount_namespace(mount)
+            .ok_or_else(|| invalid(span, "event mount is no longer live"))?;
+        sandbox.access_in(store, namespace, name, origin, write, span)?;
     }
     Ok((base, origin))
 }

@@ -5,9 +5,10 @@
 use std::{collections::HashMap, hash::Hash, ops::Range};
 
 use fret_core::{
-    NodeId, NodeKind, NodeStyle, OccupantEpoch, OccupantId, SeatId, TreeId, UiTree,
+    ChangeSource, NodeId, NodeKind, NodeStyle, OccupantEpoch, OccupantId, SeatId, TreeId, UiTree,
     behaviors::Interaction, semantics::SemanticsRole,
 };
+use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 /// A prefix-sum tree of positive finite band sizes. Updates recompute sums
@@ -299,6 +300,18 @@ impl<K> ReadingAnchor<K> {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct VirtualRange<K> {
+    pub fallback_anchor: Option<K>,
+    pub source: ChangeSource,
+}
+
+pub(crate) enum VirtualFocusOutcome<T> {
+    Pending,
+    Ready(T),
+    Rejected,
+}
+
 #[derive(Debug)]
 pub struct VirtualFocusRequest<K> {
     pub key: K,
@@ -308,16 +321,21 @@ pub struct VirtualFocusRequest<K> {
     owner: OccupantId,
     presenting: NodeId,
     surface_occupant: OccupantId,
-    ownership_generation: u64,
-    presentation_generation: u64,
+    focus_revision: u64,
+    invalidated: bool,
+    pub(crate) range: Option<VirtualRange<K>>,
 }
 
 impl<K> VirtualFocusRequest<K> {
+    pub(crate) fn owner(&self) -> NodeId {
+        self.owner.node
+    }
+
     pub fn is_current(&self, tree: &UiTree, owner: NodeId) -> bool {
-        self.owner.node == owner
+        !self.invalidated
+            && self.owner.node == owner
             && self.owner.is_live_in(tree)
-            && self.ownership_generation == self.sequence
-            && self.presentation_generation == self.sequence
+            && self.focus_revision == tree.focus_revision_for_seat(self.seat)
             && tree.focused_for_seat(self.seat) == Some(owner)
             && tree.focus_surface(self.seat) == Some(self.surface)
             && self.presenting == presenting_root(tree, owner)
@@ -354,6 +372,20 @@ impl<K> VirtualFocusRequest<K> {
         .then_some(item.node)
     }
 
+    pub(crate) fn resolve_candidate(
+        &self,
+        tree: &UiTree,
+        candidate: Option<OccupantId>,
+    ) -> VirtualFocusOutcome<NodeId> {
+        match candidate {
+            Some(item) => self
+                .resolve_occupant(tree, item)
+                .map_or(VirtualFocusOutcome::Rejected, VirtualFocusOutcome::Ready),
+            None if self.is_current(tree, self.owner.node) => VirtualFocusOutcome::Pending,
+            None => VirtualFocusOutcome::Rejected,
+        }
+    }
+
     pub fn resolve_slot(
         &self,
         tree: &UiTree,
@@ -374,6 +406,7 @@ impl<K> VirtualFocusRequest<K> {
 #[derive(Debug)]
 pub struct VirtualFocus<K> {
     pending: SmallVec<[VirtualFocusRequest<K>; 1]>,
+    cursors: FxHashMap<SeatId, K>,
     sequence: u64,
 }
 
@@ -381,6 +414,7 @@ impl<K> Default for VirtualFocus<K> {
     fn default() -> Self {
         Self {
             pending: SmallVec::new(),
+            cursors: FxHashMap::default(),
             sequence: 0,
         }
     }
@@ -416,8 +450,9 @@ impl<K> VirtualFocus<K> {
             owner: owner_occupant,
             presenting: presenting_root(tree, owner),
             surface_occupant,
-            ownership_generation: self.sequence.wrapping_add(1),
-            presentation_generation: self.sequence.wrapping_add(1),
+            focus_revision: tree.focus_revision_for_seat(seat),
+            invalidated: false,
+            range: None,
         };
         if !request.is_current(tree, owner) {
             return false;
@@ -447,27 +482,80 @@ impl<K> VirtualFocus<K> {
         self.pending.iter()
     }
 
-    /// Report each external seat focus transition, including transitions between reconciles.
+    pub(crate) fn set_range(&mut self, seat: SeatId, range: VirtualRange<K>) -> bool {
+        let Some(request) = self.pending.iter_mut().find(|request| request.seat == seat) else {
+            return false;
+        };
+        request.range = Some(range);
+        true
+    }
+
+    pub(crate) fn range_anchor(
+        &self,
+        tree: &UiTree,
+        seat: SeatId,
+        fallback: impl FnOnce() -> Option<K>,
+    ) -> Option<K>
+    where
+        K: Clone,
+    {
+        self.get(seat)
+            .filter(|request| request.is_current(tree, request.owner()))
+            .and_then(|request| request.range.as_ref())
+            .map_or_else(fallback, |range| range.fallback_anchor.clone())
+    }
+
+    pub(crate) fn take(&mut self, seat: SeatId) -> Option<VirtualFocusRequest<K>> {
+        let index = self
+            .pending
+            .iter()
+            .position(|request| request.seat == seat)?;
+        Some(self.pending.remove(index))
+    }
+
+    pub(crate) fn cursor(&self, seat: SeatId) -> Option<&K> {
+        self.cursors.get(&seat)
+    }
+
+    pub(crate) fn cursors(&self) -> impl Iterator<Item = (SeatId, &K)> {
+        self.cursors.iter().map(|(&seat, key)| (seat, key))
+    }
+
+    pub(crate) fn set_cursor(&mut self, seat: SeatId, key: K) {
+        self.cursors.insert(seat, key);
+    }
+
+    pub(crate) fn remove_cursor(&mut self, seat: SeatId) {
+        self.cursors.remove(&seat);
+    }
+
+    pub(crate) fn retain_cursors(&mut self, mut keep: impl FnMut(&mut K) -> bool) {
+        self.cursors.retain(|_, key| keep(key));
+    }
+
+    pub(crate) fn clear_cursors(&mut self) {
+        self.cursors.clear();
+    }
+
+    /// Invalidates a request when the host changes focus ownership outside the tree.
     pub fn note_focus_ownership_changed(&mut self, seat: SeatId) {
-        self.sequence = self.sequence.wrapping_add(1);
         for request in self
             .pending
             .iter_mut()
             .filter(|request| request.seat == seat)
         {
-            request.ownership_generation = self.sequence;
+            request.invalidated = true;
         }
     }
 
     /// Report each presentation transition of an origin surface.
     pub fn note_surface_presentation_changed(&mut self, surface: NodeId) {
-        self.sequence = self.sequence.wrapping_add(1);
         for request in self
             .pending
             .iter_mut()
             .filter(|request| request.surface == surface)
         {
-            request.presentation_generation = self.sequence;
+            request.invalidated = true;
         }
     }
 
@@ -651,10 +739,11 @@ impl VirtualAxis {
         if band >= self.band_count() {
             return None;
         }
-        let visible =
-            (viewport.max(0.0) - leading_inset.max(0.0) - trailing_inset.max(0.0)).max(0.0);
-        let start = self.prefix(band);
-        let end = self.prefix(band + 1) - visible;
+        let viewport = viewport.max(0.0);
+        let leading = leading_inset.max(0.0).min(viewport);
+        let trailing = trailing_inset.max(0.0).min((viewport - leading).max(0.0));
+        let start = self.prefix(band) - leading;
+        let end = self.prefix(band + 1) - (viewport - trailing);
         let limit = self.scroll_limit(viewport);
         let next = match align {
             ScrollAlign::Start => start,

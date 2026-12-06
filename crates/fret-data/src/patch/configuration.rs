@@ -6,7 +6,7 @@ use fret_core::behaviors::{
 };
 use fret_core::input::{DragEffect, DragKindId, DragPayload, DragPreview, DropTarget, DropZones};
 use fret_core::layout::Length;
-use fret_core::{ActionId, NodeId, NodeKind, OccupantEpoch, TextureResource, UiTree};
+use fret_core::{ActionId, NodeId, NodeKind, OccupantId, TextureResource, UiTree};
 use fret_render::Color;
 use smol_str::SmolStr;
 
@@ -291,7 +291,7 @@ pub(super) fn focus_property(name: &str) -> bool {
 
 #[derive(Debug, Default, PartialEq)]
 pub(super) struct FocusConfig {
-    occupant: Option<OccupantEpoch>,
+    occupant: Option<OccupantId>,
     scope: Option<(bool, bool)>,
     return_focus: Option<NodeId>,
     trap: NavTrap,
@@ -328,7 +328,7 @@ impl FocusConfig {
     ) -> bool {
         let scope = Self::scope(values);
         let old = previous.and_then(|config| config.scope);
-        let current = previous.filter(|config| config.occupant == tree.occupant_epoch(id));
+        let current = previous.filter(|config| config.occupant == tree.occupant_id(id));
         let reinstall = scope.is_some() && current.is_none();
         if scope != old || reinstall {
             tree.set_focus_scope(
@@ -342,7 +342,7 @@ impl FocusConfig {
                 }),
             );
         }
-        scope.is_some() != old.is_some()
+        scope.is_some() != old.is_some() || reinstall
     }
 
     pub(super) fn read(
@@ -413,7 +413,7 @@ impl FocusConfig {
             })
             .map(NavTarget::Node);
         Self {
-            occupant: tree.occupant_epoch(id),
+            occupant: tree.occupant_id(id),
             scope: Self::scope(values),
             return_focus: links.and_then(|links| links.resolve(tree, id, prop("return-focus"))),
             trap,

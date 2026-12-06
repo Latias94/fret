@@ -40,7 +40,7 @@ use super::super::key::input_modifiers;
 use super::super::window::{ImeSessionStamp, PointerCaptureFallback, live_window};
 use super::super::{HostApp, HostEnvironment, HostError, HostedSurface, LockOwner, NativeKey};
 use super::drag::{ActiveDrag, MOUSE_CANCEL};
-use super::{Driver, discard_unpublished_effects, drain_actions};
+use super::{Driver, drain_actions};
 #[cfg(test)]
 use crate::session::SurfaceCoordinates;
 use crate::{HostWindowId, SurfaceId};
@@ -1232,9 +1232,6 @@ fn settle_input_lock(
     if flushed.is_err() || response.suppressed {
         response.pointer_lock = response.pointer_lock.filter(|lock| !lock);
     }
-    if flushed.is_err() {
-        discard_unpublished_effects(ui);
-    }
     let applied = response.pointer_lock.is_none_or(|lock| {
         let fallback = if ui
             .tree
@@ -1260,8 +1257,16 @@ fn host_veto_leaves_modal_open_and_acceptance_settles_its_base_port() {
     struct App {
         accept: bool,
         checked: usize,
+        mount: fret_data::patch::MountedBlueprint,
     }
     impl HostApp for App {
+        fn frame_mounts(
+            &mut self,
+            _: SurfaceId,
+        ) -> impl Iterator<Item = &mut fret_data::patch::MountedBlueprint> {
+            std::iter::once(&mut self.mount)
+        }
+
         fn accept_dismiss_attempt(
             &mut self,
             _: SurfaceId,
@@ -1335,6 +1340,7 @@ fn host_veto_leaves_modal_open_and_acceptance_settles_its_base_port() {
     let mut app = App {
         accept: false,
         checked: 0,
+        mount,
     };
     for accept in [false, true] {
         app.accept = accept;
@@ -2626,7 +2632,6 @@ impl<A: HostApp> Driver<A> {
             && let Err(error) =
                 ui.prepare_input_layout(surface, &event, input, &mut host.text, &mut self.app)
         {
-            discard_unpublished_effects(ui);
             if caret_changed {
                 window.window.request_redraw();
             }

@@ -5,6 +5,7 @@ use fret_core::{
 };
 use fret_data::{
     BlueprintError, DataStore, FieldKind, PathId, PathOrigin, UiValue, ValueKey,
+    frame::PublishedAction,
     patch::{CustomTagSpec, MountedBlueprint},
     schema::{FieldDescriptor, PartSpec, TagDescriptor, TypeDescriptor},
     store::StoreId,
@@ -260,7 +261,30 @@ impl InspectorParts {
         }
     }
 
-    /// Claim inspector edits before local routing with [`DataStore::drain_actions_intercepting`].
+    /// Settles a published edit, including the terminal for a retired occupant.
+    pub fn handle_published_action(
+        &self,
+        controller: &mut InspectorController,
+        tree: &UiTree,
+        store: &DataStore,
+        mount: &MountedBlueprint,
+        published: &PublishedAction,
+        sink: &mut dyn TransactionSink,
+    ) -> InspectorAction {
+        if !published.is_deliverable_in(tree) || controller.cancel_published_edit(published) {
+            return InspectorAction::Handled;
+        }
+        if published.edit_phase() == Some(EditPhase::Cancel)
+            && published
+                .occupant
+                .is_some_and(|source| !source.is_live_in(tree))
+        {
+            return InspectorAction::Forward;
+        }
+        self.handle_action(controller, tree, store, mount, &published.action, sink)
+    }
+
+    /// Settles a legacy raw action while its originating row is still live.
     pub fn handle_action(
         &self,
         controller: &mut InspectorController,

@@ -377,6 +377,58 @@ fn secret_field_projections_do_not_depend_on_draft_length() {
 }
 
 #[test]
+fn secret_validation_pending_stays_private_and_explicit_results_still_publish() {
+    let source = FORM
+        .replace("template Main", "action save() = \"save\"\ntemplate Main")
+        .replace(
+            "key: \"form\"",
+            "key: \"form\"\n        on submit => emit save()",
+        );
+    let mut ui = Harness::new(&source, DataStore::new());
+    let [field, group, form, editor, error] =
+        ["field", "group", "form", "editor", "error"].map(|key| ui.node(key));
+    assert!(ui.tree.set_focus_in(ui.mount.root(), editor));
+    ui.replace_text(editor, "private draft");
+    let id = ui.base.control(field).unwrap();
+    let receipt = ui.base.begin_field_validation(&mut ui.tree, id).unwrap();
+    for node in [field, group, form, editor, error] {
+        assert_eq!(ui.tree.state_attr(node, "data-validating"), None);
+    }
+    assert!(
+        ui.base
+            .handle(
+                &mut ui.tree,
+                &mut ui.store,
+                ui.mount.root(),
+                ControlInput {
+                    target: form,
+                    source: ChangeSource::Programmatic,
+                    seat: SeatId::PRIMARY,
+                    event: ControlEvent::Activate,
+                },
+            )
+            .is_some()
+    );
+    assert!(matches!(
+        ui.store.drain_actions(&mut ui.tree).as_slice(),
+        [UiAction::Trigger { .. }]
+    ));
+    assert!(ui.base.resolve_field_validation(
+        &mut ui.tree,
+        receipt,
+        Err(WriteRejection {
+            code: "policy".into(),
+            message: "Host feedback".into()
+        }),
+    ));
+    assert_eq!(
+        ui.tree.state_attr(field, "data-error"),
+        Some("Host feedback")
+    );
+    assert_eq!(ui.tree.state_attr(form, "data-invalid"), Some("true"));
+}
+
+#[test]
 fn secret_field_grants_are_scoped_to_one_attribute_and_current_occupants() {
     let mut store = DataStore::new();
     let path = store.path("host.password");
@@ -405,7 +457,13 @@ fn secret_field_grants_are_scoped_to_one_attribute_and_current_occupants() {
     };
     assert!(ui.tree.set_focus_in(ui.mount.root(), editor));
     let pending = ui.base.begin_field_validation(&mut ui.tree, id).unwrap();
-    assert_eq!(ui.tree.state_attr(field, "data-validating"), Some("true"));
+    assert_eq!(
+        ui.base.field_validation_state(id),
+        Some(&fret_base::FieldValidationState::Pending(pending))
+    );
+    for node in [field, editor, ui.node("group"), form] {
+        assert_eq!(ui.tree.state_attr(node, "data-validating"), None);
+    }
     ui.replace_text(editor, "xyz");
     assert_eq!(ui.tree.state_attr(field, "data-validating"), None);
     assert!(
@@ -471,6 +529,106 @@ fn public_field_still_projects_filled_dirty_and_required_feedback() {
     );
     ui.dispatch(InputEvent::TextCommit("repaired".into()));
     assert_eq!(ui.tree.state_attr(field, "data-error-code"), None);
+}
+
+#[test]
+fn field_validation_tracks_the_logical_draft_while_waiting_for_a_receipt() {
+    let source = FORM
+        .replace(
+            "required: true",
+            "required: true\n                value <=> title using enter",
+        )
+        .replace("secret: true;", "");
+    let mut store = DataStore::new();
+    let title = store.path("title");
+    assert!(store.set(title, "Previous".into()));
+    let mut ui = Harness::new(&source, store);
+    let [field, editor, form] = ["field", "editor", "form"].map(|key| ui.node(key));
+    let id = ui.base.control(field).unwrap();
+    assert!(ui.tree.set_focus_in(ui.mount.root(), editor));
+    ui.replace_text(editor, "Draft");
+    let key = ui.base.begin_field_validation(&mut ui.tree, id).unwrap();
+    ui.key(KeyCode::Enter);
+    assert_eq!(
+        ui.control("field").draft_value().unwrap().as_str(),
+        Some("Draft")
+    );
+    ui.base.tick(&mut ui.tree, 1);
+    assert_eq!(
+        ui.control("field").displayed_value().as_str(),
+        Some("Previous")
+    );
+    assert_eq!(ui.tree.state_attr(editor, "data-validating"), Some("true"));
+    assert_eq!(ui.tree.state_attr(form, "data-validating"), Some("true"));
+    assert!(ui.base.resolve_field_validation(&mut ui.tree, key, Ok(())));
+}
+
+#[test]
+fn a_new_wrapped_editor_displaces_old_field_projections() {
+    let source = r#"
+@fret(1)
+state show: Bool = false
+template Main {
+    field {
+        key: "field"
+        required: true
+        error: "Host feedback"
+        error-code: "host"
+        box @part(input) {
+            if (show) { text_input { key: "first" } }
+        }
+        box @part(input) {
+            text_input { key: "second"; aria-label: "Secondary editor" }
+        }
+    }
+}
+"#;
+    let mut ui = Harness::new(source, DataStore::new());
+    let field = ui.node("field");
+    let second = ui.node("second");
+    let channel = ui.tree.intern_state_attr_channel("external");
+    ui.tree
+        .set_state_attr(second, channel, "data-error-code", Some("external"));
+    assert_eq!(ui.tree.state_attr(second, "data-invalid"), Some("true"));
+    assert_eq!(ui.tree.semantic_node(field).unwrap().controls, [second]);
+    let show = ui
+        .store
+        .find_path(&ui.mount.namespace().qualify("show"))
+        .unwrap();
+    assert!(ui.store.set(show, true.into()));
+    ui.base
+        .flush(&mut ui.tree, &mut ui.store, &mut ui.mount)
+        .unwrap();
+    let first = ui.node("first");
+    assert_eq!(ui.tree.semantic_node(field).unwrap().controls, [first]);
+    assert_eq!(ui.tree.state_attr(first, "data-error-code"), Some("host"));
+    assert_eq!(
+        ui.tree.state_attr(second, "data-error-code"),
+        Some("external")
+    );
+    assert_eq!(ui.tree.state_attr(second, "data-invalid"), None);
+    let semantics = ui.tree.semantic_node(second).unwrap();
+    assert_eq!(semantics.label.as_deref(), Some("Secondary editor"));
+    assert!(
+        !semantics
+            .flags
+            .contains(fret_core::semantics::SemanticsFlags::INVALID)
+    );
+    assert!(
+        semantics
+            .properties
+            .as_ref()
+            .and_then(|properties| properties.required)
+            .is_none()
+    );
+
+    assert!(ui.store.set(show, false.into()));
+    ui.base
+        .flush(&mut ui.tree, &mut ui.store, &mut ui.mount)
+        .unwrap();
+    assert!(ui.tree.kind(first).is_none());
+    assert_eq!(ui.tree.semantic_node(field).unwrap().controls, [second]);
+    assert_eq!(ui.tree.state_attr(second, "data-invalid"), Some("true"));
 }
 
 #[test]

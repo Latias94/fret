@@ -4,56 +4,56 @@ use fret_core::{
     input::{CueTrigger, PointerCapture},
 };
 use fret_data::{
-    BlueprintError, DataStore, PathId, UiValue, patch::MountedBlueprint, store::StoreId,
+    BlueprintError, DataStore, PathId, UiValue, WriterAuthority,
+    frame::{EditSettlement, SettlementOutcome},
+    patch::MountedBlueprint,
+    store::StoreId,
 };
 use slotmap::Key;
 use smallvec::SmallVec;
 
-use super::BaseRuntime;
+use super::{
+    BaseRuntime,
+    menus::{RadioEdit, RadioEditState, RadioGroupEdit},
+};
 use crate::{
     ControlId, ControlKind, ControlPortSpec, DraftPhase, EditKey, EditOrigin, EditProposal,
     LocalSlotId, MountedParts, PortDelta, PortKind, PortMode, ValuePort, WriteIssue, WriteOutcome,
-    WriteRejection,
-    controls::Behavior,
-    port::WriteRoute,
-    registry::INPUT,
-    write::{Draft, InFlightWrite},
+    WriteRejection, controls::Behavior, port::WriteRoute, registry::INPUT, write::Draft,
 };
 
 #[doc(hidden)]
 #[derive(Debug)]
 pub struct PortValueState {
     pub(crate) port: ValuePort,
-    pub(crate) accepted: UiValue,
+    value: ControlledValue<UiValue>,
     pub(crate) draft: Option<Draft>,
     pub(crate) issue: Option<WriteIssue>,
     pub(super) observed: UiValue,
     pub(super) observed_revision: Option<u64>,
-    pub(super) revision: u64,
-    pub(super) source: ChangeSource,
     pub(super) reason: ChangeReason,
     pub(super) generation: u32,
     pub(super) initialized: bool,
     pub(super) secret: bool,
-    local_edited: bool,
+    pub(super) local_edited: bool,
+    readbacks: SmallVec<[(UiValue, u64); 1]>,
 }
 
 impl PortValueState {
     pub(super) fn new(id: ControlId) -> Self {
         Self {
             port: ValuePort::Local(LocalSlotId(id)),
-            accepted: UiValue::Null,
+            value: ControlledValue::new(UiValue::Null, ChangeSource::Programmatic),
             draft: None,
             issue: None,
             observed: UiValue::Null,
             observed_revision: None,
-            revision: 0,
-            source: ChangeSource::Programmatic,
             reason: ChangeReason::Programmatic,
             generation: 0,
             initialized: false,
             secret: false,
             local_edited: false,
+            readbacks: SmallVec::new(),
         }
     }
 
@@ -62,14 +62,37 @@ impl PortValueState {
     }
 
     pub(super) fn controlled_value(&self) -> ControlledValue<&UiValue> {
-        let mut value = ControlledValue::new(&self.accepted, self.source);
-        value.revision = self.revision;
-        value.draft = self
-            .draft
-            .as_ref()
-            .and_then(Draft::preview)
-            .map(|draft| &draft.value);
+        let mut value = self.value.as_ref();
+        if self.draft.as_ref().and_then(Draft::preview).is_none() {
+            value.draft = None;
+        }
         value
+    }
+
+    pub(crate) fn logical_draft(&self) -> Option<&UiValue> {
+        self.value.draft.as_ref()
+    }
+
+    pub(crate) fn set_draft_absolute(&mut self, value: UiValue) {
+        if let Some(draft) = &mut self.draft {
+            draft.relative_delta = None;
+            draft.text = None;
+            self.value.stage_draft(value);
+        }
+    }
+
+    fn mark_submitted(&mut self, frame: u64) -> Option<EditKey> {
+        let draft = self.draft.as_mut()?;
+        if !self
+            .value
+            .begin_commit(TransactionId(draft.key.tx), self.value.draft.clone()?)
+        {
+            return None;
+        }
+        draft.phase = DraftPhase::Settling;
+        draft.submitted_frame = frame;
+        self.issue = None;
+        Some(draft.key)
     }
 
     fn writable(&self) -> bool {
@@ -110,12 +133,25 @@ impl PortValueState {
     }
 }
 
-/// Drives one control's retained value and its entries in the sparse write queue.
+impl std::ops::Deref for PortValueState {
+    type Target = ControlledValue<UiValue>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.value
+    }
+}
+
+impl std::ops::DerefMut for PortValueState {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.value
+    }
+}
+
+/// Drives one control's retained value and its settlement.
 struct PortTransaction<'a> {
     id: ControlId,
     root: NodeId,
     control: &'a mut PortValueState,
-    writes: &'a mut SmallVec<[InFlightWrite; 4]>,
 }
 
 enum Observation {
@@ -133,7 +169,6 @@ enum Observation {
 
 enum Submission {
     Accepted { value: UiValue, revision: u64 },
-    Rejected(WriteRejection),
     Pending,
 }
 
@@ -167,6 +202,7 @@ impl PortTransaction<'_> {
         let value = self.control.accepted.clone();
         let mut session = EditSession::Idle;
         session.begin(TransactionId(key.tx), value.clone(), ());
+        self.control.value.stage_draft(value);
         self.control.draft = Some(Draft {
             key,
             target,
@@ -177,13 +213,16 @@ impl PortTransaction<'_> {
             surface_occupant,
             source,
             reason,
-            mode: EditMode::Absolute(value.clone()),
-            value,
+            relative_delta: None,
             phase: DraftPhase::Editing,
             text: None,
             scrub: None,
             host_target: None,
             writer: None,
+            address_revision: None,
+            readback_path: self.control.port.read_path(),
+            submitted_frame: 0,
+            authored_begin: false,
             session,
         });
         Some(key)
@@ -209,6 +248,44 @@ impl PortTransaction<'_> {
         }
     }
 
+    fn emit_request_phase(
+        &mut self,
+        tree: &mut UiTree,
+        route: WriteRoute,
+        phase: EditPhase,
+        relative: bool,
+    ) -> bool {
+        let Some(draft) = &mut self.control.draft else {
+            return false;
+        };
+        let Some(value) = &self.control.value.draft else {
+            return false;
+        };
+        let mode = match (phase, relative) {
+            (EditPhase::Begin | EditPhase::Cancel, true) => EditMode::RelativeDelta(0.0),
+            (EditPhase::Begin, false) => {
+                EditMode::Absolute(draft.session.baseline().cloned().unwrap_or_default())
+            }
+            _ => draft.edit_mode(value),
+        };
+        let sent = dispatch_request_phase(tree, self.root, route, draft, value, phase, mode);
+        if phase == EditPhase::Begin && sent {
+            draft.authored_begin = true;
+        }
+        sent
+    }
+
+    fn pin_address(&mut self, store: &DataStore, writer: WriterAuthority) -> Option<()> {
+        let draft = self.control.draft.as_mut()?;
+        if draft.writer.is_none() {
+            draft.writer = Some(writer);
+            if let WriterAuthority::MountedLocalPath(path) = writer {
+                draft.address_revision = store.revision(path);
+            }
+        }
+        Some(())
+    }
+
     fn submit(
         &mut self,
         tree: &mut UiTree,
@@ -225,66 +302,33 @@ impl PortTransaction<'_> {
             return None;
         }
         let key = draft.key;
-        let value = draft.value.clone();
+        let value = self.control.logical_draft()?.clone();
         let submitted = match route {
             WriteRoute::Local => {
                 self.control.local_edited = true;
                 let revision = self.control.revision.wrapping_add(1);
                 return Some((key, Submission::Accepted { value, revision }));
             }
-            WriteRoute::LocalPath(path) => {
-                let result = store.commit_local_value(path, value.clone()).map_or_else(
-                    || {
-                        Submission::Rejected(WriteRejection {
-                            code: "local-write".into(),
-                            message: "The local path rejected this value".into(),
-                        })
-                    },
-                    |revision| Submission::Accepted { value, revision },
-                );
-                return Some((key, result));
-            }
-            WriteRoute::HostPath(path) => {
-                let relative = matches!(draft.mode, EditMode::RelativeDelta(_));
+            WriteRoute::LocalPath(path) | WriteRoute::HostPath(path) => {
+                let relative = draft.relative_delta.is_some();
                 self.emit_begin(tree, store, path, relative);
                 let draft = self.control.draft.as_ref()?;
                 queue_path_edit(
                     tree,
                     draft.host_target?,
                     draft,
-                    draft.mode.clone(),
+                    draft.edit_mode(&value),
                     EditPhase::Commit,
                 )
             }
             WriteRoute::Request(_) | WriteRoute::AuthoredRequest { .. } => {
-                let proposal = draft.proposal(tree, EditPhase::Commit, draft.mode.clone());
-                route.dispatch_proposal(
-                    tree,
-                    self.root,
-                    fret_core::input::AuthoredEventInput {
-                        payload: Some(value.clone()),
-                        source_kind: draft.source,
-                        seat: key.seat,
-                        surface: draft.surface,
-                        tx: TransactionId(key.tx),
-                        point: None,
-                        command_context: None,
-                    },
-                    proposal,
-                )
+                self.emit_request_phase(tree, route, EditPhase::Commit, false)
             }
         };
         if !submitted {
             return None;
         }
-        self.control.draft.as_mut()?.phase = DraftPhase::Settling;
-        self.control.issue = None;
-        self.writes.push(InFlightWrite {
-            key,
-            expected: value,
-            submitted_frame: frame,
-            acknowledged_revision: None,
-        });
+        self.control.mark_submitted(frame)?;
         tree.request_anim_frame(self.root);
         Some((key, Submission::Pending))
     }
@@ -306,16 +350,10 @@ impl PortTransaction<'_> {
         let already_accepted = control.accepted == value;
         let mut echo = false;
         let mut superseded = false;
-        self.writes.retain(|write| {
-            let Some(acknowledged) = write
-                .acknowledged_revision
-                .filter(|_| write.key.control == self.id)
-            else {
-                return true;
-            };
+        control.readbacks.retain(|(expected, acknowledged)| {
             let matches =
-                write.expected == value && revision.is_none_or(|actual| actual == acknowledged);
-            let passed = revision.is_some_and(|actual| actual >= acknowledged);
+                *expected == value && revision.is_none_or(|actual| actual == *acknowledged);
+            let passed = revision.is_some_and(|actual| actual >= *acknowledged);
             echo |= matches;
             superseded |= passed;
             !matches && !passed
@@ -335,9 +373,8 @@ impl PortTransaction<'_> {
             return Observation::External { value, revision };
         }
         if let Some(key) = control.edit_key() {
-            let matching_proposal = self.writes.iter().any(|write| {
-                write.key == key && write.acknowledged_revision.is_none() && write.expected == value
-            });
+            let matching_proposal = control.value.awaits_receipt(TransactionId(key.tx))
+                && control.value.draft.as_ref() == Some(&value);
             if matching_proposal {
                 // A request port can be acknowledged by its matching readback. A host binding
                 // uses a typed receipt so a store write alone cannot complete the transaction.
@@ -364,10 +401,7 @@ impl PortTransaction<'_> {
             draft.key == key
                 && draft.phase != DraftPhase::Editing
                 && draft.matches_nodes(tree, self.root)
-        }) && self
-            .writes
-            .iter()
-            .any(|write| write.key == key && write.acknowledged_revision.is_none())
+        }) && self.control.value.awaits_receipt(TransactionId(key.tx))
     }
 
     fn accept(
@@ -383,39 +417,32 @@ impl PortTransaction<'_> {
             .draft
             .take_if(|draft| draft.key == key && draft.matches_nodes(tree, self.root))?;
         draft.session.commit(TransactionId(key.tx));
-        self.writes.retain(|write| write.key != key);
         self.control.issue = None;
         let current = !self.control.newer_than(revision);
+        if !self.control.value.finish_commit(TransactionId(key.tx)) {
+            self.control.value.cancel_draft();
+        }
         if readback && current {
             if self.control.observed_revision.is_none() {
-                self.writes.retain(|write| {
-                    write.key.control != self.id || write.acknowledged_revision.is_none()
-                });
+                self.control.readbacks.clear();
             }
-            let earlier_readback = self
-                .writes
-                .iter()
-                .any(|write| write.key.control == self.id && write.acknowledged_revision.is_some());
             if self.control.observed != *value
-                || earlier_readback && self.control.observed_revision != Some(revision)
+                || !self.control.readbacks.is_empty()
+                    && self.control.observed_revision != Some(revision)
             {
-                self.writes.push(InFlightWrite {
-                    key,
-                    expected: value.clone(),
-                    submitted_frame: 0,
-                    acknowledged_revision: Some(revision),
-                });
+                self.control.readbacks.push((value.clone(), revision));
             }
         }
         Some((draft.source, draft.reason, current))
     }
 
     fn reject(&mut self, key: EditKey, issue: WriteIssue) {
-        self.writes.retain(|write| write.key != key);
-        if let Some(draft) = self.control.draft.as_mut()
+        self.control.value.settle_rejected(TransactionId(key.tx));
+        let accepted = self.control.accepted.clone();
+        if let Some(draft) = self.control.draft.as_mut().filter(|draft| draft.key == key)
             && draft.phase != DraftPhase::Editing
         {
-            draft.reopen(self.control.accepted.clone());
+            draft.reopen(accepted);
         }
         self.control.issue = Some(issue);
     }
@@ -423,11 +450,11 @@ impl PortTransaction<'_> {
     fn cancel(&mut self, invalidate: bool) -> Option<Draft> {
         if invalidate {
             self.control.generation = self.control.generation.wrapping_add(1);
-            self.writes.retain(|write| write.key.control != self.id);
+            self.control.readbacks.clear();
         }
+        self.control.value.cancel_draft();
         let draft = self.control.draft.take()?;
         self.control.issue = None;
-        self.writes.retain(|write| write.key != draft.key);
         Some(draft)
     }
 
@@ -437,6 +464,8 @@ impl PortTransaction<'_> {
         invalidate: bool,
         reason: ChangeReason,
     ) -> Option<Draft> {
+        let route = self.control.port.request_route();
+        let value = self.control.value.draft.clone();
         let mut draft = self.cancel(invalidate)?;
         draft.reason = reason;
         self.control.reason = reason;
@@ -468,31 +497,73 @@ impl PortTransaction<'_> {
             && !queued_cancel
             && (draft.phase == DraftPhase::Editing || retracted_commit)
         {
-            let mode = match draft.mode {
-                EditMode::RelativeDelta(_) => EditMode::RelativeDelta(0.0),
-                _ => EditMode::Absolute(UiValue::Null),
+            let mode = if draft.relative_delta.is_some() {
+                EditMode::RelativeDelta(0.0)
+            } else {
+                EditMode::Absolute(UiValue::Null)
             };
             queue_path_edit(tree, target, &draft, mode, EditPhase::Cancel);
+        }
+        if draft.authored_begin
+            && let (Some(route), Some(value)) = (route, value)
+        {
+            let mode = if draft.relative_delta.is_some() {
+                EditMode::RelativeDelta(0.0)
+            } else {
+                EditMode::Absolute(value.clone())
+            };
+            dispatch_request_phase(
+                tree,
+                self.root,
+                route,
+                &draft,
+                &value,
+                EditPhase::Cancel,
+                mode,
+            );
         }
         Some(draft)
     }
 
     fn preview(&mut self, tree: &mut UiTree, proposal: EditProposal) -> Option<EditKey> {
+        let route = self.control.port.request_route();
         let draft = self.control.draft.as_mut()?;
         if draft.phase != DraftPhase::Editing || !draft.matches_nodes(tree, self.root) {
             return None;
         }
-        draft.value = proposal.value;
-        draft.mode = proposal.mode;
+        draft.relative_delta = match proposal.mode {
+            EditMode::RelativeDelta(delta) => Some(delta),
+            EditMode::Absolute(_) => None,
+        };
         draft.reason = proposal.reason;
         draft.text = None;
         if proposal.phase == EditPhase::Live {
             draft.session.update_live(TransactionId(draft.key.tx), ());
             if let Some(target) = draft.host_target {
-                queue_path_edit(tree, target, draft, draft.mode.clone(), EditPhase::Live);
+                queue_path_edit(
+                    tree,
+                    target,
+                    draft,
+                    draft.edit_mode(&proposal.value),
+                    EditPhase::Live,
+                );
+            } else if draft.authored_begin
+                && let Some(route) = route
+            {
+                dispatch_request_phase(
+                    tree,
+                    self.root,
+                    route,
+                    draft,
+                    &proposal.value,
+                    EditPhase::Live,
+                    draft.edit_mode(&proposal.value),
+                );
             }
         }
-        Some(draft.key)
+        let key = draft.key;
+        self.control.value.stage_draft(proposal.value);
+        Some(key)
     }
 }
 
@@ -504,7 +575,6 @@ pub struct ControlledPort {
     spec: ControlPortSpec,
     fallback: UiValue,
     state: PortValueState,
-    writes: SmallVec<[InFlightWrite; 4]>,
     capture: Option<(EditKey, PointerCapture, TransactionId)>,
     parts_generation: u32,
     frame: u64,
@@ -520,7 +590,6 @@ impl ControlledPort {
             spec,
             fallback,
             state: PortValueState::new(id),
-            writes: SmallVec::new(),
             capture: None,
             parts_generation: 0,
             frame: 0,
@@ -533,7 +602,6 @@ impl ControlledPort {
             id: self.id,
             root: self.root,
             control: &mut self.state,
-            writes: &mut self.writes,
         }
     }
 
@@ -558,10 +626,9 @@ impl ControlledPort {
             accepted: &self.state.accepted,
             displayed: self
                 .state
+                .controlled_value()
                 .draft
-                .as_ref()
-                .and_then(Draft::preview)
-                .map_or(&self.state.accepted, |draft| &draft.value),
+                .unwrap_or(&self.state.accepted),
             writable: self.state.initialized && self.state.writable(),
         }
     }
@@ -611,7 +678,7 @@ impl ControlledPort {
             return false;
         }
         self.owner = Some(owner);
-        let port = ValuePort::resolve_live(tree, mount, self.root, self.id, self.spec);
+        let port = ValuePort::resolve_live(tree, store, mount, self.root, self.id, self.spec);
         let secret = port.is_secret(store);
         let changed = self.parts_generation != parts.binding_generation()
             || !self.state.initialized
@@ -649,6 +716,31 @@ impl ControlledPort {
                 self.accept(tree, key, value, revision, false);
             }
         }
+        if let Some(draft) = self.state.draft.as_ref()
+            && let Some(receipt) =
+                store.edit_settlement_for(draft.control_occupant, TransactionId(draft.key.tx))
+        {
+            let key = draft.key;
+            match receipt.outcome {
+                SettlementOutcome::Applied { revision } => {
+                    let value = self
+                        .state
+                        .port
+                        .read_path()
+                        .and_then(|path| store.public_value(path))
+                        .cloned()
+                        .or_else(|| self.state.logical_draft().cloned())
+                        .unwrap_or_default();
+                    self.accept(tree, key, value, revision, false);
+                }
+                SettlementOutcome::Rejected | SettlementOutcome::Superseded => {
+                    self.transaction().reject(key, publication_rejection());
+                }
+                SettlementOutcome::Retired => {
+                    self.cancel(tree, ChangeReason::CaptureLost, true);
+                }
+            }
+        }
         true
     }
 
@@ -681,13 +773,13 @@ impl ControlledPort {
         {
             return None;
         }
-        let authority = self.state.port.writer_authority(store, None);
+        let authority = self.state.port.writer_authority(store);
         let route = self.state.port.route_for(authority)?;
         let mut transaction = self.transaction();
         let key = transaction.begin(tree, origin, proposal.reason)?;
-        transaction.control.draft.as_mut()?.writer = Some(authority);
+        transaction.pin_address(store, authority)?;
         let relative = matches!(proposal.mode, EditMode::RelativeDelta(_));
-        if let WriteRoute::HostPath(path) = route {
+        if let WriteRoute::HostPath(path) | WriteRoute::LocalPath(path) = route {
             transaction.emit_begin(tree, store, path, relative);
         }
         transaction.preview(tree, proposal)?;
@@ -770,9 +862,6 @@ impl ControlledPort {
                     matches!(route, WriteRoute::LocalPath(_)),
                 );
             }
-            Submission::Rejected(rejection) => self
-                .transaction()
-                .reject(key, WriteIssue::Rejected(rejection)),
             Submission::Pending => {}
         }
         Some(key)
@@ -828,7 +917,7 @@ impl ControlledPort {
         let Some(draft) = self.state.draft.as_mut() else {
             return false;
         };
-        self.writes.iter().any(|write| write.advance(draft, frame))
+        draft.advance(frame)
     }
 
     pub fn capture_lost(
@@ -1000,13 +1089,101 @@ fn authored_read(
 }
 
 impl BaseRuntime {
+    pub(super) fn mark_submitted(&mut self, tree: &mut UiTree, id: ControlId) -> Option<EditKey> {
+        let control = self.controls.get_mut(id)?;
+        let key = control.value_state.mark_submitted(self.frame)?;
+        tree.request_anim_frame(control.root);
+        Some(key)
+    }
+
+    pub(super) fn settle_published_edits(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        mount: &MountedBlueprint,
+        settlements: &[EditSettlement],
+    ) {
+        let cached: SmallVec<[_; 4]> = self
+            .active_edits
+            .iter()
+            .filter_map(|&id| {
+                let control = &self.controls[id];
+                let draft = control.draft.as_ref()?;
+                let tx = TransactionId(draft.key.tx);
+                if control.mount_instance != Some(mount.root_instance())
+                    || !control.waiting_for_receipt()
+                    || !control.value_state.awaits_receipt(tx)
+                {
+                    return None;
+                }
+                store.take_edit_settlement_for(draft.control_occupant, tx)
+            })
+            .collect();
+        for EditSettlement {
+            tx,
+            occupant,
+            outcome,
+        } in settlements.iter().copied().chain(cached)
+        {
+            if self.settle_collection_open_request(tree, occupant, tx, outcome) {
+                continue;
+            }
+            let Some(id) = self.mount_control(mount.root_instance(), occupant.node) else {
+                if mount.is_live_node(occupant.node) {
+                    self.settle_native_text_commit(tree, occupant, tx, outcome);
+                }
+                continue;
+            };
+            let control = &self.controls[id];
+            let Some(draft) = control.draft.as_ref().filter(|draft| {
+                draft.key.tx == tx.0
+                    && draft.control_occupant == occupant
+                    && control.waiting_for_receipt()
+                    && control.value_state.awaits_receipt(tx)
+            }) else {
+                continue;
+            };
+            let key = draft.key;
+            if !draft.matches_nodes(tree, occupant.node) {
+                self.settle_range_focus(tree, key, SettlementOutcome::Retired);
+                self.cancel_edit(tree, id, true, ChangeReason::CaptureLost);
+                continue;
+            }
+            if self.settle_menu_radio_publication(tree, store, key, outcome) {
+                continue;
+            }
+            match outcome {
+                SettlementOutcome::Applied { revision } => {
+                    let value = self.controls[id]
+                        .port
+                        .read_path()
+                        .and_then(|path| store.public_value(path))
+                        .cloned()
+                        .or_else(|| self.controls[id].draft_value().cloned())
+                        .unwrap_or_default();
+                    self.accept(tree, store, key, value, revision, false);
+                }
+                SettlementOutcome::Rejected | SettlementOutcome::Superseded => {
+                    self.reject(tree, key, publication_rejection());
+                    self.mark_field_submit_receipt(key, outcome);
+                    self.settle_range_focus(tree, key, outcome);
+                    self.settle_tab_activation(tree, store, key, outcome);
+                }
+                SettlementOutcome::Retired => {
+                    self.settle_range_focus(tree, key, outcome);
+                    self.cancel_edit(tree, id, true, ChangeReason::CaptureLost);
+                }
+            }
+            self.project(tree, id);
+        }
+    }
+
     fn controlled_port(&mut self, id: ControlId) -> Option<PortTransaction<'_>> {
         let control = self.controls.get_mut(id)?;
         Some(PortTransaction {
             id,
             root: control.root,
             control: &mut control.value_state,
-            writes: &mut self.in_flight_writes,
         })
     }
 
@@ -1032,7 +1209,7 @@ impl BaseRuntime {
         let next = if unbound_field {
             ValuePort::Local(LocalSlotId(id))
         } else {
-            ValuePort::resolve_live(tree, mount, root, id, spec)
+            ValuePort::resolve_live(tree, store, mount, root, id, spec)
         };
         let initial = !control.initialized;
         let port_changed = control.port != next;
@@ -1106,8 +1283,20 @@ impl BaseRuntime {
                 value,
                 revision,
             } => {
-                self.accept(tree, store, key, value, revision, false);
-                self.settle_tab_activation(tree, store, key);
+                if self.has_pending_menu_radio_edit(key) {
+                    self.settle_menu_radio_receipt(
+                        tree,
+                        store,
+                        key,
+                        WriteOutcome::Accepted {
+                            canonical: value,
+                            revision,
+                        },
+                        false,
+                    );
+                } else {
+                    self.accept(tree, store, key, value, revision, false);
+                }
             }
         }
     }
@@ -1125,7 +1314,7 @@ impl BaseRuntime {
         Some(key)
     }
 
-    fn retire_stale_edit(&mut self, tree: &mut UiTree, id: ControlId) {
+    pub(super) fn retire_stale_edit(&mut self, tree: &mut UiTree, id: ControlId) {
         if self.controls.get(id).is_some_and(|control| {
             control
                 .draft
@@ -1162,11 +1351,283 @@ impl BaseRuntime {
         id: ControlId,
         relative: bool,
     ) {
-        if let Some(WriteRoute::HostPath(path)) = self.pin_writer(tree, store, id)
+        if let Some(route) = self.pin_writer(tree, store, id)
             && let Some(mut port) = self.controlled_port(id)
         {
-            port.emit_begin(tree, store, path, relative);
+            match route {
+                WriteRoute::HostPath(path) | WriteRoute::LocalPath(path) => {
+                    port.emit_begin(tree, store, path, relative)
+                }
+                WriteRoute::Request(_) | WriteRoute::AuthoredRequest { .. } => {
+                    if port
+                        .control
+                        .draft
+                        .as_ref()
+                        .is_some_and(|draft| !draft.authored_begin)
+                    {
+                        port.emit_request_phase(tree, route, EditPhase::Begin, relative);
+                    }
+                }
+                WriteRoute::Local => {}
+            }
         }
+    }
+
+    pub(super) fn submit_menu_radio_group(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        winner: EditKey,
+        loser: EditKey,
+    ) -> Option<EditKey> {
+        let [loser_route, winner_route] = [
+            self.pin_writer(tree, store, loser.control)?,
+            self.pin_writer(tree, store, winner.control)?,
+        ];
+        let path = |route| match route {
+            WriteRoute::LocalPath(path) | WriteRoute::HostPath(path) => Some(path),
+            _ => None,
+        };
+        if path(loser_route).is_some_and(|path_id| path(winner_route) == Some(path_id)) {
+            return None;
+        }
+        let loser_draft = self.controls[loser.control].draft.as_mut()?;
+        let baseline = loser_draft.session.baseline()?.clone();
+        let loser = EditKey {
+            tx: winner.tx,
+            ..loser
+        };
+        loser_draft.key = loser;
+        loser_draft.session = EditSession::Idle;
+        loser_draft
+            .session
+            .begin(TransactionId(loser.tx), baseline, ());
+
+        let routes = [loser_route, winner_route];
+        let host = routes
+            .iter()
+            .any(|route| !matches!(route, WriteRoute::Local | WriteRoute::LocalPath(_)));
+        let mut group = RadioGroupEdit {
+            members: [loser, winner].map(|key| RadioEdit {
+                key,
+                state: RadioEditState::Pending,
+            }),
+        };
+        for (member, route) in group.members.iter_mut().zip(routes) {
+            if host && matches!(route, WriteRoute::LocalPath(_)) {
+                member.state = RadioEditState::Deferred(route);
+                continue;
+            }
+            let Some(state) = self.submit_menu_radio_member(tree, store, member.key, route) else {
+                self.cancel_radio_group_edit(tree, group);
+                return None;
+            };
+            member.state = state;
+        }
+        self.advance_menu_radio_group(tree, store, group)
+            .then_some(winner)
+    }
+
+    fn submit_menu_radio_member(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        key: EditKey,
+        route: WriteRoute,
+    ) -> Option<RadioEditState> {
+        if matches!(route, WriteRoute::Local) {
+            // A local slot participates in the same receipt barrier as its peer.
+            let revision = self.controls[key.control].revision.wrapping_add(1);
+            self.mark_submitted(tree, key.control)?;
+            return Some(RadioEditState::Applied {
+                revision,
+                readback: false,
+            });
+        }
+        let frame = self.frame;
+        let (submitted, outcome) = self
+            .controlled_port(key.control)?
+            .submit(tree, store, route, frame)?;
+        debug_assert_eq!(submitted, key);
+        debug_assert!(matches!(outcome, Submission::Pending));
+        Some(RadioEditState::Pending)
+    }
+
+    pub(super) fn settle_menu_radio_publication(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        key: EditKey,
+        outcome: SettlementOutcome,
+    ) -> bool {
+        if !self.has_pending_menu_radio_edit(key) {
+            return false;
+        }
+        let outcome = match outcome {
+            SettlementOutcome::Applied { revision } => {
+                let control = &self.controls[key.control];
+                let canonical = control
+                    .port
+                    .read_path()
+                    .and_then(|path| store.public_value(path))
+                    .or_else(|| control.draft_value())
+                    .cloned()
+                    .unwrap_or_default();
+                WriteOutcome::Accepted {
+                    canonical,
+                    revision,
+                }
+            }
+            SettlementOutcome::Retired
+            | SettlementOutcome::Rejected
+            | SettlementOutcome::Superseded => {
+                if let Some(group) = self.take_radio_group_edit(key) {
+                    self.cancel_radio_group_edit(tree, group);
+                }
+                if outcome != SettlementOutcome::Retired {
+                    self.controls[key.control].issue = Some(publication_rejection());
+                    self.project(tree, key.control);
+                }
+                return true;
+            }
+        };
+        self.settle_menu_radio_receipt(tree, store, key, outcome, false);
+        true
+    }
+
+    /// Buffers the two terminal receipts until the original opening can publish one selection.
+    pub(super) fn settle_menu_radio_receipt(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        key: EditKey,
+        outcome: WriteOutcome,
+        readback: bool,
+    ) -> Option<bool> {
+        let mut group = self.take_radio_group_edit(key)?;
+        let index = usize::from(group.members[1].key == key);
+        let canonical_is_bool = match &outcome {
+            WriteOutcome::Accepted { canonical, .. } => canonical.as_bool().is_some(),
+            WriteOutcome::Conflict { current, .. } => current.as_bool().is_some(),
+            WriteOutcome::Rejected(_) => true,
+        };
+        if !matches!(group.members[index].state, RadioEditState::Pending) || !canonical_is_bool {
+            self.menu_radio_group_mut(key.control)?.pending = Some(group);
+            return Some(false);
+        }
+        if !self.controlled_port(key.control)?.pending(tree, key) {
+            self.cancel_radio_group_edit(tree, group);
+            return Some(false);
+        }
+        let issue = match outcome {
+            WriteOutcome::Accepted {
+                canonical: UiValue::Bool(checked),
+                revision,
+            } if checked == (index == 1) => {
+                group.members[index].state = RadioEditState::Applied { revision, readback };
+                self.advance_menu_radio_group(tree, store, group);
+                return Some(true);
+            }
+            WriteOutcome::Accepted {
+                canonical: current,
+                revision,
+            }
+            | WriteOutcome::Conflict { current, revision } => {
+                WriteIssue::Conflict { current, revision }
+            }
+            WriteOutcome::Rejected(rejection) => WriteIssue::Rejected(rejection),
+        };
+        self.cancel_radio_group_edit(tree, group);
+        if let WriteIssue::Conflict { current, revision } = &issue
+            && !self.controls[key.control].value_state.newer_than(*revision)
+        {
+            self.publish_value_with_reason(
+                key.control,
+                current.clone(),
+                *revision,
+                ChangeSource::Programmatic,
+                ChangeReason::External,
+            );
+            self.sync_menu_radio(tree, store, key.control, false);
+        }
+        self.controls[key.control].issue = Some(issue);
+        self.project(tree, key.control);
+        Some(true)
+    }
+
+    fn advance_menu_radio_group(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        mut group: RadioGroupEdit,
+    ) -> bool {
+        let [loser, winner] = group.members.map(|member| member.key);
+        for RadioEdit { key, state } in group.members {
+            let current = self.controls.get(key.control).is_some_and(|control| {
+                control.draft.as_ref().is_some_and(|draft| {
+                    draft.key == key && draft.matches_nodes(tree, control.root)
+                }) && match state {
+                    RadioEditState::Applied { revision, .. } => {
+                        !control.value_state.newer_than(revision)
+                    }
+                    RadioEditState::Deferred(WriteRoute::LocalPath(path)) => control
+                        .draft
+                        .as_ref()
+                        .is_some_and(|draft| draft.address_revision == store.revision(path)),
+                    _ => true,
+                }
+            });
+            if !current {
+                self.cancel_radio_group_edit(tree, group);
+                return false;
+            }
+        }
+        if !group
+            .members
+            .iter()
+            .any(|member| matches!(member.state, RadioEditState::Pending))
+        {
+            for member in &mut group.members {
+                if let RadioEditState::Deferred(route) = member.state {
+                    let Some(state) = self.submit_menu_radio_member(tree, store, member.key, route)
+                    else {
+                        self.cancel_radio_group_edit(tree, group);
+                        return false;
+                    };
+                    member.state = state;
+                }
+            }
+        }
+        if group
+            .members
+            .iter()
+            .any(|member| matches!(member.state, RadioEditState::Pending))
+        {
+            if let Some(radio_group) = self.menu_radio_group_mut(winner.control) {
+                radio_group.pending = Some(group);
+                return true;
+            }
+            self.cancel_radio_group_edit(tree, group);
+            return false;
+        }
+
+        for (key, checked) in [(loser, false), (winner, true)] {
+            let member = &group.members[usize::from(checked)];
+            let RadioEditState::Applied { revision, readback } = member.state else {
+                unreachable!("all radio writes settled");
+            };
+            let control = &mut self.controls[key.control];
+            if control
+                .draft
+                .as_ref()
+                .is_some_and(|draft| draft.writer == Some(WriterAuthority::LocalSlot))
+            {
+                control.value_state.local_edited = true;
+            }
+            self.accept(tree, store, key, UiValue::Bool(checked), revision, readback);
+            self.project(tree, key.control);
+        }
+        true
     }
 
     fn pin_writer(
@@ -1177,9 +1638,8 @@ impl BaseRuntime {
     ) -> Option<WriteRoute> {
         let draft = self.controls.get(id)?.draft.as_ref()?;
         let authority = self.resolve_writer_authority(tree, store, draft.control_occupant);
-        let control = &mut self.controls[id];
-        let route = control.port.route_for(authority)?;
-        control.draft.as_mut()?.writer = Some(authority);
+        let route = self.controls[id].port.route_for(authority)?;
+        self.controlled_port(id)?.pin_address(store, authority)?;
         Some(route)
     }
 
@@ -1199,7 +1659,7 @@ impl BaseRuntime {
         id: ControlId,
     ) -> Option<EditKey> {
         let control = self.controls.get(id)?;
-        if !control.accepts_edit(&control.draft.as_ref()?.value)
+        if !control.accepts_edit(control.draft_value()?)
             || control
                 .part(INPUT)
                 .is_some_and(|node| tree.marked_range_utf16(node).is_some())
@@ -1221,9 +1681,6 @@ impl BaseRuntime {
                     revision,
                     matches!(route, WriteRoute::LocalPath(_)),
                 );
-            }
-            Submission::Rejected(rejection) => {
-                self.reject(tree, key, WriteIssue::Rejected(rejection))
             }
             Submission::Pending => {}
         }
@@ -1260,7 +1717,7 @@ impl BaseRuntime {
         }
         let (phase, mode) = match action {
             UiAction::SetPath { phase, mode, .. } => (*phase, mode.clone()),
-            _ => (EditPhase::Commit, draft.mode.clone()),
+            _ => (EditPhase::Commit, draft.edit_mode(control.draft_value()?)),
         };
         Some(draft.proposal(tree, phase, mode))
     }
@@ -1277,21 +1734,28 @@ impl BaseRuntime {
         if !self.owns(tree, store) {
             return false;
         }
+        if let Some(settled) =
+            self.settle_menu_radio_receipt(tree, store, key, outcome.clone(), true)
+        {
+            return settled;
+        }
         let Some(port) = self.controlled_port(key.control) else {
             return false;
         };
         if port.control.port.is_secret(store) || !port.pending(tree, key) {
             return false;
         }
-        match outcome {
+        let outcome = match outcome {
             WriteOutcome::Accepted {
                 canonical,
                 revision,
             } if self.controls[key.control].accepts_value(&canonical) => {
                 self.accept(tree, store, key, canonical, revision, true);
+                None
             }
             WriteOutcome::Rejected(rejection) => {
-                self.reject(tree, key, WriteIssue::Rejected(rejection))
+                self.reject(tree, key, WriteIssue::Rejected(rejection));
+                Some(SettlementOutcome::Rejected)
             }
             WriteOutcome::Conflict { current, revision }
                 if self.controls[key.control].accepts_value(&current) =>
@@ -1320,10 +1784,15 @@ impl BaseRuntime {
                         ChangeReason::External,
                     );
                 }
+                Some(SettlementOutcome::Superseded)
             }
             _ => return false,
+        };
+        if let Some(outcome) = outcome {
+            self.mark_field_submit_receipt(key, outcome);
+            self.settle_range_focus(tree, key, outcome);
+            self.settle_tab_activation(tree, store, key, outcome);
         }
-        self.settle_tab_activation(tree, store, key);
         self.project(tree, key.control);
         true
     }
@@ -1335,16 +1804,19 @@ impl BaseRuntime {
             return;
         }
         self.frame = frame;
-        for index in 0..self.in_flight_writes.len() {
-            let write = &self.in_flight_writes[index];
-            if let Some(draft) = self
+        let mut updated = SmallVec::<[ControlId; 4]>::new();
+        for &id in &self.active_edits {
+            if self
                 .controls
-                .get_mut(write.key.control)
+                .get_mut(id)
                 .and_then(|control| control.draft.as_mut())
-                && write.advance(draft, frame)
+                .is_some_and(|draft| draft.advance(frame))
             {
-                self.project(tree, write.key.control);
+                updated.push(id);
             }
+        }
+        for id in updated {
+            self.project(tree, id);
         }
     }
 
@@ -1371,7 +1843,17 @@ impl BaseRuntime {
             return;
         };
         self.active_edits.remove(&key.control);
-        self.mark_field_submit_receipt(key, current);
+        if self.controls[key.control].value_state.readbacks.is_empty() {
+            self.controls_with_readbacks.remove(&key.control);
+        } else {
+            self.controls_with_readbacks.insert(key.control);
+        }
+        let outcome = if current {
+            SettlementOutcome::Applied { revision }
+        } else {
+            SettlementOutcome::Superseded
+        };
+        self.mark_field_submit_receipt(key, outcome);
         let changed = if current {
             self.publish_value_with_reason(key.control, value, revision, source, reason)
         } else {
@@ -1428,6 +1910,8 @@ impl BaseRuntime {
             self.project(tree, key.control);
             self.finish_menu_switch(tree, store, switch, true);
         }
+        self.settle_range_focus(tree, key, outcome);
+        self.settle_tab_activation(tree, store, key, outcome);
     }
 
     pub(super) fn publish_value(
@@ -1523,7 +2007,7 @@ impl BaseRuntime {
                 .is_some_and(|owner| owner.part == INPUT && controls.ids.contains(&owner.control))
         });
         let tree_views: SmallVec<[_; 4]> = self
-            .pooled_trees
+            .tree_views
             .intersection(&controls.ids)
             .copied()
             .collect();
@@ -1532,12 +2016,6 @@ impl BaseRuntime {
             .intersection(&controls.ids)
             .copied()
             .collect();
-        affected.extend(self.in_flight_writes.iter().filter_map(|write| {
-            controls
-                .ids
-                .contains(&write.key.control)
-                .then_some(write.key.control)
-        }));
         affected.extend(
             self.range_drags
                 .values()
@@ -1630,4 +2108,36 @@ fn queue_path_edit(
         proposal,
         draft.host_target.is_some(),
     )
+}
+
+fn dispatch_request_phase(
+    tree: &mut UiTree,
+    root: NodeId,
+    route: WriteRoute,
+    draft: &Draft,
+    value: &UiValue,
+    phase: EditPhase,
+    mode: EditMode,
+) -> bool {
+    route.dispatch_proposal(
+        tree,
+        root,
+        fret_core::input::AuthoredEventInput {
+            payload: Some(value.clone()),
+            source_kind: draft.source,
+            seat: draft.key.seat,
+            surface: draft.surface,
+            tx: TransactionId(draft.key.tx),
+            point: None,
+            command_context: None,
+        },
+        draft.proposal(tree, phase, mode),
+    )
+}
+
+fn publication_rejection() -> WriteIssue {
+    WriteIssue::Rejected(WriteRejection {
+        code: "publication-write".into(),
+        message: "The write did not settle in this publication".into(),
+    })
 }

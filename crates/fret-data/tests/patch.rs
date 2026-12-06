@@ -3275,10 +3275,12 @@ template Main { text_input &field { value <=> width } }"#;
     .unwrap();
     assert_eq!(tree.focused(), Some(fallback));
     assert_eq!(tree.kind(field), Some(&NodeKind::Text("other".into())));
+    let actions = store.drain_actions(&mut tree);
     assert!(
-        matches!(store.drain_actions(&mut tree).as_slice(), [UiAction::SetPath { source, path,
+        matches!(actions.as_slice(), [UiAction::SetPath { source, path,
         mode: EditMode::Absolute(value), phase: EditPhase::Cancel, source_kind: ChangeSource::Programmatic,
-        surface, channel: None, .. }] if *source == field && *path == width.id() && *surface == tree.surface_origin(root) && value.as_str() == Some("before"))
+        surface, channel: None, .. }] if *source == field && *path == width.id() && *surface == tree.surface_origin(root) && value.as_str() == Some("before")),
+        "{actions:?}"
     );
 }
 

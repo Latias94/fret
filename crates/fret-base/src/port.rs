@@ -92,19 +92,13 @@ impl ValuePort {
         matches!(self, Self::TwoWay { write, .. } if store.origin(write.path) == Some(PathOrigin::Local))
     }
 
-    pub(crate) fn writer_authority(
-        &self,
-        store: &DataStore,
-        transactional_row_source: Option<PathId>,
-    ) -> WriterAuthority {
+    pub(crate) fn writer_authority(&self, store: &DataStore) -> WriterAuthority {
         if !self.writable() || self.is_secret(store) {
             return WriterAuthority::ReadOnly;
         }
         match *self {
             Self::Local(_) => WriterAuthority::LocalSlot,
-            Self::TwoWay { write, .. } => {
-                WriterAuthority::for_path(store, write.path, transactional_row_source)
-            }
+            Self::TwoWay { write, .. } => store.writer_authority(write.path),
             _ => WriterAuthority::ControlledRequest,
         }
     }
@@ -152,6 +146,7 @@ impl ValuePort {
 
     pub(crate) fn resolve_live(
         tree: &UiTree,
+        store: &DataStore,
         mount: &MountedBlueprint,
         root: NodeId,
         control: ControlId,
@@ -161,7 +156,7 @@ impl ValuePort {
         if let Self::Controlled { read, .. } = &port
             && let Some(request) = spec.request_action
             && let Some(EventRoute::Authored(generation)) =
-                mount.event_route(tree, root, &EventKind::named(request))
+                mount.request_route(tree, store, root, &EventKind::named(request))
         {
             return Self::AuthoredControlled {
                 read: read.clone(),

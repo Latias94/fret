@@ -5,8 +5,8 @@ use fret_base::{
     UiSurfaceRuntime, WriterAuthority,
 };
 use fret_core::{
-    ChangeReason, ChangeSource, EditMode, EditPhase, EventKind, FrameClockSample, NodeId, NodeKind,
-    SeatId, UiAction, UiTree,
+    ChangeReason, ChangeSource, CoreEditProposal, EditMode, EditPhase, EventKind, FrameClockSample,
+    NodeId, NodeKind, SeatId, TransactionId, UiAction, UiTree,
     layout::{Size, ViewportMetrics},
     paint::PaintCache,
     semantics::SemanticsRole,
@@ -14,9 +14,9 @@ use fret_core::{
 };
 use fret_data::{
     DataStore, UiValue,
-    frame::{AuthoredEdit, SurfaceFrame, SurfaceFrameInput},
+    frame::{AuthoredEdit, SettlementOutcome, SurfaceFrame, SurfaceFrameInput},
     parse_blueprint,
-    patch::{MountDelta, MountOptions, patch_blueprint},
+    patch::{MountDelta, MountOptions, MountedBlueprint, patch_blueprint},
 };
 use fret_render::DrawList;
 
@@ -385,7 +385,9 @@ fn surface_publication_rolls_back_earlier_mounts_and_releases_deltas_together() 
 
     for value in [0, -1] {
         assert!(store.set_typed(divisor, value));
-        assert!(tree.trigger(show, &EventKind::Click, ChangeSource::Mouse));
+        if value == 0 {
+            assert!(tree.trigger(show, &EventKind::Click, ChangeSource::Mouse));
+        }
         let revision = store.value_revision();
         let mut runtime = UiSurfaceRuntime::new(
             SurfaceFrame {
@@ -421,6 +423,424 @@ fn surface_publication_rolls_back_earlier_mounts_and_releases_deltas_together() 
             assert_eq!(batch.actions.len(), 1);
             assert_eq!(delivered, [a, b]);
         }
+    }
+}
+
+#[test]
+fn local_proposals_and_open_host_edits_survive_rejected_admission() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut controls = BaseRuntime::default();
+    let rows = store.path("rows");
+    assert!(store.set(rows, vec![1_i64.into(), 1_i64.into()].into()));
+    let host = store.path("host_value");
+    assert!(store.set(host, 10.0.into()));
+    let mut mount = controls
+        .mount(
+            &mut tree,
+            &mut store,
+            parse_blueprint(
+                r#"@fret(1)
+        extern host_value: Number
+        state show: Bool = false
+        template Root {
+            toggle { key: "toggle"; value <=> show; box @part(trigger) { key: "trigger" } }
+            box { key: "host" }
+            if (show) { for row in (rows) key (row.self) { text { value: row } } }
+        }"#,
+            )
+            .unwrap(),
+            "Root",
+            Default::default(),
+        )
+        .unwrap();
+    let surface = mount.root();
+    let trigger = tree.find_by_key(surface, "trigger").unwrap();
+    let toggle = tree.find_by_key(surface, "toggle").unwrap();
+    let control = controls.control(toggle).unwrap();
+    let show = mount.module_local_path(&store, toggle, "show").unwrap();
+    let source = tree
+        .occupant_id(tree.find_by_key(surface, "host").unwrap())
+        .unwrap();
+    let tx = TransactionId::allocate();
+    let origin = tree.surface_origin(surface);
+    let queue = |tree: &mut UiTree, phase, delta| {
+        let mut proposal = CoreEditProposal::relative(
+            tx,
+            phase,
+            delta,
+            ChangeReason::Drag,
+            SeatId::PRIMARY,
+            origin,
+        )
+        .with_occupant(source);
+        proposal.writer = Some(WriterAuthority::HostPath(host));
+        assert!(tree.queue_path_proposal(
+            source,
+            host,
+            None,
+            ChangeSource::Mouse,
+            proposal,
+            phase != EditPhase::Begin
+        ));
+    };
+    let mut text = TextLayoutCache::new();
+    let mut paint_cache = PaintCache::default();
+    let mut draw_list = DrawList::default();
+    let mut deltas = 0;
+    let mut publish = |tree: &mut UiTree,
+                       store: &mut DataStore,
+                       controls: &mut BaseRuntime,
+                       mount: &mut MountedBlueprint| {
+        UiSurfaceRuntime::new(
+            SurfaceFrame {
+                tree,
+                store,
+                text: &mut text,
+                paint_cache: &mut paint_cache,
+                draw_list: &mut draw_list,
+            },
+            controls,
+        )
+        .publish([mount], |_, _, _, _| deltas += 1)
+    };
+
+    queue(&mut tree, EditPhase::Begin, 0.0);
+    let batch = publish(&mut tree, &mut store, &mut controls, &mut mount).unwrap();
+    assert_eq!(batch.actions[0].edit_phase(), Some(EditPhase::Begin));
+    let local = controls
+        .handle(
+            &mut tree,
+            &mut store,
+            surface,
+            ControlInput {
+                target: trigger,
+                seat: SeatId::PRIMARY,
+                source: ChangeSource::Mouse,
+                event: ControlEvent::Activate,
+            },
+        )
+        .unwrap();
+    queue(&mut tree, EditPhase::Commit, 3.0);
+    let revision = store.value_revision();
+    assert!(
+        publish(&mut tree, &mut store, &mut controls, &mut mount)
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate row key")
+    );
+    assert_eq!(store.value_revision(), revision);
+    assert_eq!(store.get(show), Some(&UiValue::Bool(false)));
+    assert_eq!(
+        controls.state(control).unwrap().accepted_value(),
+        &UiValue::Bool(false)
+    );
+    assert_eq!(controls.state(control).unwrap().edit_key(), Some(local));
+
+    assert!(store.set(rows, vec![1_i64.into(), 2_i64.into()].into()));
+    let batch = publish(&mut tree, &mut store, &mut controls, &mut mount).unwrap();
+    assert_eq!(deltas, 1);
+    assert_eq!(store.get(show), Some(&UiValue::Bool(true)));
+    assert_eq!(
+        controls.state(control).unwrap().accepted_value(),
+        &UiValue::Bool(true)
+    );
+    assert_eq!(batch.actions.len(), 1);
+    assert!(
+        matches!(batch.actions[0].action, UiAction::SetPath { tx: actual, phase: EditPhase::Commit, mode: EditMode::RelativeDelta(delta), .. } if actual == tx && delta == 3.0)
+    );
+}
+
+#[test]
+fn reload_rolls_back_when_a_pending_controller_output_fails_admission() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut controls = BaseRuntime::default();
+    let rows = store.path("rows");
+    assert!(store.set(rows, vec![1_i64.into(), 1_i64.into()].into()));
+    let original = r#"@fret(1)
+        template Root {
+            toggle &toggle { key: "toggle"; box @part(trigger) { key: "trigger" } }
+            text { key: "sample"; value: &toggle.value }
+        }"#;
+    let mut mount = controls
+        .mount(
+            &mut tree,
+            &mut store,
+            parse_blueprint(original).unwrap(),
+            "Root",
+            Default::default(),
+        )
+        .unwrap();
+    let surface = mount.root();
+    let toggle = tree.find_by_key(surface, "toggle").unwrap();
+    let trigger = tree.find_by_key(surface, "trigger").unwrap();
+    let sample = tree.find_by_key(surface, "sample").unwrap();
+    let control = controls.control(toggle).unwrap();
+    let occupant = tree.occupant_id(toggle);
+    let old_module = std::sync::Arc::clone(mount.module());
+    controls
+        .handle(
+            &mut tree,
+            &mut store,
+            surface,
+            ControlInput {
+                target: trigger,
+                seat: SeatId::PRIMARY,
+                source: ChangeSource::Mouse,
+                event: ControlEvent::Activate,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        controls.state(control).unwrap().accepted_value(),
+        &UiValue::Bool(true)
+    );
+    assert_eq!(tree.kind(sample), Some(&NodeKind::Text("false".into())));
+    let revision = store.value_revision();
+    let replacement = original.replacen(
+        "text { key:",
+        r#"if (&toggle.value) {
+        for row in (rows) key (row.self) { box { key: row } }
+    }
+    text { key:"#,
+        1,
+    );
+    let error = controls
+        .reload(
+            &mut tree,
+            &mut store,
+            &mut mount,
+            parse_blueprint(&replacement).unwrap(),
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("duplicate row key"), "{error}");
+    assert!(std::sync::Arc::ptr_eq(mount.module(), &old_module));
+    assert_eq!(store.value_revision(), revision);
+    assert_eq!(tree.kind(sample), Some(&NodeKind::Text("false".into())));
+    assert_eq!(tree.occupant_id(toggle), occupant);
+    assert_eq!(controls.control(toggle), Some(control));
+    assert_eq!(
+        controls.state(control).unwrap().accepted_value(),
+        &UiValue::Bool(true)
+    );
+
+    assert!(store.set(rows, vec![1_i64.into(), 2_i64.into()].into()));
+    controls
+        .reload(
+            &mut tree,
+            &mut store,
+            &mut mount,
+            parse_blueprint(&replacement).unwrap(),
+        )
+        .unwrap();
+    assert!(!std::sync::Arc::ptr_eq(mount.module(), &old_module));
+    assert_eq!(tree.kind(sample), Some(&NodeKind::Text("true".into())));
+}
+
+#[test]
+fn newly_mounted_controller_outputs_settle_in_one_publication() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut controls = BaseRuntime::default();
+    let show = store.key::<bool>("show");
+    assert!(store.set_typed(show, false));
+    let mut mount = controls
+        .mount(
+            &mut tree,
+            &mut store,
+            parse_blueprint(
+                r#"@fret(1)
+                extern show: Bool
+                template Feature {
+                    state enabled: Bool = true
+                    toggle &flag { value <=> enabled; box @part(trigger) { key: "trigger" } }
+                    if (&flag.value) { text("Ready") { key: "ready" } }
+                }
+                template Root {
+                    if (show) { Feature {} }
+                }"#,
+            )
+            .unwrap(),
+            "Root",
+            Default::default(),
+        )
+        .unwrap();
+    assert!(tree.find_by_key(mount.root(), "ready").is_none());
+    assert!(store.set_typed(show, true));
+    controls.flush(&mut tree, &mut store, &mut mount).unwrap();
+    assert!(tree.find_by_key(mount.root(), "ready").is_some());
+    assert!(tree.find_by_key(mount.root(), "trigger").is_some());
+}
+
+#[test]
+fn independent_mount_registrations_keep_projected_writes_on_the_host() {
+    let source = r#"@fret(1)
+        struct Row { id: RowKey; enabled: Bool }
+        state rows: List<Row> = initial_rows
+        template Root {
+            for row in (rows) key (row.id) {
+                toggle { key: "toggle"; value <=> row.enabled; box @part(trigger) { key: "trigger" } }
+            }
+        }"#;
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut controls = BaseRuntime::default();
+    let initial = store.path("initial_rows");
+    let rows = UiValue::from(vec![UiValue::from(std::collections::BTreeMap::from([
+        ("id".into(), UiValue::U64(2)),
+        ("enabled".into(), UiValue::Bool(false)),
+    ]))]);
+    assert!(store.set(initial, rows.clone()));
+    let mut fixtures = [(); 2].map(|_| {
+        let mount = controls
+            .mount(
+                &mut tree,
+                &mut store,
+                parse_blueprint(source).unwrap(),
+                "Root",
+                Default::default(),
+            )
+            .unwrap();
+        let root = mount.root();
+        let toggle = tree.find_by_key(root, "toggle").unwrap();
+        let trigger = tree.find_by_key(root, "trigger").unwrap();
+        let path = mount.module_local_path(&store, toggle, "rows").unwrap();
+        let local = mount.write_binding(toggle, "value").unwrap().path;
+        assert!(store.register_transactional_row_source(&mount, path));
+        (mount, toggle, trigger, path, local)
+    });
+    let mut text = TextLayoutCache::new();
+    let mut paint_cache = PaintCache::default();
+    let mut draw_list = DrawList::default();
+    for (index, (mount, toggle, trigger, path, local)) in fixtures.iter_mut().enumerate() {
+        let writer = WriterAuthority::ProjectedHostPath {
+            local: *local,
+            host: *path,
+        };
+        assert_eq!(
+            controls.resolve_writer_authority(&tree, &store, tree.occupant_id(*toggle).unwrap()),
+            writer
+        );
+        let key = controls
+            .handle(
+                &mut tree,
+                &mut store,
+                mount.root(),
+                ControlInput {
+                    target: *trigger,
+                    seat: SeatId::PRIMARY,
+                    source: ChangeSource::Keyboard,
+                    event: ControlEvent::Activate,
+                },
+            )
+            .unwrap();
+        let batch = if index == 0 {
+            store.publish_frame(&mut tree, [&mut *mount]).unwrap()
+        } else {
+            UiSurfaceRuntime::new(
+                SurfaceFrame {
+                    tree: &mut tree,
+                    store: &mut store,
+                    text: &mut text,
+                    paint_cache: &mut paint_cache,
+                    draw_list: &mut draw_list,
+                },
+                &mut controls,
+            )
+            .publish([&mut *mount], |_, _, _, _| {})
+            .unwrap()
+        };
+        assert_eq!(batch.actions.len(), 2);
+        for (item, phase) in batch
+            .actions
+            .iter()
+            .zip([EditPhase::Begin, EditPhase::Commit])
+        {
+            assert_eq!(item.edit_phase(), Some(phase));
+            assert_eq!(item.writer, Some(writer));
+            assert!(
+                matches!(item.action, UiAction::SetPath { tx, path, .. } if tx.0 == key.tx && path == *local)
+            );
+        }
+        assert_eq!(store.get(*path), Some(&rows));
+        controls.unmount(&mut tree, &mut store, mount);
+    }
+}
+
+#[test]
+fn authored_request_settles_only_from_its_canonical_readback() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut controls = BaseRuntime::default();
+    let mut mount = controls
+        .mount(
+            &mut tree,
+            &mut store,
+            parse_blueprint(
+                r#"@fret(1)
+        state flag: Bool = false
+        state unrelated: Bool = false
+        template Root {
+            toggle { key: "ok"; value: flag; box @part(trigger) { key: "accept" }
+                on change(next) => set flag = next
+            }
+            toggle { key: "bad"; value: false; box @part(trigger) { key: "reject" }
+                on change(next) => set unrelated = next
+            }
+        }"#,
+            )
+            .unwrap(),
+            "Root",
+            Default::default(),
+        )
+        .unwrap();
+    let root = mount.root();
+    let mut text = TextLayoutCache::new();
+    let mut paint_cache = PaintCache::default();
+    let mut draw_list = DrawList::default();
+    for (control, trigger, applied) in [("ok", "accept", true), ("bad", "reject", false)] {
+        let node = tree.find_by_key(root, control).unwrap();
+        let target = tree.find_by_key(root, trigger).unwrap();
+        let id = controls.control(node).unwrap();
+        let key = controls
+            .handle(
+                &mut tree,
+                &mut store,
+                root,
+                ControlInput {
+                    target,
+                    seat: SeatId::PRIMARY,
+                    source: ChangeSource::Mouse,
+                    event: ControlEvent::Activate,
+                },
+            )
+            .unwrap();
+        let batch = UiSurfaceRuntime::new(
+            SurfaceFrame {
+                tree: &mut tree,
+                store: &mut store,
+                text: &mut text,
+                paint_cache: &mut paint_cache,
+                draw_list: &mut draw_list,
+            },
+            &mut controls,
+        )
+        .publish([&mut mount], |_, _, _, _| {})
+        .unwrap();
+        let [receipt] = batch.settlements.as_slice() else {
+            panic!("expected one receipt: {batch:?}");
+        };
+        assert_eq!(receipt.tx.0, key.tx);
+        assert_eq!(receipt.occupant.node, node);
+        assert!(if applied {
+            matches!(receipt.outcome, SettlementOutcome::Applied { .. })
+        } else {
+            receipt.outcome == SettlementOutcome::Rejected
+        });
+        let state = controls.state(id).unwrap();
+        assert_eq!(state.accepted_value(), &UiValue::Bool(applied));
+        assert_eq!(state.issue().is_none(), applied);
     }
 }
 

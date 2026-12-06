@@ -22,11 +22,8 @@ use fret_core::{
 };
 use fret_data::{
     BlueprintError, DataStore, SurfaceEnvironment, UiBlueprint,
-    frame::{SurfaceFrame, SurfaceFrameInput},
-    patch::{
-        CustomTagSpec, EnvironmentScope, MountDelta, MountOptions, MountedBlueprint,
-        patch_blueprint,
-    },
+    frame::{ConfirmationRequest, PublishedBatch, SurfaceFrame, SurfaceFrameInput},
+    patch::{CustomTagSpec, EnvironmentScope, MountDelta, MountOptions, MountedBlueprint},
 };
 use fret_render::DrawList;
 use thiserror::Error;
@@ -91,6 +88,7 @@ pub struct Frame {
 pub struct Output {
     pub actions: Vec<UiAction>,
     pub cues: Vec<UiCue>,
+    pub confirmations: Vec<ConfirmationRequest>,
 }
 
 #[derive(Debug)]
@@ -250,10 +248,19 @@ impl FretTester {
     /// Patches the mount in place and reconciles Base before returning.
     pub fn reload(&mut self, blueprint: UiBlueprint) -> Result<(), TestError> {
         let mounted = self.mounted.as_mut().ok_or(TestError::Unmounted)?;
-        patch_blueprint(&mut self.tree, &mut self.store, mounted, blueprint)?;
+        let pending = &mut self.mount_delta;
+        self.base.reload_with_mount_deltas(
+            &mut self.tree,
+            &mut self.store,
+            mounted,
+            blueprint,
+            |_, _, _, delta| {
+                if let Some(pending) = pending {
+                    merge_mount_delta(pending, delta);
+                }
+            },
+        )?;
         self.root = mounted.root();
-        let (mut runtime, mounted, pending) = self.surface_runtime();
-        Self::flush_runtime(&mut runtime, mounted, pending, None)?;
         Ok(())
     }
 
@@ -459,22 +466,25 @@ impl FretTester {
     }
 
     fn collect_output(&mut self) {
-        let tree = self.tree.id();
-        self.store
-            .resolve_authored_events(&mut self.tree, |_, _, _| false);
+        if self.store.has_pending_publication(&self.tree) {
+            let (mut runtime, mounted, pending) = self.surface_runtime();
+            let batch = Self::publish_runtime(&mut runtime, mounted, pending, None)
+                .expect("test input publication");
+            self.collect_batch(batch);
+        } else {
+            self.output.cues.extend(self.tree.drain_cues());
+        }
+    }
+
+    fn collect_batch(&mut self, mut batch: PublishedBatch) {
         #[cfg(any(feature = "stateful", all(test, feature = "surface-audit")))]
         if let Some(audit) = &mut self.replay_audit {
-            for action in self.tree.pending_actions() {
-                audit.observe_edit(&self.tree, &self.base, action);
+            for item in &batch.actions {
+                audit.observe_edit(&self.tree, &self.base, &item.action);
             }
         }
-        for action in self.tree.drain_actions() {
-            self.output.actions.push(
-                self.store
-                    .route_action(tree, action.clone())
-                    .unwrap_or(action),
-            );
-        }
+        self.output.confirmations.append(&mut batch.confirmations);
+        self.output.actions.extend(batch.into_actions());
         self.output.cues.extend(self.tree.drain_cues());
     }
 
@@ -680,7 +690,6 @@ impl FretTester {
         receive: Option<&mut MountReceiver<'_>>,
     ) -> Result<Frame, TestError> {
         self.anomaly_text.sync_fonts(&mut self.text);
-        self.collect_output();
         self.elapsed = self.elapsed.saturating_add(dt);
         self.sync_input_clock();
         let mut input = SurfaceFrameInput::new(
@@ -692,13 +701,14 @@ impl FretTester {
         .for_surface(self.surface());
         input.force_extract = self.force_extract;
         let (mut runtime, mounted, pending) = self.surface_runtime();
-        input.publish_metrics(runtime.frame.tree, runtime.frame.store);
+        runtime.set_frame_metrics(input);
         runtime.advance(dt);
-        Self::flush_runtime(&mut runtime, mounted, pending, receive)?;
+        let batch = Self::publish_runtime(&mut runtime, mounted, pending, receive)?;
         let result = runtime.finish(input, |input, tree, text| {
             input.layout(tree, text);
             None
         });
+        self.collect_batch(batch);
         let _ = self.base.take_delta();
         self.force_extract = false;
         self.framed_store_revision = self.store.value_revision();
@@ -741,16 +751,16 @@ impl FretTester {
         )
     }
 
-    fn flush_runtime(
+    fn publish_runtime(
         runtime: &mut UiSurfaceRuntime<'_>,
         mounted: &mut Option<MountedBlueprint>,
         pending: &mut Option<MountDelta>,
         receive: Option<&mut MountReceiver<'_>>,
-    ) -> Result<(), BlueprintError> {
+    ) -> Result<PublishedBatch, BlueprintError> {
         let Some(pending) = pending else {
-            return runtime.flush(mounted.iter_mut());
+            return runtime.publish(mounted.iter_mut(), |_, _, _, _| {});
         };
-        runtime.flush_with_mount_deltas(mounted.iter_mut(), |_, _, _, delta| {
+        let batch = runtime.publish(mounted.iter_mut(), |_, _, _, delta| {
             merge_mount_delta(pending, delta);
         })?;
         if let (Some(receive), Some(mount)) = (receive, mounted.as_ref())
@@ -763,7 +773,7 @@ impl FretTester {
                 &std::mem::take(pending),
             );
         }
-        Ok(())
+        Ok(batch)
     }
 
     /// Advances at 60 Hz for up to ten seconds of virtual time.
@@ -811,6 +821,7 @@ fn merge_mount_delta(pending: &mut MountDelta, delta: &MountDelta) {
         (&mut pending.sessions_reset, &delta.sessions_reset),
         (&mut pending.parts_changed, &delta.parts_changed),
         (&mut pending.reordered, &delta.reordered),
+        (&mut pending.dirty_parents, &delta.dirty_parents),
     ] {
         nodes.retain(|node| delta.removed.binary_search(node).is_err());
         nodes.extend(incoming);

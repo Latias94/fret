@@ -91,6 +91,25 @@ impl LiveBlueprint {
         store: &mut DataStore,
         mounted: &mut MountedBlueprint,
     ) -> Result<ReloadOutcome, ReloadError> {
+        self.reload_with(provider, tree, surface, store, mounted, patch_blueprint)
+    }
+
+    /// Loads a candidate and invokes the caller's publication entry point.
+    /// A failed publication keeps the previous dependency set active and reports its diagnostic.
+    pub fn reload_with(
+        &mut self,
+        provider: &mut dyn AssetProvider,
+        tree: &mut UiTree,
+        surface: NodeId,
+        store: &mut DataStore,
+        mounted: &mut MountedBlueprint,
+        publish: impl FnOnce(
+            &mut UiTree,
+            &mut DataStore,
+            &mut MountedBlueprint,
+            UiBlueprint,
+        ) -> Result<(), BlueprintError>,
+    ) -> Result<ReloadOutcome, ReloadError> {
         mounted.retire_if_lost(tree, store);
         if mounted.tree_id() != tree.id() || tree.kind(surface).is_none() {
             return Err(TreeError::MissingNode.into());
@@ -111,7 +130,7 @@ impl LiveBlueprint {
         };
         let result = loaded.and_then(|outcome| match outcome {
             LoadOutcome::Ready(blueprint) => {
-                patch_blueprint(tree, store, mounted, blueprint)?;
+                publish(tree, store, mounted, blueprint)?;
                 Ok(ReloadOutcome::Applied)
             }
             LoadOutcome::Pending { .. } => Ok(ReloadOutcome::Pending),

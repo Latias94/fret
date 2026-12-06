@@ -2,10 +2,10 @@ use std::{collections::BTreeMap, iter::successors};
 
 use fret_core::{
     CommitPolicy, EditMode, EditPhase, EventKind, FocusMode, InputEvent, InputResponse, KeyCode,
-    NavDirection, NodeId, PointerButton, PointerId, SeatId, TransactionId, TreeId, UiAction,
-    UiTree,
+    NavDirection, NodeId, OccupantId, PointerButton, PointerId, SeatId, TransactionId, TreeId,
+    UiAction, UiTree, WriterAuthority,
     behaviors::Interaction,
-    input::{ControlKeys, PointerCapture},
+    input::{AuthoredActionStamp, ControlKeys, PointerCapture},
     layout::Length,
     semantics::{
         ControlSemantics, Orientation, SemanticActionRequest, SemanticsActions as A,
@@ -14,6 +14,7 @@ use fret_core::{
 };
 use fret_data::{
     DataStore, PathId, PathOrigin, UiValue, ValueKind,
+    frame::SettlementOutcome,
     patch::{CustomPropSpec, CustomTagSpec, EventRoute, MountDelta, MountedBlueprint},
     schema::{ControlPortSpec, PartSpec, PortKind, PortPhase, PropSpec, PropType},
     store::StoreId,
@@ -387,6 +388,7 @@ pub struct ColorPickerController {
     sample: Option<EyedropperRequest>,
     gesture: Option<Gesture>,
     invalid: Option<TextPort>,
+    pending_text_commits: Vec<PendingTextCommit>,
     events: Vec<ColorPickerEvent>,
 }
 
@@ -418,6 +420,7 @@ impl ColorPickerController {
             sample: None,
             gesture: None,
             invalid: None,
+            pending_text_commits: Vec::new(),
             events: Vec::new(),
         };
         controller.publish(tree, store)?;
@@ -707,9 +710,166 @@ impl ColorPickerController {
         }
     }
 
+    /// Captures the editor, binding, and input origin before frame publication consumes the write.
+    pub fn capture_text_commits(&mut self, tree: &UiTree, store: &DataStore) {
+        if !self.open || !self.parts.live(tree, store) {
+            return;
+        }
+        let mut stamps = tree.queued_authored_input().1.iter().peekable();
+        for (offset, action) in tree.pending_actions().iter().enumerate() {
+            let stamp = stamps.next_if(|stamp| stamp.offset == offset);
+            let UiAction::SetPath {
+                source,
+                path,
+                mode: EditMode::Absolute(UiValue::Str(_)),
+                phase: EditPhase::Commit,
+                channel: None,
+                seat,
+                surface,
+                tx,
+                ..
+            } = *action
+            else {
+                continue;
+            };
+            if tx.0 <= self.action_floor
+                || surface.tree != tree.id()
+                || self
+                    .pending_text_commits
+                    .iter()
+                    .any(|pending| pending.port.node == source && pending.tx == tx)
+            {
+                continue;
+            }
+            let (editor, surface_occupant) = if let Some(stamp) = stamp {
+                if stamp.node != source || stamp.tx != Some(tx) {
+                    continue;
+                }
+                (stamp.occupant, stamp.surface_occupant)
+            } else {
+                (tree.occupant_id(source), tree.occupant_id(surface.root))
+            };
+            let (Some(port), Some(editor), Some(surface_occupant)) =
+                (self.text_port(source, path), editor, surface_occupant)
+            else {
+                continue;
+            };
+            let writer = stamp
+                .and_then(|stamp| stamp.edit.as_ref())
+                .and_then(|proposal| proposal.writer)
+                .unwrap_or_else(|| store.writer_authority(path));
+            if editor.node != source
+                || surface_occupant.node != surface.root
+                || writer != WriterAuthority::MountedLocalPath(path)
+            {
+                continue;
+            }
+            self.pending_text_commits.push(PendingTextCommit {
+                port,
+                editor,
+                surface: surface_occupant,
+                seat,
+                seat_generation: tree.input_seat_generation(seat),
+                tx,
+                writer,
+                stamp: stamp.cloned(),
+            });
+        }
+    }
+
+    /// Applies the canonical values of captured text commits after atomic publication.
+    /// Returns whether the picker projected any of those values.
+    pub fn settle_text_commits(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        mount: &MountedBlueprint,
+    ) -> Result<bool, ColorSkinError> {
+        let pending = std::mem::take(&mut self.pending_text_commits);
+        if pending.is_empty() || !self.open || !self.parts.live(tree, store) {
+            return Ok(false);
+        }
+        let mut handled = false;
+        for commit in pending {
+            let port = commit.port;
+            let Some(receipt) = store.take_edit_settlement_for(commit.editor, commit.tx) else {
+                // A rejected Phase A leaves the original write queued for retry.
+                if commit.is_queued(tree) {
+                    self.pending_text_commits.push(commit);
+                }
+                continue;
+            };
+            let SettlementOutcome::Applied { revision } = receipt.outcome else {
+                continue;
+            };
+            if self.gesture.is_some()
+                || !commit.editor.is_live_in(tree)
+                || !commit.surface.is_live_in(tree)
+                || commit
+                    .stamp
+                    .as_ref()
+                    .is_some_and(|stamp| !stamp.occupants_are_current(tree))
+                || tree.input_seat_generation(commit.seat) != commit.seat_generation
+                || !self.parts.owns(tree, mount, port.node)
+                || mount.part(port.node) != Some(port.field.part())
+                || !port.matches_binding(mount)
+                || store.writer_authority(port.path) != commit.writer
+                || store.revision(port.path) != Some(revision)
+                || !tree.can_interact_for_seat(
+                    commit.surface.node,
+                    commit.seat,
+                    port.node,
+                    Interaction::Edit,
+                )
+            {
+                continue;
+            }
+            let Some(text) = store.public_value(port.path).and_then(UiValue::as_str) else {
+                continue;
+            };
+            if let Some(before) = self.apply_text_value(tree, port, commit.seat, text) {
+                self.commit(store, ColorEditKind::OneShot, commit.tx, before)?;
+            }
+            handled = true;
+        }
+        if handled {
+            self.publish(tree, store)?;
+        }
+        Ok(handled)
+    }
+
+    fn text_port(&self, source: NodeId, path: PathId) -> Option<TextPort> {
+        self.parts
+            .editors
+            .iter()
+            .find(|port| port.node == source && port.path == path)
+            .copied()
+    }
+
+    fn apply_text_value(
+        &mut self,
+        tree: &mut UiTree,
+        port: TextPort,
+        seat: SeatId,
+        text: &str,
+    ) -> Option<Color> {
+        let before = self.picker.linear();
+        if port.field.apply(&mut self.picker, text).is_err() {
+            self.invalid = Some(port);
+            if tree.focused_for_seat(seat) == Some(port.node) {
+                tree.set_text_editing(port.node, true);
+            }
+            return None;
+        }
+        self.invalid = None;
+        self.cancel_sample();
+        (self.picker.linear() != before).then_some(before)
+    }
+
     /// Routes part actions before `DataStore::route_action`. Returns whether this picker owns
     /// the action. Resolve authored handlers with [`DataStore::resolve_authored_events`] before
-    /// draining the tree's actions. The source part selects the picker command.
+    /// draining the tree's actions. Frame publishers use [`Self::capture_text_commits`] and
+    /// [`Self::settle_text_commits`] for native text commits.
     pub fn handle_action(
         &mut self,
         tree: &mut UiTree,
@@ -732,13 +892,7 @@ impl ColorPickerController {
                 seat,
                 ..
             } => {
-                let Some(port) = self
-                    .parts
-                    .editors
-                    .iter()
-                    .find(|port| port.node == *source && port.path == *path)
-                    .copied()
-                else {
+                let Some(port) = self.text_port(*source, *path) else {
                     return Ok(false);
                 };
                 if self.open && tx.0 > self.action_floor && self.parts.owns(tree, mount, *source) {
@@ -749,9 +903,7 @@ impl ColorPickerController {
                         }
                     } else if *phase == EditPhase::Commit
                         && self.gesture.is_none()
-                        && mount.write_binding(*source, "value").is_some_and(|write| {
-                            write.path == *path && write.commit == CommitPolicy::Enter
-                        })
+                        && port.matches_binding(mount)
                         && tree.can_interact_for_seat(
                             surface.root,
                             *seat,
@@ -761,18 +913,8 @@ impl ColorPickerController {
                         && let EditMode::Absolute(value) = mode
                         && let Some(text) = value.as_str()
                     {
-                        let before = self.picker.linear();
-                        if port.field.apply(&mut self.picker, text).is_err() {
-                            self.invalid = Some(port);
-                            if tree.focused_for_seat(*seat) == Some(*source) {
-                                tree.set_text_editing(*source, true);
-                            }
-                        } else {
-                            self.invalid = None;
-                            self.cancel_sample();
-                            if self.picker.linear() != before {
-                                self.commit(store, ColorEditKind::OneShot, *tx, before)?;
-                            }
+                        if let Some(before) = self.apply_text_value(tree, port, *seat, text) {
+                            self.commit(store, ColorEditKind::OneShot, *tx, before)?;
                         }
                         self.publish(tree, store)?;
                     }
@@ -1112,6 +1254,7 @@ impl ColorPickerController {
         self.cancel_gesture(tree);
         self.cancel_sample();
         self.cancel_text(tree);
+        self.pending_text_commits.clear();
         self.action_floor = TransactionId::allocate().0;
     }
 
@@ -1399,6 +1542,35 @@ struct TextPort {
     field: TextField,
     node: NodeId,
     path: PathId,
+}
+
+impl TextPort {
+    fn matches_binding(self, mount: &MountedBlueprint) -> bool {
+        mount
+            .write_binding(self.node, "value")
+            .is_some_and(|write| write.path == self.path && write.commit == CommitPolicy::Enter)
+    }
+}
+
+#[derive(Debug)]
+struct PendingTextCommit {
+    port: TextPort,
+    editor: OccupantId,
+    surface: OccupantId,
+    seat: SeatId,
+    seat_generation: u64,
+    tx: TransactionId,
+    writer: WriterAuthority,
+    stamp: Option<AuthoredActionStamp>,
+}
+
+impl PendingTextCommit {
+    fn is_queued(&self, tree: &UiTree) -> bool {
+        tree.pending_actions().iter().any(|action| {
+            matches!(action, UiAction::SetPath { source, path, phase: EditPhase::Commit, tx, .. }
+                if (*source, *path, *tx) == (self.port.node, self.port.path, self.tx))
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

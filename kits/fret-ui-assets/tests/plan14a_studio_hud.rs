@@ -2287,8 +2287,8 @@ fn inspector_enum_projects_mixed_values_and_rejects_invalid_or_stale_keys() {
         .with_mount(|tree, store, _, mount| InspectorParts::attach(tree, store, mount, inspector))
         .unwrap()
         .unwrap();
-    ui.with_mount(|tree, store, base, mount| {
-        base.set_transactional_row_source(parts.rows);
+    ui.with_mount(|tree, store, _, mount| {
+        assert!(store.register_transactional_row_source(mount, parts.rows));
         parts.publish(&mut controller, tree, store, mount)
     })
     .unwrap()

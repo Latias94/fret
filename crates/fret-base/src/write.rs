@@ -53,13 +53,16 @@ pub(crate) struct Draft {
     pub surface_occupant: OccupantId,
     pub source: ChangeSource,
     pub reason: ChangeReason,
-    pub value: UiValue,
-    pub mode: EditMode,
+    pub relative_delta: Option<f64>,
     pub phase: DraftPhase,
     pub text: Option<SmolStr>,
     pub scrub: Option<Scrub>,
     pub host_target: Option<(PathId, Option<VectorChannel>)>,
     pub writer: Option<WriterAuthority>,
+    pub address_revision: Option<u64>,
+    pub readback_path: Option<PathId>,
+    pub authored_begin: bool,
+    pub submitted_frame: u64,
     pub session: EditSession<UiValue, ()>,
 }
 
@@ -97,13 +100,17 @@ impl Draft {
             self.surface,
         );
         proposal.occupant = self.origin_occupant(tree);
+        proposal.writer = self.writer;
+        proposal.address_revision = self.address_revision;
+        proposal.readback_path = self.readback_path;
         proposal
     }
 
-    pub(crate) fn set_absolute(&mut self, value: UiValue) {
-        self.mode = EditMode::Absolute(value.clone());
-        self.value = value;
-        self.text = None;
+    pub(crate) fn edit_mode(&self, value: &UiValue) -> EditMode {
+        self.relative_delta.map_or_else(
+            || EditMode::Absolute(value.clone()),
+            EditMode::RelativeDelta,
+        )
     }
 
     pub(crate) fn preview(&self) -> Option<&Self> {
@@ -114,6 +121,9 @@ impl Draft {
         self.key.tx = TransactionId::allocate().0;
         self.phase = DraftPhase::Editing;
         self.host_target = None;
+        self.writer = None;
+        self.address_revision = None;
+        self.authored_begin = false;
         self.session = EditSession::Idle;
         self.session.begin(TransactionId(self.key.tx), baseline, ());
     }
@@ -132,24 +142,12 @@ impl ControlState {
     }
 }
 
-#[derive(Debug)]
-pub(crate) struct InFlightWrite {
-    pub key: EditKey,
-    pub expected: UiValue,
-    pub submitted_frame: u64,
-    pub acknowledged_revision: Option<u64>,
-}
-
-impl InFlightWrite {
-    pub(crate) fn advance(&self, draft: &mut Draft, frame: u64) -> bool {
-        if self.acknowledged_revision.is_some()
-            || draft.key != self.key
-            || draft.phase != DraftPhase::Settling
-            || frame <= self.submitted_frame
-        {
+impl Draft {
+    pub(crate) fn advance(&mut self, frame: u64) -> bool {
+        if self.phase != DraftPhase::Settling || frame <= self.submitted_frame {
             return false;
         }
-        draft.phase = DraftPhase::AwaitingReceipt;
+        self.phase = DraftPhase::AwaitingReceipt;
         true
     }
 }

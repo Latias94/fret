@@ -367,6 +367,42 @@ fn invalid_destructive_button_adds_a_contrasting_focus_border_inside_the_danger_
 }
 
 #[test]
+fn app_switch_thumb_tracks_its_effective_direction() {
+    let mut store = DataStore::new();
+    let direction = store.path("reading_direction");
+    assert!(store.set(direction, "rtl".into()));
+    let mut ui = mount(
+        "light",
+        r#"extern reading_direction: String
+           state checked: Bool = true"#,
+        r#"
+        col { key: "mirrored"; direction: reading_direction
+            Switch(label: "Mirrored", checked <=> checked)
+            col { key: "explicit-ltr"; direction: "ltr"
+                Switch(label: "Explicit LTR", checked <=> checked)
+            }
+        }
+        "#,
+        store,
+    );
+    settle(&mut ui);
+    let thumb = |parent| {
+        ui.tree
+            .find_by_key(keyed(&ui, parent), "switch_thumb")
+            .unwrap()
+    };
+    let [inherited, overridden] = [thumb("mirrored"), thumb("explicit-ltr")];
+    let travel = |ui: &FretTester, thumb| ui.tree.transform(thumb).unwrap().translate[0];
+    let forward = travel(&ui, overridden);
+    assert!(forward > 0.0);
+    assert_eq!(travel(&ui, inherited), -forward);
+    assert!(ui.store.set(direction, "ltr".into()));
+    settle(&mut ui);
+    assert_eq!(travel(&ui, inherited), forward);
+    assert_eq!(travel(&ui, overridden), forward);
+}
+
+#[test]
 fn value_controls_draw_the_same_focus_edge_and_halo() {
     for palette in PALETTES {
         let mut ui = mount(

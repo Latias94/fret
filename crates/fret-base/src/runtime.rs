@@ -20,7 +20,7 @@ pub(crate) mod toasts;
 mod transaction;
 #[path = "controls/tree_view.rs"]
 pub(crate) mod tree_view;
-mod value_outputs;
+pub(crate) mod value_outputs;
 
 use std::{
     sync::{Arc, Weak},
@@ -31,7 +31,7 @@ use fret_core::{
     ChangeReason, ChangeSource, ControlledValue, EventKind, FrameClockSample, NodeId, OccupantId,
     PointerId, PseudoState, SeatId, TransactionId, TreeId, UiTree,
     behaviors::{FocusDirection, FocusStep, Interaction, RovingFocus},
-    input::{ControlKeys, KeyCode, NavDirection},
+    input::{AuthoredEventInput, ControlKeys, EditReceiptDependency, KeyCode, NavDirection},
     layout::{Direction, LayoutDirection},
     semantics::Orientation,
 };
@@ -39,7 +39,6 @@ use fret_data::{
     BlueprintError, DataStore, PathId, UiBlueprint, UiValue, WriterAuthority,
     patch::{
         CompiledModule, InstanceId, MountDelta, MountOptions, MountedBlueprint, SubtreeBindings,
-        patch_blueprint,
     },
     store::StoreId,
 };
@@ -54,7 +53,6 @@ use crate::{
     controls::Behavior,
     mounted_parts::{boundary, mounted_spec, owned_children},
     registry::{self, INPUT},
-    write::InFlightWrite,
 };
 
 use input::RoutedInput;
@@ -149,7 +147,7 @@ impl ControlState {
         self.draft.as_ref().map(|draft| draft.phase)
     }
     pub fn draft_value(&self) -> Option<&UiValue> {
-        self.draft.as_ref().map(|draft| &draft.value)
+        self.value_state.logical_draft()
     }
     pub fn draft_text(&self) -> Option<&str> {
         self.draft.as_ref()?.text.as_deref()
@@ -186,10 +184,7 @@ impl ControlState {
     }
 
     pub fn displayed_value(&self) -> &UiValue {
-        self.draft
-            .as_ref()
-            .filter(|draft| draft.phase != DraftPhase::AwaitingReceipt)
-            .map_or(&self.accepted, |draft| &draft.value)
+        self.controlled_value().draft.unwrap_or(&self.accepted)
     }
 
     pub(crate) fn projected_state(&self) -> PseudoState {
@@ -238,8 +233,8 @@ pub struct BaseRuntime {
     decorators: FxHashMap<NodeId, SmallVec<[ControlId; 2]>>,
     frame: u64,
     last_frame_epoch: Option<(TreeId, u64)>,
-    in_flight_writes: SmallVec<[InFlightWrite; 4]>,
-    transactional_row_source: Option<PathId>,
+    unassigned_row_sources: FxHashSet<PathId>,
+    controls_with_readbacks: FxHashSet<ControlId>,
     active_edits: FxHashSet<ControlId>,
     scrubs: FxHashMap<PointerId, ControlId>,
     button_space: Option<choices::SpacePress>,
@@ -257,17 +252,16 @@ pub struct BaseRuntime {
     delegated_menu_closes: Vec<menus::MenuSwitch>,
     range_drags: FxHashMap<PointerId, ControlId>,
     ranges: FxHashSet<ControlId>,
-    pooled_trees: FxHashSet<ControlId>,
+    tree_views: FxHashSet<ControlId>,
     menu_radio_groups: FxHashMap<menus::RadioGroupId, menus::RadioGroup>,
     delta: BaseDelta,
 }
 
 impl BaseRuntime {
-    /// Routes edits to projections of this row model through the host receipt protocol.
-    /// Set before attaching the mount. The host intercepts the actions, acknowledges each
-    /// commit, and publishes the accepted values through the original model path.
+    /// Registers a row model for the next attached mount. For an existing mount,
+    /// use [`DataStore::register_transactional_row_source`].
     pub fn set_transactional_row_source(&mut self, source: PathId) {
-        self.transactional_row_source = Some(source);
+        self.unassigned_row_sources.insert(source);
     }
 
     /// Resolves the current primary port's writer for a control-root occupant after
@@ -294,7 +288,7 @@ impl BaseRuntime {
                         return writer;
                     }
                 }
-                control.writer_authority(store, self.transactional_row_source)
+                control.writer_authority(store)
             })
     }
 
@@ -357,6 +351,9 @@ impl BaseRuntime {
             }
         }
         self.owner = Some((tree.id(), store.id()));
+        for source in self.unassigned_row_sources.drain() {
+            store.register_transactional_row_source(mount, source);
+        }
         self.projector
             .get_or_insert_with(|| ControlProjector::new(tree));
         let mut spawned: Vec<_> = mount.live_nodes().collect();
@@ -381,11 +378,25 @@ impl BaseRuntime {
         mount: &mut MountedBlueprint,
         blueprint: UiBlueprint,
     ) -> Result<(), BlueprintError> {
+        self.reload_with_mount_deltas(tree, store, mount, blueprint, |_, _, _, _| {})
+    }
+
+    /// Reloads the mount and its controllers together and delivers the committed mount delta.
+    pub fn reload_with_mount_deltas(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        mount: &mut MountedBlueprint,
+        blueprint: UiBlueprint,
+        mut receive: impl FnMut(&mut UiTree, &DataStore, &MountedBlueprint, &MountDelta),
+    ) -> Result<(), BlueprintError> {
         self.check_owner(tree, store)?;
-        patch_blueprint(tree, store, mount, blueprint)?;
-        let delta = mount.take_delta(store);
-        self.reconcile(tree, store, mount, &delta);
-        self.settle_mount_controls(tree, store, mount)
+        let mut publication = value_outputs::BasePublication::new(self);
+        store.reload_mount_with(tree, mount, blueprint, &mut publication)?;
+        if let Some(delta) = publication.take_delta(mount) {
+            receive(tree, store, mount, &delta);
+        }
+        Ok(())
     }
 
     /// Settles authored bindings and applies the resulting mount delta.
@@ -408,39 +419,12 @@ impl BaseRuntime {
         mut receive: impl FnMut(&mut UiTree, &DataStore, &MountedBlueprint, &MountDelta),
     ) -> Result<(), BlueprintError> {
         self.check_owner(tree, store)?;
-        self.sync_mount_controls(mount, store);
-        loop {
-            let retired =
-                match mount.flush_with_presence(tree, store, |tree, store, mount, nodes| {
-                    self.sync_closing_controls(tree, store, mount, nodes);
-                }) {
-                    Ok(_) => None,
-                    Err(error) => Some(retire_missing_mount(tree, store, mount).ok_or(error)?),
-                };
-            let was_retired = retired.is_some();
-            let delta = retired.unwrap_or_else(|| mount.take_delta(store));
-            self.reconcile(tree, store, mount, &delta);
-            self.settle_logical_focus(tree);
-            if delta != MountDelta::default() {
-                receive(tree, store, mount, &delta);
-            }
-            if was_retired {
-                break;
-            }
-            if !self.sync_mount_controls(mount, store) && !mount_root_missing(tree, mount) {
-                if tree.has_dirty_visuals() {
-                    let _ = mount.flush(tree, store)?;
-                    let follow = mount.take_delta(store);
-                    if follow != MountDelta::default() {
-                        self.reconcile(tree, store, mount, &follow);
-                        receive(tree, store, mount, &follow);
-                        if self.sync_mount_controls(mount, store) {
-                            continue;
-                        }
-                    }
-                }
-                break;
-            }
+        let mut publication = value_outputs::BasePublication::new(self);
+        store.publish_mounts_with(tree, [&mut *mount], None, false, &mut publication)?;
+        if let Some(delta) = publication.take_delta(mount)
+            && delta != MountDelta::default()
+        {
+            receive(tree, store, mount, &delta);
         }
         Ok(())
     }
@@ -499,28 +483,13 @@ impl BaseRuntime {
         }
     }
 
-    pub(crate) fn sync_mount_controls(
-        &mut self,
-        mount: &mut MountedBlueprint,
-        store: &mut DataStore,
-    ) -> bool {
-        let tabs_changed = self.sync_tabs_mount(mount, store);
-        let outputs_changed = self.publish_value_outputs(mount, store);
-        tabs_changed || outputs_changed
-    }
-
     fn settle_mount_controls(
         &mut self,
         tree: &mut UiTree,
         store: &mut DataStore,
         mount: &mut MountedBlueprint,
     ) -> Result<(), BlueprintError> {
-        while self.sync_mount_controls(mount, store) {
-            mount.flush(tree, store)?;
-            let delta = mount.take_delta(store);
-            self.reconcile(tree, store, mount, &delta);
-        }
-        Ok(())
+        self.flush(tree, store, mount)
     }
 
     pub fn unmount(
@@ -598,6 +567,9 @@ impl BaseRuntime {
                     candidates.extend(owned_children(tree, mount, node));
                 }
             }
+        }
+        if mount.root() == NodeId::default() {
+            self.pending_value_outputs.remove(&instance);
         }
         if mount.root() == NodeId::default()
             && let Some(controls) = self.mount_controls.remove(&instance)
@@ -696,6 +668,12 @@ impl BaseRuntime {
                 parts_dirty.insert(id);
             }
         }
+        for &node in delta.dirty_parents.iter().chain(&delta.spawned) {
+            affected.extend(
+                self.enclosing_fields(tree, node)
+                    .filter(|&id| self.control_owned_by(id, instance)),
+            );
+        }
         for &node in &delta.props_changed {
             if let Some(id) = self.mount_control(instance, node) {
                 affected.push(id);
@@ -730,12 +708,8 @@ impl BaseRuntime {
                 affected.push(id);
             }
         }
-        affected.extend(self.in_flight_writes.iter().filter_map(|write| {
-            let control = self.controls.get(write.key.control)?;
-            (write.acknowledged_revision.is_some()
-                && mount.is_live_node(control.root)
-                && control.port.writes_locally(store))
-            .then_some(write.key.control)
+        affected.extend(self.controls_with_readbacks.iter().copied().filter(|&id| {
+            self.control_owned_by(id, instance) && self.controls[id].port.writes_locally(store)
         }));
         if (!delta.props_changed.is_empty() || !delta.spawned.is_empty() || !parts_dirty.is_empty())
             && self.mount_controls.get(&instance).is_some_and(|mounted| {
@@ -863,7 +837,6 @@ impl BaseRuntime {
             self.project(tree, id);
         }
         self.sync_changed_tab_panels(tree, delta);
-        self.sync_tree_view_themes(tree, store, mount);
         self.resume_delegated_menu_closes(tree, store);
     }
 
@@ -904,7 +877,7 @@ impl BaseRuntime {
             if spec.kind == crate::ControlKind::Tabs {
                 self.tabs_count += 1;
             }
-            self.controls.insert_with_key(|id| ControlState {
+            let id = self.controls.insert_with_key(|id| ControlState {
                 root,
                 spec,
                 mount_instance: Some(instance),
@@ -916,7 +889,11 @@ impl BaseRuntime {
                 decorator_route: None,
                 actions: FxHashMap::default(),
                 has_value_output: false,
-            })
+            });
+            if spec.kind == crate::ControlKind::TreeView {
+                self.tree_views.insert(id);
+            }
+            id
         })
     }
 
@@ -966,7 +943,10 @@ impl BaseRuntime {
             Behavior::Collection(_) => self.retire_collection(tree, id),
             Behavior::Layers(_) => self.retire_layers(tree, id),
             Behavior::Feedback(_) => self.retire_feedback(tree, id),
-            Behavior::TreeView(_) => self.retire_tree_view(tree, store, id),
+            Behavior::TreeView(_) => {
+                self.retire_tree_view(tree, store, id);
+                self.tree_views.remove(&id);
+            }
             _ => {}
         }
         self.retire_button_space(tree, id);
@@ -985,6 +965,7 @@ impl BaseRuntime {
         let Some(control) = self.controls.remove(id) else {
             return;
         };
+        self.controls_with_readbacks.remove(&id);
         if let Some(instance) = control.mount_instance
             && let Some(pending) = self.pending_value_outputs.get_mut(&instance)
         {
@@ -1120,10 +1101,6 @@ impl BaseRuntime {
         self.sync_form(tree, id);
     }
 
-    pub(crate) fn has_timed_controls(&self) -> bool {
-        !self.timed.is_empty()
-    }
-
     /// Reports active controller timers on the given presentation.
     pub fn surface_has_timed_controls(&self, tree: &UiTree, surface: NodeId) -> bool {
         self.owner.is_some_and(|(owner, _)| owner == tree.id())
@@ -1145,13 +1122,7 @@ impl BaseRuntime {
         store: &mut DataStore,
         clock: FrameClockSample,
     ) {
-        if self.owner.is_some() && !self.owns(tree, store) {
-            return;
-        }
-        let elapsed = Duration::try_from_secs_f32(clock.dt_seconds).unwrap_or_default();
-        if self.accept_frame_epoch(tree.id(), clock.frame_epoch) {
-            self.advance(tree, store, self.frame.saturating_add(1), elapsed);
-        }
+        self.advance_with_timer_clock(tree, store, clock);
     }
 
     pub(crate) fn accept_frame_epoch(&mut self, tree: TreeId, epoch: u64) -> bool {
@@ -1180,6 +1151,7 @@ impl BaseRuntime {
         if !self.owns(tree, store) || frame <= self.frame {
             return;
         }
+        self.advance_timer_clock(tree, elapsed);
         self.tick(tree, frame);
         self.advance_menu_corridors(tree);
         let mut active: SmallVec<[_; 8]> = self.timed.iter().copied().collect();
@@ -1224,6 +1196,17 @@ impl BaseRuntime {
         &self,
         tree: &mut UiTree,
         id: ControlId,
+        origin: crate::EditOrigin,
+        action: &'static str,
+        payload: Option<UiValue>,
+    ) -> Option<EditKey> {
+        self.emit_control_action_with_receipt(tree, id, origin, action, payload, None)
+    }
+
+    fn emit_control_action_with_receipt(
+        &self,
+        tree: &mut UiTree,
+        id: ControlId,
         crate::EditOrigin {
             target,
             surface,
@@ -1232,27 +1215,28 @@ impl BaseRuntime {
         }: crate::EditOrigin,
         action: &'static str,
         payload: Option<UiValue>,
+        receipt: Option<EditReceiptDependency>,
     ) -> Option<EditKey> {
         let control = self.controls.get(id)?;
         let (owner, route) = self.control_action_route(id, target, action)?;
         let tx = TransactionId::allocate();
         let command_context = std::iter::successors(Some(target), |&node| tree.parent(node))
             .find_map(|node| tree.layer_command_context(node, seat).cloned());
-        if !route.dispatch(
-            tree,
-            owner,
-            target,
-            &EventKind::named(action),
-            fret_core::input::AuthoredEventInput {
-                payload,
-                source_kind: source,
-                seat,
-                surface: tree.surface_origin(surface),
-                tx,
-                point: None,
-                command_context,
-            },
-        ) {
+        let event = EventKind::named(action);
+        let input = AuthoredEventInput {
+            payload,
+            source_kind: source,
+            seat,
+            surface: tree.surface_origin(surface),
+            tx,
+            point: None,
+            command_context,
+        };
+        let queued = match receipt {
+            Some(receipt) => route.dispatch_after_edit(tree, owner, target, &event, input, receipt),
+            None => route.dispatch(tree, owner, target, &event, input),
+        };
+        if !queued {
             return None;
         }
         Some(EditKey {
@@ -1262,26 +1246,6 @@ impl BaseRuntime {
             tx: tx.0,
         })
     }
-}
-
-fn mount_root_missing(tree: &UiTree, mount: &MountedBlueprint) -> bool {
-    mount.root() != NodeId::default()
-        && mount.tree_id() == tree.id()
-        && [mount.root(), mount.presenting_surface()]
-            .into_iter()
-            .any(|node| node != NodeId::default() && tree.kind(node).is_none())
-}
-
-pub(crate) fn retire_missing_mount(
-    tree: &mut UiTree,
-    store: &mut DataStore,
-    mount: &mut MountedBlueprint,
-) -> Option<MountDelta> {
-    if !mount_root_missing(tree, mount) {
-        return None;
-    }
-    let delta = mount.unmount(tree, store);
-    (mount.root() == NodeId::default()).then_some(delta)
 }
 
 pub(crate) fn authored_order(

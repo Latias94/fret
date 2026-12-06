@@ -55,14 +55,23 @@ fn nearest_reveal_accounts_for_sticky_and_frozen_insets_in_one_write() {
         axis.scroll_to_index_with_insets(index, ScrollAlign::Nearest, offset, 60.0, [20.0, 0.0])
     };
     let offset = reveal(3, 80.0).unwrap();
-    assert_eq!(offset, 60.0);
-    assert_eq!(reveal(3, offset), Some(60.0));
+    assert_eq!(offset, 40.0);
+    assert_eq!(reveal(3, offset), Some(40.0));
+    assert_eq!(reveal(3, 41.0), Some(40.0));
+    assert_eq!(reveal(3, 21.0), Some(21.0));
+    assert_eq!(reveal(3, 19.0), Some(20.0));
     assert_eq!(reveal(0, -10.0), Some(0.0));
     assert_eq!(reveal(9, 500.0), Some(axis.scroll_limit(60.0)));
-    assert_eq!(
-        axis.scroll_to_band_with_insets(3, ScrollAlign::End, 0.0, 60.0, 20.0, 15.0),
-        Some(55.0)
-    );
+    for (alignment, expected) in [
+        (ScrollAlign::Start, 40.0),
+        (ScrollAlign::Center, 37.5),
+        (ScrollAlign::End, 35.0),
+    ] {
+        assert_eq!(
+            axis.scroll_to_band_with_insets(3, alignment, 0.0, 60.0, 20.0, 15.0),
+            Some(expected)
+        );
+    }
 }
 
 #[test]
@@ -186,8 +195,14 @@ fn templated_slots_reject_invalid_rebinds_and_keep_fixed_state_paths() {
         .unwrap();
     let old_token = pool.slot_token(&1).unwrap();
     let second_path = pool.row_path(&2, "title").unwrap();
-    assert!(!pool.set_guarded(&mut store, old_token, second_path, "wrong slot".into()));
-    assert!(pool.set_guarded(&mut store, old_token, checked, UiValue::Bool(true)));
+    assert!(!pool.set_guarded(
+        &tree,
+        &mut store,
+        old_token,
+        second_path,
+        "wrong slot".into()
+    ));
+    assert!(pool.set_guarded(&tree, &mut store, old_token, checked, UiValue::Bool(true)));
     tree.emit_path_edit(
         parent,
         old_path,

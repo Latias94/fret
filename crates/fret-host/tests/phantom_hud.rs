@@ -206,7 +206,8 @@ fn deterministic_smoke() {
             target_node: accesskit::NodeId(strike_semantics),
             data: None,
         },
-    );
+    )
+    .unwrap();
     assert_eq!(hud.tree.focused(), Some(strike));
 
     click(&mut hud, "strike");
@@ -300,6 +301,12 @@ fn deterministic_smoke() {
     key(&mut hud, KeyCode::GamepadSouth, false);
     assert!(hud.cutin_active());
     step(&mut hud, 16);
+    let cutin = hud.node("cutin").unwrap();
+    let opacity = hud.tree.style(cutin).unwrap().opacity;
+    assert!(
+        opacity > 0.0 && opacity < 1.0,
+        "entrance opacity was {opacity}"
+    );
     assert!(
         hud.list
             .commands()
@@ -315,7 +322,6 @@ fn deterministic_smoke() {
     )));
     step(&mut hud, 160);
     let title = hud.node("cutin-title").unwrap();
-    let cutin = hud.node("cutin").unwrap();
     assert_eq!(hud.tree.visual_bounds(cutin).unwrap().y, 195.0);
     assert_eq!(hud.tree.visual_bounds(title).unwrap().y, 281.0);
     assert_eq!(hud.tree.style(cutin).unwrap().opacity, 1.0);

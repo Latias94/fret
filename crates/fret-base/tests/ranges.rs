@@ -2,10 +2,13 @@ use std::time::Duration;
 
 use fret_base::{
     BaseRuntime, CONTROL_TAGS, ControlAttachErrorKind, ControlState, PartId, WriteOutcome,
+    WriteRejection,
 };
 use fret_core::{
-    CursorIcon, EditMode, EditPhase, InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection,
-    NodeId, PointerButton, PointerId, PseudoState, ScrollPhase, SeatId, UiAction, UiTree,
+    ActiveInputDevice, CursorIcon, EditMode, EditPhase, InputEvent, KeyCode, KeyStroke, Modifiers,
+    NavDirection, NodeId, PointerButton, PointerId, PseudoState, ScrollPhase, SeatId, Transform2d,
+    UiAction, UiTree,
+    input::PointerPhase,
     layout::{LayoutPass, Length, ViewportMetrics},
     semantics::{Orientation, SemanticActionRequest, SemanticsActions, SemanticsRole},
     text::TextLayoutCache,
@@ -478,12 +481,13 @@ fn slider_collision_modes_keep_the_gap_and_one_host_transaction() {
             "{mode}"
         );
         assert_eq!(ui.state("beam").accepted_value(), &initial);
-        assert_eq!(ui.tree.focused(), Some(ui.node(active)));
+        assert_eq!(ui.tree.focused(), Some(ui.node("peg-a")));
         assert_eq!(
             ui.tree.pointer_capture(PointerId::Mouse).unwrap().target,
             ui.node(active)
         );
         assert!(ui.pointer(PointerButton::Primary, to, false));
+        assert_eq!(ui.tree.focused(), Some(ui.node("peg-a")));
         let actions = ui.actions();
         assert!(
             matches!(actions.as_slice(), [
@@ -507,7 +511,87 @@ fn slider_collision_modes_keep_the_gap_and_one_host_transaction() {
             "{mode}"
         );
         assert_eq!(ui.state("beam").accepted_value(), &canonical);
+        assert_eq!(ui.tree.focused(), Some(ui.node(active)));
     }
+}
+
+#[test]
+fn semantic_slider_swap_requires_an_editable_destination_and_focus_waits_for_apply() {
+    let initial = values(&[20.0, 50.0, 80.0]);
+    let swapped = values(&[50.0, 65.0, 80.0]);
+    let mut ui = Surface::new(
+        &SLIDER.replace("@COLLISION@", "swap"),
+        &[("channels", initial.clone())],
+    );
+    ui.focus("peg-a");
+    let first = ui.node("peg-a");
+    let second = ui.node("peg-b");
+
+    ui.tree
+        .set_pseudo_state(second, PseudoState::READ_ONLY, true);
+    assert!(!ui.semantic("peg-a", SemanticsActions::SET_VALUE, Some(65.0)));
+    assert!(ui.actions().is_empty());
+    assert_eq!(ui.tree.focused(), Some(first));
+    ui.tree
+        .set_pseudo_state(second, PseudoState::READ_ONLY, false);
+
+    assert!(ui.semantic("peg-a", SemanticsActions::SET_VALUE, Some(65.0)));
+    let rejected = ui.state("beam").edit_key().unwrap();
+    let actions = ui.actions();
+    let commits: Vec<_> = actions
+        .iter()
+        .filter(|action| {
+            matches!(
+                action,
+                UiAction::SetPath {
+                    phase: EditPhase::Commit,
+                    ..
+                }
+            )
+        })
+        .collect();
+    assert!(
+        matches!(commits.as_slice(), [UiAction::SetPath {
+        mode: EditMode::Absolute(value), tx, ..
+    }] if value == &swapped && tx.0 == rejected.tx),
+        "{actions:?}"
+    );
+    assert_eq!(ui.tree.focused(), Some(first));
+    assert!(ui.runtime.acknowledge_write(
+        &mut ui.tree,
+        &mut ui.store,
+        rejected,
+        WriteOutcome::Rejected(WriteRejection {
+            code: "denied".into(),
+            message: "The collars are locked".into(),
+        }),
+    ));
+    assert_eq!(ui.state("beam").draft_value(), Some(&swapped));
+    assert_eq!(ui.tree.focused(), Some(first));
+
+    ui.layout();
+    let start = ui.center("peg-a");
+    let travel =
+        ui.tree.bounds(ui.node("groove")).unwrap().width - ui.tree.bounds(first).unwrap().width;
+    let end = [start[0] + 0.45 * travel, start[1]];
+    assert!(ui.pointer(PointerButton::Primary, start, true));
+    let applied = ui.state("beam").edit_key().unwrap();
+    assert_ne!(applied, rejected);
+    assert_eq!(ui.state("beam").draft_value(), Some(&initial));
+    assert!(ui.motion(start, end));
+    assert!(ui.pointer(PointerButton::Primary, end, false));
+    assert_eq!(ui.state("beam").draft_value(), Some(&swapped));
+    assert_eq!(ui.tree.focused(), Some(first));
+    assert!(ui.runtime.acknowledge_write(
+        &mut ui.tree,
+        &mut ui.store,
+        applied,
+        WriteOutcome::Accepted {
+            canonical: swapped,
+            revision: 7,
+        },
+    ));
+    assert_eq!(ui.tree.focused(), Some(second));
 }
 
 #[test]
@@ -1019,6 +1103,54 @@ template Orrery {{
 }
 
 #[test]
+fn horizontal_scrollbar_preserves_vertical_fling_and_rolls_back_only_its_lease() {
+    let mut ui = Surface::new(SCROLL, &[]);
+    let viewport = ui.node("shelf");
+    let surface = ui.mount.root();
+    assert!(ui.tree.set_scroll_offset(viewport, [25.0, 0.0]));
+    let touch = PointerId::Touch(1);
+    let button = PointerButton::Primary;
+    ui.dispatch(PointerPhase::Down(button).at(touch, [40.0, 105.0]));
+    for y in [90.0, 75.0] {
+        let _ = ui.tree.tick_caret(0.016);
+        ui.dispatch(PointerPhase::Move([0.0, -15.0]).at(touch, [40.0, y]));
+    }
+    ui.dispatch(PointerPhase::Up(button).at(touch, [40.0, 75.0]));
+    let vertical = ui.tree.scroll_write_lease(viewport, 1).unwrap();
+    ui.layout();
+
+    let start = ui.center("longitude-grip");
+    let end = [start[0] + 30.0, start[1]];
+    assert!(ui.pointer(button, start, true));
+    assert!(ui.motion(start, end));
+    assert!(ui.tree.scroll_offset(viewport)[0] > 25.0);
+    assert_eq!(ui.tree.scroll_write_lease(viewport, 1), Some(vertical));
+    let before_fling = ui.tree.scroll_offset(viewport)[1];
+    assert!(ui.tree.tick_animations(0.02));
+    let after_fling = ui.tree.scroll_offset(viewport)[1];
+    assert!(after_fling > before_fling);
+    ui.dispatch(InputEvent::PointerCancel {
+        id: PointerId::Mouse,
+    });
+    assert_eq!(ui.tree.scroll_offset(viewport), [25.0, after_fling]);
+    assert_eq!(ui.tree.scroll_write_lease(viewport, 0), None);
+
+    assert!(ui.pointer(button, start, true));
+    assert!(ui.motion(start, end));
+    let newer = ui
+        .tree
+        .acquire_scroll_write_lease(surface, viewport, 0)
+        .unwrap();
+    assert!(ui.tree.write_leased_scroll(newer, 110.0));
+    ui.dispatch(InputEvent::PointerCancel {
+        id: PointerId::Mouse,
+    });
+    assert_eq!(ui.tree.scroll_offset(viewport), [110.0, after_fling]);
+    assert_eq!(ui.tree.scroll_write_lease(viewport, 0), Some(newer));
+    assert_eq!(ui.tree.scroll_write_lease(viewport, 1), Some(vertical));
+}
+
+#[test]
 fn standalone_scrollbar_uses_virtual_metrics_and_nonoverflowing_axes_are_not_tabbable() {
     let source = SCROLL.replace("height: 420px", "height: 70px");
     let mut ui = Surface::new(&source, &[]);
@@ -1344,6 +1476,121 @@ fn window_blur_cancels_an_attached_numeric_scrub_before_release() {
 }
 
 #[test]
+fn rotated_number_uses_local_scrub_travel_and_holds_semantic_ownership() {
+    let source = number_source("default-value: 20", BOUNDS).replace(
+        "box &knurl @part(handle) {",
+        "box @part(increase) { test-id: \"more\"; width: 24px; height: 40px }\n                    box &knurl @part(handle) {",
+    );
+    let mut ui = Surface::new(&source, &[]);
+    let handle = ui.node("knurl");
+    ui.tree
+        .node_mut(handle)
+        .unwrap()
+        .set_transform(Transform2d {
+            rotation: std::f32::consts::FRAC_PI_2,
+            ..Default::default()
+        })
+        .unwrap();
+    ui.layout();
+    let start = ui.center("knurl");
+    let first = [start[0], start[1] + 12.0];
+    let last = [start[0], start[1] + 19.0];
+    assert!(ui.pointer(PointerButton::Primary, start, true));
+    assert!(ui.motion(start, first));
+    near(
+        ui.state("caliper").displayed_value().as_f64().unwrap(),
+        32.0,
+    );
+    let key = ui.state("caliper").edit_key().unwrap();
+    assert!(!ui.semantic("dial", SemanticsActions::SET_VALUE, Some(200.0)));
+    assert!(!ui.semantic("more", SemanticsActions::ACTIVATE, None));
+    assert_eq!(ui.state("caliper").edit_key(), Some(key));
+    assert!(ui.motion(first, last));
+    assert!(ui.pointer(PointerButton::Primary, last, false));
+    near(ui.state("caliper").accepted_value().as_f64().unwrap(), 39.0);
+}
+
+#[test]
+fn number_navigation_steps_and_another_seats_blur_keeps_the_primary_draft() {
+    let gamepad = |seat, direction| InputEvent::Navigate {
+        seat,
+        direction,
+        device: ActiveInputDevice::Gamepad,
+    };
+    let mut ui = Surface::new(&number_source("default-value: 20", BOUNDS), &[]);
+    ui.focus("dial");
+    assert!(ui.dispatch(gamepad(SeatId::PRIMARY, NavDirection::Up)));
+    near(ui.state("caliper").accepted_value().as_f64().unwrap(), 22.0);
+    assert!(ui.dispatch(gamepad(SeatId::PRIMARY, NavDirection::Down)));
+    near(ui.state("caliper").accepted_value().as_f64().unwrap(), 20.0);
+
+    let source = number_source("value <=> reading", BOUNDS)
+        .replace("class: \"inscription\"", "class: \"inscription\"\n                        @focus { right: &peer }")
+        .replace("box &knurl @part(handle) {", "text_input &peer { test-id: \"peer\"; width: 30px; height: 40px }\n                    box &knurl @part(handle) {");
+    let mut ui = Surface::new(&source, &[("reading", UiValue::F64(20.0))]);
+    ui.type_number("49");
+    let key = ui.state("caliper").edit_key().unwrap();
+    let seat = SeatId(1);
+    let dial = ui.node("dial");
+    assert!(ui.tree.set_focus_for_seat(ui.mount.root(), seat, dial));
+    assert!(ui.dispatch(gamepad(seat, NavDirection::Right)));
+    assert_eq!(ui.tree.focused_for_seat(seat), Some(ui.node("peer")));
+    assert_eq!(ui.tree.focused(), Some(dial));
+    assert_eq!(ui.state("caliper").edit_key(), Some(key));
+    assert_eq!(
+        ui.state("caliper").draft_phase(),
+        Some(fret_base::DraftPhase::Editing)
+    );
+    assert!(ui.actions().iter().all(|action| !matches!(
+        action,
+        UiAction::SetPath {
+            phase: EditPhase::Commit,
+            ..
+        }
+    )));
+    assert!(ui.key(KeyCode::Enter, Modifiers::default()));
+    assert!(
+        matches!(ui.actions().as_slice(), [UiAction::SetPath { phase: EditPhase::Commit, mode: EditMode::Absolute(UiValue::F64(49.0)), tx, .. }] if tx.0 == key.tx)
+    );
+}
+
+#[test]
+fn rejected_number_scrub_restarts_from_the_accepted_value() {
+    let mut ui = Surface::new(
+        &number_source("value <=> reading", BOUNDS),
+        &[("reading", UiValue::F64(20.0))],
+    );
+    let point = ui.center("knurl");
+    for travel in [20.0, 10.0] {
+        let end = [point[0] + travel, point[1]];
+        assert!(ui.pointer(PointerButton::Primary, point, true));
+        assert!(ui.motion(point, end));
+        near(
+            ui.state("caliper").displayed_value().as_f64().unwrap(),
+            20.0 + f64::from(travel),
+        );
+        assert!(ui.pointer(PointerButton::Primary, end, false));
+        let key = ui.state("caliper").edit_key().unwrap();
+        assert!(
+            matches!(ui.actions().last(), Some(UiAction::SetPath { phase: EditPhase::Commit, mode: EditMode::RelativeDelta(delta), tx, .. }) if *delta == f64::from(travel) && tx.0 == key.tx)
+        );
+        if travel == 20.0 {
+            assert!(ui.runtime.acknowledge_write(
+                &mut ui.tree,
+                &mut ui.store,
+                key,
+                WriteOutcome::Rejected(WriteRejection {
+                    code: "denied".into(),
+                    message: "Reading is locked".into()
+                }),
+            ));
+            assert_eq!(ui.state("caliper").draft_value(), Some(&UiValue::F64(40.0)));
+            assert_eq!(ui.state("caliper").accepted_value(), &UiValue::F64(20.0));
+        }
+    }
+}
+
+#[test]
 fn number_wheel_can_be_explicitly_enabled_without_a_modifier() {
     let mut ui = Surface::new(
         &number_source("default-value: 20; wheel-adjust: true", BOUNDS),
@@ -1546,7 +1793,7 @@ fn vertical_single_thumb_fill_starts_at_the_low_track_edge_and_ends_at_the_thumb
 }
 
 #[test]
-fn horizontal_slider_touch_yields_vertical_motion_and_claims_horizontal_motion_after_slop() {
+fn touch_sliders_yield_cross_axis_motion_and_claim_aligned_motion_after_slop() {
     let source = |maximum| {
         format!(
             r#"@fret(1)
@@ -1661,6 +1908,41 @@ template Orrery {{
     ui.dispatch(down(track));
     ui.dispatch(up(track));
     assert_eq!(ui.state("beam").accepted_value().as_f64(), Some(67.0));
+
+    let vertical = source(100)
+        .replace("scroll-axis: \"vertical\"", "scroll-axis: \"horizontal\"")
+        .replace("height: 500px", "width: 600px\n            height: 160px")
+        .replace("padding-top: 50px", "padding-left: 60px")
+        .replace(
+            "key: \"beam\"",
+            "key: \"beam\"\n                orientation: \"vertical\"",
+        )
+        .replace("width: 280px", "width: 30px")
+        .replace("height: 30px", "height: 110px");
+    let mut ui = Surface::new(&vertical, &[]);
+    let viewport = ui.node("shelf");
+    let thumb = ui.node("peg-a");
+    let point = ui.center("peg-a");
+    ui.dispatch(down(point));
+    assert_eq!(ui.tree.controller_capture_token(id), None);
+    let pan = [point[0] - 35.0, point[1]];
+    ui.dispatch(movement(point, pan));
+    assert_eq!(ui.tree.pointer_capture(id).unwrap().target, viewport);
+    assert_eq!(ui.tree.scroll_offset(viewport)[0], 35.0);
+    ui.dispatch(up(pan));
+    assert_eq!(ui.state("beam").accepted_value().as_f64(), Some(50.0));
+    assert!(ui.state("beam").draft_value().is_none());
+
+    assert!(ui.tree.set_scroll_offset(viewport, [0.0; 2]));
+    ui.layout();
+    ui.dispatch(down(point));
+    let drag = [point[0], point[1] - 35.0];
+    ui.dispatch(movement(point, drag));
+    assert_eq!(ui.tree.pointer_capture(id).unwrap().target, thumb);
+    assert!(ui.tree.controller_capture_token(id).is_some());
+    ui.dispatch(up(drag));
+    assert!(ui.state("beam").accepted_value().as_f64().unwrap() > 50.0);
+    assert_eq!(ui.tree.scroll_offset(viewport), [0.0; 2]);
 }
 
 #[test]

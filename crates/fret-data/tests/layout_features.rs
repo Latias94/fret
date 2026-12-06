@@ -327,7 +327,9 @@ template Main {
 
 #[test]
 fn inline_container_matches_cold_layout_after_resize_in_both_directions() {
-    use fret_core::{NodeKind, text::TextLayoutCache};
+    use fret_core::{NodeKind, paint::PaintCache, text::TextLayoutCache};
+    use fret_data::frame::{SurfaceFrame, SurfaceFrameInput};
+    use fret_render::DrawList;
 
     const SOURCE: &str = r#"
 @fret(1)
@@ -359,10 +361,21 @@ template Main {
         let root = mounted.root();
         let label = tree.find_by_key(root, "label").unwrap();
         let viewport = ViewportMetrics::new([width, 360.0]);
-        tree.layout(LayoutPass::new(viewport).with_text(text, 1.0));
-        mounted.flush(tree, store).unwrap();
-        tree.layout(LayoutPass::new(viewport).with_text(text, 1.0));
-        mounted.flush(tree, store).unwrap();
+        let mut paint_cache = PaintCache::default();
+        let mut draw_list = DrawList::default();
+        SurfaceFrame {
+            tree,
+            store,
+            text,
+            paint_cache: &mut paint_cache,
+            draw_list: &mut draw_list,
+        }
+        .step(
+            SurfaceFrameInput::new(root, viewport, 1.0, 0.0),
+            [&mut *mounted],
+            |_| {},
+        )
+        .unwrap();
         let bounds = tree.bounds(label).unwrap();
         assert_eq!([bounds.width, bounds.height], [width, width]);
         let Some(NodeKind::Text(value)) = tree.kind(label) else {

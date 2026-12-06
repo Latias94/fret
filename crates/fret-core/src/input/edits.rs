@@ -31,6 +31,35 @@ pub struct AuthoredEvent {
     pub transition_epoch: Option<u64>,
     input_stamp: Option<InputStamp>,
     edit: Option<CoreEditProposal>,
+    dependency: Option<EditDependencyStamp>,
+}
+
+/// The editor and transaction whose applied receipt allows an authored event to run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EditReceiptDependency {
+    pub occupant: OccupantId,
+    pub tx: TransactionId,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct EditDependencyStamp {
+    receipt: EditReceiptDependency,
+    seat: SeatId,
+    seat_generation: u64,
+}
+
+impl EditDependencyStamp {
+    fn is_current(self, tree: &UiTree, surface: Option<OccupantId>) -> bool {
+        self.receipt.occupant.is_live_in(tree)
+            && surface.is_some_and(|surface| surface.is_live_in(tree))
+            && self.seat_generation == tree.input_seat_generation(self.seat)
+    }
+}
+
+enum AuthoredEventMetadata {
+    None,
+    Edit(CoreEditProposal),
+    AfterEdit(EditReceiptDependency),
 }
 
 /// Immutable input captured when a controller delivers a mounted event route.
@@ -152,6 +181,10 @@ impl AuthoredEvent {
         self.edit.as_ref()
     }
 
+    pub fn edit_dependency(&self) -> Option<EditReceiptDependency> {
+        self.dependency.map(|stamp| stamp.receipt)
+    }
+
     pub fn input_is_current(&self, tree: &UiTree) -> bool {
         source_is_current(
             tree,
@@ -165,6 +198,9 @@ impl AuthoredEvent {
                         .surface_occupant
                         .is_some_and(|surface| surface.is_live_in(tree))
             })
+            && self
+                .dependency
+                .is_none_or(|stamp| stamp.is_current(tree, self.surface_occupant))
             && self.input_stamp.as_ref().is_none_or(|stamp| {
                 stamp.surface_generation.0.load(Ordering::Relaxed) == stamp.surface_generation.1
                     && self
@@ -214,10 +250,13 @@ impl AuthoredEvent {
 
     /// Stamps an output of a deferred edit or transition at its resolved queue position.
     pub fn action_stamp(&self, offset: usize) -> Option<AuthoredActionStamp> {
-        if self.edit.is_none() && self.transition_epoch.is_none() {
-            return None;
-        }
-        Some(AuthoredActionStamp {
+        (self.edit.is_some() || self.transition_epoch.is_some() || self.dependency.is_some())
+            .then(|| self.publication_stamp(offset))
+    }
+
+    /// Captures both occupants even for an ordinary authored trigger.
+    pub fn publication_stamp(&self, offset: usize) -> AuthoredActionStamp {
+        AuthoredActionStamp {
             offset,
             node: self.source,
             transition_epoch: self.transition_epoch,
@@ -226,8 +265,9 @@ impl AuthoredEvent {
             surface_occupant: self.surface_occupant,
             tx: Some(self.tx),
             edit: self.edit.clone(),
+            dependency: self.dependency,
             session_commit: false,
-        })
+        }
     }
 }
 
@@ -272,6 +312,7 @@ pub struct AuthoredActionStamp {
     pub surface_occupant: Option<OccupantId>,
     pub tx: Option<TransactionId>,
     pub edit: Option<CoreEditProposal>,
+    pub(super) dependency: Option<EditDependencyStamp>,
     pub(super) session_commit: bool,
 }
 
@@ -303,6 +344,9 @@ impl AuthoredActionStamp {
                         .surface_occupant
                         .is_some_and(|surface| surface.is_live_in(tree))
             })
+            && self
+                .dependency
+                .is_none_or(|stamp| stamp.is_current(tree, self.surface_occupant))
     }
 
     fn is_retired_by(&self, nodes: &rustc_hash::FxHashSet<NodeId>) -> bool {
@@ -318,6 +362,9 @@ impl AuthoredActionStamp {
                 .as_ref()
                 .and_then(|edit| edit.occupant)
                 .is_some_and(|owner| nodes.contains(&owner.node))
+            || self
+                .dependency
+                .is_some_and(|stamp| nodes.contains(&stamp.receipt.occupant.node))
     }
 }
 
@@ -412,6 +459,7 @@ impl UiTree {
                 surface_occupant,
                 tx: action_transaction(action),
                 edit: None,
+                dependency: None,
                 session_commit: false,
             };
             self.input.handlers.stamps.push(stamp);
@@ -457,6 +505,9 @@ impl UiTree {
                     .as_ref()
                     .and_then(|edit| edit.occupant)
                     .is_none_or(|owner| !nodes.contains(&owner.node))
+                && event
+                    .edit_dependency()
+                    .is_none_or(|edit| !nodes.contains(&edit.occupant.node))
         });
         let tree = self.id();
         self.retain_retired_output(|action, stamp| {
@@ -833,7 +884,14 @@ impl UiTree {
         handler: u64,
         input: AuthoredEventInput,
     ) -> bool {
-        self.enqueue_authored_event(source, origin, event, handler, input, None)
+        self.enqueue_authored_event(
+            source,
+            origin,
+            event,
+            handler,
+            input,
+            AuthoredEventMetadata::None,
+        )
     }
 
     /// Queues a mounted edit with its original phase, mode, and provenance.
@@ -847,7 +905,34 @@ impl UiTree {
         input: AuthoredEventInput,
         proposal: CoreEditProposal,
     ) -> bool {
-        self.enqueue_authored_event(source, origin, event, handler, input, Some(proposal))
+        self.enqueue_authored_event(
+            source,
+            origin,
+            event,
+            handler,
+            input,
+            AuthoredEventMetadata::Edit(proposal),
+        )
+    }
+
+    /// Queues an authored route contingent on the data owner's applied edit receipt.
+    pub fn queue_scoped_authored_event_after_edit(
+        &mut self,
+        source: NodeId,
+        origin: NodeId,
+        event: &EventKind,
+        handler: u64,
+        input: AuthoredEventInput,
+        receipt: EditReceiptDependency,
+    ) -> bool {
+        self.enqueue_authored_event(
+            source,
+            origin,
+            event,
+            handler,
+            input,
+            AuthoredEventMetadata::AfterEdit(receipt),
+        )
     }
 
     fn enqueue_authored_event(
@@ -857,7 +942,7 @@ impl UiTree {
         event: &EventKind,
         handler: u64,
         input: AuthoredEventInput,
-        mut edit: Option<CoreEditProposal>,
+        metadata: AuthoredEventMetadata,
     ) -> bool {
         if self.authored_handler(source, event) != Some(handler)
             || input.surface.tree != self.id()
@@ -876,7 +961,9 @@ impl UiTree {
             return false;
         };
         let surface_occupant = self.occupant_id(input.surface.root);
-        if let Some(proposal) = &mut edit {
+        let mut edit = None;
+        let mut dependency = None;
+        if let AuthoredEventMetadata::Edit(mut proposal) = metadata {
             let owner = *proposal.occupant.get_or_insert(origin_occupant);
             let masked_editor =
                 |node| self.is_text_input(node) && self.text_presentation(node).is_masked();
@@ -893,6 +980,16 @@ impl UiTree {
             {
                 return false;
             }
+            edit = Some(proposal);
+        } else if let AuthoredEventMetadata::AfterEdit(receipt) = metadata {
+            if surface_occupant.is_none() || !receipt.occupant.is_live_in(self) {
+                return false;
+            }
+            dependency = Some(EditDependencyStamp {
+                receipt,
+                seat: input.seat,
+                seat_generation: self.input_seat_generation(input.seat),
+            });
         }
         let input_stamp = self
             .input
@@ -933,6 +1030,7 @@ impl UiTree {
                 transition_epoch: None,
                 input_stamp,
                 edit,
+                dependency,
             },
         ));
         true
@@ -941,6 +1039,12 @@ impl UiTree {
     /// Drains deferred events with their positions in the ordinary action queue.
     pub fn take_authored_events(&mut self) -> Vec<(usize, AuthoredEvent)> {
         std::mem::take(&mut self.input.handlers.pending)
+    }
+
+    /// Reads the input queue for admission without consuming it. A failed admission can retry
+    /// the same events with their original order and credentials.
+    pub fn queued_authored_input(&self) -> (&[(usize, AuthoredEvent)], &[AuthoredActionStamp]) {
+        (&self.input.handlers.pending, &self.input.handlers.stamps)
     }
 
     /// Cancels deferred requests made by a retired control edit.
@@ -989,6 +1093,7 @@ impl UiTree {
                         surface_occupant: original.and_then(|stamp| stamp.surface_occupant),
                         tx,
                         edit: original.and_then(|stamp| stamp.edit.clone()),
+                        dependency: original.and_then(|stamp| stamp.dependency),
                         session_commit: original.is_some_and(|stamp| stamp.session_commit),
                     }
                 })

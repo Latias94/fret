@@ -86,8 +86,9 @@ fn accordion_rejects_unmatched_and_duplicate_static_keys() {
         .unwrap();
 }
 use fret_core::{
-    ActiveInputDevice, ChangeSource, InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection,
-    NodeId, NodeKind, PointerButton, PointerId, PseudoState, SeatId, UiAction, UiTree,
+    ActiveInputDevice, ChangeSource, InputEvent, InputRoutePolicy, InputRoutingVerdict, KeyCode,
+    KeyStroke, Modifiers, NavDirection, NodeId, NodeKind, PointerButton, PointerId, PseudoState,
+    SeatId, UiAction, UiTree,
     layout::{LayoutPass, Length, ViewportMetrics},
     semantics::{SemanticsActions, SemanticsFlags, SemanticsRole},
     text::TextLayoutCache,
@@ -543,20 +544,26 @@ fn bound_menu_radios_project_one_selection_per_group() {
     };
     assert!(ui.activate(next));
     let actions = ui.store.drain_actions(&mut ui.tree);
-    let commit = actions
-        .iter()
-        .find(|action| {
-            matches!(
-                action,
+    let receipt = |name| {
+        let node = ui.node(name);
+        actions
+            .iter()
+            .find_map(|action| match action {
                 UiAction::SetPath {
+                    source,
                     phase: fret_core::EditPhase::Commit,
                     ..
-                }
-            )
-        })
-        .unwrap();
-    let key = ui.runtime.edit_key_for_action(commit).unwrap();
-    ui.acknowledge(key, true, 2);
+                } if *source == node => ui.runtime.edit_key_for_action(action),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let winner = receipt(next);
+    let loser = receipt(initially_checked);
+    assert_eq!(winner.tx, loser.tx);
+    ui.acknowledge(winner, true, 2);
+    assert!(checked(&ui, initially_checked));
+    ui.acknowledge(loser, false, 2);
     assert!(checked(&ui, next));
     assert!(!checked(&ui, initially_checked));
     assert_eq!(
@@ -686,6 +693,30 @@ fn nested_drag_number_opens_its_context_menu_only_when_idle() {
     ];
     let id = PointerId::Mouse;
     let secondary = PointerButton::Secondary;
+    assert!(
+        ui.tree
+            .set_active_stack_scope(scrub, Some(InputRoutePolicy::EngineOnly))
+            .is_some()
+    );
+    for event in [
+        InputEvent::PointerDown {
+            id,
+            point,
+            button: secondary,
+        },
+        InputEvent::PointerUp {
+            id,
+            point,
+            button: secondary,
+        },
+    ] {
+        let response = ui.dispatch(event);
+        assert_eq!(response.verdict, InputRoutingVerdict::PassToEngine);
+        assert!(!response.consumed);
+    }
+    assert!(ui.tree.layer_surface(content).is_none());
+    ui.tree.set_active_stack_scope(scrub, None);
+
     assert!(
         ui.dispatch(InputEvent::PointerDown {
             id,

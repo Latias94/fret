@@ -11,7 +11,7 @@ pub mod tooltip;
 
 pub use edit_session::{
     ControlledValue, CoreEditProposal, EditAddress, EditSession, TransactionSink,
-    TransactionTargetStatus,
+    TransactionTargetStatus, WriterAuthority,
 };
 pub use focus::{
     ControllerGlyphFamily, FocusCause, FocusDirection, FocusRecovery, FocusScope, FocusStep,

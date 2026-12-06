@@ -113,6 +113,7 @@ struct Workspace {
     inspector: WorkbenchInspector,
     document: Document,
     selected: Vec<TargetId>,
+    outliner_selection: Option<UiValue>,
     active: usize,
     undo_count: usize,
     preview_replays: VecDeque<HistoryDirection>,
@@ -134,6 +135,7 @@ impl Workspace {
         event: Option<&InputEvent>,
         response: &mut InputResponse,
         clipboard: &mut ClipboardService,
+        text: &mut TextLayoutCache,
     ) -> Result<Vec<HostCommand>> {
         let mut commands = Vec::new();
         if self.sync_preview_history(ui)? {
@@ -142,15 +144,7 @@ impl Workspace {
         if let Some(event) = event {
             self.diagnostics.route_input(ui, event, response)?;
             self.assets.input(ui, event, response)?;
-            if let Some(selection) = self.hierarchy.input(ui, event, response) {
-                self.set_selection(
-                    ui,
-                    selection
-                        .into_iter()
-                        .map(|id| TargetId(id as u64))
-                        .collect(),
-                )?;
-            }
+            self.hierarchy.input(ui, event, response);
             self.diagnostics.record_input(ui, event, response);
         }
         self.scene_dirty |= self
@@ -160,16 +154,33 @@ impl Workspace {
             self.inspector.route_input(ui, event, response)?;
         }
         loop {
-            for action in ui.tree.pending_actions() {
-                self.diagnostics.record_action(&ui.store, action);
+            let mut published = ui.take_published_actions();
+            if published.is_empty() && ui.tree.has_input_output() {
+                self.inspector
+                    .capture_color_text_commits(&ui.tree, &ui.store);
+                published = ui
+                    .publish_with_controller_mount(
+                        text,
+                        [&mut self.mount, self.inspector.skin_mount()],
+                        self.hierarchy.controller_mount(),
+                    )?
+                    .actions;
             }
-            let (changed, actions) = self.inspector.drain_actions(ui, &mut self.document)?;
+            // A mounted local selection can settle without producing a host action.
+            self.sync_outliner_selection(ui)?;
+            let has_actions = !published.is_empty();
+            for item in &published {
+                self.diagnostics.record_action(&ui.store, &item.action);
+            }
+            let (changed, actions) =
+                self.inspector
+                    .apply_actions(ui, &mut self.document, published)?;
             self.scene_dirty |= changed;
-            if actions.is_empty() {
-                break;
-            }
             for action in actions {
                 self.scene_action(ui, action, clipboard, &mut commands)?;
+            }
+            if !has_actions {
+                break;
             }
         }
         self.update_history_label(ui);
@@ -384,11 +395,23 @@ impl Workspace {
         Ok(())
     }
 
+    fn sync_outliner_selection(&mut self, ui: &mut HostedSurface) -> Result<()> {
+        if let Some((accepted, ids)) = self
+            .hierarchy
+            .selection_since(self.outliner_selection.as_ref())
+        {
+            self.set_selection(ui, ids.into_iter().map(|id| TargetId(id as u64)).collect())?;
+            self.outliner_selection = Some(accepted);
+        } else if let Some(active) = self.hierarchy.active_id(&ui.tree) {
+            self.active = active;
+        }
+        Ok(())
+    }
+
     fn set_selection(&mut self, ui: &mut HostedSurface, selection: Vec<TargetId>) -> Result<()> {
         if let Some(active) = self
             .hierarchy
-            .active_key(&ui.tree)
-            .and_then(|key| key.parse().ok())
+            .active_id(&ui.tree)
             .or_else(|| selection.first().map(|id| id.0 as usize))
         {
             self.active = active;
@@ -669,6 +692,7 @@ impl Editor {
             inspector,
             document,
             selected,
+            outliner_selection: None,
             active: 0,
             undo_count: 0,
             preview_replays: VecDeque::new(),
@@ -743,8 +767,8 @@ impl Editor {
         commands: &mut Vec<HostCommand>,
     ) -> Result<()> {
         self.console.input(ui, event, response);
-        let actions: Vec<_> = ui.tree.drain_actions().collect();
-        for action in actions {
+        for published in ui.take_published_actions() {
+            let action = published.action;
             let name = match &action {
                 UiAction::Trigger { action, .. } => ui.store.action_interner().resolve(*action),
                 _ => None,
@@ -964,9 +988,12 @@ impl HostApp for Editor {
                     ..
                 } = &mut self.workspace;
                 report(assets.sync(runtime.frame.tree, runtime.frame.store));
-                runtime.flush([&mut *mount])?;
-                hierarchy.flush(runtime.frame.tree, runtime.frame.store)?;
-                inspector.flush_mount(runtime.frame.tree, runtime.frame.store)?;
+                inspector.capture_color_text_commits(runtime.frame.tree, runtime.frame.store);
+                runtime.flush_with_controller_mount(
+                    [&mut *mount, inspector.skin_mount()],
+                    hierarchy.controller_mount(),
+                )?;
+                inspector.retire_closed_color(runtime.frame.tree, runtime.frame.store);
                 report(diagnostics.sync(
                     runtime.frame.tree,
                     runtime.frame.store,
@@ -974,11 +1001,7 @@ impl HostApp for Editor {
                 ));
                 Ok(())
             }
-            PREVIEW => {
-                runtime.flush([&mut self.preview.mount])?;
-                self.preview
-                    .flush_mount(runtime.frame.tree, runtime.frame.store)
-            }
+            PREVIEW => self.preview.flush_surface_mounts(runtime),
             _ => runtime.flush(self.frame_mounts(id)),
         }
     }
@@ -1128,12 +1151,12 @@ impl HostApp for Editor {
         event: Option<&InputEvent>,
         response: &mut InputResponse,
         clipboard: &mut ClipboardService,
-        _text: &mut TextLayoutCache,
+        text: &mut TextLayoutCache,
     ) -> Vec<HostCommand> {
         let mut commands = Vec::new();
         match id {
             SCENE => {
-                return report(self.workspace.actions(ui, event, response, clipboard))
+                return report(self.workspace.actions(ui, event, response, clipboard, text))
                     .unwrap_or_default();
             }
             PREVIEW => {
@@ -1146,8 +1169,11 @@ impl HostApp for Editor {
                     ));
                 }
                 let mut forwarded = Vec::new();
-                let actions: Vec<_> = ui.tree.drain_actions().collect();
-                for action in actions {
+                for action in ui
+                    .take_published_actions()
+                    .into_iter()
+                    .map(|item| item.action)
+                {
                     if matches!(&action, UiAction::Trigger { action, .. } if ui.store.action_interner().resolve(*action) == Some("editor.preview_window"))
                     {
                         commands.push(toggle_floating(PREVIEW, self.preview_floating));
@@ -1155,16 +1181,14 @@ impl HostApp for Editor {
                         forwarded.push(action);
                     }
                 }
-                for action in forwarded {
-                    ui.tree.emit_action(action);
-                }
                 let result = self
                     .preview
                     .actions(
                         ui,
                         &self.workspace.studio.catalog,
                         &mut self.workspace.document,
-                        response,
+                        forwarded,
+                        text,
                     )
                     .and_then(|(mut changed, replays)| {
                         for direction in replays {
@@ -1380,18 +1404,36 @@ fn report<T, E: std::fmt::Display>(result: std::result::Result<T, E>) -> Option<
 }
 
 fn route_editor_binding(ui: &mut HostedSurface, action: UiAction) -> Option<fret_data::PathId> {
-    if let Some(UiAction::SetPath {
+    let UiAction::SetPath {
         path,
         phase: EditPhase::Commit,
-        mode: EditMode::Absolute(value),
+        ref mode,
+        channel: None,
         ..
-    }) = ui.store.route_action(ui.tree.id(), action)
+    } = action
+    else {
+        return None;
+    };
+    let value = match mode {
+        EditMode::Absolute(value) => value.clone(),
+        EditMode::RelativeDelta(_) => mode.apply_to(ui.store.public_value(path)?)?,
+    };
+    let _ = ui.store.set(path, value.clone());
+    if let Some(key) = ui.controls.edit_key_for_action(&action)
+        && let Some(revision) = ui.store.revision(path)
+        && ui.store.public_value(path) == Some(&value)
     {
-        let _ = ui.store.set(path, value);
-        Some(path)
-    } else {
-        None
+        ui.controls.acknowledge_write(
+            &mut ui.tree,
+            &mut ui.store,
+            key,
+            fret_base::WriteOutcome::Accepted {
+                canonical: value,
+                revision,
+            },
+        );
     }
+    Some(path)
 }
 
 const OUTLINER: &[u8] = br#"

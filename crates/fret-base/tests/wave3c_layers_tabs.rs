@@ -228,6 +228,7 @@ fn delegated_dismiss_consumes_only_the_current_opening_and_blocks_the_backdrop_c
     assert_eq!(scene.tree.layer_open_generation(panel), Some(opening));
     assert_eq!(scene.tree.focused(), Some(inside));
     scene.activate("inside");
+    scene.flush();
     assert_eq!(scene.value(scene.control("option")), &UiValue::Bool(true));
 
     let stale = escape_attempt(&mut scene);

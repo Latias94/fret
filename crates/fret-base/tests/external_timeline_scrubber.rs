@@ -822,6 +822,65 @@ fn nested_boundary_retires_previously_owned_descendant_parts() {
         handle,
         FocusOnPointer::KeepPrior
     ));
-    let inner = MountedParts::new(&tree, &mount, wrapper, &tags[1]);
+    let mut inner = MountedParts::new(&tree, &mount, wrapper, &tags[1]);
     assert_eq!(inner.part(HANDLE), Some(handle));
+    assert!(projector.configure_activation(
+        &mut tree,
+        &inner,
+        handle,
+        FocusMode::Click,
+        ControlKeys::HORIZONTAL,
+    ));
+    assert!(projector.project_part(
+        &mut tree,
+        &inner,
+        RULES,
+        handle,
+        Some(HANDLE),
+        Projection::default(),
+    ));
+
+    patch_blueprint(
+        &mut tree,
+        &mut store,
+        &mut mount,
+        parse_blueprint(&source).unwrap(),
+    )
+    .unwrap();
+    let delta = mount.take_delta(&mut store);
+    assert!(outer.sync(&mut tree, &mount, &delta, &projector));
+    assert_eq!(outer.part(HANDLE), Some(handle));
+    assert!(projector.configure_activation(
+        &mut tree,
+        &outer,
+        handle,
+        FocusMode::All,
+        ControlKeys::HORIZONTAL,
+    ));
+    assert!(projector.configure_focus_on_pointer(
+        &mut tree,
+        &outer,
+        handle,
+        FocusOnPointer::KeepPrior,
+    ));
+    assert!(projector.project_part(
+        &mut tree,
+        &outer,
+        RULES,
+        handle,
+        Some(HANDLE),
+        Projection {
+            scrubbing: true,
+            ..Default::default()
+        },
+    ));
+    assert!(inner.sync(&mut tree, &mount, &delta, &projector));
+    assert!(!inner.owns(&tree, handle));
+    assert_eq!(tree.focus_mode(handle), FocusMode::All);
+    assert_eq!(tree.focus_on_pointer(handle), FocusOnPointer::KeepPrior);
+    assert_eq!(tree.state_attr(handle, "data-scrubbing"), Some("true"));
+    assert_eq!(
+        tree.semantic_node(handle).unwrap().role,
+        SemanticsRole::Slider
+    );
 }

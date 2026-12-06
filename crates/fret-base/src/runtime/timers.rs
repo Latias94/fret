@@ -15,23 +15,23 @@ enum Timer {
         _reservation: Option<MountTimer>,
     },
     Toast {
-        remaining: Option<Duration>,
+        deadline: Option<Duration>,
         exiting: bool,
     },
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(super) struct DeadlineClock {
-    frame: u64,
-    now_ns: u64,
-    pub(super) elapsed: Duration,
+#[derive(Debug, Default)]
+struct DeadlineClock {
+    now: Duration,
+    input_sample: Duration,
+    injected: bool,
 }
 
 /// A scheduled controller holds one timer slot until it leaves the active set.
 #[derive(Debug, Default)]
 pub(super) struct TimedControls {
     slots: FxHashMap<ControlId, Timer>,
-    clock: Option<DeadlineClock>,
+    clock: DeadlineClock,
 }
 
 impl TimedControls {
@@ -51,11 +51,11 @@ impl TimedControls {
     pub(super) fn schedule_toast_deck(
         &mut self,
         id: ControlId,
-        remaining: Option<Duration>,
+        deadline: Option<Duration>,
         exiting: bool,
     ) {
-        if remaining.is_some() || exiting {
-            self.slots.insert(id, Timer::Toast { remaining, exiting });
+        if deadline.is_some() || exiting {
+            self.slots.insert(id, Timer::Toast { deadline, exiting });
         } else {
             self.remove(&id);
         }
@@ -73,20 +73,77 @@ impl TimedControls {
         self.slots.keys()
     }
 
-    pub(super) fn is_empty(&self) -> bool {
-        self.slots.is_empty()
+    pub(super) fn toast_decks(&self) -> impl Iterator<Item = ControlId> + '_ {
+        self.slots
+            .iter()
+            .filter_map(|(&id, timer)| matches!(timer, Timer::Toast { .. }).then_some(id))
     }
 
-    pub(super) fn clock_for_frame(&self, frame: u64) -> Option<DeadlineClock> {
-        self.clock.filter(|clock| clock.frame == frame)
+    pub(super) fn sampled_time(&self) -> Duration {
+        self.clock.now
+    }
+
+    pub(super) fn now(&self, tree: &UiTree) -> Duration {
+        if self.clock.injected {
+            self.clock.now
+        } else {
+            self.clock.now.max(crate::Typeahead::input_time(tree))
+        }
+    }
+
+    pub(super) fn advance_elapsed(&mut self, tree: &UiTree, elapsed: Duration) {
+        if !self.clock.injected {
+            let input = crate::Typeahead::input_time(tree);
+            // Input time already includes the interval on hosts that advance it independently.
+            self.clock.now = if input > self.clock.input_sample {
+                self.clock.now.max(input)
+            } else {
+                self.clock.now.max(input).saturating_add(elapsed)
+            };
+            self.clock.input_sample = input;
+        }
     }
 }
 
 impl BaseRuntime {
+    pub(crate) fn needs_timed_frame(&self, tree: &UiTree, surface_root: NodeId) -> bool {
+        if self.timed.clock.injected {
+            self.surface_timer_wake_demand(tree, surface_root, 0).demand
+                == WakeDemand::ContinuousFrame
+        } else {
+            // Elapsed-only callers rely on frame ticks to progress countdowns.
+            self.surface_has_timed_controls(tree, surface_root)
+        }
+    }
+
+    pub(super) fn advance_timer_clock(&mut self, tree: &mut UiTree, elapsed: Duration) {
+        if !self.timed.clock.injected {
+            self.pause_elapsed_toasts(tree);
+            self.timed.advance_elapsed(tree, elapsed);
+        }
+        self.sync_paused_toasts(tree);
+    }
+
+    /// Supplies the current monotonic time before dispatching input or changing a toast timer.
+    /// Use the same time domain for frame samples and subsequent input samples.
+    pub fn sample_timer_time(&mut self, tree: &UiTree, monotonic_ns: u64) {
+        if self.owner.is_some_and(|(owner, _)| owner != tree.id()) {
+            return;
+        }
+        let time = Duration::from_nanos(monotonic_ns);
+        if self.timed.clock.injected {
+            self.timed.clock.now = self.timed.clock.now.max(time);
+        } else {
+            let old = self.timed.now(tree);
+            self.timed.clock.now = time;
+            self.timed.clock.injected = true;
+            self.rebase_toast_deadlines(old, time);
+        }
+    }
+
     /// Advances controller motion and toast deadlines once per tree frame. Deadline-driven
     /// presenters use this with [`Self::surface_timer_wake_demand`].
-    /// The first sample establishes the deadline clock. Between samples, enqueue and resume
-    /// use the last sampled time.
+    /// Supply input samples with [`Self::sample_timer_time`] between frames.
     pub fn advance_with_timer_clock(
         &mut self,
         tree: &mut UiTree,
@@ -98,20 +155,9 @@ impl BaseRuntime {
         {
             return;
         }
-        let frame = self.frame.saturating_add(1);
+        self.sample_timer_time(tree, clock.monotonic_ns);
         let elapsed = Duration::try_from_secs_f32(clock.dt_seconds).unwrap_or_default();
-        let previous = self.timed.clock_for_frame(self.frame);
-        let now_ns = clock
-            .monotonic_ns
-            .max(previous.map_or(0, |clock| clock.now_ns));
-        self.timed.clock = Some(DeadlineClock {
-            frame,
-            now_ns,
-            elapsed: previous.map_or(Duration::ZERO, |clock| {
-                Duration::from_nanos(now_ns - clock.now_ns)
-            }),
-        });
-        self.advance(tree, store, frame, elapsed);
+        self.advance(tree, store, self.frame.saturating_add(1), elapsed);
     }
 
     /// Reports controller wake demand for a surface, in the injected frame clock's clock domain.
@@ -124,10 +170,7 @@ impl BaseRuntime {
     ) -> SurfaceWakeDemand {
         let mut demand = WakeDemand::Parked;
         if self.owner.is_some_and(|(owner, _)| owner == tree.id()) {
-            let now = self
-                .timed
-                .clock_for_frame(self.frame)
-                .map_or(monotonic_ns, |clock| clock.now_ns);
+            let now = self.timed.now(tree);
             for (&id, timer) in &self.timed.slots {
                 let root = self.controls[id].root;
                 if tree.kind(root).is_none()
@@ -141,10 +184,16 @@ impl BaseRuntime {
                         demand = WakeDemand::ContinuousFrame;
                         break;
                     }
-                    Timer::Toast { remaining, .. } => {
-                        if let Some(remaining) = remaining {
-                            let delay_ns = u64::try_from(remaining.as_nanos()).unwrap_or(u64::MAX);
-                            let deadline_ns = now.saturating_add(delay_ns);
+                    Timer::Toast { deadline, .. } => {
+                        if let Some(deadline) = deadline {
+                            let deadline = if self.timed.clock.injected {
+                                *deadline
+                            } else {
+                                Duration::from_nanos(monotonic_ns)
+                                    .saturating_add(deadline.saturating_sub(now))
+                            };
+                            let deadline_ns =
+                                u64::try_from(deadline.as_nanos()).unwrap_or(u64::MAX);
                             if demand
                                 .deadline_ns()
                                 .is_none_or(|current| deadline_ns < current)

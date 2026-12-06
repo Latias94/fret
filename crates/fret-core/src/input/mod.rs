@@ -73,7 +73,7 @@ use crate::{
 mod edits;
 pub use edits::{
     AuthoredActionStamp, AuthoredEvent, AuthoredEventInput, AuthoredInputRoute, CompletionStamps,
-    InputRoleBinding,
+    EditReceiptDependency, InputRoleBinding,
 };
 
 records! {
@@ -805,35 +805,6 @@ impl UiTree {
         &self.input.arena
     }
 
-    /// Adds typed provenance to a just-queued authored edit while preserving its payload.
-    /// The event route owns the queue insertion and calls this immediately afterwards.
-    #[doc(hidden)]
-    pub fn stamp_queued_authored_edit(
-        &mut self,
-        kind: &EventKind,
-        proposal: crate::CoreEditProposal,
-    ) -> bool {
-        let Some((_, event)) = self.input.handlers.pending.pop() else {
-            return false;
-        };
-        self.queue_scoped_authored_edit(
-            event.source,
-            event.origin,
-            kind,
-            event.handler,
-            AuthoredEventInput {
-                payload: event.payload,
-                source_kind: event.source_kind,
-                seat: event.seat,
-                surface: event.surface,
-                tx: event.tx,
-                point: event.point,
-                command_context: event.command_context,
-            },
-            proposal,
-        )
-    }
-
     /// Queues a path proposal with its captured occupant while preserving the `SetPath` wire form.
     /// Set `began_session` when a Begin was already queued for this transaction. Retirement
     /// replaces an undelivered Commit for that session with a Cancel.
@@ -871,9 +842,6 @@ impl UiTree {
             tx: proposal.tx,
             channel,
         };
-        if cancel {
-            return self.try_emit_action(action);
-        }
         if !self.accepts_action(&action) {
             return false;
         }
@@ -886,6 +854,7 @@ impl UiTree {
                 origin_occupant: proposal.occupant,
                 surface_occupant,
                 tx: Some(proposal.tx),
+                dependency: None,
                 session_commit: began_session && proposal.phase == EditPhase::Commit,
                 edit: Some(proposal),
             });
@@ -1643,6 +1612,9 @@ impl UiTree {
                     }
                 }
                 InputEvent::PointerLeave { id } => {
+                    let ui_hover = self.pointer_hit_in(root, id).is_some_and(|target| {
+                        self.input_route_policy(root, target) != crate::InputRoutePolicy::EngineOnly
+                    });
                     let mut cleared = false;
                     for index in 0..self.input.captures.len() {
                         let capture = &mut self.input.captures[index];
@@ -1662,6 +1634,8 @@ impl UiTree {
                     cleared |= self.leave_transfer_pointer(root, device, id);
                     InputResponse::default().with_verdict(if cleared {
                         InputRoutingVerdict::CleanupOnly
+                    } else if ui_hover && self.pointer_hit_in(root, id).is_none() {
+                        InputRoutingVerdict::ControlDefault
                     } else {
                         InputRoutingVerdict::PassToEngine
                     })

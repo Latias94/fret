@@ -5,7 +5,9 @@ use fret_core::{
     NodeId, NodeKind, SeatId, UiAction, UiTree, ValueEdit,
 };
 use fret_data::expr::VectorChannel;
-use fret_data::patch::{MountOptions, MountedBlueprint, mount_blueprint, patch_blueprint};
+use fret_data::patch::{
+    MountOptions, MountedBlueprint, VirtualRowPool, mount_blueprint, patch_blueprint,
+};
 use fret_data::{
     ActionPermission, BlueprintDraft, DataStore, MountId, SandboxLimit, SandboxPolicy, UiValue,
     ValidationKind, parse_blueprint,
@@ -410,6 +412,106 @@ fn trailing_denial_and_confirmation_leave_the_entire_block_unpublished() {
 }
 
 #[test]
+fn sandboxed_pool_handlers_write_their_own_slot_and_use_the_module_action_grant() {
+    let blueprint = BlueprintDraft::new(
+        parse_blueprint(
+            r#"@fret(1)
+            action increment(Int)
+            template Main { box { key: "rows" } }
+            template Row {
+                state clicks: Int = 0
+                button {
+                    on click => {
+                        set clicks = clicks + 1
+                        emit increment(clicks)
+                    }
+                }
+            }"#,
+        )
+        .unwrap(),
+    );
+    let namespace = MountId("mod.counter".into());
+    let mut policy = SandboxPolicy::for_mount(namespace.clone());
+    policy.allow_action("mod.counter.increment", ActionPermission::default());
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mount = blueprint
+        .mount(&mut tree, &mut store, "Main", Some(namespace), &policy)
+        .unwrap();
+    let rows = find(&tree, mount.root(), "rows");
+    let mut pool = VirtualRowPool::new(mount.module().clone(), "Row", 2, ["clicks"]);
+    pool.reconcile(
+        &mut tree,
+        &mut store,
+        rows,
+        [(1, &[10.into()][..]), (2, &[20.into()][..])],
+    )
+    .unwrap();
+
+    let button = tree.children(pool.row_mount(&1).unwrap().root())[0];
+    assert!(tree.trigger(button, &EventKind::Click, ChangeSource::Mouse));
+    let actions = store.drain_actions(&mut tree);
+    assert!(matches!(
+        actions.as_slice(),
+        [UiAction::Trigger { action, payload: Some(UiValue::I64(11)), .. }]
+            if store.action_interner().resolve(*action) == Some("mod.counter.increment")
+    ));
+    assert_eq!(
+        store.get(pool.row_path(&1, "clicks").unwrap()),
+        Some(&11.into())
+    );
+    assert_eq!(
+        store.get(pool.row_path(&2, "clicks").unwrap()),
+        Some(&20.into())
+    );
+}
+
+#[test]
+fn frame_publication_releases_a_confirmable_handler_only_after_approval() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let namespace = MountId("mod.editor".into());
+    let mut policy = SandboxPolicy::for_mount(namespace.clone());
+    for field in ["host.left", "host.right"] {
+        policy.allow_read(field);
+        policy.allow_write(field);
+    }
+    policy.allow_read("host.action");
+    policy.allow_action(
+        "mod.editor.save",
+        ActionPermission {
+            confirmation: Some("Save?".into()),
+        },
+    );
+    let action = store.path("host.action");
+    assert!(store.set(action, "save".into()));
+    let draft = BlueprintDraft::new(parse_blueprint(EVENTS).unwrap());
+    let mut mount = draft
+        .mount(&mut tree, &mut store, "Main", Some(namespace), &policy)
+        .unwrap();
+    let button = find(&tree, mount.root(), "save");
+    let clicks = mount
+        .local_path(mount.instance(button).unwrap(), "clicks")
+        .unwrap();
+
+    for allow in [false, true] {
+        assert!(tree.trigger(button, &EventKind::Click, ChangeSource::Mouse));
+        let mut batch = store.publish_frame(&mut tree, [&mut mount]).unwrap();
+        assert!(batch.actions.is_empty());
+        assert_eq!(store.get(clicks), Some(&0_i64.into()));
+        let request = batch.confirmations.pop().unwrap();
+        assert!(batch.confirmations.is_empty());
+        assert_eq!(request.event().source, button);
+        assert_eq!(request.actions()[0].1, "Save?");
+        assert!(store.resolve_confirmation(&tree, request, allow));
+        let settled = store.publish_frame(&mut tree, [&mut mount]).unwrap();
+        assert!(settled.confirmations.is_empty());
+        assert_eq!(settled.actions.len(), if allow { 3 } else { 0 });
+        assert_eq!(store.get(clicks), Some(&i64::from(allow).into()));
+    }
+}
+
+#[test]
 fn projected_writes_validate_the_staged_row_before_publishing() {
     let source = r#"
         @fret(1)
@@ -572,6 +674,94 @@ fn authored_events_read_queued_controls_and_recompute_staged_dependencies_in_ord
     assert_eq!(store.revision(derived), revision);
     mount.flush(&mut tree, &mut store).unwrap();
     assert_eq!(store.get(derived), Some(&61_i64.into()));
+}
+
+#[test]
+fn authored_handlers_observe_only_complete_mounted_local_groups() {
+    use fret_core::{ChangeReason, CoreEditProposal, TransactionId, WriterAuthority};
+    use fret_data::frame::SettlementOutcome;
+
+    let program = compiled(
+        r#"@fret(1)
+        action observe(Bool)
+        state old: Bool = true
+        state next: Bool = false
+        computed one_selected: Bool = old != next
+        template Main {
+            box {
+                box { key: "old" }
+                box { key: "next" }
+                box { key: "observer"; on click => emit observe(one_selected) }
+            }
+        }"#,
+    );
+    for retire in [false, true] {
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let mut mount = program
+            .mount(&mut tree, &mut store, "Main", MountOptions::default())
+            .unwrap();
+        let root = mount.root();
+        let [old, next, observer] = ["old", "next", "observer"].map(|key| find(&tree, root, key));
+        let [old_path, next_path] =
+            ["old", "next"].map(|name| store.find_path(&mount.namespace().qualify(name)).unwrap());
+        let tx = TransactionId::allocate();
+        let queue = |tree: &mut UiTree, node, path, phase, value| {
+            let occupant = tree.occupant_id(node).unwrap();
+            let mut proposal = CoreEditProposal::absolute(
+                tx,
+                phase,
+                UiValue::Bool(value),
+                ChangeReason::TriggerToggle,
+                SeatId::PRIMARY,
+                tree.surface_origin(root),
+            )
+            .with_occupant(occupant);
+            proposal.writer = Some(WriterAuthority::MountedLocalPath(path));
+            proposal.address_revision = store.revision(path);
+            assert!(tree.queue_path_proposal(
+                occupant,
+                path,
+                None,
+                ChangeSource::Keyboard,
+                proposal,
+                phase == EditPhase::Commit
+            ));
+        };
+        queue(&mut tree, old, old_path, EditPhase::Begin, true);
+        queue(&mut tree, old, old_path, EditPhase::Commit, false);
+        assert!(tree.trigger(observer, &EventKind::Click, ChangeSource::Keyboard));
+        queue(&mut tree, next, next_path, EditPhase::Begin, false);
+        queue(&mut tree, next, next_path, EditPhase::Commit, true);
+        assert!(tree.trigger(observer, &EventKind::Click, ChangeSource::Keyboard));
+        if retire {
+            assert!(tree.retire_occupant(next).is_some());
+        }
+
+        let batch = store.publish_frame(&mut tree, [&mut mount]).unwrap();
+        assert_eq!(batch.actions.len(), 2);
+        assert!(batch.actions.iter().all(|event| matches!(
+            &event.action,
+            UiAction::Trigger {
+                payload: Some(UiValue::Bool(true)),
+                ..
+            }
+        )));
+        assert_eq!(store.get(old_path), Some(&UiValue::Bool(retire)));
+        assert_eq!(store.get(next_path), Some(&UiValue::Bool(!retire)));
+        if retire {
+            let [survivor] = batch.settlements.as_slice() else {
+                panic!("expected one surviving receipt, got {batch:?}");
+            };
+            assert_eq!(survivor.occupant.node, old);
+            assert_eq!(survivor.outcome, SettlementOutcome::Retired);
+        } else {
+            assert_eq!(batch.settlements.len(), 2);
+            assert!(batch.settlements.iter().all(|receipt| {
+                receipt.tx == tx && matches!(receipt.outcome, SettlementOutcome::Applied { .. })
+            }));
+        }
+    }
 }
 
 #[test]

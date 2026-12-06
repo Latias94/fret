@@ -129,6 +129,7 @@ struct Reveal {
     progress: f32,
     start: (f32, f32),
     open: bool,
+    open_from: Option<(Orientation, f32)>,
     frozen: Option<FrozenSize>,
 }
 
@@ -193,6 +194,7 @@ impl Reveal {
             progress,
             start: (progress, progress),
             open,
+            open_from: None,
             frozen: None,
         }
     }
@@ -207,9 +209,18 @@ impl Reveal {
         end + (factor - end) * remaining.powi(3)
     }
 
-    fn set_open(&mut self, open: bool) {
+    fn set_open(&mut self, tree: &UiTree, node: NodeId, axis: Orientation, open: bool) {
         if self.open != open {
-            self.start = (self.progress, self.eased());
+            let from = (open && self.moving())
+                .then(|| Self::visible_extent(tree, node, axis))
+                .flatten();
+            let factor = if from.is_some() {
+                0.0
+            } else {
+                self.closing_factor()
+            };
+            self.start = (self.progress, factor);
+            self.open_from = from.map(|extent| (axis, extent));
             self.open = open;
         }
     }
@@ -218,21 +229,34 @@ impl Reveal {
         self.progress != f32::from(self.open)
     }
 
-    fn freeze(&mut self, tree: &mut UiTree, node: NodeId, axis: Orientation) {
-        let Some(bounds) = tree.local_bounds(node) else {
-            return;
-        };
-        let visible = if axis == Orientation::Vertical {
+    fn visible_extent(tree: &UiTree, node: NodeId, axis: Orientation) -> Option<f32> {
+        let bounds = tree.local_bounds(node)?;
+        Some(if axis == Orientation::Vertical {
             bounds.height
         } else {
             bounds.width
+        })
+    }
+
+    fn closing_factor(&self) -> f32 {
+        if self.open_from.is_some() {
+            1.0
+        } else {
+            self.eased()
+        }
+    }
+
+    fn freeze(&mut self, tree: &mut UiTree, node: NodeId, axis: Orientation) {
+        let Some(visible) = Self::visible_extent(tree, node, axis) else {
+            return;
         };
-        if visible <= 0.0 || self.eased() <= 0.0 {
+        let factor = self.closing_factor();
+        if visible <= 0.0 || factor <= 0.0 {
             return;
         }
         let mut frozen = FrozenSize {
             axis,
-            size: Length::Px(visible / self.eased()),
+            size: Length::Px(visible / factor),
             original: [Length::Auto; 4],
             grow: 0.0,
         };
@@ -245,6 +269,12 @@ impl Reveal {
     fn update(&mut self, tree: &mut UiTree, node: NodeId, axis: Orientation) {
         let moving = self.moving();
         let eased = self.eased();
+        self.open_from = self
+            .open_from
+            .filter(|&(from_axis, _)| moving && from_axis == axis);
+        let axis_index = usize::from(axis == Orientation::Vertical);
+        tree.set_reveal_start_extent(node, axis_index, self.open_from.map(|(_, extent)| extent));
+        tree.set_reveal_start_extent(node, 1 - axis_index, None);
         tree.set_control_hidden(node, !self.open && !moving);
         if let Ok(mut slot) = tree.node_mut(node) {
             if self
@@ -733,7 +763,7 @@ impl BaseRuntime {
                     reveal.freeze(tree, node, disclosure.orientation);
                 }
             }
-            reveal.set_open(open);
+            reveal.set_open(tree, node, disclosure.orientation, open);
             if immediate {
                 reveal.progress = f32::from(open);
             }
@@ -818,18 +848,20 @@ impl BaseRuntime {
         seat: SeatId,
         source: ChangeSource,
     ) -> Option<EditKey> {
+        if self.part_owner(target)?.part != TRIGGER {
+            return None;
+        }
+        self.retire_stale_edit(tree, id);
         let control = &self.controls[id];
         let Behavior::Disclosure(disclosure) = &control.behavior else {
             return None;
         };
-        if self.part_owner(target)?.part != TRIGGER {
-            return None;
-        }
         let value = disclosure.proposal(control, target)?;
         if disclosure.atomic_change
+            && let Some(occupant) = tree.occupant_id(control.root)
             && let authority @ (WriterAuthority::HostPath(path)
             | WriterAuthority::ProjectedHostPath { local: path, .. }) =
-                control.writer_authority(store, self.transactional_row_source)
+                self.resolve_writer_authority(tree, store, occupant)
         {
             return self.submit_queued_commit(
                 tree,

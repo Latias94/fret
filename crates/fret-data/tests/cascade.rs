@@ -457,6 +457,171 @@ fn negation_rejects_combinators_nesting_and_malformed_lists() {
 }
 
 #[test]
+fn rtl_tracks_effective_layout_direction_in_mixed_subtrees() {
+    use fret_core::layout::{Direction, LayoutPass, ViewportMetrics};
+
+    let source = parse_blueprint(
+        r#"@fret(1)
+        extern flow: String
+        style (.region) { direction: flow }
+        style (.sample:rtl) { opacity: 0.25 }
+        style (.sample:not(:rtl)) { opacity: 0.75 }
+        template Sample {
+            box { class: "sample"; width: 20px; margin-start: 12px; }
+        }
+        template Main {
+            col { key: "changing"; class: "region"; width: 100px; align-items: "start";
+                Sample &inherited
+                col { key: "ltr"; direction: "ltr"; Sample &isolated }
+            }
+            col { key: "sibling"; direction: "rtl"; Sample &sibling_item }
+        }"#,
+    )
+    .unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let dir = store.path("flow");
+    assert!(store.set(dir, "rtl".into()));
+    let mut mount = mount_blueprint(&mut tree, &mut store, source, "Main", None).unwrap();
+    let changing = tree.find_by_key(mount.root(), "changing").unwrap();
+    let ltr = tree.find_by_key(mount.root(), "ltr").unwrap();
+    let sibling = tree.find_by_key(mount.root(), "sibling").unwrap();
+    let inherited = tree.children(changing)[0];
+    let isolated = tree.children(ltr)[0];
+    let sibling_item = tree.children(sibling)[0];
+    let opacity = |tree: &UiTree, node| tree.style(node).unwrap().opacity;
+    let offset = |tree: &mut UiTree| {
+        tree.layout(LayoutPass::new(ViewportMetrics::new([200.0, 100.0])));
+        tree.bounds(inherited).unwrap().x - tree.bounds(changing).unwrap().x
+    };
+    assert_eq!(opacity(&tree, inherited), 0.25);
+    assert_eq!(offset(&mut tree), 68.0);
+    assert_eq!(opacity(&tree, isolated), 0.75);
+    assert_eq!(opacity(&tree, sibling_item), 0.25);
+
+    for (dir_value, expected, start) in [("ltr", 0.75, 12.0), ("inherit", 0.75, 12.0)] {
+        assert!(store.set(dir, dir_value.into()));
+        mount.flush(&mut tree, &mut store).unwrap();
+        assert_eq!(opacity(&tree, inherited), expected);
+        assert_eq!(offset(&mut tree), start);
+        assert_eq!(opacity(&tree, isolated), 0.75);
+        assert_eq!(opacity(&tree, sibling_item), 0.25);
+    }
+    tree.set_root_language(Direction::Rtl, None);
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(opacity(&tree, inherited), 0.25);
+    assert_eq!(offset(&mut tree), 68.0);
+    assert_eq!(opacity(&tree, isolated), 0.75);
+    assert_eq!(opacity(&tree, sibling_item), 0.25);
+}
+
+#[test]
+fn a_child_mount_inherits_direction_in_the_same_publication_as_its_parent() {
+    let parent = parse_blueprint(
+        r#"@fret(1)
+        extern flow: String
+        template Main { col { direction: flow } }"#,
+    )
+    .unwrap();
+    let child = parse_blueprint(
+        r#"@fret(1)
+        style (.sample:rtl) { opacity: 0.25 }
+        style (.sample:not(:rtl)) { opacity: 0.75 }
+        template Main { box { class: "sample" } }"#,
+    )
+    .unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let flow = store.path("flow");
+    assert!(store.set(flow, "ltr".into()));
+    let mut parent = mount_blueprint(&mut tree, &mut store, parent, "Main", None).unwrap();
+    let mut child = mount_blueprint(&mut tree, &mut store, child, "Main", None).unwrap();
+    let container = tree.children(parent.root())[0];
+    let node = tree.children(child.root())[0];
+    tree.append_child(container, child.root()).unwrap();
+
+    for (direction, opacity) in [("rtl", 0.25), ("ltr", 0.75)] {
+        assert!(store.set(flow, direction.into()));
+        store
+            .flush_mounts(&mut tree, [&mut child, &mut parent])
+            .unwrap();
+        assert_eq!(tree.style(node).unwrap().opacity, opacity);
+    }
+}
+
+#[test]
+fn rtl_rematches_descendants_when_a_bound_class_changes_direction() {
+    let source = parse_blueprint(
+        r#"@fret(1)
+        extern reverse: Bool
+        style (.reverse) { direction: "rtl" }
+        style (.sample:rtl) { opacity: 0.25 }
+        style (.sample:not(:rtl)) { opacity: 0.75 }
+        template Main {
+            col { class: reverse ? "reverse" : ""; box { class: "sample" } }
+        }"#,
+    )
+    .unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let reverse = store.path("reverse");
+    assert!(store.set(reverse, false.into()));
+    let mut mount = mount_blueprint(&mut tree, &mut store, source, "Main", None).unwrap();
+    let sample = tree.children(tree.children(mount.root())[0])[0];
+
+    for (value, expected) in [(false, 0.75), (true, 0.25), (false, 0.75)] {
+        let _ = store.set(reverse, value.into());
+        mount.flush(&mut tree, &mut store).unwrap();
+        assert_eq!(tree.style(sample).unwrap().opacity, expected);
+    }
+}
+
+#[test]
+fn rtl_follows_layer_layout_parent_changes() {
+    use fret_core::layout::{Direction, LayoutPass, ViewportMetrics};
+
+    let source = parse_blueprint(
+        r#"@fret(1)
+        extern placement: String
+        style (.sample:rtl) { opacity: 0.25 }
+        style (.sample:not(:rtl)) { opacity: 0.75 }
+        template Main {
+            col { direction: "rtl";
+                col { layer: "persistent"; placement: placement;
+                    key: "panel"; width: 100px; height: 40px; align-items: "start";
+                    box { class: "sample"; width: 20px; height: 20px; margin-start: 12px; }
+                }
+            }
+        }"#,
+    )
+    .unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let placement = store.path("placement");
+    assert!(store.set(placement, "viewport-center".into()));
+    let mut mount = mount_blueprint(&mut tree, &mut store, source, "Main", None).unwrap();
+    let panel = tree.find_by_key(mount.root(), "panel").unwrap();
+    let child = tree.children(panel)[0];
+    let check = |tree: &mut UiTree, expected_opacity, expected_offset| {
+        tree.layout(LayoutPass::new(ViewportMetrics::new([200.0, 100.0])));
+        let offset = tree.bounds(child).unwrap().x - tree.bounds(panel).unwrap().x;
+        assert_eq!(offset, expected_offset);
+        assert_eq!(tree.style(child).unwrap().opacity, expected_opacity);
+    };
+    check(&mut tree, 0.75, 12.0);
+    tree.set_root_language(Direction::Rtl, None);
+    mount.flush(&mut tree, &mut store).unwrap();
+    check(&mut tree, 0.25, 68.0);
+    tree.set_root_language(Direction::Ltr, None);
+    mount.flush(&mut tree, &mut store).unwrap();
+    check(&mut tree, 0.75, 12.0);
+
+    assert!(store.set(placement, "".into()));
+    mount.flush(&mut tree, &mut store).unwrap();
+    check(&mut tree, 0.25, 68.0);
+}
+
+#[test]
 fn runtime_attributes_match_all_channels_and_only_invalidate_their_node() {
     let source = parse_blueprint(
         r#"

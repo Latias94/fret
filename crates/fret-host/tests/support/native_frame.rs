@@ -240,8 +240,11 @@ fn plain_button_space_press_stays_idle_and_an_intercepted_release_cancels_it() {
 
 #[test]
 fn on_demand_redraw_keeps_toast_timers_running_until_expiration() {
-    let (mut ui, mut app, mut input) = mount_controls(
-        r#"
+    use super::control_timer_redraw;
+    use fret_core::WakeDemand;
+    use std::time::Duration;
+
+    let source = r#"
         @fret(1)
 
         template Main {
@@ -256,34 +259,87 @@ fn on_demand_redraw_keeps_toast_timers_running_until_expiration() {
                 }
             }
         }
-        "#,
-    );
+        "#;
+    let (mut ui, mut app, input) = mount_controls(source);
     let mut text = TextLayoutCache::new();
     let viewport = ui.tree.find_by_key(ui.root, "toasts").unwrap();
     let viewport = ui.controls.control(viewport).unwrap();
-    let toast = fret_base::Toast::new("Saved", Some(std::time::Duration::from_millis(120)));
+    let start = 8_000_000_000;
+    let step = |ui: &mut HostedSurface, app: &mut MountedApp, text: &mut TextLayoutCache, now| {
+        let mut input = input;
+        input.delta_seconds = 0.001;
+        ui.advance_native_frame(&mut input, now);
+        ui.flush_mounts_with_app(SURFACE, text, app).unwrap();
+        ui.step_with_app(SURFACE, input, text, app).unwrap()
+    };
+    let epoch = ui.shortcut_epoch;
+    step(
+        &mut ui,
+        &mut app,
+        &mut text,
+        epoch + Duration::from_nanos(start),
+    );
+    let toast = fret_base::Toast::new("Saved", Some(Duration::from_millis(120)));
     assert!(
         ui.controls
             .push_toast(&mut ui.tree, viewport, toast)
             .is_some()
     );
-    input.delta_seconds = 0.05;
-    for _ in 0..2 {
-        let _ = ui.tree.take_anim_frame_request();
-        let result = ui
-            .step_with_app(SURFACE, input, &mut text, &mut app)
-            .unwrap();
-        assert!(result.motion_busy);
-        assert!(!ui.tree.has_active_animations());
-        assert!(!ui.tree.take_anim_frame_request());
-        assert!(!ui.store.has_pending_layout_feedback(&ui.tree, ui.root));
-        assert!(redraw_after_frame(&mut ui, RedrawPolicy::OnDemand, result));
-    }
-    let result = ui
-        .step_with_app(SURFACE, input, &mut text, &mut app)
-        .unwrap();
+    let deadline = start + 120_000_000;
+    let due = epoch + Duration::from_nanos(deadline);
+    let before = due - Duration::from_nanos(1);
+    let (mut later, mut later_app, _) = mount_controls(source);
+    later.shortcut_epoch = epoch + Duration::from_secs(1);
+    step(
+        &mut later,
+        &mut later_app,
+        &mut text,
+        epoch + Duration::from_nanos(start),
+    );
+    let later_viewport = later.tree.find_by_key(later.root, "toasts").unwrap();
+    let later_viewport = later.controls.control(later_viewport).unwrap();
+    let later_timeout = Duration::from_millis(240);
+    assert!(
+        later
+            .controls
+            .push_toast(
+                &mut later.tree,
+                later_viewport,
+                fret_base::Toast::new("Later", Some(later_timeout))
+            )
+            .is_some()
+    );
+    let _ = ui.tree.take_anim_frame_request();
+    let result = step(&mut ui, &mut app, &mut text, before);
+    assert!(!result.motion_busy);
+    assert!(!redraw_after_frame(&mut ui, RedrawPolicy::OnDemand, result));
+    assert_eq!(ui.controls.toast_presentations(viewport).count(), 1);
+    assert_eq!(
+        ui.wake_demand(deadline - 1).demand,
+        WakeDemand::OneShotDeadline {
+            deadline_ns: deadline
+        },
+    );
+    assert_eq!(ui.next_deadline(before), Some(due));
+    assert_eq!(control_timer_redraw([&ui], before), (false, Some(due)));
+    assert_eq!(
+        control_timer_redraw([&later, &ui], before),
+        (false, Some(due))
+    );
+    assert_eq!(control_timer_redraw([&ui], due), (true, None));
+
+    let result = step(&mut ui, &mut app, &mut text, due);
     assert!(!result.motion_busy);
     assert_eq!(ui.controls.toast_presentations(viewport).count(), 0);
+    assert_eq!(ui.wake_demand(deadline).demand, WakeDemand::Parked);
+    assert_eq!(control_timer_redraw([&ui], due), (false, None));
+    assert_eq!(
+        control_timer_redraw([&later, &ui], due),
+        (
+            false,
+            Some(epoch + Duration::from_nanos(start) + later_timeout)
+        )
+    );
     assert!(!redraw_after_frame(&mut ui, RedrawPolicy::OnDemand, result));
 }
 

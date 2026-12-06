@@ -1,17 +1,15 @@
 use std::{collections::BTreeMap, iter::successors, sync::Arc};
 
-use fret_base::{
-    BaseRuntime, CONTROL_TAGS, ControlEvent, ControlInput, ControlInputSnapshot, DraftPhase,
-    EditKey, PartId, WriteOutcome,
-};
+use fret_base::{CONTROL_TAGS, DraftPhase, EditKey, PartId, WriteOutcome};
 use fret_core::{
-    ActionId, EditPhase, InputEvent, InputResponse, NodeId, NodeKind, OccupantId, PointerButton,
-    PointerId, SeatId, UiAction, UiTree, UiValue,
+    EditPhase, InputEvent, InputResponse, NodeId, NodeKind, PointerButton, PointerId, SeatId,
+    UiAction, UiTree, UiValue,
     layout::Length,
     semantics::{SemanticActionRequest, SemanticsActions},
 };
 use fret_data::{
     BlueprintError, DataStore, FieldKind, PathId, UiBlueprint, WriterAuthority,
+    frame::PublishedAction,
     patch::{CompiledModule, EnvironmentScope, MountOptions, MountedBlueprint},
 };
 use fret_host::session::HostedSurface;
@@ -33,7 +31,6 @@ use super::{
 
 const COLOR_TAG: &str = "hdr_color_picker";
 const NUMBER_INPUT: PartId = PartId("input");
-const ROW_WRITE: &str = "editor.inspector_row_write";
 
 pub(super) fn compile_skin(
     skin: UiBlueprint,
@@ -54,8 +51,6 @@ pub(super) struct WorkbenchInspector {
     mount: MountedBlueprint,
     parts: InspectorParts,
     controller: InspectorController,
-    base: BaseRuntime,
-    input: Option<(ControlInputSnapshot, Option<NodeId>)>,
     pin: NodeId,
     color: Option<ColorBinding>,
     previous_picker: Option<ColorPicker>,
@@ -71,19 +66,6 @@ struct ColorBinding {
     target: ColorEditTarget,
     active: bool,
     sample: Option<EyedropperRequest>,
-}
-
-struct RowWrite {
-    action: UiAction,
-    writer: OccupantId,
-    origin: Option<OccupantId>,
-    receipt: Option<(EditKey, PathId)>,
-}
-
-impl RowWrite {
-    fn is_live(&self, tree: &UiTree) -> bool {
-        self.writer.is_live_in(tree) && self.origin.is_none_or(|origin| origin.is_live_in(tree))
-    }
 }
 
 impl WorkbenchInspector {
@@ -121,17 +103,15 @@ impl WorkbenchInspector {
             .find_by_key(root, "inspector-pin")
             .ok_or("Missing inspector pin")?;
         let parts = InspectorParts::attach(&ui.tree, &ui.store, &mount, root)?;
-        let mut base = BaseRuntime::default();
-        base.set_transactional_row_source(parts.rows);
-        base.attach(&mut ui.tree, &mut ui.store, &mount)?;
+        ui.store
+            .register_transactional_row_source(&mount, parts.rows);
+        ui.controls.attach(&mut ui.tree, &mut ui.store, &mount)?;
         let mut controller = InspectorController::default();
         controller.folds = document.inspector_folds.clone();
         let mut inspector = Self {
             mount,
             parts,
             controller,
-            base,
-            input: None,
             pin,
             color: None,
             previous_picker: None,
@@ -145,19 +125,16 @@ impl WorkbenchInspector {
         &mut self.mount
     }
 
-    pub fn flush_mount(
-        &mut self,
-        tree: &mut UiTree,
-        store: &mut DataStore,
-    ) -> std::result::Result<(), BlueprintError> {
-        self.base.flush(tree, store, &mut self.mount)?;
-        let _ = self.base.take_delta();
+    pub fn retire_closed_color(&mut self, tree: &mut UiTree, store: &mut DataStore) {
         if self.color.is_some() && !self.color_is_current(tree, store) {
             self.retire_color(tree, store);
-            self.base.flush(tree, store, &mut self.mount)?;
-            let _ = self.base.take_delta();
         }
-        Ok(())
+    }
+
+    pub fn capture_color_text_commits(&mut self, tree: &UiTree, store: &DataStore) {
+        if let Some(color) = &mut self.color {
+            color.controller.capture_text_commits(tree, store);
+        }
     }
 
     pub fn set_selection(
@@ -241,18 +218,6 @@ impl WorkbenchInspector {
                 ..Default::default()
             });
         }
-        let snapshot = self.base.capture_input(&ui.tree, event);
-        if let Some(response) = self.base.pre_dispatch(
-            &mut ui.tree,
-            &mut ui.store,
-            ui.root,
-            event,
-            Default::default(),
-            snapshot,
-        ) {
-            return Some(response);
-        }
-        self.input = Some((snapshot, ui.tree.focused_for_seat(event.seat())));
         None
     }
 
@@ -273,15 +238,17 @@ impl WorkbenchInspector {
         ) {
             request.numeric = None;
         }
-        self.base
-            .dispatch_semantic(
-                &mut ui.tree,
-                &mut ui.store,
-                ui.root,
-                SeatId::PRIMARY,
-                request,
-            )
-            .is_some()
+        self.mount.is_live_node(request.target)
+            && ui
+                .controls
+                .dispatch_semantic(
+                    &mut ui.tree,
+                    &mut ui.store,
+                    ui.root,
+                    SeatId::PRIMARY,
+                    request,
+                )
+                .is_some()
     }
 
     pub fn route_input(
@@ -313,7 +280,6 @@ impl WorkbenchInspector {
                     .controller
                     .resolve_eyedropper(&ui.tree, &mut ui.store, request, sample)?;
             }
-            self.input = None;
             response.consumed = true;
             return Ok(());
         }
@@ -323,48 +289,19 @@ impl WorkbenchInspector {
         ) {
             self.sampling_press = None;
         }
-        if let Some((state, focused)) = self.input.take() {
-            let seat = event.seat();
-            if let Some(input) = focused
-                && ui.tree.focused_for_seat(seat) != Some(input)
-                && self
-                    .base
-                    .part_owner(input)
-                    .filter(|owner| owner.part == NUMBER_INPUT)
-                    .and_then(|owner| self.base.state(owner.control))
-                    .is_some_and(|control| {
-                        control.draft_phase() == Some(DraftPhase::Editing)
-                            && control.draft_text().is_some()
-                    })
-            {
-                let source = ui.tree.active_input_device_for_seat(seat).source();
-                self.base.handle(
-                    &mut ui.tree,
-                    &mut ui.store,
-                    ui.root,
-                    ControlInput {
-                        target: input,
-                        source,
-                        seat,
-                        event: ControlEvent::Cancel,
-                    },
-                );
-            }
-            self.base
-                .route_input(&mut ui.tree, &mut ui.store, ui.root, event, state, response);
-            // A relative draft can carry a delta while the selected values still differ.
-            if let InputEvent::PointerMove { id, .. } = *event
-                && let Some(capture) = ui.tree.pointer_capture(id)
-                && let Some(owner) = self.base.part_owner(capture.target)
-                && owner.part == PartId("handle")
-                && let Some(control) = self.base.state(owner.control)
-                && control.accepted_value() == &UiValue::Null
-                && control.draft_phase() == Some(DraftPhase::Editing)
-                && let Some(input) = control.part(NUMBER_INPUT)
-                && matches!(ui.tree.kind(input), Some(NodeKind::Text(text)) if !text.is_empty())
-            {
-                ui.tree.node_mut(input)?.set_text("")?;
-            }
+        // A relative draft can carry a delta while the selected values still differ.
+        if let InputEvent::PointerMove { id, .. } = *event
+            && let Some(capture) = ui.tree.pointer_capture(id)
+            && self.mount.is_live_node(capture.target)
+            && let Some(owner) = ui.controls.part_owner(capture.target)
+            && owner.part == PartId("handle")
+            && let Some(control) = ui.controls.state(owner.control)
+            && control.accepted_value() == &UiValue::Null
+            && control.draft_phase() == Some(DraftPhase::Editing)
+            && let Some(input) = control.part(NUMBER_INPUT)
+            && matches!(ui.tree.kind(input), Some(NodeKind::Text(text)) if !text.is_empty())
+        {
+            ui.tree.node_mut(input)?.set_text("")?;
         }
         if self.color.is_some() && !self.color_is_current(&ui.tree, &ui.store) {
             self.cancel_color(ui)?;
@@ -377,61 +314,61 @@ impl WorkbenchInspector {
         Ok(())
     }
 
-    pub fn drain_actions(
+    pub fn apply_actions(
         &mut self,
         ui: &mut HostedSurface,
         document: &mut Document,
+        actions: Vec<PublishedAction>,
     ) -> Result<(bool, Vec<UiAction>)> {
-        let marker = ui.store.action_interner_mut().intern(ROW_WRITE);
-        let mut writes = self.stage_row_writes(ui, marker);
-        let batch = ui.store.publish_frame(&mut ui.tree, [&mut self.mount])?;
         let mut changed = self.apply_color_events(ui, document)?;
         let mut forwarded = Vec::new();
-        for action in batch.into_actions() {
-            let (action, receipt, claimed) = match action {
-                UiAction::Trigger {
-                    action,
-                    payload: Some(UiValue::U64(index)),
-                    ..
-                } if action == marker => {
-                    let Some(write) = writes.get_mut(index as usize).and_then(Option::take) else {
-                        continue;
-                    };
-                    if !write.is_live(&ui.tree) {
-                        continue;
-                    }
-                    (write.action, write.receipt, true)
-                }
-                action => (action, None, false),
-            };
-            if self.handle_picker_action(ui, &action, document)? {
+        if actions.is_empty() {
+            return Ok((changed, forwarded));
+        }
+        for item in actions {
+            if !item.is_deliverable_in(&ui.tree) {
+                continue;
+            }
+            let action = &item.action;
+            if self.handle_picker_action(ui, action, document)? {
                 changed |= self.apply_color_events(ui, document)?;
                 continue;
             }
-            if matches!(&action, UiAction::Trigger { source, action, .. }
+            if matches!(action, UiAction::Trigger { source, action, .. }
                 if *source == self.pin && ui.store.action_interner().resolve(*action) == Some("editor.inspector_pin"))
             {
                 self.toggle_pin(ui, document)?;
                 continue;
             }
+            let receipt = match (action, item.writer) {
+                (
+                    UiAction::SetPath {
+                        phase: EditPhase::Commit,
+                        ..
+                    },
+                    Some(WriterAuthority::ProjectedHostPath { local, host }),
+                ) if host == self.parts.rows => ui
+                    .controls
+                    .edit_key_for_action(action)
+                    .map(|key| (key, local)),
+                _ => None,
+            };
             let result = document.edit(|sink| {
-                self.parts.handle_action(
+                self.parts.handle_published_action(
                     &mut self.controller,
                     &ui.tree,
                     &ui.store,
                     &self.mount,
-                    &action,
+                    &item,
                     sink,
                 )
             });
-            match result {
-                InspectorAction::Forward => {
-                    if !claimed {
-                        forwarded.push(action);
-                    }
+            let applied = match result {
+                InspectorAction::Forward if receipt.is_none() => {
+                    forwarded.push(item.action);
                     continue;
                 }
-                InspectorAction::Handled => {
+                InspectorAction::Handled | InspectorAction::Forward => {
                     if document.inspector_folds != self.controller.folds {
                         document.inspector_folds = self.controller.folds.clone();
                     }
@@ -445,28 +382,31 @@ impl WorkbenchInspector {
                             },
                         );
                     }
+                    false
                 }
                 InspectorAction::Applied(edit) => {
                     changed |= !edit.applied.changes.is_empty();
                     self.feedback(ui, "");
                     self.import_targets(ui, document)?;
+                    true
                 }
                 InspectorAction::Rejected(issue) => {
                     self.feedback(ui, issue.message.as_str());
                     if let Some((key, _)) = receipt {
                         self.reject_number(ui, key, issue);
                     }
-                    self.publish(ui)?;
-                    self.flush(ui)?;
-                    continue;
+                    false
                 }
-            }
+            };
             self.publish(ui)?;
-            if let Some((key, path)) = receipt
-                && let (Some(canonical), Some(revision)) =
-                    (ui.store.get(path).cloned(), ui.store.revision(path))
+            if applied
+                && let Some((key, path)) = receipt
+                && let (Some(canonical), Some(revision)) = (
+                    ui.store.public_value(path).cloned(),
+                    ui.store.revision(path),
+                )
             {
-                self.base.acknowledge_write(
+                ui.controls.acknowledge_write(
                     &mut ui.tree,
                     &mut ui.store,
                     key,
@@ -482,143 +422,8 @@ impl WorkbenchInspector {
         Ok((changed, forwarded))
     }
 
-    /// Keeps Inspector-owned local paths out of Data's local writer while preserving
-    /// their order relative to other actions in the published batch.
-    fn stage_row_writes(&self, ui: &mut HostedSurface, marker: ActionId) -> Vec<Option<RowWrite>> {
-        ui.tree.flush_drag_events();
-        let store = &ui.store;
-        let mut writes = Vec::new();
-        ui.tree
-            .resolve_action_queue_with_provenance(|tree, mut actions, stamps| {
-                for action in &mut actions {
-                    let UiAction::SetPath {
-                        source,
-                        path,
-                        seat,
-                        surface,
-                        source_kind,
-                        tx,
-                        ..
-                    } = *action
-                    else {
-                        continue;
-                    };
-                    if !self.parts.owns_write_path(store, path)
-                        && !self.color.as_ref().is_some_and(|color| {
-                            self.mount.tag(source) == Some("text_input")
-                                && self
-                                    .mount
-                                    .write_binding(source, "value")
-                                    .is_some_and(|write| write.path == path)
-                                && successors(Some(source), |&node| tree.parent(node))
-                                    .any(|node| node == color.controller.parts().root())
-                        })
-                    {
-                        continue;
-                    }
-                    let intent = UiAction::Trigger {
-                        source,
-                        action: marker,
-                        payload: Some(UiValue::U64(writes.len() as u64)),
-                        source_kind,
-                        seat,
-                        surface,
-                        tx,
-                        point: None,
-                        command_context: None,
-                    };
-                    writes.push(self.admit_row_write(
-                        tree,
-                        store,
-                        std::mem::replace(action, intent),
-                    ));
-                }
-                (actions, stamps)
-            });
-        writes
-    }
-
-    fn admit_row_write(
-        &self,
-        tree: &UiTree,
-        store: &DataStore,
-        action: UiAction,
-    ) -> Option<RowWrite> {
-        let UiAction::SetPath {
-            source,
-            path,
-            phase,
-            surface,
-            source_kind,
-            channel,
-            ..
-        } = action
-        else {
-            return None;
-        };
-        let writer = tree
-            .occupant_id(source)
-            .filter(|_| self.mount.is_live_node(source))?;
-        if surface != tree.surface_origin(tree.interaction_root(source)) {
-            return None;
-        }
-        let origin = if let Some(proposal) = self.base.proposal_for_action(tree, &action) {
-            let WriterAuthority::ProjectedHostPath { local, host } =
-                self.base.resolve_writer_authority(tree, store, writer)
-            else {
-                return None;
-            };
-            if host != self.parts.rows || !matches_port(store, local, path) {
-                return None;
-            }
-            let receipt = (phase == EditPhase::Commit)
-                .then(|| {
-                    self.base
-                        .edit_key_for_action(&action)
-                        .map(|key| (key, local))
-                })
-                .flatten();
-            let action = UiAction::SetPath {
-                source,
-                path,
-                source_kind,
-                channel,
-                mode: proposal.mode,
-                phase: proposal.phase,
-                reason: proposal.reason,
-                seat: proposal.seat,
-                surface: proposal.surface,
-                tx: proposal.tx,
-            };
-            return Some(RowWrite {
-                action,
-                writer,
-                origin: proposal.occupant,
-                receipt,
-            });
-        } else if phase != EditPhase::Cancel {
-            let binding = self.mount.write_binding(source, "value")?;
-            if self.mount.tag(source) != Some("text_input")
-                || !matches_port(store, binding.path, path)
-                || WriterAuthority::for_path(store, binding.path, Some(self.parts.rows))
-                    == WriterAuthority::ReadOnly
-            {
-                return None;
-            }
-            Some(writer)
-        } else {
-            None
-        };
-        Some(RowWrite {
-            action,
-            writer,
-            origin,
-            receipt: None,
-        })
-    }
-
-    fn reject_number(&mut self, ui: &mut HostedSurface, key: EditKey, issue: WriteRejection) {
-        self.base.acknowledge_write(
+    fn reject_number(&self, ui: &mut HostedSurface, key: EditKey, issue: WriteRejection) {
+        ui.controls.acknowledge_write(
             &mut ui.tree,
             &mut ui.store,
             key,
@@ -703,7 +508,9 @@ impl WorkbenchInspector {
     }
 
     fn flush(&mut self, ui: &mut HostedSurface) -> Result<()> {
-        self.flush_mount(&mut ui.tree, &mut ui.store)?;
+        ui.controls
+            .flush(&mut ui.tree, &mut ui.store, &mut self.mount)?;
+        self.retire_closed_color(&mut ui.tree, &mut ui.store);
         Ok(())
     }
 
@@ -722,15 +529,17 @@ impl WorkbenchInspector {
         action: &UiAction,
         document: &Document,
     ) -> Result<bool> {
-        if let UiAction::Trigger {
+        let UiAction::Trigger {
             source,
-            action,
+            action: trigger,
             payload,
             ..
         } = action
-            && self.mount.is_live_node(*source)
-        {
-            match ui.store.action_interner().resolve(*action) {
+        else {
+            return Ok(false);
+        };
+        if self.mount.is_live_node(*source) {
+            match ui.store.action_interner().resolve(*trigger) {
                 Some("editor.inspector_color_show") => {
                     if let Some(row) = payload.as_ref().and_then(UiValue::as_str) {
                         self.open_color(ui, *source, row, document)?;
@@ -833,6 +642,10 @@ impl WorkbenchInspector {
         let Some(color) = &mut self.color else {
             return Ok(false);
         };
+        let settled_text =
+            color
+                .controller
+                .settle_text_commits(&mut ui.tree, &mut ui.store, &self.mount)?;
         let mut changed = false;
         let mut refresh = false;
         let mut closed = false;
@@ -926,18 +739,16 @@ impl WorkbenchInspector {
         }
         if changed {
             self.refresh(ui, document)?;
-        } else if refresh || closed {
-            self.publish(ui)?;
+        } else {
+            if refresh || closed {
+                self.publish(ui)?;
+            }
+            if settled_text {
+                self.flush(ui)?;
+            }
         }
         Ok(changed)
     }
-}
-
-fn matches_port(store: &DataStore, port: PathId, path: PathId) -> bool {
-    port == path
-        || store
-            .vector_projection(port)
-            .is_some_and(|(base, _)| base == path)
 }
 
 fn selected_color(
@@ -1070,11 +881,29 @@ fn add_numeric_caps(
 
 #[cfg(test)]
 mod tests {
-    use super::super::model::{POSITION, TINT};
+    use super::super::model::{NOTE, POSITION, TINT};
     use super::*;
     use fret_core::{
-        ChangeSource, EditMode, EventKind, Modifiers, input::PointerPhase, value::VectorChannel,
+        ChangeSource, EditMode, EventKind, KeyCode, KeyStroke, Modifiers, input::PointerPhase,
+        value::VectorChannel,
     };
+    use fret_data::UiReflect;
+
+    impl WorkbenchInspector {
+        fn drain_actions(
+            &mut self,
+            ui: &mut HostedSurface,
+            document: &mut Document,
+        ) -> Result<(bool, Vec<UiAction>)> {
+            self.capture_color_text_commits(&ui.tree, &ui.store);
+            let batch = ui.publish_with_mount_deltas(
+                &mut Default::default(),
+                [&mut self.mount],
+                |_, _, _, _| {},
+            )?;
+            self.apply_actions(ui, document, batch.actions)
+        }
+    }
 
     fn opened() -> (HostedSurface, WorkbenchInspector, Document) {
         let mut text = super::super::editor_fonts(false);
@@ -1113,7 +942,13 @@ mod tests {
 
     fn pointer(ui: &mut HostedSurface, inspector: &mut WorkbenchInspector, event: InputEvent) {
         if inspector.pre_dispatch(ui, &event).is_none() {
-            let mut response = ui.tree.dispatch(ui.root, event.clone(), Default::default());
+            let mut response = ui.controls.dispatch(
+                &mut ui.tree,
+                &mut ui.store,
+                ui.root,
+                event.clone(),
+                Default::default(),
+            );
             inspector.route_input(ui, &event, &mut response).unwrap();
         }
     }
@@ -1151,8 +986,8 @@ mod tests {
                             .is_some_and(|semantic| semantic.label.as_deref() == Some("Position Y"))
                     })
                     .ok_or("Missing Position Y input")?;
-                let owner = inspector.base.part_owner(input).unwrap();
-                let control = inspector.base.state(owner.control).unwrap();
+                let owner = ui.controls.part_owner(input).unwrap();
+                let control = ui.controls.state(owner.control).unwrap();
                 let handle = control.part(PartId("handle")).unwrap();
                 let path = inspector
                     .mount
@@ -1236,6 +1071,80 @@ mod tests {
                     assert_eq!(document.history.undo_len(), 1);
                 }
             }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn native_text_row_commits_through_the_published_projection() -> Result<()> {
+        super::super::with_workbench_stack(|| {
+            let mut text = super::super::editor_fonts(false);
+            let (editor, mut ui, _, _) = super::super::Editor::new(&mut text)?;
+            let mut inspector = editor.workspace.inspector;
+            let mut document = editor.workspace.document;
+            assert!(document.targets.objects[0].set_field(NOTE, "Original".into()));
+            inspector.set_selection(&mut ui, &document, &[TargetId(0)])?;
+            ui.layout(super::super::screen(super::super::SIZE), &mut text);
+
+            let (input, path) = inspector
+                .mount
+                .live_nodes()
+                .find_map(|node| {
+                    if ui.tree.semantic_node(node)?.label.as_deref() != Some("Note") {
+                        return None;
+                    }
+                    Some((node, inspector.mount.write_binding(node, "value")?.path))
+                })
+                .ok_or("Missing Note editor")?;
+            assert!(ui.tree.set_focus_in(ui.root, input));
+            ui.tree.set_text_editing(input, true);
+            assert!(ui.tree.set_text_selection_utf16(input, [0, 8]));
+            for event in [
+                InputEvent::TextCommit("Revised".into()),
+                InputEvent::KeyDown {
+                    stroke: KeyStroke::logical(KeyCode::Enter, Default::default()),
+                    repeat: false,
+                },
+            ] {
+                assert!(
+                    ui.controls
+                        .dispatch(
+                            &mut ui.tree,
+                            &mut ui.store,
+                            ui.root,
+                            event,
+                            Default::default()
+                        )
+                        .consumed
+                );
+            }
+            let batch =
+                ui.publish_with_mount_deltas(&mut text, [&mut inspector.mount], |_, _, _, _| {})?;
+            assert!(batch.actions.iter().any(|item| {
+                matches!(&item.action, UiAction::SetPath { source, phase: EditPhase::Commit, .. }
+                    if *source == input)
+                    && item.writer
+                        == Some(WriterAuthority::ProjectedHostPath {
+                            local: path,
+                            host: inspector.parts.rows,
+                        })
+            }));
+            assert_eq!(ui.store.get(path), Some(&"Original".into()));
+            assert_eq!(
+                document.targets.objects[0].get_field(NOTE),
+                Some("Original".into())
+            );
+            assert!(
+                inspector
+                    .apply_actions(&mut ui, &mut document, batch.actions)?
+                    .0
+            );
+            assert_eq!(
+                document.targets.objects[0].get_field(NOTE),
+                Some("Revised".into())
+            );
+            assert_eq!(ui.store.get(path), Some(&"Revised".into()));
+            assert_eq!(document.history.undo_len(), 1);
             Ok(())
         })
     }

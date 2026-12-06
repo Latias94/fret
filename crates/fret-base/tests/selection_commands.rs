@@ -864,7 +864,7 @@ template Spool { listbox &spool { key: "spool"; box @part(content) } }"#,
     window(&mut ui, &mut pool, 1);
     assert_eq!(ui.active(owner), None);
     assert!(!pool.accepts_slot_token(token));
-    assert!(!pool.set_guarded(&mut ui.store, token, path, "stale".into()));
+    assert!(!pool.set_guarded(&ui.tree, &mut ui.store, token, path, "stale".into()));
     assert!(
         ui.runtime
             .dispatch_semantic(

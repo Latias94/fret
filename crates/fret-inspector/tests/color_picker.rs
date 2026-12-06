@@ -1,6 +1,7 @@
 use fret_core::{
-    EditPhase, InputEvent, InputResponse, KeyCode, KeyStroke, Modifiers, NavDirection, NodeId,
-    PointerButton, PointerId, PseudoState, UiAction, UiTree, UiValue,
+    ChangeReason, ChangeSource, CoreEditProposal, EditPhase, InputEvent, InputResponse, KeyCode,
+    KeyStroke, Modifiers, NavDirection, NodeId, PointerButton, PointerId, PseudoState, SeatId,
+    TransactionId, UiAction, UiTree, UiValue, WriterAuthority,
     input::PointerPhase,
     layout::{Display, LayoutPass, ViewportMetrics},
     paint::{PaintCache, extract_draw_list},
@@ -8,7 +9,9 @@ use fret_core::{
     text::TextLayoutCache,
 };
 use fret_data::{
-    DataStore, parse_blueprint,
+    DataStore,
+    frame::{EditSettlement, SettlementOutcome},
+    parse_blueprint,
     patch::{MountOptions, MountedBlueprint, patch_blueprint},
 };
 use fret_inspector::color::{
@@ -583,6 +586,185 @@ fn independent_skin_captures_plane_and_tracks_and_commits_keyboard_numbers() {
         matches!(skin.forwarded.as_slice(), [UiAction::Trigger { action, .. }]
         if skin.store.action_interner().resolve(*action) == Some("ink.other"))
     );
+}
+
+#[test]
+fn published_exposure_commit_applies_once_for_its_live_editor() {
+    for retire in [false, true] {
+        let mut skin = Skin::new();
+        let editor = skin.node("amp");
+        let occupant = skin.tree.occupant_id(editor).unwrap();
+        skin.draft("amp", "3");
+        let response = skin.tree.dispatch(
+            skin.mount.root(),
+            InputEvent::KeyDown {
+                stroke: KeyStroke::logical(KeyCode::Enter, Default::default()),
+                repeat: false,
+            },
+            Default::default(),
+        );
+        assert!(response.consumed);
+        skin.picker.capture_text_commits(&skin.tree, &skin.store);
+        let batch = skin
+            .store
+            .publish_frame(&mut skin.tree, [&mut skin.mount])
+            .unwrap();
+        assert!(batch.actions.is_empty());
+        let [
+            EditSettlement {
+                tx,
+                occupant: settled,
+                outcome: SettlementOutcome::Applied { .. },
+            },
+        ] = batch.settlements.as_slice()
+        else {
+            panic!("expected an applied local exposure commit");
+        };
+        assert_eq!(*settled, occupant);
+        assert_eq!(skin.color(), HDR);
+        if retire {
+            assert!(skin.tree.retire_occupant(editor).is_some());
+            assert!(!occupant.is_live_in(&skin.tree));
+        }
+        assert_eq!(
+            skin.picker
+                .settle_text_commits(&mut skin.tree, &mut skin.store, &skin.mount)
+                .unwrap(),
+            !retire
+        );
+        if retire {
+            assert_eq!(skin.color(), HDR);
+            assert!(skin.events().is_empty());
+        } else {
+            let after = Color::from_linear(8.0, 2.0, 1.0, 0.4);
+            assert_eq!(skin.color(), after);
+            assert!(matches!(
+                skin.events().as_slice(),
+                [ColorPickerEvent::Edit(ColorEdit { tx: event_tx, phase: EditPhase::Commit,
+                    before: HDR, after: color, .. })] if event_tx == tx && *color == after
+            ));
+        }
+        assert!(
+            !skin
+                .picker
+                .settle_text_commits(&mut skin.tree, &mut skin.store, &skin.mount)
+                .unwrap()
+        );
+        assert!(skin.events().is_empty());
+    }
+}
+
+#[test]
+fn stamped_exposure_commit_retries_after_phase_a_rejection() {
+    let program = parse_blueprint(
+        r#"@fret(1)
+        template Rows {
+            state rows: Value = null
+            for row in (rows) key (row.self) {
+                text { value: row }
+            }
+        }"#,
+    )
+    .unwrap()
+    .compile(&[])
+    .unwrap();
+    for retire_origin in [false, true] {
+        let mut skin = Skin::new();
+        let mut rows = program
+            .mount(
+                &mut skin.tree,
+                &mut skin.store,
+                "Rows",
+                MountOptions::default(),
+            )
+            .unwrap();
+        let editor = skin.node("amp");
+        let occupant = skin.tree.occupant_id(editor).unwrap();
+        let origin = skin.tree.occupant_id(skin.node("sheet")).unwrap();
+        let path = skin.mount.write_binding(editor, "value").unwrap().path;
+        let previous = skin.store.public_value(path).unwrap().clone();
+        let tx = TransactionId::allocate();
+        for (phase, value) in [
+            (EditPhase::Begin, previous.clone()),
+            (EditPhase::Commit, "3".into()),
+        ] {
+            let mut proposal = CoreEditProposal::absolute(
+                tx,
+                phase,
+                value,
+                ChangeReason::Typing,
+                SeatId::PRIMARY,
+                skin.tree.surface_origin(skin.mount.root()),
+            )
+            .with_occupant(origin);
+            proposal.writer = Some(WriterAuthority::MountedLocalPath(path));
+            proposal.address_revision = skin.store.revision(path);
+            assert!(skin.tree.queue_path_proposal(
+                occupant,
+                path,
+                None,
+                ChangeSource::Keyboard,
+                proposal,
+                phase == EditPhase::Commit
+            ));
+        }
+        let stamps = skin.tree.queued_authored_input().1.to_vec();
+        skin.picker.capture_text_commits(&skin.tree, &skin.store);
+        let instance = rows.root_instance();
+        assert!(rows.set_local(
+            &mut skin.store,
+            instance,
+            "rows",
+            UiValue::List([UiValue::I64(7), UiValue::I64(7)].into()),
+        ));
+        let error = skin
+            .store
+            .publish_frame(&mut skin.tree, [&mut skin.mount, &mut rows])
+            .unwrap_err();
+        assert!(error.to_string().contains("duplicate row key"));
+        assert_eq!(skin.tree.queued_authored_input().1, stamps);
+        assert_eq!(skin.store.public_value(path), Some(&previous));
+        assert!(skin.store.edit_settlement_for(occupant, tx).is_none());
+        assert!(
+            !skin
+                .picker
+                .settle_text_commits(&mut skin.tree, &mut skin.store, &skin.mount)
+                .unwrap()
+        );
+        assert_eq!(skin.color(), HDR);
+        assert!(skin.events().is_empty());
+
+        assert!(rows.set_local(&mut skin.store, instance, "rows", UiValue::Null));
+        let batch = skin
+            .store
+            .publish_frame(&mut skin.tree, [&mut skin.mount, &mut rows])
+            .unwrap();
+        assert!(batch.actions.is_empty());
+        assert!(matches!(batch.settlements.as_slice(), [EditSettlement {
+            tx: settled_tx,
+            occupant: settled_occupant,
+            outcome: SettlementOutcome::Applied { .. },
+        }] if *settled_tx == tx && *settled_occupant == occupant));
+        if retire_origin {
+            assert!(skin.tree.retire_occupant(origin.node).is_some());
+            assert!(occupant.is_live_in(&skin.tree));
+        }
+        assert_eq!(
+            skin.picker
+                .settle_text_commits(&mut skin.tree, &mut skin.store, &skin.mount)
+                .unwrap(),
+            !retire_origin
+        );
+        if retire_origin {
+            assert_eq!(skin.color(), HDR);
+            assert!(skin.events().is_empty());
+        } else {
+            assert_eq!(skin.color(), Color::from_linear(8.0, 2.0, 1.0, 0.4));
+            assert!(
+                matches!(skin.events().as_slice(), [ColorPickerEvent::Edit(edit)] if edit.tx == tx)
+            );
+        }
+    }
 }
 
 #[test]

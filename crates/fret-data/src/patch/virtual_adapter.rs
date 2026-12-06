@@ -4,7 +4,7 @@ use std::{
     sync::Arc,
 };
 
-use fret_core::NodeId;
+use fret_core::{NodeId, OccupantId};
 use rustc_hash::FxHashMap;
 use smol_str::SmolStr;
 use thiserror::Error;
@@ -59,7 +59,14 @@ pub enum VirtualAdapterError {
 
 /// Identifies one logical occupant of a retained virtual row root.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct VirtualRowLease(pub(super) NodeId, pub(super) u64);
+pub struct VirtualRowLease(pub(super) OccupantId);
+
+impl VirtualRowLease {
+    /// Returns the credential issued by Core for the row root.
+    pub fn occupant(self) -> OccupantId {
+        self.0
+    }
+}
 
 /// An immutable revision of an adapter's rows, global key index, and visible window.
 #[derive(Debug, Clone)]

@@ -33,6 +33,10 @@ fn engine_only_pointer_branch_never_receives_authored_input() {
         PointerPhase::Down(PointerButton::Primary),
         PointerPhase::Move([1.0, 0.0]),
         PointerPhase::Up(PointerButton::Primary),
+        PointerPhase::Down(PointerButton::Secondary),
+        PointerPhase::Up(PointerButton::Secondary),
+        PointerPhase::Down(PointerButton::Middle),
+        PointerPhase::Up(PointerButton::Middle),
         PointerPhase::Wheel([0.0, 10.0], Modifiers::default()),
     ] {
         let response = tree.dispatch(
@@ -136,6 +140,26 @@ fn routing_verdicts_and_cleanup_belong_to_individual_events() {
     let point = [10.0; 2];
     let mouse = PointerId::Mouse;
     let button = PointerButton::Primary;
+    let middle_down = tree.dispatch(
+        root,
+        PointerPhase::Down(PointerButton::Middle).at(mouse, point),
+        Default::default(),
+    );
+    let middle_up = tree.dispatch(
+        root,
+        PointerPhase::Up(PointerButton::Middle).at(mouse, point),
+        Default::default(),
+    );
+    assert_eq!(tree.take_middle_click(root, mouse), Some(target));
+    let leave = tree.dispatch(
+        root,
+        InputEvent::PointerLeave { id: mouse },
+        Default::default(),
+    );
+    for response in [middle_down, middle_up, leave] {
+        assert_eq!(response.verdict, RoutingVerdict::ControlDefault);
+        assert!(!response.consumed);
+    }
     let down = tree.dispatch(
         root,
         PointerPhase::Down(button).at(mouse, point),
@@ -169,7 +193,14 @@ fn routing_verdicts_and_cleanup_belong_to_individual_events() {
     tree.flush_diagnostics(4, FrameStage::InputArbitration);
     assert_eq!(
         *log.0.lock().unwrap(),
-        [down.verdict, release.verdict, wheel.verdict]
+        [
+            middle_down.verdict,
+            middle_up.verdict,
+            leave.verdict,
+            down.verdict,
+            release.verdict,
+            wheel.verdict,
+        ]
     );
 }
 

@@ -453,7 +453,9 @@ impl ConsoleRows {
             for (field, value) in ROW_FIELDS.into_iter().zip(values) {
                 let path = self.pool.row_path(&key, field).ok_or("log row field")?;
                 if ui.store.get(path) != Some(&value) {
-                    let _ = self.pool.set_guarded(&mut ui.store, token, path, value);
+                    let _ = self
+                        .pool
+                        .set_guarded(&ui.tree, &mut ui.store, token, path, value);
                 }
             }
         }
@@ -934,6 +936,7 @@ mod tests {
         let message =
             PseudoLocalizer::transform(fixture.ui.store.get(path).unwrap().as_str().unwrap(), rtl);
         assert!(fixture.console.rows.pool.set_guarded(
+            &fixture.ui.tree,
             &mut fixture.ui.store,
             token,
             path,

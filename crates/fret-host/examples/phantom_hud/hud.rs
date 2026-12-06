@@ -2,16 +2,21 @@
 
 use std::{sync::Arc, time::Duration};
 
-use fret_base::{BaseRuntime, ControlEvent, ControlInput};
+use fret_base::{BaseRuntime, ControlEvent, ControlInput, UiSurfaceRuntime};
 use fret_core::{
     ChangeSource, InputEvent, InputResponse, KeyCode, KeyStroke, NodeId, PathId, PointerButton,
     PointerId, SeatId, UiAction, UiTree,
     input::{CueTrigger, DispatchOptions, GamepadAxis},
-    layout::{LayoutPass, ViewportMetrics},
-    paint::{PaintCache, extract_draw_list},
+    layout::ViewportMetrics,
+    paint::PaintCache,
     text::{Blob, TextLayoutCache},
 };
-use fret_data::{DataStore, UiValue, parse_blueprint, patch::MountedBlueprint};
+use fret_data::{
+    DataStore, UiValue,
+    frame::{SurfaceFrame, SurfaceFrameInput},
+    parse_blueprint,
+    patch::MountedBlueprint,
+};
 use fret_render::{AlphaHitMask, DrawList, SpriteRadialFill, UiSurface};
 
 use super::art::{self, SpriteArt};
@@ -41,7 +46,6 @@ pub struct Hud {
     mount: MountedBlueprint,
     base: BaseRuntime,
     paint: PaintCache,
-    actions: Vec<UiAction>,
     crest: NodeId,
     ultimate: NodeId,
     cooldown: NodeId,
@@ -148,7 +152,6 @@ impl Hud {
             paths,
             list: DrawList::with_capacity(160, 1024),
             paint: PaintCache::new(),
-            actions: Vec::new(),
             yaw: -0.18,
             arena_presses: 0,
             ultimates: 0,
@@ -184,7 +187,7 @@ impl Hud {
         &mut self,
         bridge: &fret_a11y::Accessibility,
         request: accesskit::ActionRequest,
-    ) {
+    ) -> Result<()> {
         let root = self.root();
         if let fret_a11y::ActionResult::Widget(request) = bridge.action(&mut self.tree, request) {
             self.base.dispatch_semantic(
@@ -195,7 +198,7 @@ impl Hud {
                 request,
             );
         }
-        self.drain_actions();
+        self.drain_actions()
     }
 
     pub fn set_reduced_motion(&mut self, reduced: bool) {
@@ -207,8 +210,9 @@ impl Hud {
         self.base
             .advance(&mut self.tree, &mut self.store, self.frame, dt);
         let seconds = dt.as_secs_f32();
-        let _ = self.tree.tick_animations(seconds);
-        self.drain_actions();
+        // Publish stick navigation and device prompts in the frame that samples them.
+        let _ = self.tree.tick_animations_for_frame(self.frame, seconds);
+        self.drain_actions()?;
         let reduced = self.tree.reduced_motion();
         if !self.paused {
             if !reduced {
@@ -267,22 +271,19 @@ impl Hud {
                     .apply_property("visible-chars", &UiValue::I64(count));
             }
         }
-        let root = self.root();
-        self.tree.layout(
-            LayoutPass::new(ViewportMetrics::new(surface.logical_size().into()))
-                .for_surface(surface)
-                .with_text(&mut self.text, surface.scale_factor()),
-        );
-        self.base.sync_layout(&mut self.tree);
-        extract_draw_list(
-            &self.tree,
-            root,
-            &mut self.text,
-            &mut self.paint,
+        let input = SurfaceFrameInput::new(
+            self.root(),
+            ViewportMetrics::new(surface.logical_size().into()),
             surface.scale_factor(),
-            &mut self.list,
-        );
-        self.tree.clear_dirty();
+            seconds,
+        )
+        .for_surface(surface)
+        .with_frame_epoch(self.frame);
+        let (runtime, _) = self.surface_runtime();
+        runtime.finish(input, |input, tree, text| {
+            input.layout(tree, text);
+            None
+        });
         Ok(())
     }
 
@@ -423,7 +424,7 @@ impl Hud {
         if right_stick {
             self.aim_right_stick(seat)?;
         }
-        self.drain_actions();
+        self.drain_actions()?;
         Ok(response)
     }
 
@@ -451,19 +452,34 @@ impl Hud {
         Ok(())
     }
 
-    fn drain_actions(&mut self) {
-        self.store
-            .resolve_authored_events(&mut self.tree, |_, _, _| false);
-        let mut actions = std::mem::take(&mut self.actions);
-        actions.extend(self.tree.drain_actions());
-        for action in actions.drain(..) {
-            let Some(UiAction::Trigger {
+    fn surface_runtime(&mut self) -> (UiSurfaceRuntime<'_>, &mut MountedBlueprint) {
+        let frame = SurfaceFrame {
+            tree: &mut self.tree,
+            store: &mut self.store,
+            text: &mut self.text,
+            paint_cache: &mut self.paint,
+            draw_list: &mut self.list,
+        };
+        (
+            UiSurfaceRuntime::new(frame, &mut self.base),
+            &mut self.mount,
+        )
+    }
+
+    fn drain_actions(&mut self) -> Result<()> {
+        let (mut runtime, mount) = self.surface_runtime();
+        let batch = runtime.publish([mount], |_, _, _, _| {})?;
+        for request in batch.confirmations {
+            self.store.resolve_confirmation(&self.tree, request, false);
+        }
+        for item in batch.actions {
+            let UiAction::Trigger {
                 action,
                 source,
                 source_kind,
                 seat,
                 ..
-            }) = self.store.route_action(self.tree.id(), action)
+            } = item.action
             else {
                 continue;
             };
@@ -506,7 +522,6 @@ impl Hud {
                 _ => {}
             }
         }
-        self.actions = actions;
         if self.wheel
             && let Some(choice) = self
                 .node("wheel")
@@ -525,6 +540,7 @@ impl Hud {
             self.set_wheel(false);
             self.reset_cooldown();
         }
+        Ok(())
     }
 
     fn flush(&mut self) -> Result<()> {

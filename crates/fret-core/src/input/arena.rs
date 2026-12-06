@@ -174,6 +174,7 @@ pub type GestureEvents = SmallVec<[GestureEvent; CANDIDATE_CAPACITY + 2]>;
 struct Candidate {
     registration: GestureRegistration,
     state: CandidateState,
+    hold_slop: Option<f32>,
 }
 
 impl Candidate {
@@ -230,6 +231,7 @@ impl SequenceSlot {
         self.candidates.push(Candidate {
             registration,
             state: CandidateState::Pending,
+            hold_slop: None,
         });
         Ok(ArenaCandidateId(index as u32))
     }
@@ -498,6 +500,16 @@ impl GestureArena {
         })
     }
 
+    pub(super) fn has_active_hold_candidate(&self, id: GestureId) -> bool {
+        self.slot(id).is_some_and(|slot| {
+            slot.active()
+                && slot.candidates.iter().any(|candidate| {
+                    matches!(candidate.registration.spec, GestureSpec::Hold { .. })
+                        && candidate.state != CandidateState::Rejected
+                })
+        })
+    }
+
     pub fn candidate_state(
         &self,
         id: GestureId,
@@ -533,6 +545,15 @@ impl GestureArena {
             return Err(GestureAdmissionError::Sealed);
         }
         slot.register(registration)
+    }
+
+    pub(super) fn set_hold_slop(&mut self, id: GestureId, candidate: ArenaCandidateId, slop: f32) {
+        if let Some(candidate) = self
+            .slot_mut(id)
+            .and_then(|slot| slot.candidates.get_mut(candidate.0 as usize))
+        {
+            candidate.hold_slop = Some(slop);
+        }
     }
 
     pub(super) fn register_control(
@@ -809,15 +830,17 @@ impl GestureArena {
 
 impl SequenceSlot {
     fn reject_excursion(&mut self, events: &mut GestureEvents) {
-        if self.sequence.max_excursion <= self.tap_slop {
-            return;
-        }
         for index in 0..self.candidates.len() {
             let candidate = self.candidates[index];
             if candidate.state == CandidateState::Pending
                 && match candidate.registration.spec {
-                    GestureSpec::Tap => candidate.registration.strict_tap,
-                    GestureSpec::Hold { .. } => true,
+                    GestureSpec::Tap => {
+                        candidate.registration.strict_tap
+                            && self.sequence.max_excursion > self.tap_slop
+                    }
+                    GestureSpec::Hold { .. } => {
+                        self.sequence.max_excursion > candidate.hold_slop.unwrap_or(self.tap_slop)
+                    }
                     _ => false,
                 }
             {

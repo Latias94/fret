@@ -1,15 +1,20 @@
 use fret_base::{
-    BaseRuntime, Collection, CollectionItem, ControlId, WriteOutcome, WriteRejection, fuzzy_match,
+    BaseRuntime, Collection, CollectionItem, ControlId, RowKey, WriteOutcome, WriteRejection,
+    fuzzy_match,
 };
 use fret_core::{
-    ActionId, ChangeSource, CommandDescriptor, InputEvent, KeyCode, KeyStroke, NodeId, NodeKind,
-    PointerButton, PointerId, PseudoState, SeatId, UiAction, UiTree,
+    ActionId, ChangeSource, CommandAvailability, CommandDescriptor, InputEvent, KeyCode, KeyStroke,
+    Modifiers, NavDirection, NodeId, NodeKind, PointerButton, PointerId, PseudoState, SeatId,
+    UiAction, UiTree,
     behaviors::{Interaction, PlacementTarget},
     input::ActiveInputDevice,
     layout::{LayoutPass, ViewportMetrics},
     text::TextLayoutCache,
 };
-use fret_data::{DataStore, UiValue, VirtualRowPool, parse_blueprint, patch::MountedBlueprint};
+use fret_data::{
+    DataStore, UiValue, VirtualRowPool, frame::SettlementOutcome, parse_blueprint,
+    patch::MountedBlueprint,
+};
 
 struct Fixture {
     tree: UiTree,
@@ -23,6 +28,10 @@ impl Fixture {
         let source = format!(
             "@fret(1)\naction select(String) = \"select\"\ntemplate Main {{ box {{ flex-direction: \"column\"; {body} }} }}"
         );
+        Self::from_source(&source)
+    }
+
+    fn from_source(source: &str) -> Self {
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
         let mut runtime = BaseRuntime::default();
@@ -30,7 +39,7 @@ impl Fixture {
             .mount(
                 &mut tree,
                 &mut store,
-                parse_blueprint(&source).unwrap(),
+                parse_blueprint(source).unwrap(),
                 "Main",
                 Default::default(),
             )
@@ -50,6 +59,12 @@ impl Fixture {
             LayoutPass::new(ViewportMetrics::new([400.0, 300.0]))
                 .with_text(&mut TextLayoutCache::new(), 1.0),
         );
+    }
+
+    fn flush(&mut self) {
+        self.runtime
+            .flush(&mut self.tree, &mut self.store, &mut self.mount)
+            .unwrap();
     }
 
     fn node(&self, name: &str) -> NodeId {
@@ -109,6 +124,345 @@ impl Fixture {
                 .unwrap()
         );
     }
+}
+
+const CONTROLLED_SELECT: &str = r#"
+        select {
+            key: "collection"
+            open <=> shown
+            box @part(trigger) { key: "trigger"; width: 100px; height: 24px }
+            box @part(content) {
+                text @part(option) { item-key: "a"; value: "Aster" }
+                text @part(option) { item-key: "b"; value: "Birch" }
+                text @part(option) { item-key: "c"; value: "Cedar" }
+            }
+        }
+    "#;
+
+#[test]
+fn locally_bound_select_applies_first_key_during_publication() {
+    for (stroke, cycle_focus, expected) in [
+        (KeyCode::Arrow(NavDirection::Up), false, "c"),
+        (KeyCode::Character("b".into()), false, "b"),
+        (KeyCode::Arrow(NavDirection::Up), true, "a"),
+    ] {
+        let mut fixture = Fixture::from_source(&format!(
+            "@fret(1)\ntemplate Main {{\nstate shown: Bool = false\nbox {{ {CONTROLLED_SELECT} button {{ key: \"other\" }} }}\n}}"
+        ));
+        fixture.focus("trigger");
+        fixture.key(stroke);
+        fixture.key(KeyCode::Character("a".into()));
+        if cycle_focus {
+            fixture.focus("other");
+            fixture.focus("trigger");
+        }
+        assert!(!fixture.collection().open_state(&fixture.tree).presented);
+        fixture.flush();
+        assert!(fixture.collection().open_state(&fixture.tree).presented);
+        assert_eq!(fixture.collection().highlighted_key(), Some(expected));
+        fixture.flush();
+        assert_eq!(fixture.collection().highlighted_key(), Some(expected));
+    }
+}
+
+#[test]
+fn controlled_select_applies_only_the_open_requests_first_key() {
+    let applied = SettlementOutcome::Applied { revision: 1 };
+    for (key, seat, outcome, retire, expected) in [
+        (
+            KeyCode::Arrow(NavDirection::Up),
+            SeatId(7),
+            applied,
+            false,
+            "c",
+        ),
+        (
+            KeyCode::Character("b".into()),
+            SeatId::PRIMARY,
+            applied,
+            false,
+            "b",
+        ),
+        (
+            KeyCode::Arrow(NavDirection::Up),
+            SeatId::PRIMARY,
+            SettlementOutcome::Rejected,
+            false,
+            "a",
+        ),
+        (
+            KeyCode::Arrow(NavDirection::Up),
+            SeatId::PRIMARY,
+            SettlementOutcome::Superseded,
+            false,
+            "a",
+        ),
+        (
+            KeyCode::Arrow(NavDirection::Up),
+            SeatId::PRIMARY,
+            applied,
+            true,
+            "a",
+        ),
+    ] {
+        let mut fixture = Fixture::new(CONTROLLED_SELECT);
+        let shown = fixture.store.path("shown");
+        assert!(fixture.store.set(shown, false.into()));
+        fixture.flush();
+        let surface = fixture.mount.root();
+        let trigger = fixture.node("trigger");
+        fixture.layout();
+        assert!(fixture.tree.set_focus_for_seat(surface, seat, trigger));
+        if seat == SeatId::PRIMARY {
+            fixture.key(key);
+        } else {
+            fixture.event(InputEvent::Navigate {
+                direction: NavDirection::Up,
+                device: ActiveInputDevice::Gamepad,
+                seat,
+            });
+        }
+        assert!(!fixture.collection().open_state(&fixture.tree).presented);
+        let actions = fixture.store.drain_actions(&mut fixture.tree);
+        let [
+            UiAction::SetPath {
+                source,
+                tx,
+                seat: writer_seat,
+                ..
+            },
+        ] = actions.as_slice()
+        else {
+            panic!("expected one open proposal, got {actions:?}");
+        };
+        assert_eq!(*writer_seat, seat);
+        let writer = fixture.tree.occupant_id(*source).unwrap();
+        if retire {
+            assert!(fixture.tree.retire_occupant(trigger).is_some());
+        }
+        assert!(fixture.runtime.settle_collection_open_request(
+            &fixture.tree,
+            writer,
+            *tx,
+            outcome
+        ));
+        assert!(fixture.store.set(shown, true.into()));
+        fixture.flush();
+        assert!(fixture.collection().open_state(&fixture.tree).presented);
+        assert_eq!(fixture.collection().highlighted_key(), Some(expected));
+        fixture.flush();
+        assert_eq!(fixture.collection().highlighted_key(), Some(expected));
+    }
+}
+
+#[test]
+fn replacing_a_select_open_request_discards_its_first_key() {
+    let mut fixture = Fixture::new(CONTROLLED_SELECT);
+    let shown = fixture.store.path("shown");
+    assert!(fixture.store.set(shown, false.into()));
+    fixture.flush();
+    fixture.focus("trigger");
+
+    let request = |fixture: &mut Fixture, key| {
+        fixture.key(key);
+        let actions = fixture.store.drain_actions(&mut fixture.tree);
+        let [UiAction::SetPath { source, tx, .. }] = actions.as_slice() else {
+            panic!("expected one open proposal, got {actions:?}");
+        };
+        (fixture.tree.occupant_id(*source).unwrap(), *tx)
+    };
+    let (occupant, first) = request(&mut fixture, KeyCode::Arrow(NavDirection::Up));
+    fixture.runtime.advance(
+        &mut fixture.tree,
+        &mut fixture.store,
+        1,
+        std::time::Duration::ZERO,
+    );
+    let (_, second) = request(&mut fixture, KeyCode::Character("b".into()));
+    assert_ne!(first, second);
+
+    let applied = SettlementOutcome::Applied { revision: 1 };
+    assert!(!fixture.runtime.settle_collection_open_request(
+        &fixture.tree,
+        occupant,
+        first,
+        applied,
+    ));
+    assert!(fixture.runtime.settle_collection_open_request(
+        &fixture.tree,
+        occupant,
+        second,
+        applied,
+    ));
+    assert!(fixture.store.set(shown, true.into()));
+    fixture.flush();
+    assert!(fixture.collection().open_state(&fixture.tree).presented);
+    assert_eq!(fixture.collection().highlighted_key(), Some("b"));
+}
+
+#[test]
+fn replacing_an_authored_option_key_retires_its_occupant() {
+    let mut fixture = Fixture::new(
+        r#"
+        listbox {
+            key: "collection"
+            text @part(option) { key: "option"; item-key: choice; value: "Row" }
+        }
+    "#,
+    );
+    let choice = fixture.store.path("choice");
+    assert!(fixture.store.set(choice, UiValue::I64(7)));
+    fixture.flush();
+    let option = fixture.node("option");
+    let before = fixture.tree.occupant_id(option).unwrap();
+    let semantic = fixture.tree.semantics_id(option);
+    assert!(fixture.store.set(choice, UiValue::from("7")));
+    fixture.flush();
+    assert_eq!(fixture.node("option"), option);
+    assert!(!before.is_live_in(&fixture.tree));
+    assert_ne!(fixture.tree.semantics_id(option), semantic);
+    fixture.focus("collection");
+    fixture.key(KeyCode::Home);
+    assert_eq!(
+        fixture.collection().highlighted_row_key(),
+        Some(&RowKey::from("7"))
+    );
+}
+
+#[test]
+fn typed_virtual_listbox_keeps_independent_single_selection_cursors_and_refreshes_fields() {
+    let mut fixture = Fixture::new("listbox { key: \"collection\"; box @part(content) }");
+    let id = fixture.id();
+    let surface = fixture.mount.root();
+    let string = RowKey::from("7");
+    let number = RowKey::Int(7);
+    assert!(fixture.runtime.set_collection_items_by_key(
+        &mut fixture.tree,
+        id,
+        vec![
+            CollectionItem::new_typed(string.clone(), "Text"),
+            CollectionItem::new_typed(number.clone(), "Number"),
+        ]
+    ));
+    let module = parse_blueprint(
+        r#"@fret(1)
+        template Row {
+            state label: String = ""
+            state note: String = ""
+            text &title { key: "title"; text: label }
+        }
+    "#,
+    )
+    .unwrap()
+    .compile(&[])
+    .unwrap();
+    let mut pool = VirtualRowPool::new(module, "Row", 2, ["label"]);
+    let realize = |fixture: &mut Fixture, pool: &mut VirtualRowPool<RowKey>, label: &str| {
+        assert!(
+            fixture
+                .runtime
+                .reconcile_collection_window_by_key(
+                    &mut fixture.tree,
+                    &mut fixture.store,
+                    id,
+                    pool,
+                    [
+                        (0, &[UiValue::from("Text")][..]),
+                        (1, &[UiValue::from(label)][..])
+                    ],
+                )
+                .unwrap()
+        );
+    };
+    realize(&mut fixture, &mut pool, "Number");
+    let token = pool.slot_token(&number).unwrap();
+    let mount = pool.row_mount(&number).unwrap();
+    let instance = mount.root_instance();
+    assert!(mount.set_local(&mut fixture.store, instance, "note", UiValue::from("Draft")));
+    realize(&mut fixture, &mut pool, "Updated number");
+    let mount = pool.row_mount(&number).unwrap();
+    let title = fixture.tree.find_by_key(mount.root(), "title").unwrap();
+    assert!(
+        matches!(fixture.tree.kind(title), Some(NodeKind::Text(value)) if value == "Updated number")
+    );
+    assert_eq!(
+        mount
+            .get_local(&fixture.store, instance, "note")
+            .and_then(UiValue::as_str),
+        Some("Draft")
+    );
+    assert_eq!(pool.slot_token(&number), Some(token));
+
+    let other = SeatId(7);
+    for (seat, key) in [(SeatId::PRIMARY, &number), (other, &string)] {
+        assert!(fixture.runtime.focus_collection_item_by_key(
+            &mut fixture.tree,
+            surface,
+            id,
+            key,
+            seat
+        ));
+    }
+    for (seat, expected) in [
+        (other, &string),
+        (SeatId::PRIMARY, &number),
+        (other, &string),
+    ] {
+        fixture.event(InputEvent::Confirm {
+            device: ActiveInputDevice::Gamepad,
+            seat,
+        });
+        assert_eq!(
+            fixture.runtime.state(id).unwrap().accepted_value(),
+            &expected.to_value()
+        );
+    }
+}
+
+#[test]
+fn successive_shift_reveals_keep_the_original_unselected_range_anchor() {
+    let mut fixture =
+        Fixture::new("listbox { key: \"collection\"; multiple: true; box @part(content) }");
+    let id = fixture.id();
+    let module = parse_blueprint("@fret(1)\ntemplate Row { text { value: \"Row\" } }")
+        .unwrap()
+        .compile(&[])
+        .unwrap();
+    let mut pool = VirtualRowPool::new(module, "Row", 1, std::iter::empty::<&str>());
+    assert!(
+        fixture.runtime.set_collection_items(
+            &mut fixture.tree,
+            id,
+            ["a", "b", "c"]
+                .map(|key| CollectionItem::new(key, key))
+                .into(),
+        )
+    );
+    fixture.bind(&mut pool, 0);
+    fixture.focus("collection");
+    fixture.key(KeyCode::Home);
+    for key in ["b", "c"] {
+        fixture.event(InputEvent::KeyDown {
+            stroke: KeyStroke::logical(
+                KeyCode::Arrow(NavDirection::Down),
+                Modifiers {
+                    shift: true,
+                    ..Default::default()
+                },
+            ),
+            repeat: false,
+        });
+        assert_eq!(
+            fixture.collection().pending_reveal_key(&fixture.tree),
+            Some(key)
+        );
+    }
+    fixture.bind(&mut pool, 2);
+    let accepted = fixture.runtime.state(id).unwrap().accepted_value();
+    assert_eq!(
+        accepted.as_list(),
+        Some(["a".into(), "b".into(), "c".into()].as_slice())
+    );
 }
 
 #[test]
@@ -189,6 +543,109 @@ fn authored_palette_keeps_its_opening_context_live_for_the_host_callback() {
     assert!(
         matches!(fixture.tree.drain_actions().next(), Some(UiAction::Trigger { action, source, .. }) if action == run && source == editor)
     );
+}
+
+#[test]
+fn modal_palette_requires_a_deliverable_exit_after_template_forwarding() {
+    for (handler, presented) in [("", false), ("on close => emit dismissed()", true)] {
+        let source = format!(
+            r#"@fret(1)
+            action dismissed()
+            template Palette {{
+                event close()
+                command_palette {{
+                    key: "collection"
+                    open: true
+                    box @part(content) {{
+                        key: "popup"
+                        on dismiss => emit self::close()
+                        text_input @part(input) {{ height: 24px; width: 160px }}
+                    }}
+                }}
+            }}
+            template Main {{ box {{ Palette {{ {handler} }} }} }}
+        "#
+        );
+        let mut fixture = Fixture::from_source(&source);
+        let popup = fixture.node("popup");
+        assert_eq!(
+            fixture.collection().open_state(&fixture.tree).presented,
+            presented
+        );
+        assert_eq!(
+            fixture.store.has_deliverable_event(
+                &fixture.tree,
+                popup,
+                &fret_core::EventKind::Dismiss
+            ),
+            presented
+        );
+        if presented {
+            fixture.key(KeyCode::Escape);
+            let actions = fixture.store.drain_actions(&mut fixture.tree);
+            assert!(
+                matches!(actions.as_slice(), [UiAction::Trigger { action, .. }]
+                if fixture.store.action_interner().resolve(*action) == Some("dismissed"))
+            );
+        }
+    }
+}
+
+#[test]
+fn palette_clamps_its_slots_when_only_a_disabled_result_remains() {
+    let mut fixture = Fixture::new(
+        r#"
+        command_palette {
+            key: "collection"
+            box @part(content) {
+                text_input @part(input) { height: 24px; width: 160px }
+                box @part(results) {
+                    width: 160px
+                    text @part(option) { key: "first"; height: 24px }
+                    text @part(option) { key: "second"; height: 24px }
+                }
+            }
+        }
+    "#,
+    );
+    let locked = ActionId(10);
+    fixture.tree.commands_mut().register(
+        CommandDescriptor::new(locked, "Locked")
+            .with_availability(|_, _, _| CommandAvailability::Disabled { reason: None }),
+    );
+    for id in 11..17 {
+        fixture.tree.commands_mut().register(CommandDescriptor::new(
+            ActionId(id),
+            format!("Command {id}"),
+        ));
+    }
+    let id = fixture.id();
+    assert!(fixture.runtime.open_collection(
+        &mut fixture.tree,
+        fixture.mount.root(),
+        id,
+        SeatId::PRIMARY
+    ));
+    fixture.layout();
+    let first = fixture.node("first");
+    let second = fixture.node("second");
+    assert_eq!(fixture.tree.state_attr(first, "data-label"), Some("Locked"));
+    for _ in 0..5 {
+        fixture.key(KeyCode::Arrow(NavDirection::Down));
+    }
+    assert_ne!(fixture.tree.state_attr(first, "data-label"), Some("Locked"));
+    for id in 11..17 {
+        fixture.tree.commands_mut().remove(ActionId(id));
+    }
+    assert!(
+        fixture
+            .runtime
+            .refresh_command_palette(&mut fixture.tree, id)
+    );
+    assert_eq!(fixture.collection().command_results()[0].action, locked);
+    assert_eq!(fixture.collection().active_index(), None);
+    assert_eq!(fixture.tree.state_attr(first, "data-label"), Some("Locked"));
+    assert!(!fixture.tree.eligibility(second).is_painted());
 }
 
 #[test]

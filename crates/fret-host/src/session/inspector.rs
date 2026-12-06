@@ -2,11 +2,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fret_core::{
-    DirtyFlags, InputEvent, InputResponse, KeyCode, Modifiers, NodeId, TreeId, UiCue, UiTree,
+    DirtyFlags, EditPhase, InputEvent, InputResponse, KeyCode, Modifiers, NodeId, TreeId, UiCue,
+    UiTree,
     behaviors::{Layer, LayerKind},
     observe::UiObserver,
 };
-use fret_data::{DataStore, store::StoreId};
+use fret_data::{DataStore, frame::PublishedAction, store::StoreId};
 use fret_devtools::{
     BatchTrace, DevTools, DevToolsAction, DevToolsError, FrameTiming, OverlayDescriptor,
     StageTiming, TimingStage,
@@ -91,6 +92,7 @@ impl HostedSurface {
         app: &mut impl HostApp,
         event: Option<&InputEvent>,
         response: &InputResponse,
+        actions: &mut Vec<PublishedAction>,
     ) -> Result<(), DevToolsError> {
         self.inspector
             .detach_if_foreign(&mut self.tree, &self.store);
@@ -101,33 +103,35 @@ impl HostedSurface {
         if let Some(event) = event {
             tap.record_input(origin, event, response);
         }
-        if self.tree.pending_actions().is_empty() {
+        if actions.is_empty() {
             return Ok(());
         }
         let mut mounts: Vec<_> = app.frame_mounts(surface).collect();
-        let actions: Vec<_> = self.tree.drain_actions().collect();
         let mut result = Ok(());
         let mut resets = Vec::new();
-        for action in actions {
+        actions.retain(|item| {
             if let Some(tap) = self.inspector.tools.event_tap() {
-                tap.record_action(&self.store, &action);
+                tap.record_action(&self.store, &item.action);
             }
-            match self.inspector.tools.handle_action(
+            let action = self.inspector.tools.handle_action(
                 &mut self.tree,
                 &mut self.store,
                 &mut mounts,
-                &action,
-            ) {
-                Ok(DevToolsAction::Forward) => self.tree.emit_action(action),
+                &item.action,
+            );
+            match action {
+                Ok(DevToolsAction::Forward) => return true,
                 Ok(DevToolsAction::Closed) => self.inspector.clear(),
                 Ok(DevToolsAction::HardResetState { mount }) => resets.push(mount),
                 Ok(DevToolsAction::Handled) => {}
                 Err(error) => {
-                    result = result.and(Err(error));
+                    if result.is_ok() {
+                        result = Err(error);
+                    }
                 }
             }
-        }
-        // Reset sees the restored action queue and can discard superseded writes.
+            false
+        });
         for root in resets {
             let Some(mount) = mounts
                 .iter_mut()
@@ -136,12 +140,22 @@ impl HostedSurface {
                 result = result.and(Err(DevToolsError::MissingSubjectMount));
                 continue;
             };
-            result = result.and(self.inspector.tools.hard_reset_state(
+            let reset = self.inspector.tools.hard_reset_state(
                 &mut self.tree,
                 &mut self.store,
                 &mut self.controls,
                 mount,
-            ));
+            );
+            if reset.is_ok() {
+                actions.retain(|item| {
+                    item.edit_phase()
+                        .is_none_or(|phase| phase == EditPhase::Cancel)
+                        || item.occupant.is_none_or(|source| {
+                            source.node != root && !mount.is_live_node(source.node)
+                        })
+                });
+            }
+            result = result.and(reset);
         }
         self.tree.request_anim_frame(self.root);
         result

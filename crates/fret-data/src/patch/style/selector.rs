@@ -102,7 +102,7 @@ impl Selector {
 
     pub(super) fn potentially_matches(&self, tag: &str, node: &NodeStyleState) -> bool {
         self.arms()
-            .any(|arm| arm.arm_potentially_matches(tag, node))
+            .any(|arm| arm.arm_potentially_matches(tag, node, false))
     }
 
     pub(in crate::patch) fn admits_visual(
@@ -132,7 +132,12 @@ impl Selector {
             })
     }
 
-    fn arm_potentially_matches(&self, tag: &str, node: &NodeStyleState) -> bool {
+    fn arm_potentially_matches(
+        &self,
+        tag: &str,
+        node: &NodeStyleState,
+        match_direction: bool,
+    ) -> bool {
         if self
             .matcher
             .endpoint
@@ -145,19 +150,20 @@ impl Selector {
                     .iter()
                     .any(|endpoint| endpoint.component == *component && endpoint.name == *name)
             })
-            || self
-                .matcher
-                .included
-                .iter()
-                .any(|group| !group.iter().any(|arm| arm.matches_static(tag, node)))
+            || self.matcher.included.iter().any(|group| {
+                !group
+                    .iter()
+                    .any(|arm| arm.matches_static(tag, node, match_direction))
+            })
         {
             return false;
         }
-        self.positive.matches_static(tag, node)
-            && !self
-                .excluded
-                .iter()
-                .any(|exclude| !exclude.is_dynamic() && exclude.matches_static(tag, node))
+        self.positive.matches_static(tag, node, match_direction)
+            && !self.excluded.iter().any(|exclude| {
+                (match_direction || !exclude.rtl)
+                    && !exclude.is_dynamic()
+                    && exclude.matches_static(tag, node, match_direction)
+            })
     }
 
     fn arm_matches_dynamic(
@@ -168,12 +174,12 @@ impl Selector {
     ) -> bool {
         self.positive.matches_state(node, runtime)
             && !self.excluded.iter().any(|exclude| {
-                exclude.matches_static(tag, node) && exclude.matches_state(node, runtime)
+                exclude.matches_static(tag, node, true) && exclude.matches_state(node, runtime)
             })
             && self.matcher.included.iter().all(|group| {
-                group
-                    .iter()
-                    .any(|arm| arm.matches_static(tag, node) && arm.matches_state(node, runtime))
+                group.iter().any(|arm| {
+                    arm.matches_static(tag, node, true) && arm.matches_state(node, runtime)
+                })
             })
     }
 
@@ -185,7 +191,7 @@ impl Selector {
     ) -> Option<CascadeTier> {
         self.arms()
             .filter(|arm| {
-                arm.arm_potentially_matches(tag, node)
+                arm.arm_potentially_matches(tag, node, true)
                     && arm.arm_matches_dynamic(tag, node, runtime)
             })
             .map(|arm| arm.matcher.tier)
@@ -290,9 +296,9 @@ impl Compound {
         !self.states.is_empty() || self.attrs.iter().any(|(name, _)| runtime_attr(name))
     }
 
-    fn matches_static(&self, tag: &str, node: &NodeStyleState) -> bool {
+    fn matches_static(&self, tag: &str, node: &NodeStyleState, match_direction: bool) -> bool {
         (self.tag.is_empty() || self.tag == tag)
-            && (!self.rtl || node.rtl)
+            && (!match_direction || !self.rtl || node.rtl)
             && node.class_bits & self.class_bits == self.class_bits
             && self.parts.iter().all(|(id, name)| {
                 if *id {

@@ -200,15 +200,8 @@ impl StudioInspector {
             &mut self.tree,
             &mut self.store,
             self.mount.root(),
-            event.clone(),
+            event,
             Default::default(),
-        );
-        self.parts.queue_number_edits(
-            &mut self.tree,
-            &mut self.store,
-            &self.mount,
-            &self.base,
-            &event,
         );
         self.store
             .publish_frame(&mut self.tree, [&mut self.mount])

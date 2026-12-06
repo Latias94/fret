@@ -21,13 +21,14 @@ use crate::schema::{
     BUILTIN_TAGS, ControlAttachError, ControlAttachErrorKind, PartPlacement, PartSpec, PortKind,
     PropType, TagSpec, canonical_property, property_kind,
 };
-use crate::{UiValue, ValueKind};
+use crate::{PathId, UiValue, ValueKind};
 
 #[derive(Clone, Copy)]
 struct DeclaredType<'a> {
     name: &'a str,
     kind: ValueKind,
     row: Option<&'a Node>,
+    nullable: bool,
 }
 
 impl<'a> DeclaredType<'a> {
@@ -46,6 +47,7 @@ impl<'a> DeclaredType<'a> {
             name,
             kind,
             row: None,
+            nullable: name.ends_with('?'),
         }))
     }
 }
@@ -87,6 +89,7 @@ fn add_loop_locals<'a>(locals: &mut Locals<'a>, node: &'a Node) -> Parsed<()> {
         name,
         kind,
         row: Some(node),
+        nullable: false,
     });
     if let Some(row) = declared {
         let key_kind = if key == "self" && row.kind != ValueKind::Object {
@@ -120,6 +123,7 @@ fn add_loop_locals<'a>(locals: &mut Locals<'a>, node: &'a Node) -> Parsed<()> {
                 name: "int",
                 kind: ValueKind::I64,
                 row: None,
+                nullable: false,
             }),
         ));
     }
@@ -353,6 +357,82 @@ pub(super) fn validate_properties(module: &CompiledModule) -> Vec<BlueprintError
     errors
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct WriteDomain {
+    kind: ValueKind,
+    nullable: bool,
+}
+
+impl WriteDomain {
+    pub(super) fn for_port(module: &CompiledModule, node: &Node, name: &str) -> Option<Self> {
+        let spec = module.custom_tag(&node.tag)?;
+        let port = spec
+            .ports()
+            .iter()
+            .find(|port| port.name == name && port.request_action.is_some())?;
+        let flag = |name| node.prop(name).and_then(|entry| constant(module, entry));
+        let number = node.tag == "drag_number" && port.kind == PortKind::Number;
+        let kind = match port.kind {
+            PortKind::Number if number && flag("integer") == Some(UiValue::Bool(true)) => {
+                ValueKind::I64
+            }
+            PortKind::Number => ValueKind::F64,
+            PortKind::Bool => ValueKind::Bool,
+            PortKind::String => ValueKind::Str,
+            PortKind::Value | PortKind::Scalar => spec.property(name)?.kind.value_kind()?,
+            PortKind::Action => return None,
+        };
+        let nullable = number
+            && node.prop("allow-empty").is_some()
+            && flag("allow-empty") != Some(UiValue::Bool(false));
+        Some(Self { kind, nullable })
+    }
+
+    pub(super) fn numeric_or_empty_samples(self) -> impl Iterator<Item = UiValue> {
+        let sample = match self.kind {
+            ValueKind::F64 => Some(UiValue::F64(0.0)),
+            ValueKind::I64 => Some(UiValue::I64(0)),
+            _ => None,
+        };
+        sample
+            .into_iter()
+            .chain(self.nullable.then_some(UiValue::Null))
+    }
+
+    fn check(self, target: DeclaredType<'_>, span: Span) -> Parsed<()> {
+        if (target.kind == self.kind
+            || target.kind == ValueKind::F64 && self.kind == ValueKind::I64)
+            && (!self.nullable || target.nullable)
+        {
+            return Ok(());
+        }
+        fail(
+            span,
+            format!(
+                "two-way write domain `{}`{} is incompatible with target `{}`",
+                kind_name(self.kind),
+                if self.nullable { " or null" } else { "" },
+                target.name,
+            ),
+        )
+    }
+}
+
+type ParameterSite<'a> = (usize, &'a str);
+
+#[derive(Clone, Copy)]
+enum WriteConsumer<'a> {
+    Port(WriteDomain),
+    Parameter(ParameterSite<'a>),
+}
+
+struct WriteUse<'a> {
+    consumer: WriteConsumer<'a>,
+    target: Option<DeclaredType<'a>>,
+    parameter: Option<ParameterSite<'a>>,
+    span: Span,
+}
+
 struct SourceValidation<'a> {
     module: &'a CompiledModule,
     source: &'a UiBlueprint,
@@ -361,6 +441,10 @@ struct SourceValidation<'a> {
     states: FxHashMap<SmolStr, Option<DeclaredType<'a>>>,
     empty_part_calls: FxHashSet<usize>,
     template_parts: FxHashMap<(usize, PartQuery, bool, bool), usize>,
+    write_uses: Vec<WriteUse<'a>>,
+    active_template: usize,
+    parameters: FxHashMap<&'a str, (usize, &'a Node)>,
+    local_states: FxHashMap<&'a str, usize>,
 }
 
 impl<'a> SourceValidation<'a> {
@@ -377,6 +461,10 @@ impl<'a> SourceValidation<'a> {
             states: FxHashMap::default(),
             empty_part_calls: FxHashSet::default(),
             template_parts: FxHashMap::default(),
+            write_uses: Vec::new(),
+            active_template: 0,
+            parameters: FxHashMap::default(),
+            local_states: FxHashMap::default(),
         };
         for (index, node) in source.declarations.iter().enumerate() {
             match node.tag.as_str() {
@@ -397,17 +485,20 @@ impl<'a> SourceValidation<'a> {
     }
 
     fn declarations(&mut self) -> Parsed<()> {
-        for node in &self.source.declarations {
+        for (index, node) in self.source.declarations.iter().enumerate() {
             match node.tag.as_str() {
-                "template" => self.template(node)?,
+                "template" => self.template(index, node)?,
                 "state" => self.default(node, &[])?,
                 _ => {}
             }
         }
-        Ok(())
+        self.check_write_domains()
     }
 
-    fn template(&mut self, template: &'a Node) -> Parsed<()> {
+    fn template(&mut self, index: usize, template: &'a Node) -> Parsed<()> {
+        self.active_template = index;
+        self.parameters.clear();
+        self.local_states.clear();
         {
             self.check_slot_topology(&template.children)?;
             self.check_anchor_slots(&template.children, None)?;
@@ -446,6 +537,15 @@ impl<'a> SourceValidation<'a> {
                     node.span,
                     format!("invalid or duplicate template declaration `{name}`"),
                 );
+            }
+            match node.tag.as_str() {
+                "param" => {
+                    self.parameters.insert(name, (locals.len(), node));
+                }
+                "state" => {
+                    self.local_states.insert(name, locals.len());
+                }
+                _ => {}
             }
             locals.push((name, DeclaredType::read(node)?));
         }
@@ -703,6 +803,16 @@ impl<'a> SourceValidation<'a> {
                 for (_, entry, ()) in call_properties(node, (), &[], None) {
                     if let Some(name) = use_argument(entry) {
                         self.check_argument(index, name, entry, locals)?;
+                        let name = parameter_name(name);
+                        if let Some((name, _)) = self.signatures[&index].params.get_key_value(name)
+                        {
+                            self.record_write_use(
+                                node,
+                                entry,
+                                locals,
+                                WriteConsumer::Parameter((index, name)),
+                            );
+                        }
                     }
                 }
                 let scope = PartScope::default();
@@ -770,6 +880,30 @@ impl<'a> SourceValidation<'a> {
                 self.validate_static_parts(node, &PartScope::default())?
             }
             _ => {}
+        }
+        if !is_flow(&node.tag) {
+            for entry in node.entries.iter() {
+                let name = canonical_property(&node.tag, entry.field());
+                if let Some(domain) = WriteDomain::for_port(self.module, node, name) {
+                    if (entry.field().starts_with("bind:")
+                        || entry
+                            .annotation
+                            .as_deref()
+                            .is_some_and(|mode| mode.starts_with("@forward:")))
+                        && let Some(kind) =
+                            property_kind(&node.tag, name, self.module.custom_tags())
+                    {
+                        let read_kind = match (kind, domain.kind) {
+                            (PropType::Scalar, ValueKind::I64 | ValueKind::F64) => {
+                                PropType::Value(ValueKind::F64)
+                            }
+                            _ => kind,
+                        };
+                        self.check_property(&node.tag, name, read_kind, entry, locals)?;
+                    }
+                    self.record_write_use(node, entry, locals, WriteConsumer::Port(domain));
+                }
+            }
         }
         for child in &node.children {
             if child.tag == "let" {
@@ -1250,6 +1384,129 @@ impl<'a> SourceValidation<'a> {
         Ok(())
     }
 
+    fn record_write_use(
+        &mut self,
+        node: &Node,
+        entry: &Entry,
+        locals: &Locals<'a>,
+        consumer: WriteConsumer<'a>,
+    ) {
+        let Some(expr) = self.module.expression(entry) else {
+            return;
+        };
+        let parameter = |access: PathAccess<PathId>| {
+            let (name, declaration) = self
+                .parameters
+                .get_key_value(self.module.symbols.resolve(access.base)?)?;
+            (locals.iter().rposition(|(local, _)| local == name) == Some(declaration.0))
+                .then_some((*name, declaration.1))
+        };
+        let direct = expr.path_access();
+        let mut targets = SmallVec::<[PathAccess<PathId>; 2]>::new();
+        if entry.field().starts_with("bind:") {
+            targets.extend(direct);
+        } else if entry
+            .annotation
+            .as_deref()
+            .is_some_and(|annotation| annotation.starts_with("@forward:"))
+        {
+            let coalesce = expr.coalesce_parts();
+            let first = coalesce
+                .as_ref()
+                .and_then(|(first, _)| first.path_access())
+                .or(direct)
+                .filter(|access| access.channel.is_none());
+            if let Some((access, (_, declaration))) =
+                first.and_then(|access| Some((access, parameter(access)?)))
+            {
+                if declaration.flag("inout") {
+                    targets.push(access);
+                }
+                if !declaration.flag("required")
+                    && let Some(alternate) =
+                        coalesce.and_then(|(_, alternate)| alternate.path_access())
+                    && let Some(name) = self.module.symbols.resolve(alternate.base)
+                {
+                    let head = path_head(name);
+                    let local_state = match locals.iter().rposition(|(local, _)| *local == head) {
+                        Some(index) => self.local_states.get(head) == Some(&index),
+                        None => self
+                            .source
+                            .local_name(entry.span.file_id, name, |name| {
+                                self.states.contains_key(name)
+                            })
+                            .is_some(),
+                    };
+                    if local_state
+                        || parameter(alternate)
+                            .is_some_and(|(_, declaration)| declaration.flag("inout"))
+                    {
+                        targets.push(alternate);
+                    }
+                }
+            }
+        } else if forwards_rest(node)
+            && let Some(access) = direct
+            && let Some((name, declaration)) = parameter(access)
+            && name == parameter_name(entry.field())
+            && declaration.flag("inout")
+        {
+            targets.push(access);
+        }
+        for access in targets {
+            let target = if access.channel.is_some() {
+                Some(DeclaredType {
+                    name: "vector channel",
+                    kind: ValueKind::F64,
+                    row: None,
+                    nullable: false,
+                })
+            } else {
+                self.module
+                    .symbols
+                    .resolve(access.base)
+                    .and_then(|name| self.path_type(locals, entry.span.file_id, name))
+            };
+            self.write_uses.push(WriteUse {
+                consumer,
+                target,
+                parameter: access
+                    .channel
+                    .is_none()
+                    .then(|| parameter(access))
+                    .flatten()
+                    .map(|(name, _)| (self.active_template, name)),
+                span: entry.span,
+            });
+        }
+    }
+
+    fn check_write_domains(&self) -> Parsed<()> {
+        let mut callers = FxHashMap::<_, SmallVec<[&WriteUse<'_>; 2]>>::default();
+        let mut work = Vec::new();
+        for write in &self.write_uses {
+            match write.consumer {
+                WriteConsumer::Port(domain) => work.push((write, domain)),
+                WriteConsumer::Parameter(parameter) => {
+                    callers.entry(parameter).or_default().push(write)
+                }
+            }
+        }
+        let mut checked = FxHashSet::default();
+        while let Some((write, domain)) = work.pop() {
+            if let Some(target) = write.target {
+                domain.check(target, write.span)?;
+            }
+            if let Some(parameter) = write.parameter
+                && checked.insert((parameter, domain))
+                && let Some(callers) = callers.get(&parameter)
+            {
+                work.extend(callers.iter().map(|&caller| (caller, domain)));
+            }
+        }
+        Ok(())
+    }
+
     fn call_locals(&self, index: usize, call: &'a Node, caller: &Locals<'a>) -> Parsed<Locals<'a>> {
         let signature = &self.signatures[&index];
         let implicit = false;
@@ -1302,6 +1559,7 @@ impl<'a> SourceValidation<'a> {
             name: kind_name(kind),
             kind,
             row: None,
+            nullable: false,
         })
     }
 
@@ -1489,6 +1747,7 @@ impl<'a> SourceValidation<'a> {
                     name: kind_name(kind),
                     kind,
                     row: None,
+                    nullable: false,
                 }
             });
         }
@@ -1498,14 +1757,14 @@ impl<'a> SourceValidation<'a> {
         {
             return self.states[local.as_ref()];
         }
-        self.module
-            .externs
-            .get(path)
-            .map(|(external, _)| DeclaredType {
+        self.module.externs.get(path).and_then(|(external, _)| {
+            (external.kind != ValueKind::Null).then_some(DeclaredType {
                 name: kind_name(external.kind),
                 kind: external.kind,
                 row: None,
+                nullable: external.nullable,
             })
+        })
     }
 
     fn check_loop_accesses(
@@ -1590,8 +1849,7 @@ impl<'a> SourceValidation<'a> {
     ) -> Parsed<()> {
         if let Some(actual) = self.entry_kind(entry, locals)
             && actual != expected.kind
-            && !(actual == ValueKind::Null
-                && (expected.name == "action" || expected.name.ends_with('?')))
+            && !(actual == ValueKind::Null && (expected.name == "action" || expected.nullable))
             && !(widen_parameter && expected.kind == ValueKind::F64 && actual == ValueKind::I64)
         {
             return fail(

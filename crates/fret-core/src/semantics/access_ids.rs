@@ -109,6 +109,7 @@ impl UiTree {
         self.cancel_path_edits(node);
         self.retire_text_occupant(node);
         self.retire_flip_occupant(node);
+        self.clear_reveal_start_extents(node);
         self.retire_anim_frame_request(node);
         self.scope_tree.retire_node(node);
         self.retire_focus_scope(node);

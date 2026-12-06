@@ -890,7 +890,7 @@ impl HostApp for GalleryApp {
         event: Option<&InputEvent>,
         response: &mut InputResponse,
         clipboard: &mut ClipboardService,
-        _text: &mut TextLayoutCache,
+        text_cache: &mut TextLayoutCache,
     ) -> Vec<HostCommand> {
         let mut commands = Vec::new();
         if id == APP_SURFACE
@@ -899,11 +899,33 @@ impl HostApp for GalleryApp {
             self.collections
                 .input_after(&mut ui.tree, ui.root, event, response);
         }
-        let mut actions = ui.store.drain_actions(&mut ui.tree).into_iter();
-        while let Some(action) = actions.next().or_else(|| {
-            actions = ui.store.drain_actions(&mut ui.tree).into_iter();
-            actions.next()
-        }) {
+        let mut actions = ui.take_published_actions().into_iter();
+        while let Some(action) = actions
+            .next()
+            .or_else(|| {
+                if !ui.tree.has_input_output() {
+                    return None;
+                }
+                let result = ui.publish_with_mount_deltas(
+                    text_cache,
+                    self.mounts.get_mut(&id),
+                    |tree, store, mount, delta| {
+                        if id == APP_SURFACE
+                            && let Err(error) =
+                                self.collections.apply_delta(tree, store, mount, delta)
+                        {
+                            eprintln!("Fret gallery error: {error}");
+                        }
+                    },
+                );
+                match result {
+                    Ok(batch) => actions = batch.actions.into_iter(),
+                    Err(error) => eprintln!("Fret gallery error: {error}"),
+                }
+                actions.next()
+            })
+            .map(|published| published.action)
+        {
             if let UiAction::SetPath {
                 path,
                 mode,
@@ -2222,6 +2244,7 @@ mod tests {
         let mut views = mount_story_catalog(&mut gallery.app, &mut showcases, &catalog)?;
         assert_eq!(views.len(), 11);
         for ((id, ui), story) in views.iter_mut().zip(catalog.iter()) {
+            let palette_open = ui.store.path(PALETTE_OPEN_PATH);
             let mut backgrounds = Vec::new();
             let mut chrome_backgrounds = Vec::new();
             let mut palette_backgrounds = Vec::new();
@@ -2247,13 +2270,6 @@ mod tests {
                         .ok_or("missing showcase bar")?
                         .background,
                 );
-                let palette = verification::required(ui, "command_palette_panel")?;
-                palette_backgrounds.push(
-                    ui.tree
-                        .style(palette)
-                        .ok_or("missing command palette panel")?
-                        .background,
-                );
                 if story.header.id == "coexistence" {
                     let scroll = ui.tree.children(stage)[0];
                     let root_col = ui.tree.children(scroll)[0];
@@ -2271,13 +2287,36 @@ mod tests {
                     let outliner = ui.controls.tree_view(control).ok_or("missing tree view")?;
                     assert!(outliner.row_node("camera").is_some());
                 }
+
+                // A parked palette defers paint bindings until it becomes visible.
+                assert!(ui.store.set(palette_open, UiValue::Bool(true)));
+                step_headless(&mut gallery, *id, ui, SCREEN)?;
+                let palette = palette_panel(ui).ok_or("missing open command palette panel")?;
+                assert!(ui.tree.eligibility(palette).is_painted());
+                palette_backgrounds.push(
+                    ui.tree
+                        .style(palette)
+                        .ok_or("missing command palette panel style")?
+                        .background,
+                );
+                assert!(ui.store.set(palette_open, UiValue::Bool(false)));
+                step_headless(&mut gallery, *id, ui, SCREEN)?;
+                assert!(palette_panel(ui).is_none());
             }
             assert_ne!(backgrounds[0], backgrounds[1]);
             assert_ne!(backgrounds[0], backgrounds[2]);
             assert_ne!(chrome_backgrounds[0], chrome_backgrounds[1]);
             assert_ne!(chrome_backgrounds[0], chrome_backgrounds[2]);
-            assert_ne!(palette_backgrounds[0], palette_backgrounds[1]);
-            assert_ne!(palette_backgrounds[0], palette_backgrounds[2]);
+            assert_ne!(
+                palette_backgrounds[0], palette_backgrounds[1],
+                "{} palette in light theme",
+                story.header.id
+            );
+            assert_ne!(
+                palette_backgrounds[0], palette_backgrounds[2],
+                "{} palette in high contrast theme",
+                story.header.id
+            );
             if story.header.id == "coexistence" {
                 assert_ne!(coexistence_backgrounds[0], coexistence_backgrounds[1]);
                 assert_ne!(coexistence_backgrounds[0], coexistence_backgrounds[2]);

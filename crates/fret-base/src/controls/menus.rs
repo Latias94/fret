@@ -16,7 +16,7 @@ use fret_core::{
     },
 };
 use fret_data::{
-    DataStore, SandboxTags, UiValue, WriterAuthority,
+    DataStore, SandboxTags, UiValue,
     schema::{PropSpec, PropType},
 };
 use rustc_hash::FxHashMap;
@@ -25,7 +25,7 @@ use smol_str::SmolStr;
 
 use super::{
     BaseRuntime, RoutedInput,
-    layers::{can_delegate_dismiss, delegate_dismiss, dismiss_change_reason},
+    layers::{DismissIntent, can_delegate_dismiss},
     next_roving, rtl,
 };
 use crate::{
@@ -33,6 +33,7 @@ use crate::{
     ControlProjector, ControlSpec, ControlState, DismissAttempt, EditKey, EditOrigin, EditProposal,
     OverlayOpenState, PartCardinality as Count, PartId, PortDelta, PortKind, PortMode, Typeahead,
     controls::{Behavior, drag_number::scalar},
+    port::WriteRoute,
     projector::{Projection, activation},
     registry::{CONTENT, ITEM, TRIGGER, action_port, project, schema_parts, value_ports},
 };
@@ -92,7 +93,7 @@ pub(crate) const MENU: ControlSpec = ControlSpec {
         PropSpec::new("menu-group", PropType::Text),
     ],
     projections: &[
-        project(None, R::Box, P::INVALID, OPEN_STATE),
+        project(None, R::Box, P::OPEN.union(P::INVALID), OPEN_STATE),
         project(
             Some(TRIGGER),
             R::Button,
@@ -237,6 +238,26 @@ pub(super) struct RadioGroupId {
 pub(super) struct RadioGroup {
     members: SmallVec<[ControlId; 4]>,
     selected_key: Option<ControlId>,
+    pub(super) pending: Option<RadioGroupEdit>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct RadioGroupEdit {
+    /// The previous selection settles before the new selection.
+    pub(super) members: [RadioEdit; 2],
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct RadioEdit {
+    pub(super) key: EditKey,
+    pub(super) state: RadioEditState,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) enum RadioEditState {
+    Deferred(WriteRoute),
+    Pending,
+    Applied { revision: u64, readback: bool },
 }
 
 #[derive(Debug)]
@@ -245,8 +266,9 @@ pub(crate) struct Menus {
     open: OverlayOpenState,
     detached: bool,
     layer: Option<NodeId>,
+    dismiss_handler: Option<u64>,
     completion: Option<(EditKey, MenuClose)>,
-    delegated_tab: Option<Box<DelegatedMenuTab>>,
+    delegated_close: Option<Box<MenuClose>>,
     presentation: u64,
     closing: bool,
     opening: Option<MenuOpening>,
@@ -269,7 +291,8 @@ pub(crate) struct Menus {
     group: SmolStr,
     host_owned_group: bool,
     radio_group: Option<RadioGroupId>,
-    superseded_radio_writes: SmallVec<[(EditKey, u64); 1]>,
+    radio_checked: bool,
+    radio_selected: bool,
     deadzone: f32,
     start_angle: f32,
     aims: SmallVec<[RadialAim; 1]>,
@@ -284,8 +307,9 @@ impl Menus {
             open: OverlayOpenState::default(),
             detached: false,
             layer: None,
+            dismiss_handler: None,
             completion: None,
-            delegated_tab: None,
+            delegated_close: None,
             presentation: 0,
             closing: false,
             opening: None,
@@ -308,7 +332,8 @@ impl Menus {
             group: SmolStr::default(),
             host_owned_group: false,
             radio_group: None,
-            superseded_radio_writes: SmallVec::new(),
+            radio_checked: false,
+            radio_selected: false,
             deadzone: 12.0,
             start_angle: 0.0,
             aims: SmallVec::new(),
@@ -451,8 +476,15 @@ impl Menus {
             pseudo: control.projected_state(),
             ..Default::default()
         };
+        if self.popup() {
+            root.pseudo.set(P::OPEN, self.open.presented);
+        }
+        let checked = if self.kind == ControlKind::MenuItemRadio {
+            self.radio_selected
+        } else {
+            control.accepted == UiValue::Bool(true)
+        };
         if is_entry {
-            let checked = control.accepted == UiValue::Bool(true);
             root.pseudo.set(P::CHECKED, checked);
             root.state = self
                 .checkable()
@@ -482,7 +514,6 @@ impl Menus {
         }
         projector.project(tree, control.spec, control.root, None, root);
         if let Some(indicator) = control.part(INDICATOR) {
-            let checked = control.accepted == UiValue::Bool(true);
             let mut projection = Projection {
                 state: Some(if checked { "checked" } else { "unchecked" }),
                 ..Default::default()
@@ -628,6 +659,9 @@ impl BaseRuntime {
     }
 
     pub(super) fn sync_menus(&mut self, tree: &mut UiTree, id: ControlId) {
+        if self.controls[id].spec.kind == ControlKind::MenuItemRadio {
+            self.retire_stale_menu_radio_group(tree, id);
+        }
         let control = &self.controls[id];
         if !matches!(control.behavior, Behavior::Menus(_)) {
             return;
@@ -675,8 +709,8 @@ impl BaseRuntime {
                 || menu.layer.is_some() && menu.layer != content);
         let accepted_close =
             !should_open && control.accepted == UiValue::Bool(false) && menu.layer == content;
-        let delegated_tab = if retiring || !should_open {
-            self.take_delegated_menu_tab(tree, id, accepted_close)
+        let delegated_close = if retiring || !should_open {
+            self.take_delegated_menu_close(tree, id, accepted_close)
         } else {
             None
         };
@@ -725,8 +759,13 @@ impl BaseRuntime {
             });
         let seat = opening.map_or(SeatId::PRIMARY, |entry| entry.seat);
         let focus = opening.map_or(MenuInitialFocus::FirstEnabled, |entry| entry.focus);
-        let has_dismiss =
-            content.is_some_and(|node| tree.has_node_event(node, &fret_core::EventKind::Dismiss));
+        let has_dismiss = content.is_some_and(|node| {
+            tree.authored_handler(node, &EventKind::Dismiss)
+                .map_or_else(
+                    || tree.has_node_event(node, &EventKind::Dismiss),
+                    |handler| menu.dismiss_handler == Some(handler),
+                )
+        });
         let dismissible = !control.secret && (control.writable() || has_dismiss);
         let occlude = parent.map_or(dismissible, |parent| {
             tree.surface_layers(surface)
@@ -818,12 +857,23 @@ impl BaseRuntime {
                 menu.open.set_requested_open(true);
                 menu.open.retire();
                 let available = (menu.context_anchor.is_none() || authored_anchor.is_some())
-                    && anchor.is_none_or(|anchor| {
-                        tree.can_interact_for_seat(surface, seat, anchor, Interaction::Restore)
-                    });
-                if available
-                    && parent.is_none_or(|parent| tree.layer_surface(parent) == Some(surface))
-                {
+                    && if let Some(parent) = parent {
+                        tree.layer_surface(parent) == Some(surface)
+                            && tree.layer_open_generation(parent).is_some()
+                            && trigger.is_some_and(|trigger| {
+                                tree.can_interact_for_seat(
+                                    surface,
+                                    seat,
+                                    trigger,
+                                    Interaction::Activate,
+                                )
+                            })
+                    } else {
+                        anchor.is_none_or(|anchor| {
+                            tree.can_interact_for_seat(surface, seat, anchor, Interaction::Restore)
+                        })
+                    };
+                if available {
                     let layer = Layer::new(content, LayerKind::Menu).with(|layer| {
                         layer.anchor = anchor;
                         layer.parent_layer = parent;
@@ -918,7 +968,7 @@ impl BaseRuntime {
         {
             self.capture_menu_panel(tree, owner, id, content, surface, &held);
         }
-        if let Some(close) = delegated_tab {
+        if let Some(close) = delegated_close {
             self.delegated_menu_closes.push(MenuSwitch(close));
         }
         if let Some(projector) = &self.projector {
@@ -1005,9 +1055,9 @@ impl BaseRuntime {
         }
     }
 
-    fn take_delegated_menu_tab(
+    fn take_delegated_menu_close(
         &mut self,
-        tree: &UiTree,
+        tree: &mut UiTree,
         id: ControlId,
         accepted_close: bool,
     ) -> Option<MenuClose> {
@@ -1016,14 +1066,22 @@ impl BaseRuntime {
         let Behavior::Menus(menu) = &mut control.behavior else {
             return None;
         };
-        let pending = menu.delegated_tab.take()?;
-        let panel = menu.layer.filter(|panel| Some(*panel) == content)?;
-        (accepted_close
+        let close = menu.delegated_close.take()?;
+        let (step, intent) = *close.delegated.last()?;
+        if accepted_close
             && menu.open.presented
-            && tree.layer_surface(panel) == Some(pending.close.surface)
-            && tree.layer_open_generation(panel) == Some(pending.generation)
-            && !tree.pseudo_state(panel).contains(P::EXITING))
-        .then_some(pending.close)
+            && menu.layer == content
+            && content == Some(step.root)
+            && menu.presentation == step.presentation
+            && intent.is_current(tree)
+        {
+            if close.reason == ChangeReason::Escape {
+                tree.prefer_layer_invoker_focus_on_close(step.root);
+            }
+            Some(*close)
+        } else {
+            None
+        }
     }
 
     fn retire_menu_children(&mut self, tree: &mut UiTree, parent: ControlId, accepted_close: bool) {
@@ -1042,7 +1100,7 @@ impl BaseRuntime {
                 continue;
             }
             self.retire_menu_children(tree, id, accepted_close);
-            if let Some(close) = self.take_delegated_menu_tab(tree, id, accepted_close) {
+            if let Some(close) = self.take_delegated_menu_close(tree, id, accepted_close) {
                 self.delegated_menu_closes.push(MenuSwitch(close));
             }
             if let Behavior::Menus(menu) = &mut self.controls[id].behavior {
@@ -1070,7 +1128,7 @@ impl BaseRuntime {
 
     pub(super) fn retire_menus(&mut self, tree: &mut UiTree, id: ControlId) {
         self.anchored_overlays.remove(&id);
-        self.unregister_menu_radio(id);
+        self.unregister_menu_radio(tree, id);
         let Behavior::Menus(menu) = &self.controls[id].behavior else {
             return;
         };
@@ -1130,18 +1188,20 @@ impl BaseRuntime {
                 return None;
             }
             if menu.open.presented {
-                return self.close_menu(
-                    tree,
-                    store,
-                    id,
-                    MenuClose {
-                        surface,
-                        seat,
-                        source,
-                        reason: ChangeReason::TriggerToggle,
-                        ..MenuClose::default()
-                    },
-                );
+                return self
+                    .close_menu(
+                        tree,
+                        store,
+                        id,
+                        MenuClose {
+                            surface,
+                            seat,
+                            source,
+                            reason: ChangeReason::TriggerToggle,
+                            ..MenuClose::default()
+                        },
+                    )
+                    .edit();
             }
             return self.open_menu(
                 tree,
@@ -1188,31 +1248,21 @@ impl BaseRuntime {
                     })
                 })
                 .flatten();
-            if checked
-                && menu.kind == ControlKind::MenuItemRadio
-                && control.accepted == UiValue::Bool(true)
-            {
-                return self.close_menu_selection(tree, store, selection);
-            }
-            if menu.kind == ControlKind::MenuItemRadio
-                && control.draft_value() == Some(&UiValue::Bool(false))
-                && (control.waiting_for_receipt() || control.issue().is_some())
-            {
-                // A new selection supersedes an outstanding deselection of this radio.
-                self.cancel(tree, id, false);
+            let origin = EditOrigin {
+                target,
+                surface,
+                seat,
+                source,
+            };
+            if menu.kind == ControlKind::MenuItemRadio {
+                return if menu.radio_selected {
+                    self.close_menu_selection(tree, store, selection)
+                } else {
+                    self.select_menu_radio(tree, store, id, origin, selection)
+                };
             }
             let reason = ChangeReason::Programmatic;
-            let key = self.begin_edit(
-                tree,
-                id,
-                EditOrigin {
-                    target,
-                    surface,
-                    seat,
-                    source,
-                },
-                reason,
-            )?;
+            let key = self.begin_edit(tree, id, origin, reason)?;
             if let Behavior::Menus(menu) = &mut self.controls[id].behavior {
                 menu.selected_close = selection.map(|selection| (key, checked, selection));
             }
@@ -1301,6 +1351,18 @@ impl BaseRuntime {
         let Behavior::Menus(menu) = &control.behavior else {
             return;
         };
+        if menu.popup() {
+            let handler = control.part(CONTENT).and_then(|content| {
+                store
+                    .has_deliverable_event(tree, content, &EventKind::Dismiss)
+                    .then(|| tree.authored_handler(content, &EventKind::Dismiss))
+                    .flatten()
+            });
+            if let Behavior::Menus(menu) = &mut self.controls[id].behavior {
+                menu.dismiss_handler = handler;
+            }
+            return;
+        }
         if menu.kind != ControlKind::MenuItemRadio {
             return;
         }
@@ -1320,133 +1382,133 @@ impl BaseRuntime {
         };
         let joined = menu.radio_group.as_ref() != Some(&group);
         if joined {
-            self.unregister_menu_radio(id);
+            self.unregister_menu_radio(tree, id);
             self.menu_radio_groups
                 .entry(group.clone())
                 .or_default()
                 .members
                 .push(id);
         }
-        if let Behavior::Menus(menu) = &mut self.controls[id].behavior {
-            menu.radio_group = Some(group.clone());
-        }
-        let echo = checked && !activated && {
-            let observed_revision = self.controls[id].observed_revision;
-            let Behavior::Menus(menu) = &mut self.controls[id].behavior else {
-                return;
-            };
-            let mut echo = false;
-            menu.superseded_radio_writes.retain(|(_, revision)| {
-                let matches = observed_revision.is_none_or(|observed| observed == *revision);
-                echo |= matches;
-                !matches && observed_revision.is_none_or(|observed| observed < *revision)
-            });
-            echo
+        let Behavior::Menus(menu) = &mut self.controls[id].behavior else {
+            return;
         };
+        menu.radio_group = Some(group.clone());
+        let previously_checked = std::mem::replace(&mut menu.radio_checked, checked);
+        let newly_checked = checked && !previously_checked;
         let group = self
             .menu_radio_groups
             .get_mut(&group)
             .expect("registered radio group");
         let previous = group.selected_key;
-        if checked && !echo && (activated || !joined || previous.is_none()) {
+        if checked && (activated || !joined && newly_checked || previous.is_none()) {
             group.selected_key = Some(id);
         } else if !checked && previous == Some(id) {
-            group.selected_key = None;
+            group.selected_key = group
+                .members
+                .iter()
+                .copied()
+                .find(|&member| self.controls[member].accepted == UiValue::Bool(true));
         }
         let selected = group.selected_key;
-        if previous == Some(id) && selected == Some(id) {
-            return;
-        }
-        let winner_delta = checked.then(|| self.take_menu_open_delta(id)).flatten();
-        for member in previous
-            .into_iter()
-            .chain((previous != Some(id)).then_some(id))
-        {
-            if member == id && selected == Some(id) {
-                continue;
+        if previous != selected {
+            if let Some(previous) = previous {
+                self.project_menu_radio(tree, previous, false);
             }
-            let value = UiValue::Bool(selected == Some(member));
-            if previous == Some(member) && selected != Some(member) {
-                let writes = self.in_flight_writes.iter().filter_map(|write| {
-                    (write.key.control == member && write.expected == UiValue::Bool(true))
-                        .then_some((write.key, write.acknowledged_revision?))
-                });
-                if let Behavior::Menus(menu) = &mut self.controls[member].behavior {
-                    for write in writes {
-                        if !menu.superseded_radio_writes.contains(&write) {
-                            menu.superseded_radio_writes.push(write);
-                        }
-                    }
-                }
+            if let Some(selected) = selected {
+                self.project_menu_radio(tree, selected, true);
             }
-            if selected != Some(member) {
-                // Capture the checked baseline before normalizing the group's published value.
-                self.clear_menu_radio_binding(tree, store, member);
-            }
-            if let Some(PortDelta::ValueChanged { previous, .. }) =
-                winner_delta.as_ref().filter(|_| member == id)
-            {
-                self.controls[id].accepted = previous.clone();
-            }
-            let control = &self.controls[member];
-            if control.accepted != value {
-                self.publish_value(member, value, control.revision(), control.change_source());
-                if let Some(projector) = &self.projector {
-                    let control = &self.controls[member];
-                    control.behavior.project(projector, tree, control);
-                }
-            }
-        }
-        if selected == Some(id)
-            && let Some(delta) = winner_delta
-        {
-            self.delta.ports.push(delta);
         }
     }
 
-    fn clear_menu_radio_binding(
+    fn project_menu_radio(&mut self, tree: &mut UiTree, id: ControlId, selected: bool) {
+        let control = &mut self.controls[id];
+        if let Behavior::Menus(menu) = &mut control.behavior {
+            menu.radio_selected = selected;
+            if let Some(projector) = &self.projector {
+                control.behavior.project(projector, tree, control);
+            }
+        }
+    }
+
+    fn select_menu_radio(
         &mut self,
         tree: &mut UiTree,
         store: &mut DataStore,
         id: ControlId,
-    ) {
-        let control = &self.controls[id];
-        let target = control.root;
-        let Some(occupant) = tree.occupant_id(target) else {
-            return;
+        origin: EditOrigin,
+        selection: Option<MenuSelection>,
+    ) -> Option<EditKey> {
+        self.retire_stale_menu_radio_group(tree, id);
+        let Behavior::Menus(menu) = &self.controls[id].behavior else {
+            return None;
         };
-        let authority = self.resolve_writer_authority(tree, store, occupant);
-        match authority {
-            WriterAuthority::MountedLocalPath(path) => {
-                let _ = store.commit_local_value(path, UiValue::Bool(false));
-            }
-            WriterAuthority::HostPath(_) | WriterAuthority::ProjectedHostPath { .. }
-                if control.accepted == UiValue::Bool(true) && control.edit_key().is_none() =>
-            {
-                let origin = EditOrigin {
-                    target,
-                    surface: tree.interaction_root(target),
-                    seat: SeatId::PRIMARY,
-                    source: ChangeSource::Programmatic,
-                };
-                let reason = ChangeReason::Programmatic;
-                if self.begin_edit(tree, id, origin, reason).is_some()
-                    && let Some(draft) = self.controls[id].draft.as_mut()
-                {
-                    draft.writer = Some(authority);
-                    let proposal =
-                        EditProposal::absolute(UiValue::Bool(false), EditPhase::Commit, reason);
-                    if self
-                        .preview_edit(tree, id, proposal)
-                        .and_then(|_| self.submit(tree, store, id))
-                        .is_none()
-                    {
-                        self.cancel(tree, id, false);
-                    }
-                }
-            }
-            _ => {}
+        let group = self.menu_radio_groups.get(menu.radio_group.as_ref()?)?;
+        if group.pending.is_some()
+            || group
+                .members
+                .iter()
+                .any(|&member| self.controls[member].waiting_for_receipt())
+        {
+            return None;
         }
+        let loser = group.selected_key.filter(|&loser| loser != id);
+        if loser.is_some_and(|loser| {
+            let control = &self.controls[loser];
+            !control.writable() || control.port.is_secret(store)
+        }) {
+            return None;
+        }
+        let reason = ChangeReason::TriggerToggle;
+        let winner = self.prepare_menu_radio_edit(tree, id, origin, true, reason)?;
+        if let Behavior::Menus(menu) = &mut self.controls[id].behavior {
+            menu.selected_close = selection.map(|selection| (winner, true, selection));
+        }
+        let submitted = if let Some(loser) = loser {
+            let origin = EditOrigin {
+                target: self.controls[loser].root,
+                ..origin
+            };
+            if let Some(loser_key) =
+                self.prepare_menu_radio_edit(tree, loser, origin, false, reason)
+            {
+                let submitted = self.submit_menu_radio_group(tree, store, winner, loser_key);
+                if submitted.is_none() && self.controls[loser].edit_key() == Some(loser_key) {
+                    self.cancel_edit(tree, loser, false, reason);
+                }
+                submitted
+            } else {
+                None
+            }
+        } else {
+            self.submit(tree, store, id)
+        };
+        if submitted.is_none() && self.controls[id].edit_key() == Some(winner) {
+            self.cancel_edit(tree, id, false, reason);
+        }
+        submitted
+    }
+
+    fn prepare_menu_radio_edit(
+        &mut self,
+        tree: &mut UiTree,
+        id: ControlId,
+        origin: EditOrigin,
+        checked: bool,
+        reason: ChangeReason,
+    ) -> Option<EditKey> {
+        if self.controls[id].draft.is_some() {
+            self.cancel(tree, id, false);
+        }
+        self.begin_edit(tree, id, origin, reason)?;
+        let key = self.preview_edit(
+            tree,
+            id,
+            EditProposal::absolute(UiValue::Bool(checked), EditPhase::Commit, reason),
+        );
+        if key.is_none() {
+            self.cancel_edit(tree, id, false, reason);
+        }
+        key
     }
 
     fn take_menu_open_delta(&mut self, id: ControlId) -> Option<PortDelta> {
@@ -1457,7 +1519,75 @@ impl BaseRuntime {
         Some(self.delta.ports.remove(index))
     }
 
-    fn unregister_menu_radio(&mut self, id: ControlId) {
+    pub(super) fn menu_radio_group_mut(&mut self, id: ControlId) -> Option<&mut RadioGroup> {
+        let Behavior::Menus(menu) = &self.controls.get(id)?.behavior else {
+            return None;
+        };
+        self.menu_radio_groups.get_mut(menu.radio_group.as_ref()?)
+    }
+
+    pub(super) fn has_pending_menu_radio_edit(&self, key: EditKey) -> bool {
+        let Some(Behavior::Menus(menu)) =
+            self.controls.get(key.control).map(|state| &state.behavior)
+        else {
+            return false;
+        };
+        menu.radio_group
+            .as_ref()
+            .and_then(|id| self.menu_radio_groups.get(id)?.pending.as_ref())
+            .is_some_and(|group| group.members.iter().any(|member| member.key == key))
+    }
+
+    pub(super) fn take_radio_group_edit(&mut self, key: EditKey) -> Option<RadioGroupEdit> {
+        self.menu_radio_group_mut(key.control)?
+            .pending
+            .take_if(|group| group.members.iter().any(|member| member.key == key))
+    }
+
+    fn retire_stale_menu_radio_group(&mut self, tree: &mut UiTree, id: ControlId) {
+        let Some(group) = self
+            .menu_radio_group_mut(id)
+            .and_then(|group| group.pending)
+        else {
+            return;
+        };
+        if group.members.iter().any(|member| {
+            self.controls.get(member.key.control).is_none_or(|control| {
+                !control.draft.as_ref().is_some_and(|draft| {
+                    draft.key == member.key && draft.matches_nodes(tree, control.root)
+                })
+            })
+        }) && let Some(retired) = self.take_radio_group_edit(group.members[0].key)
+        {
+            self.cancel_radio_group_edit(tree, retired);
+        }
+    }
+
+    pub(super) fn cancel_radio_group_edit(&mut self, tree: &mut UiTree, group: RadioGroupEdit) {
+        for member in group.members {
+            if self
+                .controls
+                .get(member.key.control)
+                .and_then(ControlState::edit_key)
+                == Some(member.key)
+            {
+                self.cancel_edit(tree, member.key.control, false, ChangeReason::TriggerToggle);
+                self.project(tree, member.key.control);
+            }
+        }
+    }
+
+    fn unregister_menu_radio(&mut self, tree: &mut UiTree, id: ControlId) {
+        if let Some(group) = self.menu_radio_group_mut(id).and_then(|group| {
+            group.pending.take_if(|pending| {
+                pending
+                    .members
+                    .iter()
+                    .any(|member| member.key.control == id)
+            })
+        }) {
+            self.cancel_radio_group_edit(tree, group);
+        }
         let Behavior::Menus(menu) = &mut self.controls[id].behavior else {
             return;
         };
@@ -1467,11 +1597,22 @@ impl BaseRuntime {
                 .get_mut(&group_id)
                 .expect("registered radio group");
             group.members.retain(|member| *member != id);
-            if group.selected_key == Some(id) {
-                group.selected_key = None;
-            }
+            let replacement = if group.selected_key == Some(id) {
+                menu.radio_selected = false;
+                group.selected_key = group
+                    .members
+                    .iter()
+                    .copied()
+                    .find(|&member| self.controls[member].accepted == UiValue::Bool(true));
+                group.selected_key
+            } else {
+                None
+            };
             if group.members.is_empty() {
                 self.menu_radio_groups.remove(&group_id);
+            }
+            if let Some(replacement) = replacement {
+                self.project_menu_radio(tree, replacement, true);
             }
         }
     }
@@ -1580,6 +1721,7 @@ impl BaseRuntime {
                 ..MenuClose::default()
             },
         )
+        .edit()
     }
 
     fn top_menu(&self, tree: &UiTree, id: ControlId) -> Option<ControlId> {
@@ -1597,8 +1739,24 @@ impl BaseRuntime {
         store: &mut DataStore,
         id: ControlId,
         mut close: MenuClose,
-    ) -> Option<EditKey> {
-        let branch_root = self.open_menu_content(tree, id)?;
+    ) -> MenuCloseResult {
+        let Some(branch_root) = self.open_menu_content(tree, id) else {
+            return MenuCloseResult::Ignored;
+        };
+        let origin = EditOrigin {
+            target: branch_root,
+            surface: close.surface,
+            seat: close.seat,
+            source: close.source,
+        };
+        let Some(intent) = close
+            .dismiss
+            .or_else(|| DismissIntent::new(tree, origin, close.reason))
+        else {
+            return MenuCloseResult::Ignored;
+        };
+        close.dismiss = Some(intent);
+        close.focus_intent_revision = tree.focus_intent_revision_for_seat(close.seat);
         let mut branch = SmallVec::<[NodeId; 4]>::from_slice(&[branch_root]);
         for layer in tree.surface_layers(close.surface) {
             if layer.kind == LayerKind::Menu
@@ -1611,53 +1769,59 @@ impl BaseRuntime {
             }
         }
         for root in branch.into_iter().rev() {
-            let id = self.part_owner(root)?.control;
-            let control = self.controls.get(id)?;
-            let Behavior::Menus(menu) = &control.behavior else {
-                return None;
+            let Some(owner) = self.part_owner(root) else {
+                return MenuCloseResult::Ignored;
+            };
+            let id = owner.control;
+            let Some(step) = self.menu_layer(tree, id) else {
+                return MenuCloseResult::Ignored;
+            };
+            let Behavior::Menus(menu) = &self.controls[id].behavior else {
+                unreachable!()
             };
             if menu.closing {
-                return None;
+                intent.reject(tree);
+                return MenuCloseResult::Handled;
             }
             close.steps.push(MenuLayer {
-                id,
-                root,
-                presentation: menu.presentation,
                 parent: self
                     .menu_parent_generation(tree, id)
                     .map(|parent| (parent.id, parent.presentation)),
+                ..step
             });
         }
-        if matches!(close.after, Some(MenuAfter::Tab(_))) {
-            let delegated: SmallVec<[_; 4]> = close
-                .steps
-                .iter()
-                .enumerate()
-                .filter(|(_, step)| {
-                    let control = &self.controls[step.id];
-                    can_delegate_dismiss(control, store, tree, step.root)
-                })
-                .map(|(index, step)| (index, *step))
-                .collect();
-            if let Some(&(outermost, step)) = delegated.last() {
-                let mut accepted_request = false;
-                for (index, step) in delegated {
-                    let sent = delegate_dismiss(tree, step.root, close.seat, close.source, None);
-                    accepted_request |= index == outermost && sent;
-                }
-                if accepted_request
-                    && let Some(generation) = tree.layer_open_generation(step.root)
-                    && let Behavior::Menus(menu) = &mut self.controls[step.id].behavior
-                {
-                    // Retiring this layer also retires its descendants. Resume with its ancestors.
-                    close.steps.drain(..=outermost);
-                    close.delegated = Some(step);
-                    menu.delegated_tab = Some(Box::new(DelegatedMenuTab { generation, close }));
-                }
-                return None;
+        let mut outermost = None;
+        for (index, &step) in close.steps.iter().enumerate() {
+            if !can_delegate_dismiss(&self.controls[step.id], store, tree, step.root) {
+                continue;
             }
+            let origin = EditOrigin {
+                target: step.root,
+                ..origin
+            };
+            let Some(delegate) = DismissIntent::new(tree, origin, close.reason) else {
+                intent.reject(tree);
+                return MenuCloseResult::Handled;
+            };
+            if !delegate.delegate(tree, store) {
+                intent.reject(tree);
+                return MenuCloseResult::Handled;
+            }
+            close.delegated.push((step, delegate));
+            outermost = Some((index, step.id));
+        }
+        if let Some((index, id)) = outermost
+            && let Behavior::Menus(menu) = &mut self.controls[id].behavior
+        {
+            // Acceptance also retires descendants, so only the ancestors can need a new edit.
+            intent.reject(tree);
+            close.dismiss = None;
+            close.steps.drain(..=index);
+            menu.delegated_close = Some(Box::new(close));
+            return MenuCloseResult::Handled;
         }
         self.start_menu_close(tree, store, close)
+            .map_or(MenuCloseResult::Handled, MenuCloseResult::Edited)
     }
 
     fn start_menu_close(
@@ -1667,7 +1831,7 @@ impl BaseRuntime {
         close: MenuClose,
     ) -> Option<EditKey> {
         for step in &close.steps {
-            if close.delegated.is_some() && self.closed_menu_presentation(tree, *step) {
+            if !close.delegated.is_empty() && self.closed_menu_presentation(tree, *step) {
                 continue;
             }
             if let Behavior::Menus(menu) = &mut self.controls[step.id].behavior {
@@ -1685,11 +1849,8 @@ impl BaseRuntime {
         store: &mut DataStore,
     ) {
         for MenuSwitch(mut close) in std::mem::take(&mut self.delegated_menu_closes) {
-            let Some(MenuAfter::Tab(tab)) = &mut close.after else {
-                continue;
-            };
-            if tree.focus_intent_revision_for_seat(close.seat) != tab.intent_revision
-                || !close.delegated.is_some_and(|step| self.delegated_menu_accepted(tree, step))
+            if tree.focus_intent_revision_for_seat(close.seat) != close.focus_intent_revision
+                || !self.delegated_menu_accepted(tree, &close)
                 || close.steps.iter().any(|&step| {
                     !self.closed_menu_presentation(tree, step)
                         && (!self.same_menu_presentation(tree, close.surface, step)
@@ -1698,7 +1859,9 @@ impl BaseRuntime {
             {
                 continue;
             }
-            tab.focus_revision = tree.focus_revision_for_seat(close.seat);
+            if let Some(MenuAfter::Tab(tab)) = &mut close.after {
+                tab.focus_revision = tree.focus_revision_for_seat(close.seat);
+            }
             self.start_menu_close(tree, store, close);
         }
     }
@@ -1712,7 +1875,7 @@ impl BaseRuntime {
                     .map(|parent| (parent.id, parent.presentation))
                     == step.parent
                 && tree.layer_surface(step.root) == Some(surface)
-                && !tree.pseudo_state(step.root).contains(P::EXITING)
+                && tree.layer_open_generation(step.root) == Some(step.generation)
         })
     }
 
@@ -1734,11 +1897,14 @@ impl BaseRuntime {
         })
     }
 
-    fn delegated_menu_accepted(&self, tree: &UiTree, step: MenuLayer) -> bool {
+    fn delegated_menu_accepted(&self, tree: &UiTree, close: &MenuClose) -> bool {
         // An ancestor can retire the child before its open binding is reconciled.
         // Require the authored close even if retirement already set the accepted value.
-        self.closed_menu_presentation(tree, step)
-            && self.controls[step.id].observed == UiValue::Bool(false)
+        close.delegated.iter().all(|&(step, intent)| {
+            intent.occupants_live(tree)
+                && self.closed_menu_presentation(tree, step)
+                && self.controls[step.id].observed == UiValue::Bool(false)
+        })
     }
 
     fn continue_menu_close(
@@ -1747,22 +1913,26 @@ impl BaseRuntime {
         store: &mut DataStore,
         mut close: MenuClose,
     ) -> Option<EditKey> {
-        if close
-            .delegated
-            .is_some_and(|step| !self.delegated_menu_accepted(tree, step))
-        {
+        if !self.delegated_menu_accepted(tree, &close) {
             close.after = None;
             self.abort_menu_close(tree, close);
             return None;
         }
-        if close.steps.iter().any(|&step| {
-            !self.same_menu_presentation(tree, close.surface, step)
-                && !(close.delegated.is_some() && self.closed_menu_presentation(tree, step))
-        }) {
+        if close.dismiss.is_some_and(|intent| !intent.is_current(tree))
+            || close.steps.iter().any(|&step| {
+                !self.same_menu_presentation(tree, close.surface, step)
+                    && !(!close.delegated.is_empty() && self.closed_menu_presentation(tree, step))
+            })
+        {
             self.abort_menu_close(tree, close);
             return None;
         }
         let Some(step) = close.steps.get(close.settled).copied() else {
+            if !matches!(close.after, Some(MenuAfter::Tab(_)))
+                && tree.focus_intent_revision_for_seat(close.seat) != close.focus_intent_revision
+            {
+                close.after = None;
+            }
             let focus_revision = tree.focus_revision_for_seat(close.seat);
             let mut handoff = None;
             let instant = if let Some(MenuAfter::Switch {
@@ -1793,26 +1963,24 @@ impl BaseRuntime {
                 false
             };
             for step in &close.steps {
-                if close.delegated.is_some() && self.closed_menu_presentation(tree, *step) {
+                if !close.delegated.is_empty() && self.closed_menu_presentation(tree, *step) {
                     continue;
                 }
                 let control = &mut self.controls[step.id];
                 let can_close = control.writable() && !control.port.is_secret(store);
-                let delegated = tree.has_node_event(step.root, &fret_core::EventKind::Dismiss);
                 if let Behavior::Menus(menu) = &mut control.behavior {
                     menu.closing = false;
-                    menu.detached |=
-                        !can_close && !(delegated && close.reason == ChangeReason::Programmatic);
+                    menu.detached |= !can_close;
                 }
                 if close.reason == ChangeReason::Escape {
                     tree.prefer_layer_invoker_focus_on_close(step.root);
                 }
             }
-            if let Some(attempt) = close.dismiss {
-                let _ = tree.resolve_dismiss_attempt(attempt, true);
+            if let Some(attempt) = close.dismiss.and_then(|intent| intent.attempt) {
+                let _ = tree.resolve_managed_dismiss_attempt(attempt, true);
             }
             for step in close.steps {
-                if close.delegated.is_some() && self.closed_menu_presentation(tree, step) {
+                if !close.delegated.is_empty() && self.closed_menu_presentation(tree, step) {
                     continue;
                 }
                 if instant {
@@ -1916,8 +2084,8 @@ impl BaseRuntime {
     }
 
     fn abort_menu_close(&mut self, tree: &mut UiTree, close: MenuClose) {
-        if let Some(attempt) = close.dismiss {
-            let _ = tree.resolve_dismiss_attempt(attempt, false);
+        if let Some(intent) = close.dismiss {
+            intent.reject(tree);
         }
         let detached_tab = match close.after {
             Some(MenuAfter::Tab(tab))
@@ -2113,23 +2281,25 @@ impl BaseRuntime {
                 } else {
                     MenuSwitchScope::Branch(self.menu_parent_generation(tree, id)?)
                 };
-                return self.close_for_menu_switch(
-                    tree,
-                    store,
-                    previous,
-                    MenuTarget {
-                        scope,
-                        trigger: intent.target,
-                        trigger_identity: tree.semantics_id(intent.target),
-                        surface: intent.surface,
-                        seat: intent.seat,
-                        source: intent.source,
-                        hover: intent.hover,
-                        focus: intent.focus,
-                        point: intent.point,
-                    },
-                    intent.hover.map(|hover| hover.pointer),
-                );
+                return self
+                    .close_for_menu_switch(
+                        tree,
+                        store,
+                        previous,
+                        MenuTarget {
+                            scope,
+                            trigger: intent.target,
+                            trigger_identity: tree.semantics_id(intent.target),
+                            surface: intent.surface,
+                            seat: intent.seat,
+                            source: intent.source,
+                            hover: intent.hover,
+                            focus: intent.focus,
+                            point: intent.point,
+                        },
+                        intent.hover.map(|hover| hover.pointer),
+                    )
+                    .edit();
             }
         }
         self.write_menu(tree, store, id, intent)
@@ -2174,7 +2344,13 @@ impl BaseRuntime {
     }
 
     fn menu_parent_generation(&self, tree: &UiTree, id: ControlId) -> Option<MenuLayer> {
-        let id = self.enclosing_menu(tree, self.controls.get(id)?.root)?;
+        self.menu_layer(
+            tree,
+            self.enclosing_menu(tree, self.controls.get(id)?.root)?,
+        )
+    }
+
+    fn menu_layer(&self, tree: &UiTree, id: ControlId) -> Option<MenuLayer> {
         let root = self.open_menu_content(tree, id)?;
         let Behavior::Menus(menu) = &self.controls[id].behavior else {
             return None;
@@ -2182,6 +2358,7 @@ impl BaseRuntime {
         Some(MenuLayer {
             id,
             root,
+            generation: tree.layer_open_generation(root)?,
             presentation: menu.presentation,
             parent: None,
         })
@@ -2190,6 +2367,7 @@ impl BaseRuntime {
     fn valid_menu_parent(&self, tree: &UiTree, surface: NodeId, parent: MenuLayer) -> bool {
         self.open_menu_content(tree, parent.id) == Some(parent.root)
             && tree.layer_surface(parent.root) == Some(surface)
+            && tree.layer_open_generation(parent.root) == Some(parent.generation)
             && matches!(&self.controls[parent.id].behavior, Behavior::Menus(menu) if menu.presentation == parent.presentation && !menu.closing)
     }
 
@@ -2210,34 +2388,25 @@ impl BaseRuntime {
             DismissReason::Backdrop | DismissReason::Blur => self.top_menu(tree, id).unwrap_or(id),
             DismissReason::Escape | DismissReason::Wheel => id,
         };
-        let reason = dismiss_change_reason(attempt.reason);
-        if !tree.is_current_dismiss_attempt(attempt) {
+        let Some(intent) = DismissIntent::from_attempt(tree, attempt) else {
             let _ = tree.resolve_dismiss_attempt(attempt, false);
             return false;
-        }
-        if let Some(panel) = self.controls[id].part(CONTENT)
-            && can_delegate_dismiss(&self.controls[id], store, tree, panel)
-        {
-            let _ = delegate_dismiss(tree, panel, attempt.seat, attempt.source, Some(attempt));
-            return true;
-        }
-        if self
-            .close_menu(
-                tree,
-                store,
-                id,
-                MenuClose {
-                    surface: attempt.surface,
-                    seat: attempt.seat,
-                    source: attempt.source,
-                    reason,
-                    dismiss: Some(attempt),
-                    ..MenuClose::default()
-                },
-            )
-            .is_none()
-        {
-            let _ = tree.resolve_dismiss_attempt(attempt, false);
+        };
+        let result = self.close_menu(
+            tree,
+            store,
+            id,
+            MenuClose {
+                surface: attempt.surface,
+                seat: attempt.seat,
+                source: attempt.source,
+                reason: intent.reason,
+                dismiss: Some(intent),
+                ..MenuClose::default()
+            },
+        );
+        if !result.handled() {
+            intent.reject(tree);
         }
         true
     }
@@ -2263,6 +2432,9 @@ impl BaseRuntime {
         key: EditKey,
         closed: bool,
     ) -> Option<MenuSwitch> {
+        if let Some(group) = self.take_radio_group_edit(key) {
+            self.cancel_radio_group_edit(tree, group);
+        }
         let Behavior::Menus(menu) = &mut self.controls.get_mut(key.control)?.behavior else {
             return None;
         };
@@ -2405,13 +2577,14 @@ impl BaseRuntime {
         let mut hovered = pointer.zip(point).and_then(|(pointer, point)| {
             self.hovered_menu_switch(tree, surface, event.seat(), pointer, point, filter)
         });
-        for write in &self.in_flight_writes {
-            let id = write.key.control;
+        for id in self.active_edits.iter().copied() {
             let control = &mut self.controls[id];
-            if control
-                .draft
-                .as_ref()
-                .is_some_and(|draft| draft.surface.root == surface)
+            if control.waiting_for_receipt()
+                && let Some(pending_key) = control
+                    .draft
+                    .as_ref()
+                    .filter(|draft| draft.surface.root == surface)
+                    .map(|draft| draft.key)
                 && let Behavior::Menus(menu) = &mut control.behavior
                 && let Some((
                     key,
@@ -2425,7 +2598,7 @@ impl BaseRuntime {
                         ..
                     },
                 )) = &mut menu.completion
-                && *key == write.key
+                && *key == pending_key
                 && pointer.is_none_or(|pointer| *pending_pointer == pointer)
             {
                 // Keep the close transaction and replace its continuation with the current hit.
@@ -2548,7 +2721,7 @@ impl BaseRuntime {
         if next == child {
             return;
         }
-        let Some(parent_layer) = self.open_menu_content(tree, parent) else {
+        let Some(parent_layer) = self.menu_layer(tree, parent) else {
             return;
         };
         let control = &mut self.controls[parent];
@@ -2563,12 +2736,7 @@ impl BaseRuntime {
             pointer,
             target,
             identity: tree.semantics_id(target),
-            parent: MenuLayer {
-                id: parent,
-                root: parent_layer,
-                presentation: menu.presentation,
-                parent: None,
-            },
+            parent: parent_layer,
             remaining: SUBMENU_DELAY,
         });
         tree.request_anim_frame(target);
@@ -2981,7 +3149,7 @@ impl BaseRuntime {
         {
             return handled;
         }
-        if input.composing {
+        if input.cleanup_only || input.composing {
             return false;
         }
         self.route_context_hold(input);
@@ -3152,7 +3320,7 @@ impl BaseRuntime {
                         ..MenuClose::default()
                     },
                 )
-                .is_some();
+                .handled();
         }
         if let Some(bar) = bar
             && horizontal
@@ -3868,7 +4036,7 @@ impl BaseRuntime {
         id: ControlId,
         switch: MenuTarget,
         pointer: Option<PointerId>,
-    ) -> Option<EditKey> {
+    ) -> MenuCloseResult {
         self.close_menu(
             tree,
             store,
@@ -3970,7 +4138,7 @@ impl BaseRuntime {
                 id,
                 button: PointerButton::Primary,
                 ..
-            } => input
+            } if !input.cleanup_only => input
                 .capture_before
                 .filter(|capture| capture.id == id && input.target == Some(capture.target)),
             _ => None,
@@ -4014,6 +4182,14 @@ impl BaseRuntime {
                 return None;
             }
             _ if lost_current => return Some(true),
+            _ if input.cleanup_only
+                && !matches!(
+                    input.event,
+                    InputEvent::PointerCancel { .. } | InputEvent::PointerLeave { .. }
+                ) =>
+            {
+                return None;
+            }
             _ => {}
         }
         let pointer = match input.event {
@@ -4416,19 +4592,40 @@ struct PendingMenuOpen {
 struct MenuClose {
     steps: SmallVec<[MenuLayer; 4]>,
     settled: usize,
-    delegated: Option<MenuLayer>,
+    delegated: SmallVec<[(MenuLayer, DismissIntent); 1]>,
     surface: NodeId,
     seat: SeatId,
     source: ChangeSource,
     reason: ChangeReason,
-    dismiss: Option<DismissAttempt>,
+    dismiss: Option<DismissIntent>,
+    focus_intent_revision: u64,
     after: Option<MenuAfter>,
+}
+
+enum MenuCloseResult {
+    Ignored,
+    Handled,
+    Edited(EditKey),
+}
+
+impl MenuCloseResult {
+    fn handled(&self) -> bool {
+        !matches!(self, Self::Ignored)
+    }
+
+    fn edit(self) -> Option<EditKey> {
+        match self {
+            Self::Edited(key) => Some(key),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
 struct MenuLayer {
     id: ControlId,
     root: NodeId,
+    generation: u64,
     presentation: u64,
     parent: Option<(ControlId, u64)>,
 }
@@ -4440,12 +4637,6 @@ struct MenuTab {
     backwards: bool,
     focus_revision: u64,
     intent_revision: u64,
-}
-
-#[derive(Debug)]
-struct DelegatedMenuTab {
-    generation: u64,
-    close: MenuClose,
 }
 
 impl MenuTab {
@@ -4634,7 +4825,7 @@ mod tests {
         EditMode, UiAction,
         layout::{LayoutPass, ViewportMetrics},
     };
-    use fret_data::{parse_blueprint, patch::MountOptions};
+    use fret_data::{WriterAuthority, parse_blueprint, patch::MountOptions};
 
     use super::*;
     use crate::{CONTROL_TAGS, WriteOutcome};
@@ -4715,7 +4906,7 @@ mod tests {
             let rows = mount.local_path(mount.root_instance(), "rows").unwrap();
             let mut base = BaseRuntime::default();
             if transactional {
-                base.set_transactional_row_source(rows);
+                assert!(store.register_transactional_row_source(&mount, rows));
             }
             base.attach(&mut tree, &mut store, &mount).unwrap();
             let [trigger, loser, winner] = ["trigger", loser_name, winner_name]
@@ -4732,14 +4923,11 @@ mod tests {
                 &UiValue::Bool(true)
             );
 
-            for target in [trigger, winner] {
-                tree.layout(LayoutPass::new(ViewportMetrics::new([200.0, 160.0])));
-                base.sync_layout(&mut tree);
-                base.take_delta();
-                let key = base
-                    .handle(
-                        &mut tree,
-                        &mut store,
+            let activate =
+                |base: &mut BaseRuntime, tree: &mut UiTree, store: &mut DataStore, target| {
+                    base.handle(
+                        tree,
+                        store,
                         surface,
                         ControlInput {
                             target,
@@ -4748,25 +4936,111 @@ mod tests {
                             event: ControlEvent::Activate,
                         },
                     )
-                    .unwrap();
-                if target == winner && winner_name == "next" {
-                    let actions = store.drain_actions(&mut tree);
-                    assert!(
-                        matches!(actions.as_slice(), [_, commit @ UiAction::SetPath {
-                        path, phase: EditPhase::Commit, mode: EditMode::Absolute(UiValue::Bool(true)), ..
-                    }] if *path == next && base.edit_key_for_action(commit) == Some(key))
-                    );
-                    assert!(store.set(next, UiValue::Bool(true)));
-                    let revision = store.revision(next).unwrap();
+                    .unwrap()
+                };
+            tree.layout(LayoutPass::new(ViewportMetrics::new([200.0, 160.0])));
+            activate(&mut base, &mut tree, &mut store, trigger);
+            tree.layout(LayoutPass::new(ViewportMetrics::new([200.0, 160.0])));
+            base.sync_layout(&mut tree);
+            base.take_delta();
+            let key = activate(&mut base, &mut tree, &mut store, winner);
+
+            if projected && !transactional {
+                base.flush(&mut tree, &mut store, &mut mount).unwrap();
+                assert_eq!(store.get(rows), Some(&row_model(false)));
+            } else {
+                let writer = if projected {
+                    WriterAuthority::ProjectedHostPath {
+                        local: path,
+                        host: rows,
+                    }
+                } else {
+                    WriterAuthority::HostPath(path)
+                };
+                let mut routed = Vec::new();
+                let actions = store.drain_actions_intercepting(
+                    &mut tree,
+                    |_, _, _| false,
+                    |_, _, published| {
+                        if published.occupant == Some(occupant) && published.writer == Some(writer)
+                        {
+                            routed.push(published.clone());
+                            true
+                        } else {
+                            false
+                        }
+                    },
+                );
+                let [begin, commit] = routed.as_slice() else {
+                    panic!("expected the loser's Begin and Commit, got {routed:?} and {actions:?}");
+                };
+                let loser_key = base.edit_key_for_action(&commit.action).unwrap();
+                assert_eq!(loser_key.control, loser_id);
+                assert_eq!(loser_key.tx, key.tx);
+                for (published, phase, checked) in [
+                    (begin, EditPhase::Begin, true),
+                    (commit, EditPhase::Commit, false),
+                ] {
+                    let mode = EditMode::Absolute(UiValue::Bool(checked));
+                    assert!(matches!(&published.action, UiAction::SetPath {
+                        source, path: action_path, phase: action_phase, mode: edit_mode, ..
+                    } if (*source, *action_path, *action_phase, edit_mode) == (loser, path, phase, &mode)));
+                    let edit = published.edit.as_ref().unwrap();
+                    assert_eq!(edit.mode, mode);
+                    assert_eq!(edit.phase, phase);
+                    assert_eq!(edit.tx.0, key.tx);
+                    assert_eq!(edit.reason, ChangeReason::TriggerToggle);
+                }
+                assert_eq!(store.get(backing), Some(&original));
+                assert_eq!(store.get(path), Some(&UiValue::Bool(true)));
+                if winner_name == "next" {
+                    assert!(actions.iter().any(|published| {
+                        matches!(&published.action, UiAction::SetPath {
+                            path, phase: EditPhase::Commit, mode: EditMode::Absolute(UiValue::Bool(true)), ..
+                        } if *path == next && base.edit_key_for_action(&published.action) == Some(key))
+                    }));
+                    let revision = store.revision(next).unwrap() + 1;
                     assert!(base.acknowledge_write(
                         &mut tree,
                         &mut store,
                         key,
                         WriteOutcome::Accepted {
                             canonical: UiValue::Bool(true),
-                            revision,
-                        },
+                            revision
+                        }
                     ));
+                }
+                assert_eq!(
+                    base.state(loser_id).unwrap().accepted_value(),
+                    &UiValue::Bool(true)
+                );
+                assert_eq!(
+                    base.state(winner_id).unwrap().accepted_value(),
+                    &UiValue::Bool(false)
+                );
+                assert!(base.take_delta().ports.is_empty());
+
+                let revision = store.revision(path).unwrap() + 1;
+                assert!(base.acknowledge_write(
+                    &mut tree,
+                    &mut store,
+                    loser_key,
+                    WriteOutcome::Accepted {
+                        canonical: UiValue::Bool(false),
+                        revision
+                    }
+                ));
+                assert_eq!(base.state(loser_id).unwrap().edit_key(), None);
+                assert_eq!(base.state(loser_id).unwrap().revision(), revision);
+                assert_eq!(store.get(backing), Some(&original));
+                let accepted = if projected {
+                    row_model(false)
+                } else {
+                    UiValue::Bool(false)
+                };
+                assert!(store.set(backing, accepted));
+                if winner_name == "next" {
+                    assert!(store.set(next, UiValue::Bool(true)));
                 }
             }
             assert!(matches!(base.take_delta().ports.as_slice(), [
@@ -4774,74 +5048,6 @@ mod tests {
                 PortDelta::ValueChanged { control: selected, current: UiValue::Bool(true), .. },
             ] if (*cleared, *selected) == (loser_id, winner_id)));
 
-            if projected && !transactional {
-                assert_eq!(store.get(rows), Some(&row_model(false)));
-                assert_eq!(base.state(loser_id).unwrap().edit_key(), None);
-                assert!(store.drain_actions(&mut tree).is_empty());
-                continue;
-            }
-
-            let mut projected_actions = Vec::new();
-            let mut actions = store.drain_actions_intercepting(
-                &mut tree,
-                |_, _, _| false,
-                |tree, store, action| {
-                    if base.edit_key_for_action(action).is_some()
-                        && base.resolve_writer_authority(tree, store, occupant)
-                            == (WriterAuthority::ProjectedHostPath {
-                                local: path,
-                                host: rows,
-                            })
-                    {
-                        projected_actions.push(action.clone());
-                        true
-                    } else {
-                        false
-                    }
-                },
-            );
-            actions.extend(projected_actions);
-            let [begin, commit] = actions.as_slice() else {
-                panic!("expected a radio Begin and Commit, got {actions:?}");
-            };
-            let key = base.edit_key_for_action(commit).unwrap();
-            assert_eq!(key.control, loser_id);
-            for (action, phase, checked) in [
-                (begin, EditPhase::Begin, true),
-                (commit, EditPhase::Commit, false),
-            ] {
-                assert!(matches!(action, UiAction::SetPath {
-                    source, path: action_path, phase: action_phase, mode: EditMode::Absolute(UiValue::Bool(value)), ..
-                } if (*source, *action_path, *action_phase, *value) == (loser, path, phase, checked)));
-                assert_eq!(base.edit_key_for_action(action), Some(key));
-                assert_eq!(
-                    base.proposal_for_action(&tree, action).unwrap().occupant,
-                    Some(occupant)
-                );
-            }
-
-            assert_eq!(store.get(backing), Some(&original));
-            assert_eq!(store.get(path), Some(&UiValue::Bool(true)));
-            let revision = store.revision(path).unwrap() + 1;
-            assert!(base.acknowledge_write(
-                &mut tree,
-                &mut store,
-                key,
-                WriteOutcome::Accepted {
-                    canonical: UiValue::Bool(false),
-                    revision,
-                },
-            ));
-            assert_eq!(base.state(loser_id).unwrap().edit_key(), None);
-            assert_eq!(base.state(loser_id).unwrap().revision(), revision);
-            assert_eq!(store.get(backing), Some(&original));
-
-            let accepted = if projected {
-                row_model(false)
-            } else {
-                UiValue::Bool(false)
-            };
-            assert!(store.set(backing, accepted));
             base.flush(&mut tree, &mut store, &mut mount).unwrap();
             assert_eq!(store.get(path), Some(&UiValue::Bool(false)));
             assert!(!tree.pseudo_state(loser).contains(P::CHECKED));

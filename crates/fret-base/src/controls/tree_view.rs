@@ -3,7 +3,7 @@ use std::{
     iter::successors,
     marker::PhantomData,
     ops::{Deref, Range},
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 
@@ -11,19 +11,22 @@ use fret_core::{
     ChangeReason, ChangeSource, CollectionTopology, EditPhase, FocusMode, InputEvent,
     ItemEligibility, KeyCode, NavDelegate, NavDirection, NodeId, NodeKind, NodeStyle, OccupantId,
     PointerFilter, PointerId, PseudoState, SeatId, SeatSelectionCursor, SelectionCore,
-    SelectionDelta, TransactionId, UiAction, UiTree,
+    SelectionDelta, TransactionId, TransferDropValidator, UiAction, UiTree,
     behaviors::{Interaction, LogicalFocusRow, RowKey as TextRowKey, SelectionMode},
     input::{
         ControlKeys, DragKindId, DragPayload, DragPreview, DropTarget, DropZone, DropZones,
-        PointerButton,
+        PointerButton, PointerSequenceKey,
     },
     layout::{Length, Overflow, OverflowAnchor, Position},
     semantics::{SemanticActionRequest, SemanticsActions, SemanticsFlags, SemanticsRole as Role},
 };
 use fret_data::{
-    DataStore, GuardedRowAction, PathId, SandboxTags, SlotToken, UiValue, ValueKind,
-    VirtualRowPool, VirtualRowPoolError,
-    patch::{CompiledModule, MountedBlueprint},
+    BlueprintError, DataStore, GuardedRowAction, PathId, SandboxTags, SlotToken, UiValue,
+    ValueKind, VirtualRowPool, VirtualRowPoolError,
+    patch::{
+        CompiledModule, ControllerAnchor, MountedBlueprint, PreparedRowPoolMount,
+        PreparedRowPoolReload, PreparedRowWindow, ResidentMountCandidate, RowTemplateCandidate,
+    },
     schema::{PartSpec, PropSpec, PropType},
 };
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -48,7 +51,7 @@ use crate::{
     spec::ControlPortSpec,
     virtual_axis::{
         ReadingAnchor, ScrollAlign, ScrollAnchor, SegmentTree, SizeModel, VirtualAxis,
-        VirtualFocus, VirtualFocusRequest, VirtualPlan,
+        VirtualFocus, VirtualFocusOutcome, VirtualFocusRequest, VirtualPlan, VirtualRange,
     },
 };
 
@@ -222,24 +225,32 @@ impl TreeViewSkin {
     }
 
     fn authored(mount: &MountedBlueprint, store: &DataStore, root: NodeId) -> Option<Self> {
-        let name = mount.active_prop(store, root, "row-template")?;
+        Self::from_properties(
+            mount.module(),
+            |name| mount.active_prop(store, root, name),
+            |name| mount.resolve_entry_template(root, name),
+        )
+    }
+
+    fn from_properties<'a>(
+        module: &Arc<CompiledModule>,
+        mut property: impl FnMut(&str) -> Option<UiValue>,
+        resolve: impl FnOnce(&str) -> Option<&'a str>,
+    ) -> Option<Self> {
+        let name = property("row-template")?;
         let name = name.as_str()?;
         if name.trim().is_empty() {
             return None;
         }
-        let template = mount.resolve_entry_template(root, name)?;
-        let integer = |prop| {
-            mount
-                .active_prop(store, root, prop)
-                .and_then(|value| value.as_i64())
-        };
+        let template = resolve(name)?;
+        let mut integer = |prop| property(prop).and_then(|value| value.as_i64());
         let capacity = integer("row-capacity")
             .map(|value| usize::try_from(value.max(1)).unwrap_or(usize::MAX));
         let overscan = usize::try_from(integer("row-overscan").unwrap_or(2).max(0))
             .unwrap_or(usize::MAX)
             .min(capacity.unwrap_or(Self::DEFAULT_ROW_BUDGET) - 1);
         Some(Self {
-            module: Arc::clone(mount.module()),
+            module: Arc::clone(module),
             template: template.into(),
             capacity,
             overscan,
@@ -249,10 +260,37 @@ impl TreeViewSkin {
 
     fn matches(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.module, &other.module)
-            && self.template == other.template
-            && self.capacity == other.capacity
+            && self.shares_pool_layout(other)
             && self.overscan == other.overscan
             && self.drag_kind == other.drag_kind
+    }
+
+    fn shares_pool_layout(&self, other: &Self) -> bool {
+        self.template == other.template && self.capacity == other.capacity
+    }
+}
+
+fn row_height(value: Option<&UiValue>) -> f32 {
+    value
+        .and_then(scalar)
+        .map(|value| value as f32)
+        .filter(|height| height.is_finite() && *height > 0.0)
+        .unwrap_or(24.0)
+}
+
+fn plan_tree_window(
+    axis: &VirtualAxis,
+    offset: f64,
+    extent: f64,
+    skin: &TreeViewSkin,
+    pins: &[usize],
+) -> Result<VirtualPlan, VirtualRowPoolError> {
+    let frame = axis.begin_frame(offset, extent, ScrollAnchor::Start);
+    let capacity = skin.capacity.unwrap_or(TreeViewSkin::DEFAULT_ROW_BUDGET);
+    match axis.plan_budgeted(&frame, skin.overscan, &[], pins, capacity) {
+        Ok(plan) => Ok(plan),
+        Err(_) if skin.capacity.is_none() => Ok(axis.plan(&frame, 0, &[], pins)),
+        Err(_) => Err(VirtualRowPoolError::Capacity(capacity)),
     }
 }
 
@@ -311,6 +349,20 @@ impl From<fret_core::TreeError> for TreeViewError {
     }
 }
 
+fn pool_admission_error(error: VirtualRowPoolError) -> BlueprintError {
+    match error {
+        VirtualRowPoolError::Blueprint(error) => error,
+        error => BlueprintError::new(Default::default(), error.to_string()),
+    }
+}
+
+fn tree_admission_error(error: TreeViewError) -> BlueprintError {
+    match error {
+        TreeViewError::Pool(error) => pool_admission_error(error),
+        error => BlueprintError::new(Default::default(), error.to_string()),
+    }
+}
+
 /// A vertical guide segment in a row. Coordinates are fractions of the row's height.
 #[derive(Debug, Clone, PartialEq)]
 pub struct IndentGuideSpan {
@@ -356,6 +408,7 @@ struct Visible {
 struct Entry {
     row: TreeRow,
     key: RowKey,
+    name_revision: u64,
     parent: Option<usize>,
     children: Vec<usize>,
     depth: usize,
@@ -400,6 +453,7 @@ impl Model {
                     disabled: row.disabled,
                 },
                 key,
+                name_revision: 0,
                 parent: None,
                 children: Vec::new(),
                 depth: 0,
@@ -588,10 +642,10 @@ impl TreeTopology<'_> {
     }
 
     fn live_model_row(&self, key: &RowKey) -> bool {
-        self.model.get(key).is_some_and(|entry| !entry.row.disabled)
-            && self
-                .live_flags(key)
-                .is_none_or(|flags| !flags.contains(SemanticsFlags::DISABLED))
+        self.model.focus_index(key).is_some()
+            && self.live_flags(key).is_none_or(|flags| {
+                !flags.intersects(SemanticsFlags::DISABLED | SemanticsFlags::HIDDEN)
+            })
     }
 
     fn focusable_ancestor(&self, entry: &Entry) -> Option<&Entry> {
@@ -738,6 +792,44 @@ struct RowParts {
 }
 
 impl RowParts {
+    fn validate(
+        store: &mut DataStore,
+        template: RowTemplateCandidate<'_>,
+    ) -> Result<(), TreeViewError> {
+        let part = |role: PartId| {
+            let mut nodes = template.parts().filter(|node| node.name() == role.0);
+            let node = nodes.next();
+            if nodes.next().is_some() {
+                return Err(TreeViewError::RowPart {
+                    name: role.0,
+                    requirement: "must be unique",
+                });
+            }
+            Ok(node)
+        };
+        let item = part(ITEM)?.ok_or(TreeViewError::RowPart {
+            name: ITEM.0,
+            requirement: "is required",
+        })?;
+        for role in [INDENT, TRIGGER, INPUT] {
+            if let Some(node) = part(role)? {
+                if !node.is_within(&item) {
+                    return Err(TreeViewError::RowPart {
+                        name: role.0,
+                        requirement: "must be inside `item`",
+                    });
+                }
+                if role == INPUT && !node.is_unbound_text(store) {
+                    return Err(TreeViewError::RowPart {
+                        name: INPUT.0,
+                        requirement: "must be unbound, unmasked text",
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn read(tree: &UiTree, mount: &MountedBlueprint) -> Result<Self, TreeViewError> {
         let part = |role: PartId| {
             let mut nodes = mount
@@ -820,6 +912,52 @@ struct Rows {
     sticky: Option<StickyParent>,
 }
 
+pub(super) struct TreeViewPoolReload {
+    control: ControlId,
+    skin: TreeViewSkin,
+    prepared: ResidentPoolUpdate,
+}
+
+pub(super) type TreeViewPoolReloads = SmallVec<[TreeViewPoolReload; 2]>;
+
+enum ResidentPoolUpdate {
+    Source(PreparedRowPoolReload),
+    Window {
+        prepared: Box<PreparedRowWindow<RowKey>>,
+        indices: Vec<usize>,
+        string_row_key: bool,
+        axis: VirtualAxis,
+    },
+}
+
+pub(super) struct TreeViewPoolMount {
+    anchor: ControllerAnchor,
+    previous: Option<ControlId>,
+    skin: TreeViewSkin,
+    window: Option<NewTreePool>,
+}
+
+struct NewTreePool {
+    pool: VirtualRowPool<RowKey>,
+    prepared: PreparedRowPoolMount<RowKey>,
+    indices: Vec<usize>,
+}
+
+pub(super) type TreeViewPoolMounts = SmallVec<[TreeViewPoolMount; 2]>;
+
+impl TreeViewPoolReload {
+    pub(super) fn closing_layers(&self) -> impl Iterator<Item = NodeId> + '_ {
+        let (source, window) = match &self.prepared {
+            ResidentPoolUpdate::Source(plan) => (Some(plan), None),
+            ResidentPoolUpdate::Window { prepared, .. } => (None, Some(prepared)),
+        };
+        source
+            .into_iter()
+            .flat_map(PreparedRowPoolReload::closing_layers)
+            .chain(window.into_iter().flat_map(|plan| plan.closing_layers()))
+    }
+}
+
 #[derive(Debug)]
 struct FailedWindow {
     viewport: (f64, f64, f64),
@@ -854,6 +992,8 @@ impl PendingSkin {
 #[derive(Debug)]
 struct Rename {
     key: RowKey,
+    baseline: SmolStr,
+    name_revision: u64,
     editor: NodeId,
     token: SlotToken,
     seat: SeatId,
@@ -891,6 +1031,8 @@ struct RowDrag {
     token: SlotToken,
     keys: SmallVec<[RowKey; 2]>,
     payload: DragPayload,
+    validation: Arc<Mutex<Option<RowDropValidation>>>,
+    transfer: Option<PointerSequenceKey>,
     hover: Option<DropHover>,
     dwell: Duration,
 }
@@ -898,25 +1040,76 @@ struct RowDrag {
 impl RowDrag {
     fn is_current(&self, tree: &UiTree, pool: &VirtualRowPool<RowKey>) -> bool {
         self.source.is_live_in(tree)
-            && pool.accepts_slot_token(self.token)
+            && pool.accepts_slot_token_in(tree, self.token)
             && (tree.drag_source_active(self.source.node)
                 || tree
                     .pointer_capture(self.pointer)
                     .is_some_and(|capture| within(tree, capture.target, self.source.node)))
     }
 
-    fn allows(&self, model: &Model, target: &RowKey, zone: DropZone) -> bool {
-        self.keys
-            .iter()
-            .all(|from| model.can_drop(from, target, zone))
+    fn allows(&self, tree: &UiTree, target: NodeId, zone: DropZone) -> bool {
+        validate_row_drop(&self.validation, tree, Some(self.source.node), target, zone)
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DropRow {
+    slot: OccupantId,
+    item: OccupantId,
+}
+
+impl DropRow {
+    fn is_eligible(self, tree: &UiTree, canvas: NodeId) -> bool {
+        self.slot.is_live_in(tree)
+            && self.item.is_live_in(tree)
+            && tree.parent(self.slot.node) == Some(canvas)
+            && within(tree, self.item.node, self.slot.node)
+            && !tree
+                .semantic_flags(self.item.node)
+                .intersects(SemanticsFlags::HIDDEN | SemanticsFlags::DISABLED)
+    }
+}
+
+#[derive(Debug)]
+struct RowDropValidation {
+    source: OccupantId,
+    canvas: NodeId,
+    members: SmallVec<[DropRow; 2]>,
+    targets: FxHashMap<NodeId, (DropRow, bool, bool)>,
+}
+
+fn validate_row_drop(
+    validation: &Mutex<Option<RowDropValidation>>,
+    tree: &UiTree,
+    source: Option<NodeId>,
+    target: NodeId,
+    zone: DropZone,
+) -> bool {
+    let validation = validation.lock().unwrap_or_else(|error| error.into_inner());
+    let Some(validation) = validation.as_ref().filter(|validation| {
+        source == Some(validation.source.node) && validation.source.is_live_in(tree)
+    }) else {
+        return false;
+    };
+    validation
+        .targets
+        .get(&target)
+        .is_some_and(|&(row, inside, sibling)| {
+            (match zone {
+                DropZone::Inside => inside,
+                DropZone::Before | DropZone::After => sibling,
+            }) && row.is_eligible(tree, validation.canvas)
+                && validation
+                    .members
+                    .iter()
+                    .all(|row| row.is_eligible(tree, validation.canvas))
+        })
 }
 
 #[derive(Clone, Copy)]
 struct TreeDragSample<'a> {
     surface: NodeId,
     event: &'a InputEvent,
-    target: Option<NodeId>,
 }
 
 impl TreeDragSample<'_> {
@@ -957,7 +1150,6 @@ pub struct TreeView {
     variable_axis: OnceLock<Option<Arc<VirtualAxis>>>,
     indentation: f32,
     drag_kind: Option<DragKindId>,
-    active: FxHashMap<SeatId, RowKey>,
     focus_requests: VirtualFocus<RowKey>,
     selection: SelectionCore<RowKey>,
     selection_delta: SelectionDelta<RowKey>,
@@ -984,7 +1176,6 @@ impl TreeView {
             variable_axis: OnceLock::new(),
             indentation: 0.0,
             drag_kind: None,
-            active: FxHashMap::default(),
             focus_requests: VirtualFocus::default(),
             selection: SelectionCore::default(),
             selection_delta: SelectionDelta::default(),
@@ -1010,10 +1201,7 @@ impl TreeView {
             self.pending_cursor = None;
         }
         self.activate_on_click = prop("activate-on-click") == UiValue::Bool(true);
-        let height = scalar(&prop("row-height"))
-            .map(|value| value as f32)
-            .filter(|height| height.is_finite() && *height > 0.0)
-            .unwrap_or(24.0);
+        let height = row_height(Some(&prop("row-height")));
         let indentation = scalar(&prop("indentation"))
             .map(|value| value as f32)
             .filter(|value| value.is_finite() && *value >= 0.0)
@@ -1205,7 +1393,12 @@ impl TreeView {
 
     /// Returns the logical key of a reveal request waiting for its row to bind.
     pub fn pending_focus_key(&self, seat: SeatId) -> Option<&TextRowKey> {
-        Some(&self.model.get(&self.focus_request(seat)?.key)?.row.key)
+        Some(&self.model.get(self.pending_focus_row_key(seat)?)?.row.key)
+    }
+
+    /// Returns the typed logical key awaiting realization for this seat.
+    pub fn pending_focus_row_key(&self, seat: SeatId) -> Option<&RowKey> {
+        Some(&self.focus_request(seat)?.key)
     }
 
     fn focus_request(&self, seat: SeatId) -> Option<&VirtualFocusRequest<RowKey>> {
@@ -1296,17 +1489,20 @@ impl TreeView {
     }
 
     fn axis_for(&self, model: &Model) -> Result<VirtualAxis, TreeViewError> {
+        self.axis_for_height(model, self.row_height)
+    }
+
+    fn axis_for_height(
+        &self,
+        model: &Model,
+        row_height: f32,
+    ) -> Result<VirtualAxis, TreeViewError> {
         let sizes = if self.row_heights.is_empty() {
-            SizeModel::Uniform(f64::from(self.row_height))
+            SizeModel::Uniform(f64::from(row_height))
         } else {
             let sizes = model.visible.iter().map(|&index| {
                 let key = &model.entries[index].key;
-                f64::from(
-                    self.row_heights
-                        .get(key)
-                        .copied()
-                        .unwrap_or(self.row_height),
-                )
+                f64::from(self.row_heights.get(key).copied().unwrap_or(row_height))
             });
             SizeModel::Variable(
                 SegmentTree::new(sizes.collect()).ok_or(TreeViewError::InvalidGeometry)?,
@@ -1412,7 +1608,7 @@ impl TreeView {
             );
             self.selection_stamp = None;
         }
-        self.active.retain(|_, key| {
+        self.focus_requests.retain_cursors(|key| {
             let next = model
                 .visible_ancestor(key)
                 .map(|entry| &entry.key)
@@ -1486,8 +1682,8 @@ impl TreeView {
     }
 
     fn active_entry(&self, value: &UiValue, seat: SeatId) -> Option<&Entry> {
-        self.active
-            .get(&seat)
+        self.focus_requests
+            .cursor(seat)
             .and_then(|key| self.model.visible_ancestor(key))
             .or_else(|| self.default_active_entry(value))
     }
@@ -1577,9 +1773,9 @@ impl TreeView {
             control.root,
             self.default_active_entry(&control.accepted)
                 .and_then(cursor),
-            self.active.iter().filter_map(|(&seat, key)| {
-                Some((seat, cursor(self.model.visible_ancestor(key)?)?))
-            }),
+            self.focus_requests
+                .cursors()
+                .filter_map(|(seat, key)| Some((seat, cursor(self.model.visible_ancestor(key)?)?))),
         );
         for (key, parts) in &rows.live {
             let Some(info) = self.row_info_by_key(key) else {
@@ -1668,10 +1864,30 @@ impl TreeView {
 }
 
 impl Rows {
+    fn new_pool(host_surface: NodeId, skin: &TreeViewSkin) -> VirtualRowPool<RowKey> {
+        VirtualRowPool::new(
+            Arc::clone(&skin.module),
+            skin.template.clone(),
+            skin.capacity.unwrap_or(usize::MAX),
+            ROW_FIELDS,
+        )
+        .with_presenting_surface(host_surface)
+    }
+
     fn mount(tree: &mut UiTree, host: RowHost, skin: TreeViewSkin) -> Result<Self, TreeViewError> {
         if skin.capacity == Some(0) {
             return Err(VirtualRowPoolError::Capacity(0).into());
         }
+        let pool = Self::new_pool(host.surface, &skin);
+        Self::attach_pool(tree, host, skin, pool)
+    }
+
+    fn attach_pool(
+        tree: &mut UiTree,
+        host: RowHost,
+        skin: TreeViewSkin,
+        pool: VirtualRowPool<RowKey>,
+    ) -> Result<Self, TreeViewError> {
         let canvas = tree.spawn_child(
             host.content,
             NodeKind::Box,
@@ -1683,13 +1899,7 @@ impl Rows {
             }),
         )?;
         Ok(Self {
-            pool: VirtualRowPool::new(
-                Arc::clone(&skin.module),
-                skin.template.clone(),
-                skin.capacity.unwrap_or(usize::MAX),
-                ROW_FIELDS,
-            )
-            .with_presenting_surface(host.surface),
+            pool,
             host,
             canvas,
             drag_kind: skin.drag_kind,
@@ -1718,18 +1928,43 @@ impl Rows {
     fn reveal_offset(
         &self,
         tree: &UiTree,
+        model: &Model,
         axis: &VirtualAxis,
         row_height: f32,
         index: usize,
     ) -> Option<(f64, f64)> {
         let (native, extent, origin) = self.viewport(tree, row_height);
-        let offset = axis.scroll_to_index(
+        let current = self.pending_scroll.unwrap_or(native);
+        let inset = Self::sticky_at(model, axis, current)
+            .filter(|(_, sticky, _)| sticky.index != index)
+            .map_or(0.0, |(_, _, inset)| inset);
+        let offset = axis.scroll_to_index_with_insets(
             index,
             ScrollAlign::Nearest,
-            self.pending_scroll.unwrap_or(native),
+            current,
             extent,
+            [inset, 0.0],
         )?;
         Some((offset, origin))
+    }
+
+    fn sticky_at<'a>(
+        model: &'a Model,
+        axis: &VirtualAxis,
+        offset: f64,
+    ) -> Option<(&'a Entry, Visible, f64)> {
+        let &index = model.visible.get(axis.lookup(offset))?;
+        let parent = &model.entries[model.entries[index].parent?];
+        let visible = parent.visible?;
+        let start = axis.prefix(visible.index);
+        let height = axis.prefix(visible.index + 1) - start;
+        (start < offset).then(|| {
+            (
+                parent,
+                visible,
+                height.min((axis.prefix(visible.end) - offset).max(0.0)),
+            )
+        })
     }
 
     fn scroll_to(&self, tree: &mut UiTree, offset: f64, origin: f64) -> bool {
@@ -1744,7 +1979,7 @@ impl Rows {
 
     fn bound_parts(&self, tree: &UiTree, key: &RowKey) -> Option<RowParts> {
         let token = self.pool.slot_token(key)?;
-        self.pool.accepts_slot_token(token).then_some(())?;
+        self.pool.accepts_slot_token_in(tree, token).then_some(())?;
         let root = self.pool.row_mount(key)?.root();
         let parts = *self.live.get(key)?;
         (tree.parent(root) == Some(self.canvas)
@@ -1753,25 +1988,33 @@ impl Rows {
         .then_some(parts)
     }
 
-    fn focus_parts(
+    fn focus_outcome(
         &self,
         tree: &UiTree,
         request: &VirtualFocusRequest<RowKey>,
-    ) -> Option<RowParts> {
-        let parts = self.bound_parts(tree, &request.key)?;
-        let &(token, revision) = self.binding_layout.get(&request.key)?;
-        (self.pool.slot_token(&request.key) == Some(token)
-            && tree.settled_layout_revision() != revision
-            && tree.bounds(parts.item).is_some()
-            && self.host.surface == request.surface
-            && tree.interaction_root(parts.item) == tree.interaction_root(self.host.viewport)
-            && tree.can_interact_for_seat(
-                request.surface,
-                request.seat,
-                parts.item,
-                Interaction::Activate,
-            ))
-        .then_some(parts)
+    ) -> VirtualFocusOutcome<NodeId> {
+        if self.host.surface != request.surface || !request.is_current(tree, request.owner()) {
+            return VirtualFocusOutcome::Rejected;
+        }
+        let Some(&(token, revision)) = self.binding_layout.get(&request.key) else {
+            return VirtualFocusOutcome::Pending;
+        };
+        let Some(parts) = self
+            .bound_parts(tree, &request.key)
+            .filter(|_| self.pool.slot_token(&request.key) == Some(token))
+        else {
+            return VirtualFocusOutcome::Rejected;
+        };
+        if tree.settled_layout_revision() == revision {
+            return VirtualFocusOutcome::Pending;
+        }
+        let Some(occupant) = tree
+            .occupant_id(parts.item)
+            .filter(|_| tree.bounds(parts.item).is_some())
+        else {
+            return VirtualFocusOutcome::Rejected;
+        };
+        request.resolve_candidate(tree, Some(occupant))
     }
 
     fn pinned_indices(
@@ -1802,17 +2045,9 @@ impl Rows {
         scroll: Option<f64>,
     ) -> Result<VirtualPlan, TreeViewError> {
         let (native, extent, _) = self.viewport(tree, row_height);
-        let frame = axis.begin_frame(scroll.unwrap_or(native), extent, ScrollAnchor::Start);
         let pins = self.pinned_indices(tree, model, rename);
-        let capacity = self
-            .skin
-            .capacity
-            .unwrap_or(TreeViewSkin::DEFAULT_ROW_BUDGET);
-        match axis.plan_budgeted(&frame, self.skin.overscan, &[], &pins, capacity) {
-            Ok(plan) => Ok(plan),
-            Err(_) if self.skin.capacity.is_none() => Ok(axis.plan(&frame, 0, &[], &pins)),
-            Err(_) => Err(VirtualRowPoolError::Capacity(capacity).into()),
-        }
+        plan_tree_window(axis, scroll.unwrap_or(native), extent, &self.skin, &pins)
+            .map_err(Into::into)
     }
 
     fn probe_empty(
@@ -1832,6 +2067,115 @@ impl Rows {
             .insert(mount.root(), RowParts::read(tree, mount)?);
         self.pool.reconcile(tree, store, self.canvas, [])?;
         Ok(())
+    }
+
+    fn position_row(
+        tree: &mut UiTree,
+        root: NodeId,
+        parts: RowParts,
+        axis: &VirtualAxis,
+        index: usize,
+        indentation: f32,
+    ) -> Result<(), fret_core::TreeError> {
+        if let Some(indent) = parts.indent {
+            tree.node_mut(indent)?.edit_style(|style| {
+                style.width = Length::Px(indentation);
+                style.flex_shrink = 0.0;
+            })?;
+        }
+        tree.node_mut(root)?.edit_style(|style| {
+            style.position = Position::Absolute;
+            style.inset.top = Length::Px(axis.prefix(index) as f32);
+            style.inset.start = Length::Px(if parts.indent.is_some() {
+                0.0
+            } else {
+                indentation
+            });
+            style.inset.end = Length::Px(0.0);
+            style.width = Length::Auto;
+            style.height = Length::Px((axis.prefix(index + 1) - axis.prefix(index)) as f32);
+            style.overflow_anchor = OverflowAnchor::None;
+            style.pointer_filter = PointerFilter::IgnoreSelf;
+        })
+    }
+
+    fn bind_window(
+        &mut self,
+        tree: &mut UiTree,
+        model: &Model,
+        axis: &VirtualAxis,
+        indentation: f32,
+        window: Vec<usize>,
+    ) -> Result<(), TreeViewError> {
+        self.live.clear();
+        self.by_node.clear();
+        self.binding_layout
+            .retain(|key, (token, _)| self.pool.slot_token(key) == Some(*token));
+        for &index in &window {
+            let entry = &model.entries[model.visible[index]];
+            let key = &entry.key;
+            let mount = self
+                .pool
+                .row_mount(key)
+                .ok_or(VirtualRowPoolError::Detached)?;
+            let root = mount.root();
+            if let Some(token) = self.pool.slot_token(key) {
+                self.binding_layout
+                    .entry(key.clone())
+                    .or_insert((token, tree.settled_layout_revision()));
+            }
+            let parts = match self.slots.entry(root) {
+                std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    *entry.insert(RowParts::read(tree, mount)?)
+                }
+            };
+            Self::position_row(
+                tree,
+                root,
+                parts,
+                axis,
+                index,
+                entry.depth as f32 * indentation,
+            )?;
+            self.by_node
+                .extend(parts.nodes().map(|(_, node)| (node, key.clone())));
+            self.live.insert(key.clone(), parts);
+        }
+        self.register_drag_rows(tree, model);
+        self.window = window;
+        self.dirty = false;
+        Ok(())
+    }
+
+    fn install_owners(
+        &self,
+        tree: &mut UiTree,
+        model: &Model,
+        owners: &mut FxHashMap<NodeId, PartOwner>,
+        root: NodeId,
+        id: ControlId,
+    ) {
+        for (key, parts) in &self.live {
+            if let Some(entry) = model.get(key)
+                && let Some(visible) = entry.visible
+            {
+                tree.set_logical_focus_row(
+                    parts.item,
+                    root,
+                    LogicalFocusRow {
+                        key: entry.row.key.clone(),
+                        index: visible.index,
+                        parent: entry.row.parent.clone(),
+                    },
+                );
+            }
+            owners.extend(
+                parts
+                    .nodes()
+                    .map(|(part, node)| (node, PartOwner { control: id, part })),
+            );
+        }
     }
 
     fn sync(
@@ -1883,7 +2227,7 @@ impl Rows {
                     )
                 })
                 .collect();
-            let result = self.pool.reconcile(
+            let result = self.pool.reconcile_authoritative(
                 tree,
                 store,
                 self.canvas,
@@ -1898,7 +2242,7 @@ impl Rows {
                 for (key, values) in &mut values {
                     values[0] = UiValue::from(key.focus_key());
                 }
-                self.pool.reconcile(
+                self.pool.reconcile_authoritative(
                     tree,
                     store,
                     self.canvas,
@@ -1910,82 +2254,17 @@ impl Rows {
             } else {
                 result?;
             }
-            self.live.clear();
-            self.by_node.clear();
-            self.binding_layout
-                .retain(|key, (token, _)| self.pool.slot_token(key) == Some(*token));
-            for (&index, (key, values)) in window.iter().zip(values) {
-                let mount = self
-                    .pool
-                    .row_mount(&key)
-                    .ok_or(VirtualRowPoolError::Detached)?;
-                let root = mount.root();
-                if let Some(token) = self.pool.slot_token(&key) {
-                    self.binding_layout
-                        .entry(key.clone())
-                        .or_insert((token, tree.settled_layout_revision()));
-                }
-                let parts = match self.slots.entry(root) {
-                    std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
-                    std::collections::hash_map::Entry::Vacant(entry) => {
-                        *entry.insert(RowParts::read(tree, mount)?)
-                    }
-                };
-                let [_, label] = values;
-                if let Some(path) = self.pool.row_path(&key, "label")
-                    && let Some(token) = self.pool.slot_token(&key)
-                    && store.get(path) != Some(&label)
-                {
-                    let _ = self.pool.set_guarded(store, token, path, label);
-                }
-                let depth = model.entries[model.visible[index]].depth;
-                let indent_px = depth as f32 * indentation;
-                if let Some(indent) = parts.indent {
-                    tree.node_mut(indent)?.edit_style(|style| {
-                        style.width = Length::Px(indent_px);
-                        style.flex_shrink = 0.0;
-                    })?;
-                }
-                tree.node_mut(root)?.edit_style(|style| {
-                    style.position = Position::Absolute;
-                    style.inset.top = Length::Px(axis.prefix(index) as f32);
-                    style.inset.start = Length::Px(if parts.indent.is_some() {
-                        0.0
-                    } else {
-                        indent_px
-                    });
-                    style.inset.end = Length::Px(0.0);
-                    style.width = Length::Auto;
-                    style.height = Length::Px((axis.prefix(index + 1) - axis.prefix(index)) as f32);
-                    style.overflow_anchor = OverflowAnchor::None;
-                    style.pointer_filter = PointerFilter::IgnoreSelf;
-                })?;
-                self.by_node
-                    .extend(parts.nodes().map(|(_, node)| (node, key.clone())));
-                self.live.insert(key, parts);
-            }
-            self.register_drag_rows(tree, model);
-            self.window = window;
-            self.dirty = false;
+            self.bind_window(tree, model, axis, indentation, window)?;
         }
-        self.sticky = model
-            .visible
-            .get(plan.visible.start)
-            .and_then(|&index| {
-                let parent = &model.entries[model.entries[index].parent?];
-                let visible = parent.visible?;
-                let start = axis.prefix(visible.index);
-                (start < plan.scroll_offset).then(|| StickyParent {
-                    key: parent.row.key.clone(),
-                    label: parent.row.label.clone(),
-                    depth: parent.depth,
-                    offset: (axis.prefix(visible.end)
-                        - plan.scroll_offset
-                        - (axis.prefix(visible.index + 1) - start))
-                        .min(0.0),
-                })
-            })
-            .filter(|_| !plan.visible.is_empty());
+        self.sticky = (!plan.visible.is_empty())
+            .then(|| Self::sticky_at(model, axis, plan.scroll_offset))
+            .flatten()
+            .map(|(parent, visible, inset)| StickyParent {
+                key: parent.row.key.clone(),
+                label: parent.row.label.clone(),
+                depth: parent.depth,
+                offset: inset - (axis.prefix(visible.index + 1) - axis.prefix(visible.index)),
+            });
         self.last_viewport = Some(viewport);
         Ok(())
     }
@@ -2025,13 +2304,61 @@ impl Rows {
         };
         let mut target = DropTarget::new(kind);
         target.zones = DropZones::VerticalInset;
-        for (key, parts) in &self.live {
-            let allowed = self.drags.iter().any(|drag| {
-                self.pool.accepts_slot_token(drag.token)
-                    && drag.allows(model, key, DropZone::Inside)
-            });
-            tree.set_drop_target(parts.item, allowed.then(|| target.clone()));
+        let mut targets = FxHashSet::default();
+        for drag in &self.drags {
+            let validation = self.drop_validation(tree, model, drag);
+            if let Some(validation) = &validation {
+                targets.extend(validation.targets.keys().copied());
+            }
+            *drag
+                .validation
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = validation;
         }
+        for parts in self.live.values() {
+            tree.set_drop_target(
+                parts.item,
+                targets.contains(&parts.item).then(|| target.clone()),
+            );
+        }
+    }
+
+    fn drop_validation(
+        &self,
+        tree: &UiTree,
+        model: &Model,
+        drag: &RowDrag,
+    ) -> Option<RowDropValidation> {
+        let row = |key| {
+            Some(DropRow {
+                slot: self.pool.slot_token(key)?.occupant(),
+                item: tree.occupant_id(self.bound_parts(tree, key)?.item)?,
+            })
+        };
+        let mut members = SmallVec::new();
+        for key in &drag.keys {
+            model.focus_index(key)?;
+            if self.live.contains_key(key) {
+                members.push(row(key)?);
+            }
+        }
+        let targets = self
+            .live
+            .keys()
+            .filter_map(|key| {
+                model.focus_index(key)?;
+                let row = row(key)?;
+                let allowed = |zone| drag.keys.iter().all(|from| model.can_drop(from, key, zone));
+                let (inside, sibling) = (allowed(DropZone::Inside), allowed(DropZone::Before));
+                (inside || sibling).then_some((row.item.node, (row, inside, sibling)))
+            })
+            .collect();
+        Some(RowDropValidation {
+            source: drag.source,
+            canvas: self.canvas,
+            members,
+            targets,
+        })
     }
 
     fn drag_for_payload(
@@ -2049,52 +2376,49 @@ impl Rows {
         })
     }
 
-    fn hover_is_current(
-        &self,
-        tree: &UiTree,
-        model: &Model,
-        drag: &RowDrag,
-        hover: DropHover,
-    ) -> bool {
-        tree.pseudo_state(hover.node)
-            .contains(PseudoState::DRAG_OVER)
-            && !tree
-                .semantic_flags(hover.node)
-                .intersects(SemanticsFlags::HIDDEN | SemanticsFlags::DISABLED)
-            && self.by_node.get(&hover.node).is_some_and(|key| {
-                self.pool.slot_token(key) == Some(hover.target)
-                    && drag.allows(model, key, hover.zone)
-            })
+    fn hover_is_current(&self, tree: &UiTree, drag: &RowDrag, hover: DropHover) -> bool {
+        tree.active_transfer_drags().any(|transfer| {
+            Some(transfer.key) == drag.transfer && transfer.over == Some((hover.node, hover.zone))
+        }) && self.by_node.get(&hover.node).is_some_and(|key| {
+            self.pool.slot_token(key) == Some(hover.target)
+                && drag.allows(tree, hover.node, hover.zone)
+        })
     }
 
-    fn drop_hover(
-        &self,
-        tree: &UiTree,
-        model: &Model,
-        drag: &RowDrag,
-        node: NodeId,
-        point: [f32; 2],
-    ) -> Option<DropHover> {
-        if !tree.drag_source_active(drag.source.node)
-            || tree.pointer_capture(drag.pointer).is_some()
-        {
-            return None;
-        }
+    fn drop_hover(&self, tree: &UiTree, drag: &RowDrag) -> Option<DropHover> {
+        let (node, zone) = tree
+            .active_transfer_drags()
+            .find(|transfer| Some(transfer.key) == drag.transfer)?
+            .over?;
         let key = self.by_node.get(&node)?;
         let target = self.pool.slot_token(key)?;
-        let bounds = tree.bounds(node)?;
-        let [_, y] = tree.layout_point(node, point)?;
-        let fraction = (y - bounds.y) / bounds.height;
-        let zone = if fraction < 0.25 {
-            DropZone::Before
-        } else if fraction >= 0.75 {
-            DropZone::After
-        } else {
-            DropZone::Inside
-        };
-        let hover = DropHover { target, node, zone };
-        self.hover_is_current(tree, model, drag, hover)
-            .then_some(hover)
+        drag.allows(tree, node, zone)
+            .then_some(DropHover { target, node, zone })
+    }
+
+    fn attach_drop_validator(tree: &mut UiTree, drag: &mut RowDrag) {
+        if drag.transfer.is_some() {
+            return;
+        }
+        let key = tree
+            .active_transfer_drags()
+            .find(|transfer| {
+                let handoff = transfer.session.handoff();
+                transfer.surface == drag.surface
+                    && handoff.pointer == drag.pointer
+                    && handoff.source == drag.source
+            })
+            .map(|transfer| transfer.key);
+        if let Some(key) = key {
+            let validation = Arc::clone(&drag.validation);
+            let validator: Arc<TransferDropValidator> =
+                Arc::new(move |tree, source, target, _, zone| {
+                    validate_row_drop(&validation, tree, source, target, zone)
+                });
+            if tree.set_transfer_drop_validator(key, Some(validator)) {
+                drag.transfer = Some(key);
+            }
+        }
     }
 
     fn update_drags(
@@ -2134,15 +2458,8 @@ impl Rows {
                 }
                 continue;
             }
-            let candidate = match sample.map(|sample| (sample.event, sample.target)) {
-                Some((InputEvent::PointerMove { point, .. }, target)) => {
-                    target.and_then(|node| self.drop_hover(tree, model, drag, node, *point))
-                }
-                Some((InputEvent::PointerLeave { .. }, _)) => None,
-                _ => drag
-                    .hover
-                    .filter(|&hover| self.hover_is_current(tree, model, drag, hover)),
-            };
+            Self::attach_drop_validator(tree, &mut self.drags[index]);
+            let candidate = self.drop_hover(tree, &self.drags[index]);
             let drag = &mut self.drags[index];
             if drag.hover != candidate {
                 drag.hover = candidate;
@@ -2264,6 +2581,35 @@ impl BaseRuntime {
         host: RowHost,
         skin: TreeViewSkin,
     ) -> Result<(), TreeViewError> {
+        if let Some(view) = self.tree_view_mut(id)
+            && let Some(rows) = &mut view.rows
+            && rows.host == host
+            && tree.parent(rows.canvas) == Some(host.content)
+            && rows.skin.shares_pool_layout(&skin)
+        {
+            match rows
+                .pool
+                .reload_module(tree, store, Arc::clone(&skin.module))
+            {
+                Ok(()) => {
+                    rows.slots = rows
+                        .pool
+                        .slots()
+                        .map(|(_, mount)| Ok((mount.root(), RowParts::read(tree, mount)?)))
+                        .collect::<Result<_, TreeViewError>>()?;
+                    if let Some(mount) = mount {
+                        rows.pool.inherit_themes(tree, store, mount, host.content)?;
+                    }
+                    rows.skin = skin;
+                    rows.dirty = true;
+                    rows.failed_window = None;
+                    view.pending_skin = None;
+                    return Ok(());
+                }
+                Err(VirtualRowPoolError::IncompatibleTemplate) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
         let view = self.tree_view(id).ok_or(TreeViewError::Unavailable)?;
         let axis = view.axis()?;
         let mut rows = Rows::mount(tree, host, skin)?;
@@ -2293,7 +2639,6 @@ impl BaseRuntime {
         self.tree_view_mut(id)
             .ok_or(TreeViewError::Unavailable)?
             .rows = Some(rows);
-        self.pooled_trees.insert(id);
         Ok(())
     }
 
@@ -2301,12 +2646,13 @@ impl BaseRuntime {
         &mut self,
         tree: &mut UiTree,
         store: &mut DataStore,
+        mount: Option<&MountedBlueprint>,
         id: ControlId,
         host: RowHost,
         skin: TreeViewSkin,
     ) {
         if self
-            .install_tree_view_skin(tree, store, None, id, host, skin.clone())
+            .install_tree_view_skin(tree, store, mount, id, host, skin.clone())
             .is_ok()
         {
             return;
@@ -2326,7 +2672,6 @@ impl BaseRuntime {
                 last_viewport: host.measure(tree, None, view.row_height),
                 last_row_height: view.row_height,
             });
-            self.pooled_trees.insert(id);
         }
     }
 
@@ -2365,6 +2710,13 @@ impl BaseRuntime {
         }
         let view = self.tree_view_mut(id).ok_or(TreeViewError::Unavailable)?;
         let mut model = Model::new(rows)?;
+        for entry in &mut model.entries {
+            if let Some(previous) = view.model.get(&entry.key) {
+                entry.name_revision = previous
+                    .name_revision
+                    .wrapping_add(u64::from(entry.row.label != previous.row.label));
+            }
+        }
         if !view.model.query.is_empty() {
             model.query = view.model.query.clone();
             model.rebuild();
@@ -2487,8 +2839,8 @@ impl BaseRuntime {
     }
 
     /// Focuses the tree container and reveals a row addressed by [`TreeView::row_key`].
-    /// The row becomes the active descendant after binding and layout. Report focus
-    /// changes that bypass input routing with [`Self::note_tree_focus_ownership_changed`].
+    /// The row becomes the active descendant after binding and layout if the seat still
+    /// holds the focus revision captured for the reveal.
     pub fn focus_tree_item(
         &mut self,
         tree: &mut UiTree,
@@ -2537,7 +2889,7 @@ impl BaseRuntime {
             .first()
             .is_none_or(|pending| pending.seat == seat);
         let reveal = first
-            .then(|| rows.reveal_offset(tree, &axis, view.row_height, index))
+            .then(|| rows.reveal_offset(tree, &view.model, &axis, view.row_height, index))
             .flatten();
         if !view
             .focus_requests
@@ -2552,7 +2904,7 @@ impl BaseRuntime {
         true
     }
 
-    /// Records a programmatic focus change that bypasses routed input.
+    /// Invalidates a request when the host changes focus ownership outside the tree.
     pub fn note_tree_focus_ownership_changed(&mut self, id: ControlId, seat: SeatId) {
         if let Some(view) = self.tree_view_mut(id) {
             view.focus_requests.note_focus_ownership_changed(seat);
@@ -2561,7 +2913,7 @@ impl BaseRuntime {
 
     /// Records a host presentation change that bypasses routed window focus events.
     pub fn note_tree_surface_presentation_changed(&mut self, surface: NodeId) {
-        for id in self.pooled_trees.iter().copied() {
+        for id in self.tree_views.iter().copied() {
             if let Behavior::TreeView(view) = &mut self.controls[id].behavior {
                 view.focus_requests
                     .note_surface_presentation_changed(surface);
@@ -2646,7 +2998,7 @@ impl BaseRuntime {
         if let Some(pending) = &view.pending_skin
             && pending.should_retry(tree, view.row_height)
         {
-            self.try_tree_view_skin(tree, store, id, pending.host, pending.skin.clone());
+            self.try_tree_view_skin(tree, store, None, id, pending.host, pending.skin.clone());
         }
         let view = self.tree_view(id).ok_or(TreeViewError::Unavailable)?;
         let root = self.controls[id].root;
@@ -2672,11 +3024,12 @@ impl BaseRuntime {
         let focus = view.focus_requests.first();
         let reveal = focus.and_then(|request| view.model.focus_index(&request.key));
         let axis = view.axis()?;
+        let mut range_edits = SmallVec::<[_; 2]>::new();
         if let Some(rows) = &mut view.rows {
             let previous_scroll = rows.pending_scroll;
             if let Some(index) = reveal {
                 rows.pending_scroll = rows
-                    .reveal_offset(tree, &axis, view.row_height, index)
+                    .reveal_offset(tree, &view.model, &axis, view.row_height, index)
                     .map(|(offset, _)| offset)
                     .or(previous_scroll);
             }
@@ -2699,6 +3052,7 @@ impl BaseRuntime {
                 view.rename.as_ref(),
             ) {
                 rows.pending_scroll = previous_scroll;
+                rows.register_drop_targets(tree, &view.model);
                 if let TreeViewError::Pool(VirtualRowPoolError::Capacity(capacity)) = &error {
                     rows.failed_window = Some(FailedWindow {
                         viewport: rows.viewport(tree, view.row_height),
@@ -2723,40 +3077,61 @@ impl BaseRuntime {
                 tree.clear_logical_focus_item(node);
                 self.owners.remove(&node);
             }
-            for (key, parts) in &rows.live {
-                if let Some(entry) = view.model.get(key)
-                    && let Some(visible) = entry.visible
-                {
-                    tree.set_logical_focus_row(
-                        parts.item,
-                        root,
-                        LogicalFocusRow {
-                            key: entry.row.key.clone(),
-                            index: visible.index,
-                            parent: entry.row.parent.clone(),
-                        },
-                    );
-                }
-                self.owners.extend(
-                    parts
-                        .nodes()
-                        .map(|(part, node)| (node, PartOwner { control: id, part })),
-                );
-            }
-            view.focus_requests.retain(|request| {
-                if request.is_current(tree, root)
+            rows.install_owners(tree, &view.model, &mut self.owners, root, id);
+            let (offset, extent, _) = rows.viewport(tree, view.row_height);
+            let sticky = Rows::sticky_at(&view.model, &axis, offset);
+            let mut terminal = SmallVec::<[_; 2]>::new();
+            for request in view.focus_requests.iter() {
+                let outcome = rows.focus_outcome(tree, request);
+                let ready = matches!(outcome, VirtualFocusOutcome::Ready(_))
                     && view.model.focus_index(&request.key).is_some_and(|index| {
-                        let (offset, extent, _) = rows.viewport(tree, view.row_height);
-                        axis.prefix(index) < offset + extent && axis.prefix(index + 1) > offset
-                    })
-                    && rows.focus_parts(tree, request).is_some()
-                {
-                    view.active.insert(request.seat, request.key.clone());
-                    false
-                } else {
-                    true
+                        let leading = sticky
+                            .filter(|(_, parent, _)| parent.index != index)
+                            .map_or(0.0, |(_, _, inset)| inset);
+                        axis.prefix(index) < offset + extent
+                            && axis.prefix(index + 1) > offset + leading
+                    });
+                if ready || matches!(outcome, VirtualFocusOutcome::Rejected) {
+                    terminal.push((request.seat, ready));
                 }
-            });
+            }
+            for (seat, ready) in terminal {
+                let request = view.focus_requests.take(seat).expect("resolved tree focus");
+                if ready {
+                    if let Some(range) = request.range {
+                        range_edits.push((request.surface, seat, request.key.clone(), range));
+                    }
+                    view.focus_requests.set_cursor(seat, request.key);
+                }
+            }
+            if let Some(request) = view.focus_requests.first() {
+                tree.request_anim_frame(request.surface);
+            }
+        }
+        for (surface, seat, key, range) in range_edits {
+            let control = &mut self.controls[id];
+            let Behavior::TreeView(view) = &mut control.behavior else {
+                continue;
+            };
+            let modifiers = fret_core::Modifiers {
+                shift: true,
+                ..Default::default()
+            };
+            if let Some((value, cursor)) = view.select_value(
+                tree,
+                &control.value_state.accepted,
+                &key,
+                seat,
+                (modifiers, range.fallback_anchor),
+            ) {
+                let origin = EditOrigin {
+                    target: root,
+                    surface,
+                    seat,
+                    source: range.source,
+                };
+                self.submit_tree_selection(tree, store, id, origin, value, Some(cursor));
+            }
         }
         self.update_tree_hover(tree, id, None);
         self.project(tree, id);
@@ -2768,7 +3143,7 @@ impl BaseRuntime {
     }
 
     pub(crate) fn tree_view_layout_changed(&self, tree: &UiTree) -> bool {
-        self.pooled_trees
+        self.tree_views
             .iter()
             .any(|&id| self.tree_view_needs_layout(tree, id))
     }
@@ -2788,9 +3163,9 @@ impl BaseRuntime {
                 || view.rows.as_ref().is_some_and(|rows| {
                     if rows.drags.iter().any(|drag| {
                         !drag.is_current(tree, &rows.pool)
-                            || drag.hover.is_some_and(|hover| {
-                                !rows.hover_is_current(tree, &view.model, drag, hover)
-                            })
+                            || drag
+                                .hover
+                                .is_some_and(|hover| !rows.hover_is_current(tree, drag, hover))
                     }) {
                         return true;
                     }
@@ -2816,13 +3191,11 @@ impl BaseRuntime {
         if !self.owns(tree, store) {
             return;
         }
-        let mut trees: SmallVec<[_; 4]> = self.pooled_trees.iter().copied().collect();
+        let mut trees: SmallVec<[_; 4]> = self.tree_views.iter().copied().collect();
         trees.sort_unstable();
         for id in trees {
             if self.tree_view_needs_layout(tree, id) {
                 let _ = self.refresh_tree_view(tree, store, id);
-            } else if let Some(rows) = self.tree_view_mut(id).and_then(|view| view.rows.as_mut()) {
-                let _ = rows.pool.flush(tree, store);
             }
         }
     }
@@ -2849,6 +3222,470 @@ impl BaseRuntime {
         }
     }
 
+    pub(super) fn prepare_tree_view_pool_reloads(
+        &self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        mount: &MountedBlueprint,
+        candidate: &ResidentMountCandidate<'_>,
+    ) -> Result<TreeViewPoolReloads, BlueprintError> {
+        let mut plans = SmallVec::new();
+        for &id in &self.tree_views {
+            let control = &self.controls[id];
+            if control.mount_instance != Some(mount.root_instance()) {
+                continue;
+            }
+            let Some(view) = self.tree_view(id) else {
+                continue;
+            };
+            let Some(rows) = &view.rows else { continue };
+            if tree.parent(rows.canvas) != Some(rows.host.content)
+                || ![control.root, rows.host.content, rows.host.viewport]
+                    .into_iter()
+                    .all(|node| candidate.retains(node))
+            {
+                continue;
+            }
+            if candidate.has_tree()
+                && !candidate.controllers(tree, TREE_VIEW.tag).any(|next| {
+                    next.previous() == Some(control.root)
+                        && next
+                            .owned_parts(tree, mount)
+                            .find(|part| part.is_part(CONTENT.0))
+                            .is_some_and(|part| {
+                                part.is_host_container()
+                                    && part.previous() == Some(rows.host.content)
+                                    && next
+                                        .vertical_scroll_viewport(&part, tree, mount, store)
+                                        .is_some_and(|(viewport, _)| {
+                                            viewport == Some(rows.host.viewport)
+                                        })
+                            })
+                })
+            {
+                continue;
+            }
+            let skin = view.skin_override.clone().or_else(|| {
+                TreeViewSkin::from_properties(
+                    candidate.program(),
+                    |name| candidate.property(store, control.root, name),
+                    |name| candidate.resolve_entry_template(control.root, name),
+                )
+            });
+            let Some(skin) = skin.filter(|skin| rows.skin.shares_pool_layout(skin)) else {
+                continue;
+            };
+            let themes = candidate.row_themes(rows.host.content, &skin.module);
+            let same_source = Arc::ptr_eq(&rows.skin.module, &skin.module)
+                && rows.pool.has_theme_overrides(store, &themes);
+            let row_height = row_height(
+                candidate
+                    .property(store, control.root, "row-height")
+                    .as_ref(),
+            );
+            if same_source
+                && (rows.skin.overscan != skin.overscan || view.row_height != row_height)
+                && !view.model.visible.is_empty()
+            {
+                let axis = view
+                    .axis_for_height(&view.model, row_height)
+                    .map_err(tree_admission_error)?;
+                let (offset, extent, _) = rows.viewport(tree, row_height);
+                let pins = rows.pinned_indices(tree, &view.model, view.rename.as_ref());
+                let plan = plan_tree_window(&axis, offset, extent, &skin, &pins)
+                    .map_err(pool_admission_error)?;
+                let mut indices: Vec<_> = plan.indices().collect();
+                indices.sort_unstable();
+                let mut string_row_key = rows.string_row_key;
+                let seeds: Vec<_> = indices
+                    .iter()
+                    .map(|&index| {
+                        let entry = &view.model.entries[view.model.visible[index]];
+                        let key = entry.key.to_value();
+                        let key = if !rows.pool.accepts_field_value(store, 0, &key) {
+                            string_row_key = true;
+                            UiValue::from(entry.key.focus_key())
+                        } else {
+                            key
+                        };
+                        (
+                            entry.key.clone(),
+                            [key, UiValue::from(entry.row.label.as_str())],
+                        )
+                    })
+                    .collect();
+                let prepared = rows
+                    .pool
+                    .prepare_window(
+                        tree,
+                        store,
+                        rows.canvas,
+                        seeds
+                            .iter()
+                            .map(|(key, fields)| (key.clone(), fields.as_slice())),
+                        false,
+                    )
+                    .map_err(pool_admission_error)?;
+                for template in prepared.new_templates() {
+                    RowParts::validate(store, template).map_err(tree_admission_error)?;
+                }
+                plans.push(TreeViewPoolReload {
+                    control: id,
+                    skin,
+                    prepared: ResidentPoolUpdate::Window {
+                        prepared: Box::new(prepared),
+                        indices,
+                        string_row_key,
+                        axis,
+                    },
+                });
+                continue;
+            }
+            let prepared = if same_source && rows.skin.matches(&skin) {
+                rows.pool.prepare_resident_flush(tree, store)
+            } else {
+                rows.pool.prepare_module_reload_with_themes(
+                    tree,
+                    store,
+                    Arc::clone(&skin.module),
+                    themes,
+                )
+            };
+            if let Some(prepared) = prepared.map_err(pool_admission_error)? {
+                plans.push(TreeViewPoolReload {
+                    control: id,
+                    skin,
+                    prepared: ResidentPoolUpdate::Source(prepared),
+                });
+            }
+        }
+        Ok(plans)
+    }
+
+    pub(super) fn prepare_tree_view_pool_mounts(
+        &self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        mount: &MountedBlueprint,
+        candidate: &ResidentMountCandidate<'_>,
+        reloads: &TreeViewPoolReloads,
+    ) -> Result<TreeViewPoolMounts, BlueprintError> {
+        let mut candidates = SmallVec::<[_; 2]>::new();
+        let mut plans = SmallVec::new();
+        for node in candidate.controllers(tree, TREE_VIEW.tag) {
+            let previous = node
+                .previous()
+                .and_then(|node| self.mount_control(mount.root_instance(), node));
+            if reloads
+                .iter()
+                .any(|reload| Some(reload.control) == previous)
+            {
+                continue;
+            }
+            let view = previous.and_then(|id| self.tree_view(id));
+            let skin = match view.and_then(|view| view.skin_override.clone()) {
+                Some(skin) => skin,
+                None => {
+                    let Some(name) = node.property(store, "row-template") else {
+                        continue;
+                    };
+                    let Some(name) = name.as_str().filter(|name| !name.trim().is_empty()) else {
+                        continue;
+                    };
+                    let skin = TreeViewSkin::from_properties(
+                        candidate.program(),
+                        |property| node.property(store, property),
+                        |name| node.resolve_entry_template(name),
+                    );
+                    let Some(skin) = skin else {
+                        if !candidate.reloading() || node.read_binding("row-template").is_some() {
+                            continue;
+                        }
+                        return Err(BlueprintError::new(
+                            node.span(),
+                            format!("unknown tree row template `{name}`"),
+                        ));
+                    };
+                    skin
+                }
+            };
+            let content = node
+                .owned_parts(tree, mount)
+                .find(|part| part.is_part(CONTENT.0))
+                .filter(|part| part.is_host_container())
+                .ok_or_else(|| {
+                    BlueprintError::new(node.span(), "tree view `content` must be a host slot")
+                })?;
+            let (viewport, height) = node
+                .vertical_scroll_viewport(&content, tree, mount, store)
+                .ok_or_else(|| {
+                    BlueprintError::new(
+                        node.span(),
+                        "tree view `content` must be in a vertical scroll viewport",
+                    )
+                })?;
+            let themes = content.row_themes(mount, &skin.module);
+            let old_rows = view.and_then(|view| view.rows.as_ref());
+            if old_rows.is_some_and(|rows| {
+                content.previous() == Some(rows.host.content)
+                    && viewport == Some(rows.host.viewport)
+                    && tree.parent(rows.canvas) == Some(rows.host.content)
+                    && rows.skin.matches(&skin)
+                    && rows.pool.has_theme_overrides(store, &themes)
+            }) {
+                continue;
+            }
+            let mut window = Vec::new();
+            let mut seeds = Vec::new();
+            if let Some(view) = view.filter(|view| !view.model.visible.is_empty()) {
+                let row_height = row_height(node.property(store, "row-height").as_ref());
+                let axis = view
+                    .axis_for_height(&view.model, row_height)
+                    .map_err(tree_admission_error)?;
+                let (offset, measured) = viewport.map_or((0.0, None), |viewport| {
+                    let offset = old_rows
+                        .filter(|rows| rows.host.viewport == viewport)
+                        .map_or(f64::from(tree.scroll_offset(viewport)[1]), |rows| {
+                            rows.viewport(tree, row_height).0
+                        });
+                    let measured = tree
+                        .style(viewport)
+                        .filter(|style| style.height == height)
+                        .and_then(|_| tree.scroll_viewport_rect(viewport))
+                        .map(|rect| rect.height);
+                    (offset, measured)
+                });
+                let extent = measured
+                    .filter(|&height| height > 0.0)
+                    .unwrap_or(match height {
+                        Length::Px(height) if height > 0.0 => height,
+                        _ => row_height,
+                    });
+                let plan = match plan_tree_window(&axis, offset, f64::from(extent), &skin, &[]) {
+                    Ok(plan) => plan,
+                    Err(VirtualRowPoolError::Capacity(_)) if !candidate.reloading() => {
+                        // The visible window can fit after a smaller viewport is measured.
+                        plans.push(TreeViewPoolMount {
+                            anchor: node.anchor(),
+                            previous,
+                            skin,
+                            window: None,
+                        });
+                        continue;
+                    }
+                    Err(error) => return Err(pool_admission_error(error)),
+                };
+                window.extend(plan.indices());
+                window.sort_unstable();
+                for &index in &window {
+                    let entry = &view.model.entries[view.model.visible[index]];
+                    seeds.push((
+                        Some(entry.key.clone()),
+                        [
+                            entry.key.to_value(),
+                            UiValue::from(entry.row.label.as_str()),
+                        ],
+                        entry
+                            .key
+                            .as_str()
+                            .is_none()
+                            .then(|| UiValue::from(entry.key.focus_key())),
+                    ));
+                }
+            }
+            if seeds.is_empty() {
+                seeds.push((
+                    None,
+                    [RowKey::default().to_value(), UiValue::from("")],
+                    None,
+                ));
+            }
+            if let Some(rows) = old_rows {
+                rows.pool.stage_retirement(tree, store);
+            }
+            candidates.push((
+                node.anchor(),
+                previous,
+                skin,
+                themes,
+                candidate.effective_rtl(tree, store, &content),
+                window,
+                seeds,
+            ));
+        }
+        for (anchor, previous, skin, themes, rtl, window, seeds) in candidates {
+            let pool = Rows::new_pool(mount.presenting_surface(), &skin);
+            let prepared = pool
+                .prepare_initial_window(
+                    tree,
+                    store,
+                    (themes, rtl),
+                    seeds.iter().map(|(key, fields, fallback)| {
+                        (
+                            key.clone(),
+                            fields.as_slice(),
+                            fallback.as_ref().map(|value| (0, value)),
+                        )
+                    }),
+                    |store, template| {
+                        RowParts::validate(store, template).map_err(tree_admission_error)
+                    },
+                )
+                .map_err(pool_admission_error)?;
+            plans.push(TreeViewPoolMount {
+                anchor,
+                previous,
+                skin,
+                window: Some(NewTreePool {
+                    pool,
+                    prepared,
+                    indices: window,
+                }),
+            });
+        }
+        Ok(plans)
+    }
+
+    pub(super) fn publish_tree_view_pool_mounts(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        mount: &MountedBlueprint,
+        plans: TreeViewPoolMounts,
+    ) {
+        for TreeViewPoolMount {
+            anchor,
+            previous,
+            skin,
+            window,
+        } in plans
+        {
+            let attached = anchor.node().and_then(|root| {
+                let id = self.mount_control(mount.root_instance(), root)?;
+                Some((root, id, self.tree_view_host(tree, mount, id).ok()?))
+            });
+            let Some(NewTreePool {
+                pool,
+                prepared,
+                indices,
+            }) = window
+            else {
+                if let Some((_, id, host)) = attached
+                    && let Some(view) = self.tree_view_mut(id)
+                {
+                    view.pending_skin = Some(PendingSkin {
+                        host,
+                        skin,
+                        last_viewport: host.measure(tree, None, view.row_height),
+                        last_row_height: view.row_height,
+                    });
+                }
+                continue;
+            };
+            if let Some(previous) = previous.filter(|&id| self.tree_view(id).is_some()) {
+                self.retire_tree_view(tree, store, previous);
+            }
+            let Some((root, id, host)) = attached else {
+                continue;
+            };
+            let mut rows =
+                Rows::attach_pool(tree, host, skin, pool).expect("admitted tree row host");
+            rows.string_row_key = prepared.used_fallback();
+            rows.pool
+                .publish_initial_window(tree, store, rows.canvas, prepared);
+            let Behavior::TreeView(view) = &mut self.controls[id].behavior else {
+                unreachable!("admitted tree view");
+            };
+            let axis = view.axis().expect("admitted row geometry");
+            rows.drag_kind = view.drag_kind.or(rows.skin.drag_kind);
+            tree.node_mut(rows.canvas)
+                .and_then(|mut canvas| {
+                    canvas.edit_style(|style| {
+                        style.height = Length::Px(axis.total_size() as f32);
+                    })
+                })
+                .expect("admitted tree canvas");
+            rows.bind_window(tree, &view.model, &axis, view.indentation, indices)
+                .expect("admitted tree row parts");
+            rows.install_owners(tree, &view.model, &mut self.owners, root, id);
+            view.rows = Some(rows);
+            view.pending_skin = None;
+            self.project(tree, id);
+        }
+    }
+
+    pub(super) fn publish_tree_view_pool_reloads(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        plans: impl IntoIterator<Item = TreeViewPoolReload>,
+    ) {
+        for TreeViewPoolReload {
+            control,
+            skin,
+            prepared,
+        } in plans
+        {
+            let root = self.controls[control].root;
+            let Behavior::TreeView(view) = &mut self.controls[control].behavior else {
+                unreachable!("prepared tree view");
+            };
+            let current_axis = view.axis().ok();
+            let rows = view.rows.as_mut().expect("prepared tree view pool");
+            if tree.parent(rows.canvas) != Some(rows.host.content) {
+                continue;
+            }
+            rows.dirty |= rows.skin.overscan != skin.overscan;
+            rows.skin = skin;
+            rows.failed_window = None;
+            view.pending_skin = None;
+            match prepared {
+                ResidentPoolUpdate::Source(prepared) => {
+                    rows.pool.publish_module_reload(tree, store, prepared);
+                    // The cascade may have rewritten properties owned by the virtual layout.
+                    if let Some(axis) = &current_axis {
+                        for (key, &parts) in &rows.live {
+                            if let Some(entry) = view.model.get(key)
+                                && let Some(visible) = entry.visible
+                                && let Some(row) = rows.pool.row_mount(key)
+                            {
+                                let _ = Rows::position_row(
+                                    tree,
+                                    row.root(),
+                                    parts,
+                                    axis,
+                                    visible.index,
+                                    entry.depth as f32 * view.indentation,
+                                );
+                            }
+                        }
+                    }
+                }
+                ResidentPoolUpdate::Window {
+                    prepared,
+                    indices,
+                    string_row_key,
+                    axis,
+                } => {
+                    let previous: SmallVec<[_; 32]> = rows.by_node.keys().copied().collect();
+                    rows.pool.publish_window(tree, store, *prepared);
+                    rows.string_row_key = string_row_key;
+                    rows.bind_window(tree, &view.model, &axis, view.indentation, indices)
+                        .expect("admitted tree row window");
+                    for node in previous
+                        .into_iter()
+                        .filter(|node| !rows.by_node.contains_key(node))
+                    {
+                        tree.clear_logical_focus_item(node);
+                        self.owners.remove(&node);
+                    }
+                    rows.install_owners(tree, &view.model, &mut self.owners, root, control);
+                    self.project(tree, control);
+                }
+            }
+        }
+    }
+
     pub(super) fn reconcile_tree_view(
         &mut self,
         tree: &mut UiTree,
@@ -2856,10 +3693,10 @@ impl BaseRuntime {
         mount: &MountedBlueprint,
         id: ControlId,
     ) {
-        let Some(view) = self.tree_view(id) else {
+        let control = &self.controls[id];
+        let Behavior::TreeView(view) = &control.behavior else {
             return;
         };
-        let control = &self.controls[id];
         let skin = view
             .skin_override
             .clone()
@@ -2868,11 +3705,23 @@ impl BaseRuntime {
             self.retire_tree_view(tree, store, id);
             return;
         };
-        if view.rows.as_ref().is_some_and(|rows| {
-            rows.skin.matches(&skin)
-                && rows.host == host
-                && tree.parent(rows.canvas) == Some(host.content)
-        }) {
+        let live_host =
+            |rows: &Rows| rows.host == host && tree.parent(rows.canvas) == Some(host.content);
+        let current_skin = view
+            .rows
+            .as_ref()
+            .is_some_and(|rows| live_host(rows) && rows.skin.matches(&skin));
+        if store.publication_stage().is_some() {
+            if view.rows.as_ref().is_some_and(|rows| !live_host(rows)) {
+                self.retire_tree_view(tree, store, id);
+            }
+            if current_skin && let Some(view) = self.tree_view_mut(id) {
+                view.pending_skin = None;
+            }
+            return;
+        }
+        let view = self.tree_view(id).expect("mounted tree view");
+        if current_skin {
             if let Some(view) = self.tree_view_mut(id) {
                 view.pending_skin = None;
             }
@@ -2881,25 +3730,27 @@ impl BaseRuntime {
             .as_ref()
             .is_some_and(|pending| pending.host == host && pending.skin.matches(&skin))
         {
-            self.try_tree_view_skin(tree, store, id, host, skin);
+            self.try_tree_view_skin(tree, store, Some(mount), id, host, skin);
         }
         let _ = self.refresh_tree_view(tree, store, id);
     }
 
-    pub(super) fn sync_tree_view_themes(
+    pub(super) fn flush_tree_view_selectors(
         &mut self,
         tree: &mut UiTree,
         store: &mut DataStore,
         mount: &MountedBlueprint,
     ) {
-        for id in self.pooled_trees.iter().copied() {
-            if let Behavior::TreeView(view) = &mut self.controls[id].behavior
+        if !tree.has_pending_selector_changes(|_| true) {
+            return;
+        }
+        for &id in &self.tree_views {
+            let control = &mut self.controls[id];
+            if control.mount_instance == Some(mount.root_instance())
+                && let Behavior::TreeView(view) = &mut control.behavior
                 && let Some(rows) = &mut view.rows
-                && mount.is_live_node(rows.host.content)
             {
-                let _ = rows
-                    .pool
-                    .inherit_themes(tree, store, mount, rows.host.content);
+                rows.pool.flush_admitted_selectors(tree, store);
             }
         }
     }
@@ -2910,7 +3761,6 @@ impl BaseRuntime {
         store: &mut DataStore,
         id: ControlId,
     ) {
-        self.pooled_trees.remove(&id);
         tree.clear_logical_focus_cursors(self.controls[id].root);
         self.cancel_tree_rename(tree, id, false);
         if let Some(view) = self.tree_view_mut(id) {
@@ -2997,7 +3847,7 @@ impl BaseRuntime {
                 };
                 if !range_reveal_pending {
                     view.cancel_focus_request(seat);
-                    view.active.insert(seat, key.clone());
+                    view.focus_requests.set_cursor(seat, key.clone());
                 }
                 let proposal = view.select_value(
                     tree,
@@ -3218,11 +4068,15 @@ impl BaseRuntime {
             if matches!(input.event, InputEvent::WindowFocus(false)) {
                 self.cancel_tree_rename(input.tree, id, false);
                 self.project(input.tree, id);
-            } else if input.tree.focused_for_seat(seat) != Some(before)
+            } else if !input.cleanup_only
+                && input.tree.focused_for_seat(seat) != Some(before)
                 && input.tree.marked_range_utf16(before).is_none()
             {
                 self.commit_tree_rename(input.tree, input.store, id, false);
             }
+            return false;
+        }
+        if input.cleanup_only {
             return false;
         }
         if let InputEvent::PointerDown {
@@ -3240,7 +4094,7 @@ impl BaseRuntime {
                 let _ = input.tree.set_focus_for_seat(input.surface, seat, root);
                 if let Some(view) = self.tree_view_mut(id) {
                     view.cancel_focus_request(seat);
-                    view.active.insert(seat, key);
+                    view.focus_requests.set_cursor(seat, key);
                 }
                 self.arm_tree_drag(input.tree, id, node, input.surface, pointer);
                 self.project(input.tree, id);
@@ -3514,7 +4368,12 @@ impl BaseRuntime {
             && matches!(key, KeyCode::Arrow(NavDirection::Up | NavDirection::Down))
             && matches!(input.event, InputEvent::KeyDown { stroke, .. }
                 if !stroke.modifiers.shortcut());
-        let anchor = extend.then(|| entry.key.clone());
+        let range = extend.then(|| VirtualRange {
+            fallback_anchor: view
+                .focus_requests
+                .range_anchor(input.tree, seat, || Some(entry.key.clone())),
+            source: input.source(),
+        });
         let topology = view.topology(input.tree);
         let focusable = |key: &&RowKey| topology.focusable(key);
         let next = match key {
@@ -3590,34 +4449,9 @@ impl BaseRuntime {
             && self.focus_tree_item_by_key(input.tree, input.surface, id, &key, seat)
         {
             let control = &mut self.controls[id];
-            let origin = EditOrigin {
-                target: control.root,
-                surface: input.surface,
-                seat,
-                source: input.source(),
-            };
             if let Behavior::TreeView(view) = &mut control.behavior {
-                if let Some(anchor) = anchor {
-                    let modifiers = fret_core::Modifiers {
-                        shift: true,
-                        ..Default::default()
-                    };
-                    if let Some((value, cursor)) = view.select_value(
-                        input.tree,
-                        &control.value_state.accepted,
-                        &key,
-                        seat,
-                        (modifiers, Some(anchor)),
-                    ) {
-                        self.submit_tree_selection(
-                            input.tree,
-                            input.store,
-                            id,
-                            origin,
-                            value,
-                            Some(cursor),
-                        );
-                    }
+                if let Some(range) = range {
+                    view.focus_requests.set_range(seat, range);
                 } else if !shift {
                     view.selection
                         .set_cursor(seat, SeatSelectionCursor::default());
@@ -3670,7 +4504,7 @@ impl BaseRuntime {
         let Some(entry) = view
             .model
             .get(key)
-            .filter(|_| view.active.get(&seat) == Some(key))
+            .filter(|_| view.focus_requests.cursor(seat) == Some(key))
         else {
             return false;
         };
@@ -3699,14 +4533,18 @@ impl BaseRuntime {
             });
         tree.set_text_input(editor, Some(config));
         activation(tree, editor, FocusMode::All, ControlKeys::empty());
+        let baseline = entry.row.label.clone();
+        let name_revision = entry.name_revision;
         let _ = tree
             .node_mut(editor)
-            .and_then(|mut node| node.set_text(entry.row.label.as_str()));
+            .and_then(|mut node| node.set_text(baseline.as_str()));
         let key = key.clone();
         let presenting = presenting_root(tree, self.controls[id].root);
         if let Some(view) = self.tree_view_mut(id) {
             view.rename = Some(Rename {
                 key,
+                baseline,
+                name_revision,
                 editor,
                 token,
                 seat,
@@ -3776,11 +4614,12 @@ impl BaseRuntime {
             && !tree
                 .semantic_flags(rename.editor)
                 .contains(SemanticsFlags::SECRET)
-            && let Some(info) = view
-                .row_info_by_key(&rename.key)
-                .filter(|info| !info.row.disabled)
+            && view
+                .model
+                .get(&rename.key)
+                .is_some_and(|entry| entry.name_revision == rename.name_revision)
             && let Some(edit) = tree.text_edit(rename.editor)
-            && edit.draft() != info.row.label.as_str()
+            && edit.draft() != rename.baseline.as_str()
             && let Some(&route) = control.actions.get(&("rename", control.root))
         {
             let payload = UiValue::Object(Arc::new(
@@ -3922,20 +4761,14 @@ impl BaseRuntime {
         let Some(view) = self.tree_view(id) else {
             return false;
         };
-        let Some((drag, to)) = view
+        let Some(drag) = view
             .rows
             .as_ref()
             .and_then(|rows| rows.drag_for_payload(tree, source, payload))
-            .zip(view.row_typed_key(target))
         else {
             return false;
         };
-        view.accepts_slot_token(drag.token)
-            && view
-                .row_typed_key(source)
-                .is_some_and(|key| view.model.focus_index(key).is_some())
-            && view.model.focus_index(to).is_some()
-            && drag.allows(&view.model, to, zone)
+        drag.allows(tree, target, zone)
     }
 
     pub(super) fn emit_tree_drop(
@@ -3945,12 +4778,11 @@ impl BaseRuntime {
         seat: SeatId,
         action_start: usize,
     ) {
-        let Some((index, action)) = tree
+        let Some(action) = tree
             .pending_actions()
             .iter()
-            .enumerate()
             .skip(action_start)
-            .find(|(_, action)| matches!(action, UiAction::DragDrop { .. }))
+            .find(|action| matches!(action, UiAction::DragDrop { .. }))
         else {
             return;
         };
@@ -3966,49 +4798,6 @@ impl BaseRuntime {
             return;
         };
         let source_kind = *source_kind;
-        if !self.tree_view_allows_drop(tree, *source, *target, payload, *zone) {
-            let completion = tree
-                .pending_actions()
-                .iter()
-                .enumerate()
-                .skip(index + 1)
-                .find_map(|(end, action)| {
-                    let UiAction::DragEnd {
-                        source: origin,
-                        destination,
-                        surface,
-                        ..
-                    } = action
-                    else {
-                        return None;
-                    };
-                    (Some(*origin) == *source
-                        && destination.target == *target
-                        && destination.zone == *zone)
-                        .then(|| {
-                            (
-                                end,
-                                UiAction::DragCancel {
-                                    source: *origin,
-                                    source_kind,
-                                    surface: *surface,
-                                    payload: payload.clone(),
-                                },
-                            )
-                        })
-                });
-            let mut offset = 0;
-            tree.retain_actions(|_| {
-                let keep =
-                    offset != index && completion.as_ref().is_none_or(|(end, _)| offset != *end);
-                offset += 1;
-                keep
-            });
-            if let Some((_, cancel)) = completion {
-                tree.emit_action(cancel);
-            }
-            return;
-        }
         let drop = source.and_then(|source| {
             let id = self.part_owner(*target)?.control;
             let control = self.state(id)?;
@@ -4020,6 +4809,9 @@ impl BaseRuntime {
                 .rows
                 .as_ref()?
                 .drag_for_payload(tree, source, payload)?;
+            if !drag.allows(tree, *target, *zone) {
+                return None;
+            }
             let key = view.row_typed_key(*target)?;
             Some((id, control.root, tree_drop_value(&drag.keys, key, *zone)))
         });
@@ -4043,10 +4835,9 @@ impl BaseRuntime {
         let sample = TreeDragSample {
             surface: input.surface,
             event: input.event,
-            target: input.target,
         };
         let affected: SmallVec<[_; 2]> = self
-            .pooled_trees
+            .tree_views
             .iter()
             .copied()
             .filter(|&id| {
@@ -4135,10 +4926,13 @@ impl BaseRuntime {
             token,
             keys,
             payload,
+            validation: Arc::new(Mutex::new(None)),
+            transfer: None,
             hover: None,
             dwell: Duration::ZERO,
         });
         rows.register_drop_targets(tree, &view.model);
+        Rows::attach_drop_validator(tree, rows.drags.last_mut().expect("armed row drag"));
     }
 
     fn update_tree_hover(

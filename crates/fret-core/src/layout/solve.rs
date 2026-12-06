@@ -202,6 +202,7 @@ pub(super) struct ResolvedStyles {
 #[derive(Debug)]
 struct Reveal {
     key: (StyleId, [f32; 2], Option<bool>),
+    start: [Option<f32>; 2],
     flex_allocation: Option<usize>,
     outer: Style,
 }
@@ -223,6 +224,7 @@ impl ResolvedStyles {
         node: NodeId,
         style: StyleId,
         reveal: [Option<f32>; 2],
+        start: [Option<f32>; 2],
         parent_row: Option<bool>,
     ) -> bool {
         let factors = reveal.map(|factor| factor.unwrap_or(1.0));
@@ -233,7 +235,7 @@ impl ResolvedStyles {
         if self
             .reveals
             .get(node)
-            .is_some_and(|reveal| reveal.key == key)
+            .is_some_and(|reveal| reveal.key == key && reveal.start == start)
         {
             return false;
         }
@@ -281,6 +283,7 @@ impl ResolvedStyles {
             node,
             Reveal {
                 key,
+                start,
                 flex_allocation,
                 outer,
             },
@@ -811,8 +814,11 @@ impl<'a> Solve<'a> {
                 },
             );
         }
-        result.size.width *= width;
-        result.size.height *= height;
+        let extent = |natural: f32, factor, start: Option<f32>| {
+            start.map_or(natural * factor, |start| start + (natural - start) * factor)
+        };
+        result.size.width = extent(result.size.width, width, reveal.start[0]);
+        result.size.height = extent(result.size.height, height, reveal.start[1]);
         result.baselines.first = result
             .baselines
             .first
