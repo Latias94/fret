@@ -5,7 +5,10 @@ use super::{
     GestureSlop, HoverTracking, InputEvent, InputFilters, InputOrigin, InputPath, InputResponse,
     PointerButton, PointerCapture, PointerId, PointerInput, PointerLockCursor, PointerPhase, Press,
     RoutingReason, ScrollDecision, ScrollPhase,
-    arena::{GestureDelivery, GestureEvents, GestureSpec, SequencePhase},
+    arena::{
+        ArenaCandidateId, CandidateState, GestureDelivery, GestureEvents, GestureId, GestureSpec,
+        SequencePhase,
+    },
     capture::TouchScroll,
     take_by,
 };
@@ -388,6 +391,48 @@ impl UiTree {
         self.capture_pointer_with_intent(spec, CaptureMode::ControllerEdit, lock_cursor)
     }
 
+    /// Captures a winning edit drag. A non-touch drag can reserve an unlocked
+    /// capture while pending, with the arena still deciding between tap and drag.
+    #[must_use]
+    pub fn capture_gesture_edit_pointer(
+        &mut self,
+        gesture: GestureId,
+        candidate: ArenaCandidateId,
+        spec: PointerCapture,
+        lock_cursor: PointerLockCursor,
+    ) -> bool {
+        let surface = self.interaction_root(spec.target);
+        let admitted = match self.input.arena.candidate_state(gesture, candidate) {
+            Some(CandidateState::Claimed) => true,
+            Some(CandidateState::Pending) => {
+                !spec.pointer_lock && !matches!(spec.id, PointerId::Touch(_))
+            }
+            _ => false,
+        };
+        if self.pointer_gesture(surface, spec.id, spec.button) != Some(gesture)
+            || !admitted
+            || !self
+                .input
+                .arena
+                .candidate_registration(gesture, candidate)
+                .is_some_and(|registration| {
+                    registration.owner.node == spec.target
+                        && self.occupant_epoch(spec.target) == Some(registration.owner.occupant)
+                        && matches!(
+                            registration.spec,
+                            GestureSpec::AxisDrag { .. } | GestureSpec::FreeDrag { .. }
+                        )
+                })
+        {
+            return false;
+        }
+        self.capture_pointer_with_intent(
+            spec,
+            CaptureMode::GestureEdit(gesture, candidate),
+            lock_cursor,
+        )
+    }
+
     fn capture_pointer_with_intent(
         &mut self,
         spec: PointerCapture,
@@ -398,7 +443,10 @@ impl UiTree {
         if self.pointer_drag(spec.id).is_some()
             || self.capture(spec.id).is_some_and(|capture| {
                 capture.surface != surface
-                    || capture.press.is_none() && capture.spec.target != spec.target
+                    || capture.press.is_none()
+                        && capture.spec.target != spec.target
+                        && !(capture.mode == CaptureMode::Pointer
+                            && matches!(mode, CaptureMode::GestureEdit(..)))
             })
             || !self.can_interact_in(surface, spec.target, Interaction::Pointer)
             || mode != CaptureMode::Pointer
@@ -406,7 +454,9 @@ impl UiTree {
         {
             return false;
         }
-        if let Some(gesture) = self.input.arena.legacy_id(surface, spec.id, spec.button) {
+        if let Some(gesture) = self.input.arena.legacy_id(surface, spec.id, spec.button)
+            && !matches!(mode, CaptureMode::GestureEdit(id, _) if id == gesture)
+        {
             let _ = self.cancel_gesture(gesture);
         }
         self.input
@@ -429,7 +479,11 @@ impl UiTree {
                 mode,
                 lock_cursor,
                 point: self.pointer_point_in(surface, spec.id),
-                token: (mode == CaptureMode::ControllerEdit).then(super::TransactionId::allocate),
+                token: matches!(
+                    mode,
+                    CaptureMode::ControllerEdit | CaptureMode::GestureEdit(..)
+                )
+                .then(super::TransactionId::allocate),
             }),
         );
         true
@@ -466,6 +520,7 @@ impl UiTree {
                 .input
                 .arena
                 .legacy_id(old.surface, pointer, old.spec.button)
+                && !matches!(old.mode, CaptureMode::GestureEdit(id, _) if id == gesture)
             {
                 let _ = self.cancel_gesture(gesture);
             }
@@ -662,16 +717,20 @@ impl UiTree {
             .legacy_transfer(id)
             .map(|(id, _)| id)
             .is_some_and(|id| self.cancel_transfer(id));
+        let capture = self.set_capture(id, None);
         self.cancel_sequences_where(|tree, gesture, sequence| {
             tree.input.arena.is_legacy(gesture) && sequence.key.pointer == id
         });
-        let target = self.set_capture(id, None).map(|c| {
+        let target = capture.map(|c| {
             self.retire_button(id, c.spec.button);
             if let Some(TouchScroll::Active(source)) = c.touch_scroll {
                 self.cancel_touch_pan(c.surface, source);
             } else if c.touch_scroll.is_none()
                 && c.press.is_none()
-                && c.mode != CaptureMode::ControllerEdit
+                && !matches!(
+                    c.mode,
+                    CaptureMode::ControllerEdit | CaptureMode::GestureEdit(..)
+                )
                 && (reason != ChangeReason::Escape || c.spec.cancel_on_escape)
             {
                 self.cancel_bound_edits(c.spec.target, id.source(), reason);
@@ -856,11 +915,18 @@ impl UiTree {
             {
                 self.finish_smooth_wheel(root, id, false);
             }
+            let capture = matches!(phase, PointerPhase::Up(_))
+                .then(|| self.capture(id))
+                .flatten();
             let response = self.route_pointer::<TRACE>(root, event, path, filters);
             if let PointerPhase::Up(button) = phase
                 && let Some(gesture) = self.input.arena.legacy_id(root, id, button)
             {
-                let _ = self.release_gesture(gesture, point, self.input_time_ns(), false);
+                let controller_tap = capture.is_some_and(|capture| {
+                    matches!(capture.mode, CaptureMode::GestureEdit(id, _) if id == gesture)
+                        && response.target == Some(capture.spec.target)
+                });
+                let _ = self.release_gesture(gesture, point, self.input_time_ns(), controller_tap);
             }
             return response;
         };

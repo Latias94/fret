@@ -6,10 +6,10 @@ mod number;
 use std::time::Duration;
 
 use arbitrary::{Arbitrary, Result, Unstructured};
-use fret_base::CONTROL_TAGS;
+use fret_base::{CONTROL_TAGS, ControlEvent, ControlInput, WriteOutcome};
 use fret_core::{
-    FocusMode, InputEvent, KeyCode, KeyStroke, NodeId, NodeKind, NodeStyle, PointerButton,
-    PointerId, SeatId, Transform2d, UiTree,
+    ChangeSource, FocusMode, InputEvent, KeyCode, KeyStroke, NodeId, NodeKind, NodeStyle,
+    PointerButton, PointerId, SeatId, Transform2d, UiTree,
     behaviors::{Layer, LayerKind, Placement, PlacementSize},
     input::{DragKindId, DragPayload, GamepadAxis, PointerPhase},
     layout::{Length, Position, ViewportMetrics},
@@ -18,13 +18,17 @@ use fret_data::{
     BlueprintDraft, DataStore, NodeAddress, PatchOp, SandboxPolicy, ValidationKind, parse_blueprint,
 };
 
-use crate::FretTester;
+use crate::{
+    FretTester,
+    invariants::{ReplayAudit, assert_retired_identity},
+};
 use collections::{VariableList, VirtualTree};
 use number::NumberEditor;
 
 const MAX_OPS: usize = 64;
 const MAX_FOLLOW_UP_FRAMES: usize = 4;
 const STEP: Duration = Duration::from_millis(16);
+const STORM_STEP: Duration = Duration::from_millis(8);
 const FIXTURE: &str = r#"@fret(1)
 
 extern amount: Number
@@ -42,11 +46,17 @@ template Oracle {
             min: 0
             max: 100
             step: 1
+            flex-direction: "row"
             text_input &editor @part(input) {
                 key: "editor"
                 width: 100px
                 height: 24px
                 aria-label: "Amount"
+            }
+            box &grip @part(handle) {
+                key: "grip"
+                width: 48px
+                height: 24px
             }
         }
         tree_view &outline {
@@ -159,6 +169,7 @@ pub enum UiOp {
     CancelNumber,
     OpenMatchedLayer,
     ResizeAnchor(u8),
+    GestureStorm(u8),
 }
 
 impl<'a> Arbitrary<'a> for UiOp {
@@ -167,10 +178,11 @@ impl<'a> Arbitrary<'a> for UiOp {
         let byte = |input: &mut Unstructured<'_>| Ok(input.bytes(1)?[0]);
         let flag = |input: &mut Unstructured<'_>| Ok(byte(input)? & 1 != 0);
         let opcode = byte(input)?;
-        // Keep the existing byte aliases apart from the two new opcodes.
+        // Preserve the original byte aliases for the pinned corpus.
         match opcode {
             35 => return Ok(OpenMatchedLayer),
             36 => return Ok(ResizeAnchor(byte(input)?)),
+            37 => return Ok(GestureStorm(byte(input)?)),
             _ => {}
         }
         Ok(match opcode % 35 {
@@ -275,6 +287,12 @@ pub struct Observations {
     pub clipped_anchors: usize,
     pub detached_anchors: usize,
     pub removal_storm: bool,
+    pub gesture_storms: usize,
+    pub gesture_winners: usize,
+    pub edit_begins: usize,
+    pub edit_commits: usize,
+    pub edit_cancels: usize,
+    pub retired_edit_occupants: usize,
 }
 
 /// Runs each operation through the real surface frame and checks all settled oracles.
@@ -324,8 +342,24 @@ fn run(
         if let Some(layer) = &mut oracle.overlay {
             layer.check(&oracle.ui, &mut oracle.observed);
         }
+        checking(op, "edit output");
         let _ = oracle.ui.take_output();
+        oracle.check_replay(op, &mut checking);
     }
+    checking(None, "edit teardown");
+    oracle
+        .ui
+        .with_mount(|tree, _, base, mount| base.cancel_mount_edits(tree, mount))
+        .unwrap();
+    let _ = oracle.ui.take_output();
+    oracle.check_replay(None, &mut checking);
+    checking(None, "edit terminal count");
+    oracle
+        .ui
+        .replay_audit
+        .as_ref()
+        .unwrap()
+        .finish(&mut oracle.observed);
     oracle.observed
 }
 
@@ -359,6 +393,7 @@ impl Oracle {
         let list = VariableList::new(&mut ui);
         let number = NumberEditor::new(amount);
         let drag_handle = spawn_drag_handle(&mut ui);
+        ui.replay_audit = Some(ReplayAudit::start(&mut ui.tree));
         Self {
             ui,
             number,
@@ -507,6 +542,7 @@ impl Oracle {
                 }
             }
             RemovalStorm(count) => self.churn(count),
+            GestureStorm(mode) => self.gesture_storm(mode),
             WriteCaption(value) => {
                 let path = self.ui.store.path("caption");
                 let text = [
@@ -614,6 +650,104 @@ impl Oracle {
             },
         };
         let _ = self.ui.dispatch(phase);
+    }
+
+    fn check_replay(
+        &mut self,
+        op: Option<UiOp>,
+        checking: &mut impl FnMut(Option<UiOp>, &'static str),
+    ) {
+        let audit = self.ui.replay_audit.as_mut().unwrap();
+        checking(op, "gesture winner count");
+        audit.assert_gesture_claims(&self.ui.tree);
+        checking(op, "edit lease");
+        audit.assert_edit_leases(&self.ui.tree, &self.ui.base);
+    }
+
+    fn gesture_storm(&mut self, mode: u8) {
+        let ui = &mut self.ui;
+        if self.outline.editing() || self.number.edit_key(ui).is_some() {
+            return;
+        }
+        let root = ui.root();
+        let grip = node(ui, "grip");
+        let editor = node(ui, "editor");
+        let bounds = ui.tree.visual_bounds(grip).unwrap();
+        let down = [
+            bounds.x + bounds.width / 2.0,
+            bounds.y + bounds.height / 2.0,
+        ];
+        if ui.tree.hit_test(root, down) != Some(grip) {
+            return;
+        }
+        let pointer = PointerId::Touch(7);
+        let button = PointerButton::Primary;
+        let end = [down[0] + 16.0, down[1]];
+        let _ = ui.dispatch(PointerPhase::Down(button).at(pointer, down));
+        ui.pump(STORM_STEP).unwrap();
+        let _ = ui.dispatch(PointerPhase::Move([1.0, 0.0]).at(pointer, [down[0] + 1.0, down[1]]));
+        ui.pump(STORM_STEP).unwrap();
+        let _ = ui.dispatch(PointerPhase::Move([15.0, 0.0]).at(pointer, end));
+        let edit = self.number.edit_key(ui).expect("storm crossed scrub slop");
+        ui.pump(STORM_STEP).unwrap();
+
+        let up = PointerPhase::Up(button).at(pointer, end);
+        match mode % 4 {
+            0 | 3 => {
+                let _ = ui.dispatch(up.clone());
+            }
+            1 => {
+                let _ = ui.dispatch(InputEvent::PointerCancel { id: pointer });
+            }
+            _ => {}
+        }
+        if mode % 4 >= 2 {
+            let occupant = ui.tree.occupant_id(grip).unwrap();
+            let semantic = ui.tree.semantics_id(grip);
+            ui.tree.retire_occupant(grip).unwrap();
+            assert_retired_identity(&ui.tree, occupant, semantic);
+            assert!(
+                ui.tree.pointer_capture(pointer).is_none(),
+                "retired scrub capture is live"
+            );
+            assert!(
+                !ui.base.acknowledge_write(
+                    &mut ui.tree,
+                    &mut ui.store,
+                    edit,
+                    WriteOutcome::Accepted {
+                        canonical: 99.0.into(),
+                        revision: 10_000,
+                    }
+                ),
+                "retired occupant accepted an edit receipt"
+            );
+            self.observed.retired_edit_occupants += 1;
+        }
+        ui.pump(STORM_STEP).unwrap();
+        let _ = ui.dispatch(up);
+        if self.number.edit_key(ui) == Some(edit) {
+            assert_eq!(
+                ui.base.handle(
+                    &mut ui.tree,
+                    &mut ui.store,
+                    root,
+                    ControlInput {
+                        target: editor,
+                        source: ChangeSource::Touch,
+                        seat: SeatId::PRIMARY,
+                        event: ControlEvent::Cancel,
+                    }
+                ),
+                Some(edit)
+            );
+        }
+        ui.pump(STORM_STEP).unwrap();
+        assert!(
+            self.number.edit_key(ui).is_none(),
+            "storm left a live draft"
+        );
+        self.observed.gesture_storms += 1;
     }
 
     fn churn(&mut self, count: u8) {
@@ -853,6 +987,76 @@ mod properties {
 
     use super::*;
     use crate::ddmin;
+    use fret_core::{EditPhase, UiAction};
+
+    fn start_number_edit() -> (Oracle, UiAction) {
+        let mut oracle = Oracle::new();
+        oracle.ui.pump(STEP).unwrap();
+        oracle.number.edit(&mut oracle.ui, 42);
+        let begin = oracle
+            .ui
+            .take_output()
+            .actions
+            .into_iter()
+            .find(|action| {
+                matches!(
+                    action,
+                    UiAction::SetPath {
+                        phase: EditPhase::Begin,
+                        ..
+                    }
+                )
+            })
+            .expect("published numeric Begin");
+        oracle.check_replay(None, &mut |_, _| {});
+        (oracle, begin)
+    }
+
+    #[test]
+    #[should_panic(expected = "multiple edit terminals")]
+    fn a_cancel_after_a_published_commit_fails_the_lifecycle_oracle() {
+        let (mut oracle, mut begin) = start_number_edit();
+        oracle.number.submit(&mut oracle.ui);
+        let UiAction::SetPath { phase, .. } = &mut begin else {
+            unreachable!()
+        };
+        *phase = EditPhase::Cancel;
+        oracle.ui.tree.emit_action(begin);
+        let _ = oracle.ui.take_output();
+    }
+
+    #[test]
+    #[should_panic(expected = "missing edit terminal")]
+    fn a_dropped_cancel_fails_the_lifecycle_oracle() {
+        let (mut oracle, _) = start_number_edit();
+        oracle.number.cancel(&mut oracle.ui);
+        let drained: Vec<_> = oracle.ui.tree.drain_actions().collect();
+        assert!(matches!(
+            drained.as_slice(),
+            [UiAction::SetPath {
+                phase: EditPhase::Cancel,
+                ..
+            }]
+        ));
+        oracle
+            .ui
+            .replay_audit
+            .as_ref()
+            .unwrap()
+            .finish(&mut oracle.observed);
+    }
+
+    #[test]
+    #[should_panic(expected = "edit lease refers to a retired occupant")]
+    fn an_edit_lease_left_live_after_editor_rebinding_fails() {
+        let (mut oracle, _) = start_number_edit();
+        let editor = node(&oracle.ui, "editor");
+        let edit = oracle.number.edit_key(&oracle.ui).unwrap();
+        oracle.ui.tree.retire_occupant(editor).unwrap();
+        // Omit the Base retirement pass to simulate a surviving controller lease.
+        assert_eq!(oracle.number.edit_key(&oracle.ui), Some(edit));
+        oracle.check_replay(None, &mut |_, _| {});
+    }
 
     #[derive(Debug, PartialEq, Eq)]
     struct AssertionTag {

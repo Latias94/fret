@@ -247,6 +247,11 @@ impl SemanticsNumeric {
                 .all(f64::is_finite)
     }
 
+    /// Validates a SetValue payload before the control applies its numeric domain policy.
+    pub fn set_value_input(self, value: f64) -> Option<f64> {
+        (self.is_valid() && value.is_finite()).then_some(value)
+    }
+
     /// Resolves a numeric action to its proposed absolute value within the range.
     pub fn action_value(self, action: SemanticsActions, absolute: Option<f64>) -> Option<f64> {
         if !self.is_valid() {

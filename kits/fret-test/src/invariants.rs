@@ -1,14 +1,25 @@
-use std::{collections::HashSet, hash::Hash};
+use std::{
+    collections::{HashMap, HashSet},
+    hash::Hash,
+};
 
 use accesskit_consumer::{NodeRef, Tree, TreeChangeHandler};
 use fret_a11y::{
     Accessibility, GraftTarget,
     accesskit::{NodeId as AccessId, TreeId, Uuid},
 };
-use fret_core::{NodeId, SeatId, UiTree, behaviors::Interaction, text::TextLayoutCache};
+use fret_core::{
+    NodeEligibility, NodeId, OccupantId, SeatId, UiTree, behaviors::Interaction,
+    semantics::SemanticsFlags, text::TextLayoutCache,
+};
 use fret_data::patch::MountedBlueprint;
 
 use crate::FretTester;
+
+#[cfg(any(feature = "stateful", test))]
+mod replay;
+#[cfg(any(feature = "stateful", test))]
+pub(super) use replay::ReplayAudit;
 
 const GRAFT: TreeId = TreeId(Uuid::from_u128(1));
 const ROOT_ACCESS_ID: AccessId = AccessId(0);
@@ -19,6 +30,7 @@ pub(super) struct SurfaceAudit {
     consumer: Option<Tree>,
     controls: HashSet<NodeId>,
     parts: HashSet<NodeId>,
+    occupants: HashMap<NodeId, (OccupantId, u64)>,
 }
 
 impl Default for SurfaceAudit {
@@ -30,6 +42,7 @@ impl Default for SurfaceAudit {
             consumer: None,
             controls: HashSet::new(),
             parts: HashSet::new(),
+            occupants: HashMap::new(),
         }
     }
 }
@@ -51,11 +64,20 @@ impl FretTester {
         let mut controls = HashSet::new();
         let mut parts = HashSet::new();
         let mut access_ids = HashSet::new();
+        let mut occupants = HashMap::new();
         for node in tree.node_ids() {
+            let occupant = tree.occupant_id(node).expect("live occupant");
+            let semantic = tree.semantics_id(node);
             assert!(
-                access_ids.insert(tree.semantics_id(node)),
+                access_ids.insert(semantic),
                 "duplicate retained semantics ID"
             );
+            assert_eq!(
+                tree.node_for_semantics_id(semantic),
+                Some(node),
+                "semantic ID reverse lookup"
+            );
+            occupants.insert(node, (occupant, semantic));
             if let Some(control) = self.base.control(node) {
                 controls.insert(node);
                 let state = self.base.state(control).expect("live Base controller");
@@ -92,8 +114,18 @@ impl FretTester {
         for node in audit.parts.difference(&parts) {
             assert_eq!(self.base.part_owner(*node), None, "retired Base part");
         }
+        for (&node, &previous) in &audit.occupants {
+            if let Some(&current) = occupants.get(&node) {
+                assert_occupant_transition(previous, current);
+                if current == previous {
+                    continue;
+                }
+            }
+            assert_retired_identity(tree, previous.0, previous.1);
+        }
         audit.controls = controls;
         audit.parts = parts;
+        audit.occupants = occupants;
         audit.replay(
             tree,
             self.root,
@@ -127,6 +159,30 @@ impl FretTester {
             );
         }
     }
+}
+
+fn assert_occupant_transition(previous: (OccupantId, u64), current: (OccupantId, u64)) {
+    assert!(
+        current.0.epoch >= previous.0.epoch,
+        "occupant epoch regressed"
+    );
+    assert_eq!(
+        current.0.epoch == previous.0.epoch,
+        current.1 == previous.1,
+        "occupant epoch and semantic ID must rotate together"
+    );
+}
+
+pub(super) fn assert_retired_identity(tree: &UiTree, occupant: OccupantId, semantic: u64) {
+    assert!(
+        !occupant.is_live_in(tree),
+        "retired occupant credential still resolves"
+    );
+    assert_eq!(
+        tree.node_for_semantics_id(semantic),
+        None,
+        "retired semantic ID still resolves"
+    );
 }
 
 /// Audits every retained tree component, including detached layer roots and parked rows.
@@ -300,12 +356,37 @@ impl SurfaceAudit {
             let (id, tree_id) = state.locate_node(node.id()).unwrap();
             if tree_id == GRAFT && (1..1 << 63).contains(&id.0) {
                 assert!(access_ids.contains(&id.0), "stale projected node {id:?}");
+                assert_projected_descendant(tree, node, id, tree_id);
             }
             for child in node.children() {
                 pending.push(child);
             }
         }
     }
+}
+
+fn assert_projected_descendant(tree: &UiTree, owner: NodeRef<'_>, id: AccessId, graft: TreeId) {
+    let source = tree
+        .node_for_semantics_id(id.0)
+        .expect("retained semantic owner");
+    let expected = tree
+        .semantic_node(source)
+        .and_then(|node| node.active_descendant)
+        .and_then(|target| {
+            live(tree, target, "retained active_descendant");
+            let flags = tree.semantic_flags(target);
+            let id = AccessId(tree.semantics_id(target));
+            (target != source
+                && NodeEligibility::semantics_allow_interaction(flags)
+                && !flags.contains(SemanticsFlags::SECRET)
+                && owner.tree_state.node_by_tree_local_id(id, graft).is_some())
+            .then_some(id)
+        });
+    assert_eq!(
+        owner.data().active_descendant(),
+        expected,
+        "AccessKit active_descendant differs from the current occupant"
+    );
 }
 
 fn expected_focus(
@@ -417,9 +498,75 @@ fn assert_consumer(consumer: &Tree) {
 #[cfg(test)]
 mod tests {
     use fret_a11y::accesskit::{Node, Role, TreeInfo, TreeUpdate};
+    use fret_core::{
+        NodeKind, NodeStyle,
+        semantics::{SemanticsNode, SemanticsRole},
+    };
+    use fret_data::DataStore;
     use fret_data::parse_blueprint;
 
     use super::*;
+
+    #[test]
+    #[should_panic(expected = "occupant epoch and semantic ID must rotate together")]
+    fn occupant_oracle_rejects_a_skipped_epoch_advance() {
+        let mut tree = UiTree::new();
+        let node = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let previous = (tree.occupant_id(node).unwrap(), tree.semantics_id(node));
+        tree.retire_occupant(node).unwrap();
+        assert_occupant_transition(previous, (previous.0, tree.semantics_id(node)));
+    }
+
+    #[test]
+    #[should_panic(expected = "retired semantic ID still resolves")]
+    fn occupant_oracle_rejects_a_semantic_id_retained_across_rebind() {
+        let mut tree = UiTree::new();
+        let node = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let previous = tree.occupant_id(node).unwrap();
+        tree.retire_occupant(node).unwrap();
+        assert_retired_identity(&tree, previous, tree.semantics_id(node));
+    }
+
+    #[test]
+    #[should_panic(expected = "AccessKit active_descendant differs from the current occupant")]
+    fn consumer_rejects_a_stale_active_descendant_that_still_exists() {
+        let mut tree = UiTree::new();
+        let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let owner = tree
+            .spawn_child(root, NodeKind::Box, NodeStyle::default())
+            .unwrap();
+        let old = tree
+            .spawn_child(owner, NodeKind::Text("Old".into()), NodeStyle::default())
+            .unwrap();
+        let new = tree
+            .spawn_child(owner, NodeKind::Text("New".into()), NodeStyle::default())
+            .unwrap();
+        let project = |tree: &mut UiTree, target| {
+            tree.node_mut(owner)
+                .unwrap()
+                .set_semantics(Some(SemanticsNode::default().with(|node| {
+                    node.role = SemanticsRole::ListBox;
+                    node.active_descendant = Some(target);
+                })))
+                .unwrap();
+        };
+        project(&mut tree, old);
+        let mut ui = FretTester::new(tree, DataStore::new(), root, (80.0, 40.0));
+        ui.layout();
+        ui.assert_surface_invariants();
+        project(&mut ui.tree, new);
+        let consumer = ui
+            .surface_audit
+            .as_ref()
+            .unwrap()
+            .consumer
+            .as_ref()
+            .unwrap();
+        assert_consumer(consumer);
+        let id = AccessId(ui.tree.semantics_id(owner));
+        let projected = consumer.state().node_by_tree_local_id(id, GRAFT).unwrap();
+        assert_projected_descendant(&ui.tree, projected, id, GRAFT);
+    }
 
     #[test]
     #[should_panic(expected = "dangling AccessKit active_descendant")]

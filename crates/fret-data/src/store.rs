@@ -3528,19 +3528,14 @@ impl DataStore {
         let state = &self.state;
         let belongs = |path| retired.contains(&state.row_source_path(path));
         self.local_edits.retain(|&path, _| !belongs(path));
-        tree.retain_actions(
-            |action| !matches!(action, UiAction::SetPath { path, .. } if belongs(*path)),
-        );
+        tree.retire_queued_path_edits(|_, path| belongs(path));
     }
 
     pub(crate) fn cancel_mount_edits(&mut self, tree: &mut UiTree, owns: impl Fn(NodeId) -> bool) {
         let tree_id = tree.id();
         self.local_edits
             .retain(|_, edit| edit.owner.0 != tree_id || !owns(edit.owner.1));
-        tree.retain_actions(|action| match action {
-            UiAction::SetPath { source, phase, .. } if owns(*source) => *phase == EditPhase::Cancel,
-            _ => true,
-        });
+        tree.retire_queued_path_edits(|source, _| owns(source));
     }
 
     fn route_local_edit(

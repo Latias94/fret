@@ -3,7 +3,7 @@ use std::sync::{Arc, OnceLock, Weak};
 use fret_core::{
     ActionId, AuthoredEvent, ChangeReason, EditMode, EditPhase, EventKind, NodeId, TransactionId,
     TreeId, UiAction, UiTree, UiValue,
-    input::{AuthoredEventInput, CompletionStamps},
+    input::{AuthoredActionStamp, AuthoredEventInput},
 };
 use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
@@ -604,7 +604,7 @@ impl DataStore {
             self.reap_dropped_mounts();
         }
         let mut forwarded = Vec::new();
-        tree.resolve_action_queue(|tree, actions, stamps| {
+        tree.resolve_action_queue_with_provenance(|tree, actions, stamps| {
             let mut deliver = |store: &mut Self, action, before_event| {
                 if let Some(intercept) = &mut intercept {
                     if intercept(tree, store, &action) {
@@ -621,10 +621,11 @@ impl DataStore {
             };
             let mut output = Vec::with_capacity(actions.len());
             let mut edits = Vec::new();
-            let mut output_stamps = CompletionStamps::new();
-            let mut append = |action: UiAction, stamp, edit: Option<&AuthoredEdit>| {
-                if let Some((node, epoch)) = stamp {
-                    output_stamps.push((output.len(), node, epoch));
+            let mut output_stamps = SmallVec::new();
+            let mut append = |action: UiAction, stamp: Option<AuthoredActionStamp>, edit: Option<&AuthoredEdit>| {
+                if !drain && let Some(mut stamp) = stamp {
+                    stamp.offset = output.len();
+                    output_stamps.push(stamp);
                 }
                 if drain && let Some(edit) = edit {
                     edits.push((output.len(), edit.clone()));
@@ -633,8 +634,7 @@ impl DataStore {
             };
             let mut stamps = stamps.into_iter().peekable();
             let mut ordinary = actions.into_iter().enumerate().map(|(index, action)| {
-                let stamp = stamps.next_if(|(offset, _, _)| *offset == index)
-                    .map(|(_, node, epoch)| (node, epoch));
+                let stamp = stamps.next_if(|stamp| stamp.offset == index);
                 (index, action, stamp)
             }).peekable();
             let mut retired = SmallVec::<[_; 2]>::new();
@@ -690,7 +690,7 @@ impl DataStore {
                                         routes.submit_permits.retain(accept_live);
                                     }
                                 }
-                                append(action, event.transition_epoch.map(|epoch| (event.source, epoch)), edit.as_ref());
+                                append(action, (!drain).then(|| event.action_stamp(0)).flatten(), edit.as_ref());
                             }
                         }
                     }
@@ -715,7 +715,7 @@ impl DataStore {
                     action,
                     edit: edits.next_if(|(offset, _)| *offset == index).map(|(_, edit)| edit),
                 }).collect();
-                return (Vec::new(), CompletionStamps::new());
+                return (Vec::new(), SmallVec::new());
             }
             (output, output_stamps)
         });

@@ -1,5 +1,8 @@
 use fret_base::{BaseRuntime, CONTROL_TAGS, ControlEvent, ControlInput, WriteOutcome};
-use fret_core::{ChangeSource, NodeKind, NodeStyle, RemovalLagged, SeatId, UiTree};
+use fret_core::{
+    ChangeSource, EditPhase, EventKind, NodeKind, NodeStyle, RemovalLagged, SeatId, UiAction,
+    UiTree,
+};
 use fret_data::{DataStore, VirtualRowPool, parse_blueprint};
 
 #[test]
@@ -111,4 +114,124 @@ template Row { toggle &control { key: "control"; value <=> selected; box &target
     assert_ne!(fresh, stale);
     assert!(base.acknowledge_write(&mut tree, &mut store, fresh, receipt));
     assert_eq!(base.state(id).unwrap().accepted_value(), &true.into());
+}
+
+#[test]
+fn retiring_an_edit_target_retracts_its_queued_commit() {
+    for drain_through in [None, Some(EditPhase::Begin), Some(EditPhase::Commit)] {
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let mut base = BaseRuntime::default();
+        let selected = store.path("selected");
+        assert!(store.set(selected, false.into()));
+        let blueprint = parse_blueprint(
+            r#"@fret(1)
+action notify()
+template Main {
+    toggle &control {
+        key: "control"
+        value <=> selected
+        box &target @part(trigger) { key: "target" }
+    }
+    button &notice {
+        key: "notice"
+        on click => emit notify()
+    }
+}"#,
+        )
+        .unwrap();
+        let mount = base
+            .mount(&mut tree, &mut store, blueprint, "Main", Default::default())
+            .unwrap();
+        let target = tree.find_by_key(mount.root(), "target").unwrap();
+        let notice = tree.find_by_key(mount.root(), "notice").unwrap();
+        let mut edit = |event| {
+            base.handle(
+                &mut tree,
+                &mut store,
+                mount.root(),
+                ControlInput {
+                    target,
+                    source: ChangeSource::Keyboard,
+                    seat: SeatId::PRIMARY,
+                    event,
+                },
+            )
+            .unwrap()
+        };
+        let key = edit(ControlEvent::Begin);
+        if drain_through.is_some() {
+            assert!(matches!(
+                store.drain_actions(&mut tree).as_slice(),
+                [UiAction::SetPath { phase: EditPhase::Begin, tx, .. }] if tx.0 == key.tx
+            ));
+        }
+        assert_eq!(
+            base.handle(
+                &mut tree,
+                &mut store,
+                mount.root(),
+                ControlInput {
+                    target,
+                    source: ChangeSource::Keyboard,
+                    seat: SeatId::PRIMARY,
+                    event: ControlEvent::Commit(true.into()),
+                }
+            ),
+            Some(key)
+        );
+
+        // Resolve an interleaved authored event without draining the host edit.
+        assert!(tree.trigger(notice, &EventKind::Click, ChangeSource::Keyboard));
+        store.resolve_authored_events(&mut tree, |_, _, _| false);
+        assert!(tree.pending_actions().iter().any(|action| matches!(action,
+            UiAction::SetPath { phase: EditPhase::Commit, tx, .. } if tx.0 == key.tx
+        )));
+        if drain_through == Some(EditPhase::Commit) {
+            assert!(
+                store
+                    .drain_actions(&mut tree)
+                    .iter()
+                    .any(|action| matches!(action,
+                        UiAction::SetPath { phase: EditPhase::Commit, tx, .. } if tx.0 == key.tx
+                    ))
+            );
+        }
+        tree.retire_occupant(target).unwrap();
+        let queued: Vec<_> = tree
+            .pending_actions()
+            .iter()
+            .filter_map(|action| match action {
+                UiAction::SetPath { phase, tx, .. } if tx.0 == key.tx => Some(*phase),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            queued.as_slice(),
+            if drain_through == Some(EditPhase::Commit) {
+                &[]
+            } else {
+                &[EditPhase::Cancel][..]
+            }
+        );
+        assert!(!base.acknowledge_write(
+            &mut tree,
+            &mut store,
+            key,
+            WriteOutcome::Accepted {
+                canonical: true.into(),
+                revision: 1,
+            }
+        ));
+        base.cancel_mount_edits(&mut tree, &mount);
+        let published: Vec<_> = store
+            .drain_actions(&mut tree)
+            .into_iter()
+            .filter_map(|action| match action {
+                UiAction::SetPath { phase, tx, .. } if tx.0 == key.tx => Some(phase),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(published, queued);
+    }
 }

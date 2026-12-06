@@ -24,6 +24,7 @@ records! {
     pub struct CoreFrameStats {
         pub live_nodes: usize, pub spawned: usize, pub removed: usize, pub invalidations: usize,
         pub layout_passes: usize, pub affine_refreshes: usize, pub input_events: usize,
+        pub hit_visits: usize,
         pub draw_commands: usize, pub glyphs: usize,
         pub semantics_fingerprint: u64, pub draw_list_fingerprint: u64,
     }
@@ -201,6 +202,16 @@ impl UiTree {
                 .unwrap_or_else(PoisonError::into_inner)
                 .invalidations += 1;
             observation.observer.on_invalidation(id, flags, cause);
+        }
+    }
+
+    pub(crate) fn observe_hit_visits(&self, visits: usize) {
+        if let Some(observation) = &self.observation {
+            observation
+                .pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .hit_visits += visits;
         }
     }
 

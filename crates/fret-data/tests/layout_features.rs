@@ -326,6 +326,85 @@ template Main {
 }
 
 #[test]
+fn inline_container_matches_cold_layout_after_resize_in_both_directions() {
+    use fret_core::{NodeKind, text::TextLayoutCache};
+
+    const SOURCE: &str = r#"
+@fret(1)
+template Main {
+    col { width: 100vw;
+        text @container(axis: inline) {
+            key: "label"; width: 100%; min-width: 0px; flex-shrink: 0;
+            height: $(self.width);
+            value: f"{$(self.height)} px: This caption reflows as the container changes width without changing its measurement axis."
+        }
+    }
+}
+"#;
+    let fixture = || {
+        let mut text = TextLayoutCache::new();
+        assert_eq!(
+            text.register_font_bytes(include_bytes!(
+                "../../../registries/fret-ui-app/fonts/InterVariable.ttf"
+            )),
+            1
+        );
+        (mount(SOURCE), text)
+    };
+    type Fixture = (
+        (UiTree, DataStore, fret_data::patch::MountedBlueprint),
+        TextLayoutCache,
+    );
+    let step = |((tree, store, mounted), text): &mut Fixture, width| {
+        let root = mounted.root();
+        let label = tree.find_by_key(root, "label").unwrap();
+        let viewport = ViewportMetrics::new([width, 360.0]);
+        tree.layout(LayoutPass::new(viewport).with_text(text, 1.0));
+        mounted.flush(tree, store).unwrap();
+        tree.layout(LayoutPass::new(viewport).with_text(text, 1.0));
+        mounted.flush(tree, store).unwrap();
+        let bounds = tree.bounds(label).unwrap();
+        assert_eq!([bounds.width, bounds.height], [width, width]);
+        let Some(NodeKind::Text(value)) = tree.kind(label) else {
+            panic!("expected caption")
+        };
+        assert!(value.starts_with(&format!("{width} px:")), "{value:?}");
+        let sample = (
+            bounds,
+            value.clone(),
+            text.semantic_lines(tree, label).collect::<Vec<_>>(),
+        );
+        tree.layout(LayoutPass::new(viewport).with_text(text, 1.0));
+        assert_eq!(mounted.flush(tree, store).unwrap().bindings_patched, 0);
+        assert_eq!(tree.bounds(label), Some(bounds));
+        assert_eq!(
+            text.semantic_lines(tree, label).collect::<Vec<_>>(),
+            sample.2
+        );
+        sample
+    };
+    let cold_narrow = step(&mut fixture(), 128.0);
+    let cold_wide = step(&mut fixture(), 256.0);
+    assert!(cold_narrow.2.len() > cold_wide.2.len() && cold_wide.2.len() > 1);
+    for (first, second) in [(128.0, 256.0), (256.0, 128.0)] {
+        let mut live = fixture();
+        for width in [first, second, first] {
+            let expected = if width == 128.0 {
+                &cold_narrow
+            } else {
+                &cold_wide
+            };
+            assert_eq!(&step(&mut live, width), expected);
+        }
+    }
+    println!(
+        "@container cold and bidirectional resize: {} lines at 128 px, {} lines at 256 px",
+        cold_narrow.2.len(),
+        cold_wide.2.len()
+    );
+}
+
+#[test]
 fn layout_bound_class_uses_settled_metrics_without_rearming_its_cycle() {
     let (mut tree, mut store, mut mounted) = mount(
         r#"

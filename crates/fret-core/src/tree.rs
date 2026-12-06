@@ -538,9 +538,10 @@ impl UiTree {
         }
         let edit = self.text_edit(id);
         let align = |semantics| self.text_alignment(id, edit, semantics);
+        let presentation = self.text_presentation(id);
         let changed = align(old) != align(new)
-            || crate::text::TextPresentation::placeholder(edit, old)
-                != crate::text::TextPresentation::placeholder(edit, new);
+            || presentation.layout_placeholder(edit, old)
+                != presentation.layout_placeholder(edit, new);
         if changed {
             TEXT_LAYOUT
         } else {
@@ -555,6 +556,10 @@ impl UiTree {
         if self.links.contains_key(id) {
             self.anim_frame_requests.insert(id);
         }
+    }
+
+    pub(crate) fn retire_anim_frame_request(&mut self, id: NodeId) {
+        self.anim_frame_requests.remove(&id);
     }
 
     /// Reports pending external frame work separately from retained animations.

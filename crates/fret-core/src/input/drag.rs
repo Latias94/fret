@@ -1482,6 +1482,9 @@ impl UiTree {
         point: [f32; 2],
         options: DispatchOptions<'_>,
     ) -> InputResponse {
+        if matches!(phase, PointerPhase::Up(button) if button != key.button) {
+            return InputResponse::default();
+        }
         let Some(id) = self.input.arena.active_id(key) else {
             return InputResponse::default();
         };

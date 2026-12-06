@@ -2063,7 +2063,7 @@ fn solve_layout_root(
                     known,
                     available: space,
                     presentation,
-                    placeholder: TextPresentation::placeholder(edit, semantic),
+                    placeholder: presentation.layout_placeholder(edit, semantic),
                 })
             });
             first_line = line;

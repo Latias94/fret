@@ -2,10 +2,13 @@ use std::sync::Arc;
 
 use fret_core::{
     ChangeReason, EditPhase, FocusMode, FocusOnPointer, NodeId, NodeKind, PointerId, PseudoState,
-    TransactionId, UiTree,
-    input::{ControlKeys, Modifiers, PointerButton, PointerCapture},
+    UiTree,
+    input::{ArenaCandidateId, ControlKeys, GestureId, Modifiers, PointerButton, PointerCapture},
     layout::Length,
-    semantics::{SemanticsActions, SemanticsNumeric, SemanticsProperties, SemanticsRole as Role},
+    semantics::{
+        SemanticActionRequest, SemanticsActions, SemanticsNumeric, SemanticsProperties,
+        SemanticsRole as Role,
+    },
 };
 use fret_data::{
     SandboxTags, UiValue, ValueKind,
@@ -108,26 +111,13 @@ pub(crate) struct DragNumber {
 pub(crate) struct Pressed {
     pub pointer: PointerId,
     pub target: NodeId,
-    pub point: [f32; 2],
-    pub capture: Option<TransactionId>,
-    pub click_armed: bool,
-}
-
-impl Pressed {
-    pub fn displacement(self, point: [f32; 2]) -> [f64; 2] {
-        std::array::from_fn(|axis| f64::from(point[axis]) - f64::from(self.point[axis]))
-    }
-
-    pub fn within_slop(self, tree: &UiTree, point: [f32; 2]) -> bool {
-        let [dx, dy] = self.displacement(point);
-        dx.hypot(dy) <= f64::from(tree.gesture_slop(self.pointer))
-    }
+    pub gesture: GestureId,
+    pub candidate: ArenaCandidateId,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Scrub {
-    pub pointer: PointerId,
-    pub target: NodeId,
+    pub press: Pressed,
     baseline: f64,
     anchor: f64,
     travel: f64,
@@ -146,10 +136,7 @@ pub(crate) enum Event<'a> {
         phase: EditPhase,
         reason: ChangeReason,
     },
-    Press {
-        pointer: PointerId,
-        target: NodeId,
-    },
+    Press(Pressed),
     Move {
         scrub: Scrub,
         delta: f64,
@@ -187,21 +174,20 @@ pub(crate) fn step(
             phase,
             reason,
         } => (state.parse(text, view.accepted), phase, reason),
-        Event::Press { pointer, target } => {
+        Event::Press(press) => {
             if let Some(baseline) = state.scrub_baseline(view.accepted) {
                 output.changes = Some(Scrub {
-                    pointer,
-                    target,
+                    press,
                     baseline,
                     anchor: baseline,
                     travel: 0.0,
                     snapped: false,
                 });
                 output.effects.push(EffectOp::Capture(PointerCapture {
-                    id: pointer,
+                    id: press.pointer,
                     button: PointerButton::Primary,
-                    target,
-                    pointer_lock: pointer == PointerId::Mouse,
+                    target: press.target,
+                    pointer_lock: press.pointer == PointerId::Mouse,
                     cancel_on_escape: true,
                 }));
                 let value = view.accepted.clone();
@@ -513,6 +499,26 @@ impl DragNumber {
             max: self.max,
             step: self.step,
         }
+    }
+
+    pub fn semantic_value(
+        &self,
+        accepted: &UiValue,
+        request: SemanticActionRequest,
+    ) -> Option<UiValue> {
+        let numeric = self.numeric(accepted);
+        let value = match (request.action, request.numeric) {
+            (SemanticsActions::SET_VALUE, Some(value)) => {
+                let value = numeric.set_value_input(value)?;
+                self.in_domain(value).then_some(value)?
+            }
+            (SemanticsActions::INCREMENT | SemanticsActions::DECREMENT, Some(value)) => {
+                numeric.action_value(SemanticsActions::SET_VALUE, Some(value))?
+            }
+            (action, None) => numeric.action_value(action, None)?,
+            _ => return None,
+        };
+        Some(self.value(value))
     }
 
     pub fn project(&self, projector: &ControlProjector, tree: &mut UiTree, control: &ControlState) {

@@ -1179,7 +1179,15 @@ impl Accessibility {
                 return applied.then_some(ActionResult::TextEdited(id));
             }
             (Action::SetValue, Some(ActionData::NumericValue(value))) => {
-                let value = semantic.numeric?.action_value(capability, Some(value))?;
+                let numeric = semantic.numeric?;
+                // Controller-owned spin buttons validate the same domain for numeric and text edits.
+                let value = if semantic.role == SemanticsRole::SpinButton
+                    && tree.has_control_semantic_action(id, capability)
+                {
+                    numeric.set_value_input(value)?
+                } else {
+                    numeric.action_value(capability, Some(value))?
+                };
                 return widget(capability, Some(value));
             }
             (Action::Increment | Action::Decrement, None) => {

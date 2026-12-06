@@ -256,7 +256,29 @@ pub fn extract_draw_list_unobserved(
     scale_factor: f32,
     out: &mut DrawList,
 ) {
-    extract(
+    extract::<false>(
+        tree,
+        root,
+        text_cache,
+        paint_cache,
+        scale_factor,
+        out,
+        ExtractionHooks::default(),
+    );
+}
+
+/// Extracts a public capture of the laid-out surface. Omits secret text, including
+/// masking glyphs, placeholders, selections, and carets, while retaining editor chrome.
+/// Use a separate paint cache and draw list from the live surface.
+pub fn extract_public_draw_list(
+    tree: &UiTree,
+    root: NodeId,
+    text_cache: &mut TextLayoutCache,
+    paint_cache: &mut PaintCache,
+    scale_factor: f32,
+    out: &mut DrawList,
+) {
+    extract::<true>(
         tree,
         root,
         text_cache,
@@ -278,7 +300,7 @@ pub fn extract_draw_list_with_overlay(
     out: &mut DrawList,
     overlay: &mut dyn PaintOverlay,
 ) {
-    extract(
+    extract::<false>(
         tree,
         root,
         text_cache,
@@ -293,7 +315,7 @@ pub fn extract_draw_list_with_overlay(
     tree.observe_frame(out);
 }
 
-fn extract(
+fn extract<const PUBLIC: bool>(
     tree: &UiTree,
     root: NodeId,
     text_cache: &mut TextLayoutCache,
@@ -430,6 +452,15 @@ fn extract(
             index = end;
             continue;
         }
+        if PUBLIC
+            && tree.has_presentation_flag(
+                id,
+                SemanticsFlags::DEBUG_OVERLAY | SemanticsFlags::AGENT_HIDDEN,
+            )
+        {
+            index = end;
+            continue;
+        }
         if preview_root.is_none()
             && let Some(index) = scrims.iter().position(|scrim| scrim.layer.root == id)
             && paint_modal_scrim(tree, &scrims[index..], out)
@@ -488,6 +519,7 @@ fn extract(
         let path = has_clip_paths.then(|| styles.box_clip_path(id)).flatten();
         let layout_origin = Some([bounds.x, bounds.y]);
         let color_matrix = has_color_matrices.then(|| tree.color_matrix(id)).flatten();
+        let text_allowed = !PUBLIC || !tree.text_presentation(id).is_masked();
         let text_start = hooks.text_start(out);
         if plain_geometry
             && ctx.world == TransformSpace::IDENTITY
@@ -531,7 +563,7 @@ fn extract(
                             opacity,
                         });
                     }
-                    if let Some(content) = kind.text_content() {
+                    if text_allowed && let Some(content) = kind.text_content() {
                         text_cache.paint(
                             tree,
                             root,
@@ -547,7 +579,7 @@ fn extract(
                         tree,
                         root,
                         id,
-                        (&style, bounds, opacity, true),
+                        (&style, bounds, opacity, true, text_allowed),
                         (&mut *text_cache, scale_factor, root_font_size),
                         || plain_snap,
                         out,
@@ -668,7 +700,8 @@ fn extract(
                         .clip_snap(root, Affine2d::translation(offset))
                         .is_some_and(|snap| visible(snap.rect(bounds)))
             });
-        let hidden_text = !visible && drawable && tree.kinds[id].text_content().is_some();
+        let hidden_text =
+            text_allowed && !visible && drawable && tree.kinds[id].text_content().is_some();
         let visible_stroke = if !visible
             && drawable
             && let NodeKind::Icon(icon) = &tree.kinds[id]
@@ -703,7 +736,7 @@ fn extract(
                 tree,
                 root,
                 id,
-                (&style, bounds, opacity, visible),
+                (&style, bounds, opacity, visible, text_allowed),
                 text,
                 text_snap,
                 out,
@@ -1067,7 +1100,7 @@ fn paint_node(
     tree: &UiTree,
     root: NodeId,
     id: NodeId,
-    (style, bounds, opacity, visible): (&PaintStyle<'_>, Rect, f32, bool),
+    (style, bounds, opacity, visible, text_allowed): (&PaintStyle<'_>, Rect, f32, bool, bool),
     (text_cache, scale, root_font_size): (&mut TextLayoutCache, f32, f32),
     text_snap: impl FnOnce() -> Option<PixelSnap>,
     out: &mut DrawList,
@@ -1116,7 +1149,7 @@ fn paint_node(
         }
     };
     let kind = &tree.kinds[id];
-    if let Some(content) = kind.text_content() {
+    if text_allowed && let Some(content) = kind.text_content() {
         text_cache.paint(
             tree,
             root,

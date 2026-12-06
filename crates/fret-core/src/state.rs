@@ -13,7 +13,10 @@ use smol_str::SmolStr;
 
 use crate::{
     ChangeSource, DirtyFlags, NodeId, RoutingVerdict, ScrollDecision, ScrollSourceId, SeatId,
-    TreeId, UiTree, lifecycle::Transition, observe::InvalidationCause,
+    TreeId, UiTree,
+    input::{ArenaCandidateId, GestureId, PointerSequenceKey},
+    lifecycle::Transition,
+    observe::InvalidationCause,
     semantics::SemanticsFlags as F,
 };
 
@@ -193,6 +196,11 @@ pub enum FrameDiagnosticRecord {
         source: ScrollSourceId,
         axis: u8,
         decision: ScrollDecision,
+    },
+    GestureClaim {
+        key: PointerSequenceKey,
+        gesture: GestureId,
+        candidate: ArenaCandidateId,
     },
     OccupantRetired {
         node: NodeId,

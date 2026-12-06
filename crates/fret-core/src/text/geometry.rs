@@ -89,6 +89,19 @@ impl TextPresentation {
         edit.filter(|edit| edit.config.is_some() && edit.draft().is_empty() && !edit.composing())?;
         semantics?.placeholder.as_deref().filter(|s| !s.is_empty())
     }
+
+    pub(crate) fn layout_placeholder<'a>(
+        self,
+        edit: Option<&TextEditState>,
+        semantics: Option<&'a SemanticsNode>,
+    ) -> Option<&'a str> {
+        if self.is_masked() {
+            edit?.config?;
+            semantics?.placeholder.as_deref().filter(|s| !s.is_empty())
+        } else {
+            Self::placeholder(edit, semantics)
+        }
+    }
 }
 
 impl UiTree {

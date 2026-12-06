@@ -131,6 +131,8 @@ pub struct FretTester {
     framed_store_revision: u64,
     #[cfg(feature = "surface-audit")]
     surface_audit: Option<Box<invariants::SurfaceAudit>>,
+    #[cfg(any(feature = "stateful", all(test, feature = "surface-audit")))]
+    replay_audit: Option<invariants::ReplayAudit>,
 }
 
 #[derive(Debug)]
@@ -182,6 +184,8 @@ impl FretTester {
             framed_store_revision,
             #[cfg(feature = "surface-audit")]
             surface_audit: None,
+            #[cfg(any(feature = "stateful", all(test, feature = "surface-audit")))]
+            replay_audit: None,
         }
     }
 
@@ -458,6 +462,12 @@ impl FretTester {
         let tree = self.tree.id();
         self.store
             .resolve_authored_events(&mut self.tree, |_, _, _| false);
+        #[cfg(any(feature = "stateful", all(test, feature = "surface-audit")))]
+        if let Some(audit) = &mut self.replay_audit {
+            for action in self.tree.pending_actions() {
+                audit.observe_edit(&self.tree, &self.base, action);
+            }
+        }
         for action in self.tree.drain_actions() {
             self.output.actions.push(
                 self.store

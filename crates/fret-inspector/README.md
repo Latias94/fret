@@ -10,11 +10,11 @@ color components appear in schema order. Each channel has `label`, `value: Conse
 
 Bind `edit-request` to a declared `Action<InspectorEditRequest>` to enable edits. A skin can emit
 that action with `{ channel: channel.id, value: number }` from a descendant of `sections`. Forward
-the resulting action to `ModelInspectorParts::handle_action` with the document transaction sink.
-Pass `base.submitted_edit_mode(&action)` before acknowledging the Base write. Numeric scrubs
-apply their delta to every selected target, and typed input sets the same value on each target.
-Pass `None` for requests issued directly by the skin without a Base edit. A read-only skin can
-omit `edit-request`.
+the published action to `ModelInspectorParts::handle_action` with the document transaction sink.
+For Base edits, `BaseRuntime::proposal_for_action` supplies the `EditProposal` metadata that
+travels with the authored payload through publication. Numeric scrubs apply their delta to every
+selected target, and typed input sets the same value on each target. A read-only skin can omit
+`edit-request`.
 
 ## Inspector skins with local row state
 
