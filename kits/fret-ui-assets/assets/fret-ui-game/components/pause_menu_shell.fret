@@ -1,0 +1,70 @@
+@fret(1)
+
+import "../tokens.fret"
+import "_primitives.fret"
+
+style (.game-pause) {
+    position: "absolute"
+    inset-top: 0px
+    inset-left: 0px
+    width: 100vw
+    height: 100vh
+    padding: $(hud.space-lg) * $(view.scale)
+    align-items: "center"
+    justify-content: "center"
+    bg: $(env.reduced-transparency) == true ? $(hud.curtain) : $(hud.scrim)
+    pointer-filter: "stop"
+}
+style (.game-pause-panel) {
+    width: $(hud.menu-width) * $(view.scale)
+}
+style (.game-pause-status) {
+    bg: $(hud.band)
+    padding: $(hud.space-sm) * $(view.scale)
+    border-start-width: $(hud.outline-width)
+    border-color: $(faction.friendly)
+}
+style (.game-pause-hints) {
+    gap: $(hud.space-sm) * $(view.scale)
+    padding-top: $(hud.space-sm) * $(view.scale)
+    border-top-width: $(hud.outline-width)
+    border-color: $(hud.outline)
+}
+
+// The host supplies the action controls and owns pause state and focus routing.
+export template PauseMenuShell {
+    param title: String = "Paused"
+    param status: String = ""
+    param controller_hint: String = ""
+    param keyboard_hint: String = ""
+    forward root: Props<Layout, Paint, A11y>
+    col &pause ...root export @part(root) {
+        key: "game-pause"
+        class: "game-pause"
+        role: "group"
+        aria-label: title
+        col &pause_panel export @part(panel) {
+            key: "game-pause-panel"
+            class: "game-panel game-pause-panel"
+            HudLabel(label: title, heading: true) { root { role: "heading" } }
+            if (status != "") {
+                col &pause_status export @part(status) {
+                    class: "game-pause-status"
+                    HudLabel(label: status) { root { role: "status"; aria-live: "polite" } }
+                }
+            }
+            slot actions
+            if (controller_hint != "" || keyboard_hint != "") {
+                col &pause_hints export @part(hints) {
+                    class: "game-pause-hints"
+                    if (controller_hint != "") {
+                        HudLabel(label: controller_hint) { root { color: $(hud.muted) } }
+                    }
+                    if (keyboard_hint != "") {
+                        HudLabel(label: keyboard_hint) { root { color: $(hud.muted) } }
+                    }
+                }
+            }
+        }
+    }
+}

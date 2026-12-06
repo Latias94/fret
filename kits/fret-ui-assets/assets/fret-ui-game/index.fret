@@ -1,0 +1,24 @@
+@fret(1)
+
+export import "tokens.fret"
+export import "components/scoreboard.fret"
+export import "components/pause_menu_shell.fret"
+export import "components/death_recap.fret"
+export import "components/objective_banner.fret"
+export import "components/transition_curtain.fret"
+
+// Apply a viewing-distance layer by name, e.g. @theme(apply: "game::tv")
+// after importing this index as game. Game defaults to desktop sizing.
+export theme desktop {
+    import "themes/desktop.fret"
+}
+export theme handheld {
+    import "themes/handheld.fret"
+}
+export theme tv {
+    import "themes/tv.fret"
+}
+// Hosts can also import the token sheet in their shared @theme(contrast: true) layer.
+export theme high_contrast {
+    import "themes/high-contrast.fret"
+}

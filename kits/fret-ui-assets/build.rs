@@ -26,6 +26,11 @@ const PACKAGES: &[Package] = &[
         required_kits: &["fret-base", "fret-grid", "fret-table"],
     },
     Package {
+        id: "@fret-ui/game",
+        directory: "fret-ui-game",
+        required_kits: &[],
+    },
+    Package {
         id: "@fret-ui/hud",
         directory: "fret-ui-hud",
         required_kits: &["fret-base"],

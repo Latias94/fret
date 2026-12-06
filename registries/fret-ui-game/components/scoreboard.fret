@@ -1,0 +1,156 @@
+@fret(1)
+
+import "../tokens.fret"
+import "_primitives.fret"
+
+export enum Faction { friendly, enemy, neutral, squad }
+
+export struct ScoreboardPlayer {
+    id: RowKey
+    rank: Int
+    callsign: String
+    kills: Int
+    deaths: Int
+    assists: Int
+    ping_ms: Int
+}
+
+export struct ScoreboardTeam {
+    id: RowKey
+    label: String
+    faction: Faction
+    affiliation: String
+    players: List<ScoreboardPlayer>
+}
+
+style (.game-scoreboard) {
+    width: $(hud.scoreboard-width) * $(view.scale)
+    pointer-filter: "ignore-tree"
+}
+style (.game-score-row) {
+    gap: $(hud.space-xs) * $(view.scale)
+    padding-y: $(hud.space-xs) * $(view.scale)
+    padding-x: $(hud.space-sm) * $(view.scale)
+    align-items: "center"
+}
+style (.game-score-columns) {
+    border-bottom-width: $(hud.outline-width)
+    border-color: $(hud.outline)
+}
+style (.game-score-team) {
+    bg: $(hud.band)
+    padding-y: $(hud.space-xs) * $(view.scale)
+    padding-x: $(hud.space-sm) * $(view.scale)
+    color: $(hud.ink)
+}
+style (.game-score-local) {
+    bg: $(hud.local-row)
+    // Inset the marker to keep the cells aligned with the other rows.
+    inset-shadow-spread: $(hud.outline-width)
+    inset-shadow-color: $(faction.friendly)
+}
+
+template ScoreboardCells {
+    param rank: String
+    param callsign: String
+    param kda: String
+    param ping: String
+    param header: Bool = false
+    let role = header ? "columnheader" : "cell"
+    let ink = header ? $(hud.muted) : $(hud.ink)
+    HudLabel(label: rank, budget: 4) {
+        root {
+            role: role
+            width: $(hud.rank-width) * $(view.scale)
+            max-width: 13%
+            color: ink
+            text-align: "end"
+            font-variant-numeric: "tabular"
+        }
+    }
+    HudLabel(label: callsign) {
+        root {
+            role: role
+            flex-basis: 0px
+            flex-grow: 1
+            color: ink
+        }
+    }
+    HudLabel(label: kda, budget: 8) {
+        root {
+            role: role
+            width: $(hud.kda-width) * $(view.scale)
+            max-width: 24%
+            color: ink
+            text-align: "end"
+            font-variant-numeric: "tabular"
+        }
+    }
+    HudLabel(label: ping, budget: 6) {
+        root {
+            role: role
+            width: $(hud.ping-width) * $(view.scale)
+            max-width: 17%
+            color: ink
+            text-align: "end"
+            font-variant-numeric: "tabular"
+        }
+    }
+}
+
+export template Scoreboard {
+    param title: String = "Scoreboard"
+    param teams: List<ScoreboardTeam> = []
+    param local_player: RowKey? = null
+    param local_label: String = "You"
+    param rank_label: String = "Rank"
+    param callsign_label: String = "Callsign"
+    param kda_label: String = "K / D / A"
+    param ping_label: String = "Ping (ms)"
+    forward root: Props<Layout, Paint, A11y>
+    col &scoreboard ...root export @part(root) {
+        key: "game-scoreboard"
+        class: "game-panel game-scoreboard"
+        role: "table"
+        aria-label: title
+        HudLabel(label: title, heading: true) { root { role: "heading" } }
+        row {
+            class: "game-score-row game-score-columns"
+            role: "row"
+            ScoreboardCells(rank: rank_label, callsign: callsign_label, kda: kda_label, ping: ping_label, header: true)
+        }
+        for team in (teams) key (team.id) {
+            let ink = match (team.faction) {
+                friendly => $(faction.friendly),
+                enemy => $(faction.enemy),
+                neutral => $(faction.neutral),
+                squad => $(faction.squad),
+            }
+            col &team {
+                key: team.id
+                row {
+                    class: "game-score-team"
+                    role: "row"
+                    HudLabel(label: f"{team.affiliation} · {team.label}") {
+                        root { role: "cell"; color: ink; font-weight: 700; width: 100% }
+                    }
+                }
+                for player in (team.players) key (player.id) {
+                    let local = player.id == local_player
+                    row &player @class(game-score-local, local) {
+                        key: player.id
+                        class: "game-score-row"
+                        role: "row"
+                        aria-current: local ? "true" : "false"
+                        ScoreboardCells(
+                            rank: f"{player.rank}",
+                            callsign: local ? f"{local_label} · {player.callsign}" : player.callsign,
+                            kda: f"{player.kills} / {player.deaths} / {player.assists}",
+                            ping: f"{player.ping_ms}",
+                        )
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,4 +1,4 @@
-//! Embedded `.fret` packages for App, Studio, catalog stories, and shared assets.
+//! Embedded `.fret` packages for App, Game, Studio, catalog stories, and shared assets.
 
 use std::sync::OnceLock;
 
