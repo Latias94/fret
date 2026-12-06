@@ -1,3 +1,5 @@
+#![cfg(feature = "manifest-json")]
+
 use std::{collections::BTreeSet, fs, path::Path, time::Duration};
 
 use fret_core::{

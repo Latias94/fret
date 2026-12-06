@@ -16,11 +16,7 @@ use std::{
 
 use fret_a11y::{Accessibility, GraftTarget, accesskit::TreeId};
 use fret_base::BaseRuntime;
-use fret_core::{
-    UiTree,
-    layout::ViewportMetrics,
-    paint::PaintCache,
-};
+use fret_core::{UiTree, layout::ViewportMetrics, paint::PaintCache};
 use fret_data::{
     BlueprintError, DataStore, MountId, UiBlueprint,
     asset::{AssetProvider, AssetUri, LoadOutcome, load_blueprint},
