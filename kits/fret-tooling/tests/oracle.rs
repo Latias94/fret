@@ -1,5 +1,5 @@
 use fret_core::{
-    FocusMode, InputEvent, KeyCode, KeyStroke, NodeId, NodeKind, NodeStyle, UiTree,
+    FocusMode, InputEvent, KeyCode, KeyStroke, NodeId, NodeKind, NodeStyle, UiTree, UiValue,
     behaviors::{Animation, AnimationIterations},
     diagnostics::WakeSourceKind,
     layout::{LayoutPass, Length, RootSizing, ViewportMetrics},
@@ -9,8 +9,8 @@ use fret_core::{
 use fret_render::{Color, DrawCmd, DrawList, QuadDecoration, Rect};
 use fret_tooling::oracle::{
     CoverageLimit, FocusBaseline, LayoutInput, LayoutIssueKind, LayoutPolicy, Measurements,
-    OracleReport, OracleVerdict, WakeObservation, inspect_focus, inspect_idle, inspect_layout,
-    inspect_resting_border, inspect_wake_pair,
+    OracleFinding, OracleReport, OracleVerdict, TextScaleSample, WakeObservation, inspect_focus,
+    inspect_idle, inspect_layout, inspect_resting_border, inspect_text_scale, inspect_wake_pair,
 };
 
 #[test]
@@ -144,6 +144,62 @@ fn clipping_a_retained_exit_is_not_a_settled_layout_failure() {
     assert_eq!(finding.coverage_limit, Some(CoverageLimit::UnsettledMotion));
 }
 
+#[test]
+fn double_text_scale_checks_each_equal_sized_label() {
+    let sample = |root_font_size, second_font_size| {
+        let mut tree = UiTree::new();
+        let root = tree.spawn(NodeKind::Box, sized(200.0, 80.0));
+        for font_size in [Some(Length::Rem(0.75)), second_font_size] {
+            let label = tree
+                .spawn_child(
+                    root,
+                    NodeKind::Text("A".into()),
+                    sized(80.0, 40.0).with(|style| style.text_color = Color::WHITE),
+                )
+                .unwrap();
+            let mut label = tree.node_mut(label).unwrap();
+            if let Some(size) = font_size {
+                assert!(label.apply_property("font-size", &UiValue::Length(size)));
+            } else {
+                assert!(label.apply_property("opacity", &UiValue::F64(0.0)));
+            }
+        }
+        let mut viewport = ViewportMetrics::new([200.0, 80.0]);
+        viewport.root_font_size = root_font_size;
+        let mut text = TextLayoutCache::new();
+        assert!(
+            text.register_font_bytes(include_bytes!(
+                "../../fret-test/tests/fixtures/FiraMono-subset.ttf"
+            )) > 0
+        );
+        tree.layout(
+            LayoutPass::new(viewport)
+                .with_text(&mut text, 1.0)
+                .for_root(root, RootSizing::Surface),
+        );
+        let mut draw = DrawList::new();
+        extract_draw_list(
+            &tree,
+            root,
+            &mut text,
+            &mut PaintCache::new(),
+            1.0,
+            &mut draw,
+        );
+        TextScaleSample::capture(&tree, root, &mut text, &draw, root_font_size, 1.0)
+    };
+    let baseline = sample(16.0, Some(Length::Rem(0.75)));
+    for (second_size, expected) in [
+        (Some(Length::Rem(0.75)), OracleVerdict::Pass),
+        (Some(Length::Px(12.0)), OracleVerdict::Fail),
+        (Some(Length::Rem(0.375)), OracleVerdict::Fail),
+        (None, OracleVerdict::Fail),
+    ] {
+        let finding = inspect_text_scale(&baseline, &sample(32.0, second_size), 0);
+        assert_eq!(finding.verdict, expected, "{second_size:?}: {finding:?}");
+    }
+}
+
 fn focus_fixture() -> (UiTree, NodeId, NodeId, NodeId) {
     let mut tree = UiTree::new();
     let root = tree.spawn(NodeKind::Box, sized(100.0, 100.0));
@@ -240,6 +296,23 @@ fn focus_within_ring_crosses_ancestor_clip_but_stops_at_surface() {
 
 #[test]
 fn a_focus_ring_can_change_only_its_negative_offset() {
+    let (finding, bounds) = focus_ring_offset_change(0.0, -2.0, 1.0);
+    assert_eq!(finding.verdict, OracleVerdict::Pass);
+    let Measurements::Focus { visible_bounds, .. } = finding.measurements else {
+        panic!("expected inset ring geometry");
+    };
+    assert_eq!(visible_bounds, bounds);
+}
+
+#[test]
+fn focus_ring_offsets_that_snap_to_the_same_pixels_do_not_change_paint() {
+    let (finding, _) = focus_ring_offset_change(-1.1, -1.2, 1.0);
+    assert_eq!(finding.verdict, OracleVerdict::Fail, "{finding:?}");
+    let (finding, _) = focus_ring_offset_change(-1.1, -1.2, 4.0);
+    assert_eq!(finding.verdict, OracleVerdict::Pass, "{finding:?}");
+}
+
+fn focus_ring_offset_change(rest: f32, focused: f32, dpi: f32) -> (OracleFinding, Option<Rect>) {
     let (mut tree, root, _, editor) = focus_fixture();
     let set_offset = |tree: &mut UiTree, ring_offset| {
         tree.node_mut(editor)
@@ -254,8 +327,8 @@ fn a_focus_ring_can_change_only_its_negative_offset() {
             })
             .unwrap();
     };
-    set_offset(&mut tree, 0.0);
-    let baseline = FocusBaseline::capture(&tree, tree.node_ids());
+    set_offset(&mut tree, rest);
+    let baseline = FocusBaseline::capture_with_dpi(&tree, tree.node_ids(), dpi);
     let _ = tree.dispatch(
         root,
         InputEvent::KeyDown {
@@ -264,7 +337,7 @@ fn a_focus_ring_can_change_only_its_negative_offset() {
         },
         Default::default(),
     );
-    set_offset(&mut tree, -2.0);
+    set_offset(&mut tree, focused);
     let finding = inspect_focus(
         &tree,
         root,
@@ -274,11 +347,7 @@ fn a_focus_ring_can_change_only_its_negative_offset() {
         Color::BLACK,
     )
     .unwrap();
-    assert_eq!(finding.verdict, OracleVerdict::Pass);
-    let Measurements::Focus { visible_bounds, .. } = finding.measurements else {
-        panic!("expected inset ring geometry");
-    };
-    assert_eq!(visible_bounds, tree.visual_bounds(editor));
+    (finding, tree.visual_bounds(editor))
 }
 
 #[test]

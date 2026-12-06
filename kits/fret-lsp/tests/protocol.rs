@@ -1275,6 +1275,51 @@ async fn lint_omits_stale_related_spans_until_unopened_import_is_reindexed() {
 }
 
 #[tokio::test]
+async fn lint_omits_stale_foreign_primary_span_until_unopened_import_is_reindexed() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = dunce::canonicalize(directory.path()).unwrap();
+    let library_path = root.join("library.fret");
+    let library = uri(&library_path);
+    let entry = uri(&root.join("entry.fret"));
+    let original =
+        "@fret(1)\r\n/* 🦊 */ export template Library { box { scroll-axis: \"vertical\" } }\r\n";
+    let changed = original.replace('🦊', "abcd");
+    fs::write(&library_path, original).unwrap();
+    let source = "@fret(1)\r\nimport \"library.fret\"\r\ntemplate Main { Library() }\r\n";
+    let warning = |issues: Vec<Value>| {
+        issues
+            .into_iter()
+            .find(|item| item["code"] == "W104_INEFFECTIVE_SCROLL_PROP")
+            .expect("missing imported W104")
+    };
+    let location = |issue: &Value| issue["relatedInformation"][0]["location"].clone();
+    let mut lsp = Session::new(&root).await;
+    lsp.open(&entry, 1, source).await;
+    let current = warning(lsp.diagnostics(&entry, Some(1)).await);
+    let before = location(&current);
+    assert_eq!(before["uri"], library.as_str());
+    let start = original.find("\"vertical\"").unwrap();
+    assert_eq!(before["range"]["start"], position(original, start));
+
+    fs::write(&library_path, &changed).unwrap();
+    lsp.change(&entry, 2, json!([{"text": format!("{source}\r\n")}]))
+        .await;
+    let stale = warning(lsp.diagnostics(&entry, Some(2)).await);
+    assert_eq!(stale["range"], current["range"]);
+    assert!(location(&stale).is_null(), "{stale:?}");
+
+    lsp.notify(
+        "workspace/didChangeWatchedFiles",
+        json!({"changes": [{"uri": library, "type": 2}]}),
+    )
+    .await;
+    let after = location(&warning(lsp.diagnostics(&entry, Some(2)).await));
+    assert_eq!(after["uri"], library.as_str());
+    assert_eq!(after["range"]["start"], position(&changed, start));
+    assert_ne!(after["range"], before["range"]);
+}
+
+#[tokio::test]
 async fn diagnostics_include_the_shared_skin_contract_lints() {
     let directory = tempfile::tempdir().unwrap();
     let uri = uri(&directory.path().join("skin.fret"));

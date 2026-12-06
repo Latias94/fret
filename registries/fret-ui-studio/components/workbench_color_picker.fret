@@ -494,6 +494,7 @@ export template WorkbenchColorPicker {
                 if (picker_view.invalid_part != null && picker_view.invalid_part != "") {
                     text {
                         class: "studio-hdr-error"
+                        selectable: true
                         value: picker_view.invalid_part == "hex" ? "Enter an sRGB hex color." : "Enter a finite value in range."
                     }
                 }

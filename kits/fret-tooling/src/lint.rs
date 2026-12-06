@@ -688,26 +688,23 @@ impl<'a> SkinLint<'a> {
         {
             return;
         }
-        let primary_enter = literal_bool(node.prop("primary-enter-submit"), true);
-        let commits_on_enter = enter_commit(node);
+        // Core dispatches Submit directly when the editor handles Primary+Enter.
+        if literal_bool(node.prop("primary-enter-submit"), true) {
+            return;
+        }
         if let Some(handler) = node
             .children
             .iter()
             .find(|child| child.tag == "on" && text(child.arg(0)) == Some("submit"))
-            && !has_submit_shortcut(self.blueprint, handler, primary_enter)
+            && !has_submit_shortcut(self.blueprint, handler)
         {
-            let message = if primary_enter && commits_on_enter.is_some() {
-                "this multiline editor consumes Primary+Enter to commit its draft, so that chord is not a keymap submit route"
-            } else {
-                "plain Enter inserts a newline in this multiline editor and does not dispatch `submit`"
-            };
             self.warn(
                 handler.span,
                 "W115_MULTILINE_ENTER_COMMIT_UNREACHABLE",
-                message,
-                "bind a text-input-enabled shortcut the editor does not consume, or provide a separate submit button",
+                "plain Enter inserts a newline in this multiline editor and does not dispatch `submit`",
+                "enable primary-enter-submit, bind a text-input-enabled shortcut, or provide a separate submit button",
             );
-        } else if !primary_enter && let Some(entry) = commits_on_enter {
+        } else if let Some(entry) = enter_commit(node) {
             self.warn(
                 entry.span,
                 "W115_MULTILINE_ENTER_COMMIT_UNREACHABLE",
@@ -1360,11 +1357,7 @@ fn enter_commit(node: &BlueprintNode) -> Option<&BlueprintEntry> {
     }
 }
 
-fn has_submit_shortcut(
-    blueprint: &UiBlueprint,
-    handler: &BlueprintNode,
-    primary_enter: bool,
-) -> bool {
+fn has_submit_shortcut(blueprint: &UiBlueprint, handler: &BlueprintNode) -> bool {
     let [emit] = handler.children.as_slice() else {
         return false;
     };
@@ -1386,11 +1379,11 @@ fn has_submit_shortcut(
                 && binding.prop("context").is_none()
                 && text(binding.arg(0))
                     .and_then(|chord| chord.split_whitespace().next())
-                    .is_some_and(|stroke| !consumed_enter_shortcut(stroke, primary_enter))
+                    .is_some_and(|stroke| !consumed_enter_shortcut(stroke))
         })
 }
 
-fn consumed_enter_shortcut(stroke: &str, primary_enter: bool) -> bool {
+fn consumed_enter_shortcut(stroke: &str) -> bool {
     let stroke = stroke.to_ascii_lowercase();
     let mut parts = stroke.rsplit('+');
     if !matches!(parts.next(), Some("enter" | "return" | "numpadenter")) {
@@ -1408,7 +1401,7 @@ fn consumed_enter_shortcut(stroke: &str, primary_enter: bool) -> bool {
             _ => return false,
         }
     }
-    !has_primary || primary_enter
+    !has_primary
 }
 
 fn supplies_numeric_actions(tag: &str) -> bool {

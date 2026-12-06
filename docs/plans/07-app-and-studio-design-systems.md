@@ -49,6 +49,7 @@
 
 ### 1. Modern Precision Workbench Tokens
 - **Matte neutral graphite (`OKLab C <= 0.006` core surfaces) & opaque borders** (eliminating Dark `#ffffff12` "Border Soup" and Light 3-layer `#ffffff` collapse):
+  - The hex values below are historical design targets. The calibrated [Dark](../../registries/fret-ui-studio/themes/dark.fret), [Light](../../registries/fret-ui-studio/themes/light.fret), and [High Contrast](../../registries/fret-ui-studio/themes/high-contrast.fret) theme files define the current tokens.
   - Dark: `track #111214`, `input #17181A`, `frame #1A1B1D`, `panel #222326`, `section #2A2B2F`, `control #303236`, `hover #383B41`, `pressed #42464E`, `overlay #323438`; opaque borders `hairline #111214`, `subtle #32343A`, `control #7D828C` (`>= 3:1`), `strong #969BA6`, `focus #6AB0FF`.
   - Light: distinct 6-tier ladder `track #D0D2D5`, `frame #DCDEE2`, `section #E4E6EA`, `panel #EFF1F3`, `control #F6F7F9`, `input #F9FAFB` + `border.control #707580`, `overlay #FFFFFF` + shadow.
   - **Text contrast**: keep primary, secondary, and muted text in descending contrast order, with muted text at `>= 4.5:1`. Disabled text uses the distinct `text.disabled` token, calibrated to `2.3–3.2:1` in Dark and Light and `>= 5.0:1` in High Contrast. Do not brighten disabled scrub fields by mixing in `text.primary`.

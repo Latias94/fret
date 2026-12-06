@@ -5,10 +5,17 @@ use crate::{Diagnostic, Severity, check_blueprint, standard_tags};
 fn warnings(source: &str, code: &str) -> Vec<Diagnostic> {
     let source = format!("@fret(1)\n{source}");
     let blueprint = parse_blueprint(&source).expect("lint fixture parses");
-    let (_, diagnostics) = check_blueprint(
+    let (compiled, diagnostics) = check_blueprint(
         &blueprint,
         &mut MemoryAssetProvider::default(),
         &standard_tags(),
+    );
+    assert!(
+        compiled.is_some()
+            && diagnostics
+                .iter()
+                .all(|item| item.severity != Severity::Error),
+        "lint fixture failed to compile: {diagnostics:?}\n{source}"
     );
     diagnostics
         .into_iter()
@@ -49,7 +56,7 @@ fn projected_active_paint_can_lose_to_focus_visible() {
     let source = r#"
 style (.option[data-active="true"]) { bg: #111111 }
 style (.option:focus-visible) { bg: #222222 }
-template Main { select { box @part(content) { text("One") @part(option) { class: "option"; item-key: "one" } } } }
+template Main { select { button("Open") @part(trigger); box @part(content) { text("One") @part(option) { class: "option"; item-key: "one" } } } }
 "#;
     let diagnostics = warnings(source, "W112");
     assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
@@ -77,7 +84,7 @@ fn projected_active_ring_can_mask_the_keyboard_focus_ring() {
     let source = r#"
 style (.option:focus-visible) { ring-width: 2; ring-offset: 1 }
 style (.option[data-active="true"]) { ring-width: 1; ring-offset: -1 }
-template Main { select { box @part(content) { text("One") @part(option) { class: "option"; item-key: "one" } } } }
+template Main { select { button("Open") @part(trigger); box @part(content) { text("One") @part(option) { class: "option"; item-key: "one" } } } }
 "#;
     let diagnostics = warnings(source, "W112");
     assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
@@ -138,10 +145,9 @@ fn splitter_cursor_must_match_declared_resize_axis() {
 }
 
 #[test]
-fn enter_commit_can_consume_the_same_action_shortcut() {
+fn primary_enter_dispatches_submit_even_with_a_matching_shortcut() {
     let source = r#"
 action save() = "editor.save"
-keymap { @shortcut("Primary+Enter", save, allow-in-text-input: true) }
 template Main {
     state draft: String = ""
     text_area {
@@ -151,21 +157,18 @@ template Main {
     }
 }
 "#;
-    count(source, "W115", 1);
+    count(source, "W115", 0);
+    for chord in ["Primary+Enter", "Primary+Return", "Primary+S"] {
+        let shortcut =
+            format!(r#"keymap {{ @shortcut("{chord}", save, allow-in-text-input: true) }}"#);
+        count(&format!("{source}\n{shortcut}"), "W115", 0);
+    }
     count(
-        &source.replace("Primary+Enter", "Primary+Return"),
+        &source.replace("primary-enter-submit: true", "primary-enter-submit: false"),
         "W115",
         1,
     );
-    count(&source.replace("Primary+Enter", "Primary+S"), "W115", 0);
     count(&source.replace("primary-enter-submit: true", ""), "W115", 1);
-    count(
-        &source
-            .replace("primary-enter-submit: true", "")
-            .replace("using enter", "using blur"),
-        "W115",
-        0,
-    );
 }
 
 #[test]
@@ -183,16 +186,31 @@ template Main {
     }
 }
 "#;
-    let diagnostics = warnings(source, "W116");
-    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
-    assert_eq!(diagnostics[0].related_spans.len(), 2);
+    // The linter can still explain the narrowing while the compiler rejects
+    // an Int used directly in this text node's item-key property.
+    for (selection_kind, expected) in [("String?", 1), ("RowKey?", 0)] {
+        let source = source.replace("selected: String?", &format!("selected: {selection_kind}"));
+        let blueprint = parse_blueprint(&format!("@fret(1)\n{source}")).unwrap();
+        let (_, diagnostics) = check_blueprint(
+            &blueprint,
+            &mut MemoryAssetProvider::default(),
+            &standard_tags(),
+        );
+        assert!(diagnostics.iter().any(|item| {
+            item.severity == Severity::Error
+                && item.message.contains("`item-key` expects Text, got `int`")
+        }));
+        let warnings: Vec<_> = diagnostics
+            .iter()
+            .filter(|item| item.severity == Severity::Warning && item.code.starts_with("W116"))
+            .collect();
+        assert_eq!(warnings.len(), expected, "{diagnostics:?}");
+        for warning in warnings {
+            assert_eq!(warning.related_spans.len(), 2);
+        }
+    }
     count(
         &source.replace("item-key: index", "item-key: item.id"),
-        "W116",
-        0,
-    );
-    count(
-        &source.replace("selected: String?", "selected: RowKey?"),
         "W116",
         0,
     );
@@ -253,7 +271,7 @@ fn numeric_value_and_adjustable_actions_are_separate_checks() {
     assert!(read_only[0].message.contains("adjustable actions"));
     assert!(!read_only[0].message.contains("range"));
     count(
-        r#"template Main { slider { role: "slider"; box @part(thumb) { role: "slider" } } }"#,
+        r#"template Main { slider { role: "slider"; box @part(track) { box @part(thumb) { role: "slider" } } } }"#,
         "W119",
         0,
     );

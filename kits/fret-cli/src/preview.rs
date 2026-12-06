@@ -789,8 +789,11 @@ fn render_entry(
         }
     }
     if options.focus.is_some() || options.probe_first_focus {
-        let baseline =
-            oracle::FocusBaseline::capture(probe.runtime.tree, probe.runtime.tree.node_ids());
+        let baseline = oracle::FocusBaseline::capture_with_dpi(
+            probe.runtime.tree,
+            probe.runtime.tree.node_ids(),
+            options.scale,
+        );
         let focused = match probe.focus(options.focus.as_deref()) {
             Ok(focused) => focused,
             Err(error) => {

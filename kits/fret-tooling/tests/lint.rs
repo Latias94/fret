@@ -427,7 +427,7 @@ template Main {{ text_input {{ {options} on submit => emit save() }} }}"#
     };
     check("multiline: true;", "", 1);
     check("multiline: false;", "", 0);
-    check("multiline: true; primary-enter-submit: true;", "", 1);
+    check("multiline: true; primary-enter-submit: true;", "", 0);
     check(
         "multiline: true;",
         r#"keymap { @shortcut("Primary+Enter", save, allow-in-text-input: true) }"#,

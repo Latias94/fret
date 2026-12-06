@@ -76,7 +76,7 @@ style (.app-combobox-search) {
     cursor: "text"
 }
 style (.app-combobox-search:focus-visible) {
-    border-bottom-width: $(env.high-contrast) == true ? 2 : 1
+    border-bottom-width: ($(env.high-contrast) == true || $(border.strong) == $(text.primary)) ? 2 : 1
     border-color: $(border.focus)
 }
 style (.app-combobox-option) {
@@ -97,12 +97,12 @@ style (.app-combobox-option) {
 style (.app-combobox-option:hover:not(:disabled)) {
     bg: $(surface.hover)
     inset-shadow-color: $(border.strong)
-    inset-shadow-spread: $(env.high-contrast) == true ? 1px : 0px
+    inset-shadow-spread: ($(env.high-contrast) == true || $(border.strong) == $(text.primary)) ? 1px : 0px
 }
 style (.app-combobox-option[data-active="true"]:not(:disabled)) {
     bg: $(accent.subtle)
     inset-shadow-color: $(border.focus)
-    inset-shadow-spread: $(env.high-contrast) == true ? 2px : 1px
+    inset-shadow-spread: ($(env.high-contrast) == true || $(border.strong) == $(text.primary)) ? 2px : 1px
 }
 style (.app-combobox-option:active:not(:disabled)) {
     bg: $(surface.pressed)
@@ -110,7 +110,7 @@ style (.app-combobox-option:active:not(:disabled)) {
 }
 style (.app-combobox-option:active:not(:disabled, [data-active="true"])) {
     inset-shadow-color: $(border.strong)
-    inset-shadow-spread: $(env.high-contrast) == true ? 2px : 0px
+    inset-shadow-spread: ($(env.high-contrast) == true || $(border.strong) == $(text.primary)) ? 2px : 0px
 }
 style (.app-combobox-option:disabled) {
     bg: alpha($(surface.raised), 0)

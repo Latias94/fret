@@ -37,13 +37,15 @@ export template GalleryCommandPalette {
                     variant: outline,
                     size: sm,
                 ) {
-                    root { min-width: 11rem; flex-shrink: 0 }
+                    root { min-width: 0px; flex-shrink: 0 }
                     on activate => emit showcase_palette_open()
                     slot prefix {
                         icons::Icon(path: $(icons::icon.search), size: 14, color: $(text.secondary))
                     }
                     slot suffix {
-                        Kbd(label: palette_shortcut ?? "Ctrl+Shift+P")
+                        if (($(env.vw) ?? 720) >= 448) {
+                            Kbd(label: palette_shortcut ?? "Ctrl+Shift+P")
+                        }
                     }
                 }
             } else {
