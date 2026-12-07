@@ -9,6 +9,7 @@ pub mod lod;
 pub mod minimap;
 pub mod model;
 pub mod mount;
+mod placement;
 pub mod render;
 pub mod transaction;
 
@@ -25,6 +26,7 @@ pub use model::{
     PortSide, PortSlot, PortSpec,
 };
 pub use mount::{GRAPH_CANVAS_TAG, GraphMount, GraphProjection};
+pub use placement::{AlignmentGuide, ResizeGrip, ResizeHandle, ResizeTarget, SnapConfig};
 pub use render::{
     GraphLabel, GraphLabelKind, GraphPaint, GraphRenderOutput, STROKE_SHADER_WGSL,
     build_graph_scene,

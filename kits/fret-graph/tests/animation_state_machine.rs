@@ -290,7 +290,11 @@ fn reconnect_escape_capture_loss_and_invalid_drop_preserve_the_edge() {
     let edge = EdgeId(4);
     let at = port(&graph, RUN);
     for terminal in [
-        GraphInput::Escape,
+        GraphInput::Key {
+            key: fret_core::KeyCode::Escape,
+            modifiers: Modifiers::default(),
+            pressed: true,
+        },
         GraphInput::PointerCancel { pointer: MOUSE },
         release(port(&graph, ENTRY)),
     ] {
@@ -698,7 +702,16 @@ fn group_drag_cancels_after_auto_pan_and_live_rejection() {
         graph.snapshot().node(IDLE).unwrap().position,
         [857.75, 168.0]
     );
-    send(&mut graph, GraphInput::Escape, &StateMachine, &mut host);
+    send(
+        &mut graph,
+        GraphInput::Key {
+            key: fret_core::KeyCode::Escape,
+            modifiers: Modifiers::default(),
+            pressed: true,
+        },
+        &StateMachine,
+        &mut host,
+    );
     assert_eq!(graph.snapshot(), &before);
     assert_eq!(graph.geometry().wire(EdgeId(2)), Some(&before_wire));
     assert_eq!(host.phases.last().unwrap().1, EditPhase::Cancel);

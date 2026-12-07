@@ -19,7 +19,7 @@ use smol_str::SmolStr;
 use crate::{
     ConnectionTarget, EdgeId, GraphController, GraphHit, GraphLodTier, GraphNodeId, GraphPoint,
     GraphSelectId, GroupId, PortRef, SelectionOverlay,
-    geometry::{FLATNESS_PX, group_rect, node_rect, screen_rect, world_to_screen},
+    geometry::{FLATNESS_PX, group_rect, node_rect, port_anchor, screen_rect, world_to_screen},
     model::valid_rect,
 };
 
@@ -197,6 +197,7 @@ pub fn build_graph_scene(
     emit_batches(&out.mesh, &out.batches, &mut out.draw_list, wire_material);
     paint_nodes(graph, paint, out);
     paint_selection(graph, paint, out);
+    paint_edit_feedback(graph, paint, out);
     out.draw_list.push(DrawCmd::PopClip);
 }
 
@@ -249,7 +250,9 @@ fn build_wires(graph: &GraphController, paint: &GraphPaint, out: &mut GraphRende
         let Some(edge) = graph.snapshot().edge(id) else {
             continue;
         };
-        let color = if graph.selection().contains(GraphSelectId::Edge(id)) {
+        let color = if graph.splice_preview_edge() == Some(id) {
+            paint.connection_ok
+        } else if graph.selection().contains(GraphSelectId::Edge(id)) {
             paint.selection
         } else {
             edge.style.color
@@ -408,13 +411,32 @@ fn paint_nodes(graph: &GraphController, paint: &GraphPaint, out: &mut GraphRende
             label_inset(header),
         );
     }
-    if !pane.tier.shows_ports() {
-        return;
-    }
-    let radius = pane.port_radius;
     let target = graph
         .connection_preview()
         .and_then(|preview| preview.target.as_ref());
+    let radius = pane.port_radius;
+    if !pane.tier.shows_ports() {
+        // Keyboard ports remain visible when the camera is too far out for pointer port targets.
+        for (reference, color) in graph
+            .focused_port()
+            .map(|port| (port, paint.selection))
+            .into_iter()
+            .chain(target.map(|target| (target.port(), paint.connection_ok)))
+        {
+            if let Some((node, port)) = snapshot.node(reference.node).zip(snapshot.port(reference))
+            {
+                out.painter.push(CanvasCmd::Circle {
+                    center: world_to_screen(pane.view, port_anchor(node, port).point),
+                    radius,
+                    fill_color: color,
+                    stroke: None,
+                });
+            }
+        }
+        out.painter.emit_draw_list(&mut out.draw_list, FLATNESS_PX);
+        out.painter.clear();
+        return;
+    }
     let mut feedback = None;
     for (node, port, anchor) in pane.ports(snapshot) {
         let reference = PortRef::new(node.id, port.key);
@@ -423,7 +445,11 @@ fn paint_nodes(graph: &GraphController, paint: &GraphPaint, out: &mut GraphRende
         let color = match active {
             Some(ConnectionTarget::Valid { .. }) => paint.connection_ok,
             Some(ConnectionTarget::Rejected { .. }) => paint.connection_rejected,
-            None if graph.hover() == GraphHit::Port(reference) => paint.selection,
+            None if graph.focused_port() == Some(reference)
+                || graph.hover() == GraphHit::Port(reference) =>
+            {
+                paint.selection
+            }
             None => paint.port,
         };
         let marker = CanvasCmd::Circle {
@@ -484,6 +510,41 @@ fn paint_selection(graph: &GraphController, paint: &GraphPaint, out: &mut GraphR
             );
         }
         None => {}
+    }
+}
+
+fn paint_edit_feedback(graph: &GraphController, paint: &GraphPaint, out: &mut GraphRenderOutput) {
+    Painter2D::emit_segments(
+        &mut out.draw_list,
+        graph.alignment_guides().iter().map(|guide| {
+            guide
+                .segment
+                .map(|point| world_to_screen(graph.view(), point))
+        }),
+        Stroke {
+            width: 1.0,
+            color: paint.selection,
+        },
+    );
+    Painter2D::emit_segments(
+        &mut out.draw_list,
+        graph.knife_path().windows(2).map(|pair| [pair[0], pair[1]]),
+        Stroke {
+            width: 2.0,
+            color: paint.connection_rejected,
+        },
+    );
+    for grip in graph.resize_grips() {
+        let color = if graph.hover()
+            == (GraphHit::Resize {
+                target: grip.target,
+                handle: grip.handle,
+            }) {
+            paint.selection
+        } else {
+            paint.background
+        };
+        quad(&mut out.draw_list, grip.rect, color, paint.selection);
     }
 }
 

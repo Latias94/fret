@@ -391,7 +391,12 @@ fn valid_slot(slot: PortSlot, node: &GraphNode) -> bool {
 }
 
 pub(crate) fn valid_node_position(node: &GraphNode, position: GraphPoint) -> bool {
-    valid_rect(node_bounds(position, node.size))
+    valid_node_bounds(node, node_bounds(position, node.size))
+}
+
+pub(crate) fn valid_node_bounds(node: &GraphNode, rect: Rect) -> bool {
+    let position = [rect.x, rect.y];
+    valid_rect(rect)
         && node.ports.iter().all(|port| match port.slot {
             PortSlot::Local { offset, .. } => {
                 finite(std::array::from_fn(|axis| offset[axis] + position[axis]))

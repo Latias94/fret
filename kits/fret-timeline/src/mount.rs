@@ -3,7 +3,9 @@
 use std::sync::{Mutex, PoisonError};
 
 use fret_base::BaseRuntime;
-use fret_core::{NodeId, OccupantId, PathId, TransactionId, UiTree, UiValue, layout::Length};
+use fret_core::{
+    EditPhase, NodeId, OccupantId, PathId, TransactionId, UiTree, UiValue, layout::Length,
+};
 use fret_data::{
     BlueprintError, DataStore,
     patch::{CustomTagSpec, MountedBlueprint},
@@ -12,7 +14,9 @@ use fret_data::{
 use fret_render::Rect;
 
 use crate::{
-    RulerLabel, TimeAxisTransform, TimelineController, TimelineSelectId, dopesheet::right,
+    LoopRegion, LoopRegionView, MarkerId, RulerLabel, TimeAxisTransform, TimeRangeBarView,
+    TimeRangePart, TimelineController, TimelineSelectId, TransportGesture, TransportTarget,
+    dopesheet::right,
 };
 
 pub const DOPE_SHEET_TAG: CustomTagSpec =
@@ -55,6 +59,10 @@ pub struct TimelineMount {
     store: StoreId,
     rows: Publication<RowProjection, 3>,
     ruler: Publication<RulerProjection, 1>,
+    range_bar: Publication<Option<TimeRangeBarView>, 1>,
+    loop_region: Publication<LoopProjection, 1>,
+    markers: Publication<MarkerProjection, 1>,
+    transport: Publication<Option<TransportGesture>, 1>,
     playhead: PathId,
     zoom: PathId,
     selection_count: PathId,
@@ -74,6 +82,21 @@ struct RulerProjection {
     axis: TimeAxisTransform,
     fps: f64,
     bounds: [f64; 2],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct LoopProjection {
+    region: Option<LoopRegion>,
+    visible: Option<LoopRegionView>,
+    left: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct MarkerProjection {
+    axis: TimeAxisTransform,
+    revision: TransactionId,
+    bounds: [f64; 2],
+    dragging: Option<MarkerId>,
 }
 
 #[derive(Debug)]
@@ -134,6 +157,10 @@ impl TimelineMount {
         Self {
             rows: Publication::new([path("visible_start"), path("visible_end"), path("rows")]),
             ruler: Publication::new([path("ruler")]),
+            range_bar: Publication::new([path("range_bar")]),
+            loop_region: Publication::new([path("loop_region")]),
+            markers: Publication::new([path("markers")]),
+            transport: Publication::new([path("transport_gesture")]),
             playhead: path("playhead"),
             zoom: path("zoom"),
             selection_count: path("selection_count"),
@@ -143,8 +170,8 @@ impl TimelineMount {
         }
     }
 
-    /// Publishes only the current row window and bounded ruler ticks. Their positions are
-    /// relative to the supplied pane. Ruler offsets are physical distances from its left edge.
+    /// Publishes the row window, ruler ticks, and transport views. Pixel positions are
+    /// physical offsets from the supplied pane's left edge.
     pub fn publish(
         &self,
         timeline: &TimelineController,
@@ -232,6 +259,87 @@ impl TimelineMount {
         if store.get(self.mode).and_then(UiValue::as_str) != Some(mode) {
             changed |= store.set(self.mode, mode.into());
         }
+        changed |= self.publish_transport(timeline, store, pane);
+        changed
+    }
+
+    fn publish_transport(
+        &self,
+        timeline: &TimelineController,
+        store: &mut DataStore,
+        pane: Rect,
+    ) -> bool {
+        let range = timeline.time_range_bar_view(pane);
+        let mut changed = self.range_bar.publish(range, store, || {
+            [range.map_or(UiValue::Null, |view| {
+                record([
+                    ("domain_start", view.domain.start().into()),
+                    ("domain_end", view.domain.end().into()),
+                    ("start", view.window.start().into()),
+                    ("end", view.window.end().into()),
+                    ("start_fraction", view.fractions[0].into()),
+                    ("end_fraction", view.fractions[1].into()),
+                ])
+            })]
+        });
+        let left = f64::from(pane.x);
+        let loop_projection = LoopProjection {
+            region: timeline.snapshot().loop_region(),
+            visible: timeline.loop_region_view(pane),
+            left,
+        };
+        changed |= self.loop_region.publish(loop_projection, store, || {
+            [loop_projection.region.map_or(UiValue::Null, |region| {
+                let (x, handles) = loop_projection
+                    .visible
+                    .map_or(([0.0; 2], [false; 2]), |view| {
+                        (view.screen.map(|x| (x - left) as f32), view.handles)
+                    });
+                record([
+                    ("start", region.start.into()),
+                    ("end", region.end.into()),
+                    ("enabled", region.enabled.into()),
+                    ("visible", loop_projection.visible.is_some().into()),
+                    ("start_x", Length::Px(x[0]).into()),
+                    ("end_x", Length::Px(x[1]).into()),
+                    ("start_handle", handles[0].into()),
+                    ("end_handle", handles[1].into()),
+                ])
+            })]
+        });
+        let gesture = timeline.transport_gesture();
+        let dragging = match gesture {
+            Some(TransportGesture {
+                target: TransportTarget::Marker(id),
+                phase: EditPhase::Begin | EditPhase::Live,
+                ..
+            }) => Some(id),
+            _ => None,
+        };
+        let markers = MarkerProjection {
+            axis: *timeline.time_axis(),
+            revision: timeline.snapshot.markers.revision(),
+            bounds: [left, right(pane)],
+            dragging,
+        };
+        changed |= self.markers.publish(markers, store, || {
+            let markers: Vec<_> = timeline
+                .marker_views(pane)
+                .map(|view| {
+                    record([
+                        ("id", view.marker.id.0.to_string().into()),
+                        ("label", view.marker.label.clone().into()),
+                        ("time", view.marker.time.into()),
+                        ("x", Length::Px((view.screen_x - left) as f32).into()),
+                        ("dragging", view.dragging.into()),
+                    ])
+                })
+                .collect();
+            [markers.into()]
+        });
+        changed |= self.transport.publish(gesture, store, || {
+            [gesture.map_or(UiValue::Null, gesture_record)]
+        });
         changed
     }
 
@@ -258,4 +366,33 @@ fn record<const N: usize>(fields: [(&str, UiValue); N]) -> UiValue {
             .map(|(name, value)| (name.into(), value))
             .collect(),
     ))
+}
+
+fn gesture_record(gesture: TransportGesture) -> UiValue {
+    let (target, part, marker) = match gesture.target {
+        TransportTarget::RangeBar(part) => ("RangeBar", Some(part), None),
+        TransportTarget::Loop(part) => ("Loop", part, None),
+        TransportTarget::Marker(id) => ("Marker", None, Some(id)),
+    };
+    let part = part.map_or(UiValue::Null, |part| match part {
+        TimeRangePart::Pan => "Pan".into(),
+        TimeRangePart::Start => "Start".into(),
+        TimeRangePart::End => "End".into(),
+    });
+    let phase = match gesture.phase {
+        EditPhase::Begin => "Begin",
+        EditPhase::Live => "Live",
+        EditPhase::Commit => "Commit",
+        EditPhase::Cancel => "Cancel",
+    };
+    record([
+        ("id", gesture.id.0.to_string().into()),
+        ("target", target.into()),
+        ("part", part),
+        (
+            "marker_id",
+            marker.map_or(UiValue::Null, |id| id.0.to_string().into()),
+        ),
+        ("phase", phase.into()),
+    ])
 }

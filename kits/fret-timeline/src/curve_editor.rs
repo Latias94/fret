@@ -1,6 +1,9 @@
 //! Shared time projection, an independent value axis, and direct Canvas curve geometry.
 
-use fret_canvas::{CurveKey, CurveKeyId, GridAxis, TangentMode, TangentSide, ViewGrid, ViewPanner};
+use fret_canvas::{
+    CurveKey, CurveKeyId, GridAxis, SelectionMatch, SelectionRect, TangentMode, TangentSide,
+    ViewGrid, ViewPanner,
+};
 use fret_render::Rect;
 use smallvec::SmallVec;
 
@@ -8,6 +11,7 @@ use crate::{
     TimeAxisTransform, TimeRange, TimelineController, TimelineSelectId, TimelineTrack, TrackId,
     dopesheet::{bottom, contains, right},
     model::NumericTrack,
+    time_axis::snap_interval,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +59,23 @@ pub struct TangentHandle {
     pub key: CurveKeyId,
     pub side: TangentSide,
     pub point: [f64; 2],
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub enum ValueSnapMode {
+    #[default]
+    None,
+    Step(f64),
+}
+
+impl ValueSnapMode {
+    /// A positive, finite step snaps values to a grid anchored at zero.
+    pub fn snap(self, value: f64) -> f64 {
+        match self {
+            Self::None => value,
+            Self::Step(step) => snap_interval(value, step),
+        }
+    }
 }
 
 /// Value increases upward. The pane's vertical center is independent of the time transform.
@@ -318,6 +339,32 @@ impl<'a> CurveEditor<'a> {
             .filter(|(distance, _)| *distance <= radius)
             .min_by(|(left, _), (right, _)| left.total_cmp(right))
             .map(|(_, id)| id)
+    }
+
+    /// Selects visible key centers using both the time and value bounds of the box.
+    pub fn marquee(&self, bounds: Rect) -> Option<Vec<TimelineSelectId>> {
+        SelectionRect::new(bounds, SelectionMatch::Contains)?;
+        let left = f64::from(bounds.x.max(self.bounds.x));
+        let right = right(bounds).min(right(self.bounds).next_down());
+        let top = f64::from(bounds.y.max(self.bounds.y));
+        let bottom = bottom(bounds).min(bottom(self.bounds).next_down());
+        let Some(time) = self.time_axis().visible_time(left..right) else {
+            return Some(Vec::new());
+        };
+        let value = self.value_axis().screen_to_value(self.bounds, bottom)
+            ..=self.value_axis().screen_to_value(self.bounds, top);
+        Some(
+            self.tracks()
+                .flat_map(|track| {
+                    let value = &value;
+                    visible_keys(track, time).iter().filter_map(move |key| {
+                        value
+                            .contains(&f64::from(key.position[1]))
+                            .then_some(TimelineSelectId::Key(track.id, key.id.into()))
+                    })
+                })
+                .collect(),
+        )
     }
 
     /// Tangent picking uses the same effective control points as the drawn Bézier segments.

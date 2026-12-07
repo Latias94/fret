@@ -6,7 +6,7 @@ use smol_str::SmolStr;
 
 pub const MAX_RULER_TICKS: usize = 512;
 const MIN_ZOOM: f64 = 1e-6;
-const MAX_ZOOM: f64 = 1e9;
+pub(crate) const MAX_ZOOM: f64 = 1e9;
 const ORIGIN_PIXEL_LIMIT: f64 = 281_474_976_710_656.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -26,6 +26,10 @@ impl TimeRange {
 
     pub fn end(self) -> f64 {
         self.end
+    }
+
+    pub fn duration(self) -> f64 {
+        self.end - self.start
     }
 }
 
@@ -86,15 +90,19 @@ impl TimeSnapMode {
             Self::SubFrame(parts) => rate.fps().recip() / f64::from(parts),
             Self::Seconds(step) => step,
         };
-        if !step.is_finite() || step <= 0.0 {
-            return time_secs;
-        }
-        let snapped = (time_secs / step).round() * step;
-        if !snapped.is_finite() {
-            time_secs
-        } else {
-            snapped + 0.0
-        }
+        snap_interval(time_secs, step)
+    }
+}
+
+pub(crate) fn snap_interval(value: f64, step: f64) -> f64 {
+    if !step.is_finite() || step <= 0.0 {
+        return value;
+    }
+    let snapped = (value / step).round() * step;
+    if snapped.is_finite() {
+        snapped + 0.0
+    } else {
+        value
     }
 }
 

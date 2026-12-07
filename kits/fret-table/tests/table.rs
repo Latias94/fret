@@ -3,8 +3,9 @@ use std::collections::HashSet;
 use fret_core::{SeatId, UiValue};
 use fret_data::ValueKey;
 use fret_table::{
-    ColumnDef, ColumnPin, Filter, GroupValue, Row, RowKey, ScrollAnchor, SelectionMode, SortColumn,
-    SortDirection, Table, TableError, TableRowKey, TableWindow, WindowRequest,
+    Aggregation, ColumnDef, ColumnGroup, ColumnGroupChild, ColumnPin, Filter, GroupValue,
+    HeaderKind, MarqueeTarget, Row, RowKey, RowPredicate, ScrollAnchor, SelectionMode, SortColumn,
+    SortDirection, Table, TableError, TableMarquee, TableRowKey, TableWindow, WindowRequest,
 };
 
 #[test]
@@ -579,5 +580,325 @@ fn a_deleted_anchor_reanchors_to_the_nearest_projected_neighbor() {
             .map(RowKey::as_str)
             .collect::<HashSet<_>>(),
         HashSet::from(["last", "z"])
+    );
+}
+
+#[test]
+fn header_groups_span_logical_leaves_across_virtual_windows_and_pin_regions() {
+    let mut table = Table::new(
+        ["left", "first", "second", "third", "loose", "right"]
+            .map(|key| ColumnDef::new(key, 20.0))
+            .into(),
+    )
+    .unwrap();
+    assert!(table.set_column_pin("left", ColumnPin::Left));
+    assert!(table.set_column_pin("right", ColumnPin::Right));
+    let leaf = |key: &str| ColumnGroupChild::Leaf(key.into());
+    let tools = ColumnGroup {
+        key: "tools".into(),
+        label: "Tools".into(),
+        children: vec![
+            leaf("left"),
+            ColumnGroupChild::Group(ColumnGroup {
+                key: "metrics".into(),
+                label: "Metrics".into(),
+                children: vec![leaf("first"), leaf("second")],
+            }),
+            leaf("third"),
+            leaf("right"),
+        ],
+    };
+    table.set_column_groups(vec![tools.clone()]).unwrap();
+    let request = WindowRequest {
+        viewport: [62.0, 10.0],
+        scroll: [32.0, 0.0],
+        ..Default::default()
+    };
+    let narrow = table.window(request);
+    assert_eq!(column_keys(&narrow), ["left", "second", "third", "right"]);
+    assert_eq!(narrow.header_groups.len(), 3);
+    let coverage = |depth: usize| {
+        narrow.header_groups[depth]
+            .cells
+            .iter()
+            .map(|cell: &fret_table::HeaderCell| {
+                (
+                    cell.pin,
+                    cell.first_column,
+                    cell.col_span,
+                    cell.row_span,
+                    cell.x,
+                    cell.width,
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        coverage(0),
+        [
+            (ColumnPin::Left, 0, 1, 1, 0.0, 20.0),
+            (ColumnPin::None, 1, 3, 1, -12.0, 60.0),
+            (ColumnPin::Right, 5, 1, 1, 42.0, 20.0),
+        ]
+    );
+    let metrics = &narrow.header_groups[1].cells[1];
+    assert!(matches!(&metrics.kind, HeaderKind::Group { key, .. } if key == "metrics"));
+    assert_eq!((metrics.first_column, metrics.col_span), (1, 2));
+    assert_eq!(
+        narrow.header_groups[2]
+            .cells
+            .iter()
+            .map(|cell| &cell.kind)
+            .collect::<Vec<_>>(),
+        [
+            &HeaderKind::Placeholder("left".into()),
+            &HeaderKind::Leaf("second".into()),
+            &HeaderKind::Placeholder("third".into()),
+            &HeaderKind::Placeholder("right".into()),
+        ]
+    );
+    let wide = table.window(WindowRequest {
+        viewport: [140.0, 10.0],
+        ..Default::default()
+    });
+    let loose = wide.header_groups[0]
+        .cells
+        .iter()
+        .find(|cell| cell.kind == HeaderKind::Leaf("loose".into()))
+        .unwrap();
+    assert_eq!((loose.col_span, loose.row_span), (1, 3));
+    assert_eq!(
+        table.set_column_groups(vec![tools.clone(), tools]),
+        Err(TableError::DuplicateColumnGroup("tools".into()))
+    );
+    assert_eq!(table.window(request).header_groups, narrow.header_groups);
+    assert!(table.move_column("loose", 2));
+    let order = table.column_state();
+    table.restore_column_state(&order).unwrap();
+    let split = table.window(WindowRequest {
+        viewport: [140.0, 10.0],
+        ..Default::default()
+    });
+    assert_eq!(
+        split.header_groups[0]
+            .cells
+            .iter()
+            .filter(
+                |cell| cell.pin == ColumnPin::None && matches!(cell.kind, HeaderKind::Group { .. })
+            )
+            .map(|cell| (cell.first_column, cell.col_span))
+            .collect::<Vec<_>>(),
+        [(1, 1), (3, 2)]
+    );
+    assert!(table.set_column_visible("first", false));
+    assert!(table.set_column_pin("second", ColumnPin::Right));
+    let pinned = table.window(WindowRequest {
+        viewport: [140.0, 10.0],
+        ..Default::default()
+    });
+    let metrics = pinned.header_groups[1]
+        .cells
+        .iter()
+        .find(|cell| matches!(&cell.kind, HeaderKind::Group { key, .. } if key == "metrics"))
+        .unwrap();
+    assert_eq!((metrics.pin, metrics.col_span), (ColumnPin::Right, 1));
+}
+
+#[test]
+fn composable_filters_feed_facets_and_collapsed_group_and_footer_aggregates() {
+    let mut table = Table::new(
+        ["group", "label", "score", "tag"]
+            .map(|key| ColumnDef::new(key, 50.0))
+            .into(),
+    )
+    .unwrap();
+    let make = |key, bucket, label, score, tag, amount, mean| {
+        record(
+            key,
+            &[
+                ("group", text(bucket)),
+                ("label", text(label)),
+                ("score", score),
+                ("tag", text(tag)),
+                ("amount", UiValue::I64(amount)),
+                ("mean", UiValue::F64(mean)),
+                ("high", UiValue::I64(amount)),
+            ],
+        )
+    };
+    let mut child = make("child", "west", "Éclair", UiValue::I64(3), "blue", 2, 2.0);
+    child.parent = Some("parent".into());
+    table
+        .set_rows(vec![
+            make(
+                "parent",
+                "east",
+                "Ancestor",
+                UiValue::I64(99),
+                "blue",
+                100,
+                100.0,
+            ),
+            child,
+            make("east", "east", "ÉCLAIR", UiValue::F64(7.0), "green", 4, 4.0),
+            make("west", "west", "éclair", UiValue::I64(3), "blue", 6, 6.0),
+            make(
+                "over",
+                "west",
+                "éclair",
+                UiValue::U64(9_007_199_254_740_993),
+                "green",
+                90,
+                90.0,
+            ),
+            make(
+                "missing",
+                "west",
+                "éclair",
+                UiValue::Null,
+                "green",
+                90,
+                90.0,
+            ),
+            make(
+                "other-tag",
+                "west",
+                "éclair",
+                UiValue::I64(5),
+                "red",
+                90,
+                90.0,
+            ),
+            make(
+                "blocked",
+                "east",
+                "éclair",
+                UiValue::I64(6),
+                "blue",
+                90,
+                90.0,
+            ),
+        ])
+        .unwrap();
+    table.set_filters(vec![
+        Filter::ContainsInsensitive {
+            column: "label".into(),
+            text: "ÉcL".into(),
+        },
+        Filter::NumberRange {
+            column: "score".into(),
+            min: Some(3.0),
+            max: Some(7.0),
+        },
+        Filter::OneOf {
+            column: "tag".into(),
+            values: HashSet::from([text("blue"), text("green")]),
+        },
+        Filter::Custom {
+            column: None,
+            predicate: RowPredicate::new(|row| row.key != "blocked"),
+        },
+    ]);
+    table.set_group_by(Some("group".into()));
+    assert!(table.set_expanded(group("east"), false));
+    assert_eq!(data_keys(&mut table), ["west"]);
+    let facet = table.column_facets("score").unwrap();
+    assert_eq!(
+        facet.unique_counts,
+        [
+            (UiValue::I64(3), 2),
+            (UiValue::F64(7.0), 1),
+            (UiValue::U64(9_007_199_254_740_993), 1),
+            (UiValue::Null, 1),
+        ]
+    );
+    assert_eq!(
+        facet.min_max,
+        Some([UiValue::I64(3), UiValue::U64(9_007_199_254_740_993)])
+    );
+    let specs = [
+        ("amount".into(), Aggregation::Sum),
+        ("mean".into(), Aggregation::Avg),
+        ("score".into(), Aggregation::Min),
+        ("high".into(), Aggregation::Max),
+        ("tag".into(), Aggregation::Count),
+    ]
+    .into();
+    let east = table.group_aggregates(&group("east"), &specs).unwrap();
+    assert_eq!(east["amount"], UiValue::F64(6.0));
+    assert_eq!(east["mean"], UiValue::F64(3.0));
+    assert_eq!(east["tag"], UiValue::U64(2));
+    assert!(table.group_aggregates(&group("missing"), &specs).is_none());
+    let footer = table.footer_aggregates(&specs);
+    assert_eq!(footer["amount"], UiValue::F64(12.0));
+    assert_eq!(footer["mean"], UiValue::F64(4.0));
+    assert_eq!(footer["score"], UiValue::I64(3));
+    assert_eq!(footer["high"], UiValue::I64(6));
+    assert_eq!(footer["tag"], UiValue::U64(3));
+}
+
+#[test]
+fn marquee_respects_the_pinned_gutter_and_retracts_only_its_own_contribution() {
+    let mut table = Table::new(
+        ["left", "a", "b", "right"]
+            .map(|key| ColumnDef::new(key, 20.0))
+            .into(),
+    )
+    .unwrap();
+    table.set_column_pin("left", ColumnPin::Left);
+    table.set_column_pin("right", ColumnPin::Right);
+    table.set_selection_mode(SelectionMode::Multiple, SelectionMode::Multiple);
+    table.set_row_height(10.0);
+    table
+        .set_rows((0..16).map(|index| Row::new(index.to_string())).collect())
+        .unwrap();
+    assert!(table.resize_row("1", Some(15.0)));
+    let window = table.window(WindowRequest {
+        viewport: [140.0, 30.0],
+        ..Default::default()
+    });
+    assert_eq!(window.content_point([105.0, 20.0]), [60.0, 20.0]);
+    assert_eq!(window.content_point([125.0, 20.0]), [65.0, 20.0]);
+    assert_eq!(
+        window.marquee_scroll_direction([105.0, 30.0], 10.0),
+        [0.0, 1.0]
+    );
+    let rect = |start, end| TableMarquee {
+        target: MarqueeTarget::Cells,
+        start,
+        end,
+    };
+    assert!(table.select_cell("0", "left", false, false));
+    let primary = SeatId::PRIMARY;
+    let other = SeatId(9);
+    assert!(table.preview_marquee(primary, rect([20.0, 25.0], [60.0, 105.0])));
+    assert!(
+        !window
+            .rows
+            .iter()
+            .any(|row| row.row.key == TableRowKey::Data("9".into()))
+    );
+    assert!(table.cell_selected("9", "b"));
+    assert!(!table.cell_selected("9", "right"));
+    assert!(!table.cell_selected("1", "a"));
+    assert!(table.preview_marquee(other, rect([40.0, 95.0], [60.0, 115.0])));
+    assert!(table.preview_marquee(primary, rect([20.0, 25.0], [40.0, 10.0])));
+    assert!(table.cell_selected("1", "a"));
+    assert!(!table.cell_selected("2", "a"));
+    assert!(table.cell_selected("9", "b"));
+    table.cancel_marquee(primary, MarqueeTarget::Cells);
+    table.finish_marquee(other, MarqueeTarget::Cells);
+    table.cancel_marquee(other, MarqueeTarget::Cells);
+    assert_eq!(
+        table.selected_cells().collect::<HashSet<_>>(),
+        HashSet::from([("0", "left"), ("9", "b"), ("10", "b")])
+    );
+    assert!(table.select_marquee(
+        rect([23.0, 0.0], window.content_point([102.0, 10.0])),
+        false
+    ));
+    assert_eq!(
+        table.selected_cells().collect::<HashSet<_>>(),
+        HashSet::from([("0", "a"), ("0", "b")])
     );
 }

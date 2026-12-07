@@ -370,7 +370,16 @@ fn compact_connection_feedback_paints_over_neighboring_markers() {
         };
         assert_eq!(*fill, feedback);
         assert!(bounds.contains(end[0], end[1]));
-        send(&mut graph, GraphInput::Escape, &ShaderRules, &mut host);
+        send(
+            &mut graph,
+            GraphInput::Key {
+                key: fret_core::KeyCode::Escape,
+                modifiers: fret_core::Modifiers::default(),
+                pressed: true,
+            },
+            &ShaderRules,
+            &mut host,
+        );
     }
 }
 
@@ -419,7 +428,16 @@ fn warmed_graph_extraction_reuses_grid_wire_and_lasso_storage() {
         }
     });
     assert_eq!(allocations, 0);
-    send(&mut graph, GraphInput::Escape, &ShaderRules, &mut host);
+    send(
+        &mut graph,
+        GraphInput::Key {
+            key: fret_core::KeyCode::Escape,
+            modifiers: fret_core::Modifiers::default(),
+            pressed: true,
+        },
+        &ShaderRules,
+        &mut host,
+    );
     build_graph_scene(&graph, &paint, WIRE_MATERIAL, &mut output);
     assert_eq!(with_lasso - quads(&output), 32);
 }
@@ -768,7 +786,16 @@ export template Shader {
             .as_str(),
         Some("rejected")
     );
-    send(&mut graph, GraphInput::Escape, &ShaderRules, &mut host);
+    send(
+        &mut graph,
+        GraphInput::Key {
+            key: fret_core::KeyCode::Escape,
+            modifiers: fret_core::Modifiers::default(),
+            pressed: true,
+        },
+        &ShaderRules,
+        &mut host,
+    );
     assert!(graph.set_view([300.0, 100.0], 0.2));
     assert!(binding.publish(&graph, &mut tree, &mut store, &mounted));
     assert_eq!(tree.state_attr(root, "data-graph-lod"), Some("overview"));

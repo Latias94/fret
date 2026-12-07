@@ -1,3 +1,10 @@
+mod gestures;
+
+pub use gestures::ColumnDropSlot;
+use gestures::{PointerGesture, beyond_slop, edit_capture};
+
+use crate::{AutoFitRequest, ColumnOrderChange, marquee::MarqueeViewport};
+
 use std::{
     borrow::Cow, collections::HashMap, hash::Hash, iter::successors, marker::PhantomData,
     ops::Range, time::Duration,
@@ -23,9 +30,8 @@ use fret_data::{
 };
 
 use crate::{
-    CellKey, ColumnKey, ColumnPin, DEFAULT_ROW_HEIGHT, RowKey, SelectionOp, SortColumn,
-    SortDirection, Table, TableRowKey, TableRowMove, TableWindow, VisibleColumn, VisibleRow,
-    seed_anchor, selection_op,
+    CellKey, ColumnKey, ColumnPin, DEFAULT_ROW_HEIGHT, RowKey, SelectionOp, SortDirection, Table,
+    TableRowKey, TableRowMove, TableWindow, VisibleColumn, VisibleRow, seed_anchor, selection_op,
 };
 
 const ROW_HEIGHT_PROP: &str = "row-height";
@@ -70,6 +76,10 @@ impl Tables {
                 table.focus.clear();
                 table.focus_ready.clear();
                 table.typeahead.clear();
+                table.cancel_pointer_gesture(tree);
+                table.last_resize_click = None;
+                table.auto_fit = None;
+                table.table.geometry_changed(true);
                 let divider = table
                     .rollback_resize()
                     .filter(|resize| resize.captured(tree));
@@ -133,6 +143,7 @@ impl Tables {
     ) {
         if let Some(mut table) = self.tables.remove(&root) {
             table.release_resize(tree);
+            table.cancel_pointer_gesture(tree);
             table.clear_nodes(tree, |tree, change| {
                 if let TableNodeChange::Cell(PoolChange::Remove { node, .. })
                 | TableNodeChange::Row(PoolChange::Remove { node, .. }) = change
@@ -185,6 +196,20 @@ struct Resize {
     x: f32,
     width: f32,
     direction: f64,
+    occupant: OccupantId,
+    pin: ColumnPin,
+    point: [f32; 2],
+    dragged: bool,
+    double_click: bool,
+}
+
+#[derive(Debug)]
+struct ResizeClick {
+    pointer: PointerId,
+    occupant: OccupantId,
+    column: ColumnKey,
+    point: [f32; 2],
+    at: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -249,17 +274,20 @@ type SlotTargets<K> = HashMap<NodeId, (K, OccupantId)>;
 
 impl Resize {
     fn capture(&self) -> PointerCapture {
-        PointerCapture {
-            id: self.pointer,
-            button: PointerButton::Primary,
-            target: self.divider,
-            pointer_lock: false,
-            cancel_on_escape: true,
-        }
+        edit_capture(self.pointer, self.divider)
     }
 
     fn captured(&self, tree: &UiTree) -> bool {
-        tree.pointer_capture(self.pointer) == Some(self.capture())
+        self.occupant.is_live_in(tree) && tree.pointer_capture(self.pointer) == Some(self.capture())
+    }
+
+    fn update(&mut self, tree: &UiTree, table: &mut Table, root: NodeId, point: [f32; 2]) {
+        self.dragged |= beyond_slop(tree, self.pointer, self.point, point);
+        if self.dragged
+            && let Some([x, _]) = tree.layout_point(root, point)
+        {
+            self.apply(table, x);
+        }
     }
 
     fn apply(&self, table: &mut Table, x: f32) {
@@ -294,6 +322,14 @@ pub struct MountedTable {
     scroll_requests: Vec<(SeatId, u64)>,
     reveal_viewport: Option<RevealViewport>,
     resize: Option<Resize>,
+    last_resize_click: Option<ResizeClick>,
+    auto_fit: Option<AutoFitRequest>,
+    gesture: Option<PointerGesture>,
+    gesture_viewport: Option<MarqueeViewport>,
+    gesture_columns: Vec<VisibleColumn>,
+    drop_slot: Option<ColumnDropSlot>,
+    drop_indicator: Option<NodeId>,
+    column_order_change: Option<ColumnOrderChange>,
 }
 
 impl MountedTable {
@@ -322,6 +358,14 @@ impl MountedTable {
             scroll_requests: Vec::new(),
             reveal_viewport: None,
             resize: None,
+            last_resize_click: None,
+            auto_fit: None,
+            gesture: None,
+            gesture_viewport: None,
+            gesture_columns: Vec::new(),
+            drop_slot: None,
+            drop_indicator: None,
+            column_order_change: None,
         }
     }
 
@@ -529,6 +573,7 @@ impl MountedTable {
         }
         self.publish_collection_semantics(tree, Some(window));
         let header_count = self.publish_header_semantics(tree, window)?;
+        self.refresh_gesture_window(tree, window);
         self.row_targets.clear();
         self.cell_targets.clear();
         for row in slots.rows.iter() {
@@ -1457,7 +1502,7 @@ impl MountedTable {
         if request.action == SemanticsActions::ACTIVATE
             && let Some(column) = self.header_targets.get(&request.target).cloned()
         {
-            return self.sort_header(&column);
+            return self.sort_header(&column, false);
         }
         let Some(key) = slot_target(&self.row_targets, tree, request.target).cloned() else {
             return false;
@@ -1816,25 +1861,12 @@ impl MountedTable {
             .unwrap_or_default();
     }
 
-    fn sort_header(&mut self, column: &ColumnKey) -> bool {
-        if !self.table.column(column).is_some_and(|def| def.visible) {
-            return false;
-        }
-        let descending = self.table.sort.first().is_some_and(|sort| {
-            sort.column == *column && sort.direction == SortDirection::Ascending
-        });
-        self.table.set_sort(vec![SortColumn {
-            column: column.clone(),
-            direction: if descending {
-                SortDirection::Descending
-            } else {
-                SortDirection::Ascending
-            },
-        }]);
-        true
+    fn sort_header(&mut self, column: &ColumnKey, shift: bool) -> bool {
+        self.table.toggle_sort_column(column, shift)
     }
 
-    /// Call after dispatch to route the default header's activation and resize gestures.
+    /// Call after dispatch to route sorting, column drags, resizing, and body marquees.
+    /// A double-click queues a request for `take_auto_fit_request`.
     /// Recompute and reconcile the window after a handled input.
     pub fn handle_input(
         &mut self,
@@ -1845,6 +1877,9 @@ impl MountedTable {
         if self.handle_resize_input(tree, None, event, response) {
             return true;
         }
+        if self.handle_pointer_gesture(tree, event, response) {
+            return true;
+        }
         let Some(column) = tree
             .input_activation()
             .and_then(|node| self.header_targets.get(&node))
@@ -1852,7 +1887,8 @@ impl MountedTable {
         else {
             return false;
         };
-        let handled = !response.suppressed && self.sort_header(&column);
+        let handled =
+            !response.suppressed && self.sort_header(&column, tree.input_modifiers().shift);
         response.consumed |= handled;
         handled
     }
@@ -1869,35 +1905,47 @@ impl MountedTable {
         event: &InputEvent,
         response: &mut InputResponse,
     ) -> bool {
-        if let Some(resize) = &self.resize {
+        if let Some(mut resize) = self.resize.take() {
             let live_column = self
                 .table
                 .column(&resize.column)
-                .is_some_and(|col| col.visible);
-            if !live_column || !self.owns_divider(tree, resize.divider) {
+                .is_some_and(|col| col.visible && col.pin == resize.pin);
+            if !live_column
+                || !resize.occupant.is_live_in(tree)
+                || !self.owns_divider(tree, resize.divider)
+            {
+                self.resize = Some(resize);
                 self.cancel_resize(tree);
             } else if resize.captured(tree) {
-                if let InputEvent::PointerMove { id, point, .. } = *event
-                    && id == resize.pointer
-                    && let Some([x, _]) = tree.layout_point(self.root, point)
-                {
-                    resize.apply(&mut self.table, x);
+                let movement =
+                    matches!(*event, InputEvent::PointerMove { id, .. } if id == resize.pointer);
+                if movement && let InputEvent::PointerMove { point, .. } = *event {
+                    resize.update(tree, &mut self.table, self.root, point);
                     response.consumed = true;
-                    return true;
                 }
-                return false;
+                self.resize = Some(resize);
+                return movement;
             } else {
                 let pointer = resize.pointer;
-                let commit = matches!(*event, InputEvent::PointerUp {
-                    id, button: PointerButton::Primary, ..
-                } if id == pointer && response.target == Some(resize.divider)
-                    && tree.pointer_capture(id).is_none());
+                let commit = matches!(*event, InputEvent::PointerUp { id, button: PointerButton::Primary, .. }
+                    if id == pointer && response.target == Some(resize.divider) && tree.pointer_capture(id).is_none() && !response.suppressed);
                 if commit && let InputEvent::PointerUp { point, .. } = *event {
-                    if let Some([x, _]) = tree.layout_point(self.root, point) {
-                        resize.apply(&mut self.table, x);
+                    resize.update(tree, &mut self.table, self.root, point);
+                    if !resize.dragged {
+                        if resize.double_click {
+                            self.queue_auto_fit(tree, &resize.column, resize.divider);
+                        } else {
+                            self.last_resize_click = Some(ResizeClick {
+                                pointer,
+                                occupant: resize.occupant,
+                                column: resize.column,
+                                point,
+                                at: tree.input_time(),
+                            });
+                        }
                     }
-                    self.resize = None;
                 } else {
+                    self.resize = Some(resize);
                     self.cancel_resize(tree);
                 }
                 let cancelled = matches!(*event, InputEvent::PointerCancel { id } if id == pointer);
@@ -1916,6 +1964,10 @@ impl MountedTable {
         else {
             return false;
         };
+        let previous_click = self.last_resize_click.take();
+        if response.suppressed || self.gesture.is_some() {
+            return false;
+        }
         let Some(target) = response.target else {
             return false;
         };
@@ -1926,7 +1978,11 @@ impl MountedTable {
         let Some((divider, column)) = divider else {
             return false;
         };
-        let Some(col) = self.table.column(column).filter(|col| col.visible) else {
+        let Some(col) = self
+            .table
+            .column(column)
+            .filter(|col| col.visible && col.min_size < col.max_size)
+        else {
             return false;
         };
         let Some([x, _]) = tree
@@ -1946,8 +2002,23 @@ impl MountedTable {
         {
             return false;
         }
+        let Some(occupant) = tree.occupant_id(divider) else {
+            return false;
+        };
+        let double_click = previous_click.is_some_and(|click| {
+            click.pointer == id
+                && click.occupant == occupant
+                && click.column == col.key
+                && (0.0..=0.5).contains(&(tree.input_time() - click.at))
+                && !beyond_slop(tree, id, click.point, point)
+        });
         let resize = Resize {
             pointer: id,
+            occupant,
+            pin: col.pin,
+            point,
+            dragged: false,
+            double_click,
             divider,
             column: col.key.clone(),
             x,
@@ -1961,6 +2032,7 @@ impl MountedTable {
         if !tree.capture_edit_pointer(resize.capture()) {
             return false;
         }
+        self.auto_fit = None;
         self.resize = Some(resize);
         response.consumed = true;
         true
@@ -1982,6 +2054,8 @@ impl MountedTable {
     }
 
     fn cancel_resize(&mut self, tree: &mut UiTree) {
+        self.last_resize_click = None;
+        self.auto_fit = None;
         if let Some(resize) = self.rollback_resize()
             && resize.captured(tree)
         {
@@ -2001,6 +2075,9 @@ impl MountedTable {
         tree: &mut UiTree,
         mut change: impl FnMut(&mut UiTree, TableNodeChange<'_>),
     ) {
+        self.cancel_pointer_gesture(tree);
+        self.gesture_viewport = None;
+        self.gesture_columns.clear();
         self.cells.reconcile(tree, [], |tree, event| {
             change(tree, TableNodeChange::Cell(event))
         });

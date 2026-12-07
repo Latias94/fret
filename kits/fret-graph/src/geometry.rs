@@ -12,7 +12,7 @@ use smallvec::SmallVec;
 
 use crate::{
     EdgeId, GraphLodTier, GraphNodeId, GraphPoint, GraphSelectId, GraphSnapshot, GroupId, PortRef,
-    PortSide, PortSlot, PortSpec,
+    PortSide, PortSlot, PortSpec, ResizeHandle, ResizeTarget,
     model::{GraphGroup, GraphNode, finite, node_bounds, padded},
 };
 
@@ -57,6 +57,10 @@ pub enum GraphHit {
     NodeBody(GraphNodeId),
     Edge(EdgeId),
     Group(GroupId),
+    Resize {
+        target: ResizeTarget,
+        handle: ResizeHandle,
+    },
     #[default]
     Canvas,
 }
@@ -67,6 +71,14 @@ impl GraphHit {
             Self::NodeHeader(id) | Self::NodeBody(id) => Some(GraphSelectId::Node(id)),
             Self::Edge(id) => Some(GraphSelectId::Edge(id)),
             Self::Group(id) => Some(GraphSelectId::Group(id)),
+            Self::Resize {
+                target: ResizeTarget::Node(id),
+                ..
+            } => Some(GraphSelectId::Node(id)),
+            Self::Resize {
+                target: ResizeTarget::Group(id),
+                ..
+            } => Some(GraphSelectId::Group(id)),
             Self::Port(_) | Self::Canvas => None,
         }
     }
@@ -228,8 +240,8 @@ impl GraphGeometry {
             .filter_map(|(id, wire)| {
                 let radius = wire_radius.max(snapshot.edge(id)?.style.width * 0.5);
                 pane.wire(wire.cubic)
-                    .distance(screen, radius)
-                    .map(|distance| (id, distance))
+                    .nearest(screen, radius)
+                    .map(|(_, distance)| (id, distance))
             })
             .min_by(|left, right| left.1.total_cmp(&right.1));
         if let Some((id, _)) = edge {
@@ -361,7 +373,7 @@ impl PaneWire {
         .is_break()
     }
 
-    fn distance(&self, [x, y]: GraphPoint, radius: f32) -> Option<f32> {
+    pub(crate) fn nearest(&self, [x, y]: GraphPoint, radius: f32) -> Option<(GraphPoint, f32)> {
         let [left, top] = self.min;
         let [right, bottom] = self.max;
         if !(left - radius..=right + radius).contains(&x)
@@ -370,18 +382,33 @@ impl PaneWire {
             return None;
         }
         if self.unclipped() && self.min != self.max {
-            return hit_test_cubic(self.cubic, [x, y], FLATNESS_PX, radius).map(|hit| hit.distance);
+            return hit_test_cubic(self.cubic, [x, y], FLATNESS_PX, radius)
+                .map(|hit| (hit.point, hit.distance));
         }
-        let mut distance = None;
+        let mut nearest = None;
         let _ = self.visit(|segment| {
-            if let Some(hit) =
-                hit_test_polyline(&segment, false, [x, y], distance.unwrap_or(radius))
-            {
-                distance = Some(hit.distance);
+            if let Some(hit) = hit_test_polyline(
+                &segment,
+                false,
+                [x, y],
+                nearest.map_or(radius, |(_, distance)| distance),
+            ) {
+                nearest = Some((hit.point, hit.distance));
             }
             ControlFlow::Continue(())
         });
-        distance
+        nearest
+    }
+
+    pub(crate) fn crosses(&self, points: &[GraphPoint]) -> bool {
+        if points.len() < 2 {
+            return false;
+        }
+        self.intersects(|wire| {
+            points
+                .windows(2)
+                .any(|pair| segments_cross(wire, [pair[0], pair[1]]))
+        })
     }
 
     fn unclipped(&self) -> bool {
@@ -405,6 +432,21 @@ impl PaneWire {
             }
         })
     }
+}
+
+fn segments_cross(first: [GraphPoint; 2], second: [GraphPoint; 2]) -> bool {
+    if (0..2).any(|axis| {
+        first[0][axis].min(first[1][axis]) > second[0][axis].max(second[1][axis])
+            || second[0][axis].min(second[1][axis]) > first[0][axis].max(first[1][axis])
+    }) {
+        return false;
+    }
+    let side = |[start, end]: [GraphPoint; 2], point: GraphPoint| {
+        let [start, end, point] = [start, end, point].map(|point| point.map(f64::from));
+        (end[0] - start[0]) * (point[1] - start[1]) - (end[1] - start[1]) * (point[0] - start[0])
+    };
+    side(first, second[0]) * side(first, second[1]) <= 0.0
+        && side(second, first[0]) * side(second, first[1]) <= 0.0
 }
 
 pub fn world_to_screen(view: &ViewPanner, point: GraphPoint) -> GraphPoint {

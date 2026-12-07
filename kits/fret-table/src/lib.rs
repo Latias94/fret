@@ -4,18 +4,22 @@
 //! [`Table`] computes the window. [`Tables`] follows a mount's deltas, and
 //! [`MountedTable`] supplies pooled nodes and pointer capture for an external skin.
 
+mod analytics;
+mod auto_fit;
 mod columns;
+mod headers;
+mod marquee;
 mod mount;
 mod rows;
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     ops::Range,
 };
 
 use fret_base::{ReadingAnchor, SizeModel, VirtualAxis};
 use fret_core::{
-    SeatId,
+    SeatId, UiValue,
     behaviors::{
         CollectionTopology, ItemEligibility, SeatSelectionCursor, SelectionCore, SelectionDelta,
     },
@@ -26,10 +30,17 @@ use thiserror::Error;
 pub use fret_base::{PoolChange, ScrollAnchor};
 pub use fret_core::behaviors::{RowKey, SelectionMode, SelectionOp};
 
-pub use columns::{ColumnDef, ColumnPin, ColumnState, VisibleColumn};
-pub use mount::{DATA_TABLE_TAG, MountedTable, TableNodeChange, Tables};
-pub use rows::{Filter, GroupValue, Row, SortColumn, SortDirection, TableRow, TableRowKey};
+pub use analytics::{Aggregation, ColumnFacets, Filter, RowPredicate};
+pub use auto_fit::{AUTO_FIT_SAMPLE_LIMIT, AutoFitRequest};
+pub use columns::{
+    ColumnDef, ColumnOrderChange, ColumnPin, ColumnState, TableColumnMove, VisibleColumn,
+};
+pub use headers::{ColumnGroup, ColumnGroupChild, HeaderCell, HeaderKind, HeaderRow};
+pub use marquee::{MarqueeTarget, TableMarquee};
+pub use mount::{ColumnDropSlot, DATA_TABLE_TAG, MountedTable, TableNodeChange, Tables};
+pub use rows::{GroupValue, Row, SortColumn, SortDirection, TableRow, TableRowKey};
 
+use analytics::{PreparedFilter, aggregate};
 use columns::{Columns, variable_axis};
 use rows::{RawRows, RowOrder, RowProjection};
 
@@ -48,6 +59,12 @@ pub enum TableError {
     DuplicateColumn(ColumnKey),
     #[error("column `{0}` needs a finite width and positive, ordered finite bounds")]
     InvalidColumnSize(ColumnKey),
+    #[error("duplicate column group key `{0}`")]
+    DuplicateColumnGroup(RowKey),
+    #[error("column `{0}` is already included in a group")]
+    RepeatedGroupLeaf(ColumnKey),
+    #[error("column group refers to missing column `{0}`")]
+    UnknownGroupLeaf(ColumnKey),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -92,6 +109,8 @@ pub struct VisibleRow {
 pub struct TableWindow {
     pub rows: Vec<VisibleRow>,
     pub columns: Vec<VisibleColumn>,
+    /// Header rows from top to bottom, with cells in left, center, right order.
+    pub header_groups: Vec<HeaderRow>,
     pub viewport: [f64; 2],
     pub content_size: [f64; 2],
     /// Resolved `[x, y]` after clamping and end-anchor compensation.
@@ -99,6 +118,7 @@ pub struct TableWindow {
     /// Add to the requested scroll position before presenting this window.
     pub scroll_delta: [f64; 2],
     center_clip: Range<f64>,
+    center_content: Range<f64>,
     sticky_groups: bool,
     sticky_inset: f64,
     row_count: usize,
@@ -153,6 +173,7 @@ pub struct Table {
     cell_selection_keys: Vec<CellKey>,
     binding_revision: u64,
     focus_revision: u64,
+    geometry_revision: u64,
 }
 
 impl Default for Table {
@@ -182,6 +203,7 @@ impl Default for Table {
             cell_selection_keys: Vec::new(),
             binding_revision: 0,
             focus_revision: 0,
+            geometry_revision: 0,
         }
     }
 }
@@ -225,9 +247,11 @@ impl Table {
 
     /// Replaces columns and removes selections for deleted columns.
     pub fn set_columns(&mut self, columns: Vec<ColumnDef>) -> Result<(), TableError> {
-        let columns = Columns::new(columns)?;
+        let mut columns = Columns::new(columns)?;
+        columns.retain_groups_from(&self.columns);
         self.prepare_rows();
         let previous = std::mem::replace(&mut self.columns, columns);
+        self.geometry_changed(true);
         retain_selected_cells(
             &mut self.selected_cells,
             &mut self.cell_selection_delta,
@@ -246,22 +270,48 @@ impl Table {
         self.columns.get(key)
     }
 
+    /// Sets the header tree atomically. Columns outside the tree are top-level leaves.
+    pub fn set_column_groups(&mut self, groups: Vec<ColumnGroup>) -> Result<(), TableError> {
+        self.columns.set_groups(groups)?;
+        self.geometry_changed(true);
+        Ok(())
+    }
+
     pub fn set_column_visible(&mut self, key: &str, visible: bool) -> bool {
-        self.columns.set_visible(key, visible)
+        let changed = self.columns.set_visible(key, visible);
+        self.geometry_changed(changed);
+        changed
     }
 
     pub fn set_column_pin(&mut self, key: &str, pin: ColumnPin) -> bool {
-        self.columns.set_pin(key, pin)
+        let changed = self.columns.set_pin(key, pin);
+        self.geometry_changed(changed);
+        changed
     }
 
     /// Clamps a finite width to the column's bounds and reports whether it changed.
     pub fn set_column_size(&mut self, key: &str, size: f64) -> bool {
-        self.columns.set_size(key, size)
+        let changed = self.columns.set_size(key, size);
+        self.geometry_changed(changed);
+        changed
     }
 
     /// Moves a column in author order, independent of its pinned region.
     pub fn move_column(&mut self, key: &str, index: usize) -> bool {
-        self.columns.move_column(key, index)
+        let changed = self.columns.move_column(key, index);
+        self.geometry_changed(changed);
+        changed
+    }
+
+    /// Applies a keyed drop within a pin region and reports the committed author-order change.
+    pub fn apply_column_move(&mut self, movement: &TableColumnMove) -> Option<ColumnOrderChange> {
+        let (from, to) = self.columns.relative_move_indices(movement)?;
+        self.move_column(&movement.source, to)
+            .then(|| ColumnOrderChange {
+                column: movement.source.clone(),
+                from,
+                to,
+            })
     }
 
     pub fn column_state(&self) -> Vec<ColumnState> {
@@ -310,6 +360,7 @@ impl Table {
             return false;
         }
         self.row_height = height;
+        self.geometry_changed(true);
         self.rebuild_axis = true;
         true
     }
@@ -330,6 +381,7 @@ impl Table {
             self.row_sizes.remove(key);
         }
         self.pending_row_sizes.insert(row.key.clone());
+        self.geometry_changed(true);
         true
     }
 
@@ -342,12 +394,91 @@ impl Table {
         }
     }
 
+    /// Counts values and measures numeric bounds after every filter except this column's own.
+    /// Includes collapsed records. Missing cells contribute to the null bucket.
+    pub fn column_facets(&self, column: &str) -> Option<ColumnFacets> {
+        self.column(column)?;
+        let filters: Vec<_> = self
+            .filters
+            .iter()
+            .filter(|filter| filter.column().is_none_or(|key| key != column))
+            .map(PreparedFilter::from)
+            .collect();
+        Some(ColumnFacets::collect(
+            self.raw
+                .iter()
+                .filter(|row| filters.iter().all(|filter| filter.matches(row)))
+                .map(|row| row.cell(column).unwrap_or(&UiValue::Null)),
+        ))
+    }
+
+    /// Aggregates all directly matching records in this group, including collapsed descendants.
+    pub fn group_aggregates(
+        &mut self,
+        group: &TableRowKey,
+        specs: &BTreeMap<ColumnKey, Aggregation>,
+    ) -> Option<BTreeMap<ColumnKey, UiValue>> {
+        self.prepare_projection();
+        Some(aggregate(
+            self.raw.group_members(self.projection.as_ref()?, group)?,
+            specs,
+        ))
+    }
+
+    /// Aggregates directly matching records across the table, independent of the window.
+    pub fn footer_aggregates(
+        &mut self,
+        specs: &BTreeMap<ColumnKey, Aggregation>,
+    ) -> BTreeMap<ColumnKey, UiValue> {
+        self.prepare_projection();
+        let projection = self
+            .projection
+            .as_ref()
+            .expect("initialized row projection");
+        aggregate(self.raw.matching(projection), specs)
+    }
+
     /// Sorts booleans, numbers, and strings in that type order. Missing or other values sort last.
     pub fn set_sort(&mut self, sort: Vec<SortColumn>) {
         if self.sort != sort {
             self.sort = sort;
             self.invalidate_projection();
         }
+    }
+
+    /// Sorting priority in primary-to-secondary order.
+    pub fn sort_spec(&self) -> &[SortColumn] {
+        &self.sort
+    }
+
+    fn toggle_sort_column(&mut self, column: &ColumnKey, append: bool) -> bool {
+        if !self.column(column).is_some_and(|def| def.visible) {
+            return false;
+        }
+        if append {
+            if let Some(sort) = self.sort.iter_mut().find(|sort| sort.column == *column) {
+                sort.direction = reversed_sort(sort.direction);
+            } else {
+                self.sort.push(SortColumn {
+                    column: column.clone(),
+                    direction: SortDirection::Ascending,
+                });
+            }
+            self.invalidate_projection();
+        } else {
+            let direction = self
+                .sort
+                .first()
+                .filter(|sort| sort.column == *column)
+                .map_or(SortDirection::Ascending, |sort| {
+                    reversed_sort(sort.direction)
+                });
+            self.set_sort(vec![SortColumn {
+                column: column.clone(),
+                direction,
+            }]);
+        }
+        true
     }
 
     /// Groups sorted roots by a column. Each root keeps its own subtree in the group.
@@ -368,6 +499,7 @@ impl Table {
             self.toggled.insert(key)
         };
         self.rows_dirty |= changed;
+        self.geometry_changed(changed);
         if changed && !expanded {
             self.invalidate_focus_requests();
         }
@@ -379,7 +511,14 @@ impl Table {
         &self.order.rows
     }
 
+    fn geometry_changed(&mut self, changed: bool) {
+        if changed {
+            self.geometry_revision = self.geometry_revision.wrapping_add(1);
+        }
+    }
+
     fn invalidate_projection(&mut self) {
+        self.geometry_changed(true);
         self.projection = None;
         self.rows_dirty = true;
     }
@@ -390,11 +529,19 @@ impl Table {
         }
     }
 
-    fn rebuild_row_order(&mut self, replaced: bool) {
-        let projection = self.projection.get_or_insert_with(|| {
+    fn prepare_projection(&mut self) {
+        self.projection.get_or_insert_with(|| {
             self.raw
                 .project(&self.filters, &self.sort, self.group_by.as_ref())
         });
+    }
+
+    fn rebuild_row_order(&mut self, replaced: bool) {
+        self.prepare_projection();
+        let projection = self
+            .projection
+            .as_ref()
+            .expect("initialized row projection");
         let order = self.raw.flatten(projection, &self.toggled);
         let previous = std::mem::replace(&mut self.order, order);
         if replaced {
@@ -783,6 +930,7 @@ impl Table {
         TableWindow {
             rows,
             columns: columns.columns,
+            header_groups: columns.header_groups,
             viewport,
             content_size: [columns.total, axis.total_size()],
             scroll: [columns.scroll, row_plan.scroll_offset],
@@ -791,6 +939,7 @@ impl Table {
                 row_plan.scroll_offset - scroll[1],
             ],
             center_clip: columns.clip,
+            center_content: columns.center_content,
             sticky_groups: request.sticky_groups,
             sticky_inset: row_plan.sticky.map_or(0.0, |header| {
                 (header.offset + f64::from(default_height)).clamp(0.0, viewport[1])
@@ -908,6 +1057,13 @@ fn seed_anchor<K: Clone>(selection: &mut SelectionCore<K>, seat: SeatId, key: &K
 
 fn finite(value: f64) -> f64 {
     if value.is_finite() { value } else { 0.0 }
+}
+
+fn reversed_sort(direction: SortDirection) -> SortDirection {
+    match direction {
+        SortDirection::Ascending => SortDirection::Descending,
+        SortDirection::Descending => SortDirection::Ascending,
+    }
 }
 
 fn selection_op(extend: bool, toggle: bool) -> SelectionOp {

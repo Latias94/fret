@@ -473,7 +473,7 @@ impl PlayInEditor {
         };
         let routed = self
             .graph
-            .handle_input(input, &PortRules, &mut self.host)
+            .handle_input(input.clone(), &PortRules, &mut self.host)
             .unwrap();
         assert!(routed, "graph rejected its routed input {input:?}");
         let published = self
