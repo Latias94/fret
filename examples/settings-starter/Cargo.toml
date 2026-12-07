@@ -2,22 +2,22 @@
 name = "fret-settings-starter"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.92"
+rust-version = "1.95"
 publish = false
 
 [workspace]
 
 [features]
-default = []
+default = ["backend-cpu"]
 backend-cpu = ["fret-host/backend-cpu"]
+backend-wgpu = ["fret-host/backend-wgpu"]
 
-# See README.md for the optional [patch.crates-io] block for testing against a checkout.
 [dependencies]
-fret-base = "=0.2.0"
-fret-core = "=0.2.0"
-fret-data = "=0.2.0"
-fret-host = { version = "=0.2.0", default-features = false, features = ["bundled-fonts", "hot-reload"] }
-winit = "=0.30.13"
+fret-base = { version = "=0.2.0", path = "../../crates/fret-base" }
+fret-core = { version = "=0.2.0", path = "../../crates/fret-core" }
+fret-data = { version = "=0.2.0", path = "../../crates/fret-data" }
+fret-host = { version = "=0.2.0", path = "../../crates/fret-host", default-features = false, features = ["system-fonts", "bundled-fonts", "hot-reload"] }
+winit = "0.31.0-beta.4"
 
 [dev-dependencies]
 tempfile = "=3.27.0"

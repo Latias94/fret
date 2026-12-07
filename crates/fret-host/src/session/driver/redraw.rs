@@ -10,18 +10,20 @@ use fret_data::frame::{SurfaceFrameInput, SurfaceFrameResult};
 #[cfg(feature = "backend-cpu")]
 use fret_render::DamageRegion;
 use fret_render::DrawList;
+#[cfg(feature = "backend-wgpu")]
 use fret_wgpu::{FrameStats, PassTargetKey};
-use winit::event_loop::{ActiveEventLoop, ControlFlow};
+use winit::event_loop::ActiveEventLoop;
 
 use super::super::docking::{DOCK_SURFACE, DockContainer};
 #[cfg(feature = "vello")]
 use super::super::gpu::VectorFrame;
-use super::super::gpu::gpu_error;
-use super::super::window::{NativeWindow, WindowGpu, live_window};
+use super::super::window::{NativeWindow, live_window};
 use super::super::{
-    ClipboardService, DeviceErrorState, FrameRequests, HostApp, HostCommand, HostError,
-    HostedSurface, RedrawPolicy, SurfacePaintIdentity, Surfaces,
+    ClipboardService, FrameRequests, HostApp, HostCommand, HostError, HostedSurface, RedrawPolicy,
+    SurfacePaintIdentity, Surfaces,
 };
+#[cfg(feature = "backend-wgpu")]
+use super::super::{DeviceErrorState, gpu::gpu_error, window::WindowGpu};
 use super::dock_paint::{DockPalette, Painter, compose_pane, compose_surface};
 use super::drag::MOUSE_CANCEL;
 use super::input::{apply_input_lock, redraw_after_input};
@@ -31,6 +33,7 @@ use crate::cpu::PresentFrame;
 use crate::{HostWindowId, SurfaceId};
 
 enum PresentedFrame {
+    #[cfg(feature = "backend-wgpu")]
     Wgpu(FrameStats),
     #[cfg(feature = "backend-cpu")]
     Cpu(Option<fret_cpu::CpuFrameStats>),
@@ -146,7 +149,7 @@ fn compose_dock<A: HostApp>(
                     compose_pane(list, &ui.list, pane)?;
                     siblings.extend(requests.siblings);
                     if redraw_after_frame(ui, requests.redraw, frame) {
-                        window.window.request_redraw();
+                        window.request_redraw();
                     }
                     Ok(())
                 },
@@ -226,6 +229,7 @@ fn cpu_frame_damage(ui: &HostedSurface, result: SurfaceFrameResult, force: bool)
     }
 }
 
+#[cfg(feature = "backend-wgpu")]
 fn validate_submission(
     errors: &DeviceErrorState,
     validate: impl FnOnce() -> Option<HostError>,
@@ -302,7 +306,7 @@ fn flush_window_semantics(
         }
     };
     if redraw {
-        window.window.request_redraw();
+        window.request_redraw();
     }
     window.publish_accessibility(ui, text);
     true
@@ -332,7 +336,7 @@ pub(super) fn finish_presentation<H>(
 impl<A: HostApp> Driver<A> {
     fn settle_frame(
         &mut self,
-        event_loop: &ActiveEventLoop,
+        event_loop: &dyn ActiveEventLoop,
         id: HostWindowId,
         surface: SurfaceId,
     ) -> bool {
@@ -362,7 +366,7 @@ impl<A: HostApp> Driver<A> {
 
     pub(in crate::session) fn drop_frame(
         &mut self,
-        event_loop: &ActiveEventLoop,
+        event_loop: &dyn ActiveEventLoop,
         id: HostWindowId,
     ) {
         let host = &mut self.session;
@@ -371,7 +375,7 @@ impl<A: HostApp> Driver<A> {
         {
             window.extracted = None;
             if window.active.is_some() {
-                window.window.request_redraw();
+                window.request_redraw();
             } else {
                 host.retire(event_loop, id);
             }
@@ -380,13 +384,14 @@ impl<A: HostApp> Driver<A> {
 
     pub(super) fn redraw(
         &mut self,
-        event_loop: &ActiveEventLoop,
+        event_loop: &dyn ActiveEventLoop,
         id: HostWindowId,
     ) -> Result<(), HostError> {
         #[cfg(feature = "backend-cpu")]
         let software = self.session.cpu.is_some();
         #[cfg(not(feature = "backend-cpu"))]
         let software = false;
+        #[cfg(feature = "backend-wgpu")]
         if !software
             && self
                 .session
@@ -436,7 +441,7 @@ impl<A: HostApp> Driver<A> {
 
     fn redraw_admitted(
         &mut self,
-        event_loop: &ActiveEventLoop,
+        event_loop: &dyn ActiveEventLoop,
         id: HostWindowId,
         #[cfg_attr(not(feature = "backend-cpu"), allow(unused_variables))] software: bool,
         commands: &mut Vec<HostCommand>,
@@ -489,12 +494,19 @@ impl<A: HostApp> Driver<A> {
         if software {
             return self.redraw_cpu(event_loop, id, frame, commands);
         }
-        self.redraw_gpu(event_loop, id, frame, commands)
+        #[cfg(feature = "backend-wgpu")]
+        return self.redraw_gpu(event_loop, id, frame, commands);
+        #[cfg(not(feature = "backend-wgpu"))]
+        {
+            let _ = frame;
+            Err(HostError::BackendUnavailable)
+        }
     }
 
+    #[cfg(feature = "backend-wgpu")]
     fn redraw_gpu(
         &mut self,
-        event_loop: &ActiveEventLoop,
+        event_loop: &dyn ActiveEventLoop,
         id: HostWindowId,
         admitted: Option<AdmittedWindowFrame>,
         commands: &mut Vec<HostCommand>,
@@ -511,7 +523,7 @@ impl<A: HostApp> Driver<A> {
             let surface = instance
                 .create_surface(window.window.clone())
                 .map_err(gpu_error)?;
-            let size = window.window.inner_size();
+            let size = window.window.surface_size();
             if let Some(graphics) = WindowGpu::new(surface, gpu, size, window.options)? {
                 window.install_gpu(graphics, size);
             }
@@ -521,13 +533,13 @@ impl<A: HostApp> Driver<A> {
             Acquire::Success(frame) => (frame, false),
             Acquire::Suboptimal(frame) => (frame, true),
             Acquire::Timeout => {
-                window.window.request_redraw();
+                window.request_redraw();
                 return Ok(());
             }
             Acquire::Occluded => {
                 if !window.revealed && window.window.is_visible() != Some(true) {
                     window.window.set_visible(true);
-                    window.window.request_redraw();
+                    window.request_redraw();
                 }
                 return Ok(());
             }
@@ -537,7 +549,7 @@ impl<A: HostApp> Driver<A> {
                 }
                 if matches!(status, Acquire::Lost) {
                     window.gpu = None;
-                    window.window.request_redraw();
+                    window.request_redraw();
                 } else {
                     window.refresh_surface(gpu);
                     window.configure_surface(gpu);
@@ -700,7 +712,7 @@ impl<A: HostApp> Driver<A> {
             window.refresh_surface(gpu);
         }
         if redraw_after_frame(ui, redraw, result) {
-            window.window.request_redraw();
+            window.request_redraw();
         }
         self.finish_window_frame(
             event_loop,
@@ -715,7 +727,7 @@ impl<A: HostApp> Driver<A> {
     #[cfg(feature = "backend-cpu")]
     fn redraw_cpu(
         &mut self,
-        event_loop: &ActiveEventLoop,
+        event_loop: &dyn ActiveEventLoop,
         id: HostWindowId,
         admitted: Option<AdmittedWindowFrame>,
         commands: &mut Vec<HostCommand>,
@@ -789,7 +801,7 @@ impl<A: HostApp> Driver<A> {
             window.reveal_on_present();
         }
         if redraw_after_frame(ui, redraw, result) {
-            window.window.request_redraw();
+            window.request_redraw();
         }
         self.finish_window_frame(
             event_loop,
@@ -804,7 +816,7 @@ impl<A: HostApp> Driver<A> {
     #[cfg(feature = "backend-cpu")]
     fn redraw_dock_cpu(
         &mut self,
-        event_loop: &ActiveEventLoop,
+        event_loop: &dyn ActiveEventLoop,
         commands: &mut Vec<HostCommand>,
     ) -> Result<(), HostError> {
         self.redraw_dock(event_loop, |host, app, display| {
@@ -846,9 +858,10 @@ impl<A: HostApp> Driver<A> {
         })
     }
 
+    #[cfg(feature = "backend-wgpu")]
     fn redraw_dock_gpu(
         &mut self,
-        event_loop: &ActiveEventLoop,
+        event_loop: &dyn ActiveEventLoop,
         frame: wgpu::SurfaceTexture,
         suboptimal: bool,
         commands: &mut Vec<HostCommand>,
@@ -969,7 +982,7 @@ impl<A: HostApp> Driver<A> {
 
     fn redraw_dock(
         &mut self,
-        event_loop: &ActiveEventLoop,
+        event_loop: &dyn ActiveEventLoop,
         render: impl FnOnce(
             &mut super::super::HostSession,
             &mut A,
@@ -996,7 +1009,7 @@ impl<A: HostApp> Driver<A> {
             mapping.scale(),
         )?
         else {
-            window.window.request_redraw();
+            window.request_redraw();
             return Ok(());
         };
         let result = render(host, &mut self.app, &payload);
@@ -1050,7 +1063,7 @@ impl<A: HostApp> Driver<A> {
         Ok(())
     }
 
-    fn commit_dock_focus(&mut self, event_loop: &ActiveEventLoop) -> Result<(), HostError> {
+    fn commit_dock_focus(&mut self, event_loop: &dyn ActiveEventLoop) -> Result<(), HostError> {
         let id = HostWindowId::PRIMARY;
         let modal_pane = self.session.dock_modal_pane();
         let host = &mut self.session;
@@ -1058,7 +1071,7 @@ impl<A: HostApp> Driver<A> {
         let request = dock.host.pane_focus_request(DOCK_SURFACE)?;
         let window = &host.windows[&id];
         let previous = window.active;
-        let window_focused = window.window.has_focus();
+        let window_focused = window.has_focus();
         let held_gap = previous.filter(|&surface| dock.is_source_gap(surface));
         let requested = request.map(|request| request.target());
         let requested_pane = match requested {
@@ -1113,7 +1126,7 @@ impl<A: HostApp> Driver<A> {
 
     pub(super) fn change_dock_focus(
         &mut self,
-        event_loop: &ActiveEventLoop,
+        event_loop: &dyn ActiveEventLoop,
         target: Option<SurfaceId>,
     ) {
         let id = HostWindowId::PRIMARY;
@@ -1158,7 +1171,7 @@ impl<A: HostApp> Driver<A> {
         if dock.presented.is_none() {
             return;
         }
-        let focus = if window.window.has_focus() {
+        let focus = if window.has_focus() {
             window
                 .active
                 .map_or(DockspaceHostFocus::Workspace, |surface| {
@@ -1197,7 +1210,7 @@ impl<A: HostApp> Driver<A> {
             .collect();
         dock.a11y.publish(
             &panes,
-            window.active.filter(|_| window.window.has_focus()),
+            window.active.filter(|_| window.has_focus()),
             window.input_mapping(),
             &mut host.surfaces,
             &mut host.text,
@@ -1207,7 +1220,7 @@ impl<A: HostApp> Driver<A> {
 
     fn finish_window_frame(
         &mut self,
-        event_loop: &ActiveEventLoop,
+        event_loop: &dyn ActiveEventLoop,
         id: HostWindowId,
         surface: SurfaceId,
         siblings: Vec<SurfaceId>,
@@ -1254,19 +1267,25 @@ impl<A: HostApp> Driver<A> {
             window.publish_accessibility(ui, &mut self.session.text);
         }
         self.sync_popups(event_loop, id);
+        #[cfg(any(feature = "backend-cpu", feature = "backend-wgpu"))]
         let mut commands = match presentation {
+            #[cfg(feature = "backend-wgpu")]
             PresentedFrame::Wgpu(stats) => self.app.presented(surface, id, stats),
             #[cfg(feature = "backend-cpu")]
             PresentedFrame::Cpu(Some(stats)) => self.app.cpu_presented(surface, id, stats),
             #[cfg(feature = "backend-cpu")]
             PresentedFrame::Cpu(None) => Vec::new(),
         };
+        #[cfg(not(any(feature = "backend-cpu", feature = "backend-wgpu")))]
+        let _ = (siblings, presentation);
+        #[cfg(any(feature = "backend-cpu", feature = "backend-wgpu"))]
         commands.extend(
             siblings
                 .into_iter()
                 .filter(|sibling| *sibling != surface)
                 .map(super::super::HostCommand::Redraw),
         );
+        #[cfg(any(feature = "backend-cpu", feature = "backend-wgpu"))]
         self.commands(event_loop, commands);
     }
 
@@ -1279,6 +1298,7 @@ impl<A: HostApp> Driver<A> {
         {
             self.session.native.remove(&window.window.id());
             drop(window);
+            #[cfg(feature = "backend-wgpu")]
             if let Some(gpu) = self
                 .session
                 .gpu
@@ -1290,6 +1310,7 @@ impl<A: HostApp> Driver<A> {
         }
     }
 
+    #[cfg(feature = "backend-wgpu")]
     pub(super) fn gpu_error(&mut self, error: &str) {
         for (&id, window) in &self.session.windows {
             if !window.retiring {
@@ -1298,6 +1319,7 @@ impl<A: HostApp> Driver<A> {
         }
     }
 
+    #[cfg(feature = "backend-wgpu")]
     pub(in crate::session) fn recover_gpu(&mut self, now: Instant) -> Result<(), HostError> {
         if self.gpu_recovery.deadline().is_none()
             && let Some(device) = self.session.lost_gpu().cloned()
@@ -1343,7 +1365,7 @@ impl<A: HostApp> Driver<A> {
         Ok(())
     }
 
-    pub(super) fn wait(&mut self, event_loop: &ActiveEventLoop) {
+    pub(super) fn wait(&mut self, event_loop: &dyn ActiveEventLoop) {
         self.flush_mouse_motion(event_loop);
         self.flush_native_releases(event_loop);
         let now = Instant::now();
@@ -1390,6 +1412,7 @@ impl<A: HostApp> Driver<A> {
             }
             window.finish_ime_event_batch();
         }
+        #[cfg(feature = "backend-wgpu")]
         if let Some(gpu) = self
             .session
             .gpu
@@ -1398,6 +1421,7 @@ impl<A: HostApp> Driver<A> {
         {
             let _ = gpu.device.poll(wgpu::PollType::Poll);
         }
+        #[cfg(feature = "backend-wgpu")]
         if let Err(error) = self.recover_gpu(Instant::now()) {
             self.gpu_error(&error.to_string());
             self.session.fatal = Some(error);
@@ -1422,10 +1446,13 @@ impl<A: HostApp> Driver<A> {
             None
         };
         let now = Instant::now();
+        #[cfg(feature = "backend-wgpu")]
         let gpu_retry = self
             .gpu_recovery
             .deadline()
             .filter(|_| !self.session.exiting);
+        #[cfg(not(feature = "backend-wgpu"))]
+        let gpu_retry = None;
         let dock_scroll = self.session.dock.as_ref().and_then(|dock| {
             self.session
                 .drag
@@ -1455,7 +1482,7 @@ impl<A: HostApp> Driver<A> {
                 expired_shortcuts.push(id);
             } else {
                 if ui.advance_shortcut_clock(now) {
-                    window.window.request_redraw();
+                    window.request_redraw();
                 }
                 deadline = deadline.into_iter().chain(ui.shortcut_deadline()).min();
             }
@@ -1486,12 +1513,12 @@ impl<A: HostApp> Driver<A> {
                     window.caret_clock.tick_for_wait(ui, now)
                 });
             if timer_due || caret_changed {
-                window.window.request_redraw();
+                window.request_redraw();
             }
             deadline = deadline
                 .into_iter()
-                .chain(timer_deadline)
-                .chain(caret_deadline)
+                .chain(window.redraw_before(now, timer_deadline))
+                .chain(window.redraw_before(now, caret_deadline))
                 .min();
         }
         for id in expired_shortcuts {
@@ -1502,10 +1529,11 @@ impl<A: HostApp> Driver<A> {
                 deadline = deadline.into_iter().chain(ui.shortcut_deadline()).min();
             }
         }
-        event_loop.set_control_flow(deadline.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
+        super::super::window::wait_until(event_loop, now, deadline);
     }
 }
 
+#[cfg(feature = "backend-wgpu")]
 fn present_clear(
     window: &super::super::window::NativeWindow,
     gpu: &mut super::super::SharedGpuContext,
@@ -1531,7 +1559,7 @@ fn present_clear(
     gpu.queue.present(frame);
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "backend-wgpu"))]
 #[path = "../../../tests/support/native_gpu_submission.rs"]
 mod native_gpu_submission;
 

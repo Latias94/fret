@@ -73,7 +73,7 @@ KIT_DEPS: dict[str, set[str]] = {
 
 PROC_MACRO_DEPS = {"syn", "quote", "proc-macro2"}
 HOST_DEPS = {
-    "winit", "wgpu", "accesskit", "accesskit_winit", "notify", "arboard", "zbus",
+    "winit", "wgpu", "accesskit", "accesskit_winit", "accesskit_xplat", "notify", "arboard", "zbus",
     "x11rb", "objc2", "objc2-app-kit", "windows", "windows-sys", "windows-registry",
     "wl-clipboard-rs", "clipboard-win", "wasm-bindgen", "web-sys", "softbuffer",
 }
@@ -241,6 +241,7 @@ def check_workspace(manifest: str, allowed: dict[str, set[str]], errors: list[st
         disallowed_external = external & FORBIDDEN_EXTERNAL_DEPS.get(name, set())
         if name in HOSTLESS:
             disallowed_external |= external & (HOST_DEPS | PROC_MACRO_DEPS)
+            disallowed_external |= {dep for dep in external if in_families(dep, {"winit"})}
         if name in ALLOWED_EXTERNAL_DEPS:
             disallowed_external |= external - ALLOWED_EXTERNAL_DEPS[name]
         disallowed_external |= {
@@ -310,6 +311,44 @@ def check_dependency_closures(manifest: str, packages: set[str], errors: list[st
                     break
 
 
+def resolved_dependency_chain(meta: dict, root: str, forbidden: set[str], families: set[str]) -> str | None:
+    packages = {pkg["id"]: pkg["name"] for pkg in meta["packages"]}
+    nodes = {node["id"]: node for node in meta["resolve"]["nodes"]}
+    member, = (pkg for pkg in meta["workspace_members"] if packages[pkg] == root)
+    pending = [(member, [root])]
+    seen = set()
+    while pending:
+        package, chain = pending.pop()
+        if package in seen:
+            continue
+        seen.add(package)
+        if packages[package] in forbidden or in_families(packages[package], families):
+            return " -> ".join(chain)
+        for dep in sorted(nodes[package]["deps"], key=lambda dep: dep["pkg"], reverse=True):
+            if any(kind["kind"] != "dev" for kind in dep["dep_kinds"]):
+                pending.append((dep["pkg"], chain + [packages[dep["pkg"]]]))
+    return None
+
+
+def check_cpu_host(errors: list[str]) -> None:
+    for manifest, root in (
+        ("crates/fret-host/Cargo.toml", "fret-host"),
+        ("examples/settings-starter/Cargo.toml", "fret-settings-starter"),
+    ):
+        for target in CI_TARGETS:
+            try:
+                meta = json.loads(subprocess.check_output([
+                    "cargo", "metadata", "--locked", "--format-version", "1",
+                    "--no-default-features", "--features", "backend-cpu",
+                    "--filter-platform", target, "--manifest-path", manifest,
+                ], cwd=ROOT, text=True))
+                chain = resolved_dependency_chain(meta, root, {"fret-wgpu"}, {"wgpu", "naga"})
+                if chain:
+                    errors.append(f"{manifest}: forbidden CPU-only dependency for {target}: {chain}")
+            except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
+                errors.append(f"{manifest}: could not check CPU-only dependency closure for {target}: {error}")
+
+
 def main() -> int:
     errors: list[str] = []
     print("Fret Layering & Boundary Report:")
@@ -322,6 +361,8 @@ def main() -> int:
             check_workspace(manifest, allowed, errors)
         except (OSError, ValueError, subprocess.CalledProcessError) as error:
             errors.append(f"{manifest}: could not check workspace dependencies: {error}")
+
+    check_cpu_host(errors)
 
     # Enforce explicit allowlisted built-in WGSL manifest in fret-wgpu (ADR-0002 / ADR-0022)
     wgpu_root = ROOT / "crates" / "fret-wgpu"

@@ -41,7 +41,10 @@ impl SharedCpuContext {
         &mut self.renderer
     }
 
-    pub(super) fn create_window(&self, window: Arc<Window>) -> Result<WindowCpu, CpuPresentError> {
+    pub(super) fn create_window(
+        &self,
+        window: Arc<dyn Window>,
+    ) -> Result<WindowCpu, CpuPresentError> {
         Ok(WindowCpu {
             presenter: CpuPresenter::with_display(&self.display, window)?,
             presented: None,

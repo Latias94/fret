@@ -12,7 +12,7 @@ use fret_core::{
 };
 use fret_render::Rect;
 use std::time::{Duration, Instant};
-use winit::{event::Ime, keyboard::ModifiersState, window::ImePurpose as WinitIme};
+use winit::{event::Ime, keyboard::ModifiersState};
 
 fn editor() -> (HostedSurface, TextLayoutCache) {
     let mut tree = UiTree::new();
@@ -34,7 +34,7 @@ fn editor() -> (HostedSurface, TextLayoutCache) {
 
 #[test]
 fn native_ime_sends_only_changes_to_the_window() {
-    use ImeUpdate::{Allowed, CursorArea, Purpose};
+    use ImeUpdate::{CursorArea, Disable, Enable};
     let mut cache = ImeCache::default();
     let query = ImeQuery {
         node: Default::default(),
@@ -44,15 +44,15 @@ fn native_ime_sends_only_changes_to_the_window() {
     };
     let sync = |cache: &mut ImeCache, query, zoom| {
         let mut calls = Vec::new();
-        cache.sync(query, zoom, |call| calls.push(call));
+        cache.sync(query, zoom, |call| {
+            calls.push(call);
+            true
+        });
         calls
     };
 
     assert!(sync(&mut cache, None, 1.0).is_empty());
-    assert_eq!(
-        sync(&mut cache, Some(query.clone()), 1.0),
-        [Purpose(WinitIme::Password)]
-    );
+    assert!(sync(&mut cache, Some(query.clone()), 1.0).is_empty());
     assert!(sync(&mut cache, Some(query.clone()), 1.0).is_empty());
 
     let query = ImeQuery {
@@ -61,11 +61,7 @@ fn native_ime_sends_only_changes_to_the_window() {
     };
     assert_eq!(
         sync(&mut cache, Some(query.clone()), 1.0),
-        [
-            Purpose(WinitIme::Normal),
-            Allowed(true),
-            CursorArea([4.0, 8.0, 1.0, 12.0])
-        ]
+        [Enable([4.0, 8.0, 1.0, 12.0])]
     );
     let zoomed = CursorArea([8.0, 16.0, 2.0, 24.0]);
     assert_eq!(sync(&mut cache, Some(query.clone()), 2.0), [zoomed]);
@@ -75,16 +71,22 @@ fn native_ime_sends_only_changes_to_the_window() {
         cursor_area: Rect::new(6.0, 8.0, 1.0, 12.0),
         ..query
     };
-    let moved = CursorArea([12.0, 16.0, 2.0, 24.0]);
-    assert_eq!(sync(&mut cache, Some(query.clone()), 2.0), [moved]);
-    assert_eq!(sync(&mut cache, None, 2.0), [Allowed(false)]);
+    let moved = [12.0, 16.0, 2.0, 24.0];
+    assert_eq!(
+        sync(&mut cache, Some(query.clone()), 2.0),
+        [CursorArea(moved)]
+    );
+    assert_eq!(sync(&mut cache, None, 2.0), [Disable]);
     assert!(sync(&mut cache, None, 2.0).is_empty());
     assert_eq!(
         sync(&mut cache, Some(query.clone()), 2.0),
-        [Allowed(true), moved]
+        [Enable([12.0, 16.0, 2.0, 24.0])]
     );
     assert!(cache.invalidate_cursor_area());
-    assert_eq!(sync(&mut cache, Some(query.clone()), 2.0), [moved]);
+    assert_eq!(
+        sync(&mut cache, Some(query.clone()), 2.0),
+        [CursorArea(moved)]
+    );
     assert!(sync(&mut cache, Some(query.clone()), 2.0).is_empty());
 
     let coordinates = SurfaceCoordinates::new([200, 100], 2.0, 1.0).with_policy(
@@ -94,7 +96,10 @@ fn native_ime_sends_only_changes_to_the_window() {
         fret_core::UiScaleSnap::Continuous,
     );
     let mut calls = Vec::new();
-    cache.sync_for_window(Some(query), coordinates.mapping(), |call| calls.push(call));
+    cache.sync_for_window(Some(query), coordinates.mapping(), |call| {
+        calls.push(call);
+        true
+    });
     assert_eq!(calls, [CursorArea([28.0, 4.0, 0.5, 6.0])]);
 }
 
@@ -123,7 +128,10 @@ fn native_ime_fences_events_when_the_editor_changes_in_the_same_pane() {
                 marked_range_utf16: None,
             }),
             mapping,
-            |update| updates.push(update),
+            |update| {
+                updates.push(update);
+                true
+            },
         );
         updates
     };
@@ -132,21 +140,14 @@ fn native_ime_fences_events_when_the_editor_changes_in_the_same_pane() {
 
     assert_eq!(
         sync(&mut cache, first, 4.0),
-        [
-            ImeUpdate::Allowed(true),
-            ImeUpdate::CursorArea([4.0, 8.0, 1.0, 12.0])
-        ]
+        [ImeUpdate::Enable([4.0, 8.0, 1.0, 12.0])]
     );
     assert!(cache.accepts_event(&Ime::Enabled));
     assert!(cache.accepts_event(&preedit));
 
     assert_eq!(
         sync(&mut cache, second, 4.0),
-        [
-            ImeUpdate::Allowed(false),
-            ImeUpdate::Allowed(true),
-            ImeUpdate::CursorArea([4.0, 8.0, 1.0, 12.0])
-        ]
+        [ImeUpdate::Disable, ImeUpdate::Enable([4.0, 8.0, 1.0, 12.0])]
     );
     assert!(!cache.accepts_event(&preedit));
     assert!(!cache.accepts_event(&commit));
@@ -165,7 +166,7 @@ fn native_ime_fences_events_when_the_editor_changes_in_the_same_pane() {
 
 #[test]
 fn native_ime_clamps_empty_cursor_height_and_debounces_subpixel_jitter() {
-    use ImeUpdate::{Allowed, CursorArea, Purpose};
+    use ImeUpdate::{CursorArea, Disable, Enable};
     let mut cache = ImeCache::default();
     let query = |x, purpose| ImeQuery {
         node: Default::default(),
@@ -175,22 +176,22 @@ fn native_ime_clamps_empty_cursor_height_and_debounces_subpixel_jitter() {
     };
     let mut sync = |query| {
         let mut updates = Vec::new();
-        cache.sync(Some(query), 0.5, |update| updates.push(update));
+        cache.sync(Some(query), 0.5, |update| {
+            updates.push(update);
+            true
+        });
         updates
     };
     assert_eq!(
         sync(query(4.0, ImePurpose::Normal)),
-        [Allowed(true), CursorArea([2.0, 4.0, 0.0, 0.5])]
+        [Enable([2.0, 4.0, 0.0, 0.5])]
     );
     assert!(sync(query(4.75, ImePurpose::Normal)).is_empty());
     assert_eq!(
         sync(query(5.0, ImePurpose::Normal)),
         [CursorArea([2.5, 4.0, 0.0, 0.5])]
     );
-    assert_eq!(
-        sync(query(5.0, ImePurpose::Password)),
-        [Allowed(false), Purpose(WinitIme::Password)]
-    );
+    assert_eq!(sync(query(5.0, ImePurpose::Password)), [Disable]);
     assert!(sync(query(6.0, ImePurpose::Password)).is_empty());
 }
 
@@ -207,7 +208,10 @@ fn native_ime_reopens_the_same_editor_and_fences_the_retired_composition() {
             ImeTarget::current(surface, ui),
             ui.tree.ime_query(node, &mut text),
             mapping,
-            |update| updates.push(update),
+            |update| {
+                updates.push(update);
+                true
+            },
         );
         updates
     };
@@ -222,7 +226,7 @@ fn native_ime_reopens_the_same_editor_and_fences_the_retired_composition() {
     assert!(!cache.accepts_event(&Ime::Disabled));
     assert!(matches!(
         settle(&mut cache, &ui).as_slice(),
-        [ImeUpdate::Allowed(true), ImeUpdate::CursorArea(_)]
+        [ImeUpdate::Enable(_)]
     ));
     assert!(settle(&mut cache, &ui).is_empty());
     assert!(cache.accepts_event(&commit));
@@ -252,7 +256,7 @@ fn native_escape_after_a_preedit_clear_and_redraw_retires_the_pending_commit() {
             ImeTarget::current(surface, ui),
             ui.tree.ime_query(node, &mut text),
             mapping,
-            |_| (),
+            |_| true,
         );
     };
     settle(&mut cache, &ui);
@@ -310,7 +314,7 @@ fn native_ime_disabled_keeps_the_forwarded_confirm_key_owned() {
             ImeTarget::current(surface, &ui),
             ui.tree.ime_query(node, &mut text),
             SurfaceCoordinates::new([240, 60], 1.0, 1.0).mapping(),
-            |_| (),
+            |_| true,
         );
         assert!(cache.accepts_event(&Ime::Enabled));
         for event in [
@@ -356,17 +360,17 @@ fn native_ime_restores_the_same_candidate_area_after_refocus() {
     let mut sync = |ui: &HostedSurface| {
         let mut calls = Vec::new();
         let query = ui.tree.ime_query(ui.root, &mut text);
-        cache.sync(query, 1.0, |call| calls.push(call));
+        cache.sync(query, 1.0, |call| {
+            calls.push(call);
+            true
+        });
         calls
     };
     let first = sync(&ui);
-    assert!(matches!(
-        first.as_slice(),
-        [ImeUpdate::Allowed(true), ImeUpdate::CursorArea(_)]
-    ));
+    assert!(matches!(first.as_slice(), [ImeUpdate::Enable(_)]));
 
     surface_input(&mut ui, &InputEvent::WindowFocus(false), |_| None);
-    assert_eq!(sync(&ui), [ImeUpdate::Allowed(false)]);
+    assert_eq!(sync(&ui), [ImeUpdate::Disable]);
     assert!(sync(&ui).is_empty());
     assert_eq!(
         ui.tree.selected_range_utf16(ui.root),
@@ -380,8 +384,8 @@ fn native_ime_restores_the_same_candidate_area_after_refocus() {
 #[cfg(feature = "backend-cpu")]
 impl crate::session::driver::Driver<()> {
     pub(in crate::session) fn native_dock_ime(
-        events: &winit::event_loop::ActiveEventLoop,
-        proxy: &winit::event_loop::EventLoopProxy<crate::session::HostEvent>,
+        events: &dyn winit::event_loop::ActiveEventLoop,
+        proxy: &crate::session::HostEventProxy,
     ) {
         use crate::session::{HostApp, HostCommand, driver::Driver};
         use crate::{HostWindowId, SurfaceId};

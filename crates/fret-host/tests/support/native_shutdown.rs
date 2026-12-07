@@ -6,7 +6,9 @@ use dockspace::model::{
 use fret_core::{NodeKind, NodeStyle, UiTree, behaviors::KeepLifecycle};
 
 use super::*;
-use crate::session::{HostConfig, gpu::GpuOwnership};
+use crate::session::HostConfig;
+#[cfg(feature = "backend-wgpu")]
+use crate::session::gpu::GpuOwnership;
 use crate::{HostWindowId, SurfaceId};
 
 const PRIMARY: HostWindowId = HostWindowId::PRIMARY;
@@ -54,7 +56,9 @@ fn primary_close_plan_covers_hidden_tabs_and_contained_panes() {
     let mut session = HostSession::with_instance(
         HostConfig::default(),
         surface(),
+        #[cfg(feature = "backend-wgpu")]
         GpuOwnership::Owned(Default::default()),
+        #[cfg(feature = "backend-wgpu")]
         None,
     );
     layout(&mut session);
@@ -63,6 +67,7 @@ fn primary_close_plan_covers_hidden_tabs_and_contained_panes() {
         session,
         app: App,
         check_popup_lifetimes: false,
+        #[cfg(feature = "backend-wgpu")]
         gpu_recovery: Default::default(),
     };
     let plan = driver.make_close_plan(PRIMARY, driver.session.window_surfaces(PRIMARY));
@@ -74,8 +79,8 @@ fn primary_close_plan_covers_hidden_tabs_and_contained_panes() {
 #[cfg(feature = "backend-cpu")]
 impl Driver<()> {
     pub(in crate::session) fn native_modal_blocks_background_close(
-        events: &ActiveEventLoop,
-        proxy: &winit::event_loop::EventLoopProxy<HostEvent>,
+        events: &dyn ActiveEventLoop,
+        proxy: &crate::session::HostEventProxy,
     ) {
         use fret_core::behaviors::{Layer, LayerKind};
 
@@ -129,11 +134,9 @@ impl Driver<()> {
     }
 
     pub(in crate::session) fn native_close_approval(
-        events: &ActiveEventLoop,
-        proxy: &winit::event_loop::EventLoopProxy<HostEvent>,
+        events: &dyn ActiveEventLoop,
+        proxy: &crate::session::HostEventProxy,
     ) {
-        use winit::application::ApplicationHandler;
-
         struct App {
             pane_decision: CloseDecision,
             plans: Vec<(ClosePlan, CloseReason)>,
@@ -238,7 +241,7 @@ impl Driver<()> {
         let (exit_plan, reason) = driver.app.plans[2].clone();
         assert_eq!(reason, CloseReason::SessionExit);
         assert_eq!(exit_plan.surfaces(), [DOCUMENT, INACTIVE, FLOATING]);
-        driver.user_event(
+        driver.handle_host_event(
             events,
             HostEvent::ResolveClose {
                 plan: pane_plan,
@@ -249,7 +252,7 @@ impl Driver<()> {
         assert!(driver.app.destroyed.is_empty());
         assert_eq!(driver.session.active_document_context(), document);
 
-        driver.user_event(
+        driver.handle_host_event(
             events,
             HostEvent::ResolveClose {
                 plan: exit_plan,

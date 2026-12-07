@@ -4,69 +4,6 @@ use wasm_bindgen::{Clamped, JsCast, JsValue};
 use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement, ImageData};
 
 use super::{CpuPresentError, Framebuffer, PresentFrame, pixel_rects};
-use crate::HostBackend;
-
-/// The presenter selected for a browser canvas. The application drives the frame loop.
-#[derive(Debug)]
-pub enum BrowserPresenter {
-    Wgpu {
-        surface: wgpu::Surface<'static>,
-        adapter: wgpu::Adapter,
-        device: wgpu::Device,
-        queue: wgpu::Queue,
-    },
-    Cpu(CpuPresenter),
-}
-
-/// Browser canvas startup failed.
-#[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
-pub enum BrowserPresentError {
-    #[error(transparent)]
-    Adapter(#[from] wgpu::RequestAdapterError),
-    #[error(transparent)]
-    Device(#[from] wgpu::RequestDeviceError),
-    #[error(transparent)]
-    Surface(#[from] wgpu::CreateSurfaceError),
-    #[error(transparent)]
-    Cpu(#[from] CpuPresentError),
-}
-
-impl BrowserPresenter {
-    /// Selects a backend on a canvas whose rendering context has not been acquired.
-    /// `Auto` tries WebGPU before falling back to Canvas2D. GPU applications configure
-    /// the returned surface and manage their frame loop.
-    pub async fn new(
-        canvas: HtmlCanvasElement,
-        backend: HostBackend,
-    ) -> Result<Self, BrowserPresentError> {
-        match backend {
-            HostBackend::Cpu => Ok(Self::Cpu(CpuPresenter::new(canvas)?)),
-            HostBackend::Wgpu => Self::webgpu(canvas).await,
-            HostBackend::Auto => match Self::webgpu(canvas.clone()).await {
-                Ok(presenter) => Ok(presenter),
-                Err(_) => Ok(Self::Cpu(CpuPresenter::new(canvas)?)),
-            },
-        }
-    }
-
-    async fn webgpu(canvas: HtmlCanvasElement) -> Result<Self, BrowserPresentError> {
-        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
-        descriptor.backends = wgpu::Backends::BROWSER_WEBGPU;
-        let instance = wgpu::Instance::new(descriptor);
-        // Creating a surface fixes the canvas context type. Ensure the GPU can provide
-        // both an adapter and a device while Canvas2D is still an option.
-        let adapter = instance.request_adapter(&Default::default()).await?;
-        let (device, queue) = adapter.request_device(&Default::default()).await?;
-        let surface = instance.create_surface(wgpu::SurfaceTarget::Canvas(canvas))?;
-        Ok(Self::Wgpu {
-            surface,
-            adapter,
-            device,
-            queue,
-        })
-    }
-}
 
 /// Presents software frames to a browser canvas. The application drives the frame loop.
 #[derive(Debug)]

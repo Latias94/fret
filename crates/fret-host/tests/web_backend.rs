@@ -1,4 +1,7 @@
-#![cfg(all(target_arch = "wasm32", feature = "backend-cpu"))]
+#![cfg(all(
+    target_arch = "wasm32",
+    any(feature = "backend-cpu", feature = "backend-wgpu")
+))]
 
 use fret_host::{BrowserPresenter, HostBackend};
 use wasm_bindgen::prelude::*;
@@ -19,5 +22,13 @@ pub async fn start_browser_presenter(
     let presenter = BrowserPresenter::new(canvas, backend)
         .await
         .map_err(|error| JsValue::from_str(&error.to_string()))?;
-    Ok(matches!(presenter, BrowserPresenter::Wgpu { .. }))
+    #[cfg(feature = "backend-wgpu")]
+    {
+        Ok(matches!(presenter, BrowserPresenter::Wgpu { .. }))
+    }
+    #[cfg(not(feature = "backend-wgpu"))]
+    {
+        let BrowserPresenter::Cpu(_) = presenter;
+        Ok(false)
+    }
 }

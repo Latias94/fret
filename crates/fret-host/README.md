@@ -28,6 +28,9 @@ host. Return the live mounts from `HostApp::frame_mounts` so that the host can r
 before layout and input. `fret_host::session::UiSurfaceRuntime` is the Base frame helper used by
 `HostApp::flush_surface_mounts`.
 
+`HostApp::ready` receives a `HostEventProxy` that can wake the native event loop
+with a `HostEvent` from a worker thread, such as after a watched file changes.
+
 Enable `HostConfig::visual_inspector` to open DevTools with F12 when the `devtools` feature is
 available. Pick a mounted element to inspect its hierarchy and cascade or preview pseudo states.
 The Store view can edit writable public paths. Events and Perf show recent activity, and the
@@ -36,10 +39,11 @@ previous observer.
 
 ## Software rendering
 
-Enable `fret-host`'s `backend-cpu` feature and set `HostConfig::backend` to
-`HostBackend::Cpu` for software rendering, or `HostBackend::Auto` to prefer a hardware
-WGPU adapter and fall back at startup. `HostBackend::Wgpu` is the default.
-`HostSession::with_gpu` uses the application's GPU and existing device recovery hooks.
+Enable `fret-host` with `default-features = false` and `features = ["backend-cpu", "system-fonts"]`
+for a software-only build. `HostConfig` selects `HostBackend::Cpu` in this configuration.
+With both `backend-cpu` and `backend-wgpu` enabled, `HostBackend::Auto` prefers hardware WGPU
+and falls back to software at startup. The default feature set selects WGPU.
+`HostSession::with_gpu` uses the application's GPU and device recovery hooks.
 
 Use `HostApp::before_cpu_frame` to update software resources through
 `SharedCpuContext::renderer_mut()`, and `HostApp::cpu_presented` to read software
@@ -48,10 +52,11 @@ Include affected surfaces in `FrameRequests::siblings` to schedule those frames.
 
 Desktop software windows use softbuffer and present opaque RGB. Translucent pixels are
 composited over black. In the browser, await `BrowserPresenter::new(canvas, HostBackend::Auto)`
-before acquiring a rendering context for the canvas. It returns a WebGPU surface, adapter,
-device and queue when initialization succeeds, or a Canvas2D `CpuPresenter`. Select `HostBackend::Cpu`
-to start directly in Canvas2D. The application drives the frame loop and configures the WebGPU
-surface or calls `CpuPresenter::present` with a `DrawList`, its font resolver, and logical damage.
+before acquiring a rendering context for the canvas. Enable `backend-wgpu` for WebGPU or
+`backend-cpu` for Canvas2D. With both features enabled, `Auto` tries WebGPU and falls back
+to Canvas2D. Select `HostBackend::Cpu` to start directly in Canvas2D. The application drives
+the frame loop and configures the WebGPU surface or calls `CpuPresenter::present` with a `DrawList`,
+its font resolver, and logical damage.
 The canvas backing dimensions are physical pixels, and the Canvas2D output retains alpha.
 
 ## Text layout

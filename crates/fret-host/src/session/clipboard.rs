@@ -3,8 +3,10 @@
 use std::{borrow::Cow, fmt};
 
 use thiserror::Error;
+use unicode_segmentation::UnicodeSegmentation;
 
 const MIME_LABEL_MAX: usize = 127;
+pub(super) const TEXT_INPUT_LIMIT: usize = 1024 * 1024;
 
 #[derive(Debug, Error)]
 #[non_exhaustive]
@@ -21,6 +23,72 @@ pub enum ClipboardError {
     PayloadTooLarge,
     #[error("native clipboard operation failed: {0}")]
     Native(String),
+}
+
+/// A selected clipboard representation. `image/*` requests a decoded RGBA8 image;
+/// an exact binary MIME name requests its encoded payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClipboardPayload {
+    Text(String),
+    Html(String),
+    Image(ClipboardImage),
+    Binary { mime: String, bytes: Vec<u8> },
+}
+
+impl ClipboardPayload {
+    fn byte_len(&self) -> usize {
+        match self {
+            Self::Text(text) | Self::Html(text) => text.len(),
+            Self::Image(image) => image.rgba().len(),
+            Self::Binary { bytes, .. } => bytes.len(),
+        }
+    }
+}
+
+fn limit_text(mut text: String, limit: usize) -> String {
+    if text.len() > limit {
+        let end = text
+            .grapheme_indices(true)
+            .take_while(|(start, grapheme)| start + grapheme.len() <= limit)
+            .last()
+            .map_or(0, |(start, grapheme)| start + grapheme.len());
+        text.truncate(end);
+    }
+    text
+}
+
+fn negotiate(
+    preferred: &[&str],
+    max_bytes: usize,
+    mut read: impl FnMut(&str, usize) -> Result<ClipboardPayload, ClipboardError>,
+) -> Result<ClipboardPayload, ClipboardError> {
+    let formats = preferred
+        .iter()
+        .map(|format| {
+            if format.eq_ignore_ascii_case("image/*") {
+                Ok(Cow::Borrowed("image/*"))
+            } else {
+                mime_name(format)
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut too_large = false;
+    for format in formats {
+        match read(&format, max_bytes) {
+            Ok(ClipboardPayload::Text(text)) => {
+                return Ok(ClipboardPayload::Text(limit_text(text, max_bytes)));
+            }
+            Ok(payload) if payload.byte_len() <= max_bytes => return Ok(payload),
+            Ok(_) | Err(ClipboardError::PayloadTooLarge) => too_large = true,
+            Err(ClipboardError::ContentUnavailable | ClipboardError::Unsupported(_)) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(if too_large {
+        ClipboardError::PayloadTooLarge
+    } else {
+        ClipboardError::ContentUnavailable
+    })
 }
 
 /// A tightly packed, top-left-origin image with straight-alpha RGBA8 pixels.
@@ -96,6 +164,37 @@ impl fmt::Debug for ClipboardService {
 }
 
 impl ClipboardService {
+    /// Tries formats in caller preference order and retrieves at most one usable representation.
+    /// `text/plain` is UTF-8 truncated at an extended grapheme boundary. HTML and image/binary
+    /// payloads must fit intact. Native text and image APIs may materialize the selected item
+    /// before its size can be checked. All returned payloads respect `max_bytes`.
+    pub fn read_preferred(
+        &mut self,
+        preferred: &[&str],
+        max_bytes: usize,
+    ) -> Result<ClipboardPayload, ClipboardError> {
+        negotiate(preferred, max_bytes, |mime, limit| match mime {
+            "text/plain" => self.get_text().map(ClipboardPayload::Text),
+            "text/html" => self.get_html().map(ClipboardPayload::Html),
+            "image/*" => self.get_image().map(ClipboardPayload::Image),
+            mime => self
+                .get_mime_limited(mime, limit)
+                .map(|bytes| ClipboardPayload::Binary {
+                    mime: mime.to_owned(),
+                    bytes,
+                }),
+        })
+    }
+
+    pub fn get_text_limited(&mut self, max_bytes: usize) -> Result<String, ClipboardError> {
+        self.get_text().map(|text| limit_text(text, max_bytes))
+    }
+
+    pub fn get_primary_text_limited(&mut self, max_bytes: usize) -> Result<String, ClipboardError> {
+        self.get_primary_text()
+            .map(|text| limit_text(text, max_bytes))
+    }
+
     pub fn get_text(&mut self) -> Result<String, ClipboardError> {
         self.standard()?.get_text().map_err(standard_error)
     }
@@ -128,18 +227,26 @@ impl ClipboardService {
 
     /// Reads a binary format using its lowercase, parameter-free MIME type as the native name.
     pub fn get_mime(&mut self, mime: &str) -> Result<Vec<u8>, ClipboardError> {
+        self.get_mime_limited(mime, usize::MAX)
+    }
+
+    pub fn get_mime_limited(
+        &mut self,
+        mime: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, ClipboardError> {
         let mime = mime_name(mime)?;
         #[cfg(target_os = "linux")]
         {
-            self.mime.get(&mime)
+            self.mime.get(&mime, max_bytes)
         }
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         {
-            native_mime::get(&mime)
+            native_mime::get(&mime, max_bytes)
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         {
-            let _ = mime;
+            let _ = (mime, max_bytes);
             Err(ClipboardError::Unsupported("custom MIME"))
         }
     }
@@ -253,12 +360,15 @@ mod native_mime {
 
     use super::{ClipboardError, native_error};
 
-    pub(super) fn get(mime: &str) -> Result<Vec<u8>, ClipboardError> {
+    pub(super) fn get(mime: &str, limit: usize) -> Result<Vec<u8>, ClipboardError> {
         autoreleasepool(|_| {
-            NSPasteboard::generalPasteboard()
+            let data = NSPasteboard::generalPasteboard()
                 .dataForType(&NSString::from_str(mime))
-                .map(|data| data.to_vec())
-                .ok_or(ClipboardError::ContentUnavailable)
+                .ok_or(ClipboardError::ContentUnavailable)?;
+            if data.length() > limit {
+                return Err(ClipboardError::PayloadTooLarge);
+            }
+            Ok(data.to_vec())
         })
     }
 
@@ -331,13 +441,16 @@ mod native_mime {
             .ok_or_else(|| native_error("RegisterClipboardFormat failed"))
     }
 
-    pub(super) fn get(mime: &str) -> Result<Vec<u8>, ClipboardError> {
+    pub(super) fn get(mime: &str, limit: usize) -> Result<Vec<u8>, ClipboardError> {
         let _opened = Clipboard::new_attempts(10).map_err(native_error)?;
         let format = clipboard_win::EnumFormats::new()
             .filter_map(|id| raw::format_name_big(id).map(|name| (id, name)))
             .find_map(|(id, name)| name.eq_ignore_ascii_case(mime).then_some(id))
             .ok_or(ClipboardError::ContentUnavailable)?;
         let mut bytes = Vec::new();
+        if raw::size(format).is_some_and(|size| size.get() > limit) {
+            return Err(ClipboardError::PayloadTooLarge);
+        }
         raw::get_vec(format, &mut bytes).map_err(native_error)?;
         if let Some(length) = register_format(LENGTH_FORMAT).filter(|id| is_format_avail(id.get()))
         {
@@ -410,11 +523,11 @@ mod linux {
             }
         }
 
-        pub(super) fn get(&mut self, mime: &str) -> Result<Vec<u8>, ClipboardError> {
+        pub(super) fn get(&mut self, mime: &str, limit: usize) -> Result<Vec<u8>, ClipboardError> {
             match self.backend()? {
-                Backend::X11(clipboard) => read_x11(&clipboard.reader, mime),
+                Backend::X11(clipboard) => read_x11(&clipboard.reader, mime, limit),
                 Backend::Wayland => {
-                    let (mut pipe, _) = paste::get_contents(
+                    let (pipe, _) = paste::get_contents(
                         paste::ClipboardType::Regular,
                         paste::Seat::Unspecified,
                         paste::MimeType::Specific(mime),
@@ -429,7 +542,12 @@ mod linux {
                         error => native_error(error),
                     })?;
                     let mut bytes = Vec::new();
-                    pipe.read_to_end(&mut bytes).map_err(native_error)?;
+                    pipe.take((limit as u64).saturating_add(1))
+                        .read_to_end(&mut bytes)
+                        .map_err(native_error)?;
+                    if bytes.len() > limit {
+                        return Err(ClipboardError::PayloadTooLarge);
+                    }
                     Ok(bytes)
                 }
             }
@@ -768,7 +886,7 @@ mod linux {
         let _ = connection.flush();
     }
 
-    fn read_x11(context: &X11Window, mime: &str) -> Result<Vec<u8>, ClipboardError> {
+    fn read_x11(context: &X11Window, mime: &str, limit: usize) -> Result<Vec<u8>, ClipboardError> {
         let connection = &context.connection;
         let target = atom(connection, true, mime)?;
         if target == NONE || selection_owner(context)? == NONE {
@@ -832,7 +950,8 @@ mod linux {
                     property,
                     AtomEnum::ANY,
                     0,
-                    u32::MAX / 4,
+                    u32::try_from(limit.saturating_sub(bytes.len()).div_ceil(4).max(1))
+                        .unwrap_or(u32::MAX / 4),
                 )
                 .map_err(native_error)?
                 .reply()
@@ -841,9 +960,18 @@ mod linux {
                 return Err(ClipboardError::PayloadTooLarge);
             }
             if !incremental && data.type_ == incr && data.format == 32 {
+                if data
+                    .value32()
+                    .and_then(|mut values| values.next())
+                    .is_some_and(|len| len as usize > limit)
+                {
+                    return Err(ClipboardError::PayloadTooLarge);
+                }
                 incremental = true;
             } else if data.type_ != target || data.format != 8 {
                 return Err(ClipboardError::ContentUnavailable);
+            } else if data.value.len() > limit.saturating_sub(bytes.len()) {
+                return Err(ClipboardError::PayloadTooLarge);
             } else if !incremental {
                 return Ok(data.value);
             } else if data.value.is_empty() {
@@ -889,6 +1017,55 @@ mod linux {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formats_are_read_lazily_in_preference_order_with_size_caps() {
+        let mut reads = Vec::new();
+        let payload = negotiate(
+            &["image/*", "TEXT/HTML", "text/plain", "image/png"],
+            9,
+            |mime, limit| {
+                reads.push(mime.to_owned());
+                assert_eq!(limit, 9);
+                match mime {
+                    "image/*" => Ok(ClipboardPayload::Image(
+                        ClipboardImage::new(3, 1, vec![0; 12]).unwrap(),
+                    )),
+                    "text/html" => Err(ClipboardError::ContentUnavailable),
+                    "text/plain" => Ok(ClipboardPayload::Text("ab👩‍💻c".into())),
+                    _ => panic!("unused representation"),
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(reads, ["image/*", "text/html", "text/plain"]);
+        assert_eq!(payload, ClipboardPayload::Text("ab".into()));
+        assert!(matches!(
+            negotiate(&["text/html"], 1, |_, _| Ok(ClipboardPayload::Html(
+                "<p>".into()
+            ))),
+            Err(ClipboardError::PayloadTooLarge)
+        ));
+    }
+
+    #[test]
+    fn text_limits_respect_complete_extended_graphemes() {
+        for (input, limit, expected) in [
+            ("a\u{301}z", 2, ""),
+            ("x🇯🇵y", 8, "x"),
+            ("x🇯🇵y", 9, "x🇯🇵"),
+            ("a\r\nb", 2, "a"),
+            ("abc", 0, ""),
+        ] {
+            assert_eq!(limit_text(input.into(), limit), expected);
+        }
+        assert!(matches!(
+            negotiate(&["invalid"], 20, |_, _| panic!(
+                "invalid preference reached native backend"
+            )),
+            Err(ClipboardError::InvalidMime)
+        ));
+    }
 
     #[test]
     fn rgba_adapter_preserves_pixel_order_and_alpha() {

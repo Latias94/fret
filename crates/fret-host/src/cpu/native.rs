@@ -15,7 +15,7 @@ use super::{CpuPresentError, Framebuffer, PresentFrame, pixel_rects};
 /// Softbuffer presents opaque RGB. Translucent pixels are composited over black in linear light.
 #[derive(Debug)]
 pub struct CpuPresenter {
-    surface: softbuffer::Surface<OwnedDisplayHandle, Arc<Window>>,
+    surface: softbuffer::Surface<OwnedDisplayHandle, Arc<dyn Window>>,
     configured: Option<[NonZeroU32; 2]>,
     frame: Framebuffer,
     history: DamageHistory<3>,
@@ -23,14 +23,17 @@ pub struct CpuPresenter {
 }
 
 impl CpuPresenter {
-    pub fn new(display: OwnedDisplayHandle, window: Arc<Window>) -> Result<Self, CpuPresentError> {
+    pub fn new(
+        display: OwnedDisplayHandle,
+        window: Arc<dyn Window>,
+    ) -> Result<Self, CpuPresentError> {
         let display = softbuffer::Context::new(display)?;
         Self::with_display(&display, window)
     }
 
     pub(crate) fn with_display(
         display: &softbuffer::Context<OwnedDisplayHandle>,
-        window: Arc<Window>,
+        window: Arc<dyn Window>,
     ) -> Result<Self, CpuPresentError> {
         // Winit coalesces exposure events and app redraws. These platforms may need to
         // repaint the entire window even when the retained framebuffer is unchanged.

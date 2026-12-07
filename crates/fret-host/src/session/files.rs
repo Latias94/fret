@@ -1,11 +1,5 @@
-use std::path::PathBuf;
 #[cfg(target_os = "linux")]
 use std::sync::{Arc, Mutex};
-
-use fret_core::InputEvent;
-
-use super::HostSession;
-use crate::HostWindowId;
 
 #[cfg(target_os = "linux")]
 pub(super) type X11Connection = (x11rb::rust_connection::RustConnection, usize);
@@ -67,7 +61,7 @@ impl X11 {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn xid(window: &winit::window::Window) -> Option<u32> {
+pub(super) fn xid(window: &dyn winit::window::Window) -> Option<u32> {
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     match window.window_handle().ok()?.as_raw() {
         RawWindowHandle::Xlib(handle) => u32::try_from(handle.window).ok(),
@@ -76,130 +70,27 @@ pub(super) fn xid(window: &winit::window::Window) -> Option<u32> {
     }
 }
 
-#[derive(Debug, Default)]
-pub(super) struct FileDrag {
-    hovered: Vec<PathBuf>,
-    hover_changed: bool,
-    published_at: Option<[f32; 2]>,
-    cursor_left_at: Option<[f32; 2]>,
-    dropped: Vec<PathBuf>,
-    drop_point: Option<[f32; 2]>,
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn x11_file_pointer_evicts_a_disconnected_socket() {
+    use std::os::unix::net::UnixStream;
+
+    use x11rb::protocol::xproto::Setup;
+    use x11rb::rust_connection::{DefaultStream, RustConnection};
+
+    let (client, server) = UnixStream::pair().unwrap();
+    let (stream, _) = DefaultStream::from_unix_stream(client).unwrap();
+    let setup = Setup {
+        resource_id_base: 0x0010_0000,
+        resource_id_mask: 0x000f_ffff,
+        maximum_request_length: u16::MAX,
+        ..Default::default()
+    };
+    let connection = RustConnection::for_connected_stream(stream, setup).unwrap();
+    let x11 = X11::default();
+    *x11.0.lock().unwrap() = Some(std::sync::Arc::new((connection, 0)));
+    drop(server);
+
+    assert!(x11.query_pointer(42).is_none());
+    assert!(x11.get().is_none());
 }
-
-impl FileDrag {
-    pub(super) fn hover(&mut self, path: PathBuf) {
-        self.hovered.push(path);
-        self.hover_changed = true;
-    }
-
-    pub(super) fn leave(&mut self) {
-        self.hovered.clear();
-        self.cursor_left_at = None;
-    }
-
-    #[cfg(any(test, target_os = "linux"))]
-    pub(super) fn cursor_left(&mut self, point: Option<[f32; 2]>) {
-        // Wayland can clear the mouse position before delivering the file drop.
-        self.cursor_left_at = point.or_else(|| self.published_at.filter(|_| self.is_hovering()));
-    }
-
-    #[cfg(any(test, target_os = "linux"))]
-    pub(super) fn cursor_entered(&mut self) {
-        self.cursor_left_at = None;
-    }
-
-    pub(super) fn needs_drop_point(&self) -> bool {
-        self.dropped.is_empty()
-    }
-
-    pub(super) fn drop_file(&mut self, path: PathBuf, point: Option<[f32; 2]>) {
-        if self.needs_drop_point() {
-            self.drop_point = point.or(self.cursor_left_at);
-            self.leave();
-        }
-        self.dropped.push(path);
-    }
-
-    pub(super) fn is_hovering(&self) -> bool {
-        !self.hovered.is_empty()
-    }
-
-    pub(super) fn invalidate_hover(&mut self) {
-        self.hover_changed = true;
-    }
-
-    pub(super) fn pending(&self) -> bool {
-        self.is_hovering()
-            || self.published_at.is_some()
-            || self.cursor_left_at.is_some()
-            || !self.dropped.is_empty()
-    }
-
-    // Winit delivers one event per file. Publish the complete list once per native batch.
-    pub(super) fn drain(&mut self, point: Option<[f32; 2]>) -> Option<InputEvent> {
-        if !self.dropped.is_empty() {
-            self.published_at = None;
-            let paths = std::mem::take(&mut self.dropped);
-            return Some(match self.drop_point.take() {
-                Some([x, y]) => InputEvent::ExternalFileDrop {
-                    paths,
-                    point: [x, y],
-                },
-                None => InputEvent::ExternalFileLeave,
-            });
-        }
-        let hovering = self.is_hovering();
-        if !hovering {
-            self.cursor_left_at = None;
-        }
-        let Some([x, y]) = point.filter(|_| hovering) else {
-            return self
-                .published_at
-                .take()
-                .map(|_| InputEvent::ExternalFileLeave);
-        };
-        let changed = self.published_at.replace([x, y]) != Some([x, y]);
-        (std::mem::take(&mut self.hover_changed) || changed).then(|| {
-            InputEvent::ExternalFileHover {
-                paths: self.hovered.clone(),
-                point: [x, y],
-            }
-        })
-    }
-}
-
-impl HostSession {
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    pub(super) fn file_pointer(&mut self, id: HostWindowId) -> Option<[f32; 2]> {
-        let (target, cursor) = super::window::native_drop_target(self, id)?;
-        if target != id {
-            return None;
-        }
-        self.windows.get(&id)?.point(cursor)
-    }
-
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    pub(super) fn file_pointer(&mut self, id: HostWindowId) -> Option<[f32; 2]> {
-        let window = self.windows.get(&id)?;
-        #[cfg(target_os = "linux")]
-        if let Some(position) = xid(&window.window).and_then(|xid| self.x11.query_pointer(xid)) {
-            return position
-                .same_screen
-                .then(|| {
-                    winit::dpi::PhysicalPosition::new(
-                        f64::from(position.win_x),
-                        f64::from(position.win_y),
-                    )
-                })
-                .and_then(|cursor| window.point(cursor));
-        }
-        window
-            .cursor
-            .filter(|_| window.cursor_entered)
-            .and_then(|cursor| window.point(cursor))
-    }
-}
-
-#[cfg(test)]
-#[path = "../../tests/support/native_files.rs"]
-mod tests;

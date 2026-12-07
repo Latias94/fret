@@ -40,10 +40,18 @@ impl Default for HostEnvironment {
 }
 
 impl HostEnvironment {
-    pub(super) fn native(window: &Window, theme: Option<Theme>, cached: Option<&Self>) -> Self {
+    pub(super) fn native(window: &dyn Window, theme: Option<Theme>, cached: Option<&Self>) -> Self {
+        let insets = window.safe_area();
+        let dpi = window.scale_factor() as f32;
         let mut environment = Self {
             theme: theme.or_else(|| window.theme()),
             locale: sys_locale::get_locale(),
+            safe_area: Edges {
+                left: insets.left as f32 / dpi,
+                right: insets.right as f32 / dpi,
+                top: insets.top as f32 / dpi,
+                bottom: insets.bottom as f32 / dpi,
+            },
             ..Self::default()
         };
         environment.read_accessibility(window, cached);
@@ -106,43 +114,17 @@ impl HostEnvironment {
     }
 
     #[cfg(target_os = "macos")]
-    fn read_accessibility(&mut self, window: &Window, _: Option<&Self>) {
-        use objc2_app_kit::{NSApplication, NSWorkspace};
-        use objc2_foundation::MainThreadMarker;
-        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    fn read_accessibility(&mut self, _: &dyn Window, _: Option<&Self>) {
+        use objc2_app_kit::NSWorkspace;
 
         let workspace = NSWorkspace::sharedWorkspace();
         self.high_contrast = workspace.accessibilityDisplayShouldIncreaseContrast();
         self.reduced_motion = workspace.accessibilityDisplayShouldReduceMotion();
         self.reduced_transparency = workspace.accessibilityDisplayShouldReduceTransparency();
-        let Some(main) = MainThreadMarker::new() else {
-            return;
-        };
-        let Ok(RawWindowHandle::AppKit(handle)) =
-            window.window_handle().map(|handle| handle.as_raw())
-        else {
-            return;
-        };
-        let application = NSApplication::sharedApplication(main);
-        let windows = application.windows();
-        let view = windows
-            .to_vec()
-            .into_iter()
-            .filter_map(|window| window.contentView())
-            .find(|view| std::ptr::from_ref(&**view).cast_mut().cast() == handle.ns_view.as_ptr());
-        if let Some(view) = view {
-            let insets = view.safeAreaInsets();
-            self.safe_area = Edges {
-                left: insets.left as f32,
-                right: insets.right as f32,
-                top: insets.top as f32,
-                bottom: insets.bottom as f32,
-            };
-        }
     }
 
     #[cfg(target_os = "windows")]
-    fn read_accessibility(&mut self, _: &Window, _: Option<&Self>) {
+    fn read_accessibility(&mut self, _: &dyn Window, _: Option<&Self>) {
         let root = windows_registry::CURRENT_USER;
         self.high_contrast = root
             .open(r"Control Panel\Accessibility\HighContrast")
@@ -168,7 +150,7 @@ impl HostEnvironment {
     }
 
     #[cfg(target_os = "linux")]
-    fn read_accessibility(&mut self, _: &Window, cached: Option<&Self>) {
+    fn read_accessibility(&mut self, _: &dyn Window, cached: Option<&Self>) {
         if let Some(cached) = cached {
             self.theme = cached.theme.or(self.theme);
             self.high_contrast = cached.high_contrast;
@@ -181,7 +163,7 @@ impl HostEnvironment {
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-    fn read_accessibility(&mut self, _: &Window, _: Option<&Self>) {}
+    fn read_accessibility(&mut self, _: &dyn Window, _: Option<&Self>) {}
 }
 
 #[cfg(test)]

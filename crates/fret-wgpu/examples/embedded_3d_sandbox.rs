@@ -1440,10 +1440,13 @@ mod native {
     use fret_render::{DrawCmd, Rect};
     use winit::application::ApplicationHandler;
     use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
-    use winit::event::{ElementState, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
+    use winit::event::{
+        ButtonSource, ElementState, FingerId, MouseButton, MouseScrollDelta, PointerKind,
+        PointerSource, WindowEvent,
+    };
     use winit::event_loop::{ActiveEventLoop, EventLoop};
     use winit::keyboard::{Key, NamedKey};
-    use winit::window::{Window, WindowId};
+    use winit::window::{Window, WindowAttributes, WindowId};
 
     struct FrameClock {
         #[cfg(any(test, target_os = "macos", target_os = "windows"))]
@@ -1493,7 +1496,7 @@ mod native {
     }
 
     struct Windowed {
-        window: Arc<Window>,
+        window: Arc<dyn Window>,
         surface: wgpu::Surface<'static>,
         config: wgpu::SurfaceConfiguration,
         sandbox: Sandbox,
@@ -1515,17 +1518,17 @@ mod native {
     }
 
     impl ApplicationHandler for App {
-        fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        fn can_create_surfaces(&mut self, event_loop: &dyn ActiveEventLoop) {
             if self.state.is_some() {
                 return;
             }
-            let window = Arc::new(
+            let window: Arc<dyn Window> = Arc::from(
                 event_loop
                     .create_window(
-                        Window::default_attributes()
+                        WindowAttributes::default()
                             .with_title("Fret | Embedded 3D sandbox")
-                            .with_inner_size(LogicalSize::new(960.0, 600.0))
-                            .with_min_inner_size(LogicalSize::new(820.0, 540.0)),
+                            .with_surface_size(LogicalSize::new(960.0, 600.0))
+                            .with_min_surface_size(LogicalSize::new(820.0, 540.0)),
                     )
                     .expect("sandbox window"),
             );
@@ -1534,7 +1537,7 @@ mod native {
                 .create_surface(window.clone())
                 .expect("sandbox surface");
             let (adapter, device, queue) = gpu(&instance, Some(&surface));
-            let PhysicalSize { width, height } = window.inner_size();
+            let PhysicalSize { width, height } = window.surface_size();
             let [width, height] = surface_extent(&device, [width, height]);
             let mut config = surface
                 .get_default_config(&adapter, width, height)
@@ -1586,7 +1589,12 @@ mod native {
             });
         }
 
-        fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        fn window_event(
+            &mut self,
+            event_loop: &dyn ActiveEventLoop,
+            id: WindowId,
+            event: WindowEvent,
+        ) {
             let Some(state) = self.state.as_mut().filter(|state| state.window.id() == id) else {
                 return;
             };
@@ -1607,28 +1615,42 @@ mod native {
                         state.raw_releases = 0;
                     }
                 }
-                WindowEvent::Resized(size) => state.resize(size),
-                WindowEvent::ScaleFactorChanged { .. } => state.resize(state.window.inner_size()),
-                WindowEvent::CursorMoved { position, .. } => {
+                WindowEvent::SurfaceResized(size) => state.resize(size),
+                WindowEvent::ScaleFactorChanged { .. } => state.resize(state.window.surface_size()),
+                WindowEvent::PointerMoved {
+                    position,
+                    source: PointerSource::Mouse,
+                    ..
+                } => {
                     state.cursor = Some(position);
                     state.mouse(PointerPhase::Move([0.0; 2]));
                 }
-                WindowEvent::CursorLeft { .. } => {
-                    state.sandbox.pointer_exit(PointerId::Mouse, false)
-                }
-                WindowEvent::MouseInput {
+                WindowEvent::PointerLeft {
+                    kind: PointerKind::Mouse,
+                    ..
+                } => state.sandbox.pointer_exit(PointerId::Mouse, false),
+                WindowEvent::PointerButton {
                     state: pressed,
                     button,
+                    position,
                     ..
                 } => {
                     let button = match button {
-                        MouseButton::Left => PointerButton::Primary,
-                        MouseButton::Right => PointerButton::Secondary,
-                        MouseButton::Middle => PointerButton::Middle,
-                        MouseButton::Back => PointerButton::Other(3),
-                        MouseButton::Forward => PointerButton::Other(4),
-                        MouseButton::Other(id) => PointerButton::Other(id),
+                        ButtonSource::Mouse(MouseButton::Left) => PointerButton::Primary,
+                        ButtonSource::Mouse(MouseButton::Right) => PointerButton::Secondary,
+                        ButtonSource::Mouse(MouseButton::Middle) => PointerButton::Middle,
+                        ButtonSource::Mouse(other) => PointerButton::Other(u16::from(other as u8)),
+                        ButtonSource::Unknown(id) => PointerButton::Other(id),
+                        ButtonSource::Touch { finger_id, .. } => {
+                            let phase = match pressed {
+                                ElementState::Pressed => PointerPhase::Down(PointerButton::Primary),
+                                ElementState::Released => PointerPhase::Up(PointerButton::Primary),
+                            };
+                            return state.touch(finger_id, phase, position);
+                        }
+                        _ => return,
                     };
+                    state.cursor = Some(position);
                     #[cfg(target_os = "windows")]
                     {
                         let mask = windows_mouse_mask(button);
@@ -1651,22 +1673,24 @@ mod native {
                             [-p.x as f32 / scale, -p.y as f32 / scale]
                         }
                         MouseScrollDelta::LineDelta(x, y) => [-x * 16.0, -y * 16.0],
+                        _ => return,
                     };
                     state.mouse(PointerPhase::Wheel(delta, Default::default()));
                 }
-                WindowEvent::Touch(touch) => {
-                    let id = PointerId::Touch(touch.id);
-                    let phase = match touch.phase {
-                        TouchPhase::Started => PointerPhase::Down(PointerButton::Primary),
-                        TouchPhase::Moved => PointerPhase::Move([0.0; 2]),
-                        TouchPhase::Ended => PointerPhase::Up(PointerButton::Primary),
-                        TouchPhase::Cancelled => return state.sandbox.pointer_exit(id, true),
-                    };
-                    let _ = state.sandbox.pointer(
-                        id,
-                        phase,
-                        [touch.location.x as f32, touch.location.y as f32],
-                    );
+                WindowEvent::PointerMoved {
+                    position,
+                    source: PointerSource::Touch { finger_id, .. },
+                    ..
+                } => {
+                    state.touch(finger_id, PointerPhase::Move([0.0; 2]), position);
+                }
+                WindowEvent::PointerLeft {
+                    kind: PointerKind::Touch(finger_id),
+                    ..
+                } => {
+                    state
+                        .sandbox
+                        .pointer_exit(PointerId::Touch(finger_id.into_raw() as u64), true);
                 }
                 WindowEvent::KeyboardInput { event, .. }
                     if event.state == ElementState::Pressed =>
@@ -1676,7 +1700,8 @@ mod native {
                         Key::Named(NamedKey::ArrowDown) => Pad::Move(NavDirection::Down),
                         Key::Named(NamedKey::ArrowLeft) => Pad::Move(NavDirection::Left),
                         Key::Named(NamedKey::ArrowRight) => Pad::Move(NavDirection::Right),
-                        Key::Named(NamedKey::Enter | NamedKey::Space) if !event.repeat => {
+                        Key::Named(NamedKey::Enter) if !event.repeat => Pad::Confirm,
+                        Key::Character(text) if text.as_str() == " " && !event.repeat => {
                             Pad::Confirm
                         }
                         Key::Named(NamedKey::Escape) if !event.repeat => {
@@ -1703,7 +1728,7 @@ mod native {
             }
         }
 
-        fn suspended(&mut self, _: &ActiveEventLoop) {
+        fn suspended(&mut self, _: &dyn ActiveEventLoop) {
             if let Some(state) = &mut self.state {
                 state.sandbox.window_focus(false);
                 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -1714,8 +1739,8 @@ mod native {
         #[cfg(target_os = "windows")]
         fn device_event(
             &mut self,
-            _: &ActiveEventLoop,
-            _: winit::event::DeviceId,
+            _: &dyn ActiveEventLoop,
+            _: Option<winit::event::DeviceId>,
             event: winit::event::DeviceEvent,
         ) {
             use winit::event::DeviceEvent;
@@ -1730,7 +1755,7 @@ mod native {
             }
         }
 
-        fn about_to_wait(&mut self, _: &ActiveEventLoop) {
+        fn about_to_wait(&mut self, _: &dyn ActiveEventLoop) {
             let Some(state) = self.state.as_mut() else {
                 return;
             };
@@ -1747,6 +1772,21 @@ mod native {
             if !cues.as_slice().is_empty() {
                 let _ = write_hud_cues(std::io::stderr().lock(), cues);
             }
+        }
+    }
+
+    impl Windowed {
+        fn touch(
+            &mut self,
+            finger: FingerId,
+            phase: PointerPhase,
+            position: PhysicalPosition<f64>,
+        ) {
+            let _ = self.sandbox.pointer(
+                PointerId::Touch(finger.into_raw() as u64),
+                phase,
+                [position.x as f32, position.y as f32],
+            );
         }
     }
 
@@ -2013,11 +2053,11 @@ mod native {
                 | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
                 wgpu::CurrentSurfaceTexture::Lost => {
                     self.sandbox.cancel_pointers();
-                    self.resize(self.window.inner_size());
+                    self.resize(self.window.surface_size());
                     return;
                 }
                 wgpu::CurrentSurfaceTexture::Outdated => {
-                    self.resize(self.window.inner_size());
+                    self.resize(self.window.surface_size());
                     return;
                 }
                 wgpu::CurrentSurfaceTexture::Validation => panic!("invalid sandbox surface"),
@@ -2362,7 +2402,7 @@ mod native {
         if std::env::args().any(|arg| arg == "--headless") {
             headless(assets);
         } else {
-            EventLoop::new()?.run_app(&mut App {
+            EventLoop::new()?.run_app(App {
                 state: None,
                 assets: Some(assets),
             })?;

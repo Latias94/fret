@@ -32,6 +32,7 @@ class BoundaryReportTests(unittest.TestCase):
                 "Cargo.toml": f"crates/{name}/Cargo.toml",
                 "kits/Cargo.toml": f"kits/{name}/Cargo.toml",
                 "fuzz/Cargo.toml": manifest,
+                "examples/settings-starter/Cargo.toml": manifest,
             }
             return {
                 "id": name,
@@ -54,11 +55,13 @@ class BoundaryReportTests(unittest.TestCase):
                 target = command[command.index("--target") + 1]
                 return trees.get((root, target), f"0 {root} v1.0.0\n")
 
-            members = self.workspaces[manifest]
+            if manifest == "crates/fret-host/Cargo.toml":
+                manifest = "Cargo.toml"
+            members = self.workspaces.get(manifest, {"fret-settings-starter": set()})
             packages = [package(name, manifest) for name in members]
             result = {"packages": packages, "workspace_members": list(members)}
             if "--no-deps" not in command:
-                edges = resolved.get(manifest, {})
+                edges = resolved.get((manifest, "backend-cpu"), {}) if "--no-default-features" in command else resolved.get(manifest, {})
                 names = set(edges) | {dep["pkg"] for deps in edges.values() for dep in deps}
                 packages.extend(package(name, manifest) for name in sorted(names - members.keys()))
                 result["resolve"] = {"nodes": [
@@ -236,6 +239,35 @@ class BoundaryReportTests(unittest.TestCase):
     @staticmethod
     def edge(package, kind=None, *, alias=None, target=None):
         return {"pkg": package, "name": alias or package, "dep_kinds": [{"kind": kind, "target": target}]}
+
+    def test_cpu_host_ignores_unrelated_workspace_and_dev_edges(self):
+        meta = {
+            "packages": [{"id": name, "name": name} for name in ("fret-host", "fret-wgpu", "naga", "helper")],
+            "workspace_members": ["fret-host", "fret-wgpu"],
+            "resolve": {"nodes": [
+                {"id": "fret-host", "deps": [self.edge("fret-wgpu", "dev"), self.edge("helper")]},
+                {"id": "fret-wgpu", "deps": [self.edge("naga")]},
+                {"id": "naga", "deps": []},
+                {"id": "helper", "deps": []},
+            ]},
+        }
+        check = check_boundaries.resolved_dependency_chain
+        self.assertIsNone(check(meta, "fret-host", {"fret-wgpu"}, {"wgpu", "naga"}))
+        meta["resolve"]["nodes"][-1]["deps"] = [self.edge("naga", "build", alias="shader")]
+        self.assertEqual(check(meta, "fret-host", {"fret-wgpu"}, {"wgpu", "naga"}), "fret-host -> helper -> naga")
+
+    def test_cpu_host_and_starter_check_platform_filtered_normal_and_build_edges(self):
+        starter = "examples/settings-starter/Cargo.toml"
+        status, _, stderr, commands = self.report(resolved={
+            ("Cargo.toml", "backend-cpu"): {"fret-host": [self.edge("wgpu-core", "build")]},
+            (starter, "backend-cpu"): {"fret-settings-starter": [self.edge("naga")]},
+        })
+        self.assertEqual(status, 1)
+        self.assertIn("fret-host -> wgpu-core", stderr)
+        self.assertIn("fret-settings-starter -> naga", stderr)
+        queries = [command for command in commands if "--no-default-features" in command]
+        self.assertEqual(len(queries), 2 * len(check_boundaries.CI_TARGETS))
+        self.assertTrue(all("--filter-platform" in command for command in queries))
 
     def test_minimal_closure_ignores_dev_edges_and_allows_platform_support(self):
         status, _, stderr, _ = self.report(resolved={"Cargo.toml": {

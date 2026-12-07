@@ -593,8 +593,8 @@ fn closing_a_popup_applies_its_surface_lifecycle() {
 #[cfg(feature = "backend-cpu")]
 impl super::Driver<()> {
     pub(in crate::session) fn native_popup_retry(
-        events: &winit::event_loop::ActiveEventLoop,
-        proxy: &winit::event_loop::EventLoopProxy<crate::session::HostEvent>,
+        events: &dyn winit::event_loop::ActiveEventLoop,
+        proxy: &crate::session::HostEventProxy,
     ) {
         use crate::session::{
             ActiveDocumentPane, FrameRequests, HostCommand, SharedCpuContext, driver::Driver,
