@@ -17,7 +17,8 @@ use dockspace::runtime::{
     pointer::{PointerDeviceKind, PointerId as DockPointerId},
 };
 use fret_core::{
-    CursorIcon,
+    CursorIcon, PointerId,
+    input::InputDeviceId,
     text::{ResolvedTextStyle, TextLayoutCache},
 };
 use fret_dockspace::{
@@ -25,9 +26,12 @@ use fret_dockspace::{
 };
 use fret_render::{DrawList, SurfaceMapping};
 
-use super::{CloseDecision, HostApp, HostError, HostSession, HostWindowId, SurfaceId};
+use super::{
+    CloseDecision, HostApp, HostError, HostSession, HostWindowId, SurfaceId, input::PhysicalPress,
+};
 
 pub(super) const DOCK_SURFACE: DockSurfaceId = DockSurfaceId::new(1);
+pub(super) type DockContact = (InputDeviceId, PointerId);
 
 fn open_items(host: &LogicalHost) -> impl Iterator<Item = ItemId> + '_ {
     host.view()
@@ -50,17 +54,16 @@ pub(super) struct DockContainer {
     pub(super) list: DrawList,
     pub(super) titles: TabTextNodes,
     pub(super) epoch: u64,
-    pub(super) pointers: HashMap<fret_core::PointerId, DockPointerId>,
-    pub(super) swallowed_release: HashSet<fret_core::PointerId>,
-    pub(super) hovered: HashMap<fret_core::PointerId, ItemId>,
-    pub(super) captures: HashMap<fret_core::PointerId, PaneCapture>,
-    pub(super) dock_presses: HashSet<fret_core::PointerId>,
-    pub(super) raised_presses: HashSet<fret_core::PointerId>,
+    pub(super) pointers: HashMap<DockContact, DockPointerId>,
+    pub(super) swallowed_release: HashSet<DockContact>,
+    pub(super) hovered: HashMap<DockContact, ItemId>,
+    pub(super) captures: HashMap<DockContact, PaneCapture>,
+    pub(super) dock_presses: HashSet<DockContact>,
+    pub(super) raised_presses: HashSet<DockContact>,
+    pub(super) physical_presses: HashMap<DockContact, PhysicalPress>,
     pub(super) file_target: Option<(SurfaceId, [f32; 2])>,
     pub(super) scroll: super::driver::DockScroll,
     pub(super) workspace_focus: bool,
-    pub(super) mouse_outside: bool,
-    pub(super) device_release: bool,
     next_pointer: u64,
     pub(super) input_clock: std::time::Instant,
     pub(super) a11y: DockAccessibility,
@@ -144,11 +147,10 @@ impl DockContainer {
             captures: HashMap::new(),
             dock_presses: HashSet::new(),
             raised_presses: HashSet::new(),
+            physical_presses: HashMap::new(),
             file_target: None,
             scroll: Default::default(),
             workspace_focus: false,
-            mouse_outside: false,
-            device_release: false,
             next_pointer: 1,
             input_clock: std::time::Instant::now(),
             a11y: DockAccessibility::default(),
@@ -156,14 +158,40 @@ impl DockContainer {
         })
     }
 
-    pub(super) fn pointer(&mut self, id: fret_core::PointerId) -> DockPointerId {
-        if id == fret_core::PointerId::Mouse {
-            return dockspace::host::DEFAULT_MOUSE_POINTER;
+    pub(super) fn known_pointer(&self, contact: DockContact) -> Option<DockPointerId> {
+        if contact == (InputDeviceId::DEFAULT, PointerId::Mouse) {
+            return Some(dockspace::host::DEFAULT_MOUSE_POINTER);
         }
-        *self.pointers.entry(id).or_insert_with(|| {
+        self.pointers.get(&contact).copied()
+    }
+
+    pub(super) fn pointer(&mut self, contact: DockContact) -> DockPointerId {
+        if let Some(pointer) = self.known_pointer(contact) {
+            return pointer;
+        }
+        *self.pointers.entry(contact).or_insert_with(|| {
             self.next_pointer += 1;
             DockPointerId::new(self.next_pointer)
         })
+    }
+
+    pub(super) fn forget_pointer(&mut self, contact: DockContact) {
+        self.pointers.remove(&contact);
+    }
+
+    pub(super) fn active_manipulations(
+        &self,
+    ) -> impl Iterator<Item = (DockContact, DockPointerId)> + '_ {
+        std::iter::once((
+            (InputDeviceId::DEFAULT, PointerId::Mouse),
+            dockspace::host::DEFAULT_MOUSE_POINTER,
+        ))
+        .chain(
+            self.pointers
+                .iter()
+                .map(|(&contact, &pointer)| (contact, pointer)),
+        )
+        .filter(|&(_, pointer)| self.host.has_active_manipulation(pointer))
     }
 
     pub(super) fn report_focus(

@@ -31,7 +31,10 @@ use fret_core::{
     ChangeReason, ChangeSource, ControlledValue, EventKind, FrameClockSample, NodeId, OccupantId,
     PointerId, PseudoState, SeatId, TransactionId, TreeId, UiTree,
     behaviors::{FocusDirection, FocusStep, Interaction, RovingFocus},
-    input::{AuthoredEventInput, ControlKeys, EditReceiptDependency, KeyCode, NavDirection},
+    input::{
+        AuthoredEventInput, ControlKeys, EditReceiptDependency, InputDeviceId, KeyCode,
+        NavDirection,
+    },
     layout::{Direction, LayoutDirection},
     semantics::Orientation,
 };
@@ -59,6 +62,8 @@ use input::RoutedInput;
 pub use input::{ControlEvent, ControlInput, ControlInputSnapshot, SemanticDispatch};
 pub use transaction::ControlledPort;
 use transaction::PortValueState;
+
+type PointerContact = (InputDeviceId, PointerId);
 
 #[derive(Debug, Default)]
 pub struct BaseDelta {
@@ -236,7 +241,7 @@ pub struct BaseRuntime {
     unassigned_row_sources: FxHashSet<PathId>,
     controls_with_readbacks: FxHashSet<ControlId>,
     active_edits: FxHashSet<ControlId>,
-    scrubs: FxHashMap<PointerId, ControlId>,
+    scrubs: FxHashMap<PointerContact, ControlId>,
     button_space: Option<choices::SpacePress>,
     timed: timers::TimedControls,
     paused_toasts: FxHashSet<ControlId>,
@@ -250,7 +255,7 @@ pub struct BaseRuntime {
     menu_bar_presses: FxHashMap<(NodeId, PointerId), menus::MenuBarPress>,
     menu_pointer_focus: Option<menus::MenuPointerFocus>,
     delegated_menu_closes: Vec<menus::MenuSwitch>,
-    range_drags: FxHashMap<PointerId, ControlId>,
+    range_drags: FxHashMap<PointerContact, ControlId>,
     ranges: FxHashSet<ControlId>,
     tree_views: FxHashSet<ControlId>,
     menu_radio_groups: FxHashMap<menus::RadioGroupId, menus::RadioGroup>,

@@ -694,7 +694,7 @@ impl crate::session::driver::Driver<()> {
         assert!(driver.app.drops.is_empty());
         let drag = driver.session.drag.active.as_ref().unwrap();
         assert!(drag.session(&driver.session.surfaces).unwrap().is_live());
-        driver.cancel_drag(events);
+        driver.cancel_window_drags(events, PRIMARY);
         driver.native_test_button(events, ElementState::Released);
         assert!(driver.session.drag.active.is_none());
 

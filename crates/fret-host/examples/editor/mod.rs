@@ -135,7 +135,6 @@ impl Workspace {
         event: Option<&InputEvent>,
         response: &mut InputResponse,
         clipboard: &mut ClipboardService,
-        text: &mut TextLayoutCache,
     ) -> Result<Vec<HostCommand>> {
         let mut commands = Vec::new();
         if self.sync_preview_history(ui)? {
@@ -153,35 +152,17 @@ impl Workspace {
         if let Some(event) = event {
             self.inspector.route_input(ui, event, response)?;
         }
-        loop {
-            let mut published = ui.take_published_actions();
-            if published.is_empty() && ui.tree.has_input_output() {
-                self.inspector
-                    .capture_color_text_commits(&ui.tree, &ui.store);
-                published = ui
-                    .publish_with_controller_mount(
-                        text,
-                        [&mut self.mount, self.inspector.skin_mount()],
-                        self.hierarchy.controller_mount(),
-                    )?
-                    .actions;
-            }
-            // A mounted local selection can settle without producing a host action.
-            self.sync_outliner_selection(ui)?;
-            let has_actions = !published.is_empty();
-            for item in &published {
-                self.diagnostics.record_action(&ui.store, &item.action);
-            }
-            let (changed, actions) =
-                self.inspector
-                    .apply_actions(ui, &mut self.document, published)?;
-            self.scene_dirty |= changed;
-            for action in actions {
-                self.scene_action(ui, action, clipboard, &mut commands)?;
-            }
-            if !has_actions {
-                break;
-            }
+        self.sync_outliner_selection(ui)?;
+        let published = ui.take_published_actions();
+        for item in &published {
+            self.diagnostics.record_action(&ui.store, &item.action);
+        }
+        let (changed, actions) = self
+            .inspector
+            .apply_actions(ui, &mut self.document, published)?;
+        self.scene_dirty |= changed;
+        for action in actions {
+            self.scene_action(ui, action, clipboard, &mut commands)?;
         }
         self.update_history_label(ui);
         if self.scene_dirty
@@ -1151,12 +1132,12 @@ impl HostApp for Editor {
         event: Option<&InputEvent>,
         response: &mut InputResponse,
         clipboard: &mut ClipboardService,
-        text: &mut TextLayoutCache,
+        _text: &mut TextLayoutCache,
     ) -> Vec<HostCommand> {
         let mut commands = Vec::new();
         match id {
             SCENE => {
-                return report(self.workspace.actions(ui, event, response, clipboard, text))
+                return report(self.workspace.actions(ui, event, response, clipboard))
                     .unwrap_or_default();
             }
             PREVIEW => {
@@ -1169,16 +1150,12 @@ impl HostApp for Editor {
                     ));
                 }
                 let mut forwarded = Vec::new();
-                for action in ui
-                    .take_published_actions()
-                    .into_iter()
-                    .map(|item| item.action)
-                {
-                    if matches!(&action, UiAction::Trigger { action, .. } if ui.store.action_interner().resolve(*action) == Some("editor.preview_window"))
+                for published in ui.take_published_actions() {
+                    if matches!(&published.action, UiAction::Trigger { action, .. } if ui.store.action_interner().resolve(*action) == Some("editor.preview_window"))
                     {
                         commands.push(toggle_floating(PREVIEW, self.preview_floating));
                     } else {
-                        forwarded.push(action);
+                        forwarded.push(published);
                     }
                 }
                 let result = self
@@ -1188,7 +1165,6 @@ impl HostApp for Editor {
                         &self.workspace.studio.catalog,
                         &mut self.workspace.document,
                         forwarded,
-                        text,
                     )
                     .and_then(|(mut changed, replays)| {
                         for direction in replays {

@@ -3,8 +3,9 @@ use crate::EventKind;
 use super::{
     ButtonPress, ButtonState, Capture, CaptureIntercept, CaptureMode, ChangeReason, CueTrigger,
     GestureSlop, HoverTracking, InputDeviceId, InputEvent, InputFilters, InputOrigin, InputPath,
-    InputResponse, PointerButton, PointerCapture, PointerId, PointerInput, PointerLockCursor,
-    PointerPhase, Press, RoutingReason, ScrollDecision, ScrollPhase,
+    InputResponse, PhysicalSequenceId, PointerButton, PointerCapture, PointerId, PointerInput,
+    PointerLockCursor, PointerPhase, PointerSequenceKey, Press, RoutingReason, ScrollDecision,
+    ScrollPhase,
     arena::{
         ArenaCandidateId, CandidateState, GestureDelivery, GestureEvents, GestureId, GestureSpec,
         SequencePhase,
@@ -155,10 +156,12 @@ impl UiTree {
         if !self
             .dismissal_layers(root)
             .any(|layer| self.layer_dismisses(layer, DismissReason::Wheel))
-            || self.capture(pointer).is_some_and(|capture| {
-                capture.press.is_none()
-                    && !matches!(capture.touch_scroll, Some(TouchScroll::Pending))
-            })
+            || self
+                .capture_for(self.scroll_sample_device(), pointer)
+                .is_some_and(|capture| {
+                    capture.press.is_none()
+                        && !matches!(capture.touch_scroll, Some(TouchScroll::Pending))
+                })
         {
             return false;
         }
@@ -369,6 +372,7 @@ impl UiTree {
         pub fn pointer_capture_for_device(&self, device: InputDeviceId, id: PointerId) -> Option<PointerCapture> =
             Some(self.capture_for(device, id)?.spec);
         pub fn controller_capture_token(&self, id: PointerId) -> Option<super::TransactionId> = self.capture(id)?.token;
+        pub fn controller_capture_token_for_device(&self, device: InputDeviceId, id: PointerId) -> Option<super::TransactionId> = self.capture_for(device, id)?.token;
         /// Reports retained captures with their owning surface, including ineligible captures.
         pub fn pointer_captures(&self) -> impl Iterator<Item = (NodeId, PointerCapture)> + '_ =
             self.input.captures.iter().map(|capture| (capture.surface, capture.spec));
@@ -376,10 +380,12 @@ impl UiTree {
         pub fn eligible_pointer_captures(&self) -> impl Iterator<Item = PointerCapture> + '_ =
             self.input.captures.iter().copied().filter(|&capture| self.capture_available(capture)).map(|capture| capture.spec);
         /// Whether an active lock for this pointer asks the platform to hide the cursor.
-        pub fn pointer_lock_hides_cursor(&self, id: PointerId) -> bool = self.capture(id)
+        pub fn pointer_lock_hides_cursor(&self, id: PointerId) -> bool = self.pointer_lock_hides_cursor_for_device(InputDeviceId::DEFAULT, id);
+        pub fn pointer_lock_hides_cursor_for_device(&self, device: InputDeviceId, id: PointerId) -> bool = self.capture_for(device, id)
             .is_some_and(|capture| capture.spec.pointer_lock && capture.lock_cursor == PointerLockCursor::Hidden);
         /// Consecutive click count on the active implicit press for this pointer.
         pub fn pointer_press_count(&self, id: PointerId) -> Option<u8> = Some(self.capture(id)?.press?.count);
+        pub fn pointer_press_count_for_device(&self, device: InputDeviceId, id: PointerId) -> Option<u8> = Some(self.capture_for(device, id)?.press?.count);
         /// Sets the logical-pixel travel required to begin drag and scrub gestures.
         pub fn set_gesture_slop(&mut self, slop: GestureSlop) -> () = {
             let valid = |value: f32, fallback| if value.is_finite() && value >= 0.0 { value } else { fallback };
@@ -547,11 +553,22 @@ impl UiTree {
     /// Keeps the button and lock ownership, while retiring any pending click or touch pan.
     #[must_use]
     pub fn transfer_pointer_capture(&mut self, pointer: PointerId, new_target: NodeId) -> bool {
+        self.transfer_pointer_capture_for_device(InputDeviceId::DEFAULT, pointer, new_target)
+    }
+
+    /// Hands a specific device's active capture to another node on its surface.
+    #[must_use]
+    pub fn transfer_pointer_capture_for_device(
+        &mut self,
+        device: InputDeviceId,
+        pointer: PointerId,
+        new_target: NodeId,
+    ) -> bool {
         let Some(index) = self
             .input
             .captures
             .iter()
-            .position(|c| c.device == InputDeviceId::DEFAULT && c.spec.id == pointer)
+            .position(|c| c.device == device && c.spec.id == pointer)
         else {
             return false;
         };
@@ -571,10 +588,10 @@ impl UiTree {
             if let Some(TouchScroll::Active(source)) = old.touch_scroll {
                 self.cancel_touch_pan(old.surface, source);
             }
-            if let Some(gesture) = self
-                .input
-                .arena
-                .legacy_id(old.surface, pointer, old.spec.button)
+            if let Some(gesture) =
+                self.input
+                    .arena
+                    .legacy_id_for(old.surface, device, pointer, old.spec.button)
                 && !matches!(old.mode, CaptureMode::GestureEdit(id, _) if id == gesture)
             {
                 let _ = self.cancel_gesture(gesture);
@@ -787,6 +804,7 @@ impl UiTree {
         self.input.buttons.push(ButtonPress {
             key,
             device,
+            sequence: old.and_then(|press| press.sequence),
             state: if old
                 .as_ref()
                 .is_some_and(|p| p.state != ButtonState::AwaitRelease)
@@ -817,27 +835,71 @@ impl UiTree {
         id: PointerId,
         reason: ChangeReason,
     ) -> InputResponse {
-        self.input
-            .outside_presses
-            .retain(|press| press.device != device || press.pointer != id);
-        let capture = self.set_capture_for(device, id, None);
+        self.cancel_pointer_routes(device, id, None, reason)
+    }
+
+    pub(super) fn cancel_dispatched_press(
+        &mut self,
+        root: NodeId,
+        key: PointerSequenceKey,
+    ) -> InputResponse {
+        let response = self.cancel_pointer_routes(
+            key.device,
+            key.pointer,
+            Some(key.button),
+            ChangeReason::CaptureLost,
+        );
+        take_by(&mut self.input.buttons, |press| {
+            press.device == key.device
+                && press.key == (key.pointer, key.button)
+                && press.sequence == Some(key.sequence)
+        });
+        if key.button == PointerButton::Primary
+            && !self
+                .input
+                .captures
+                .iter()
+                .any(|capture| capture.surface == root && capture.spec.id == key.pointer)
+        {
+            self.forget_pointer_in(root, key.pointer);
+        }
+        response
+    }
+
+    fn cancel_pointer_routes(
+        &mut self,
+        device: InputDeviceId,
+        id: PointerId,
+        button: Option<PointerButton>,
+        reason: ChangeReason,
+    ) -> InputResponse {
+        let matches = |held| button.is_none_or(|button| held == button);
+        self.input.outside_presses.retain(|press| {
+            press.device != device || press.pointer != id || !matches(press.button)
+        });
+        let capture = self
+            .capture_for(device, id)
+            .filter(|capture| matches(capture.spec.button))
+            .and_then(|_| self.set_capture_for(device, id, None));
         if let Some(root) = capture.map(|capture| capture.surface).or_else(|| {
             self.input
                 .buttons
                 .iter()
-                .find(|press| press.device == device && press.key.0 == id)?
+                .find(|press| press.device == device && press.key.0 == id && matches(press.key.1))?
                 .surface
         }) {
-            self.break_pointer_clicks(root, device, id, None);
+            self.break_pointer_clicks(root, device, id, button);
         }
         let drag = self
             .legacy_transfer_for(device, id)
+            .filter(|(_, transfer)| matches(transfer.session.pointer_sequence().button))
             .map(|(id, _)| id)
             .is_some_and(|id| self.cancel_transfer(id));
         self.cancel_sequences_where(|tree, gesture, sequence| {
             tree.input.arena.is_legacy(gesture)
                 && sequence.key.device == device
                 && sequence.key.pointer == id
+                && matches(sequence.key.button)
         });
         let target = capture.map(|c| {
             self.retire_button_for(device, id, c.spec.button);
@@ -1143,7 +1205,8 @@ impl UiTree {
         use PointerPhase::*;
         let PointerInput { id, point, phase } = event;
         let device = filters.pointer.device.unwrap_or_default();
-        let keyed_scroll = matches!(phase, TrackpadScroll(..)) && self.routing_scroll_sample();
+        let keyed_scroll =
+            matches!(phase, Wheel(..) | TrackpadScroll(..)) && self.routing_scroll_sample();
         if !keyed_scroll && self.pointer_owned_elsewhere_for(root, device, id) {
             return InputResponse::default();
         }
@@ -1197,7 +1260,13 @@ impl UiTree {
             }),
             _ => None,
         };
-        let suppressed = self.track_button_for(root, device, id, phase);
+        let suppressed = self.track_button_for(
+            root,
+            device,
+            id,
+            phase,
+            filters.press.map(|press| press.sequence),
+        );
         if suppressed && outside_press.is_none() {
             return InputResponse::routed(None, true).with_verdict(RoutingVerdict::CleanupOnly);
         }
@@ -2141,12 +2210,41 @@ impl UiTree {
             path.truncate(index + 1);
         }
     }
+    pub(super) fn accepts_pointer_sequence(
+        &self,
+        root: NodeId,
+        event: &InputEvent,
+        key: PointerSequenceKey,
+    ) -> bool {
+        if event.pointer_id() != Some(key.pointer) {
+            return false;
+        }
+        let held = self
+            .input
+            .buttons
+            .iter()
+            .find(|press| press.device == key.device && press.key == (key.pointer, key.button));
+        let matches = held.is_some_and(|press| {
+            press.sequence == Some(key.sequence) && press.surface == Some(root)
+        });
+        match *event {
+            InputEvent::PointerDown { button, .. } => button == key.button && !matches,
+            InputEvent::PointerUp { button, .. } => button == key.button && matches,
+            InputEvent::PointerCancel { .. } => matches,
+            InputEvent::PointerMove { .. } | InputEvent::PointerLeave { .. } => {
+                matches || held.is_none() && self.capture_for(key.device, key.pointer).is_none()
+            }
+            _ => false,
+        }
+    }
+
     pub(super) fn track_button_for(
         &mut self,
         root: NodeId,
         device: InputDeviceId,
         id: PointerId,
         phase: PointerPhase,
+        sequence: Option<PhysicalSequenceId>,
     ) -> bool {
         use PointerPhase::{Down, Move, Up};
         match phase {
@@ -2169,6 +2267,7 @@ impl UiTree {
                 buttons.push(ButtonPress {
                     key: press,
                     device,
+                    sequence,
                     state: ButtonState::Held,
                     surface: Some(root),
                 });

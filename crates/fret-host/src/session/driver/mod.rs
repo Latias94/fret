@@ -14,8 +14,11 @@ use std::time::Instant;
 
 use accesskit_winit::WindowEvent as AccessEventKind;
 use fret_core::behaviors::KeepLifecycle;
-use fret_core::{InputEvent, InputResponse, UiCue};
-use fret_data::frame::PublishedAction;
+use fret_core::{
+    ChangeReason, EditMode, EditPhase, FrameClockSample, FrameStage, InputEvent, InputResponse,
+    TransactionId, UiAction, UiCue,
+};
+use fret_data::frame::{PublishedAction, SurfaceFrameInput};
 use fret_render::DrawList;
 use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, DeviceId, WindowEvent};
@@ -159,6 +162,7 @@ impl HostSession {
 struct PostPublishHostEffects {
     actions: Vec<PublishedAction>,
     cues: Vec<UiCue>,
+    has_settlements: bool,
     error: Option<HostError>,
 }
 
@@ -168,28 +172,32 @@ fn publish_host_effects(
     ui: &mut HostedSurface,
     response: &mut InputResponse,
     text: &mut fret_core::text::TextLayoutCache,
+    frame: Option<(SurfaceFrameInput, FrameClockSample)>,
 ) -> Result<PostPublishHostEffects, HostError> {
-    let (mut batch, mut post_publish_error) = ui.publish_mounts_with_app(surface, text, app)?;
-    let mut effects = PostPublishHostEffects {
-        actions: Vec::new(),
-        cues: Vec::new(),
-        error: None,
-    };
-    loop {
-        effects.actions.append(&mut batch.actions);
-        effects.cues.extend(ui.tree.drain_cues());
-        if effects.error.is_none() {
-            effects.error = post_publish_error.take().map(Into::into);
-        }
+    let frame = frame.map(|(mut input, clock)| {
+        input.root = ui.root;
+        (input, clock)
+    });
+    let epoch = frame.map_or_else(
+        || ui.next_native_frame_epoch(),
+        |(_, clock)| clock.frame_epoch,
+    );
+    ui.tree
+        .flush_diagnostics(epoch, FrameStage::InputArbitration);
+    let result = ui.publish_mounts_with_app(surface, text, app, frame);
+    if frame.is_none() {
+        ui.tree.flush_diagnostics(epoch, FrameStage::Publication);
+    }
+    let (batch, error) = result?;
+    let revision = ui.store.value_revision();
+    if error.is_none() {
         let attempts: Vec<_> = ui.tree.drain_dismiss_attempts().collect();
-        let mut pending = false;
         for attempt in attempts {
             if !ui.tree.is_current_dismiss_attempt(attempt) {
                 let _ = ui.tree.resolve_dismiss_attempt(attempt, false);
                 continue;
             }
             let accept = app.accept_dismiss_attempt(surface, ui, attempt);
-            pending |= accept;
             if accept && ui.controls.manages_dismissal(attempt.root) {
                 response.consumed |=
                     ui.controls
@@ -198,27 +206,23 @@ fn publish_host_effects(
                 let _ = ui.tree.resolve_dismiss_attempt(attempt, accept);
             }
         }
-        for request in batch.confirmations {
-            let approved = request.actions().iter().all(|(action, prompt)| {
-                app.confirm_authored_action(surface, request.event(), *action, prompt)
-            });
-            pending |= ui.store.resolve_confirmation(&ui.tree, request, approved);
-        }
-        if !pending || effects.error.is_some() {
-            break;
-        }
-        match ui.publish_mounts_with_app(surface, text, app) {
-            Ok(next) => (batch, post_publish_error) = next,
-            Err(error) => {
-                effects.error = Some(error);
-                break;
-            }
-        }
     }
-    effects
-        .actions
-        .retain(|item| item.is_deliverable_in(&ui.tree));
-    Ok(effects)
+    for request in batch.confirmations {
+        if !request.event().input_is_current(&ui.tree) {
+            continue;
+        }
+        let approved = request.actions().iter().all(|(action, prompt)| {
+            app.confirm_authored_action(surface, request.event(), *action, prompt)
+        });
+        ui.store.resolve_confirmation(&ui.tree, request, approved);
+    }
+    ui.request_publication_after(revision);
+    Ok(PostPublishHostEffects {
+        actions: batch.actions,
+        cues: ui.tree.drain_cues().collect(),
+        has_settlements: !batch.settlements.is_empty(),
+        error: error.map(Into::into),
+    })
 }
 
 fn report_publication_error(
@@ -246,40 +250,23 @@ pub(super) fn drain_actions(
     response: &mut InputResponse,
     text: &mut fret_core::text::TextLayoutCache,
 ) -> Vec<HostCommand> {
-    let effects = match publish_host_effects(app, surface, ui, response, text) {
+    let effects = match publish_host_effects(app, surface, ui, response, text, None) {
         Ok(effects) => effects,
         Err(error) => {
             report_publication_error(app, window, ui, response, &error);
             return Vec::new();
         }
     };
-    #[cfg(feature = "devtools")]
-    let effects = {
-        let mut effects = effects;
-        let inspect_actions = ui.inspector.is_open() && !effects.actions.is_empty();
-        let inspected = ui.inspector_actions(surface, app, event, response, &mut effects.actions);
-        if let Err(error) = inspected {
-            effects.error.get_or_insert_with(|| error.into());
-        } else if effects.error.is_none()
-            && inspect_actions
-            && ui.store.has_pending_publication(&ui.tree)
-        {
-            // A DevTools reset can retire a delivered edit and enqueue its terminal.
-            match publish_host_effects(app, surface, ui, response, text) {
-                Ok(next) => {
-                    effects.actions.extend(next.actions);
-                    effects.cues.extend(next.cues);
-                    effects.error = next.error;
-                }
-                Err(error) => effects.error = Some(error),
-            }
-        }
-        effects
-    };
-    if let Some(error) = &effects.error {
-        report_publication_error(app, window, ui, response, error);
+    let (commands, error) =
+        deliver_host_effects(app, clipboard, surface, ui, event, response, text, effects);
+    if let Some(error) = error {
+        report_publication_error(app, window, ui, response, &error);
     }
-    deliver_host_effects(app, clipboard, surface, ui, event, response, text, effects)
+    response.pointer_lock = ui
+        .tree
+        .take_pointer_lock_request()
+        .or(response.pointer_lock);
+    commands
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -292,33 +279,101 @@ fn deliver_host_effects(
     response: &mut InputResponse,
     text: &mut fret_core::text::TextLayoutCache,
     effects: PostPublishHostEffects,
-) -> Vec<HostCommand> {
-    ui.published_actions = effects.actions;
-    ui.published_actions
-        .retain(|item| item.is_deliverable_in(&ui.tree));
-    let commands = app.on_actions(surface, ui, event, response, clipboard, text);
-    for item in ui.take_published_actions() {
+) -> (Vec<HostCommand>, Option<HostError>) {
+    let PostPublishHostEffects {
+        mut actions,
+        cues,
+        error,
+        ..
+    } = effects;
+    #[cfg(feature = "devtools")]
+    let error = error.or(ui
+        .inspector_actions(surface, app, event, response, &mut actions)
+        .err()
+        .map(Into::into));
+    let mut retired = Vec::new();
+    actions.retain(|item| {
         if item.is_deliverable_in(&ui.tree) {
-            app.unhandled_published_action(surface, item);
+            return true;
+        }
+        if matches!(
+            item.edit_phase(),
+            Some(EditPhase::Commit | EditPhase::Cancel)
+        ) && let Some(tx) = edit_transaction(item)
+            && let Some(begins) = ui.delivered_edits.remove(&tx)
+        {
+            retired.extend(begins.into_iter().map(cancel_delivered_edit));
+        }
+        false
+    });
+    actions.extend(retired);
+    ui.published_actions = actions;
+    for item in &ui.published_actions {
+        let Some(tx) = edit_transaction(item) else {
+            continue;
+        };
+        match item.edit_phase() {
+            Some(EditPhase::Begin) => ui.delivered_edits.entry(tx).or_default().push(item.clone()),
+            Some(EditPhase::Commit | EditPhase::Cancel) => {
+                ui.delivered_edits.remove(&tx);
+            }
+            _ => {}
         }
     }
-    if !effects.cues.is_empty() {
-        #[cfg(feature = "devtools")]
-        ui.inspector_cues(&effects.cues);
-        app.on_cues(surface, &effects.cues);
+    response.suppressed |= error.is_some();
+    let revision = ui.store.value_revision();
+    let commands = app.on_actions(surface, ui, event, response, clipboard, text);
+    for item in ui.take_published_actions() {
+        app.unhandled_published_action(surface, item);
     }
-    response.pointer_lock = ui
-        .tree
-        .take_pointer_lock_request()
-        .or(response.pointer_lock);
-    commands
+    if !cues.is_empty() {
+        #[cfg(feature = "devtools")]
+        ui.inspector_cues(&cues);
+        app.on_cues(surface, &cues);
+    }
+    ui.request_publication_after(revision);
+    (commands, error)
+}
+
+fn edit_transaction(item: &PublishedAction) -> Option<TransactionId> {
+    item.edit
+        .as_ref()
+        .map(|edit| edit.tx)
+        .or(match item.action {
+            UiAction::SetPath { tx, .. } => Some(tx),
+            _ => None,
+        })
+}
+
+fn cancel_delivered_edit(mut item: PublishedAction) -> PublishedAction {
+    let cancel_mode = |mode: &EditMode| match mode {
+        EditMode::Absolute(_) => EditMode::Absolute(fret_core::UiValue::Null),
+        EditMode::RelativeDelta(_) => EditMode::RelativeDelta(0.0),
+    };
+    if let Some(edit) = &mut item.edit {
+        edit.phase = EditPhase::Cancel;
+        edit.reason = ChangeReason::CaptureLost;
+        edit.mode = cancel_mode(&edit.mode);
+    }
+    if let UiAction::SetPath {
+        phase,
+        mode,
+        reason,
+        ..
+    } = &mut item.action
+    {
+        *phase = EditPhase::Cancel;
+        *reason = ChangeReason::CaptureLost;
+        *mode = cancel_mode(mode);
+    }
+    item
 }
 
 pub(super) fn suspend_surface(
     app: &mut impl HostApp,
     clipboard: &mut ClipboardService,
     surfaces: &mut Surfaces,
-    (_window, surface): (HostWindowId, SurfaceId),
+    (window, surface): (HostWindowId, SurfaceId),
     text: &mut fret_core::text::TextLayoutCache,
 ) -> Vec<HostCommand> {
     let Some((ui, lifecycle)) = surfaces.get_mut(&surface) else {
@@ -329,7 +384,7 @@ pub(super) fn suspend_surface(
         commands.extend(drain_actions(
             app,
             clipboard,
-            (_window, surface),
+            (window, surface),
             ui,
             None,
             &mut InputResponse::default(),
@@ -340,12 +395,38 @@ pub(super) fn suspend_surface(
     commands.extend(drain_actions(
         app,
         clipboard,
-        (_window, surface),
+        (window, surface),
         ui,
         None,
         &mut InputResponse::default(),
         text,
     ));
+    if *lifecycle == KeepLifecycle::Destroy && !ui.delivered_edits.is_empty() {
+        let actions = std::mem::take(&mut ui.delivered_edits)
+            .into_values()
+            .flatten()
+            .map(cancel_delivered_edit)
+            .collect();
+        let effects = PostPublishHostEffects {
+            actions,
+            cues: Vec::new(),
+            has_settlements: false,
+            error: None,
+        };
+        commands.extend(
+            deliver_host_effects(
+                app,
+                clipboard,
+                surface,
+                ui,
+                None,
+                &mut InputResponse::default(),
+                text,
+                effects,
+            )
+            .0,
+        );
+    }
     match lifecycle {
         KeepLifecycle::Release => ui.list = DrawList::new(),
         KeepLifecycle::Destroy => remove_surface(app, surfaces, surface),
@@ -369,7 +450,10 @@ impl<A: HostApp> Driver<A> {
         let attributes = window_attributes(&host.config);
         let options = WindowOptions::from(&host.config);
         host.open(event_loop, id, attributes, options)?;
-        let window = host.windows.get_mut(&id).ok_or(HostError::Dock)?;
+        let window = host
+            .windows
+            .get_mut(&id)
+            .ok_or(HostError::WindowUnavailable(id))?;
         if host.dock.is_none() {
             window.pending = Some(SurfaceId::ROOT);
         }
@@ -416,22 +500,17 @@ impl<A: HostApp> Driver<A> {
                 self.request_dock_redraw();
             }
             Show(surface) => {
-                if let Some(id) = host.window_for_surface(surface)
-                    && id != HostWindowId::PRIMARY
-                {
-                    if let Some(window) = live_window(&mut host.windows, id) {
-                        window.window.focus_window();
-                        window.window.request_redraw();
-                    }
-                    return Ok(());
-                }
-                if !restore_surface(&mut self.app, &mut host.surfaces, surface) {
-                    return Err(HostError::Dock);
-                }
-                if let Some(dock) = &mut host.dock {
-                    dock.show(surface)?;
+                if let Some(id) = host.prepare_show(&mut self.app, surface)? {
+                    let window = live_window(&mut host.windows, id)
+                        .ok_or(HostError::WindowUnavailable(id))?;
+                    window.window.focus_window();
+                    window.window.request_redraw();
+                } else if host.dock.is_some() {
                     self.request_dock_redraw();
-                } else if let Some(window) = live_window(&mut host.windows, HostWindowId::PRIMARY) {
+                } else {
+                    let id = HostWindowId::PRIMARY;
+                    let window = live_window(&mut host.windows, id)
+                        .ok_or(HostError::WindowUnavailable(id))?;
                     window.pending = (window.active != Some(surface)).then_some(surface);
                     window.window.request_redraw();
                 }
@@ -464,11 +543,11 @@ impl<A: HostApp> Driver<A> {
             RemoveVelloLayer(texture) => {
                 let _ = host.remove_vello_layer(texture);
             }
-            SetPointerLock { window, owner } => {
-                if !live_window(&mut host.windows, window)
-                    .is_some_and(|window| window.set_lock(owner))
-                {
-                    return Err(HostError::Dock);
+            SetPointerLock { window: id, owner } => {
+                let window =
+                    live_window(&mut host.windows, id).ok_or(HostError::WindowUnavailable(id))?;
+                if !window.set_lock(owner) {
+                    return Err(HostError::PointerLockRejected(id));
                 }
             }
             Exit => self.request_exit(event_loop),
@@ -502,15 +581,20 @@ impl<A: HostApp> Driver<A> {
         options: WindowOptions,
     ) -> Result<(), HostError> {
         let host = &mut self.session;
-        if host.exiting
-            || host.exit_pending.is_some()
-            || host.window_for_surface(surface).is_some()
-            || !restore_surface(&mut self.app, &mut host.surfaces, surface)
-        {
-            return Err(HostError::Dock);
+        if host.exiting || host.exit_pending.is_some() {
+            return Err(HostError::SessionClosing);
+        }
+        if host.window_for_surface(surface).is_some() {
+            return Err(HostError::SurfaceAlreadyPresented(surface));
+        }
+        if !restore_surface(&mut self.app, &mut host.surfaces, surface) {
+            return Err(HostError::MissingSurface(surface));
         }
         host.open(event_loop, id, attributes, options)?;
-        let window = host.windows.get_mut(&id).ok_or(HostError::Dock)?;
+        let window = host
+            .windows
+            .get_mut(&id)
+            .ok_or(HostError::WindowUnavailable(id))?;
         window.pending = Some(surface);
         window.window.request_redraw();
         Ok(())
@@ -531,12 +615,12 @@ impl<A: HostApp> Driver<A> {
         surface: SurfaceId,
     ) -> Result<(), HostError> {
         if self.session.exiting || self.session.exit_pending.is_some() {
-            return Err(HostError::Dock);
+            return Err(HostError::SessionClosing);
         }
         let id = self
             .session
             .window_for_surface(surface)
-            .ok_or(HostError::Dock)?;
+            .ok_or(HostError::SurfaceNotPresented(surface))?;
         if id == HostWindowId::PRIMARY
             && let Some(dock) = &mut self.session.dock
         {
@@ -1059,7 +1143,7 @@ mod publication_tests {
         );
     }
 
-    fn batch() -> (HostedSurface, App, PathId) {
+    fn publication_fixture() -> (HostedSurface, App, PathId, PathId) {
         let mut tree = UiTree::new();
         let mut store = fret_data::DataStore::new();
         let host_path = store.path("document.value");
@@ -1091,9 +1175,7 @@ template Main {
         let local = store
             .find_path(&mount.namespace().qualify("visible"))
             .unwrap();
-        let mut ui = HostedSurface::new(tree, store, controls, root);
-        queue_edit(&mut ui, source, local, true.into());
-        queue_edit(&mut ui, source, host_path, 1.into());
+        let ui = HostedSurface::new(tree, store, controls, root);
         let app = App {
             mount,
             source,
@@ -1104,6 +1186,13 @@ template Main {
             errors: Vec::new(),
             fail_receive: false,
         };
+        (ui, app, divisor, local)
+    }
+
+    fn batch() -> (HostedSurface, App, PathId) {
+        let (mut ui, app, divisor, local) = publication_fixture();
+        queue_edit(&mut ui, app.source, local, true.into());
+        queue_edit(&mut ui, app.source, app.host_path, 1.into());
         (ui, app, divisor)
     }
 
@@ -1142,6 +1231,125 @@ template Main {
     }
 
     #[test]
+    fn confirmation_runs_after_admission_and_its_decision_survives_rejection() {
+        use fret_core::EventKind;
+        use fret_data::{ActionPermission, BlueprintDraft, MountId, SandboxPolicy};
+
+        struct ConfirmApp {
+            mounts: [MountedBlueprint; 2],
+            confirmations: usize,
+            actions: usize,
+            errors: usize,
+        }
+
+        impl HostApp for ConfirmApp {
+            fn frame_mounts(
+                &mut self,
+                _: SurfaceId,
+            ) -> impl Iterator<Item = &mut MountedBlueprint> {
+                self.mounts.iter_mut()
+            }
+
+            fn confirm_authored_action(
+                &mut self,
+                _: SurfaceId,
+                _: &fret_core::AuthoredEvent,
+                _: fret_core::ActionId,
+                prompt: &str,
+            ) -> bool {
+                assert_eq!(prompt, "Save?");
+                self.confirmations += 1;
+                true
+            }
+
+            fn unhandled_published_action(&mut self, _: SurfaceId, item: PublishedAction) {
+                assert!(matches!(item.action, UiAction::Trigger { .. }));
+                self.actions += 1;
+            }
+
+            fn on_error(&mut self, _: HostWindowId, error: &str) {
+                assert!(error.contains("zero"), "{error}");
+                self.errors += 1;
+            }
+        }
+
+        let (mut ui, fixture, divisor, _) = publication_fixture();
+        let namespace = MountId("mod.editor".into());
+        let mut policy = SandboxPolicy::for_mount(namespace.clone());
+        policy.allow_action(
+            "mod.editor.save",
+            ActionPermission {
+                confirmation: Some("Save?".into()),
+            },
+        );
+        let mount = BlueprintDraft::new(
+            parse_blueprint(
+                r#"
+@fret(1)
+action save() = "save"
+state saved: Bool = false
+template Main {
+    button {
+        key: "save"
+        on click => {
+            set saved = true
+            emit save()
+        }
+    }
+}
+"#,
+            )
+            .unwrap(),
+        )
+        .mount(
+            &mut ui.tree,
+            &mut ui.store,
+            "Main",
+            Some(namespace),
+            &policy,
+        )
+        .unwrap();
+        let saved = ui
+            .store
+            .find_path(&mount.namespace().qualify("saved"))
+            .unwrap();
+        let save = ui.tree.find_by_key(mount.root(), "save").unwrap();
+        assert!(
+            ui.tree
+                .trigger(save, &EventKind::Click, ChangeSource::Mouse)
+        );
+        let mut app = ConfirmApp {
+            mounts: [mount, fixture.mount],
+            confirmations: 0,
+            actions: 0,
+            errors: 0,
+        };
+        let mut clipboard = ClipboardService::default();
+        let mut text = TextLayoutCache::new();
+        for (divisor_value, expected) in [
+            (0, (0, 0, 1)),
+            (1, (1, 0, 1)),
+            (0, (1, 0, 2)),
+            (1, (1, 1, 2)),
+        ] {
+            assert!(ui.store.set(divisor, divisor_value.into()));
+            let mut response = InputResponse::default();
+            drain_actions(
+                &mut app,
+                &mut clipboard,
+                (HostWindowId::PRIMARY, SurfaceId::ROOT),
+                &mut ui,
+                None,
+                &mut response,
+                &mut text,
+            );
+            assert_eq!(response.suppressed, divisor_value == 0);
+            assert_eq!((app.confirmations, app.actions, app.errors), expected);
+            assert_eq!(ui.store.get(saved), Some(&UiValue::Bool(app.actions == 1)));
+        }
+    }
+
+    #[test]
     fn phase_b_publication_precedes_host_delivery_and_defers_callback_edits() {
         let (mut ui, mut app, _) = batch();
         assert!(ui.tree.find_by_key(ui.root, "published").is_none());
@@ -1177,6 +1385,182 @@ template Main {
         assert_eq!((app.sink.calls, app.sink.value), (1, 1));
         assert!(matches!(app.errors.as_slice(), [error] if error.contains("after admission")));
         assert_eq!(app.callbacks, ["on_actions", "unhandled_action"]);
+    }
+
+    #[test]
+    fn rejected_terminal_retries_or_cancels_on_destroy_with_the_delivered_begin_identity() {
+        struct TerminalApp {
+            mount: MountedBlueprint,
+            actions: Vec<PublishedAction>,
+            changes: usize,
+            errors: usize,
+        }
+
+        impl HostApp for TerminalApp {
+            fn flush_surface_mounts(
+                &mut self,
+                _: SurfaceId,
+                runtime: &mut fret_base::UiSurfaceRuntime<'_>,
+            ) -> Result<(), fret_data::BlueprintError> {
+                runtime.flush_with_mount_deltas([&mut self.mount], |_, _, _, _| self.changes += 1)
+            }
+
+            fn unhandled_published_action(&mut self, _: SurfaceId, action: PublishedAction) {
+                self.actions.push(action);
+            }
+
+            fn on_error(&mut self, _: HostWindowId, _: &str) {
+                self.errors += 1;
+            }
+        }
+
+        for (terminal, destroy) in [
+            (EditPhase::Commit, false),
+            (EditPhase::Cancel, false),
+            (EditPhase::Commit, true),
+        ] {
+            let (mut ui, fixture, divisor, local) = publication_fixture();
+            let mut app = TerminalApp {
+                mount: fixture.mount,
+                actions: Vec::new(),
+                changes: 0,
+                errors: 0,
+            };
+            let mut clipboard = ClipboardService::default();
+            let mut text = TextLayoutCache::new();
+            let mut deliver = |ui: &mut HostedSurface, app: &mut TerminalApp| {
+                let mut response = InputResponse::default();
+                drain_actions(
+                    app,
+                    &mut clipboard,
+                    (HostWindowId::PRIMARY, SurfaceId::ROOT),
+                    ui,
+                    None,
+                    &mut response,
+                    &mut text,
+                );
+                response.suppressed
+            };
+            let emit = |ui: &mut HostedSurface, phase, value| {
+                ui.tree.emit_path_edit(
+                    fixture.source,
+                    fixture.host_path,
+                    EditMode::RelativeDelta(value),
+                    phase,
+                    ChangeSource::Mouse,
+                );
+            };
+            emit(&mut ui, EditPhase::Begin, 0.0);
+            assert!(!deliver(&mut ui, &mut app));
+            let initial = &app.actions[0];
+            let tx = edit_transaction(initial).unwrap();
+            let occupant = initial.occupant;
+            assert_eq!(initial.edit_phase(), Some(EditPhase::Begin));
+            let changes = app.changes;
+
+            assert!(ui.store.set(divisor, 0.into()));
+            queue_edit(&mut ui, fixture.source, local, true.into());
+            emit(
+                &mut ui,
+                terminal,
+                if terminal == EditPhase::Commit {
+                    2.5
+                } else {
+                    0.0
+                },
+            );
+            assert!(deliver(&mut ui, &mut app));
+            assert_eq!(
+                (app.actions.len(), app.errors, app.changes),
+                (1, 1, changes)
+            );
+            assert_eq!(ui.store.get(local), Some(&UiValue::Bool(false)));
+
+            if destroy {
+                let mut surfaces =
+                    Surfaces::from([(SurfaceId::ROOT, (Box::new(ui), KeepLifecycle::Destroy))]);
+                assert!(
+                    suspend_surface(
+                        &mut app,
+                        &mut clipboard,
+                        &mut surfaces,
+                        (HostWindowId::PRIMARY, SurfaceId::ROOT),
+                        &mut text,
+                    )
+                    .is_empty()
+                );
+                assert!(surfaces.is_empty());
+                assert_eq!(app.errors, 2);
+            } else {
+                assert!(ui.store.set(divisor, 1.into()));
+                assert!(!deliver(&mut ui, &mut app));
+                assert!(!deliver(&mut ui, &mut app));
+                assert!(ui.delivered_edits.is_empty());
+            }
+            assert_eq!(app.actions.len(), 2);
+            let expected = if destroy { EditPhase::Cancel } else { terminal };
+            assert_eq!(app.actions[1].edit_phase(), Some(expected));
+            assert_eq!(edit_transaction(&app.actions[1]), Some(tx));
+            assert_eq!(app.actions[1].occupant, occupant);
+        }
+    }
+
+    #[test]
+    fn an_identical_action_queued_by_on_actions_is_delivered_in_the_next_batch() {
+        #[derive(Default)]
+        struct Reenter {
+            delivered: Vec<PublishedAction>,
+        }
+
+        impl HostApp for Reenter {
+            fn on_actions(
+                &mut self,
+                _: SurfaceId,
+                ui: &mut HostedSurface,
+                _: Option<&InputEvent>,
+                _: &mut InputResponse,
+                _: &mut ClipboardService,
+                _: &mut TextLayoutCache,
+            ) -> Vec<HostCommand> {
+                let [item] = ui.published_actions() else {
+                    panic!("expected a sealed action")
+                };
+                assert!(std::ptr::eq(
+                    ui.published_action(&item.action).unwrap(),
+                    item
+                ));
+                let action = item.action.clone();
+                assert!(ui.published_action(&action).is_none());
+                if self.delivered.is_empty() {
+                    ui.tree.emit_action(action);
+                }
+                Vec::new()
+            }
+
+            fn unhandled_published_action(&mut self, _: SurfaceId, action: PublishedAction) {
+                self.delivered.push(action);
+            }
+        }
+
+        let (mut ui, fixture, _, _) = publication_fixture();
+        queue_edit(&mut ui, fixture.source, fixture.host_path, 1.into());
+        let mut app = Reenter::default();
+        for count in 1..=2 {
+            let mut response = InputResponse::default();
+            drain_actions(
+                &mut app,
+                &mut ClipboardService::default(),
+                (HostWindowId::PRIMARY, SurfaceId::ROOT),
+                &mut ui,
+                None,
+                &mut response,
+                &mut TextLayoutCache::new(),
+            );
+            assert!(!response.suppressed);
+            assert_eq!(app.delivered.len(), count);
+        }
+        assert_eq!(app.delivered[0].action, app.delivered[1].action);
+        assert!(!ui.tree.has_input_output());
     }
 
     #[test]
@@ -1355,8 +1739,8 @@ mod workspace_tests {
 
     #[test]
     fn modal_routing_requires_live_credentials_at_every_popup_hop() {
-        use crate::session::popup::authorizes_popup_hop;
-        use fret_core::behaviors::{Layer, LayerKind, PopupHopCredential};
+        use crate::session::popup::{NativePopupHop, authorizes_popup_hop, popup_opener};
+        use fret_core::behaviors::{Layer, LayerKind};
         use fret_render::Rect;
 
         let m = HostWindowId::PRIMARY;
@@ -1389,19 +1773,12 @@ mod workspace_tests {
             layout(&mut modal_ui.tree, node);
         }
         layout(&mut parent_ui.tree, parent_ui.root);
-        let credential =
-            |window: HostWindowId, child: &HostedSurface, logical_opener| PopupHopCredential {
-                presented: true,
-                tree: child.tree.id(),
-                surface_root: child.root,
-                logical_opener,
-                opening_generation: window.0,
-            };
-        let sibling_edge = credential(
-            sibling,
-            &sibling_ui,
-            modal_ui.tree.occupant_id(background).unwrap(),
-        );
+        let credential = |window, child: &HostedSurface, parent: &HostedSurface, node| {
+            let mut edge = NativePopupHop::new(window, child, popup_opener(parent, node).unwrap());
+            edge.presentation.presented = true;
+            edge
+        };
+        let sibling_edge = credential(sibling, &sibling_ui, &modal_ui, background);
         assert!(authorizes_popup_hop(
             sibling_edge,
             sibling,
@@ -1413,12 +1790,8 @@ mod workspace_tests {
             .open_layer(modal_ui.root, Layer::new(modal, LayerKind::Modal))
             .unwrap();
 
-        let p_edge = credential(p, &parent_ui, modal_ui.tree.occupant_id(opener).unwrap());
-        let q_edge = credential(
-            q,
-            &child_ui,
-            parent_ui.tree.occupant_id(parent_ui.root).unwrap(),
-        );
+        let p_edge = credential(p, &parent_ui, &modal_ui, opener);
+        let q_edge = credential(q, &child_ui, &parent_ui, parent_ui.root);
         let blocked = |window, modal_ui: &HostedSurface, p_edge, q_edge| {
             lock.blocks_window(window, |hop| {
                 let (edge, owner, surface, child, parent) = match hop {
@@ -1434,30 +1807,21 @@ mod workspace_tests {
         assert!(!blocked(q, &modal_ui, p_edge, q_edge));
         assert!(blocked(sibling, &modal_ui, p_edge, q_edge));
 
-        let stale = PopupHopCredential {
-            opening_generation: p.0 - 1,
-            ..p_edge
-        };
+        let mut stale = p_edge;
+        stale.presentation.opening_generation = p.0 - 1;
         assert!(blocked(q, &modal_ui, stale, q_edge));
-        let unpresented = PopupHopCredential {
-            presented: false,
-            ..q_edge
-        };
+        let mut unpresented = q_edge;
+        unpresented.presentation.presented = false;
         assert!(blocked(q, &modal_ui, p_edge, unpresented));
-        let wrong_surface = PopupHopCredential {
-            tree: parent_ui.tree.id(),
-            ..q_edge
-        };
+        let mut wrong_surface = q_edge;
+        wrong_surface.presentation.tree = parent_ui.tree.id();
         assert!(blocked(q, &modal_ui, p_edge, wrong_surface));
 
         modal_ui.tree.retire_occupant(opener).unwrap();
         let replacement = modal_ui.tree.occupant_id(opener).unwrap();
-        assert_ne!(replacement.epoch, p_edge.logical_opener.epoch);
+        assert_ne!(replacement.epoch, p_edge.presentation.logical_opener.epoch);
         assert!(blocked(q, &modal_ui, p_edge, q_edge));
-        let reissued = PopupHopCredential {
-            logical_opener: replacement,
-            ..p_edge
-        };
+        let reissued = credential(p, &parent_ui, &modal_ui, opener);
         assert!(!blocked(q, &modal_ui, reissued, q_edge));
     }
 

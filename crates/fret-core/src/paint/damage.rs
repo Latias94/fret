@@ -707,7 +707,8 @@ impl Commands<'_> {
                             .union(transform.project(icon.paint_bounds(bounds, snap)))
                             .expand(2.0 * pixel)
                     }),
-                GlyphRunSource::Text { start, count } => {
+                GlyphRunSource::Text { start, count }
+                | GlyphRunSource::PrivateText { start, count } => {
                     fonts.run(self, start, count, offset, stroke_width, transform)
                 }
             },

@@ -6,12 +6,12 @@ use slotmap::SparseSecondaryMap;
 
 use super::OverscrollBehavior;
 use crate::{
-    EventKind, FrameDiagnosticRecord, GestureId, InputDeviceId, InputResponse, InputRoutingVerdict,
-    Modifiers, NodeId, OccupantId, PhysicalSequenceId, PointerButton, PointerId, RoutingReason,
-    ScrollDecision, ScrollSample, ScrollSessionState, ScrollSourceId, ScrollWriteLease, SeatId,
-    UiTree,
+    EventKind, FrameDiagnosticRecord, GestureId, InputDeviceId, InputEvent, InputResponse,
+    InputRoutingVerdict, Modifiers, NodeId, OccupantId, PhysicalSequenceId, PointerButton,
+    PointerId, RoutingReason, ScrollDecision, ScrollSample, ScrollSessionState, ScrollSourceId,
+    ScrollWriteLease, SeatId, UiTree,
     behaviors::Interaction,
-    input::{DispatchOptions, OwnerStamp, PointerPhase, ScrollPhase},
+    input::{DispatchOptions, OwnerStamp, PointerDispatchOptions, PointerPhase, ScrollPhase},
     tree::update_sparse,
 };
 
@@ -385,6 +385,19 @@ impl UiTree {
         modifiers: Modifiers,
         options: DispatchOptions<'_>,
     ) -> InputResponse {
+        self.dispatch_scroll_sample_with(root, sample, modifiers, options, |_, _| None)
+    }
+
+    /// Lets a controller consume an admitted scroll update with its physical ownership in scope.
+    #[must_use]
+    pub fn dispatch_scroll_sample_with(
+        &mut self,
+        root: NodeId,
+        sample: ScrollSample,
+        modifiers: Modifiers,
+        options: DispatchOptions<'_>,
+        handle: impl FnOnce(&mut UiTree, &InputEvent) -> Option<InputResponse>,
+    ) -> InputResponse {
         let owner = ScrollOwner::physical(root, sample.source);
         let prior = self.scroll_motion.sessions.get(&owner);
         // A sample can be offered to multiple surfaces. Each receiver begins its own participation.
@@ -414,13 +427,52 @@ impl UiTree {
             let retired = prior.targets().next().map_or(root, |target| target.node);
             self.retire_wheel_gesture(owner, retired);
         }
+        let event = PointerPhase::TrackpadScroll(sample.delta, modifiers, sample.phase)
+            .at(sample.source.pointer, sample.point);
+        let allow_controller = matches!(sample.phase, ScrollPhase::Started | ScrollPhase::Moved)
+            && self.scroll_session_state(root, sample.source)
+                != Some(ScrollSessionState::RetiredTail);
+        self.dispatch_wheel_event_with(root, sample, event, options, |tree, event| {
+            allow_controller.then(|| handle(tree, event)).flatten()
+        })
+    }
+
+    #[must_use]
+    pub fn dispatch_discrete_scroll_with(
+        &mut self,
+        root: NodeId,
+        sample: ScrollSample,
+        modifiers: Modifiers,
+        options: DispatchOptions<'_>,
+        handle: impl FnOnce(&mut UiTree, &InputEvent) -> Option<InputResponse>,
+    ) -> InputResponse {
+        let event =
+            PointerPhase::Wheel(sample.delta, modifiers).at(sample.source.pointer, sample.point);
+        self.dispatch_wheel_event_with(root, sample, event, options, handle)
+    }
+
+    fn dispatch_wheel_event_with(
+        &mut self,
+        root: NodeId,
+        sample: ScrollSample,
+        event: InputEvent,
+        options: DispatchOptions<'_>,
+        handle: impl FnOnce(&mut UiTree, &InputEvent) -> Option<InputResponse>,
+    ) -> InputResponse {
         let previous = self.scroll_motion.sample.replace(sample);
-        let response = self.dispatch(
-            root,
-            PointerPhase::TrackpadScroll(sample.delta, modifiers, sample.phase)
-                .at(sample.source.pointer, sample.point),
-            options,
-        );
+        let response = if let Some(response) = handle(self, &event) {
+            self.finish_input_dispatch(root, SeatId::PRIMARY, response)
+        } else {
+            self.dispatch_with_pointer_options(
+                root,
+                event,
+                options,
+                PointerDispatchOptions {
+                    device: Some(sample.source.device),
+                    collect_gestures: None,
+                },
+            )
+        };
         self.scroll_motion.sample = previous;
         response
     }
@@ -445,6 +497,12 @@ impl UiTree {
 
     pub(crate) fn routing_scroll_sample(&self) -> bool {
         self.scroll_motion.sample.is_some()
+    }
+
+    pub(crate) fn scroll_sample_device(&self) -> InputDeviceId {
+        self.scroll_motion
+            .sample
+            .map_or(InputDeviceId::DEFAULT, |sample| sample.source.device)
     }
 
     fn scroll_input_time(&self) -> f64 {

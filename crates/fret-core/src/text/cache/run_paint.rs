@@ -291,6 +291,7 @@ pub(super) struct GlyphPaint<'a> {
     pub(super) style: ResolvedTextStyle<'a>,
     pub(super) opacity: f32,
     pub(super) effect: Option<EffectSample>,
+    pub(super) private: bool,
 }
 
 impl GlyphPaint<'_> {
@@ -366,6 +367,12 @@ impl GlyphPaint<'_> {
             }
         } else {
             out.append_glyphs_at(glyphs, self.origin)
+        };
+        let source = match source {
+            GlyphRunSource::Text { start, count } if self.private => {
+                GlyphRunSource::PrivateText { start, count }
+            }
+            source => source,
         };
         if let Some(shadow) = shadow {
             out.push_glyph_shadow_pass(source, shadow.color.modulate_alpha(opacity), shadow.offset);

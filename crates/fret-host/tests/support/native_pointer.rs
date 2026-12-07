@@ -1,4 +1,6 @@
-use super::{HostedSurface, SurfaceCoordinates, TouchPositions, cursor_icon, surface_input};
+use super::{
+    HostedSurface, NativeInput, SurfaceCoordinates, TouchPositions, cursor_icon, surface_input,
+};
 use crate::SurfaceId;
 use crate::session::{HostApp, LockOwner, frame_input, native_fonts, window::apply_cursor_lock};
 use fret_base::BaseRuntime;
@@ -146,29 +148,29 @@ fn touches_report_independent_scaled_deltas_and_drive_a_number_scrub() {
         id,
     };
     let mut positions = TouchPositions::default();
-    let start = positions
-        .route(
+    let mut native = NativeInput::default();
+    let device = native.device(DeviceId::dummy());
+    let now = std::time::Instant::now();
+    let mut route = |id, phase, x, y| {
+        positions.route(
+            &mut native,
+            device,
             coordinates.mapping(),
-            touch(1, TouchPhase::Started, 20.0, 20.0),
+            touch(id, phase, x, y),
+            now,
         )
-        .unwrap();
+    };
+    let (start, contact) = route(1, TouchPhase::Started, 20.0, 20.0).unwrap();
     assert_eq!(
         surface_input(&mut ui, &start, |_| None).target,
         Some(number)
     );
-    positions.route(
-        coordinates.mapping(),
-        touch(2, TouchPhase::Started, 100.0, 100.0),
-    );
-    let crossed = positions
-        .route(
-            coordinates.mapping(),
-            touch(1, TouchPhase::Moved, 38.0, 22.0),
-        )
-        .unwrap();
+    let (_, sibling) = route(2, TouchPhase::Started, 100.0, 100.0).unwrap();
+    let (crossed, moved_contact) = route(1, TouchPhase::Moved, 38.0, 22.0).unwrap();
+    assert_eq!(moved_contact, contact);
     assert_eq!(
         crossed,
-        PointerPhase::Move([9.0, 1.0]).at(PointerId::Touch(1), [19.0, 11.0])
+        PointerPhase::Move([9.0, 1.0]).at(contact.pointer, [19.0, 11.0])
     );
     let response = surface_input(&mut ui, &crossed, |_| None);
     assert!(response.consumed);
@@ -184,48 +186,29 @@ fn touches_report_independent_scaled_deltas_and_drive_a_number_scrub() {
     };
     assert_eq!(value(&ui), 13.0);
 
-    let moved = positions
-        .route(
-            coordinates.mapping(),
-            touch(1, TouchPhase::Moved, 56.0, 24.0),
-        )
-        .unwrap();
+    let (moved, moved_contact) = route(1, TouchPhase::Moved, 56.0, 24.0).unwrap();
+    assert_eq!(moved_contact, contact);
     assert_eq!(
         moved,
-        PointerPhase::Move([9.0, 1.0]).at(PointerId::Touch(1), [28.0, 12.0])
+        PointerPhase::Move([9.0, 1.0]).at(contact.pointer, [28.0, 12.0])
     );
     let response = surface_input(&mut ui, &moved, |_| None);
     assert!(response.consumed);
     assert_eq!(response.pointer_lock, None);
     assert_eq!(value(&ui), 22.0);
 
-    let other = positions
-        .route(
-            coordinates.mapping(),
-            touch(2, TouchPhase::Moved, 96.0, 104.0),
-        )
-        .unwrap();
+    let (other, moved_contact) = route(2, TouchPhase::Moved, 96.0, 104.0).unwrap();
+    assert_eq!(moved_contact, sibling);
     assert_eq!(
         other,
-        PointerPhase::Move([-2.0, 2.0]).at(PointerId::Touch(2), [48.0, 52.0])
+        PointerPhase::Move([-2.0, 2.0]).at(sibling.pointer, [48.0, 52.0])
     );
     for (id, phase, x, y) in [
         (1, TouchPhase::Ended, 56.0, 24.0),
         (2, TouchPhase::Cancelled, 96.0, 104.0),
     ] {
-        assert!(
-            positions
-                .route(coordinates.mapping(), touch(id, phase, x, y))
-                .is_some()
-        );
-        assert!(
-            positions
-                .route(
-                    coordinates.mapping(),
-                    touch(id, TouchPhase::Moved, x + 1.0, y)
-                )
-                .is_none()
-        );
+        assert!(route(id, phase, x, y).is_some());
+        assert!(route(id, TouchPhase::Moved, x + 1.0, y).is_none());
     }
 }
 

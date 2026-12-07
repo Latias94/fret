@@ -731,6 +731,7 @@ impl UiTree {
                 self.input.buttons.push(ButtonPress {
                     key,
                     device,
+                    sequence: Some(transfer.session.key.sequence),
                     state: ButtonState::AwaitRelease,
                     surface: Some(transfer.root),
                 });
@@ -1054,7 +1055,7 @@ impl UiTree {
             {
                 self.set_capture_for(device, pointer, None);
             }
-            self.track_button_for(root, device, pointer, PointerPhase::Down(button));
+            self.track_button_for(root, device, pointer, PointerPhase::Down(button), None);
         }
         let position = self.drag_pointer_at(root, point, DispatchOptions::default());
         if let Some(transfer) = self.input.arena.transfer_mut(id) {
@@ -1772,6 +1773,14 @@ impl UiTree {
             {
                 self.refresh_affines();
                 self.with_input_origin(root, seat, |tree| {
+                    if matches!(phase, PointerPhase::Up(_)) {
+                        take_by(&mut tree.input.buttons, |press| {
+                            press.device == key.device
+                                && press.key == (key.pointer, key.button)
+                                && press.sequence == Some(key.sequence)
+                                && press.surface == Some(root)
+                        });
+                    }
                     tree.route_transfer(id, phase, point, options)
                 })
             } else {

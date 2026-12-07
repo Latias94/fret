@@ -239,6 +239,122 @@ fn plain_button_space_press_stays_idle_and_an_intercepted_release_cancels_it() {
 }
 
 #[test]
+fn redraw_admits_one_batch_and_flushes_diagnostics_in_stage_order() {
+    use fret_core::{FrameDiagnosticRecord, FrameDiagnosticSink, FrameStage, TreeId};
+    use std::sync::{Arc, Mutex};
+
+    type StageBatch = (u64, FrameStage, Vec<FrameDiagnosticRecord>);
+    #[derive(Default)]
+    struct Sink(Mutex<Vec<StageBatch>>);
+
+    impl FrameDiagnosticSink for Sink {
+        fn on_stage_boundary(
+            &self,
+            _: TreeId,
+            epoch: u64,
+            stage: FrameStage,
+            records: &[FrameDiagnosticRecord],
+        ) {
+            self.0
+                .lock()
+                .unwrap()
+                .push((epoch, stage, records.to_vec()));
+        }
+    }
+
+    let (mut ui, mut app, input) = mount_controls("@fret(1)\ntemplate Main { box {} }");
+    let sink = Arc::new(Sink::default());
+    ui.tree.set_diagnostic_sink(Some(sink.clone()));
+    let _ = ui
+        .tree
+        .dispatch(ui.root, InputEvent::WindowFocus(true), Default::default());
+    let epoch = ui.next_native_frame_epoch();
+    let mut text = TextLayoutCache::new();
+    let clock = super::RedrawActions {
+        clipboard: &mut ClipboardService::default(),
+        commands: &mut Vec::new(),
+    }
+    .admit(
+        SURFACE,
+        &mut ui,
+        &mut app,
+        &mut text,
+        input,
+        std::time::Instant::now(),
+    )
+    .unwrap();
+    ui.finish_app_frame(SURFACE, input, clock, &mut text, &mut app)
+        .unwrap();
+    let batches = sink.0.lock().unwrap();
+    assert_eq!(
+        batches
+            .iter()
+            .map(|(epoch, stage, _)| (*epoch, *stage))
+            .collect::<Vec<_>>(),
+        [
+            (epoch, FrameStage::InputArbitration),
+            (epoch, FrameStage::Publication),
+            (epoch, FrameStage::LayoutAndMotion),
+            (epoch, FrameStage::ProjectionAndPresent),
+        ]
+    );
+    assert!(matches!(
+        batches[0].2.as_slice(),
+        [FrameDiagnosticRecord::RoutingVerdict { .. }]
+    ));
+    assert!(matches!(
+        batches[1].2.as_slice(),
+        [FrameDiagnosticRecord::PublicationBatch {
+            committed: true,
+            ..
+        }]
+    ));
+}
+
+#[test]
+fn a_post_publication_frame_write_requests_the_next_on_demand_frame() {
+    let (mut ui, mut app, input) = mount_controls(
+        r#"@fret(1)
+state ready: Bool = false
+template Main { box { if (ready) { box { key: "ready" } } } }"#,
+    );
+    let path = ui
+        .store
+        .find_path(&app.0.namespace().qualify("ready"))
+        .unwrap();
+    let mut text = TextLayoutCache::new();
+    let mut actions = super::RedrawActions {
+        clipboard: &mut ClipboardService::default(),
+        commands: &mut Vec::new(),
+    };
+    for update in [true, false] {
+        let clock = actions
+            .admit(
+                SURFACE,
+                &mut ui,
+                &mut app,
+                &mut text,
+                input,
+                std::time::Instant::now(),
+            )
+            .unwrap();
+        let revision = ui.store.value_revision();
+        if update {
+            assert!(ui.store.set(path, true.into()));
+        }
+        ui.request_publication_after(revision);
+        let result = ui
+            .finish_app_frame(SURFACE, input, clock, &mut text, &mut app)
+            .unwrap();
+        assert_eq!(ui.tree.find_by_key(ui.root, "ready").is_some(), !update);
+        assert_eq!(
+            redraw_after_frame(&mut ui, RedrawPolicy::OnDemand, result),
+            update
+        );
+    }
+}
+
+#[test]
 fn on_demand_redraw_keeps_toast_timers_running_until_expiration() {
     use super::control_timer_redraw;
     use fret_core::WakeDemand;
@@ -268,9 +384,14 @@ fn on_demand_redraw_keeps_toast_timers_running_until_expiration() {
     let step = |ui: &mut HostedSurface, app: &mut MountedApp, text: &mut TextLayoutCache, now| {
         let mut input = input;
         input.delta_seconds = 0.001;
-        ui.advance_native_frame(&mut input, now);
-        ui.flush_mounts_with_app(SURFACE, text, app).unwrap();
-        ui.step_with_app(SURFACE, input, text, app).unwrap()
+        let clock = super::RedrawActions {
+            clipboard: &mut crate::session::ClipboardService::default(),
+            commands: &mut Vec::new(),
+        }
+        .admit(SURFACE, ui, app, text, input, now)
+        .unwrap();
+        ui.finish_app_frame(SURFACE, input, clock, text, app)
+            .unwrap()
     };
     let epoch = ui.shortcut_epoch;
     step(
@@ -431,13 +552,26 @@ fn cpu_presenter_repaints_an_unchanged_root_when_returning_to_it() {
         ui.root = root;
         let mut input =
             SurfaceFrameInput::new(root, ViewportMetrics::new(size.map(|n| n as f32)), 1.0, 0.0);
+        let clock = super::RedrawActions {
+            clipboard: &mut ClipboardService::default(),
+            commands: &mut Vec::new(),
+        }
+        .admit(
+            SURFACE,
+            &mut ui,
+            &mut App,
+            &mut text,
+            input,
+            std::time::Instant::now(),
+        )
+        .unwrap();
         let result = super::step_surface_frame(
             &mut extracted,
             SURFACE,
             &mut ui,
             &mut App,
             &mut text,
-            &mut input,
+            (&mut input, clock),
         )
         .unwrap();
         if index == 2 {
@@ -716,6 +850,16 @@ fn native_host_decides_before_publishing_modal_dismissal() {
     assert_eq!(app.observations.len(), 2);
     assert!(!ui.tree.layers().contains(modal));
     assert_eq!(ui.tree.focused(), Some(previous));
+    assert!(app.actions.is_empty());
+    let _ = drain_actions(
+        &mut app,
+        &mut clipboard,
+        (crate::HostWindowId::PRIMARY, SURFACE),
+        &mut ui,
+        None,
+        &mut InputResponse::default(),
+        &mut text,
+    );
     assert!(
         matches!(app.actions.as_slice(), [UiAction::Trigger { source, action: ActionId(1), .. }] if *source == modal)
     );
@@ -1196,15 +1340,19 @@ mod live {
             events: &ActiveEventLoop,
         ) -> Vec<SurfaceId> {
             let mut composed = None;
+            let mut commands = Vec::new();
             self.redraw_dock(events, |host, app, display| {
                 let dock = host.dock.as_mut().unwrap();
                 super::super::compose_dock(
                     dock,
                     display,
                     host.windows.get_mut(&PRIMARY).unwrap(),
-                    &mut host.surfaces,
-                    app,
+                    (&mut host.surfaces, app),
                     &mut host.text,
+                    &mut super::super::RedrawActions {
+                        clipboard: &mut host.clipboard,
+                        commands: &mut commands,
+                    },
                     |_, _, _, _, _| Ok(Default::default()),
                 )?;
                 // Reject the completed composition at the renderer's presentation boundary.
@@ -1217,6 +1365,7 @@ mod live {
                 Ok(None)
             })
             .unwrap();
+            self.commands(events, commands);
             composed.expect("the driver must compose a candidate before dropping it")
         }
     }
@@ -1315,11 +1464,18 @@ mod live {
                 id: 7,
             })
         };
-        let pointer = PointerId::Touch(7);
+        let device = driver.session.drag.native.device(DeviceId::dummy());
         driver.native_test_event(events, PRIMARY, touch(TouchPhase::Started, origin));
         let ui = &driver.session.surfaces[&SURFACE].0;
-        assert_eq!(ui.active_touches, [pointer]);
-        assert!(ui.tree.pointer_capture(pointer).is_some());
+        let &[pointer] = ui.active_touches.as_slice() else {
+            panic!("expected one active native touch");
+        };
+        assert!(matches!(pointer, PointerId::Touch(_)));
+        assert!(
+            ui.tree
+                .pointer_capture_for_device(device, pointer)
+                .is_some()
+        );
         assert!(ui.tree.window_has_focus(ui.root));
 
         driver.change_dock_focus(events, Some(SIBLING));
@@ -1342,7 +1498,11 @@ mod live {
         ] if *id == pointer));
         let ui = &driver.session.surfaces[&SURFACE].0;
         assert!(ui.active_touches.is_empty());
-        assert!(ui.tree.pointer_capture(pointer).is_none());
+        assert!(
+            ui.tree
+                .pointer_capture_for_device(device, pointer)
+                .is_none()
+        );
         assert!(!ui.tree.window_has_focus(ui.root));
         assert!(
             driver.session.surfaces[&SIBLING]
@@ -1357,7 +1517,7 @@ mod live {
                 .as_ref()
                 .unwrap()
                 .captures
-                .contains_key(&pointer)
+                .contains_key(&(device, pointer))
         );
         assert!(driver.app.clicks.is_empty());
     }

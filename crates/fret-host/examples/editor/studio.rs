@@ -13,11 +13,12 @@ use fret_core::input::{DragPayload, DropZone, ShortcutPlatform};
 use fret_core::semantics::SemanticsRole;
 use fret_core::text::TextLayoutCache;
 use fret_core::{
-    CommandAvailability, CommandContext, CommandDescriptor, InputEvent, InputResponse, NodeId,
-    SeatId, UiAction, UiTree, UiValue,
+    CommandAvailability, CommandContext, CommandDescriptor, EditMode, EditPhase, InputEvent,
+    InputResponse, NodeId, SeatId, UiAction, UiTree, UiValue,
 };
 use fret_data::{
     BlueprintError, DataStore, FieldKind, PathId, UiBlueprint, UiReflect,
+    frame::{AuthoredEdit, PublishedAction},
     patch::{EnvironmentScope, MountOptions, MountedBlueprint},
     reflect::SmolStr,
 };
@@ -840,23 +841,24 @@ impl Preview {
         ui: &mut HostedSurface,
         catalog: &AssetCatalog,
         document: &mut Document,
-        mut actions: Vec<UiAction>,
-        text: &mut TextLayoutCache,
+        actions: Vec<PublishedAction>,
     ) -> Result<(bool, Vec<HistoryDirection>)> {
         let mut changed = false;
         let mut replays = Vec::new();
-        if ui.store.has_pending_publication(&ui.tree) {
-            let batch = ui.publish_with_controller_mount(
-                text,
-                [&mut self.mount],
-                (&mut self.skin, &mut self.base),
-            )?;
-            actions.extend(batch.into_actions());
-        }
-        for action in actions {
-            if let UiAction::Trigger { source, action, .. } = action {
-                match ui.store.action_interner().resolve(action) {
-                    Some("editor.preview_asset_open") if source == self.trigger => {
+        for published in actions {
+            if !published.is_deliverable_in(&ui.tree) {
+                continue;
+            }
+            let mut action = published.action;
+            if let UiAction::Trigger {
+                source,
+                action: id,
+                payload,
+                ..
+            } = &mut action
+            {
+                match ui.store.action_interner().resolve(*id) {
+                    Some("editor.preview_asset_open") if *source == self.trigger => {
                         let open = !ui.tree.layers().contains(self.panel);
                         if open {
                             self.feedback(ui, "");
@@ -867,9 +869,20 @@ impl Preview {
                         }
                         continue;
                     }
-                    Some("editor.preview_asset_dismissed") if source == self.panel => {
+                    Some("editor.preview_asset_dismissed") if *source == self.panel => {
                         self.close_picker(ui);
                         continue;
+                    }
+                    Some(ASSET_PICK_ACTION) if *source == self.picker.parts().search => {
+                        let Some(AuthoredEdit {
+                            phase: EditPhase::Commit,
+                            mode: EditMode::Absolute(value),
+                            ..
+                        }) = published.edit
+                        else {
+                            continue;
+                        };
+                        *payload = Some(value);
                     }
                     _ => {}
                 }

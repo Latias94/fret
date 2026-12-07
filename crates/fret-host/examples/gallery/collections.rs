@@ -226,8 +226,8 @@ impl GalleryCollections {
             self.table_window = None;
             self.bound_page = Some(self.page);
         }
-        if self.geometry.is_none_or(|old| old[0] != table_extent)
-            || self.table_window.is_none()
+        if self.geometry.is_none_or(|old| old[0][0] != table_extent[0])
+            || table.table.columns().is_empty()
             || self.rtl != rtl
         {
             let column_width = table_extent[0] * 0.5;

@@ -258,7 +258,7 @@ pub(super) fn compose_pane(
     pane: PanePlacement,
 ) -> Result<(), HostError> {
     if source.font_scope() != destination.font_scope() && !source.glyphs().is_empty() {
-        return Err(HostError::Dock);
+        return Err(HostError::InvalidDockDrawList);
     }
     destination.push(DrawCmd::PushClip(ClipShape::rect(pane.clip)));
     destination.push_transform([
@@ -355,13 +355,20 @@ pub(super) fn compose_pane(
                         start: start + glyph_offset,
                         count,
                     },
+                    GlyphRunSource::PrivateText { start, count } => GlyphRunSource::PrivateText {
+                        start: start + glyph_offset,
+                        count,
+                    },
                     GlyphRunSource::Icon { index, bounds } => {
                         let mapped = GlyphRunSource::Icon {
                             index: destination.icons().len() as u32,
                             bounds,
                         };
                         destination.push_icon(
-                            source.icons().get(index as usize).ok_or(HostError::Dock)?,
+                            source
+                                .icons()
+                                .get(index as usize)
+                                .ok_or(HostError::InvalidDockDrawList)?,
                             bounds,
                             color,
                         );
@@ -396,16 +403,21 @@ pub(super) fn compose_pane(
                 destination.push_material(
                     bounds,
                     material,
-                    source.material_payload(payload).ok_or(HostError::Dock)?,
+                    source
+                        .material_payload(payload)
+                        .ok_or(HostError::InvalidDockDrawList)?,
                     opacity,
                     vertex_count,
                 );
             }
-            DrawCmd::PushClip(ClipShape::Polygon(id)) => destination
-                .push_clip_polygon(source.clip_polygon(id).ok_or(HostError::Dock)?.clone()),
-            DrawCmd::PushTransform(id) => {
-                destination.push_transform(*source.transform(id).ok_or(HostError::Dock)?)
-            }
+            DrawCmd::PushClip(ClipShape::Polygon(id)) => destination.push_clip_polygon(
+                source
+                    .clip_polygon(id)
+                    .ok_or(HostError::InvalidDockDrawList)?
+                    .clone(),
+            ),
+            DrawCmd::PushTransform(id) => destination
+                .push_transform(*source.transform(id).ok_or(HostError::InvalidDockDrawList)?),
             DrawCmd::PushLayer {
                 opacity,
                 blend_mode,
@@ -428,7 +440,7 @@ pub(super) fn compose_pane(
             | DrawCmd::PopLayer
             | DrawCmd::BackdropBlur { .. }
             | DrawCmd::RenderSlot { .. } => destination.push(command.clone()),
-            _ => return Err(HostError::Dock),
+            _ => return Err(HostError::InvalidDockDrawList),
         }
     }
     destination.push(DrawCmd::PopTransform);

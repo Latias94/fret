@@ -114,6 +114,7 @@ pub(crate) enum Pipeline {
     Quad,
     Sprite(u32),
     Glyph(u32),
+    PrivateGlyph(u32),
     External(u32),
     Backdrop(u32),
     Custom(u32),
@@ -125,7 +126,7 @@ impl Pipeline {
     fn binding_change(self, next: Self) -> BatchBreakReason {
         match (self, next) {
             (Self::Sprite(_), Self::Sprite(_))
-            | (Self::Glyph(_), Self::Glyph(_))
+            | (Self::Glyph(_) | Self::PrivateGlyph(_), Self::Glyph(_) | Self::PrivateGlyph(_))
             | (Self::External(_), Self::External(_)) => BatchBreakReason::TextureOrAtlasPage,
             _ => BatchBreakReason::PipelineKind,
         }

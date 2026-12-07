@@ -1006,25 +1006,64 @@ mod tests {
                 let point_at = |total| [start[0] + total, start[1]];
                 let id = PointerId::Mouse;
                 let button = PointerButton::Primary;
+                let mut transaction = None;
+                let mut settle_scrub = |inspector: &mut WorkbenchInspector,
+                                        ui: &mut HostedSurface,
+                                        document: &mut Document,
+                                        expected: &[(EditPhase, f64)]|
+                 -> Result<bool> {
+                    let batch = ui.publish_with_mount_deltas(
+                        &mut text,
+                        [&mut inspector.mount],
+                        |_, _, _, _| {},
+                    )?;
+                    assert_eq!(batch.actions.len(), expected.len());
+                    for (published, &(phase, delta)) in batch.actions.iter().zip(expected) {
+                        let edit = published.edit.as_ref().expect("published scrub edit");
+                        assert_eq!(edit.tx, *transaction.get_or_insert(edit.tx));
+                        assert_eq!(edit.phase, phase);
+                        assert_eq!(edit.mode, EditMode::RelativeDelta(delta));
+                        assert_eq!(
+                            published.writer,
+                            Some(WriterAuthority::ProjectedHostPath {
+                                local: path,
+                                host: inspector.parts.rows,
+                            })
+                        );
+                    }
+                    Ok(inspector.apply_actions(ui, document, batch.actions)?.0)
+                };
                 pointer(
                     &mut ui,
                     &mut inspector,
                     PointerPhase::Down(button).at(id, start),
                 );
-                for (distance, total, delta) in [(167.0, 167.0, 2.0), (250.0, 417.0, 5.0)] {
+                for (distance, total, expected) in [
+                    (
+                        167.0,
+                        167.0,
+                        &[(EditPhase::Begin, 0.0), (EditPhase::Live, 2.0)][..],
+                    ),
+                    (250.0, 417.0, &[(EditPhase::Live, 5.0)][..]),
+                ] {
                     pointer(
                         &mut ui,
                         &mut inspector,
                         PointerPhase::Move([distance, 0.0]).at(id, point_at(total)),
                     );
-                    assert!(!inspector.drain_actions(&mut ui, &mut document)?.0);
+                    assert!(!settle_scrub(
+                        &mut inspector,
+                        &mut ui,
+                        &mut document,
+                        expected
+                    )?);
                     assert_eq!(
                         inspector
                             .controller
                             .draft(POSITION, Some(VectorChannel::Y))
                             .unwrap()
                             .mode,
-                        EditMode::RelativeDelta(delta)
+                        EditMode::RelativeDelta(expected.last().unwrap().1)
                     );
                     assert_eq!(values(&document), [10.0, 30.0]);
                     assert_eq!(ui.store.get(path), Some(&UiValue::Null));
@@ -1062,7 +1101,12 @@ mod tests {
                     assert_eq!(values(&document), [10.0, 40.0]);
                     assert_eq!(document.history.undo_len(), 0);
                 } else {
-                    assert!(inspector.drain_actions(&mut ui, &mut document)?.0);
+                    assert!(settle_scrub(
+                        &mut inspector,
+                        &mut ui,
+                        &mut document,
+                        &[(EditPhase::Commit, 5.0)],
+                    )?);
                     assert_eq!(values(&document), [15.0, 35.0]);
                     assert_eq!(document.history.undo_len(), 1);
                     ui.tree.emit_action(commit);

@@ -7,6 +7,7 @@ use fret_core::{
     InputEvent, InputResponse, KeyCode, KeyStroke, Modifiers, NodeId, PointerButton, PointerId,
     input::PointerPhase, text::TextLayoutCache,
 };
+use fret_data::frame::SurfaceFrameInput;
 use fret_host::{
     HostWindowId, SurfaceId,
     session::{HostApp, HostCommand, HostedSurface},
@@ -39,7 +40,7 @@ impl HeadlessEditor {
         ui: &mut HostedSurface,
         size: [u32; 2],
         elapsed: Duration,
-    ) -> Result<()> {
+    ) -> Result<Vec<HostCommand>> {
         let mut input = frame_input(ui.root, size);
         input.delta_seconds = elapsed.as_secs_f32();
         match id {
@@ -48,8 +49,25 @@ impl HeadlessEditor {
             PREVIEW => self.app.prepare_preview(ui)?,
             _ => {}
         }
+        let commands = if ui.store.has_pending_publication(&ui.tree) {
+            let mut response = InputResponse::default();
+            let commands = ui.settle_input_with_app(
+                &mut self.app,
+                &mut Default::default(),
+                (HostWindowId::PRIMARY, id),
+                None,
+                &mut response,
+                &mut self.text,
+            );
+            if response.suppressed {
+                return Err("Editor frame failed to publish pending effects".into());
+            }
+            commands
+        } else {
+            Vec::new()
+        };
         ui.step_with_app(id, input, &mut self.text, &mut self.app)?;
-        Ok(())
+        Ok(commands)
     }
 
     fn dispatch(
@@ -63,34 +81,43 @@ impl HeadlessEditor {
             .bounds(ui.root)
             .map_or(SIZE, |r| [r.width as u32, r.height as u32]);
         let input = frame_input(ui.root, size);
+        let (response, mut commands) = self.dispatch_input(id, ui, input, event)?;
+        commands.extend(self.frame(id, ui, size, Duration::ZERO)?);
+        Ok((response, commands))
+    }
+
+    fn dispatch_input(
+        &mut self,
+        id: SurfaceId,
+        ui: &mut HostedSurface,
+        input: SurfaceFrameInput,
+        event: InputEvent,
+    ) -> Result<(InputResponse, Vec<HostCommand>)> {
         ui.prepare_input_layout(id, &event, input, &mut self.text, &mut self.app)?;
-        let (response, commands) = if self.app.intercept_input(id, ui, &event) {
-            (
+        if self.app.intercept_input(id, ui, &event) {
+            return Ok((
                 InputResponse {
                     consumed: true,
                     ..Default::default()
                 },
                 Vec::new(),
-            )
-        } else {
-            let mut response = ui.controls.dispatch(
-                &mut ui.tree,
-                &mut ui.store,
-                ui.root,
-                event.clone(),
-                Default::default(),
-            );
-            let commands = ui.settle_input_with_app(
-                &mut self.app,
-                &mut Default::default(),
-                (HostWindowId::PRIMARY, id),
-                Some(&event),
-                &mut response,
-                &mut self.text,
-            );
-            (response, commands)
-        };
-        self.frame(id, ui, size, Duration::ZERO)?;
+            ));
+        }
+        let mut response = ui.controls.dispatch(
+            &mut ui.tree,
+            &mut ui.store,
+            ui.root,
+            event.clone(),
+            Default::default(),
+        );
+        let commands = ui.settle_input_with_app(
+            &mut self.app,
+            &mut Default::default(),
+            (HostWindowId::PRIMARY, id),
+            Some(&event),
+            &mut response,
+            &mut self.text,
+        );
         Ok((response, commands))
     }
 
@@ -119,7 +146,8 @@ impl HeadlessEditor {
         }
         self.frame(SCENE, scene, NARROW_SIZE, Duration::ZERO)?;
         capture(self, scene, NARROW_SIZE, "editor-inspector-narrow-280")?;
-        self.frame(SCENE, scene, SIZE, Duration::ZERO)
+        self.frame(SCENE, scene, SIZE, Duration::ZERO)?;
+        Ok(())
     }
 }
 
@@ -700,6 +728,61 @@ mod tests {
     }
 
     #[test]
+    fn outliner_layer_button_targets_the_filtered_row_key() -> Result<()> {
+        with_workbench_stack(|| {
+            let (mut editor, mut scene, _, _) = HeadlessEditor::new()?;
+            keyed_click(&mut editor, SCENE, &mut scene, "outline-search")?;
+            enter(&mut editor, SCENE, &mut scene, "Sector 0002")?;
+            let workspace = &editor.app.workspace;
+            let view = workspace.hierarchy.view();
+            let row_key = "10".into();
+            assert!(view.visible_keys().eq([&row_key]));
+            let mount = view.row_mount(&row_key).ok_or("Filtered Outliner row")?;
+            let layer = scene
+                .tree
+                .find_by_key(mount.root(), "outline-layer")
+                .ok_or("Missing Outliner layer button")?;
+            assert_eq!(mount.tag(layer), Some("button"));
+            let span = mount.source_span(layer).ok_or("Outliner layer source")?;
+            let mut pending: Vec<_> = mount.module().documents().declarations.iter().collect();
+            let mut authored = std::iter::from_fn(|| {
+                let node = pending.pop()?;
+                pending.extend(&node.children);
+                Some(node)
+            });
+            assert!(authored.any(|node| {
+                node.span == span
+                    && node
+                        .prop("@export-part:layer")
+                        .and_then(|part| part.as_str())
+                        == Some("layer")
+            }));
+            assert!(
+                !scene
+                    .tree
+                    .pseudo_state(layer)
+                    .contains(PseudoState::CHECKED)
+            );
+            let selected = workspace.selected.clone();
+
+            click(&mut editor, SCENE, &mut scene, layer)?;
+
+            assert!(
+                scene
+                    .tree
+                    .pseudo_state(layer)
+                    .contains(PseudoState::CHECKED)
+            );
+            assert_eq!(editor.app.workspace.selected, selected);
+            assert_eq!(
+                super::super::get_str(&scene.store, "editor.status"),
+                Some("Object moved to layer 2")
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
     fn asset_click_updates_grid_and_active_asset() -> Result<()> {
         with_workbench_stack(|| {
             use fret_core::semantics::SemanticsFlags;
@@ -764,6 +847,70 @@ mod tests {
                     Some(key.as_str())
                 );
             }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn preview_picker_settles_its_request_in_the_next_host_batch() -> Result<()> {
+        with_workbench_stack(|| {
+            let (mut editor, _, _, mut preview) = HeadlessEditor::new()?;
+            let size = [432, 400];
+            let trigger = editor.app.preview.trigger;
+            click(&mut editor, PREVIEW, &mut preview, trigger)?;
+            editor.frame(PREVIEW, &mut preview, size, Duration::from_millis(200))?;
+            assert_eq!(
+                preview.tree.focused(),
+                Some(labelled(&preview, "Search meshes")?)
+            );
+            editor.dispatch(PREVIEW, &mut preview, InputEvent::TextCommit("Sta".into()))?;
+            key(
+                &mut editor,
+                PREVIEW,
+                &mut preview,
+                KeyCode::Arrow(NavDirection::Down),
+                Default::default(),
+            )?;
+
+            let document = &editor.app.workspace.document;
+            let revision = document.targets.preview.mesh_revision;
+            let undo_count = document.history.undo_len();
+            let input = frame_input(preview.root, size);
+            let (_, commands) = editor.dispatch_input(
+                PREVIEW,
+                &mut preview,
+                input,
+                InputEvent::KeyDown {
+                    stroke: KeyStroke::logical(KeyCode::Enter, Default::default()),
+                    repeat: false,
+                },
+            )?;
+            assert!(commands.is_empty());
+            assert!(preview.store.has_pending_publication(&preview.tree));
+            let document = &editor.app.workspace.document;
+            assert_eq!(document.targets.preview.mesh_revision, revision);
+            assert_eq!(document.history.undo_len(), undo_count);
+
+            let commands = editor.frame(PREVIEW, &mut preview, size, Duration::ZERO)?;
+            assert!(
+                matches!(commands.as_slice(), [HostCommand::Redraw(SCENE)]),
+                "{commands:?}"
+            );
+            editor.frame(PREVIEW, &mut preview, size, Duration::from_millis(200))?;
+            let document = &editor.app.workspace.document;
+            assert_eq!(document.targets.preview.mesh, "stage");
+            assert_eq!(document.targets.preview.mesh_revision, revision + 1);
+            assert_eq!(document.history.undo_len(), undo_count + 1);
+            assert_eq!(
+                super::super::get_str(&preview.store, "editor.preview_status"),
+                Some("Stage")
+            );
+            assert!(
+                !preview
+                    .tree
+                    .layers()
+                    .contains(find(&preview, "asset-picker-panel")?)
+            );
             Ok(())
         })
     }
@@ -944,12 +1091,12 @@ mod tests {
                     ),
                     "{action:?}"
                 );
-                editor.app.on_actions(
-                    SCENE,
-                    &mut scene,
+                scene.settle_input_with_app(
+                    &mut editor.app,
+                    &mut Default::default(),
+                    (HostWindowId::PRIMARY, SCENE),
                     None,
                     &mut InputResponse::default(),
-                    &mut Default::default(),
                     &mut editor.text,
                 );
                 editor.frame(SCENE, &mut scene, SIZE, Duration::ZERO)?;

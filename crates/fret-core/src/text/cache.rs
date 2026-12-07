@@ -1996,6 +1996,7 @@ impl TextLayoutCache {
                 style,
                 opacity,
                 effect,
+                private: presentation.is_masked(),
             }
             .paint(out, &entry.glyphs, 0..entry.glyphs.len(), fill);
             self.entries.discard_transient();
@@ -2064,6 +2065,7 @@ impl TextLayoutCache {
                 style,
                 opacity,
                 effect,
+                private: presentation.is_masked(),
             },
             fill,
             reveal,
@@ -2092,6 +2094,7 @@ impl TextLayoutCache {
                     style,
                     opacity: hint_opacity,
                     effect,
+                    private: presentation.is_masked(),
                 },
                 hint_fill,
                 None,
