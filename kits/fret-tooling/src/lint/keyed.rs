@@ -4,7 +4,7 @@ use fret_data::{
     schema::{Members, PortKind, PortPhase, Type, TypeGraph, TypeId},
 };
 
-use super::{identifier, text};
+use super::{styles::identifier, text};
 
 pub(super) struct NarrowedBinding<'a> {
     pub(super) declaration: &'a BlueprintNode,
