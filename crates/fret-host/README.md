@@ -12,7 +12,7 @@ If you already own the event loop and render passes, use `fret-core`, `fret-base
 
 Use `HostSession::set_dockspace(layout)` with a `DockspaceLayout` to present tabs, splits, and
 contained floating panes in the primary window. Docking uses `dockspace::host::LogicalHost` and the
-hostless `fret-dockspace` kit. Both `fret-host` and `fret-dockspace` require Rust 1.95.
+hostless `fret-dockspace` kit. Both `fret-host` and `fret-dockspace` follow the workspace MSRV (Rust 1.100).
 
 `HostCommand::FloatPane` floats a pane inside that window. `HostCommand::CloseTab` requests a
 close for the app to approve. Escape during a docking drag cancels the drag and consumes its

@@ -20,11 +20,15 @@ Declarative diagonal masks, opening glass-shatter choreography, sprite-masked sw
 
 `RenderSlot` interleaves a live Reverse-Z 3D arena between background HUD paint and foreground overlays inside a single caller-owned `wgpu::RenderPass`. Combines tilted 2.5D panels, `DstIn` alpha cut-ins over `BackdropBlur`, radial cooldown fills, pixel-accurate `AlphaHitMask` hit-testing, and eight-way gamepad navigation (`SpatialNav`, `RadialMenu`, `HoldButton`).
 
+![Phantom // Rift stylized 3D game HUD showcase](docs/media/phantom_hud_showcase.gif)
+
 [HUD source](examples/phantom_hud.fret) | [Pass integration](crates/fret-host/examples/phantom_hud/gpu.rs) | [Frame measurements](docs/why-fret.md#phantom--rift)
 
 ### Studio — 3D / GPU Workbench
 
 The `editor` example pairs `@fret-ui/studio` with a live 3D viewport. Provides split panes, tabs, and floating panels via `dockspace`, a virtualized outliner and 100,000-row log console, reflected multi-selection editing with transactional Undo, interactive 1D curve and gradient ramp editors, and on-demand DevTools.
+
+![Studio 3D and GPU workbench showcase](docs/media/studio_workbench_showcase.gif)
 
 [Editor source](crates/fret-host/examples/editor) | [Studio registry](registries/fret-ui-studio) | [Frame measurements](docs/why-fret.md#3d-and-gpu-studio-workbench)
 
@@ -150,7 +154,7 @@ The entire workspace enforces `unsafe_code = "forbid"`, zero `chrono` across all
 
 ## Try It
 
-Run from a checkout with Rust 1.95+ (`fret-host`; hostless core crates target Rust 1.92+) and a native `wgpu` adapter:
+Run from a checkout with Rust 1.100+ and a native `wgpu` adapter:
 
 | Example | Command |
 | --- | --- |

@@ -80,15 +80,6 @@ jobs:
             workspaces: root-kits
             mode: wasm32
 
-          - label: ubuntu-msrv-host
-            os: ubuntu-latest
-            toolchain: msrv-host
-            target_bucket: msrv-host
-            rust_target: wasm32-unknown-unknown
-            components: ""
-            workspaces: root-kits
-            mode: msrv-host
-
     steps:
       - name: Get UTC date stamp
         id: date
@@ -198,13 +189,6 @@ jobs:
           cargo build --release --locked --target wasm32-unknown-unknown -p fret-wgpu --example embedded_3d_sandbox
           cargo check --locked --manifest-path kits/Cargo.toml --target wasm32-unknown-unknown -p fret-datetime -p fret-dockspace -p fret-game -p fret-graph -p fret-table -p fret-timeline -p fret-grid -p fret-fluent -p fret-tooling -p fret-ui-assets
           cargo check --locked --manifest-path kits/Cargo.toml --target wasm32-unknown-unknown -p fret-game --features graph
-
-      - name: Warm Docking MSRV (Rust 1.95) dependencies
-        if: steps.exact.outputs.cache-hit != 'true' && matrix.mode == 'msrv-host'
-        shell: bash
-        run: |
-          cargo check --locked -p fret-host
-          cargo check --locked --manifest-path kits/Cargo.toml --target wasm32-unknown-unknown -p fret-dockspace
 
       - name: Prune transient test/example executables before saving cache
         if: steps.exact.outputs.cache-hit != 'true'

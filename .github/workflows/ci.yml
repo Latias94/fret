@@ -167,37 +167,8 @@ jobs:
           cargo check --locked --manifest-path kits/Cargo.toml --target wasm32-unknown-unknown -p fret-datetime -p fret-dockspace -p fret-game -p fret-graph -p fret-table -p fret-timeline -p fret-grid -p fret-fluent -p fret-tooling -p fret-ui-assets
           cargo check --locked --manifest-path kits/Cargo.toml --target wasm32-unknown-unknown -p fret-game --features graph
 
-  # Stage 1C: Docking MSRV (Rust 1.95)
-  dockspace-msrv:
-    name: Docking MSRV (Rust 1.95)
-    needs: preflight
-    if: needs.preflight.outputs.code_changed == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - uses: ./.github/actions/restore-cargo-cache
-        with:
-          toolchain: msrv-host
-          target: msrv-host
-          workspaces: root-kits
-
-      - uses: ./.github/actions/install-rust
-        with:
-          channel: msrv-host
-          target: wasm32-unknown-unknown
-
-      - uses: ./.github/actions/install-linux-deps
-
-      - name: Check desktop host and portable docking bridge on MSRV 1.95
-        run: |
-          cargo check --locked -p fret-host
-          cargo check --locked --manifest-path kits/Cargo.toml --target wasm32-unknown-unknown -p fret-dockspace
-
-  # Stage 1D: 3-OS Test Matrix powered by prebuilt cargo-nextest + read-only Tier-1 caches
+  # Stage 1C: 3-OS Test Matrix powered by prebuilt cargo-nextest + read-only Tier-1 caches
+  # (MSRV is unified with pinned stable Rust 1.100.0; `fret-host` native & `fret-dockspace` wasm32 are verified in `test` and `wasm`.)
   test:
     name: Test (${{ matrix.os }})
     needs: preflight
@@ -362,7 +333,7 @@ jobs:
   # Succeeds cleanly when docs/site-only PRs skip heavy Rust jobs.
   ci-gate:
     name: CI Gate
-    needs: [preflight, lint-and-docs, wasm, dockspace-msrv, test, gpu-goldens, package]
+    needs: [preflight, lint-and-docs, wasm, test, gpu-goldens, package]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5

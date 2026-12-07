@@ -1,6 +1,6 @@
 # Settings starter
 
-Run these commands from this directory with Rust 1.95 or later. The project pins
+Run these commands from this directory with Rust 1.100 or later. The project pins
 Fret to `0.2.0` and uses the local checkout so changes to the native host can be
 tested before publication.
 

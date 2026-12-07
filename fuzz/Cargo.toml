@@ -2,7 +2,7 @@
 name = "fret-fuzz"
 version = "0.0.0"
 edition = "2024"
-rust-version = "1.92"
+rust-version = "1.100"
 publish = false
 
 [package.metadata]

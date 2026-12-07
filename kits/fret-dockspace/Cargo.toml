@@ -2,7 +2,7 @@
 name = "fret-dockspace"
 version.workspace = true
 edition.workspace = true
-rust-version = "1.95"
+rust-version.workspace = true
 license.workspace = true
 repository = "https://github.com/Latias94/fret"
 description = "Hostless dockspace measurement, composition, and input for Fret"

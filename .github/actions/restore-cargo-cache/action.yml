@@ -3,11 +3,11 @@ description: Read-only restore of Fret's pre-warmed Tier-1 Cargo dependency & ba
 
 inputs:
   toolchain:
-    description: Resolved toolchain bucket name (`stable`, `msrv-host`, etc.).
+    description: Resolved toolchain bucket name (`stable`, `msrv`, etc.).
     required: false
     default: stable
   target:
-    description: Target bucket (`native`, `wasm32-unknown-unknown`, `msrv-host`).
+    description: Target bucket (`native`, `wasm32-unknown-unknown`).
     required: false
     default: native
   workspaces:
