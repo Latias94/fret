@@ -159,7 +159,24 @@ impl BaseRuntime {
         let safe_focus = control
             .part(SAFE_ACTION)
             .map(|safe| (safe, mount.active_prop(store, safe, "focus-mode").is_some()));
+        let trigger = control.part(TRIGGER);
         if let Behavior::Layers(layers) = &mut control.behavior {
+            let spring = (control.spec.kind == ControlKind::Popover)
+                .then(|| mount.active_prop(store, control.root, "spring-load-delay"))
+                .flatten()
+                .and_then(|value| scalar(&value))
+                .and_then(|ms| Duration::try_from_secs_f64(ms / 1000.0).ok())
+                .filter(|dwell| !dwell.is_zero());
+            let target = spring.and(trigger);
+            if let Some(old) = layers.spring_target.filter(|old| Some(*old) != target) {
+                self.spring_loads.remove(&old);
+                tree.set_spring_load(old, None);
+            }
+            layers.spring_target = target;
+            if let Some((target, dwell)) = target.zip(spring) {
+                self.spring_loads.insert(target, id);
+                tree.set_spring_load(target, Some(fret_core::SpringLoad { dwell }));
+            }
             layers.exit_handlers.clear();
             for part in &control.parts {
                 let event = match part.owner.part {
@@ -529,6 +546,10 @@ impl BaseRuntime {
     pub(in crate::runtime) fn retire_layers(&mut self, tree: &mut UiTree, id: ControlId) {
         self.anchored_overlays.remove(&id);
         if let Behavior::Layers(layers) = &mut self.controls[id].behavior {
+            if let Some(target) = layers.spring_target.take() {
+                self.spring_loads.remove(&target);
+                tree.set_spring_load(target, None);
+            }
             cancel_swipe(tree, &mut layers.swipe);
             if let Some(node) = layers.touch_target {
                 tree.set_touch_drag(node, false);

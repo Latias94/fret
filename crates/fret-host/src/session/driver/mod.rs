@@ -351,6 +351,7 @@ fn cancel_delivered_edit(mut item: PublishedAction) -> PublishedAction {
     let cancel_mode = |mode: &EditMode| match mode {
         EditMode::Absolute(_) => EditMode::Absolute(fret_core::UiValue::Null),
         EditMode::RelativeDelta(_) => EditMode::RelativeDelta(0.0),
+        EditMode::ScaleRatio(_) => EditMode::ScaleRatio(1.0),
     };
     if let Some(edit) = &mut item.edit {
         edit.phase = EditPhase::Cancel;

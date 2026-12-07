@@ -495,7 +495,10 @@ impl BaseRuntime {
         }
         use fret_core::behaviors::DismissReason;
         let id = match attempt.reason {
-            DismissReason::Backdrop | DismissReason::Blur => self.top_menu(tree, id).unwrap_or(id),
+            DismissReason::Backdrop
+            | DismissReason::PointerDownOutside
+            | DismissReason::Blur
+            | DismissReason::FocusOutside => self.top_menu(tree, id).unwrap_or(id),
             DismissReason::Escape | DismissReason::Wheel => id,
         };
         let Some(intent) = DismissIntent::from_attempt(tree, attempt) else {

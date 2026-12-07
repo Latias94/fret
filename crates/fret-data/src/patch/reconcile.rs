@@ -1099,6 +1099,19 @@ impl MountedBlueprint {
         }
     }
 
+    /// Resolves the live seat for an authored scope boundary.
+    pub fn input_scope_seat(
+        &self,
+        tree: &UiTree,
+        store: &DataStore,
+        node: NodeId,
+    ) -> Option<SeatId> {
+        self.check_owner(tree, store).ok()?;
+        self.ensure_mounted(store).ok()?;
+        tree.kind(node)?;
+        store.live_mount_input_role_seat(tree, self.token, self.input_seat_role(node)?)
+    }
+
     pub fn set_input_role(
         &self,
         tree: &UiTree,
@@ -1223,6 +1236,30 @@ impl MountedBlueprint {
     pub fn virtual_item_key(&self, tree: &UiTree, root: NodeId) -> Option<&super::VirtualItemKey> {
         self.virtual_row_lease(tree, root)?;
         Some(&self.virtual_rows.get(&root)?.row.key)
+    }
+
+    /// Captures a key only if the row belongs to this provider generation.
+    pub fn lease_virtual_row_key(
+        &mut self,
+        tree: &UiTree,
+        root: NodeId,
+        adapter: &str,
+        generation: u64,
+    ) -> std::result::Result<Option<VirtualKeyLease>, VirtualAdapterError> {
+        if self.virtual_row_lease(tree, root).is_none() {
+            return Ok(None);
+        }
+        let row = &self.virtual_rows[&root].row;
+        if row.adapter != adapter
+            || row.generation != generation
+            || self
+                .virtual_adapters
+                .get(adapter)
+                .is_none_or(|snapshot| snapshot.generation() != generation)
+        {
+            return Ok(None);
+        }
+        self.lease_virtual_key(adapter, row.key.clone())
     }
 
     /// Stamps a deferred write from a live source inside a virtual row or cell.

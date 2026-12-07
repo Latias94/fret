@@ -34,7 +34,9 @@ use crate::{
 
 const PRESS: &str = "press";
 const TRIGGER_PARTS: [ControlPartSpec; 1] = [ControlPartSpec::new(TRIGGER.0, Count::One)];
-const BUTTON_PARTS: [ControlPartSpec; 1] = [ControlPartSpec::new(TRIGGER.0, Count::ZeroOrOne)];
+const BUTTON_PARTS: [ControlPartSpec; 1] =
+    [ControlPartSpec::new(TRIGGER.0, Count::ZeroOrOne).with_routes(&["context"])];
+const HOLD_PARTS: [ControlPartSpec; 1] = [TRIGGER_PARTS[0].with_routes(&["context"])];
 const ITEM_PARTS: [ControlPartSpec; 1] = [ControlPartSpec::new(ITEM.0, Count::OneOrMore)];
 const TRACK: PartId = PartId("track");
 const THUMB: PartId = PartId("thumb");
@@ -118,13 +120,14 @@ pub(crate) const BUTTON: ControlSpec = ControlSpec {
     keyed_parts: &[],
     visual_outputs: BUTTON_STATUS,
     parked_input_keepalive: false,
+    metadata: crate::spec::TagMetadata::RESETTABLE,
 };
 
 pub(crate) const HOLD_BUTTON: ControlSpec = ControlSpec {
     tag: "hold_button",
     kind: ControlKind::HoldButton,
-    parts: &TRIGGER_PARTS,
-    schema_parts: &schema_parts(TRIGGER_PARTS),
+    parts: &HOLD_PARTS,
+    schema_parts: &schema_parts(HOLD_PARTS),
     properties: &[
         LOADING,
         PropSpec::new("hold-ms", PropType::Scalar),
@@ -135,6 +138,21 @@ pub(crate) const HOLD_BUTTON: ControlSpec = ControlSpec {
         project(Some(TRIGGER), Role::Button, P::empty(), HOLD_STATUS),
     ],
     visual_outputs: HOLD_STATUS,
+    metadata: crate::spec::TagMetadata {
+        coercions: &[
+            fret_data::schema::PropertyCoercionSpec::new(
+                "hold-duration",
+                "hold-ms",
+                fret_data::schema::PropertyCoercion::DurationToMs,
+            ),
+            fret_data::schema::PropertyCoercionSpec::new(
+                "cancel-threshold",
+                "cancel-threshold",
+                fret_data::schema::PropertyCoercion::LengthPxToF64,
+            ),
+        ],
+        ..crate::spec::TagMetadata::RESETTABLE
+    },
     ..BUTTON
 };
 
@@ -155,6 +173,7 @@ pub(crate) const SWITCH: ControlSpec = ControlSpec {
         project(Some(TRACK), Role::Box, P::empty(), MARK_STATE),
         project(Some(THUMB), Role::Box, P::empty(), MARK_STATE),
     ],
+    metadata: crate::spec::TagMetadata::RESETTABLE,
     ..BUTTON
 };
 
@@ -171,6 +190,7 @@ pub(crate) const CHECKBOX: ControlSpec = ControlSpec {
         project(Some(INDICATOR), Role::Box, P::empty(), MARK_STATE),
         project(Some(GLYPH), Role::Box, P::empty(), MARK_STATE),
     ],
+    metadata: crate::spec::TagMetadata::RESETTABLE,
     ..BUTTON
 };
 
@@ -187,6 +207,7 @@ pub(crate) const CHECKBOX_GROUP: ControlSpec = ControlSpec {
     focus_owner: Some(ITEM),
     keyed_parts: &[ITEM],
     visual_outputs: GROUP_STATUS,
+    metadata: crate::spec::TagMetadata::EMPTY,
     ..CHECKBOX
 };
 
@@ -212,6 +233,10 @@ pub(crate) const RADIO_GROUP: ControlSpec = ControlSpec {
     focus_owner: Some(ITEM),
     keyed_parts: &[ITEM],
     visual_outputs: GROUP_STATUS,
+    metadata: crate::spec::TagMetadata {
+        port_domains: &[fret_data::schema::PortDomainSpec::new("value").with_row_key()],
+        ..crate::spec::TagMetadata::EMPTY
+    },
     ..CHECKBOX
 };
 
@@ -232,6 +257,7 @@ pub(crate) const TOGGLE_GROUP: ControlSpec = ControlSpec {
         project(None, Role::Group, P::INVALID, GROUP_STATUS),
         project(Some(ITEM), Role::Button, ON_OFF, PRESSED_STATUS),
     ],
+    metadata: crate::spec::TagMetadata::EMPTY,
     ..RADIO_GROUP
 };
 
@@ -243,6 +269,7 @@ pub(crate) const TOOLBAR: ControlSpec = ControlSpec {
     ports: &[],
     properties: &[ORIENTATION],
     projections: &[project(None, Role::Toolbar, P::empty(), GROUP_STATUS)],
+    metadata: crate::spec::TagMetadata::EMPTY,
     ..RADIO_GROUP
 };
 

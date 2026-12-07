@@ -97,6 +97,7 @@ pub(crate) const MENU: ControlSpec = ControlSpec {
     keyed_parts: &[ITEM],
     visual_outputs: PANEL_STATE,
     parked_input_keepalive: false,
+    metadata: crate::spec::TagMetadata::EMPTY,
     properties: &[
         OPEN.value_properties()[0],
         OPEN.value_properties()[1],
@@ -157,6 +158,7 @@ pub(crate) const MENU_ITEM: ControlSpec = ControlSpec {
     keyed_parts: &[],
     visual_outputs: ITEM_STATE,
     parked_input_keepalive: false,
+    metadata: crate::spec::TagMetadata::RESETTABLE,
 };
 pub(crate) const MENU_ITEM_CHECKBOX: ControlSpec = ControlSpec {
     tag: "menu_item_checkbox",
@@ -214,6 +216,7 @@ pub(crate) const RADIAL_MENU: ControlSpec = ControlSpec {
     keyed_parts: &[ITEM],
     visual_outputs: OPEN_STATE,
     parked_input_keepalive: false,
+    metadata: crate::spec::TagMetadata::EMPTY,
     properties: &[
         RADIAL_VALUE.value_properties()[0],
         RADIAL_VALUE.value_properties()[1],

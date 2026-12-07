@@ -708,19 +708,21 @@ impl UiTree {
     /// Takes an expired dwell for this surface once, while its transfer still
     /// hovers the original occupant in the same presentation.
     pub fn take_spring_load(&mut self, root: NodeId) -> Option<SpringLoadEvent> {
+        self.take_spring_load_matching(|event| event.surface == root)
+    }
+
+    /// Takes a ready dwell owned by the caller, leaving other consumers' events queued.
+    pub fn take_spring_load_matching(
+        &mut self,
+        matches: impl Fn(SpringLoadEvent) -> bool,
+    ) -> Option<SpringLoadEvent> {
         for id in self.transfer_ids() {
-            let Some(transfer) = self
-                .input
-                .arena
-                .transfer(id)
-                .filter(|transfer| transfer.root == root)
-            else {
+            let Some(transfer) = self.input.arena.transfer(id) else {
                 continue;
             };
-            let Some(mut spring) = transfer
-                .spring
-                .filter(|spring| matches!(spring.phase, SpringPhase::Ready))
-            else {
+            let Some(mut spring) = transfer.spring.filter(|spring| {
+                matches!(spring.phase, SpringPhase::Ready) && matches(spring.event)
+            }) else {
                 continue;
             };
             let live = self.spring_still_hovered(transfer, spring.event);

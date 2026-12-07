@@ -300,8 +300,8 @@ fn registration_metadata_constrains_write_domains_routes_and_conversion() {
         ),
         (
             "state selected: RowKey",
-            "state selected: Int",
-            "two-way write domain",
+            "state selected: Number",
+            "property requires a RowKey",
         ),
         ("tip-inset: 3px", "tip-inset: 3%", "unit conversion"),
         (

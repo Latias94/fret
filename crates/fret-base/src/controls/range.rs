@@ -102,6 +102,7 @@ pub(crate) const SLIDER: ControlSpec = ControlSpec {
     keyed_parts: &[],
     visual_outputs: ATTRS,
     parked_input_keepalive: false,
+    metadata: crate::spec::TagMetadata::RESETTABLE,
     schema_parts: &schema_parts(SLIDER_PARTS),
     properties: &[
         SLIDER_VALUE.value_properties()[0],
@@ -139,6 +140,7 @@ pub(crate) const SPLIT_PANE: ControlSpec = ControlSpec {
     keyed_parts: &[],
     visual_outputs: ATTRS,
     parked_input_keepalive: false,
+    metadata: crate::spec::TagMetadata::EMPTY,
     schema_parts: &schema_parts(SPLIT_PARTS),
     properties: &[
         NUMBER_VALUE.value_properties()[0],
@@ -177,6 +179,7 @@ pub(crate) const SCROLL_BAR: ControlSpec = ControlSpec {
     keyed_parts: &[],
     visual_outputs: SCROLL_ATTRS,
     parked_input_keepalive: false,
+    metadata: crate::spec::TagMetadata::EMPTY,
     schema_parts: &schema_parts(SCROLL_PARTS),
     properties: &[
         NUMBER_VALUE.value_properties()[0],
@@ -214,6 +217,7 @@ pub(crate) const SCROLL_AREA: ControlSpec = ControlSpec {
     keyed_parts: &[],
     visual_outputs: SCROLL_ATTRS,
     parked_input_keepalive: false,
+    metadata: crate::spec::TagMetadata::EMPTY,
     schema_parts: &schema_parts(AREA_PARTS),
     properties: &[STEP, MIN_THUMB, SCROLL_VISIBILITY],
     projections: &[

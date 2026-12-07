@@ -54,7 +54,7 @@ pub use runtime::{
 };
 pub use spec::{
     ControlKind, ControlMetadata, ControlPartSpec, ControlPortSpec, ControlSpec, PartCardinality,
-    PartId, PartPlacement, PortKind, PortPhase, ProjectionSpec,
+    PartId, PartPlacement, PortKind, PortPhase, ProjectionSpec, VIRTUAL_ROW_RESET,
 };
 pub use step::{ControlReadView, EditOrigin, EditProposal, EffectOp, StepOutput};
 pub use surface::UiSurfaceRuntime;

@@ -174,6 +174,40 @@ impl TimedControls {
 }
 
 impl BaseRuntime {
+    pub(super) fn advance_spring_loads(&mut self, tree: &mut UiTree, store: &mut DataStore) {
+        while !self.spring_loads.is_empty()
+            && let Some(event) = tree.take_spring_load_matching(|event| {
+                self.spring_loads.contains_key(&event.target.node)
+            })
+        {
+            self.spring_open_layer(tree, store, self.spring_loads[&event.target.node], event);
+        }
+    }
+
+    pub(super) fn advance_leaf(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        id: ControlId,
+        elapsed: Duration,
+    ) {
+        match self.controls[id].behavior {
+            crate::controls::Behavior::Carousel(_) => {
+                super::carousel::Carousel::advance(self, tree, store, id, elapsed)
+            }
+            crate::controls::Behavior::Typewriter(_) => {
+                super::typewriter::Typewriter::advance(self, tree, store, id, elapsed)
+            }
+            crate::controls::Behavior::SlotTransfer(_) => {
+                super::slot_transfer::SlotTransfer::advance(self, tree, store, id, elapsed)
+            }
+            crate::controls::Behavior::InputCapture(_) => {
+                super::input_capture::InputCapture::advance(self, tree, store, id, elapsed)
+            }
+            _ => {}
+        }
+    }
+
     pub(super) fn advance_timer_clock(&mut self, tree: &mut UiTree, elapsed: Duration) {
         if !self.timed.clock.injected {
             self.pause_elapsed_toasts(tree);

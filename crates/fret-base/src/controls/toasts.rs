@@ -74,6 +74,7 @@ pub(crate) const TOAST_VIEWPORT: ControlSpec = ControlSpec {
     keyed_parts: &[ITEM],
     visual_outputs: TOAST_ATTRS,
     parked_input_keepalive: false,
+    metadata: crate::spec::TagMetadata::EMPTY,
     properties: &[
         EXPANDED.value_properties()[0],
         EXPANDED.value_properties()[1],
@@ -146,6 +147,7 @@ pub(crate) const METER: ControlSpec = ControlSpec {
     keyed_parts: &[],
     visual_outputs: METER_OUTPUTS,
     parked_input_keepalive: false,
+    metadata: crate::spec::TagMetadata::RESETTABLE,
 };
 
 /// Identifies an individual toast, independent of the retained node presenting it.

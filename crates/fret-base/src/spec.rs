@@ -2,7 +2,7 @@ use fret_core::{PseudoState, semantics::SemanticsRole};
 use fret_data::{
     SandboxTags,
     patch::CustomTagSpec,
-    schema::{PartSpec, PropSpec},
+    schema::{PartRole, PartSpec, PortDomainSpec, PropSpec, PropertyCoercionSpec, ResetSpec},
 };
 
 pub use fret_data::schema::{
@@ -98,6 +98,10 @@ pub enum ControlKind {
     Meter,
     TreeView,
     PinInput,
+    Carousel,
+    Typewriter,
+    SlotTransfer,
+    InputCapture,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,6 +118,8 @@ pub struct ControlPartSpec {
     pub cardinality: PartCardinality,
     pub placement: PartPlacement,
     pub required_when: Option<&'static str>,
+    pub role: PartRole,
+    pub routes: &'static [&'static str],
 }
 
 impl ControlPartSpec {
@@ -123,7 +129,19 @@ impl ControlPartSpec {
             cardinality,
             placement: PartPlacement::Descendant,
             required_when: None,
+            role: PartRole::Primary,
+            routes: &[],
         }
+    }
+
+    pub const fn with_role(mut self, role: PartRole) -> Self {
+        self.role = role;
+        self
+    }
+
+    pub const fn with_routes(mut self, routes: &'static [&'static str]) -> Self {
+        self.routes = routes;
+        self
     }
 
     pub const fn id(self) -> PartId {
@@ -138,7 +156,9 @@ impl ControlPartSpec {
                 PartCardinality::One | PartCardinality::OneOrMore => 1,
             },
         )
-        .with_placement(self.placement);
+        .with_placement(self.placement)
+        .with_role(self.role)
+        .with_routes(self.routes);
         part.required_when = self.required_when;
         if matches!(
             self.cardinality,
@@ -148,6 +168,34 @@ impl ControlPartSpec {
         }
         part
     }
+}
+
+/// Row adapters may use this reset protocol for controls that opt into it.
+pub const VIRTUAL_ROW_RESET: ResetSpec = ResetSpec {
+    id: "fret-base.row-reset",
+    revoke: &["edits", "input", "timers"],
+    restore: &["authored-value", "controller-state"],
+};
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TagMetadata {
+    pub coercions: &'static [PropertyCoercionSpec],
+    pub port_domains: &'static [PortDomainSpec],
+    pub template_ref_props: &'static [&'static str],
+    pub reset: Option<ResetSpec>,
+}
+
+impl TagMetadata {
+    pub const EMPTY: Self = Self {
+        coercions: &[],
+        port_domains: &[],
+        template_ref_props: &[],
+        reset: None,
+    };
+    pub const RESETTABLE: Self = Self {
+        reset: Some(VIRTUAL_ROW_RESET),
+        ..Self::EMPTY
+    };
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -165,9 +213,29 @@ pub struct ControlSpec {
     pub parked_input_keepalive: bool,
     pub(crate) schema_parts: &'static [PartSpec],
     pub(crate) properties: &'static [PropSpec],
+    pub(crate) metadata: TagMetadata,
 }
 
 impl ControlSpec {
+    pub(crate) const fn leaf(tag: &'static str, kind: ControlKind) -> Self {
+        Self {
+            tag,
+            kind,
+            sandbox_tag: SandboxTags::BOX,
+            parts: &[],
+            ports: &[],
+            projections: &[],
+            focus_owner: None,
+            active_descendant_target: None,
+            keyed_parts: &[],
+            visual_outputs: &[],
+            parked_input_keepalive: false,
+            schema_parts: &[],
+            properties: &[],
+            metadata: TagMetadata::EMPTY,
+        }
+    }
+
     pub const fn control_metadata(&self) -> ControlMetadata {
         ControlMetadata {
             focus_owner: self.focus_owner,
@@ -185,7 +253,15 @@ impl ControlSpec {
             .with_properties(self.properties)
             .with_control_metadata(self.ports, self.projections)
             .with_control_behavior(self.control_metadata())
-            .with_projected_contract("fret-base", 1);
+            .with_projected_contract("fret-base", 1)
+            .with_property_coercions(self.metadata.coercions)
+            .with_port_domains(self.metadata.port_domains)
+            .with_template_ref_props(self.metadata.template_ref_props);
+        let tag = if let Some(reset) = self.metadata.reset {
+            tag.with_reset_contract(reset)
+        } else {
+            tag
+        };
         match self.kind {
             ControlKind::Combobox => tag.with_value_events(&[("create", "String")]),
             ControlKind::PinInput => tag.with_value_events(&[("complete", "String")]),

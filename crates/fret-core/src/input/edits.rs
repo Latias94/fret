@@ -217,21 +217,25 @@ impl AuthoredEvent {
     }
 
     /// Routes the resolved edit of the winning writer. The expression supplies the
-    /// absolute value and the original proposal supplies any cumulative relative delta.
+    /// absolute value and the original proposal supplies any cumulative delta or ratio.
     pub fn path_edit(
         &self,
         path: PathId,
         value: UiValue,
         channel: Option<VectorChannel>,
     ) -> UiAction {
-        let delta = self
-            .edit
-            .as_ref()
-            .and_then(CoreEditProposal::relative_delta);
+        let mode = match self.edit.as_ref().map(|edit| (&edit.mode, edit.phase)) {
+            Some((EditMode::RelativeDelta(delta), _)) => EditMode::RelativeDelta(*delta),
+            Some((EditMode::ScaleRatio(_), EditPhase::Begin | EditPhase::Cancel)) => {
+                EditMode::ScaleRatio(1.0)
+            }
+            Some((EditMode::ScaleRatio(ratio), _)) => EditMode::ScaleRatio(*ratio),
+            _ => EditMode::Absolute(value),
+        };
         UiAction::SetPath {
             source: self.origin,
             path,
-            mode: delta.map_or(EditMode::Absolute(value), EditMode::RelativeDelta),
+            mode,
             phase: self
                 .edit
                 .as_ref()

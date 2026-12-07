@@ -1,6 +1,6 @@
 use fret_core::{
-    ChangeReason, ChangeSource, EditMode, EditPhase, InputEvent, InputRoutePolicy, NavDirection,
-    NodeId, PointerId, ScrollPhase, SeatId, SequencePhase, TransactionId, UiTree,
+    ChangeReason, ChangeSource, EditPhase, InputEvent, InputRoutePolicy, NavDirection, NodeId,
+    PointerId, ScrollPhase, SeatId, SequencePhase, TransactionId, UiTree,
     behaviors::{DismissReason, Interaction},
     input::{
         ArenaCandidateId, CandidateState, DispatchOptions, DragAxis, GestureAdmissionError,
@@ -142,7 +142,114 @@ fn input_source(tree: &UiTree, event: &InputEvent) -> ChangeSource {
     }
 }
 
+#[derive(Debug, Default)]
+pub(super) struct SeatScopes {
+    boundaries: rustc_hash::FxHashSet<NodeId>,
+    claims: rustc_hash::FxHashMap<SeatId, (fret_core::OccupantId, u64)>,
+}
+
 impl BaseRuntime {
+    pub(super) fn sync_seat_scopes(
+        &mut self,
+        tree: &mut UiTree,
+        store: &DataStore,
+        mount: &fret_data::patch::MountedBlueprint,
+        delta: &fret_data::patch::MountDelta,
+    ) {
+        let instance = mount.root_instance();
+        let root = mount.root();
+        if root == NodeId::default() {
+            self.seat_scopes.remove(&instance);
+        } else {
+            if let Some(scopes) = self.seat_scopes.get_mut(&instance) {
+                for node in &delta.removed {
+                    scopes.boundaries.remove(node);
+                }
+            }
+            for node in std::iter::once(root).chain(
+                delta
+                    .spawned
+                    .iter()
+                    .chain(&delta.props_changed)
+                    .chain(&delta.sessions_reset)
+                    .copied(),
+            ) {
+                let role = mount.input_seat_role(node);
+                let inherited = tree
+                    .parent(node)
+                    .and_then(|parent| mount.input_seat_role(parent));
+                if role.is_some() && (node == root || role != inherited) {
+                    self.seat_scopes
+                        .entry(instance)
+                        .or_default()
+                        .boundaries
+                        .insert(node);
+                } else if let Some(scopes) = self.seat_scopes.get_mut(&instance) {
+                    scopes.boundaries.remove(&node);
+                }
+            }
+            if let Some(scopes) = self.seat_scopes.get_mut(&instance) {
+                scopes.claims.clear();
+                for &node in &scopes.boundaries {
+                    let Some(seat) = mount.input_scope_seat(tree, store, node) else {
+                        continue;
+                    };
+                    let Some(occupant) = tree.occupant_id(node) else {
+                        continue;
+                    };
+                    let claim = scopes
+                        .claims
+                        .entry(seat)
+                        .or_insert((occupant, tree.input_seat_generation(seat)));
+                    if (node != root, node) < (claim.0.node != root, claim.0.node) {
+                        claim.0 = occupant;
+                    }
+                }
+                if scopes.boundaries.is_empty() {
+                    self.seat_scopes.remove(&instance);
+                }
+            }
+        }
+        if self.seat_scopes.is_empty() && self.owned_seat_scopes.is_empty() {
+            return;
+        }
+        let mut candidates = rustc_hash::FxHashMap::<SeatId, fret_core::OccupantId>::default();
+        for scopes in self.seat_scopes.values() {
+            for (&seat, &(occupant, generation)) in &scopes.claims {
+                if generation == tree.input_seat_generation(seat)
+                    && occupant.is_live_in(tree)
+                    && tree.interaction_mount_live(occupant.node)
+                {
+                    let candidate = candidates.entry(seat).or_insert(occupant);
+                    if self.owned_seat_scopes.get(&seat) == Some(&occupant)
+                        || self.owned_seat_scopes.get(&seat) != Some(candidate)
+                            && occupant.node < candidate.node
+                    {
+                        *candidate = occupant;
+                    }
+                }
+            }
+        }
+        self.owned_seat_scopes.retain(|seat, occupant| {
+            if candidates.get(seat) == Some(occupant)
+                && tree.seat_default_scope(*seat) == Some(occupant.node)
+            {
+                return true;
+            }
+            if tree.seat_default_scope(*seat) == Some(occupant.node) {
+                tree.set_seat_default_scope(*seat, None);
+            }
+            false
+        });
+        for (seat, occupant) in candidates {
+            if tree.seat_default_scope(seat).is_none()
+                && tree.set_seat_default_scope(seat, Some(occupant.node))
+            {
+                self.owned_seat_scopes.insert(seat, occupant);
+            }
+        }
+    }
+
     /// Registers a control root or bound part during collection or while routing PointerDown.
     pub fn register_control_gesture(
         &self,
@@ -440,7 +547,7 @@ impl BaseRuntime {
             }
             self.submit(tree, store, id)
         } else {
-            self.start_host_edit(tree, store, id, false);
+            self.start_host_edit(tree, store, id);
             if let Some(value) = value {
                 self.preview_edit(
                     tree,
@@ -872,7 +979,8 @@ impl BaseRuntime {
             | self.route_menus(&mut input)
             | self.route_layers(&mut input)
             | self.route_feedback(&mut input)
-            | self.route_tree_view(&mut input);
+            | self.route_tree_view(&mut input)
+            | self.route_leaf(&mut input);
         let confirmed_field_edit = input.confirmed_field_edit;
         response.consumed |= routed;
         if !routed && let Some(target) = tree.input_control_key() {
@@ -943,6 +1051,23 @@ impl BaseRuntime {
         self.settle_logical_focus(tree);
         if let Some(lock) = tree.take_pointer_lock_request() {
             response.pointer_lock = Some(lock);
+        }
+    }
+
+    fn route_leaf(&mut self, input: &mut RoutedInput<'_>) -> bool {
+        let Some((id, _)) = input
+            .target
+            .or(input.before)
+            .and_then(|target| self.target(input.tree, target))
+        else {
+            return false;
+        };
+        match self.controls[id].behavior {
+            Behavior::Carousel(_) => super::carousel::Carousel::route(self, id, input),
+            Behavior::Typewriter(_) => super::typewriter::Typewriter::route(self, id, input),
+            Behavior::SlotTransfer(_) => super::slot_transfer::SlotTransfer::route(self, id, input),
+            Behavior::InputCapture(_) => super::input_capture::InputCapture::route(self, id, input),
+            _ => false,
         }
     }
 
@@ -1354,11 +1479,11 @@ impl BaseRuntime {
                     id,
                     EditProposal::absolute(proposal.value.clone(), EditPhase::Begin, reason),
                 );
-                self.start_host_edit(tree, store, id, false);
+                self.start_host_edit(tree, store, id);
             }
             self.preview_edit(tree, id, proposal);
         } else if !authored || valid {
-            self.start_host_edit(tree, store, id, false);
+            self.start_host_edit(tree, store, id);
         }
         self.controls[id].draft.as_mut()?.text = Some(text);
         if !valid || !submit {
@@ -1837,7 +1962,6 @@ impl BaseRuntime {
         if let Some((_, leader)) = join {
             scrub.inherit_travel(leader, tree.input_modifiers());
         }
-        let relative = matches!(proposal.mode, EditMode::RelativeDelta(_));
         self.preview_edit(tree, id, proposal);
         let control = &mut self.controls[id];
         if let Behavior::DragNumber(number) = &mut control.behavior {
@@ -1846,7 +1970,7 @@ impl BaseRuntime {
         if let Some(draft) = control.value_state.draft.as_mut() {
             draft.scrub = Some(scrub);
         }
-        self.start_host_edit(tree, store, id, relative);
+        self.start_host_edit(tree, store, id);
         true
     }
 

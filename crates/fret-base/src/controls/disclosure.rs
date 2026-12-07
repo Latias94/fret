@@ -71,6 +71,7 @@ pub(crate) const COLLAPSIBLE: ControlSpec = ControlSpec {
     keyed_parts: &[],
     visual_outputs: ATTRS,
     parked_input_keepalive: false,
+    metadata: crate::spec::TagMetadata::RESETTABLE,
 };
 pub(crate) const ACCORDION: ControlSpec = ControlSpec {
     tag: "accordion",
@@ -99,6 +100,7 @@ pub(crate) const ACCORDION: ControlSpec = ControlSpec {
         project(Some(HEADING), R::Heading, P::empty(), &[]),
     ],
     keyed_parts: &[TRIGGER, CONTENT],
+    metadata: crate::spec::TagMetadata::EMPTY,
     ..COLLAPSIBLE
 };
 

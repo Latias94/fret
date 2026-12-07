@@ -49,6 +49,7 @@ pub(crate) const SPEC: ControlSpec = ControlSpec {
     keyed_parts: &[],
     visual_outputs: STATUS,
     parked_input_keepalive: false,
+    metadata: crate::spec::TagMetadata::RESETTABLE,
 };
 
 pub(crate) enum Event {
