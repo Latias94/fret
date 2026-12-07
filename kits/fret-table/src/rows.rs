@@ -9,7 +9,7 @@ use fret_core::{
 };
 use fret_data::ValueKey;
 
-use crate::{ColumnKey, RowKey, TableError};
+use crate::{ColumnKey, Filter, RowKey, TableError, analytics::PreparedFilter};
 
 /// A record in source order. Parent keys refer to other records in the same dataset.
 #[derive(Debug, Clone, PartialEq)]
@@ -30,25 +30,6 @@ impl Row {
 
     pub fn cell(&self, column: &str) -> Option<&UiValue> {
         self.cells.get(column)
-    }
-}
-
-/// All configured filters must match. Substring matching is case-sensitive.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Filter {
-    Equals { column: ColumnKey, value: UiValue },
-    Contains { column: ColumnKey, text: RowKey },
-}
-
-impl Filter {
-    fn matches(&self, row: &Row) -> bool {
-        match self {
-            Self::Equals { column, value } => row.cell(column).unwrap_or(&UiValue::Null) == value,
-            Self::Contains { column, text } => row
-                .cell(column)
-                .and_then(UiValue::as_str)
-                .is_some_and(|value| value.contains(text.as_str())),
-        }
     }
 }
 
@@ -160,6 +141,36 @@ impl RawRows {
         self.keys.get(key).map(|&index| &self.rows[index])
     }
 
+    pub fn iter(&self) -> impl Iterator<Item = &Row> {
+        self.rows.iter()
+    }
+
+    pub fn matching<'a>(&'a self, projection: &'a RowProjection) -> impl Iterator<Item = &'a Row> {
+        self.rows
+            .iter()
+            .zip(&projection.matched)
+            .filter_map(|(row, &matched)| matched.then_some(row))
+    }
+
+    pub fn group_members<'a>(
+        &'a self,
+        projection: &'a RowProjection,
+        key: &TableRowKey,
+    ) -> Option<impl Iterator<Item = &'a Row>> {
+        let &group = projection.group_by_key.get(key)?;
+        let roots = &projection.roots[group].1;
+        let mut pending: Vec<_> = roots.iter().rev().copied().collect();
+        Some(std::iter::from_fn(move || {
+            while let Some(index) = pending.pop() {
+                pending.extend(projection.children[index].iter().rev().copied());
+                if projection.matched[index] {
+                    return Some(&self.rows[index]);
+                }
+            }
+            None
+        }))
+    }
+
     pub fn retain_expansion_keys(&self, toggled: &mut HashSet<TableRowKey>) {
         let mut groups = HashMap::<_, HashSet<_>>::new();
         toggled.retain(|key| match key {
@@ -197,11 +208,13 @@ impl RawRows {
         sort: &[SortColumn],
         group_by: Option<&ColumnKey>,
     ) -> RowProjection {
-        let mut keep: Vec<_> = self
+        let filters: Vec<_> = filters.iter().map(PreparedFilter::from).collect();
+        let matched: Vec<_> = self
             .rows
             .iter()
             .map(|row| filters.iter().all(|filter| filter.matches(row)))
             .collect();
+        let mut keep = matched.clone();
         if !filters.is_empty() {
             for &index in self.parent_first.iter().rev() {
                 if keep[index]
@@ -226,6 +239,7 @@ impl RawRows {
         }
 
         let mut projected = Vec::new();
+        let mut group_by_key = HashMap::new();
         if let Some(column) = group_by {
             let mut groups = Vec::<(_, Vec<_>)>::new();
             let mut lookup = HashMap::new();
@@ -243,6 +257,7 @@ impl RawRows {
                     column: column.clone(),
                     value,
                 };
+                group_by_key.insert(key.clone(), projected.len());
                 projected.push((Some(key), roots));
             }
         } else {
@@ -251,6 +266,8 @@ impl RawRows {
         RowProjection {
             roots: projected,
             children,
+            matched,
+            group_by_key,
         }
     }
 
@@ -307,6 +324,8 @@ impl RawRows {
 pub(crate) struct RowProjection {
     roots: Vec<(Option<TableRowKey>, Vec<usize>)>,
     children: Vec<Vec<usize>>,
+    matched: Vec<bool>,
+    group_by_key: HashMap<TableRowKey, usize>,
 }
 
 #[derive(Debug, Default)]
@@ -412,7 +431,7 @@ fn sortable(value: &UiValue) -> Option<&UiValue> {
     }
 }
 
-fn compare_cells(a: &UiValue, b: &UiValue) -> Ordering {
+pub(crate) fn compare_cells(a: &UiValue, b: &UiValue) -> Ordering {
     use UiValue::{Bool, F64, I64, Str, U64};
     match (a, b) {
         (Bool(a), Bool(b)) => a.cmp(b),

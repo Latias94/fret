@@ -1,10 +1,13 @@
 //! The shared interaction owner for both timeline panes.
 
+mod authoring;
+mod transport;
+
 use std::cell::OnceCell;
 
 use fret_canvas::{CurveKeyId, TangentMode, TangentSide};
 use fret_core::{
-    EditPhase, EditSession, KeyCode, Modifiers, SeatId, TransactionId, TransactionSink,
+    EditPhase, EditSession, Modifiers, SeatId, TransactionId, TransactionSink,
     behaviors::{
         CollectionTopology, ItemEligibility, SelectionCore, SelectionDelta, SelectionMode,
         SelectionOp,
@@ -15,10 +18,14 @@ use smallvec::SmallVec;
 
 use crate::{
     CurveEditor, CurveTangentMode, DopeSheet, FrameRate, KeyId, TimeAxisTransform, TimeRange,
-    TimeSnapMode, TimelineChange, TimelineDirection, TimelineError, TimelineSelectId,
-    TimelineSnapshot, TimelineTransaction, TrackId, ValueAxisTransform,
+    TimeRangeBar, TimeSnapMode, TimelineChange, TimelineClipboard, TimelineDirection, TimelineEdit,
+    TimelineError, TimelineSelectId, TimelineSnapshot, TimelineTransaction, TrackId,
+    TransportGesture, ValueAxisTransform, ValueSnapMode,
     model::{TrackContent, TrackState},
 };
+
+pub use authoring::{TimelineKeyInput, TimelineKeyOutcome};
+use transport::TransportDrag;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum TimelineMode {
@@ -38,6 +45,13 @@ impl TimelineMode {
     }
 }
 
+/// The pane receiving input. Split mode routes each gesture to one of its two panes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimelinePane {
+    DopeSheet,
+    CurveEditor,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScaleHandle {
     Start,
@@ -55,6 +69,7 @@ pub struct ScrubEvent {
 pub enum TimelineCancel {
     Edit(TransactionId),
     Scrub(ScrubEvent),
+    Transport(TransportGesture),
 }
 
 #[derive(Debug)]
@@ -65,11 +80,15 @@ pub struct TimelineController {
     mode: TimelineMode,
     frame_rate: FrameRate,
     snap: TimeSnapMode,
+    value_snap: ValueSnapMode,
     scroll: f64,
     track_viewport_height: f64,
     pub(crate) rows_revision: TransactionId,
     authoritative_revision: Option<u64>,
     playhead: f64,
+    range_bar: Option<TimeRangeBar>,
+    transport_gesture: Option<TransportGesture>,
+    clipboard: TimelineClipboard,
     selection: SelectionCore<TimelineSelectId>,
     selection_delta: SelectionDelta<TimelineSelectId>,
     session: EditSession<Gesture, ()>,
@@ -85,6 +104,7 @@ enum Gesture {
         kind: EditKind,
         tracks: TrackBaselines,
     },
+    Transport(TransportDrag),
 }
 
 type TrackBaselines = Vec<(usize, TrackState)>;
@@ -100,12 +120,30 @@ enum EditKind {
         key: CurveKeyId,
         side: TangentSide,
     },
+    Structural(TimelineEdit),
+}
+
+impl EditKind {
+    fn into_edit(self) -> TimelineEdit {
+        match self {
+            Self::Keys {
+                transform: DragTransform::Translate { .. },
+                ..
+            } => TimelineEdit::MoveKeys,
+            Self::Keys {
+                transform: DragTransform::Scale { .. },
+                ..
+            } => TimelineEdit::ScaleKeys,
+            Self::Tangent { .. } => TimelineEdit::EditTangent,
+            Self::Structural(edit) => edit,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
 enum DragTransform {
     Translate {
-        anchor: f64,
+        anchor: [f64; 2],
         grab: f64,
         value_grab: Option<(Rect, f64)>,
     },
@@ -125,6 +163,9 @@ struct DragKey {
 
 impl TimelineController {
     pub fn new(snapshot: TimelineSnapshot) -> Self {
+        let playhead = snapshot
+            .loop_region()
+            .map_or(0.0, |region| region.clamp(0.0));
         Self {
             snapshot,
             time_axis: TimeAxisTransform::default(),
@@ -132,11 +173,15 @@ impl TimelineController {
             mode: TimelineMode::default(),
             frame_rate: FrameRate::default(),
             snap: TimeSnapMode::default(),
+            value_snap: ValueSnapMode::default(),
             scroll: 0.0,
             track_viewport_height: 0.0,
             rows_revision: TransactionId::allocate(),
             authoritative_revision: None,
-            playhead: 0.0,
+            playhead,
+            range_bar: None,
+            transport_gesture: None,
+            clipboard: TimelineClipboard::default(),
             selection: SelectionCore::new(SelectionMode::Multiple),
             selection_delta: SelectionDelta::default(),
             session: EditSession::default(),
@@ -192,6 +237,7 @@ impl TimelineController {
             |_, _| true,
         );
         self.snapshot = snapshot;
+        self.clamp_playhead();
         self.scroll = scroll;
         self.authoritative_revision = Some(revision);
         self.rows_revision = TransactionId::allocate();
@@ -236,6 +282,25 @@ impl TimelineController {
 
     pub fn set_snap_mode(&mut self, snap: TimeSnapMode) {
         self.snap = snap;
+    }
+
+    pub fn set_value_snap_mode(&mut self, snap: ValueSnapMode) {
+        self.value_snap = snap;
+    }
+
+    /// Zooms both axes about the pointer as one viewport update. A factor of one leaves
+    /// that axis at its current scale. The time transform is shared by both panes.
+    pub fn zoom_curve_at(&mut self, pane: Rect, [x, y]: [f64; 2], [time, value]: [f64; 2]) -> bool {
+        if self.session.is_active() {
+            return false;
+        }
+        let mut time_axis = self.time_axis;
+        let mut value_axis = self.value_axis;
+        if !time_axis.zoom_at(x, time) || !value_axis.zoom_at(pane, y, value) {
+            return false;
+        }
+        (self.time_axis, self.value_axis) = (time_axis, value_axis);
+        true
     }
 
     /// Supplies the laid-out track height before handling scroll input. Resizing clamps the
@@ -296,13 +361,24 @@ impl TimelineController {
         self.playhead
     }
 
-    /// Observes a host playback or seek position when the ruler is free of a scrub gesture.
+    /// Seeks to a time, clamping to the enabled loop region.
     pub fn set_playhead(&mut self, time_secs: f64) -> bool {
-        if !time_secs.is_finite() || matches!(self.session.baseline(), Some(Gesture::Scrub { .. }))
-        {
+        if !time_secs.is_finite() || self.has_playhead_capture() {
             return false;
         }
-        self.playhead = time_secs;
+        self.playhead = self.clamp_to_loop(time_secs);
+        true
+    }
+
+    /// Accepts a host-supplied playback position, wrapping at an enabled loop's end.
+    pub fn preview_playback(&mut self, time_secs: f64) -> bool {
+        if !time_secs.is_finite() || self.has_playhead_capture() {
+            return false;
+        }
+        self.playhead = self
+            .snapshot
+            .loop_region()
+            .map_or(time_secs, |region| region.wrap(time_secs));
         true
     }
 
@@ -349,7 +425,7 @@ impl TimelineController {
         let time = self
             .snap
             .snap(self.time_axis.screen_to_time(x), self.frame_rate);
-        time.is_finite().then_some(time)
+        time.is_finite().then(|| self.clamp_to_loop(time))
     }
 
     fn scrub_event(&self, id: TransactionId, phase: EditPhase) -> ScrubEvent {
@@ -386,11 +462,18 @@ impl TimelineController {
     pub fn select_marquee(
         &mut self,
         seat: SeatId,
+        pane: TimelinePane,
         bounds: Rect,
         marquee: Rect,
         modifiers: Modifiers,
     ) {
-        let Some(targets) = self.dope_sheet(bounds).marquee(marquee) else {
+        let targets = match pane {
+            TimelinePane::DopeSheet => self.dope_sheet(bounds).marquee(marquee),
+            TimelinePane::CurveEditor => self
+                .curve_editor(bounds, self.curve_row_height(bounds))
+                .marquee(marquee),
+        };
+        let Some(targets) = targets else {
             return;
         };
         let op = selection_op(modifiers);
@@ -406,6 +489,14 @@ impl TimelineController {
                     .add(&id, &SelectionTarget(id), &mut self.selection_delta);
                 self.invalidate_selected_rows();
             }
+        }
+    }
+
+    fn curve_row_height(&self, bounds: Rect) -> f64 {
+        if self.mode == TimelineMode::Split && self.track_viewport_height > 0.0 {
+            self.track_viewport_height
+        } else {
+            f64::from(bounds.height)
         }
     }
 
@@ -474,7 +565,7 @@ impl TimelineController {
             self.select_live(SeatId::PRIMARY, id, SelectionOp::Replace);
         }
         let transform = DragTransform::Translate {
-            anchor: target.before[0],
+            anchor: target.before,
             grab,
             value_grab,
         };
@@ -546,7 +637,7 @@ impl TimelineController {
         };
         let (origin, scale, dt, dv) = match *transform {
             DragTransform::Translate {
-                anchor,
+                anchor: [anchor, value],
                 grab,
                 value_grab,
             } => (
@@ -554,7 +645,12 @@ impl TimelineController {
                 1.0,
                 snap(anchor, grab) - anchor,
                 value_grab.map_or(0.0, |(pane, start)| {
-                    self.value_axis.screen_to_value(pane, pointer[1]) - start
+                    let current = self.value_axis.screen_to_value(pane, pointer[1]);
+                    if current == start {
+                        0.0
+                    } else {
+                        self.value_snap.snap(value + (current - start)) - value
+                    }
                 }),
             ),
             DragTransform::Scale {
@@ -679,9 +775,10 @@ impl TimelineController {
         if !matches!(self.session.baseline(), Some(Gesture::Edit { .. })) {
             return Ok(None);
         }
-        let Some((Gesture::Edit { tracks, .. }, ())) = self.session.commit(id) else {
+        let Some((Gesture::Edit { kind, tracks }, ())) = self.session.commit(id) else {
             return Ok(None);
         };
+        let edit = kind.into_edit();
         let changes: SmallVec<[_; 2]> = tracks
             .iter()
             .filter_map(|(index, before)| {
@@ -692,8 +789,14 @@ impl TimelineController {
         if changes.is_empty() {
             return Ok(None);
         }
-        match sink.apply(TimelineTransaction::new(id, changes)) {
-            Ok(receipt) => Ok(Some(receipt)),
+        let changes_keys = edit.changes_key_membership();
+        match sink.apply(TimelineTransaction::new(id, edit, changes)) {
+            Ok(receipt) => {
+                if changes_keys {
+                    self.prune_key_selection();
+                }
+                Ok(Some(receipt))
+            }
             Err(rejection) => {
                 self.restore_tracks(&tracks);
                 Err(rejection)
@@ -714,14 +817,10 @@ impl TimelineController {
                 self.restore_tracks(&tracks);
                 Some(TimelineCancel::Edit(id))
             }
+            Gesture::Transport(gesture) => Some(TimelineCancel::Transport(
+                self.cancel_transport(id, gesture),
+            )),
         }
-    }
-
-    pub fn handle_key(&mut self, key: &KeyCode) -> Option<TimelineCancel> {
-        if *key != KeyCode::Escape {
-            return None;
-        }
-        self.cancel(self.session.active_tx()?)
     }
 
     /// Projects a host Undo or Redo entry into the shared model.
@@ -731,7 +830,25 @@ impl TimelineController {
         direction: TimelineDirection,
     ) -> Result<(), TimelineError> {
         self.ensure_idle()?;
-        self.snapshot.apply_transaction(transaction, direction)
+        self.snapshot.apply_transaction(transaction, direction)?;
+        if transaction.edit().changes_key_membership() {
+            self.prune_key_selection();
+        }
+        if matches!(transaction.edit(), TimelineEdit::EditLoop(_)) {
+            self.clamp_playhead();
+        }
+        Ok(())
+    }
+
+    fn prune_key_selection(&mut self) {
+        let mut topology = SnapshotSelection::new(&self.snapshot);
+        topology.order = OnceCell::from(Vec::new());
+        self.selection.retain_with_topology(
+            &topology,
+            &topology,
+            &mut self.selection_delta,
+            |_, _| true,
+        );
     }
 
     fn ensure_idle(&self) -> Result<(), TimelineError> {
@@ -763,12 +880,17 @@ impl TimelineController {
     }
 
     fn drag_key(&self, id: TimelineSelectId) -> Option<DragKey> {
+        let key = self.visible_key(id)?;
+        (!self.snapshot.tracks[key.track].locked).then_some(key)
+    }
+
+    fn visible_key(&self, id: TimelineSelectId) -> Option<DragKey> {
         let TimelineSelectId::Key(track, key) = id else {
             return None;
         };
         let track = self.snapshot.index(track)?;
         let model = &self.snapshot.tracks[track];
-        if model.locked || !self.snapshot.is_expanded(track) {
+        if !self.snapshot.is_expanded(track) {
             return None;
         }
         let index = model.key_index(key)?;

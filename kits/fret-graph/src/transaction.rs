@@ -8,7 +8,7 @@ use smol_str::SmolStr;
 use thiserror::Error;
 
 use crate::{
-    EdgeId, GraphEdge, GraphNodeId, GraphPoint, GraphSnapshot, GroupId, PortRef,
+    EdgeId, GraphEdge, GraphNodeId, GraphPoint, GraphSnapshot, GroupId, PortId, PortRef,
     model::{padded, valid_node_position, valid_rect},
 };
 
@@ -91,6 +91,34 @@ pub enum GraphEdit {
         original: Option<GraphEdge>,
         candidate: Option<EdgeDraft>,
     },
+    RemoveSelection {
+        nodes: Vec<GraphNodeId>,
+        /// Selected edges and every edge incident to a removed node, in key order.
+        edges: Vec<EdgeId>,
+    },
+    DisconnectEdges(Vec<EdgeId>),
+    InsertReroute {
+        edge: EdgeId,
+        position: GraphPoint,
+    },
+    SpliceNodeOnEdge {
+        node: GraphNodeId,
+        edge: EdgeId,
+        in_port: PortId,
+        out_port: PortId,
+    },
+    ResizeNode {
+        node: GraphNodeId,
+        before: Rect,
+        after: Rect,
+    },
+    ResizeGroup {
+        group: GroupId,
+        before: Rect,
+        after: Rect,
+    },
+    /// Ordered edits settled together, such as a move followed by a splice.
+    Batch(Vec<GraphEdit>),
 }
 
 /// One sample of a gesture, delivered through `fret_core::TransactionSink`.
@@ -107,6 +135,8 @@ pub struct GraphTransaction {
 pub(crate) struct MoveBaseline {
     pub nodes: Arc<[NodePosition]>,
     pub group: Option<(GroupId, Rect)>,
+    pub anchor: GraphPoint,
+    pub bounds: Rect,
 }
 
 impl MoveBaseline {

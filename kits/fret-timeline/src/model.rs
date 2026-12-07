@@ -3,12 +3,14 @@
 use std::ops::Range;
 
 use fret_base::{ReadingAnchor, ScrollAnchor, SegmentTree, SizeModel, VirtualAxis, VirtualPlan};
-use fret_canvas::{BezierCurve, CurveKeyId, CurveSnapshot};
+use fret_canvas::{BezierCurve, CurveKeyId, CurveSnapshot, TangentMode};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smol_str::SmolStr;
 use thiserror::Error;
 
-use crate::TimeRange;
+use crate::{
+    LoopRegion, MarkerId, TimeRange, TimelineKeyValue, TimelineMarker, transport::MarkerIndex,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TrackId(pub u64);
@@ -73,6 +75,12 @@ pub enum TimelineError {
     InvalidPosition,
     #[error("track {0:?} differs from the transaction baseline")]
     Conflict(TrackId),
+    #[error("marker {0:?} has a non-finite time or a duplicate identity")]
+    InvalidMarker(MarkerId),
+    #[error("marker {0:?} differs from the transaction baseline")]
+    MarkerConflict(MarkerId),
+    #[error("the loop region differs from the transaction baseline")]
+    LoopConflict,
 }
 
 #[derive(Debug)]
@@ -85,14 +93,13 @@ pub struct TimelineTrack {
     pub locked: bool,
     pub parent: Option<TrackId>,
     pub(crate) content: TrackContent,
-    event_indices: FxHashMap<u64, usize>,
 }
 
 #[derive(Debug)]
 pub(crate) enum TrackContent {
     Group,
     Curve(Box<NumericTrack>),
-    Events(Vec<EventKey>),
+    Events(Box<EventTrack>),
 }
 
 #[derive(Debug)]
@@ -100,6 +107,44 @@ pub(crate) struct NumericTrack {
     pub(crate) curve: BezierCurve,
     // Each entry holds the segment starting at that key.
     pub(crate) held: FxHashSet<CurveKeyId>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct EventTrack {
+    pub(crate) keys: Vec<EventKey>,
+    indices: FxHashMap<u64, usize>,
+    next_id: u64,
+    // Host IDs can be sparse. Keep those ahead of the allocation cursor reserved even if
+    // an edit deletes them, while the cursor itself reserves every locally issued ID.
+    reserved: FxHashSet<u64>,
+}
+
+impl EventTrack {
+    pub(crate) fn restore(&mut self, keys: &[EventKey]) {
+        self.keys.clear();
+        self.keys.extend_from_slice(keys);
+        self.reindex();
+    }
+
+    fn reindex(&mut self) {
+        self.indices.clear();
+        for (index, key) in self.keys.iter().enumerate() {
+            self.indices.insert(key.id, index);
+            if key.id >= self.next_id {
+                self.reserved.insert(key.id);
+            }
+        }
+    }
+
+    fn allocate_id(&mut self) -> Option<u64> {
+        loop {
+            let id = self.next_id;
+            self.next_id = id.checked_add(1)?;
+            if !self.reserved.remove(&id) {
+                return Some(id);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -113,7 +158,7 @@ pub(crate) enum TrackState {
 
 impl TimelineTrack {
     pub fn group(id: TrackId, label: impl Into<SmolStr>) -> Self {
-        Self::new(id, label, TrackContent::Group, FxHashMap::default())
+        Self::new(id, label, TrackContent::Group)
     }
 
     pub fn numeric(id: TrackId, label: impl Into<SmolStr>, mut curve: BezierCurve) -> Self {
@@ -123,12 +168,7 @@ impl TimelineTrack {
             curve,
             held: FxHashSet::default(),
         };
-        Self::new(
-            id,
-            label,
-            TrackContent::Curve(Box::new(numeric)),
-            FxHashMap::default(),
-        )
+        Self::new(id, label, TrackContent::Curve(Box::new(numeric)))
     }
 
     pub fn events(
@@ -137,21 +177,20 @@ impl TimelineTrack {
         mut keys: Vec<EventKey>,
     ) -> Result<Self, TimelineError> {
         keys.sort_by(|left, right| left.time_secs.total_cmp(&right.time_secs));
-        let mut indices = FxHashMap::default();
-        for (index, key) in keys.iter().enumerate() {
-            if !key.time_secs.is_finite() || indices.insert(key.id, index).is_some() {
+        let mut events = EventTrack {
+            keys,
+            ..EventTrack::default()
+        };
+        for (index, key) in events.keys.iter().enumerate() {
+            if !key.time_secs.is_finite() || events.indices.insert(key.id, index).is_some() {
                 return Err(TimelineError::InvalidEvent(key.id));
             }
+            events.reserved.insert(key.id);
         }
-        Ok(Self::new(id, label, TrackContent::Events(keys), indices))
+        Ok(Self::new(id, label, TrackContent::Events(Box::new(events))))
     }
 
-    fn new(
-        id: TrackId,
-        label: impl Into<SmolStr>,
-        content: TrackContent,
-        event_indices: FxHashMap<u64, usize>,
-    ) -> Self {
+    fn new(id: TrackId, label: impl Into<SmolStr>, content: TrackContent) -> Self {
         Self {
             id,
             label: label.into(),
@@ -161,7 +200,6 @@ impl TimelineTrack {
             locked: false,
             parent: None,
             content,
-            event_indices,
         }
     }
 
@@ -175,13 +213,26 @@ impl TimelineTrack {
 
     pub fn event_keys(&self) -> Option<&[EventKey]> {
         match &self.content {
-            TrackContent::Events(keys) => Some(keys),
+            TrackContent::Events(track) => Some(&track.keys),
             _ => None,
         }
     }
 
     pub fn key_position(&self, id: KeyId) -> Option<[f64; 2]> {
         self.key_index(id).map(|index| self.position_at(index))
+    }
+
+    pub(crate) fn key_time_range(&self) -> Option<TimeRange> {
+        match &self.content {
+            TrackContent::Curve(track) => {
+                let keys = track.curve.keys();
+                TimeRange::new(keys.first()?.x(), keys.last()?.x())
+            }
+            TrackContent::Events(track) => {
+                TimeRange::new(track.keys.first()?.time_secs, track.keys.last()?.time_secs)
+            }
+            TrackContent::Group => None,
+        }
     }
 
     /// Sorted by time. Finding both edges of the slice takes logarithmic time.
@@ -193,7 +244,8 @@ impl TimelineTrack {
                 let end = keys.partition_point(|key| key.x() <= range.end());
                 (&keys[start..end], &[][..])
             }
-            TrackContent::Events(keys) => {
+            TrackContent::Events(track) => {
+                let keys = &track.keys;
                 let start = keys.partition_point(|key| key.time_secs < range.start());
                 let end = keys.partition_point(|key| key.time_secs <= range.end());
                 (&[][..], &keys[start..end])
@@ -220,9 +272,10 @@ impl TimelineTrack {
     }
 
     pub(crate) fn key_index(&self, id: KeyId) -> Option<usize> {
-        match id {
-            KeyId::Curve(key) => self.curve()?.key_index(key),
-            KeyId::Event(key) => self.event_indices.get(&key).copied(),
+        match (&self.content, id) {
+            (TrackContent::Curve(track), KeyId::Curve(key)) => track.curve.key_index(key),
+            (TrackContent::Events(track), KeyId::Event(key)) => track.indices.get(&key).copied(),
+            _ => None,
         }
     }
 
@@ -241,7 +294,7 @@ impl TimelineTrack {
     pub(crate) fn position_at(&self, index: usize) -> [f64; 2] {
         match &self.content {
             TrackContent::Curve(track) => track.curve.keys()[index].position_f64(),
-            TrackContent::Events(keys) => [keys[index].time_secs, 0.0],
+            TrackContent::Events(track) => [track.keys[index].time_secs, 0.0],
             TrackContent::Group => unreachable!("group tracks have no key indices"),
         }
     }
@@ -249,7 +302,8 @@ impl TimelineTrack {
     pub(crate) fn can_move_keys(&self, positions: &[(usize, [f64; 2])]) -> bool {
         match &self.content {
             TrackContent::Curve(track) => track.curve.can_set_key_positions(positions),
-            TrackContent::Events(keys) => {
+            TrackContent::Events(track) => {
+                let keys = &track.keys;
                 positions
                     .iter()
                     .enumerate()
@@ -281,12 +335,113 @@ impl TimelineTrack {
                 let applied = track.curve.set_key_positions(positions);
                 debug_assert!(applied);
             }
-            TrackContent::Events(keys) => {
+            TrackContent::Events(track) => {
                 for &(index, [time, _]) in positions {
-                    keys[index].time_secs = time;
+                    track.keys[index].time_secs = time;
                 }
             }
             TrackContent::Group => unreachable!("group tracks have no keys"),
+        }
+    }
+
+    pub(crate) fn key_value_at(&self, index: usize) -> Option<TimelineKeyValue> {
+        match &self.content {
+            TrackContent::Curve(track) => {
+                let key = track.curve.keys().get(index)?;
+                Some(TimelineKeyValue::from_curve(
+                    key,
+                    track.held.contains(&key.id),
+                ))
+            }
+            TrackContent::Events(track) => Some(TimelineKeyValue::Event {
+                label: track.keys.get(index)?.label.clone(),
+            }),
+            TrackContent::Group => None,
+        }
+    }
+
+    pub(crate) fn insertion_value(&self, time: f64) -> Option<TimelineKeyValue> {
+        match &self.content {
+            TrackContent::Curve(track) => {
+                let keys = track.curve.keys();
+                let next = keys.partition_point(|key| key.x() < time);
+                let held = next
+                    .checked_sub(1)
+                    .filter(|_| next < keys.len())
+                    .is_some_and(|left| track.held.contains(&keys[left].id));
+                Some(TimelineKeyValue::Curve {
+                    value: self.sample_curve_f64(time)?,
+                    mode: TangentMode::Auto,
+                    in_tangent: [0.0; 2],
+                    out_tangent: [0.0; 2],
+                    held,
+                })
+            }
+            TrackContent::Events(_) => Some(TimelineKeyValue::Event {
+                label: self.label.clone(),
+            }),
+            TrackContent::Group => None,
+        }
+    }
+
+    /// Applies an insertion draft. The owner restores its gesture baseline on failure.
+    pub(crate) fn insert_keys<'a>(
+        &mut self,
+        keys: impl Iterator<Item = (f64, &'a TimelineKeyValue)>,
+        inserted: &mut Vec<TimelineSelectId>,
+    ) -> Result<(), TimelineError> {
+        match &mut self.content {
+            TrackContent::Curve(track) => {
+                for (time, value) in keys {
+                    let id = value
+                        .insert_curve(track, time)
+                        .ok_or(TimelineError::InvalidPosition)?;
+                    inserted.push(TimelineSelectId::Key(self.id, id.into()));
+                }
+            }
+            TrackContent::Events(track) => {
+                for (time_secs, value) in keys {
+                    let TimelineKeyValue::Event { label } = value else {
+                        return Err(TimelineError::Uneditable);
+                    };
+                    if !time_secs.is_finite() {
+                        return Err(TimelineError::InvalidPosition);
+                    }
+                    let id = track.allocate_id().ok_or(TimelineError::InvalidPosition)?;
+                    track.keys.push(EventKey {
+                        id,
+                        time_secs,
+                        label: label.clone(),
+                    });
+                    inserted.push(TimelineSelectId::Key(self.id, KeyId::Event(id)));
+                }
+                track
+                    .keys
+                    .sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
+                track.reindex();
+            }
+            TrackContent::Group => return Err(TimelineError::Uneditable),
+        }
+        Ok(())
+    }
+
+    pub(crate) fn delete_keys(&mut self, selected: &FxHashSet<KeyId>) {
+        match &mut self.content {
+            TrackContent::Curve(track) => {
+                for &id in selected {
+                    if let KeyId::Curve(key) = id {
+                        track.curve.delete_key(key);
+                        track.held.remove(&key);
+                    }
+                }
+            }
+            TrackContent::Events(track) => {
+                track
+                    .keys
+                    .retain(|key| !selected.contains(&KeyId::Event(key.id)));
+                track.reindex();
+            }
+            TrackContent::Group => {}
         }
     }
 
@@ -296,7 +451,7 @@ impl TimelineTrack {
                 curve: track.curve.snapshot(),
                 held: track.held.clone(),
             }),
-            TrackContent::Events(keys) => Some(TrackState::Events(keys.clone())),
+            TrackContent::Events(track) => Some(TrackState::Events(track.keys.clone())),
             TrackContent::Group => None,
         }
     }
@@ -307,7 +462,7 @@ impl TimelineTrack {
                 track.curve.restore(curve);
                 track.held.clone_from(held);
             }
-            (TrackContent::Events(keys), TrackState::Events(state)) => keys.clone_from(state),
+            (TrackContent::Events(track), TrackState::Events(state)) => track.restore(state),
             _ => unreachable!("a track edit preserves its channel kind"),
         }
     }
@@ -322,6 +477,8 @@ pub struct TimelineSnapshot {
     pub(crate) rows: Vec<usize>,
     row_indices: Vec<Option<usize>>,
     pub(crate) axis: VirtualAxis,
+    pub(crate) loop_region: Option<LoopRegion>,
+    pub(crate) markers: MarkerIndex,
 }
 
 impl TimelineSnapshot {
@@ -351,7 +508,40 @@ impl TimelineSnapshot {
             rows,
             row_indices,
             axis,
+            loop_region: None,
+            markers: MarkerIndex::default(),
         })
+    }
+
+    pub fn with_loop_region(mut self, region: LoopRegion) -> Result<Self, TimelineError> {
+        region.range().ok_or(TimelineError::InvalidPosition)?;
+        self.loop_region = Some(region);
+        Ok(self)
+    }
+
+    pub fn with_markers(
+        mut self,
+        markers: impl IntoIterator<Item = TimelineMarker>,
+    ) -> Result<Self, TimelineError> {
+        for marker in markers {
+            if !marker.time.is_finite() || self.marker(marker.id).is_some() {
+                return Err(TimelineError::InvalidMarker(marker.id));
+            }
+            self.markers.set(marker.id, Some(marker));
+        }
+        Ok(self)
+    }
+
+    pub fn loop_region(&self) -> Option<LoopRegion> {
+        self.loop_region
+    }
+
+    pub fn marker(&self, id: MarkerId) -> Option<&TimelineMarker> {
+        self.markers.get(id)
+    }
+
+    pub fn markers_in(&self, time: TimeRange) -> impl Iterator<Item = &TimelineMarker> {
+        self.markers.in_range(time)
     }
 
     pub fn track(&self, id: TrackId) -> Option<&TimelineTrack> {

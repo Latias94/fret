@@ -1,8 +1,10 @@
 //! Pane-local selection and gestures driven by routed input and caller-supplied time.
 
+mod keyboard;
+
 use fret_canvas::{SelectionLasso, SelectionMatch, SelectionRect, ViewPanner, cubic_wire};
 use fret_core::{
-    CollectionTopology, EditPhase, EditSession, ItemEligibility, Modifiers, PointerButton,
+    CollectionTopology, EditPhase, EditSession, ItemEligibility, KeyCode, Modifiers, PointerButton,
     PointerId, SeatId, SelectionCore, SelectionDelta, TransactionId, TransactionSink,
     behaviors::{SelectionMode, SelectionOp},
 };
@@ -10,19 +12,23 @@ use fret_render::Rect;
 use smallvec::{SmallVec, smallvec};
 
 use crate::{
-    ConnectionRejectReason, EdgeDraft, EdgeEnd, EdgeId, GraphEdge, GraphEdit, GraphGeometry,
-    GraphHit, GraphLodConfig, GraphLodTier, GraphPoint, GraphSelectId, GraphSnapshot,
-    GraphTransaction, GraphValidator, NodePosition, PortDirection, PortRef,
+    AlignmentGuide, ConnectionRejectReason, EdgeDraft, EdgeEnd, EdgeId, GraphEdge, GraphEdit,
+    GraphGeometry, GraphHit, GraphLodConfig, GraphLodTier, GraphPoint, GraphSelectId,
+    GraphSnapshot, GraphTransaction, GraphValidator, NodePosition, PortDirection, PortRef,
+    ResizeGrip, ResizeHandle, ResizeTarget, SnapConfig,
     geometry::{
-        PaneGeometry, group_rect, node_visible, port_anchor, screen_rect, screen_to_world,
-        world_to_screen,
+        PaneGeometry, group_rect, node_rect, node_visible, port_anchor, screen_rect,
+        screen_to_world, world_to_screen,
     },
-    model::finite,
+    model::{finite, padded, valid_node_bounds},
+    placement::ResizeBaseline,
     transaction::MoveBaseline,
 };
+use keyboard::KeyboardEdit;
 
 const DRAG_SLOP: f32 = 3.0;
 const MAX_AUTO_PAN_STEP: f64 = 0.05;
+const RESIZE_GRIP_SIZE: f32 = 8.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AutoPan {
@@ -50,6 +56,7 @@ pub struct GraphConfig {
     pub snap_radius: f32,
     pub wire_hit_radius: f32,
     pub auto_pan: AutoPan,
+    pub snap: SnapConfig,
 }
 
 impl Default for GraphConfig {
@@ -62,6 +69,7 @@ impl Default for GraphConfig {
             snap_radius: 15.0,
             wire_hit_radius: 5.0,
             auto_pan: AutoPan::default(),
+            snap: SnapConfig::default(),
         }
     }
 }
@@ -71,10 +79,12 @@ pub enum SelectionTool {
     #[default]
     Marquee,
     Lasso,
+    /// Slash wires instead of starting a selection or moving nodes.
+    Knife,
 }
 
 /// Input already routed to this pane by the host. Captures accept events from their initiating pointer.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum GraphInput {
     Press {
         pointer: PointerId,
@@ -96,7 +106,16 @@ pub enum GraphInput {
     PointerCancel {
         pointer: PointerId,
     },
-    Escape,
+    /// Route key-down (including repeats) and key-up from the focused canvas.
+    Key {
+        key: KeyCode,
+        modifiers: Modifiers,
+        pressed: bool,
+    },
+    /// Insert a host-assigned reroute at the closest point of the hit wire.
+    InsertReroute {
+        position: GraphPoint,
+    },
     /// Starts a primary-pointer drag of the specified endpoint of an existing edge.
     Reconnect {
         pointer: PointerId,
@@ -249,6 +268,7 @@ impl AreaDrag {
                 (start[1] - next[1]).abs(),
             )),
             SelectionTool::Lasso => SelectionOverlay::Lasso(&self.points),
+            SelectionTool::Knife => return None,
         })
     }
 }
@@ -298,6 +318,19 @@ struct ConnectionStart {
 }
 
 impl ConnectionStart {
+    fn new(fixed: PortRef, direction: PortDirection) -> Self {
+        Self {
+            fixed,
+            free_end: if direction == PortDirection::Input {
+                EdgeEnd::From
+            } else {
+                EdgeEnd::To
+            },
+            try_reverse: direction == PortDirection::Bidirectional,
+            original: None,
+        }
+    }
+
     fn draft(&self, target: PortRef, free_end: EdgeEnd) -> EdgeDraft {
         let (from, to) = match free_end {
             EdgeEnd::From => (target, self.fixed),
@@ -330,11 +363,31 @@ impl ConnectionStart {
 }
 
 #[derive(Debug)]
+struct ConnectionGesture {
+    edit: EditSession<ConnectionStart, Option<EdgeDraft>>,
+    preview: ConnectionPreview,
+}
+
+#[derive(Debug)]
 struct ConnectionDrag {
     start_screen: GraphPoint,
     moved: bool,
-    edit: EditSession<ConnectionStart, Option<EdgeDraft>>,
-    preview: ConnectionPreview,
+    gesture: ConnectionGesture,
+}
+
+#[derive(Debug)]
+struct MoveDrag {
+    origin: [f64; 2],
+    edit: EditSession<MoveBaseline, GraphPoint>,
+    guides: SmallVec<[AlignmentGuide; 2]>,
+    splice: Option<GraphEdit>,
+}
+
+#[derive(Debug)]
+struct ResizeDrag {
+    origin: [f64; 2],
+    handle: ResizeHandle,
+    edit: EditSession<ResizeBaseline, Rect>,
 }
 
 #[derive(Debug)]
@@ -345,11 +398,10 @@ enum DragAction {
         screen: GraphPoint,
         world: [f64; 2],
     },
-    Move {
-        origin: [f64; 2],
-        edit: EditSession<MoveBaseline, GraphPoint>,
-    },
+    Move(Box<MoveDrag>),
+    Resize(Box<ResizeDrag>),
     Area(AreaDrag),
+    Knife(SmallVec<[GraphPoint; 8]>),
     Connect(Box<ConnectionDrag>),
 }
 
@@ -371,6 +423,8 @@ pub struct GraphController {
     selection: GraphSelection,
     hover: GraphHit,
     drag: Option<Drag>,
+    keyboard: Option<KeyboardEdit>,
+    keyboard_port: Option<PortRef>,
 }
 
 impl GraphController {
@@ -386,6 +440,7 @@ impl GraphController {
         .into_iter()
         .all(|value| value.is_finite() && value >= 0.0)
             || config.snap_radius < config.port_radius
+            || !config.snap.valid()
         {
             return None;
         }
@@ -398,10 +453,12 @@ impl GraphController {
             selection: GraphSelection::default(),
             hover: GraphHit::Canvas,
             drag: None,
+            keyboard: None,
+            keyboard_port: None,
         })
     }
 
-    /// The displayed snapshot, including provisional move positions during a drag.
+    /// The displayed snapshot, including provisional positions and sizes.
     pub fn snapshot(&self) -> &GraphSnapshot {
         &self.snapshot
     }
@@ -428,10 +485,81 @@ impl GraphController {
     }
 
     pub fn connection_preview(&self) -> Option<&ConnectionPreview> {
+        if let Some(KeyboardEdit::Connect(gesture)) = &self.keyboard {
+            return Some(&gesture.preview);
+        }
         match &self.drag.as_ref()?.action {
-            DragAction::Connect(drag) => Some(&drag.preview),
+            DragAction::Connect(drag) => Some(&drag.gesture.preview),
             _ => None,
         }
+    }
+
+    pub fn focused_port(&self) -> Option<PortRef> {
+        self.keyboard_port
+    }
+
+    pub fn set_snap_config(&mut self, snap: SnapConfig) -> bool {
+        if !snap.valid() || self.config.snap == snap {
+            return false;
+        }
+        self.config.snap = snap;
+        true
+    }
+
+    pub fn alignment_guides(&self) -> &[AlignmentGuide] {
+        match self.drag.as_ref().map(|drag| &drag.action) {
+            Some(DragAction::Move(movement)) => &movement.guides,
+            _ => &[],
+        }
+    }
+
+    /// Screen coordinates in gesture order.
+    pub fn knife_path(&self) -> &[GraphPoint] {
+        match self.drag.as_ref().map(|drag| &drag.action) {
+            Some(DragAction::Knife(points)) => points,
+            _ => &[],
+        }
+    }
+
+    pub fn splice_preview_edge(&self) -> Option<EdgeId> {
+        match &self.drag.as_ref()?.action {
+            DragAction::Move(movement) => match movement.splice.as_ref()? {
+                GraphEdit::SpliceNodeOnEdge { edge, .. } => Some(*edge),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub fn resize_grips(&self) -> impl Iterator<Item = ResizeGrip> + '_ {
+        self.selection
+            .iter()
+            .next()
+            .filter(|_| self.selection.len() == 1)
+            .and_then(ResizeTarget::from_selection)
+            .and_then(|target| {
+                target
+                    .bounds(&self.snapshot)
+                    .map(|(rect, padding)| (target, padded(rect, padding)))
+            })
+            .and_then(|(target, rect)| {
+                self.pane_geometry()
+                    .rect(rect)
+                    .map(|rect| (target, rect.bounds))
+            })
+            .into_iter()
+            .flat_map(move |(target, rect)| {
+                ResizeHandle::ALL.into_iter().filter_map(move |handle| {
+                    let [x, y] = handle.position(padded(rect, 10.0));
+                    let half = RESIZE_GRIP_SIZE * 0.5;
+                    let rect = Rect::new(x - half, y - half, RESIZE_GRIP_SIZE, RESIZE_GRIP_SIZE);
+                    rect.intersection(self.viewport).map(|_| ResizeGrip {
+                        target,
+                        handle,
+                        rect,
+                    })
+                })
+            })
     }
 
     pub fn selection_overlay(&self) -> Option<SelectionOverlay<'_>> {
@@ -442,6 +570,16 @@ impl GraphController {
     }
 
     pub fn hit_test(&self, screen: GraphPoint) -> GraphHit {
+        if self.pane_geometry().contains(screen)
+            && let Some(grip) = self
+                .resize_grips()
+                .find(|grip| grip.rect.contains(screen[0], screen[1]))
+        {
+            return GraphHit::Resize {
+                target: grip.target,
+                handle: grip.handle,
+            };
+        }
         self.geometry.hit_test(
             &self.snapshot,
             self.pane_geometry(),
@@ -459,8 +597,12 @@ impl GraphController {
         }
     }
 
+    fn is_busy(&self) -> bool {
+        self.drag.is_some() || self.keyboard.is_some() || self.view.captured_pointer().is_some()
+    }
+
     pub fn set_view(&mut self, center: [f64; 2], zoom: f64) -> bool {
-        if self.drag.is_some() || !self.view.set_view(center, zoom) {
+        if self.is_busy() || !self.view.set_view(center, zoom) {
             return false;
         }
         self.hover = GraphHit::Canvas;
@@ -468,7 +610,7 @@ impl GraphController {
     }
 
     pub fn set_viewport(&mut self, viewport: Rect) -> bool {
-        if self.drag.is_some() || !self.view.set_pane(viewport) {
+        if self.is_busy() || !self.view.set_pane(viewport) {
             return false;
         }
         self.viewport = viewport;
@@ -477,7 +619,7 @@ impl GraphController {
     }
 
     pub fn zoom_at(&mut self, position: GraphPoint, factor: f64) -> bool {
-        if self.drag.is_some() || !self.view.zoom_at(position.map(f64::from), factor) {
+        if self.is_busy() || !self.view.zoom_at(position.map(f64::from), factor) {
             return false;
         }
         self.hover = self.hit_test(position);
@@ -508,6 +650,7 @@ impl GraphController {
         self.geometry = GraphGeometry::new(&snapshot);
         self.snapshot = snapshot;
         self.hover = GraphHit::Canvas;
+        self.keyboard_port = None;
         outcome.map(|_| ())
     }
 
@@ -529,10 +672,7 @@ impl GraphController {
                 space_held,
                 selection_tool,
             } => {
-                if self.drag.is_some()
-                    || self.view.captured_pointer().is_some()
-                    || !self.pane_geometry().contains(position)
-                {
+                if self.is_busy() || !self.pane_geometry().contains(position) {
                     return Ok(false);
                 }
                 if self
@@ -556,15 +696,19 @@ impl GraphController {
                 position,
             } => self.release(pointer, button, position, validator, sink),
             GraphInput::PointerCancel { pointer } => self.cancel(Some(pointer), sink),
-            GraphInput::Escape => self.cancel(None, sink),
+            GraphInput::Key {
+                key,
+                modifiers,
+                pressed,
+            } => self.handle_key(&key, modifiers, pressed, validator, sink),
+            GraphInput::InsertReroute { position } => self.insert_reroute(position, sink),
             GraphInput::Reconnect {
                 pointer,
                 position,
                 edge,
                 end,
             } => {
-                if self.drag.is_some()
-                    || self.view.captured_pointer().is_some()
+                if self.is_busy()
                     || !self.lod().shows_ports()
                     || !self.pane_geometry().contains(position)
                     || self.geometry.wire(edge).is_none()
@@ -604,7 +748,9 @@ impl GraphController {
         let Some(drag) = &self.drag else {
             return Ok(false);
         };
-        if matches!(drag.action, DragAction::Press { .. }) || !dt_secs.is_finite() || dt_secs <= 0.0
+        if matches!(drag.action, DragAction::Press { .. } | DragAction::Knife(_))
+            || !dt_secs.is_finite()
+            || dt_secs <= 0.0
         {
             return Ok(false);
         }
@@ -639,27 +785,45 @@ impl GraphController {
         tool: SelectionTool,
         sink: &mut S,
     ) -> Result<bool, S::Rejection> {
+        self.keyboard_port = None;
+        if tool == SelectionTool::Knife {
+            self.drag = Some(Drag {
+                pointer,
+                position,
+                action: DragAction::Knife(smallvec![position]),
+            });
+            return Ok(true);
+        }
         self.hover = self.hit_test(position);
         let toggle = modifiers.shift || modifiers.ctrl || modifiers.meta;
         let action = match self.hover {
+            GraphHit::Resize { target, handle } => {
+                let Some(baseline) = ResizeBaseline::new(&self.snapshot, target) else {
+                    return Ok(false);
+                };
+                let before = baseline.before;
+                let id = TransactionId::allocate();
+                sink.apply(GraphTransaction {
+                    id,
+                    phase: EditPhase::Begin,
+                    edit: baseline.edit(before),
+                })?;
+                let mut edit = EditSession::default();
+                edit.begin(id, baseline, before);
+                DragAction::Resize(Box::new(ResizeDrag {
+                    origin: self.view.screen_to_data(position.map(f64::from)),
+                    handle,
+                    edit,
+                }))
+            }
             GraphHit::Port(fixed) => {
                 let Some(port) = self.snapshot.port(fixed) else {
                     return Ok(false);
                 };
-                let free_end = if port.direction == PortDirection::Input {
-                    EdgeEnd::From
-                } else {
-                    EdgeEnd::To
-                };
                 return self.begin_connection(
                     pointer,
                     position,
-                    ConnectionStart {
-                        fixed,
-                        free_end,
-                        try_reverse: port.direction == PortDirection::Bidirectional,
-                        original: None,
-                    },
+                    ConnectionStart::new(fixed, port.direction),
                     sink,
                 );
             }
@@ -698,24 +862,35 @@ impl GraphController {
         start: ConnectionStart,
         sink: &mut S,
     ) -> Result<bool, S::Rejection> {
-        let Some(preview) = self.preview(&start, position, None) else {
+        let Some(gesture) = self.start_connection(position, start, sink)? else {
             return Ok(false);
         };
-        let id = TransactionId::allocate();
-        sink.apply(start.sample(id, EditPhase::Begin, None))?;
-        let mut edit = EditSession::default();
-        edit.begin(id, start, None);
         self.drag = Some(Drag {
             pointer,
             position,
             action: DragAction::Connect(Box::new(ConnectionDrag {
                 start_screen: position,
                 moved: false,
-                edit,
-                preview,
+                gesture,
             })),
         });
         Ok(true)
+    }
+
+    fn start_connection<S: TransactionSink<GraphTransaction> + ?Sized>(
+        &self,
+        position: GraphPoint,
+        start: ConnectionStart,
+        sink: &mut S,
+    ) -> Result<Option<ConnectionGesture>, S::Rejection> {
+        let Some(preview) = self.preview(&start, position, None) else {
+            return Ok(None);
+        };
+        let id = TransactionId::allocate();
+        sink.apply(start.sample(id, EditPhase::Begin, None))?;
+        let mut edit = EditSession::default();
+        edit.begin(id, start, None);
+        Ok(Some(ConnectionGesture { edit, preview }))
     }
 
     fn move_pointer<S: TransactionSink<GraphTransaction> + ?Sized>(
@@ -735,7 +910,7 @@ impl GraphController {
             if drag.pointer != pointer {
                 return Ok(false);
             }
-        } else {
+        } else if self.keyboard.is_none() {
             self.hover = self.hit_test(position);
             return Ok(self.pane_geometry().contains(position));
         }
@@ -772,32 +947,48 @@ impl GraphController {
             sink.apply(baseline.sample(id, EditPhase::Begin, [0.0; 2]))?;
             let mut edit = EditSession::default();
             edit.begin(id, baseline, [0.0; 2]);
-            drag.action = DragAction::Move {
+            drag.action = DragAction::Move(Box::new(MoveDrag {
                 origin: world,
                 edit,
-            };
+                guides: SmallVec::new(),
+                splice: None,
+            }));
         }
         match &mut drag.action {
             DragAction::Press { .. } => {}
             DragAction::Area(area) => area.update(screen_to_world(&self.view, position)),
-            DragAction::Move { origin, edit } => {
+            DragAction::Knife(points) => {
+                if points.last() != Some(&position) {
+                    points.push(position);
+                }
+            }
+            DragAction::Move(movement) => {
                 let world = self.view.screen_to_data(position.map(f64::from));
-                let delta = std::array::from_fn(|axis| (world[axis] - origin[axis]) as f32);
+                let raw = std::array::from_fn(|axis| (world[axis] - movement.origin[axis]) as f32);
                 if let EditSession::Active {
                     tx,
                     baseline,
                     draft,
                     ..
-                } = edit
-                    && *draft != delta
-                    && baseline.can_project(&self.snapshot, delta)
+                } = &movement.edit
                 {
-                    let id = *tx;
-                    sink.apply(baseline.sample(id, EditPhase::Live, delta))?;
-                    self.project_move(baseline, delta);
-                    edit.update_live(id, delta);
+                    let (delta, guides) =
+                        self.config
+                            .snap
+                            .apply(&self.snapshot, baseline, raw, self.view.zoom());
+                    if baseline.can_project(&self.snapshot, delta) {
+                        movement.guides = guides;
+                        if *draft != delta {
+                            let id = *tx;
+                            sink.apply(baseline.sample(id, EditPhase::Live, delta))?;
+                            self.project_move(baseline, delta);
+                            movement.splice = self.splice_candidate(baseline, delta, validator);
+                            movement.edit.update_live(id, delta);
+                        }
+                    }
                 }
             }
+            DragAction::Resize(resize) => self.update_resize(resize, position, sink)?,
             DragAction::Connect(connection) => {
                 self.update_connection(connection, position, validator, sink)?
             }
@@ -812,37 +1003,51 @@ impl GraphController {
         validator: &dyn GraphValidator,
         sink: &mut S,
     ) -> Result<(), S::Rejection> {
-        let EditSession::Active {
-            tx,
-            baseline,
-            draft,
-            ..
-        } = &connection.edit
-        else {
+        let Some(baseline) = connection.gesture.edit.baseline() else {
             return Ok(());
         };
-        let id = *tx;
         connection.moved |= exceeds_slop(connection.start_screen, position);
         let target = if connection.moved && self.pane_geometry().contains(position) {
             self.snap_target(baseline, position, validator)
         } else {
             None
         };
-        let candidate = match target {
-            Some(ConnectionTarget::Valid { draft, .. }) => Some(draft),
-            _ => None,
-        };
-        if let Some(preview) = self.preview(baseline, position, target) {
-            connection.preview = preview;
-        }
+        self.publish_connection_target(&mut connection.gesture, position, target, sink)?;
         self.hover = connection
+            .gesture
             .preview
             .target
             .as_ref()
             .map_or(GraphHit::Canvas, |target| GraphHit::Port(target.port()));
-        if *draft != candidate {
-            sink.apply(baseline.sample(id, EditPhase::Live, candidate))?;
-            connection.edit.update_live(id, candidate);
+        Ok(())
+    }
+
+    fn publish_connection_target<S: TransactionSink<GraphTransaction> + ?Sized>(
+        &self,
+        gesture: &mut ConnectionGesture,
+        position: GraphPoint,
+        target: Option<ConnectionTarget>,
+        sink: &mut S,
+    ) -> Result<(), S::Rejection> {
+        if let EditSession::Active {
+            tx,
+            baseline,
+            draft,
+            ..
+        } = &gesture.edit
+        {
+            let candidate = match target {
+                Some(ConnectionTarget::Valid { draft, .. }) => Some(draft),
+                _ => None,
+            };
+            if let Some(preview) = self.preview(baseline, position, target) {
+                gesture.preview = preview;
+            }
+            if *draft != candidate {
+                let id = *tx;
+                sink.apply(baseline.sample(id, EditPhase::Live, candidate))?;
+                gesture.edit.update_live(id, candidate);
+            }
         }
         Ok(())
     }
@@ -885,13 +1090,27 @@ impl GraphController {
         port: PortRef,
         validator: &dyn GraphValidator,
     ) -> ConnectionTarget {
+        let check = |draft: EdgeDraft| {
+            let from = self
+                .snapshot
+                .port(draft.from)
+                .ok_or(ConnectionRejectReason::Direction)?;
+            let to = self
+                .snapshot
+                .port(draft.to)
+                .ok_or(ConnectionRejectReason::Direction)?;
+            if from.direction == PortDirection::Input || to.direction == PortDirection::Output {
+                return Err(ConnectionRejectReason::Direction);
+            }
+            validator.can_connect(&self.snapshot, draft)
+        };
         let draft = start.draft(port, start.free_end);
-        match validator.can_connect(&self.snapshot, draft) {
+        match check(draft) {
             Ok(()) => ConnectionTarget::Valid { port, draft },
             Err(reason) => {
                 if start.try_reverse {
                     let draft = start.draft(port, start.free_end.opposite());
-                    if validator.can_connect(&self.snapshot, draft).is_ok() {
+                    if check(draft).is_ok() {
                         return ConnectionTarget::Valid { port, draft };
                     }
                 }
@@ -979,8 +1198,25 @@ impl GraphController {
                 self.finish_area(&area);
                 Ok(())
             }
-            DragAction::Move { edit, .. } => self.finish_move(edit, sink),
-            DragAction::Connect(connection) => Self::finish_connection(connection.edit, sink),
+            DragAction::Move(movement) => self.finish_move(movement.edit, movement.splice, sink),
+            DragAction::Resize(resize) => self.finish_resize(resize.edit, sink),
+            DragAction::Connect(connection) => {
+                Self::finish_connection(connection.gesture.edit, sink)
+            }
+            DragAction::Knife(points) => {
+                let pane = self.pane_geometry();
+                let edges: Vec<_> = self
+                    .geometry
+                    .wires()
+                    .filter(|(_, wire)| pane.wire(wire.cubic).crosses(&points))
+                    .map(|(edge, _)| edge)
+                    .collect();
+                if edges.is_empty() {
+                    Ok(())
+                } else {
+                    submit_edit(GraphEdit::DisconnectEdges(edges), sink)
+                }
+            }
         };
         self.hover = self.hit_test(position);
         result.map(|()| true)
@@ -991,6 +1227,12 @@ impl GraphController {
         pointer: Option<PointerId>,
         sink: &mut S,
     ) -> Result<bool, S::Rejection> {
+        if pointer.is_none()
+            && let Some(keyboard) = self.keyboard.take()
+        {
+            self.cancel_keyboard(keyboard, sink)?;
+            return Ok(true);
+        }
         if let Some(owner) = self.view.captured_pointer() {
             return Ok(pointer.is_none_or(|id| id == owner) && self.view.cancel_pan(owner));
         }
@@ -1013,19 +1255,20 @@ impl GraphController {
         sink: &mut S,
     ) -> Result<(), S::Rejection> {
         match action {
-            DragAction::Move { mut edit, .. } => {
-                if let Some(id) = edit.active_tx()
-                    && let Some(baseline) = edit.cancel(id)
-                {
-                    self.project_move(&baseline, [0.0; 2]);
-                    sink.apply(baseline.sample(id, EditPhase::Cancel, [0.0; 2]))?;
-                }
+            DragAction::Move(movement) => self.cancel_move(movement.edit, sink)?,
+            DragAction::Connect(connection) => {
+                Self::cancel_connection(connection.gesture.edit, sink)?
             }
-            DragAction::Connect(mut connection) => {
-                if let Some(id) = connection.edit.active_tx()
-                    && let Some(baseline) = connection.edit.cancel(id)
+            DragAction::Resize(mut resize) => {
+                if let Some(id) = resize.edit.active_tx()
+                    && let Some(baseline) = resize.edit.cancel(id)
                 {
-                    sink.apply(baseline.sample(id, EditPhase::Cancel, None))?;
+                    self.project_resize(&baseline, baseline.before);
+                    sink.apply(GraphTransaction {
+                        id,
+                        phase: EditPhase::Cancel,
+                        edit: baseline.edit(baseline.before),
+                    })?;
                 }
             }
             _ => {}
@@ -1034,26 +1277,23 @@ impl GraphController {
     }
 
     fn move_baseline(&self, key: GraphSelectId) -> Option<MoveBaseline> {
-        let (nodes, group) = match key {
+        let (nodes, group, anchor, bounds) = match key {
             GraphSelectId::Node(id) => {
-                if self.snapshot.node(id)?.flags.locked {
+                let node = self.snapshot.node(id)?;
+                if node.flags.locked || !node_visible(&self.snapshot, node) {
                     return None;
                 }
-                let mut nodes: Vec<_> = self
-                    .selection
-                    .iter()
-                    .filter_map(|key| match key {
-                        GraphSelectId::Node(id) => self.snapshot.node(id),
-                        _ => None,
-                    })
-                    .filter(|node| !node.flags.locked && node_visible(&self.snapshot, node))
-                    .map(|node| NodePosition {
+                let mut bounds = node_rect(node);
+                let mut nodes = Vec::new();
+                for node in self.selected_movable_nodes() {
+                    bounds = bounds.bounding_union(node_rect(node))?;
+                    nodes.push(NodePosition {
                         node: node.id,
                         before: node.position,
-                    })
-                    .collect();
+                    });
+                }
                 nodes.sort_unstable_by_key(|entry| entry.node);
-                (nodes, None)
+                (nodes, None, node.position, bounds)
             }
             GraphSelectId::Group(id) => {
                 let group = self.snapshot.group(id)?;
@@ -1067,14 +1307,31 @@ impl GraphController {
                         before: node.position,
                     });
                 }
-                (nodes, Some((id, group.rect)))
+                (
+                    nodes,
+                    Some((id, group.rect)),
+                    [group.rect.x, group.rect.y],
+                    group_rect(group),
+                )
             }
             GraphSelectId::Edge(_) => return None,
         };
         Some(MoveBaseline {
             nodes: nodes.into(),
             group,
+            anchor,
+            bounds,
         })
+    }
+
+    fn selected_movable_nodes(&self) -> impl Iterator<Item = &crate::GraphNode> {
+        self.selection
+            .iter()
+            .filter_map(|key| match key {
+                GraphSelectId::Node(id) => self.snapshot.node(id),
+                _ => None,
+            })
+            .filter(|node| !node.flags.locked && node_visible(&self.snapshot, node))
     }
 
     fn project_move(&mut self, baseline: &MoveBaseline, delta: GraphPoint) {
@@ -1088,6 +1345,7 @@ impl GraphController {
     fn finish_move<S: TransactionSink<GraphTransaction> + ?Sized>(
         &mut self,
         mut edit: EditSession<MoveBaseline, GraphPoint>,
+        splice: Option<GraphEdit>,
         sink: &mut S,
     ) -> Result<(), S::Rejection> {
         let Some(id) = edit.active_tx() else {
@@ -1101,11 +1359,41 @@ impl GraphController {
         } else {
             EditPhase::Cancel
         };
-        let result = sink.apply(baseline.sample(id, phase, delta));
+        let mut transaction = baseline.sample(id, phase, delta);
+        if let Some(splice) = splice.filter(|_| phase == EditPhase::Commit) {
+            transaction.edit = GraphEdit::Batch(vec![transaction.edit, splice]);
+        }
+        let result = sink.apply(transaction);
         if result.is_err() || phase == EditPhase::Cancel {
             self.project_move(&baseline, [0.0; 2]);
         }
         result.map(|_| ())
+    }
+
+    fn cancel_move<S: TransactionSink<GraphTransaction> + ?Sized>(
+        &mut self,
+        mut edit: EditSession<MoveBaseline, GraphPoint>,
+        sink: &mut S,
+    ) -> Result<(), S::Rejection> {
+        if let Some(id) = edit.active_tx()
+            && let Some(baseline) = edit.cancel(id)
+        {
+            self.project_move(&baseline, [0.0; 2]);
+            sink.apply(baseline.sample(id, EditPhase::Cancel, [0.0; 2]))?;
+        }
+        Ok(())
+    }
+
+    fn cancel_connection<S: TransactionSink<GraphTransaction> + ?Sized>(
+        mut edit: EditSession<ConnectionStart, Option<EdgeDraft>>,
+        sink: &mut S,
+    ) -> Result<(), S::Rejection> {
+        if let Some(id) = edit.active_tx()
+            && let Some(baseline) = edit.cancel(id)
+        {
+            sink.apply(baseline.sample(id, EditPhase::Cancel, None))?;
+        }
+        Ok(())
     }
 
     fn finish_connection<S: TransactionSink<GraphTransaction> + ?Sized>(
@@ -1174,6 +1462,223 @@ impl GraphController {
         });
         self.selection.area(snapshot, keys, area.toggle);
     }
+
+    fn update_resize<S: TransactionSink<GraphTransaction> + ?Sized>(
+        &mut self,
+        resize: &mut ResizeDrag,
+        position: GraphPoint,
+        sink: &mut S,
+    ) -> Result<(), S::Rejection> {
+        let world = self.view.screen_to_data(position.map(f64::from));
+        let shift = std::array::from_fn(|axis| world[axis] - resize.origin[axis]);
+        if let EditSession::Active {
+            tx,
+            baseline,
+            draft,
+            ..
+        } = &resize.edit
+            && let Some(after) = baseline.resized(resize.handle, shift)
+            && *draft != after
+            && match baseline.target {
+                ResizeTarget::Node(node) => self
+                    .snapshot
+                    .node(node)
+                    .is_some_and(|node| valid_node_bounds(node, after)),
+                ResizeTarget::Group(_) => true,
+            }
+        {
+            let id = *tx;
+            sink.apply(GraphTransaction {
+                id,
+                phase: EditPhase::Live,
+                edit: baseline.edit(after),
+            })?;
+            self.project_resize(baseline, after);
+            resize.edit.update_live(id, after);
+        }
+        Ok(())
+    }
+
+    fn project_resize(&mut self, baseline: &ResizeBaseline, rect: Rect) {
+        match baseline.target {
+            ResizeTarget::Node(id) => {
+                if let Some(node) = self.snapshot.node_mut(id) {
+                    node.position = [rect.x, rect.y];
+                    node.size = [rect.width, rect.height];
+                    self.geometry.refresh_nodes(&self.snapshot, [id]);
+                }
+            }
+            ResizeTarget::Group(id) => {
+                if let Some(group) = self.snapshot.group_mut(id) {
+                    group.rect = rect;
+                }
+            }
+        }
+    }
+
+    fn finish_resize<S: TransactionSink<GraphTransaction> + ?Sized>(
+        &mut self,
+        mut edit: EditSession<ResizeBaseline, Rect>,
+        sink: &mut S,
+    ) -> Result<(), S::Rejection> {
+        let Some(id) = edit.active_tx() else {
+            return Ok(());
+        };
+        let Some((baseline, after)) = edit.commit(id) else {
+            return Ok(());
+        };
+        let phase = if after == baseline.before {
+            EditPhase::Cancel
+        } else {
+            EditPhase::Commit
+        };
+        let result = sink.apply(GraphTransaction {
+            id,
+            phase,
+            edit: baseline.edit(after),
+        });
+        if result.is_err() {
+            self.project_resize(&baseline, baseline.before);
+        }
+        result.map(|_| ())
+    }
+
+    fn insert_reroute<S: TransactionSink<GraphTransaction> + ?Sized>(
+        &mut self,
+        position: GraphPoint,
+        sink: &mut S,
+    ) -> Result<bool, S::Rejection> {
+        if self.is_busy() {
+            return Ok(false);
+        }
+        let GraphHit::Edge(edge) = self.hit_test(position) else {
+            return Ok(false);
+        };
+        let Some((edge, nearest)) = self
+            .snapshot
+            .edge(edge)
+            .zip(self.geometry.wire(edge))
+            .and_then(|(edge, wire)| {
+                self.pane_geometry()
+                    .wire(wire.cubic)
+                    .nearest(
+                        position,
+                        self.config.wire_hit_radius.max(edge.style.width * 0.5),
+                    )
+                    .map(|(point, _)| (edge.id, point))
+            })
+        else {
+            return Ok(false);
+        };
+        let position = screen_to_world(&self.view, nearest);
+        if !finite(position) {
+            return Ok(false);
+        }
+        submit_edit(GraphEdit::InsertReroute { edge, position }, sink)?;
+        Ok(true)
+    }
+
+    fn splice_candidate(
+        &self,
+        baseline: &MoveBaseline,
+        delta: GraphPoint,
+        validator: &dyn GraphValidator,
+    ) -> Option<GraphEdit> {
+        let [moved] = baseline.nodes.as_ref() else {
+            return None;
+        };
+        if baseline.group.is_some() || !baseline.changed(delta) {
+            return None;
+        }
+        let node = self.snapshot.node(moved.node)?;
+        if node.collapsed || node.ports.len() < 2 {
+            return None;
+        }
+        let pane = self.pane_geometry();
+        let bounds = pane.node(&self.snapshot, node)?.clipped;
+        let region = SelectionRect::new(bounds, SelectionMatch::Intersects)?;
+        let center = [
+            bounds.x + bounds.width * 0.5,
+            bounds.y + bounds.height * 0.5,
+        ];
+        self.geometry
+            .wires()
+            .filter_map(|(id, wire)| {
+                let edge = self.snapshot.edge(id)?;
+                if edge.from_node == node.id || edge.to_node == node.id {
+                    return None;
+                }
+                let wire = pane.wire(wire.cubic);
+                if !wire.intersects(|segment| region.intersects_polyline(&segment, false)) {
+                    return None;
+                }
+                let (_, distance) = wire.nearest(center, bounds.width.hypot(bounds.height))?;
+                for input in node
+                    .ports
+                    .iter()
+                    .filter(|port| port.direction != PortDirection::Output)
+                {
+                    let incoming = EdgeDraft {
+                        from: edge.from(),
+                        to: PortRef::new(node.id, input.key),
+                        replacing: Some(id),
+                    };
+                    if validator.can_connect(&self.snapshot, incoming).is_err() {
+                        continue;
+                    }
+                    if let Some(output) = node
+                        .ports
+                        .iter()
+                        .filter(|port| {
+                            port.key != input.key && port.direction != PortDirection::Input
+                        })
+                        .find(|port| {
+                            validator
+                                .can_connect(
+                                    &self.snapshot,
+                                    EdgeDraft {
+                                        from: PortRef::new(node.id, port.key),
+                                        to: edge.to(),
+                                        replacing: Some(id),
+                                    },
+                                )
+                                .is_ok()
+                        })
+                    {
+                        return Some((
+                            distance,
+                            GraphEdit::SpliceNodeOnEdge {
+                                node: node.id,
+                                edge: id,
+                                in_port: input.key,
+                                out_port: output.key,
+                            },
+                        ));
+                    }
+                }
+                None
+            })
+            .min_by(|left, right| left.0.total_cmp(&right.0))
+            .map(|(_, edit)| edit)
+    }
+}
+
+fn submit_edit<S: TransactionSink<GraphTransaction> + ?Sized>(
+    edit: GraphEdit,
+    sink: &mut S,
+) -> Result<(), S::Rejection> {
+    let id = TransactionId::allocate();
+    sink.apply(GraphTransaction {
+        id,
+        phase: EditPhase::Begin,
+        edit: edit.clone(),
+    })?;
+    sink.apply(GraphTransaction {
+        id,
+        phase: EditPhase::Commit,
+        edit,
+    })
+    .map(|_| ())
 }
 
 fn exceeds_slop(start: GraphPoint, end: GraphPoint) -> bool {

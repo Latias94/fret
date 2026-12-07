@@ -3,15 +3,33 @@ use std::{collections::HashMap, ops::Range};
 use fret_base::{ScrollAlign, ScrollAnchor, SegmentTree, SizeModel, VirtualAxis};
 use serde::{Deserialize, Serialize};
 
-use crate::{ColumnKey, TableError, finite};
+use crate::headers::{HeaderSpan, group_paths, header_spans, retain_leaves};
+use crate::{ColumnGroup, ColumnKey, HeaderCell, HeaderRow, TableError, finite};
+use fret_core::input::DropZone;
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ColumnPin {
     Left,
     #[default]
     None,
     Right,
+}
+
+/// A single keyed column drop, committed within the source pin region.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableColumnMove {
+    pub source: ColumnKey,
+    pub target: ColumnKey,
+    pub zone: DropZone,
+}
+
+/// Author-order indices before and after one committed column drag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnOrderChange {
+    pub column: ColumnKey,
+    pub from: usize,
+    pub to: usize,
 }
 
 /// Persisted presentation state; application definitions still own resize bounds.
@@ -74,8 +92,10 @@ pub(crate) struct Columns {
     ranks: Vec<Option<usize>>,
     left_count: usize,
     center_end: usize,
-    left_width: f64,
-    right_width: f64,
+    left: VirtualAxis,
+    right: VirtualAxis,
+    groups: Vec<ColumnGroup>,
+    headers: Vec<Vec<HeaderSpan>>,
     center: VirtualAxis,
     pending_sizes: HashMap<usize, f64>,
     scroll: Option<f64>,
@@ -90,8 +110,10 @@ impl Default for Columns {
             ranks: Vec::new(),
             left_count: 0,
             center_end: 0,
-            left_width: 0.0,
-            right_width: 0.0,
+            left: variable_axis(Vec::new()),
+            right: variable_axis(Vec::new()),
+            groups: Vec::new(),
+            headers: Vec::new(),
             center: variable_axis(Vec::new()),
             pending_sizes: HashMap::new(),
             scroll: None,
@@ -131,6 +153,26 @@ impl Columns {
 
     pub fn get(&self, key: &str) -> Option<&ColumnDef> {
         self.indices.get(key).map(|&i| &self.defs[i])
+    }
+
+    pub fn set_groups(&mut self, groups: Vec<ColumnGroup>) -> Result<(), TableError> {
+        let paths = group_paths(&groups, |key| self.indices.contains_key(key))?;
+        self.headers = header_spans(
+            self.order.iter().map(|&index| {
+                let column = &self.defs[index];
+                (&column.key, column.pin)
+            }),
+            &paths,
+        );
+        self.groups = groups;
+        Ok(())
+    }
+
+    pub fn retain_groups_from(&mut self, previous: &Self) {
+        let mut groups = previous.groups.clone();
+        retain_leaves(&mut groups, &|key| self.indices.contains_key(key));
+        self.set_groups(groups)
+            .expect("pruning preserves valid group paths");
     }
 
     pub fn rank(&self, key: &str) -> Option<usize> {
@@ -244,12 +286,28 @@ impl Columns {
         }
         self.update_pin_sizes();
         self.rebuild_center();
+        let paths = group_paths(&self.groups, |key| self.indices.contains_key(key))
+            .expect("validated group tree");
+        self.headers = header_spans(
+            self.order.iter().map(|&index| {
+                let column = &self.defs[index];
+                (&column.key, column.pin)
+            }),
+            &paths,
+        );
     }
 
     fn update_pin_sizes(&mut self) {
-        let width = |indices: &[usize]| indices.iter().map(|&i| f64::from(self.defs[i].size)).sum();
-        self.left_width = width(&self.order[..self.left_count]);
-        self.right_width = width(&self.order[self.center_end..]);
+        let axis = |indices: &[usize]| {
+            variable_axis(
+                indices
+                    .iter()
+                    .map(|&i| f64::from(self.defs[i].size))
+                    .collect(),
+            )
+        };
+        self.left = axis(&self.order[..self.left_count]);
+        self.right = axis(&self.order[self.center_end..]);
     }
 
     fn rebuild_center(&mut self) {
@@ -279,10 +337,26 @@ impl Columns {
         true
     }
 
+    pub fn relative_move_indices(&self, movement: &TableColumnMove) -> Option<(usize, usize)> {
+        let &source = self.indices.get(&movement.source)?;
+        let &target = self.indices.get(&movement.target)?;
+        if source == target
+            || !self.defs[source].visible
+            || !self.defs[target].visible
+            || self.defs[source].pin != self.defs[target].pin
+            || !matches!(movement.zone, DropZone::Before | DropZone::After)
+        {
+            return None;
+        }
+        let to =
+            target + usize::from(movement.zone == DropZone::After) - usize::from(source < target);
+        (source != to).then_some((source, to))
+    }
+
     fn center_clip(&self, width: f64) -> Range<f64> {
-        let left_end = self.left_width.min(width);
+        let left_end = self.left.total_size().min(width);
         // Left columns take precedence if the pinned regions fill the viewport.
-        left_end..(width - self.right_width).max(left_end)
+        left_end..(width - self.right.total_size()).max(left_end)
     }
 
     fn apply_pending_sizes(&mut self) {
@@ -327,16 +401,120 @@ impl Columns {
         self.pinned(
             &mut columns,
             self.center_end..self.order.len(),
-            width - self.right_width,
+            width - self.right.total_size(),
             clip.end..width,
         );
+        let header_groups = self.build_header_groups(&columns, width, scroll, &clip);
         ColumnWindow {
             columns,
+            header_groups,
+            center_content: self.left.total_size()
+                ..self.left.total_size() + self.center.total_size(),
             clip,
             scroll,
-            total: self.left_width + self.center.total_size() + self.right_width,
+            total: self.left.total_size() + self.center.total_size() + self.right.total_size(),
             count: self.order.len(),
         }
+    }
+
+    fn build_header_groups(
+        &self,
+        columns: &[VisibleColumn],
+        width: f64,
+        scroll: f64,
+        clip: &Range<f64>,
+    ) -> Vec<HeaderRow> {
+        let center_columns =
+            &columns[self.left_count..columns.len() - (self.order.len() - self.center_end)];
+        let center = center_columns
+            .first()
+            .zip(center_columns.last())
+            .map_or(self.left_count..self.left_count, |(first, last)| {
+                first.index..last.index + 1
+            });
+        let regions = [
+            (0..self.left_count, 0.0, 0.0..clip.start, &self.left, 0),
+            (
+                center,
+                clip.start - scroll,
+                clip.clone(),
+                &self.center,
+                self.left_count,
+            ),
+            (
+                self.center_end..self.order.len(),
+                width - self.right.total_size(),
+                clip.end..width,
+                &self.right,
+                self.center_end,
+            ),
+        ];
+        self.headers
+            .iter()
+            .enumerate()
+            .map(|(depth, spans)| {
+                let mut cells = Vec::new();
+                for (range, origin, region, axis, first) in &regions {
+                    if range.is_empty() {
+                        continue;
+                    }
+                    let start = spans.partition_point(|span| span.columns.end <= range.start);
+                    for span in spans[start..]
+                        .iter()
+                        .take_while(|span| span.columns.start < range.end)
+                    {
+                        let left = axis.prefix(span.columns.start - first);
+                        let right = axis.prefix(span.columns.end - first);
+                        let x = origin + left;
+                        let width = right - left;
+                        cells.push(HeaderCell {
+                            kind: span.kind.clone(),
+                            pin: span.pin,
+                            first_column: span.columns.start,
+                            col_span: span.columns.len(),
+                            row_span: span.row_span,
+                            x,
+                            width,
+                            visible: region.start < region.end
+                                && x < region.end
+                                && x + width > region.start,
+                        });
+                    }
+                }
+                HeaderRow { depth, cells }
+            })
+            .collect()
+    }
+
+    /// Converts a content-space interval to all intersecting logical column ranks.
+    pub fn overlapping(&mut self, range: Range<f64>) -> Range<usize> {
+        self.apply_pending_sizes();
+        let left = self.left.total_size();
+        let center = self.center.total_size();
+        let total = left + center + self.right.total_size();
+        let locate = |offset: f64| {
+            if offset < left {
+                let index = self.left.lookup(offset);
+                (index, self.left.prefix(index))
+            } else if offset < left + center {
+                let index = self.center.lookup(offset - left);
+                (index + self.left_count, left + self.center.prefix(index))
+            } else {
+                let index = self.right.lookup(offset - left - center);
+                (
+                    index + self.center_end,
+                    left + center + self.right.prefix(index),
+                )
+            }
+        };
+        let start = range.start.clamp(0.0, total);
+        let end = range.end.clamp(0.0, total);
+        if end <= start {
+            return 0..0;
+        }
+        let (first, _) = locate(start);
+        let (last, prefix) = locate(end);
+        first..(last + usize::from(prefix < end)).min(self.order.len())
     }
 
     pub fn offscreen_column(&self, key: &str, left: f64, scroll: f64) -> Option<VisibleColumn> {
@@ -381,6 +559,8 @@ impl Columns {
 #[derive(Debug)]
 pub(crate) struct ColumnWindow {
     pub columns: Vec<VisibleColumn>,
+    pub header_groups: Vec<HeaderRow>,
+    pub center_content: Range<f64>,
     pub clip: Range<f64>,
     pub scroll: f64,
     pub total: f64,
