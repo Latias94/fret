@@ -1,4 +1,4 @@
-# Fret
+# <img src="assets/fret-icon.svg" width="36" align="absmiddle" alt="Fret logo"> Fret
 
 **Pure-Rust, hostless, data-driven retained UI engine for desktop apps, 3D studio workbenches, and in-game HUDs.**
 

@@ -27,7 +27,11 @@
         "id": "fret",
         "aliases": ["Fret", "fret"],
         "extensions": [".fret"],
-        "configuration": "./language-configuration.json"
+        "configuration": "./language-configuration.json",
+        "icon": {
+          "light": "./icons/fret-lang.svg",
+          "dark": "./icons/fret-lang.svg"
+        }
       }
     ],
     "grammars": [
