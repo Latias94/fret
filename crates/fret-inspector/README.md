@@ -6,7 +6,8 @@ an `InspectorModel` encoded with `to_value`. Call `publish` after the mounted in
 document closes, or the host accepts a write. The `rows` output exposes `List<InspectorRow>`. Use
 `&inspector.rows` in a keyed loop and iterate `row.channels` by `channel.id` inside it. Vector and
 color components appear in schema order. Each channel has `label`, `value: Consensus<Number>`,
-`driven`, `editable`, and `read_only_reason`.
+`driven`, `editable`, and `read_only_reason`. Scalar and channel records expose a nullable
+`draft` with `mode`, `value`, and an optional validation `issue`.
 
 Bind `edit-request` to a declared `Action<InspectorEditRequest>` to enable edits. A skin can emit
 that action with `{ channel: channel.id, value: number }` from a descendant of `sections`. Forward
@@ -15,6 +16,12 @@ For Base edits, `BaseRuntime::proposal_for_action` supplies the `EditProposal` m
 travels with the authored payload through publication. Numeric scrubs apply their delta to every
 selected target, and typed input sets the same value on each target. A read-only skin can omit
 `edit-request`.
+
+Restore a host's ordered field paths for each `SchemaId` with `InspectorController::set_favorites`
+and save them with `favorites`. `InspectorView::favorites` follows the current selection and filter.
+Both row models place favorites before the regular fields. `favorite` marks a saved path and
+`in_favorites` identifies its pinned occurrence. Each occurrence has its own row ID and shares
+the reflected field, draft, and transaction with the canonical row.
 
 ## Inspector skins with local row state
 

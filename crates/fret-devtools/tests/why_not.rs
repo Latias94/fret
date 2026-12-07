@@ -1,16 +1,24 @@
 use fret_core::{
-    ClipPath, DispatchOptions, FocusMode, InputEvent, KeyCode, KeyStroke, Modifiers, NodeId,
-    NodeKind, NodeStyle, PointerFilter, PointerId, RoutingEvent, RoutingOutcome, RoutingReason,
-    ScrollCandidate, ScrollDecision, ScrollPhase, SkippedHit, UiTree,
+    ChangeSource, ClipPath, DispatchOptions, FocusMode, InputEvent, KeyCode, KeyStroke, Modifiers,
+    NodeId, NodeKind, NodeStyle, PathId, PointerFilter, PointerId, PseudoState, RoutingEvent,
+    RoutingOutcome, RoutingReason, ScrollCandidate, ScrollDecision, ScrollPhase, SeatId,
+    SkippedHit, TransactionId, UiAction, UiTree,
     behaviors::{Layer, LayerKind},
     input::PointerPhase,
     layout::{
         Display, FlexDirection, LayoutPass, Length, Overflow, OverscrollBehavior, ViewportMetrics,
     },
 };
-use fret_data::{DataStore, UiValue, parse_blueprint};
+use fret_data::{
+    DataStore, PathPrivacy, UiValue,
+    expr::CompiledExpr,
+    parse_blueprint,
+    patch::{MountOptions, MountedBlueprint},
+    store::InspectedValue,
+};
 use fret_devtools::{
-    DevTools, DevToolsParts, DevToolsSkin, DevToolsView, InputDiagnostic, LayoutBlame, LayoutIssue,
+    DevTools, DevToolsAction, DevToolsParts, DevToolsSkin, DevToolsView, InputDiagnostic,
+    LayoutBlame, LayoutIssue, ReactiveEdge, ReactiveEdgeDiagnostic, actions,
 };
 use fret_render::Rect;
 
@@ -75,6 +83,31 @@ impl Scene {
         self.tools
             .sync(&mut self.tree, &mut self.store, &mut [])
             .unwrap();
+    }
+
+    fn mount(&mut self, source: &str) -> MountedBlueprint {
+        let mount = parse_blueprint(source)
+            .unwrap()
+            .compile(&[])
+            .unwrap()
+            .mount(
+                &mut self.tree,
+                &mut self.store,
+                "Main",
+                MountOptions::default(),
+            )
+            .unwrap();
+        self.tree.append_child(self.root, mount.root()).unwrap();
+        mount
+    }
+
+    fn model(&self, name: &str) -> &UiValue {
+        let suffix = format!(".{name}");
+        self.store
+            .inspect_paths(usize::MAX)
+            .find_map(|(path, name, _)| name.ends_with(&suffix).then_some(path))
+            .and_then(|path| self.store.public_value(path))
+            .unwrap()
     }
 
     fn latest(&mut self) -> InputDiagnostic<'_> {
@@ -250,6 +283,102 @@ fn retired_gesture_owner_remains_the_blocker_through_the_terminal_phase() {
         scene.latest().route.reason,
         RoutingReason::SwallowingUntilEnded
     );
+}
+
+#[test]
+fn exiting_layer_is_attributed_when_its_latched_gesture_is_blocked() {
+    let mut scene = Scene::new();
+    let root = scene.root;
+    let layer = scene.child(root, size(60.0, 60.0));
+    scene
+        .tree
+        .open_layer(root, Layer::new(layer, LayerKind::Popover))
+        .unwrap();
+    scene.layout();
+    let event = |phase| {
+        PointerPhase::TrackpadScroll([0.0, 8.0], Modifiers::default(), phase)
+            .at(PointerId::Mouse, [20.0; 2])
+    };
+    assert!(
+        scene
+            .tree
+            .dispatch(root, event(ScrollPhase::Started), Default::default())
+            .consumed
+    );
+    assert!(!scene.latest().blocker_exiting);
+    scene.tree.set_exit_transition(layer, true);
+    assert!(scene.tree.retire_layer(layer));
+    assert!(
+        scene
+            .tree
+            .pseudo_state(layer)
+            .contains(PseudoState::EXITING)
+    );
+    assert!(
+        scene
+            .tree
+            .dispatch(root, event(ScrollPhase::Moved), Default::default())
+            .consumed
+    );
+    let input = scene.latest();
+    assert_eq!(input.route.blocked_by, Some(layer));
+    assert!(input.blocker_exiting);
+    assert!(input.explanation.contains("exiting"));
+    let trace = scene.model("events").as_object().unwrap()["input_trace"]
+        .as_list()
+        .unwrap();
+    assert_eq!(
+        trace.last().unwrap().as_object().unwrap()["blocker_exiting"],
+        true.into()
+    );
+}
+
+#[test]
+fn exiting_branch_is_reported_for_skipped_hits_and_descendant_blockers() {
+    let mut scene = Scene::new();
+    let root = scene.root;
+    let underlay = scene.child(root, size(80.0, 40.0));
+    let front = scene.child(
+        root,
+        size(80.0, 40.0).with(|style| style.pointer_filter = PointerFilter::IgnoreTree),
+    );
+    let nested = scene.child(
+        front,
+        size(40.0, 30.0).with(|style| style.focus_mode = FocusMode::All),
+    );
+    for node in [root, underlay, front, nested] {
+        scene
+            .tree
+            .node_mut(node)
+            .unwrap()
+            .set_bounds(Rect::new(0.0, 0.0, 80.0, 40.0))
+            .unwrap();
+    }
+    let probe = PointerPhase::Move([0.0; 2]).at(PointerId::Mouse, [20.0; 2]);
+    let _ = scene.tree.dispatch(root, probe.clone(), Default::default());
+    assert!(!scene.latest().blocker_exiting);
+    scene.tree.set_exit_transition(front, true);
+    assert!(scene.tree.start_branch_exit(front));
+    let _ = scene.tree.dispatch(root, probe, Default::default());
+    let input = scene.latest();
+    assert_eq!(input.route.hit_target, Some(underlay));
+    assert_eq!(input.route.blocked_by, None);
+    assert_eq!(
+        input.route.skipped_hits,
+        [SkippedHit {
+            node: front,
+            reason: RoutingReason::PointerFilter
+        }]
+    );
+    assert!(input.blocker_exiting);
+    assert!(input.explanation.contains("skipped"));
+    assert!(input.explanation.contains("exiting"));
+
+    assert!(!scene.tree.set_focus_in(root, nested));
+    let input = scene.latest();
+    assert_eq!(input.route.blocked_by, Some(nested));
+    assert!(input.blocker_exiting);
+    assert!(input.explanation.contains("exiting"));
 }
 
 #[test]
@@ -470,13 +599,7 @@ fn layout_blame_reports_contents_wrappers_overflow_clipping_and_flex_shrink() {
         ]
     );
     scene.sync();
-    let model = scene
-        .store
-        .inspect_paths(usize::MAX)
-        .find_map(|(path, name, _)| name.ends_with(".events").then_some(path))
-        .and_then(|path| scene.store.public_value(path))
-        .and_then(UiValue::as_object)
-        .unwrap();
+    let model = scene.model("events").as_object().unwrap();
     let layout = model["layout_blame"].as_object().unwrap();
     assert_eq!(layout["bounds"].as_list().unwrap()[2].as_f64(), Some(0.0));
     let issues = layout["issues"].as_list().unwrap();
@@ -486,4 +609,403 @@ fn layout_blame_reports_contents_wrappers_overflow_clipping_and_flex_shrink() {
     );
     assert!(scene.tree.remove_subtree(shrunk));
     assert!(scene.tools.layout_blame(&scene.tree).is_none());
+}
+
+#[test]
+fn reactive_edges_follow_computed_chains_and_redact_private_paths_in_both_views() {
+    let mut scene = Scene::new();
+    let source = scene.store.path("host.reactive_count");
+    let secret = scene.store.path("host.private_credential_path");
+    assert!(scene.store.set(source, 7.into()));
+    assert!(scene.store.set(secret, "classified-value".into()));
+    let mut mount = scene.mount(
+        r#"@fret(1)
+        extern input: Int = "host.reactive_count"
+        extern credential: String = "host.private_credential_path"
+        computed doubled: Value = input * 2
+        computed result: Value = doubled
+        computed private_mirror: Value = credential
+        computed private_result: Value = private_mirror
+        template Main {
+            text &readout { key: "readout"; value: result }
+            text &private_readout { key: "private_readout"; value: private_result }
+        }"#,
+    );
+    let readout = scene.tree.find_by_key(mount.root(), "readout").unwrap();
+    let private_readout = scene
+        .tree
+        .find_by_key(mount.root(), "private_readout")
+        .unwrap();
+    let [doubled, result, private_mirror, private_result] =
+        ["doubled", "result", "private_mirror", "private_result"].map(|name| {
+            scene
+                .store
+                .find_path(&mount.namespace().qualify(name))
+                .unwrap()
+        });
+    let edges = [
+        ReactiveEdge {
+            source,
+            dependent: doubled,
+        },
+        ReactiveEdge {
+            source: doubled,
+            dependent: result,
+        },
+    ];
+    let forward = scene.tools.reactive_edges(&scene.store, source).unwrap();
+    assert_eq!(forward.roots, [source]);
+    assert!(forward.upstream.is_empty());
+    assert_eq!(forward.downstream, edges);
+    assert!(!forward.truncated);
+    assert!(
+        forward
+            .subscribers
+            .iter()
+            .any(|binding| binding.path == result
+                && binding.tree == scene.tree.id()
+                && binding.node == readout
+                && binding.property == "value")
+    );
+    scene
+        .tools
+        .select(
+            &mut scene.tree,
+            &mut scene.store,
+            &mut [&mut mount],
+            Some(readout),
+        )
+        .unwrap();
+    let backward = scene
+        .tools
+        .node_dependencies(&scene.tree, &scene.store, &[&mount])
+        .unwrap();
+    assert_eq!(backward.node, readout);
+    assert_eq!(backward.graph.roots, [result]);
+    assert_eq!(backward.graph.upstream, edges);
+    assert!(
+        backward
+            .bindings
+            .iter()
+            .any(|binding| binding.path == result && binding.property == "value")
+    );
+    assert!(!backward.graph.truncated);
+    assert!(scene.store.set(source, 11.into()));
+    mount.flush(&mut scene.tree, &mut scene.store).unwrap();
+    assert_eq!(scene.tree.kind(readout), Some(&NodeKind::Text("22".into())));
+    scene
+        .tools
+        .sync(&mut scene.tree, &mut scene.store, &mut [&mut mount])
+        .unwrap();
+    let events = scene.model("events").as_object().unwrap();
+    let graph = events["node_dependencies"].as_object().unwrap()["graph"]
+        .as_object()
+        .unwrap();
+    assert_eq!(graph["upstream"].as_list().unwrap().len(), 2);
+
+    // Changing privacy invalidates every transitive diagnostic name and value.
+    assert!(scene.store.set_privacy(secret, PathPrivacy::Secret));
+    mount.flush(&mut scene.tree, &mut scene.store).unwrap();
+    let assert_redacted = |graph: &ReactiveEdgeDiagnostic| {
+        for path in [secret, private_mirror, private_result] {
+            let info = graph.paths.iter().find(|info| info.id == path).unwrap();
+            assert!(info.redacted);
+            assert!(info.name.is_none());
+        }
+        assert!(!graph.truncated);
+        for private in [
+            "private_credential_path",
+            "private_mirror",
+            "private_result",
+            "classified-value",
+        ] {
+            assert!(!format!("{graph:?}").contains(private));
+        }
+    };
+    for path in [secret, private_mirror, private_result] {
+        assert_eq!(
+            scene.store.inspect_path(path).unwrap().value,
+            InspectedValue::Redacted
+        );
+        assert_redacted(&scene.tools.reactive_edges(&scene.store, path).unwrap());
+    }
+    let forward = scene.tools.reactive_edges(&scene.store, secret).unwrap();
+    assert!(
+        forward
+            .subscribers
+            .iter()
+            .any(|binding| binding.path == private_result
+                && binding.node == private_readout
+                && binding.property == "value")
+    );
+    scene
+        .tools
+        .select(
+            &mut scene.tree,
+            &mut scene.store,
+            &mut [&mut mount],
+            Some(private_readout),
+        )
+        .unwrap();
+    let backward = scene
+        .tools
+        .node_dependencies(&scene.tree, &scene.store, &[&mount])
+        .unwrap();
+    assert_redacted(&backward.graph);
+    assert!(scene.store.set(secret, "x".into()));
+    mount.flush(&mut scene.tree, &mut scene.store).unwrap();
+    assert_eq!(
+        scene.tools.reactive_edges(&scene.store, secret).unwrap(),
+        forward
+    );
+    assert_eq!(
+        scene
+            .tools
+            .node_dependencies(&scene.tree, &scene.store, &[&mount])
+            .unwrap(),
+        backward
+    );
+    scene
+        .tools
+        .sync(&mut scene.tree, &mut scene.store, &mut [&mut mount])
+        .unwrap();
+    let assert_private_model = |model: &UiValue| {
+        let text = format!("{model:?}");
+        for private in [
+            "private_credential_path",
+            "private_mirror",
+            "private_result",
+            "classified-value",
+        ] {
+            assert!(
+                !text.contains(private),
+                "private diagnostic metadata leaked: {private}"
+            );
+        }
+    };
+    assert_private_model(scene.model("events"));
+    let events_graph = scene.model("events").as_object().unwrap()["node_dependencies"]
+        .as_object()
+        .unwrap()["graph"]
+        .as_object()
+        .unwrap();
+    assert_eq!(events_graph["upstream"].as_list().unwrap().len(), 2);
+    for path in events_graph["paths"].as_list().unwrap() {
+        let path = path.as_object().unwrap();
+        assert_eq!(path["name"], UiValue::Null);
+        assert_eq!(path["redacted"], true.into());
+    }
+    scene
+        .tools
+        .set_view(&mut scene.tree, &mut scene.store, DevToolsView::Store)
+        .unwrap();
+    for path in [secret, private_mirror, private_result] {
+        let action = UiAction::Trigger {
+            source: scene.tools.parts().unwrap().panel,
+            action: scene
+                .store
+                .action_interner_mut()
+                .intern(actions::SELECT_PATH),
+            payload: Some(path.0.into()),
+            surface: scene.tree.surface_origin(scene.root),
+            source_kind: ChangeSource::Programmatic,
+            seat: SeatId::PRIMARY,
+            tx: TransactionId::allocate(),
+            point: None,
+            command_context: None,
+        };
+        assert_eq!(
+            scene
+                .tools
+                .handle_action(
+                    &mut scene.tree,
+                    &mut scene.store,
+                    &mut [&mut mount],
+                    &action
+                )
+                .unwrap(),
+            DevToolsAction::Handled
+        );
+        scene
+            .tools
+            .sync(&mut scene.tree, &mut scene.store, &mut [&mut mount])
+            .unwrap();
+        let model = scene.model("store_model");
+        assert_private_model(model);
+        let selected = model.as_object().unwrap()["selected"].as_object().unwrap();
+        assert_eq!(selected["id"], path.0.into());
+        assert_eq!(selected["name"], UiValue::Null);
+        assert_eq!(selected["value"], UiValue::Null);
+        assert_eq!(selected["revision"], UiValue::Null);
+        let graph = model.as_object().unwrap()["reactive_edges"]
+            .as_object()
+            .unwrap();
+        assert_eq!(graph["roots"].as_list().unwrap(), [UiValue::from(path.0)]);
+    }
+}
+
+#[test]
+fn reactive_graph_traversal_is_bounded_and_deduplicates_shared_paths() {
+    let mut store = DataStore::new();
+    let source = store.path("input");
+    let [left, right, merged] = ["left", "right", "merged"].map(|name| store.path(name));
+    assert!(store.set(source, 1.into()));
+    store
+        .replace_computed([
+            (left, Some(CompiledExpr::Direct(source))),
+            (right, Some(CompiledExpr::Direct(source))),
+        ])
+        .unwrap();
+    // A real expression with two dependencies gives a converging graph.
+    let expr = CompiledExpr::compile_expr("left + right", |path| store.path(path)).unwrap();
+    store.replace_computed([(merged, Some(expr))]).unwrap();
+    let graph = ReactiveEdgeDiagnostic::inspect(&store, source).unwrap();
+    assert_eq!(graph.paths.len(), 4);
+    assert_eq!(graph.downstream.len(), 4);
+    assert!(!graph.truncated);
+    let aliases: Vec<_> = (0..512)
+        .map(|i| store.path(&format!("alias_{i}")))
+        .collect();
+    store
+        .replace_computed(
+            aliases
+                .iter()
+                .map(|&alias| (alias, Some(CompiledExpr::Direct(merged)))),
+        )
+        .unwrap();
+    let graph = ReactiveEdgeDiagnostic::inspect(&store, source).unwrap();
+    assert!(graph.truncated);
+    assert!(graph.paths.len() < aliases.len());
+    for edge in &graph.downstream {
+        assert!(graph.paths.iter().any(|path| path.id == edge.source));
+        assert!(graph.paths.iter().any(|path| path.id == edge.dependent));
+    }
+    assert!(ReactiveEdgeDiagnostic::inspect(&store, PathId(u32::MAX)).is_none());
+}
+
+#[test]
+fn split_pane_container_diagnostics_track_settled_metrics_collapse_and_clip() {
+    let mut scene = Scene::new();
+    let mut mount = scene.mount(
+        r#"@fret(1)
+        template Main {
+            row &split {
+                key: "split"; width: 240px; height: 80px; flex-shrink: 0;
+                box { width: 100px; height: 80px; flex-shrink: 0 }
+                box &pane @container(axis: inline) {
+                    key: "pane"; width: 140px; min-width: 0px; flex-shrink: 1;
+                    height: $(self.width) >= 100px ? 60px : 40px;
+                    flex-direction: "column"; clip-children: true;
+                    box &content { key: "content"; width: 80px; height: 20px; flex-shrink: 0 }
+                }
+            }
+        }"#,
+    );
+    let [split, pane, content] =
+        ["split", "pane", "content"].map(|key| scene.tree.find_by_key(mount.root(), key).unwrap());
+    scene
+        .tools
+        .select(
+            &mut scene.tree,
+            &mut scene.store,
+            &mut [&mut mount],
+            Some(content),
+        )
+        .unwrap();
+    let settle = |scene: &mut Scene, mount: &mut MountedBlueprint| {
+        for _ in 0..3 {
+            scene.layout();
+            mount.flush(&mut scene.tree, &mut scene.store).unwrap();
+        }
+        scene
+            .tools
+            .sync(&mut scene.tree, &mut scene.store, &mut [mount])
+            .unwrap();
+    };
+    settle(&mut scene, &mut mount);
+    let wide: Vec<_> = scene.tools.container_diagnostics(&scene.tree).collect();
+    assert_eq!(wide[0].node, content);
+    assert_eq!(wide[1].node, pane);
+    assert_eq!(wide[2].node, split);
+    assert_eq!(wide[1].layout_metrics[..2], [140.0, 60.0]);
+    assert_eq!(wide[0].parent_content_bounds.unwrap().width, 140.0);
+    assert!(wide[0].issues.is_empty());
+    assert!(wide[1].issues.is_empty());
+
+    scene
+        .tree
+        .node_mut(split)
+        .unwrap()
+        .edit_style(|style| style.width = Length::Px(100.0))
+        .unwrap();
+    settle(&mut scene, &mut mount);
+    let narrow: Vec<_> = scene.tools.container_diagnostics(&scene.tree).collect();
+    assert_eq!(narrow[1].layout_metrics[..2], [0.0, 40.0]);
+    assert_eq!(narrow[1].clip_axes, [true, true]);
+    assert_eq!(narrow[0].parent_content_bounds.unwrap().width, 0.0);
+    assert!(narrow[1].issues.contains(&LayoutIssue::ZeroSize {
+        axes: [true, false]
+    }));
+    assert!(narrow[1].issues.contains(&LayoutIssue::FlexShrink {
+        parent: split,
+        axis: 0
+    }));
+    assert!(narrow[1].issues.contains(&LayoutIssue::ContentOverflow {
+        axes: [true, false]
+    }));
+    assert!(narrow[0].issues.contains(&LayoutIssue::ParentOverflow {
+        parent: pane,
+        axes: [true, false]
+    }));
+    assert!(narrow[0].issues.contains(&LayoutIssue::Clipped {
+        by: pane,
+        axes: [true, false]
+    }));
+    let model = scene.model("events").as_object().unwrap();
+    let containers = model["container_diagnostics"].as_list().unwrap();
+    let pane_model = containers[1].as_object().unwrap();
+    assert_eq!(
+        pane_model["layout_metrics"].as_list().unwrap()[0].as_f64(),
+        Some(0.0)
+    );
+    assert!(
+        pane_model["issues"]
+            .as_list()
+            .unwrap()
+            .iter()
+            .any(|issue| issue.as_object().unwrap()["kind"].as_str() == Some("FlexShrink"))
+    );
+}
+
+#[test]
+fn unplaced_layer_keeps_its_containing_box_in_layout_diagnostics() {
+    let mut scene = Scene::new();
+    let pane = scene.child(
+        scene.root,
+        size(60.0, 60.0).with(|style| style.overflow_x = Overflow::Clip),
+    );
+    let layer = scene.child(pane, size(80.0, 40.0));
+    scene
+        .tree
+        .open_layer(scene.root, Layer::new(layer, LayerKind::Popover))
+        .unwrap();
+    scene.layout();
+    assert_eq!(scene.tree.layout_parent(layer), Some(pane));
+
+    let trace: Vec<_> = LayoutBlame::inspect_containers(&scene.tree, layer).collect();
+    assert_eq!(
+        trace.iter().map(|entry| entry.node).collect::<Vec<_>>(),
+        [layer, pane, scene.root]
+    );
+    assert_eq!(trace[0].parent_content_bounds.unwrap().width, 60.0);
+    assert!(trace[0].issues.contains(&LayoutIssue::ParentOverflow {
+        parent: pane,
+        axes: [true, false]
+    }));
+    assert!(
+        trace[0]
+            .issues
+            .iter()
+            .all(|issue| !matches!(issue, LayoutIssue::Clipped { by, .. } if *by == pane))
+    );
 }

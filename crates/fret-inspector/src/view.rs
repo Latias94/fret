@@ -118,6 +118,7 @@ pub struct FieldView {
     pub read_only: bool,
     pub read_only_reason: Option<SmolStr>,
     pub driven: bool,
+    pub favorite: bool,
     pub draft: Option<FieldDraft>,
     pub widget: Option<FieldWidget>,
     pub children: Vec<FieldView>,
@@ -136,7 +137,15 @@ pub struct SectionView {
 pub struct InspectorView {
     pub schema: Option<SchemaId>,
     pub filter: SmolStr,
+    /// Matching fields in host preference order, independent of section folds.
+    pub favorites: Vec<FieldView>,
     pub sections: Vec<SectionView>,
+}
+
+impl InspectorView {
+    pub fn favorites(&self) -> &[FieldView] {
+        &self.favorites
+    }
 }
 
 pub(crate) struct ReadTarget<'a> {
@@ -218,6 +227,7 @@ impl FieldSnapshot {
         &self,
         widget: Option<&FieldWidget>,
         driven: bool,
+        favorite: bool,
         draft: impl Fn(Option<VectorChannel>) -> Option<FieldDraft>,
         children: Vec<FieldView>,
     ) -> FieldView {
@@ -225,6 +235,7 @@ impl FieldSnapshot {
             meta: self.meta.clone(),
             read_only: driven || self.read_only(),
             driven,
+            favorite,
             read_only_reason: self
                 .samples
                 .iter()
