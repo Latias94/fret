@@ -31,12 +31,16 @@ fret-bindgen = { path = "../fret-bindgen" }
 fret-core = { path = "../../crates/fret-core" }
 fret-datetime = { path = "../fret-datetime" }
 fret-devtools.workspace = true
+fret-game = { path = "../fret-game" }
+fret-graph = { path = "../fret-graph" }
 fret-grid = { path = "../fret-grid" }
 fret-inspector.workspace = true
 fret-render = { path = "../../crates/fret-render" }
 fret-syntax.workspace = true
 fret-table = { path = "../fret-table" }
 fret-test = { workspace = true }
+fret-timeline = { path = "../fret-timeline" }
+fret-tooling.workspace = true
 swash = "0.2"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]

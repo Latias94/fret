@@ -34,6 +34,7 @@ export template TreeOutliner {
     param view_height: Number = 120
     param fill: Bool = false
     param drag_kind: Int? = null
+    param swipe_toggle: Bool = false
     event select(Value)
     event expand(Object)
     event activate(RowKey)
@@ -68,6 +69,7 @@ export template TreeOutliner {
             indentation: $(space.xl) + $(space.sm)
             drag-kind: drag_kind
             selection-mode: selection_mode
+            swipe-toggle: swipe_toggle
             value <=>? selection
             row-template: row_template
             key-context: key_context

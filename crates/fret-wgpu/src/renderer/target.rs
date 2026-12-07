@@ -1,10 +1,13 @@
 //! Validated attachment keys and feature checks for the actual adapter and device.
 
 use wgpu::{
-    CompareFunction, DepthBiasState, Face, StencilFaceState, StencilState, TextureFormat,
-    TextureFormatFeatureFlags as FormatFlags,
+    CompareFunction, DepthBiasState, DownlevelFlags, Face, StencilFaceState, StencilState,
+    TextureFormat, TextureFormatFeatureFlags as FormatFlags, TextureFormatFeatures,
+    TextureUsages as Usage,
 };
 
+use super::backdrop::ROOT_CAPTURE_USAGE;
+use super::record::{full_scissor, validate_backdrop_viewport};
 use super::{RenderError, WgpuUiRenderer};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -188,7 +191,8 @@ impl PassTargetKey {
 }
 
 /// Explicit rendering capabilities and pass constraints for backdrop blur pre-passes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Retains the renderer's adapter and enabled attachment features for format queries.
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct BackdropCapabilities {
     /// Whether the adapter and device support offscreen backdrop capture and blur.
@@ -199,31 +203,36 @@ pub struct BackdropCapabilities {
     pub captures_render_slots: bool,
     /// Whether custom screen-space projection matrices are supported for backdrop passes.
     pub supports_custom_projection: bool,
+    attachments: AttachmentSupport,
 }
 
 impl BackdropCapabilities {
     /// Returns whether `viewport` satisfies backdrop blur's full-attachment viewport requirement.
     pub fn supports_viewport(&self, attachment_size: [u32; 2], viewport: [f32; 6]) -> bool {
-        self.supported && viewport == super::record::full_viewport(attachment_size)
-    }
-
-    /// Returns whether `target` has a compatible depth/stencil state for backdrop prefix replay.
-    pub fn supports_target(&self, target: PassTargetKey) -> bool {
         self.supported
-            && target
-                .depth_stencil()
-                .is_none_or(supports_backdrop_depth_stencil)
+            && self.attachments.validate_size(attachment_size).is_ok()
+            && validate_backdrop_viewport(attachment_size, viewport, full_scissor(attachment_size))
+                .is_ok()
     }
 
-    /// Returns whether a pass with `target`, `attachment_size`, and `viewport` can run backdrop blur directly.
-    /// When `false` because of a sub-viewport, render into a dedicated attachment of that size and composite.
+    /// Returns whether `target` supports root scene capture and backdrop prefix replay.
+    pub fn supports_target(&self, target: PassTargetKey) -> bool {
+        self.attachments
+            .validate_backdrop_target(self.supported, target)
+            .is_ok()
+    }
+
+    /// Checks the device, attachments and viewport for direct root scene capture.
+    /// The actual pass still needs matching prepared dimensions and scissor, the screen projection,
+    /// a compatible [`BackdropSource`](super::BackdropSource), compatible prefix replay materials,
+    /// and sufficient [`GpuAdmissionLimits`](super::GpuAdmissionLimits).
     pub fn supports_pass(
         &self,
         target: PassTargetKey,
         attachment_size: [u32; 2],
         viewport: [f32; 6],
     ) -> bool {
-        self.supports_target(target) && self.supports_viewport(attachment_size, viewport)
+        self.supports_viewport(attachment_size, viewport) && self.supports_target(target)
     }
 }
 
@@ -241,7 +250,7 @@ pub(super) fn supports_backdrop_depth_stencil(depth: wgpu::DepthStencilState) ->
 }
 
 /// Features verified for the adapter used to create the renderer's device.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct RendererCapabilities {
     pub storage_buffers: bool,
@@ -252,36 +261,41 @@ pub struct RendererCapabilities {
     pub isolated_layer_format: Option<TextureFormat>,
     /// The offscreen linear filter and sampled scene capture are supported.
     pub backdrop: bool,
+    attachments: AttachmentSupport,
 }
 
 impl RendererCapabilities {
     /// Returns the explicit pass and feature constraints for backdrop blur on this renderer.
-    pub const fn backdrop_capabilities(&self) -> BackdropCapabilities {
+    pub fn backdrop_capabilities(&self) -> BackdropCapabilities {
         BackdropCapabilities {
             supported: self.backdrop,
             requires_full_attachment_viewport: true,
             captures_render_slots: false,
             supports_custom_projection: false,
+            attachments: self.attachments.clone(),
         }
     }
+
     pub fn for_device(adapter: &wgpu::Adapter, device: &wgpu::Device) -> Self {
-        use wgpu::{DownlevelFlags, TextureFormatFeatureFlags as Flags};
         let limits = device.limits();
-        let downlevel = adapter.get_downlevel_capabilities();
+        let attachments = AttachmentSupport {
+            adapter: adapter.clone(),
+            enabled: device.features(),
+            downlevel: adapter.get_downlevel_capabilities().flags,
+            max_dimension: limits.max_texture_dimension_2d,
+        };
         let storage_buffers = limits.max_storage_buffers_per_shader_stage >= 2
-            && downlevel
-                .flags
+            && attachments
+                .downlevel
                 .contains(DownlevelFlags::VERTEX_STORAGE | DownlevelFlags::FRAGMENT_STORAGE);
         let supports = |format| {
-            let features = enabled_format_features(adapter, device, format);
+            let features = attachments.format_features(format);
             features
                 .flags
-                .contains(Flags::BLENDABLE | Flags::FILTERABLE)
-                && features.allowed_usages.contains(
-                    wgpu::TextureUsages::RENDER_ATTACHMENT
-                        | wgpu::TextureUsages::TEXTURE_BINDING
-                        | wgpu::TextureUsages::COPY_SRC,
-                )
+                .contains(FormatFlags::BLENDABLE | FormatFlags::FILTERABLE)
+                && features
+                    .allowed_usages
+                    .contains(Usage::RENDER_ATTACHMENT | Usage::TEXTURE_BINDING | Usage::COPY_SRC)
         };
         let rgba16float = supports(TextureFormat::Rgba16Float);
         let isolated_layer_format = if rgba16float {
@@ -291,29 +305,103 @@ impl RendererCapabilities {
         };
         Self {
             storage_buffers,
-            anisotropic_filtering: downlevel
-                .flags
+            anisotropic_filtering: attachments
+                .downlevel
                 .contains(DownlevelFlags::ANISOTROPIC_FILTERING),
             rgba16float,
             isolated_layer_format,
             backdrop: storage_buffers && rgba16float,
+            attachments,
         }
     }
 }
 
-fn enabled_format_features(
-    adapter: &wgpu::Adapter,
-    device: &wgpu::Device,
-    format: TextureFormat,
-) -> wgpu::TextureFormatFeatures {
-    let enabled = device.features();
-    let supported = adapter.get_texture_format_features(format);
-    restrict_format_features(
-        format,
-        supported,
-        enabled,
-        adapter.get_downlevel_capabilities().flags,
-    )
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AttachmentSupport {
+    adapter: wgpu::Adapter,
+    enabled: wgpu::Features,
+    downlevel: DownlevelFlags,
+    max_dimension: u32,
+}
+
+impl AttachmentSupport {
+    fn format_features(&self, format: TextureFormat) -> TextureFormatFeatures {
+        restrict_format_features(
+            format,
+            self.adapter.get_texture_format_features(format),
+            self.enabled,
+            self.downlevel,
+        )
+    }
+
+    fn validate_size(&self, size: [u32; 2]) -> Result<(), RenderError> {
+        if size
+            .into_iter()
+            .all(|size| (1..=self.max_dimension).contains(&size))
+        {
+            Ok(())
+        } else {
+            Err(RenderError::InvalidAttachmentExtent)
+        }
+    }
+
+    fn validate_target(
+        &self,
+        target: PassTargetKey,
+        color: TextureFormatFeatures,
+    ) -> Result<(), RenderError> {
+        if !color.allowed_usages.contains(Usage::RENDER_ATTACHMENT)
+            || !color.flags.contains(FormatFlags::BLENDABLE)
+        {
+            return Err(RenderError::UnsupportedColorFormat(target.color_format()));
+        }
+        let depth_flags = if let Some(depth) = target.depth_stencil() {
+            let features = self.format_features(depth.format);
+            if !depth.format.is_depth_stencil_format()
+                || !features.allowed_usages.contains(Usage::RENDER_ATTACHMENT)
+                || (!depth.format.has_stencil_aspect() && depth.stencil.is_enabled())
+                || (!depth.format.has_depth_aspect() && depth.bias.is_enabled())
+                || !depth.bias.slope_scale.is_finite()
+                || !depth.bias.clamp.is_finite()
+                || (depth.bias.clamp != 0.0
+                    && !self.downlevel.contains(DownlevelFlags::DEPTH_BIAS_CLAMP))
+            {
+                return Err(RenderError::InvalidDepthStencil);
+            }
+            Some(features.flags)
+        } else {
+            None
+        };
+        validate_sample_count(target.sample_count(), color.flags, depth_flags)
+    }
+
+    fn validate_backdrop_target(
+        &self,
+        supported: bool,
+        target: PassTargetKey,
+    ) -> Result<(), RenderError> {
+        if !supported {
+            return Err(RenderError::UnsupportedBackdropTarget);
+        }
+        let color = self.format_features(target.color_format());
+        if !supports_root_capture(color) {
+            return Err(RenderError::UnsupportedBackdropTarget);
+        }
+        if target
+            .depth_stencil()
+            .is_some_and(|depth| !supports_backdrop_depth_stencil(depth))
+        {
+            return Err(RenderError::UnsupportedBackdropDepthStencil);
+        }
+        self.validate_target(target, color)
+    }
+}
+
+fn supports_root_capture(color: TextureFormatFeatures) -> bool {
+    color
+        .flags
+        .contains(FormatFlags::FILTERABLE | FormatFlags::BLENDABLE)
+        && color.allowed_usages.contains(ROOT_CAPTURE_USAGE)
 }
 
 fn restrict_format_features(
@@ -375,7 +463,7 @@ impl WgpuUiRenderer {
     }
 
     pub fn capabilities(&self) -> RendererCapabilities {
-        self.capabilities
+        self.capabilities.clone()
     }
 
     /// Returns the explicit pass and feature constraints for backdrop blur on this renderer.
@@ -402,41 +490,23 @@ impl WgpuUiRenderer {
         }
     }
 
-    pub(super) fn format_features(&self, format: TextureFormat) -> wgpu::TextureFormatFeatures {
-        enabled_format_features(&self.adapter, &self.device, format)
+    pub(super) fn validate_attachment_size(&self, size: [u32; 2]) -> Result<(), RenderError> {
+        self.capabilities.attachments.validate_size(size)
+    }
+
+    pub(super) fn validate_backdrop_target(
+        &self,
+        target: PassTargetKey,
+    ) -> Result<(), RenderError> {
+        self.capabilities
+            .attachments
+            .validate_backdrop_target(self.capabilities.backdrop, target)
     }
 
     /// Checks attachment formats and pipeline options before creating a material pipeline.
     pub fn validate_target(&self, target: PassTargetKey) -> Result<(), RenderError> {
-        use wgpu::{TextureFormatFeatureFlags as Flags, TextureUsages as Usage};
-        let color = self.format_features(target.color_format());
-        if !color.allowed_usages.contains(Usage::RENDER_ATTACHMENT)
-            || !color.flags.contains(Flags::BLENDABLE)
-        {
-            return Err(RenderError::UnsupportedColorFormat(target.color_format()));
-        }
-        let depth_flags = if let Some(depth) = target.depth_stencil() {
-            let features = self.format_features(depth.format);
-            if !depth.format.is_depth_stencil_format()
-                || !features.allowed_usages.contains(Usage::RENDER_ATTACHMENT)
-                || (!depth.format.has_stencil_aspect() && depth.stencil.is_enabled())
-                || (!depth.format.has_depth_aspect() && depth.bias.is_enabled())
-                || !depth.bias.slope_scale.is_finite()
-                || !depth.bias.clamp.is_finite()
-                || (depth.bias.clamp != 0.0
-                    && !self
-                        .adapter
-                        .get_downlevel_capabilities()
-                        .flags
-                        .contains(wgpu::DownlevelFlags::DEPTH_BIAS_CLAMP))
-            {
-                return Err(RenderError::InvalidDepthStencil);
-            }
-            Some(features.flags)
-        } else {
-            None
-        };
-        validate_sample_count(target.sample_count(), color.flags, depth_flags)
+        let attachments = &self.capabilities.attachments;
+        attachments.validate_target(target, attachments.format_features(target.color_format()))
     }
 }
 
@@ -499,15 +569,47 @@ mod tests {
     }
 
     #[test]
-    fn backdrop_capabilities_report_viewport_render_slot_and_depth_constraints() {
-        let supported = RendererCapabilities {
-            storage_buffers: true,
-            anisotropic_filtering: false,
-            rgba16float: true,
-            isolated_layer_format: Some(TextureFormat::Rgba16Float),
-            backdrop: true,
+    fn root_capture_requires_filterability_and_every_scratch_usage() {
+        let hardware = wgpu::TextureFormatFeatures {
+            allowed_usages: ROOT_CAPTURE_USAGE,
+            flags: Flags::BLENDABLE | Flags::FILTERABLE,
+        };
+        let format = TextureFormat::R32Float;
+        let blendable = restrict_format_features(
+            format,
+            hardware,
+            Features::FLOAT32_BLENDABLE,
+            DownlevelFlags::WEBGPU_TEXTURE_FORMAT_SUPPORT,
+        );
+        assert!(blendable.flags.contains(Flags::BLENDABLE));
+        assert!(!supports_root_capture(blendable));
+        assert!(supports_root_capture(restrict_format_features(
+            format,
+            hardware,
+            Features::FLOAT32_BLENDABLE | Features::FLOAT32_FILTERABLE,
+            DownlevelFlags::WEBGPU_TEXTURE_FORMAT_SUPPORT,
+        )));
+        for usage in [
+            Usage::RENDER_ATTACHMENT,
+            Usage::TEXTURE_BINDING,
+            Usage::COPY_SRC,
+            Usage::COPY_DST,
+        ] {
+            assert!(!supports_root_capture(TextureFormatFeatures {
+                allowed_usages: ROOT_CAPTURE_USAGE - usage,
+                ..hardware
+            }));
         }
-        .backdrop_capabilities();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn backdrop_capabilities_report_viewport_render_slot_and_depth_constraints() {
+        let (adapter, device, _) = super::super::noop_device();
+        let mut capabilities = RendererCapabilities::for_device(&adapter, &device);
+        // Noop supplies limits but does not report color attachment support.
+        capabilities.backdrop = true;
+        let supported = capabilities.backdrop_capabilities();
         assert!(supported.supported);
         assert!(supported.requires_full_attachment_viewport);
         assert!(!supported.captures_render_slots);
@@ -520,19 +622,21 @@ mod tests {
         let strict_depth = compatible_depth.with_depth_compare(wgpu::CompareFunction::Less);
         assert!(supported.supports_viewport([1280, 720], full));
         assert!(!supported.supports_viewport([1280, 720], sub_viewport));
-        assert!(supported.supports_pass(plain, [1280, 720], full));
-        assert!(!supported.supports_pass(plain, [1280, 720], sub_viewport));
-        assert!(supported.supports_target(compatible_depth));
-        assert!(!supported.supports_target(strict_depth));
-
-        let unsupported = RendererCapabilities {
-            storage_buffers: false,
-            anisotropic_filtering: false,
-            rgba16float: false,
-            isolated_layer_format: None,
-            backdrop: false,
+        for size in [
+            [0, 720],
+            [device.limits().max_texture_dimension_2d + 1, 720],
+        ] {
+            assert!(!supported.supports_viewport(size, super::super::record::full_viewport(size)));
         }
-        .backdrop_capabilities();
+        assert!(supports_backdrop_depth_stencil(
+            compatible_depth.depth_stencil().unwrap()
+        ));
+        assert!(!supports_backdrop_depth_stencil(
+            strict_depth.depth_stencil().unwrap()
+        ));
+
+        capabilities.backdrop = false;
+        let unsupported = capabilities.backdrop_capabilities();
         assert!(!unsupported.supports_viewport([1280, 720], full));
         assert!(!unsupported.supports_target(plain));
         assert!(!unsupported.supports_pass(plain, [1280, 720], full));

@@ -113,10 +113,13 @@ impl Entry {
         if let Some(pending) = self
             .pending
             .take_if(|pending| self.selection.edit_key() != Some(pending.key))
-            && pending.value == *value
         {
-            self.grid
-                .set_selection_anchor(pending.key.seat, pending.cursor);
+            self.grid.settle_selection_cursor(
+                tree,
+                pending.key.seat,
+                pending.cursor,
+                &pending.value,
+            );
         }
         self.grid.publish_selection(tree, self.parts.root());
     }

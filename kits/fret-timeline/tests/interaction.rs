@@ -2,9 +2,9 @@ use fret_canvas::{BezierCurve, CurveKeyId, TangentMode, TangentSide};
 use fret_core::{EditPhase, KeyCode, Modifiers, SeatId, TransactionId, TransactionSink};
 use fret_render::Rect;
 use fret_timeline::{
-    CurveSegment, CurveTangentMode, EventKey, FrameRate, KeyId, ScaleHandle, TimeSnapMode,
-    TimelineCancel, TimelineController, TimelineDirection, TimelineError, TimelineSelectId,
-    TimelineSnapshot, TimelineTrack, TimelineTransaction, TrackId,
+    CurveSegment, CurveTangentMode, EventKey, FrameRate, KeyId, ScaleHandle, TimeAxisTransform,
+    TimeSnapMode, TimelineCancel, TimelineController, TimelineDirection, TimelineError,
+    TimelineMode, TimelineSelectId, TimelineSnapshot, TimelineTrack, TimelineTransaction, TrackId,
 };
 
 const PANE: Rect = Rect::new(0.0, 0.0, 800.0, 120.0);
@@ -129,6 +129,27 @@ fn virtual_rows_seek_into_ten_thousand_tracks_with_constant_work_per_row() {
     let tail = timeline.dope_sheet(pane).visible_range();
     assert_eq!(tail.end, 10_000);
     assert!(tail.len() <= 5);
+}
+
+#[test]
+fn scrolling_up_from_the_canonical_tail_moves_the_rows_immediately() {
+    let tracks = (0..10_000)
+        .map(|id| TimelineTrack::group(TrackId(id), "Track"))
+        .collect();
+    let mut timeline = TimelineController::new(TimelineSnapshot::new(tracks).unwrap());
+    assert!(timeline.set_track_viewport_height(f64::from(PANE.height)));
+    assert!(timeline.set_scroll_offset(f64::MAX));
+    assert_eq!(timeline.scroll_offset(), 279_880.0);
+    assert_eq!(timeline.dope_sheet(PANE).visible_range().end, 10_000);
+    let top = timeline.dope_sheet(PANE).rows().next().unwrap().bounds.y;
+    assert!(timeline.set_scroll_offset(timeline.scroll_offset() - 1.0));
+    let moved = timeline.dope_sheet(PANE).rows().next().unwrap().bounds.y;
+    assert_eq!(moved - top, 1.0);
+
+    let taller = Rect::new(PANE.x, PANE.y, PANE.width, 240.0);
+    assert!(timeline.set_track_viewport_height(f64::from(taller.height)));
+    assert_eq!(timeline.scroll_offset(), 279_760.0);
+    assert_eq!(timeline.dope_sheet(taller).visible_range().end, 10_000);
 }
 
 #[test]
@@ -288,6 +309,180 @@ fn marquee_and_multitrack_drag_snap_cancel_reject_and_commit_as_one_undo() {
         };
         assert_eq!(selected_positions(timeline.snapshot()), expected);
     }
+}
+
+#[test]
+fn numeric_and_event_keys_keep_subframe_spacing_at_large_times() {
+    let start = 10_000.0;
+    let gap = 0.00125;
+    let (model, key) = {
+        let mut curve = BezierCurve::new(9_999.0..=10_001.0, -1.0..=1.0).unwrap();
+        let key = curve.add_key([start as f32, 0.0]).unwrap();
+        let tracks = vec![
+            TimelineTrack::numeric(NUMERIC, "Numeric", curve),
+            TimelineTrack::events(EVENTS, "Events", vec![event(1, start + gap)]).unwrap(),
+        ];
+        (TimelineSnapshot::new(tracks).unwrap(), key)
+    };
+    let mut timeline = TimelineController::new(model);
+    *timeline.time_axis_mut() = TimeAxisTransform::new(start, 100_000.0);
+    timeline.set_frame_rate(FrameRate::Fps24);
+    timeline.set_snap_mode(TimeSnapMode::SubFrame(100));
+    let numeric = TimelineSelectId::Key(NUMERIC, key.into());
+    let marker = TimelineSelectId::Key(EVENTS, KeyId::Event(1));
+    assert!(timeline.select(SeatId::PRIMARY, numeric, Modifiers::default()));
+    assert!(timeline.select(
+        SeatId::PRIMARY,
+        marker,
+        Modifiers {
+            ctrl: true,
+            ..Default::default()
+        }
+    ));
+    let edit = timeline.begin_key_drag(numeric, 0.0).unwrap();
+    assert!(timeline.drag_keys(edit, [42.0, 0.0]));
+    let numeric_time = position(timeline.snapshot(), NUMERIC, key)[0];
+    let event_time = position(timeline.snapshot(), EVENTS, KeyId::Event(1))[0];
+    let to_x = |time| timeline.time_axis().time_to_screen(time);
+    let delta_x = 100_000.0 / 2_400.0;
+    assert!((to_x(numeric_time) - delta_x).abs() < 1e-5);
+    assert!((to_x(event_time) - delta_x - gap * 100_000.0).abs() < 1e-5);
+    assert_eq!(
+        timeline
+            .dope_sheet(PANE)
+            .hit_test([delta_x as f32, 14.0], 2.0),
+        Some(numeric)
+    );
+    assert_eq!(
+        timeline
+            .curve_editor(CURVES, 120.0)
+            .hit_key([delta_x as f32, 200.0], 2.0),
+        Some(numeric)
+    );
+    assert_eq!(timeline.cancel(edit), Some(TimelineCancel::Edit(edit)));
+    assert_eq!(position(timeline.snapshot(), NUMERIC, key)[0], start);
+}
+
+#[test]
+fn invalid_later_track_keeps_the_entire_last_live_sample() {
+    let (snapshot, [a, b, ..]) = snapshot();
+    let mut timeline = TimelineController::new(snapshot);
+    let numeric = TimelineSelectId::Key(NUMERIC, a.into());
+    let marker = TimelineSelectId::Key(EVENTS, KeyId::Event(8));
+    assert!(timeline.select(SeatId::PRIMARY, numeric, Modifiers::default()));
+    for target in [TimelineSelectId::Key(NUMERIC, b.into()), marker] {
+        assert!(timeline.select(
+            SeatId::PRIMARY,
+            target,
+            Modifiers {
+                ctrl: true,
+                ..Default::default()
+            }
+        ));
+    }
+    let edit = timeline.begin_key_drag(numeric, 100.0).unwrap();
+    // Both adjacent numeric keys move past a former neighbor position.
+    assert!(timeline.drag_keys(edit, [220.0, 0.0]));
+    let live = |timeline: &TimelineController| {
+        [
+            position(timeline.snapshot(), NUMERIC, a)[0],
+            position(timeline.snapshot(), NUMERIC, b)[0],
+            position(timeline.snapshot(), EVENTS, KeyId::Event(8))[0],
+        ]
+    };
+    let before = live(&timeline);
+    assert!((before[0] - 2.2).abs() < 1e-12);
+    // The numeric edit would fit, but the event edit would cross its next key at 3s.
+    assert!(!timeline.drag_keys(edit, [270.0, 0.0]));
+    assert_eq!(live(&timeline), before);
+    assert!(timeline.drag_keys(edit, [180.0, 0.0]));
+    assert!((live(&timeline)[0] - 1.8).abs() < 1e-12);
+}
+
+#[test]
+fn authoritative_snapshots_project_canonical_values_and_preserve_view_and_selection() {
+    fn canonical_snapshot() -> TimelineSnapshot {
+        let mut curve = BezierCurve::new(-2.0..=8.0, -4.0..=4.0).unwrap();
+        curve.add_key([1.25, 0.0]).unwrap();
+        curve.add_key([2.0, 1.0]).unwrap();
+        curve.add_key([4.0, -1.0]).unwrap();
+        TimelineSnapshot::new(vec![
+            TimelineTrack::group(TrackId(4), "Inserted above"),
+            TimelineTrack::numeric(NUMERIC, "Position", curve),
+            TimelineTrack::group(TrackId(3), "After"),
+        ])
+        .unwrap()
+    }
+
+    let (initial, [key, ..]) = snapshot();
+    let mut timeline = TimelineController::new(initial);
+    let target = TimelineSelectId::Key(NUMERIC, key.into());
+    timeline.set_mode(TimelineMode::Split);
+    timeline.set_playhead(2.0);
+    timeline.set_track_viewport_height(18.0);
+    timeline.set_scroll_offset(3.0);
+    timeline.value_axis_mut().pan_by(7.0);
+    let value_axis = *timeline.value_axis();
+    timeline.time_axis_mut().pan_by(4.0);
+    let time_axis = *timeline.time_axis();
+    timeline.select(
+        SeatId::PRIMARY,
+        TimelineSelectId::Track(EVENTS),
+        Modifiers::default(),
+    );
+    timeline.select(
+        SeatId::PRIMARY,
+        target,
+        Modifiers {
+            ctrl: true,
+            ..Default::default()
+        },
+    );
+    let edit = timeline.begin_key_drag(target, 104.0).unwrap();
+    assert!(timeline.drag_keys(edit, [131.0, 0.0]));
+    let mut host = Document::default();
+    assert_eq!(timeline.commit_edit(edit, &mut host), Ok(Some(edit)));
+    assert!((position(timeline.snapshot(), NUMERIC, key)[0] - 1.27).abs() < 1e-12);
+
+    assert_eq!(
+        timeline.sync_authoritative_snapshot(10, canonical_snapshot()),
+        Ok(true)
+    );
+    assert_eq!(position(timeline.snapshot(), NUMERIC, key)[0], 1.25);
+    assert_eq!(timeline.scroll_offset(), 31.0);
+    assert_eq!(timeline.selection().len(), 1);
+    assert!(timeline.selection().contains(&target));
+    assert_eq!(
+        timeline.selection().cursor(SeatId::PRIMARY).unwrap().anchor,
+        Some(target)
+    );
+    assert_eq!(
+        (*timeline.time_axis(), *timeline.value_axis()),
+        (time_axis, value_axis)
+    );
+    assert_eq!(
+        (timeline.mode(), timeline.playhead()),
+        (TimelineMode::Split, 2.0)
+    );
+
+    let next = timeline.begin_key_drag(target, 129.0).unwrap();
+    assert!(timeline.drag_keys(next, [139.0, 0.0]));
+    assert_eq!(
+        timeline.sync_authoritative_snapshot(9, snapshot().0),
+        Ok(false)
+    );
+    assert_eq!(
+        timeline.sync_authoritative_snapshot(11, canonical_snapshot()),
+        Err(TimelineError::Busy)
+    );
+    assert!((position(timeline.snapshot(), NUMERIC, key)[0] - 1.35).abs() < 1e-12);
+    assert_eq!(timeline.cancel(edit), None);
+    assert_eq!(timeline.cancel(next), Some(TimelineCancel::Edit(next)));
+    assert_eq!(position(timeline.snapshot(), NUMERIC, key)[0], 1.25);
+    assert_eq!(
+        timeline.sync_authoritative_snapshot(11, canonical_snapshot()),
+        Ok(true)
+    );
 }
 
 #[test]

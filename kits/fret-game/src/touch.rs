@@ -1,7 +1,9 @@
 //! Floating touch controls driven by the host's gesture arena.
 
 use fret_core::{
-    ArenaCandidateId, GestureDelivery, GestureEvent, GestureId, OwnerStamp, PointerId,
+    ArenaCandidateId, CandidateState, GestureAdmissionError, GestureCollector, GestureDelivery,
+    GestureEvent, GestureId, GestureRegistration, GestureSpec, OwnerStamp, PointerId,
+    SequencePhase, TreeId,
 };
 use fret_render::Rect;
 
@@ -11,6 +13,7 @@ use crate::{unit, valid_rect};
 #[derive(Debug)]
 pub struct VirtualStick {
     drag: RadialDrag,
+    candidate: Option<(TreeId, GestureId, ArenaCandidateId)>,
     sprint_threshold: f32,
     movement: [f32; 2],
     sprinting: bool,
@@ -25,6 +28,7 @@ impl VirtualStick {
         }
         Some(Self {
             drag: RadialDrag::new(radius, deadzone)?,
+            candidate: None,
             sprint_threshold,
             movement: [0.0; 2],
             sprinting: false,
@@ -44,6 +48,46 @@ impl VirtualStick {
         self.sprinting
     }
 
+    /// Registers the stick's immediate drag while a press is collecting candidates.
+    /// A busy stick leaves the new sequence available to other controls and taps.
+    pub fn register_candidate(
+        &mut self,
+        press: &mut GestureCollector<'_>,
+        owner: OwnerStamp,
+        depth: usize,
+    ) -> Result<ArenaCandidateId, GestureAdmissionError> {
+        let tree = press.tree();
+        let arena = tree.gesture_arena();
+        if self.drag.capture.is_some()
+            || self
+                .candidate
+                .is_some_and(|(owner_tree, gesture, candidate)| {
+                    owner_tree != tree.id()
+                        || arena.sequence(gesture).is_some_and(|sequence| {
+                            !matches!(
+                                sequence.phase,
+                                SequencePhase::Ended | SequencePhase::Cancelled
+                            ) && matches!(
+                                arena.candidate_state(gesture, candidate),
+                                Some(CandidateState::Pending | CandidateState::Claimed)
+                            )
+                        })
+                })
+        {
+            return Err(GestureAdmissionError::Unavailable);
+        }
+        let tree_id = tree.id();
+        let candidate = press.register(GestureRegistration {
+            owner,
+            spec: GestureSpec::FreeDrag { slop: 0.0 },
+            depth,
+            immediate: true,
+            strict_tap: false,
+        })?;
+        self.candidate = Some((tree_id, press.gesture(), candidate));
+        Ok(candidate)
+    }
+
     /// Delivers an event routed to this control's arena candidate. Pair it with the
     /// sequence's pointer and the current position in the owner's logical coordinates.
     /// Returns whether the event updated or ended this stick's gesture.
@@ -53,6 +97,17 @@ impl VirtualStick {
         event: GestureEvent,
         position: [f32; 2],
     ) -> bool {
+        if let Some((_, gesture, candidate)) = self.candidate {
+            if (gesture, candidate) != (event.gesture, event.candidate) {
+                return false;
+            }
+            if matches!(
+                event.delivery,
+                GestureDelivery::End | GestureDelivery::Cancel
+            ) {
+                self.candidate = None;
+            }
+        }
         match self.drag.route(pointer, event, position) {
             Some(RadialDelivery::Sample(sample)) => {
                 self.movement = sample.vector;
@@ -69,6 +124,7 @@ impl VirtualStick {
         if !self.drag.cancel(pointer) {
             return false;
         }
+        self.candidate = None;
         self.reset();
         true
     }

@@ -1013,6 +1013,51 @@ fn million_rows_keep_reconciliation_and_nearby_navigation_window_bounded() {
 }
 
 #[test]
+fn horizontal_cell_navigation_skips_disabled_cells_in_both_directions() {
+    let mut ui = Fixture::new();
+    let surface = ui.mounted.root();
+    let table = ui.tables.get_mut(ui.id).unwrap();
+    table.table.set_rows(vec![Row::new("a")]).unwrap();
+    table
+        .table
+        .set_columns(
+            ["first", "second", "third"]
+                .map(|key| ColumnDef::new(key, 40.0))
+                .into(),
+        )
+        .unwrap();
+    let window = table.table.window(WindowRequest {
+        viewport: [120.0, 24.0],
+        ..Default::default()
+    });
+    table
+        .reconcile_nodes(&mut ui.tree, &window, |_, _| {})
+        .unwrap();
+    layout_and_settle(&mut ui.tree, table);
+    let [first, second, third] =
+        ["first", "second", "third"].map(|column| table.cell_node(&cell("a", column)).unwrap());
+    assert!(
+        ui.tree
+            .node_mut(second)
+            .unwrap()
+            .apply_property("disabled", &true.into())
+    );
+    assert!(ui.tree.set_focus_in(surface, first));
+    for (direction, expected) in [(NavDirection::Right, third), (NavDirection::Left, first)] {
+        let event = InputEvent::KeyDown {
+            stroke: KeyStroke::logical(KeyCode::Arrow(direction), Modifiers::default()),
+            repeat: false,
+        };
+        assert!(table.handle_row_key(&mut ui.tree, &window, &event));
+        table
+            .reconcile_nodes(&mut ui.tree, &window, |_, _| {})
+            .unwrap();
+        layout_and_settle(&mut ui.tree, table);
+        assert_eq!(ui.tree.focused(), Some(expected));
+    }
+}
+
+#[test]
 fn passive_cell_recycling_rebinds_active_descendant_and_recovers_both_axes() {
     let mut ui = Fixture::new();
     let surface = ui.mounted.root();

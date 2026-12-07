@@ -1,0 +1,35 @@
+// fret-story {"schema": 1, "id": "studio.inspector-scale", "title": "Inspector text scaling", "symbols": ["PropertyInspector", "PropertyRow"], "viewport": [720, 480]}
+@fret(1)
+
+@story("studio.inspector-scale")
+
+import "@fret-ui/studio/components/workbench_inspector.fret"
+import "@fret-ui/studio/components/property_row.fret"
+import "@fret-ui/studio/themes/dark.fret"
+
+state name: String = "Ắg"
+
+export template Story {
+    col {
+        width: 100vw
+        height: 100vh
+        padding: 24px
+        gap: 12px
+        bg: $(surface.frame)
+        PropertyRow(label: "Object name", label_width: 40%) {
+            root { width: 100%; max-width: 440px }
+            slot control(label_ref) {
+                text_input {
+                    key: "inspector-text"
+                    class: "studio-inspector-input"
+                    width: 100%
+                    labelled-by: label_ref
+                    value <=> name using change
+                }
+            }
+        }
+        PropertyInspector {
+            root { width: 100%; max-width: 440px; height: 180px }
+        }
+    }
+}

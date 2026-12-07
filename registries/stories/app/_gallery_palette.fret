@@ -1,5 +1,7 @@
 @fret(1)
 
+import "@fret-ui/app/themes/light.fret"
+
 // Keep the Craft and Collections preview palettes tied to the active App theme.
 
 @tokens {

@@ -8,7 +8,7 @@ layer components {
     style (.studio-property-row) {
         width: 100%
         min-width: 0px
-        height: $(density.row)
+        height: max($(density.row) * 1px, $(font.size-md) * 1.5 + 2px)
         flex-shrink: 0
         align-items: "center"
         gap: $(space.sm)
@@ -17,7 +17,7 @@ layer components {
     }
     style (.studio-property-row.reflow) {
         height: "auto"
-        min-height: $(density.row)
+        min-height: max($(density.row) * 1px, $(font.size-md) * 1.5 + 2px)
         padding-y: $(space.xs) / 2
     }
     style (.studio-property-row.with-details) {
@@ -238,7 +238,7 @@ layer components {
         inset-shadow-color: $(text.on-accent)
     }
     export style (.studio-inspector-input) {
-        height: $(density.input)
+        height: max($(density.input) * 1px, $(font.size-sm) * 1.6 + 2px)
         padding-x: $(space.sm)
         bg: $(surface.input)
         border-width: 1

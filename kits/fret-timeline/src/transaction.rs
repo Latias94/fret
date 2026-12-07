@@ -114,12 +114,11 @@ impl TimelineSnapshot {
             let index = self.index(track).ok_or(TimelineError::Conflict(track))?;
             let (before, after) = match (&self.tracks[index].content, change) {
                 (TrackContent::Curve(track), TimelineChange::Curve { edit, held, .. }) => {
-                    let snapshot = track.curve.snapshot();
                     let (before_curve, after_curve) = direction.states(edit);
                     let (before_held, after_held) = direction.states(held);
                     (
-                        snapshot == *before_curve && &track.held == before_held,
-                        snapshot == *after_curve && &track.held == after_held,
+                        &track.held == before_held && track.curve.matches_snapshot(before_curve),
+                        &track.held == after_held && track.curve.matches_snapshot(after_curve),
                     )
                 }
                 (TrackContent::Events(keys), TimelineChange::Events { edit, .. }) => {

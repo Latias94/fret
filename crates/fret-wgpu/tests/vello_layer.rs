@@ -782,6 +782,27 @@ fn vello_registry_keeps_prepared_slots_isolated_until_submission() {
         }
 
         let mut encoder = device.create_command_encoder(&Default::default());
+        if !submit {
+            assert!(matches!(
+                ui.prepare_layers(
+                    &mut candidate_pass,
+                    &mut encoder,
+                    [SIDE; 2],
+                    fret_wgpu::BackdropSource::Clear(wgpu::Color::BLUE),
+                ),
+                Err(fret_wgpu::RenderError::InvalidatedTextureCandidate)
+            ));
+            let stats = ui
+                .prepare(
+                    &mut candidate_pass,
+                    &queue,
+                    &list,
+                    TARGET,
+                    offscreen_surface(),
+                )
+                .unwrap();
+            assert_eq!(stats.instance_upload_bytes, 0);
+        }
         let committed = pixels(&mut encoder, &ui, &committed_pass);
         let previously_staged = pixels(&mut encoder, &ui, &candidate_pass);
         let index = queue.submit([encoder.finish()]);

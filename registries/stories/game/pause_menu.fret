@@ -1,0 +1,81 @@
+// fret-story {"schema": 1, "id": "game.pause-menu", "title": "Pause inside a play-in-editor pane", "symbols": ["PauseMenuShell"], "viewport": [960, 360]}
+@fret(1)
+
+@story("game.pause-menu")
+
+import "@fret-ui/game/tokens.fret" as game
+import "@fret-ui/game/components/objective_banner.fret"
+import "@fret-ui/game/components/pause_menu_shell.fret"
+
+state paused: Bool = true
+state guides: Bool = true
+
+style (.story-pause-action) {
+    min-height: 2.5rem
+    padding-x: 12px
+    border-width: 1
+    border-color: $(game::hud.outline)
+    bg: $(game::hud.panel)
+    color: $(game::hud.ink)
+    font-family: $(game::hud.font)
+    font-size: $(game::hud.label-size)
+    justify-content: "center"
+    align-items: "center"
+    cursor: "pointer"
+    :hover { bg: $(game::hud.band) }
+    :active { bg: $(game::hud.local-row) }
+    :focus-visible {
+        ring-width: 2
+        ring-color: $(game::faction.friendly)
+    }
+}
+
+export template Story {
+    row {
+        width: 100vw
+        height: 100vh
+        col {
+            key: "play-pane"
+            width: min(320px, 50%)
+            height: 100%
+            flex-shrink: 0
+            bg: $(game::hud.band)
+            PauseMenuShell(open: paused, status: "Mission paused") {
+                slot content {
+                    col {
+                        padding: 16px
+                        gap: 12px
+                        ObjectiveBanner(title: "Secure the relay", progress: 0.45)
+                        button("Pause") {
+                            key: "pause-open"
+                            class: "story-pause-action"
+                            align-self: "start"
+                            on click => set paused = true
+                        }
+                    }
+                }
+                slot actions {
+                    button("Resume") {
+                        key: "pause-resume"
+                        class: "story-pause-action"
+                        on click => set paused = false
+                    }
+                }
+            }
+        }
+        col {
+            key: "adjacent-pane"
+            width: 0px
+            flex-grow: 1
+            height: 100%
+            padding: 16px
+            bg: $(game::hud.panel)
+            button(guides ? "Hide guides" : "Show guides") {
+                key: "adjacent-action"
+                class: "story-pause-action"
+                align-self: "start"
+                on click => set guides = !guides
+            }
+        }
+    }
+}

@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use fret_base::{ScrollAnchor, SegmentTree, SizeModel, VirtualAxis, VirtualPlan};
+use fret_base::{ReadingAnchor, ScrollAnchor, SegmentTree, SizeModel, VirtualAxis, VirtualPlan};
 use fret_canvas::{BezierCurve, CurveKeyId, CurveSnapshot};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smol_str::SmolStr;
@@ -85,13 +85,13 @@ pub struct TimelineTrack {
     pub locked: bool,
     pub parent: Option<TrackId>,
     pub(crate) content: TrackContent,
-    key_indices: FxHashMap<KeyId, usize>,
+    event_indices: FxHashMap<u64, usize>,
 }
 
 #[derive(Debug)]
 pub(crate) enum TrackContent {
     Group,
-    Curve(NumericTrack),
+    Curve(Box<NumericTrack>),
     Events(Vec<EventKey>),
 }
 
@@ -119,17 +119,16 @@ impl TimelineTrack {
     pub fn numeric(id: TrackId, label: impl Into<SmolStr>, mut curve: BezierCurve) -> Self {
         // Adoption starts from the displayed values and retires any Canvas-local gesture.
         curve.finalize_gesture();
-        let indices = curve
-            .keys()
-            .iter()
-            .enumerate()
-            .map(|(index, key)| (key.id.into(), index))
-            .collect();
         let numeric = NumericTrack {
             curve,
             held: FxHashSet::default(),
         };
-        Self::new(id, label, TrackContent::Curve(numeric), indices)
+        Self::new(
+            id,
+            label,
+            TrackContent::Curve(Box::new(numeric)),
+            FxHashMap::default(),
+        )
     }
 
     pub fn events(
@@ -140,7 +139,7 @@ impl TimelineTrack {
         keys.sort_by(|left, right| left.time_secs.total_cmp(&right.time_secs));
         let mut indices = FxHashMap::default();
         for (index, key) in keys.iter().enumerate() {
-            if !key.time_secs.is_finite() || indices.insert(KeyId::Event(key.id), index).is_some() {
+            if !key.time_secs.is_finite() || indices.insert(key.id, index).is_some() {
                 return Err(TimelineError::InvalidEvent(key.id));
             }
         }
@@ -151,7 +150,7 @@ impl TimelineTrack {
         id: TrackId,
         label: impl Into<SmolStr>,
         content: TrackContent,
-        key_indices: FxHashMap<KeyId, usize>,
+        event_indices: FxHashMap<u64, usize>,
     ) -> Self {
         Self {
             id,
@@ -162,7 +161,7 @@ impl TimelineTrack {
             locked: false,
             parent: None,
             content,
-            key_indices,
+            event_indices,
         }
     }
 
@@ -190,8 +189,8 @@ impl TimelineTrack {
         let (curve, events) = match &self.content {
             TrackContent::Curve(track) => {
                 let keys = track.curve.keys();
-                let start = keys.partition_point(|key| f64::from(key.position[0]) < range.start());
-                let end = keys.partition_point(|key| f64::from(key.position[0]) <= range.end());
+                let start = keys.partition_point(|key| key.x() < range.start());
+                let end = keys.partition_point(|key| key.x() <= range.end());
                 (&keys[start..end], &[][..])
             }
             TrackContent::Events(keys) => {
@@ -205,7 +204,7 @@ impl TimelineTrack {
             .iter()
             .map(|key| Keyframe {
                 id: key.id.into(),
-                time_secs: f64::from(key.position[0]),
+                time_secs: key.x(),
             })
             .chain(events.iter().map(|key| Keyframe {
                 id: KeyId::Event(key.id),
@@ -221,41 +220,73 @@ impl TimelineTrack {
     }
 
     pub(crate) fn key_index(&self, id: KeyId) -> Option<usize> {
-        self.key_indices.get(&id).copied()
+        match id {
+            KeyId::Curve(key) => self.curve()?.key_index(key),
+            KeyId::Event(key) => self.event_indices.get(&key).copied(),
+        }
+    }
+
+    pub(crate) fn key_ids(&self) -> impl Iterator<Item = KeyId> + '_ {
+        self.curve()
+            .into_iter()
+            .flat_map(|curve| curve.keys().iter().map(|key| key.id.into()))
+            .chain(
+                self.event_keys()
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|key| KeyId::Event(key.id)),
+            )
     }
 
     pub(crate) fn position_at(&self, index: usize) -> [f64; 2] {
         match &self.content {
-            TrackContent::Curve(track) => track.curve.keys()[index].position.map(f64::from),
+            TrackContent::Curve(track) => track.curve.keys()[index].position_f64(),
             TrackContent::Events(keys) => [keys[index].time_secs, 0.0],
             TrackContent::Group => unreachable!("group tracks have no key indices"),
         }
     }
 
-    /// The caller moves leftward keys in forward order and rightward keys in reverse order.
-    pub(crate) fn move_key(&mut self, index: usize, target: [f64; 2]) -> bool {
-        match &mut self.content {
-            TrackContent::Curve(track) => {
-                let key = track.curve.keys()[index];
-                let position = target.map(|coord| coord as f32);
-                track.curve.drag_key(key.id, position)
-                    && track.curve.keys()[index].position[0] == position[0]
-            }
+    pub(crate) fn can_move_keys(&self, positions: &[(usize, [f64; 2])]) -> bool {
+        match &self.content {
+            TrackContent::Curve(track) => track.curve.can_set_key_positions(positions),
             TrackContent::Events(keys) => {
-                let time = target[0];
-                if index
-                    .checked_sub(1)
-                    .is_some_and(|left| keys[left].time_secs > time)
-                    || keys
-                        .get(index + 1)
-                        .is_some_and(|right| right.time_secs < time)
-                {
-                    return false;
-                }
-                keys[index].time_secs = time;
-                true
+                positions
+                    .iter()
+                    .enumerate()
+                    .all(|(offset, &(index, [time, _]))| {
+                        let left = index.checked_sub(1).map(|left| {
+                            if offset > 0 && positions[offset - 1].0 == left {
+                                positions[offset - 1].1[0]
+                            } else {
+                                keys[left].time_secs
+                            }
+                        });
+                        let moves_right = positions
+                            .get(offset + 1)
+                            .is_some_and(|next| next.0 == index + 1);
+                        left.is_none_or(|left| left <= time)
+                            && (moves_right
+                                || keys
+                                    .get(index + 1)
+                                    .is_none_or(|right| time <= right.time_secs))
+                    })
             }
             TrackContent::Group => false,
+        }
+    }
+
+    pub(crate) fn move_keys(&mut self, positions: &[(usize, [f64; 2])]) {
+        match &mut self.content {
+            TrackContent::Curve(track) => {
+                let applied = track.curve.set_key_positions(positions);
+                debug_assert!(applied);
+            }
+            TrackContent::Events(keys) => {
+                for &(index, [time, _]) in positions {
+                    keys[index].time_secs = time;
+                }
+            }
+            TrackContent::Group => unreachable!("group tracks have no keys"),
         }
     }
 
@@ -347,6 +378,34 @@ impl TimelineSnapshot {
         self.row_indices[index].is_some()
     }
 
+    pub(crate) fn row_index(&self, id: TrackId) -> Option<usize> {
+        self.row_indices[self.index(id)?]
+    }
+
+    pub(crate) fn clamp_scroll(&self, scroll: f64, height: f64) -> f64 {
+        scroll.clamp(0.0, self.axis.scroll_limit(height))
+    }
+
+    pub(crate) fn reading_anchor(
+        &self,
+        scroll: f64,
+        height: f64,
+    ) -> Option<ReadingAnchor<TrackId>> {
+        let index = self
+            .axis
+            .lookup(scroll)
+            .min(self.rows.len().checked_sub(1)?);
+        let track = self.tracks[self.rows[index]].id;
+        Some(ReadingAnchor::capture(
+            &self.axis,
+            scroll,
+            height,
+            ScrollAnchor::Start,
+            index,
+            track,
+        ))
+    }
+
     pub(crate) fn row_plan(&self, scroll: f64, height: f64) -> VirtualPlan {
         let frame = self.axis.begin_frame(scroll, height, ScrollAnchor::Start);
         self.axis.plan(&frame, 0, &[], &[])
@@ -370,6 +429,21 @@ impl TimelineSnapshot {
         };
         (self.rows, self.row_indices, self.axis) = (rows, indices, axis);
         true
+    }
+
+    pub(crate) fn inherit_collapsed(&mut self, previous: &Self) -> Result<(), TimelineError> {
+        let mut changed = false;
+        for track in self.tracks.iter_mut().filter(|track| track.is_group()) {
+            if let Some(old) = previous.track(track.id).filter(|old| old.is_group()) {
+                changed |= track.collapsed != old.collapsed;
+                track.collapsed = old.collapsed;
+            }
+        }
+        if changed {
+            (self.rows, self.row_indices, self.axis) =
+                Self::expand(&self.tracks, &self.by_id).ok_or(TimelineError::AxisOverflow)?;
+        }
+        Ok(())
     }
 
     fn expand(

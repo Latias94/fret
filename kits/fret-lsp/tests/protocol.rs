@@ -917,12 +917,12 @@ async fn lock_updates_open_imports_through_the_registered_watcher() {
 async fn canonical_story_resolves_to_its_exact_builtin_source() {
     let root = tempfile::tempdir().unwrap();
     let entry = uri(&root.path().join("main.fret"));
-    let logical = "@fret-ui/stories/app/workspace.fret";
+    let logical = "@fret-ui/stories/app/pin_input.fret";
     let source =
         format!("@fret(1)\nimport {logical:?} as demo\ntemplate Main {{ demo::Story; }}\n");
     let provider = fret_ui_assets::BuiltinAssetProvider::new();
     let catalog = fret_tooling::stories::StoryCatalog::discover(provider.story_sources()).unwrap();
-    let story = catalog.get("app.workspace").unwrap();
+    let story = catalog.get("app.pin-input").unwrap();
     assert_eq!(story.uri.as_str(), logical);
     let mut lsp = Session::new(root.path())
         .await
@@ -945,7 +945,7 @@ async fn canonical_story_resolves_to_its_exact_builtin_source() {
         .parse::<tower_lsp_server::ls_types::Uri>()
         .unwrap();
     let path = target.to_file_path().unwrap();
-    assert!(path.ends_with("stories/app/workspace.fret"), "{path:?}");
+    assert!(path.ends_with("stories/app/pin_input.fret"), "{path:?}");
     let opened = fs::read_to_string(&path).unwrap();
     assert_eq!(opened, story.source);
     let declaration = opened.find(story.snippet()).unwrap() + "export template ".len();
@@ -1044,7 +1044,7 @@ async fn canonical_story_resolves_to_its_exact_builtin_source() {
         lsp.diagnostics(&entry, Some(1)).await[0]["code"],
         "syntax.invalid-color"
     );
-    let disk = root.path().join("vendor/ui/app/workspace.fret");
+    let disk = root.path().join("vendor/ui/app/pin_input.fret");
     fs::create_dir_all(disk.parent().unwrap()).unwrap();
     fs::write(&disk, "@fret(1)\nexport template Story { box; }\n").unwrap();
     let lock = root.path().join(FRET_LOCK_FILE);

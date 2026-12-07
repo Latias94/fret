@@ -402,16 +402,23 @@ fn story_sources_are_executable_embedded_documents() {
             "@fret-ui/stories/app/craft.fret",
             "@fret-ui/stories/app/datetime.fret",
             "@fret-ui/stories/app/overlays.fret",
+            "@fret-ui/stories/app/pin_input.fret",
             "@fret-ui/stories/app/surfaces.fret",
+            "@fret-ui/stories/app/tag_input.fret",
             "@fret-ui/stories/app/workspace.fret",
             "@fret-ui/stories/coexistence.fret",
+            "@fret-ui/stories/game/pause_menu.fret",
+            "@fret-ui/stories/game/tactical_hud.fret",
+            "@fret-ui/stories/game/transition_curtain.fret",
             "@fret-ui/stories/hud/mission.fret",
             "@fret-ui/stories/studio/editors.fret",
+            "@fret-ui/stories/studio/inspector_scale.fret",
             "@fret-ui/stories/studio/tools.fret",
+            "@fret-ui/stories/studio/vector_scrub.fret",
             "@fret-ui/stories/studio/workspace.fret",
         ]
     );
-    let tags = tags();
+    let tags = fret_tooling::standard_tags();
     for (uri, source) in sources {
         assert!(std::ptr::eq(
             source.as_bytes(),

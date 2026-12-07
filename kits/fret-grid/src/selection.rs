@@ -404,14 +404,39 @@ impl Grid {
     }
 
     pub(super) fn read_selection(&mut self, value: &UiValue) {
-        let values = match value {
-            UiValue::List(values) => values.as_ref(),
-            value => std::slice::from_ref(value),
-        };
-        let keys: Vec<_> = values.iter().filter_map(RowKey::from_value).collect();
+        let keys: Vec<_> = selection_keys(value).collect();
         self.selection
             .core
             .select_all(&SelectionKeys(&keys), &mut self.selection.delta);
+    }
+
+    pub(super) fn settle_selection_cursor(
+        &mut self,
+        tree: &UiTree,
+        seat: SeatId,
+        cursor: SeatSelectionCursor<RowKey>,
+        proposal: &UiValue,
+    ) {
+        // Proposals contain each selected key once and use the presentation order.
+        let proposed_count = selection_keys(proposal).try_fold(0, |count, key| {
+            self.selected().contains(&key).then_some(count + 1)
+        });
+        self.set_selection_anchor(seat, cursor);
+        if proposed_count == Some(self.selected().len()) {
+            return;
+        }
+
+        let selected = self.selected();
+        let removed = |key: &RowKey| !selected.contains(key);
+        let previous = self.items(Some(tree), seat);
+        let canonical = Items {
+            removed: Some(&removed),
+            selectable_endpoints: true,
+            ..previous
+        };
+        if let Some(cursor) = selected.reanchor_with_topology(seat, &previous, &canonical) {
+            self.set_selection_anchor(seat, cursor);
+        }
     }
 
     pub(super) fn valid_selection_value(&self, value: &UiValue) -> bool {
@@ -1042,6 +1067,14 @@ fn selection_op(modifiers: Modifiers) -> SelectionOp {
     } else {
         SelectionOp::Replace
     }
+}
+
+fn selection_keys(value: &UiValue) -> impl Iterator<Item = RowKey> + '_ {
+    let values = match value {
+        UiValue::List(values) => values.as_ref(),
+        value => std::slice::from_ref(value),
+    };
+    values.iter().filter_map(RowKey::from_value)
 }
 
 struct SelectionKeys<'a>(&'a [RowKey]);

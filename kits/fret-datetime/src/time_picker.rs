@@ -2,16 +2,17 @@
 
 use std::{num::NonZeroU16, time::Duration};
 
+use fret_base::WriteOutcome;
 use fret_core::{
-    EditSession, Modifiers,
+    EditSession, Modifiers, TransactionId,
     input::{KeyCode, NavDirection},
 };
 use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
 
 use crate::{
-    CalendarLocaleLabels, HourCycle, PickerUpdate, Time, TimeFormatSpec, edit::PickerSession,
-    format::to_24_hour,
+    CalendarLocaleLabels, HourCycle, PickerEditKey, PickerUpdate, Time, TimeFormatSpec,
+    edit::PickerSession, format::to_24_hour,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,9 +106,8 @@ pub struct TimeSlot {
 #[derive(Debug)]
 pub struct TimePickerState {
     options: TimePickerOptions,
-    value: Time,
     active: TimeSegment,
-    first_digit: Option<u8>,
+    first_digit: Option<(u8, Time)>,
     edit: PickerSession<Time>,
 }
 
@@ -122,10 +122,9 @@ impl TimePickerState {
         options.step_seconds = options.step_seconds.max(1);
         Ok(Self {
             options,
-            value: value.clamp(min, max),
             active: TimeSegment::Hour,
             first_digit: None,
-            edit: PickerSession::new(),
+            edit: PickerSession::new(value.clamp(min, max)),
         })
     }
 
@@ -134,11 +133,11 @@ impl TimePickerState {
     }
 
     pub fn value(&self) -> Time {
-        self.value
+        self.edit.accepted()
     }
 
     pub fn displayed(&self) -> Time {
-        self.edit.session().draft().copied().unwrap_or(self.value)
+        self.edit.displayed()
     }
 
     pub fn edit_session(&self) -> &EditSession<Time, Time> {
@@ -241,17 +240,19 @@ impl TimePickerState {
         }
         let (min, max) = self.segment_limits(self.active);
         let range = min..=max;
-        if let Some(first) = self.first_digit.take() {
+        let mut baseline = self.displayed();
+        if let Some((first, original)) = self.first_digit.take() {
+            baseline = original;
             let pair = (first * 10 + digit) as i8;
             if range.contains(&pair) {
-                return self.apply_segment(self.active, pair);
+                return self.apply_segment(baseline, self.active, pair, false);
             }
         }
         if digit * 10 <= max as u8 {
-            self.first_digit = Some(digit);
+            self.first_digit = Some((digit, baseline));
         }
         if range.contains(&(digit as i8)) {
-            self.apply_segment(self.active, digit as i8)
+            self.apply_segment(baseline, self.active, digit as i8, false)
         } else {
             PickerUpdate::handled()
         }
@@ -259,20 +260,41 @@ impl TimePickerState {
 
     /// Applies an absolute segment edit, including edits from assistive technology.
     pub fn set_segment_value(&mut self, segment: TimeSegment, value: i8) -> PickerUpdate<Time> {
+        self.edit_segment_value(segment, value, false)
+    }
+
+    pub(crate) fn edit_segment_value(
+        &mut self,
+        segment: TimeSegment,
+        value: i8,
+        commit: bool,
+    ) -> PickerUpdate<Time> {
         let (min, max) = self.segment_limits(segment);
         if !self.segments().contains(&segment) || !(min..=max).contains(&value) {
             return PickerUpdate::ignored();
         }
         self.reset_digits();
-        self.apply_segment(segment, value)
+        self.apply_segment(self.displayed(), segment, value, commit)
     }
 
     /// Steps the active segment. Minute and second steps carry across clock fields.
     /// A bounded wrap goes to the opposite inclusive bound when the step crosses a limit.
     pub fn step(&mut self, forward: bool) -> PickerUpdate<Time> {
+        self.step_segment(self.active, forward, false)
+    }
+
+    pub(crate) fn step_segment(
+        &mut self,
+        segment: TimeSegment,
+        forward: bool,
+        commit: bool,
+    ) -> PickerUpdate<Time> {
+        if !self.set_active_segment(segment) {
+            return PickerUpdate::ignored();
+        }
         self.reset_digits();
         let time = self.displayed();
-        let seconds = match self.active {
+        let seconds = match segment {
             TimeSegment::Hour => 3_600,
             TimeSegment::Minute => 60 * u64::from(self.options.step_minutes),
             TimeSegment::Second => u64::from(self.options.step_seconds),
@@ -283,7 +305,7 @@ impl TimePickerState {
                 } else {
                     forward
                 };
-                return self.apply_segment(TimeSegment::Meridiem, i8::from(next));
+                return self.apply_segment(time, segment, i8::from(next), commit);
             }
         };
         let duration = Duration::from_secs(seconds);
@@ -294,7 +316,7 @@ impl TimePickerState {
             } else {
                 time.wrapping_sub(duration)
             };
-            return self.stage(next);
+            return self.stage(next, commit);
         }
         let (min, max) = self.bounds();
         let next = if forward {
@@ -306,7 +328,7 @@ impl TimePickerState {
             .ok()
             .filter(|value| (min..=max).contains(value))
             .unwrap_or(if forward == wrap { min } else { max });
-        self.stage(next)
+        self.stage(next, commit)
     }
 
     pub fn slots(&self) -> impl Iterator<Item = TimeSlot> + '_ {
@@ -341,18 +363,14 @@ impl TimePickerState {
         }
         self.reset_digits();
         let mut update = PickerUpdate::handled();
-        self.edit.begin(self.value, &mut update);
-        if let Some(value) = self.edit.commit(time, &mut update) {
-            self.value = value;
-        }
+        self.edit.begin(&mut update);
+        self.edit.commit(time, &mut update);
         update
     }
 
     pub fn commit(&mut self) -> PickerUpdate<Time> {
         let mut update = PickerUpdate::handled();
-        if let Some(value) = self.edit.commit(self.displayed(), &mut update) {
-            self.value = value;
-        }
+        self.edit.commit(self.displayed(), &mut update);
         self.reset_digits();
         update
     }
@@ -363,19 +381,55 @@ impl TimePickerState {
 
     pub fn cancel(&mut self) -> PickerUpdate<Time> {
         let mut update = PickerUpdate::ignored();
-        let editing = self.edit.cancel(&mut update).is_some();
+        let editing = self.edit.cancel(&mut update);
         update.handled = editing || self.first_digit.is_some();
         self.reset_digits();
         update
     }
 
+    /// Replaces the baseline and retires active edits and pending commits.
     pub fn sync_external(&mut self, time: Time) -> PickerUpdate<Time> {
         let mut update = PickerUpdate::handled();
-        self.edit.cancel(&mut update);
         self.reset_digits();
         let (min, max) = self.bounds();
-        self.value = time.clamp(min, max);
+        self.edit.replace(time.clamp(min, max), &mut update);
         update
+    }
+
+    /// Observes a revision of the current binding while preserving newer local edits.
+    pub(crate) fn observe_external(&mut self, time: Time, revision: u64) -> bool {
+        let (min, max) = self.bounds();
+        self.edit.observe(time.clamp(min, max), revision)
+    }
+
+    pub(crate) fn bind_edits(&mut self, binding: TransactionId) -> PickerUpdate<Time> {
+        let mut update = PickerUpdate::handled();
+        if self.edit.bind(binding, &mut update) {
+            self.reset_digits();
+        }
+        update
+    }
+
+    pub(crate) fn edit_binding(&self) -> Option<TransactionId> {
+        self.edit.binding()
+    }
+
+    pub(crate) fn settle_edit(
+        &mut self,
+        key: PickerEditKey,
+        mut outcome: WriteOutcome<Time>,
+    ) -> bool {
+        let (min, max) = self.bounds();
+        match &mut outcome {
+            WriteOutcome::Accepted { canonical, .. }
+            | WriteOutcome::Conflict {
+                current: canonical, ..
+            } => {
+                *canonical = (*canonical).clamp(min, max);
+            }
+            WriteOutcome::Rejected(_) => {}
+        }
+        self.edit.settle(key, outcome)
     }
 
     fn segment_limits(&self, segment: TimeSegment) -> (i8, i8) {
@@ -410,8 +464,13 @@ impl TimePickerState {
         }
     }
 
-    fn apply_segment(&mut self, segment: TimeSegment, value: i8) -> PickerUpdate<Time> {
-        let time = self.displayed();
+    fn apply_segment(
+        &mut self,
+        time: Time,
+        segment: TimeSegment,
+        value: i8,
+        commit: bool,
+    ) -> PickerUpdate<Time> {
         let edit = time.with();
         let edit = match segment {
             TimeSegment::Hour if self.options.format.hour_cycle == HourCycle::Hour12 => {
@@ -424,15 +483,19 @@ impl TimePickerState {
         };
         let (min, max) = self.bounds();
         match edit.build() {
-            Ok(time) => self.stage(time.clamp(min, max)),
+            Ok(time) => self.stage(time.clamp(min, max), commit),
             Err(_) => PickerUpdate::ignored(),
         }
     }
 
-    fn stage(&mut self, time: Time) -> PickerUpdate<Time> {
+    fn stage(&mut self, time: Time, commit: bool) -> PickerUpdate<Time> {
         let mut update = PickerUpdate::handled();
         if time != self.displayed() {
-            self.edit.begin(self.value, &mut update);
+            self.edit.begin(&mut update);
+        }
+        if commit {
+            self.edit.commit(time, &mut update);
+        } else {
             self.edit.live(time, &mut update);
         }
         update

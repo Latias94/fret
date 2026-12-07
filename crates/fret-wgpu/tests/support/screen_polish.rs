@@ -321,6 +321,53 @@ fn fractional_dpi_snaps_clip_texture_icon_and_backdrop_bounds_together() {
 }
 
 #[test]
+fn backdrop_preflight_rejects_blendable_targets_without_enabled_filtering() {
+    let instance = super::primary_gpu_instance();
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+    let required_features = wgpu::Features::FLOAT32_BLENDABLE;
+    if !adapter.features().contains(required_features) {
+        eprintln!("Skipping blendable float32 preflight: adapter lacks FLOAT32_BLENDABLE");
+        return;
+    }
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_features,
+        ..Default::default()
+    }))
+    .unwrap();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    let target = TARGET.with_color_format(wgpu::TextureFormat::R32Float);
+    renderer.validate_target(target).unwrap();
+    let size = [SIDE; 2];
+    let viewport = [0.0, 0.0, SIDE as f32, SIDE as f32, 0.0, 1.0];
+    let capabilities = renderer.backdrop_capabilities();
+    assert!(capabilities.supports_pass(TARGET, size, viewport));
+
+    let mut list = DrawList::new();
+    list.push(DrawCmd::BackdropBlur {
+        bounds: Rect::new(12.0, 12.0, 32.0, 32.0),
+        corners: Corners::default(),
+        radius: 4.0,
+        opacity: 1.0,
+        saturation: 1.0,
+    });
+    let mut state = renderer.create_pass_state();
+    renderer
+        .prepare(&mut state, &queue, &list, target, super::SURFACE)
+        .unwrap();
+    let mut encoder = device.create_command_encoder(&Default::default());
+    assert!(matches!(
+        renderer.prepare_layers(
+            &mut state,
+            &mut encoder,
+            size,
+            BackdropSource::Clear(wgpu::Color::BLACK)
+        ),
+        Err(RenderError::UnsupportedBackdropTarget)
+    ));
+    assert!(!capabilities.supports_pass(target, size, viewport));
+}
+
+#[test]
 fn floating_backdrop_samples_the_earlier_ui_and_leaves_other_pixels_sharp() {
     let (adapter, device, queue) = headless_gpu();
     let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
@@ -334,6 +381,12 @@ fn floating_backdrop_samples_the_earlier_ui_and_leaves_other_pixels_sharp() {
     list.push(quad(Rect::new(0.0, 0.0, 64.0, 128.0), RED));
     list.push(quad(Rect::new(64.0, 0.0, 64.0, 128.0), BLUE));
     let clear = BackdropSource::Clear(wgpu::Color::BLACK);
+    let [width, height] = [SIDE as f32; 2];
+    assert!(renderer.backdrop_capabilities().supports_pass(
+        TARGET,
+        [SIDE; 2],
+        [0.0, 0.0, width, height, 0.0, 1.0],
+    ));
     let mut encoder = device.create_command_encoder(&Default::default());
     let stats = renderer
         .prepare(&mut state, &queue, &list, TARGET, screen)
@@ -598,6 +651,14 @@ fn msaa_depth_hud_glass_reads_resolved_world_and_earlier_hud_before_a_crisp_mark
             .with_sample_count(4, &renderer)
             .unwrap()
             .with_depth_compare(compare);
+        let capabilities = renderer.backdrop_capabilities();
+        let viewport = [0.0, 0.0, SIDE as f32, SIDE as f32, 0.0, 1.0];
+        assert!(capabilities.supports_pass(key, [SIDE; 2], viewport));
+        assert!(!capabilities.supports_pass(
+            key.with_depth_compare(CompareFunction::Less),
+            [SIDE; 2],
+            viewport,
+        ));
         let world_key = key.with_depth_write(true);
         let occluder = register_solid_material(
             &device,

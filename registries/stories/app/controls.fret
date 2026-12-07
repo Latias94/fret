@@ -3,7 +3,15 @@
 
 @story("app.controls")
 
-import "@fret-ui/app/core.fret"
+import "@fret-ui/app/components/field.fret"
+import "@fret-ui/app/components/combobox.fret"
+import "@fret-ui/app/components/checkbox_group.fret"
+import "@fret-ui/app/components/select.fret"
+import "@fret-ui/app/components/slider.fret"
+import "@fret-ui/app/components/stepper.fret"
+import "@fret-ui/app/components/toggle.fret"
+import "@fret-ui/app/components/button_group.fret"
+import "@fret-ui/app/components/button.fret"
 import "_themes.fret"
 
 state name: String = "Atlas"

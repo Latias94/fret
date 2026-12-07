@@ -1,24 +1,39 @@
-use std::time::Duration;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use accesskit_consumer::{Tree, TreeChangeHandler};
 use fret_a11y::{Accessibility, GraftTarget, accesskit};
-use fret_core::{NodeId, layout::ViewportMetrics, text::TextLayoutCache};
+use fret_core::{
+    DirtyFlags, NodeId, NodeKind, NodeStyle,
+    layout::{Edges, Length, Position, ViewportMetrics},
+    observe::{CoreFrameStats, UiObserver},
+    paint::PaintCache,
+    text::TextLayoutCache,
+};
 use fret_data::{
     ColorScheme, DataStore, SurfaceEnvironment, UiBlueprint,
     asset::{
         AssetBytes, AssetProvider, CompositeAssetProvider, LoadOutcome, MemoryAssetProvider,
         load_blueprint,
     },
+    frame::{SurfaceFrame, SurfaceFrameInput},
+    parse_blueprint,
     patch::MountOptions,
 };
 use fret_game::{
     combat::{DamageNumberEvent, DamageNumberMotion, DamageNumberPool},
     compass::CompassTape,
+    hud_root::HudRoot,
     mount::{GAME_TAGS, GameHudMount, HudMountError, ResourceBarPaths},
     resource_bar::{ResourceBar, TrailDecay},
     telemetry::ThreatRing,
 };
-use fret_render::Color;
+use fret_render::{Color, DrawList};
 use fret_test::{FretTester, golden::CpuGoldenRenderer, measure_allocations};
 use fret_ui_assets::BuiltinAssetProvider;
 
@@ -99,8 +114,17 @@ fn forward(yaw: f32) -> [f32; 3] {
     [sin, 0.0, -cos]
 }
 
+#[derive(Default)]
+struct LayoutCount(AtomicUsize);
+
+impl UiObserver for LayoutCount {
+    fn on_frame(&self, stats: CoreFrameStats) {
+        self.0.fetch_add(stats.layout_passes, Ordering::Relaxed);
+    }
+}
+
 #[test]
-fn mounted_120_hz_game_telemetry_paints_without_a_single_taffy_solve() {
+fn mounted_120_hz_game_telemetry_paints_without_allocating_or_relayout() {
     let mut bar = ResourceBar::new(
         1.0,
         0.125,
@@ -109,6 +133,20 @@ fn mounted_120_hz_game_telemetry_paints_without_a_single_taffy_solve() {
         },
     );
     let (mut ui, paths) = hud(&bar);
+    let mut opaque_shield = bar.project();
+    opaque_shield.shield = 1.0;
+    assert!(paths.publish(&mut ui.store, opaque_shield));
+    let root = ui.tree.parent(node(&ui, "health")).unwrap();
+    let sticky_style = NodeStyle::default().with(|style| {
+        style.width = Length::Px(1.0);
+        style.height = Length::Px(1.0);
+        style.position = Position::Sticky;
+    });
+    for _ in 0..9 {
+        let sticky = ui.tree.spawn(NodeKind::Box, sticky_style.clone());
+        ui.tree.append_child(root, sticky).unwrap();
+    }
+    ui.pump(Duration::ZERO).unwrap();
     let health = attach(&mut ui, "health");
     let compass = attach(&mut ui, "tape");
     let threats = attach(&mut ui, "threats");
@@ -142,63 +180,89 @@ fn mounted_120_hz_game_telemetry_paints_without_a_single_taffy_solve() {
     assert!(threats.project_threats(&mut ui.tree, &ring, forward(-30.0)));
     assert!(damage.project_damage(&mut ui.tree, &pool));
     ui.pump(Duration::ZERO).unwrap();
-    let layout_bounds = ids.map(|id| ui.tree.bounds(id).unwrap());
-    let initial_waypoint = ui.tree.visual_bounds(waypoint).unwrap();
-    let initial_damage = ui.tree.visual_bounds(damage_number).unwrap();
-    let initial_threat = ui.tree.visual_bounds(bearing).unwrap();
     let timestep = 1.0 / 120.0;
-    let frame_duration = Duration::from_secs_f32(timestep);
-    let mut layouts = 0;
-    for frame in 1..=120 {
-        let fraction = frame as f32 / 120.0;
-        if frame == 1 {
-            bar.set_current(0.5);
+    let mut text = TextLayoutCache::new();
+    let glyph = &ui.draw_list().glyphs()[0];
+    text.register_font_blob(ui.glyph_font(glyph.key.font_id).unwrap().face.data.clone());
+    let mut cache = PaintCache::new();
+    let mut list = DrawList::new();
+    let input = SurfaceFrameInput::new(ui.root(), ViewportMetrics::new(SIZE.into()), 1.0, timestep);
+    let mut present = |ui: &mut FretTester| {
+        SurfaceFrame {
+            tree: &mut ui.tree,
+            store: &mut ui.store,
+            text: &mut text,
+            paint_cache: &mut cache,
+            draw_list: &mut list,
         }
-        bar.set_preview_delta(-0.2 * fraction);
-        bar.set_shield(fraction);
-        bar.tick(timestep);
-        ring.tick(timestep);
-        pool.tick(timestep);
-        let sample = bar.project();
-        assert!(paths.publish(&mut ui.store, sample));
-        assert!(health.project_resource(&mut ui.tree, sample));
-        let yaw = -30.0 + 60.0 * fraction;
-        assert!(compass.project_compass(&mut ui.tree, &[tape.project(yaw, 0.0, 1.0)]));
-        assert!(threats.project_threats(&mut ui.tree, &ring, forward(yaw)));
-        assert!(damage.project_damage(&mut ui.tree, &pool));
-        let presented = ui.pump(frame_duration).unwrap();
-        assert!(
-            presented.repainted,
-            "frame {frame} must extract a changed draw list"
-        );
-        assert_eq!(presented.stats.layout_passes, 0, "frame {frame}");
-        assert_eq!(
-            (presented.stats.spawned, presented.stats.removed),
-            (0, 0),
-            "frame {frame}"
-        );
-        layouts += presented.stats.layout_passes;
-    }
-    assert_eq!(layouts, 0);
+        .finish(input, |input, tree, text| {
+            input.layout(tree, text);
+            None
+        })
+    };
+    present(&mut ui);
+    let layout_bounds = ids.map(|id| ui.tree.bounds(id).unwrap());
+    let initial_waypoint = ui.tree.paint_bounds(waypoint).unwrap();
+    let initial_damage = ui.tree.paint_bounds(damage_number).unwrap();
+    let initial_threat = ui.tree.paint_bounds(bearing).unwrap();
+    let observer = Arc::new(LayoutCount::default());
+    ui.tree.set_observer(Some(observer.clone()));
+    // Warm the changed paint transforms and opacity lanes before taking the budget.
+    let mut warming = bar.project();
+    warming.current = 0.5;
+    warming.ghost_trail = 0.8;
+    warming.preview = 0.4;
+    warming.shield = 0.25;
+    assert!(health.project_resource(&mut ui.tree, warming));
+    assert!(compass.project_compass(&mut ui.tree, &[tape.project(1.0, 0.0, 1.0)]));
+    assert!(threats.project_threats(&mut ui.tree, &ring, forward(1.0)));
+    pool.tick(timestep);
+    assert!(damage.project_damage(&mut ui.tree, &pool));
+    assert!(present(&mut ui).repainted);
+    let (_, allocations) = measure_allocations(|| {
+        let ui = &mut ui;
+        for frame in 1..=120 {
+            let fraction = frame as f32 / 120.0;
+            if frame == 1 {
+                bar.set_current(0.5);
+            }
+            bar.set_preview_delta(-0.2 * fraction);
+            bar.set_shield(fraction);
+            bar.tick(timestep);
+            ring.tick(timestep);
+            pool.tick(timestep);
+            let sample = bar.project();
+            assert!(health.project_resource(&mut ui.tree, sample));
+            let yaw = -30.0 + 60.0 * fraction;
+            assert!(compass.project_compass(&mut ui.tree, &[tape.project(yaw, 0.0, 1.0)]));
+            assert!(threats.project_threats(&mut ui.tree, &ring, forward(yaw)));
+            assert!(damage.project_damage(&mut ui.tree, &pool));
+            let presented = present(ui);
+            assert!(presented.repainted, "frame {frame} must repaint");
+            assert_eq!(observer.0.load(Ordering::Relaxed), 0, "frame {frame}");
+        }
+    });
+    assert_eq!(allocations, 0);
     assert_eq!(ids.map(|id| ui.tree.bounds(id).unwrap()), layout_bounds);
     assert_eq!(
-        ui.tree.visual_bounds(current).unwrap().width,
+        ui.tree.paint_bounds(current).unwrap().width,
         layout_bounds[0].width * 0.5
     );
     assert!(
-        (ui.tree.visual_bounds(ghost).unwrap().width - layout_bounds[1].width * 0.5625).abs()
-            < 0.01
+        (ui.tree.paint_bounds(ghost).unwrap().width - layout_bounds[1].width * 0.5625).abs() < 0.01
     );
     assert!(
-        (ui.tree.visual_bounds(preview).unwrap().width - layout_bounds[2].width * 0.2).abs() < 0.01
+        (ui.tree.paint_bounds(preview).unwrap().width - layout_bounds[2].width * 0.2).abs() < 0.01
     );
     assert_eq!(ui.tree.style(shield_ink).unwrap().opacity, 1.0);
-    assert!(ui.tree.visual_bounds(waypoint).unwrap().x < initial_waypoint.x);
-    assert!(ui.tree.visual_bounds(damage_number).unwrap().y < initial_damage.y);
-    assert_ne!(ui.tree.visual_bounds(bearing).unwrap(), initial_threat);
+    assert!(ui.tree.paint_bounds(waypoint).unwrap().x < initial_waypoint.x);
+    assert!(ui.tree.paint_bounds(damage_number).unwrap().y < initial_damage.y);
+    assert_ne!(ui.tree.paint_bounds(bearing).unwrap(), initial_threat);
     assert!(ui.tree.style(damage_number).unwrap().opacity < 0.5);
     assert!(ui.check_layout_anomalies().is_empty());
 
+    ui.tree.mark_dirty(ui.root(), DirtyFlags::PAINT);
+    ui.pump(Duration::ZERO).unwrap();
     let rendered = CpuGoldenRenderer::default().capture(&ui).unwrap().image;
     let hud_backdrop = rendered.pixel(0, rendered.size()[1] - 1).unwrap();
     let tape_bounds = ui.tree.bounds(node(&ui, "tape")).unwrap();
@@ -210,9 +274,50 @@ fn mounted_120_hz_game_telemetry_paints_without_a_single_taffy_solve() {
         ("bearing-ink", hud_backdrop),
         ("damage-number", hud_backdrop),
     ] {
-        let bounds = ui.tree.visual_bounds(node(&ui, key)).unwrap();
+        let bounds = ui.tree.paint_bounds(node(&ui, key)).unwrap();
         assert!(rendered.ink_bounds(bounds, backdrop, 3).is_some(), "{key}");
     }
+}
+
+#[test]
+fn hud_layout_keeps_content_inside_the_local_safe_area_in_rtl() {
+    let mut ui = FretTester::mount(
+        parse_blueprint(
+            r#"@fret(1)
+template Main {
+    row { width: 960px; height: 320px
+        box { width: 640px; height: 320px }
+        box { key: "pane"; width: 320px; height: 320px; direction: "rtl"
+            box { key: "safe"; box { key: "fill"; width: 100%; height: 100% } }
+        }
+    }
+}"#,
+        )
+        .unwrap(),
+        "Main",
+        (960.0, 320.0),
+        &[],
+    )
+    .unwrap();
+    let content = node(&ui, "safe");
+    let mut pane_metrics = ViewportMetrics::new([320.0, 320.0]);
+    pane_metrics.safe_area = Edges {
+        left: 40.0,
+        right: 4.0,
+        top: 24.0,
+        bottom: 16.0,
+    };
+    let hud = HudRoot::new(0.8).unwrap();
+    let local = hud
+        .apply_layout(&mut ui.tree, content, pane_metrics)
+        .unwrap();
+    ui.pump(Duration::ZERO).unwrap();
+    let pane = ui.tree.bounds(node(&ui, "pane")).unwrap();
+    let laid_out = ui.tree.bounds(content).unwrap();
+    assert_eq!(laid_out, local.translated([pane.x, pane.y]));
+    assert_eq!(ui.tree.bounds(node(&ui, "fill")), Some(laid_out));
+    assert_eq!(local.width, 224.0);
+    assert_eq!(local.height, 280.0);
 }
 
 #[test]
@@ -419,6 +524,14 @@ fn mount_binding_rejects_foreign_trees_and_releases_removed_parts() {
     let (mut ui, paths) = hud(&bar);
     let mut health = attach(&mut ui, "health");
     let (mut foreign, _) = hud(&bar);
+    let health_node = node(&ui, "health");
+    ui.with_mount(|tree, _, _, mount| {
+        assert!(matches!(
+            GameHudMount::attach(tree, &foreign.store, mount, health_node),
+            Err(HudMountError::WrongMount)
+        ));
+    })
+    .unwrap();
     assert!(!paths.publish(&mut foreign.store, bar.project()));
     assert!(!health.project_resource(&mut foreign.tree, bar.project()));
     assert_eq!(
@@ -434,4 +547,24 @@ fn mount_binding_rejects_foreign_trees_and_releases_removed_parts() {
     })
     .unwrap();
     assert!(!health.project_resource(&mut ui.tree, bar.project()));
+}
+
+#[test]
+fn empty_hud_accepts_only_the_store_for_its_mount() {
+    let blueprint = parse_blueprint(
+        "@fret(1)\ntemplate Main { game_damage_numbers { key: \"empty-damage\" } }",
+    )
+    .unwrap();
+    let mut ui = FretTester::mount(blueprint, "Main", SIZE, GAME_TAGS).unwrap();
+    let root = node(&ui, "empty-damage");
+    let foreign = DataStore::new();
+    ui.with_mount(|tree, store, _, mount| {
+        assert!(matches!(
+            GameHudMount::attach(tree, &foreign, mount, root),
+            Err(HudMountError::WrongMount)
+        ));
+        let hud = GameHudMount::attach(tree, store, mount, root).unwrap();
+        assert!(hud.project_damage(tree, &DamageNumberPool::new(0)));
+    })
+    .unwrap();
 }

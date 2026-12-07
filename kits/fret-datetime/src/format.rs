@@ -78,6 +78,7 @@ impl DateFormatSpec {
     }
 
     /// Accepts one or two ASCII digits for month and day and a four-digit, optionally negative year.
+    /// ISO also accepts signed, six-digit expanded years.
     pub fn parse(self, text: &str) -> Result<Date, DateTimeParseError> {
         use DateTimeParseError::{DateSyntax, Empty, InvalidDate};
         let text = text.trim();
@@ -102,10 +103,16 @@ impl DateFormatSpec {
             }
         };
         let digits = year.strip_prefix('-').unwrap_or(year);
-        if digits.len() != 4 || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        let expanded =
+            self == Self::ISO && matches!(year.as_bytes(), [b'+' | b'-', ..]) && year.len() == 7;
+        let digits = if expanded { &year[1..] } else { digits };
+        if (!expanded && digits.len() != 4) || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
             return Err(DateSyntax);
         }
-        let year = year.parse().map_err(|_| DateSyntax)?;
+        if expanded && year == "-000000" {
+            return Err(InvalidDate);
+        }
+        let year = year.parse().map_err(|_| InvalidDate)?;
         let month = small_number(month).ok_or(DateSyntax)?;
         let day = small_number(day).ok_or(DateSyntax)?;
         Date::new(year, month, day).map_err(|_| InvalidDate)

@@ -195,6 +195,7 @@ impl WgpuUiRenderer {
             state.prepared = None;
             state.last_stats = FrameStats::default();
             state.resources.clear();
+            state.revisions.textures.clear();
             state.pipeline_pins = [None, None];
             state.glyph_pins.retire();
             state.glyph_pins = Arc::default();
@@ -209,6 +210,14 @@ impl WgpuUiRenderer {
                 && self.resources_current(&state.revisions)
         }) {
             frame.surface = surface;
+            if self.refresh_texture_bindings(&mut state.revisions) {
+                if let Some(layers) = &mut state.layers {
+                    layers.ready = false;
+                }
+                if let Some(backdrop) = &mut state.backdrop {
+                    backdrop.invalidate();
+                }
+            }
             state.last_stats.instance_upload_bytes = 0;
             state.last_stats.atlas_rasterizations = 0;
             state.last_stats.atlas_upload_bytes = 0;
@@ -366,11 +375,17 @@ impl WgpuUiRenderer {
                 ),
                 Pipeline::Sprite(id) | Pipeline::External(id) => {
                     let id = TextureId(id);
-                    let slot = Arc::clone(&self.textures[&id]);
+                    state
+                        .revisions
+                        .textures
+                        .get_mut(&id)
+                        .expect("collected texture revision")
+                        .binding
+                        .get_or_insert_with(|| Arc::clone(&self.textures[&id]));
                     if matches!(batch.key.pipeline, Pipeline::Sprite(_)) {
-                        BatchResources::Sprite(slot)
+                        BatchResources::Sprite(id)
                     } else {
-                        BatchResources::External(slot)
+                        BatchResources::External(id)
                     }
                 }
                 Pipeline::Backdrop(id) => {
@@ -443,6 +458,7 @@ impl WgpuUiRenderer {
                 .inspect_err(|_| {
                     pins.clear();
                     state.resources.clear();
+                    state.revisions.textures.clear();
                     state.backdrop = None;
                 })?;
         }
@@ -518,21 +534,36 @@ impl WgpuUiRenderer {
                 Ok(None)
             }
         };
+        revisions.textures.clear();
         self.admission_geometry = geometry;
         self.admission_revisions = revisions;
         result
     }
 
     fn resources_current(&self, revisions: &ResourceRevisions) -> bool {
-        revisions.textures.iter().all(|(id, revision)| {
+        revisions.textures.iter().all(|(id, prepared)| {
             self.textures
                 .get(id)
-                .is_some_and(|slot| slot.revision == *revision)
+                .is_some_and(|slot| slot.geometry_revision == prepared.geometry_revision)
         }) && revisions.materials.iter().all(|(id, target, revision)| {
             self.materials
                 .get(&(*id, *target))
                 .is_some_and(|material| material.revision == *revision)
         })
+    }
+
+    fn refresh_texture_bindings(&self, revisions: &mut ResourceRevisions) -> bool {
+        let mut changed = false;
+        for (id, prepared) in &mut revisions.textures {
+            if let Some(binding) = &mut prepared.binding {
+                let current = &self.textures[id];
+                if !Arc::ptr_eq(current, binding) {
+                    *binding = Arc::clone(current);
+                    changed = true;
+                }
+            }
+        }
+        changed
     }
 }
 

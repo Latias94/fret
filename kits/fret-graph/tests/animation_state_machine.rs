@@ -1,6 +1,6 @@
 mod support;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use fret_canvas::sample_cubic_at_t;
 use fret_core::{EditPhase, Modifiers, PointerButton, PointerId, TransactionId, TransactionSink};
@@ -514,6 +514,167 @@ fn marquee_lasso_toggle_and_multi_node_undo_are_atomic() {
 }
 
 #[test]
+fn pane_clip_bounds_wire_pick_and_captured_area_selection() {
+    let pane = Rect::new(40.0, 30.0, 100.0, 100.0);
+    let node = |id, position, size, side| {
+        let mut node = GraphNode::new(id, "Node", position, size);
+        node.ports.push(PortSpec {
+            key: STATE,
+            label: "".into(),
+            direction: PortDirection::Bidirectional,
+            type_tag: "Transition".into(),
+            slot: PortSlot::Anchored {
+                side,
+                fraction: 0.5,
+            },
+        });
+        node
+    };
+    let port = |id| PortRef::new(id, STATE);
+    let crossing = EdgeId(1);
+    let clipped = EdgeId(2);
+    let snapshot = GraphSnapshot::new(
+        [
+            node(IDLE, [60.0, 45.0], [14.0, 12.0], PortSide::Left),
+            node(WALK, [134.0, 45.0], [12.0, 12.0], PortSide::Right),
+            node(RUN, [74.0, 90.0], [12.0, 8.0], PortSide::Right),
+            node(JUMP, [162.0, 90.0], [12.0, 8.0], PortSide::Left),
+            node(ENTRY, [142.0, 99.0], [2.0, 6.0], PortSide::Bottom),
+            node(EXIT, [142.0, 117.0], [2.0, 6.0], PortSide::Top),
+        ],
+        [
+            GraphEdge::new(crossing, port(RUN), port(JUMP)),
+            GraphEdge::new(clipped, port(ENTRY), port(EXIT)),
+        ],
+        [GraphGroup {
+            id: LOCOMOTION,
+            title: "Outside".into(),
+            rect: Rect::new(145.0, 40.0, 30.0, 82.0),
+            padding: 0.0,
+            collapsed: false,
+        }],
+    )
+    .unwrap();
+    let mut host = AnimationHost::new(&snapshot);
+    let mut graph = GraphController::new(snapshot, pane, GraphConfig::default()).unwrap();
+    assert!(graph.set_view([90.0, 80.0], 1.0));
+    assert_eq!(graph.hit_test([139.0, 111.0]), GraphHit::Canvas);
+    assert_eq!(graph.hit_test([112.0, 94.0]), GraphHit::Edge(crossing));
+
+    send(&mut graph, press([50.0, 38.0]), &StateMachine, &mut host);
+    send(
+        &mut graph,
+        release([181.0, 125.0]),
+        &StateMachine,
+        &mut host,
+    );
+    assert_eq!(
+        graph.selection().iter().collect::<BTreeSet<_>>(),
+        BTreeSet::from([
+            GraphSelectId::Node(IDLE),
+            GraphSelectId::Node(WALK),
+            GraphSelectId::Node(RUN),
+            GraphSelectId::Edge(crossing),
+        ])
+    );
+
+    send(
+        &mut graph,
+        GraphInput::Press {
+            pointer: MOUSE,
+            button: PointerButton::Primary,
+            position: [50.0, 38.0],
+            modifiers: Modifiers::default(),
+            space_held: false,
+            selection_tool: SelectionTool::Lasso,
+        },
+        &StateMachine,
+        &mut host,
+    );
+    for point in [
+        [181.0, 38.0],
+        [181.0, 125.0],
+        [142.0, 125.0],
+        [142.0, 65.0],
+        [50.0, 65.0],
+    ] {
+        send(&mut graph, movement(point), &StateMachine, &mut host);
+    }
+    send(&mut graph, release([50.0, 38.0]), &StateMachine, &mut host);
+    assert_eq!(
+        graph.selection().iter().collect::<BTreeSet<_>>(),
+        BTreeSet::from([GraphSelectId::Node(IDLE), GraphSelectId::Node(WALK)])
+    );
+}
+
+#[test]
+fn large_world_node_has_positive_paint_bounds_and_a_precise_hit_box() {
+    let x = 16_777_216.0;
+    let snapshot =
+        GraphSnapshot::new([GraphNode::new(IDLE, "", [x, 16.0], [1.0, 7.0])], [], []).unwrap();
+    let mut graph = GraphController::new(
+        snapshot,
+        Rect::new(40.0, 30.0, 80.0, 60.0),
+        GraphConfig::default(),
+    )
+    .unwrap();
+    assert!(graph.set_view([f64::from(x) + 0.5, 20.0], 4.0));
+    let paint = GraphPaint::default();
+    let mut output = GraphRenderOutput::default();
+    build_graph_scene(&graph, &paint, MaterialId(4), &mut output);
+    assert!(output.draw_list().commands().iter().any(|command| {
+        matches!(command, DrawCmd::SdfQuad { bounds, fill, .. }
+            if *fill == paint.node && *bounds == Rect::new(78.0, 44.0, 4.0, 28.0))
+    }));
+    assert_eq!(graph.hit_test([81.5, 60.0]), GraphHit::NodeHeader(IDLE));
+    assert_eq!(graph.hit_test([82.5, 60.0]), GraphHit::Canvas);
+}
+
+#[test]
+fn captured_pan_applies_the_matching_release_position() {
+    let (mut graph, mut host) = fixture();
+    let before = graph.view().center();
+    send(
+        &mut graph,
+        GraphInput::Press {
+            pointer: MOUSE,
+            button: PointerButton::Middle,
+            position: [300.0, 30.0],
+            modifiers: Modifiers::default(),
+            space_held: false,
+            selection_tool: SelectionTool::Marquee,
+        },
+        &StateMachine,
+        &mut host,
+    );
+    send(
+        &mut graph,
+        movement([312.0, 41.0]),
+        &StateMachine,
+        &mut host,
+    );
+    assert!(
+        !graph
+            .handle_input(release([400.0, 40.0]), &StateMachine, &mut host)
+            .unwrap()
+    );
+    assert_eq!(graph.view().center(), [before[0] - 12.0, before[1] - 11.0]);
+    send(
+        &mut graph,
+        GraphInput::Release {
+            pointer: MOUSE,
+            button: PointerButton::Middle,
+            position: [325.0, 64.0],
+        },
+        &StateMachine,
+        &mut host,
+    );
+    assert_eq!(graph.view().center(), [before[0] - 25.0, before[1] - 34.0]);
+    assert!(graph.view().captured_pointer().is_none());
+    assert!(host.phases.is_empty());
+}
+
+#[test]
 fn group_drag_cancels_after_auto_pan_and_live_rejection() {
     let (mut graph, mut host) = fixture();
     let before = graph.snapshot().clone();
@@ -528,14 +689,14 @@ fn group_drag_cancels_after_auto_pan_and_live_rejection() {
     assert_eq!(graph.snapshot().group(LOCOMOTION).unwrap().rect.x, 842.0);
     assert!(
         graph
-            .advance_auto_pan(0.1, &StateMachine, &mut host)
+            .advance_auto_pan(0.5, &StateMachine, &mut host)
             .unwrap()
     );
-    assert_eq!(graph.view().center(), [451.5, 210.0]);
-    assert_eq!(graph.snapshot().group(LOCOMOTION).unwrap().rect.x, 873.5);
+    assert_eq!(graph.view().center(), [435.75, 210.0]);
+    assert_eq!(graph.snapshot().group(LOCOMOTION).unwrap().rect.x, 857.75);
     assert_eq!(
         graph.snapshot().node(IDLE).unwrap().position,
-        [873.5, 168.0]
+        [857.75, 168.0]
     );
     send(&mut graph, GraphInput::Escape, &StateMachine, &mut host);
     assert_eq!(graph.snapshot(), &before);

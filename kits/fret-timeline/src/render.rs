@@ -1,8 +1,8 @@
 //! Timeline painting in the shared DrawList ABI, with reusable GPU stroke batches.
 
 use fret_canvas::{
-    CanvasCmd, Painter2D, PathBuilder, Stroke, StrokeBatch, StrokeMesh, StrokeOptions, StrokePaint,
-    VectorPath,
+    CanvasCmd, GridAxis, Painter2D, PathBuilder, Stroke, StrokeBatch, StrokeMesh, StrokeOptions,
+    StrokePaint, VectorPath, ViewPanner,
 };
 use fret_core::{
     NodeId, UiTree,
@@ -12,8 +12,8 @@ use fret_render::{BorderWidths, ClipShape, Color, DrawCmd, DrawList, QuadPaint, 
 use smallvec::SmallVec;
 
 use crate::{
-    CurveEditor, CurveSegment, RulerLabel, TimelineController, TimelineMode, TimelinePanes,
-    TimelineSelectId, TrackId,
+    CurveEditor, CurveSegment, TimelineController, TimelineMode, TimelinePanes, TimelineSelectId,
+    TrackId,
     dopesheet::{bottom, contains, right},
 };
 
@@ -107,11 +107,10 @@ impl TimelineRenderer {
                 opacity,
             );
         }
-        for tick in timeline.time_axis().ruler_ticks(
-            f64::from(pane.x)..right(pane),
-            timeline.frame_rate(),
-            RulerLabel::Frames,
-        ) {
+        for tick in timeline
+            .time_axis()
+            .ruler_marks(f64::from(pane.x)..right(pane), timeline.frame_rate())
+        {
             let color = if tick.major {
                 self.style.major_grid
             } else {
@@ -209,7 +208,7 @@ impl TimelineRenderer {
         for track in editor.tracks() {
             for key in editor.keys(track.id) {
                 let center = editor
-                    .data_to_screen(key.position.map(f64::from))
+                    .data_to_screen(key.position_f64())
                     .map(|coord| coord as f32);
                 if contains(pane, center) {
                     let selected = timeline
@@ -354,22 +353,21 @@ fn grid_paths(
     let pane = editor.bounds();
     let right = right(pane);
     let bottom = bottom(pane) as f32;
-    let ticks = timeline.time_axis().ruler_ticks(
-        f64::from(pane.x)..right,
-        timeline.frame_rate(),
-        RulerLabel::Frames,
-    );
-    let value_grid = editor.value_axis().grid(pane);
+    let value_grid = editor.value_axis().panner(pane);
     for (major, color) in [(false, style.minor_grid), (true, style.major_grid)] {
         path.clear();
-        for tick in ticks.iter().filter(|tick| tick.major == major) {
+        for tick in timeline
+            .time_axis()
+            .ruler_marks(f64::from(pane.x)..right, timeline.frame_rate())
+            .filter(|tick| tick.major == major)
+        {
             let x = tick.screen_x as f32;
             path.move_to([x, pane.y]).line_to([x, bottom]);
         }
         for tick in value_grid
             .iter()
-            .flat_map(|grid| &grid.ticks)
-            .filter(|tick| tick.major == major)
+            .flat_map(ViewPanner::grid_lines)
+            .filter(|tick| tick.axis == GridAxis::Y && tick.major == major)
         {
             let y = tick.screen as f32;
             path.move_to([pane.x, y]).line_to([right as f32, y]);

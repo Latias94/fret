@@ -26,6 +26,7 @@ use fret_data::{
 };
 use fret_grid::{Cell, DATA_GRID_TAG, GridItem, GridMounts, GridSlot};
 use fret_render::Color;
+use fret_syntax::{SyntaxKind, SyntaxNode, ast};
 use fret_table::{DATA_TABLE_TAG, Tables};
 #[cfg(feature = "registry-goldens")]
 use fret_test::golden::{GoldenRenderer, GoldenTolerance};
@@ -458,6 +459,7 @@ const APP_FILES: &[&str] = &[
     "separator",
     "text_area",
     "password_input",
+    "pin_input",
     "segmented_control",
     "radio_group",
     "combobox",
@@ -752,13 +754,19 @@ fn load_dir_tree(
 
 impl Pack {
     fn read(kind: &'static str) -> Self {
+        let package = format!("@fret-ui/{kind}");
+        let folder = root().join(format!("fret-ui-{kind}"));
         let mut roots = PackageRoots::new();
-        roots.insert(&format!("@fret-ui/{kind}")).unwrap();
+        roots.insert(&package).unwrap();
         roots.insert("@fret-ui/icons").unwrap();
         roots.insert("@fret-ui/stories").unwrap();
         let mut support = BTreeMap::new();
         let stories_dir = root().join("stories");
         load_dir_tree(&stories_dir, &stories_dir, "@fret-ui/stories", &mut support);
+        let package_stories = folder.join("stories");
+        if package_stories.is_dir() {
+            load_dir_tree(&folder, &package_stories, &package, &mut support);
+        }
         if kind == "studio" {
             roots.insert("@fret-ui/app").unwrap();
             let app_dir = root().join("fret-ui-app");
@@ -770,7 +778,6 @@ impl Pack {
             kind,
             roots,
         };
-        let folder = root().join(format!("fret-ui-{kind}"));
         for file in ["index.fret", "gallery.fret", "core.fret"]
             .into_iter()
             .map(|name| folder.join(name))
@@ -1098,6 +1105,14 @@ fn tokenized_metric(value: &PropExpr, group: &str) -> bool {
             if matches!(group, "space." | "radius.") && matches!(expr, "0" | "0px") {
                 return true;
             }
+            if group == "radius." && (expr.starts_with("min(") || expr.starts_with("max(")) {
+                let parsed = fret_syntax::parse_expr(expr);
+                return parsed.is_ok()
+                    && ast::child::<ast::Expr>(&parsed.root()).is_some_and(|expr| {
+                        use ast::AstNode;
+                        tokenized_radius(expr.syntax(), &token) == Some(true)
+                    });
+            }
             let Some((name, operator)) = expr.strip_prefix("$(").and_then(|s| s.split_once(')'))
             else {
                 return false;
@@ -1124,6 +1139,33 @@ fn tokenized_metric(value: &PropExpr, group: &str) -> bool {
     }
 }
 
+// A derived radius may use spacing and scalar offsets, with at least one radius token.
+fn tokenized_radius(node: &SyntaxNode, radius: &impl Fn(&str) -> bool) -> Option<bool> {
+    use ast::AstNode;
+    match node.kind() {
+        SyntaxKind::Query => {
+            let query = ast::Query::cast(node.clone())?;
+            let path = query.path()?;
+            let name = path.syntax().text();
+            let is_radius = radius(name);
+            (is_radius || name.starts_with("space.")).then_some(is_radius)
+        }
+        SyntaxKind::LiteralExpr => node.text().trim().parse::<f64>().ok().map(|_| false),
+        SyntaxKind::ParenExpr | SyntaxKind::BinaryExpr | SyntaxKind::CallExpr => {
+            if node.kind() == SyntaxKind::CallExpr {
+                let call = ast::CallExpr::cast(node.clone())?;
+                if !matches!(call.name()?.syntax().text(), "min" | "max") {
+                    return None;
+                }
+            }
+            ast::children::<ast::Expr>(node).try_fold(false, |has_radius, arg| {
+                Some(tokenized_radius(arg.syntax(), radius)? || has_radius)
+            })
+        }
+        _ => None,
+    }
+}
+
 #[test]
 fn metric_expressions_keep_hyphenated_token_names_intact() {
     assert!(tokenized_metric(
@@ -1136,6 +1178,14 @@ fn metric_expressions_keep_hyphenated_token_names_intact() {
     ));
     assert!(tokenized_metric(
         &PropExpr::Expression("$(radius.md) - 3".into()),
+        "radius."
+    ));
+    assert!(tokenized_metric(
+        &PropExpr::Expression("min($(radius.sm), max(0, $(radius.md) - $(space.xs) - 1))".into()),
+        "radius."
+    ));
+    assert!(!tokenized_metric(
+        &PropExpr::Expression("max(0, $(space.xs) - 1)".into()),
         "radius."
     ));
     assert!(!tokenized_metric(
@@ -1594,6 +1644,14 @@ fn app_components_are_live_across_gallery_pages_and_catalog_fixture() {
         (
             pack.load("@fret-ui/stories/app/datetime.fret"),
             (768.0, 440.0),
+        ),
+        (
+            pack.load("@fret-ui/stories/app/pin_input.fret"),
+            (560.0, 544.0),
+        ),
+        (
+            pack.load("@fret-ui/stories/app/tag_input.fret"),
+            (560.0, 420.0),
         ),
     ];
     let story_manifests: Vec<_> = stories

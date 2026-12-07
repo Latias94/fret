@@ -13,17 +13,17 @@ pub enum TrailDecay {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Trail {
     Settled,
-    Holding(f32),
+    Holding(f64),
     Decaying,
 }
 
 #[derive(Debug, Clone)]
 pub struct ResourceBar {
     current: f32,
-    ghost_trail: f32,
+    ghost_trail: f64,
     preview_delta: f32,
     shield: f32,
-    hold_secs: f32,
+    hold_secs: f64,
     decay: TrailDecay,
     trail: Trail,
 }
@@ -54,10 +54,10 @@ impl ResourceBar {
         let current = unit(current);
         Self {
             current,
-            ghost_trail: current,
+            ghost_trail: f64::from(current),
             preview_delta: 0.0,
             shield: 0.0,
-            hold_secs: seconds(hold_secs),
+            hold_secs: f64::from(seconds(hold_secs)),
             decay,
             trail: Trail::Settled,
         }
@@ -68,7 +68,7 @@ impl ResourceBar {
         if next < self.current {
             self.trail = Trail::Holding(self.hold_secs);
         } else if next > self.current {
-            self.ghost_trail = next;
+            self.ghost_trail = f64::from(next);
             self.trail = Trail::Settled;
         }
         self.current = next;
@@ -87,7 +87,7 @@ impl ResourceBar {
     }
 
     pub fn tick(&mut self, dt: f32) {
-        let mut dt = seconds(dt);
+        let mut dt = f64::from(seconds(dt));
         match self.trail {
             Trail::Settled => return,
             Trail::Holding(remaining) if dt < remaining => {
@@ -98,28 +98,29 @@ impl ResourceBar {
             Trail::Decaying => {}
         }
         self.trail = Trail::Decaying;
-        let gap = self.ghost_trail - self.current;
+        let current = f64::from(self.current);
+        let gap = self.ghost_trail - current;
         let remaining = match self.decay {
             TrailDecay::Linear { units_per_second } if seconds(units_per_second) > 0.0 => {
-                gap - units_per_second * dt
+                gap - f64::from(units_per_second) * dt
             }
             TrailDecay::Exponential { half_life_secs } if seconds(half_life_secs) > 0.0 => {
-                gap * (-dt / half_life_secs).exp2()
+                gap * (-dt / f64::from(half_life_secs)).exp2()
             }
             _ => 0.0,
         };
-        if remaining <= f32::EPSILON {
-            self.ghost_trail = self.current;
+        if remaining <= f64::from(f32::EPSILON) {
+            self.ghost_trail = current;
             self.trail = Trail::Settled;
         } else {
-            self.ghost_trail = (self.current + remaining).min(self.ghost_trail);
+            self.ghost_trail = (current + remaining).min(self.ghost_trail);
         }
     }
 
     pub fn project(&self) -> ResourceBarProjection {
         ResourceBarProjection {
             current: self.current,
-            ghost_trail: self.ghost_trail,
+            ghost_trail: self.ghost_trail as f32,
             preview: unit(self.current + self.preview_delta),
             shield: self.shield,
         }

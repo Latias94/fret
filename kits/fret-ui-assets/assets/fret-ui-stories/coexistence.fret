@@ -3,7 +3,7 @@
 
 @story("coexistence")
 
-import "@fret-ui/app/index.fret" as app
+import "@fret-ui/app/components/field.fret" as app
 import "@fret-ui/studio/components/status_bar.fret" as studio
 
 theme dark @theme(palette: "dark") {

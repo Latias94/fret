@@ -236,6 +236,19 @@ fn date_picker_range_is_one_transaction_and_rejects_blocked_interiors() {
 }
 
 #[test]
+fn date_picker_pastes_expanded_iso_into_a_local_format() {
+    let mut picker = date_picker();
+    let day = Date::new(-2024, 3, 10).unwrap();
+    assert_eq!(
+        phases(picker.paste("-002024-03-10")),
+        [EditPhase::Begin, EditPhase::Live]
+    );
+    assert_eq!(picker.draft(), "03/10/-2024");
+    assert_eq!(phases(picker.commit()), [EditPhase::Commit]);
+    assert_eq!(picker.value(), CalendarSelection::Single(day));
+}
+
+#[test]
 fn time_picker_edits_24_hour_digits_in_one_transaction_and_cancels() {
     let mut picker = TimePickerState::new(time(9, 7, 0), TimePickerOptions::default()).unwrap();
     let start = picker.handle_key(&KeyCode::Character("1".into()), Modifiers::default(), false);
@@ -298,6 +311,41 @@ fn time_picker_12_hour_digits_and_meridiem_handle_midnight_and_noon() {
     picker.handle_key(&KeyCode::Character("A".into()), Modifiers::default(), false);
     assert_eq!(phases(picker.blur()), [EditPhase::Commit]);
     assert_eq!(picker.value(), time(0, 5, 8));
+}
+
+#[test]
+fn bounded_hour_digit_pairs_preserve_the_other_fields_of_the_original_time() {
+    for hour_cycle in [HourCycle::Hour24, HourCycle::Hour12] {
+        let original = Time::new(13, 42, 37, 123).unwrap();
+        let mut picker = TimePickerState::new(
+            original,
+            TimePickerOptions {
+                format: TimeFormatSpec {
+                    hour_cycle,
+                    show_seconds: true,
+                },
+                min_time: Some(time(9, 15, 0)),
+                max_time: Some(time(18, 59, 0)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let first = if hour_cycle == HourCycle::Hour24 {
+            1
+        } else {
+            0
+        };
+        picker.input_digit(first);
+        picker.input_digit(if hour_cycle == HourCycle::Hour24 {
+            4
+        } else {
+            2
+        });
+        assert_eq!(
+            picker.displayed(),
+            original.with().hour(14).build().unwrap()
+        );
+    }
 }
 
 #[test]
