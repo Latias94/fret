@@ -5,7 +5,7 @@ use fret_data::{
     DataStore, UiValue,
     blueprint::parse_blueprint,
     patch::{CustomTagSpec, MountOptions, mount_blueprint},
-    schema::{ControlPortSpec, PortKind, PropSpec, PropType},
+    schema::{ControlPortSpec, PortDomainSpec, PortKind, PropSpec, PropType},
 };
 
 #[test]
@@ -18,7 +18,10 @@ fn numeric_edit_ports_validate_strict_and_forwarded_write_domains() {
             PropSpec::new("integer", PropType::Bool),
             PropSpec::new("allow-empty", PropType::Bool),
         ])
-        .with_control_metadata(&[NUMBER], &[])];
+        .with_control_metadata(&[NUMBER], &[])
+        .with_port_domains(&[PortDomainSpec::new("value")
+            .with_integer_prop("integer")
+            .with_nullable_prop("allow-empty")])];
     let direct = "drag_number { value <=> amount; @flags }";
     let wrapper = r#"
         template Inner {

@@ -16,8 +16,9 @@ use fret_data::{
         MountedBlueprint, VirtualAdapterSnapshot, VirtualRowSize, patch_blueprint,
     },
     schema::{
-        AdapterDescriptor, AdapterTopology, ControlPortSpec, PartSpec, PortKind, PortPhase,
-        PropSpec, PropType, TagDescriptor,
+        AdapterDescriptor, AdapterTopology, ControlPortSpec, PartSpec, PortDomainSpec, PortKind,
+        PortPhase, PropSpec, PropType, PropertyCoercion, PropertyCoercionSpec, TagDescriptor,
+        VirtualSourcePolicy,
     },
 };
 use fret_render::Color;
@@ -43,7 +44,7 @@ const OPEN_PORT: ControlPortSpec = ControlPortSpec {
     kind: PortKind::Bool,
 };
 const NUMBER_PORT: ControlPortSpec = ControlPortSpec::value(PortKind::Number);
-const TAB_PORT: ControlPortSpec = ControlPortSpec::value(PortKind::String);
+const TAB_PORT: ControlPortSpec = ControlPortSpec::value(PortKind::Value);
 const PRESS_EVENT: ControlPortSpec = ControlPortSpec {
     name: "press",
     kind: PortKind::Action,
@@ -68,7 +69,11 @@ const DATA_TABLE_TAG: CustomTagSpec = CustomTagSpec::new(
         kind: ValueKind::Length,
         required: false,
     }],
-);
+)
+.with_virtual_source_policy(VirtualSourcePolicy::SlotThenRows {
+    slot: "row",
+    rows: "rows",
+});
 
 fn data_table_descriptor() -> TagDescriptor {
     let mut descriptor = DATA_TABLE_TAG.descriptor(APP, 1, "data-table");
@@ -95,6 +100,14 @@ const TAGS: &[CustomTagSpec] = &[
         .with_properties(&[
             PropSpec::new("hold-ms", PropType::Scalar),
             PropSpec::new("cancel-threshold", PropType::Scalar),
+        ])
+        .with_property_coercions(&[
+            PropertyCoercionSpec::new("hold-duration", "hold-ms", PropertyCoercion::DurationToMs),
+            PropertyCoercionSpec::new(
+                "cancel-threshold",
+                "cancel-threshold",
+                PropertyCoercion::LengthPxToF64,
+            ),
         ]),
     CustomTagSpec::new("alert_dialog", &[])
         .with_parts(&[
@@ -107,10 +120,20 @@ const TAGS: &[CustomTagSpec] = &[
         .with_value_events(&[("open-change", "Bool")]),
     CustomTagSpec::new("tooltip", &[])
         .with_parts(&[PartSpec::required("trigger"), PartSpec::required("content")])
-        .with_properties(OVERLAY_PROPERTIES),
+        .with_properties(OVERLAY_PROPERTIES)
+        .with_property_coercions(&[PropertyCoercionSpec::new(
+            "delay",
+            "delay-ms",
+            PropertyCoercion::DurationToMs,
+        )]),
     CustomTagSpec::new("hover_card", &[])
         .with_parts(&[PartSpec::required("trigger"), PartSpec::required("content")])
-        .with_properties(OVERLAY_PROPERTIES),
+        .with_properties(OVERLAY_PROPERTIES)
+        .with_property_coercions(&[PropertyCoercionSpec::new(
+            "delay",
+            "delay-ms",
+            PropertyCoercion::DurationToMs,
+        )]),
     CustomTagSpec::new("command_palette", &[])
         .with_parts(&[
             PartSpec::required("content"),
@@ -145,7 +168,8 @@ const TAGS: &[CustomTagSpec] = &[
             PropSpec::new("soft-max", PropType::Scalar),
             PropSpec::new("precision", PropType::Value(ValueKind::I64)),
         ])
-        .with_control_metadata(&[NUMBER_PORT], &[]),
+        .with_control_metadata(&[NUMBER_PORT], &[])
+        .with_port_domains(&[PortDomainSpec::new("value").with_integer_prop("integer")]),
     CustomTagSpec::new("checkbox", &[]).with_parts(&[PartSpec::required("trigger")]),
     CustomTagSpec::new("tabs", &[])
         .with_parts(&[
@@ -166,6 +190,7 @@ const TAGS: &[CustomTagSpec] = &[
             PropSpec::new("dirty", PropType::Bool),
         ])
         .with_control_metadata(&[TAB_PORT], &[])
+        .with_port_domains(&[PortDomainSpec::new("value").with_row_key()])
         .with_value_events(&[("close", "TabCloseRequest")])
         .with_record_types(tab_event_types),
     CustomTagSpec::new("radial_menu", &[])

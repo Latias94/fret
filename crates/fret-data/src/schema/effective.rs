@@ -396,27 +396,6 @@ pub fn supports_display_contents(tag: &str) -> bool {
     matches!(tag, "box" | "row" | "col" | "grid" | "spacer")
 }
 
-/// Runtime field for an authored duration property.
-pub(crate) fn duration_runtime_property(tag: &str, name: &str) -> Option<&'static str> {
-    match (tag, name) {
-        ("hold_button", "hold-duration") => Some("hold-ms"),
-        ("hover_card" | "tooltip", "delay") => Some("delay-ms"),
-        _ => None,
-    }
-}
-
-/// Type used at the source boundary before descriptor-owned conversions.
-pub fn lowering_type(tag: &str, name: &str) -> Option<&'static str> {
-    if duration_runtime_property(tag, name).is_some() {
-        return Some("Duration");
-    }
-    match (tag, name) {
-        ("hold_button", "cancel-threshold") => Some("Length"),
-        ("tabs" | "radio_group", "value" | "default-value") => Some("RowKey"),
-        _ => None,
-    }
-}
-
 pub(super) fn shared_kind(tag: &str, name: &str) -> Option<PropType> {
     common_properties(tag)
         .find(|prop| prop.name == name)

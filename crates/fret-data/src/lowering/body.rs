@@ -184,20 +184,6 @@ impl Lower {
             match item.kind() {
                 K::Property if !call => {
                     for mut entry in self.property(&item)? {
-                        if let Some(name) =
-                            crate::schema::duration_runtime_property(tag, entry.field())
-                        {
-                            entry.name = Some(name.into());
-                        }
-                        if (tag, entry.field()) == ("hold_button", "cancel-threshold")
-                            && let PropExpr::Literal(UiValue::Length(
-                                fret_core::layout::Length::Px(value),
-                            )) = entry.value
-                        {
-                            self.at(&item)
-                                .ensure(value >= 0.0, "cancel threshold must be nonnegative")?;
-                            entry.value = PropExpr::Literal(UiValue::F64(f64::from(value)));
-                        }
                         if crate::schema::property_kind(tag, entry.field(), &[])
                             == Some(crate::schema::PropType::Asset)
                             && let PropExpr::Literal(UiValue::Str(uri)) = &entry.value
@@ -264,9 +250,13 @@ impl Lower {
                                 "focus scope requires a string",
                             )?;
                             let name = self.string(&value)?;
-                            self.at(&field)
-                                .ensure(name == "remember", "unknown focus scope policy")?;
-                            entries.push(self.literal(&field, Some("focus-scope"), true));
+                            if crate::schema::FocusScopePolicy::named(&name).is_none() {
+                                return Err(self.error(
+                                    &field,
+                                    format!("unimplemented focus scope policy `{name}`"),
+                                ));
+                            }
+                            entries.push(self.literal(&field, Some("focus-scope"), name));
                             continue;
                         }
                         let property = format!("nav-{name}");
@@ -347,6 +337,7 @@ impl Lower {
         let payload = self.get(node, K::DirectivePayload)?;
         match key.as_str() {
             "anchor" => self.push_source_anchor(node, entries)?,
+            "input-seat" => entries.push(self.input_seat(node)?),
             "fact" => {
                 let name = compact(&self.get(&payload, K::SurfaceKey)?);
                 let name = format!("@fact:{name}");
@@ -499,6 +490,11 @@ impl Lower {
             _ => return Err(self.error(node, format!("unsupported node directive @{key}"))),
         }
         Ok(())
+    }
+
+    pub(super) fn input_seat(&self, directive: &SyntaxNode) -> Parsed<Entry> {
+        let payload = self.get(directive, K::DirectivePayload)?;
+        Ok(self.literal(directive, Some("@input-seat"), self.ident(&payload, 0)?))
     }
 
     fn branches(

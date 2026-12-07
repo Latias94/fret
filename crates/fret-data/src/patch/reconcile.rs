@@ -44,7 +44,7 @@ use super::virtual_adapter::{ViewportOwner, VirtualOccupancy};
 use super::{
     CompiledModule, CustomTagSpec, Desired, MountDelta, MountOptions, MountOwnership, MountedNode,
     Property, PropertyValue, ThemeStack, VirtualAdapterError, VirtualAdapterSnapshot,
-    VirtualAdapters, VirtualRowLease, canonical_property,
+    VirtualAdapters, VirtualItemKey, VirtualKeyLease, VirtualRowLease, canonical_property,
 };
 use crate::asset::{ResourceStatus, binding_uri, texture_resolution};
 use crate::blueprint::{
@@ -1076,6 +1076,29 @@ impl MountedBlueprint {
         Ok(())
     }
 
+    /// Returns the effective authored seat role for a live node in this mount.
+    pub fn input_seat_role(&self, node: NodeId) -> Option<&str> {
+        if node == self.root {
+            self.program.template_input_role(&self.template)
+        } else {
+            self.is_live_node(node).then_some(())?;
+            self.nodes.get(node)?.input_role.as_deref()
+        }
+    }
+
+    /// Resolves a live node's role through the mount's current host bindings.
+    /// Unannotated nodes use the mount's presentation seat.
+    pub fn input_seat(&self, tree: &UiTree, store: &DataStore, node: NodeId) -> Option<SeatId> {
+        self.check_owner(tree, store).ok()?;
+        self.ensure_mounted(store).ok()?;
+        (tree.kind(node).is_some() && (node == self.root || self.is_live_node(node)))
+            .then_some(())?;
+        match self.input_seat_role(node) {
+            Some(role) => store.mount_input_role_seat(self.token, role),
+            None => Some(store.mount_presentation_seat(self.token)),
+        }
+    }
+
     pub fn set_input_role(
         &self,
         tree: &UiTree,
@@ -1130,6 +1153,24 @@ impl MountedBlueprint {
         self.virtual_adapters.insert(id, snapshot)?;
         self.virtual_dirty = true;
         Ok(())
+    }
+
+    /// Captures a provider key for a later persisted pin or reveal request.
+    pub fn lease_virtual_key(
+        &mut self,
+        adapter: &str,
+        key: VirtualItemKey,
+    ) -> std::result::Result<Option<VirtualKeyLease>, VirtualAdapterError> {
+        self.virtual_adapters.lease_key(adapter, key)
+    }
+
+    /// Resolves a captured request against the latest staged revision of its provider.
+    pub fn resolve_virtual_key_lease(
+        &self,
+        adapter: &str,
+        lease: &VirtualKeyLease,
+    ) -> std::result::Result<Option<(usize, Option<usize>)>, VirtualAdapterError> {
+        self.virtual_adapters.resolve_key_lease(adapter, lease)
     }
 
     /// Stages detachment. An active site must select another owner before this can publish.
@@ -1583,12 +1624,26 @@ impl UiBlueprint {
 }
 
 impl CompiledModule {
+    pub(super) fn template_input_role(&self, template: &str) -> Option<&str> {
+        let index = self.templates.get(template)?.index()?;
+        self.source.declarations[index].text("@input-seat")
+    }
+
     fn validate_input_roles(
         &self,
         template: &str,
         mut has_role: impl FnMut(&str) -> bool,
     ) -> Result<()> {
-        for entry in self.reachable_manifest(template)?.read_paths {
+        let manifest = self.reachable_manifest(template)?;
+        for entry in manifest.input_roles {
+            if !has_role(&entry.name) {
+                return Err(invalid(
+                    entry.span,
+                    format!("unknown input seat role `{}`", entry.name),
+                ));
+            }
+        }
+        for entry in manifest.read_paths {
             if let Some((role, _)) = entry
                 .name
                 .strip_prefix("$input.")

@@ -1576,10 +1576,17 @@ impl DataStore {
     }
 
     pub(crate) fn has_input_role(&self, token: MountToken, name: &str) -> bool {
+        self.mount_input_role_seat(token, name).is_some()
+    }
+
+    pub(crate) fn mount_input_role_seat(&self, token: MountToken, name: &str) -> Option<SeatId> {
         self.mounts
-            .get(&token)
-            .and_then(|mount| mount.input.as_ref())
-            .is_some_and(|input| input.roles.iter().any(|(role, _, _)| role == name))
+            .get(&token)?
+            .input
+            .as_ref()?
+            .roles
+            .iter()
+            .find_map(|(role, binding, _)| (role == name).then(|| binding.seat()))
     }
 
     pub(crate) fn set_mount_input_seat(&mut self, tree: &UiTree, token: MountToken, seat: SeatId) {

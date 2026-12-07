@@ -33,7 +33,7 @@ macro_rules! instructions {
         pub(super) enum ExprOp {
             Path(PathId), Metric(SelfMetric), Literal(UiValue), Nested(Arc<CompiledExpr>), Field(SmolStr), Channel(VectorChannel), Index,
             NodeRef(usize, Arc<str>), ScopedNodeRef(Arc<[UiValue; 3]>),
-            LengthOr(bool), ClassList(usize), Coerce(ValueKind), FormatPrecision(u8),
+            LengthOr(bool), ClassList(usize), Coerce(ValueKind), PropertyCoerce(crate::schema::PropertyCoercion), FormatPrecision(u8),
             JumpIfFalse(usize), JumpIfNotNull(usize), Jump(usize), Try(usize),
             MatchPayload(usize, super::ExprType),
             Match(Arc<super::compiler::MatchTable>), RequireBool, IntrinsicCall(super::compiler::Intrinsic),
@@ -72,7 +72,7 @@ macro_rules! instructions {
                 match name { $($name => Ok(&Self::$call),)+ _ => Err("unknown function") }
             }
             pub(super) fn arity(&self) -> usize {
-                match self { $(Self::$call => $args,)+ $(Self::$unary => 1,)+ ClassList(count) => *count, Field(_) | Channel(_) | Coerce(_) | RequireBool | Match(_) => 1, IntrinsicCall(call) => call.arity(), _ => 2 }
+                match self { $(Self::$call => $args,)+ $(Self::$unary => 1,)+ ClassList(count) => *count, Field(_) | Channel(_) | Coerce(_) | PropertyCoerce(_) | RequireBool | Match(_) => 1, IntrinsicCall(call) => call.arity(), _ => 2 }
             }
             pub(super) fn evaluate(&self, args: &[UiValue]) -> UiValue {
                 match (self, args) {
@@ -125,6 +125,7 @@ instructions!(
     (Channel(channel), [value]) => channel.project(value).unwrap_or(Null),
     (Index, [object, key]) => index(object, key).unwrap_or(Null),
     (Coerce(kind), [value]) => coerce(*kind, value),
+    (PropertyCoerce(conversion), [value]) => conversion.convert(value).unwrap_or(Null),
     (Not, [Bool(value)]) => Bool(!value),
     (op @ (Eq | Ne | Lt | Le | Gt | Ge | Add | Sub | Mul | Div | Rem | Min | Max), [left, right]) if matches!(left, U64(_)) || matches!(right, U64(_)) => {
         unsigned_binary(op, left, right)
@@ -218,6 +219,7 @@ impl ExprOp {
             (Len, _) => Some(I64),
             (Rgba | Alpha | WithAlpha | Mix | Lighten | Darken, _) => Some(Color),
             (Coerce(kind), _) => Some(*kind),
+            (PropertyCoerce(_), _) => Some(F64),
             _ => None,
         }
     }

@@ -207,6 +207,7 @@ impl Lower {
                 "anchor" => true,
                 "codec" => matches!(node.kind(), K::Extern | K::Action),
                 "theme" => node.kind() == K::Theme,
+                "input-seat" => node.kind() == K::Template,
                 _ => false,
             };
             if !allowed {
@@ -327,6 +328,9 @@ impl Lower {
                 let name = compact(&self.get(node, K::Name)?);
                 let body: Vec<_> = items(node).collect();
                 let mut entries = vec![self.literal(node, None, name)];
+                if let Some(seat) = directive(node, "input-seat") {
+                    entries.push(self.input_seat(&seat)?);
+                }
                 for forward in children(node, K::Forward) {
                     self.at(&forward).ensure(
                         !entries.iter().any(|entry| entry.field() == "@props-pack"),
