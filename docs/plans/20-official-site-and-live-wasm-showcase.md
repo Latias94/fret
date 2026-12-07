@@ -27,7 +27,11 @@ Ship a fast, zero-bloat GitHub Pages site (`https://<org>.github.io/fret/`) with
   - `site/index.html` (`/`) — Official site landing page.
   - `site/demos/index.html` (`/demos/`) — Interactive showcase directory with backend filter (`All`, `Canvas2D`, `WebGPU`) and preview cards.
   - `site/demos/sandbox/index.html` (`/demos/sandbox/`) — Live **3D Embedded Sandbox** (`WebGPU`), wired directly to `crates/fret-wgpu/examples/embedded_3d_sandbox.rs` (Reverse-Z 3D occluder, world-space UI ray picking, custom WGSL shaders, Hebrew RTL toggle, Gamepad API).
-  - `site/demos/playground/index.html` (`/demos/playground/`) — Live **`.fret` Hot-Reload Playground** (`Canvas2D` via `fret-cpu`): edit `.fret` source on the left, see live retained Fret execution on the right with millisecond in-place hot-reload, preserved focus/drafts, and a live `PatchImpactReport` survivor trace.
+  - `site/demos/playground/index.html` (`/demos/playground/`) — Live **`.fret` Hot-Reload Playground** (`Canvas2D` via `fret-cpu`, works in every desktop/mobile browser):
+    - Edit `.fret` source on the left, live retained `fret-core` + `fret-data` + `fret-base` + `fret-cpu` execution on the right with millisecond in-place hot-reload.
+    - Syntax highlighting & byte-exact diagnostics powered directly by `fret-syntax` inside the WASM bundle (zero regex drift).
+    - Live **Survivor Map (`PatchImpactReport`)** inspector panel showing preserved focus, scroll, and edit drafts across structural edits.
+    - Curated presets (`Focus & Draft Hot-Reload`, `OKLCH & Pseudo-States`, `App/Studio Dual-Skin`, `Virtual List`, `Atomic 2PC Rollback Demo`) + one-click shareable URL hash (`#code=...`).
   - `site/demos/gallery/index.html` (`/demos/gallery/`) — Live **App & Studio Component Gallery** (`Canvas2D` via `fret-cpu`): interactive `@fret-ui/app` + `@fret-ui/studio` stories with live Dark / Light / High-Contrast / RTL theme switching.
 - **`.github/workflows/pages.yml`**: Automated Pages build & deploy workflow triggered on pushes to `main` (touching `site/`, `examples/`, `docs/media/`, or `crates/`) and manual `workflow_dispatch`.
 
@@ -35,6 +39,13 @@ Ship a fast, zero-bloat GitHub Pages site (`https://<org>.github.io/fret/`) with
 - **`/demos/phantom-hud/` (`WebGPU`)**: Thin browser canvas wrapper around hostless `phantom_hud::{Hud, Gpu}` (Reverse-Z 3D arena `RenderSlot`, `BackdropBlur` cut-in, radial cooldown, `RadialMenu`).
 - **`/demos/three-kingdoms/` (`Canvas2D` / `WebGPU`)**: Thin browser wrapper around `three_kingdoms_menu` with lazy-fetched compressed sprites and CJK subset font.
 - **`/demos/studio/` (`WebGPU`)**: Thin browser wrapper around `editor` (3D Studio Workbench + `dockspace` + virtualized outliner + reflected inspector).
+
+### Phase 3: `tree-sitter-fret` Grammar & Multi-Editor Highlighting (Post-`14f` Frozen `@fret(1)`)
+- Author a clean `tree-sitter-fret` grammar (`editors/tree-sitter-fret/`, publishable as standalone `tree-sitter-fret` repo for Zed/Neovim/Helix/GitHub Linguist) directly derived from the post-`14f` finalized `@fret(1)` spec:
+  - `grammar.js` + minimal `src/scanner.c` for nested `/* ... */` block comments, raw strings `r#"..."#`, and `f"..."` format interpolation frames.
+  - Full query suite: `queries/highlights.scm`, `queries/indents.scm`, `queries/folds.scm`, `queries/brackets.scm`, and `queries/outline.scm`.
+  - Corpus verification gate parsing 100% of `registries/fret-ui-{app,studio,icons}/**/*.fret` and `examples/*.fret` with zero `ERROR` nodes.
+  - Wire `[grammars.fret]` and `editors/zed/languages/fret/highlights.scm` into the Zed extension (`editors/zed/extension.toml`), plus Neovim (`nvim-treesitter`) and Helix setup guides.
 
 ## Acceptance Gates
 
