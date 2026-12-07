@@ -72,6 +72,8 @@ export template RadialWheel {
     param size: Int = 264
     param deadzone: Int = 22
     param start_angle: Int = 0
+    param drag_through: Bool = false
+    param confirm_radius: Number? = null
     param show_cancel: Bool = false
     param cue: String? = null
     event select(String)
@@ -94,6 +96,8 @@ export template RadialWheel {
             }
             deadzone: deadzone
             start-angle: start_angle
+            drag-through: drag_through
+            confirm-radius: confirm_radius
             pointer-filter: "stop"
             for item, index in (items) key (item.id) {
                 let angle = start_angle * 0.01745329252 + 6.28318530718 * index / len(items)

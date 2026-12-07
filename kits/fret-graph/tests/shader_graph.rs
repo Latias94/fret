@@ -16,12 +16,12 @@ use fret_graph::{
     GraphController, GraphEdge, GraphEdit, GraphHit, GraphInput, GraphLabelKind, GraphLodConfig,
     GraphLodTier, GraphMinimap, GraphMount, GraphNode, GraphNodeId, GraphPaint, GraphRenderOutput,
     GraphSnapshot, GraphTransaction, GraphValidator, PortDirection, PortId, PortRef, PortSide,
-    PortSlot, PortSpec, STROKE_SHADER_WGSL, build_graph_scene,
+    PortSlot, PortSpec, STROKE_SHADER_WGSL, SelectionTool, build_graph_scene,
     geometry::{node_rect, port_anchor, screen_to_world},
 };
 use fret_render::{Color, DrawCmd, DrawList, MaterialId, Rect};
-use fret_test::FretTester;
-use support::{movement, press, release, screen, send};
+use fret_test::{FretTester, measure_allocations};
+use support::{MOUSE, movement, press, release, screen, send};
 
 const FLOAT_IN: PortId = PortId(1);
 const FLOAT_OUT: PortId = PortId(2);
@@ -263,6 +263,165 @@ fn shader_validator_rejects_types_and_cycles_and_accepts_magnetic_snap() {
         graph.geometry().wire(EdgeId(10_000)).unwrap().cubic[3],
         anchor
     );
+}
+
+#[test]
+fn snap_requires_a_visible_port_marker() {
+    let pane = Rect::new(10.0, 20.0, 150.0, 140.0);
+    let mut target = shader_node(1);
+    target.position = [170.0, 20.0];
+    let snapshot = GraphSnapshot::new([shader_node(0), target], [], []).unwrap();
+    let mut graph = GraphController::new(snapshot.clone(), pane, GraphConfig::default()).unwrap();
+    let mut host = ShaderHost {
+        document: snapshot,
+        phases: Vec::new(),
+        undo: Vec::new(),
+    };
+    let target = PortRef::new(B, FLOAT_IN);
+    let paint = GraphPaint::default();
+    let mut output = GraphRenderOutput::default();
+    for (center, expected) in [(85.0, None), (93.0, Some(target))] {
+        assert!(graph.set_view([center, 90.0], 1.0));
+        let start = port(&graph, A, FLOAT_OUT);
+        let end = [158.0, start[1]];
+        let marker = port(&graph, B, FLOAT_IN);
+        build_graph_scene(&graph, &paint, WIRE_MATERIAL, &mut output);
+        assert_eq!(
+            output.draw_list().commands().iter().any(|command| {
+                matches!(command, DrawCmd::SdfQuad { bounds, fill, .. }
+                    if *fill == paint.port && bounds.contains(marker[0], marker[1]))
+            }),
+            expected.is_some()
+        );
+        assert_eq!(
+            graph.hit_test(end),
+            expected.map_or(GraphHit::Canvas, GraphHit::Port)
+        );
+        send(&mut graph, press(start), &ShaderRules, &mut host);
+        send(&mut graph, movement(end), &ShaderRules, &mut host);
+        assert_eq!(
+            graph
+                .connection_preview()
+                .unwrap()
+                .target
+                .as_ref()
+                .map(ConnectionTarget::port),
+            expected
+        );
+        send(&mut graph, release(end), &ShaderRules, &mut host);
+        let phase = if expected.is_some() {
+            EditPhase::Commit
+        } else {
+            EditPhase::Cancel
+        };
+        assert_eq!(host.phases.last(), Some(&phase));
+    }
+}
+
+#[test]
+fn compact_connection_feedback_paints_over_neighboring_markers() {
+    let mut target = shader_node(1);
+    target.ports.extend((0..12).map(|index| PortSpec {
+        key: PortId(10 + index),
+        direction: PortDirection::Input,
+        label: "Float".into(),
+        type_tag: "Float".into(),
+        slot: PortSlot::Local {
+            offset: [0.0, 42.0 + index as f32 * 2.0],
+            normal: [-1.0, 0.0],
+        },
+    }));
+    let snapshot = GraphSnapshot::new([shader_node(0), target], [], []).unwrap();
+    let mut graph = GraphController::new(
+        snapshot.clone(),
+        Rect::new(0.0, 0.0, 150.0, 100.0),
+        GraphConfig::default(),
+    )
+    .unwrap();
+    let mut host = ShaderHost {
+        document: snapshot,
+        phases: Vec::new(),
+        undo: Vec::new(),
+    };
+    assert!(graph.set_view([160.0, 70.0], 0.25));
+    assert_eq!(graph.lod(), GraphLodTier::Compact);
+    let paint = GraphPaint::default();
+    let mut output = GraphRenderOutput::default();
+    let end = port(&graph, B, FLOAT_IN);
+    for (source, feedback) in [
+        (FLOAT_OUT, paint.connection_ok),
+        (VEC3_OUT, paint.connection_rejected),
+    ] {
+        let start = port(&graph, A, source);
+        send(&mut graph, press(start), &ShaderRules, &mut host);
+        if source == VEC3_OUT {
+            let (_, allocations) = measure_allocations(|| {
+                send(&mut graph, movement(end), &ShaderRules, &mut host);
+            });
+            assert_eq!(allocations, 0);
+        } else {
+            send(&mut graph, movement(end), &ShaderRules, &mut host);
+        }
+        build_graph_scene(&graph, &paint, WIRE_MATERIAL, &mut output);
+        let [.., DrawCmd::SdfQuad { bounds, fill, .. }, DrawCmd::PopClip] =
+            output.draw_list().commands()
+        else {
+            panic!("expected a port marker before the pane clip ends");
+        };
+        assert_eq!(*fill, feedback);
+        assert!(bounds.contains(end[0], end[1]));
+        send(&mut graph, GraphInput::Escape, &ShaderRules, &mut host);
+    }
+}
+
+#[test]
+fn warmed_graph_extraction_reuses_grid_wire_and_lasso_storage() {
+    let mut graph = make_shader_graph(50, Rect::new(0.0, 0.0, 600.0, 200.0));
+    assert!(graph.set_view([300.0, 100.0], 1.0));
+    let mut host = ShaderHost {
+        document: graph.snapshot().clone(),
+        phases: Vec::new(),
+        undo: Vec::new(),
+    };
+    send(
+        &mut graph,
+        GraphInput::Press {
+            pointer: MOUSE,
+            button: fret_core::PointerButton::Primary,
+            position: [5.0, 5.0],
+            modifiers: Default::default(),
+            space_held: false,
+            selection_tool: SelectionTool::Lasso,
+        },
+        &ShaderRules,
+        &mut host,
+    );
+    for index in 1..32 {
+        let point = [5.0 + index as f32 * 4.0, 5.0 + (index % 2) as f32 * 12.0];
+        send(&mut graph, movement(point), &ShaderRules, &mut host);
+    }
+    let paint = GraphPaint::default();
+    let mut output = GraphRenderOutput::default();
+    build_graph_scene(&graph, &paint, WIRE_MATERIAL, &mut output);
+    assert!(!output.wire_mesh().vertices.is_empty());
+    let quads = |out: &GraphRenderOutput| {
+        out.draw_list()
+            .commands()
+            .iter()
+            .filter(|command| matches!(command, DrawCmd::SdfQuad { .. }))
+            .count()
+    };
+    let with_lasso = quads(&output);
+    let (_, allocations) = measure_allocations(|| {
+        for _ in 0..120 {
+            build_graph_scene(&graph, &paint, WIRE_MATERIAL, &mut output);
+            assert_eq!(quads(&output), with_lasso);
+        }
+    });
+    assert_eq!(allocations, 0);
+    send(&mut graph, GraphInput::Escape, &ShaderRules, &mut host);
+    build_graph_scene(&graph, &paint, WIRE_MATERIAL, &mut output);
+    assert_eq!(with_lasso - quads(&output), 32);
 }
 
 #[test]
@@ -573,6 +732,40 @@ export template Shader {
     );
     assert_eq!(
         state["preview"].as_object().unwrap()["state"].as_str(),
+        Some("rejected")
+    );
+    let revision = store.revision(path);
+    let (_, allocations) = measure_allocations(|| {
+        for _ in 0..120 {
+            assert!(binding.publish(&graph, &mut tree, &mut store, &mounted));
+        }
+    });
+    assert_eq!(allocations, 0);
+    assert_eq!(store.revision(path), revision);
+    let preview_before = store.get(path).unwrap().as_object().unwrap()["preview"].clone();
+    send(
+        &mut graph,
+        movement([end[0] + 2.0, end[1]]),
+        &ShaderRules,
+        &mut host,
+    );
+    assert!(binding.publish(&graph, &mut tree, &mut store, &mounted));
+    assert_ne!(store.revision(path), revision);
+    assert_ne!(
+        store.get(path).unwrap().as_object().unwrap()["preview"],
+        preview_before
+    );
+    assert_eq!(
+        tree.state_attr(root, "data-graph-connection"),
+        Some("rejected")
+    );
+    assert!(store.set(path, UiValue::Null));
+    assert!(binding.publish(&graph, &mut tree, &mut store, &mounted));
+    assert_eq!(
+        store.get(path).unwrap().as_object().unwrap()["preview"]
+            .as_object()
+            .unwrap()["state"]
+            .as_str(),
         Some("rejected")
     );
     send(&mut graph, GraphInput::Escape, &ShaderRules, &mut host);

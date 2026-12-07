@@ -111,7 +111,7 @@ export template TimelineSplit {
                         for tick in (timeline_ruler) key (tick.id) {
                             box {
                                 position: "absolute"
-                                inset-start: tick.x
+                                inset-left: tick.x
                                 inset-top: 0px
                                 width: 1px
                                 height: 24px
@@ -126,11 +126,12 @@ export template TimelineSplit {
                                     text(tick.label) {
                                         class: "muted"
                                         position: "absolute"
-                                        inset-start: 4px
+                                        inset-left: 4px
                                         inset-top: 0px
                                         width: 76px
                                         height: 20px
                                         wrap: false
+                                        text-direction: "ltr"
                                     }
                                 }
                             }

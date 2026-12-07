@@ -1,5 +1,7 @@
 //! The shared interaction owner for both timeline panes.
 
+use std::cell::OnceCell;
+
 use fret_canvas::{CurveKeyId, TangentMode, TangentSide};
 use fret_core::{
     EditPhase, EditSession, KeyCode, Modifiers, SeatId, TransactionId, TransactionSink,
@@ -64,11 +66,14 @@ pub struct TimelineController {
     frame_rate: FrameRate,
     snap: TimeSnapMode,
     scroll: f64,
+    track_viewport_height: f64,
+    pub(crate) rows_revision: TransactionId,
+    authoritative_revision: Option<u64>,
     playhead: f64,
     selection: SelectionCore<TimelineSelectId>,
     selection_delta: SelectionDelta<TimelineSelectId>,
     session: EditSession<Gesture, ()>,
-    motion: Vec<KeyMotion>,
+    motion: Vec<(usize, [f64; 2])>,
 }
 
 #[derive(Debug)]
@@ -118,14 +123,6 @@ struct DragKey {
     before: [f64; 2],
 }
 
-#[derive(Debug)]
-struct KeyMotion {
-    track: usize,
-    index: usize,
-    target: [f64; 2],
-    previous: [f64; 2],
-}
-
 impl TimelineController {
     pub fn new(snapshot: TimelineSnapshot) -> Self {
         Self {
@@ -136,6 +133,9 @@ impl TimelineController {
             frame_rate: FrameRate::default(),
             snap: TimeSnapMode::default(),
             scroll: 0.0,
+            track_viewport_height: 0.0,
+            rows_revision: TransactionId::allocate(),
+            authoritative_revision: None,
             playhead: 0.0,
             selection: SelectionCore::new(SelectionMode::Multiple),
             selection_delta: SelectionDelta::default(),
@@ -146,6 +146,56 @@ impl TimelineController {
 
     pub fn snapshot(&self) -> &TimelineSnapshot {
         &self.snapshot
+    }
+
+    /// Installs a host document revision, including canonical values after a commit or Undo.
+    /// Surviving track and key IDs retain selection, and the reading position follows its track.
+    /// Stale or duplicate revisions return `Ok(false)`. Retry a newer revision after an active
+    /// gesture ends if it returns [`TimelineError::Busy`].
+    pub fn sync_authoritative_snapshot(
+        &mut self,
+        revision: u64,
+        mut snapshot: TimelineSnapshot,
+    ) -> Result<bool, TimelineError> {
+        if self
+            .authoritative_revision
+            .is_some_and(|current| revision <= current)
+        {
+            return Ok(false);
+        }
+        self.ensure_idle()?;
+        snapshot.inherit_collapsed(&self.snapshot)?;
+        let height = self.track_viewport_height;
+        let previous = &self.snapshot;
+        let scroll = previous
+            .reading_anchor(self.scroll, height)
+            .map_or(0.0, |anchor| {
+                let row = snapshot.row_index(anchor.key).or_else(|| {
+                    (1..previous.rows.len()).find_map(|distance| {
+                        let after = previous.rows.get(anchor.index + distance);
+                        let before = anchor
+                            .index
+                            .checked_sub(distance)
+                            .and_then(|index| previous.rows.get(index));
+                        after
+                            .into_iter()
+                            .chain(before)
+                            .find_map(|&index| snapshot.row_index(previous.tracks[index].id))
+                    })
+                });
+                anchor.restore(&snapshot.axis, height, row)
+            });
+        self.selection.retain_with_topology(
+            &SnapshotSelection::new(previous),
+            &SnapshotSelection::new(&snapshot),
+            &mut self.selection_delta,
+            |_, _| true,
+        );
+        self.snapshot = snapshot;
+        self.scroll = scroll;
+        self.authoritative_revision = Some(revision);
+        self.rows_revision = TransactionId::allocate();
+        Ok(true)
     }
 
     pub fn time_axis(&self) -> &TimeAxisTransform {
@@ -188,11 +238,25 @@ impl TimelineController {
         self.snap = snap;
     }
 
+    /// Supplies the laid-out track height before handling scroll input. Resizing clamps the
+    /// current offset to the new virtual range.
+    pub fn set_track_viewport_height(&mut self, height: f64) -> bool {
+        if !height.is_finite() || height < 0.0 {
+            return false;
+        }
+        self.track_viewport_height = height;
+        self.scroll = self.snapshot.clamp_scroll(self.scroll, height);
+        true
+    }
+
+    /// Sets the scroll offset using the last supplied track viewport height.
     pub fn set_scroll_offset(&mut self, scroll: f64) -> bool {
         if !scroll.is_finite() {
             return false;
         }
-        self.scroll = scroll.clamp(0.0, self.snapshot.content_height());
+        self.scroll = self
+            .snapshot
+            .clamp_scroll(scroll, self.track_viewport_height);
         true
     }
 
@@ -201,7 +265,23 @@ impl TimelineController {
     }
 
     pub fn set_track_collapsed(&mut self, group: TrackId, collapsed: bool) -> bool {
-        !self.session.is_active() && self.snapshot.set_collapsed(group, collapsed)
+        if self.session.is_active() {
+            return false;
+        }
+        let height = self.track_viewport_height;
+        let anchor = self.snapshot.reading_anchor(self.scroll, height);
+        if !self.snapshot.set_collapsed(group, collapsed) {
+            return false;
+        }
+        self.scroll = anchor.map_or(0.0, |anchor| {
+            let row = self
+                .snapshot
+                .row_index(anchor.key)
+                .or_else(|| self.snapshot.row_index(group));
+            anchor.restore(&self.snapshot.axis, height, row)
+        });
+        self.rows_revision = TransactionId::allocate();
+        true
     }
 
     pub fn dope_sheet(&self, bounds: Rect) -> DopeSheet<'_> {
@@ -298,8 +378,8 @@ impl TimelineController {
     }
 
     pub fn clear_selection(&mut self) {
-        self.selection_delta.clear();
         self.selection.clear(&mut self.selection_delta);
+        self.invalidate_selected_rows();
     }
 
     /// Applies one completed marquee. Its geometry and all candidates are in surface coordinates.
@@ -324,6 +404,7 @@ impl TimelineController {
             } else {
                 self.selection
                     .add(&id, &SelectionTarget(id), &mut self.selection_delta);
+                self.invalidate_selected_rows();
             }
         }
     }
@@ -336,6 +417,19 @@ impl TimelineController {
             &SelectionTarget(id),
             &mut self.selection_delta,
         );
+        self.invalidate_selected_rows();
+    }
+
+    fn invalidate_selected_rows(&mut self) {
+        if self
+            .selection_delta
+            .added
+            .iter()
+            .chain(&self.selection_delta.removed)
+            .any(|id| matches!(id, TimelineSelectId::Track(_)))
+        {
+            self.rows_revision = TransactionId::allocate();
+        }
     }
 
     /// Starts a DopeSheet drag. Moving a selected key preserves the captured selection as a group.
@@ -421,6 +515,8 @@ impl TimelineController {
     fn begin_key_edit(&mut self, keys: Vec<DragKey>, transform: DragTransform) -> TransactionId {
         let tracks = keys.iter().map(|key| key.track);
         let tracks = self.capture_tracks(tracks);
+        self.motion.clear();
+        self.motion.reserve(keys.len());
         self.begin(Gesture::Edit {
             kind: EditKind::Keys { keys, transform },
             tracks,
@@ -496,17 +592,15 @@ impl TimelineController {
             if !target.into_iter().all(f64::is_finite) {
                 return false;
             }
-            self.motion.push(KeyMotion {
-                track: key.track,
-                index: key.index,
-                target,
-                previous: track.position_at(key.index),
-            });
+            self.motion.push((key.index, target));
         }
-        if !move_keys(&mut self.snapshot, &self.motion, |motion| motion.target) {
-            let restored = move_keys(&mut self.snapshot, &self.motion, |motion| motion.previous);
-            debug_assert!(restored);
+        if !key_batches(keys, &self.motion)
+            .all(|(track, positions)| self.snapshot.tracks[track].can_move_keys(positions))
+        {
             return false;
+        }
+        for (track, positions) in key_batches(keys, &self.motion) {
+            self.snapshot.tracks[track].move_keys(positions);
         }
         self.session.update_live(id, ())
     }
@@ -576,6 +670,7 @@ impl TimelineController {
     }
 
     /// Submits a changed gesture once. Sink rejection restores all affected tracks together.
+    /// Feed host-normalized values back through [`Self::sync_authoritative_snapshot`].
     pub fn commit_edit<S: TransactionSink<TimelineTransaction>>(
         &mut self,
         id: TransactionId,
@@ -716,28 +811,18 @@ impl TimelineController {
     }
 }
 
-fn move_keys(
-    snapshot: &mut TimelineSnapshot,
-    motions: &[KeyMotion],
-    target: impl Fn(&KeyMotion) -> [f64; 2],
-) -> bool {
-    // Vacate neighbors in the direction of motion before applying each target.
-    for motion in motions {
-        let track = &mut snapshot.tracks[motion.track];
-        let from = track.position_at(motion.index);
-        let to = target(motion);
-        if to != from && to[0] <= from[0] && !track.move_key(motion.index, to) {
-            return false;
-        }
-    }
-    for motion in motions.iter().rev() {
-        let track = &mut snapshot.tracks[motion.track];
-        let to = target(motion);
-        if to[0] > track.position_at(motion.index)[0] && !track.move_key(motion.index, to) {
-            return false;
-        }
-    }
-    true
+type KeyPositions<'a> = &'a [(usize, [f64; 2])];
+
+fn key_batches<'a>(
+    keys: &'a [DragKey],
+    mut positions: KeyPositions<'a>,
+) -> impl Iterator<Item = (usize, KeyPositions<'a>)> {
+    keys.chunk_by(|left, right| left.track == right.track)
+        .map(move |group| {
+            let (batch, rest) = positions.split_at(group.len());
+            positions = rest;
+            (group[0].track, batch)
+        })
 }
 
 fn key_extent(keys: impl IntoIterator<Item = DragKey>) -> Option<TimeRange> {
@@ -774,5 +859,59 @@ impl CollectionTopology<TimelineSelectId> for SelectionTarget {
         TimelineSelectId: 'a,
     {
         std::iter::once(&self.0)
+    }
+}
+
+struct SnapshotSelection<'a> {
+    snapshot: &'a TimelineSnapshot,
+    order: OnceCell<Vec<TimelineSelectId>>,
+}
+
+impl<'a> SnapshotSelection<'a> {
+    fn new(snapshot: &'a TimelineSnapshot) -> Self {
+        Self {
+            snapshot,
+            order: OnceCell::new(),
+        }
+    }
+}
+
+impl CollectionTopology<TimelineSelectId> for SnapshotSelection<'_> {
+    fn eligibility(&self, id: &TimelineSelectId) -> ItemEligibility {
+        let Some(index) = self.snapshot.index(id.track()) else {
+            return ItemEligibility::empty();
+        };
+        if let TimelineSelectId::Key(_, key) = id
+            && self.snapshot.tracks[index].key_index(*key).is_none()
+        {
+            return ItemEligibility::empty();
+        }
+        if self.snapshot.is_expanded(index) {
+            ItemEligibility::all()
+        } else {
+            ItemEligibility::EXISTS
+        }
+    }
+
+    fn presentation_order<'a>(&'a self) -> impl DoubleEndedIterator<Item = &'a TimelineSelectId>
+    where
+        TimelineSelectId: 'a,
+    {
+        self.order
+            .get_or_init(|| {
+                self.snapshot
+                    .rows
+                    .iter()
+                    .flat_map(|&index| {
+                        let track = &self.snapshot.tracks[index];
+                        std::iter::once(TimelineSelectId::Track(track.id)).chain(
+                            track
+                                .key_ids()
+                                .map(|key| TimelineSelectId::Key(track.id, key)),
+                        )
+                    })
+                    .collect()
+            })
+            .iter()
     }
 }

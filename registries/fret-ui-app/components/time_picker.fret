@@ -64,11 +64,11 @@ style (.app-time-segment) {
     cursor: "pointer"
     @transition(bg, 80ms, "ease-out")
     :hover { bg: $(surface.hover) }
+    [data-active="true"] { bg: $(accent.subtle) }
     :active {
         bg: $(surface.pressed)
         @transition(bg, 0ms, "linear")
     }
-    [data-active="true"] { bg: $(accent.subtle) }
     :focus-visible {
         ring-width: 2
         ring-offset: -2
@@ -113,7 +113,8 @@ style (.app-time-slot) {
     radius: $(radius.xs)
     selectable: false
     cursor: "pointer"
-    :hover:not(:selected, [data-active]) { bg: $(surface.hover) }
+    @transition(bg, 80ms, "ease-out")
+    :hover:not(:selected, [data-active="true"], :disabled) { bg: $(surface.hover) }
     :selected {
         bg: $(accent.primary)
         color: $(text.on-accent)
@@ -123,6 +124,14 @@ style (.app-time-slot) {
         inset-shadow-spread: 1px
     }
     :selected[data-active="true"] { inset-shadow-color: $(text.on-accent) }
+    :active:not(:disabled) {
+        bg: $(surface.pressed)
+        @transition(bg, 0ms, "linear")
+    }
+    :selected:active:not(:disabled) {
+        bg: $(accent.active)
+        @transition(bg, 0ms, "linear")
+    }
 }
 
 /// A segmented civil time. Forward slot selections to `TimePickerState::select_slot`.

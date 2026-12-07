@@ -1,11 +1,13 @@
 //! Retained part descriptors and read-only data projections for `@fret(1)` skins.
 
+use std::sync::{Mutex, PoisonError};
+
 use fret_base::{
     ControlMetadata, ControlProjector, MountedParts, PartId, PartPlacement, Projection,
-    ProjectionSpec,
+    ProjectionSpec, WriteOutcome,
 };
 use fret_core::{
-    FocusMode, NodeId, NodeKind, PseudoState, UiTree,
+    FocusMode, NodeId, NodeKind, OccupantId, PseudoState, TransactionId, UiTree,
     input::ControlKeys,
     semantics::{
         ControlSemantics, SemanticActionRequest, SemanticsActions, SemanticsFlags, SemanticsRole,
@@ -21,8 +23,9 @@ use smol_str::SmolStr;
 
 use crate::{
     CalendarCell, CalendarKeyAction, CalendarLocaleLabels, CalendarSelection, CalendarState, Date,
-    DateFormatSpec, DatePickerState, DatePickerValidation, MonthGrid, PickerUpdate, Time,
-    TimePickerState, TimeSegment, date_picker::format_selection, semantics,
+    DateFormatSpec, DatePickerError, DatePickerState, DatePickerValidation, MonthGrid,
+    PickerEditKey, PickerUpdate, Time, TimePickerState, TimeSegment, date_picker::format_selection,
+    semantics,
 };
 
 const GRID: PartId = PartId("grid");
@@ -340,14 +343,16 @@ pub enum CalendarTarget {
 impl CalendarTarget {
     pub fn activate(self, calendar: &mut CalendarState) -> CalendarKeyAction {
         match self {
-            Self::Day(date) => calendar.click_date(date),
+            Self::Day(date) if calendar.shows_date(date) => calendar.click_date(date),
+            Self::Day(_) => CalendarKeyAction::Unchanged,
             Self::NavigateMonths(months) => calendar.navigate_months(months),
         }
     }
 
     pub fn activate_picker(self, picker: &mut DatePickerState) -> PickerUpdate<CalendarSelection> {
         match self {
-            Self::Day(date) => picker.click_date(date),
+            Self::Day(date) if picker.calendar().shows_date(date) => picker.click_date(date),
+            Self::Day(_) => PickerUpdate::ignored(),
             Self::NavigateMonths(months) => match picker.navigate_months(months) {
                 CalendarKeyAction::Ignored => PickerUpdate::ignored(),
                 _ => PickerUpdate::handled(),
@@ -363,6 +368,8 @@ pub struct DateTimeMount {
     instance: InstanceId,
     parts: MountedParts,
     projector: ControlProjector,
+    edit_binding: TransactionId,
+    hidden_dialog: Mutex<Option<OccupantId>>,
 }
 
 impl DateTimeMount {
@@ -383,6 +390,8 @@ impl DateTimeMount {
             instance: mount.root_instance(),
             parts,
             projector: ControlProjector::with_channel(tree, "fret.datetime"),
+            edit_binding: TransactionId::allocate(),
+            hidden_dialog: Mutex::new(None),
         })
     }
 
@@ -398,12 +407,105 @@ impl DateTimeMount {
         mount: &MountedBlueprint,
         delta: &MountDelta,
     ) -> bool {
-        self.instance == mount.root_instance()
-            && self.parts.sync(tree, mount, delta, &self.projector)
+        if self.instance != mount.root_instance() {
+            return false;
+        }
+        if !self.parts.sync(tree, mount, delta, &self.projector) {
+            return false;
+        }
+        self.edit_binding = TransactionId::allocate();
+        let dialog = self.date_dialog(tree);
+        let hidden = self
+            .hidden_dialog
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        if *hidden != dialog {
+            Self::set_dialog_hidden(tree, hidden, None);
+        }
+        true
     }
 
     pub fn detach(&mut self, tree: &mut UiTree) {
+        let hidden = self
+            .hidden_dialog
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        Self::set_dialog_hidden(tree, hidden, None);
         self.parts.clear(tree, &self.projector);
+    }
+
+    /// Enables host settlement for a date picker. Refresh after a changed mount binding.
+    pub fn bind_date_picker_edits(
+        &self,
+        tree: &UiTree,
+        state: &mut DatePickerState,
+    ) -> Option<PickerUpdate<CalendarSelection>> {
+        self.date_input(tree)?;
+        Some(state.bind_edits(self.edit_binding))
+    }
+
+    /// Enables host settlement for a time picker. Refresh after a changed mount binding.
+    pub fn bind_time_picker_edits(
+        &self,
+        tree: &UiTree,
+        state: &mut TimePickerState,
+    ) -> Option<PickerUpdate<Time>> {
+        self.live_time_binding(tree)
+            .then(|| state.bind_edits(self.edit_binding))
+    }
+
+    /// Projects authoritative readback for the current date binding while keeping any draft.
+    pub fn observe_date_picker(
+        &self,
+        tree: &UiTree,
+        state: &mut DatePickerState,
+        value: CalendarSelection,
+        revision: u64,
+    ) -> Result<bool, DatePickerError> {
+        if self.date_input(tree).is_none() || state.edit_binding() != Some(self.edit_binding) {
+            return Ok(false);
+        }
+        state.observe_external(value, revision)
+    }
+
+    /// Projects authoritative readback for the current time binding while keeping any draft.
+    pub fn observe_time_picker(
+        &self,
+        tree: &UiTree,
+        state: &mut TimePickerState,
+        value: Time,
+        revision: u64,
+    ) -> bool {
+        self.live_time_binding(tree)
+            && state.edit_binding() == Some(self.edit_binding)
+            && state.observe_external(value, revision)
+    }
+
+    /// Applies a receipt to a date edit issued by this live mount binding.
+    pub fn settle_date_picker(
+        &self,
+        tree: &UiTree,
+        state: &mut DatePickerState,
+        key: PickerEditKey,
+        outcome: WriteOutcome<CalendarSelection>,
+    ) -> Result<bool, DatePickerError> {
+        if key.binding != self.edit_binding || self.date_input(tree).is_none() {
+            return Ok(false);
+        }
+        state.settle_edit(key, outcome)
+    }
+
+    /// Applies a receipt to a time edit issued by this live mount binding.
+    pub fn settle_time_picker(
+        &self,
+        tree: &UiTree,
+        state: &mut TimePickerState,
+        key: PickerEditKey,
+        outcome: WriteOutcome<Time>,
+    ) -> bool {
+        key.binding == self.edit_binding
+            && self.live_time_binding(tree)
+            && state.settle_edit(key, outcome)
     }
 
     /// The transformed bounds of a live, visible part in logical surface coordinates.
@@ -441,7 +543,7 @@ impl DateTimeMount {
         if !self.owns_calendar_part(tree, mount, grid_node) {
             return false;
         }
-        let mut focused = None;
+        let mut active_descendant = None;
         for node in self.parts.nodes(WEEK) {
             let index =
                 part_key(store, mount, node).and_then(|key| key.as_str()?.parse::<usize>().ok());
@@ -482,7 +584,7 @@ impl DateTimeMount {
                 projection,
             );
             if cell.is_focused && !cell.is_disabled {
-                focused = Some(node);
+                active_descendant = Some(node);
             }
         }
         for (part, months, label) in NAVIGATION {
@@ -505,7 +607,7 @@ impl DateTimeMount {
             tree,
             grid_node,
             Some(GRID),
-            semantics::calendar_grid(grid, labels, focused),
+            semantics::calendar_grid(grid, labels, active_descendant),
         )
     }
 
@@ -517,7 +619,9 @@ impl DateTimeMount {
         node: NodeId,
     ) -> Option<CalendarTarget> {
         if !self.owns_calendar_part(tree, mount, node)
-            || tree.semantic_flags(node).contains(SemanticsFlags::HIDDEN)
+            || tree
+                .semantic_flags(node)
+                .intersects(SemanticsFlags::HIDDEN | SemanticsFlags::DISABLED)
         {
             return None;
         }
@@ -558,11 +662,12 @@ impl DateTimeMount {
         let Some(input) = self.date_input(tree) else {
             return false;
         };
-        let dialog = self.parts.part(DIALOG);
+        let dialog = self.date_dialog(tree);
         let open = state.is_open();
         let status = if open { "open" } else { "closed" };
+        self.project_dialog_visibility(tree, dialog, open);
+        let dialog = dialog.map(|dialog| dialog.node);
         if let Some(dialog) = dialog {
-            tree.set_control_hidden(dialog, !open);
             let mut semantics = semantics::date_picker_dialog();
             semantics.label = fallback_label(tree, dialog, "Choose a date");
             self.projector.project_part(
@@ -665,7 +770,7 @@ impl DateTimeMount {
         request: SemanticActionRequest,
     ) -> PickerUpdate<CalendarSelection> {
         use SemanticsActions as A;
-        if !self.valid_action(tree, request) {
+        if !self.valid_picker_action(tree, request, state.edit_binding()) {
             return PickerUpdate::ignored();
         }
         if self.parts.part(TRIGGER) == Some(request.target) && request.action == A::ACTIVATE {
@@ -681,7 +786,13 @@ impl DateTimeMount {
         match request.action {
             A::EDIT_TEXT => self
                 .editor_text(tree)
-                .map_or_else(PickerUpdate::ignored, |text| state.input(text)),
+                .map_or_else(PickerUpdate::ignored, |text| {
+                    if tree.focused() == Some(request.target) {
+                        state.input(text)
+                    } else {
+                        state.commit_semantic_text(text)
+                    }
+                }),
             A::EXPAND => state.open_calendar(),
             A::COLLAPSE => state.cancel(),
             _ => PickerUpdate::ignored(),
@@ -696,21 +807,22 @@ impl DateTimeMount {
         request: SemanticActionRequest,
     ) -> PickerUpdate<Time> {
         use SemanticsActions as A;
-        if !self.valid_action(tree, request) {
+        if !self.valid_picker_action(tree, request, state.edit_binding()) {
             return PickerUpdate::ignored();
         }
         let Some(segment) = self.time_segment(tree, request.target) else {
             return PickerUpdate::ignored();
         };
+        let standalone = tree.focused() != Some(request.target);
         match request.action {
-            A::INCREMENT | A::DECREMENT if state.set_active_segment(segment) => {
-                state.step(request.action == A::INCREMENT)
+            A::INCREMENT | A::DECREMENT => {
+                state.step_segment(segment, request.action == A::INCREMENT, standalone)
             }
             A::SET_VALUE => request
                 .numeric
                 .filter(|value| value.fract() == 0.0 && (0.0..=59.0).contains(value))
                 .map_or_else(PickerUpdate::ignored, |value| {
-                    state.set_segment_value(segment, value as i8)
+                    state.edit_segment_value(segment, value as i8, standalone)
                 }),
             _ => PickerUpdate::ignored(),
         }
@@ -724,6 +836,16 @@ impl DateTimeMount {
                 request.target,
                 request.action,
             )
+    }
+
+    fn valid_picker_action(
+        &self,
+        tree: &UiTree,
+        request: SemanticActionRequest,
+        binding: Option<TransactionId>,
+    ) -> bool {
+        binding.is_none_or(|current| current == self.edit_binding)
+            && self.valid_action(tree, request)
     }
 
     fn owns_calendar_part(&self, tree: &UiTree, mount: &MountedBlueprint, node: NodeId) -> bool {
@@ -740,6 +862,50 @@ impl DateTimeMount {
                     .text_edit(node)
                     .and_then(|edit| edit.config())
                     .is_some()
+        })
+    }
+
+    fn date_dialog(&self, tree: &UiTree) -> Option<OccupantId> {
+        let dialog = self.parts.part(DIALOG)?;
+        if !self.parts.owns(tree, dialog) {
+            return None;
+        }
+        tree.occupant_id(dialog)
+    }
+
+    fn project_dialog_visibility(&self, tree: &mut UiTree, dialog: Option<OccupantId>, open: bool) {
+        // Authored layers retain their paint while Presence retires input and semantics.
+        let next = dialog.filter(|dialog| !open && !tree.layers().is_layer_root(dialog.node));
+        let mut hidden = self
+            .hidden_dialog
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Self::set_dialog_hidden(tree, &mut hidden, next);
+    }
+
+    fn set_dialog_hidden(
+        tree: &mut UiTree,
+        hidden: &mut Option<OccupantId>,
+        next: Option<OccupantId>,
+    ) {
+        if *hidden == next || hidden.is_some_and(|previous| previous.tree != tree.id()) {
+            return;
+        }
+        if let Some(dialog) = std::mem::replace(hidden, next)
+            && dialog.is_live_in(tree)
+        {
+            tree.set_control_hidden(dialog.node, false);
+        }
+        if let Some(dialog) = next {
+            tree.set_control_hidden(dialog.node, true);
+        }
+    }
+
+    fn live_time_binding(&self, tree: &UiTree) -> bool {
+        [HOUR, MINUTE].into_iter().all(|part| {
+            self.parts
+                .part(part)
+                .is_some_and(|node| self.parts.owns(tree, node))
         })
     }
 

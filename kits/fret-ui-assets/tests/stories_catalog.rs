@@ -12,13 +12,11 @@ use fret_data::{
     parse_blueprint,
 };
 use fret_test::{Finder, FretTester};
+use fret_tooling::{
+    standard_descriptor_catalog, standard_tags,
+    stories::{STORY_ENTRY, Story, StoryCatalog, StoryMotion},
+};
 use fret_ui_assets::BuiltinAssetProvider;
-
-#[allow(dead_code)]
-#[path = "../../fret-tooling/src/stories.rs"]
-mod stories;
-
-use stories::{STORY_ENTRY, Story, StoryCatalog, StoryMotion};
 
 fn load(provider: &mut BuiltinAssetProvider, story: &Story<'_>) -> UiBlueprint {
     let LoadOutcome::Ready(blueprint) = load_blueprint(provider, &story.uri).unwrap() else {
@@ -36,22 +34,14 @@ fn mount(blueprint: UiBlueprint, story: &Story<'_>) -> FretTester {
         fixture.seed(&mut store);
     }
     let [width, height] = story.header.viewport.map(|dimension| dimension as f32);
-    let tags = [
-        fret_base::CONTROL_TAGS,
-        fret_datetime::mount::DATETIME_TAGS,
-        &[
-            fret_table::DATA_TABLE_TAG,
-            fret_grid::DATA_GRID_TAG,
-            fret_inspector::ModelInspectorParts::TAG_SPEC,
-            fret_inspector::color::ColorPickerParts::tag("hdr_color_picker"),
-            fret_inspector::asset::ASSET_PICKER_TAG,
-        ],
-        fret_devtools::DevToolsParts::TAGS,
-    ]
-    .concat();
-    let mut ui =
-        FretTester::mount_with_store(blueprint, STORY_ENTRY, (width, height), &tags, store)
-            .unwrap_or_else(|error| panic!("{}: {error}", story.uri));
+    let mut ui = FretTester::mount_with_store(
+        blueprint,
+        STORY_ENTRY,
+        (width, height),
+        &standard_tags(),
+        store,
+    )
+    .unwrap_or_else(|error| panic!("{}: {error}", story.uri));
     ui.set_screen_overlay(true);
     if let Some(rows) = story
         .header
@@ -81,12 +71,35 @@ fn mount(blueprint: UiBlueprint, story: &Story<'_>) -> FretTester {
 }
 
 #[test]
+fn standard_registration_matches_the_optional_kit_runtime_contracts() {
+    let tags = standard_tags();
+    let catalog = standard_descriptor_catalog();
+    for (package, runtime) in [
+        ("fret-datetime", fret_datetime::mount::DATETIME_TAGS),
+        ("fret-game", fret_game::mount::GAME_TAGS),
+        ("fret-graph", &[fret_graph::GRAPH_CANVAS_TAG][..]),
+        ("fret-timeline", fret_timeline::TIMELINE_TAGS),
+    ] {
+        for spec in runtime {
+            let registration = tags.iter().find(|tag| tag.tag == spec.tag).unwrap();
+            assert!(
+                registration.is_compatible_with(spec),
+                "{package}::{}",
+                spec.tag
+            );
+            catalog.validate_runtime(spec, package).unwrap();
+        }
+    }
+}
+
+#[test]
 fn every_exported_component_has_a_runnable_catalog_story() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../registries");
     let mut missing = BTreeSet::new();
     for (package, folder, prefix) in [
         ("app", "fret-ui-app/components", "components/"),
         ("studio", "fret-ui-studio/components", "components/"),
+        ("game", "fret-ui-game/components", "components/"),
         ("hud", "recipes/hud", ""),
     ] {
         for file in fs::read_dir(root.join(folder)).unwrap() {
@@ -150,12 +163,24 @@ fn every_catalog_story_compiles_mounts_and_uses_its_exact_source() {
         "app.workspace",
         "app.craft",
         "app.collections",
+        "app.pin-input",
+        "app.tag-input",
+        "game.pause-menu",
+        "game.tactical-hud",
+        "game.transition-curtain",
+        "studio.inspector-scale",
+        "studio.vector-scrub",
         "studio.workspace",
     ] {
         assert!(catalog.get(id).is_some(), "missing {id}");
     }
     for story in catalog.iter() {
-        let ui = mount(load(&mut provider, story), story);
+        let mut ui = mount(load(&mut provider, story), story);
+        if ui.draw_list().commands().is_empty() {
+            // An entering surface can start fully transparent.
+            ui.pump_until_settled()
+                .unwrap_or_else(|error| panic!("{}: {error}", story.uri));
+        }
         assert!(story.snippet().starts_with("export template Story"));
         let snapshot = ui.snapshot();
         fret_test::check_a11y_invariants(&snapshot)

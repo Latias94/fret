@@ -17,6 +17,10 @@ use super::{
 };
 
 const FILTER_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+pub(super) const ROOT_CAPTURE_USAGE: Usage = Usage::RENDER_ATTACHMENT
+    .union(Usage::COPY_SRC)
+    .union(Usage::COPY_DST)
+    .union(Usage::TEXTURE_BINDING);
 
 /// The background below the first UI command, in the destination texture format.
 /// It must match the initial contents of the destination supplied to the main UI pass.
@@ -479,6 +483,29 @@ impl BackdropState {
 
     pub(super) fn invalidate(&mut self) {
         self.prepared_region = None;
+    }
+
+    pub(super) fn validate_root_capture(
+        &self,
+        renderer: &WgpuUiRenderer,
+        target: PassTargetKey,
+        size: [u32; 2],
+        source: BackdropSource<'_>,
+    ) -> Result<(), RenderError> {
+        if self.reads_root {
+            renderer.validate_backdrop_target(target)?;
+            if let BackdropSource::Copy(texture) = source
+                && (texture.dimension() != wgpu::TextureDimension::D2
+                    || texture.sample_count() != 1
+                    || texture.size() != attachment_extent(size)
+                    || texture.format().remove_srgb_suffix()
+                        != target.color_format().remove_srgb_suffix()
+                    || !texture.usage().contains(Usage::COPY_SRC))
+            {
+                return Err(RenderError::InvalidBackdropSource);
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn check_prepared_for(
@@ -1028,7 +1055,7 @@ impl WgpuUiRenderer {
         }
         let (view, load) = if backdrop.reads_root {
             let (view, load) =
-                self.capture_root_scene(encoder, &mut backdrop.scratch, target, source)?;
+                self.capture_root_scene(encoder, &mut backdrop.scratch, target, source);
             (Some(view), load)
         } else {
             backdrop.scratch = None;
@@ -1071,26 +1098,9 @@ impl WgpuUiRenderer {
         scratch: &mut Option<wgpu::TextureView>,
         target: RecordTarget,
         source: BackdropSource<'_>,
-    ) -> Result<(wgpu::TextureView, LoadOp<wgpu::Color>), RenderError> {
+    ) -> (wgpu::TextureView, LoadOp<wgpu::Color>) {
         let format = target.key.color_format();
-        if !self.capabilities().backdrop
-            || !self
-                .format_features(format)
-                .flags
-                .contains(wgpu::TextureFormatFeatureFlags::FILTERABLE)
-        {
-            return Err(RenderError::UnsupportedBackdropTarget);
-        }
         let extent = attachment_extent(target.pixels.size);
-        if let BackdropSource::Copy(texture) = source
-            && (texture.dimension() != wgpu::TextureDimension::D2
-                || texture.sample_count() != 1
-                || texture.size() != extent
-                || texture.format().remove_srgb_suffix() != format.remove_srgb_suffix()
-                || !texture.usage().contains(Usage::COPY_SRC))
-        {
-            return Err(RenderError::InvalidBackdropSource);
-        }
         if scratch
             .as_ref()
             .is_none_or(|view| view.texture().format() != format || view.texture().size() != extent)
@@ -1101,10 +1111,7 @@ impl WgpuUiRenderer {
                     "Fret backdrop capture",
                     format,
                     extent,
-                    Usage::RENDER_ATTACHMENT
-                        | Usage::COPY_SRC
-                        | Usage::COPY_DST
-                        | Usage::TEXTURE_BINDING,
+                    ROOT_CAPTURE_USAGE,
                 )
                 .create_view(&Default::default()),
             );
@@ -1121,7 +1128,7 @@ impl WgpuUiRenderer {
                 LoadOp::Load
             }
         };
-        Ok((view, load))
+        (view, load)
     }
 }
 

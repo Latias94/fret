@@ -276,13 +276,7 @@ fn cpu_matches_hardware_srgb_on_decorated_cards_and_text() {
     use fret_cpu::{CpuPixelFormat, CpuTarget, CpuUiRenderer};
     use fret_render::{BorderWidths, ClipPolygon, DamageRegion, QuadPaint};
 
-    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
-    descriptor.backends = if cfg!(target_os = "macos") {
-        wgpu::Backends::METAL
-    } else {
-        wgpu::Backends::PRIMARY
-    };
-    let instance = wgpu::Instance::new(descriptor);
+    let instance = primary_gpu_instance();
     let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
         eprintln!("Skipping software-renderer parity: no hardware GPU adapter");
         return;
@@ -479,6 +473,16 @@ fn headless_gpu() -> (wgpu::Adapter, wgpu::Device, wgpu::Queue) {
     let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))
         .expect("headless GPU device");
     (adapter, device, queue)
+}
+
+fn primary_gpu_instance() -> wgpu::Instance {
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+    descriptor.backends = if cfg!(target_os = "macos") {
+        wgpu::Backends::METAL
+    } else {
+        wgpu::Backends::PRIMARY
+    };
+    wgpu::Instance::new(descriptor)
 }
 
 fn pipeline(
@@ -4044,7 +4048,153 @@ fn external_texture_registration_rejects_views_from_another_device() {
     assert_eq!(renderer.external_texture_count(), 0);
 }
 
-#[cfg(feature = "vello")]
+#[test]
+fn texture_transaction_reuses_instances_and_isolates_producer_views() {
+    use wgpu::TextureUsages as Usage;
+
+    let instance = primary_gpu_instance();
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    let mut committed = renderer.create_pass_state();
+    let mut candidate = renderer.create_pass_state();
+    let id = TextureId(1);
+    let mut list = DrawList::new();
+    list.push(external(
+        id.0,
+        Rect::new(0.0, 0.0, 16.0, 16.0),
+        Color::WHITE,
+    ));
+    list.push(sprite(id.0, Rect::new(24.0, 0.0, 16.0, 16.0), Color::WHITE));
+
+    let initial = texture(
+        &device,
+        1,
+        1,
+        FORMAT,
+        Usage::COPY_DST | Usage::TEXTURE_BINDING,
+    );
+    let mut previous = [255, 0, 0, 255];
+    put(&queue, &initial, &previous);
+    renderer
+        .register_external_texture(id, texture_desc(&initial))
+        .unwrap();
+    for state in [&mut committed, &mut candidate] {
+        let stats = renderer
+            .prepare(state, &queue, &list, TARGET, SURFACE)
+            .unwrap();
+        assert!(stats.instance_upload_bytes > 0);
+    }
+
+    let record =
+        |encoder: &mut wgpu::CommandEncoder, renderer: &WgpuUiRenderer, state: &UiPassState| {
+            record_pixels(&device, encoder, TARGET, None, |pass| {
+                renderer
+                    .render_screen(state, &mut fret_wgpu::UiRenderPass::new(pass, [SIDE; 2]))
+                    .unwrap();
+            })
+        };
+    for (clear, expected) in [
+        (wgpu::Color::GREEN, [0, 255, 0, 255]),
+        (wgpu::Color::BLUE, [0, 0, 255, 255]),
+    ] {
+        let producer = texture(
+            &device,
+            1,
+            1,
+            FORMAT,
+            Usage::RENDER_ATTACHMENT | Usage::TEXTURE_BINDING,
+        );
+        let view = producer.create_view(&Default::default());
+        let mut encoder = device.create_command_encoder(&Default::default());
+        drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(clear),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        }));
+        let mut transaction = renderer.texture_transaction();
+        transaction
+            .stage(id, Some(texture_desc(&producer)))
+            .unwrap();
+        assert_no_upload(
+            transaction
+                .prepare(&mut candidate, &queue, &list, TARGET, SURFACE)
+                .unwrap(),
+        );
+        let old_pixels = record(&mut encoder, &transaction, &committed);
+        let new_pixels = record(&mut encoder, &transaction, &candidate);
+        let submission = queue.submit([encoder.finish()]);
+        transaction.submitted(&submission).unwrap();
+
+        let old_pixels = read_pixels(&device, submission.clone(), &old_pixels);
+        let new_pixels = read_pixels(&device, submission, &new_pixels);
+        for x in [8, 32] {
+            assert_eq!(at(&old_pixels, x, 8), previous);
+            assert_eq!(at(&new_pixels, x, 8), expected);
+        }
+        assert_no_upload(
+            renderer
+                .prepare(&mut candidate, &queue, &list, TARGET, SURFACE)
+                .unwrap(),
+        );
+        let published = render_pixels(
+            &device,
+            &queue,
+            &renderer,
+            &committed,
+            [projection()],
+            (TARGET, None),
+        );
+        for x in [8, 32] {
+            assert_eq!(at(&published, x, 8), expected);
+        }
+        previous = expected;
+    }
+
+    let staged = texture(&device, 1, 1, FORMAT, Usage::TEXTURE_BINDING);
+    {
+        let mut transaction = renderer.texture_transaction();
+        transaction.stage(id, Some(texture_desc(&staged))).unwrap();
+        assert_no_upload(
+            transaction
+                .prepare(&mut candidate, &queue, &list, TARGET, SURFACE)
+                .unwrap(),
+        );
+        transaction.stage(id, None).unwrap();
+    }
+    let mut encoder = device.create_command_encoder(&Default::default());
+    let _ = record_pixels(&device, &mut encoder, TARGET, None, |pass| {
+        assert!(matches!(
+            renderer.render_screen(
+                &candidate,
+                &mut fret_wgpu::UiRenderPass::new(pass, [SIDE; 2])
+            ),
+            Err(RenderError::InvalidatedTextureCandidate)
+        ));
+    });
+    let old_pixels = record(&mut encoder, &renderer, &committed);
+    assert_no_upload(
+        renderer
+            .prepare(&mut candidate, &queue, &list, TARGET, SURFACE)
+            .unwrap(),
+    );
+    let restored = record(&mut encoder, &renderer, &candidate);
+    let submission = queue.submit([encoder.finish()]);
+    let old_pixels = read_pixels(&device, submission.clone(), &old_pixels);
+    let restored = read_pixels(&device, submission, &restored);
+    for x in [8, 32] {
+        assert_eq!(at(&old_pixels, x, 8), previous);
+        assert_eq!(at(&restored, x, 8), previous);
+    }
+}
+
 #[test]
 fn texture_transaction_rolls_back_all_candidates_after_a_staging_error() {
     use wgpu::TextureUsages as Usage;
@@ -4052,6 +4202,7 @@ fn texture_transaction_rolls_back_all_candidates_after_a_staging_error() {
     let (adapter, device, queue) = headless_gpu();
     let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let mut state = renderer.create_pass_state();
+    let mut staged = renderer.create_pass_state();
     let mut list = DrawList::new();
     for (id, x, color) in [(1, 0.0, [255, 0, 0, 255]), (2, 24.0, [0, 0, 255, 255])] {
         let image = texture(
@@ -4093,6 +4244,9 @@ fn texture_transaction_rolls_back_all_candidates_after_a_staging_error() {
             Some(texture_desc(&candidate).with_owner(owner)),
         )
         .unwrap();
+    transaction
+        .prepare(&mut staged, &queue, &list, TARGET, SURFACE)
+        .unwrap();
     transaction.stage(TextureId(2), None).unwrap();
     transaction
         .stage(TextureId(3), Some(texture_desc(&candidate)))
@@ -4106,6 +4260,16 @@ fn texture_transaction_rolls_back_all_candidates_after_a_staging_error() {
     ));
     assert!(lease.upgrade().is_none());
     assert_eq!(transaction.external_texture_count(), 2);
+    let mut encoder = device.create_command_encoder(&Default::default());
+    assert!(matches!(
+        transaction.prepare_layers(
+            &mut staged,
+            &mut encoder,
+            [SIDE; 2],
+            fret_wgpu::BackdropSource::Clear(wgpu::Color::BLACK),
+        ),
+        Err(RenderError::InvalidatedTextureCandidate)
+    ));
     assert!(matches!(
         transaction.stage(TextureId(3), None),
         Err(RenderError::TextureTransactionAborted)

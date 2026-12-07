@@ -8,6 +8,7 @@ pub mod diagnostics;
 pub mod docs;
 pub mod edit_batch;
 pub mod format;
+mod kit_tags;
 mod lint;
 pub mod machine_fix;
 pub mod oracle;
@@ -54,6 +55,7 @@ pub fn standard_tags() -> Vec<fret_data::patch::CustomTagSpec> {
             fret_inspector::asset::ASSET_PICKER_TAG,
         ])
         .chain(fret_datetime::mount::DATETIME_TAGS.iter().copied())
+        .chain(kit_tags::TAGS.iter().copied())
         .chain(fret_devtools::DevToolsParts::TAGS.iter().copied())
         .collect()
 }

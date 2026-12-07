@@ -1,6 +1,9 @@
 //! Read-only projections for authored canvases and their companion controls.
 
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    sync::{Mutex, PoisonError},
+};
 
 use fret_base::{ControlProjector, MountedParts, Projection};
 use fret_core::{NodeId, PseudoState, TransactionSink, UiTree, semantics::SemanticsRole};
@@ -107,6 +110,46 @@ impl GraphProjection {
             ("preview", preview),
         ])
     }
+
+    fn attributes(&self) -> GraphAttributes {
+        GraphAttributes {
+            lod: self.lod,
+            selected: self.selection_count != 0,
+            port_hovered: self.hovered_port.is_some(),
+            connection: self.preview.as_ref().map(connection_state),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GraphAttributes {
+    lod: GraphLodTier,
+    selected: bool,
+    port_hovered: bool,
+    connection: Option<&'static str>,
+}
+
+impl GraphAttributes {
+    fn projection(self) -> Projection {
+        let mut projection = Projection::default();
+        projection.attr("data-graph-lod", self.lod.as_str());
+        if self.selected {
+            projection.attr("data-graph-selection", "true");
+        }
+        if self.port_hovered {
+            projection.attr("data-graph-port-hover", "true");
+        }
+        if let Some(connection) = self.connection {
+            projection.attr("data-graph-connection", connection);
+        }
+        projection
+    }
+}
+
+#[derive(Debug)]
+struct Publication {
+    state: GraphProjection,
+    store_revision: u64,
 }
 
 /// Attaches graph state to a live `graph_canvas` in a change-tracked Base mount.
@@ -117,6 +160,7 @@ pub struct GraphMount {
     mount: InstanceId,
     store: StoreId,
     path: PathId,
+    last: Mutex<Option<Publication>>,
 }
 
 impl GraphMount {
@@ -147,6 +191,7 @@ impl GraphMount {
             mount: mounted.root_instance(),
             store: store.id(),
             path,
+            last: Mutex::default(),
         })
     }
 
@@ -169,26 +214,42 @@ impl GraphMount {
             return false;
         }
         let state = GraphProjection::read(graph);
-        let value = state.to_value();
-        let Some(current) = store.public_value(self.path) else {
+        let (Some(current), Some(revision)) =
+            (store.public_value(self.path), store.revision(self.path))
+        else {
             return false;
         };
+        let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        if last
+            .as_ref()
+            .is_some_and(|last| last.store_revision == revision && last.state == state)
+        {
+            return true;
+        }
+        let value = state.to_value();
         if current != &value && !store.set(self.path, value) {
             return false;
         }
-        let mut projection = Projection::default();
-        projection.attr("data-graph-lod", state.lod.as_str());
-        if state.selection_count != 0 {
-            projection.attr("data-graph-selection", "true");
+        let attrs = state.attributes();
+        if last
+            .as_ref()
+            .is_none_or(|last| last.store_revision != revision || last.state.attributes() != attrs)
+            && !self.projector.project_part(
+                tree,
+                &self.parts,
+                ROOT_PROJECTION,
+                root,
+                None,
+                attrs.projection(),
+            )
+        {
+            return false;
         }
-        if state.hovered_port.is_some() {
-            projection.attr("data-graph-port-hover", "true");
-        }
-        if let Some(preview) = &state.preview {
-            projection.attr("data-graph-connection", connection_state(preview));
-        }
-        self.projector
-            .project_part(tree, &self.parts, ROOT_PROJECTION, root, None, projection)
+        *last = store.revision(self.path).map(|store_revision| Publication {
+            state,
+            store_revision,
+        });
+        true
     }
 
     /// Consumes the deltas delivered by `BaseRuntime::flush_with_mount_deltas`. A retired or
@@ -214,6 +275,9 @@ impl GraphMount {
             Ok(false)
         };
         let changed = self.parts.sync(tree, mounted, delta, &self.projector);
+        if changed {
+            *self.last.get_mut().unwrap_or_else(PoisonError::into_inner) = None;
+        }
         outcome.map(|_| changed)
     }
 }

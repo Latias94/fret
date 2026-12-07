@@ -67,6 +67,7 @@ export template Alert {
                     key: "alert_description"
                     class: "app-alert-description"
                     value: description
+                    selectable: true
                 }
             }
             slot default

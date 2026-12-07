@@ -8,17 +8,20 @@ use fret_a11y::{
         Role, TreeId, TreeUpdate,
     },
 };
-use fret_base::PartId;
+use fret_base::{PartId, WriteOutcome, WriteRejection};
 use fret_core::{
-    EditPhase, InputEvent, KeyStroke, Modifiers, NodeId, UiTree,
+    EditPhase, InputEvent, KeyStroke, Modifiers, NodeId, PseudoState, UiTree,
     input::{InputRoutingVerdict, KeyCode, NavDirection},
     semantics::SemanticActionRequest,
 };
-use fret_data::{DataStore, parse_blueprint, patch::MountOptions};
+use fret_data::{
+    DataStore, parse_blueprint,
+    patch::{MountDelta, MountOptions},
+};
 use fret_datetime::{
-    CalendarLocaleLabels, CalendarOptions, CalendarSelection, CalendarState, Date, DateConstraint,
-    DateFilter, DateFormatSpec, DatePickerState, HourCycle, Time, TimeFormatSpec,
-    TimePickerOptions, TimePickerState, TimeSegment,
+    CalendarLocaleLabels, CalendarOptions, CalendarSelection, CalendarSelectionMode, CalendarState,
+    Date, DateConstraint, DateFilter, DateFormatSpec, DatePickerState, HourCycle, PickerUpdate,
+    RangeDisabledPolicy, Time, TimeFormatSpec, TimePickerOptions, TimePickerState, TimeSegment,
     mount::{
         CalendarTarget, DATETIME_TAGS, DateTimeMount, publish_calendar, publish_date_picker,
         publish_time_picker,
@@ -287,15 +290,12 @@ fn mounted_parts_publish_and_route_actions_through_a_live_accesskit_tree() {
     assert!(mounts[1].bounds(&tester.tree, dialog).is_none());
     let expand = request(combo, Action::Expand, None);
     let action = widget(bridge.action(&mut tester.tree, expand));
-    assert_eq!(
-        mounts[1]
-            .date_picker_action(&tester.tree, &mut date, action)
-            .edits()
-            .next()
-            .unwrap()
-            .phase,
-        EditPhase::Begin
-    );
+    let begin = mounts[1]
+        .date_picker_action(&tester.tree, &mut date, action)
+        .edits()
+        .next()
+        .unwrap();
+    assert_eq!(begin.phase, EditPhase::Begin);
     project(&mut tester, &mut mounts, &date, &time);
     apply(&mut tester, &mut bridge, &mut live);
 
@@ -337,12 +337,17 @@ fn mounted_parts_publish_and_route_actions_through_a_live_accesskit_tree() {
         Some(ActionData::Value("2025-02-29".into())),
     );
     let text_action = widget(bridge.action(&mut tester.tree, edit_text));
+    assert_ne!(tester.tree.focused(), Some(input));
+    let invalid = mounts[1].date_picker_action(&tester.tree, &mut date, text_action);
+    assert!(invalid.handled);
+    assert_eq!(invalid.edits().count(), 0);
+    assert_eq!(date.edit_session().active_tx(), Some(begin.tx));
     assert!(
-        mounts[1]
-            .date_picker_action(&tester.tree, &mut date, text_action)
-            .handled
+        date.handle_key(&KeyCode::Enter, Modifiers::default())
+            .edits()
+            .next()
+            .is_none()
     );
-    date.handle_key(&KeyCode::Enter, Modifiers::default());
     project(&mut tester, &mut mounts, &date, &time);
     apply(&mut tester, &mut bridge, &mut live);
     let combo = lookup(&tester.tree, &live, input);
@@ -369,15 +374,11 @@ fn mounted_parts_publish_and_route_actions_through_a_live_accesskit_tree() {
         calendar_mount.part_at(&tester.tree, tester.root(), point),
         Some(day_action.target)
     );
-    assert_eq!(
-        target
-            .activate_picker(&mut date)
-            .edits()
-            .next()
-            .unwrap()
-            .phase,
-        EditPhase::Commit
-    );
+    let commit = target.activate_picker(&mut date);
+    let mut edits = commit.edits();
+    let edit = edits.next().unwrap();
+    assert_eq!((edit.tx, edit.phase), (begin.tx, EditPhase::Commit));
+    assert!(edits.next().is_none());
     project(&mut tester, &mut mounts, &date, &time);
     apply(&mut tester, &mut bridge, &mut live);
     assert_eq!(
@@ -494,6 +495,71 @@ fn mounted_parts_publish_and_route_actions_through_a_live_accesskit_tree() {
             .unwrap()
             .is_none()
     );
+
+    let calendar = CalendarState::new(
+        Date::new(2024, 1, 15).unwrap(),
+        CalendarOptions {
+            constraint: DateConstraint {
+                min_date: Some(Date::new(2024, 3, 1).unwrap()),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    let mut blocked = DatePickerState::new(calendar, DateFormatSpec::ISO);
+    blocked.open_calendar();
+    project(&mut tester, &mut mounts, &blocked, &time);
+    apply(&mut tester, &mut bridge, &mut live);
+    assert_eq!(
+        lookup(&tester.tree, &live, grid).data().active_descendant(),
+        None
+    );
+    let confirm = blocked.handle_calendar_key(&KeyCode::Enter, Modifiers::default(), false);
+    assert!(confirm.handled);
+    assert_eq!(confirm.edits().count(), 0);
+    assert!(blocked.is_open());
+
+    let calendar = CalendarState::new(
+        self::date(27),
+        CalendarOptions {
+            selection_mode: CalendarSelectionMode::Range,
+            constraint: DateConstraint {
+                filter: Some(DateFilter::Set([self::date(29)].into())),
+                range_disabled_policy: RangeDisabledPolicy::RejectCrossing,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    let mut range = DatePickerState::new(calendar, DateFormatSpec::ISO);
+    range.open_calendar();
+    range.click_date(self::date(27));
+    project(&mut tester, &mut mounts, &range, &time);
+    apply(&mut tester, &mut bridge, &mut live);
+    let crossed = lookup(&tester.tree, &live, grid)
+        .children()
+        .flat_map(|row| row.children())
+        .find(|cell| cell.label().as_deref() == Some("Friday, March 1, 2024"))
+        .unwrap();
+    assert!(crossed.is_disabled());
+    assert!(!crossed.data().supports_action(Action::Click));
+    let mounted_target = tester
+        .tree
+        .node_for_semantics_id(crossed.locate().0.0)
+        .unwrap();
+    assert!(
+        tester
+            .with_mount(|tree, store, _, mount| {
+                mounts[0].calendar_target(tree, store, mount, mounted_target)
+            })
+            .unwrap()
+            .is_none()
+    );
+    let crossed_request = request(crossed, Action::Click, None);
+    assert!(matches!(
+        bridge.action(&mut tester.tree, crossed_request),
+        ActionResult::Ignored
+    ));
 }
 
 #[test]
@@ -518,7 +584,7 @@ template Wrapped {
         DATETIME_TAGS,
     )
     .unwrap();
-    let date_mount = tester
+    let mut date_mount = tester
         .with_mount(|tree, _, _, mount| {
             let root = mount
                 .live_nodes()
@@ -620,4 +686,348 @@ template Wrapped {
     assert!(date_mount.project_date_picker(&mut tester.tree, &picker));
     assert!(tester.tree.marked_range_utf16(input).is_none());
     assert_eq!(date_mount.editor_text(&tester.tree), Some("2024-02-27"));
+    let dialog = date_mount.parts().part(PartId("dialog")).unwrap();
+    assert!(!tester.tree.is_available(dialog));
+    date_mount.detach(&mut tester.tree);
+    assert!(tester.tree.is_available(dialog));
+}
+
+#[test]
+fn mounted_pickers_settle_atomic_semantic_edits_and_ignore_old_bindings() {
+    let skin = r#"@fret(1)
+template Pickers {
+    col {
+        date_picker {
+            text_input @part(input) { width: 160px; height: 24px }
+        }
+        time_picker {
+            box @part(hour) { width: 40px; height: 24px }
+            box @part(minute) { width: 40px; height: 24px }
+        }
+    }
+}
+"#;
+    let mut tester = FretTester::mount(
+        parse_blueprint(skin).unwrap(),
+        "Pickers",
+        (320.0, 120.0),
+        DATETIME_TAGS,
+    )
+    .unwrap();
+    let [date_mount, mut time_mount] = tester
+        .with_mount(|tree, _, _, mount| {
+            ["date_picker", "time_picker"].map(|tag| {
+                let root = mount
+                    .live_nodes()
+                    .find(|&node| mount.tag(node) == Some(tag))
+                    .unwrap();
+                DateTimeMount::bind(tree, mount, root).unwrap()
+            })
+        })
+        .unwrap();
+    let input = date_mount.parts().part(PartId("input")).unwrap();
+    let minute = time_mount.time_segment_node(TimeSegment::Minute).unwrap();
+    let selection = |day| CalendarSelection::Single(date(day));
+    let clock = |minute| Time::new(13, minute, 0, 0).unwrap();
+    let mut calendar = CalendarState::new(date(20), CalendarOptions::default());
+    assert!(calendar.set_selection(selection(20)));
+    let mut date_picker = DatePickerState::new(calendar, DateFormatSpec::ISO);
+    let mut time_picker = TimePickerState::new(clock(7), TimePickerOptions::default()).unwrap();
+    assert!(
+        date_mount
+            .bind_date_picker_edits(&tester.tree, &mut date_picker)
+            .is_some()
+    );
+    assert!(
+        time_mount
+            .bind_time_picker_edits(&tester.tree, &mut time_picker)
+            .is_some()
+    );
+    assert!(date_mount.project_date_picker(&mut tester.tree, &date_picker));
+    assert!(time_mount.project_time_picker(&mut tester.tree, &time_picker));
+    let mut bridge = Accessibility::default();
+    bridge.set_active(true);
+    let [initial]: [_; 1] = updates(&mut tester, &mut bridge).try_into().unwrap();
+    let mut live = Tree::new(initial, true);
+    let rejection = WriteOutcome::Rejected(WriteRejection {
+        code: "rejected".into(),
+        message: "The host declined the change.".into(),
+    });
+
+    let set_date = |tester: &mut FretTester, picker: &mut DatePickerState, draft: &str| {
+        let set = request(
+            lookup(&tester.tree, &live, input),
+            Action::SetValue,
+            Some(ActionData::Value(draft.into())),
+        );
+        let action = widget(bridge.action(&mut tester.tree, set));
+        date_mount.date_picker_action(&tester.tree, picker, action)
+    };
+    assert_ne!(tester.tree.focused(), Some(input));
+    let invalid = set_date(&mut tester, &mut date_picker, "2025-02-29");
+    assert!(invalid.handled);
+    assert_eq!(invalid.edits().count(), 0);
+    assert!(!date_picker.edit_session().is_active());
+    assert!(date_mount.project_date_picker(&mut tester.tree, &date_picker));
+    let first = atomic_commit(set_date(&mut tester, &mut date_picker, "2024-02-22"));
+    assert_eq!(first.baseline, selection(20));
+    assert_eq!(first.value, selection(22));
+    assert_eq!(date_picker.value(), selection(20));
+    assert_eq!(date_picker.draft(), "2024-02-22");
+    assert!(!date_picker.edit_session().is_active());
+    let root = tester.root();
+    assert!(tester.tree.set_focus_in(root, input));
+    let newer = set_date(&mut tester, &mut date_picker, " 2024-2-24 ");
+    assert_eq!(
+        newer.edits().map(|edit| edit.phase).collect::<Vec<_>>(),
+        [EditPhase::Begin, EditPhase::Live]
+    );
+    assert!(
+        date_mount
+            .settle_date_picker(
+                &tester.tree,
+                &mut date_picker,
+                first.key.unwrap(),
+                rejection.clone()
+            )
+            .unwrap()
+    );
+    assert!(
+        !date_mount
+            .settle_date_picker(
+                &tester.tree,
+                &mut date_picker,
+                first.key.unwrap(),
+                rejection
+            )
+            .unwrap()
+    );
+    assert_eq!(date_picker.draft(), " 2024-2-24 ");
+    assert!(date_picker.edit_session().is_active());
+    let newer = date_picker.commit().edits().next().unwrap();
+    assert!(
+        date_mount
+            .observe_date_picker(&tester.tree, &mut date_picker, selection(23), 2)
+            .unwrap()
+    );
+    assert_eq!(date_picker.draft(), "2024-02-24");
+    assert!(
+        date_mount
+            .settle_date_picker(
+                &tester.tree,
+                &mut date_picker,
+                newer.key.unwrap(),
+                WriteOutcome::Accepted {
+                    canonical: selection(25),
+                    revision: 3,
+                }
+            )
+            .unwrap()
+    );
+    assert_eq!(date_picker.value(), selection(25));
+    assert_eq!(date_picker.draft(), "2024-02-25");
+
+    assert_ne!(tester.tree.focused(), Some(minute));
+    let mut edits = Vec::new();
+    for (action, data, result) in [
+        (Action::Increment, None, clock(8)),
+        (Action::Decrement, None, clock(7)),
+        (
+            Action::SetValue,
+            Some(ActionData::NumericValue(24.0)),
+            clock(24),
+        ),
+    ] {
+        let request = request(lookup(&tester.tree, &live, minute), action, data);
+        let action = widget(bridge.action(&mut tester.tree, request));
+        let edit =
+            atomic_commit(time_mount.time_picker_action(&tester.tree, &mut time_picker, action));
+        assert_eq!(edit.value, result);
+        assert_eq!(time_picker.displayed(), result);
+        assert_eq!(time_picker.value(), clock(7));
+        assert!(!time_picker.edit_session().is_active());
+        edits.push(edit.key.unwrap());
+        assert!(time_mount.project_time_picker(&mut tester.tree, &time_picker));
+        apply(&mut tester, &mut bridge, &mut live);
+    }
+    assert!(time_mount.observe_time_picker(&tester.tree, &mut time_picker, clock(30), 12));
+    assert_eq!(time_picker.displayed(), clock(24));
+    assert!(time_mount.settle_time_picker(
+        &tester.tree,
+        &mut time_picker,
+        edits[2],
+        WriteOutcome::Accepted {
+            canonical: clock(25),
+            revision: 11,
+        }
+    ));
+    assert!(time_mount.settle_time_picker(
+        &tester.tree,
+        &mut time_picker,
+        edits[0],
+        WriteOutcome::Conflict {
+            current: clock(9),
+            revision: 10,
+        }
+    ));
+    assert_eq!(time_picker.value(), clock(30));
+    assert_eq!(time_picker.displayed(), clock(30));
+
+    time_picker.step(true);
+    assert!(time_picker.edit_session().is_active());
+    let reset_tx = time_picker.edit_session().active_tx().unwrap();
+    tester
+        .with_mount(|tree, _, _, mount| {
+            let delta = MountDelta {
+                sessions_reset: vec![minute],
+                ..Default::default()
+            };
+            assert!(time_mount.sync(tree, mount, &delta));
+        })
+        .unwrap();
+    let reject = WriteOutcome::Rejected(WriteRejection {
+        code: "stale".into(),
+        message: "Stale binding.".into(),
+    });
+    assert!(!time_mount.settle_time_picker(
+        &tester.tree,
+        &mut time_picker,
+        edits[1],
+        reject.clone()
+    ));
+    let cancel = time_mount
+        .bind_time_picker_edits(&tester.tree, &mut time_picker)
+        .unwrap();
+    let cancelled = cancel.edits().next().unwrap();
+    assert_eq!(
+        (cancelled.tx, cancelled.phase),
+        (reset_tx, EditPhase::Cancel)
+    );
+    assert!(!time_mount.settle_time_picker(&tester.tree, &mut time_picker, edits[1], reject));
+    assert_eq!(time_picker.displayed(), clock(30));
+    assert!(time_mount.observe_time_picker(&tester.tree, &mut time_picker, clock(35), 1));
+    assert_eq!(time_picker.value(), clock(35));
+}
+
+fn atomic_commit<T: Copy + std::fmt::Debug + PartialEq>(
+    update: PickerUpdate<T>,
+) -> fret_datetime::PickerEdit<T> {
+    assert!(update.handled);
+    let [begin, commit]: [_; 2] = update.edits().collect::<Vec<_>>().try_into().unwrap();
+    assert_eq!(
+        (begin.phase, commit.phase),
+        (EditPhase::Begin, EditPhase::Commit)
+    );
+    assert_eq!(begin.tx, commit.tx);
+    assert_eq!(begin.key, commit.key);
+    assert_eq!(begin.baseline, commit.baseline);
+    commit
+}
+
+#[test]
+fn date_picker_leaves_layer_exit_and_reopen_to_presence() {
+    let skin = r#"@fret(1)
+extern readonly popup_open: Bool = "datetime.open"
+style (.popup) {
+    opacity: 1
+    @transition(opacity, 120ms, "linear")
+}
+style (.popup:starting) { opacity: 0 }
+style (.popup:ending) { opacity: 0 }
+template Picker {
+    date_picker {
+        text_input &opener @part(input) { width: 160px; height: 24px }
+        box @part(dialog) @anchor-to(&opener) {
+            class: "popup"
+            layer: "popover"
+            open: popup_open
+            placement: "below-start"
+            width: 120px; height: 48px
+            bg: #405060
+        }
+    }
+}
+"#;
+    let mut store = DataStore::new();
+    let open = store.path("datetime.open");
+    assert!(store.set(open, false.into()));
+    let mut tester = FretTester::mount_with_store(
+        parse_blueprint(skin).unwrap(),
+        "Picker",
+        (300.0, 160.0),
+        DATETIME_TAGS,
+        store,
+    )
+    .unwrap();
+    let mut mounted = tester
+        .with_mount(|tree, _, _, mount| {
+            let root = mount
+                .live_nodes()
+                .find(|&node| mount.tag(node) == Some("date_picker"))
+                .unwrap();
+            DateTimeMount::bind(tree, mount, root).unwrap()
+        })
+        .unwrap();
+    let dialog = mounted.parts().part(PartId("dialog")).unwrap();
+    let mut picker = DatePickerState::new(
+        CalendarState::new(date(20), CalendarOptions::default()),
+        DateFormatSpec::ISO,
+    );
+    let project =
+        |tester: &mut FretTester, mounted: &mut DateTimeMount, picker: &DatePickerState| {
+            let _ = tester.store.set(open, picker.is_open().into());
+            tester
+                .with_mount(|tree, store, base, mount| {
+                    base.flush_with_mount_deltas(tree, store, mount, |tree, _, mount, delta| {
+                        mounted.sync(tree, mount, delta);
+                    })
+                    .unwrap();
+                    assert!(mounted.project_date_picker(tree, picker));
+                })
+                .unwrap();
+            tester.pump(Duration::ZERO).unwrap();
+        };
+
+    project(&mut tester, &mut mounted, &picker);
+    picker.open_calendar();
+    project(&mut tester, &mut mounted, &picker);
+    let first_open = tester.tree.layer_open_generation(dialog).unwrap();
+    tester.settle(Duration::from_millis(16), 60).unwrap();
+    assert_eq!(tester.tree.style(dialog).unwrap().opacity, 1.0);
+
+    picker.handle_key(&KeyCode::Escape, Modifiers::default());
+    project(&mut tester, &mut mounted, &picker);
+    assert!(
+        tester
+            .tree
+            .pseudo_state(dialog)
+            .contains(PseudoState::EXITING)
+    );
+    assert!(tester.tree.layers().contains(dialog));
+    assert!(!tester.tree.is_available(dialog));
+    assert_eq!(tester.tree.layer_open_generation(dialog), None);
+    tester.pump(Duration::from_millis(60)).unwrap();
+    let fading = tester.tree.style(dialog).unwrap().opacity;
+    assert!((0.0..1.0).contains(&fading) && fading > 0.0);
+
+    picker.open_calendar();
+    project(&mut tester, &mut mounted, &picker);
+    assert!(
+        !tester
+            .tree
+            .pseudo_state(dialog)
+            .contains(PseudoState::EXITING)
+    );
+    assert!(
+        tester
+            .tree
+            .layer_open_generation(dialog)
+            .is_some_and(|generation| generation != first_open)
+    );
+    assert!((tester.tree.style(dialog).unwrap().opacity - fading).abs() < 0.01);
+    tester.settle(Duration::from_millis(16), 60).unwrap();
+    picker.cancel();
+    project(&mut tester, &mut mounted, &picker);
+    tester.settle(Duration::from_millis(16), 60).unwrap();
+    assert!(!tester.tree.layers().contains(dialog));
 }

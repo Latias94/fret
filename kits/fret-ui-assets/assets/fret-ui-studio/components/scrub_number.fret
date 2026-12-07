@@ -181,6 +181,7 @@ export template ScrubNumber {
     param step: Number? = null
     param precision: Int = 2
     param drag_speed: Number = 0.01
+    param scrub_group: String? = null
     param unit: String? = null
     param feedback: Bool = true
     param grow: Number = 0
@@ -198,6 +199,7 @@ export template ScrubNumber {
         step: step
         precision: precision
         drag-speed: drag_speed
+        scrub-group: scrub_group
         unit: unit
         box &frame @class(joined, joined) @class(standalone, !joined) {
             key: "frame"
@@ -216,6 +218,7 @@ export template ScrubNumber {
             }
             if (label != "") {
                 text &handle @part(handle) @class(compact, compact) @fact(axis, axis) {
+                    key: "scrub-handle"
                     class: "studio-scrub-handle"
                     value: label
                 }

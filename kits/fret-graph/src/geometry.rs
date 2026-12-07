@@ -1,10 +1,10 @@
-//! World geometry shared by paint, picking, and selection.
+//! World geometry and pane visibility shared by paint, picking, and selection.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, ops::ControlFlow};
 
 use fret_canvas::{
-    ViewPanner, arrowhead_polygon, cubic_wire, hit_test_cubic, offset_bidirectional_cubic,
-    self_loop_cubic,
+    ViewPanner, arrowhead_polygon, cubic_wire, hit_test_cubic, hit_test_polyline,
+    offset_bidirectional_cubic, painter::visit_clipped_cubic, self_loop_cubic,
 };
 use fret_render::Rect;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -13,7 +13,7 @@ use smallvec::SmallVec;
 use crate::{
     EdgeId, GraphLodTier, GraphNodeId, GraphPoint, GraphSelectId, GraphSnapshot, GroupId, PortRef,
     PortSide, PortSlot, PortSpec,
-    model::{GraphGroup, GraphNode, node_bounds, padded},
+    model::{GraphGroup, GraphNode, finite, node_bounds, padded},
 };
 
 const HEADER_HEIGHT: f32 = 26.0;
@@ -196,43 +196,40 @@ impl GraphGeometry {
     pub(crate) fn hit_test(
         &self,
         snapshot: &GraphSnapshot,
-        view: &ViewPanner,
-        tier: GraphLodTier,
+        pane: PaneGeometry<'_>,
         screen: GraphPoint,
-        port_radius: f32,
         wire_radius: f32,
     ) -> GraphHit {
-        if tier.shows_ports()
-            && let Some((port, _)) = nearby_ports(snapshot, view, screen, port_radius)
-                .min_by(|left, right| left.1.total_cmp(&right.1))
+        if !pane.contains(screen) {
+            return GraphHit::Canvas;
+        }
+        if let Some((port, _)) = pane
+            .nearby_ports(snapshot, screen, pane.port_radius)
+            .min_by(|left, right| left.1.total_cmp(&right.1))
         {
             return GraphHit::Port(port);
         }
-        let [x, y] = screen_to_world(view, screen);
-        for node in snapshot
-            .nodes()
-            .rev()
-            .filter(|node| node_visible(snapshot, node))
-        {
-            if header_rect(node_rect(node)).contains(x, y) {
-                return GraphHit::NodeHeader(node.id);
-            }
-            if node_rect(node).contains(x, y) {
-                return GraphHit::NodeBody(node.id);
+        let [x, y] = screen;
+        for node in snapshot.nodes().rev() {
+            if let Some(card) = pane.node(snapshot, node)
+                && card.clipped.contains(x, y)
+            {
+                return if pane.header(node_rect(node)).contains(x, y) {
+                    GraphHit::NodeHeader(node.id)
+                } else {
+                    GraphHit::NodeBody(node.id)
+                };
             }
         }
-        let tolerance = world_length(view, FLATNESS_PX);
         // Pick the closest curve. Reverse paint order breaks ties at crossings.
         let edge = self
             .wires()
             .rev()
             .filter_map(|(id, wire)| {
-                let width = snapshot.edge(id).map_or(0.0, |edge| edge.style.width);
-                let radius = world_length(view, wire_radius.max(width * 0.5));
-                if !padded(wire.bounds, radius).contains(x, y) {
-                    return None;
-                }
-                hit_test_cubic(wire.cubic, [x, y], tolerance, radius).map(|hit| (id, hit.distance))
+                let radius = wire_radius.max(snapshot.edge(id)?.style.width * 0.5);
+                pane.wire(wire.cubic)
+                    .distance(screen, radius)
+                    .map(|distance| (id, distance))
             })
             .min_by(|left, right| left.1.total_cmp(&right.1));
         if let Some((id, _)) = edge {
@@ -241,8 +238,172 @@ impl GraphGeometry {
         snapshot
             .groups()
             .rev()
-            .find(|group| group_rect(group).contains(x, y))
+            .find(|group| {
+                pane.rect(group_rect(group))
+                    .is_some_and(|rect| rect.clipped.contains(x, y))
+            })
             .map_or(GraphHit::Canvas, |group| GraphHit::Group(group.id))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PaneGeometry<'a> {
+    pub(crate) view: &'a ViewPanner,
+    pub(crate) viewport: Rect,
+    pub(crate) tier: GraphLodTier,
+    pub(crate) port_radius: f32,
+}
+
+pub(crate) struct PaneRect {
+    pub(crate) bounds: Rect,
+    pub(crate) clipped: Rect,
+}
+
+impl<'a> PaneGeometry<'a> {
+    pub(crate) fn contains(self, [x, y]: GraphPoint) -> bool {
+        (self.viewport.x..self.viewport.x + self.viewport.width).contains(&x)
+            && (self.viewport.y..self.viewport.y + self.viewport.height).contains(&y)
+    }
+
+    pub(crate) fn rect(self, world: Rect) -> Option<PaneRect> {
+        let bounds = screen_rect(self.view, world);
+        let clipped = bounds.intersection(self.viewport)?;
+        Some(PaneRect { bounds, clipped })
+    }
+
+    pub(crate) fn node(self, snapshot: &GraphSnapshot, node: &GraphNode) -> Option<PaneRect> {
+        node_visible(snapshot, node)
+            .then(|| self.rect(node_rect(node)))
+            .flatten()
+    }
+
+    pub(crate) fn header(self, world: Rect) -> Rect {
+        screen_rect(self.view, header_rect(world))
+    }
+
+    pub(crate) fn ports(
+        self,
+        snapshot: &'a GraphSnapshot,
+    ) -> impl DoubleEndedIterator<Item = (&'a GraphNode, &'a PortSpec, PortAnchor)> + 'a {
+        self.tier
+            .shows_ports()
+            .then_some(snapshot)
+            .into_iter()
+            .flat_map(GraphSnapshot::nodes)
+            .filter(move |node| !node.collapsed && node_visible(snapshot, node))
+            .flat_map(move |node| {
+                node.ports.iter().filter_map(move |port| {
+                    let anchor = port_anchor(node, port);
+                    let point = world_to_screen(self.view, anchor.point);
+                    let [x, y] = point;
+                    let dx = x - x.clamp(self.viewport.x, self.viewport.x + self.viewport.width);
+                    let dy = y - y.clamp(self.viewport.y, self.viewport.y + self.viewport.height);
+                    (dx.powi(2) + dy.powi(2) < self.port_radius.powi(2)).then_some((
+                        node,
+                        port,
+                        PortAnchor {
+                            point,
+                            normal: anchor.normal,
+                        },
+                    ))
+                })
+            })
+    }
+
+    pub(crate) fn nearby_ports(
+        self,
+        snapshot: &'a GraphSnapshot,
+        screen: GraphPoint,
+        radius: f32,
+    ) -> impl Iterator<Item = (PortRef, f32)> + 'a {
+        let max_distance = radius * radius;
+        self.ports(snapshot)
+            .rev()
+            .filter_map(move |(node, port, anchor)| {
+                let [x, y] = anchor.point;
+                let distance = (x - screen[0]).powi(2) + (y - screen[1]).powi(2);
+                (distance <= max_distance).then_some((PortRef::new(node.id, port.key), distance))
+            })
+    }
+
+    pub(crate) fn wire(self, cubic: [GraphPoint; 4]) -> PaneWire {
+        let cubic = cubic.map(|point| world_to_screen(self.view, point));
+        let [min, max] = cubic_bounds(cubic);
+        PaneWire {
+            cubic,
+            clip: self.viewport,
+            min,
+            max,
+        }
+    }
+}
+
+pub(crate) struct PaneWire {
+    pub(crate) cubic: [GraphPoint; 4],
+    clip: Rect,
+    min: GraphPoint,
+    max: GraphPoint,
+}
+
+impl PaneWire {
+    pub(crate) fn visible(&self) -> bool {
+        (self.unclipped() && self.min != self.max) || self.intersects(|_| true)
+    }
+
+    pub(crate) fn intersects(&self, mut matches: impl FnMut([GraphPoint; 2]) -> bool) -> bool {
+        self.visit(|segment| {
+            if matches(segment) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .is_break()
+    }
+
+    fn distance(&self, [x, y]: GraphPoint, radius: f32) -> Option<f32> {
+        let [left, top] = self.min;
+        let [right, bottom] = self.max;
+        if !(left - radius..=right + radius).contains(&x)
+            || !(top - radius..=bottom + radius).contains(&y)
+        {
+            return None;
+        }
+        if self.unclipped() && self.min != self.max {
+            return hit_test_cubic(self.cubic, [x, y], FLATNESS_PX, radius).map(|hit| hit.distance);
+        }
+        let mut distance = None;
+        let _ = self.visit(|segment| {
+            if let Some(hit) =
+                hit_test_polyline(&segment, false, [x, y], distance.unwrap_or(radius))
+            {
+                distance = Some(hit.distance);
+            }
+            ControlFlow::Continue(())
+        });
+        distance
+    }
+
+    fn unclipped(&self) -> bool {
+        self.clip.contains(self.min[0], self.min[1]) && self.clip.contains(self.max[0], self.max[1])
+    }
+
+    fn visit(&self, mut visit: impl FnMut([GraphPoint; 2]) -> ControlFlow<()>) -> ControlFlow<()> {
+        if self.max[0] < self.clip.x
+            || self.max[1] < self.clip.y
+            || self.min[0] > self.clip.x + self.clip.width
+            || self.min[1] > self.clip.y + self.clip.height
+            || !self.cubic.into_iter().all(finite)
+        {
+            return ControlFlow::Continue(());
+        }
+        visit_clipped_cubic(self.cubic, FLATNESS_PX, self.clip, |segment| {
+            if segment[0] == segment[1] {
+                ControlFlow::Continue(())
+            } else {
+                visit(segment)
+            }
+        })
     }
 }
 
@@ -258,8 +419,9 @@ pub fn screen_to_world(view: &ViewPanner, point: GraphPoint) -> GraphPoint {
 
 pub fn screen_rect(view: &ViewPanner, world: Rect) -> Rect {
     let [x, y] = world_to_screen(view, [world.x, world.y]);
-    let [right, bottom] = world_to_screen(view, [world.x + world.width, world.y + world.height]);
-    Rect::new(x, y, right - x, bottom - y)
+    let [width, height] =
+        [world.width, world.height].map(|size| (f64::from(size) * view.zoom()) as f32);
+    Rect::new(x, y, width, height)
 }
 
 pub fn node_rect(node: &GraphNode) -> Rect {
@@ -312,30 +474,6 @@ pub(crate) fn node_visible(snapshot: &GraphSnapshot, node: &GraphNode) -> bool {
         .group
         .and_then(|id| snapshot.group(id))
         .is_some_and(|group| group.collapsed)
-}
-
-pub(crate) fn nearby_ports<'a>(
-    snapshot: &'a GraphSnapshot,
-    view: &'a ViewPanner,
-    screen: GraphPoint,
-    radius: f32,
-) -> impl Iterator<Item = (PortRef, f32)> + 'a {
-    let max_distance = radius * radius;
-    snapshot
-        .nodes()
-        .rev()
-        .filter(|node| !node.collapsed && node_visible(snapshot, node))
-        .flat_map(move |node| {
-            node.ports.iter().rev().filter_map(move |port| {
-                let [x, y] = world_to_screen(view, port_anchor(node, port).point);
-                let distance = (x - screen[0]).powi(2) + (y - screen[1]).powi(2);
-                (distance <= max_distance).then_some((PortRef::new(node.id, port.key), distance))
-            })
-        })
-}
-
-pub(crate) fn world_length(view: &ViewPanner, pixels: f32) -> f32 {
-    (f64::from(pixels) / view.zoom()) as f32
 }
 
 fn cubic_bounds(cubic: [GraphPoint; 4]) -> [GraphPoint; 2] {

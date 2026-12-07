@@ -26,6 +26,26 @@ fn fit_pan_and_zoom_preserve_the_pointer_time() {
 }
 
 #[test]
+fn fit_keeps_late_microsecond_ranges_visible_at_the_numeric_pan_limit() {
+    let mut axis = TimeAxisTransform::default();
+    let screen = 118.0..918.0;
+    for (start, end) in [
+        (604_800.0, 604_800.000_001),
+        (-604_800.000_001, -604_800.0),
+        (-604_800.0, -604_800.0),
+    ] {
+        assert!(axis.fit(TimeRange::new(start, end).unwrap(), screen.clone()));
+        assert!(axis.time_to_screen(start) >= screen.start);
+        assert!(axis.time_to_screen(end) <= screen.end);
+        assert!(axis.pixels_per_second() > 100_000_000.0);
+    }
+    let before = axis;
+    assert!(!axis.fit(TimeRange::new(-1e20, 1e20).unwrap(), screen.clone()));
+    assert!(!axis.fit(TimeRange::new(1e22, 1e22).unwrap(), screen));
+    assert_eq!(axis, before);
+}
+
+#[test]
 fn frame_and_seconds_snapping_handle_fractional_rates_and_invalid_steps() {
     close(
         TimeSnapMode::WholeFrames.snap(0.069, FrameRate::Fps24),

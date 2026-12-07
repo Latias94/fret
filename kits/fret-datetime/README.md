@@ -8,22 +8,36 @@ optional `today`, locale labels, and the skin.
 
 - `CalendarState` projects a six-week or exact `MonthGrid`. `CalendarOptions` configures the week
   start, date bounds, disabled dates, and single or range selection. `DateRange::new` orders its
-  two inclusive endpoints. `RejectCrossing` applies to both the range preview and selection.
-  `MonthGrid` keeps empty column slots at the limits of the civil date type.
+  two inclusive endpoints. `RejectCrossing` applies to range preview, endpoint eligibility, and
+  selection. `DateFilter::Set` and `DateFilter::Interval` support long ranges without probing
+  each day. `MonthGrid::active_date()` identifies the visible, selectable cell that Enter or
+  Space activates. The grid keeps empty column slots at the limits of the civil date type.
 - `DatePickerState` uses a `CalendarState` and `DateFormatSpec`. Pass the whole editor draft to
   `input`, `paste`, or `commit_composition`. Enter reports an invalid draft and keeps it editable.
   A valid correction clears the error immediately. Blur commits valid input or restores the
-  accepted value. An empty draft clears the selection. Range text uses `start – end`.
+  accepted value. An empty draft clears the selection. Range text uses `start – end`. Pasting
+  accepts ISO dates, including signed six-digit years such as `-002024-03-10`.
 - `TimePickerState` exposes `TimeSegment` values in 12- or 24-hour mode. Minute and second steps
   carry into adjacent clock fields. Unbounded wrapping crosses midnight and bounded wrapping goes
   to the opposite limit. Slot intervals are anchored at midnight and suggestions honor the
   inclusive time bounds.
 
 Both pickers return typed `PickerEdit` intents from `PickerUpdate::edits()`. Each transaction
-retains its Begin baseline through live updates and issues one terminal Commit or Cancel. Settle
-committed values in the host's model and pass authoritative changes back with `sync_external`.
-DatePicker keeps focused raw text and active composition across that sync. Any subsequent edit
-begins against the new authoritative value.
+retains its Begin baseline through live updates and issues one terminal Commit or Cancel. By
+default, Commit applies the local value synchronously. A host can replace the baseline with
+`sync_external`, which retires current transactions. DatePicker keeps focused raw text and
+active composition across that reset.
+
+For asynchronous host settlement, call `DateTimeMount::bind_date_picker_edits` or
+`bind_time_picker_edits` before routing input and again whenever `DateTimeMount::sync` reports a
+changed binding. Forward any Cancel from that rebind to the host. Each Commit then carries a
+`PickerEditKey`. The committed proposal stays visible while `value()` reports the last accepted
+value. Apply the proposal in the host's model and deliver a typed `fret_base::WriteOutcome` with
+`settle_date_picker` or `settle_time_picker`. An accepted or conflicting receipt publishes its
+canonical value at the host revision. A rejection releases the proposal's preview when it still
+owns the display. Receipts are consumed once and a newer local draft takes precedence. Use
+`observe_date_picker` or `observe_time_picker` to publish independent readback revisions for the
+current binding. Revisions start at zero for each binding.
 
 ## Skin binding
 
@@ -34,7 +48,7 @@ uses. Enable `MountOptions::track_changes` and attach the compiled mount to `Bas
 | Tag | Parts |
 | --- | --- |
 | `calendar` | `grid` contains `week` rows and `day` cells. Put optional `previous-month`, `next-month`, `previous-year`, and `next-year` buttons beside the grid. |
-| `date_picker` | `input` is a `text_input`. An optional `dialog` can contain a separate `calendar` tag. An optional `trigger` opens the calendar. |
+| `date_picker` | `input` is a `text_input`. An optional `dialog` can contain a separate `calendar` tag. A popover dialog binds `open` to the published view so Presence owns exit and reopen. An optional `trigger` opens the calendar. |
 | `time_picker` | `hour` and `minute` are required. Add `second` or `meridiem` for the formats that display them. |
 
 Use `publish_calendar`, `publish_date_picker`, and `publish_time_picker` to populate caller-owned
@@ -48,6 +62,7 @@ retained parts. Deliver controller keys from the focused part, and use `calendar
 calendar pointer interaction. Use `editor_text` after Core text events to feed the picker before
 projecting back into the editor. The host manages focus between the input and grid and forwards
 validated semantic requests to the matching mount helper.
+Edits from assistive technology commit atomically when the target lacks keyboard focus.
 
 The integration fixture shows the record shapes and a working live mount with keyboard, IME,
 pointer geometry, and AccessKit. [Mounted integration tests](tests/mounted_semantics.rs)

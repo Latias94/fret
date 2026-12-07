@@ -23,7 +23,7 @@ pub const HEIGHT: u32 = 590;
 pub struct SplitScene {
     pub tester: FretTester,
     pub timeline: TimelineController,
-    projection: TimelineMount,
+    pub projection: TimelineMount,
     pub renderer: TimelineRenderer,
 }
 
@@ -160,10 +160,15 @@ impl SplitScene {
             0
         );
         let [dope, curve] = self.bounds();
+        assert!(
+            self.timeline
+                .set_track_viewport_height(f64::from(dope.height))
+        );
         let range = TimeRange::new(-0.15, 5.15).unwrap();
-        self.timeline
-            .time_axis_mut()
-            .fit(range, f64::from(dope.x)..f64::from(dope.x + dope.width));
+        assert!(self.timeline.time_axis_mut().fit(
+            range,
+            f64::from(dope.x)..(f64::from(dope.x) + f64::from(dope.width))
+        ));
         self.timeline
             .value_axis_mut()
             .fit_values(curve, -0.85, 1.0, 18.0);

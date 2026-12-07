@@ -22,7 +22,7 @@ thiserror.workspace = true
 
 [dev-dependencies]
 fret-game = { path = "../fret-game" }
-fret-test.workspace = true
+fret-test = { workspace = true, features = ["allocations"] }
 fret-wgpu.workspace = true
 pollster.workspace = true
 ttf-noto-sans.workspace = true

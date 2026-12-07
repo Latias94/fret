@@ -3,8 +3,8 @@
 use std::num::NonZeroU32;
 
 use fret_canvas::{
-    CanvasCmd, GridAxis, Painter2D, PathBuilder, StrokeBatch, StrokeMesh, StrokeOptions,
-    StrokePaint, StrokeVertex, ViewGrid, ViewPanner,
+    CanvasCmd, GridAxis, Painter2D, PathBuilder, Stroke, StrokeBatch, StrokeMesh, StrokeOptions,
+    StrokePaint, StrokeVertex, ViewPanner,
 };
 use fret_core::{
     NodeId, TreeId,
@@ -19,10 +19,7 @@ use smol_str::SmolStr;
 use crate::{
     ConnectionTarget, EdgeId, GraphController, GraphHit, GraphLodTier, GraphNodeId, GraphPoint,
     GraphSelectId, GroupId, PortRef, SelectionOverlay,
-    geometry::{
-        FLATNESS_PX, group_rect, header_rect, node_rect, node_visible, port_anchor, screen_rect,
-        world_length, world_to_screen,
-    },
+    geometry::{FLATNESS_PX, group_rect, node_rect, screen_rect, world_to_screen},
     model::valid_rect,
 };
 
@@ -193,7 +190,7 @@ pub fn build_graph_scene(
         Color::TRANSPARENT,
     );
     if paint.show_grid {
-        paint_grid(graph.view().grid(), viewport, paint, &mut out.draw_list);
+        paint_grid(graph.view(), viewport, paint, &mut out.draw_list);
     }
     paint_groups(graph, paint, out);
     build_wires(graph, paint, out);
@@ -203,8 +200,8 @@ pub fn build_graph_scene(
     out.draw_list.push(DrawCmd::PopClip);
 }
 
-fn paint_grid(grid: ViewGrid, viewport: Rect, paint: &GraphPaint, out: &mut DrawList) {
-    for tick in grid.ticks {
+fn paint_grid(view: &ViewPanner, viewport: Rect, paint: &GraphPaint, out: &mut DrawList) {
+    for tick in view.grid_lines() {
         let line = match tick.axis {
             GridAxis::X => Rect::new(tick.screen as f32 - 0.5, viewport.y, 1.0, viewport.height),
             GridAxis::Y => Rect::new(viewport.x, tick.screen as f32 - 0.5, viewport.width, 1.0),
@@ -219,20 +216,15 @@ fn paint_grid(grid: ViewGrid, viewport: Rect, paint: &GraphPaint, out: &mut Draw
 }
 
 fn paint_groups(graph: &GraphController, paint: &GraphPaint, out: &mut GraphRenderOutput) {
-    let visible = graph.view().visible_data_rect();
+    let pane = graph.pane_geometry();
     for group in graph.snapshot().groups() {
         let rect = group_rect(group);
-        if !overlaps(rect, visible) {
+        let Some(projected) = pane.rect(rect) else {
             continue;
-        }
-        let header = screen_rect(graph.view(), header_rect(rect));
+        };
+        let header = pane.header(rect);
         let border = selection_border(graph, GraphSelectId::Group(group.id), paint);
-        quad(
-            &mut out.draw_list,
-            screen_rect(graph.view(), rect),
-            paint.group,
-            border,
-        );
+        quad(&mut out.draw_list, projected.bounds, paint.group, border);
         quad(&mut out.draw_list, header, paint.header, Color::TRANSPARENT);
         push_label(
             out,
@@ -244,12 +236,10 @@ fn paint_groups(graph: &GraphController, paint: &GraphPaint, out: &mut GraphRend
 }
 
 fn build_wires(graph: &GraphController, paint: &GraphPaint, out: &mut GraphRenderOutput) {
-    let view = graph.view();
+    let pane = graph.pane_geometry();
     let space = StrokeSpace {
-        view,
-        cull: view.visible_data_rect(),
-        scale: (f64::from(paint.scale_factor) * view.zoom()) as f32,
-        tolerance: world_length(view, FLATNESS_PX),
+        viewport: pane.viewport,
+        scale: paint.scale_factor,
     };
     let preview = graph.connection_preview();
     for (id, wire) in graph.geometry().wires() {
@@ -264,14 +254,16 @@ fn build_wires(graph: &GraphController, paint: &GraphPaint, out: &mut GraphRende
         } else {
             edge.style.color
         };
-        if space.append_cubic(out, wire.cubic, color, edge.style.width) {
+        let projected = pane.wire(wire.cubic);
+        if projected.visible() && space.append_cubic(out, projected.cubic, color, edge.style.width)
+        {
             if edge.style.directed
-                && let Some(points) = wire.arrowhead(view, 11.0, 8.0)
+                && let Some(points) = wire.arrowhead(pane.view, 11.0, 8.0)
             {
                 out.arrows.push((points, color));
             }
             if graph.lod() != GraphLodTier::Overview && !edge.label.is_empty() {
-                let cubic = wire.screen_cubic(view);
+                let cubic = projected.cubic;
                 let [x, y] = std::array::from_fn(|axis| {
                     (cubic[0][axis] + 3.0 * cubic[1][axis] + 3.0 * cubic[2][axis] + cubic[3][axis])
                         / 8.0
@@ -293,31 +285,24 @@ fn build_wires(graph: &GraphController, paint: &GraphPaint, out: &mut GraphRende
             Some(ConnectionTarget::Rejected { .. }) => paint.connection_rejected,
             None => paint.selection,
         };
-        space.append_cubic(out, preview.cubic, color, 2.0);
+        let projected = pane.wire(preview.cubic);
+        if projected.visible() {
+            space.append_cubic(out, projected.cubic, color, 2.0);
+        }
         preview_batch = out.mesh.finish_batch();
     }
-    for vertex in &mut out.mesh.vertices {
-        vertex.position = world_to_screen(view, vertex.position);
-    }
-    out.mesh.bounds = out.mesh.bounds.map(|bounds| screen_rect(view, bounds));
-    let screen_batch = |mut batch: StrokeBatch| {
-        batch.bounds = screen_rect(view, batch.bounds);
-        batch
-    };
-    out.batches.extend(wires.map(screen_batch));
+    out.batches.extend(wires);
     out.batches
         .extend(append_arrows(&mut out.mesh, &out.arrows));
-    out.batches.extend(preview_batch.map(screen_batch));
+    out.batches.extend(preview_batch);
 }
 
-struct StrokeSpace<'a> {
-    view: &'a ViewPanner,
-    cull: Rect,
+struct StrokeSpace {
+    viewport: Rect,
     scale: f32,
-    tolerance: f32,
 }
 
-impl StrokeSpace<'_> {
+impl StrokeSpace {
     fn append_cubic(
         &self,
         out: &mut GraphRenderOutput,
@@ -327,7 +312,7 @@ impl StrokeSpace<'_> {
     ) -> bool {
         out.path.clear().move_to(start).cubic_to(first, second, end);
         let options = StrokeOptions {
-            width: world_length(self.view, width),
+            width,
             paint: StrokePaint::Solid(color),
             ..Default::default()
         };
@@ -335,8 +320,8 @@ impl StrokeSpace<'_> {
             out.path.as_path(),
             options,
             self.scale,
-            self.tolerance,
-            Some(self.cull),
+            FLATNESS_PX,
+            Some(self.viewport),
         )
     }
 }
@@ -403,16 +388,13 @@ fn emit_batches(
 
 fn paint_nodes(graph: &GraphController, paint: &GraphPaint, out: &mut GraphRenderOutput) {
     let snapshot = graph.snapshot();
-    let view = graph.view();
-    let visible = view.visible_data_rect();
-    let nodes = || snapshot.nodes().filter(|node| node_visible(snapshot, node));
-    for node in nodes() {
-        let rect = node_rect(node);
-        if !overlaps(rect, visible) {
+    let pane = graph.pane_geometry();
+    for node in snapshot.nodes() {
+        let Some(projected) = pane.node(snapshot, node) else {
             continue;
-        }
-        let screen = screen_rect(view, rect);
-        let header = screen_rect(view, header_rect(rect));
+        };
+        let screen = projected.bounds;
+        let header = pane.header(node_rect(node));
         quad(&mut out.draw_list, screen, paint.node, Color::TRANSPARENT);
         quad(&mut out.draw_list, header, paint.header, Color::TRANSPARENT);
         let border = selection_border(graph, GraphSelectId::Node(node.id), paint);
@@ -426,54 +408,51 @@ fn paint_nodes(graph: &GraphController, paint: &GraphPaint, out: &mut GraphRende
             label_inset(header),
         );
     }
-    if !graph.lod().shows_ports() {
+    if !pane.tier.shows_ports() {
         return;
     }
-    let radius = graph.port_radius();
+    let radius = pane.port_radius;
     let target = graph
         .connection_preview()
         .and_then(|preview| preview.target.as_ref());
-    for node in nodes().filter(|node| !node.collapsed) {
-        let card = screen_rect(view, node_rect(node));
-        for port in &node.ports {
-            let reference = PortRef::new(node.id, port.key);
-            let anchor = port_anchor(node, port);
-            let [x, y] = world_to_screen(view, anchor.point);
-            if !overlaps(
-                Rect::new(x - radius, y - radius, radius * 2.0, radius * 2.0),
-                out.viewport,
-            ) {
-                continue;
-            }
-            let color = match target {
-                Some(ConnectionTarget::Valid { port, .. }) if *port == reference => {
-                    paint.connection_ok
-                }
-                Some(ConnectionTarget::Rejected { port, .. }) if *port == reference => {
-                    paint.connection_rejected
-                }
-                _ if graph.hover() == GraphHit::Port(reference) => paint.selection,
-                _ => paint.port,
+    let mut feedback = None;
+    for (node, port, anchor) in pane.ports(snapshot) {
+        let reference = PortRef::new(node.id, port.key);
+        let [x, y] = anchor.point;
+        let active = target.filter(|target| target.port() == reference);
+        let color = match active {
+            Some(ConnectionTarget::Valid { .. }) => paint.connection_ok,
+            Some(ConnectionTarget::Rejected { .. }) => paint.connection_rejected,
+            None if graph.hover() == GraphHit::Port(reference) => paint.selection,
+            None => paint.port,
+        };
+        let marker = CanvasCmd::Circle {
+            center: anchor.point,
+            radius,
+            fill_color: color,
+            stroke: None,
+        };
+        if pane.tier == GraphLodTier::Compact && active.is_some() {
+            feedback = Some(marker);
+        } else {
+            out.painter.push(marker);
+        }
+        if pane.tier == GraphLodTier::Full {
+            let card = screen_rect(pane.view, node_rect(node));
+            let room = (card.width * 0.5 - radius - 6.0).max(0.0);
+            let left = if anchor.normal[0] > 0.0 {
+                x - radius - 4.0 - room
+            } else {
+                x + radius + 4.0
             };
-            out.painter.push(CanvasCmd::Circle {
-                center: [x, y],
-                radius,
-                fill_color: color,
-                stroke: None,
-            });
-            if graph.lod() == GraphLodTier::Full {
-                let room = (card.width * 0.5 - radius - 6.0).max(0.0);
-                let left = if anchor.normal[0] > 0.0 {
-                    x - radius - 4.0 - room
-                } else {
-                    x + radius + 4.0
-                };
-                let label = Rect::new(left, y - 7.0, room, 14.0);
-                if let Some(rect) = label.intersection(card) {
-                    push_label(out, GraphLabelKind::Port(reference), &port.label, rect);
-                }
+            let label = Rect::new(left, y - 7.0, room, 14.0);
+            if let Some(rect) = label.intersection(card) {
+                push_label(out, GraphLabelKind::Port(reference), &port.label, rect);
             }
         }
+    }
+    if let Some(marker) = feedback {
+        out.painter.push(marker);
     }
     out.painter.emit_draw_list(&mut out.draw_list, FLATNESS_PX);
     out.painter.clear();
@@ -488,17 +467,21 @@ fn paint_selection(graph: &GraphController, paint: &GraphPaint, out: &mut GraphR
             paint.selection,
         ),
         Some(SelectionOverlay::Lasso(points)) => {
-            for (&start, &end) in points.iter().zip(points.iter().cycle().skip(1)) {
-                out.painter.push(CanvasCmd::Polyline {
-                    points: [start, end]
-                        .map(|point| world_to_screen(graph.view(), point))
-                        .into(),
-                    stroke_width: 1.0,
+            let segments =
+                points
+                    .iter()
+                    .zip(points.iter().cycle().skip(1))
+                    .map(|(&start, &end)| {
+                        [start, end].map(|point| world_to_screen(graph.view(), point))
+                    });
+            Painter2D::emit_segments(
+                &mut out.draw_list,
+                segments,
+                Stroke {
+                    width: 1.0,
                     color: paint.selection,
-                    closed: false,
-                });
-            }
-            out.painter.emit_draw_list(&mut out.draw_list, FLATNESS_PX);
+                },
+            );
         }
         None => {}
     }
@@ -523,20 +506,13 @@ fn label_inset(rect: Rect) -> Rect {
 }
 
 fn push_label(out: &mut GraphRenderOutput, kind: GraphLabelKind, text: &SmolStr, rect: Rect) {
-    if !text.is_empty() && valid_rect(rect) && overlaps(rect, out.viewport) {
+    if !text.is_empty() && valid_rect(rect) && rect.intersection(out.viewport).is_some() {
         out.labels.push(GraphLabel {
             kind,
             text: text.clone(),
             rect,
         });
     }
-}
-
-fn overlaps(rect: Rect, viewport: Rect) -> bool {
-    rect.x <= viewport.x + viewport.width
-        && rect.x + rect.width >= viewport.x
-        && rect.y <= viewport.y + viewport.height
-        && rect.y + rect.height >= viewport.y
 }
 
 fn quad(out: &mut DrawList, rect: Rect, fill: Color, border: Color) {

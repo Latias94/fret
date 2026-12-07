@@ -53,17 +53,19 @@ layer components {
         text-overflow: "ellipsis"
         wrap: false
         radius: $(radius.xs)
+        @transition(bg, 80ms, "ease-out")
     }
-    style (.studio-hdr-button:hover) {
+    style (.studio-hdr-button:hover:not(:disabled)) {
         bg: $(surface.hover)
         color: $(text.primary)
-    }
-    style (.studio-hdr-button:active) {
-        bg: $(surface.pressed)
     }
     style (.studio-hdr-button.chosen) {
         bg: $(accent.subtle)
         color: $(accent.text)
+    }
+    style (.studio-hdr-button:active:not(:disabled)) {
+        bg: $(surface.pressed)
+        @transition(bg, 0ms, "linear")
     }
     style (.studio-hdr-button:focus-visible) {
         ring-width: 1

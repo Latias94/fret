@@ -14,14 +14,15 @@ use crate::{
     GraphHit, GraphLodConfig, GraphLodTier, GraphPoint, GraphSelectId, GraphSnapshot,
     GraphTransaction, GraphValidator, NodePosition, PortDirection, PortRef,
     geometry::{
-        FLATNESS_PX, group_rect, nearby_ports, node_rect, node_visible, port_anchor,
-        screen_to_world, world_length,
+        PaneGeometry, group_rect, node_visible, port_anchor, screen_rect, screen_to_world,
+        world_to_screen,
     },
     model::finite,
     transaction::MoveBaseline,
 };
 
 const DRAG_SLOP: f32 = 3.0;
+const MAX_AUTO_PAN_STEP: f64 = 0.05;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AutoPan {
@@ -259,13 +260,17 @@ enum AreaShape {
 }
 
 impl AreaShape {
-    fn new(overlay: SelectionOverlay<'_>) -> Option<Self> {
+    fn new(view: &ViewPanner, overlay: SelectionOverlay<'_>) -> Option<Self> {
         let mode = SelectionMatch::Contains;
         match overlay {
-            SelectionOverlay::Marquee(rect) => SelectionRect::new(rect, mode).map(Self::Rect),
-            SelectionOverlay::Lasso(points) => {
-                SelectionLasso::new(points.iter().copied(), mode).map(Self::Lasso)
+            SelectionOverlay::Marquee(rect) => {
+                SelectionRect::new(screen_rect(view, rect), mode).map(Self::Rect)
             }
+            SelectionOverlay::Lasso(points) => SelectionLasso::new(
+                points.iter().map(|&point| world_to_screen(view, point)),
+                mode,
+            )
+            .map(Self::Lasso),
         }
     }
 
@@ -276,10 +281,10 @@ impl AreaShape {
         }
     }
 
-    fn intersects(&self, cubic: [GraphPoint; 4], tolerance: f32) -> bool {
+    fn intersects(&self, segment: [GraphPoint; 2]) -> bool {
         match self {
-            Self::Rect(selection) => selection.intersects_cubic(cubic, tolerance),
-            Self::Lasso(selection) => selection.intersects_cubic(cubic, tolerance),
+            Self::Rect(selection) => selection.intersects_polyline(&segment, false),
+            Self::Lasso(selection) => selection.intersects_polyline(&segment, false),
         }
     }
 }
@@ -437,17 +442,21 @@ impl GraphController {
     }
 
     pub fn hit_test(&self, screen: GraphPoint) -> GraphHit {
-        if !self.viewport.contains(screen[0], screen[1]) {
-            return GraphHit::Canvas;
-        }
         self.geometry.hit_test(
             &self.snapshot,
-            &self.view,
-            self.lod(),
+            self.pane_geometry(),
             screen,
-            self.config.port_radius,
             self.config.wire_hit_radius,
         )
+    }
+
+    pub(crate) fn pane_geometry(&self) -> PaneGeometry<'_> {
+        PaneGeometry {
+            view: &self.view,
+            viewport: self.viewport,
+            tier: self.lod(),
+            port_radius: self.config.port_radius,
+        }
     }
 
     pub fn set_view(&mut self, center: [f64; 2], zoom: f64) -> bool {
@@ -522,7 +531,7 @@ impl GraphController {
             } => {
                 if self.drag.is_some()
                     || self.view.captured_pointer().is_some()
-                    || !self.viewport.contains(position[0], position[1])
+                    || !self.pane_geometry().contains(position)
                 {
                     return Ok(false);
                 }
@@ -557,7 +566,7 @@ impl GraphController {
                 if self.drag.is_some()
                     || self.view.captured_pointer().is_some()
                     || !self.lod().shows_ports()
-                    || !self.viewport.contains(position[0], position[1])
+                    || !self.pane_geometry().contains(position)
                     || self.geometry.wire(edge).is_none()
                 {
                     return Ok(false);
@@ -603,6 +612,7 @@ impl GraphController {
         if margin == 0.0 || speed == 0.0 {
             return Ok(false);
         }
+        let dt_secs = dt_secs.min(MAX_AUTO_PAN_STEP);
         let origin = [self.viewport.x, self.viewport.y];
         let size = [self.viewport.width, self.viewport.height];
         let zoom = self.view.zoom();
@@ -727,7 +737,7 @@ impl GraphController {
             }
         } else {
             self.hover = self.hit_test(position);
-            return Ok(self.viewport.contains(position[0], position[1]));
+            return Ok(self.pane_geometry().contains(position));
         }
         let Some(mut drag) = self.drag.take() else {
             return Ok(false);
@@ -813,7 +823,7 @@ impl GraphController {
         };
         let id = *tx;
         connection.moved |= exceeds_slop(connection.start_screen, position);
-        let target = if connection.moved && self.viewport.contains(position[0], position[1]) {
+        let target = if connection.moved && self.pane_geometry().contains(position) {
             self.snap_target(baseline, position, validator)
         } else {
             None
@@ -843,27 +853,30 @@ impl GraphController {
         position: GraphPoint,
         validator: &dyn GraphValidator,
     ) -> Option<ConnectionTarget> {
-        let mut nearby: SmallVec<[(PortRef, f32); 8]> = nearby_ports(
-            &self.snapshot,
-            &self.view,
-            position,
-            self.config.snap_radius,
-        )
-        .collect();
-        nearby.sort_by(|left, right| left.1.total_cmp(&right.1));
-        let ((port, distance), others) = nearby.split_first()?;
-        let closest = self.validate_target(start, *port, validator);
+        let nearby = || {
+            self.pane_geometry()
+                .nearby_ports(&self.snapshot, position, self.config.snap_radius)
+        };
+        let (port, distance) = nearby().min_by(|left, right| left.1.total_cmp(&right.1))?;
+        let closest = self.validate_target(start, port, validator);
         // A pointer on a marker is an explicit target, even when it rejects the edit.
         if matches!(closest, ConnectionTarget::Valid { .. })
-            || *distance <= self.config.port_radius.powi(2)
+            || distance <= self.config.port_radius.powi(2)
         {
             return Some(closest);
         }
-        others
-            .iter()
-            .map(|(port, _)| self.validate_target(start, *port, validator))
-            .find(|target| matches!(target, ConnectionTarget::Valid { .. }))
-            .or(Some(closest))
+        let mut best = closest;
+        let mut best_distance = f32::INFINITY;
+        for (candidate, distance) in nearby() {
+            if candidate != port && distance < best_distance {
+                let target = self.validate_target(start, candidate, validator);
+                if matches!(target, ConnectionTarget::Valid { .. }) {
+                    best = target;
+                    best_distance = distance;
+                }
+            }
+        }
+        Some(best)
     }
 
     fn validate_target(
@@ -928,7 +941,10 @@ impl GraphController {
         validator: &dyn GraphValidator,
         sink: &mut S,
     ) -> Result<bool, S::Rejection> {
-        if self.view.end_pan(pointer, button) {
+        if self
+            .view
+            .finish_pan(pointer, button, position.map(f64::from))
+        {
             self.hover = self.hit_test(position);
             return Ok(true);
         }
@@ -1118,24 +1134,41 @@ impl GraphController {
     }
 
     fn finish_area(&mut self, area: &AreaDrag) {
-        let shape = area.overlay().and_then(AreaShape::new);
-        let tolerance = world_length(&self.view, FLATNESS_PX);
+        let shape = area
+            .overlay()
+            .and_then(|overlay| AreaShape::new(&self.view, overlay));
+        let pane = PaneGeometry {
+            view: &self.view,
+            viewport: self.viewport,
+            tier: self.lod(),
+            port_radius: self.config.port_radius,
+        };
         let snapshot = &self.snapshot;
+        let geometry = &self.geometry;
         let keys = shape.iter().flat_map(|shape| {
             snapshot
                 .nodes()
-                .filter(|node| node_visible(snapshot, node) && shape.matches(node_rect(node)))
+                .filter(|node| {
+                    pane.node(snapshot, node)
+                        .is_some_and(|rect| shape.matches(rect.clipped))
+                })
                 .map(|node| GraphSelectId::Node(node.id))
                 .chain(
-                    self.geometry
+                    geometry
                         .wires()
-                        .filter(|(_, wire)| shape.intersects(wire.cubic, tolerance))
+                        .filter(|(_, wire)| {
+                            pane.wire(wire.cubic)
+                                .intersects(|segment| shape.intersects(segment))
+                        })
                         .map(|(id, _)| GraphSelectId::Edge(id)),
                 )
                 .chain(
                     snapshot
                         .groups()
-                        .filter(|group| shape.matches(group_rect(group)))
+                        .filter(|group| {
+                            pane.rect(group_rect(group))
+                                .is_some_and(|rect| shape.matches(rect.clipped))
+                        })
                         .map(|group| GraphSelectId::Group(group.id)),
                 )
         });

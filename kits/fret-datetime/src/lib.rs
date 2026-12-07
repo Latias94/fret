@@ -19,7 +19,7 @@ pub use calendar::{
     RangeDisabledPolicy, WeekStart,
 };
 pub use date_picker::{DatePickerError, DatePickerState, DatePickerValidation};
-pub use edit::{PickerEdit, PickerUpdate};
+pub use edit::{PickerEdit, PickerEditKey, PickerUpdate};
 pub use format::{
     CalendarLocaleLabels, DateFormatSpec, DateOrder, DateTimeParseError, HourCycle, TimeFormatSpec,
 };

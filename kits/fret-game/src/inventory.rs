@@ -297,6 +297,9 @@ impl InventoryGrid {
         event: &InputEvent,
         sink: &mut S,
     ) -> Result<bool, InventoryPlaceError<S::Rejection>> {
+        if matches!(event, InputEvent::WindowFocus(false)) {
+            return Ok(self.cancel());
+        }
         let seat = event.seat();
         if self.edit.baseline().is_some_and(|grab| grab.seat != seat) {
             return Ok(false);

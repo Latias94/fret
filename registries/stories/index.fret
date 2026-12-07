@@ -7,10 +7,17 @@ import "app/craft.fret" as craft
 import "app/collections.fret" as collections
 import "studio/workspace.fret" as studio
 import "app/controls.fret" as app_controls
+import "app/pin_input.fret" as pin_input
+import "app/tag_input.fret" as tag_input
 import "app/datetime.fret" as datetime
 import "app/surfaces.fret" as app_surfaces
 import "app/overlays.fret" as app_overlays
 import "studio/tools.fret" as tools
 import "studio/editors.fret" as editors
+import "studio/inspector_scale.fret" as inspector_scale
+import "studio/vector_scrub.fret" as vector_scrub
 import "hud/mission.fret" as mission
+import "game/pause_menu.fret" as pause_menu
+import "game/tactical_hud.fret" as tactical_hud
+import "game/transition_curtain.fret" as transition_curtain
 import "coexistence.fret" as coexistence
