@@ -1,5 +1,7 @@
 //! Controller-owned semantics shared by mounted skins and directly constructed trees.
 
+use smol_str::SmolStr;
+
 use fret_core::{
     NodeId, PseudoState,
     semantics::{
@@ -8,27 +10,29 @@ use fret_core::{
 };
 
 use crate::{
-    CalendarCell, CalendarLocaleLabels, CalendarSelectionMode, DatePickerState,
-    DatePickerValidation, MonthGrid, SegmentValue,
+    CalendarCell, CalendarLocaleLabels, CalendarPeriod, DatePickerState, DatePickerValidation,
+    DateSegmentValue, SegmentValue,
 };
 
 pub(crate) const CELL_STATES: PseudoState = PseudoState::SELECTED.union(PseudoState::DISABLED);
 pub(crate) const DATE_INPUT_STATES: PseudoState = PseudoState::OPEN.union(PseudoState::INVALID);
 
 pub fn calendar_grid(
-    grid: &MonthGrid,
-    labels: &CalendarLocaleLabels,
+    label: SmolStr,
+    rows: usize,
+    columns: usize,
     focused: Option<NodeId>,
+    multiselectable: bool,
 ) -> ControlSemantics {
     let mut semantics = ControlSemantics {
         role: SemanticsRole::Grid,
-        label: Some(labels.month_label(grid.month())),
-        size_of_set: Some(grid.rows().len()),
+        label: Some(label),
+        size_of_set: Some(rows),
         active_descendant: focused,
-        multiselectable: grid.selection_mode() == CalendarSelectionMode::Range,
+        multiselectable,
         ..Default::default()
     };
-    semantics.properties_mut().column_count = Some(7);
+    semantics.properties_mut().column_count = Some(columns);
     semantics
 }
 
@@ -69,6 +73,24 @@ pub fn calendar_cell(
     semantics
 }
 
+pub fn calendar_period(period: &CalendarPeriod, label: SmolStr) -> ControlSemantics {
+    let mut state = PseudoState::empty();
+    state.set(PseudoState::DISABLED, period.is_disabled);
+    ControlSemantics {
+        role: SemanticsRole::GridCell,
+        label: Some(label),
+        position_in_set: period.column.checked_add(1),
+        owned: CELL_STATES,
+        state,
+        actions: if period.is_disabled {
+            SemanticsActions::empty()
+        } else {
+            SemanticsActions::ACTIVATE
+        },
+        ..Default::default()
+    }
+}
+
 pub fn date_picker_input(state: &DatePickerState, dialog: Option<NodeId>) -> ControlSemantics {
     let open = state.is_open();
     let mut pseudo = PseudoState::empty();
@@ -101,19 +123,41 @@ pub fn date_picker_dialog() -> ControlSemantics {
 }
 
 pub fn time_segment(value: &SegmentValue) -> ControlSemantics {
+    spin_button(
+        f64::from(value.value),
+        f64::from(value.min),
+        f64::from(value.max),
+        f64::from(value.step),
+        value.text.clone(),
+    )
+}
+
+pub fn date_segment(value: &DateSegmentValue, placeholder_value: i16) -> ControlSemantics {
+    // Core exposes numeric limits and value as one record. Empty segments expose the
+    // stepping seed numerically and announce their placeholder through value text.
+    spin_button(
+        f64::from(value.value.unwrap_or(placeholder_value)),
+        f64::from(value.min),
+        f64::from(value.max),
+        1.0,
+        value.text.clone(),
+    )
+}
+
+fn spin_button(value: f64, min: f64, max: f64, step: f64, text: SmolStr) -> ControlSemantics {
     let mut semantics = ControlSemantics {
         role: SemanticsRole::SpinButton,
         actions: SemanticsActions::SET_VALUE
             | SemanticsActions::INCREMENT
             | SemanticsActions::DECREMENT,
         numeric: Some(SemanticsNumeric {
-            value: f64::from(value.value),
-            min: f64::from(value.min),
-            max: f64::from(value.max),
-            step: f64::from(value.step),
+            value,
+            min,
+            max,
+            step,
         }),
         ..Default::default()
     };
-    semantics.properties_mut().valuetext = Some(value.text.clone());
+    semantics.properties_mut().valuetext = Some(text);
     semantics
 }

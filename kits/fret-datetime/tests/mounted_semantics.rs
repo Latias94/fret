@@ -19,11 +19,12 @@ use fret_data::{
 };
 use fret_datetime::{
     CalendarLocaleLabels, CalendarOptions, CalendarSelection, CalendarSelectionMode, CalendarState,
-    Date, DateConstraint, DateFilter, DateFormatSpec, DatePickerState, HourCycle, PickerUpdate,
-    RangeDisabledPolicy, Time, TimeFormatSpec, TimePickerOptions, TimePickerState, TimeSegment,
+    CalendarView, Date, DateConstraint, DateFieldOptions, DateFieldState, DateFilter,
+    DateFormatSpec, DatePickerState, DateSegment, DateTimePickerState, HourCycle, PickerUpdate,
+    Time, TimeFormatSpec, TimePickerOptions, TimePickerState, TimeSegment,
     mount::{
-        CalendarTarget, DATETIME_TAGS, DateTimeMount, publish_calendar, publish_date_picker,
-        publish_time_picker,
+        CalendarTarget, DATETIME_TAGS, DateTimeMount, publish_calendar, publish_date_field,
+        publish_date_picker, publish_date_time_picker, publish_time_picker,
     },
 };
 use fret_test::FretTester;
@@ -68,7 +69,7 @@ template PickerSkin {
                         box @part(next-month) { width: 50px; height: 24px; text("Next") }
                         box @part(grid) {
                             flex-direction: "column"
-                            for week in (calendar_data.rows) key (week.key) @bounded(max: 6) {
+                            for week in (calendar_data.rows) key (week.key) @bounded(max: 12) {
                                 row @part(week) {
                                     item-key: week.key
                                     for day in (week.cells) key (day.date) @bounded(max: 7) {
@@ -95,6 +96,53 @@ template PickerSkin {
         }
     }
 }
+
+struct DateSegmentView { key: String; text: String; value: Number?; min: Number; max: Number; step: Number; active: Bool }
+struct DateFieldView { value: String?; separator: String; segments: List<DateSegmentView>; invalid: Bool; error: String? }
+struct DateTimePickerView { value: String; draft: String?; date: DateFieldView; time: TimeView; calendar: CalendarView; invalid: Bool; error: String? }
+extern readonly field_view: DateFieldView = "datetime.field"
+extern readonly composite_view: DateTimePickerView = "datetime.composite"
+
+template SegmentedSkin {
+    let field_data: DateFieldView = field_view
+    let composite_data: DateTimePickerView = composite_view
+    col {
+        bg: #fff
+        date_field {
+            aria-label: "Start date"
+            row {
+                box @part(date-day) { width: 40px; height: 24px; text(field_data.segments[0].text ?? "") }
+                box @part(month) { width: 40px; height: 24px }
+                box @part(year) { width: 40px; height: 24px }
+            }
+        }
+        date_time_picker {
+            row {
+                box @part(year) { width: 40px; height: 24px }
+                box @part(month) { width: 40px; height: 24px }
+                box @part(date-day) { width: 40px; height: 24px }
+                box @part(hour) { width: 40px; height: 24px }
+                box @part(minute) { width: 40px; height: 24px }
+            }
+            box @part(drill-up) { width: 110px; height: 24px; text(composite_data.calendar.label) }
+            box @part(next-month) { width: 50px; height: 24px; text("Next") }
+            col @part(grid) {
+                for week in (composite_data.calendar.rows) key (week.key) @bounded(max: 12) {
+                    row @part(week) {
+                        item-key: week.key
+                        for day in (week.cells) key (day.date) @bounded(max: 7) {
+                            box @part(day) {
+                                item-key: day.date; width: 30px; height: 24px
+                                text(day.day)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 "#;
 
 fn date(day: i8) -> Date {
@@ -198,7 +246,7 @@ fn mounted_parts_publish_and_route_actions_through_a_live_accesskit_tree() {
     assert!(publish_calendar(
         &mut store,
         calendar_path,
-        &date.calendar().grid(),
+        date.calendar(),
         &labels
     ));
     assert!(publish_date_picker(&mut store, date_path, &date));
@@ -244,12 +292,7 @@ fn mounted_parts_publish_and_route_actions_through_a_live_accesskit_tree() {
                    [calendar_mount, date_mount, time_mount]: &mut [DateTimeMount; 3],
                    date: &DatePickerState,
                    time: &TimePickerState| {
-        publish_calendar(
-            &mut tester.store,
-            calendar_path,
-            &date.calendar().grid(),
-            &labels,
-        );
+        publish_calendar(&mut tester.store, calendar_path, date.calendar(), &labels);
         publish_date_picker(&mut tester.store, date_path, date);
         publish_time_picker(&mut tester.store, time_path, time);
         tester
@@ -264,7 +307,7 @@ fn mounted_parts_publish_and_route_actions_through_a_live_accesskit_tree() {
                     tree,
                     store,
                     mount,
-                    &date.calendar().grid(),
+                    date.calendar(),
                     &labels
                 ));
                 assert!(date_mount.project_date_picker(tree, date));
@@ -480,7 +523,13 @@ fn mounted_parts_publish_and_route_actions_through_a_live_accesskit_tree() {
         .with_mount(|tree, store, _, mount| mounts[0].calendar_action(tree, store, mount, next))
         .unwrap()
         .unwrap();
-    assert_eq!(target, CalendarTarget::NavigateMonths(1));
+    assert_eq!(
+        target,
+        CalendarTarget::Page {
+            forward: true,
+            larger: false
+        }
+    );
     assert!(target.activate_picker(&mut date).handled);
     project(&mut tester, &mut mounts, &date, &time);
     apply(&mut tester, &mut bridge, &mut live);
@@ -526,7 +575,7 @@ fn mounted_parts_publish_and_route_actions_through_a_live_accesskit_tree() {
             selection_mode: CalendarSelectionMode::Range,
             constraint: DateConstraint {
                 filter: Some(DateFilter::Set([self::date(29)].into())),
-                range_disabled_policy: RangeDisabledPolicy::RejectCrossing,
+                exclude_disabled: true,
                 ..Default::default()
             },
             ..Default::default()
@@ -1038,8 +1087,365 @@ template Picker {
     );
     assert!((tester.tree.style(dialog).unwrap().opacity - fading).abs() < 0.01);
     tester.settle(Duration::from_millis(16), 60).unwrap();
-    picker.cancel();
+    picker.revert();
     project(&mut tester, &mut mounted, &picker);
     tester.settle(Duration::from_millis(16), 60).unwrap();
     assert!(!tester.tree.layers().contains(dialog));
+}
+
+#[test]
+fn mounted_date_segments_and_composite_drilldown_share_live_semantics_and_receipts() {
+    let mut field = DateFieldState::new(
+        Some(date(28)),
+        date(29),
+        DateFieldOptions {
+            format: DateFormatSpec::DMY,
+            labels: ["Année".into(), "Mois".into(), "Jour".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let baseline = Date::new(2024, 2, 1)
+        .unwrap()
+        .to_datetime(Time::new(9, 15, 0, 0).unwrap());
+    let mut composite = DateTimePickerState::new(
+        baseline,
+        DateFieldOptions::default(),
+        CalendarOptions {
+            number_of_months: 2,
+            paged_navigation: true,
+            ..Default::default()
+        },
+        TimePickerOptions::default(),
+    )
+    .unwrap();
+    let labels = CalendarLocaleLabels::default();
+    let mut store = DataStore::new();
+    let field_path = store.path("datetime.field");
+    let composite_path = store.path("datetime.composite");
+    publish_date_field(&mut store, field_path, &field);
+    publish_date_time_picker(&mut store, composite_path, &composite, &labels);
+    let mut tester = FretTester::mount_with_options(
+        parse_blueprint(SKIN).unwrap(),
+        "SegmentedSkin",
+        (560.0, 520.0),
+        DATETIME_TAGS,
+        store,
+        MountOptions {
+            track_changes: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let [mut field_mount, mut composite_mount] = tester
+        .with_mount(|tree, _, _, mount| {
+            ["date_field", "date_time_picker"].map(|tag| {
+                let root = mount
+                    .live_nodes()
+                    .find(|&node| mount.tag(node) == Some(tag))
+                    .unwrap();
+                DateTimeMount::bind(tree, mount, root).unwrap()
+            })
+        })
+        .unwrap();
+    field_mount
+        .bind_date_field_edits(&tester.tree, &mut field)
+        .unwrap();
+    composite_mount
+        .bind_date_time_picker_edits(&tester.tree, &mut composite)
+        .unwrap();
+    let project = |tester: &mut FretTester,
+                   field_mount: &mut DateTimeMount,
+                   composite_mount: &mut DateTimeMount,
+                   field: &DateFieldState,
+                   composite: &DateTimePickerState| {
+        publish_date_field(&mut tester.store, field_path, field);
+        publish_date_time_picker(&mut tester.store, composite_path, composite, &labels);
+        tester
+            .with_mount(|tree, store, base, mount| {
+                base.flush_with_mount_deltas(tree, store, mount, |tree, _, mount, delta| {
+                    field_mount.sync(tree, mount, delta);
+                    composite_mount.sync(tree, mount, delta);
+                })
+                .unwrap();
+                assert!(field_mount.project_date_field(tree, field));
+                assert!(
+                    composite_mount
+                        .project_date_time_picker(tree, store, mount, composite, &labels)
+                );
+            })
+            .unwrap();
+    };
+    project(
+        &mut tester,
+        &mut field_mount,
+        &mut composite_mount,
+        &field,
+        &composite,
+    );
+    let mut bridge = Accessibility::default();
+    bridge.set_active(true);
+    let [initial]: [_; 1] = updates(&mut tester, &mut bridge).try_into().unwrap();
+    let mut live = Tree::new(initial, true);
+
+    let field_day = field_mount.date_segment_node(DateSegment::Day).unwrap();
+    let group = lookup(&bridge, &live, field_mount.parts().root());
+    assert_eq!(group.role(), Role::Group);
+    assert_eq!(group.label().as_deref(), Some("Start date"));
+    let spin = lookup(&bridge, &live, field_day);
+    assert_eq!(spin.role(), Role::SpinButton);
+    assert_eq!(spin.label().as_deref(), Some("Jour"));
+    assert_eq!(spin.value().as_deref(), Some("28"));
+    assert_eq!(spin.data().numeric_value(), Some(28.0));
+    assert_eq!(spin.data().min_numeric_value(), Some(1.0));
+    assert_eq!(spin.data().max_numeric_value(), Some(29.0));
+    assert_eq!(spin.data().numeric_value_step(), Some(1.0));
+    for action in [Action::Increment, Action::Decrement, Action::SetValue] {
+        assert!(spin.data().supports_action(action));
+    }
+    let set = request(spin, Action::SetValue, Some(ActionData::NumericValue(29.0)));
+    let set = widget(bridge.action(&mut tester.tree, set));
+    let edit = atomic_commit(field_mount.date_field_action(&tester.tree, &mut field, set));
+    assert_eq!(
+        (edit.baseline, edit.value),
+        (Some(date(28)), Some(date(29)))
+    );
+    assert!(
+        field_mount
+            .settle_date_field(
+                &tester.tree,
+                &mut field,
+                edit.key.unwrap(),
+                WriteOutcome::Accepted {
+                    canonical: Some(date(29)),
+                    revision: 1
+                }
+            )
+            .unwrap()
+    );
+    assert_eq!(field.value(), Some(date(29)));
+
+    assert!(tester.tree.set_focus_in(tester.root(), field_day));
+    let stroke = KeyStroke {
+        key: KeyCode::Backspace,
+        modifiers: Modifiers::default(),
+        physical_key: None,
+    };
+    let response = tester.dispatch_raw(InputEvent::KeyDown {
+        stroke: stroke.clone(),
+        repeat: false,
+    });
+    assert_eq!(response.target, Some(field_day));
+    field.handle_key(&stroke.key, stroke.modifiers, false);
+    tester.dispatch_raw(InputEvent::KeyUp { stroke });
+    assert!(field.blur().edits().next().is_none());
+    project(
+        &mut tester,
+        &mut field_mount,
+        &mut composite_mount,
+        &field,
+        &composite,
+    );
+    apply(&mut tester, &mut bridge, &mut live);
+    assert_eq!(
+        lookup(&bridge, &live, field_day).value().as_deref(),
+        Some("dd")
+    );
+    assert_eq!(
+        lookup(&bridge, &live, field_mount.parts().root())
+            .data()
+            .invalid(),
+        Some(Invalid::True)
+    );
+
+    let grid = composite_mount.parts().part(PartId("grid")).unwrap();
+    let drill_up = composite_mount.parts().part(PartId("drill-up")).unwrap();
+    let minute = composite_mount
+        .time_segment_node(TimeSegment::Minute)
+        .unwrap();
+    let grid_node = lookup(&bridge, &live, grid);
+    assert_eq!(grid_node.data().row_count(), Some(12));
+    assert_eq!(grid_node.data().column_count(), Some(7));
+    assert_eq!(grid_node.children().count(), 12);
+    let march_cells: Vec<_> = grid_node
+        .children()
+        .flat_map(|row| row.children())
+        .filter(|cell| cell.label().as_deref() == Some("Friday, March 1, 2024"))
+        .map(|cell| cell.locate().0)
+        .collect();
+    assert_eq!(march_cells.len(), 1);
+    assert!(tester.tree.set_focus_in(tester.root(), minute));
+    let increment = request(lookup(&bridge, &live, minute), Action::Increment, None);
+    let increment = widget(bridge.action(&mut tester.tree, increment));
+    let update = tester
+        .with_mount(|tree, store, _, mount| {
+            composite_mount.date_time_picker_action(tree, store, mount, &mut composite, increment)
+        })
+        .unwrap();
+    let begin = update.edits().next().unwrap();
+    assert_eq!(begin.phase, EditPhase::Begin);
+    assert_eq!(composite.value(), baseline);
+    assert_eq!(composite.displayed().unwrap().minute(), 16);
+
+    assert!(tester.tree.set_focus_in(tester.root(), grid));
+    let next = composite_mount.parts().part(PartId("next-month")).unwrap();
+    let next = widget(bridge.action(
+        &mut tester.tree,
+        request(lookup(&bridge, &live, next), Action::Click, None),
+    ));
+    let page = tester
+        .with_mount(|tree, store, _, mount| {
+            composite_mount.date_time_picker_action(tree, store, mount, &mut composite, next)
+        })
+        .unwrap();
+    assert!(page.handled);
+    assert_eq!(page.edits().count(), 0);
+    project(
+        &mut tester,
+        &mut field_mount,
+        &mut composite_mount,
+        &field,
+        &composite,
+    );
+    apply(&mut tester, &mut bridge, &mut live);
+    let page_grid = lookup(&bridge, &live, grid);
+    assert_eq!(page_grid.label().as_deref(), Some("April 2024 – May 2024"));
+    assert_eq!(page_grid.data().row_count(), Some(12));
+    assert_eq!(
+        live.state().focus().unwrap().label().as_deref(),
+        Some("Monday, April 1, 2024")
+    );
+    assert_eq!(composite.edit_session().active_tx(), Some(begin.tx));
+    assert_eq!(
+        composite_mount
+            .bind_date_time_picker_edits(&tester.tree, &mut composite)
+            .unwrap()
+            .edits()
+            .count(),
+        0
+    );
+
+    let drill = request(lookup(&bridge, &live, drill_up), Action::Click, None);
+    let drill = widget(bridge.action(&mut tester.tree, drill));
+    tester
+        .with_mount(|tree, store, _, mount| {
+            assert!(
+                composite_mount
+                    .date_time_picker_action(tree, store, mount, &mut composite, drill)
+                    .handled
+            );
+        })
+        .unwrap();
+    assert_eq!(composite.calendar().view(), CalendarView::Month);
+    project(
+        &mut tester,
+        &mut field_mount,
+        &mut composite_mount,
+        &field,
+        &composite,
+    );
+    apply(&mut tester, &mut bridge, &mut live);
+    let grid_node = lookup(&bridge, &live, grid);
+    assert_eq!(grid_node.data().row_count(), Some(3));
+    assert_eq!(grid_node.data().column_count(), Some(4));
+    assert_eq!(
+        live.state().focus().unwrap().label().as_deref(),
+        Some("April")
+    );
+    let march = grid_node
+        .children()
+        .next()
+        .unwrap()
+        .children()
+        .nth(2)
+        .unwrap();
+    let march = widget(bridge.action(&mut tester.tree, request(march, Action::Click, None)));
+    tester
+        .with_mount(|tree, store, _, mount| {
+            assert!(
+                composite_mount
+                    .date_time_picker_action(tree, store, mount, &mut composite, march)
+                    .handled
+            );
+        })
+        .unwrap();
+    project(
+        &mut tester,
+        &mut field_mount,
+        &mut composite_mount,
+        &field,
+        &composite,
+    );
+    apply(&mut tester, &mut bridge, &mut live);
+    let grid_node = lookup(&bridge, &live, grid);
+    let march_day = grid_node.data().active_descendant().unwrap();
+    let march_day = live
+        .state()
+        .node_by_tree_local_id(march_day, TreeId::ROOT)
+        .unwrap();
+    assert_eq!(march_day.label().as_deref(), Some("Friday, March 1, 2024"));
+    assert_eq!(march_day.data().column_index(), Some(4));
+    let day = widget(bridge.action(&mut tester.tree, request(march_day, Action::Click, None)));
+    let edit = tester
+        .with_mount(|tree, store, _, mount| {
+            composite_mount.date_time_picker_action(tree, store, mount, &mut composite, day)
+        })
+        .unwrap();
+    assert_eq!(
+        edit.edits()
+            .map(|edit| (edit.tx, edit.phase))
+            .collect::<Vec<_>>(),
+        [(begin.tx, EditPhase::Live)]
+    );
+    let commit = composite.blur().edits().next().unwrap();
+    assert_eq!(commit.tx, begin.tx);
+    assert_eq!(commit.key, begin.key);
+    assert_eq!(commit.value.to_string(), "2024-03-01T09:16:00");
+    assert_eq!(composite.value(), baseline);
+    let key = commit.key.unwrap();
+    let canonical = commit
+        .value
+        .date()
+        .to_datetime(Time::new(9, 20, 0, 0).unwrap());
+    assert!(
+        composite_mount
+            .settle_date_time_picker(
+                &tester.tree,
+                &mut composite,
+                key,
+                WriteOutcome::Accepted {
+                    canonical,
+                    revision: 2
+                }
+            )
+            .unwrap()
+    );
+    assert!(
+        !composite_mount
+            .settle_date_time_picker(
+                &tester.tree,
+                &mut composite,
+                key,
+                WriteOutcome::Accepted {
+                    canonical: baseline,
+                    revision: 3
+                }
+            )
+            .unwrap()
+    );
+    assert_eq!(composite.value(), canonical);
+    assert_eq!(composite.date_field().value(), Some(canonical.date()));
+    assert_eq!(composite.time_picker().value(), canonical.time());
+    project(
+        &mut tester,
+        &mut field_mount,
+        &mut composite_mount,
+        &field,
+        &composite,
+    );
+    apply(&mut tester, &mut bridge, &mut live);
+    assert_eq!(
+        lookup(&bridge, &live, minute).data().numeric_value(),
+        Some(20.0)
+    );
 }

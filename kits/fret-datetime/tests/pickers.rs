@@ -6,8 +6,8 @@ use fret_core::{
 };
 use fret_datetime::{
     CalendarOptions, CalendarSelection, CalendarSelectionMode, CalendarState, Date, DateConstraint,
-    DateFilter, DateFormatSpec, DatePickerError, DatePickerState, DatePickerValidation, DateRange,
-    DateTimeParseError, HourCycle, PickerUpdate, RangeDisabledPolicy, Time, TimeFormatSpec,
+    DateFilter, DateFormatSpec, DatePickerState, DatePickerValidation, DateRange,
+    DateTimeParseError, DateValidationError, HourCycle, PickerUpdate, Time, TimeFormatSpec,
     TimePickerError, TimePickerOptions, TimePickerState, TimeSegment, TimeStepPolicy,
 };
 
@@ -47,7 +47,9 @@ fn date_picker_preserves_raw_draft_during_late_punish_and_early_forgive() {
     picker.input("02/29/2025");
     assert_eq!(
         picker.validation(),
-        DatePickerValidation::Invalid(DatePickerError::Parse(DateTimeParseError::InvalidDate))
+        DatePickerValidation::Invalid(DateValidationError::InvalidFormat(
+            DateTimeParseError::InvalidDate
+        ))
     );
     let next = picker.input(" 2/29/2024 ");
     assert_eq!(picker.draft(), " 2/29/2024 ");
@@ -73,7 +75,7 @@ fn date_picker_preserves_raw_draft_during_late_punish_and_early_forgive() {
 }
 
 #[test]
-fn alt_down_opens_escape_rolls_back_and_blur_commits_or_reverts() {
+fn alt_down_opens_escape_reverts_and_blur_preserves_invalid_text() {
     let mut picker = date_picker();
     let alt = Modifiers {
         alt: true,
@@ -94,11 +96,15 @@ fn alt_down_opens_escape_rolls_back_and_blur_commits_or_reverts() {
     assert_eq!(picker.value(), picker.calendar().selection());
     assert_eq!(picker.draft(), "02/20/2024");
     assert!(!picker.is_open());
-    assert!(!picker.cancel().handled);
+    assert!(!picker.revert().handled);
 
     picker.input("bad");
     assert_eq!(phases(picker.blur()), [EditPhase::Cancel]);
-    assert_eq!(picker.draft(), "02/20/2024");
+    assert_eq!(picker.draft(), "bad");
+    assert!(matches!(
+        picker.validation(),
+        DatePickerValidation::Invalid(_)
+    ));
     picker.input("2/21/2024");
     assert_eq!(phases(picker.blur()), [EditPhase::Commit]);
     assert_eq!(picker.draft(), "02/21/2024");
@@ -150,7 +156,7 @@ fn paste_composition_and_authoritative_sync_preserve_local_editor_ownership() {
     let begin = composition.edits().next().unwrap();
     assert_eq!(begin.baseline, external_value);
     assert_eq!(picker.draft(), "2/23/2024");
-    assert_eq!(phases(picker.cancel()), [EditPhase::Cancel]);
+    assert_eq!(phases(picker.revert()), [EditPhase::Cancel]);
     assert_eq!(picker.draft(), "02/24/2024");
     assert!(!picker.commit_composition("2/22/2024").handled);
 
@@ -169,7 +175,7 @@ fn paste_composition_and_authoritative_sync_preserve_local_editor_ownership() {
     picker.paste(" 2/🙂 ");
     assert_eq!(picker.draft(), " 2/🙂 ");
     picker.blur();
-    assert_eq!(picker.draft(), "02/25/2024");
+    assert_eq!(picker.draft(), " 2/🙂 ");
 }
 
 #[test]
@@ -180,7 +186,7 @@ fn date_picker_range_is_one_transaction_and_rejects_blocked_interiors() {
         CalendarOptions {
             selection_mode: CalendarSelectionMode::Range,
             constraint: DateConstraint {
-                range_disabled_policy: RangeDisabledPolicy::RejectCrossing,
+                exclude_disabled: true,
                 filter: Some(DateFilter::Set([date(25)].into())),
                 ..Default::default()
             },
@@ -201,14 +207,16 @@ fn date_picker_range_is_one_transaction_and_rejects_blocked_interiors() {
     assert!(phases(picker.commit()).is_empty());
     assert_eq!(
         picker.validation(),
-        DatePickerValidation::Invalid(DatePickerError::IncompleteRange)
+        DatePickerValidation::Invalid(DateValidationError::IncompleteRange)
     );
     assert!(phases(picker.click_date(date(26))).is_empty());
     picker.hover_date(Some(start));
     assert!(
         picker
             .calendar()
-            .grid()
+            .month_grids()
+            .next()
+            .unwrap()
             .cells()
             .iter()
             .flatten()
@@ -227,7 +235,7 @@ fn date_picker_range_is_one_transaction_and_rejects_blocked_interiors() {
     picker.commit();
     assert_eq!(
         picker.validation(),
-        DatePickerValidation::Invalid(DatePickerError::RangeUnavailable)
+        DatePickerValidation::Invalid(DateValidationError::DisabledDate)
     );
     picker.input("2024-02-23 - 2024-02-22");
     assert_eq!(picker.validation(), DatePickerValidation::Valid);
@@ -434,4 +442,161 @@ fn time_picker_steps_wrap_or_clamp_and_projects_bounded_slots() {
         ),
         Err(TimePickerError::InvertedBounds)
     ));
+}
+
+#[test]
+fn blur_keeps_structured_range_errors_until_correction_or_explicit_revert() {
+    let mut picker = DatePickerState::new(
+        CalendarState::new(
+            date(21),
+            CalendarOptions {
+                selection_mode: CalendarSelectionMode::Range,
+                constraint: DateConstraint {
+                    min_date: Some(date(20)),
+                    min_span: Some(2),
+                    max_span: Some(5),
+                    exclude_disabled: true,
+                    filter: Some(DateFilter::Set([date(25)].into())),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ),
+        DateFormatSpec::ISO,
+    );
+    let accepted = CalendarSelection::Range(DateRange::new(date(21), date(23)));
+    picker.sync_external(accepted).unwrap();
+    for (text, error) in [
+        ("2024-02-19 .. 2024-02-22", DateValidationError::OutOfRange),
+        (
+            "2024-02-21 .. 2024-02-22",
+            DateValidationError::InvalidRangeSpan,
+        ),
+        (
+            "2024-02-23 .. 2024-02-26",
+            DateValidationError::DisabledDate,
+        ),
+    ] {
+        picker.input(text);
+        assert_eq!(phases(picker.blur()), [EditPhase::Cancel]);
+        assert!(phases(picker.blur()).is_empty());
+        assert_eq!(picker.draft(), text);
+        assert_eq!(picker.validation(), DatePickerValidation::Invalid(error));
+        assert_eq!(picker.value(), accepted);
+        picker.sync_external(accepted).unwrap();
+        assert_eq!(picker.draft(), text);
+        assert!(picker.revert().handled);
+        assert_eq!(picker.draft(), "2024-02-21 – 2024-02-23");
+    }
+}
+
+#[test]
+fn segmented_date_entry_validates_leap_days_and_preserves_empty_segments() {
+    use fret_datetime::{
+        DateFieldOptions, DateFieldState,
+        DateSegment::{Day, Month, Year},
+    };
+    let options = DateFieldOptions {
+        format: DateFormatSpec::DMY,
+        wrap: true,
+        ..Default::default()
+    };
+    let mut field = DateFieldState::new(None, date(29), options).unwrap();
+    assert_eq!(field.segments(), &[Day, Month, Year]);
+    assert_eq!(field.segment_value(Day).text, "dd");
+    assert_eq!(phases(field.input_digit(2)), [EditPhase::Begin]);
+    field.input_digit(9);
+    assert_eq!(field.active_segment(), Month);
+    field.input_digit(0);
+    field.input_digit(2);
+    assert_eq!(field.active_segment(), Year);
+    for digit in [2, 0, 2, 4] {
+        field.input_digit(digit);
+    }
+    assert_eq!(field.displayed(), Some(date(29)));
+    assert_eq!(phases(field.commit()), [EditPhase::Commit]);
+    assert_eq!(field.value(), Some(date(29)));
+    let key = |key| (key, Modifiers::default(), false);
+    let (backspace, modifiers, rtl) = key(KeyCode::Backspace);
+    field.handle_key(&backspace, modifiers, rtl);
+    assert_eq!(field.segment_value(Year).value, None);
+    assert_eq!(field.segment_value(Year).text, "yyyy");
+    assert!(phases(field.blur()).is_empty());
+    assert!(field.validation().is_some());
+    assert_eq!(field.value(), Some(date(29)));
+    assert_eq!(phases(field.revert()), [EditPhase::Cancel]);
+    field.handle_key(&KeyCode::Arrow(NavDirection::Up), modifiers, rtl);
+    assert_eq!(field.displayed(), Some(Date::new(2025, 2, 28).unwrap()));
+    field.set_active_segment(Day);
+    field.handle_key(&KeyCode::Arrow(NavDirection::Up), modifiers, rtl);
+    assert_eq!(field.segment_value(Day).value, Some(1));
+    field.handle_key(&KeyCode::Arrow(NavDirection::Left), modifiers, true);
+    assert_eq!(field.active_segment(), Month);
+    field.sync_external(Some(Date::MIN)).unwrap();
+    field.set_active_segment(Year);
+    field.handle_key(&KeyCode::Arrow(NavDirection::Down), modifiers, rtl);
+    assert_eq!(field.segment_value(Year).value, Some(Date::MAX.year()));
+}
+
+#[test]
+fn composite_coordinates_three_editors_in_one_civil_transaction() {
+    use fret_core::ChangeReason;
+    use fret_datetime::{DateFieldOptions, DateSegment, DateTimePickerState};
+    let baseline = date(20).to_datetime(time(12, 34, 56));
+    let mut state = DateTimePickerState::new(
+        baseline,
+        DateFieldOptions::default(),
+        CalendarOptions::default(),
+        TimePickerOptions::default(),
+    )
+    .unwrap();
+    let mods = Modifiers::default();
+    state.set_active_date_segment(DateSegment::Day);
+    let edit = state.handle_date_key(&KeyCode::Arrow(NavDirection::Up), mods, false);
+    let [begin, day]: [_; 2] = edit.edits().collect::<Vec<_>>().try_into().unwrap();
+    assert_eq!(
+        (begin.phase, day.phase, day.value),
+        (
+            EditPhase::Begin,
+            EditPhase::Live,
+            date(21).to_datetime(baseline.time())
+        )
+    );
+    assert_eq!(
+        state.calendar().selection(),
+        CalendarSelection::Single(date(21))
+    );
+    state.set_active_time_segment(TimeSegment::Minute);
+    let edit = state.handle_time_key(&KeyCode::Arrow(NavDirection::Up), mods, false);
+    assert!(
+        edit.edits()
+            .all(|edit| edit.tx == begin.tx && edit.phase == EditPhase::Live)
+    );
+    let selection = state.click_date(date(29)).edits().next().unwrap();
+    assert_eq!(selection.tx, begin.tx);
+    assert_eq!(state.date_field().displayed(), Some(date(29)));
+    assert_eq!(state.value(), baseline);
+    assert!(!state.date_field().edit_session().is_active());
+    assert!(!state.time_picker().edit_session().is_active());
+    let commit = state.blur().edits().next().unwrap();
+    assert_eq!(
+        (commit.tx, commit.phase, commit.baseline),
+        (begin.tx, EditPhase::Commit, baseline)
+    );
+    let value = date(29).to_datetime(time(12, 35, 56));
+    assert_eq!(
+        commit.proposal(ChangeReason::Blur).value().as_str(),
+        Some("2024-02-29T12:35:56")
+    );
+    assert_eq!(state.value(), value);
+    state.handle_date_key(&KeyCode::Backspace, mods, false);
+    assert_eq!(state.displayed(), None);
+    assert!(phases(state.commit()).is_empty());
+    assert!(state.validation().is_some());
+    assert_eq!(
+        phases(state.handle_time_key(&KeyCode::Escape, mods, false)),
+        [EditPhase::Cancel]
+    );
+    assert_eq!(state.displayed(), Some(value));
+    assert_eq!(state.validation(), None);
 }

@@ -10,8 +10,7 @@ use fret_core::{
 use fret_datetime::{
     CalendarKeyAction, CalendarLocaleLabels, CalendarOptions, CalendarSelection,
     CalendarSelectionMode, CalendarState, Date, DateConstraint, DateFilter, DateFormatSpec,
-    DateOrder, DateRange, DateTimeParseError, HourCycle, MonthGridHeight, RangeDisabledPolicy,
-    Time, TimeFormatSpec, WeekStart, Weekday,
+    DateOrder, DateRange, DateTimeParseError, HourCycle, Time, TimeFormatSpec, WeekStart, Weekday,
 };
 
 fn date(year: i16, month: i8, day: i8) -> Date {
@@ -27,7 +26,7 @@ fn gregorian_grid_and_paging_clamp_at_february_in_century_and_leap_years() {
             calendar.handle_key(&KeyCode::PageDown, Modifiers::default(), false),
             CalendarKeyAction::FocusMoved(target)
         );
-        let grid = calendar.grid();
+        let grid = calendar.month_grids().next().unwrap();
         assert_eq!(grid.cells().len(), 42);
         let february: Vec<_> = grid
             .cells()
@@ -71,18 +70,20 @@ fn exact_rows_respect_week_start_and_injected_today() {
             february,
             CalendarOptions {
                 week_start: WeekStart(weekday),
-                grid_height: MonthGridHeight::Exact,
+                fixed_weeks: false,
                 ..Default::default()
             },
         );
-        let grid = calendar.grid();
+        let grid = calendar.month_grids().next().unwrap();
         assert_eq!(grid.rows().len(), rows);
         assert_eq!(grid.cells()[0].unwrap().date, first);
         assert!(grid.cells().iter().flatten().all(|cell| !cell.is_today));
         calendar.set_today(Some(first));
         assert_eq!(
             calendar
-                .grid()
+                .month_grids()
+                .next()
+                .unwrap()
                 .cells()
                 .iter()
                 .flatten()
@@ -94,7 +95,9 @@ fn exact_rows_respect_week_start_and_injected_today() {
         calendar.set_today(Some(date(2020, 1, 1)));
         assert!(
             calendar
-                .grid()
+                .month_grids()
+                .next()
+                .unwrap()
                 .cells()
                 .iter()
                 .flatten()
@@ -118,7 +121,7 @@ fn civil_limits_keep_real_dates_in_their_columns() {
             CalendarKeyAction::Unchanged
         );
         assert_eq!(calendar.focused_date(), edge);
-        let grid = calendar.grid();
+        let grid = calendar.month_grids().next().unwrap();
         assert_eq!(grid.cells().len(), 42);
         assert!(grid.cells().iter().any(Option::is_none));
         let weekdays: Vec<_> = grid.week_start().weekdays().collect();
@@ -228,9 +231,14 @@ fn confirm_uses_the_projected_active_day_and_keeps_the_displayed_month() {
     }
     calendar.navigate_months(1);
     assert_eq!(calendar.month(), date(2024, 2, 1));
-    assert_eq!(calendar.grid().active_date(), None);
+    assert_eq!(calendar.month_grids().next().unwrap().active_date(), None);
     calendar.navigate_months(1);
-    let visible = calendar.grid().active_date().unwrap();
+    let visible = calendar
+        .month_grids()
+        .next()
+        .unwrap()
+        .active_date()
+        .unwrap();
     assert_eq!(visible, date(2024, 3, 15));
     assert_eq!(
         calendar.handle_key(&KeyCode::Enter, Modifiers::default(), false),
@@ -244,7 +252,10 @@ fn confirm_uses_the_projected_active_day_and_keeps_the_displayed_month() {
         calendar.handle_key(&KeyCode::End, Modifiers::default(), false),
         CalendarKeyAction::FocusMoved(may)
     );
-    assert_eq!(calendar.grid().active_date(), Some(may));
+    assert_eq!(
+        calendar.month_grids().next().unwrap().active_date(),
+        Some(may)
+    );
     assert_eq!(
         calendar.handle_key(&KeyCode::Enter, Modifiers::default(), false),
         CalendarKeyAction::SelectionChanged(CalendarSelection::Single(may))
@@ -261,10 +272,7 @@ fn range_preview_and_commit_share_disabled_and_endpoint_rules() {
         DateFilter::Set([blocked].into()),
         DateFilter::Predicate(Arc::new(move |date| date == blocked)),
     ] {
-        for policy in [
-            RangeDisabledPolicy::AllowAcross,
-            RangeDisabledPolicy::RejectCrossing,
-        ] {
+        for exclude_disabled in [false, true] {
             let mut calendar = CalendarState::new(
                 end,
                 CalendarOptions {
@@ -273,7 +281,8 @@ fn range_preview_and_commit_share_disabled_and_endpoint_rules() {
                         min_date: Some(start),
                         max_date: Some(end),
                         filter: Some(filter.clone()),
-                        range_disabled_policy: policy,
+                        exclude_disabled,
+                        ..Default::default()
                     },
                     ..Default::default()
                 },
@@ -284,7 +293,7 @@ fn range_preview_and_commit_share_disabled_and_endpoint_rules() {
             );
             assert_eq!(calendar.click_date(blocked), CalendarKeyAction::Unchanged);
             calendar.hover_date(Some(start));
-            let grid = calendar.grid();
+            let grid = calendar.month_grids().next().unwrap();
             let cell = grid
                 .cells()
                 .iter()
@@ -292,7 +301,7 @@ fn range_preview_and_commit_share_disabled_and_endpoint_rules() {
                 .find(|cell| cell.date == blocked)
                 .unwrap();
             assert!(cell.is_disabled);
-            let across = policy == RangeDisabledPolicy::AllowAcross;
+            let across = !exclude_disabled;
             assert_eq!(cell.is_in_preview_range, across);
             let endpoint = grid
                 .cells()
@@ -305,7 +314,10 @@ fn range_preview_and_commit_share_disabled_and_endpoint_rules() {
                 (!across, across)
             );
             calendar.focus_date(start);
-            assert_eq!(calendar.grid().active_date(), across.then_some(start));
+            assert_eq!(
+                calendar.month_grids().next().unwrap().active_date(),
+                across.then_some(start)
+            );
             if !across {
                 assert_eq!(
                     calendar.handle_key(&KeyCode::Enter, Modifiers::default(), false),
@@ -322,7 +334,7 @@ fn range_preview_and_commit_share_disabled_and_endpoint_rules() {
                 }
             );
             if across {
-                let grid = calendar.grid();
+                let grid = calendar.month_grids().next().unwrap();
                 for cell in grid
                     .cells()
                     .iter()
@@ -354,7 +366,7 @@ fn range_projection_can_use_an_interval_query_across_the_civil_domain() {
                     queries.fetch_add(1, Ordering::Relaxed);
                     range.contains(barrier)
                 }))),
-                range_disabled_policy: RangeDisabledPolicy::RejectCrossing,
+                exclude_disabled: true,
                 ..Default::default()
             },
             ..Default::default()
@@ -363,7 +375,7 @@ fn range_projection_can_use_an_interval_query_across_the_civil_domain() {
     calendar.click_date(Date::MIN);
     calls.store(0, Ordering::Relaxed);
     calendar.focus_date(Date::MAX);
-    let grid = calendar.grid();
+    let grid = calendar.month_grids().next().unwrap();
     assert!(grid.cells().iter().flatten().all(|cell| cell.is_disabled));
     assert_eq!(grid.active_date(), None);
     assert!(calls.load(Ordering::Relaxed) <= 45);
@@ -469,4 +481,205 @@ fn time_formats_resolve_noon_midnight_and_custom_meridiems() {
         format.parse("12:00:00", &labels),
         Err(DateTimeParseError::TimeSyntax)
     );
+}
+
+#[test]
+fn two_month_pages_keep_one_focus_and_fit_at_civil_edges() {
+    use KeyCode::{Arrow, PageDown, PageUp};
+    let mut calendar = CalendarState::new(
+        date(2024, 1, 31),
+        CalendarOptions {
+            number_of_months: 2,
+            paged_navigation: true,
+            ..Default::default()
+        },
+    );
+    let months = |calendar: &CalendarState| {
+        calendar
+            .month_grids()
+            .map(|grid| grid.month())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(months(&calendar), [date(2024, 1, 1), date(2024, 2, 1)]);
+    for (key, focus, first) in [
+        (
+            Arrow(NavDirection::Right),
+            date(2024, 2, 1),
+            date(2024, 1, 1),
+        ),
+        (PageDown, date(2024, 4, 1), date(2024, 3, 1)),
+        (
+            Arrow(NavDirection::Left),
+            date(2024, 3, 31),
+            date(2024, 3, 1),
+        ),
+        (PageUp, date(2024, 1, 31), date(2024, 1, 1)),
+    ] {
+        assert_eq!(
+            calendar.handle_key(&key, Modifiers::default(), false),
+            CalendarKeyAction::FocusMoved(focus)
+        );
+        assert_eq!(calendar.month(), first);
+        let active: Vec<_> = calendar
+            .month_grids()
+            .filter_map(|grid| {
+                assert_eq!(grid.rows().len(), 6);
+                grid.active_date()
+            })
+            .collect();
+        assert_eq!(active, [focus]);
+    }
+    calendar.focus_date(Date::MAX);
+    assert_eq!(calendar.last_month(), Date::MAX.first_of_month());
+    assert_eq!(calendar.month_grids().len(), 2);
+    assert!(!calendar.can_navigate_page(true, false));
+    calendar.focus_date(Date::MIN);
+    assert_eq!(calendar.month(), Date::MIN);
+    assert!(!calendar.can_navigate_page(false, false));
+    assert_eq!(
+        CalendarState::new(
+            Date::MIN,
+            CalendarOptions {
+                number_of_months: 0,
+                ..Default::default()
+            }
+        )
+        .month_grids()
+        .len(),
+        1
+    );
+
+    let mut sliding = CalendarState::new(
+        date(2024, 1, 31),
+        CalendarOptions {
+            number_of_months: 2,
+            ..Default::default()
+        },
+    );
+    sliding.navigate_page(true, false);
+    assert_eq!(months(&sliding), [date(2024, 2, 1), date(2024, 3, 1)]);
+    assert_eq!(sliding.focused_date(), date(2024, 2, 29));
+}
+
+#[test]
+fn drilldown_grid_pages_decades_and_preserves_the_day_where_possible() {
+    use KeyCode::{Arrow, End, Enter, Home, PageDown};
+    use fret_datetime::CalendarView;
+    let mut calendar = CalendarState::new(date(2024, 2, 29), CalendarOptions::default());
+    assert_eq!(
+        calendar.drill_up(),
+        CalendarKeyAction::ViewChanged(CalendarView::Month)
+    );
+    assert_eq!(calendar.periods().count(), 12);
+    assert_eq!(
+        calendar.drill_up(),
+        CalendarKeyAction::ViewChanged(CalendarView::Year)
+    );
+    calendar.handle_key(&PageDown, Modifiers::default(), false);
+    assert_eq!(calendar.decade(), 2030);
+    assert_eq!(calendar.focused_date(), date(2034, 2, 28));
+    calendar.handle_key(&Arrow(NavDirection::Down), Modifiers::default(), false);
+    assert_eq!(calendar.focused_date(), date(2038, 2, 28));
+    calendar.handle_key(&Home, Modifiers::default(), false);
+    assert_eq!(calendar.focused_date().year(), 2037);
+    calendar.handle_key(&End, Modifiers::default(), false);
+    assert_eq!(calendar.focused_date().year(), 2040);
+    assert_eq!(
+        calendar.handle_key(&Enter, Modifiers::default(), false),
+        CalendarKeyAction::ViewChanged(CalendarView::Month)
+    );
+    calendar.handle_key(&Arrow(NavDirection::Left), Modifiers::default(), true);
+    assert_eq!(calendar.focused_date(), date(2040, 3, 28));
+    assert_eq!(
+        calendar.handle_key(&Enter, Modifiers::default(), false),
+        CalendarKeyAction::ViewChanged(CalendarView::Day)
+    );
+    assert_eq!(calendar.month(), date(2040, 3, 1));
+    assert_eq!(calendar.selection(), CalendarSelection::Empty);
+    assert_eq!(
+        calendar.handle_key(&Enter, Modifiers::default(), false),
+        CalendarKeyAction::SelectionChanged(CalendarSelection::Single(date(2040, 3, 28)))
+    );
+
+    let mut edge = CalendarState::new(Date::MIN, CalendarOptions::default());
+    edge.set_view(CalendarView::Year);
+    assert!(!edge.can_navigate_page(false, false));
+    assert!(edge.periods().all(|period| period.date >= Date::MIN));
+    edge.handle_key(&End, Modifiers::default(), false);
+    edge.handle_key(&Home, Modifiers::default(), false);
+    assert_eq!(edge.focused_date(), Date::MIN);
+}
+
+#[test]
+fn span_limits_apply_to_hover_click_and_validated_ranges_across_months() {
+    use fret_datetime::DateValidationError;
+    let (anchor, valid, short, blocked, far) = (
+        date(2024, 2, 28),
+        date(2024, 3, 2),
+        date(2024, 2, 29),
+        date(2024, 3, 3),
+        date(2024, 3, 5),
+    );
+    let mut calendar = CalendarState::new(
+        anchor,
+        CalendarOptions {
+            number_of_months: 2,
+            selection_mode: CalendarSelectionMode::Range,
+            constraint: DateConstraint {
+                min_span: Some(2),
+                max_span: Some(5),
+                exclude_disabled: true,
+                filter: Some(DateFilter::Set([blocked].into())),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    calendar.click_date(anchor);
+    for (date, error) in [
+        (short, DateValidationError::InvalidRangeSpan),
+        (far, DateValidationError::InvalidRangeSpan),
+        (blocked, DateValidationError::DisabledDate),
+        (
+            blocked.tomorrow().unwrap(),
+            DateValidationError::DisabledDate,
+        ),
+    ] {
+        assert_eq!(
+            calendar
+                .options()
+                .constraint
+                .validate_date_range(DateRange::new(anchor, date)),
+            Err(error)
+        );
+        calendar.hover_date(Some(date));
+        assert!(
+            calendar
+                .month_grids()
+                .flat_map(|grid| grid.cells().to_vec())
+                .flatten()
+                .filter(|cell| cell.date == date)
+                .all(|cell| cell.is_disabled && !cell.is_in_preview_range)
+        );
+        assert_eq!(calendar.click_date(date), CalendarKeyAction::Unchanged);
+        assert_eq!(
+            calendar.selection(),
+            CalendarSelection::RangePending(anchor)
+        );
+    }
+    calendar.hover_date(Some(valid));
+    assert!(
+        calendar
+            .month_grids()
+            .flat_map(|grid| grid.cells().to_vec())
+            .flatten()
+            .any(|cell| cell.date == valid && cell.is_in_preview_range && !cell.is_disabled)
+    );
+    let range = DateRange::new(valid, anchor);
+    assert_eq!(range.span(), 3);
+    assert_eq!(
+        calendar.click_date(valid),
+        CalendarKeyAction::SelectionChanged(CalendarSelection::Range(range))
+    );
+    assert_eq!(calendar.month(), anchor.first_of_month());
 }
