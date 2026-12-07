@@ -14,8 +14,9 @@ use fret_core::{
     SelectionDelta, TransactionId, TransferDropValidator, UiAction, UiTree,
     behaviors::{Interaction, LogicalFocusRow, RowKey as TextRowKey, SelectionMode},
     input::{
-        ControlKeys, DragKindId, DragPayload, DragPreview, DropTarget, DropZone, DropZones,
-        PointerButton, PointerSequenceKey,
+        ControlKeys, DragAxis, DragKindId, DragPayload, DragPreview, DropTarget, DropZone,
+        DropZones, GestureId, GestureSpec, PointerButton, PointerCapture, PointerLockCursor,
+        PointerSequenceKey,
     },
     layout::{Length, Overflow, OverflowAnchor, Position},
     semantics::{SemanticActionRequest, SemanticsActions, SemanticsFlags, SemanticsRole as Role},
@@ -39,6 +40,7 @@ use super::{
         KeyOrder, ordered_selection, prepare_range_cursor, repair_selection_endpoints, row_keys,
         same_selection, sync_selection_readback,
     },
+    input::pointer_segment_crossing,
     presenting_root, rtl, within,
 };
 use crate::{
@@ -57,14 +59,16 @@ use crate::{
 
 const ROW_VALUE: ControlPortSpec = ControlPortSpec::value(PortKind::Value);
 const INDENT: PartId = PartId("indent");
-const TREE_PARTS: [ControlPartSpec; 5] = [
+const TOGGLE: PartId = PartId("toggle");
+const TREE_PARTS: [ControlPartSpec; 6] = [
     ControlPartSpec::new(CONTENT.0, Count::One),
     ControlPartSpec::new(ITEM.0, Count::ZeroOrMore),
     ControlPartSpec::new(INDENT.0, Count::ZeroOrMore),
     ControlPartSpec::new(INPUT.0, Count::ZeroOrMore),
     ControlPartSpec::new(TRIGGER.0, Count::ZeroOrMore),
+    ControlPartSpec::new(TOGGLE.0, Count::ZeroOrMore),
 ];
-const TREE_SCHEMA: [PartSpec; 5] = schema_parts(TREE_PARTS);
+const TREE_SCHEMA: [PartSpec; 6] = schema_parts(TREE_PARTS);
 const ROW_FIELDS: [&str; 2] = ["row_key", "label"];
 const AUTO_EXPAND: Duration = Duration::from_millis(500);
 const NAV_KEYS: ControlKeys = ControlKeys::HORIZONTAL
@@ -100,6 +104,7 @@ pub(crate) const TREE_VIEW: ControlSpec = ControlSpec {
         action_port("expand"),
         action_port("delete"),
         action_port("drop"),
+        action_port("toggle"),
     ],
     schema_parts: &TREE_SCHEMA,
     focus_owner: None,
@@ -118,6 +123,7 @@ pub(crate) const TREE_VIEW: ControlSpec = ControlSpec {
         PropSpec::new("indentation", PropType::Scalar),
         PropSpec::new("drag-kind", PropType::Value(ValueKind::I64)),
         PropSpec::new("activate-on-click", PropType::Value(ValueKind::Bool)),
+        PropSpec::new("swipe-toggle", PropType::Bool),
     ],
     projections: &[
         project(None, Role::Tree, PseudoState::INVALID, &["data-invalid"]),
@@ -136,6 +142,7 @@ pub(crate) const TREE_VIEW: ControlSpec = ControlSpec {
             &["data-state"],
         ),
         project(Some(INPUT), Role::TextInput, PseudoState::empty(), &[]),
+        project(Some(TOGGLE), Role::CheckBox, PseudoState::empty(), &[]),
     ],
 };
 
@@ -184,9 +191,10 @@ impl TreeRow {
 
 /// The fixed-topology template must declare writable local `row_key` and `label`
 /// fields and one `item` part. Use `RowKey` for typed keys or `String` for a
-/// legacy text projection. Optional `trigger` and plain-text `input` parts
-/// are descendants of `item`. The parent document supplies a `content` host slot
-/// in a vertical scroll viewport and may bind `on rename(request)` on `tree_view`.
+/// legacy text projection. Optional `trigger`, `toggle` and plain-text `input`
+/// parts are descendants of `item`. Bind `checked` on `toggle` to the current value.
+/// The parent document supplies a `content` host slot in a vertical scroll viewport
+/// and may bind `on rename(request)` or `on toggle(request)` on `tree_view`.
 #[derive(Debug, Clone)]
 pub struct TreeViewSkin {
     module: Arc<CompiledModule>,
@@ -789,6 +797,7 @@ struct RowParts {
     indent: Option<NodeId>,
     trigger: Option<NodeId>,
     input: Option<NodeId>,
+    toggle: Option<NodeId>,
 }
 
 impl RowParts {
@@ -811,7 +820,7 @@ impl RowParts {
             name: ITEM.0,
             requirement: "is required",
         })?;
-        for role in [INDENT, TRIGGER, INPUT] {
+        for role in [INDENT, TRIGGER, INPUT, TOGGLE] {
             if let Some(node) = part(role)? {
                 if !node.is_within(&item) {
                     return Err(TreeViewError::RowPart {
@@ -851,7 +860,13 @@ impl RowParts {
         let indent = part(INDENT)?;
         let trigger = part(TRIGGER)?;
         let input = part(INPUT)?;
-        for (role, node) in [(INDENT, indent), (TRIGGER, trigger), (INPUT, input)] {
+        let toggle = part(TOGGLE)?;
+        for (role, node) in [
+            (INDENT, indent),
+            (TRIGGER, trigger),
+            (INPUT, input),
+            (TOGGLE, toggle),
+        ] {
             if node.is_some_and(|node| !within(tree, node, item)) {
                 return Err(TreeViewError::RowPart {
                     name: role.0,
@@ -874,6 +889,7 @@ impl RowParts {
             indent,
             trigger,
             input,
+            toggle,
         })
     }
 
@@ -883,6 +899,7 @@ impl RowParts {
             (INDENT, self.indent),
             (TRIGGER, self.trigger),
             (INPUT, self.input),
+            (TOGGLE, self.toggle),
         ]
         .into_iter()
         .filter_map(|(part, node)| Some((part, node?)))
@@ -901,6 +918,7 @@ struct Rows {
     by_node: FxHashMap<NodeId, RowKey>,
     draggable: FxHashMap<NodeId, SlotToken>,
     drags: Vec<RowDrag>,
+    swipe: Option<RowSwipe>,
     window: Vec<usize>,
     last_viewport: Option<(f64, f64, f64)>,
     failed_window: Option<FailedWindow>,
@@ -1037,6 +1055,35 @@ struct RowDrag {
     dwell: Duration,
 }
 
+#[derive(Debug)]
+struct RowSwipe {
+    pointer: PointerId,
+    surface: NodeId,
+    source: OccupantId,
+    slot: SlotToken,
+    gesture: GestureId,
+    checked: bool,
+    last: [f32; 2],
+    // Use business keys so a row that comes back into the window stays visited.
+    visited: SmallVec<[RowKey; 4]>,
+}
+
+impl RowSwipe {
+    fn has_capture(&self, tree: &UiTree) -> bool {
+        tree.pointer_gesture(self.surface, self.pointer, PointerButton::Primary)
+            == Some(self.gesture)
+            && tree
+                .pointer_capture(self.pointer)
+                .is_some_and(|capture| capture.target == self.source.node)
+    }
+
+    fn is_current(&self, tree: &UiTree, pool: &VirtualRowPool<RowKey>) -> bool {
+        self.source.is_live_in(tree)
+            && pool.accepts_slot_token_in(tree, self.slot)
+            && self.has_capture(tree)
+    }
+}
+
 impl RowDrag {
     fn is_current(&self, tree: &UiTree, pool: &VirtualRowPool<RowKey>) -> bool {
         self.source.is_live_in(tree)
@@ -1157,6 +1204,7 @@ pub struct TreeView {
     pending_cursor: Option<(EditKey, SeatSelectionCursor<RowKey>)>,
     multiple: bool,
     activate_on_click: bool,
+    swipe_toggle: bool,
     typeahead: Typeahead,
     rename: Option<Rename>,
 }
@@ -1183,6 +1231,7 @@ impl TreeView {
             pending_cursor: None,
             multiple: false,
             activate_on_click: false,
+            swipe_toggle: false,
             typeahead: Typeahead::default(),
             rename: None,
         }
@@ -1201,6 +1250,7 @@ impl TreeView {
             self.pending_cursor = None;
         }
         self.activate_on_click = prop("activate-on-click") == UiValue::Bool(true);
+        self.swipe_toggle = prop("swipe-toggle") == UiValue::Bool(true);
         let height = row_height(Some(&prop("row-height")));
         let indentation = scalar(&prop("indentation"))
             .map(|value| value as f32)
@@ -1447,6 +1497,69 @@ impl TreeView {
         self.rows
             .as_ref()
             .is_some_and(|rows| rows.pool.accepts_slot_token(token))
+    }
+
+    fn toggle_target(
+        &self,
+        tree: &UiTree,
+        surface: NodeId,
+        seat: SeatId,
+        key: &RowKey,
+    ) -> Option<NodeId> {
+        self.model.focus_index(key)?;
+        let toggle = self.rows.as_ref()?.bound_parts(tree, key)?.toggle?;
+        (tree.can_interact_for_seat(surface, seat, toggle, Interaction::Edit)
+            && !tree.semantic_flags(toggle).contains(SemanticsFlags::SECRET))
+        .then_some(toggle)
+    }
+
+    fn visit_swipe_rows(
+        &mut self,
+        input: &RoutedInput<'_>,
+    ) -> Option<SmallVec<[(f32, RowKey, NodeId); 4]>> {
+        let swipe = self.rows.as_mut()?.swipe.as_mut()?;
+        let arena = input.tree.gesture_arena();
+        let point = arena.sequence(swipe.gesture)?.last;
+        let from = std::mem::replace(&mut swipe.last, point);
+        let [_, vertical] = arena.last_sample(swipe.gesture)?.local_delta()?;
+        if !input.physical_pointer || from == point || vertical == 0.0 {
+            return None;
+        }
+        let parent = self.model.get(swipe.visited.first()?)?.parent;
+        let rows = self.rows.as_ref()?;
+        let swipe = rows.swipe.as_ref()?;
+        let viewport = input.tree.visual_bounds(rows.host.viewport)?;
+        let mut crossed = SmallVec::<[_; 4]>::new();
+        for (key, parts) in &rows.live {
+            if swipe.visited.contains(key)
+                || self
+                    .model
+                    .get(key)
+                    .is_none_or(|entry| entry.parent != parent)
+            {
+                continue;
+            }
+            if let Some(bounds) = input
+                .tree
+                .visual_bounds(parts.item)
+                .and_then(|bounds| bounds.intersection(viewport))
+                && let Some((entry, sample)) = pointer_segment_crossing(bounds, from, point)
+                && let Some(hit) = input
+                    .tree
+                    .hit_test_with(input.surface, sample, input.hit_filter)
+                && within(input.tree, hit, parts.item)
+                && let Some(target) =
+                    self.toggle_target(input.tree, input.surface, input.event.seat(), key)
+            {
+                crossed.push((entry, key.clone(), target));
+            }
+        }
+        crossed.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let swipe = self.rows.as_mut()?.swipe.as_mut()?;
+        swipe
+            .visited
+            .extend(crossed.iter().map(|(_, key, _)| key.clone()));
+        Some(crossed)
     }
 
     pub fn row_path(&self, key: &TextRowKey, field: &str) -> Option<PathId> {
@@ -1859,6 +1972,18 @@ impl TreeView {
                 );
                 tree.set_control_hidden(editor, editing != Some(key));
             }
+            if let Some(toggle) = parts.toggle {
+                let mut projection = Projection::default();
+                let surface = rows.host.surface;
+                projection.semantics.actions.set(
+                    SemanticsActions::ACTIVATE,
+                    control.actions.contains_key(&("toggle", control.root))
+                        && self
+                            .toggle_target(tree, surface, SeatId::PRIMARY, key)
+                            .is_some(),
+                );
+                projector.project(tree, control.spec, toggle, Some(TOGGLE), projection);
+            }
         }
     }
 }
@@ -1909,6 +2034,7 @@ impl Rows {
             by_node: FxHashMap::default(),
             draggable: FxHashMap::default(),
             drags: Vec::new(),
+            swipe: None,
             window: Vec::new(),
             last_viewport: None,
             failed_window: None,
@@ -1986,6 +2112,14 @@ impl Rows {
             && tree.kind(parts.item).is_some()
             && within(tree, parts.item, root))
         .then_some(parts)
+    }
+
+    fn retire_swipe(&mut self, tree: &mut UiTree) {
+        if let Some(swipe) = self.swipe.take()
+            && swipe.has_capture(tree)
+        {
+            let _ = tree.release_pointer_capture(swipe.pointer, swipe.source.node);
+        }
     }
 
     fn focus_outcome(
@@ -2141,6 +2275,13 @@ impl Rows {
             self.by_node
                 .extend(parts.nodes().map(|(_, node)| (node, key.clone())));
             self.live.insert(key.clone(), parts);
+        }
+        if self
+            .swipe
+            .as_ref()
+            .is_some_and(|swipe| !swipe.is_current(tree, &self.pool))
+        {
+            self.retire_swipe(tree);
         }
         self.register_drag_rows(tree, model);
         self.window = window;
@@ -3212,11 +3353,17 @@ impl BaseRuntime {
             control.actions.contains_key(&("delete", control.root)),
         );
         activation(tree, control.root, FocusMode::All, keys);
-        if let Some(rows) = &view.rows {
+        if let Some(rows) = &mut view.rows {
+            if !view.swipe_toggle {
+                rows.retire_swipe(tree);
+            }
             for parts in rows.live.values() {
                 activation(tree, parts.item, FocusMode::Accessibility, NAV_KEYS);
                 if let Some(trigger) = parts.trigger {
                     activation(tree, trigger, FocusMode::None, ControlKeys::empty());
+                }
+                if let Some(toggle) = parts.toggle {
+                    activation(tree, toggle, FocusMode::None, ControlKeys::empty());
                 }
             }
         }
@@ -3831,6 +3978,22 @@ impl BaseRuntime {
                 seat,
                 source,
             ),
+            Some(TOGGLE) => {
+                let toggle = view.toggle_target(tree, surface, seat, &key)?;
+                let checked = !tree.pseudo_state(toggle).contains(PseudoState::CHECKED);
+                self.emit_tree_toggle(
+                    tree,
+                    id,
+                    EditOrigin {
+                        target: toggle,
+                        surface,
+                        seat,
+                        source,
+                    },
+                    &key,
+                    checked,
+                )
+            }
             Some(INPUT) => None,
             _ => {
                 let activate = view.activate_on_click
@@ -4028,6 +4191,9 @@ impl BaseRuntime {
         ) {
             self.route_tree_hover(input);
         }
+        if self.route_tree_swipe(input) {
+            return true;
+        }
         if input.event.scroll_delta().is_some() {
             if let Some((id, _)) = input.target.and_then(|node| self.target(input.tree, node))
                 && self.tree_view(id).is_some()
@@ -4092,12 +4258,18 @@ impl BaseRuntime {
             {
                 let root = self.controls[id].root;
                 let _ = input.tree.set_focus_for_seat(input.surface, seat, root);
+                let swiping = self
+                    .begin_tree_swipe(input, id, node, pointer, &key)
+                    .is_some();
                 if let Some(view) = self.tree_view_mut(id) {
                     view.cancel_focus_request(seat);
                     view.focus_requests.set_cursor(seat, key);
                 }
-                self.arm_tree_drag(input.tree, id, node, input.surface, pointer);
+                if !swiping {
+                    self.arm_tree_drag(input.tree, id, node, input.surface, pointer);
+                }
                 self.project(input.tree, id);
+                return swiping;
             }
             return false;
         }
@@ -4202,6 +4374,208 @@ impl BaseRuntime {
                     .is_some();
         }
         self.navigate_tree_view(input, id, node, &key)
+    }
+
+    fn begin_tree_swipe(
+        &mut self,
+        input: &mut RoutedInput<'_>,
+        id: ControlId,
+        node: NodeId,
+        pointer: PointerId,
+        key: &RowKey,
+    ) -> Option<()> {
+        let view = self.tree_view(id)?;
+        let surface = input.surface;
+        let seat = input.event.seat();
+        if !view.swipe_toggle
+            || !input.physical_pointer
+            || self.part_owner(node).map(|owner| owner.part) != Some(TOGGLE)
+            || view.toggle_target(input.tree, surface, seat, key) != Some(node)
+            || self.control_action_route(id, node, "toggle").is_none()
+        {
+            return None;
+        }
+        let rows = view.rows.as_ref()?;
+        if rows
+            .swipe
+            .as_ref()
+            .is_some_and(|swipe| swipe.is_current(input.tree, &rows.pool))
+        {
+            return None;
+        }
+        let source = input.tree.occupant_id(node)?;
+        let slot = rows.pool.slot_token(key)?;
+        let gesture = input
+            .tree
+            .pointer_gesture(surface, pointer, PointerButton::Primary)?;
+        let last = input.tree.gesture_arena().sequence(gesture)?.last;
+        let candidate = self
+            .register_control_gesture(
+                input.tree,
+                gesture,
+                id,
+                node,
+                GestureSpec::AxisDrag {
+                    axis: DragAxis::Vertical,
+                    slop: 0.0,
+                },
+                true,
+            )
+            .ok()?;
+        if !input.tree.capture_gesture_edit_pointer(
+            gesture,
+            candidate,
+            PointerCapture {
+                id: pointer,
+                target: node,
+                button: PointerButton::Primary,
+                pointer_lock: false,
+                cancel_on_escape: true,
+            },
+            PointerLockCursor::Visible,
+        ) {
+            input.tree.cancel_gesture_candidate(gesture, candidate);
+            return None;
+        }
+        let checked = !input.tree.pseudo_state(node).contains(PseudoState::CHECKED);
+        self.tree_view_mut(id)?.rows.as_mut()?.swipe = Some(RowSwipe {
+            pointer,
+            surface,
+            source,
+            slot,
+            gesture,
+            checked,
+            last,
+            visited: std::iter::once(key.clone()).collect(),
+        });
+        self.emit_tree_toggle(
+            input.tree,
+            id,
+            EditOrigin {
+                target: node,
+                surface,
+                seat,
+                source: pointer.source(),
+            },
+            key,
+            checked,
+        );
+        Some(())
+    }
+
+    fn route_tree_swipe(&mut self, input: &mut RoutedInput<'_>) -> bool {
+        let surface = input.surface;
+        let seat = input.event.seat();
+        let pointer = match *input.event {
+            InputEvent::PointerMove { id, .. }
+            | InputEvent::PointerCancel { id }
+            | InputEvent::PointerUp {
+                id,
+                button: PointerButton::Primary,
+                ..
+            } => id,
+            InputEvent::WindowFocus(false) => {
+                self.cancel_tree_swipes(input.tree, surface);
+                return false;
+            }
+            InputEvent::Cancel {
+                seat: SeatId::PRIMARY,
+                ..
+            } => {
+                return self.cancel_tree_swipes(input.tree, surface);
+            }
+            InputEvent::KeyDown { ref stroke, .. }
+                if stroke.key == KeyCode::Escape
+                    && !stroke.modifiers.shortcut()
+                    && !input.composing =>
+            {
+                return self.cancel_tree_swipes(input.tree, surface);
+            }
+            _ => return false,
+        };
+        let Some(capture) = input.capture_before.filter(|capture| capture.id == pointer) else {
+            return false;
+        };
+        let Some(owner) = self
+            .part_owner(capture.target)
+            .filter(|owner| owner.part == TOGGLE)
+        else {
+            return false;
+        };
+        let id = owner.control;
+        let Some(view) = self.tree_view_mut(id) else {
+            return false;
+        };
+        let Some(rows) = &mut view.rows else {
+            return false;
+        };
+        let Some(swipe) = rows.swipe.as_ref().filter(|swipe| {
+            (swipe.surface, swipe.pointer, swipe.source.node) == (surface, pointer, capture.target)
+        }) else {
+            return false;
+        };
+        match *input.event {
+            InputEvent::PointerMove { .. }
+                if !input.cleanup_only && swipe.is_current(input.tree, &rows.pool) => {}
+            _ => {
+                rows.retire_swipe(input.tree);
+                return true;
+            }
+        }
+        let checked = swipe.checked;
+        let Some(crossed) = view.visit_swipe_rows(input) else {
+            return true;
+        };
+        for (_, key, target) in crossed {
+            self.emit_tree_toggle(
+                input.tree,
+                id,
+                EditOrigin {
+                    target,
+                    surface,
+                    seat,
+                    source: pointer.source(),
+                },
+                &key,
+                checked,
+            );
+        }
+        true
+    }
+
+    fn cancel_tree_swipes(&mut self, tree: &mut UiTree, surface: NodeId) -> bool {
+        let mut cancelled = false;
+        for &id in &self.tree_views {
+            if let Behavior::TreeView(view) = &mut self.controls[id].behavior
+                && let Some(rows) = &mut view.rows
+                && rows
+                    .swipe
+                    .as_ref()
+                    .is_some_and(|swipe| swipe.surface == surface)
+            {
+                rows.retire_swipe(tree);
+                cancelled = true;
+            }
+        }
+        cancelled
+    }
+
+    fn emit_tree_toggle(
+        &self,
+        tree: &mut UiTree,
+        id: ControlId,
+        origin: EditOrigin,
+        key: &RowKey,
+        checked: bool,
+    ) -> Option<EditKey> {
+        let payload = UiValue::Object(Arc::new(
+            [
+                ("key".into(), key.to_value()),
+                ("checked".into(), UiValue::Bool(checked)),
+            ]
+            .into(),
+        ));
+        self.emit_control_action(tree, id, origin, "toggle", Some(payload))
     }
 
     fn select_all_tree(&mut self, input: &mut RoutedInput<'_>, id: ControlId) -> bool {

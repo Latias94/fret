@@ -242,6 +242,8 @@ pub struct BaseRuntime {
     controls_with_readbacks: FxHashSet<ControlId>,
     active_edits: FxHashSet<ControlId>,
     scrubs: FxHashMap<PointerContact, ControlId>,
+    scrub_groups: FxHashMap<PointerContact, input::ScrubGroup>,
+    pending_scrub_groups: FxHashMap<fret_core::TransactionId, transaction::PendingScrubGroup>,
     button_space: Option<choices::SpacePress>,
     timed: timers::TimedControls,
     paused_toasts: FxHashSet<ControlId>,
@@ -249,6 +251,7 @@ pub struct BaseRuntime {
     anchored_overlays: FxHashSet<ControlId>,
     tabs_count: usize,
     tabs_lifecycle: FxHashSet<ControlId>,
+    tab_close_width_locks: FxHashSet<ControlId>,
     tab_close_presses: FxHashMap<PointerId, (ControlId, NodeId, u64)>,
     radials: FxHashMap<PointerId, ControlId>,
     radial_aims: FxHashMap<(NodeId, SeatId), SmallVec<[ControlId; 1]>>,
@@ -943,6 +946,7 @@ impl BaseRuntime {
     ) {
         self.cancel(tree, id, true);
         match self.controls[id].behavior {
+            Behavior::Tabs(_) => self.release_tab_close_widths(tree, id),
             Behavior::Form(_) => self.retire_form(tree, id),
             Behavior::Menus(_) => self.retire_menus(tree, id),
             Behavior::Collection(_) => self.retire_collection(tree, id),

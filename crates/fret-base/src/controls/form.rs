@@ -1,12 +1,15 @@
-use std::sync::Arc;
+use std::{borrow::Cow, fmt, ops::Range, sync::Arc};
 
 use fret_core::{
-    ChangeReason, ChangeSource, CommitPolicy, EditPhase, EventKind, FocusMode, InputEvent, KeyCode,
-    NodeId, NodeKind, OccupantId, PseudoState as P, SeatId, TransactionId, UiAction, UiTree,
-    WriteBinding,
-    behaviors::Interaction,
-    input::{ControlKeys, EditReceiptDependency},
+    ChangeReason, ChangeSource, CommitPolicy, EditPhase, EventKind, FocusMode, InputEvent,
+    InputResponse, KeyCode, NodeId, NodeKind, OccupantId, PseudoState as P, SeatId, TransactionId,
+    UiAction, UiTree, WriteBinding,
+    behaviors::{InputRoutePolicy, Interaction},
+    input::{
+        ClipboardRequest, ControlKeys, EditReceiptDependency, InputRoutingVerdict, InputSample,
+    },
     semantics::{ControlSemantics, SemanticsFlags, SemanticsProperties, SemanticsRole as Role},
+    text::TextEditState,
 };
 use fret_data::{
     DataStore, PathId, SandboxTags, UiValue, WriterAuthority,
@@ -30,9 +33,11 @@ use crate::{
 };
 
 const SUBMIT: &str = "submit";
+const COMPLETE: &str = "complete";
 const LABEL: PartId = PartId("label");
 const ERROR: PartId = PartId("error");
 const ERROR_TEXT: PartId = PartId("error-text");
+const SLOT: PartId = PartId("slot");
 const STATUS: &[&str] = &[
     "data-dirty",
     "data-touched",
@@ -57,6 +62,14 @@ const FORM_PARTS: [ControlPartSpec; 2] = [
     ControlPartSpec::new(LABEL.0, Count::ZeroOrOne),
 ];
 const TEXT_VALUE: ControlPortSpec = ControlPortSpec::value(PortKind::String);
+const PIN_PARTS: [ControlPartSpec; 2] = [
+    ControlPartSpec::new(INPUT.0, Count::One),
+    ControlPartSpec::new(SLOT.0, Count::ZeroOrMore),
+];
+const PIN_SLOT_ATTRS: &[&str] = &["data-filled", "data-active", "data-caret"];
+const DEFAULT_PIN_LENGTH: i64 = 6;
+const MAX_PIN_LENGTH: usize = 64;
+const PIN_BULLET: &str = "•";
 
 pub(crate) const FIELD: ControlSpec = ControlSpec {
     tag: "field",
@@ -112,10 +125,386 @@ pub(crate) const FORM: ControlSpec = ControlSpec {
     ..FIELDSET
 };
 
+pub(crate) const PIN_INPUT: ControlSpec = ControlSpec {
+    tag: "pin_input",
+    kind: ControlKind::PinInput,
+    sandbox_tag: SandboxTags::BOX,
+    parts: &PIN_PARTS,
+    ports: &[
+        value_ports(TEXT_VALUE)[0],
+        value_ports(TEXT_VALUE)[1],
+        action_port(COMPLETE),
+    ],
+    schema_parts: &schema_parts(PIN_PARTS),
+    properties: &[
+        TEXT_VALUE.value_properties()[0],
+        TEXT_VALUE.value_properties()[1],
+        PropSpec::new("length", PropType::Value(fret_data::ValueKind::I64)),
+        PropSpec::new(
+            "pattern",
+            PropType::Enum(&["numeric", "alphanumeric", "any"]),
+        ),
+        PropSpec::new("mask", PropType::Bool),
+    ],
+    projections: &[
+        project(None, Role::Group, P::empty(), &[]),
+        project(
+            Some(INPUT),
+            Role::TextInput,
+            P::READ_ONLY.union(P::INVALID),
+            &[],
+        ),
+        project(Some(SLOT), Role::Auto, P::empty(), PIN_SLOT_ATTRS),
+    ],
+    focus_owner: Some(INPUT),
+    active_descendant_target: None,
+    keyed_parts: &[],
+    visual_outputs: &[],
+    parked_input_keepalive: false,
+};
+
 #[derive(Debug)]
 pub(crate) enum FormBehavior {
     Field(Box<Field>),
     Group(FieldGroup),
+    PinInput(PinInput),
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct PinInput {
+    length: usize,
+    pattern: PinPattern,
+    mask: bool,
+    editor: Option<PinEditor>,
+    private_editor: bool,
+    last_accepted: UiValue,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PinEditor {
+    occupant: OccupantId,
+    max_length: Option<usize>,
+    added_secret: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct PinPasteSnapshot {
+    editor: OccupantId,
+    incarnation: u64,
+    content_revision: u64,
+    selection: [usize; 2],
+    draft_len: usize,
+}
+
+impl fmt::Debug for PinPasteSnapshot {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PinPasteSnapshot")
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+enum PinPattern {
+    Numeric,
+    Alphanumeric,
+    #[default]
+    Any,
+}
+
+impl PinPattern {
+    fn accepts(self, ch: char) -> bool {
+        match self {
+            Self::Numeric => ch.is_ascii_digit(),
+            Self::Alphanumeric => ch.is_ascii_alphanumeric(),
+            Self::Any => !matches!(
+                ch,
+                '\n' | '\r' | '\u{2028}' | '\u{2029}' | '\u{85}' | '\u{b}' | '\u{c}'
+            ),
+        }
+    }
+
+    fn filter(self, text: &str) -> Cow<'_, str> {
+        if text.chars().all(|ch| self.accepts(ch)) {
+            Cow::Borrowed(text)
+        } else {
+            Cow::Owned(text.chars().filter(|&ch| self.accepts(ch)).collect())
+        }
+    }
+}
+
+impl PinInput {
+    fn is_private(&self, tree: &UiTree, control: &ControlState) -> bool {
+        control.secret
+            || self.private_editor
+            || self.editor.is_some_and(|editor| {
+                !editor.added_secret
+                    && editor.occupant.is_live_in(tree)
+                    && tree
+                        .semantic_flags(editor.occupant.node)
+                        .contains(SemanticsFlags::SECRET)
+            })
+    }
+
+    fn max_length(&self) -> usize {
+        self.editor
+            .and_then(|editor| editor.max_length)
+            .map_or(self.length, |maximum| maximum.min(self.length))
+    }
+
+    fn accepts(&self, text: &str) -> bool {
+        text.chars().count() <= self.max_length() && text.chars().all(|ch| self.pattern.accepts(ch))
+    }
+
+    fn normalized<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        limit_pin_replacement(self.pattern.filter(text), self.max_length())
+    }
+
+    fn replacement<'a>(
+        &self,
+        tree: &UiTree,
+        node: NodeId,
+        edit: &TextEditState,
+        text: &'a str,
+    ) -> Cow<'a, str> {
+        let draft = edit.draft();
+        let range = tree.marked_range_utf16(node).map_or_else(
+            || edit.selection(),
+            |range| pin_byte_at_utf16(draft, range.start)..pin_byte_at_utf16(draft, range.end),
+        );
+        let retained = retained_pin_characters(draft, range);
+        limit_pin_replacement(
+            self.pattern.filter(text),
+            self.max_length().saturating_sub(retained),
+        )
+    }
+
+    fn input(&self, tree: &UiTree) -> Option<NodeId> {
+        let editor = self.editor?.occupant;
+        editor.is_live_in(tree).then_some(editor.node)
+    }
+
+    fn project_slots(
+        &self,
+        projector: &ControlProjector,
+        tree: &mut UiTree,
+        control: &ControlState,
+    ) {
+        let private = self.is_private(tree, control);
+        let input = self.input(tree);
+        let focus = input.is_some_and(|node| {
+            tree.focused() == Some(node) && tree.window_has_focus(tree.interaction_root(node))
+        });
+        let edit = input
+            .filter(|_| !private)
+            .and_then(|node| tree.text_edit(node));
+        let text = edit.map_or("", |edit| edit.draft());
+        let selection = edit.map_or(0..0, |edit| edit.selection());
+        let caret = edit.map_or(0, |edit| edit.caret());
+        let caret_slot = text[..caret]
+            .chars()
+            .count()
+            .min(self.length.saturating_sub(1));
+        let mut chars = text
+            .char_indices()
+            .take(self.length)
+            .collect::<SmallVec<[_; MAX_PIN_LENGTH]>>()
+            .into_iter();
+        for (i, slot) in control
+            .parts
+            .iter()
+            .filter(|part| part.owner.part == SLOT)
+            .enumerate()
+        {
+            let node = slot.node;
+            let in_range = i < self.length;
+            let ch = in_range.then(|| chars.next()).flatten();
+            let mut projection = Projection::default();
+            projection.semantics.inert = true;
+            if in_range && !private {
+                let show_caret = focus && selection.is_empty() && i == caret_slot;
+                let selected = ch.is_some_and(|(byte, _)| selection.contains(&byte));
+                projection.attr("data-filled", bool_attr(ch.is_some()));
+                projection.attr("data-active", bool_attr(show_caret || focus && selected));
+                projection.attr("data-caret", bool_attr(show_caret));
+            }
+            projector.project(tree, control.spec, node, Some(SLOT), projection);
+            if let Some(target) = pin_slot_text(tree, node, input) {
+                let mut encoded = [0; 4];
+                let value = match ch {
+                    _ if private && in_range => PIN_BULLET,
+                    Some(_) if self.mask => PIN_BULLET,
+                    Some((_, ch)) => ch.encode_utf8(&mut encoded),
+                    _ => "",
+                };
+                set_pin_text(tree, target, value);
+            }
+        }
+    }
+
+    // A native host may have already applied a paste through Core before Base sees it.
+    fn filter_pasted_editor(
+        &self,
+        tree: &mut UiTree,
+        paste: PinPasteSnapshot,
+        previous: Option<&str>,
+    ) {
+        let node = paste.editor.node;
+        let Some(edit) = tree.text_edit(node).filter(|edit| {
+            self.input(tree) == Some(node)
+                && paste.editor.is_live_in(tree)
+                && edit.editor_incarnation() == paste.incarnation
+                && Some(edit.content_revision()) == paste.content_revision.checked_add(1)
+                && !tree.text_commit_is_ime(node)
+        }) else {
+            return;
+        };
+        let draft = edit.draft();
+        if self.accepts(draft) {
+            return;
+        }
+        let [anchor, caret] = paste.selection;
+        let start = anchor.min(caret);
+        let suffix_len = paste.draft_len - anchor.max(caret);
+        let Some((prefix_and_paste, suffix)) = draft
+            .len()
+            .checked_sub(suffix_len)
+            .and_then(|end| draft.split_at_checked(end))
+        else {
+            return;
+        };
+        let Some((prefix, inserted)) = prefix_and_paste.split_at_checked(start) else {
+            return;
+        };
+        let retained = prefix.chars().count() + suffix.chars().count();
+        let replacement = limit_pin_replacement(
+            self.pattern.filter(inserted),
+            self.max_length().saturating_sub(retained),
+        );
+        if replacement.is_empty()
+            && let Some(previous) = previous.filter(|previous| {
+                previous.len() == paste.draft_len
+                    && previous.starts_with(prefix)
+                    && previous.ends_with(suffix)
+            })
+        {
+            let selection = paste
+                .selection
+                .map(|byte| previous[..byte].encode_utf16().count());
+            let _ = tree.set_text_authoritative(node, previous);
+            let _ = tree.set_text_selection_utf16(node, selection);
+            return;
+        }
+        let caret = prefix.encode_utf16().count() + replacement.encode_utf16().count();
+        let text = smol_str::format_smolstr!("{prefix}{replacement}{suffix}");
+        let _ = tree.set_text_authoritative(node, text);
+        let _ = tree.set_text_selection_utf16(node, [caret; 2]);
+    }
+
+    // Native semantic edits and PRIMARY paste can also bypass the keyboard dispatcher.
+    fn filter_editor(&self, tree: &mut UiTree, node: NodeId) {
+        let Some(edit) = tree.text_edit(node) else {
+            return;
+        };
+        let draft = edit.draft();
+        let text = self.normalized(draft);
+        if text == draft {
+            return;
+        }
+        let caret = edit.caret();
+        let selection = edit.selection();
+        let anchor = if selection.start == caret {
+            selection.end
+        } else {
+            selection.start
+        };
+        let offset = |byte| {
+            draft[..byte]
+                .chars()
+                .filter(|&ch| self.pattern.accepts(ch))
+                .take(self.max_length())
+                .map(char::len_utf16)
+                .sum()
+        };
+        let selection = [offset(anchor), offset(caret)];
+        let _ = tree.set_text_authoritative(node, SmolStr::new(text.as_ref()));
+        let _ = tree.set_text_selection_utf16(node, selection);
+    }
+}
+
+fn limit_pin_replacement(mut text: Cow<'_, str>, maximum: usize) -> Cow<'_, str> {
+    if let Some((end, _)) = text.char_indices().nth(maximum) {
+        match &mut text {
+            Cow::Borrowed(text) => *text = &text[..end],
+            Cow::Owned(text) => text.truncate(end),
+        }
+    }
+    text
+}
+
+fn retained_pin_characters(draft: &str, selection: Range<usize>) -> usize {
+    draft[..selection.start].chars().count() + draft[selection.end..].chars().count()
+}
+
+fn pin_byte_at_utf16(text: &str, index: usize) -> usize {
+    let mut units = 0;
+    for (byte, ch) in text.char_indices() {
+        if units == index {
+            return byte;
+        }
+        units += ch.len_utf16();
+    }
+    text.len()
+}
+
+fn set_pin_text(tree: &mut UiTree, node: NodeId, value: &str) {
+    if matches!(tree.kind(node), Some(NodeKind::Text(current)) if current != value) {
+        let _ = tree.set_text_authoritative(node, value);
+    }
+}
+
+fn pin_slot_text(tree: &UiTree, slot: NodeId, input: Option<NodeId>) -> Option<NodeId> {
+    let mut pending: SmallVec<[NodeId; 8]> = smallvec::smallvec![slot];
+    while let Some(node) = pending.pop() {
+        if Some(node) == input {
+            continue;
+        }
+        if matches!(tree.kind(node), Some(NodeKind::Text(_)))
+            && tree
+                .text_edit(node)
+                .and_then(|edit| edit.config())
+                .is_none()
+        {
+            return Some(node);
+        }
+        pending.extend(tree.children(node).iter().rev().copied());
+    }
+    None
+}
+
+fn bool_attr(value: bool) -> &'static str {
+    if value { "true" } else { "false" }
+}
+
+fn set_pin_secret(tree: &mut UiTree, input: NodeId, secret: bool) {
+    if tree
+        .authored_semantics(input)
+        .is_some_and(|semantics| semantics.flags.contains(SemanticsFlags::SECRET))
+        == secret
+    {
+        return;
+    }
+    let mut semantics = tree.authored_semantics(input).cloned().unwrap_or_default();
+    semantics.flags.set(SemanticsFlags::SECRET, secret);
+    if let Ok(mut node) = tree.node_mut(input) {
+        let _ = node.set_semantics((semantics != Default::default()).then_some(semantics));
+    }
+}
+
+fn restore_pin_editor(tree: &mut UiTree, editor: PinEditor) {
+    if editor.added_secret {
+        set_pin_secret(tree, editor.occupant.node, false);
+    }
 }
 
 /// Identifies one host validation request for a retained field and port binding.
@@ -325,10 +714,10 @@ impl FieldValue {
 
 impl FormBehavior {
     pub(crate) fn new(kind: ControlKind) -> Self {
-        if kind == ControlKind::Field {
-            Self::Field(Box::default())
-        } else {
-            Self::Group(FieldGroup::default())
+        match kind {
+            ControlKind::Field => Self::Field(Box::default()),
+            ControlKind::PinInput => Self::PinInput(PinInput::default()),
+            _ => Self::Group(FieldGroup::default()),
         }
     }
 
@@ -341,16 +730,37 @@ impl FormBehavior {
                 code: code(prop("error-code"), "external"),
                 message,
             });
+        } else if let Self::PinInput(pin) = self {
+            pin.length = prop("length")
+                .as_i64()
+                .unwrap_or(DEFAULT_PIN_LENGTH)
+                .clamp(1, MAX_PIN_LENGTH as i64) as usize;
+            pin.pattern = match prop("pattern").as_str() {
+                Some("numeric") => PinPattern::Numeric,
+                Some("alphanumeric") => PinPattern::Alphanumeric,
+                _ => PinPattern::Any,
+            };
+            pin.mask = prop("mask").as_bool().unwrap_or(false);
         }
     }
 
     pub(crate) fn default_value(&self) -> UiValue {
-        UiValue::Null
+        match self {
+            Self::PinInput(_) => UiValue::from(""),
+            _ => UiValue::Null,
+        }
     }
 
     pub(crate) fn accepts(&self, value: &UiValue) -> bool {
-        matches!(self, Self::Field(field) if field.text_port.is_some())
-            && matches!(value, UiValue::Str(_) | UiValue::Null)
+        match self {
+            Self::Field(field) => {
+                field.text_port.is_some() && matches!(value, UiValue::Str(_) | UiValue::Null)
+            }
+            Self::PinInput(pin) => {
+                pin.editor.is_some() && value.as_str().is_some_and(|text| pin.accepts(text))
+            }
+            Self::Group(_) => false,
+        }
     }
 
     pub(crate) fn project(
@@ -384,6 +794,7 @@ impl FormBehavior {
                 (field.public_status(private), field.public_issue(private))
             }
             Self::Group(group) => (group.status(), None),
+            Self::PinInput(_) => return,
         };
         let mut labels: SmallVec<[NodeId; 4]> = tree
             .authored_semantics(control.root)
@@ -397,7 +808,7 @@ impl FormBehavior {
         let inputs = primary_part(tree, control, INPUT);
         let target = match self {
             Self::Field(field) => field.target,
-            Self::Group(_) => None,
+            Self::Group(_) | Self::PinInput(_) => None,
         };
         for (node, part) in std::iter::once((control.root, None))
             .chain(input_projection.map(|(_, target)| (target.node, Some(INPUT))))
@@ -805,10 +1216,22 @@ impl BaseRuntime {
 
     pub(super) fn configure_text_field(
         &mut self,
-        tree: &UiTree,
+        tree: &mut UiTree,
+        store: &DataStore,
         mount: &MountedBlueprint,
         id: ControlId,
     ) -> bool {
+        if self.controls[id].spec.kind == ControlKind::PinInput {
+            let editor_changed = self.configure_pin_input(tree, store, mount, id);
+            if !editor_changed
+                && let Some(pin) = self.pin_input(id)
+                && let Some(draft) = self.controls[id].draft_value().and_then(UiValue::as_str)
+                && !pin.accepts(draft)
+            {
+                self.cancel(tree, id, true);
+            }
+            return editor_changed;
+        }
         let target = self.field_target(tree, &self.controls[id]);
         let editor = target.and_then(|target| target.editor);
         let control = &mut self.controls[id];
@@ -850,11 +1273,235 @@ impl BaseRuntime {
         changed
     }
 
+    fn configure_pin_input(
+        &mut self,
+        tree: &mut UiTree,
+        store: &DataStore,
+        mount: &MountedBlueprint,
+        id: ControlId,
+    ) -> bool {
+        let control = &mut self.controls[id];
+        let root = control.root;
+        let input = control.part(INPUT);
+        let initialized = control.initialized;
+        let Behavior::Form(behavior) = &mut control.behavior else {
+            return false;
+        };
+        let FormBehavior::PinInput(pin) = behavior.as_mut() else {
+            return false;
+        };
+        let bound = input.and_then(|node| {
+            let occupant = tree.occupant_id(node)?;
+            let config = tree.text_edit(node)?.config()?;
+            Some((occupant, config))
+        });
+        let previous = pin.editor.take();
+        let changed = previous.map(|editor| editor.occupant) != bound.map(|(occupant, _)| occupant);
+        if changed && let Some(editor) = previous.filter(|editor| editor.occupant.is_live_in(tree))
+        {
+            restore_pin_editor(tree, editor);
+        }
+        pin.private_editor = tree.semantic_flags(root).contains(SemanticsFlags::SECRET);
+        if let Some((occupant, config)) = bound {
+            let input = occupant.node;
+            let previous = previous.filter(|editor| editor.occupant == occupant);
+            let authored_secret = mount
+                .active_prop(store, input, "secret")
+                .and_then(|value| value.as_bool());
+            pin.private_editor |= tree
+                .parent(input)
+                .is_some_and(|node| tree.semantic_flags(node).contains(SemanticsFlags::SECRET))
+                || authored_secret.unwrap_or_else(|| {
+                    !previous.is_some_and(|editor| editor.added_secret)
+                        && tree.semantic_flags(input).contains(SemanticsFlags::SECRET)
+                });
+            pin.editor = Some(PinEditor {
+                occupant,
+                max_length: config.max_length,
+                added_secret: previous.is_some_and(|editor| editor.added_secret)
+                    && authored_secret != Some(true),
+            });
+            if pin.private_editor
+                && (changed || !initialized)
+                && mount.property_source(input, "value").is_none()
+                && let Some(value) = mount
+                    .active_prop(store, root, "value")
+                    .or_else(|| mount.active_prop(store, root, "default-value"))
+                && let Some(value) = value.as_str()
+            {
+                set_pin_text(tree, input, &pin.normalized(value));
+            }
+        }
+        changed
+    }
+
+    fn pin_input(&self, id: ControlId) -> Option<&PinInput> {
+        let Behavior::Form(behavior) = &self.controls.get(id)?.behavior else {
+            return None;
+        };
+        let FormBehavior::PinInput(pin) = behavior.as_ref() else {
+            return None;
+        };
+        Some(pin)
+    }
+
+    pub(super) fn pin_input_has_private_editor(&self, id: ControlId) -> bool {
+        self.pin_input(id).is_some_and(|pin| pin.private_editor)
+    }
+
+    pub(super) fn normalize_pin_input_value(&self, id: ControlId, value: UiValue) -> UiValue {
+        if let Some(pin) = self.pin_input(id)
+            && let Some(text) = value.as_str()
+            && !pin.accepts(text)
+        {
+            return UiValue::from(pin.normalized(text).as_ref());
+        }
+        value
+    }
+
+    pub(super) fn normalize_edited_pin_input(&mut self, id: ControlId) {
+        let Some(pin) = self.pin_input(id) else {
+            return;
+        };
+        let control = &self.controls[id];
+        if control.secret || !control.local_edited || !matches!(control.port, ValuePort::Local(_)) {
+            return;
+        }
+        let Some(text) = control
+            .accepted_value()
+            .as_str()
+            .filter(|text| !pin.accepts(text))
+        else {
+            return;
+        };
+        let value = UiValue::from(pin.normalized(text).as_ref());
+        self.publish_value(
+            id,
+            value,
+            control.revision().wrapping_add(1),
+            ChangeSource::Programmatic,
+        );
+    }
+
+    pub(super) fn pin_input_is_complete(&self, id: ControlId) -> bool {
+        self.pin_input(id).is_some_and(|pin| {
+            !self.controls[id].secret
+                && !pin.private_editor
+                && self.controls[id]
+                    .accepted_value()
+                    .as_str()
+                    .is_some_and(|value| {
+                        value.chars().count() == pin.length
+                            && value.chars().all(|ch| pin.pattern.accepts(ch))
+                    })
+        })
+    }
+
+    pub(super) fn emit_pin_input_complete(
+        &self,
+        tree: &mut UiTree,
+        key: EditKey,
+        source: ChangeSource,
+    ) {
+        if !self.pin_input_is_complete(key.control) {
+            return;
+        }
+        let control = &self.controls[key.control];
+        if self
+            .pin_input(key.control)
+            .is_some_and(|pin| pin.is_private(tree, control))
+        {
+            return;
+        }
+        self.emit_control_action(
+            tree,
+            key.control,
+            EditOrigin {
+                target: control.root,
+                surface: tree.interaction_root(control.root),
+                seat: key.seat,
+                source,
+            },
+            COMPLETE,
+            Some(control.accepted_value().clone()),
+        );
+    }
+
+    pub(super) fn pin_input_at(&self, tree: &UiTree, node: NodeId) -> Option<ControlId> {
+        let owner = self.part_owner(node)?;
+        (owner.part == INPUT && self.pin_input(owner.control)?.input(tree) == Some(node))
+            .then_some(owner.control)
+    }
+
+    fn sync_pin_input(&mut self, tree: &mut UiTree, id: ControlId) {
+        let control = &mut self.controls[id];
+        let accepted = control.accepted_value().clone();
+        let value = control.draft_value().unwrap_or(&accepted).clone();
+        let writable = control.writable();
+        let private = control.secret;
+        let local = matches!(control.port, ValuePort::Local(_));
+        let invalid = control.issue().is_some();
+        let Behavior::Form(behavior) = &mut control.behavior else {
+            return;
+        };
+        let FormBehavior::PinInput(pin) = behavior.as_mut() else {
+            return;
+        };
+        let Some(projector) = &self.projector else {
+            return;
+        };
+        let root = control.root;
+        tree.set_control_focus_mode(root, Some(FocusMode::None));
+        projector.project(tree, control.spec, root, None, Projection::default());
+        if let Some(editor) = pin
+            .editor
+            .as_mut()
+            .filter(|editor| editor.occupant.is_live_in(tree))
+        {
+            let input = editor.occupant.node;
+            let mask = pin.mask || private;
+            if mask && !tree.semantic_flags(input).contains(SemanticsFlags::SECRET) {
+                set_pin_secret(tree, input, true);
+                editor.added_secret = true;
+            } else if !mask && std::mem::take(&mut editor.added_secret) {
+                set_pin_secret(tree, input, false);
+            }
+            tree.set_control_focus_mode(input, Some(FocusMode::All));
+            let mut projection = Projection::default();
+            projection
+                .pseudo
+                .set(P::READ_ONLY, !(writable || pin.private_editor && local));
+            projection.pseudo.set(P::INVALID, invalid && !private);
+            projector.project(tree, control.spec, input, Some(INPUT), projection);
+            if !pin.private_editor {
+                let composing = tree.text_commit_is_ime(input);
+                let text = pin.normalized(value.as_str().unwrap_or_default());
+                if composing && pin.last_accepted != accepted {
+                    let _ = tree.set_text_authoritative(input, text.as_ref());
+                } else if !composing {
+                    set_pin_text(tree, input, &text);
+                }
+            }
+            if tree.focused() == Some(input)
+                && tree.window_has_focus(tree.interaction_root(input))
+                && !tree.is_text_editing(input)
+                && (writable || pin.private_editor && local)
+            {
+                tree.set_text_editing(input, true);
+            }
+        }
+        pin.last_accepted = accepted;
+        let control = &self.controls[id];
+        if let Some(pin) = self.pin_input(id) {
+            pin.project_slots(projector, tree, control);
+        }
+    }
+
     pub(super) fn text_field_input(&self, id: ControlId) -> Option<NodeId> {
         match &self.controls.get(id)?.behavior {
             Behavior::Form(behavior) => match behavior.as_ref() {
                 FormBehavior::Field(field) => field.text_port,
-                FormBehavior::Group(_) => None,
+                FormBehavior::Group(_) | FormBehavior::PinInput(_) => None,
             },
             _ => None,
         }
@@ -871,6 +1518,7 @@ impl BaseRuntime {
         };
         match control.spec.kind {
             ControlKind::DragNumber => self.sync_number_edit(tree, id),
+            ControlKind::PinInput => self.sync_pin_input(tree, id),
             ControlKind::Field => {
                 // Entering read-only can end the native text session and restore its baseline.
                 self.refresh_field_with_projection(tree, id, false, false, true);
@@ -932,6 +1580,11 @@ impl BaseRuntime {
                         }
                     }
                 }
+                FormBehavior::PinInput(_) => {
+                    for field in self.fields_at(tree, control.root) {
+                        self.refresh_field(tree, field, false, false);
+                    }
+                }
             }
         } else {
             let fields = self.fields_at(tree, control.root);
@@ -949,6 +1602,15 @@ impl BaseRuntime {
         let Behavior::Form(behavior) = &mut control.behavior else {
             return;
         };
+        if let FormBehavior::PinInput(pin) = behavior.as_mut()
+            && let Some(editor) = pin
+                .editor
+                .take()
+                .filter(|editor| editor.occupant.is_live_in(tree))
+        {
+            restore_pin_editor(tree, editor);
+            return;
+        }
         let FormBehavior::Field(field) = behavior.as_mut() else {
             return;
         };
@@ -1667,9 +2329,259 @@ impl BaseRuntime {
         }
     }
 
+    pub(super) fn capture_pin_paste(
+        &self,
+        tree: &UiTree,
+        event: &InputEvent,
+        focus: Option<NodeId>,
+    ) -> Option<PinPasteSnapshot> {
+        if !matches!(event, InputEvent::KeyDown { stroke, repeat: false }
+            if stroke.primary_letter_for(tree.shortcut_platform(), b'v'))
+        {
+            return None;
+        }
+        let node = focus?;
+        let id = self.pin_input_at(tree, node)?;
+        let editor = self.pin_input(id)?.editor?.occupant;
+        let edit = tree.text_edit(node)?;
+        if !edit.is_editing() || tree.marked_range_utf16(node).is_some() {
+            return None;
+        }
+        let caret = edit.caret();
+        let selection = edit.selection();
+        let anchor = if caret == selection.start {
+            selection.end
+        } else {
+            selection.start
+        };
+        Some(PinPasteSnapshot {
+            editor,
+            incarnation: edit.editor_incarnation(),
+            content_revision: edit.content_revision(),
+            selection: [anchor, caret],
+            draft_len: edit.draft().len(),
+        })
+    }
+
+    pub(super) fn filter_pin_input_sample(
+        &self,
+        tree: &mut UiTree,
+        surface: NodeId,
+        sample: &mut InputSample,
+    ) -> Option<InputResponse> {
+        let InputEvent::TextCommit(text) = &mut sample.event else {
+            return None;
+        };
+        let node = tree.focused()?;
+        let pin = self.pin_input(self.pin_input_at(tree, node)?)?;
+        if !tree.is_text_editing(node)
+            || !tree.window_has_focus(surface)
+            || tree.input_route_policy(surface, node) == InputRoutePolicy::EngineOnly
+            || !tree.can_interact_in(surface, node, Interaction::Edit)
+        {
+            return None;
+        }
+        if text.is_empty() {
+            return None;
+        }
+        let edit = tree.text_edit(node)?;
+        let filtered = pin.replacement(tree, node, edit, text);
+        if !filtered.is_empty() {
+            if filtered != text.as_str() {
+                *text = SmolStr::new(filtered.as_ref());
+            }
+            return None;
+        }
+        let composing = tree.text_commit_is_ime(node);
+        if composing {
+            let _ = tree.discard_text_preedit(surface, node);
+        }
+        tree.cancel_key_chord(surface);
+        Some(InputResponse {
+            target: Some(node),
+            consumed: true,
+            ime_owned: true,
+            verdict: if composing {
+                InputRoutingVerdict::Ime
+            } else {
+                InputRoutingVerdict::ControlDefault
+            },
+            ..Default::default()
+        })
+    }
+
+    /// Applies a keyboard clipboard request before [`Self::route_host_input`].
+    /// Pass the original clipboard text so a PIN can filter it before Core
+    /// applies the editor's length limit and records the edit in its undo history.
+    /// A PIN paste with no matching characters leaves the editor unchanged.
+    #[must_use]
+    pub fn apply_clipboard_paste(
+        &self,
+        tree: &mut UiTree,
+        request: ClipboardRequest,
+        text: &str,
+    ) -> bool {
+        let target = request.target();
+        let Some((pin, edit)) = self
+            .pin_input_at(tree, target)
+            .and_then(|id| self.pin_input(id))
+            .zip(tree.text_edit(target))
+        else {
+            return tree.apply_clipboard_paste(request, text);
+        };
+        let text = pin.replacement(tree, target, edit, text);
+        !text.is_empty() && tree.apply_clipboard_paste(request, &text)
+    }
+
+    pub(super) fn project_focused_pin_slots(
+        &self,
+        tree: &mut UiTree,
+        seat: SeatId,
+        before: Option<NodeId>,
+    ) {
+        if seat != SeatId::PRIMARY {
+            return;
+        }
+        let focused = tree.focused();
+        self.project_pin_slots_at(tree, before);
+        if focused != before {
+            self.project_pin_slots_at(tree, focused);
+        }
+    }
+
+    fn project_pin_slots_at(&self, tree: &mut UiTree, node: Option<NodeId>) {
+        if let Some(projector) = &self.projector
+            && let Some(id) = node.and_then(|node| self.pin_input_at(tree, node))
+            && let Some(pin) = self.pin_input(id)
+        {
+            pin.project_slots(projector, tree, &self.controls[id]);
+        }
+    }
+
+    fn commit_pin_text(
+        &mut self,
+        input: &mut RoutedInput<'_>,
+        id: ControlId,
+        node: NodeId,
+        paste: Option<PinPasteSnapshot>,
+    ) -> bool {
+        let source = input.source();
+        let tree = &mut *input.tree;
+        if tree.text_commit_is_ime(node) {
+            return false;
+        }
+        let control = &self.controls[id];
+        let Some(pin) = self.pin_input(id) else {
+            return false;
+        };
+        let private = pin.is_private(tree, control);
+        if let Some(paste) = paste
+            .filter(|_| input.target == Some(node) && (private || !control.waiting_for_receipt()))
+        {
+            let previous = if private {
+                None
+            } else {
+                control
+                    .draft_value()
+                    .unwrap_or_else(|| control.accepted_value())
+                    .as_str()
+            };
+            pin.filter_pasted_editor(tree, paste, previous);
+        }
+        if private {
+            pin.filter_editor(tree, node);
+            return false;
+        }
+        let editing = tree.is_text_editing(node);
+        let blurred = tree.focused() != Some(node);
+        let confirm = !input.composing
+            && matches!(input.event, InputEvent::KeyDown { stroke, repeat: false }
+            if matches!(stroke.key, KeyCode::Enter | KeyCode::NumpadEnter) && !stroke.modifiers.shortcut());
+        let escape = !input.composing
+            && (matches!(input.event, InputEvent::Cancel { .. })
+                || matches!(input.event, InputEvent::KeyDown { stroke, repeat: false }
+                if stroke.key == KeyCode::Escape && !stroke.modifiers.shortcut()));
+        let policy = match control.port {
+            ValuePort::TwoWay { write, .. } => write.commit,
+            _ => CommitPolicy::Change,
+        };
+        if escape && !editing || blurred && policy == CommitPolicy::Enter {
+            let pending = control.edit_key().is_some();
+            let restore = tree
+                .text_edit(node)
+                .is_some_and(|edit| control.accepted_value().as_str() != Some(edit.draft()));
+            self.cancel_edit(
+                tree,
+                id,
+                false,
+                if escape {
+                    ChangeReason::Escape
+                } else {
+                    ChangeReason::Blur
+                },
+            );
+            self.project(tree, id);
+            return escape && (pending || restore);
+        }
+        if !control.writable() || control.port.is_secret(input.store) {
+            return false;
+        }
+        if control.waiting_for_receipt() {
+            self.sync_pin_input(tree, id);
+            return confirm;
+        }
+        pin.filter_editor(tree, node);
+        let Some(edit) = tree.text_edit(node) else {
+            return false;
+        };
+        let draft = edit.draft();
+        let pending = control.edit_key().is_some();
+        let changed = control
+            .draft_value()
+            .unwrap_or_else(|| control.accepted_value())
+            .as_str()
+            .unwrap_or_default()
+            != draft;
+        let submit = match policy {
+            CommitPolicy::Change => changed || confirm,
+            CommitPolicy::Blur => blurred,
+            CommitPolicy::Enter => confirm,
+            CommitPolicy::Session => confirm || blurred,
+        };
+        if changed || pending && submit {
+            let value = UiValue::from(draft);
+            self.handle_with_reason(
+                tree,
+                input.store,
+                input.surface,
+                ControlInput {
+                    target: node,
+                    source,
+                    seat: SeatId::PRIMARY,
+                    event: if submit {
+                        ControlEvent::Commit(value)
+                    } else {
+                        ControlEvent::Preview(value)
+                    },
+                },
+                if blurred {
+                    ChangeReason::Blur
+                } else if input.ime_commit {
+                    ChangeReason::ImeCommit
+                } else {
+                    ChangeReason::Typing
+                },
+            );
+        }
+        if confirm && !editing && !blurred && !self.controls[id].waiting_for_receipt() {
+            tree.set_text_editing(node, true);
+        }
+        confirm && (changed || pending)
+    }
+
     /// Notifies Base after the host applies a text replacement outside the input dispatcher.
-    /// Native accessibility replacements commit number editors and Field-owned text ports.
-    /// PRIMARY paste commits Field-owned text ports.
+    /// Native accessibility replacements commit number editors, Field-owned text ports, and PINs.
+    /// PRIMARY paste commits Field-owned text ports and PINs.
     pub fn notify_text_edited(
         &mut self,
         tree: &mut UiTree,
@@ -1695,7 +2607,32 @@ impl BaseRuntime {
                 ChangeReason::Typing,
             );
         }
-        if let Some(id) = self.text_field_at(tree, editor)
+        if let Some(id) = self.pin_input_at(tree, editor) {
+            let control = &self.controls[id];
+            if let Some(pin) = self.pin_input(id) {
+                pin.filter_editor(tree, editor);
+                if !pin.is_private(tree, control)
+                    && !control.waiting_for_receipt()
+                    && let Some(edit) = tree.text_edit(editor)
+                    && control.accepted_value().as_str() != Some(edit.draft())
+                {
+                    let value = UiValue::from(edit.draft());
+                    self.handle_with_reason(
+                        tree,
+                        store,
+                        surface,
+                        ControlInput {
+                            target: editor,
+                            source,
+                            seat: SeatId::PRIMARY,
+                            event: ControlEvent::Commit(value),
+                        },
+                        ChangeReason::Typing,
+                    );
+                }
+            }
+            self.project(tree, id);
+        } else if let Some(id) = self.text_field_at(tree, editor)
             && let Some(edit) = tree.text_edit(editor)
             && self.controls[id]
                 .displayed_value()
@@ -1726,8 +2663,24 @@ impl BaseRuntime {
         }
     }
 
-    pub(super) fn route_text_field(&mut self, input: &mut RoutedInput<'_>) -> bool {
-        let (Some(node), SeatId::PRIMARY) = (input.before, input.event.seat()) else {
+    pub(super) fn route_text_field(
+        &mut self,
+        input: &mut RoutedInput<'_>,
+        pin_paste: Option<PinPasteSnapshot>,
+    ) -> bool {
+        let before = input.before;
+        if input.event.seat() != SeatId::PRIMARY {
+            return false;
+        }
+        if let Some(node) = before
+            && let Some(id) = self.pin_input_at(input.tree, node)
+        {
+            let consumed = self.commit_pin_text(input, id, node, pin_paste);
+            self.project_focused_pin_slots(input.tree, SeatId::PRIMARY, before);
+            return consumed;
+        }
+        self.project_pin_slots_at(input.tree, input.tree.focused());
+        let Some(node) = before else {
             return false;
         };
         let Some(id) = self.text_field_at(input.tree, node) else {

@@ -9,6 +9,7 @@ use fret_core::{
     },
     input::{ControlKeys, PointerCapture, SafeCorridor},
     semantics::{HasPopup, SemanticsFlags as Flags, SemanticsRole as Role},
+    text::{TextLayoutCache, TextOverflow, WhiteSpace},
 };
 use fret_data::{
     DataStore, SandboxTags, UiValue,
@@ -70,6 +71,7 @@ const PROPERTIES: &[PropSpec] = &[
     PropSpec::new("warm-group", PropType::Text),
     PropSpec::new("interactive", PropType::Bool),
     PropSpec::new("follow-cursor", PropType::Bool),
+    PropSpec::new("only-when-truncated", PropType::Bool),
     PropSpec::new("swipe-threshold", PropType::Scalar),
     PropSpec::new("swipe", PropType::Bool),
     PropSpec::new("delegate-open", PropType::Bool),
@@ -428,6 +430,7 @@ pub(crate) struct Layers {
     sloppy_outside_press: bool,
     follow_cursor: bool,
     interactive: bool,
+    truncation: Option<Truncation>,
     delegate_open: bool,
     delegate_close: bool,
     delegate_dismiss: bool,
@@ -441,6 +444,18 @@ pub(crate) struct Layers {
     swipe: Option<Swipe>,
     touch_target: Option<NodeId>,
     recovery: Option<SpringState>,
+}
+
+#[derive(Debug, Default)]
+struct Truncation {
+    measured: Option<TruncationSample>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TruncationSample {
+    trigger: OccupantId,
+    revision: u64,
+    overflows: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -502,6 +517,7 @@ impl Layers {
             sloppy_outside_press: false,
             follow_cursor: false,
             interactive: false,
+            truncation: None,
             delegate_open: false,
             delegate_close: false,
             delegate_dismiss: false,
@@ -552,6 +568,11 @@ impl Layers {
         self.dismiss_wheel = flag("dismiss-on-wheel", false);
         self.sloppy_outside_press = flag("sloppy-outside-press", false);
         self.interactive = self.kind != ControlKind::Tooltip || flag("interactive", false);
+        if self.kind == ControlKind::Tooltip && flag("only-when-truncated", false) {
+            self.truncation.get_or_insert_with(Truncation::default);
+        } else {
+            self.truncation = None;
+        }
         self.delegate_open = flag("delegate-open", false);
         self.delegate_close = flag("delegate-close", false);
         self.delegate_dismiss = flag("delegate-dismiss", false);
@@ -577,6 +598,28 @@ impl Layers {
 
     fn hover_kind(&self) -> bool {
         matches!(self.kind, ControlKind::Tooltip | ControlKind::HoverCard)
+    }
+
+    fn truncation_allows_presentation(
+        &self,
+        tree: &UiTree,
+        trigger: Option<NodeId>,
+    ) -> Option<bool> {
+        let Some(truncation) = &self.truncation else {
+            return Some(true);
+        };
+        let Some(trigger) = trigger.and_then(|node| tree.occupant_id(node)) else {
+            return Some(false);
+        };
+        truncation
+            .measured
+            .filter(|sample| {
+                sample.trigger == trigger && sample.revision == tree.settled_layout_revision()
+            })
+            .map_or_else(
+                || trigger_overflows(tree, trigger.node, None),
+                |sample| sample.overflows,
+            )
     }
 
     fn modal(&self) -> bool {
@@ -1039,7 +1082,10 @@ impl BaseRuntime {
         {
             layers.retired = true;
         }
-        if requested && !layers.retired && (layers.modal() || trigger.is_some()) {
+        if (requested || layers.truncation.is_some())
+            && !layers.retired
+            && (layers.modal() || trigger.is_some())
+        {
             self.anchored_overlays.insert(id);
         } else {
             self.anchored_overlays.remove(&id);
@@ -1092,9 +1138,18 @@ impl BaseRuntime {
                             && matches!(binding.owner.part, CLOSE | SAFE_ACTION))
                     && interactive_modal_close(tree, binding.node, content)
             });
+        // Placement can advance the layout revision without changing the trigger text.
+        // Keep a live opening while waiting for a current text measurement.
+        let permitted = layers
+            .truncation_allows_presentation(tree, trigger)
+            .unwrap_or(live);
+        if !permitted {
+            layers.hover.dwell = None;
+        }
         if requested
             && has_exit
             && available
+            && permitted
             && !layers.retired
             && !layers.anchor_hidden
             && (layers.modal() || trigger.is_some())
@@ -1164,12 +1219,12 @@ impl BaseRuntime {
                 .hover
                 .pointer
                 .is_some_and(|pointer| pointer.corridor.is_some_and(SafeCorridor::is_active))
-            || presented
-                && layers.hover_kind()
-                && (layers.hover.shown_for < PATIENT_CLICK
-                    || layers.hover.automatic
-                        && !layers.hover.interested()
-                        && !layers.hover.close_attempted)
+            || presented && layers.hover_kind() && layers.hover.shown_for < PATIENT_CLICK
+            || (presented || !permitted)
+                && layers.hover.automatic
+                && layers.requested_open
+                && !layers.hover.interested()
+                && !layers.hover.close_attempted
             || !layers.hover.warm.is_zero();
         if moving {
             if self.timed.insert(tree, id, root) {
@@ -1299,7 +1354,8 @@ impl BaseRuntime {
                 let opening = layers
                     .content
                     .and_then(|node| LayerOpening::current(tree, node));
-                let anchor_changed = !layers.modal()
+                let anchor_changed = layers.requested_open
+                    && !layers.modal()
                     && (layers.trigger.is_some_and(|identity| {
                         Some(identity) != trigger.and_then(|node| tree.occupant_id(node))
                     }) || layers.anchor_hidden
@@ -1312,6 +1368,87 @@ impl BaseRuntime {
             .collect();
         for id in changed {
             self.project(tree, id);
+        }
+    }
+
+    pub(super) fn sync_tooltip_truncation(
+        &mut self,
+        tree: &mut UiTree,
+        mut text: Option<&mut TextLayoutCache>,
+    ) {
+        let revision = tree.settled_layout_revision();
+        let mut pending = SmallVec::<[_; 4]>::new();
+        for &id in &self.anchored_overlays {
+            let control = &self.controls[id];
+            let Behavior::Layers(layers) = &control.behavior else {
+                continue;
+            };
+            let Some(truncation) = &layers.truncation else {
+                continue;
+            };
+            let Some(trigger) = control
+                .part(TRIGGER)
+                .and_then(|node| tree.occupant_id(node))
+            else {
+                continue;
+            };
+            if truncation.measured.is_none_or(|sample| {
+                sample.revision != revision
+                    || sample.trigger != trigger
+                    || (sample.overflows.is_none() && text.is_some())
+            }) {
+                pending.push((id, trigger));
+            }
+        }
+        for (id, trigger) in pending {
+            // Projecting an earlier tooltip can publish new placement metrics.
+            let revision = tree.settled_layout_revision();
+            let control = &mut self.controls[id];
+            let Behavior::Layers(layers) = &mut control.behavior else {
+                continue;
+            };
+            let Some(truncation) = &mut layers.truncation else {
+                continue;
+            };
+            let overflows = trigger_overflows(tree, trigger.node, text.as_deref_mut());
+            let previous = truncation.measured.replace(TruncationSample {
+                trigger,
+                revision,
+                overflows,
+            });
+            let Some(overflows) = overflows else { continue };
+            let changed = previous.is_none_or(|sample| {
+                sample.trigger != trigger || sample.overflows != Some(overflows)
+            });
+            let waiting = if layers.requested_open {
+                !layers.presented(tree)
+            } else {
+                layers.hover.interested() && layers.hover.dwell.is_none()
+            };
+            if !(changed || overflows && waiting) {
+                continue;
+            }
+            self.project(tree, id);
+            let control = &mut self.controls[id];
+            let (Some(trigger), Some(content)) = (control.part(TRIGGER), control.part(CONTENT))
+            else {
+                continue;
+            };
+            let Behavior::Layers(layers) = &mut control.behavior else {
+                continue;
+            };
+            if layers.requested_open || !overflows {
+                continue;
+            }
+            let surface = layers.surface(tree, control.root);
+            let hover = &mut layers.hover;
+            hover.reconcile_pointer(tree, surface, trigger, content, !layers.interactive);
+            if hover.pointer.is_some_and(|pointer| pointer.on_trigger) && hover.dwell.is_none() {
+                hover.dwell = Some(layers.delay);
+            }
+            if hover.interested() && self.timed.insert(tree, id, control.root) {
+                tree.request_anim_frame(control.root);
+            }
         }
     }
 
@@ -1600,6 +1737,16 @@ impl BaseRuntime {
                 && !ids.contains(&owner.control)
             {
                 ids.push(owner.control);
+            }
+        }
+        for &id in &self.anchored_overlays {
+            let control = &self.controls[id];
+            if matches!(&control.behavior, Behavior::Layers(layers)
+                if layers.truncation.is_some() && layers.hover.interested() && !layers.presented(input.tree)
+                    && layers.surface(input.tree, control.root) == input.surface)
+                && !ids.contains(&id)
+            {
+                ids.push(id);
             }
         }
         for target in [
@@ -1994,8 +2141,10 @@ impl BaseRuntime {
             || layers.hover.pointer.is_some_and(|pointer| {
                 pointer.on_trigger && (warming || layers.hover.dwell == Some(Duration::ZERO))
             });
+        let permitted = layers.truncation_allows_presentation(tree, target) == Some(true);
         let request_open = interested
             && ready
+            && permitted
             && !layers.hover.suppressed
             && !layers.hover.automatic
             && !layers.requested_open;
@@ -2069,6 +2218,21 @@ impl BaseRuntime {
                     reason,
                 ) {
                     self.request_layer_close(tree, store, id, target, intent);
+                } else if !permitted {
+                    self.write_layer(
+                        tree,
+                        store,
+                        LayerWrite {
+                            id,
+                            target,
+                            surface,
+                            seat,
+                            source,
+                            open: false,
+                            dismiss: None,
+                            reason,
+                        },
+                    );
                 }
             }
         }
@@ -2246,6 +2410,84 @@ fn anchor_visible(tree: &UiTree, surface: NodeId, anchor: NodeId) -> bool {
         return false;
     }
     tree.local_bounds(anchor).is_none() || tree.overlay_anchor_bounds(surface, anchor).is_some()
+}
+
+fn trigger_overflows(
+    tree: &UiTree,
+    trigger: NodeId,
+    text: Option<&mut TextLayoutCache>,
+) -> Option<bool> {
+    const EPSILON: f32 = 0.01;
+    let oversize = |node| {
+        tree.content_bounds(node).is_some_and(|bounds| {
+            let [_, _, width, height] = tree.layout_metrics(node);
+            width > bounds.width + EPSILON || height > bounds.height + EPSILON
+        }) || tree
+            .scroll_limit(node)
+            .iter()
+            .any(|limit| limit.abs() > EPSILON)
+    };
+    if oversize(trigger) {
+        return Some(true);
+    }
+    let mut pending = SmallVec::<[NodeId; 8]>::from_slice(&[trigger]);
+    let label = loop {
+        let Some(node) = pending.pop() else {
+            return Some(false);
+        };
+        if !tree.eligibility(node).is_painted() {
+            continue;
+        }
+        if tree
+            .kind(node)
+            .and_then(|kind| kind.text_content())
+            .is_some()
+        {
+            break node;
+        }
+        pending.extend(tree.children(node).iter().rev().copied());
+    };
+    if label != trigger && oversize(label) {
+        return Some(true);
+    }
+    let (Some(bounds), Some(style)) = (tree.content_bounds(label), tree.text_style(label)) else {
+        return Some(false);
+    };
+    let text = text?;
+    let line_limit = style.max_lines.filter(|_| tree.text_edit(label).is_none());
+    let mut constrained_line = false;
+    for (index, (range, line)) in text.semantic_lines(tree, label).enumerate() {
+        if line_limit.is_some_and(|limit| index >= limit.get() as usize)
+            || line.width > bounds.width + EPSILON
+        {
+            return Some(true);
+        }
+        constrained_line |= !range.is_empty() && line.width + EPSILON >= bounds.width;
+    }
+    // Bounded line boxes report the available width. Use actual run advances when
+    // alignment or elision can conceal overflow in that width.
+    let needs_advances = style.text_overflow != TextOverflow::Clip
+        || !style.wrap
+        || matches!(style.white_space, WhiteSpace::NoWrap | WhiteSpace::Pre);
+    Some(
+        constrained_line
+            && needs_advances
+            && text.semantic_runs(tree, label).is_some_and(|runs| {
+                runs.chunk_by(|left, right| left.line == right.line)
+                    .any(|line| {
+                        let (left, right) = line.iter().fold(
+                            (f32::INFINITY, f32::NEG_INFINITY),
+                            |(left, right), run| {
+                                (
+                                    left.min(run.bounds.x),
+                                    right.max(run.bounds.x + run.bounds.width),
+                                )
+                            },
+                        );
+                        right - left > bounds.width + EPSILON
+                    })
+            }),
+    )
 }
 
 struct LayerWrite {

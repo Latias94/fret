@@ -172,6 +172,28 @@ enum Submission {
     Pending,
 }
 
+#[derive(Debug)]
+pub(super) struct PendingScrubGroup {
+    members: SmallVec<[ScrubGroupMember; 4]>,
+}
+
+#[derive(Debug)]
+struct ScrubGroupMember {
+    key: EditKey,
+    state: ScrubGroupSettlement,
+}
+
+#[derive(Debug)]
+enum ScrubGroupSettlement {
+    Deferred(WriteRoute),
+    Pending,
+    Applied {
+        value: UiValue,
+        revision: u64,
+        readback: bool,
+    },
+}
+
 impl PortTransaction<'_> {
     fn begin(
         &mut self,
@@ -183,10 +205,12 @@ impl PortTransaction<'_> {
             source,
         }: EditOrigin,
         reason: ChangeReason,
+        tx: Option<TransactionId>,
     ) -> Option<EditKey> {
         if let Some(draft) = &self.control.draft {
             return (draft.key.seat == seat
                 && draft.phase == DraftPhase::Editing
+                && tx.is_none_or(|tx| draft.key.tx == tx.0)
                 && draft.matches_nodes(tree, self.root))
             .then_some(draft.key);
         }
@@ -197,7 +221,7 @@ impl PortTransaction<'_> {
             control: self.id,
             generation: self.control.generation,
             seat,
-            tx: TransactionId::allocate().0,
+            tx: tx.unwrap_or_else(TransactionId::allocate).0,
         };
         let value = self.control.accepted.clone();
         let mut session = EditSession::Idle;
@@ -776,7 +800,7 @@ impl ControlledPort {
         let authority = self.state.port.writer_authority(store);
         let route = self.state.port.route_for(authority)?;
         let mut transaction = self.transaction();
-        let key = transaction.begin(tree, origin, proposal.reason)?;
+        let key = transaction.begin(tree, origin, proposal.reason, None)?;
         transaction.pin_address(store, authority)?;
         let relative = matches!(proposal.mode, EditMode::RelativeDelta(_));
         if let WriteRoute::HostPath(path) | WriteRoute::LocalPath(path) = route {
@@ -1149,7 +1173,9 @@ impl BaseRuntime {
                 self.cancel_edit(tree, id, true, ChangeReason::CaptureLost);
                 continue;
             }
-            if self.settle_menu_radio_publication(tree, store, key, outcome) {
+            if self.settle_scrub_group_publication(tree, store, key, outcome)
+                || self.settle_menu_radio_publication(tree, store, key, outcome)
+            {
                 continue;
             }
             match outcome {
@@ -1198,7 +1224,7 @@ impl BaseRuntime {
         let Some(spec) = self.controls[id].spec.value_port() else {
             return;
         };
-        let editor_changed = self.configure_text_field(tree, mount, id);
+        let editor_changed = self.configure_text_field(tree, store, mount, id);
         let control = &self.controls[id];
         let root = control.root;
         let unbound_field =
@@ -1237,7 +1263,7 @@ impl BaseRuntime {
             self.cancel(tree, id, true);
         }
         let revision = next.revision(store);
-        let secret = next.is_secret(store);
+        let secret = next.is_secret(store) || self.pin_input_has_private_editor(id);
         if secret && !self.controls[id].secret {
             if !changed || initial {
                 self.cancel(tree, id, true);
@@ -1248,7 +1274,7 @@ impl BaseRuntime {
         }
         let control = &mut self.controls[id];
         let privacy_changed = control.secret != secret;
-        let value = if unbound_field {
+        let value = if unbound_field || secret {
             Some(UiValue::Null)
         } else {
             let fallback = (changed || !control.value_state.local_edited)
@@ -1257,8 +1283,10 @@ impl BaseRuntime {
         };
         control.value_state.rebind(next, changed, secret);
         let Some(value) = value else {
+            self.normalize_edited_pin_input(id);
             return;
         };
+        let value = self.normalize_pin_input_value(id, value);
         match self.controlled_port(id).expect("attached control").observe(
             value,
             revision,
@@ -1294,6 +1322,17 @@ impl BaseRuntime {
                         },
                         false,
                     );
+                } else if self.scrub_group_pending(key) {
+                    self.settle_scrub_group_receipt(
+                        tree,
+                        store,
+                        key,
+                        WriteOutcome::Accepted {
+                            canonical: value,
+                            revision,
+                        },
+                        false,
+                    );
                 } else {
                     self.accept(tree, store, key, value, revision, false);
                 }
@@ -1308,8 +1347,19 @@ impl BaseRuntime {
         origin: EditOrigin,
         reason: ChangeReason,
     ) -> Option<EditKey> {
+        self.begin_edit_in(tree, id, origin, reason, None)
+    }
+
+    pub(super) fn begin_edit_in(
+        &mut self,
+        tree: &mut UiTree,
+        id: ControlId,
+        origin: EditOrigin,
+        reason: ChangeReason,
+        tx: Option<TransactionId>,
+    ) -> Option<EditKey> {
         self.retire_stale_edit(tree, id);
-        let key = self.controlled_port(id)?.begin(tree, origin, reason)?;
+        let key = self.controlled_port(id)?.begin(tree, origin, reason, tx)?;
         self.active_edits.insert(id);
         Some(key)
     }
@@ -1652,12 +1702,12 @@ impl BaseRuntime {
         self.controlled_port(id)?.preview(tree, proposal)
     }
 
-    pub(super) fn submit(
+    fn submit_route(
         &mut self,
-        tree: &mut UiTree,
-        store: &mut DataStore,
+        tree: &UiTree,
+        store: &DataStore,
         id: ControlId,
-    ) -> Option<EditKey> {
+    ) -> Option<WriteRoute> {
         let control = self.controls.get(id)?;
         if !control.accepts_edit(control.draft_value()?)
             || control
@@ -1666,7 +1716,16 @@ impl BaseRuntime {
         {
             return None;
         }
-        let route = self.pin_writer(tree, store, id)?;
+        self.pin_writer(tree, store, id)
+    }
+
+    pub(super) fn submit(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        id: ControlId,
+    ) -> Option<EditKey> {
+        let route = self.submit_route(tree, store, id)?;
         let frame = self.frame;
         let (key, submission) = self
             .controlled_port(id)?
@@ -1686,6 +1745,276 @@ impl BaseRuntime {
         }
         self.project(tree, id);
         Some(key)
+    }
+
+    pub(super) fn submit_scrub_group(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        ids: &[ControlId],
+    ) -> bool {
+        if let [id] = *ids {
+            return self.submit(tree, store, id).is_some();
+        }
+        let Some(members) = ids
+            .iter()
+            .map(|&id| {
+                Some(ScrubGroupMember {
+                    key: self.controls.get(id)?.edit_key()?,
+                    state: ScrubGroupSettlement::Deferred(self.submit_route(tree, store, id)?),
+                })
+            })
+            .collect::<Option<SmallVec<_>>>()
+        else {
+            return false;
+        };
+        self.advance_scrub_settlement(tree, store, PendingScrubGroup { members })
+    }
+
+    fn advance_scrub_settlement(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        mut group: PendingScrubGroup,
+    ) -> bool {
+        use ScrubGroupSettlement::{Applied, Deferred, Pending};
+
+        // All host proposals use one transaction ID. The local publication spine
+        // settles mounted paths atomically and host sinks settle external targets.
+        let host = group.members.iter().any(|member| {
+            matches!(
+                member.state,
+                Deferred(
+                    WriteRoute::HostPath(_)
+                        | WriteRoute::Request(_)
+                        | WriteRoute::AuthoredRequest { .. }
+                )
+            )
+        });
+        if !group.members.iter().all(|member| {
+            self.controls
+                .get(member.key.control)
+                .is_some_and(|control| {
+                    control.writable()
+                        && control.draft.as_ref().is_some_and(|draft| {
+                            draft.key == member.key
+                                && draft.matches_nodes(tree, control.root)
+                                && match member.state {
+                                    Applied { revision, .. } => {
+                                        !control.value_state.newer_than(revision)
+                                    }
+                                    Deferred(WriteRoute::LocalPath(path)) => {
+                                        draft.address_revision == store.revision(path)
+                                    }
+                                    _ => true,
+                                }
+                        })
+                })
+        }) {
+            self.cancel_pending_scrub_group(tree, group, None, ChangeReason::CaptureLost);
+            return false;
+        }
+        // Host-bound members settle before writing any mounted local peers.
+        let wait_for_host = host
+            || group
+                .members
+                .iter()
+                .any(|member| matches!(member.state, Pending));
+        for member in &mut group.members {
+            let Deferred(route) = member.state else {
+                continue;
+            };
+            if wait_for_host && matches!(route, WriteRoute::LocalPath(_)) {
+                continue;
+            }
+            let id = member.key.control;
+            if matches!(route, WriteRoute::Local) {
+                let control = &self.controls[id];
+                let value = control.draft_value().cloned().unwrap_or_default();
+                let revision = control.revision.wrapping_add(1);
+                if self.mark_submitted(tree, id).is_none() {
+                    self.cancel_pending_scrub_group(tree, group, None, ChangeReason::CaptureLost);
+                    return false;
+                }
+                member.state = Applied {
+                    value,
+                    revision,
+                    readback: false,
+                };
+            } else {
+                let frame = self.frame;
+                if self
+                    .controlled_port(id)
+                    .and_then(|mut port| port.submit(tree, store, route, frame))
+                    .is_none()
+                {
+                    self.cancel_pending_scrub_group(tree, group, None, ChangeReason::CaptureLost);
+                    return false;
+                }
+                member.state = Pending;
+            }
+        }
+        if group
+            .members
+            .iter()
+            .any(|member| matches!(member.state, Pending))
+        {
+            self.pending_scrub_groups
+                .insert(TransactionId(group.members[0].key.tx), group);
+            return true;
+        }
+        for member in group.members {
+            let Applied {
+                value,
+                revision,
+                readback,
+            } = member.state
+            else {
+                unreachable!("a ready scrub group has all terminal receipts");
+            };
+            let key = member.key;
+            let control = &mut self.controls[key.control];
+            if control.port.mode() == PortMode::Local {
+                control.value_state.local_edited = true;
+            }
+            self.accept(tree, store, key, value, revision, readback);
+            self.project(tree, key.control);
+        }
+        true
+    }
+
+    fn scrub_group_pending(&self, key: EditKey) -> bool {
+        self.pending_scrub_groups
+            .get(&TransactionId(key.tx))
+            .is_some_and(|group| group.members.iter().any(|member| member.key == key))
+    }
+
+    fn settle_scrub_group_publication(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        key: EditKey,
+        outcome: SettlementOutcome,
+    ) -> bool {
+        if !self.scrub_group_pending(key) {
+            return false;
+        }
+        let SettlementOutcome::Applied { revision } = outcome else {
+            self.cancel_edit(tree, key.control, true, ChangeReason::CaptureLost);
+            if outcome != SettlementOutcome::Retired {
+                self.controls[key.control].issue = Some(publication_rejection());
+            }
+            self.project(tree, key.control);
+            return true;
+        };
+        let control = &self.controls[key.control];
+        let canonical = control
+            .port
+            .read_path()
+            .and_then(|path| store.public_value(path))
+            .or_else(|| control.draft_value())
+            .cloned()
+            .unwrap_or_default();
+        self.settle_scrub_group_receipt(
+            tree,
+            store,
+            key,
+            WriteOutcome::Accepted {
+                canonical,
+                revision,
+            },
+            false,
+        );
+        true
+    }
+
+    fn settle_scrub_group_receipt(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        key: EditKey,
+        outcome: WriteOutcome,
+        readback: bool,
+    ) -> Option<bool> {
+        if !self.scrub_group_pending(key) {
+            return None;
+        }
+        if !self
+            .controlled_port(key.control)
+            .is_some_and(|port| !port.control.port.is_secret(store) && port.pending(tree, key))
+        {
+            let group = self.pending_scrub_groups.remove(&TransactionId(key.tx))?;
+            self.cancel_pending_scrub_group(tree, group, None, ChangeReason::CaptureLost);
+            return Some(false);
+        }
+        let control = &self.controls[key.control];
+        let state = match outcome {
+            WriteOutcome::Accepted {
+                canonical,
+                revision,
+            } if control.accepts_value(&canonical) => Ok(ScrubGroupSettlement::Applied {
+                value: canonical,
+                revision,
+                readback,
+            }),
+            WriteOutcome::Conflict { current, revision } if control.accepts_value(&current) => {
+                Err(WriteIssue::Conflict { current, revision })
+            }
+            WriteOutcome::Rejected(rejection) => Err(WriteIssue::Rejected(rejection)),
+            _ => return Some(false),
+        };
+        let tx = TransactionId(key.tx);
+        let mut group = self.pending_scrub_groups.remove(&tx)?;
+        let member = group.members.iter_mut().find(|member| member.key == key)?;
+        if !matches!(member.state, ScrubGroupSettlement::Pending) {
+            self.pending_scrub_groups.insert(tx, group);
+            return Some(false);
+        }
+        match state {
+            Ok(state) => {
+                member.state = state;
+                self.advance_scrub_settlement(tree, store, group);
+            }
+            Err(issue) => {
+                self.cancel_pending_scrub_group(tree, group, None, ChangeReason::Drag);
+                if let WriteIssue::Conflict { current, revision } = &issue
+                    && !self.controls[key.control].value_state.newer_than(*revision)
+                {
+                    self.publish_value_with_reason(
+                        key.control,
+                        current.clone(),
+                        *revision,
+                        ChangeSource::Programmatic,
+                        ChangeReason::External,
+                    );
+                }
+                self.controls[key.control].issue = Some(issue);
+                self.project(tree, key.control);
+            }
+        }
+        Some(true)
+    }
+
+    fn cancel_pending_scrub_group(
+        &mut self,
+        tree: &mut UiTree,
+        group: PendingScrubGroup,
+        except: Option<EditKey>,
+        reason: ChangeReason,
+    ) {
+        for member in group.members {
+            let key = member.key;
+            if Some(key) != except
+                && self
+                    .controls
+                    .get(key.control)
+                    .and_then(crate::ControlState::edit_key)
+                    == Some(key)
+            {
+                self.cancel_edit(tree, key.control, false, reason);
+                self.project(tree, key.control);
+            }
+        }
     }
 
     /// Looks up the typed receipt key of a controller action before it is acknowledged.
@@ -1733,6 +2062,11 @@ impl BaseRuntime {
     ) -> bool {
         if !self.owns(tree, store) {
             return false;
+        }
+        if self.scrub_group_pending(key) {
+            return self
+                .settle_scrub_group_receipt(tree, store, key, outcome, true)
+                .unwrap_or(false);
         }
         if let Some(settled) =
             self.settle_menu_radio_receipt(tree, store, key, outcome.clone(), true)
@@ -1836,6 +2170,8 @@ impl BaseRuntime {
         revision: u64,
         readback: bool,
     ) {
+        let pin = self.controls[key.control].spec.kind == ControlKind::PinInput;
+        let was_complete = pin && self.pin_input_is_complete(key.control);
         let Some((source, reason, current)) = self
             .controlled_port(key.control)
             .and_then(|mut port| port.accept(tree, key, &value, revision, readback))
@@ -1873,7 +2209,12 @@ impl BaseRuntime {
         };
         let control = &self.controls[key.control];
         let closed = control.accepted == UiValue::Bool(false);
-        if let Some(input) = control.part(INPUT) {
+        if !pin
+            && !self
+                .collection(key.control)
+                .is_some_and(|combo| combo.multi_combobox())
+            && let Some(input) = control.part(INPUT)
+        {
             let _ = tree.cancel_text_editing(input);
         }
         if changed {
@@ -1903,6 +2244,9 @@ impl BaseRuntime {
             }
         }
         if current {
+            if pin && changed && !was_complete {
+                self.emit_pin_input_complete(tree, key, source);
+            }
             self.collection_accepted(tree, key);
             self.menu_value_accepted(tree, store, key);
         }
@@ -1999,6 +2343,7 @@ impl BaseRuntime {
         if self.owner.is_none_or(|owner| owner.0 != tree.id()) || mount.tree_id() != tree.id() {
             return;
         }
+        self.release_mount_tab_close_widths(tree, mount);
         let Some(controls) = self.mount_controls.get(&mount.root_instance()) else {
             return;
         };
@@ -2056,6 +2401,16 @@ impl BaseRuntime {
         invalidate: bool,
         reason: ChangeReason,
     ) {
+        self.cancel_scrub_group_for(tree, id, reason);
+        if let Some(key) = self
+            .controls
+            .get(id)
+            .and_then(crate::ControlState::edit_key)
+            && self.scrub_group_pending(key)
+            && let Some(group) = self.pending_scrub_groups.remove(&TransactionId(key.tx))
+        {
+            self.cancel_pending_scrub_group(tree, group, Some(key), reason);
+        }
         self.cancel_range_drag(tree, id);
         self.clear_tab_activation(id);
         if invalidate

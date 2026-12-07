@@ -32,13 +32,13 @@ use super::{
 };
 use crate::{
     ControlId, ControlKind, ControlPartSpec, ControlPortSpec, ControlProjector, ControlSpec,
-    ControlState, DismissAttempt, EditKey, EditProposal, OverlayOpenState,
+    ControlState, DismissAttempt, EditKey, EditOrigin, EditProposal, OverlayOpenState,
     PartCardinality as Count, PartId, PartOwner, PortKind, RowKey, Typeahead,
     controls::Behavior,
     fuzzy::{FuzzyMatch, fuzzy_is_match, fuzzy_match_aliases},
     port::{ValuePort, WriteRoute},
     projector::{Projection, activatable, activation},
-    registry::{CONTENT, INPUT, TRIGGER, project, schema_parts, value_ports},
+    registry::{CONTENT, INPUT, TRIGGER, action_port, project, schema_parts, value_ports},
     virtual_axis::{VirtualFocus, VirtualFocusOutcome, VirtualFocusRequest, VirtualRange},
 };
 
@@ -51,6 +51,9 @@ const SHORTCUT: PartId = PartId("shortcut");
 const DISABLED_REASON: PartId = PartId("disabled-reason");
 const EMPTY: PartId = PartId("empty");
 const CLOSE: PartId = PartId("close");
+const CHIP: PartId = PartId("chip");
+const CHIP_REMOVE: PartId = PartId("chip-remove");
+const CREATE: &str = "create";
 
 const STATUS: &[&str] = &[
     "data-state",
@@ -124,6 +127,36 @@ const EDITOR_PARTS: [ControlPartSpec; 8] = [
     ControlPartSpec::new(VALUE_LABEL.0, Count::ZeroOrOne),
     EMPTY_PART,
 ];
+const COMBOBOX_PARTS: [ControlPartSpec; 10] = {
+    let [
+        input,
+        content,
+        option,
+        group,
+        label,
+        trigger,
+        value_label,
+        empty,
+    ] = EDITOR_PARTS;
+    [
+        input,
+        content,
+        option,
+        group,
+        label,
+        trigger,
+        value_label,
+        empty,
+        ControlPartSpec::new(CHIP.0, Count::ZeroOrMore),
+        ControlPartSpec::new(CHIP_REMOVE.0, Count::ZeroOrMore),
+    ]
+};
+const EDITOR_PROPERTIES: [PropSpec; 4] = [
+    VALUE.value_properties()[0],
+    VALUE.value_properties()[1],
+    PropSpec::new("open", PropType::Bool),
+    PropSpec::new("placement-gap", PropType::Scalar),
+];
 const PALETTE_PARTS: [ControlPartSpec; 10] = [
     TRIGGER_PART,
     POPUP_PART,
@@ -152,6 +185,15 @@ const VALUE_LABEL_PROJECTION: crate::ProjectionSpec = project(
     P::empty(),
     &["data-placeholder"],
 );
+const EDITOR_PROJECTIONS: [crate::ProjectionSpec; 7] = [
+    project(None, Role::Box, OPEN, STATUS),
+    project(Some(TRIGGER), Role::ComboBox, OPEN, STATUS),
+    project(Some(INPUT), Role::ComboBox, OPEN, STATUS),
+    project(Some(CONTENT), Role::ListBox, OPEN, STATUS),
+    VALUE_LABEL_PROJECTION,
+    OPTION_PROJECTION,
+    GROUP_PROJECTION,
+];
 
 pub(crate) const LISTBOX: ControlSpec = ControlSpec {
     tag: "listbox",
@@ -205,36 +247,53 @@ pub(crate) const SELECT: ControlSpec = ControlSpec {
 pub(crate) const COMBOBOX: ControlSpec = ControlSpec {
     tag: "combobox",
     kind: ControlKind::Combobox,
-    sandbox_tag: SandboxTags::BOX,
-    parts: &EDITOR_PARTS,
-    ports: &[value_ports(VALUE)[0], value_ports(VALUE)[1], VISIBILITY],
-    schema_parts: &schema_parts(EDITOR_PARTS),
+    parts: &COMBOBOX_PARTS,
+    ports: &[
+        value_ports(VALUE)[0],
+        value_ports(VALUE)[1],
+        VISIBILITY,
+        action_port(CREATE),
+    ],
+    schema_parts: &schema_parts(COMBOBOX_PARTS),
     properties: &[
-        VALUE.value_properties()[0],
-        VALUE.value_properties()[1],
-        PropSpec::new("open", PropType::Bool),
-        PropSpec::new("placement-gap", PropType::Scalar),
+        EDITOR_PROPERTIES[0],
+        EDITOR_PROPERTIES[1],
+        EDITOR_PROPERTIES[2],
+        EDITOR_PROPERTIES[3],
+        SELECTION_PROPERTIES[2],
+        PropSpec::new("close-on-select", PropType::Bool),
     ],
-    focus_owner: Some(INPUT),
-    active_descendant_target: Some(OPTION),
-    keyed_parts: &[OPTION],
-    visual_outputs: STATUS,
-    parked_input_keepalive: true,
-    projections: &[
-        project(None, Role::Box, OPEN, STATUS),
-        project(Some(TRIGGER), Role::ComboBox, OPEN, STATUS),
-        project(Some(INPUT), Role::ComboBox, OPEN, STATUS),
-        project(Some(CONTENT), Role::ListBox, OPEN, STATUS),
-        VALUE_LABEL_PROJECTION,
-        OPTION_PROJECTION,
-        GROUP_PROJECTION,
-    ],
+    keyed_parts: &[OPTION, CHIP, CHIP_REMOVE],
+    projections: &{
+        let [root, trigger, input, content, label, option, group] = EDITOR_PROJECTIONS;
+        [
+            root,
+            trigger,
+            input,
+            content,
+            label,
+            option,
+            group,
+            project(Some(CHIP_REMOVE), Role::Button, P::empty(), &[]),
+        ]
+    },
+    ..AUTOCOMPLETE
 };
 
 pub(crate) const AUTOCOMPLETE: ControlSpec = ControlSpec {
     tag: "autocomplete",
     kind: ControlKind::Autocomplete,
-    ..COMBOBOX
+    sandbox_tag: SandboxTags::BOX,
+    parts: &EDITOR_PARTS,
+    ports: &[value_ports(VALUE)[0], value_ports(VALUE)[1], VISIBILITY],
+    schema_parts: &schema_parts(EDITOR_PARTS),
+    properties: &EDITOR_PROPERTIES,
+    focus_owner: Some(INPUT),
+    active_descendant_target: Some(OPTION),
+    keyed_parts: &[OPTION],
+    visual_outputs: STATUS,
+    parked_input_keepalive: true,
+    projections: &EDITOR_PROJECTIONS,
 };
 
 pub(crate) const COMMAND_PALETTE: ControlSpec = ControlSpec {
@@ -387,6 +446,8 @@ pub struct Collection {
     pub(super) field_feedback: Option<super::form::FieldFeedback>,
     parts: CollectionParts,
     multiple: bool,
+    close_on_select: bool,
+    chip_removals: FxHashMap<NodeId, RowKey>,
     external: bool,
     items: Vec<OptionItem>,
     deferred_items: Option<Vec<OptionItem>>,
@@ -453,6 +514,8 @@ impl Collection {
             field_feedback: None,
             parts: CollectionParts::default(),
             multiple: false,
+            close_on_select: false,
+            chip_removals: FxHashMap::default(),
             external: false,
             items: Vec::new(),
             deferred_items: None,
@@ -511,8 +574,12 @@ impl Collection {
     }
 
     pub(crate) fn configure(&mut self, prop: impl Fn(&str) -> UiValue) {
-        self.multiple = matches!(self.kind, ControlKind::Listbox | ControlKind::Select)
-            && prop("multiple") == UiValue::Bool(true);
+        self.multiple = matches!(
+            self.kind,
+            ControlKind::Listbox | ControlKind::Select | ControlKind::Combobox
+        ) && prop("multiple") == UiValue::Bool(true);
+        self.close_on_select =
+            self.multi_combobox() && prop("close-on-select") == UiValue::Bool(true);
         let mode = if self.multiple {
             SelectionMode::Multiple
         } else {
@@ -729,6 +796,20 @@ impl Collection {
             self.kind,
             ControlKind::Combobox | ControlKind::Autocomplete | ControlKind::CommandPalette
         )
+    }
+
+    pub(super) fn multi_combobox(&self) -> bool {
+        self.kind == ControlKind::Combobox && self.multiple
+    }
+
+    fn composing(&self, tree: &UiTree) -> bool {
+        self.parts
+            .input
+            .is_some_and(|input| tree.marked_range_utf16(input).is_some())
+    }
+
+    fn range_selection(&self) -> bool {
+        self.multiple && !self.multi_combobox()
     }
 
     fn popup(&self) -> bool {
@@ -1058,6 +1139,24 @@ impl Collection {
         self.eligibility(tree, index).is_focusable()
     }
 
+    fn can_choose_option(
+        &self,
+        tree: &UiTree,
+        surface: NodeId,
+        seat: SeatId,
+        index: usize,
+    ) -> bool {
+        if self.popup() && !self.open.presented || !self.eligibility(tree, index).is_selectable() {
+            return false;
+        }
+        if self.multi_combobox() {
+            return self.bound_node(tree, index).is_some_and(|node| {
+                tree.can_interact_for_seat(surface, seat, node, Interaction::Edit)
+            });
+        }
+        !self.external || self.bound_node(tree, index).is_some()
+    }
+
     fn eligibility(&self, tree: &UiTree, index: usize) -> ItemEligibility {
         let (disabled, action) = if self.registered_palette() {
             let Some(result) = self.results.get(index) else {
@@ -1121,7 +1220,8 @@ impl Collection {
         seat: SeatId,
         choice: OptionChoice,
     ) -> Option<(UiValue, SeatSelectionCursor<RowKey>)> {
-        let key = &self.items.get(index)?.key;
+        let item = self.items.get(index)?;
+        let key = &item.key;
         let mut selection = std::mem::take(&mut self.selection);
         let mut delta = std::mem::take(&mut self.selection_delta);
         let topology = OptionsTopology::new(self, tree);
@@ -1135,7 +1235,15 @@ impl Collection {
         };
         selection.select(seat, key, op, &topology, &mut delta);
         let proposal = selection.cursor(seat).cloned().unwrap_or_default();
-        let value = if self.multiple {
+        let value = if self.multi_combobox() {
+            // A search can hide selected keys, including keys with no option row at all.
+            let keys = accepted.as_list().unwrap_or_default();
+            if selection.contains(key) {
+                UiValue::List(keys.iter().cloned().chain([item.value.clone()]).collect())
+            } else {
+                without_key(keys, &item.value)
+            }
+        } else if self.multiple {
             ordered_selection(&selection, |key| {
                 topology
                     .eligibility(key)
@@ -1504,6 +1612,10 @@ fn is_row_key(value: &UiValue) -> bool {
     matches!(value, UiValue::Str(_) | UiValue::I64(_) | UiValue::U64(_))
 }
 
+fn without_key(keys: &[UiValue], key: &UiValue) -> UiValue {
+    UiValue::List(keys.iter().filter(|value| *value != key).cloned().collect())
+}
+
 fn key_text(value: &UiValue) -> SmolStr {
     match value {
         UiValue::I64(value) => value.to_string().into(),
@@ -1553,11 +1665,40 @@ impl Collection {
         for part in control
             .parts
             .iter()
-            .filter(|part| matches!(part.owner.part, GROUP | CONTENT | RESULTS))
+            .filter(|part| matches!(part.owner.part, GROUP | CONTENT | RESULTS | CHIP_REMOVE))
         {
             let mut projection = Projection::default();
-            projection.semantics.multiselectable = part.owner.part == CONTENT && self.multiple;
-            self.project_status(&mut projection);
+            match part.owner.part {
+                GROUP | CONTENT | RESULTS => {
+                    projection.semantics.multiselectable =
+                        part.owner.part == CONTENT && self.multiple;
+                    self.project_status(&mut projection);
+                }
+                CHIP_REMOVE => {
+                    let enabled = self.multi_combobox()
+                        && self.selection_writable(tree, control)
+                        && self
+                            .chip_removals
+                            .get(&part.node)
+                            .is_some_and(|key| self.selection.contains(key))
+                        && !tree
+                            .pseudo_state(part.node)
+                            .intersects(P::DISABLED | P::READ_ONLY);
+                    activation(
+                        tree,
+                        part.node,
+                        if enabled {
+                            FocusMode::All
+                        } else {
+                            FocusMode::None
+                        },
+                        ControlKeys::empty(),
+                    );
+                    tree.set_focus_on_pointer(part.node, FocusOnPointer::KeepPrior);
+                    projection.semantics.actions = activatable(enabled);
+                }
+                _ => continue,
+            }
             projector.project(
                 tree,
                 control.spec,
@@ -1806,12 +1947,12 @@ impl Collection {
         let highlighted = (!self.popup() || self.open.presented) && self.active == Some(index);
         let eligibility = self.eligibility(tree, index);
         let enabled = eligibility.is_selectable();
-        let selected = enabled
-            && if self.palette() {
-                highlighted
-            } else {
-                option.is_some_and(|item| self.selection.contains(&item.key))
-            };
+        let selected = if self.palette() {
+            enabled && highlighted
+        } else {
+            (enabled || self.multi_combobox())
+                && option.is_some_and(|item| self.selection.contains(&item.key))
+        };
         let mut projection = Projection {
             active: highlighted,
             state: Some(if selected { "selected" } else { "idle" }),
@@ -1828,8 +1969,12 @@ impl Collection {
             };
             projection.attr("data-member-edge", edge);
         }
-        projection.semantics.actions =
-            activatable(visible && enabled && (self.palette() || control.writable()));
+        projection.semantics.actions = activatable(
+            visible
+                && enabled
+                && (self.palette() || self.selection_writable(tree, control))
+                && !(self.multi_combobox() && tree.pseudo_state(row.node).contains(P::READ_ONLY)),
+        );
         projection.semantics.position_in_set = position.map(|index| index + 1);
         projection.semantics.size_of_set = visible.then(|| self.len());
         projection.semantics.aria_disabled = visible && !enabled;
@@ -1911,7 +2056,7 @@ impl Collection {
     fn navigation_keys(&self) -> ControlKeys {
         let mut keys =
             ControlKeys::VERTICAL | ControlKeys::EDGES | ControlKeys::PAGE | Typeahead::KEYS;
-        if self.multiple {
+        if self.range_selection() {
             keys |= ControlKeys::SELECT_ALL;
         }
         keys
@@ -1947,6 +2092,14 @@ impl Collection {
             row_keys(accepted).filter(|_| self.free_text.is_none()),
         );
         self.selection_stamp = Some(accepted.clone());
+    }
+
+    fn selection_writable(&self, tree: &UiTree, control: &ControlState) -> bool {
+        control.writable()
+            && !(self.multi_combobox()
+                && tree
+                    .pseudo_state(control.root)
+                    .intersects(P::DISABLED | P::READ_ONLY))
     }
 }
 
@@ -2038,6 +2191,42 @@ impl BaseRuntime {
             slot.get_or_insert(binding.node);
         }
         collection.parts = parts;
+        if collection.kind == ControlKind::Combobox {
+            let owner = PartOwner {
+                control: id,
+                part: CHIP_REMOVE,
+            };
+            collection
+                .chip_removals
+                .retain(|node, _| self.owners.get(node) == Some(&owner));
+            for binding in control.parts.iter().filter(|part| part.owner == owner) {
+                let node = binding.node;
+                let key = mount
+                    .active_prop(store, node, "item-key")
+                    .or_else(|| {
+                        let chip = successors(tree.parent(node), |&node| tree.parent(node))
+                            .take_while(|&node| node != control.root)
+                            .find(|ancestor| {
+                                self.owners
+                                    .get(ancestor)
+                                    .is_some_and(|part| part.control == id && part.part == CHIP)
+                            })?;
+                        mount.active_prop(store, chip, "item-key")
+                    })
+                    .as_ref()
+                    .and_then(RowKey::from_value);
+                if collection.chip_removals.get(&node) == key.as_ref() {
+                    continue;
+                }
+                if collection.chip_removals.remove(&node).is_some() {
+                    tree.reset_interactive_state(node);
+                    let _ = tree.retire_occupant(node);
+                }
+                if let Some(key) = key {
+                    collection.chip_removals.insert(node, key);
+                }
+            }
+        }
         if let Some((port, writer)) = open_port {
             // Optional two-way bindings can have a destination before their first value.
             if matches!(port, ValuePort::TwoWay { .. }) && collection.authored_open.is_none() {
@@ -2317,13 +2506,15 @@ impl BaseRuntime {
         {
             collection.sync_selection(&control.value_state.accepted);
         }
-        if !collection.palette() && !collection.querying {
-            collection.inline_input_value = if collection.editable() {
-                if collection.parts.trigger.is_some() {
-                    SmolStr::default()
-                } else {
-                    collection.value_label(&control.value_state.accepted)
-                }
+        if !collection.palette()
+            && !collection.querying
+            && !(collection.multi_combobox() && collection.composing(tree))
+        {
+            collection.inline_input_value = if collection.editable()
+                && collection.parts.trigger.is_none()
+                && !collection.multi_combobox()
+            {
+                collection.value_label(&control.value_state.accepted)
             } else {
                 SmolStr::default()
             };
@@ -2551,7 +2742,9 @@ impl BaseRuntime {
                 ChangeSource::Programmatic,
             );
         }
-        self.cancel(tree, id, false);
+        if !self.collection(id).is_some_and(Collection::multi_combobox) {
+            self.cancel(tree, id, false);
+        }
         if !self.present_collection(tree, surface, id, seat, true) {
             return false;
         }
@@ -2673,7 +2866,13 @@ impl BaseRuntime {
                 return false;
             };
             Layer::new(content, LayerKind::Popover).with(|layer| {
-                layer.anchor = Some(anchor);
+                if collection.multi_combobox() {
+                    // The chips belong to the opener even when they sit beside the input.
+                    layer.anchor = Some(control.root);
+                    layer.placement_target = Some(PlacementTarget::Anchor(anchor));
+                } else {
+                    layer.anchor = Some(anchor);
+                }
                 layer.placement = Some(Placement {
                     gap: collection.placement_gap,
                     ..Placement::default()
@@ -2860,10 +3059,14 @@ impl BaseRuntime {
             }
             _ => return,
         };
-        if let Some((_, cursor)) = collection
+        let cursor = collection
             .pending_cursor
-            .take_if(|(pending, _)| *pending == key)
-        {
+            .take_if(|(pending, _)| *pending == key);
+        // An older selection receipt must leave an in-progress search composition usable.
+        let close = collection.popup()
+            && (!collection.multiple
+                || collection.close_on_select && cursor.is_some() && !collection.composing(tree));
+        if let Some((_, cursor)) = cursor {
             collection.selection.set_cursor(key.seat, cursor);
         }
         if let Some((_, free_text)) = collection
@@ -2875,7 +3078,7 @@ impl BaseRuntime {
                 .filter(|text| control.value_state.accepted.as_str() == Some(text.as_str()));
         }
         collection.sync_selection(&control.value_state.accepted);
-        if collection.popup() && !collection.multiple {
+        if close {
             self.close_collection(
                 tree,
                 key.control,
@@ -3150,6 +3353,24 @@ impl BaseRuntime {
     ) -> Option<EditKey> {
         let control = self.state(id)?;
         let collection = self.collection(id)?;
+        if self
+            .part_owner(target)
+            .is_some_and(|part| part.part == CHIP_REMOVE)
+        {
+            let key = collection.chip_removals.get(&target)?.to_value();
+            return self.remove_combobox_key(
+                tree,
+                store,
+                id,
+                EditOrigin {
+                    target,
+                    surface,
+                    seat,
+                    source,
+                },
+                &key,
+            );
+        }
         let click = |tree: &mut UiTree| {
             tree.with_input_origin(surface, seat, |tree| {
                 tree.trigger_for_seat(target, &fret_core::input::EventKind::Click, source, seat)
@@ -3213,7 +3434,7 @@ impl BaseRuntime {
         };
         let choice = if (!semantic || source != ChangeSource::Programmatic)
             && tree.input_modifiers().shift
-            && collection.multiple
+            && collection.range_selection()
         {
             OptionChoice::Extend {
                 fallback_anchor: None,
@@ -3261,11 +3482,7 @@ impl BaseRuntime {
         };
         let input = collection.parts.input;
         let trigger = collection.parts.trigger;
-        if collection.popup() && !collection.open.presented
-            || !collection.eligibility(tree, index).is_selectable()
-            || collection.external && collection.bound_node(tree, index).is_none()
-            || input.is_some_and(|node| tree.marked_range_utf16(node).is_some())
-        {
+        if !collection.can_choose_option(tree, surface, seat, index) || collection.composing(tree) {
             return None;
         }
         if collection.palette() {
@@ -3321,11 +3538,13 @@ impl BaseRuntime {
         self.submit_collection_value(
             tree,
             store,
-            surface,
             id,
-            target,
-            seat,
-            source,
+            EditOrigin {
+                target,
+                surface,
+                seat,
+                source,
+            },
             value,
             Some(cursor),
         )
@@ -3343,26 +3562,63 @@ impl BaseRuntime {
         source: ChangeSource,
     ) -> Option<EditKey> {
         let value = UiValue::from(self.collection(id)?.inline_input_value.as_str());
-        self.submit_collection_value(tree, store, surface, id, target, seat, source, value, None)
+        self.submit_collection_value(
+            tree,
+            store,
+            id,
+            EditOrigin {
+                target,
+                surface,
+                seat,
+                source,
+            },
+            value,
+            None,
+        )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    fn remove_combobox_key(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        id: ControlId,
+        origin: EditOrigin,
+        key: &UiValue,
+    ) -> Option<EditKey> {
+        let collection = self.collection(id)?;
+        if !collection.multi_combobox() || collection.composing(tree) {
+            return None;
+        }
+        let keys = self.state(id)?.accepted_value().as_list()?;
+        if !keys.contains(key) {
+            return None;
+        }
+        let value = without_key(keys, key);
+        self.submit_collection_value(tree, store, id, origin, value, None)
+    }
+
     fn submit_collection_value(
         &mut self,
         tree: &mut UiTree,
         store: &mut DataStore,
-        surface: NodeId,
         id: ControlId,
-        target: NodeId,
-        seat: SeatId,
-        source: ChangeSource,
+        origin: EditOrigin,
         value: UiValue,
         cursor: Option<SeatSelectionCursor<RowKey>>,
     ) -> Option<EditKey> {
+        let EditOrigin {
+            target,
+            surface,
+            seat,
+            source,
+        } = origin;
         let control = self.state(id)?;
         if !control.writable()
             || control.port.is_secret(store)
             || !tree.can_interact_for_seat(surface, seat, target, Interaction::Edit)
+            || self.collection(id).is_some_and(Collection::multi_combobox)
+                && (!tree.can_interact_for_seat(surface, seat, control.root, Interaction::Edit)
+                    || control.writer_authority(store) == WriterAuthority::ReadOnly)
         {
             return None;
         }
@@ -3370,22 +3626,11 @@ impl BaseRuntime {
             ChangeSource::Keyboard | ChangeSource::Gamepad => fret_core::ChangeReason::StepKey,
             _ => fret_core::ChangeReason::TriggerToggle,
         };
-        let key = self.begin_edit(
-            tree,
-            id,
-            crate::EditOrigin {
-                target,
-                surface,
-                seat,
-                source,
-            },
-            reason,
-        )?;
+        let key = self.begin_edit(tree, id, origin, reason)?;
         if let Some(collection) = self.collection_mut(id) {
             if collection.multiple {
-                collection.pending_cursor = cursor.clone().map(|cursor| (key, cursor));
-            }
-            if collection.kind == ControlKind::Autocomplete {
+                collection.pending_cursor = cursor.map(|cursor| (key, cursor));
+            } else if collection.kind == ControlKind::Autocomplete {
                 let free_text = value.as_str().filter(|_| cursor.is_none());
                 collection.pending_text = Some((key, free_text.map(SmolStr::new)));
             }
@@ -3591,12 +3836,14 @@ impl BaseRuntime {
                 .is_some_and(|(id, target)| {
                     self.collection(id).is_some_and(|collection| {
                         collection.editor_owner(&self.controls[id]) == Some(target)
-                            && collection.open.presented
-                            && collection.active.is_some()
-                            && (collection.kind == ControlKind::Autocomplete
-                                && collection.explicit_highlight
-                                || collection.kind == ControlKind::Combobox
-                                    && collection.editable())
+                            && (collection.open.presented
+                                && collection.active.is_some()
+                                && (collection.kind == ControlKind::Autocomplete
+                                    && collection.explicit_highlight
+                                    || collection.kind == ControlKind::Combobox)
+                                || collection.multi_combobox()
+                                    && !collection.filter_query.is_empty()
+                                    && self.control_action_route(id, target, CREATE).is_some())
                     })
                 })
     }
@@ -3805,6 +4052,33 @@ impl BaseRuntime {
             return false;
         }
         if editable
+            && collection.multi_combobox()
+            && collection.inline_input_value.is_empty()
+            && matches!(input.event, InputEvent::KeyDown { stroke, repeat: false }
+                if stroke.key == KeyCode::Backspace && stroke.modifiers.without_locks() == Modifiers::default())
+            && matches!(input.tree.kind(target), Some(NodeKind::Text(text)) if text.is_empty())
+            && let Some(key) = self.controls[id]
+                .accepted_value()
+                .as_list()
+                .and_then(|keys| keys.last())
+                .cloned()
+        {
+            return self
+                .remove_combobox_key(
+                    input.tree,
+                    input.store,
+                    id,
+                    EditOrigin {
+                        target,
+                        surface: input.surface,
+                        seat,
+                        source,
+                    },
+                    &key,
+                )
+                .is_some();
+        }
+        if editable
             && matches!(
                 input.event,
                 InputEvent::TextCommit(_) | InputEvent::KeyDown { .. }
@@ -3871,18 +4145,39 @@ impl BaseRuntime {
             && !repeat
             && matches!(key, KeyCode::Enter | KeyCode::NumpadEnter)
         {
-            if !open && !palette && self.controls[id].spec.kind == ControlKind::Combobox {
-                return self.request_collection_open(
-                    input.tree,
-                    input.surface,
-                    id,
-                    seat,
-                    input.source(),
-                );
-            }
             let Some(collection) = self.collection(id) else {
                 return false;
             };
+            let index =
+                collection.current_index(input.tree, self.controls[id].accepted_value(), seat);
+            if collection.multi_combobox()
+                && !collection.filter_query.is_empty()
+                && !index.is_some_and(|index| {
+                    collection.can_choose_option(input.tree, input.surface, seat, index)
+                })
+                && self.control_action_route(id, target, CREATE).is_some()
+                && input
+                    .tree
+                    .can_interact_for_seat(input.surface, seat, target, Interaction::Edit)
+            {
+                return self
+                    .emit_control_action(
+                        input.tree,
+                        id,
+                        EditOrigin {
+                            target,
+                            surface: input.surface,
+                            seat,
+                            source,
+                        },
+                        CREATE,
+                        Some(UiValue::from(collection.filter_query.as_str())),
+                    )
+                    .is_some();
+            }
+            if !open && collection.kind == ControlKind::Combobox {
+                return self.request_collection_open(input.tree, input.surface, id, seat, source);
+            }
             if collection.kind == ControlKind::Autocomplete && !collection.explicit_highlight {
                 return self
                     .submit_autocomplete_text(
@@ -3896,9 +4191,7 @@ impl BaseRuntime {
                     )
                     .is_some();
             }
-            if let Some(index) =
-                collection.current_index(input.tree, self.controls[id].accepted_value(), seat)
-            {
+            if let Some(index) = index {
                 return self
                     .choose_collection_item(
                         input.tree,
@@ -3987,15 +4280,20 @@ impl BaseRuntime {
                         })
                 };
                 if let Some(index) = next {
-                    let range = (modifiers.shift && collection.multiple).then(|| VirtualRange {
-                        fallback_anchor: collection.focus.range_anchor(input.tree, seat, || {
-                            collection
-                                .current_index(input.tree, accepted, seat)
-                                .and_then(|index| collection.items.get(index))
-                                .map(|item| item.key.clone())
-                        }),
-                        source,
-                    });
+                    let range =
+                        (modifiers.shift && collection.range_selection()).then(|| VirtualRange {
+                            fallback_anchor: collection.focus.range_anchor(
+                                input.tree,
+                                seat,
+                                || {
+                                    collection
+                                        .current_index(input.tree, accepted, seat)
+                                        .and_then(|index| collection.items.get(index))
+                                        .map(|item| item.key.clone())
+                                },
+                            ),
+                            source,
+                        });
                     self.suspend_collection_hover(id);
                     self.highlight(input.tree, input.surface, id, index, seat, true);
                     if let Some(range) = range {
@@ -4019,7 +4317,10 @@ impl BaseRuntime {
                     }
                 }
             }
-            KeyCode::Character(_) if modifiers.shortcut() && collection_is_multiple(self, id) => {
+            KeyCode::Character(_)
+                if modifiers.shortcut()
+                    && self.collection(id).is_some_and(Collection::range_selection) =>
+            {
                 let control = &mut self.controls[id];
                 let Behavior::Collection(collection) = &mut control.behavior else {
                     return false;
@@ -4036,11 +4337,13 @@ impl BaseRuntime {
                 self.submit_collection_value(
                     input.tree,
                     input.store,
-                    input.surface,
                     id,
-                    target,
-                    seat,
-                    source,
+                    EditOrigin {
+                        target,
+                        surface: input.surface,
+                        seat,
+                        source,
+                    },
                     value,
                     None,
                 );
@@ -4449,12 +4752,6 @@ impl Collection {
             let _ = tree.release_pointer_capture(press.pointer, content);
         }
     }
-}
-
-fn collection_is_multiple(runtime: &BaseRuntime, id: ControlId) -> bool {
-    runtime
-        .collection(id)
-        .is_some_and(|collection| collection.multiple)
 }
 
 impl BaseRuntime {

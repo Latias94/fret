@@ -54,9 +54,10 @@ impl Behavior {
             | ControlKind::RadioGroup
             | ControlKind::ToggleGroup
             | ControlKind::Toolbar => Self::Choices(Box::new(Choices::new(kind))),
-            ControlKind::Field | ControlKind::Fieldset | ControlKind::Form => {
-                Self::Form(Box::new(FormBehavior::new(kind)))
-            }
+            ControlKind::Field
+            | ControlKind::Fieldset
+            | ControlKind::Form
+            | ControlKind::PinInput => Self::Form(Box::new(FormBehavior::new(kind))),
             ControlKind::Slider
             | ControlKind::SplitPane
             | ControlKind::ScrollBar

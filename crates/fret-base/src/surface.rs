@@ -423,7 +423,7 @@ fn solve_control_layout(
     mut layout: impl FnMut(SurfaceFrameInput, &mut UiTree, &mut TextLayoutCache),
 ) {
     layout(input, tree, text);
-    controls.sync_layout(tree);
+    controls.sync_layout_with_text(tree, text);
     let mut pass = LayoutPass::new(input.viewport)
         .for_surface(input.render_surface())
         .for_root(input.root, input.root_sizing)
@@ -433,7 +433,7 @@ fn solve_control_layout(
     }
     if tree.needs_layout(&pass) {
         layout(input, tree, text);
-        controls.sync_layout(tree);
+        controls.sync_layout_with_text(tree, text);
     }
 }
 
