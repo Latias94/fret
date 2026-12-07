@@ -1,0 +1,8 @@
+@fret(1)
+template Main {
+    box {
+        Card()
+        export @part(caption)
+        box { width: 10px }
+    }
+}

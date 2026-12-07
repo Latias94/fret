@@ -178,7 +178,7 @@ fn variant(name: &str, value: UiValue) -> UiValue {
 
 #[test]
 fn enum_match_binds_exact_payload_and_preserves_external_dependencies() {
-    let expr = compile_enum("match (reading) { Reading::First(v) | Second(v) => v, Missing | Note(_) => 0u64, null => 0u64 }").unwrap();
+    let expr = compile_enum("match (reading) { Reading::First(v,) | Second(v) => v, Missing | Note(_,) => 0u64, null => 0u64 }").unwrap();
     assert_eq!(expr.dependencies().collect::<Vec<_>>(), [PathId(1)]);
     assert_eq!(expr.static_kind(|_| None), Some(ValueKind::U64));
     for name in ["First", "Second"] {

@@ -45,9 +45,10 @@ impl Parser<'_> {
                     seen = Some(power);
                 }
                 self.bump();
+                self.newlines();
                 if k == K::Question {
                     self.expr(1);
-                    if self.expect(K::Colon) {
+                    if self.expect_cont(K::Colon) {
                         self.expr(power);
                     }
                     self.finish(m, K::TernaryExpr);
@@ -66,26 +67,20 @@ impl Parser<'_> {
         match self.kind() {
             K::Ident if self.at("match") => self.node(K::MatchExpr, |p| {
                 p.bump();
-                p.condition();
+                let arity = p.scrutinees();
                 p.args(K::LBrace, K::RBrace, false, |p| {
                     p.node(K::ValueArm, |p| {
-                        p.pattern();
-                        p.expect(K::Arrow);
+                        p.arm_pattern(arity);
+                        p.expect_cont(K::Arrow);
                         p.expr(1);
                     })
                 });
             }),
-            K::Ident if !matches!(self.word(), "true" | "false" | "null") => {
+            K::Ident if !scalar_word(self.word()) => {
                 let m = self.mark();
-                self.name();
+                self.path_ref();
                 if self.kind() == K::LParen {
-                    self.args(K::LParen, K::RParen, true, |p| {
-                        if p.named(&[K::Colon]) {
-                            p.record_field();
-                        } else {
-                            p.expr(1);
-                        }
-                    });
+                    self.args(K::LParen, K::RParen, true, Self::arg);
                     self.finish(m, K::CallExpr);
                 } else {
                     self.finish(m, K::NameExpr);
@@ -103,28 +98,76 @@ impl Parser<'_> {
             }),
             K::Amp => self.reference(),
             K::LParen => self.node(K::ParenExpr, |p| p.condition()),
-            K::LBracket => self.node(K::ListExpr, |p| {
-                p.args(K::LBracket, K::RBracket, true, |p| p.expr(1))
-            }),
-            K::LBrace => self.node(K::RecordExpr, |p| {
-                p.args(K::LBrace, K::RBrace, true, Self::record_field)
-            }),
+            K::LBracket => self.list_expr(),
+            K::LBrace => self.record_expr(),
             _ => self.node(K::LiteralExpr, Self::literal),
         }
     }
     pub(super) fn condition(&mut self) {
         self.delimited(K::LParen, K::RParen, |p| p.expr(1));
     }
+
+    pub(super) fn scrutinees(&mut self) -> usize {
+        let mut arity = 0;
+        self.args(K::LParen, K::RParen, false, |p| {
+            arity += 1;
+            if arity == 9 {
+                p.error(D::UnexpectedToken, "match accepts at most eight scrutinees");
+            }
+            p.expr(1);
+        });
+        arity
+    }
     pub(super) fn named(&self, bindings: &[K]) -> bool {
         self.kind() == K::Ident && value(self.word()) && bindings.contains(&self.next())
     }
-    pub(super) fn record_field(&mut self) {
-        self.node(K::RecordField, |p| {
-            p.ident(value);
-            p.expect(K::Colon);
-            p.expr(1);
+    pub(super) fn arg(&mut self) {
+        if self.named(&[K::Colon]) {
+            self.node(K::RecordField, Self::named_value);
+        } else {
+            self.expr(1);
+        }
+    }
+
+    pub(super) fn list_expr(&mut self) {
+        self.node(K::ListExpr, |p| {
+            p.args(K::LBracket, K::RBracket, true, |p| {
+                if p.kind() == K::Ellipsis {
+                    p.node(K::ListSpread, |p| {
+                        p.bump();
+                        p.expr(1);
+                    });
+                } else {
+                    p.expr(1);
+                }
+            });
         });
     }
+
+    pub(super) fn record_expr(&mut self) {
+        self.node(K::RecordExpr, |p| {
+            p.args(K::LBrace, K::RBrace, true, Self::record_field);
+        });
+    }
+
+    fn record_field(&mut self) {
+        self.node(K::RecordField, |p| {
+            if p.eat(K::Ellipsis) {
+                p.expr(1);
+            } else if p.named(&[K::Colon]) {
+                p.named_value();
+            } else {
+                p.ident(bindable);
+            }
+        });
+    }
+
+    fn named_value(&mut self) {
+        self.ident(value);
+        self.expect_cont(K::Colon);
+        self.expr(1);
+    }
+
     pub(super) fn literal(&mut self) {
         match self.kind() {
             K::NumCandidate => {
@@ -133,7 +176,7 @@ impl Parser<'_> {
             K::String | K::Raw | K::Color => {
                 self.bump();
             }
-            K::Ident if matches!(self.word(), "true" | "false" | "null") => {
+            K::Ident if scalar_word(self.word()) => {
                 self.bump();
             }
             _ => {
@@ -141,10 +184,50 @@ impl Parser<'_> {
             }
         }
     }
-    pub(super) fn pattern(&mut self) {
+    pub(super) fn arm_pattern(&mut self, arity: usize) {
+        if self.kind() == K::LParen {
+            loop {
+                let start = self.peek(0).range.start;
+                let mut items = 0;
+                self.node(K::TuplePattern, |p| {
+                    p.args(K::LParen, K::RParen, false, |p| {
+                        items += 1;
+                        p.pattern();
+                    });
+                });
+                let range = TextRange::new(start, self.previous.max(start));
+                if arity == 1 {
+                    self.error_at(
+                        D::UnexpectedToken,
+                        range,
+                        "tuple pattern requires multiple scrutinees",
+                    );
+                } else if arity != items {
+                    self.error_at(
+                        D::UnexpectedToken,
+                        range,
+                        "tuple pattern arity must match the scrutinee count",
+                    );
+                }
+                if !self.eat_cont(K::Pipe) {
+                    break;
+                }
+            }
+        } else {
+            if arity > 1 && !(self.at("_") && self.next() == K::Arrow) {
+                self.error(
+                    D::UnexpectedToken,
+                    "multiple scrutinees require a tuple pattern or `_`",
+                );
+            }
+            self.pattern();
+        }
+    }
+
+    fn pattern(&mut self) {
         self.node(K::Pattern, |p| {
             p.case();
-            while p.eat(K::Pipe) {
+            while p.eat_cont(K::Pipe) {
                 p.case();
             }
         });
@@ -157,18 +240,45 @@ impl Parser<'_> {
             if p.eat(K::Minus) {
                 p.check_negative_unsigned();
                 p.numeric(Num::Any);
-            } else if p.kind() == K::Ident && !matches!(p.word(), "true" | "false" | "null") {
+            } else if p.kind() == K::Ident && !scalar_word(p.word()) {
+                if p.word().starts_with('_') {
+                    p.ident(local_bind);
+                    return;
+                }
+                if matches!(p.word(), "let" | "match")
+                    && !matches!(p.next(), K::ColonColon | K::LParen)
+                {
+                    p.error(
+                        D::InvalidIdentifier,
+                        "reserved word cannot bind a pattern value",
+                    );
+                }
                 p.name();
                 if p.kind() == K::LParen {
-                    p.delimited(K::LParen, K::RParen, |p| {
-                        if !p.eat_word("_") {
-                            p.ident(bindable);
-                        }
-                    });
+                    p.args(K::LParen, K::RParen, false, Self::pat_arg);
                 }
             } else {
                 p.literal();
             }
+        });
+    }
+
+    fn pat_arg(&mut self) {
+        self.node(K::PatArg, |p| {
+            if p.eat(K::Ellipsis) {
+                if !(p.kind() == K::RParen || p.kind() == K::Comma && p.next() == K::RParen) {
+                    p.error(
+                        D::UnexpectedToken,
+                        "rest pattern must be the final argument",
+                    );
+                }
+                return;
+            }
+            if p.named(&[K::Colon]) {
+                p.ident(value);
+                p.expect(K::Colon);
+            }
+            p.pattern();
         });
     }
     fn check_negative_unsigned(&mut self) {
@@ -197,12 +307,12 @@ impl Parser<'_> {
     }
     pub(super) fn binding(&mut self) {
         self.node(K::Binding, |p| {
-            if p.eat(K::Colon) {
+            if p.eat_cont(K::Colon) {
                 p.expr(1);
             } else {
-                if p.eat(K::BindForward) {
+                if p.eat_cont(K::BindForward) {
                     p.expr(1);
-                } else if p.expect(K::Bind) {
+                } else if p.expect_cont(K::Bind) {
                     p.writable();
                 }
                 if p.eat_word("using") {
@@ -333,9 +443,7 @@ impl Parser<'_> {
                             if p.eat(K::Minus) {
                                 p.check_negative_unsigned();
                                 p.numeric(Num::Any);
-                            } else if p.kind() == K::Ident
-                                && !matches!(p.word(), "true" | "false" | "null")
-                            {
+                            } else if p.kind() == K::Ident && !scalar_word(p.word()) {
                                 p.ident(id);
                             } else {
                                 p.literal();
@@ -392,4 +500,8 @@ impl Parser<'_> {
             _ => return None,
         })
     }
+}
+
+fn scalar_word(word: &str) -> bool {
+    matches!(word, "true" | "false" | "null" | "auto")
 }

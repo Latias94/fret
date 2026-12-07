@@ -136,7 +136,12 @@ struct ParsedParts {
     delimiter_depth: usize,
     revision: Option<TextRange>,
 }
-fn parse_parts(source: &str, limits: ParseLimits, entry: Entry) -> ParsedParts {
+fn parse_parts(
+    source: &str,
+    limits: ParseLimits,
+    entry: Entry,
+    at_source_end: bool,
+) -> ParsedParts {
     let mut lexed = if entry == Entry::Interpolation {
         lexer::lex_interpolation(source, limits)
     } else {
@@ -158,7 +163,8 @@ fn parse_parts(source: &str, limits: ParseLimits, entry: Entry) -> ParsedParts {
     } else {
         entry
     };
-    let (green, diagnostics) = parser::Parser::run(source, lexed, limits, selected, header);
+    let (green, diagnostics) =
+        parser::Parser::run(source, lexed, limits, selected, header, at_source_end);
     ParsedParts {
         green,
         diagnostics,
@@ -174,7 +180,7 @@ fn parse_snapshot(source: Source, limits: ParseLimits, entry: Entry) -> Parse {
         checkpoints,
         delimiter_depth,
         revision,
-    } = parse_parts(&source, limits, entry);
+    } = parse_parts(&source, limits, entry, true);
     Parse {
         source,
         green,
@@ -256,6 +262,7 @@ pub enum DirectiveOwner {
     Frame,
     Keymap,
     Body,
+    Declaration,
 }
 /// Parse a complete standalone directive in a node context.
 pub fn parse_directive_payload(source: &str) -> Parse {
@@ -483,6 +490,7 @@ fn reparse_region(
         source.get(start as usize..new_end as usize)?,
         prev.limits,
         *entry,
+        new_end as usize == source.len(),
     );
     if !diagnostics.is_empty() {
         return None;

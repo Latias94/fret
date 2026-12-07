@@ -117,20 +117,24 @@ pub(crate) fn forbidden_control(c: char) -> Option<(D, &'static str)> {
 fn run_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'%')
 }
-fn mantissa_prefix(s: &str) -> usize {
-    let b = s.as_bytes();
-    let mut i = 0;
-    while b.get(i).is_some_and(u8::is_ascii_digit) {
+fn digit_run(bytes: &[u8], mut i: usize, separators: bool) -> usize {
+    while bytes.get(i).is_some_and(u8::is_ascii_digit) {
         i += 1;
-    }
-    if i == 0 {
-        return 0;
-    }
-    if b.get(i) == Some(&b'.') && b.get(i + 1).is_some_and(u8::is_ascii_digit) {
-        i += 1;
-        while b.get(i).is_some_and(u8::is_ascii_digit) {
+        if separators
+            && bytes.get(i) == Some(&b'_')
+            && bytes.get(i + 1).is_some_and(u8::is_ascii_digit)
+        {
             i += 1;
         }
+    }
+    i
+}
+
+fn mantissa_prefix(s: &str, separators: bool) -> usize {
+    let b = s.as_bytes();
+    let i = digit_run(b, 0, separators);
+    if i > 0 && b.get(i) == Some(&b'.') && b.get(i + 1).is_some_and(u8::is_ascii_digit) {
+        return digit_run(b, i + 1, separators);
     }
     i
 }
@@ -138,7 +142,7 @@ fn mantissa_prefix(s: &str) -> usize {
 /// Byte length of a decimal number prefix, including a complete exponent.
 fn number_prefix(s: &str) -> usize {
     let b = s.as_bytes();
-    let mut i = mantissa_prefix(s);
+    let mut i = mantissa_prefix(s, true);
     if i == 0 {
         return 0;
     }
@@ -147,12 +151,9 @@ fn number_prefix(s: &str) -> usize {
         if matches!(b.get(j), Some(b'+' | b'-')) {
             j += 1;
         }
-        let first = j;
-        while b.get(j).is_some_and(u8::is_ascii_digit) {
-            j += 1;
-        }
-        if j > first {
-            i = j;
+        let end = digit_run(b, j, true);
+        if end > j {
+            i = end;
         }
     }
     i
@@ -171,14 +172,31 @@ pub(crate) fn number_kind(candidate: &str) -> Option<NumberKind> {
         return None;
     }
     let (magnitude, suffix) = candidate.split_at(prefix);
-    let uint = magnitude.bytes().all(|byte| byte.is_ascii_digit());
+    let uint = !magnitude.contains(['.', 'e', 'E']);
     Some(match suffix {
         "" if uint => NumberKind::Uint,
         "" => NumberKind::Number,
         "px" | "rem" | "vw" | "vh" | "vmin" | "vmax" | "%" | "fr" | "ms" | "s" | "deg" | "rad"
         | "turn" | "x" => NumberKind::Unit,
-        "u64" if uint && magnitude.parse::<u64>().is_ok() => NumberKind::Unit,
+        "u64" if uint && uint_value(magnitude).is_some() => NumberKind::Unit,
         _ => return None,
+    })
+}
+
+pub(crate) fn uint_value(text: &str) -> Option<u64> {
+    if text.is_empty() || digit_run(text.as_bytes(), 0, true) != text.len() {
+        return None;
+    }
+    text.bytes()
+        .filter(|&byte| byte != b'_')
+        .try_fold(0u64, |value, byte| {
+            value.checked_mul(10)?.checked_add(u64::from(byte - b'0'))
+        })
+}
+
+pub(crate) fn separated_mantissa_with_exponent_marker(text: &str) -> bool {
+    text.strip_suffix(['e', 'E']).is_some_and(|mantissa| {
+        mantissa.contains('_') && mantissa_prefix(mantissa, true) == mantissa.len()
     })
 }
 
@@ -186,7 +204,7 @@ fn numeric_candidate_len(s: &str) -> usize {
     let mut n = s.bytes().take_while(|&b| run_byte(b)).count();
     if matches!(s.as_bytes().get(n), Some(b'+' | b'-'))
         && matches!(s.as_bytes().get(n - 1), Some(b'e' | b'E'))
-        && mantissa_prefix(&s[..n - 1]) == n - 1
+        && mantissa_prefix(&s[..n - 1], false) == n - 1
     {
         n += 1;
         n += s[n..].bytes().take_while(|&b| run_byte(b)).count();
@@ -617,6 +635,8 @@ impl Lexer<'_> {
     }
     fn interpolation(&mut self, depth: usize, braced: bool) {
         let mut closers = Vec::new();
+        let mut type_depth = 0usize;
+        let mut previous = K::InterpOpen;
         let mut pending = 0usize;
         let mut precision = false;
         while self.can_scan() {
@@ -634,6 +654,7 @@ impl Lexer<'_> {
             }
             if !precision
                 && closers.is_empty()
+                && type_depth == 0
                 && pending == 0
                 && s.starts_with(':')
                 && !s.starts_with("::")
@@ -663,12 +684,16 @@ impl Lexer<'_> {
                     );
                 }
             } else if closers.is_empty() {
-                if k == K::Question {
-                    pending += 1;
-                } else if k == K::Colon {
-                    pending = pending.saturating_sub(1);
+                // Only a turbofish opens an angle-delimited type list here.
+                match k {
+                    K::Lt if previous == K::ColonColon || type_depth > 0 => type_depth += 1,
+                    K::Gt | K::Ge => type_depth = type_depth.saturating_sub(1),
+                    K::Question if type_depth == 0 => pending += 1,
+                    K::Colon if type_depth == 0 => pending = pending.saturating_sub(1),
+                    _ => {}
                 }
             }
+            previous = k;
         }
         if braced && self.truncation.is_none() {
             self.error(
@@ -770,12 +795,25 @@ mod tests {
             ("1e-2px", Some(NumberKind::Unit)),
             ("50%", Some(NumberKind::Unit)),
             ("18446744073709551615u64", Some(NumberKind::Unit)),
+            ("1_000_000", Some(NumberKind::Uint)),
+            ("16_384px", Some(NumberKind::Unit)),
+            ("18_446_744_073_709_551_615u64", Some(NumberKind::Unit)),
+            ("0.000_5", Some(NumberKind::Number)),
+            ("1e1_0", Some(NumberKind::Number)),
             ("50%2", None),
             ("2.foo", None),
             ("2xs", None),
             ("1e-", None),
             ("1.0u64", None),
             ("18446744073709551616u64", None),
+            ("18_446_744_073_709_551_616u64", None),
+            ("100_px", None),
+            ("1_.0", None),
+            ("1._0", None),
+            ("1e_2", None),
+            ("1e+_2", None),
+            ("1__0", None),
+            ("1_", None),
         ] {
             let lexed = lex(text, ParseLimits::default());
             assert!(lexed.diagnostics.is_empty(), "{text}");
@@ -783,5 +821,31 @@ mod tests {
             assert_eq!(lexed.tokens[0].range, TextRange::new(0, text.len() as u32));
             assert!(number_kind(text) == expected, "{text}");
         }
+    }
+
+    #[test]
+    fn separated_mantissa_does_not_change_frozen_exponent_tokenization() {
+        let text = "1_0.2_5e-1_0px";
+        let lexed = lex(text, ParseLimits::default());
+        let tokens: Vec<_> = lexed
+            .tokens
+            .iter()
+            .map(|token| {
+                (
+                    token.kind,
+                    &text[token.range.start as usize..token.range.end as usize],
+                )
+            })
+            .collect();
+        assert_eq!(
+            tokens,
+            [
+                (K::NumCandidate, "1_0.2_5e"),
+                (K::Minus, "-"),
+                (K::NumCandidate, "1_0px"),
+                (K::Eof, "")
+            ]
+        );
+        assert!(number_kind(text) == Some(NumberKind::Unit));
     }
 }

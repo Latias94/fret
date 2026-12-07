@@ -34,6 +34,146 @@ fn formats_multiline_node_match_patterns() {
 }
 
 #[test]
+fn wraps_single_payload_binders_without_changing_their_tree() {
+    let input = concat!(
+        "@fret(1)\n",
+        "template Main {\n",
+        "    box {\n",
+        "        on resize(very_long_payload_binder) => emit save()\n",
+        "        match (phase) { Ready(very_long_pattern_binder) => {} }\n",
+        "    }\n",
+        "}\n",
+    );
+    let options = FormatOptions {
+        line_width: 24,
+        ..Default::default()
+    };
+    let formatted = format_source_with_options(input, options).unwrap();
+    assert!(formatted.contains("resize(\n"), "{formatted}");
+    assert!(formatted.contains("Ready(\n"), "{formatted}");
+    assert_eq!(
+        format_source_with_options(&formatted, options).unwrap(),
+        formatted
+    );
+}
+
+#[test]
+fn preserves_nullable_turbofish_in_format_interpolations() {
+    let input = "@fret(1)\nconst label:String=f\"{scale::<List<Int?>?>(1):.2} {ok ? scale::<Int?>(1) : 0:.2}\"\n";
+    let expected = "@fret(1)\nconst label: String = f\"{scale::<List<Int?>?>(1):.2} {ok ? scale::<Int?>(1) : 0:.2}\"\n";
+    assert_eq!(format_source(input).unwrap(), expected);
+    assert!(format_edits(expected).unwrap().is_empty());
+}
+
+#[test]
+fn separates_numeric_candidates_from_postfix_field_dots() {
+    for number in ["1_000", "1e+2"] {
+        let input = format!("@fret(1)\nconst size:Int={number}   .value\n");
+        let expected = format!("@fret(1)\nconst size: Int = {number} .value\n");
+        assert_eq!(format_source(&input).unwrap(), expected);
+        assert!(format_edits(&expected).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn preserves_bom_at_byte_zero_without_spacing_before_the_header() {
+    for newline in ["\n", "\r\n"] {
+        let input = format!("\u{feff}  @fret(1){newline}const size:Int=1{newline}");
+        let expected = format!("\u{feff}@fret(1){newline}const size: Int = 1{newline}");
+        assert_eq!(format_source(&input).unwrap(), expected);
+        let edits = format_edits(&input).unwrap();
+        assert!(edits.iter().all(|edit| edit.start >= '\u{feff}'.len_utf8()));
+        assert_valid_edits(&Source::new("bom.fret", &input), &edits, &expected);
+        assert!(format_edits(&expected).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn formats_pre_freeze_syntax_with_stable_normalized_trees_and_edits() {
+    use fret_syntax::{
+        SyntaxKind as K,
+        ast::{self, AstNode},
+    };
+
+    let fixture = include_str!("../../../crates/fret-syntax/tests/fixtures/pre_freeze.fret");
+    for input in [fixture.to_owned(), fixture.replace('\n', "\r\n")] {
+        for line_width in [34, 60, 100, 180] {
+            let options = FormatOptions {
+                line_width,
+                ..Default::default()
+            };
+            let formatted = format_source_with_options(&input, options)
+                .unwrap_or_else(|err| panic!("width {line_width}: {err}"));
+            let parsed = parse(&formatted);
+            assert!(parsed.is_ok(), "{:?}", parsed.diagnostics());
+            assert_eq!(parsed.lossless_print(), formatted);
+            assert_eq!(
+                format_source_with_options(&formatted, options).unwrap(),
+                formatted
+            );
+            assert_valid_edits(
+                &Source::new("pre_freeze.fret", &input),
+                &format_edits_with_options(&input, options).unwrap(),
+                &formatted,
+            );
+            assert!(
+                format_edits_with_options(&formatted, options)
+                    .unwrap()
+                    .is_empty()
+            );
+            for fragment in [
+                "export(package)",
+                "Choices<T> = List<",
+                "from Idle | Pending -> Active | Ready",
+                "play motion::pulse",
+                "export @part(caption)",
+                "...root",
+                "request: revision",
+                "...base,",
+                "auto: 1",
+                "choose::<",
+                "@deprecated(",
+            ] {
+                assert!(
+                    formatted.contains(fragment),
+                    "Missing {fragment:?} at width {line_width}: {formatted}"
+                );
+            }
+            let cards: Vec<_> = parsed
+                .root()
+                .descendants()
+                .filter_map(ast::Node::cast)
+                .filter(|node| {
+                    node.name()
+                        .is_some_and(|name| name.syntax().text() == "Card")
+                })
+                .collect();
+            assert_eq!(cards.len(), 3);
+            assert_eq!(cards[0].syntax().text().trim(), "Card()");
+            assert_eq!(cards[1].syntax().text().trim(), "Card() {}");
+            assert!(ast::token(cards[2].syntax(), K::LBrace).is_some());
+            assert_eq!(
+                cards[2]
+                    .items()
+                    .map(|item| item.syntax().kind())
+                    .collect::<Vec<_>>(),
+                [K::StandaloneLeaf]
+            );
+
+            let part = parsed
+                .root()
+                .descendants()
+                .find_map(ast::ExportPart::cast)
+                .unwrap();
+            assert_eq!(
+                part.doc_comments()[0].text(),
+                "/// Public caption endpoint."
+            );
+        }
+    }
+}
+
+#[test]
 fn wraps_known_directives_and_preserves_opaque_directives() {
     let source = concat!(
         "@fret(1)\ntemplate Main {\n",

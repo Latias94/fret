@@ -149,7 +149,7 @@ template Button {
     event close(Request)
     button { key: "close"; on click => emit self::close({ key: 42u64 }); }
 }
-template Main { Button { on close(request) => emit report(request.key); } }
+template Main { Button { on close(request,) => emit report(request.key); } }
 "#;
     let mut tree = UiTree::new();
     let mut store = DataStore::new();

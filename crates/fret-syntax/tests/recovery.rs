@@ -140,6 +140,278 @@ fn incremental_sweeps_match_cold() {
         }
     }
 }
+
+#[test]
+fn missing_initializer_keeps_the_following_node() {
+    use ast::{AstNode, Node};
+
+    for boundary in ["\n", "\r\n", " /* line\n break */ "] {
+        let source = format!(
+            "@fret(1)\ntemplate Card {{\n    state count: Int = 10{boundary}    box {{ opacity: count }}\n}}\n"
+        );
+        let original = parse(&source);
+        assert!(original.is_ok(), "{:?}", original.diagnostics());
+        let offset = source.find("10").unwrap() as u32;
+        let incremental = reparse_incremental(
+            &original,
+            TextEdit {
+                range: TextRange::new(offset, offset + 2),
+                replacement: String::new(),
+            },
+        );
+        let cold = parse(incremental.source());
+        assert_lossless(&incremental, &source.replacen("10", "", 1));
+        assert_eq!(incremental.root().green(), cold.root().green());
+        assert_eq!(incremental.diagnostics(), cold.diagnostics());
+        assert_eq!(incremental.diagnostics().len(), 1);
+        let node = incremental
+            .root()
+            .descendants()
+            .find_map(Node::cast)
+            .unwrap();
+        assert_eq!(node.syntax().text(), "box { opacity: count }");
+    }
+}
+
+#[test]
+fn missing_rhs_keeps_the_following_declaration() {
+    use SyntaxKind as K;
+
+    for boundary in ["\n", "\r\n", " /* line\n break */ "] {
+        for (declaration, kind) in [
+            ("const kept: Int = 2", K::ConstDecl),
+            ("fn kept() -> Int = 2", K::FnDecl),
+            ("type Kept = Int", K::TypeAlias),
+            ("context kept: Int", K::ContextDecl),
+            ("template Kept {}", K::Template),
+            ("struct Kept {}", K::Struct),
+            ("enum Kept { One }", K::Enum),
+            ("import \"kept.fret\"", K::Import),
+            ("export(package) const kept: Int = 2", K::ConstDecl),
+            ("extern kept: Int", K::Extern),
+            ("action kept()", K::Action),
+            ("state kept: Int = 2", K::State),
+            ("computed kept: Int = 2", K::Computed),
+            ("theme kept {}", K::Theme),
+            ("style (.kept) {}", K::SharedStyle),
+            ("layer base {}", K::LayerBlock),
+            ("keyframes kept {}", K::Keyframes),
+            ("keymap Kept {}", K::Keymap),
+        ] {
+            let source = format!("@fret(1)\nconst broken: Int ={boundary}{declaration}");
+            let parsed = parse(&source);
+            assert_lossless(&parsed, &source);
+            let [diagnostic] = parsed.diagnostics() else {
+                panic!("{source}: {:?}", parsed.diagnostics());
+            };
+            assert_eq!(
+                diagnostic.code,
+                DiagnosticCode::MissingExpression,
+                "{source}"
+            );
+            let kept = parsed.root().children().last().unwrap();
+            assert_eq!(kept.kind(), kind, "{source}");
+            assert_eq!(kept.text(), declaration);
+        }
+    }
+
+    for rhs in ["const", "fn(1)", "context::current", "type + 2"] {
+        let parsed = parse(&format!("@fret(1)\nconst value: Int =\n{rhs}\n"));
+        assert!(parsed.is_ok(), "{rhs}: {:?}", parsed.diagnostics());
+    }
+}
+
+#[test]
+fn pure_block_extra_tail_keeps_the_following_template_member() {
+    use ast::{AstNode, Out, Param, Template};
+
+    for extra in ["\nsecond", "; match (value) { A => 1, _ => 2 }"] {
+        let source = format!(
+            "@fret(1)\ntemplate Main {{\n  out size: Int {{ first{extra} }}\n  param ok: Int\n}}\n"
+        );
+        let parsed = parse(&source);
+        assert_lossless(&parsed, &source);
+        assert_eq!(
+            parsed.diagnostics().len(),
+            1,
+            "{source}: {:?}",
+            parsed.diagnostics()
+        );
+        let template = parsed.root().children().find_map(Template::cast).unwrap();
+        let mut items = template.items();
+        let out = Out::cast(items.next().unwrap().syntax().clone()).unwrap();
+        let block = out.pure_block().unwrap();
+        assert_eq!(block.tail().unwrap().syntax().text(), "first");
+        assert!(ast::token(block.syntax(), SyntaxKind::RBrace).is_some());
+        let kept = Param::cast(items.next().unwrap().syntax().clone()).unwrap();
+        assert_eq!(kept.syntax().text().trim(), "param ok: Int");
+        assert!(items.next().is_none());
+    }
+}
+
+#[test]
+fn incremental_pure_block_switch_before_a_same_line_sibling_matches_cold() {
+    check_incremental_pure_block_switch(" ", false);
+    check_incremental_pure_block_switch("; ", true);
+}
+
+#[test]
+fn incremental_pure_block_switch_before_a_next_line_sibling_matches_cold() {
+    check_incremental_pure_block_switch("\n", true);
+    check_incremental_pure_block_switch(" /* line\n break */ ", true);
+}
+
+fn check_incremental_pure_block_switch(separator: &str, expression_valid: bool) {
+    for (head, sibling, end) in [
+        ("fn f() -> T", "const y: Int = 1", ""),
+        ("computed x: T", "const y: Int = 1", ""),
+        ("template Main {\n  computed x: T", "param y: Int", "\n}"),
+        ("template Main {\n  out x: T", "param y: Int", "\n}"),
+    ] {
+        let block = format!("@fret(1)\n{head} {{ x }}{separator}{sibling}{end}");
+        let offset = block.find("{ x }").unwrap() as u32;
+        let before = parse(&block);
+        assert!(before.is_ok(), "{block}: {:?}", before.diagnostics());
+        let expr = block.replacen("{ x }", "= { x }", 1);
+        let after = reparse_incremental(
+            &before,
+            TextEdit {
+                range: TextRange::new(offset, offset),
+                replacement: "= ".into(),
+            },
+        );
+        assert_eq!(
+            after.is_ok(),
+            expression_valid,
+            "{expr}: {:?}",
+            after.diagnostics()
+        );
+        let before = reparse_incremental(
+            &after,
+            TextEdit {
+                range: TextRange::new(offset, offset + 2),
+                replacement: String::new(),
+            },
+        );
+        for (edited, expected) in [(after, expr.as_str()), (before, block.as_str())] {
+            let cold = parse(expected);
+            assert_lossless(&edited, expected);
+            assert_eq!(edited.diagnostics(), cold.diagnostics(), "{expected}");
+            assert_eq!(edited.root().green(), cold.root().green(), "{expected}");
+            assert_eq!(edited.checkpoints(), cold.checkpoints(), "{expected}");
+        }
+    }
+}
+
+#[test]
+fn pre_freeze_incremental_edits_preserve_tree_diagnostics_and_checkpoints() {
+    let source = include_str!("fixtures/pre_freeze.fret");
+    let mut before = parse(source);
+    assert!(before.is_ok(), "{:?}", before.diagnostics());
+    for (old, new, valid) in [
+        ("1_024", "1_0.2_5e-1_0", true),
+        ("1_0.2_5e-1_0", "1_0.2_5e-_0", false),
+        ("1_0.2_5e-_0", "1_024", true),
+        ("Picker::<T>", "Picker::<T>::<T>", false),
+        ("Picker::<T>::<T>", "Picker::<\r\nT,>", true),
+        ("(Idle, Owner)", "(Idle)", false),
+        ("(Idle)", "(Idle, Owner)", true),
+        ("...root", "Card()\n     ...root", false),
+        ("Card()\n     ...root", "...root", true),
+        (
+            "/* keep this\n    explanation */",
+            "/* moved\r\n    explanation */",
+            true,
+        ),
+        ("export(package)", "export(", false),
+    ] {
+        let start = before.source().find(old).unwrap();
+        let end = start + old.len();
+        let mut expected = before.source().to_owned();
+        expected.replace_range(start..end, new);
+        let after = reparse_incremental(
+            &before,
+            TextEdit {
+                range: TextRange::new(start as u32, end as u32),
+                replacement: new.into(),
+            },
+        );
+        let cold = parse(&expected);
+        assert_lossless(&after, &expected);
+        assert_eq!(after.is_ok(), valid, "{new:?}: {:?}", after.diagnostics());
+        assert_eq!(after.root().green(), cold.root().green(), "{new:?}");
+        assert_eq!(after.diagnostics(), cold.diagnostics(), "{new:?}");
+        assert_eq!(after.checkpoints(), cold.checkpoints(), "{new:?}");
+        before = after;
+    }
+}
+
+#[test]
+fn doc_comments_attach_only_across_contiguous_doc_lines() {
+    use ast::{AstNode, EnumCase, ExportPart, Field, Param, Slot, Struct};
+
+    let source = concat!(
+        "@fret(1) /// header tail\n",
+        "/// detached\n\n",
+        "/// choose a value\n",
+        "\t/// with a label\n",
+        "export(package) struct Choice<T> {\n",
+        "    /// shown to the user\n",
+        "    label: String /// trailing\n",
+        "    /* comment\n    /// inside block */\n",
+        "    value: T\n",
+        "}\n",
+        "enum View {\n",
+        "    /// first variant\n",
+        "    One, /// comma tail\n",
+        "    Two,\n",
+        "}\n",
+        "template Main {\n",
+        "    /// separated by an ordinary comment\n",
+        "    // ordinary\n",
+        "    param label: String\n",
+        "    if (open) {}\n",
+        "    /// available after the preceding branch\n",
+        "    slot body\n",
+        "    Card() {\n",
+        "        /// exported label\n",
+        "        export @part(label)\n",
+        "    }\n",
+        "}\n",
+    );
+    for source in [source.to_owned(), source.replace('\n', "\r\n")] {
+        let parsed = parse(&source);
+        assert_lossless(&parsed, &source);
+        assert!(parsed.is_ok(), "{:?}", parsed.diagnostics());
+        let root = parsed.root();
+        fn docs<T: AstNode>(node: T) -> Vec<String> {
+            node.doc_comments()
+                .into_iter()
+                .map(|doc| doc.text().to_owned())
+                .collect()
+        }
+        let record = root.descendants().find_map(Struct::cast).unwrap();
+        assert_eq!(
+            docs(record.clone()),
+            ["/// choose a value", "/// with a label"]
+        );
+        let mut fields = root.descendants().filter_map(Field::cast);
+        assert_eq!(docs(fields.next().unwrap()), ["/// shown to the user"]);
+        assert!(docs(fields.next().unwrap()).is_empty());
+        let mut cases = root.descendants().filter_map(EnumCase::cast);
+        assert_eq!(docs(cases.next().unwrap()), ["/// first variant"]);
+        assert!(docs(cases.next().unwrap()).is_empty());
+        assert!(docs(root.descendants().find_map(Param::cast).unwrap()).is_empty());
+        assert_eq!(
+            docs(root.descendants().find_map(Slot::cast).unwrap()),
+            ["/// available after the preceding branch"]
+        );
+        assert_eq!(
+            docs(root.descendants().find_map(ExportPart::cast).unwrap()),
+            ["/// exported label"]
+        );
+    }
+}
 #[test]
 fn limits_and_truncated_sources() {
     let limits = ParseLimits {
@@ -484,6 +756,62 @@ fn interpolation_fragments_use_format_tokens() {
             ast::token(&interpolation, SyntaxKind::FmtPrecision)
                 .unwrap()
                 .text(),
+            ".2"
+        );
+    }
+}
+
+#[test]
+fn nullable_turbofish_preserves_interpolation_precision_tokens() {
+    use SyntaxKind as K;
+
+    for (expression, kind, question_count) in [
+        ("scale::<Int?>(1)", K::CallExpr, 1),
+        ("scale::<List<Int?>?>(1)", K::CallExpr, 2),
+        ("ok ? scale::<Int?>(1) : 0", K::TernaryExpr, 2),
+        (
+            "value < limit ? scale::/* type */<Int?>(1) : 0",
+            K::TernaryExpr,
+            2,
+        ),
+    ] {
+        let source = format!("@fret(1)\nconst label: String = f\"{{{expression}:.2}}\"\n");
+        let lexed = lexer::lex(&source, ParseLimits::default());
+        assert!(
+            lexed.diagnostics.is_empty(),
+            "{source}: {:?}",
+            lexed.diagnostics
+        );
+        assert_eq!(
+            lexed
+                .tokens
+                .iter()
+                .filter(|token| token.kind == K::Question)
+                .count(),
+            question_count
+        );
+        assert_eq!(
+            lexed
+                .tokens
+                .iter()
+                .filter(|token| token.kind == K::FmtColon)
+                .count(),
+            1,
+            "{source}"
+        );
+
+        let parsed = parse(&source);
+        assert_lossless(&parsed, &source);
+        assert!(parsed.is_ok(), "{source}: {:?}", parsed.diagnostics());
+        let interpolation = parsed
+            .root()
+            .descendants()
+            .find(|node| node.kind() == K::Interpolation)
+            .unwrap();
+        assert_eq!(interpolation.children().next().unwrap().kind(), kind);
+        assert_eq!(ast::token(&interpolation, K::FmtColon).unwrap().text(), ":");
+        assert_eq!(
+            ast::token(&interpolation, K::FmtPrecision).unwrap().text(),
             ".2"
         );
     }

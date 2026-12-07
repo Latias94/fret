@@ -2,6 +2,7 @@ use fret_data::{
     asset::AssetUri,
     schema::{BindingMode, PortDescriptor, TagDescriptor},
 };
+use fret_syntax::ast::{AstNode, Case};
 
 use super::*;
 use crate::{
@@ -183,11 +184,11 @@ pub(super) fn has_pattern_shadow(node: &SyntaxNode, name: &str) -> bool {
                 .take_while(|token| token.text() != "in")
                 .any(|token| token.kind() == K::Ident && token.text() == name),
             K::NodeArm => child(parent, K::Pattern).is_some_and(|pattern| {
-                pattern.descendants().any(|part| {
-                    part.kind() == K::Case
-                        && tokens(&part)
-                            .any(|token| token.kind() == K::Ident && token.text() == name)
-                })
+                pattern
+                    .descendants()
+                    .filter_map(Case::cast)
+                    .filter_map(|case| case.payload_binder())
+                    .any(|token| token.text() == name)
             }),
             _ => false,
         }

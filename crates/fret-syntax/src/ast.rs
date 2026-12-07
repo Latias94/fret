@@ -4,6 +4,11 @@ use crate::{SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken};
 pub trait AstNode: Sized {
     fn cast(node: SyntaxNode) -> Option<Self>;
     fn syntax(&self) -> &SyntaxNode;
+
+    /// Contiguous documentation comment tokens above this syntax node.
+    fn doc_comments(&self) -> Vec<SyntaxToken> {
+        self.syntax().leading_doc_comments()
+    }
 }
 macro_rules! views {($($name:ident),* $(,)?)=>{$(
     #[derive(Clone,Debug)]
@@ -118,7 +123,27 @@ views!(
     SurfaceKey,
     DirectivePayload,
     DirectiveField,
-    Interpolation
+    Interpolation,
+    PackageVisibility,
+    ImportList,
+    ImportItem,
+    TypeParams,
+    Turbofish,
+    TypeAlias,
+    ConstDecl,
+    ContextDecl,
+    FnDecl,
+    FnParams,
+    FnParam,
+    PureBlock,
+    NodeSelfMod,
+    PayloadField,
+    BindField,
+    MatchHandler,
+    HandlerArm,
+    TuplePattern,
+    PatArg,
+    ListSpread,
 );
 pub fn children<'a, T: AstNode + 'a>(node: &'a SyntaxNode) -> impl Iterator<Item = T> + 'a {
     node.children().filter_map(T::cast)
@@ -213,11 +238,16 @@ impl AstNode for Item {
             SyntaxKind::Import
                 | SyntaxKind::Enum
                 | SyntaxKind::Struct
+                | SyntaxKind::TypeAlias
+                | SyntaxKind::ConstDecl
+                | SyntaxKind::ContextDecl
+                | SyntaxKind::FnDecl
                 | SyntaxKind::Event
                 | SyntaxKind::Forward
                 | SyntaxKind::Out
                 | SyntaxKind::Let
                 | SyntaxKind::RootBlock
+                | SyntaxKind::NodeSelfMod
                 | SyntaxKind::NestedStyle
                 | SyntaxKind::Choreo
                 | SyntaxKind::Template
@@ -258,11 +288,23 @@ macro_rules! accessors {
 macro_rules! iterators {
     ($name:ident, $($method:ident -> $ty:ident),* $(,)?) => { impl $name { $(pub fn $method(&self)->impl Iterator<Item=$ty>+'_ { children(self.syntax()) })* } };
 }
-accessors!(Template, name -> Name);
+accessors!(Import, selection -> ImportList);
+iterators!(ImportList, items -> ImportItem);
+accessors!(Template, name -> Name, type_params -> TypeParams);
+accessors!(TypeAlias, name -> Name, type_params -> TypeParams, type_expr -> TypeExpr);
+accessors!(Name, turbofish -> Turbofish);
+iterators!(Turbofish, arguments -> TypeExpr);
+accessors!(ConstDecl, type_expr -> TypeExpr, value -> Expr);
+accessors!(ContextDecl, type_expr -> TypeExpr, default_value -> Expr);
+accessors!(FnDecl, type_params -> TypeParams, parameters -> FnParams, return_type -> TypeExpr, expression -> Expr, pure_block -> PureBlock);
+iterators!(FnParams, parameters -> FnParam);
+accessors!(FnParam, type_expr -> TypeExpr);
+accessors!(PureBlock, tail -> Expr);
+iterators!(PureBlock, bindings -> Let);
 accessors!(Param, type_expr -> TypeExpr, default_value -> Expr);
 accessors!(Extern, type_expr -> TypeExpr);
 accessors!(State, type_expr -> TypeExpr, initializer -> Expr);
-accessors!(Computed, type_expr -> TypeExpr, expression -> Expr);
+accessors!(Computed, type_expr -> TypeExpr, expression -> Expr, pure_block -> PureBlock);
 accessors!(Action, payload_type -> TypeExpr);
 accessors!(Consume, type_expr -> TypeExpr, default_value -> Expr);
 accessors!(Provide, expression -> Expr, writable -> Writable);
@@ -277,7 +319,9 @@ accessors!(ParenExpr, expression -> Expr);
 accessors!(PrefixExpr, operand -> Expr);
 accessors!(PostfixField, receiver -> Expr);
 accessors!(NodeArm, pattern -> Pattern);
+accessors!(NodeSelfMod, export_part -> ExportPart, root_spread -> RootSpread);
 accessors!(RecordField, value -> Expr);
+accessors!(ListSpread, value -> Expr);
 accessors!(ValueArm, pattern -> Pattern, value -> Expr);
 accessors!(On, event -> EventKey, handler -> Handler, emission -> EmitOp, set -> SetOp);
 accessors!(SetOp, target -> Writable, value -> Expr);
@@ -302,13 +346,43 @@ iterators!(Slot, items -> Item);
 iterators!(SlotArgs, arguments -> SlotHeadArg);
 iterators!(Actuals, arguments -> Actual);
 iterators!(IfNode, expressions -> Expr, items -> Item);
-iterators!(MatchNode, arms -> NodeArm);
-iterators!(NodeArm, items -> Item);
+iterators!(MatchNode, scrutinees -> Expr, arms -> NodeArm);
+iterators!(NodeArm, items -> Item, tuple_patterns -> TuplePattern);
 iterators!(ForNode, expressions -> Expr, items -> Item);
 iterators!(CommandContext, entries -> ContextEntry);
-iterators!(ListExpr, elements -> Expr);
+iterators!(ListExpr, elements -> Expr, spreads -> ListSpread);
 iterators!(RecordExpr, fields -> RecordField);
-iterators!(MatchExpr, arms -> ValueArm);
+iterators!(MatchExpr, scrutinees -> Expr, arms -> ValueArm);
+iterators!(ValueArm, tuple_patterns -> TuplePattern);
+iterators!(MatchHandler, scrutinees -> Expr, arms -> HandlerArm);
+accessors!(HandlerArm, pattern -> Pattern, handler -> Handler, emission -> EmitOp, set -> SetOp);
+iterators!(HandlerArm, tuple_patterns -> TuplePattern);
+iterators!(TuplePattern, patterns -> Pattern);
+iterators!(Case, arguments -> PatArg);
+accessors!(PatArg, pattern -> Pattern);
+impl Case {
+    /// The binder or discard in a single positional variant payload.
+    pub fn payload_binder(&self) -> Option<SyntaxToken> {
+        let mut arguments = self.arguments();
+        let argument = arguments.next()?;
+        if arguments.next().is_some() {
+            return None;
+        }
+        let case = argument.pattern()?.cases().next()?;
+        let binder = if let Some(name) = child::<Name>(case.syntax()) {
+            token(name.syntax(), SyntaxKind::Ident).filter(|token| {
+                token
+                    .text()
+                    .as_bytes()
+                    .first()
+                    .is_some_and(u8::is_ascii_lowercase)
+            })?
+        } else {
+            token(case.syntax(), SyntaxKind::Ident).filter(|token| token.text() == "_")?
+        };
+        (binder.range() == argument.syntax().range()).then_some(binder)
+    }
+}
 iterators!(TernaryExpr, operands -> Expr);
 iterators!(PostfixIndex, operands -> Expr);
 iterators!(Selector, names -> SelectorName, classes -> ClassSelector, states -> StateSelector, attributes -> Attribute, predicates -> PredFn, parts -> PartTail);
@@ -342,12 +416,12 @@ impl DirectiveField {
     }
 }
 
-accessors!(Enum, name -> Name);
-accessors!(Struct, name -> Name);
+accessors!(Enum, name -> Name, type_params -> TypeParams);
+accessors!(Struct, name -> Name, type_params -> TypeParams);
 accessors!(EnumCase, payload_type -> TypeExpr);
 accessors!(Field, type_expr -> TypeExpr, default_value -> Expr);
 accessors!(Event, payload_type -> TypeExpr);
-accessors!(Out, type_expr -> TypeExpr, expression -> Expr);
+accessors!(Out, type_expr -> TypeExpr, expression -> Expr, pure_block -> PureBlock);
 accessors!(Let, type_expr -> TypeExpr, expression -> Expr);
 accessors!(StyleFact, key -> SurfaceKey, type_expr -> TypeExpr);
 accessors!(Choreo, expression -> Expr);
@@ -356,10 +430,27 @@ accessors!(TrackField, expression -> Expr);
 accessors!(NestedStyle, predicates -> PredRun);
 iterators!(Enum, cases -> EnumCase);
 iterators!(Struct, fields -> Field);
-iterators!(Node, exported_parts -> ExportPart, root_blocks -> RootBlock);
+iterators!(Node, exported_parts -> ExportPart, root_blocks -> RootBlock, self_modifiers -> NodeSelfMod);
 iterators!(RootBlock, properties -> Property);
 iterators!(NestedStyle, items -> Item);
 iterators!(Pattern, cases -> Case);
 iterators!(Choreo, edges -> Edge);
 iterators!(MotionTarget, tracks -> Track);
 iterators!(Track, fields -> TrackField);
+iterators!(Action, payload_fields -> PayloadField);
+iterators!(Event, payload_fields -> PayloadField);
+iterators!(EnumCase, payload_fields -> PayloadField);
+accessors!(PayloadField, type_expr -> TypeExpr);
+iterators!(On, binding_fields -> BindField);
+impl On {
+    /// The binder in a single positional event payload.
+    pub fn payload_binder(&self) -> Option<SyntaxToken> {
+        let mut fields = self.binding_fields();
+        let field = fields.next()?;
+        if fields.next().is_some() {
+            return None;
+        }
+        let binder = token(field.syntax(), SyntaxKind::Ident)?;
+        (binder.range() == field.syntax().range() && binder.text() != "_").then_some(binder)
+    }
+}

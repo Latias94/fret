@@ -1,4 +1,5 @@
 use super::*;
+use fret_syntax::ast::On;
 use rustc_hash::FxHashSet;
 
 impl Lower {
@@ -812,14 +813,7 @@ impl Lower {
             .map(|op| self.operation(&op))
             .collect::<Parsed<_>>()?;
         let mut entries = vec![self.literal(node, None, event)];
-        if let Some(binder) = tokens(node)
-            .skip_while(|token| token.kind() != K::LParen)
-            .nth(1)
-            .filter(|token| token.kind() == K::Ident)
-            && tokens(node)
-                .find(|token| matches!(token.kind(), K::LParen | K::Arrow))
-                .is_some_and(|token| token.kind() == K::LParen)
-        {
+        if let Some(binder) = On::cast(node.clone()).and_then(|on| on.payload_binder()) {
             entries.push(self.literal(node, Some("@event-binder"), binder.text()));
         }
         Ok(self.node(node, "on", entries, operations))

@@ -47,6 +47,7 @@ pub(crate) struct Parser<'a> {
     inferred: bool,
     eof: u32,
     frame_end: u32,
+    at_source_end: bool,
     parser_errors: usize,
 }
 impl<'a> Parser<'a> {
@@ -56,6 +57,7 @@ impl<'a> Parser<'a> {
         limits: ParseLimits,
         entry: Entry,
         header: Option<crate::revision::Header>,
+        at_source_end: bool,
     ) -> (Arc<GreenNode>, Vec<Diagnostic>) {
         let end = source.len() as u32;
         let eof = lexed.truncation.unwrap_or(end);
@@ -78,6 +80,7 @@ impl<'a> Parser<'a> {
             inferred: false,
             eof,
             frame_end: eof,
+            at_source_end,
             parser_errors: 0,
         };
         match entry {
@@ -87,7 +90,9 @@ impl<'a> Parser<'a> {
             Entry::Selector => p.selector(false),
             Entry::Path => p.path(),
             Entry::Type => p.type_expr(),
-            Entry::Body => p.body_item(Owner::Body),
+            Entry::Body => {
+                p.body_item(Owner::Body);
+            }
             Entry::Top => p.top(),
             Entry::Interpolation => p.mode(true, |p| {
                 let braced = p.kind() == K::InterpOpen;
@@ -355,6 +360,22 @@ impl<'a> Parser<'a> {
     fn newlines(&mut self) {
         while self.eat(K::Newline) {}
     }
+    // Consume line trivia after an operator, then read the continuation in
+    // the original mode so its first complete operand can still end the item.
+    fn eat_cont(&mut self, operator: K) -> bool {
+        if !self.eat(operator) {
+            return false;
+        }
+        self.newlines();
+        true
+    }
+    fn expect_cont(&mut self, operator: K) -> bool {
+        if !self.expect(operator) {
+            return false;
+        }
+        self.newlines();
+        true
+    }
     fn declaration_boundary(&self) -> bool {
         let mut tokens = self
             .tokens
@@ -376,29 +397,39 @@ impl<'a> Parser<'a> {
         match (head.kind, self.text(head), next_kind) {
             (K::At, _, Some(K::Ident)) => true,
             (K::Ident, "style", Some(K::LParen | K::LBrace | K::Ident)) => true,
-            (K::Ident, "import", Some(K::String | K::Raw)) => true,
+            (K::Ident, "import", Some(K::String | K::Raw | K::LBrace)) => true,
             (K::Ident, "keymap", Some(K::LBrace | K::Ident)) => true,
+            (K::Ident, "export", Some(K::LParen)) => true,
             (K::Ident, "export", Some(K::Ident)) => next.is_some_and(|token| {
                 matches!(
                     self.text(token),
-                    "import" | "enum" | "struct" | "template" | "theme" | "style" | "keyframes"
+                    "import"
+                        | "enum"
+                        | "struct"
+                        | "template"
+                        | "theme"
+                        | "style"
+                        | "keyframes"
+                        | "type"
+                        | "const"
+                        | "context"
+                        | "fn"
                 )
             }),
             (
                 K::Ident,
                 "enum" | "struct" | "template" | "theme" | "keyframes" | "extern" | "param"
                 | "state" | "computed" | "action" | "layer" | "event" | "forward" | "out" | "let"
-                | "choreography",
+                | "choreography" | "type" | "const" | "context" | "fn",
                 Some(K::Ident),
             ) => true,
             _ => false,
         }
     }
     fn leaf_end(&mut self) {
-        if !matches!(self.kind(), K::RBrace | K::Eof)
-            && !self.eat(K::Semicolon)
-            && !self.eat(K::Newline)
-        {
+        // A local reparse may end just before a sibling or its leading trivia.
+        let implicit_end = self.kind() == K::RBrace || self.kind() == K::Eof && self.at_source_end;
+        if !implicit_end && !self.eat(K::Semicolon) && !self.eat(K::Newline) {
             self.missing(D::UnexpectedToken, "expected leaf end");
             self.recover_line();
         }
@@ -558,6 +589,30 @@ impl<'a> Parser<'a> {
             }
         });
     }
+    fn path_ref(&mut self) {
+        self.node(K::Name, |p| {
+            p.ident(id);
+            let mut has_type_args = false;
+            while p.kind() == K::ColonColon {
+                let next = p.peek(1);
+                if next.kind == K::Lt {
+                    if has_type_args {
+                        p.error(D::UnexpectedToken, "a path can have only one turbofish");
+                    }
+                    has_type_args = true;
+                    p.node(K::Turbofish, |p| {
+                        p.bump();
+                        p.type_arguments(Self::type_expr);
+                    });
+                } else if next.kind == K::Ident && id(p.text(next)) {
+                    p.bump();
+                    p.ident(id);
+                } else {
+                    break;
+                }
+            }
+        });
+    }
     fn key(&mut self) -> &'a str {
         let start = self.peek(0).range.start;
         let m = self.mark();
@@ -617,12 +672,34 @@ impl<'a> Parser<'a> {
             ""
         }
     }
+    fn motion_reference(&mut self, read_legacy: impl FnOnce(&mut Self)) {
+        // TODO(wave-4-cutover): Require Name in play, @animation frames and @theme apply.
+        if matches!(self.kind(), K::String | K::Raw) {
+            read_legacy(self);
+        } else {
+            self.name();
+        }
+    }
     fn numeric(&mut self, mode: Num) -> &'a str {
         if self.kind() != K::NumCandidate {
             self.missing(D::InvalidNumberSuffix, "expected numeric candidate");
             return "";
         }
-        let t = self.bump();
+        let mut t = self.bump();
+        if matches!(self.kind(), K::Plus | K::Minus)
+            && self.adjacent()
+            && self.next() == K::NumCandidate
+            && self.adjacent_next()
+            && lexer::separated_mantissa_with_exponent_marker(self.text(t))
+        {
+            // The frozen lexer splits this sign from a mantissa with
+            // separators. The value reader owns all three contiguous spans.
+            let first_leaf = self.children.len() - 1;
+            self.bump();
+            t.range.end = self.bump().range.end;
+            self.children.truncate(first_leaf);
+            self.push(t);
+        }
         let s = self.text(t);
         let kind = lexer::number_kind(s);
         let valid = match mode {
@@ -674,7 +751,10 @@ fn value(s: &str) -> bool {
     parts.next().is_some_and(key_head) && parts.all(segment)
 }
 fn bindable(s: &str) -> bool {
-    value(s) && !matches!(s, "true" | "false" | "null" | "match")
+    value(s) && !matches!(s, "true" | "false" | "null" | "match" | "auto" | "let")
+}
+fn local_bind(s: &str) -> bool {
+    s == "_" || s.strip_prefix('_').is_some_and(value) || bindable(s)
 }
 fn type_name(s: &str) -> bool {
     s.as_bytes().first().is_some_and(u8::is_ascii_uppercase)

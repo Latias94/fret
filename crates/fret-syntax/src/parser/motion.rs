@@ -33,11 +33,9 @@ impl Parser<'_> {
         self.block(|p| {
             p.node(K::Edge, |p| {
                 p.expect_word("from");
-                if !p.eat(K::Star) {
-                    p.name();
-                }
-                p.expect(K::ThinArrow);
-                p.name();
+                p.edge_states();
+                p.expect_cont(K::ThinArrow);
+                p.edge_states();
                 let mut handoff = false;
                 p.block(|p| match p.word() {
                     "handoff" => {
@@ -84,9 +82,20 @@ impl Parser<'_> {
         self.block_end();
     }
 
+    fn edge_states(&mut self) {
+        if !self.eat(K::Star) {
+            self.name();
+            while self.eat_cont(K::Pipe) {
+                self.name();
+            }
+        }
+    }
+
     fn track(&mut self) {
         if self.eat_word("play") {
-            self.string();
+            self.motion_reference(|p| {
+                p.string();
+            });
         } else if self.eat_word("transition") {
             self.key();
         } else {

@@ -2,6 +2,7 @@ use super::{
     ExprType, K, Parsed, SyntaxNode, UiValue, ValueKind, canonical_name, error, ident,
     pattern_matches, scalar, tokens,
 };
+use fret_syntax::ast::{AstNode, Case};
 use smol_str::SmolStr;
 
 const MAX_MATCH_ALTERNATIVES: usize = 1024;
@@ -135,7 +136,9 @@ impl TypedPattern {
                 return Err(invalid());
             }
             let binder = if let Some(ty) = variant.payload {
-                let binder = ident(node)?;
+                let binder = Case::cast(node.clone())
+                    .and_then(|case| case.payload_binder())
+                    .ok_or_else(invalid)?;
                 (binder.text() != "_").then(|| (binder.text().into(), ty))
             } else {
                 None
