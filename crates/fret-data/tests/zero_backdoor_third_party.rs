@@ -405,3 +405,65 @@ fn arbitrary_slot_and_rows_names_override_the_adapter_in_priority_order() {
         );
     }
 }
+
+#[test]
+fn mutually_exclusive_if_else_and_match_attachment_owners_are_unambiguous() {
+    let valid = r#"@fret(1)
+    template BranchButton {
+        param native: Bool = false
+        if (native) {
+            button { text("Native"); }
+        } else {
+            third_party_tooltip {
+                box @part(opener) { text("Custom"); }
+            }
+        }
+    }
+    template MatchButton {
+        param kind: String = "a"
+        match (kind) {
+            "a" => { button { text("A"); } }
+            _ => {
+                third_party_tooltip {
+                    box @part(opener) { text("B"); }
+                }
+            }
+        }
+    }
+    template Main {
+        BranchButton &b1(native: false)
+        third_party_tooltip @attach-to(&b1, route: context) {
+            box @part(opener) {}
+        }
+        MatchButton &b2(kind: "a")
+        third_party_tooltip @attach-to(&b2, route: context) {
+            box @part(opener) {}
+        }
+    }
+    "#;
+    parse_blueprint(valid).unwrap().compile(TAGS).unwrap();
+
+    let ambiguous = r#"@fret(1)
+    template TwoIfs {
+        param a: Bool = true
+        param b: Bool = true
+        if (a) { button { text("A"); } }
+        if (b) { button { text("B"); } }
+    }
+    template Main {
+        TwoIfs &ambig()
+        third_party_tooltip @attach-to(&ambig, route: context) {
+            box @part(opener) {}
+        }
+    }
+    "#;
+    let err = parse_blueprint(ambiguous)
+        .unwrap()
+        .compile(TAGS)
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("attachment requires one unambiguous owner"),
+        "unexpected error: {err}"
+    );
+}

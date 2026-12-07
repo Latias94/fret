@@ -144,7 +144,7 @@ impl Topology {
     }
 }
 
-type Branches = SmallVec<[(SourceSpan, SourceSpan); 2]>;
+type Branches = SmallVec<[(u32, usize); 2]>;
 
 struct OwnerSite {
     span: SourceSpan,
@@ -155,6 +155,7 @@ struct OwnerSite {
 fn roots(program: &CompiledModule, node: &BlueprintNode, role: PartRole) -> Parsed<Vec<OwnerSite>> {
     let mut pending = vec![(node, 0, Branches::new())];
     let mut result: Vec<OwnerSite> = Vec::new();
+    let mut next_chain: u32 = 0;
     while let Some((candidate, depth, branches)) = pending.pop() {
         node.span
             .ensure(depth < 64, "attachment root exceeds the expansion limit")?;
@@ -198,16 +199,31 @@ fn roots(program: &CompiledModule, node: &BlueprintNode, role: PartRole) -> Pars
             }
             &candidate.children
         };
+        if candidate.tag == "match" {
+            let chain = next_chain;
+            next_chain += 1;
+            for (arm_index, child) in children.iter().enumerate() {
+                let mut branches = branches.clone();
+                if child.tag == "match-arm" {
+                    branches.push((chain, arm_index));
+                }
+                pending.push((child, depth + 1, branches));
+            }
+            continue;
+        }
         let mut chain = None;
-        for child in children {
+        for (arm_index, child) in children.iter().enumerate() {
             let mut branches = branches.clone();
             match child.tag.as_str() {
-                "if" => chain = Some(child.span),
+                "if" => {
+                    chain = Some(next_chain);
+                    next_chain += 1;
+                }
                 "else-if" | "else" => {}
                 _ => chain = None,
             }
             if let Some(chain) = chain {
-                branches.push((chain, child.span));
+                branches.push((chain, arm_index));
             }
             pending.push((child, depth + 1, branches));
         }
