@@ -12,6 +12,7 @@ python3 tools/check_boundaries.py
 ```
 
 - Run the format, Clippy (`-D warnings`), and `wasm32-unknown-unknown` checks defined in [CI](.github/workflows/ci.yml).
+- **Fix Once, Ratchet Forever.** Fix systemic authoring, styling, control-protocol, or boundary bugs with a matching `fret check` lint, `fret preview --check` oracle, `check_boundaries.py` rule, or `fret-test` matrix case in the same change.
 - Mirror every add, edit, or delete in `registries/fret-ui-{app,studio,icons}` to the matching folder under `kits/fret-ui-assets/assets/`, then run `cargo test --manifest-path kits/Cargo.toml -p fret-ui-assets --test parity`.
 - For rendering, layout, or skin changes, run the relevant `gpu-goldens` commands in [CI](.github/workflows/ci.yml) on a real GPU adapter, inspect rendered PNGs and diffs visually, and check the applicable heap, allocation, and ABI budgets.
 

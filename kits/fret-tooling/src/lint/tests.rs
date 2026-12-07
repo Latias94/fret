@@ -276,3 +276,248 @@ fn numeric_value_and_adjustable_actions_are_separate_checks() {
         0,
     );
 }
+
+#[test]
+fn rtl_icon_uses_only_one_directional_transform() {
+    for (rules, icon, expected) in [
+        ("style (.glyph:rtl) { rotation: 180deg }", "", 1),
+        ("style (.glyph) { :rtl { rotation: -180deg } }", "", 1),
+        (
+            "style (.glyph:is(:rtl, .other)) { rotation: 180deg }",
+            "",
+            1,
+        ),
+        ("", "style { :rtl { rotation: 180deg } }", 1),
+        ("", "rotation: $(locale.dir) == \"rtl\" ? 180deg : 0deg", 1),
+        ("", "rotation: $(locale.dir) == \"rtl\" ? 0deg : 180deg", 0),
+        ("style (.glyph:not(:rtl)) { rotation: 180deg }", "", 0),
+        ("style (.glyph) { rotation: 180deg }", "", 0),
+        ("style (.other:rtl) { rotation: 180deg }", "", 0),
+        ("style (.glyph:rtl) { rotation: 90deg }", "", 0),
+        (
+            "style (.glyph:rtl) { rotation: 180deg }",
+            "rotation: 0deg",
+            0,
+        ),
+        (
+            "style (.glyph:rtl) { rotation: 180deg }",
+            "direction: \"ltr\"",
+            0,
+        ),
+    ] {
+        count(
+            &format!(
+                "{rules}\ntemplate Main {{ icon {{ class: \"glyph\"; path: \"M0 0 H10\"; mirror-rtl: true; {icon} }} }}"
+            ),
+            "W120",
+            expected,
+        );
+    }
+    for (mirror, expected) in [("true", 1), ("false", 0)] {
+        count(
+            &format!(
+                r#"style (.glyph) {{ mirror-rtl: {mirror} }}
+style (.glyph:rtl) {{ rotation: 180deg }}
+template Main {{ icon {{ class: "glyph"; path: "M0 0 H10" }} }}"#
+            ),
+            "W120",
+            expected,
+        );
+    }
+    count(
+        r#"style (.glyph) { mirror-rtl: true }
+style (.glyph:rtl) { mirror-rtl: false; rotation: 180deg }
+template Main { icon { class: "glyph"; path: "M0 0 H10" } }"#,
+        "W120",
+        0,
+    );
+    count(
+        r#"template Main { box {
+    if ($(locale.dir) == "rtl") { icon { path: "M0 0 H10"; mirror-rtl: true; rotation: 180deg } }
+} }"#,
+        "W120",
+        1,
+    );
+}
+
+#[test]
+fn numeric_range_checks_literal_bounds_and_steps() {
+    for (tag, parts) in [
+        ("slider", "box @part(track); box @part(thumb)"),
+        ("drag_number", "text_input @part(input)"),
+    ] {
+        for (range, expected) in [
+            ("min: 5; max: 4", 1),
+            ("min: -2; max: -3", 1),
+            ("step: 0", 1),
+            ("step: -0.5", 1),
+            ("min: 5; max: 5; step: 1", 0),
+            ("min: lower; max: 4; step: increment", 0),
+        ] {
+            count(
+                &format!(
+                    "template Main {{ param lower: Number = 1; param increment: Number = 1; {tag} {{ {range}; {parts} }} }}"
+                ),
+                "W121",
+                expected,
+            );
+        }
+    }
+}
+
+#[test]
+fn numeric_stepper_uses_the_same_range_rule() {
+    use fret_data::{
+        patch::CustomTagSpec,
+        schema::{PropSpec, PropType},
+    };
+
+    const STEPPER_PROPS: &[PropSpec] = &[
+        PropSpec::new("min", PropType::Scalar),
+        PropSpec::new("max", PropType::Scalar),
+        PropSpec::new("step", PropType::Scalar),
+    ];
+
+    let mut tags = standard_tags();
+    tags.push(CustomTagSpec::new("stepper", &[]).with_properties(STEPPER_PROPS));
+    for (props, expected) in [
+        ("min: 2; max: 1; step: 0", 2),
+        ("min: 1; max: 2; step: 1", 0),
+    ] {
+        let source = format!("@fret(1)\ntemplate Main {{ stepper {{ {props} }} }}");
+        let blueprint = parse_blueprint(&source).expect("stepper fixture parses");
+        let (compiled, diagnostics) =
+            check_blueprint(&blueprint, &mut MemoryAssetProvider::default(), &tags);
+        assert!(compiled.is_some(), "{diagnostics:?}");
+        assert_eq!(
+            diagnostics
+                .iter()
+                .filter(|item| item.code.starts_with("W121"))
+                .count(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn accordion_heading_owns_a_single_interactive_trigger() {
+    for (trigger, expected) in [
+        (r#"button("Open") @part(trigger) { item-key: "one" }"#, 1),
+        (
+            r#"box @part(heading) { button("Open") @part(trigger) { item-key: "one" } }"#,
+            0,
+        ),
+        (
+            r#"box { role: "heading"; button("Open") @part(trigger) { item-key: "one" } }"#,
+            0,
+        ),
+        (
+            r#"box @part(heading) { box @part(trigger) { item-key: "one"; button("Other") } }"#,
+            1,
+        ),
+        (
+            r#"box @part(heading) { button("Open") @part(trigger) { item-key: "one" }; button("Other") }"#,
+            1,
+        ),
+        (
+            r#"box @part(heading) { box @part(trigger) { item-key: "one"; text("Open"); button("Other") { disabled: true } } }"#,
+            0,
+        ),
+    ] {
+        count(
+            &format!(
+                "template Main {{ accordion {{ {trigger}; box @part(content) {{ item-key: \"one\" }} }} }}"
+            ),
+            "W122",
+            expected,
+        );
+    }
+}
+
+#[test]
+fn accordion_heading_may_wrap_mutually_exclusive_triggers() {
+    count(
+        r#"template Main {
+    param compact: Bool = false
+    accordion {
+        box @part(heading) {
+            if (compact) { button("Open") @part(trigger) { item-key: "one" } }
+            else { button("Expand section") @part(trigger) { item-key: "one" } }
+        }
+        box @part(content) { item-key: "one" }
+    }
+}"#,
+        "W122",
+        0,
+    );
+}
+
+#[test]
+fn delegated_overlay_close_warns_only_when_both_routes_emit_the_same_action() {
+    for (toggle, close_part, dismiss_action, expected) in [
+        ("delegate-dismiss: true", "close", "close_overlay", 1),
+        ("open: true", "close", "close_overlay", 1),
+        (
+            "delegate-dismiss: true; delegate-close: true",
+            "close",
+            "close_overlay",
+            0,
+        ),
+        (
+            "delegate-dismiss: true",
+            "authored-close",
+            "close_overlay",
+            0,
+        ),
+        ("delegate-dismiss: true", "close", "dismiss_overlay", 0),
+        ("open: shown", "close", "close_overlay", 1),
+        ("open: false", "close", "close_overlay", 0),
+        ("default-open: true", "close", "close_overlay", 0),
+    ] {
+        count(
+            &format!(
+                r#"action close_overlay() = "overlay.close"
+action dismiss_overlay() = "overlay.dismiss"
+template Main {{ param shown: Bool = true; dialog {{
+    {toggle};
+    box @part(content) {{
+        on dismiss => emit {dismiss_action}()
+        button("Close") @part({close_part}) {{ on click => emit close_overlay() }}
+    }}
+}} }}"#
+            ),
+            "W123",
+            expected,
+        );
+    }
+}
+
+#[test]
+fn scroll_containment_warns_only_for_explicit_inline_editors() {
+    for (body, expected) in [
+        (r#"text_area { overscroll-behavior: "contain" }"#, 1),
+        (r#"text_area { overscroll-behavior: "auto" }"#, 0),
+        ("text_area", 0),
+        (r#"scroll_view { overscroll-behavior: "contain" }"#, 0),
+        (
+            r#"dialog { box @part(content) { text_area { overscroll-behavior: "contain" } } }"#,
+            0,
+        ),
+        (
+            r#"popover { box @part(trigger) { text_area { overscroll-behavior: "contain" } }; box @part(content) }"#,
+            1,
+        ),
+    ] {
+        count(
+            &format!("template Main {{ scroll_view {{ {body} }} }}"),
+            "W124",
+            expected,
+        );
+    }
+    count(
+        r#"template Editor { text_area { overscroll-behavior: "contain" } }
+template Main { dialog { box @part(content) { Editor } } }"#,
+        "W124",
+        0,
+    );
+}
