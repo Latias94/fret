@@ -144,7 +144,11 @@ template Row {
     assert!(ui.tree.set_focus_in(root, editor));
     ui.tree.set_text_editing(editor, true);
     let mut native_ime = ImeCache::default();
-    assert!(settle(&mut native_ime, &ui, &mut text).contains(&ImeUpdate::Allowed(true)));
+    assert!(
+        settle(&mut native_ime, &ui, &mut text)
+            .iter()
+            .any(|update| matches!(update, ImeUpdate::Enable(_)))
+    );
     let enabled = enable(&mut native_ime, &mut ui);
     let preedit = Ime::Preedit("編".into(), Some((3, 3)));
     assert_eq!(
@@ -209,8 +213,8 @@ template Row {
         .try_into()
         .unwrap();
     let mut consumer = Tree::new(initial, true);
-    let editor_id = accesskit::NodeId(ui.tree.semantics_id(editor));
-    let button_id = accesskit::NodeId(ui.tree.semantics_id(button));
+    let editor_id = bridge.published_id(editor).unwrap();
+    let button_id = bridge.published_id(button).unwrap();
     let lookup = |id| {
         consumer
             .state()
@@ -337,8 +341,13 @@ template Row {
     assert!(ui.tree.marked_range_utf16(editor).is_none());
     assert_ne!(ui.tree.text_ime_epoch(editor), ime);
     let mut updates = Vec::new();
-    assert!(native_ime.validate_target(Some((SURFACE, &mut ui)), |update| updates.push(update)));
-    assert_eq!(updates, [ImeUpdate::Allowed(false)]);
+    assert!(
+        native_ime.validate_target(Some((SURFACE, &mut ui)), |update| {
+            updates.push(update);
+            true
+        })
+    );
+    assert_eq!(updates, [ImeUpdate::Disable]);
     assert_eq!(wake_sources(&ui), 0);
     assert!(
         !ui.tree.take_anim_frame_request(),
@@ -357,7 +366,7 @@ template Row {
             .node_by_tree_local_id(button_id, TreeId::ROOT)
             .is_none()
     );
-    let new_editor_id = accesskit::NodeId(ui.tree.semantics_id(editor));
+    let new_editor_id = bridge.published_id(editor).unwrap();
     assert_eq!(
         consumer
             .state()
@@ -406,7 +415,11 @@ template Row {
     ui.tree.set_text_editing(editor, true);
     assert!(settle(&mut native_ime, &ui, &mut text).is_empty());
     assert!(native_ime.finish_event_batch());
-    assert!(settle(&mut native_ime, &ui, &mut text).contains(&ImeUpdate::Allowed(true)));
+    assert!(
+        settle(&mut native_ime, &ui, &mut text)
+            .iter()
+            .any(|update| matches!(update, ImeUpdate::Enable(_)))
+    );
     assert!(native_ime.admit_event(SURFACE, &ui, &late_ime).is_none());
     let new_session = enable(&mut native_ime, &mut ui);
     assert_eq!(new_session.occupant.node, old_session.occupant.node);

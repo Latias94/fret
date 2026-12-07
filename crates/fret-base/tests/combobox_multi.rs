@@ -231,7 +231,12 @@ impl Fixture {
         source: ChangeSource,
         expected: &[UiValue],
     ) -> EditKey {
-        let actions = self.store.drain_actions(&mut self.tree);
+        let actions = self
+            .store
+            .publish_frame(&mut self.tree, [])
+            .unwrap()
+            .into_actions()
+            .collect::<Vec<_>>();
         let [
             UiAction::SetPath {
                 phase: EditPhase::Begin,
@@ -437,7 +442,14 @@ fn chip_and_backspace_honor_write_authority_and_availability() {
         fixture.click("remove");
         fixture.key(KeyCode::Backspace);
         fixture.selected(&["existing".into()]);
-        assert!(fixture.store.drain_actions(&mut fixture.tree).is_empty());
+        assert!(
+            fixture
+                .store
+                .publish_frame(&mut fixture.tree, [])
+                .unwrap()
+                .actions
+                .is_empty()
+        );
         assert!(
             fixture
                 .runtime
@@ -630,11 +642,18 @@ fn enter_emits_the_verbatim_create_query_and_prefers_an_eligible_option() {
             stroke: KeyStroke::logical(KeyCode::Enter, Default::default()),
             repeat: true,
         });
-        assert!(fixture.store.drain_actions(&mut fixture.tree).is_empty());
+        assert!(
+            fixture
+                .store
+                .publish_frame(&mut fixture.tree, [])
+                .unwrap()
+                .actions
+                .is_empty()
+        );
         fixture.key(KeyCode::NumpadEnter);
         let create = fixture.store.action_interner_mut().intern("tags.create");
         assert!(matches!(
-            fixture.store.drain_actions(&mut fixture.tree).as_slice(),
+            fixture.store.publish_frame(&mut fixture.tree, []).unwrap().into_actions().collect::<Vec<_>>().as_slice(),
             [UiAction::Trigger { action, source_kind: ChangeSource::Keyboard, payload: Some(payload), .. }]
                 if *action == create && payload.as_str() == Some(query)
         ));
@@ -649,7 +668,14 @@ fn enter_emits_the_verbatim_create_query_and_prefers_an_eligible_option() {
         );
         fixture.event(InputEvent::TextCommit("Bir".into()));
         fixture.key(KeyCode::Enter);
-        assert!(fixture.store.drain_actions(&mut fixture.tree).is_empty());
+        assert!(
+            fixture
+                .store
+                .publish_frame(&mut fixture.tree, [])
+                .unwrap()
+                .actions
+                .is_empty()
+        );
         fixture.selected(&["existing".into(), UiValue::I64(42)]);
         fixture.assert_open_query("Bir");
     }
@@ -670,11 +696,18 @@ fn create_requires_committed_nonempty_text_and_uses_the_authored_intent() {
         selection_utf16: None,
     });
     fixture.key(KeyCode::Enter);
-    assert!(fixture.store.drain_actions(&mut fixture.tree).is_empty());
+    assert!(
+        fixture
+            .store
+            .publish_frame(&mut fixture.tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
     fixture.event(InputEvent::TextCommit("Birch".into()));
     fixture.key(KeyCode::Enter);
     assert!(matches!(
-        fixture.store.drain_actions(&mut fixture.tree).as_slice(),
+        fixture.store.publish_frame(&mut fixture.tree, []).unwrap().into_actions().collect::<Vec<_>>().as_slice(),
         [UiAction::Trigger { payload: Some(payload), .. }] if payload.as_str() == Some("Birch")
     ));
     fixture.selected(&["existing".into()]);
@@ -683,7 +716,14 @@ fn create_requires_committed_nonempty_text_and_uses_the_authored_intent() {
     fixture.key(KeyCode::Backspace);
     fixture.assert_open_query("");
     fixture.key(KeyCode::Enter);
-    assert!(fixture.store.drain_actions(&mut fixture.tree).is_empty());
+    assert!(
+        fixture
+            .store
+            .publish_frame(&mut fixture.tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
 }
 
 #[test]
@@ -712,7 +752,12 @@ template Main {
         fixture.open();
         fixture.event(InputEvent::TextCommit("Café".into()));
         fixture.key(KeyCode::Enter);
-        let actions = fixture.store.drain_actions(&mut fixture.tree);
+        let actions = fixture
+            .store
+            .publish_frame(&mut fixture.tree, [])
+            .unwrap()
+            .into_actions()
+            .collect::<Vec<_>>();
         assert!(
             matches!(
                 actions.as_slice(),

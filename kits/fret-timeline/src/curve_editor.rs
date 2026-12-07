@@ -137,7 +137,7 @@ impl ValueAxisTransform {
         Some(grid)
     }
 
-    fn panner(self, pane: Rect) -> Option<ViewPanner> {
+    pub(crate) fn panner(self, pane: Rect) -> Option<ViewPanner> {
         let mut panner = ViewPanner::new(Rect::new(0.0, pane.y, 1.0, pane.height), 1e-6, 1e9)?;
         panner
             .set_view([0.0, -self.center], self.pixels_per_value)
@@ -208,8 +208,9 @@ impl<'a> CurveEditor<'a> {
         let [mut min, mut max] = [f64::INFINITY, f64::NEG_INFINITY];
         for track in self.tracks() {
             for key in visible_keys(track, self.visible_time()?) {
-                min = min.min(f64::from(key.position[1]));
-                max = max.max(f64::from(key.position[1]));
+                let value = key.position_f64()[1];
+                min = min.min(value);
+                max = max.max(value);
             }
         }
         (min <= max).then_some([min, max])
@@ -238,7 +239,8 @@ impl<'a> CurveEditor<'a> {
     }
 
     pub fn segment(&self, track: TrackId, left: CurveKeyId) -> Option<CurveSegment> {
-        segment(self.timeline.snapshot.track(track)?.numeric_track()?, left)
+        let track = self.timeline.snapshot.track(track)?.numeric_track()?;
+        segment_at(track, track.curve.key_index(left)?)
     }
 
     pub fn segments(&self, track: TrackId) -> impl Iterator<Item = CurveSegment> + 'a {
@@ -252,15 +254,12 @@ impl<'a> CurveEditor<'a> {
             .flat_map(|(track, range)| {
                 let keys = track.curve.keys();
                 let start = keys
-                    .partition_point(|key| f64::from(key.position[0]) < range.start())
+                    .partition_point(|key| key.x() < range.start())
                     .saturating_sub(1);
                 let end = keys
-                    .partition_point(|key| f64::from(key.position[0]) <= range.end())
+                    .partition_point(|key| key.x() <= range.end())
                     .min(keys.len().saturating_sub(1));
-                keys.get(start..end)
-                    .unwrap_or_default()
-                    .iter()
-                    .filter_map(|key| segment(track, key.id))
+                (start..end).filter_map(|index| segment_at(track, index))
             })
     }
 
@@ -285,10 +284,10 @@ impl<'a> CurveEditor<'a> {
         let index = model.key_index(key.into())?;
         let curve = model.numeric_track()?;
         let (left, point) = match side {
-            TangentSide::In => (curve.curve.keys().get(index.checked_sub(1)?)?.id, 2),
-            TangentSide::Out => (key, 1),
+            TangentSide::In => (index.checked_sub(1)?, 2),
+            TangentSide::Out => (index, 1),
         };
-        let CurveSegment::Bezier(points) = segment(curve, left)? else {
+        let CurveSegment::Bezier(points) = segment_at(curve, left)? else {
             return None;
         };
         Some(TangentHandle {
@@ -309,7 +308,7 @@ impl<'a> CurveEditor<'a> {
         self.tracks()
             .flat_map(|track| {
                 visible_keys(track, time).iter().map(move |key| {
-                    let [kx, ky] = self.data_to_screen(key.position.map(f64::from));
+                    let [kx, ky] = self.data_to_screen(key.position_f64());
                     (
                         (kx - x).hypot(ky - y),
                         TimelineSelectId::Key(track.id, key.id.into()),
@@ -365,32 +364,36 @@ impl<'a> CurveEditor<'a> {
 impl TimelineTrack {
     /// Samples the numeric track, including its outgoing Constant segments.
     pub fn sample_curve(&self, time_secs: f32) -> Option<f32> {
+        self.sample_curve_f64(f64::from(time_secs))
+    }
+
+    pub fn sample_curve_f64(&self, time_secs: f64) -> Option<f32> {
         let numeric = self.numeric_track()?;
         let keys = numeric.curve.keys();
-        let next = keys.partition_point(|key| key.position[0] < time_secs);
+        let next = keys.partition_point(|key| key.x() < time_secs);
         if let Some((left, right)) = next
             .checked_sub(1)
             .and_then(|index| keys.get(index))
             .zip(keys.get(next))
-            && time_secs < right.position[0]
+            && time_secs < right.x()
             && numeric.held.contains(&left.id)
         {
             return Some(left.position[1]);
         }
-        Some(numeric.curve.sample(time_secs))
+        Some(numeric.curve.sample_f64(time_secs))
     }
 }
 
 fn visible_keys(track: &TimelineTrack, time: TimeRange) -> &[CurveKey] {
     let keys = track.curve().map_or(&[][..], |curve| curve.keys());
-    let start = keys.partition_point(|key| f64::from(key.position[0]) < time.start());
-    let end = keys.partition_point(|key| f64::from(key.position[0]) <= time.end());
+    let start = keys.partition_point(|key| key.x() < time.start());
+    let end = keys.partition_point(|key| key.x() <= time.end());
     &keys[start..end]
 }
 
-fn segment(track: &NumericTrack, left: CurveKeyId) -> Option<CurveSegment> {
-    let points = track.curve.segment(left)?;
-    Some(if track.held.contains(&left) {
+fn segment_at(track: &NumericTrack, index: usize) -> Option<CurveSegment> {
+    let points = track.curve.segment_at(index)?;
+    Some(if track.held.contains(&track.curve.keys()[index].id) {
         CurveSegment::Constant {
             start: points[0],
             end: points[3],

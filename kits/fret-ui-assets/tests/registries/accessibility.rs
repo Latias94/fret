@@ -79,19 +79,21 @@ pub(super) fn project(bridge: &mut Accessibility, ui: &FretTester) -> TreeUpdate
         .expect("a native update")
 }
 
-pub(super) fn access_id(ui: &FretTester, id: NodeId) -> accesskit::NodeId {
-    accesskit::NodeId(ui.tree.semantics_id(id))
+#[track_caller]
+pub(super) fn access_id(bridge: &Accessibility, id: NodeId) -> accesskit::NodeId {
+    bridge.published_id(id).expect("published AccessKit ID")
 }
 
 pub(super) fn published<'a>(
     update: &'a TreeUpdate,
-    ui: &FretTester,
+    bridge: &Accessibility,
     id: NodeId,
 ) -> &'a accesskit::Node {
+    let id = access_id(bridge, id);
     update
         .nodes
         .iter()
-        .find_map(|(key, node)| (*key == access_id(ui, id)).then_some(node))
+        .find_map(|(key, node)| (*key == id).then_some(node))
         .expect("published node")
 }
 
@@ -178,15 +180,15 @@ fn radio_group_tabs_to_the_checked_item_and_arrows_commit_the_next_enabled_item(
 
     let mut a11y = bridge();
     let initial = project(&mut a11y, &ui);
-    let group_node = published(&initial, &ui, group);
+    let group_node = published(&initial, &a11y, group);
     assert_eq!(group_node.role(), Role::RadioGroup);
     assert_eq!(group_node.orientation(), Some(Orientation::Vertical));
-    assert_eq!(group_node.labelled_by(), [access_id(&ui, label)]);
+    assert_eq!(group_node.labelled_by(), [access_id(&a11y, label)]);
     assert_eq!(
-        published(&initial, &ui, high).toggled(),
+        published(&initial, &a11y, high).toggled(),
         Some(Toggled::True)
     );
-    assert!(published(&initial, &ui, disabled).is_disabled());
+    assert!(published(&initial, &a11y, disabled).is_disabled());
 
     key(
         &mut ui,
@@ -207,13 +209,13 @@ fn radio_group_tabs_to_the_checked_item_and_arrows_commit_the_next_enabled_item(
         Some("draft")
     );
     let updated = project(&mut a11y, &ui);
-    assert_eq!(updated.focus, access_id(&ui, draft));
+    assert_eq!(updated.focus, access_id(&a11y, draft));
     assert_eq!(
-        published(&updated, &ui, draft).toggled(),
+        published(&updated, &a11y, draft).toggled(),
         Some(Toggled::True)
     );
     assert_eq!(
-        published(&updated, &ui, high).toggled(),
+        published(&updated, &a11y, high).toggled(),
         Some(Toggled::False)
     );
 
@@ -268,21 +270,22 @@ fn password_enter_and_button_send_the_same_intent_with_public_label_and_error() 
     assert!(ui.tree.set_text_selection_utf16(input, [0, SECRET.len()]));
     assert_eq!(ui.tree.copy_selection(ui.root()), None);
 
-    let update = project(&mut bridge(), &ui);
-    let editor = published(&update, &ui, input);
+    let mut a11y = bridge();
+    let update = project(&mut a11y, &ui);
+    let editor = published(&update, &a11y, input);
     assert_eq!(editor.role(), Role::PasswordInput);
-    assert_eq!(editor.labelled_by(), [access_id(&ui, label)]);
+    assert_eq!(editor.labelled_by(), [access_id(&a11y, label)]);
     assert_eq!(
         editor.described_by(),
-        [access_id(&ui, error), access_id(&ui, error_message)]
+        [access_id(&a11y, error), access_id(&a11y, error_message)]
     );
-    assert_eq!(published(&update, &ui, error_message).role(), Role::Alert);
+    assert_eq!(published(&update, &a11y, error_message).role(), Role::Alert);
     assert_eq!(
-        published(&update, &ui, label).value(),
+        published(&update, &a11y, label).value(),
         Some("Preview password")
     );
     assert_eq!(
-        published(&update, &ui, error).value(),
+        published(&update, &a11y, error).value(),
         Some("Password is required")
     );
     assert_eq!(editor.invalid(), Some(accesskit::Invalid::True));
@@ -322,9 +325,10 @@ fn search_clear_returns_focus_and_escape_gives_ime_first_refusal() {
     let input = one(&ui, Finder::Key("search_input"));
     let clear = one(&ui, Finder::Key("search_clear"));
     let count = one(&ui, Finder::Key("search_match_count"));
-    let update = project(&mut bridge(), &ui);
-    assert!(published(&update, &ui, clear).supports_action(Action::Click));
-    let count = published(&update, &ui, count);
+    let mut a11y = bridge();
+    let update = project(&mut a11y, &ui);
+    assert!(published(&update, &a11y, clear).supports_action(Action::Click));
+    let count = published(&update, &a11y, count);
     assert_eq!(count.role(), Role::Status);
     assert_eq!(count.live(), Some(Live::Polite));
 
@@ -413,8 +417,9 @@ fn confirm_dialog_projects_an_alert_dialog_and_default_cancel_writes_closed() {
     let panel = one(&ui, Finder::Key("dialog_panel"));
     let controller = one(&ui, Finder::Key("confirm_dialog"));
     let cancel = one(&ui, Finder::Key("confirm_dialog_cancel"));
-    let update = project(&mut bridge(), &ui);
-    let dialog = published(&update, &ui, panel);
+    let mut a11y = bridge();
+    let update = project(&mut a11y, &ui);
+    let dialog = published(&update, &a11y, panel);
     assert_eq!(dialog.role(), Role::AlertDialog);
     assert!(dialog.is_modal());
     assert_eq!(ui.tree.focused(), Some(cancel));
@@ -458,24 +463,24 @@ fn progress_and_alerts_publish_numeric_values_and_explicit_live_priority() {
     let info = one(&ui, Finder::Role(SemanticsRole::Status));
     let mut a11y = bridge();
     let update = project(&mut a11y, &ui);
-    let determinate = published(&update, &ui, bar);
+    let determinate = published(&update, &a11y, bar);
     assert_eq!(determinate.role(), Role::ProgressIndicator);
     assert_eq!(determinate.numeric_value(), Some(64.0));
     assert_eq!(determinate.min_numeric_value(), Some(0.0));
     assert_eq!(determinate.max_numeric_value(), Some(100.0));
     assert!(!determinate.supports_action(Action::SetValue));
-    assert_eq!(published(&update, &ui, danger).role(), Role::Alert);
+    assert_eq!(published(&update, &a11y, danger).role(), Role::Alert);
     assert_eq!(
-        published(&update, &ui, danger).live(),
+        published(&update, &a11y, danger).live(),
         Some(Live::Assertive)
     );
-    assert_eq!(published(&update, &ui, info).role(), Role::Status);
-    assert_eq!(published(&update, &ui, info).live(), Some(Live::Polite));
+    assert_eq!(published(&update, &a11y, info).role(), Role::Status);
+    assert_eq!(published(&update, &a11y, info).live(), Some(Live::Polite));
 
     assert!(ui.store.set(progress, UiValue::Null));
     settle(&mut ui);
     let update = project(&mut a11y, &ui);
-    let indeterminate = published(&update, &ui, bar);
+    let indeterminate = published(&update, &a11y, bar);
     assert_eq!(indeterminate.role(), Role::ProgressIndicator);
     assert_eq!(indeterminate.numeric_value(), None);
     assert_eq!(indeterminate.label(), Some("Export: In progress"));

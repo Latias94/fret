@@ -12,13 +12,16 @@ use fret_core::{
     PointerButton, PointerId,
 };
 use fret_data::frame::SurfaceFrameInput;
+use winit::cursor::CursorIcon as WinitCursor;
 use winit::dpi::PhysicalPosition;
-use winit::event::{DeviceId, ElementState, Ime, MouseButton, Touch, TouchPhase, WindowEvent};
+#[cfg(test)]
+use winit::event::ElementState;
+use winit::event::{Ime, TouchPhase};
 use winit::keyboard::{Key, NamedKey};
-use winit::window::CursorIcon as WinitCursor;
 
 #[cfg(test)]
 use super::SurfaceCoordinates;
+use super::window::{ContactPhase, MouseSample, PlatformDevice, TouchSample};
 use super::{HostApp, HostError, HostedSurface};
 use crate::{HostWindowId, SurfaceId, accessors};
 
@@ -43,14 +46,6 @@ accessors! {
         CursorIcon::NResize => WinitCursor::NResize, CursorIcon::SResize => WinitCursor::SResize,
         CursorIcon::EResize => WinitCursor::EResize, CursorIcon::WResize => WinitCursor::WResize,
     });
-    pub(super) fn mouse_button(button: MouseButton, state: ElementState) -> Mouse = {
-        let button = match button {
-            MouseButton::Left => PointerButton::Primary, MouseButton::Right => PointerButton::Secondary,
-            MouseButton::Middle => PointerButton::Middle, MouseButton::Back => PointerButton::Other(4),
-            MouseButton::Forward => PointerButton::Other(5), MouseButton::Other(key) => PointerButton::Other(key),
-        };
-        if state == ElementState::Pressed { Mouse::Down(button) } else { Mouse::Up(button) }
-    };
     pub(super) fn ime_input(ime: Ime) -> Option<InputEvent> = Some(match ime {
         Ime::Preedit(text, range) => {
             let units = |byte| text.get(..byte).map(|text| text.encode_utf16().count());
@@ -58,7 +53,7 @@ accessors! {
             InputEvent::ImePreedit { text: text.into(), selection_utf16 }
         }
         Ime::Commit(text) => InputEvent::TextCommit(text.into()),
-        Ime::Enabled | Ime::Disabled => return None,
+        _ => return None,
     });
 }
 
@@ -83,7 +78,7 @@ pub(super) struct NativePress {
 
 #[derive(Default)]
 pub(in crate::session) struct NativeInput {
-    devices: HashMap<DeviceId, InputDeviceId>,
+    devices: HashMap<PlatformDevice, InputDeviceId>,
     presses: HashMap<(InputDeviceId, PointerId, PointerButton), NativePress>,
     cursors: HashMap<(HostWindowId, InputDeviceId), NativeCursor>,
     cursor_windows: HashMap<InputDeviceId, HostWindowId>,
@@ -100,7 +95,10 @@ pub(super) struct NativeCursor {
 }
 
 impl NativeInput {
-    pub(super) fn device(&mut self, device: DeviceId) -> InputDeviceId {
+    pub(super) fn device(&mut self, device: PlatformDevice) -> InputDeviceId {
+        if device.is_none() {
+            return InputDeviceId::DEFAULT;
+        }
         let index = self.devices.len() as u64 + 1;
         *self.devices.entry(device).or_insert(InputDeviceId(index))
     }
@@ -318,10 +316,19 @@ enum TrackpadState {
     Idle,
     Fingers(Option<WheelDirection>),
     Ended(EndedWheel),
+    FingerEnded(Instant),
     AwaitingDirection(EndedWheel),
     Momentum,
     RetiredTail(Instant),
     Restart,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ScrollMotion {
+    Direct,
+    InferMomentum,
+    FingerWithMomentum,
+    Momentum,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -440,7 +447,7 @@ impl TrackpadHandoff {
         point: [f32; 2],
         surface: Option<SurfaceId>,
         now: Instant,
-        infer_momentum: bool,
+        motion: ScrollMotion,
         retired_overlay: impl Fn(Option<SurfaceId>) -> bool,
     ) -> Option<NativeScroll> {
         let key = (device, pointer);
@@ -450,7 +457,18 @@ impl TrackpadHandoff {
             }
             Mouse::TrackpadScroll(delta, modifiers, phase) => {
                 let stream = self.streams.entry(key).or_default();
-                let phase = if infer_momentum
+                let phase = if motion == ScrollMotion::Momentum {
+                    stream.momentum_phase(phase, now)?
+                } else if motion == ScrollMotion::FingerWithMomentum
+                    && !matches!(stream.state, TrackpadState::RetiredTail(_))
+                {
+                    stream.state = if phase == ScrollPhase::Ended && stream.sequence.is_some() {
+                        TrackpadState::FingerEnded(now)
+                    } else {
+                        TrackpadState::Idle
+                    };
+                    phase
+                } else if motion == ScrollMotion::InferMomentum
                     || matches!(stream.state, TrackpadState::RetiredTail(_))
                 {
                     let outcome = stream.phase(phase, delta, point, surface, now, retired_overlay);
@@ -475,9 +493,9 @@ impl TrackpadHandoff {
                     phase
                 };
                 let state = match stream.state {
-                    TrackpadState::Ended(_) | TrackpadState::AwaitingDirection(_) => {
-                        ScrollSessionState::AwaitMomentum
-                    }
+                    TrackpadState::Ended(_)
+                    | TrackpadState::AwaitingDirection(_)
+                    | TrackpadState::FingerEnded(_) => ScrollSessionState::AwaitMomentum,
                     TrackpadState::Momentum => ScrollSessionState::NativeMomentum,
                     _ => ScrollSessionState::Direct,
                 };
@@ -571,6 +589,26 @@ impl NativeScroll {
 }
 
 impl TrackpadStream {
+    fn momentum_phase(&mut self, phase: ScrollPhase, now: Instant) -> Option<ScrollPhase> {
+        let ongoing = match self.state {
+            TrackpadState::FingerEnded(at) => {
+                now.saturating_duration_since(at) < MOMENTUM_HANDOFF_WINDOW
+            }
+            TrackpadState::Momentum => true,
+            _ => false,
+        };
+        if !ongoing || self.sequence.is_none() {
+            return None;
+        }
+        self.state = TrackpadState::Momentum;
+        // The OS starts a second phase cycle for momentum on the original Fret sequence.
+        Some(if phase == ScrollPhase::Started {
+            ScrollPhase::Moved
+        } else {
+            phase
+        })
+    }
+
     fn retire(&mut self, now: Instant) {
         if !matches!(self.state, TrackpadState::RetiredTail(_)) {
             self.state = TrackpadState::RetiredTail(now);
@@ -688,7 +726,7 @@ impl TrackpadStream {
                 }
             }
             (ScrollPhase::Started, _)
-            | (ScrollPhase::Moved, Ended(_) | AwaitingDirection(_) | Restart) => {
+            | (ScrollPhase::Moved, Ended(_) | FingerEnded(_) | AwaitingDirection(_) | Restart) => {
                 self.begin_fingers(direction)
             }
             (ScrollPhase::Moved, Idle | Fingers(_)) => {
@@ -750,17 +788,17 @@ pub(super) struct WheelOverlay {
 
 #[cfg(any(target_os = "windows", test))]
 #[derive(Debug, Default)]
-pub(super) struct FractionalWheelTail(HashMap<DeviceId, (EndedWheel, WheelOverlay)>);
+pub(super) struct FractionalWheelTail(HashMap<PlatformDevice, (EndedWheel, WheelOverlay)>);
 
 #[cfg(any(target_os = "windows", test))]
 impl FractionalWheelTail {
-    pub(super) fn clear(&mut self, device: DeviceId) {
+    pub(super) fn clear(&mut self, device: PlatformDevice) {
         self.0.remove(&device);
     }
 
     pub(super) fn swallow(
         &mut self,
-        device: DeviceId,
+        device: PlatformDevice,
         delta: [f32; 2],
         point: [f32; 2],
         now: Instant,
@@ -781,7 +819,7 @@ impl FractionalWheelTail {
 
     pub(super) fn record(
         &mut self,
-        device: DeviceId,
+        device: PlatformDevice,
         delta: [f32; 2],
         point: [f32; 2],
         now: Instant,
@@ -810,7 +848,7 @@ impl FractionalWheelTail {
 fn fractional_wheel_tail_is_stationary_directional_and_bounded() {
     let mut tail = FractionalWheelTail::default();
     let current = Instant::now();
-    let device = DeviceId::dummy();
+    let device = None;
     let overlay = WheelOverlay {
         surface: crate::SurfaceId::ROOT,
         root: fret_core::NodeId::default(),
@@ -849,7 +887,7 @@ fn fractional_wheel_tail_is_stationary_directional_and_bounded() {
 #[derive(Debug, Default)]
 pub(super) struct TouchPositions {
     positions: HashMap<(InputDeviceId, u64), NativeTouch>,
-    mouse_echo: HashMap<DeviceId, TouchMouseEcho>,
+    mouse_echo: HashMap<PlatformDevice, TouchMouseEcho>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -860,119 +898,66 @@ struct NativeTouch {
 
 #[derive(Debug, Default)]
 struct TouchMouseEcho {
-    contact: Option<TouchContact>,
+    contact: Option<(TouchSample, Instant)>,
     promoted_touch: Option<u64>,
-    observed_cursor: Option<(DeviceId, PhysicalPosition<f64>)>,
-    primary: Option<(DeviceId, InputOrigin)>,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct TouchContact {
-    id: u64,
-    device: DeviceId,
-    position: PhysicalPosition<f64>,
-    at: Instant,
+    primary: Option<InputOrigin>,
 }
 
 impl TouchMouseEcho {
-    fn observed_position(&self, device_id: DeviceId) -> Option<PhysicalPosition<f64>> {
-        self.observed_cursor
-            .filter(|(device, _)| *device == device_id)
-            .map(|(_, position)| position)
-    }
-
-    fn note_touch(&mut self, touch: Touch, now: Instant) {
-        if touch.phase == TouchPhase::Started && self.promoted_touch == Some(touch.id) {
+    fn note_touch(&mut self, touch: TouchSample, now: Instant) {
+        if touch.phase == ContactPhase::Started && self.promoted_touch == Some(touch.id) {
             self.promoted_touch = None;
         }
         if self.promoted_touch == Some(touch.id) {
             return;
         }
-        if touch.phase == TouchPhase::Cancelled {
-            self.contact.take_if(|contact| contact.id == touch.id);
+        if touch.phase == ContactPhase::Cancelled {
+            self.contact.take_if(|(contact, _)| contact.id == touch.id);
         } else {
-            self.contact = Some(TouchContact {
-                id: touch.id,
-                device: touch.device_id,
-                position: touch.location,
-                at: now,
-            });
+            self.contact = Some((touch, now));
         }
     }
 
-    fn origin(
-        &mut self,
-        event: &WindowEvent,
-        cursor: Option<PhysicalPosition<f64>>,
-        now: Instant,
-    ) -> InputOrigin {
-        let matching_contact = |device, point: Option<PhysicalPosition<f64>>| {
-            self.contact.filter(|contact| {
-                contact.device == device
-                    && now.saturating_duration_since(contact.at) <= Duration::from_millis(80)
-                    && point.is_some_and(|point| {
-                        (point.x - contact.position.x).abs() <= 2.0
-                            && (point.y - contact.position.y).abs() <= 2.0
-                    })
+    fn origin(&mut self, event: MouseSample, now: Instant) -> InputOrigin {
+        let matching_contact = |point: PhysicalPosition<f64>| {
+            self.contact.filter(|(contact, at)| {
+                now.saturating_duration_since(*at) <= Duration::from_millis(80)
+                    && (point.x - contact.location.x).abs() <= 2.0
+                    && (point.y - contact.location.y).abs() <= 2.0
             })
         };
-        match *event {
-            WindowEvent::CursorMoved {
-                device_id,
-                position,
-            } => {
-                self.observed_cursor = Some((device_id, position));
-                if matching_contact(device_id, Some(position)).is_some()
-                    || self.primary == Some((device_id, InputOrigin::TouchEmulated))
+        match event {
+            MouseSample::Moved { position, .. } => {
+                if matching_contact(position).is_some()
+                    || self.primary == Some(InputOrigin::TouchEmulated)
                 {
                     return InputOrigin::TouchEmulated;
                 }
             }
-            WindowEvent::MouseInput {
-                device_id,
-                button: MouseButton::Left,
-                state: ElementState::Pressed,
+            MouseSample::Button {
+                position,
+                button: PointerButton::Primary,
+                pressed,
             } => {
-                let point = self.observed_position(device_id).or(cursor);
-                let contact = matching_contact(device_id, point);
-                let origin = if let Some(contact) = contact {
-                    self.promoted_touch = Some(contact.id);
-                    InputOrigin::TouchEmulated
-                } else {
-                    InputOrigin::Real
-                };
-                self.contact = None;
-                self.primary = Some((device_id, origin));
-                return origin;
-            }
-            WindowEvent::MouseInput {
-                device_id,
-                button: MouseButton::Left,
-                state: ElementState::Released,
-            } => {
-                let origin = match self.primary.take_if(|(device, _)| *device == device_id) {
-                    Some((_, origin)) => origin,
-                    None => {
-                        let point = self.observed_position(device_id).or(cursor);
-                        if let Some(contact) = matching_contact(device_id, point) {
-                            self.promoted_touch = Some(contact.id);
-                            InputOrigin::TouchEmulated
-                        } else {
-                            InputOrigin::Real
-                        }
+                let previous = if pressed { None } else { self.primary.take() };
+                let origin = previous.unwrap_or_else(|| {
+                    if let Some((contact, _)) = matching_contact(position) {
+                        self.promoted_touch = Some(contact.id);
+                        InputOrigin::TouchEmulated
+                    } else {
+                        InputOrigin::Real
                     }
-                };
-                if origin == InputOrigin::TouchEmulated {
+                });
+                if pressed {
+                    self.primary = Some(origin);
+                }
+                if pressed || origin == InputOrigin::TouchEmulated {
                     self.contact = None;
                 }
                 return origin;
             }
-            WindowEvent::CursorLeft { device_id } => {
-                self.observed_cursor
-                    .take_if(|(device, _)| *device == device_id);
-                if self.primary == Some((device_id, InputOrigin::TouchEmulated)) {
-                    return InputOrigin::TouchEmulated;
-                }
+            MouseSample::Left if self.primary == Some(InputOrigin::TouchEmulated) => {
+                return InputOrigin::TouchEmulated;
             }
             _ => {}
         }
@@ -980,81 +965,65 @@ impl TouchMouseEcho {
     }
 }
 
-#[cfg(test)]
 #[test]
 fn touch_mouse_echo_cannot_start_or_end_a_host_mouse_press() {
     let at = Instant::now();
-    let device_id = DeviceId::dummy();
     let touch = PhysicalPosition::new(30.0, 50.0);
     let real = PhysicalPosition::new(10.0, 10.0);
     let mut echo = TouchMouseEcho::default();
-    let contact = |id, phase| Touch {
-        device_id,
+    let contact = |id, phase| TouchSample {
+        device_id: None,
         id,
         phase,
         location: touch,
-        force: None,
     };
-    echo.note_touch(contact(1, TouchPhase::Started), at);
-    let button = |state| WindowEvent::MouseInput {
-        device_id,
-        state,
-        button: MouseButton::Left,
-    };
-    let movement = |position| WindowEvent::CursorMoved {
-        device_id,
+    let button = |position, pressed| MouseSample::Button {
         position,
+        pressed,
+        button: PointerButton::Primary,
     };
-    let down = button(ElementState::Pressed);
-    let up = button(ElementState::Released);
-
-    let origin = echo.origin(&movement(touch), Some(real), at);
-    assert_eq!(origin, InputOrigin::TouchEmulated);
-    let origin = echo.origin(&down, Some(real), at);
-    assert_eq!(origin, InputOrigin::TouchEmulated);
+    let movement = |position| MouseSample::Moved {
+        position,
+        entered: false,
+    };
+    echo.note_touch(contact(1, ContactPhase::Started), at);
+    assert_eq!(echo.origin(movement(touch), at), InputOrigin::TouchEmulated);
+    assert_eq!(
+        echo.origin(button(touch, true), at),
+        InputOrigin::TouchEmulated
+    );
     let later = at + Duration::from_secs(1);
-    let origin = echo.origin(&movement(touch), Some(real), later);
-    assert_eq!(origin, InputOrigin::TouchEmulated);
-    let origin = echo.origin(&up, Some(real), later);
-    assert_eq!(origin, InputOrigin::TouchEmulated);
+    assert_eq!(
+        echo.origin(movement(touch), later),
+        InputOrigin::TouchEmulated
+    );
+    assert_eq!(
+        echo.origin(button(touch, false), later),
+        InputOrigin::TouchEmulated
+    );
 
-    echo.note_touch(contact(1, TouchPhase::Ended), later);
-    assert_eq!(echo.origin(&down, Some(real), later), InputOrigin::Real);
-    assert_eq!(echo.observed_position(device_id), Some(touch));
-    echo.note_touch(contact(2, TouchPhase::Started), later);
-    assert_eq!(echo.origin(&up, Some(touch), later), InputOrigin::Real);
-
-    let origin = echo.origin(&movement(real), Some(touch), later);
-    assert_eq!(origin, InputOrigin::Real);
-    assert_eq!(echo.origin(&down, Some(real), later), InputOrigin::Real);
-    assert_eq!(echo.origin(&up, Some(real), later), InputOrigin::Real);
+    echo.note_touch(contact(1, ContactPhase::Ended), later);
+    assert_eq!(echo.origin(button(touch, true), later), InputOrigin::Real);
+    echo.note_touch(contact(2, ContactPhase::Started), later);
+    assert_eq!(echo.origin(button(touch, false), later), InputOrigin::Real);
+    assert_eq!(echo.origin(movement(real), later), InputOrigin::Real);
+    assert_eq!(echo.origin(button(real, true), later), InputOrigin::Real);
+    assert_eq!(echo.origin(button(real, false), later), InputOrigin::Real);
 }
 
 impl TouchPositions {
-    pub(super) fn observed_mouse_position(
-        &self,
-        device_id: DeviceId,
-    ) -> Option<PhysicalPosition<f64>> {
-        self.mouse_echo
-            .get(&device_id)?
-            .observed_position(device_id)
-    }
-
     pub(super) fn native_mouse_origin(
         &mut self,
-        event: &WindowEvent,
-        cursor: Option<PhysicalPosition<f64>>,
+        device: PlatformDevice,
+        event: MouseSample,
+        now: Instant,
     ) -> InputOrigin {
-        if cfg!(target_os = "windows")
-            && let WindowEvent::CursorMoved { device_id, .. }
-            | WindowEvent::CursorLeft { device_id }
-            | WindowEvent::MouseInput { device_id, .. } = *event
-        {
-            return self.mouse_echo.entry(device_id).or_default().origin(
-                event,
-                cursor,
-                Instant::now(),
-            );
+        if cfg!(target_os = "windows") {
+            return self
+                .mouse_echo
+                .entry(device)
+                .or_default()
+                .origin(event, now);
         }
         InputOrigin::Real
     }
@@ -1064,14 +1033,14 @@ impl TouchPositions {
         input: &mut NativeInput,
         device: InputDeviceId,
         mapping: fret_render::SurfaceMapping,
-        touch: Touch,
+        touch: TouchSample,
         now: Instant,
     ) -> Option<(InputEvent, PhysicalPress)> {
         let key = (device, touch.id);
         let point = mapping.logical_point([touch.location.x as f32, touch.location.y as f32]);
         let button = PointerButton::Primary;
         let (event, press) = match touch.phase {
-            TouchPhase::Started => {
+            ContactPhase::Started => {
                 let std::collections::hash_map::Entry::Vacant(contact) = self.positions.entry(key)
                 else {
                     return None;
@@ -1090,7 +1059,7 @@ impl TouchPositions {
                 });
                 (Mouse::Down(button).at(pointer, point), press)
             }
-            TouchPhase::Moved => {
+            ContactPhase::Moved => {
                 let contact = self.positions.get_mut(&key)?;
                 let previous = contact.position;
                 let delta = [touch.location.x - previous.x, touch.location.y - previous.y]
@@ -1101,9 +1070,9 @@ impl TouchPositions {
                     contact.press,
                 )
             }
-            TouchPhase::Ended | TouchPhase::Cancelled => {
+            ContactPhase::Ended | ContactPhase::Cancelled => {
                 let press = self.positions.remove(&key)?.press;
-                let event = if touch.phase == TouchPhase::Ended {
+                let event = if touch.phase == ContactPhase::Ended {
                     Mouse::Up(button).at(press.pointer, point)
                 } else {
                     InputEvent::PointerCancel { id: press.pointer }

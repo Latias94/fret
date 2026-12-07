@@ -528,7 +528,12 @@ fn signed_unsigned_and_string_rows_select_and_rename_without_aliasing() {
         });
         scene.dispatch(InputEvent::TextCommit("New name".into()));
         scene.key(KeyCode::Enter, false);
-        let actions = scene.store.drain_actions(&mut scene.tree);
+        let actions = scene
+            .store
+            .publish_frame(&mut scene.tree, [])
+            .unwrap()
+            .into_actions()
+            .collect::<Vec<_>>();
         assert!(actions.iter().any(|action| {
             matches!(action, UiAction::Trigger { payload: Some(value), .. }
                 if value.as_object().is_some_and(|fields|

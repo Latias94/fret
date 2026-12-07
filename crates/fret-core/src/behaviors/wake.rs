@@ -17,16 +17,24 @@ new_key_type! { struct WakeSlot; }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct WakeLeaseId(TreeId, WakeSlot);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[non_exhaustive]
 pub enum WakeReason {
     Animation,
+    Transition,
+    Entrance,
+    Exit,
     Flip,
     Scroll,
     Toast,
     Tooltip,
     Caret,
     ShortcutChord,
+    PointerWork,
+    TextEffect,
+    TextSelectionScroll,
+    ExternalFrameRequest,
+    TransferRevocation,
     Controller,
     Custom(&'static str),
 }
@@ -282,12 +290,32 @@ impl UiTree {
         &self,
         surface_root: NodeId,
     ) -> impl Iterator<Item = WakeLeaseSnapshot> + '_ {
+        self.wake_lease_snapshots(surface_root, None)
+    }
+
+    pub(crate) fn wake_leases_at(
+        &self,
+        surface_root: NodeId,
+        monotonic_ns: u64,
+    ) -> impl Iterator<Item = WakeLeaseSnapshot> + '_ {
+        self.wake_lease_snapshots(surface_root, Some(monotonic_ns))
+    }
+
+    fn wake_lease_snapshots(
+        &self,
+        surface_root: NodeId,
+        monotonic_ns: Option<u64>,
+    ) -> impl Iterator<Item = WakeLeaseSnapshot> + '_ {
         let mut snapshots = SmallVec::<[_; 4]>::new();
         if let Some(leases) = self.wake_registry.leases() {
             snapshots.extend(leases.surface(surface_root).filter_map(|(slot, entry)| {
                 entry.is_live(self).then_some(WakeLeaseSnapshot {
                     id: WakeLeaseId(self.id(), slot),
-                    lease: entry.lease,
+                    lease: WakeLease {
+                        demand: monotonic_ns
+                            .map_or(entry.lease.demand, |now| entry.demand(self, now)),
+                        ..entry.lease
+                    },
                 })
             }));
         }

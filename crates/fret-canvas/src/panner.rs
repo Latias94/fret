@@ -25,6 +25,15 @@ pub struct GridTick {
     pub major: bool,
 }
 
+/// Position and weight of a grid line, without a formatted label.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GridLine {
+    pub axis: GridAxis,
+    pub data: f64,
+    pub screen: f64,
+    pub major: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ViewGrid {
     pub minor_step: f64,
@@ -190,22 +199,38 @@ impl ViewPanner {
         let Some(capture) = self.capture.filter(|capture| capture.pointer == pointer) else {
             return false;
         };
+        self.apply_pan(capture, point);
+        true
+    }
+
+    fn apply_pan(&mut self, capture: PanCapture, point: [f64; 2]) {
         let center = std::array::from_fn(|axis| {
             capture.center[axis] - (point[axis] - capture.start[axis]) / self.zoom
         });
         self.apply_view(center, self.zoom);
-        true
     }
 
     pub fn end_pan(&mut self, pointer: PointerId, button: PointerButton) -> bool {
-        if self
-            .capture
-            .is_some_and(|capture| capture.pointer == pointer && capture.button == button)
-        {
-            self.capture = None;
-            return true;
-        }
-        false
+        self.take_pan(pointer, button).is_some()
+    }
+
+    /// Applies the final position of the owning pointer's matching release.
+    pub fn finish_pan(
+        &mut self,
+        pointer: PointerId,
+        button: PointerButton,
+        point: [f64; 2],
+    ) -> bool {
+        let Some(capture) = self.take_pan(pointer, button) else {
+            return false;
+        };
+        self.apply_pan(capture, point);
+        true
+    }
+
+    fn take_pan(&mut self, pointer: PointerId, button: PointerButton) -> Option<PanCapture> {
+        self.capture
+            .take_if(|capture| capture.pointer == pointer && capture.button == button)
     }
 
     /// Escape or capture loss restores the center at press time.
@@ -277,47 +302,62 @@ impl ViewPanner {
     /// An origin-aligned 1/2/5 grid, with at most [`MAX_GRID_LINES`] visible ticks.
     pub fn grid(&self) -> ViewGrid {
         let minor_step = self.minor_step();
-        let major_step = minor_step * MAJOR_EVERY;
-        let mut grid = ViewGrid {
+        ViewGrid {
             minor_step,
-            major_step,
-            ticks: Vec::new(),
-        };
-        if !minor_step.is_finite() {
-            return grid;
+            major_step: minor_step * MAJOR_EVERY,
+            ticks: self
+                .grid_lines_at(minor_step)
+                .map(|line| GridTick {
+                    axis: line.axis,
+                    data: line.data,
+                    screen: line.screen,
+                    label: if line.major {
+                        tick_label(line.data, minor_step)
+                    } else {
+                        String::new()
+                    },
+                    major: line.major,
+                })
+                .collect(),
         }
+    }
+
+    /// Iterates the same visible grid as [`Self::grid`] without allocating or formatting labels.
+    pub fn grid_lines(&self) -> impl Iterator<Item = GridLine> + '_ {
+        self.grid_lines_at(self.minor_step())
+    }
+
+    fn grid_lines_at(&self, minor_step: f64) -> impl Iterator<Item = GridLine> + '_ {
+        let has_major = (minor_step * MAJOR_EVERY).is_finite();
         let (start, end) = rect_edges(self.pane);
         let min = self.screen_to_data(start);
         let max = self.screen_to_data(end);
         let screen_center = rect_center(self.pane);
-        for (index, axis) in [GridAxis::X, GridAxis::Y].into_iter().enumerate() {
-            let first = (min[index] / minor_step).ceil();
-            for offset in 0..MAX_GRID_LINES / 2 {
-                let tick_index = first + offset as f64;
-                let data = normalize_zero(tick_index * minor_step);
-                if !data.is_finite() || data > max[index] || data + minor_step == data {
-                    break;
-                }
-                let screen = (data - self.center[index]) * self.zoom + screen_center[index];
-                if screen < start[index] || screen > end[index] {
-                    continue;
-                }
-                let major = major_step.is_finite() && tick_index.rem_euclid(MAJOR_EVERY) == 0.0;
-                let label = if major {
-                    tick_label(data, minor_step)
-                } else {
-                    String::new()
-                };
-                grid.ticks.push(GridTick {
-                    axis,
-                    data,
-                    screen,
-                    label,
-                    major,
-                });
-            }
-        }
-        grid
+        [GridAxis::X, GridAxis::Y]
+            .into_iter()
+            .enumerate()
+            .flat_map(move |(index, axis)| {
+                let first = (min[index] / minor_step).ceil();
+                (0..MAX_GRID_LINES / 2)
+                    .map(move |offset| {
+                        let tick_index = first + offset as f64;
+                        (tick_index, normalize_zero(tick_index * minor_step))
+                    })
+                    .take_while(move |&(_, data)| {
+                        data.is_finite() && data <= max[index] && data + minor_step != data
+                    })
+                    .filter_map(move |(tick_index, data)| {
+                        let screen = (data - self.center[index]) * self.zoom + screen_center[index];
+                        (start[index]..=end[index])
+                            .contains(&screen)
+                            .then_some(GridLine {
+                                axis,
+                                data,
+                                screen,
+                                major: has_major && tick_index.rem_euclid(MAJOR_EVERY) == 0.0,
+                            })
+                    })
+            })
     }
 
     pub fn snap_to_grid(&self, point: [f64; 2], major: bool) -> [f64; 2] {

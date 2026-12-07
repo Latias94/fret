@@ -5,10 +5,11 @@ use fret_base::{
     WriteRejection,
 };
 use fret_core::{
-    ActiveInputDevice, CursorIcon, EditMode, EditPhase, InputEvent, KeyCode, KeyStroke, Modifiers,
-    NavDirection, NodeId, PointerButton, PointerId, PseudoState, ScrollPhase, SeatId, Transform2d,
-    UiAction, UiTree,
-    input::PointerPhase,
+    ActiveInputDevice, CursorIcon, EditMode, EditPhase, InputDeviceId, InputEvent,
+    InputRoutingVerdict, KeyCode, KeyStroke, Modifiers, NavDirection, NodeId, PhysicalSequenceId,
+    PointerButton, PointerId, PseudoState, ScrollPhase, ScrollSample, ScrollSourceId, SeatId,
+    Transform2d, UiAction, UiTree,
+    input::{CaptureIntercept, CaptureRule, InputOrigin, PointerPhase, PointerSequenceKey},
     layout::{LayoutPass, Length, ViewportMetrics},
     semantics::{Orientation, SemanticActionRequest, SemanticsActions, SemanticsRole},
     text::TextLayoutCache,
@@ -368,7 +369,11 @@ impl Surface {
     }
 
     fn actions(&mut self) -> Vec<UiAction> {
-        self.store.drain_actions(&mut self.tree)
+        self.store
+            .publish_frame(&mut self.tree, [])
+            .unwrap()
+            .into_actions()
+            .collect::<Vec<_>>()
     }
 
     fn semantic(&mut self, key: &str, action: SemanticsActions, value: Option<f64>) -> bool {
@@ -1397,6 +1402,95 @@ fn number_release_cancels_when_the_domain_becomes_invalid() {
 }
 
 #[test]
+fn split_dispatch_preserves_a_number_grab_when_a_second_mouse_releases() {
+    let mut ui = Surface::new(&number_source("default-value: 20", BOUNDS), &[]);
+    let root = ui.mount.root();
+    let handle = ui.node("knurl");
+    let start = ui.center("knurl");
+    let end = [start[0] + 18.0, start[1]];
+    let owner = InputDeviceId(17);
+    let other = InputDeviceId::DEFAULT;
+    let pointer = PointerId::Mouse;
+    let owner_press = PointerSequenceKey {
+        device: owner,
+        pointer,
+        button: PointerButton::Primary,
+        sequence: PhysicalSequenceId(2),
+    };
+    let split = |ui: &mut Surface, press: Option<PointerSequenceKey>, event: InputEvent| {
+        let device = press.map_or(other, |press| press.device);
+        let before =
+            ui.runtime
+                .capture_input_for_device(&ui.tree, &event, InputOrigin::Real, device);
+        let mut response = ui.runtime.dispatch_core_input_for_pointer(
+            &mut ui.tree,
+            &ui.store,
+            root,
+            event.clone().into(),
+            Default::default(),
+            (Some(other), press),
+        );
+        ui.runtime.route_input(
+            &mut ui.tree,
+            &mut ui.store,
+            root,
+            &event,
+            before,
+            &mut response,
+        );
+        response
+    };
+    let down = PointerPhase::Down(PointerButton::Primary);
+    let up = PointerPhase::Up(PointerButton::Primary);
+    split(&mut ui, Some(owner_press), down.at(pointer, start));
+    let response = split(
+        &mut ui,
+        Some(owner_press),
+        PointerPhase::Move([18.0, 0.0]).at(pointer, end),
+    );
+    assert_eq!(response.verdict, InputRoutingVerdict::Capture);
+    assert_eq!(response.pointer_lock, Some(true));
+    assert_eq!(
+        ui.tree
+            .pointer_capture_for_device(owner, pointer)
+            .unwrap()
+            .target,
+        handle,
+    );
+    let edit = ui.state("caliper").edit_key().unwrap();
+    assert_eq!(ui.state("caliper").draft_value(), Some(&38.0.into()));
+
+    let blank = [280.0, 100.0];
+    ui.runtime.dispatch_for_pointer(
+        &mut ui.tree,
+        &mut ui.store,
+        root,
+        down.at(pointer, blank),
+        Default::default(),
+        (Some(other), None),
+    );
+    assert!(ui.tree.pointer_capture_for_device(other, pointer).is_some());
+    let foreign_release = split(&mut ui, None, up.at(pointer, blank));
+    assert_eq!(foreign_release.pointer_lock, None);
+    assert!(ui.tree.pointer_capture_for_device(other, pointer).is_none());
+    assert_eq!(ui.state("caliper").edit_key(), Some(edit));
+    assert!(ui.tree.pointer_capture_for_device(owner, pointer).is_some());
+
+    let stale = PointerSequenceKey {
+        sequence: PhysicalSequenceId(1),
+        ..owner_press
+    };
+    assert!(split(&mut ui, Some(stale), up.at(pointer, end)).suppressed);
+    assert_eq!(ui.state("caliper").edit_key(), Some(edit));
+
+    let response = split(&mut ui, Some(owner_press), up.at(pointer, end));
+    assert_eq!(response.pointer_lock, Some(false));
+    assert_eq!(ui.state("caliper").edit_key(), None);
+    assert_eq!(ui.state("caliper").accepted_value(), &38.0.into());
+    assert!(ui.tree.pointer_capture_for_device(owner, pointer).is_none());
+}
+
+#[test]
 fn number_wheel_guard_preserves_scroll_even_with_focus_and_accepts_modifier() {
     let mut ui = Surface::new(&number_source("default-value: 20", BOUNDS), &[]);
     let scroller = ui.node("case");
@@ -1446,6 +1540,118 @@ fn number_wheel_guard_preserves_scroll_even_with_focus_and_accepts_modifier() {
     }));
     near(ui.state("caliper").accepted_value().as_f64().unwrap(), 20.2);
     assert!(ui.tree.scroll_offset(scroller)[1] > 0.0);
+}
+
+#[test]
+fn number_wheel_respects_a_latched_scroll_and_wheel_capture() {
+    let source = number_source("default-value: 20; wheel-adjust: true", BOUNDS);
+    let mut ui = Surface::new(&source, &[]);
+    let scroller = ui.node("case");
+    let modifiers = Modifiers::default();
+    let pointer = PointerId::Mouse;
+    let scroll = |phase, point, delta| {
+        PointerPhase::TrackpadScroll([0.0, delta], modifiers, phase).at(pointer, point)
+    };
+    assert!(ui.dispatch(scroll(ScrollPhase::Started, [280.0, 100.0], 8.0)));
+    let first = ui.tree.scroll_offset(scroller)[1];
+    assert!(first > 0.0);
+    assert!(ui.dispatch(scroll(ScrollPhase::Moved, ui.center("knurl"), 10.0)));
+    assert_eq!(ui.state("caliper").accepted_value(), &UiValue::I64(20));
+    assert!(ui.tree.scroll_offset(scroller)[1] > first);
+    ui.dispatch(scroll(ScrollPhase::Cancelled, [280.0, 100.0], 0.0));
+
+    let _ = ui.tree.set_scroll_offset(scroller, [0.0; 2]);
+    ui.tree.set_capture_rules(
+        scroller,
+        &[CaptureRule {
+            events: CaptureIntercept::WHEEL,
+            action: None,
+            stop: true,
+        }],
+    );
+    let event = PointerPhase::Wheel([0.0, -20.0], modifiers).at(pointer, ui.center("knurl"));
+    let response = ui.runtime.dispatch(
+        &mut ui.tree,
+        &mut ui.store,
+        ui.mount.root(),
+        event,
+        Default::default(),
+    );
+    assert_eq!(response.verdict, InputRoutingVerdict::Capture);
+    assert_eq!(ui.state("caliper").accepted_value(), &UiValue::I64(20));
+    assert_eq!(ui.tree.scroll_offset(scroller), [0.0; 2]);
+}
+
+#[test]
+fn native_number_wheel_keeps_its_physical_source_until_cancel() {
+    let source = number_source("default-value: 20; wheel-adjust: true", BOUNDS);
+    let mut ui = Surface::new(&source, &[]);
+    let surface = ui.mount.root();
+    let scroller = ui.node("case");
+    let knurl = ui.center("knurl");
+    let blank = [280.0, 100.0];
+    let modifiers = Modifiers::default();
+    let mut time_ns = 0;
+    let mut scroll = |ui: &mut Surface, device, phase, point, delta| {
+        time_ns += 1_000_000;
+        let pointer = PointerId::Mouse;
+        let delta = [0.0, delta];
+        let event = PointerPhase::TrackpadScroll(delta, modifiers, phase).at(pointer, point);
+        let before = ui.runtime.capture_input(&ui.tree, &event);
+        let mut response = ui.tree.dispatch_scroll_sample_with(
+            surface,
+            ScrollSample {
+                source: ScrollSourceId {
+                    device,
+                    pointer,
+                    sequence: PhysicalSequenceId(1),
+                },
+                phase,
+                delta,
+                point,
+                time_ns,
+            },
+            modifiers,
+            Default::default(),
+            |tree, event| {
+                ui.runtime.pre_dispatch(
+                    tree,
+                    &mut ui.store,
+                    surface,
+                    event,
+                    Default::default(),
+                    before,
+                )
+            },
+        );
+        ui.runtime.route_host_input(
+            &mut ui.tree,
+            &mut ui.store,
+            surface,
+            &event,
+            before,
+            &mut response,
+        );
+        response
+    };
+    let owner = InputDeviceId(17);
+    let other = InputDeviceId(23);
+    assert!(scroll(&mut ui, owner, ScrollPhase::Started, knurl, 8.0).consumed);
+    assert_eq!(ui.state("caliper").accepted_value(), &UiValue::F64(18.0));
+    assert_eq!(ui.tree.scroll_offset(scroller), [0.0; 2]);
+
+    assert!(scroll(&mut ui, other, ScrollPhase::Started, blank, 8.0).consumed);
+    let offset = ui.tree.scroll_offset(scroller);
+    assert!(offset[1] > 0.0);
+    assert_eq!(ui.state("caliper").accepted_value(), &UiValue::F64(18.0));
+
+    assert!(scroll(&mut ui, owner, ScrollPhase::Moved, blank, 8.0).consumed);
+    assert_eq!(ui.state("caliper").accepted_value(), &UiValue::F64(16.0));
+    assert_eq!(ui.tree.scroll_offset(scroller), offset);
+
+    scroll(&mut ui, owner, ScrollPhase::Cancelled, blank, 0.0);
+    scroll(&mut ui, owner, ScrollPhase::Moved, knurl, 8.0);
+    assert_eq!(ui.state("caliper").accepted_value(), &UiValue::F64(16.0));
 }
 
 #[test]

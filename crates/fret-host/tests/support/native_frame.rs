@@ -1186,14 +1186,18 @@ fn property_row_aligns_a_mixed_font_label_and_numeric_editor() {
 mod live {
     use super::{super::Driver, *};
     use crate::HostWindowId;
-    use crate::session::{HostBackend, HostCommand, HostConfig, HostEvent, HostSession};
-    use accesskit::{Action, ActionRequest, NodeId as AccessId};
+    use crate::session::{
+        HostBackend, HostCommand, HostConfig, HostEvent, HostEventProxy, HostSession,
+    };
+    use accesskit::{Action, ActionRequest};
     use dockspace::model::{DockspaceAxis, DockspaceLayout, DockspaceNode, ItemId};
     use fret_core::{ActionId, UiAction, UiScalePolicy, behaviors::KeepLifecycle};
     use winit::application::ApplicationHandler;
     use winit::dpi::PhysicalPosition;
-    use winit::event::{DeviceId, ElementState, MouseButton, Touch, TouchPhase, WindowEvent};
-    use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
+    use winit::event::{
+        ButtonSource, ElementState, FingerId, MouseButton, PointerSource, WindowEvent,
+    };
+    use winit::event_loop::{ActiveEventLoop, EventLoop, run_on_demand::EventLoopExtRunOnDemand};
 
     const PRIMARY: HostWindowId = HostWindowId::PRIMARY;
     const SIBLING: SurfaceId = SurfaceId(2);
@@ -1207,10 +1211,10 @@ mod live {
         ignore = "requires a native desktop (X11 on Linux) and the backend-cpu feature"
     )]
     fn native_window_driver_regressions() {
-        struct Suite(Option<EventLoopProxy<HostEvent>>);
+        struct Suite(Option<HostEventProxy>);
 
-        impl ApplicationHandler<HostEvent> for Suite {
-            fn resumed(&mut self, events: &ActiveEventLoop) {
+        impl ApplicationHandler for Suite {
+            fn can_create_surfaces(&mut self, events: &dyn ActiveEventLoop) {
                 let Some(proxy) = self.0.take() else { return };
                 dropped_dock_frame_keeps_pointer_and_accessibility_routes(events, &proxy);
                 modal_sibling_retires_captured_touch_before_deferred_blur(events, &proxy);
@@ -1225,14 +1229,14 @@ mod live {
 
             fn window_event(
                 &mut self,
-                _: &ActiveEventLoop,
+                _: &dyn ActiveEventLoop,
                 _: winit::window::WindowId,
                 _: WindowEvent,
             ) {
             }
         }
 
-        let mut builder = EventLoop::<HostEvent>::with_user_event();
+        let mut builder = EventLoop::builder();
         #[cfg(target_os = "linux")]
         {
             use winit::platform::x11::EventLoopBuilderExtX11;
@@ -1243,9 +1247,10 @@ mod live {
             use winit::platform::windows::EventLoopBuilderExtWindows;
             builder.with_any_thread(true);
         }
-        let events = builder.build().unwrap();
-        let mut suite = Suite(Some(events.create_proxy()));
-        events.run_app(&mut suite).unwrap();
+        let mut events = builder.build().unwrap();
+        let (proxy, _receiver) = HostEventProxy::channel(events.create_proxy());
+        let mut suite = Suite(Some(proxy));
+        events.run_app_on_demand(&mut suite).unwrap();
         assert!(suite.0.is_none());
     }
 
@@ -1267,24 +1272,25 @@ mod live {
         pub(in crate::session) fn open_native_test_window(
             mut session: HostSession,
             app: A,
-            events: &ActiveEventLoop,
-            proxy: &EventLoopProxy<HostEvent>,
+            events: &dyn ActiveEventLoop,
+            proxy: &HostEventProxy,
         ) -> Self {
             session.proxy = Some(proxy.clone());
             let mut driver = Self {
                 session,
                 app,
                 check_popup_lifetimes: false,
+                #[cfg(feature = "backend-wgpu")]
                 gpu_recovery: Default::default(),
             };
-            driver.resumed(events);
+            driver.can_create_surfaces(events);
             assert!(driver.session.fatal.is_none(), "{:?}", driver.session.fatal);
             driver
         }
 
         pub(in crate::session) fn native_test_event(
             &mut self,
-            events: &ActiveEventLoop,
+            events: &dyn ActiveEventLoop,
             window: HostWindowId,
             event: WindowEvent,
         ) {
@@ -1294,15 +1300,15 @@ mod live {
 
         pub(in crate::session) fn native_test_command(
             &mut self,
-            events: &ActiveEventLoop,
+            events: &dyn ActiveEventLoop,
             command: HostCommand,
         ) {
-            self.user_event(events, HostEvent::Commands(vec![command]));
+            self.handle_host_event(events, HostEvent::Commands(vec![command]));
         }
 
         pub(in crate::session) fn native_test_move(
             &mut self,
-            events: &ActiveEventLoop,
+            events: &dyn ActiveEventLoop,
             point: [f32; 2],
         ) {
             let [x, y] = self.session.windows[&PRIMARY]
@@ -1311,9 +1317,11 @@ mod live {
             self.native_test_event(
                 events,
                 PRIMARY,
-                WindowEvent::CursorMoved {
-                    device_id: DeviceId::dummy(),
+                WindowEvent::PointerMoved {
+                    device_id: None,
                     position: PhysicalPosition::new(f64::from(x), f64::from(y)),
+                    primary: true,
+                    source: PointerSource::Mouse,
                 },
             );
             self.flush_mouse_motion(events);
@@ -1321,23 +1329,27 @@ mod live {
 
         pub(in crate::session) fn native_test_button(
             &mut self,
-            events: &ActiveEventLoop,
+            events: &dyn ActiveEventLoop,
             state: ElementState,
         ) {
+            let position = self.session.windows[&PRIMARY].cursor.unwrap_or_default();
             self.native_test_event(
                 events,
                 PRIMARY,
-                WindowEvent::MouseInput {
-                    device_id: DeviceId::dummy(),
+                WindowEvent::PointerButton {
+                    device_id: None,
                     state,
-                    button: MouseButton::Left,
+                    position,
+                    primary: true,
+                    button: ButtonSource::Mouse(MouseButton::Left),
+                    is_macos_activation_click: false,
                 },
             );
         }
 
         pub(in crate::session) fn drop_native_dock_candidate(
             &mut self,
-            events: &ActiveEventLoop,
+            events: &dyn ActiveEventLoop,
         ) -> Vec<SurfaceId> {
             let mut composed = None;
             let mut commands = Vec::new();
@@ -1422,8 +1434,8 @@ mod live {
     }
 
     fn modal_sibling_retires_captured_touch_before_deferred_blur(
-        events: &ActiveEventLoop,
-        proxy: &EventLoopProxy<HostEvent>,
+        events: &dyn ActiveEventLoop,
+        proxy: &HostEventProxy,
     ) {
         use fret_core::behaviors::{Layer, LayerKind};
 
@@ -1455,17 +1467,19 @@ mod live {
             PhysicalPosition::new(f64::from(x), f64::from(y))
         };
         let [origin, sibling] = [SURFACE, SIBLING].map(pane_point);
-        let touch = |phase, location| {
-            WindowEvent::Touch(Touch {
-                device_id: DeviceId::dummy(),
-                phase,
-                location,
+        let touch = |state, position| WindowEvent::PointerButton {
+            device_id: None,
+            state,
+            position,
+            primary: true,
+            button: ButtonSource::Touch {
+                finger_id: FingerId::from_raw(7),
                 force: None,
-                id: 7,
-            })
+            },
+            is_macos_activation_click: false,
         };
-        let device = driver.session.drag.native.device(DeviceId::dummy());
-        driver.native_test_event(events, PRIMARY, touch(TouchPhase::Started, origin));
+        let device = driver.session.drag.native.device(None);
+        driver.native_test_event(events, PRIMARY, touch(ElementState::Pressed, origin));
         let ui = &driver.session.surfaces[&SURFACE].0;
         let &[pointer] = ui.active_touches.as_slice() else {
             panic!("expected one active native touch");
@@ -1491,7 +1505,7 @@ mod live {
             .unwrap();
 
         driver.app.input.clear();
-        driver.native_test_event(events, PRIMARY, touch(TouchPhase::Ended, sibling));
+        driver.native_test_event(events, PRIMARY, touch(ElementState::Released, sibling));
         assert!(matches!(driver.app.input.as_slice(), [
             (SURFACE, InputEvent::PointerCancel { id }),
             (SURFACE, InputEvent::WindowFocus(false)),
@@ -1524,33 +1538,34 @@ mod live {
 
     fn access_event(
         driver: &mut Driver<App>,
-        events: &ActiveEventLoop,
-        window_event: accesskit_winit::WindowEvent,
+        events: &dyn ActiveEventLoop,
+        event: accesskit_xplat::WindowEvent,
     ) {
-        driver.user_event(
+        driver.handle_host_event(
             events,
-            HostEvent::Accessibility(accesskit_winit::Event {
+            HostEvent::Accessibility {
                 window_id: driver.session.windows[&PRIMARY].window.id(),
-                window_event,
-            }),
+                event,
+            },
         );
     }
 
     fn access_request(driver: &Driver<App>, surface: SurfaceId, action: Action) -> ActionRequest {
         let ui = &driver.session.surfaces[&surface].0;
+        let bridge = &driver.session.dock.as_ref().unwrap().a11y.panes[&surface];
         ActionRequest {
             action,
             target_tree: ui.tree_id,
-            target_node: AccessId(ui.tree.semantics_id(ui.root)),
+            target_node: bridge.published_id(ui.root).unwrap(),
             data: None,
         }
     }
 
     fn dropped_dock_frame_keeps_pointer_and_accessibility_routes(
-        events: &ActiveEventLoop,
-        proxy: &EventLoopProxy<HostEvent>,
+        events: &dyn ActiveEventLoop,
+        proxy: &HostEventProxy,
     ) {
-        use accesskit_winit::WindowEvent::{ActionRequested, InitialTreeRequested};
+        use accesskit_xplat::WindowEvent::{ActionRequested, InitialTreeRequested};
 
         let mut session = Driver::<App>::native_test_session(button());
         session.config.ui_scale_policy = UiScalePolicy::ContainAspect {
@@ -1589,8 +1604,10 @@ mod live {
         let old_focus = access_request(&driver, SURFACE, Action::Focus);
         let utility_click = access_request(&driver, UTILITY, Action::Click);
         let utility_focus = access_request(&driver, UTILITY, Action::Focus);
-        let sibling_click = access_request(&driver, SIBLING, Action::Click);
-        let sibling_focus = access_request(&driver, SIBLING, Action::Focus);
+        let unpublished_sibling_click = ActionRequest {
+            target_tree: driver.session.surfaces[&SIBLING].0.tree_id,
+            ..old_click.clone()
+        };
 
         driver.native_test_command(events, HostCommand::Show(SIBLING));
         driver.native_test_command(
@@ -1610,9 +1627,11 @@ mod live {
         driver.native_test_event(
             events,
             PRIMARY,
-            WindowEvent::CursorMoved {
-                device_id: DeviceId::dummy(),
+            WindowEvent::PointerMoved {
+                device_id: None,
                 position: PhysicalPosition::new(f64::from(x), f64::from(y)),
+                primary: true,
+                source: PointerSource::Mouse,
             },
         );
         driver.native_test_button(events, ElementState::Pressed);
@@ -1629,12 +1648,18 @@ mod live {
 
         access_event(&mut driver, events, ActionRequested(old_click.clone()));
         access_event(&mut driver, events, ActionRequested(utility_click));
-        access_event(&mut driver, events, ActionRequested(sibling_click.clone()));
+        access_event(
+            &mut driver,
+            events,
+            ActionRequested(unpublished_sibling_click),
+        );
         assert_eq!(driver.app.clicks, [SURFACE, SURFACE, UTILITY]);
 
         driver.native_test_event(events, PRIMARY, WindowEvent::RedrawRequested);
         assert_eq!(driver.app.presentations, 2);
         assert_ne!(driver.session.windows[&PRIMARY].input_mapping(), mapping);
+        let sibling_click = access_request(&driver, SIBLING, Action::Click);
+        let sibling_focus = access_request(&driver, SIBLING, Action::Focus);
         access_event(&mut driver, events, ActionRequested(sibling_click));
         access_event(&mut driver, events, ActionRequested(utility_focus));
         assert_eq!(driver.session.windows[&PRIMARY].active, Some(UTILITY));
@@ -1649,7 +1674,9 @@ mod live {
 
 #[test]
 fn workspace_restore_rebinds_panes_and_keeps_the_default_layout_on_legacy_json() {
-    use crate::session::{HostConfig, HostSession, gpu::GpuOwnership};
+    #[cfg(feature = "backend-wgpu")]
+    use crate::session::gpu::GpuOwnership;
+    use crate::session::{HostConfig, HostSession};
     use dockspace::host::LogicalPaintOutcome;
     use dockspace::model::{DockspaceLayout, DockspaceNode, ItemId};
     use dockspace::runtime::persistence::{DockspaceDocumentBootstrap, DockspaceDocumentId};
@@ -1668,7 +1695,9 @@ fn workspace_restore_rebinds_panes_and_keeps_the_default_layout_on_legacy_json()
         HostSession::with_instance(
             HostConfig::default(),
             surface(),
+            #[cfg(feature = "backend-wgpu")]
             GpuOwnership::Owned(Default::default()),
+            #[cfg(feature = "backend-wgpu")]
             None,
         )
     };
@@ -1804,7 +1833,6 @@ impl Consumer {
 fn idle_semantic_flush_keeps_pending_work_and_withholds_partial_updates() {
     use crate::a11y::Accessibility;
     use crate::session::{HostError, SurfaceCoordinates, UiSurfaceRuntime};
-    use accesskit::NodeId as AccessId;
     use fret_core::semantics::{SemanticsNode, SemanticsRole};
     use fret_data::BlueprintError;
 
@@ -1851,11 +1879,12 @@ fn idle_semantic_flush_keeps_pending_work_and_withholds_partial_updates() {
     let mut text = TextLayoutCache::new();
     let coordinates = SurfaceCoordinates::new([100, 30], 1.0, 1.0);
     ui.layout(coordinates.surface(), &mut text);
-    let (node_id, tree_id) = (AccessId(ui.tree.semantics_id(status)), ui.tree_id);
+    let tree_id = ui.tree_id;
     let mut bridge = Accessibility::default();
     bridge.set_active(true);
     let mut consumer = Consumer::default();
     consumer.publish(&mut bridge, Some(&mut ui), coordinates, &mut text);
+    let node_id = bridge.published_id(status).unwrap();
     let updates = consumer.updates;
     let assert_label = |consumer: &Consumer, label| {
         let status = consumer
@@ -1892,10 +1921,11 @@ fn idle_semantic_flush_keeps_pending_work_and_withholds_partial_updates() {
 }
 
 #[test]
+#[cfg(feature = "backend-wgpu")]
 fn idle_status_is_coalesced_per_window_without_a_gpu_submission() {
     use crate::a11y::Accessibility;
     use crate::session::{HostConfig, HostSession, SurfaceCoordinates};
-    use accesskit::{Live, NodeId as AccessId, Role};
+    use accesskit::{Live, Role};
     use fret_core::semantics::{LiveRegion, SemanticsNode, SemanticsRole};
 
     let mut tree = UiTree::new();
@@ -1956,7 +1986,7 @@ fn idle_status_is_coalesced_per_window_without_a_gpu_submission() {
     let status = first
         .tree()
         .state()
-        .node_by_tree_local_id(AccessId(ui.tree.semantics_id(status)), ui.tree_id)
+        .node_by_tree_local_id(front.published_id(status).unwrap(), ui.tree_id)
         .unwrap();
     assert_eq!(status.role(), Role::Status);
     assert_eq!(status.label().as_deref(), Some("Saved"));

@@ -1,6 +1,6 @@
 use std::{cell::Cell, collections::BTreeSet, sync::Mutex};
 
-use accesskit::{Action, ActionData, ActionRequest, Role, TreeId};
+use accesskit::{Action, ActionData, ActionRequest, Role, TreeId, TreeUpdate};
 use accesskit_consumer::Tree;
 use fret_a11y::{Accessibility, GraftTarget};
 use fret_core::input::{CueSpec, HapticKind, RoutingTrace};
@@ -230,12 +230,13 @@ fn password_projections_are_invariant_under_native_accessibility_edits() {
             error,
             ..
         } = nodes;
-        let password_access = accesskit::NodeId(ui.tree.semantics_id(password));
-        let public_access = accesskit::NodeId(ui.tree.semantics_id(public));
         let mut app = App::default();
         let mut public_draw = DrawList::new();
         let mut public_paint = PaintCache::new();
         let mut public_renderer = CpuUiRenderer::new();
+        let mut bridge = Accessibility::default();
+        bridge.set_active(true);
+        let mut projection = None::<(TreeUpdate, Tree)>;
         let mut baseline = None;
         for secret in SECRETS {
             ui.tree.set_text_authoritative(password, secret).unwrap();
@@ -265,11 +266,25 @@ fn password_projections_are_invariant_under_native_accessibility_edits() {
                 bounds.y + bounds.height / 2.0,
             ];
             assert_eq!(ui.tree.hit_test(ui.root, point), Some(sibling));
-            let mut bridge = Accessibility::default();
-            bridge.set_active(true);
-            let update = bridge.update(&ui.tree, ui.root, &mut text, TARGET);
-            let [initial]: [_; 1] = update.clone().try_into().unwrap();
-            let consumer = Tree::new(initial, true);
+            let updates = bridge.update(&ui.tree, ui.root, &mut text, TARGET);
+            // On the same publication, any delta must preserve the baseline projection.
+            if let Some((initial, _)) = &projection {
+                for update in updates {
+                    assert_eq!(update.focus, initial.focus);
+                    assert_eq!(update.tree_id, initial.tree_id);
+                    assert!(update.tree.is_none());
+                    assert!(
+                        update.nodes.iter().all(|node| initial.nodes.contains(node)),
+                        "accessibility projection changed"
+                    );
+                }
+            } else {
+                let [initial]: [_; 1] = updates.try_into().unwrap();
+                let consumer = Tree::new(initial.clone(), true);
+                projection = Some((initial, consumer));
+            }
+            let (_, consumer) = projection.as_ref().unwrap();
+            let password_access = bridge.published_id(password).unwrap();
             let node = consumer
                 .state()
                 .node_by_tree_local_id(password_access, TreeId::ROOT)
@@ -318,25 +333,18 @@ fn password_projections_are_invariant_under_native_accessibility_edits() {
                     .value
                     .is_none()
             );
-            if let Some((expected_bounds, expected_snapshot, expected_update, expected_pixels)) =
-                &baseline
-            {
+            if let Some((expected_bounds, expected_snapshot, expected_pixels)) = &baseline {
                 assert_eq!(bounds, *expected_bounds);
                 assert!(snapshot == *expected_snapshot, "public snapshot changed");
-                assert!(
-                    update == *expected_update,
-                    "accessibility projection changed"
-                );
                 assert!(pixels == *expected_pixels, "public pixels changed");
             } else {
-                baseline = Some((bounds, snapshot, update, pixels));
+                baseline = Some((bounds, snapshot, pixels));
             }
         }
         assert!(ui.tree.set_focus_in(ui.root, public));
         ui.layout(SURFACE, &mut text);
-        let mut bridge = Accessibility::default();
-        bridge.set_active(true);
         let _ = bridge.update(&ui.tree, ui.root, &mut text, TARGET);
+        let public_access = bridge.published_id(public).unwrap();
         assert!(ui.accessibility_action(
             SurfaceId::ROOT,
             &mut app,
@@ -354,10 +362,22 @@ fn password_projections_are_invariant_under_native_accessibility_edits() {
             .update(&ui.tree, ui.root, &mut text, TARGET)
             .try_into()
             .unwrap();
+        let refreshed_access = bridge.published_id(public).unwrap();
+        assert_ne!(refreshed_access, public_access);
+        assert!(!ui.accessibility_action(
+            SurfaceId::ROOT,
+            &mut app,
+            &bridge,
+            native_edit(
+                public_access,
+                Action::SetValue,
+                ActionData::Value("stale".into())
+            )
+        ));
         let consumer = Tree::new(update, true);
         let node = consumer
             .state()
-            .node_by_tree_local_id(public_access, TreeId::ROOT)
+            .node_by_tree_local_id(refreshed_access, TreeId::ROOT)
             .unwrap();
         assert!(node.supports_text_ranges());
         assert!(ui.accessibility_action(
@@ -365,21 +385,34 @@ fn password_projections_are_invariant_under_native_accessibility_edits() {
             &mut app,
             &bridge,
             native_edit(
-                public_access,
+                refreshed_access,
                 Action::SetTextSelection,
                 ActionData::SetTextSelection(node.document_range().to_text_selection())
             )
         ));
         assert_eq!(ui.tree.copy_selection(ui.root), Some("new public"));
+        let replace = |target| {
+            native_edit(
+                target,
+                Action::ReplaceSelectedText,
+                ActionData::Value("replaced".into()),
+            )
+        };
+        assert!(!ui.accessibility_action(
+            SurfaceId::ROOT,
+            &mut app,
+            &bridge,
+            replace(refreshed_access)
+        ));
+        ui.layout(SURFACE, &mut text);
+        let _ = bridge.update(&ui.tree, ui.root, &mut text, TARGET);
+        let selection_access = bridge.published_id(public).unwrap();
+        assert_ne!(selection_access, refreshed_access);
         assert!(ui.accessibility_action(
             SurfaceId::ROOT,
             &mut app,
             &bridge,
-            native_edit(
-                public_access,
-                Action::ReplaceSelectedText,
-                ActionData::Value("replaced".into())
-            )
+            replace(selection_access)
         ));
         assert_eq!(ui.tree.text_edit(public).unwrap().draft(), "replaced");
     }

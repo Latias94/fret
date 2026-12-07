@@ -159,6 +159,28 @@ fn inventory_keyboard_and_gamepad_move_and_rotate_a_multicell_item() {
 }
 
 #[test]
+fn window_focus_loss_cancels_a_grab_from_any_seat() {
+    let mut grid = InventoryGrid::new(4, 3).unwrap();
+    let from = InventoryPlacement::new(cell(0, 0), [2, 1]);
+    grid.set_item(13, from).unwrap();
+    let seat = SeatId(2);
+    assert!(grid.pick(seat));
+    let mut host = Host::default();
+    assert!(
+        grid.handle_input(&gamepad(NavDirection::Down, seat), &mut host)
+            .unwrap()
+    );
+    assert!(
+        grid.handle_input(&InputEvent::WindowFocus(false), &mut host)
+            .unwrap()
+    );
+    assert_eq!(grid.preview(), None);
+    assert_eq!(grid.cursor(), from.anchor);
+    assert_eq!(grid.placement(13), Some(from));
+    assert!(host.moves.is_empty());
+}
+
+#[test]
 fn inventory_escape_and_host_rejection_restore_the_exact_begin_cursor_and_placement() {
     let mut grid = InventoryGrid::new(4, 3).unwrap();
     let from = InventoryPlacement::new(cell(0, 0), [2, 1]);

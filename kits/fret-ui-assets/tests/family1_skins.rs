@@ -289,7 +289,9 @@ struct Replay {
 
 impl Replay {
     fn update(&mut self, ui: &FretTester) {
-        self.bridge.set_active(true);
+        if self.consumer.is_none() {
+            self.bridge.set_active(true);
+        }
         for update in self.bridge.update(
             &ui.tree,
             ui.root(),
@@ -308,15 +310,13 @@ impl Replay {
     }
 
     fn node<'a>(&'a self, ui: &FretTester, key: &str) -> NodeRef<'a> {
-        let id = u128::from(ui.tree.semantics_id(node(ui, key)));
-        let mut pending = vec![self.consumer.as_ref().unwrap().state().root()];
-        while let Some(node) = pending.pop() {
-            if u128::from(node.id()) >> 64 == id {
-                return node;
-            }
-            pending.extend(node.children());
-        }
-        panic!("no AccessKit node for {key}");
+        let id = self.bridge.published_id(node(ui, key)).unwrap();
+        self.consumer
+            .as_ref()
+            .unwrap()
+            .state()
+            .node_by_tree_local_id(id, TreeId::ROOT)
+            .unwrap_or_else(|| panic!("no AccessKit node for {key}"))
     }
 }
 
@@ -341,8 +341,10 @@ fn form_feedback_keeps_an_active_submit_stable_during_consumer_replay() {
         );
         assert_eq!(
             form.data().labelled_by(),
-            [accesskit::NodeId(ui.tree.semantics_id(label))]
+            [replay.bridge.published_id(label).unwrap()]
         );
+        let input_node = node(&ui, "input");
+        let input_occupant = ui.tree.occupant_id(input_node);
         let input_id = replay.node(&ui, "input").id();
         assert!(replay.node(&ui, "input").data().is_required());
         let save = ui
@@ -358,13 +360,22 @@ fn form_feedback_keeps_an_active_submit_stable_during_consumer_replay() {
         ];
         let issue = ui.store.find_path("issue").unwrap();
         for (message, submitted) in [("The title is already used", false), ("", true)] {
+            let blurred_editor = ui.tree.focused() == Some(input_node);
             ui.dispatch(PointerPhase::Down(PointerButton::Primary).at(PointerId::Mouse, point));
             assert!(ui.store.set(issue, message.into()));
             ui.pump(Duration::ZERO).unwrap();
             assert_eq!(ui.tree.visual_bounds(save), Some(bounds));
+            assert_eq!(node(&ui, "input"), input_node);
+            assert_eq!(ui.tree.occupant_id(input_node), input_occupant);
             replay.update(&ui);
             let editor = replay.node(&ui, "input");
-            assert_eq!(editor.id(), input_id);
+            if blurred_editor {
+                // Blurring an active text session advances DocRevision to revoke stale actions.
+                assert_ne!(editor.id(), input_id);
+            } else {
+                // Pure validation feedback must not rotate the idle editor's AccessKit exposure.
+                assert_eq!(editor.id(), input_id);
+            }
             assert!(!editor.data().described_by().is_empty());
             assert_eq!(
                 editor.data().invalid() == Some(accesskit::Invalid::True),

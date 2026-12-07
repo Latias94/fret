@@ -421,7 +421,11 @@ fn authored_focus_links_resolve_per_instance_and_trap_only_the_named_axis() {
             .consumed
         );
     }
-    let actions = store.drain_actions(&mut tree);
+    let actions = store
+        .publish_frame(&mut tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     let delivered: Vec<_> = actions
         .into_iter()
         .map(|action| match action {
@@ -537,7 +541,7 @@ fn authored_context_layer_uses_the_trigger_point_and_modal_scrim_is_surface_size
         )
         .consumed
     );
-    assert_eq!(store.drain_actions(&mut tree).len(), 1);
+    assert_eq!(store.publish_frame(&mut tree, []).unwrap().actions.len(), 1);
     assert!(store.set_typed(show, true));
     let mut mounted = mounted;
     mounted.flush(&mut tree, &mut store).unwrap();

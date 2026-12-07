@@ -10,6 +10,7 @@ use std::{
 use fret_render::{AlphaMode, ColorTransfer};
 
 use super::{
+    RenderError,
     clip::GpuClip,
     instances::MaterialInstance,
     uniforms::{Globals, binding_size},
@@ -433,69 +434,133 @@ pub(super) struct TextureBinding {
 
 #[derive(Debug)]
 pub(super) struct TextureSlot {
-    pub revision: u64,
+    pub geometry_revision: u64,
     pub flags: u32,
-    binding: Arc<Mutex<Option<TextureBinding>>>,
-    staged: Option<Mutex<Option<TextureBinding>>>,
+    binding: SlotBinding,
+}
+
+type PublishedBinding = Arc<Mutex<TextureBinding>>;
+
+#[derive(Debug)]
+enum SlotBinding {
+    Published(PublishedBinding),
+    Candidate(Mutex<CandidateBinding>),
+}
+
+#[derive(Debug)]
+enum CandidateBinding {
+    Pending(TextureBinding),
+    // After commit, passes prepared before and during a same-mode swap share this binding.
+    Published(PublishedBinding),
+    Invalidated,
 }
 
 impl TextureSlot {
-    pub(super) fn new(revision: u64, flags: u32, binding: TextureBinding) -> Self {
+    pub(super) fn new(geometry_revision: u64, flags: u32, binding: TextureBinding) -> Self {
         Self {
-            revision,
+            geometry_revision,
             flags,
-            binding: Arc::new(Mutex::new(Some(binding))),
-            staged: None,
+            binding: SlotBinding::Published(Arc::new(Mutex::new(binding))),
         }
     }
 
-    pub(super) fn replace_binding(&self, binding: TextureBinding) {
-        let old = self
-            .binding
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .replace(binding);
-        drop(old);
-    }
-
-    pub(super) fn staged(
-        revision: u64,
-        flags: u32,
-        binding: TextureBinding,
-        original: Option<&Self>,
-    ) -> Self {
+    pub(super) fn staged(geometry_revision: u64, flags: u32, binding: TextureBinding) -> Self {
         Self {
-            revision,
+            geometry_revision,
             flags,
-            binding: original.filter(|slot| slot.flags == flags).map_or_else(
-                || Arc::new(Mutex::new(None)),
-                |slot| Arc::clone(&slot.binding),
-            ),
-            staged: Some(Mutex::new(Some(binding))),
+            binding: SlotBinding::Candidate(Mutex::new(CandidateBinding::Pending(binding))),
         }
     }
 
-    pub(super) fn finish_staging(&self, publish: bool) {
-        if let Some(staged) = &self.staged {
-            let candidate = staged.lock().unwrap_or_else(PoisonError::into_inner).take();
-            if let Some(binding) = candidate.filter(|_| publish) {
-                self.replace_binding(binding);
+    fn published_binding(&self) -> Option<PublishedBinding> {
+        match &self.binding {
+            SlotBinding::Published(binding) => Some(Arc::clone(binding)),
+            SlotBinding::Candidate(candidate) => {
+                match &*candidate.lock().unwrap_or_else(PoisonError::into_inner) {
+                    CandidateBinding::Published(binding) => Some(Arc::clone(binding)),
+                    CandidateBinding::Pending(_) | CandidateBinding::Invalidated => None,
+                }
             }
         }
     }
 
-    pub(super) fn current_binding(&self) -> Option<TextureBinding> {
-        if let Some(staged) = &self.staged
-            && let Some(binding) = staged
+    pub(super) fn replace_binding(&self, binding: TextureBinding) {
+        let published = self.published_binding().expect("committed texture binding");
+        drop(replace_texture_binding(&published, binding));
+    }
+
+    pub(super) fn publish(&self, original: Option<&Self>) {
+        let SlotBinding::Candidate(candidate) = &self.binding else {
+            return;
+        };
+        let mut candidate = candidate.lock().unwrap_or_else(PoisonError::into_inner);
+        if !matches!(*candidate, CandidateBinding::Pending(_)) {
+            return;
+        }
+        let CandidateBinding::Pending(binding) =
+            std::mem::replace(&mut *candidate, CandidateBinding::Invalidated)
+        else {
+            unreachable!("pending candidate checked above");
+        };
+        if let Some(shared) = original
+            .filter(|slot| slot.geometry_revision == self.geometry_revision)
+            .and_then(Self::published_binding)
+        {
+            let old = replace_texture_binding(&shared, binding);
+            *candidate = CandidateBinding::Published(shared);
+            drop(candidate);
+            drop(old);
+        } else {
+            *candidate = CandidateBinding::Published(Arc::new(Mutex::new(binding)));
+        }
+    }
+
+    pub(super) fn invalidate(&self) {
+        if let SlotBinding::Candidate(candidate) = &self.binding {
+            let old = std::mem::replace(
+                &mut *candidate.lock().unwrap_or_else(PoisonError::into_inner),
+                CandidateBinding::Invalidated,
+            );
+            drop(old);
+        }
+    }
+
+    pub(super) fn is_invalidated(&self) -> bool {
+        let SlotBinding::Candidate(candidate) = &self.binding else {
+            return false;
+        };
+        matches!(
+            *candidate.lock().unwrap_or_else(PoisonError::into_inner),
+            CandidateBinding::Invalidated
+        )
+    }
+
+    pub(super) fn current_binding(&self) -> Result<TextureBinding, RenderError> {
+        let read = |binding: &PublishedBinding| {
+            binding
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone()
-        {
-            return Some(binding);
+        };
+        match &self.binding {
+            SlotBinding::Published(binding) => Ok(read(binding)),
+            SlotBinding::Candidate(candidate) => {
+                match &*candidate.lock().unwrap_or_else(PoisonError::into_inner) {
+                    CandidateBinding::Pending(binding) => Ok(binding.clone()),
+                    CandidateBinding::Published(binding) => Ok(read(binding)),
+                    CandidateBinding::Invalidated => Err(RenderError::InvalidatedTextureCandidate),
+                }
+            }
         }
-        self.binding
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
     }
+}
+
+fn replace_texture_binding(
+    published: &Mutex<TextureBinding>,
+    binding: TextureBinding,
+) -> TextureBinding {
+    std::mem::replace(
+        &mut *published.lock().unwrap_or_else(PoisonError::into_inner),
+        binding,
+    )
 }

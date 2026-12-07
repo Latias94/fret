@@ -200,22 +200,56 @@ fn keyboard_navigation_moves_in_two_dimensions_and_skips_disabled_dates() {
         blocked.handle_key(&Enter, Modifiers::default(), false),
         CalendarKeyAction::Unchanged
     );
-    assert!(checks.load(Ordering::Relaxed) <= 732);
+    assert!(checks.load(Ordering::Relaxed) <= 42);
+}
 
-    let mut next_month = CalendarState::new(
-        date(2024, 4, 30),
+#[test]
+fn confirm_uses_the_projected_active_day_and_keeps_the_displayed_month() {
+    let january = date(2024, 1, 15);
+    let march = date(2024, 3, 1);
+    let mut calendar = CalendarState::new(
+        january,
         CalendarOptions {
             constraint: DateConstraint {
-                min_date: Some(date(2024, 5, 2)),
+                min_date: Some(march),
                 ..Default::default()
             },
             ..Default::default()
         },
     );
+    for key in [KeyCode::Enter, KeyCode::NumpadEnter, KeyCode::Space] {
+        assert_eq!(
+            calendar.handle_key(&key, Modifiers::default(), false),
+            CalendarKeyAction::Unchanged
+        );
+        assert_eq!(calendar.month(), january.first_of_month());
+        assert_eq!(calendar.focused_date(), january);
+        assert_eq!(calendar.selection(), CalendarSelection::Empty);
+    }
+    calendar.navigate_months(1);
+    assert_eq!(calendar.month(), date(2024, 2, 1));
+    assert_eq!(calendar.grid().active_date(), None);
+    calendar.navigate_months(1);
+    let visible = calendar.grid().active_date().unwrap();
+    assert_eq!(visible, date(2024, 3, 15));
     assert_eq!(
-        next_month.handle_key(&Enter, Modifiers::default(), false),
-        CalendarKeyAction::SelectionChanged(CalendarSelection::Single(date(2024, 5, 2)))
+        calendar.handle_key(&KeyCode::Enter, Modifiers::default(), false),
+        CalendarKeyAction::SelectionChanged(CalendarSelection::Single(visible))
     );
+
+    let april = date(2024, 4, 30);
+    let may = date(2024, 5, 5);
+    let mut calendar = CalendarState::new(april, CalendarOptions::default());
+    assert_eq!(
+        calendar.handle_key(&KeyCode::End, Modifiers::default(), false),
+        CalendarKeyAction::FocusMoved(may)
+    );
+    assert_eq!(calendar.grid().active_date(), Some(may));
+    assert_eq!(
+        calendar.handle_key(&KeyCode::Enter, Modifiers::default(), false),
+        CalendarKeyAction::SelectionChanged(CalendarSelection::Single(may))
+    );
+    assert_eq!(calendar.month(), april.first_of_month());
 }
 
 #[test]
@@ -260,6 +294,25 @@ fn range_preview_and_commit_share_disabled_and_endpoint_rules() {
             assert!(cell.is_disabled);
             let across = policy == RangeDisabledPolicy::AllowAcross;
             assert_eq!(cell.is_in_preview_range, across);
+            let endpoint = grid
+                .cells()
+                .iter()
+                .flatten()
+                .find(|cell| cell.date == start)
+                .unwrap();
+            assert_eq!(
+                (endpoint.is_disabled, endpoint.is_in_preview_range),
+                (!across, across)
+            );
+            calendar.focus_date(start);
+            assert_eq!(calendar.grid().active_date(), across.then_some(start));
+            if !across {
+                assert_eq!(
+                    calendar.handle_key(&KeyCode::Enter, Modifiers::default(), false),
+                    CalendarKeyAction::Unchanged
+                );
+                assert_eq!(calendar.selection(), CalendarSelection::RangePending(end));
+            }
             assert_eq!(
                 calendar.click_date(start),
                 if across {
@@ -285,6 +338,35 @@ fn range_preview_and_commit_share_disabled_and_endpoint_rules() {
             }
         }
     }
+}
+
+#[test]
+fn range_projection_can_use_an_interval_query_across_the_civil_domain() {
+    let barrier = date(0, 1, 1);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let queries = calls.clone();
+    let mut calendar = CalendarState::new(
+        Date::MIN,
+        CalendarOptions {
+            selection_mode: CalendarSelectionMode::Range,
+            constraint: DateConstraint {
+                filter: Some(DateFilter::Interval(Arc::new(move |range| {
+                    queries.fetch_add(1, Ordering::Relaxed);
+                    range.contains(barrier)
+                }))),
+                range_disabled_policy: RangeDisabledPolicy::RejectCrossing,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    calendar.click_date(Date::MIN);
+    calls.store(0, Ordering::Relaxed);
+    calendar.focus_date(Date::MAX);
+    let grid = calendar.grid();
+    assert!(grid.cells().iter().flatten().all(|cell| cell.is_disabled));
+    assert_eq!(grid.active_date(), None);
+    assert!(calls.load(Ordering::Relaxed) <= 45);
 }
 
 #[test]
@@ -319,6 +401,27 @@ fn civil_formats_round_trip_and_reject_malformed_input() {
             Err(DateTimeParseError::DateSyntax)
         );
     }
+    for (input, expected) in [
+        ("-002024-03-10", date(-2024, 3, 10)),
+        ("+002024-03-10", date(2024, 3, 10)),
+        ("-009999-01-01", Date::MIN),
+    ] {
+        assert_eq!(DateFormatSpec::ISO.parse(input), Ok(expected));
+    }
+    for input in ["-02024-03-10", "+2024-03-10", "002024-03-10"] {
+        assert_eq!(
+            DateFormatSpec::ISO.parse(input),
+            Err(DateTimeParseError::DateSyntax)
+        );
+    }
+    assert_eq!(
+        DateFormatSpec::ISO.parse("-010000-03-10"),
+        Err(DateTimeParseError::InvalidDate)
+    );
+    assert_eq!(
+        DateFormatSpec::ISO.parse("-000000-03-10"),
+        Err(DateTimeParseError::InvalidDate)
+    );
     assert_eq!(
         DateFormatSpec::new(DateOrder::YearMonthDay, '9'),
         Err(DateTimeParseError::InvalidDateSeparator)

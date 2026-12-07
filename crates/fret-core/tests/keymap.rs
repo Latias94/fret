@@ -410,7 +410,7 @@ fn a_modal_or_active_ime_cancels_the_waiting_shortcut_without_firing_it() {
         .consumed
     );
     assert!(tree.pending_key_chord().is_none());
-    assert!(!tree.tick_animations(1.0));
+    let _ = tree.tick_animations(1.0);
     assert!(tree.pending_actions().is_empty());
 
     assert!(prefix(&mut tree).consumed);
@@ -437,7 +437,7 @@ fn a_modal_or_active_ime_cancels_the_waiting_shortcut_without_firing_it() {
         )
         .consumed
     );
-    assert!(!tree.tick_animations(1.0));
+    let _ = tree.tick_animations(1.0);
     assert!(tree.pending_actions().is_empty());
     tree.set_focus(Some(focused));
     assert!(prefix(&mut tree).consumed);

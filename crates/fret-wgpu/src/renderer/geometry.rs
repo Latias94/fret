@@ -15,8 +15,9 @@ use super::snap::{
 };
 use super::{
     BackdropDraw, BatchKey, Bounds, ClipState, FrameStats, Geometry, GpuAdmissionResource,
-    IDENTITY, LayerState, Matrix, Pipeline, PreparedPass, RenderError, RenderSlotEntry,
-    ResourceRevisions, WgpuUiRenderer, affine_xy, mul, quad_style, transformed_bounds,
+    IDENTITY, LayerState, Matrix, Pipeline, PreparedPass, PreparedTexture, RenderError,
+    RenderSlotEntry, ResourceRevisions, WgpuUiRenderer, affine_xy, mul, quad_style,
+    transformed_bounds,
 };
 use crate::TextureSamplerDesc;
 use crate::atlas::{GlyphAtlas, GlyphAtlasBudget, GlyphPagePin};
@@ -586,7 +587,10 @@ impl WgpuUiRenderer {
             .textures
             .get(&id)
             .ok_or(RenderError::MissingTexture(id))?;
-        revisions.textures.insert((id, slot.revision));
+        revisions.textures.entry(id).or_insert(PreparedTexture {
+            geometry_revision: slot.geometry_revision,
+            binding: None,
+        });
         Ok(slot.flags)
     }
 }

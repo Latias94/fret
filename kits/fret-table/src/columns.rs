@@ -141,13 +141,17 @@ impl Columns {
         self.order[range].iter().map(|&i| &self.defs[i].key)
     }
 
-    pub fn adjacent(&self, rank: usize, forward: bool) -> &ColumnKey {
-        let index = if forward {
-            (rank + 1).min(self.order.len() - 1)
+    pub fn navigation_candidates(
+        &self,
+        rank: usize,
+        forward: bool,
+    ) -> impl DoubleEndedIterator<Item = &ColumnKey> + Clone {
+        let candidates = if forward {
+            &self.order[rank + 1..]
         } else {
-            rank.saturating_sub(1)
+            &self.order[..rank]
         };
-        &self.defs[self.order[index]].key
+        candidates.iter().map(|&index| &self.defs[index].key)
     }
 
     pub fn reveal(&mut self, key: &str, scroll: f64, viewport: f64) -> f64 {

@@ -22,7 +22,6 @@ struct Timer {
 #[derive(Debug, Default)]
 struct DeadlineClock {
     now: Duration,
-    input_sample: Duration,
     injected: bool,
 }
 
@@ -48,6 +47,25 @@ impl TimedControls {
         self.schedule(tree, id, owner, reason, WakeDemand::ContinuousFrame)
     }
 
+    pub(super) fn schedule_deadline(
+        &mut self,
+        tree: &UiTree,
+        id: ControlId,
+        owner: NodeId,
+        reason: WakeReason,
+        deadline: Duration,
+    ) -> bool {
+        self.schedule(
+            tree,
+            id,
+            owner,
+            reason,
+            WakeDemand::OneShotDeadline {
+                deadline_ns: u64::try_from(deadline.as_nanos()).unwrap_or(u64::MAX),
+            },
+        )
+    }
+
     /// Each expiring toast carries its own reservation. The deck advances them in one step.
     pub(super) fn schedule_toast_deck(
         &mut self,
@@ -57,17 +75,13 @@ impl TimedControls {
         deadline: Option<Duration>,
         exiting: bool,
     ) {
-        let demand = if exiting {
-            WakeDemand::ContinuousFrame
+        if exiting {
+            self.schedule_motion(tree, id, owner, WakeReason::Toast);
         } else if let Some(deadline) = deadline {
-            WakeDemand::OneShotDeadline {
-                deadline_ns: u64::try_from(deadline.as_nanos()).unwrap_or(u64::MAX),
-            }
+            self.schedule_deadline(tree, id, owner, WakeReason::Toast, deadline);
         } else {
             self.remove(&id);
-            return;
-        };
-        self.schedule(tree, id, owner, WakeReason::Toast, demand);
+        }
     }
 
     fn schedule(
@@ -150,14 +164,11 @@ impl TimedControls {
 
     pub(super) fn advance_elapsed(&mut self, tree: &UiTree, elapsed: Duration) {
         if !self.clock.injected {
-            let input = crate::Typeahead::input_time(tree);
-            // Input time already includes the interval on hosts that advance it independently.
-            self.clock.now = if input > self.clock.input_sample {
-                self.clock.now.max(input)
-            } else {
-                self.clock.now.max(input).saturating_add(elapsed)
-            };
-            self.clock.input_sample = input;
+            self.clock.now = self
+                .clock
+                .now
+                .saturating_add(elapsed)
+                .max(crate::Typeahead::input_time(tree));
         }
     }
 }
@@ -185,6 +196,7 @@ impl BaseRuntime {
             self.timed.clock.now = time;
             self.timed.clock.injected = true;
             self.rebase_toast_deadlines(tree, old, time);
+            self.rebase_layer_deadlines(tree, old, time);
         }
     }
 

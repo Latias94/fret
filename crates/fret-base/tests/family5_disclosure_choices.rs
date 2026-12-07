@@ -181,8 +181,9 @@ impl Ui {
 
     fn payloads(&mut self) -> Vec<UiValue> {
         self.store
-            .drain_actions(&mut self.tree)
-            .into_iter()
+            .publish_frame(&mut self.tree, [])
+            .unwrap()
+            .into_actions()
             .map(|action| match action {
                 UiAction::Trigger {
                     payload: Some(payload),
@@ -232,7 +233,12 @@ fn tab_removal_skips_an_unavailable_successor_and_supersedes_its_receipt() {
                 ui.focus(focused);
                 let stale = if sequential {
                     ui.set("middle", false.into());
-                    let actions = ui.store.drain_actions(&mut ui.tree);
+                    let actions = ui
+                        .store
+                        .publish_frame(&mut ui.tree, [])
+                        .unwrap()
+                        .into_actions()
+                        .collect::<Vec<_>>();
                     assert!(
                         matches!(&actions[..], [UiAction::Trigger { payload: Some(value), .. }] if value.as_str() == Some("c"))
                     );
@@ -256,7 +262,12 @@ fn tab_removal_skips_an_unavailable_successor_and_supersedes_its_receipt() {
                         .pseudo_state(ui.node("d"))
                         .contains(PseudoState::SELECTED)
                 );
-                let actions = ui.store.drain_actions(&mut ui.tree);
+                let actions = ui
+                    .store
+                    .publish_frame(&mut ui.tree, [])
+                    .unwrap()
+                    .into_actions()
+                    .collect::<Vec<_>>();
                 assert!(
                     matches!(&actions[..], [UiAction::Trigger { payload: Some(value), .. }] if value.as_str() == Some("d"))
                 );
@@ -308,7 +319,13 @@ fn tab_removal_does_not_request_fallback_when_selection_changes_or_tabs_retire()
             .unwrap();
         assert!(ui.store.set(middle, false.into()));
         ui.set(path, value);
-        assert!(ui.store.drain_actions(&mut ui.tree).is_empty());
+        assert!(
+            ui.store
+                .publish_frame(&mut ui.tree, [])
+                .unwrap()
+                .actions
+                .is_empty()
+        );
         if path == "active" {
             assert_eq!(ui.value("tabs").as_str(), Some("a"));
         } else {
@@ -732,7 +749,12 @@ template Main {
         ui.key(KeyCode::Space, false);
         ui.key(KeyCode::Space, true);
         let assert_replacement = |ui: &mut Ui, expected: &str| {
-            let actions = ui.store.drain_actions(&mut ui.tree);
+            let actions = ui
+                .store
+                .publish_frame(&mut ui.tree, [])
+                .unwrap()
+                .into_actions()
+                .collect::<Vec<_>>();
             assert!(
                 matches!(
                     actions.as_slice(),

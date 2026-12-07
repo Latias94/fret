@@ -55,7 +55,11 @@ fn valid_nested_action_payload_preserves_exact_unsigned_values() {
     .unwrap();
     let button = tree.find_by_key(mounted.root(), "run").unwrap();
     assert!(tree.trigger(button, &EventKind::Click, ChangeSource::Programmatic));
-    let actions = store.drain_actions(&mut tree);
+    let actions = store
+        .publish_frame(&mut tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     let [
         UiAction::Trigger {
             action,
@@ -135,7 +139,7 @@ fn nested_records_use_the_registered_field_contract() {
     .unwrap();
     let button = tree.find_by_key(mounted.root(), "run").unwrap();
     assert!(tree.trigger(button, &EventKind::Click, ChangeSource::Programmatic));
-    assert_eq!(store.drain_actions(&mut tree).len(), 1);
+    assert_eq!(store.publish_frame(&mut tree, []).unwrap().actions.len(), 1);
 }
 
 const COMPOSED: &str = r#"@fret(1)
@@ -176,14 +180,24 @@ fn later_operation_failure_rolls_back_projected_handler_and_action_ids() {
     let button = tree.find_by_key(mounted.root(), "run").unwrap();
     let checkpoint = store.action_interner().checkpoint();
     assert!(tree.trigger(button, &EventKind::Click, ChangeSource::Programmatic));
-    assert!(store.drain_actions(&mut tree).is_empty());
+    assert!(
+        store
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
     assert_eq!(store.get(edited), Some(&UiValue::Bool(false)));
     assert_eq!(store.action_interner().checkpoint(), checkpoint);
 
     let valid = UiValue::List([UiValue::U64(u64::MAX)].into());
     assert!(store.set(incoming, valid.clone()));
     assert!(tree.trigger(button, &EventKind::Click, ChangeSource::Programmatic));
-    let actions = store.drain_actions(&mut tree);
+    let actions = store
+        .publish_frame(&mut tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     let triggers = actions
         .iter()
         .map(|action| match action {

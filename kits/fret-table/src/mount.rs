@@ -1208,11 +1208,26 @@ impl MountedTable {
                 let Some(rank) = self.table.columns.rank(&key.column) else {
                     return false;
                 };
-                key.column = self
+                let candidates = self
                     .table
                     .columns
-                    .adjacent(rank, direction == NavDirection::Right)
-                    .clone();
+                    .navigation_candidates(rank, direction == NavDirection::Right);
+                if let Some(column) = navigate_indexed(
+                    candidates,
+                    |column| {
+                        access.allows(
+                            &self.cells,
+                            &CellKey {
+                                row: key.row.clone(),
+                                column: column.clone(),
+                            },
+                            Interaction::Activate,
+                        )
+                    },
+                    direction,
+                ) {
+                    key.column = column;
+                }
             }
             NavDirection::Up | NavDirection::Down => {
                 let Some(&(_, index)) = self.table.order.positions.get(&key.row) else {
@@ -2107,7 +2122,11 @@ fn navigate_indexed<'a, K: Eq + Clone + 'a>(
         eligible,
         order: PhantomData,
     };
-    LinearNavDelegate::new(Orientation::Vertical, false, 1)
+    let orientation = match direction {
+        NavDirection::Left | NavDirection::Right => Orientation::Horizontal,
+        _ => Orientation::Vertical,
+    };
+    LinearNavDelegate::new(orientation, false, 1)
         .navigate(&topology, None, direction)
         .cloned()
 }

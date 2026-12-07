@@ -1,6 +1,9 @@
 //! Safe-area and anchor geometry in surface-local logical pixels.
 
-use fret_core::layout::{Edges, ViewportMetrics};
+use fret_core::{
+    NodeId, UiTree,
+    layout::{EdgeInsets, Edges, Length, Position, ViewportMetrics},
+};
 use fret_render::Rect;
 
 use crate::valid_rect;
@@ -38,6 +41,31 @@ impl HudRoot {
     pub fn safe_rect_for_viewport(self, viewport: ViewportMetrics) -> Option<Rect> {
         let [width, height] = viewport.size;
         self.safe_rect(Rect::new(0.0, 0.0, width, height), viewport.safe_area)
+    }
+
+    /// Places the HUD content in its containing pane. Supply that pane's logical size
+    /// and safe insets before layout, and update them when the pane or platform resizes.
+    pub fn apply_layout(
+        self,
+        tree: &mut UiTree,
+        content: NodeId,
+        pane: ViewportMetrics,
+    ) -> Option<Rect> {
+        let safe = self.safe_rect_for_viewport(pane)?;
+        tree.node_mut(content)
+            .ok()?
+            .edit_style(|style| {
+                style.position = Position::Absolute;
+                style.inset = EdgeInsets {
+                    left: Some(Length::Px(safe.x)),
+                    top: Length::Px(safe.y),
+                    ..EdgeInsets::default()
+                };
+                style.width = Length::Px(safe.width);
+                style.height = Length::Px(safe.height);
+            })
+            .ok()?;
+        Some(safe)
     }
 }
 

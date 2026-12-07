@@ -20,6 +20,7 @@ fn engine_only_pointer_branch_never_receives_authored_input() {
         .set_bounds(Rect::new(0.0, 0.0, 120.0, 60.0))
         .unwrap();
     let engine = child(&mut tree, root, Rect::new(0.0, 0.0, 60.0, 60.0));
+    let ui = child(&mut tree, root, Rect::new(60.0, 0.0, 60.0, 60.0));
     tree.set_event_actions(
         engine,
         &[
@@ -29,9 +30,15 @@ fn engine_only_pointer_branch_never_receives_authored_input() {
         ],
     );
     tree.set_active_stack_scope(engine, Some(fret_core::InputRoutePolicy::EngineOnly));
+    let _ = tree.dispatch(
+        root,
+        PointerPhase::Move([10.0, 0.0]).at(PointerId::Mouse, [80.0, 12.0]),
+        Default::default(),
+    );
+    assert!(tree.pseudo_state(ui).contains(PseudoState::HOVERED));
     for phase in [
+        PointerPhase::Move([-68.0, 0.0]),
         PointerPhase::Down(PointerButton::Primary),
-        PointerPhase::Move([1.0, 0.0]),
         PointerPhase::Up(PointerButton::Primary),
         PointerPhase::Down(PointerButton::Secondary),
         PointerPhase::Up(PointerButton::Secondary),
@@ -50,7 +57,211 @@ fn engine_only_pointer_branch_never_receives_authored_input() {
             fret_core::InputRoutingVerdict::PassToEngine
         );
         assert!(tree.pending_actions().is_empty(), "{phase:?}");
+        assert!(!tree.pseudo_state(ui).contains(PseudoState::HOVERED));
     }
+}
+
+#[test]
+fn engine_only_keyboard_bypasses_capture_and_controls() {
+    use fret_core::input::ControlKeys;
+    use fret_core::{CaptureIntercept, CaptureRule, FocusMode, InputRoutePolicy, RoutingVerdict};
+
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let target = tree
+        .spawn_child(
+            root,
+            NodeKind::Box,
+            NodeStyle::default().with(|style| {
+                style.focus_mode = FocusMode::All;
+            }),
+        )
+        .unwrap();
+    assert!(tree.set_focus_in(root, target));
+    tree.set_control_keys(target, ControlKeys::SPACE);
+    let space = KeyStroke::logical(KeyCode::Space, Default::default());
+    assert!(
+        tree.dispatch(
+            root,
+            InputEvent::KeyDown {
+                stroke: space.clone(),
+                repeat: false
+            },
+            Default::default()
+        )
+        .consumed
+    );
+    assert!(tree.begin_control_space_press(root, target, &space));
+    tree.set_capture_rules(
+        root,
+        &[CaptureRule {
+            events: CaptureIntercept::KEY,
+            action: Some(ActionId(1)),
+            stop: true,
+        }],
+    );
+    tree.set_event_actions(target, &[(EventKind::KeyDown, ActionId(2))]);
+    tree.set_active_stack_scope(target, Some(InputRoutePolicy::EngineOnly));
+    assert!(!tree.control_space_pressed(target));
+    let release = tree.dispatch(
+        root,
+        InputEvent::KeyUp { stroke: space },
+        Default::default(),
+    );
+    assert_eq!(release.verdict, RoutingVerdict::CleanupOnly);
+    assert!(release.consumed);
+    assert!(!tree.control_space_pressed(target));
+    assert_eq!(tree.input_control_key(), None);
+    let stroke = KeyStroke::logical(KeyCode::Function(2), Default::default());
+    for event in [
+        InputEvent::KeyDown {
+            stroke: stroke.clone(),
+            repeat: false,
+        },
+        InputEvent::KeyUp { stroke },
+    ] {
+        let response = tree.dispatch(root, event, Default::default());
+        assert_eq!(response.verdict, RoutingVerdict::PassToEngine);
+        assert!(!response.consumed);
+    }
+    assert!(tree.pending_actions().is_empty());
+    assert_eq!(tree.focused(), Some(target));
+}
+
+#[test]
+fn ui_only_wheel_is_consumed_with_or_without_a_hit() {
+    use fret_core::{InputRoutePolicy, RoutingVerdict, ScrollPhase, UiScalePolicy, UiScaleSnap};
+
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let target = child(&mut tree, root, Rect::new(0.0, 0.0, 60.0, 60.0));
+    let empty = [90.0, 20.0];
+    assert!(tree.hit_test(root, empty).is_none());
+    tree.set_active_stack_scope(root, Some(InputRoutePolicy::UiOnly));
+    for (point, hit) in [([10.0; 2], Some(target)), (empty, None)] {
+        let response = tree.dispatch(
+            root,
+            PointerPhase::Wheel([0.0, 12.0], Modifiers::default()).at(PointerId::Mouse, point),
+            Default::default(),
+        );
+        assert_eq!(response.target, hit);
+        assert!(response.consumed);
+        assert_eq!(response.verdict, RoutingVerdict::ConsumedByUi);
+        for phase in [ScrollPhase::Started, ScrollPhase::Moved, ScrollPhase::Ended] {
+            let response = tree.dispatch(
+                root,
+                PointerPhase::TrackpadScroll([0.0; 2], Modifiers::default(), phase)
+                    .at(PointerId::Mouse, point),
+                Default::default(),
+            );
+            assert!(response.consumed);
+            assert_eq!(response.verdict, RoutingVerdict::ConsumedByUi);
+        }
+    }
+    let mapping = UiScalePolicy::ContainAspect {
+        reference: [100.0, 60.0],
+    }
+    .resolve(
+        [100.0; 2],
+        1.0,
+        1.0,
+        UiScaleSnap::Continuous,
+        Default::default(),
+    );
+    let response = tree.dispatch_mapped_surface_pointer(
+        root,
+        mapping,
+        PointerPhase::Wheel([0.0, 12.0], Modifiers::default()).at(PointerId::Mouse, [10.0; 2]),
+        Default::default(),
+    );
+    assert_eq!(response.verdict, RoutingVerdict::PassToEngine);
+    assert!(!response.consumed);
+    tree.set_active_stack_scope(root, Some(InputRoutePolicy::UiThenEngine));
+    let response = tree.dispatch(
+        root,
+        PointerPhase::Wheel([0.0, 12.0], Modifiers::default()).at(PointerId::Mouse, [10.0; 2]),
+        Default::default(),
+    );
+    assert!(!response.consumed);
+}
+
+#[test]
+fn switching_policy_cancels_one_stationary_physical_gesture() {
+    use fret_core::{
+        GestureSpec, InputDeviceId, InputRoutePolicy, OwnerStamp, PointerDispatchOptions,
+        SequencePhase,
+    };
+
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let first = child(&mut tree, root, Rect::new(0.0, 0.0, 60.0, 60.0));
+    let second = child(&mut tree, root, Rect::new(70.0, 0.0, 60.0, 60.0));
+    let pointer = PointerId::Mouse;
+    let button = PointerButton::Primary;
+    tree.set_event_actions(first, &[(EventKind::Cancel, ActionId(1))]);
+    tree.set_event_actions(second, &[(EventKind::Cancel, ActionId(2))]);
+    let send = |tree: &mut UiTree, device, point, phase: PointerPhase| {
+        tree.dispatch_with_pointer_options(
+            root,
+            phase.at(pointer, point),
+            Default::default(),
+            PointerDispatchOptions {
+                device: Some(device),
+                ..Default::default()
+            },
+        )
+    };
+    let left = InputDeviceId(1);
+    let right = InputDeviceId(2);
+    let [blocked, allowed] =
+        [(left, first, [10.0; 2]), (right, second, [80.0, 10.0])].map(|(device, target, point)| {
+            assert!(send(&mut tree, device, point, PointerPhase::Down(button)).consumed);
+            let gesture = tree
+                .pointer_gesture_for_device(root, device, pointer, button)
+                .unwrap();
+            let owner = OwnerStamp {
+                node: target,
+                occupant: tree.occupant_epoch(target).unwrap(),
+                registration_gen: 1,
+            };
+            tree.register_control_gesture_candidate(
+                gesture,
+                owner,
+                GestureSpec::FreeDrag { slop: 6.0 },
+                false,
+            )
+            .unwrap();
+            let _ = send(
+                &mut tree,
+                device,
+                [point[0] + 15.0, point[1]],
+                PointerPhase::Move([15.0, 0.0]),
+            );
+            assert_eq!(
+                tree.gesture_arena().sequence(gesture).unwrap().phase,
+                SequencePhase::Won
+            );
+            gesture
+        });
+    let _ = tree.drain_actions().count();
+    tree.set_active_stack_scope(first, Some(InputRoutePolicy::EngineOnly));
+    assert_eq!(
+        tree.gesture_arena().sequence(blocked).unwrap().phase,
+        SequencePhase::Cancelled
+    );
+    assert_eq!(
+        tree.gesture_arena().sequence(allowed).unwrap().phase,
+        SequencePhase::Won
+    );
+    assert!(tree.pointer_capture_for_device(left, pointer).is_none());
+    assert!(tree.pointer_capture_for_device(right, pointer).is_some());
+    assert!(
+        matches!(tree.drain_actions().collect::<Vec<_>>().as_slice(),
+            [UiAction::Trigger { source, action: ActionId(1), .. }] if *source == first
+        )
+    );
+    assert!(send(&mut tree, left, [25.0, 10.0], PointerPhase::Up(button)).consumed);
+    assert!(tree.pending_actions().is_empty());
 }
 
 #[test]
@@ -96,9 +307,14 @@ fn engine_only_keyed_wheel_phases_pass_through_until_ui_owns_a_source() {
     let _ = send(&mut tree, ScrollPhase::Started, [0.0; 2]);
     assert!(tree.scroll_session_state(root, source).is_some());
     tree.set_active_stack_scope(target, Some(InputRoutePolicy::EngineOnly));
+    assert_eq!(
+        tree.scroll_session_state(root, source),
+        Some(fret_core::ScrollSessionState::RetiredTail)
+    );
     let cancelled = send(&mut tree, ScrollPhase::Moved, [0.0, 12.0]);
     assert_eq!(cancelled.verdict, InputRoutingVerdict::CleanupOnly);
     assert!(cancelled.consumed);
+    assert!(send(&mut tree, ScrollPhase::Cancelled, [0.0; 2]).consumed);
     assert!(tree.scroll_session_state(root, source).is_none());
     assert!(tree.pending_actions().is_empty());
 }

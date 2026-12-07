@@ -2224,7 +2224,14 @@ fn refresh_node_with_origin(
     if editing && !is_text {
         let _ = tree.cancel_text_editing(id);
     }
-    if !is_text || !editing {
+    let unchanged_text = matches!(&kind, NodeKind::Text(text)
+        if !initialize
+            && tree.kind(id) == Some(&kind)
+            && tree.marked_range_utf16(id).is_none()
+            && tree
+                .text_edit(id)
+                .is_none_or(|edit| edit.draft() == text.as_str()));
+    if !is_text || (!editing && !unchanged_text) {
         let mut node = tree.node_mut(id).expect("mounted node");
         node.set_kind(kind).expect("mounted node");
         if is_sprite {

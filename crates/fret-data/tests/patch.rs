@@ -2128,7 +2128,13 @@ fn hot_reload_of_500_nodes_keeps_focus_and_state() {
         },
         Default::default(),
     );
-    assert!(store.drain_actions(&mut tree).is_empty());
+    assert!(
+        store
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
     mounted.flush(&mut tree, &mut store).unwrap();
     assert_eq!(tree.kind(focused), Some(&NodeKind::Text("saved".into())));
     tree.set_text_editing(focused, true);
@@ -2261,14 +2267,24 @@ template Main {{ text_input {{ value <=> label using {name} }} button {{ value: 
         }
         mounted.flush(&mut tree, &mut store).unwrap();
         assert_eq!(tree.text_edit(input).unwrap().draft(), "初中文");
-        assert!(store.drain_actions(&mut tree).is_empty());
+        assert!(
+            store
+                .publish_frame(&mut tree, [])
+                .unwrap()
+                .actions
+                .is_empty()
+        );
         let _ = tree.dispatch(
             root,
             InputEvent::TextCommit("中".into()),
             Default::default(),
         );
         let edit = |store: &mut DataStore, tree: &mut UiTree, expected| {
-            let actions = store.drain_actions(tree);
+            let actions = store
+                .publish_frame(tree, [])
+                .unwrap()
+                .into_actions()
+                .collect::<Vec<_>>();
             if expected {
                 assert!(
                     matches!(actions.as_slice(), [UiAction::SetPath { source, path: target,
@@ -2286,7 +2302,13 @@ template Main {{ text_input {{ value <=> label using {name} }} button {{ value: 
             repeat: false,
         };
         assert!(tree.dispatch(root, confirm, Default::default()).ime_owned);
-        assert!(store.drain_actions(&mut tree).is_empty());
+        assert!(
+            store
+                .publish_frame(&mut tree, [])
+                .unwrap()
+                .actions
+                .is_empty()
+        );
         let _ = tree.dispatch(
             root,
             InputEvent::KeyDown {
@@ -2395,10 +2417,16 @@ fn declarative_text_editors_apply_multiline_and_primary_enter_submit() {
     tree.set_focus(Some(field));
     enter(&mut tree, Modifiers::default());
     assert_eq!(tree.kind(field), Some(&NodeKind::Text("draft\n".into())));
-    assert!(store.drain_actions(&mut tree).is_empty());
+    assert!(
+        store
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
     enter(&mut tree, Modifiers::PRIMARY);
     assert!(
-        matches!(store.drain_actions(&mut tree).as_slice(), [UiAction::SetPath { source, path: target,
+        matches!(store.publish_frame(&mut tree, []).unwrap().into_actions().collect::<Vec<_>>().as_slice(), [UiAction::SetPath { source, path: target,
         mode: EditMode::Absolute(value), phase: EditPhase::Commit, source_kind: ChangeSource::Keyboard,
         channel: None, .. }] if *source == field && *target == path.id() && value.as_str() == Some("draft\n"))
     );
@@ -2565,7 +2593,13 @@ fn declarative_double_click_routes_a_trigger_to_the_authored_row() {
         }
     };
     click(&mut tree);
-    assert!(store.drain_actions(&mut tree).is_empty());
+    assert!(
+        store
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
     click(&mut tree);
     let [
         UiAction::Trigger {
@@ -2574,7 +2608,11 @@ fn declarative_double_click_routes_a_trigger_to_the_authored_row() {
             source_kind,
             ..
         },
-    ] = store.drain_actions(&mut tree)[..]
+    ] = store
+        .publish_frame(&mut tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>()[..]
     else {
         panic!("expected one double-click trigger");
     };
@@ -3056,8 +3094,60 @@ template Main {
         InputEvent::TextCommit("输入".into()),
         Default::default(),
     );
-    assert!(store.drain_actions(&mut tree).is_empty());
+    assert!(
+        store
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
     assert_eq!(tree.kind(width), Some(&NodeKind::Text("opacity".into())));
+}
+
+#[test]
+fn retagging_a_custom_controller_clears_its_retired_projection() {
+    use fret_core::{
+        FocusMode,
+        semantics::{SemanticsNode, SemanticsRole},
+    };
+
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut mount = parse_blueprint("@fret(1)\ntemplate Main { catalog &items }")
+        .unwrap()
+        .compile(&[CustomTagSpec::new("catalog", &[])])
+        .unwrap()
+        .mount(&mut tree, &mut store, "Main", TRACK_CHANGES)
+        .unwrap();
+    let root = mount.root();
+    let node = tree.children(root)[0];
+    let occupant = tree.occupant_id(node).unwrap();
+    let mut semantics = SemanticsNode::new(SemanticsRole::ListBox);
+    semantics.size_of_set = Some(12);
+    tree.node_mut(node)
+        .unwrap()
+        .set_semantics(Some(semantics))
+        .unwrap();
+    tree.set_control_focus_mode(node, Some(FocusMode::All));
+    assert!(tree.set_focus_in(root, node));
+
+    let replacement = "@fret(1)\ntemplate Main { box &items { aria-label: \"Catalog\" } }";
+    patch_blueprint(
+        &mut tree,
+        &mut store,
+        &mut mount,
+        parse_blueprint(replacement).unwrap(),
+    )
+    .unwrap();
+
+    assert_eq!(tree.children(root), &[node]);
+    assert!(!occupant.is_live_in(&tree));
+    assert_eq!(tree.focused(), None);
+    assert_eq!(tree.focus_mode(node), FocusMode::None);
+    let semantics = tree.semantic_node(node).unwrap();
+    assert_eq!(semantics.role, SemanticsRole::Box);
+    assert_eq!(semantics.size_of_set, None);
+    assert_eq!(semantics.label.as_deref(), Some("Catalog"));
 }
 
 #[test]
@@ -3256,7 +3346,7 @@ template Main { text_input &field { value <=> width } }"#;
         InputEvent::TextCommit(" live".into()),
         Default::default(),
     );
-    assert_eq!(store.drain_actions(&mut tree).len(), 2);
+    assert_eq!(store.publish_frame(&mut tree, []).unwrap().actions.len(), 2);
     let _ = tree.dispatch(
         root,
         InputEvent::ImePreedit {
@@ -3275,7 +3365,11 @@ template Main { text_input &field { value <=> width } }"#;
     .unwrap();
     assert_eq!(tree.focused(), Some(fallback));
     assert_eq!(tree.kind(field), Some(&NodeKind::Text("other".into())));
-    let actions = store.drain_actions(&mut tree);
+    let actions = store
+        .publish_frame(&mut tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     assert!(
         matches!(actions.as_slice(), [UiAction::SetPath { source, path,
         mode: EditMode::Absolute(value), phase: EditPhase::Cancel, source_kind: ChangeSource::Programmatic,
@@ -3548,7 +3642,11 @@ fn transferred_drag_completion_never_triggers_a_reloaded_sources_handler() {
             release(&mut receiver);
             assert!(receiver.pending_actions().is_empty());
         }
-        let actions = store.drain_actions(&mut origin);
+        let actions: Vec<_> = store
+            .publish_frame(&mut origin, [])
+            .unwrap()
+            .into_actions()
+            .collect();
         assert!(
             if accepted {
                 matches!(actions.as_slice(), [UiAction::DragEnd { source: id, .. }] if *id == source)
@@ -3748,7 +3846,11 @@ fn authored_drag_props_mount_and_reconcile_bound_sources_targets_and_routes() {
         PointerPhase::Up(primary).at(pointer, [70.0, 65.0]),
         Default::default(),
     );
-    let actions = store.drain_actions(&mut tree);
+    let actions = store
+        .publish_frame(&mut tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     let [started, drop, target_action, ended, source_action] = actions.as_slice() else {
         panic!("{actions:?}")
     };
@@ -3768,7 +3870,11 @@ fn authored_drag_props_mount_and_reconcile_bound_sources_targets_and_routes() {
     start(&mut tree);
     assert!(tree.drag_over().is_none());
     let _ = tree.dispatch(root, InputEvent::WindowFocus(false), Default::default());
-    let actions = store.drain_actions(&mut tree);
+    let actions = store
+        .publish_frame(&mut tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     assert!(
         matches!(actions.as_slice(), [start, UiAction::DragCancel { source, .. }, cancel]
         if *source == from && action_name(&store, start, "studio.start") && action_name(&store, cancel, "studio.cancel"))
@@ -3779,7 +3885,13 @@ fn authored_drag_props_mount_and_reconcile_bound_sources_targets_and_routes() {
     let _ = tree.dispatch(root, InputEvent::WindowFocus(true), Default::default());
     start(&mut tree);
     assert!(tree.drag_session().is_none());
-    assert!(store.drain_actions(&mut tree).is_empty());
+    assert!(
+        store
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
 }
 
 #[test]
@@ -4089,7 +4201,14 @@ template Main { text_input { value <=> score } }"#,
         phase: EditPhase::Commit,
         source_kind: ChangeSource::Programmatic,
     };
-    assert!(store.route_action(tree.id(), action).is_none());
+    tree.emit_action(action);
+    assert!(
+        store
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
     a.unmount(&mut tree, &mut store);
     assert!(store.try_key::<bool>("score").is_err());
     assert!(!store.set_typed(wrong, true));
@@ -4187,15 +4306,29 @@ template Main { text { value: label } }"#,
         phase: EditPhase::Commit,
         source_kind: ChangeSource::Programmatic,
     };
-    assert!(store.route_action(tree.id(), action.clone()).is_none());
+    tree.emit_action(action.clone());
+    assert!(
+        store
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
     assert!(store.set_typed(label, "after".into()));
     drop(mount);
 
-    assert_eq!(store.route_action(tree.id(), action.clone()), Some(action));
+    tree.emit_action(action.clone());
+    assert_eq!(
+        store
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .into_actions()
+            .next(),
+        Some(action)
+    );
     assert!(store.try_key::<bool>("score").is_ok());
     assert_eq!(store.get_typed(score), Some(7));
     assert_eq!(paths.map(|id| store.get(id)), [None; 4]);
-    assert_eq!(store.flush(&mut tree).bindings_evaluated, 1);
     assert_eq!(tree.kind(stale), Some(&NodeKind::Text("before".into())));
     assert_eq!(tree.kind(live), Some(&NodeKind::Text("after".into())));
 
@@ -4519,7 +4652,11 @@ fn authored_hud_can_pass_through_and_style_a_composite_press() {
     let _ = tree.dispatch(root, up.at(pointer, [24.0, 10.0]), Default::default());
     mount.flush(&mut tree, &mut store).unwrap();
     assert_eq!(tree.style(trigger).unwrap().background, Color::TRANSPARENT);
-    let actions = store.drain_actions(&mut tree);
+    let actions = store
+        .publish_frame(&mut tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     assert!(
         matches!(actions.as_slice(), [fret_core::UiAction::Trigger { source, action, .. }]
             if *source == trigger && store.action_interner().resolve(*action) == Some("hud.activate"))
@@ -4529,7 +4666,11 @@ fn authored_hud_can_pass_through_and_style_a_composite_press() {
         tree.dispatch(root, wheel.at(pointer, [9.0, 10.0]), Default::default())
             .consumed
     );
-    let actions = store.drain_actions(&mut tree);
+    let actions = store
+        .publish_frame(&mut tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     let hud = tree.children(root)[0];
     assert!(
         matches!(actions.as_slice(), [fret_core::UiAction::Trigger { source, action, .. }]

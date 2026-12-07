@@ -94,9 +94,26 @@ impl UiTree {
         if !self.is_available(root) || !self.window_has_focus(root) {
             return InputResponse::default();
         }
+        let policy = self.focused_input_route_policy(root, seat);
+        if !policy.allows_ui() {
+            if let Some(state) = self
+                .input
+                .gamepads
+                .0
+                .get_mut(&seat)
+                .filter(|state| state.surface == root)
+            {
+                *state = AxisState {
+                    surface: root,
+                    ..Default::default()
+                };
+            }
+            return InputResponse::default();
+        }
+        let response = InputResponse::default().with_route_policy(policy);
         let value = axis.sanitize(value);
         if value == 0.0 && !self.input.gamepads.0.contains_key(&seat) {
-            return InputResponse::default();
+            return response;
         }
         let state = self.input.gamepads.0.entry(seat).or_default();
         if state.surface != root {
@@ -109,11 +126,19 @@ impl UiTree {
             state.values[axis as usize] = value;
             state.pending |= axis.navigates();
         }
-        InputResponse::default()
+        response
     }
 
     pub(crate) fn has_gamepad_work(&self) -> bool {
         self.input.gamepads.0.values().any(|state| state.pending)
+    }
+
+    pub(super) fn has_gamepad_work_on(&self, root: NodeId) -> bool {
+        self.input
+            .gamepads
+            .0
+            .values()
+            .any(|state| state.surface == root && state.pending)
     }
 
     pub(super) fn has_gamepad_axis_state(&self) -> bool {
@@ -121,6 +146,7 @@ impl UiTree {
     }
 
     pub(crate) fn tick_gamepad_navigation(&mut self) -> bool {
+        self.retire_engine_only_gamepad_axes();
         let directions: SmallVec<[_; 2]> = self
             .input
             .gamepads
@@ -139,7 +165,10 @@ impl UiTree {
             .collect();
         let mut changed = false;
         for (root, seat, direction) in directions {
-            if self.is_available(root) && self.window_has_focus(root) {
+            if self.is_available(root)
+                && self.window_has_focus(root)
+                && self.focused_input_route_policy(root, seat).allows_ui()
+            {
                 changed |= self.with_input_origin(root, seat, |tree| {
                     let switched =
                         tree.active_input_device_for_seat(seat) != ActiveInputDevice::Gamepad;
@@ -151,6 +180,23 @@ impl UiTree {
             }
         }
         changed
+    }
+
+    pub(crate) fn retire_engine_only_gamepad_axes(&mut self) {
+        let mut gamepads = std::mem::take(&mut self.input.gamepads);
+        for (&seat, state) in &mut gamepads.0 {
+            if (state.pending || state.values != [0.0; 6] || state.direction.is_some())
+                && !self
+                    .focused_input_route_policy(state.surface, seat)
+                    .allows_ui()
+            {
+                *state = AxisState {
+                    surface: state.surface,
+                    ..Default::default()
+                };
+            }
+        }
+        self.input.gamepads = gamepads;
     }
 
     pub(crate) fn clear_gamepad_axes(&mut self, root: NodeId) {

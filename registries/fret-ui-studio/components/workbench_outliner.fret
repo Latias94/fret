@@ -92,6 +92,7 @@ layer components {
 }
 export template WorkbenchOutliner {
     param inout query: String
+    param swipe_toggle: Bool = false
     event rename(Object)
     forward root: Props<Layout, Paint, A11y>
     state selection: Value = null
@@ -105,6 +106,7 @@ export template WorkbenchOutliner {
         indentation: 12
         drag-kind: 1179796820
         selection-mode: "multiple"
+        swipe-toggle: swipe_toggle
         value <=> selection
         aria-label: "Outliner"
         on rename(request) => emit self::rename(request)

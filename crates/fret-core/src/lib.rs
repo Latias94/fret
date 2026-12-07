@@ -57,8 +57,8 @@ pub use resource::{
     AtlasRegion, MaterialPaintLease, ResourceStatus, TextureResolution, TextureResource,
 };
 pub use state::{
-    AttrChannel, FrameClockSample, FrameDiagnosticRecord, FrameDiagnosticSink, FrameStage,
-    OccupantEpoch, OccupantId, SurfaceWakeDemand, WakeDemand,
+    AttrChannel, EffectiveWakeSource, FrameClockSample, FrameDiagnosticRecord, FrameDiagnosticSink,
+    FrameStage, OccupantEpoch, OccupantId, SurfaceWakeDemand, SurfaceWakeSnapshot, WakeDemand,
 };
 pub use surface::{UiScalePolicy, UiScaleSnap};
 pub use text::{ImePurpose, ImeQuery, Utf16Range};

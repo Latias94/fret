@@ -1,6 +1,6 @@
 //! Vector recording in surface-local logical pixels, with positive Y down.
 
-use std::fmt::Write as _;
+use std::{fmt::Write as _, ops::ControlFlow};
 
 use fret_render::{
     BorderWidths, ClipPolygon, Color, Corners, DrawCmd, DrawList, Icon, IconPath, IconStyle,
@@ -9,8 +9,8 @@ use fret_render::{
 
 use super::{
     VectorPath,
-    geometry::{Point, tolerance_or_default},
-    path::arc_steps,
+    geometry::{Bounds, Point, lerp, narrow, tolerance_or_default},
+    path::{arc_steps, visit_cubic},
 };
 
 mod geometry;
@@ -163,6 +163,22 @@ impl Painter2D {
         self.visit_triangles(tolerance, |triangle, bounds| {
             out.push_material(bounds, material, &triangle.material_payload(), 1.0, 3);
         });
+    }
+
+    /// Emits independent butt-capped segments from caller-owned points without recording commands.
+    pub fn emit_segments(
+        out: &mut DrawList,
+        segments: impl IntoIterator<Item = [Point; 2]>,
+        stroke: Stroke,
+    ) {
+        if !stroke.visible() {
+            return;
+        }
+        for [start, end] in segments {
+            if let Some(segment) = Segment::new(start, end, stroke) {
+                segment.emit(out);
+            }
+        }
     }
 
     /// Emits stock SDF quads, polygon clips, and single-coverage path masks. Wrap the call in a
@@ -446,6 +462,23 @@ impl Painter2D {
             }
         }
     }
+}
+
+/// Visits the visible chords of a cubic in order. The visitor can stop at any chord.
+/// Coordinates and tolerance use the same units as `clip`.
+pub fn visit_clipped_cubic<B>(
+    cubic: [Point; 4],
+    tolerance: f32,
+    clip: Rect,
+    mut visit: impl FnMut([Point; 2]) -> ControlFlow<B>,
+) -> ControlFlow<B> {
+    let Some(clip) = Bounds::from_rect(clip) else {
+        return ControlFlow::Continue(());
+    };
+    visit_cubic(cubic, tolerance, |edge| match clip.clip_line(edge) {
+        Some(range) => visit(range.map(|t| narrow(lerp(edge[0], edge[1], t)))),
+        None => ControlFlow::Continue(()),
+    })
 }
 
 fn stroke_path(

@@ -15,7 +15,11 @@ use crate::batch::BatchBreak;
 /// or producer passes encoded into the same command buffer as the UI.
 /// Stage one or more views (synchronously or via [`Self::stage_async`] on WebGPU), then
 /// call [`Self::commit`] or [`Self::submitted`] to publish them atomically. Dropping an
-/// uncommitted transaction rolls back all staged changes and restores prior bindings.
+/// uncommitted transaction restores prior bindings. Recording a pass that used a
+/// rolled-back or superseded candidate returns [`RenderError::InvalidatedTextureCandidate`]
+/// until it is prepared again. Discard any encoder with commands recorded against such a candidate.
+/// Previously prepared passes keep seeing the committed view while a replacement is staged.
+/// Once published, a replacement with the same alpha and transfer modes reaches these passes too.
 #[derive(Debug)]
 #[must_use = "commit, acknowledge submission, or drop the transaction to roll back"]
 pub struct TextureTransaction<'a> {
@@ -42,7 +46,8 @@ impl WgpuUiRenderer {
 }
 
 impl TextureTransaction<'_> {
-    /// Replaces or evicts a candidate view from the scoped registry.
+    /// Replaces or evicts a view from the scoped registry. A prepare that looks up an evicted
+    /// texture returns [`RenderError::MissingTexture`].
     /// Any staging error restores all original entries and aborts the transaction.
     /// Drop the encoder on error. On browser WebGPU, use [`Self::stage_async`].
     pub fn stage(
@@ -58,6 +63,8 @@ impl TextureTransaction<'_> {
     }
 
     /// Stages a candidate after awaiting wgpu validation, including on browser WebGPU.
+    /// Canceling the future leaves previously staged changes in the transaction. Drop the
+    /// transaction to roll them back.
     pub async fn stage_async(
         &mut self,
         id: TextureId,
@@ -79,9 +86,6 @@ impl TextureTransaction<'_> {
         };
         let original = self.renderer.textures.remove(&id);
         let change = if let Some(change) = self.changes.iter_mut().find(|change| change.id == id) {
-            if let Some(candidate) = change.candidate.take() {
-                candidate.finish_staging(false);
-            }
             change
         } else {
             self.changes.push(TextureChange {
@@ -91,14 +95,21 @@ impl TextureTransaction<'_> {
             });
             self.changes.last_mut().expect("just staged texture change")
         };
+        let previous = change.candidate.take();
+        if let Some(candidate) = &previous {
+            candidate.invalidate();
+        }
         if let Some((flags, binding)) = validated {
-            let revision = self.renderer.next_registration();
-            let candidate = Arc::new(TextureSlot::staged(
-                revision,
-                flags,
-                binding,
-                change.original.as_deref(),
-            ));
+            let geometry_revision = change
+                .original
+                .iter()
+                .chain(previous.iter())
+                .find(|slot| slot.flags == flags)
+                .map_or_else(
+                    || self.renderer.next_registration(),
+                    |slot| slot.geometry_revision,
+                );
+            let candidate = Arc::new(TextureSlot::staged(geometry_revision, flags, binding));
             self.renderer.textures.insert(id, Arc::clone(&candidate));
             change.candidate = Some(candidate);
         }
@@ -112,7 +123,7 @@ impl TextureTransaction<'_> {
         }
         for change in self.changes.drain(..) {
             if let Some(candidate) = change.candidate {
-                candidate.finish_staging(true);
+                candidate.publish(change.original.as_deref());
             }
         }
         Ok(())
@@ -186,7 +197,7 @@ impl TextureTransaction<'_> {
     fn rollback(&mut self) {
         for change in self.changes.drain(..) {
             if let Some(candidate) = change.candidate {
-                candidate.finish_staging(false);
+                candidate.invalidate();
             }
             if let Some(original) = change.original {
                 self.renderer.textures.insert(change.id, original);
@@ -213,10 +224,17 @@ impl Drop for TextureTransaction<'_> {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
-    use fret_render::{AlphaMode, ColorTransfer};
+    use fret_render::{AlphaMode, Color, ColorTransfer, Rect, UvRect};
 
     use super::*;
     use crate::renderer::{TextureSamplerDesc, noop_device};
+
+    const TARGET: PassTargetKey = PassTargetKey::new(wgpu::TextureFormat::Rgba8Unorm);
+    const SURFACE: UiSurface = UiSurface::Offscreen {
+        width: 4.0,
+        height: 4.0,
+        scale_factor: 1.0,
+    };
 
     fn sampleable_texture(device: &wgpu::Device, label: &str) -> wgpu::Texture {
         device.create_texture(&wgpu::TextureDescriptor {
@@ -261,6 +279,28 @@ mod tests {
         )
     }
 
+    fn renderer_for_prepare() -> (WgpuUiRenderer, wgpu::Device, wgpu::Queue) {
+        let (adapter, device, queue) = noop_device();
+        let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+        // The NOOP adapter does not advertise color attachment formats.
+        renderer
+            .pipelines
+            .insert(TARGET, renderer.shaders.pipelines(&device, TARGET));
+        (renderer, device, queue)
+    }
+
+    fn textured_quad(id: TextureId) -> DrawList {
+        let mut list = DrawList::new();
+        list.push_external_texture(
+            Rect::new(0.0, 0.0, 4.0, 4.0),
+            id,
+            UvRect::FULL,
+            Color::WHITE,
+            Default::default(),
+        );
+        list
+    }
+
     #[test]
     fn async_transaction_commits_and_rolls_back_atomically_without_vello() {
         let (adapter, device, _) = noop_device();
@@ -271,7 +311,7 @@ mod tests {
         renderer
             .register_external_texture(id_a, linear_desc(sampleable_texture(&device, "a-v1")))
             .unwrap();
-        let rev_a1 = renderer.textures[&id_a].revision;
+        let original_revision = renderer.textures[&id_a].geometry_revision;
 
         // Failed multi-texture reload must roll back earlier staged texture atomically.
         pollster::block_on(async {
@@ -289,7 +329,10 @@ mod tests {
                 Err(RenderError::TextureTransactionAborted)
             ));
         });
-        assert_eq!(renderer.textures[&id_a].revision, rev_a1);
+        assert_eq!(
+            renderer.textures[&id_a].geometry_revision,
+            original_revision
+        );
         assert!(!renderer.textures.contains_key(&id_b));
 
         // Dropping an uncommitted transaction rolls back additions and evictions.
@@ -300,7 +343,10 @@ mod tests {
                 .await
                 .unwrap();
         });
-        assert_eq!(renderer.textures[&id_a].revision, rev_a1);
+        assert_eq!(
+            renderer.textures[&id_a].geometry_revision,
+            original_revision
+        );
         assert!(!renderer.textures.contains_key(&id_b));
 
         // Successful multi-texture async commit publishes all changes atomically.
@@ -314,7 +360,180 @@ mod tests {
                 .unwrap();
             tx.commit().unwrap();
         });
-        assert!(renderer.textures[&id_a].revision > rev_a1);
+        assert_eq!(
+            renderer.textures[&id_a].geometry_revision,
+            original_revision
+        );
         assert!(renderer.textures.contains_key(&id_b));
+    }
+
+    #[test]
+    fn superseded_and_rolled_back_texture_candidates_invalidate_prepared_passes() {
+        let (mut renderer, device, queue) = renderer_for_prepare();
+        let existing = TextureId(1);
+        let added = TextureId(2);
+        let existing_draw = textured_quad(existing);
+        let added_draw = textured_quad(added);
+        let desc = |label| linear_desc(sampleable_texture(&device, label));
+        renderer
+            .register_external_texture(existing, desc("original"))
+            .unwrap();
+        let mut original = renderer.create_pass_state();
+        renderer
+            .prepare(&mut original, &queue, &existing_draw, TARGET, SURFACE)
+            .unwrap();
+        let mut new_id = renderer.create_pass_state();
+        let mut mode_change = renderer.create_pass_state();
+        {
+            let mut transaction = renderer.texture_transaction();
+            transaction
+                .stage(added, Some(desc("first candidate")))
+                .unwrap();
+            transaction
+                .prepare(&mut new_id, &queue, &added_draw, TARGET, SURFACE)
+                .unwrap();
+            transaction.check_recording_state(&new_id).unwrap();
+
+            transaction
+                .stage(added, Some(desc("second candidate")))
+                .unwrap();
+            assert!(matches!(
+                transaction.check_recording_state(&new_id),
+                Err(RenderError::InvalidatedTextureCandidate)
+            ));
+            let stats = transaction
+                .prepare(&mut new_id, &queue, &added_draw, TARGET, SURFACE)
+                .unwrap();
+            assert_eq!(stats.instance_upload_bytes, 0);
+            transaction.check_recording_state(&new_id).unwrap();
+            transaction
+                .stage(
+                    existing,
+                    Some(desc("new mode").with(|desc| desc.alpha = AlphaMode::Straight)),
+                )
+                .unwrap();
+            transaction
+                .prepare(&mut mode_change, &queue, &existing_draw, TARGET, SURFACE)
+                .unwrap();
+            transaction.check_recording_state(&mode_change).unwrap();
+            transaction.check_recording_state(&original).unwrap();
+        }
+
+        let mut encoder = device.create_command_encoder(&Default::default());
+        for state in [&mut new_id, &mut mode_change] {
+            assert!(matches!(
+                renderer.prepare_layers(
+                    state,
+                    &mut encoder,
+                    [4; 2],
+                    super::super::BackdropSource::Clear(wgpu::Color::BLACK)
+                ),
+                Err(RenderError::InvalidatedTextureCandidate)
+            ));
+        }
+        renderer.check_recording_state(&original).unwrap();
+        assert_eq!(
+            renderer
+                .prepare(&mut original, &queue, &existing_draw, TARGET, SURFACE)
+                .unwrap()
+                .instance_upload_bytes,
+            0
+        );
+        assert!(
+            renderer
+                .prepare(&mut mode_change, &queue, &existing_draw, TARGET, SURFACE)
+                .unwrap()
+                .instance_upload_bytes
+                > 0
+        );
+        renderer.check_recording_state(&mode_change).unwrap();
+    }
+
+    #[test]
+    fn same_mode_candidates_reuse_geometry_and_keep_bindings_isolated_until_commit() {
+        let (mut renderer, device, queue) = renderer_for_prepare();
+        let id = TextureId(1);
+        let list = textured_quad(id);
+        let desc = |label| linear_desc(sampleable_texture(&device, label));
+        renderer
+            .register_external_texture(id, desc("original"))
+            .unwrap();
+        let mut original = renderer.create_pass_state();
+        let mut candidate = renderer.create_pass_state();
+        let mut absent = renderer.create_pass_state();
+        renderer
+            .prepare(&mut original, &queue, &list, TARGET, SURFACE)
+            .unwrap();
+        renderer
+            .prepare(&mut candidate, &queue, &list, TARGET, SURFACE)
+            .unwrap();
+        let binding = |state: &UiPassState| {
+            state.revisions.textures[&id]
+                .binding
+                .as_ref()
+                .unwrap()
+                .current_binding()
+                .unwrap()
+                .group
+        };
+        let committed = binding(&original);
+        assert_eq!(binding(&candidate), committed);
+        {
+            let mut transaction = renderer.texture_transaction();
+            transaction.stage(id, Some(desc("staged"))).unwrap();
+            assert_eq!(
+                transaction
+                    .prepare(&mut candidate, &queue, &list, TARGET, SURFACE)
+                    .unwrap()
+                    .instance_upload_bytes,
+                0
+            );
+            assert_eq!(binding(&original), committed);
+            assert_ne!(binding(&candidate), committed);
+            transaction.stage(id, None).unwrap();
+            assert!(matches!(
+                transaction.check_recording_state(&candidate),
+                Err(RenderError::InvalidatedTextureCandidate)
+            ));
+            assert!(
+                matches!(transaction.prepare(&mut absent, &queue, &list, TARGET, SURFACE), Err(RenderError::MissingTexture(missing)) if missing == id)
+            );
+            transaction
+                .prepare(&mut absent, &queue, &DrawList::new(), TARGET, SURFACE)
+                .unwrap();
+            transaction.check_recording_state(&original).unwrap();
+        }
+
+        assert!(matches!(
+            renderer.check_recording_state(&candidate),
+            Err(RenderError::InvalidatedTextureCandidate)
+        ));
+        renderer.check_recording_state(&original).unwrap();
+        renderer.check_recording_state(&absent).unwrap();
+        assert_eq!(
+            renderer
+                .prepare(&mut candidate, &queue, &list, TARGET, SURFACE)
+                .unwrap()
+                .instance_upload_bytes,
+            0
+        );
+        renderer.check_recording_state(&candidate).unwrap();
+        assert_eq!(binding(&candidate), committed);
+
+        let mut transaction = renderer.texture_transaction();
+        transaction.stage(id, Some(desc("published"))).unwrap();
+        assert_eq!(
+            transaction
+                .prepare(&mut candidate, &queue, &list, TARGET, SURFACE)
+                .unwrap()
+                .instance_upload_bytes,
+            0
+        );
+        let published = binding(&candidate);
+        assert_eq!(binding(&original), committed);
+        assert_ne!(published, committed);
+        transaction.commit().unwrap();
+        assert_eq!(binding(&original), published);
+        assert_eq!(binding(&candidate), published);
     }
 }

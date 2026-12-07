@@ -3,7 +3,11 @@
 
 @story("app.overlays")
 
-import "@fret-ui/app/core.fret"
+import "@fret-ui/app/components/button.fret"
+import "@fret-ui/app/components/command_palette.fret"
+import "@fret-ui/app/components/confirm_dialog.fret"
+import "@fret-ui/app/components/menu.fret"
+import "@fret-ui/app/components/toast.fret"
 import "_themes.fret"
 
 state alert_open: Bool = false

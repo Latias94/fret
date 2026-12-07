@@ -226,15 +226,11 @@ fn app_gallery_keyboard_switches_sections_and_projects_modal_focus() {
             ui.store.get(selected).and_then(UiValue::as_str),
             Some(expected)
         );
-        let tree = Tree::new(
-            super::accessibility::project(&mut super::accessibility::bridge(), &ui),
-            true,
-        );
+        let mut bridge = super::accessibility::bridge();
+        let tree = Tree::new(super::accessibility::project(&mut bridge, &ui), true);
         let focus = tree.state().focus().unwrap();
-        assert_eq!(
-            u128::from(focus.id()) >> 64,
-            u128::from(ui.tree.semantics_id(node))
-        );
+        let (id, tree_id) = focus.locate();
+        assert_eq!(bridge.published_node(tree_id, id), Some(node));
         assert_eq!(focus.data().role(), Role::RadioButton);
         assert_eq!(focus.data().toggled(), Some(Toggled::True));
     }
@@ -263,11 +259,11 @@ fn app_gallery_keyboard_switches_sections_and_projects_modal_focus() {
     let confirm = keyed(&ui, "dialog_confirm");
     let close = keyed(&ui, "dialog_close");
     assert_eq!(ui.tree.focused(), Some(cancel));
-    let tree = Tree::new(
-        super::accessibility::project(&mut super::accessibility::bridge(), &ui),
-        true,
-    );
+    let mut bridge = super::accessibility::bridge();
+    let tree = Tree::new(super::accessibility::project(&mut bridge, &ui), true);
     let focus = tree.state().focus().unwrap();
+    let (id, tree_id) = focus.locate();
+    assert_eq!(bridge.published_node(tree_id, id), Some(cancel));
     assert_eq!(focus.data().label(), Some("Cancel"));
     assert!(
         std::iter::successors(focus.parent(), |node| node.parent())

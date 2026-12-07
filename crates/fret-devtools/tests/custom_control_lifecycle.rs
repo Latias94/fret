@@ -71,7 +71,11 @@ fn mounted_scene() -> (Scene, DataStore, MountedBlueprint) {
 }
 
 fn settle(scene: &mut Scene, store: &mut DataStore) -> Vec<EditPhase> {
-    let actions = store.drain_actions(&mut scene.tree);
+    let actions = store
+        .publish_frame(&mut scene.tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     let phases = scene.settle(actions);
     let path = store.path("key_time");
     let _ = store.set(path, scene.time.into());

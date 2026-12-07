@@ -124,7 +124,12 @@ impl Scene {
     }
 
     fn pending(&mut self) -> EditKey {
-        let actions = self.store.drain_actions(&mut self.tree);
+        let actions = self
+            .store
+            .publish_frame(&mut self.tree, [])
+            .unwrap()
+            .into_actions()
+            .collect::<Vec<_>>();
         actions
             .iter()
             .find_map(|action| self.base.edit_key_for_action(action))
@@ -477,14 +482,26 @@ fn read_only_modal_accepts_a_delegated_backdrop_as_its_only_exit() {
     let panel = scene.node("panel");
     assert!(scene.presented(dialog));
     scene.key(KeyCode::Escape);
-    assert!(scene.store.drain_actions(&mut scene.tree).is_empty());
+    assert!(
+        scene
+            .store
+            .publish_frame(&mut scene.tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
     for phase in [
         PointerPhase::Down(PointerButton::Primary),
         PointerPhase::Up(PointerButton::Primary),
     ] {
         scene.input(phase.at(PointerId::Mouse, [10.0, 10.0]));
     }
-    let actions = scene.store.drain_actions(&mut scene.tree);
+    let actions = scene
+        .store
+        .publish_frame(&mut scene.tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     assert!(matches!(actions.as_slice(), [UiAction::Trigger { source, .. }] if *source == panel));
     assert!(scene.presented(dialog));
     scene.set("shown", false);
@@ -810,7 +827,12 @@ fn attached_layers_observe_the_primary_and_route_only_secondary_activation() {
             });
             scene.pump(0);
             assert_eq!(scene.presented(context), button == PointerButton::Secondary);
-            let actions = scene.store.drain_actions(&mut scene.tree);
+            let actions = scene
+                .store
+                .publish_frame(&mut scene.tree, [])
+                .unwrap()
+                .into_actions()
+                .collect::<Vec<_>>();
             assert_eq!(actions.len(), usize::from(button == PointerButton::Primary));
             if button == PointerButton::Primary {
                 let save = scene.store.action_interner_mut().intern("save");
@@ -976,7 +998,12 @@ fn read_only_popover_delegates_focus_leave_to_its_content() {
     assert!(scene.tree.set_focus_in(scene.mount.root(), inside));
     scene.key(KeyCode::Tab);
     assert_eq!(scene.tree.focused(), Some(scene.node("outside")));
-    let actions = scene.store.drain_actions(&mut scene.tree);
+    let actions = scene
+        .store
+        .publish_frame(&mut scene.tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     assert!(matches!(actions.as_slice(), [UiAction::Trigger { source, .. }] if *source == panel));
     assert!(scene.presented(popover));
 }
@@ -1016,7 +1043,14 @@ fn immediate_outside_press_defers_popover_blur_to_the_host() {
             snapshot,
             &mut response,
         );
-        assert!(scene.store.drain_actions(&mut scene.tree).is_empty());
+        assert!(
+            scene
+                .store
+                .publish_frame(&mut scene.tree, [])
+                .unwrap()
+                .actions
+                .is_empty()
+        );
         let [attempt] = attempts.as_slice() else {
             panic!("expected one immediate dismissal receipt, got {attempts:?}");
         };
@@ -1027,14 +1061,26 @@ fn immediate_outside_press_defers_popover_blur_to_the_host() {
                 .base
                 .dismiss_attempt(&mut scene.tree, &mut scene.store, *attempt)
         );
-        let actions = scene.store.drain_actions(&mut scene.tree);
+        let actions = scene
+            .store
+            .publish_frame(&mut scene.tree, [])
+            .unwrap()
+            .into_actions()
+            .collect::<Vec<_>>();
         assert!(
             matches!(actions.as_slice(), [UiAction::Trigger { source, .. }] if *source == panel)
         );
         scene.input(PointerPhase::Up(PointerButton::Primary).at(pointer, point));
         scene.pump(0);
         assert!(scene.presented(popover));
-        assert!(scene.store.drain_actions(&mut scene.tree).is_empty());
+        assert!(
+            scene
+                .store
+                .publish_frame(&mut scene.tree, [])
+                .unwrap()
+                .actions
+                .is_empty()
+        );
     }
 }
 
@@ -1529,7 +1575,12 @@ fn run_hover(ops: &[HoverOp]) -> Result<(), &'static str> {
             }
         }
         scene.pump(750);
-        let actions = scene.store.drain_actions(&mut scene.tree);
+        let actions = scene
+            .store
+            .publish_frame(&mut scene.tree, [])
+            .unwrap()
+            .into_actions()
+            .collect::<Vec<_>>();
         for key in actions
             .iter()
             .filter_map(|action| scene.base.edit_key_for_action(action))
@@ -1761,7 +1812,13 @@ fn run_presence(operations: &[UiOp]) -> Result<(), &'static str> {
                 {
                     return Err("completion from the previous exit is still current");
                 }
-                if !scene.store.drain_actions(&mut scene.tree).is_empty() {
+                if !scene
+                    .store
+                    .publish_frame(&mut scene.tree, [])
+                    .unwrap()
+                    .actions
+                    .is_empty()
+                {
                     return Err("completion from the previous exit was dispatched after reversal");
                 }
             }
@@ -1787,7 +1844,12 @@ fn run_presence(operations: &[UiOp]) -> Result<(), &'static str> {
             }
             UiOp::Tick(millis) => {
                 scene.pump(millis);
-                let _ = scene.store.drain_actions(&mut scene.tree);
+                let _ = scene
+                    .store
+                    .publish_frame(&mut scene.tree, [])
+                    .unwrap()
+                    .into_actions()
+                    .collect::<Vec<_>>();
             }
             UiOp::FinishExit if scene.tree.animation_running(panel) => {
                 let _ = scene.tree.tick_animations(0.2);
@@ -1798,7 +1860,14 @@ fn run_presence(operations: &[UiOp]) -> Result<(), &'static str> {
             }
             UiOp::FinishExit => {}
             UiOp::DeliverExit => {
-                if scene.store.drain_actions(&mut scene.tree).len() != 1 {
+                if scene
+                    .store
+                    .publish_frame(&mut scene.tree, [])
+                    .unwrap()
+                    .actions
+                    .len()
+                    != 1
+                {
                     return Err("an unreversed exit did not dispatch its handler");
                 }
             }

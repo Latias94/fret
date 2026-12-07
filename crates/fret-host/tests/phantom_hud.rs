@@ -178,7 +178,6 @@ fn deterministic_smoke() {
     let bounds = hud.tree.visual_bounds(strike).unwrap();
     let mut a11y = Accessibility::default();
     a11y.set_active(true);
-    let strike_semantics = hud.tree.semantics_id(strike);
     let updates = a11y.update(
         &hud.tree,
         hud.root(),
@@ -188,11 +187,12 @@ fn deterministic_smoke() {
             scale: 1.0,
         },
     );
+    let strike_id = a11y.published_id(strike).unwrap();
     let [update]: [_; 1] = updates.try_into().expect("one window projection");
     let consumer = accesskit_consumer::Tree::new(update, true);
     let a11y_strike = consumer
         .state()
-        .node_by_tree_local_id(accesskit::NodeId(strike_semantics), accesskit::TreeId::ROOT)
+        .node_by_tree_local_id(strike_id, accesskit::TreeId::ROOT)
         .unwrap();
     assert_eq!(a11y_strike.role(), accesskit::Role::Button);
     let a11y_bounds = a11y_strike.bounding_box().unwrap();
@@ -203,7 +203,7 @@ fn deterministic_smoke() {
         accesskit::ActionRequest {
             action: accesskit::Action::Focus,
             target_tree: accesskit::TreeId::ROOT,
-            target_node: accesskit::NodeId(strike_semantics),
+            target_node: strike_id,
             data: None,
         },
     )

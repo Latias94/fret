@@ -86,7 +86,22 @@ Binary sizes cover these benchmark executables and their selected backends. Fret
 - gpui B6 · skipped. GPUI has no declarative reactive diamond DAG with an equality cutoff.
 - gpui B7 · One fill property edit and GPUI root replacement, rebuilding 500 children through CPU layout and scene construction. Runtime baseline with no source parser or view state reconciliation.
 
-## Companion CPU vs GPU baseline (`examples/settings-starter`)
+## Settings starter stripped release size
+
+Measured on macOS arm64 with `rustc 1.100.0` and `winit 0.31.0-beta.4`. Each
+build used `cargo build --locked --release --no-default-features --features <feature>`
+from `examples/settings-starter`. Both builds included system fonts, bundled fonts,
+and hot reload. Executable sizes were measured after `/usr/bin/strip`.
+
+| Feature | Stripped release bytes | MiB |
+| --- | ---: | ---: |
+| `backend-cpu` | 24,678,232 | 23.53 |
+| `backend-wgpu` | 29,132,488 | 27.78 |
+
+The CPU-only build saves **4,454,256 bytes (15.29%)**. Its resolved dependency
+closure excludes `wgpu`, `naga`, and `fret-wgpu`.
+
+## Historical companion CPU vs GPU baseline (`examples/settings-starter`)
 
 Measured at commit `5fd4164` on macOS 27.2.1 (arm64, Apple M4, Metal 4), `rustc 1.100.0 (0ef1bc386 2026-11-09)`, copied outside the Fret checkout with `[patch.crates-io]` pointing at local `0.2.0` workspace crates.
 

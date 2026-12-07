@@ -1,7 +1,7 @@
 use fret_base::{WriteOutcome, WriteRejection};
 use fret_core::{
     EditMode, EditPhase, InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection, NodeId, PathId,
-    PointerButton, PointerId, UiAction, UiTree, UiValue,
+    PointerButton, PointerId, SeatId, UiAction, UiTree, UiValue,
     input::PointerPhase,
     layout::{LayoutPass, ViewportMetrics},
     semantics::SemanticsFlags,
@@ -319,6 +319,50 @@ fn two_way_single_selection_uses_only_one_host_transaction_and_requires_its_rece
     grid.assert_selection(&[RowKey::Int(7)]);
     grid.click(RowKey::from("7"), Modifiers::default());
     assert_eq!(grid.publish().len(), 2);
+}
+
+#[test]
+fn canonical_selection_receipts_settle_typed_membership_and_range_anchor() {
+    let first = RowKey::Int(7);
+    let middle = RowKey::from("7");
+    let last = RowKey::Uint(7);
+    for (canonical, expected_anchor) in [
+        (vec![last.to_value(), first.to_value()], &last),
+        (vec![middle.to_value(), first.to_value()], &middle),
+    ] {
+        let mut fixture = MountedGrid::new(
+            "multiple: true\nselection <=> picked",
+            UiValue::List([first.to_value()].into()),
+        );
+        fixture.click(
+            last.clone(),
+            Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+        );
+        let events = fixture.publish();
+        let [_, commit] = events.as_slice() else {
+            panic!("expected a committed selection, got {events:?}");
+        };
+        let edit = fixture.grids.selection_edit_key(&commit.action).unwrap();
+        let canonical = UiValue::List(canonical.into());
+        fixture.update(canonical.clone());
+        assert!(fixture.grids.acknowledge_selection_write(
+            &mut fixture.tree,
+            fixture.node,
+            edit,
+            WriteOutcome::Accepted {
+                canonical,
+                revision: fixture.store.revision(fixture.picked).unwrap()
+            },
+        ));
+        fixture.assert_selection(&[first.clone(), expected_anchor.clone()]);
+        let grid = fixture.grids.get(fixture.node).unwrap();
+        let cursor = grid.selected().cursor(SeatId::PRIMARY).unwrap();
+        assert_eq!(cursor.anchor.as_ref(), Some(expected_anchor));
+        assert_eq!(cursor.range_head.as_ref(), Some(expected_anchor));
+    }
 }
 
 #[test]

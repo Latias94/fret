@@ -333,7 +333,10 @@ impl ColorPicker {
 
     /// Records a committed color. Recent swatches are deduplicated and bounded.
     pub fn remember_current(&mut self) {
-        let color = self.linear();
+        self.remember(self.linear());
+    }
+
+    fn remember(&mut self, color: Color) {
         self.recent.retain(|previous| *previous != color);
         self.recent.insert(0, color);
         self.recent.truncate(RECENT_LIMIT);

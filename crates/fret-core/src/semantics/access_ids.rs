@@ -104,11 +104,18 @@ impl UiTree {
             epoch: old_epoch,
         };
         let new_epoch = self.occupants.advance(node);
+        self.observe_occupant_retired(old_occupant);
         self.wake_registry.retire_owner(node);
         self.cancel_gestures_for_occupant(old_occupant);
         self.cancel_target_input(node, false);
         self.cancel_path_edits(node);
         self.retire_text_occupant(node);
+        let new_occupant = OccupantId {
+            epoch: new_epoch,
+            ..old_occupant
+        };
+        self.retire_motion_occupant(new_occupant);
+        self.retire_sprite_atlas(new_occupant);
         self.retire_flip_occupant(node);
         self.set_paint_transform(node, None);
         self.clear_reveal_start_extents(node);
@@ -125,6 +132,8 @@ impl UiTree {
             self.focus.retire_occupant(node);
         }
         self.retire_active_descendant(node);
+        // Refresh occupant-bound selector overrides even when the input state stayed the same.
+        self.pseudo_dirty.insert(node);
         self.publish_semantic_identity(node);
         self.invalidate_drop_destination(node);
         self.invalidate_recycled_drag_preview(node);

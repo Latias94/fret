@@ -8,6 +8,7 @@ use fret_base::{
 use fret_core::{
     ChangeSource, EditMode, EditPhase, FocusMode, FocusOnPointer, InputEvent, NodeId,
     PointerButton, PointerId, PseudoState, SeatId, TransactionId, UiAction, UiTree,
+    WriterAuthority,
     input::{ControlKeys, PointerCapture},
     layout::{LayoutPass, ViewportMetrics},
     semantics::{ControlSemantics, SemanticsActions, SemanticsNumeric, SemanticsRole},
@@ -595,6 +596,162 @@ fn timeline_scrubber_uses_the_public_mount_projection_and_port_protocol() {
         !matches!(tree.semantic_node(handle), Some(node) if node.role == SemanticsRole::Slider)
     );
     mount.unmount(&mut tree, &mut store);
+}
+
+#[test]
+fn authored_scrubs_publish_all_phases_and_keep_absolute_one_shots() {
+    let source = SOURCE.replace(
+        "template Timeline",
+        "extern playback: Number = \"playback\"\naction seek(Number) = \"timeline.seek\"\ntemplate Timeline",
+    ).replace("value <=> playback", "value: playback\n        on change(value) => emit seek(value)");
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let path = store.path("playback");
+    assert!(store.set(path, UiValue::F64(10.0)));
+    let mut mount = parse_blueprint(&source)
+        .unwrap()
+        .compile(TAGS)
+        .unwrap()
+        .mount(
+            &mut tree,
+            &mut store,
+            "Timeline",
+            MountOptions {
+                track_changes: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let surface = mount.root();
+    let root = tree.find_by_key(surface, "timeline").unwrap();
+    let mut scrubber = TimelineScrubber::new(&mut tree, &store, &mount, root);
+    tree.layout(LayoutPass::new(ViewportMetrics::new([200.0, 24.0])));
+    let origin = EditOrigin {
+        target: scrubber.parts.part(HANDLE).unwrap(),
+        surface,
+        seat: SeatId::PRIMARY,
+        source: ChangeSource::Mouse,
+    };
+    let check_phase = |tree: &mut UiTree,
+                       store: &mut DataStore,
+                       mount: &mut MountedBlueprint,
+                       key: EditKey,
+                       phase,
+                       mode,
+                       value| {
+        let [published] = store
+            .publish_frame(tree, [mount])
+            .unwrap()
+            .actions
+            .try_into()
+            .unwrap();
+        let edit = published.edit.as_ref().unwrap();
+        assert_eq!((edit.tx.0, edit.phase, &edit.mode), (key.tx, phase, &mode));
+        assert_eq!(published.writer, Some(WriterAuthority::ControlledRequest));
+        assert_eq!(published.occupant, tree.occupant_id(root));
+        assert!(matches!(&published.action, UiAction::Trigger {
+            source, action, payload: Some(UiValue::F64(payload)), seat, tx, ..
+        } if *source == root && *payload == value && *seat == key.seat && tx.0 == key.tx
+            && store.action_interner().resolve(*action) == Some("timeline.seek")));
+    };
+    let relative = |phase, delta| {
+        EditProposal::relative(UiValue::F64(10.0 + delta), delta, phase, ChangeReason::Drag)
+            .unwrap()
+    };
+
+    for terminal in [EditPhase::Cancel, EditPhase::Commit] {
+        let key = scrubber
+            .port
+            .begin(
+                &mut tree,
+                &store,
+                &scrubber.parts,
+                origin,
+                relative(EditPhase::Begin, 0.0),
+            )
+            .unwrap();
+        check_phase(
+            &mut tree,
+            &mut store,
+            &mut mount,
+            key,
+            EditPhase::Begin,
+            EditMode::RelativeDelta(0.0),
+            10.0,
+        );
+        assert_eq!(
+            scrubber
+                .port
+                .live(&mut tree, key, relative(EditPhase::Live, 4.0)),
+            Some(key)
+        );
+        check_phase(
+            &mut tree,
+            &mut store,
+            &mut mount,
+            key,
+            EditPhase::Live,
+            EditMode::RelativeDelta(4.0),
+            14.0,
+        );
+        let delta = if terminal == EditPhase::Cancel {
+            assert_eq!(
+                scrubber
+                    .port
+                    .cancel(&mut tree, ChangeReason::CaptureLost, false),
+                Some(key)
+            );
+            0.0
+        } else {
+            assert_eq!(
+                scrubber
+                    .port
+                    .commit(&mut tree, &mut store, key, relative(EditPhase::Commit, 4.0)),
+                Some(key)
+            );
+            4.0
+        };
+        check_phase(
+            &mut tree,
+            &mut store,
+            &mut mount,
+            key,
+            terminal,
+            EditMode::RelativeDelta(delta),
+            14.0,
+        );
+        if terminal == EditPhase::Commit {
+            assert!(scrubber.port.acknowledge_write(
+                &tree,
+                key,
+                WriteOutcome::Accepted {
+                    canonical: UiValue::F64(14.0),
+                    revision: 2,
+                }
+            ));
+        }
+    }
+
+    let value = UiValue::F64(17.0);
+    let key = scrubber
+        .port
+        .commit_once(
+            &mut tree,
+            &mut store,
+            &scrubber.parts,
+            origin,
+            EditProposal::absolute(value.clone(), EditPhase::Commit, ChangeReason::StepKey),
+        )
+        .unwrap();
+    check_phase(
+        &mut tree,
+        &mut store,
+        &mut mount,
+        key,
+        EditPhase::Commit,
+        EditMode::Absolute(value),
+        17.0,
+    );
 }
 
 #[test]

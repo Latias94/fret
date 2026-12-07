@@ -349,10 +349,10 @@ fn read_pixels<const N: usize>(
 #[test]
 fn initial_window_visibility_respects_accesskit_and_platform_reveal_policy() {
     let config = super::HostConfig::new("Fret", 640, 480);
-    let attrs = super::window_attributes(&config);
+    let attrs = super::super::window_attributes(&config);
     assert!(!attrs.visible);
     assert_eq!(
-        super::DEFER_WINDOW_REVEAL,
+        super::super::lifecycle::DEFER_WINDOW_REVEAL,
         !cfg!(any(target_os = "macos", target_os = "windows"))
     );
 }
@@ -373,18 +373,18 @@ fn desktop_config_reaches_the_native_window_attributes() {
     config.decorations = false;
     config.transparent = true;
     config.theme = Some(Theme::Dark);
-    let attrs = super::window_attributes(&config);
+    let attrs = super::super::window_attributes(&config);
     assert_eq!(attrs.title, "Workspace");
     assert_eq!(
-        attrs.inner_size,
+        attrs.surface_size,
         Some(Size::Logical(LogicalSize::new(640.0, 480.0)))
     );
     assert_eq!(
-        attrs.min_inner_size,
+        attrs.min_surface_size,
         Some(Size::Logical(LogicalSize::new(320.0, 240.0)))
     );
     assert_eq!(
-        attrs.max_inner_size,
+        attrs.max_surface_size,
         Some(Size::Logical(LogicalSize::new(960.0, 720.0)))
     );
     assert!(!attrs.resizable && !attrs.decorations);

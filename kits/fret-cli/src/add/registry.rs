@@ -301,6 +301,7 @@ fn builtin_manifest(
             "@fret-ui/studio" => &["@fret-ui/app", "@fret-ui/icons"],
             "@fret-ui/stories" => &[
                 "@fret-ui/app",
+                "@fret-ui/game",
                 "@fret-ui/hud",
                 "@fret-ui/icons",
                 "@fret-ui/studio",

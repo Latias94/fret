@@ -307,9 +307,20 @@ impl SurfaceFrame<'_> {
         mounts: impl IntoIterator<Item = &'mount mut MountedBlueprint>,
         prune_controllers: impl FnOnce(&mut UiTree),
     ) -> Result<SurfaceFrameResult, BlueprintError> {
+        self.tree.admit_anim_frame_requests(input.root);
         self.text.prune_removed(self.tree);
-        self.store
-            .publish_mount_group(self.tree, mounts, Some(input), false)?;
+        if let Some(now) = input.monotonic_ns {
+            self.tree.sample_frame_time(now);
+            let _ = self.tree.resolve_keymap_deadlines();
+        }
+        let publication = self
+            .store
+            .publish_mount_group(self.tree, mounts, Some(input), false);
+        if let Some(epoch) = input.frame_epoch {
+            self.tree
+                .flush_diagnostics(epoch, fret_core::FrameStage::Publication);
+        }
+        publication?;
         prune_controllers(self.tree);
         Ok(self.finish(input, |input, tree, text| {
             input.layout(tree, text);
@@ -317,7 +328,8 @@ impl SurfaceFrame<'_> {
         }))
     }
 
-    /// Advances time, runs caller layout, then extracts paint with an optional frame-local overlay.
+    /// Presents an admitted frame with caller layout and an optional frame-local overlay.
+    /// In a split frame, admit redraw requests before publication.
     /// Mark paint dirty when the overlay changes and the draw list would otherwise be reused.
     pub fn finish<'overlay>(
         self,
@@ -352,6 +364,9 @@ impl SurfaceFrame<'_> {
     ) -> SurfaceFrameResult {
         use fret_core::{FrameStage, WakeDemand};
 
+        if let Some(now) = input.monotonic_ns {
+            self.tree.sample_frame_time(now);
+        }
         self.store
             .advance_frame(self.tree, input.frame_epoch, input.delta_seconds);
         layout(&mut context, input, self.tree, self.text);
@@ -361,9 +376,7 @@ impl SurfaceFrame<'_> {
         let overlay = overlay(context);
         self.store.sync_material_paint(self.tree);
         self.tree.reconcile_active_pointer_hover();
-        let now = input.monotonic_ns.unwrap_or_else(|| {
-            u64::try_from(self.tree.motion_time().as_nanos()).unwrap_or(u64::MAX)
-        });
+        let now = self.tree.frame_monotonic_ns();
         let wake = if let Some(epoch) = input.frame_epoch
             && self.tree.diagnostic_sink().is_some()
         {
@@ -446,7 +459,198 @@ fn settle_container_metrics(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fret_core::NodeStyle;
+    use fret_core::{FrameClockSample, NodeStyle, WakeDemand};
+
+    #[test]
+    fn frame_clock_advances_caret_and_publishes_expired_shortcut_prefixes() {
+        use fret_core::{
+            FocusMode, FrameDiagnosticRecord, FrameDiagnosticSink, FrameStage, InputEvent, KeyCode,
+            KeyStroke, TreeId,
+            input::{KeyBinding, KeyChord},
+            text::TextEditConfig,
+        };
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct PublicationStages(Mutex<Vec<(u64, FrameStage)>>);
+        impl FrameDiagnosticSink for PublicationStages {
+            fn on_stage_boundary(
+                &self,
+                _: TreeId,
+                epoch: u64,
+                stage: FrameStage,
+                records: &[FrameDiagnosticRecord],
+            ) {
+                if records
+                    .iter()
+                    .any(|record| matches!(record, FrameDiagnosticRecord::PublicationBatch { .. }))
+                {
+                    self.0.lock().unwrap().push((epoch, stage));
+                }
+            }
+        }
+
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let mut text = TextLayoutCache::new();
+        let mut paint_cache = PaintCache::default();
+        let mut draw_list = DrawList::default();
+        let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let editor = tree
+            .spawn_child(
+                root,
+                NodeKind::Text("Edit".into()),
+                NodeStyle::default().with(|style| style.focus_mode = FocusMode::All),
+            )
+            .unwrap();
+        tree.set_text_input(editor, Some(TextEditConfig::default()));
+        tree.set_focus(Some(editor));
+        tree.set_text_editing(editor, true);
+        let stages = Arc::<PublicationStages>::default();
+        tree.set_diagnostic_sink(Some(stages.clone()));
+        let viewport = ViewportMetrics::new([120.0, 80.0]);
+        let mut step =
+            |tree: &mut UiTree, store: &mut DataStore, frame_epoch, dt_seconds, monotonic_ns| {
+                let input =
+                    SurfaceFrameInput::new(root, viewport, 1.0, 0.0).with_clock(FrameClockSample {
+                        frame_epoch,
+                        dt_seconds,
+                        monotonic_ns,
+                    });
+                SurfaceFrame {
+                    tree,
+                    store,
+                    text: &mut text,
+                    paint_cache: &mut paint_cache,
+                    draw_list: &mut draw_list,
+                }
+                .step(input, [], |_| {})
+                .unwrap();
+            };
+        let now = 5_000_000_000;
+        step(&mut tree, &mut store, 1, 0.0, now);
+        let start = tree.caret_redraw_after(root).unwrap();
+        let prefix = KeyStroke::logical(KeyCode::Function(2), Default::default());
+        let second = KeyStroke::logical(KeyCode::Function(3), Default::default());
+        let mut single = KeyBinding::new(KeyChord::single(prefix.clone()), ActionId(1));
+        single.allow_in_text_input = true;
+        let mut chord = KeyBinding::new(
+            KeyChord::new([prefix.clone().into(), second.into()]).unwrap(),
+            ActionId(2),
+        );
+        chord.allow_in_text_input = true;
+        tree.keymap_mut().bind(single);
+        tree.keymap_mut().bind(chord);
+        assert!(
+            tree.dispatch(
+                root,
+                InputEvent::KeyDown {
+                    stroke: prefix,
+                    repeat: false
+                },
+                Default::default()
+            )
+            .consumed
+        );
+        let deadline = u64::try_from(tree.key_chord_deadline().unwrap().as_nanos()).unwrap();
+        assert!(deadline > now + 200_000_000);
+
+        step(&mut tree, &mut store, 2, 0.1, now + 100_000_000);
+        let after_frame = tree.caret_redraw_after(root).unwrap();
+        assert!((after_frame - (start - 0.1)).abs() < 0.001);
+        assert!(tree.pending_key_chord().is_some());
+
+        // A native adapter may already have sampled this frame's input clock.
+        let _ = tree.tick_caret(0.1);
+        let after_input = tree.caret_redraw_after(root).unwrap();
+        step(&mut tree, &mut store, 3, 0.1, now + 200_000_000);
+        assert_eq!(tree.caret_redraw_after(root), Some(after_input));
+
+        step(&mut tree, &mut store, 4, 0.0, deadline);
+        assert!(tree.pending_key_chord().is_none());
+        let batch = store.publish_frame(&mut tree, []).unwrap();
+        assert!(matches!(
+            batch.actions.as_slice(),
+            [PublishedAction {
+                action: UiAction::Trigger {
+                    action: ActionId(1),
+                    ..
+                },
+                ..
+            }]
+        ));
+        assert!(
+            stages
+                .0
+                .lock()
+                .unwrap()
+                .contains(&(4, FrameStage::Publication))
+        );
+        assert!(
+            stages
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|&(_, stage)| stage == FrameStage::Publication)
+        );
+    }
+
+    #[test]
+    fn frame_admission_keeps_requests_made_after_publication_and_on_other_surfaces() {
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let mut text = TextLayoutCache::new();
+        let mut paint_cache = PaintCache::default();
+        let mut draw_list = DrawList::default();
+        let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let other = tree.spawn(NodeKind::Box, NodeStyle::default());
+        tree.request_anim_frame(root);
+        tree.request_anim_frame(other);
+        let viewport = ViewportMetrics::new([120.0, 80.0]);
+        for frame_epoch in [1, 2] {
+            let monotonic_ns = frame_epoch * 1_000_000_000;
+            let input =
+                SurfaceFrameInput::new(root, viewport, 1.0, 0.0).with_clock(FrameClockSample {
+                    frame_epoch,
+                    dt_seconds: 0.0,
+                    monotonic_ns,
+                });
+            SurfaceFrame {
+                tree: &mut tree,
+                store: &mut store,
+                text: &mut text,
+                paint_cache: &mut paint_cache,
+                draw_list: &mut draw_list,
+            }
+            .step(input, [], |tree| {
+                assert_eq!(tree.frame_monotonic_ns(), monotonic_ns);
+                assert_eq!(
+                    tree.surface_wake_demand(root, monotonic_ns).demand,
+                    WakeDemand::Parked
+                );
+                if frame_epoch == 1 {
+                    tree.request_anim_frame(root);
+                }
+            })
+            .unwrap();
+            let requested = WakeDemand::OneShotDeadline {
+                deadline_ns: monotonic_ns,
+            };
+            assert_eq!(
+                tree.surface_wake_demand(other, monotonic_ns).demand,
+                requested
+            );
+            assert_eq!(
+                tree.surface_wake_demand(root, monotonic_ns).demand,
+                if frame_epoch == 1 {
+                    requested
+                } else {
+                    WakeDemand::Parked
+                }
+            );
+        }
+    }
 
     #[test]
     fn geometry_refresh_and_shared_surface_epochs_advance_time_once() {

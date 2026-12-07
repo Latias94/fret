@@ -108,6 +108,10 @@ pub enum RenderError {
     AsyncTextureValidation,
     #[error("texture transaction was rolled back after a staging error")]
     TextureTransactionAborted,
+    #[error(
+        "a staged texture used by this pass was rolled back or superseded. Prepare the pass again"
+    )]
+    InvalidatedTextureCandidate,
     #[error("custom material {0:?} is not registered for this pass target")]
     MissingMaterial(MaterialId),
     #[error("custom material {0:?} requires a bind group at group {1}")]
@@ -239,9 +243,9 @@ struct Material {
 #[derive(Debug)]
 enum BatchResources {
     Quad,
-    Sprite(Arc<TextureSlot>),
+    Sprite(TextureId),
     Glyph(wgpu::BindGroup),
-    External(Arc<TextureSlot>),
+    External(TextureId),
     Backdrop(usize),
     Layer(usize),
     Custom(Arc<Material>),
@@ -249,9 +253,17 @@ enum BatchResources {
     Inactive,
 }
 
+#[derive(Debug)]
+struct PreparedTexture {
+    geometry_revision: u64,
+    // Collection can consult a texture before clipping its last draw. Only recorded
+    // batches pin a binding, including its candidate provenance.
+    binding: Option<Arc<TextureSlot>>,
+}
+
 #[derive(Debug, Default)]
 struct ResourceRevisions {
-    textures: FxHashSet<(TextureId, u64)>,
+    textures: FxHashMap<TextureId, PreparedTexture>,
     materials: FxHashSet<(MaterialId, PassTargetKey, u64)>,
 }
 
@@ -392,7 +404,6 @@ impl UiPassState {
 #[derive(Debug)]
 pub struct WgpuUiRenderer {
     device: wgpu::Device,
-    adapter: wgpu::Adapter,
     capabilities: RendererCapabilities,
     id: Arc<()>,
     frame_layout: wgpu::BindGroupLayout,
@@ -438,7 +449,6 @@ impl WgpuUiRenderer {
         samplers.insert(TextureSamplerDesc::LINEAR, linear);
         Ok(Self {
             device: device.clone(),
-            adapter: adapter.clone(),
             capabilities,
             id: Arc::new(()),
             frame_layout,

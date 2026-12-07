@@ -2,7 +2,7 @@
 
 use fret_base::{ControlProjector, MountedParts, Projection};
 use fret_core::{
-    NodeId, OccupantId, PseudoState, Transform2d, UiTree, UiValue,
+    NodeId, OccupantId, PseudoState, UiTree, UiValue,
     semantics::{SemanticsNumeric, SemanticsRole},
 };
 use fret_data::{
@@ -11,6 +11,7 @@ use fret_data::{
     schema::{ControlMetadata, PartId, PartSpec, ProjectionSpec},
     store::{StoreError, StoreId},
 };
+use fret_render::Affine2d;
 use smallvec::SmallVec;
 use thiserror::Error;
 
@@ -42,7 +43,8 @@ const RESOURCE: CustomTagSpec = CustomTagSpec::new("game_resource_bar", &[])
             pseudo_states: PseudoState::empty(),
             state_attrs: &[],
         }],
-    );
+    )
+    .with_projected_contract("fret-game", 1);
 const COMPASS: CustomTagSpec = slot_tag("game_compass_tape");
 const THREATS: CustomTagSpec = slot_tag("game_threat_ring");
 const DAMAGE: CustomTagSpec = slot_tag("game_damage_numbers");
@@ -54,6 +56,7 @@ const fn slot_tag(name: &'static str) -> CustomTagSpec {
             keyed_parts: &[SLOT],
             ..ControlMetadata::EMPTY
         })
+        .with_projected_contract("fret-game", 1)
 }
 
 /// Register these with the host's other custom tags when compiling a HUD skin.
@@ -61,7 +64,7 @@ pub const GAME_TAGS: &[CustomTagSpec] = &[RESOURCE, COMPASS, THREATS, DAMAGE];
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum HudMountError {
-    #[error("HUD binding belongs to a different tree, store, or blueprint mount")]
+    #[error("HUD binding requires its live, tracked blueprint mount and its owning tree and store")]
     WrongMount,
     #[error("node {0:?} is not a live, registered game tag")]
     UnknownTag(NodeId),
@@ -141,7 +144,7 @@ impl PaintParts {
         let faded = matches!(self, Self::Slots(_));
         self.visit(|part| {
             if !next.is_some_and(|next| next.contains(part)) {
-                paint(tree, part, Transform2d::default(), faded.then_some(1.0));
+                paint(tree, part, Affine2d::IDENTITY, faded.then_some(1.0));
             }
         });
     }
@@ -166,20 +169,23 @@ pub struct GameHudMount {
 }
 
 impl GameHudMount {
+    /// Attaches to a blueprint mounted with change tracking so rebound parts can be synced.
     pub fn attach(
         tree: &mut UiTree,
         store: &DataStore,
         mounted: &MountedBlueprint,
         node: NodeId,
     ) -> Result<Self, HudMountError> {
-        if mounted.tree_id() != tree.id() {
+        if mounted.tree_id() != tree.id() || !mounted.tracks_changes(store) {
             return Err(HudMountError::WrongMount);
+        }
+        if !mounted.owns_live_node(tree, node) {
+            return Err(HudMountError::UnknownTag(node));
         }
         let spec = GAME_TAGS
             .iter()
             .find(|spec| {
-                mounted.is_live_node(node)
-                    && mounted.tag(node) == Some(spec.tag)
+                mounted.tag(node) == Some(spec.tag)
                     && mounted
                         .module()
                         .custom_tags()
@@ -278,12 +284,7 @@ impl GameHudMount {
             paint(
                 tree,
                 part,
-                Transform2d {
-                    translate: [start * width, 0.0],
-                    scale: [end - start, 1.0],
-                    origin: [0.0, 0.5],
-                    ..Transform2d::default()
-                },
+                Affine2d::from_cols([end - start, 0.0], [0.0, 1.0], [start * width, 0.0]),
                 None,
             );
         }
@@ -315,13 +316,7 @@ impl GameHudMount {
             let tape = tree.local_bounds(self.root.node)?.width;
             let marker_width = tree.local_bounds(node)?.width;
             let x = (unit(marker.x) - 0.5) * (tape - marker_width).max(0.0);
-            Some((
-                Transform2d {
-                    translate: [x, 0.0],
-                    ..Transform2d::default()
-                },
-                1.0,
-            ))
+            Some((Affine2d::translation([x, 0.0]), 1.0))
         })
     }
 
@@ -333,33 +328,27 @@ impl GameHudMount {
     ) -> bool {
         let mut projections = ring.projections(camera_forward);
         let mut next = 0;
-        self.project_slots(tree, THREATS.tag, |_, index, _| {
+        self.project_slots(tree, THREATS.tag, |tree, index, node| {
             if index >= ring.capacity() {
                 return None;
             }
             let sample = projections.nth(index - next).flatten();
             next = index + 1;
             let sample = sample?;
-            Some((
-                Transform2d {
-                    rotation: sample.bearing_rad,
-                    ..Transform2d::default()
-                },
-                sample.alpha,
-            ))
+            let bounds = tree.local_bounds(node)?;
+            let center = [bounds.width * 0.5, bounds.height * 0.5];
+            let [cx, cy] = center;
+            let (sin, cos) = sample.bearing_rad.sin_cos();
+            let offset = [cx - (cx * cos - cy * sin), cy - (cx * sin + cy * cos)];
+            let rotation = Affine2d::from_cols([cos, sin], [-sin, cos], offset);
+            Some((rotation, sample.alpha))
         })
     }
 
     pub fn project_damage(&self, tree: &mut UiTree, pool: &DamageNumberPool) -> bool {
         self.project_slots(tree, DAMAGE.tag, |_, index, _| {
             let sample = pool.project(index)?;
-            Some((
-                Transform2d {
-                    translate: sample.offset,
-                    ..Transform2d::default()
-                },
-                sample.alpha,
-            ))
+            Some((Affine2d::translation(sample.offset), sample.alpha))
         })
     }
 
@@ -373,7 +362,7 @@ impl GameHudMount {
         &self,
         tree: &mut UiTree,
         tag: &str,
-        mut sample: impl FnMut(&UiTree, usize, NodeId) -> Option<(Transform2d, f32)>,
+        mut sample: impl FnMut(&UiTree, usize, NodeId) -> Option<(Affine2d, f32)>,
     ) -> bool {
         if tag != self.spec.tag {
             return false;
@@ -382,21 +371,23 @@ impl GameHudMount {
             return false;
         };
         for &(index, part) in slots {
-            let (transform, opacity) = sample(tree, index, part.node).unwrap_or_default();
+            let (transform, opacity) =
+                sample(tree, index, part.node).unwrap_or((Affine2d::IDENTITY, 0.0));
             paint(tree, part, transform, Some(opacity));
         }
         true
     }
 }
 
-fn paint(tree: &mut UiTree, part: OccupantId, transform: Transform2d, opacity: Option<f32>) {
-    if part.is_live_in(tree)
+fn paint(tree: &mut UiTree, part: OccupantId, transform: Affine2d, opacity: Option<f32>) {
+    if !part.is_live_in(tree) {
+        return;
+    }
+    tree.set_paint_transform(part.node, Some(transform));
+    if let Some(opacity) = opacity
         && let Ok(mut node) = tree.node_mut(part.node)
     {
-        let _ = node.set_transform(transform);
-        if let Some(opacity) = opacity {
-            let _ = node.set_opacity(opacity);
-        }
+        let _ = node.set_opacity(opacity);
     }
 }
 

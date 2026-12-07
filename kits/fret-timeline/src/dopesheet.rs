@@ -71,10 +71,7 @@ impl<'a> DopeSheet<'a> {
             return None;
         }
         let snapshot = self.timeline.snapshot();
-        let scroll = self
-            .timeline
-            .scroll_offset()
-            .min(snapshot.axis.scroll_limit(self.height()));
+        let scroll = snapshot.clamp_scroll(self.timeline.scroll_offset(), self.height());
         let content_y = scroll + f64::from(point[1]) - f64::from(self.bounds.y);
         let index = snapshot.axis.lookup(content_y);
         let track = &snapshot.tracks[*snapshot.rows.get(index)?];

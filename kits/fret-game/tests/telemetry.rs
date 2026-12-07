@@ -4,6 +4,22 @@ use fret_game::{
     telemetry::{DynamicReticle, HitmarkerKind, MuzzleParallax, ThreatRing},
 };
 
+#[test]
+fn exponential_ghost_trail_settles_at_120_hz() {
+    let mut bar = ResourceBar::new(
+        1.0,
+        0.0,
+        TrailDecay::Exponential {
+            half_life_secs: 0.25,
+        },
+    );
+    bar.set_current(0.75);
+    for _ in 0..720 {
+        bar.tick(1.0 / 120.0);
+    }
+    assert_eq!(bar.project().ghost_trail, 0.75);
+}
+
 fn near(actual: f32, expected: f32) {
     assert!((actual - expected).abs() < 0.0001, "{actual} != {expected}");
 }

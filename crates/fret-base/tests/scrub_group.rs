@@ -115,8 +115,9 @@ impl Ui {
         ChangeReason,
     )> {
         self.store
-            .drain_actions(&mut self.tree)
-            .into_iter()
+            .publish_frame(&mut self.tree, [])
+            .unwrap()
+            .into_actions()
             .filter_map(|action| match action {
                 UiAction::SetPath {
                     source,

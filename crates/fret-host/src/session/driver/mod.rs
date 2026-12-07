@@ -12,7 +12,7 @@ pub(super) use input::{DockScroll, MouseMotionBatch};
 
 use std::time::Instant;
 
-use accesskit_winit::WindowEvent as AccessEventKind;
+use accesskit_xplat::WindowEvent as AccessEventKind;
 use fret_core::behaviors::KeepLifecycle;
 use fret_core::{
     ChangeReason, EditMode, EditPhase, FrameClockSample, FrameStage, InputEvent, InputResponse,
@@ -25,6 +25,7 @@ use winit::event::{DeviceEvent, DeviceId, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
 use winit::window::{WindowAttributes, WindowId};
 
+#[cfg(feature = "backend-wgpu")]
 use super::gpu::GpuRecovery;
 use super::window::{WindowOptions, live_window, window_attributes};
 use super::{
@@ -38,6 +39,7 @@ pub(super) struct Driver<A> {
     pub(super) session: HostSession,
     pub(super) app: A,
     pub(super) check_popup_lifetimes: bool,
+    #[cfg(feature = "backend-wgpu")]
     pub(super) gpu_recovery: GpuRecovery,
 }
 
@@ -444,7 +446,7 @@ pub(super) fn remove_surface(app: &mut impl HostApp, surfaces: &mut Surfaces, su
 }
 
 impl<A: HostApp> Driver<A> {
-    fn open_startup_windows(&mut self, event_loop: &ActiveEventLoop) -> Result<(), HostError> {
+    fn open_startup_windows(&mut self, event_loop: &dyn ActiveEventLoop) -> Result<(), HostError> {
         let id = HostWindowId::PRIMARY;
         let host = &mut self.session;
         let attributes = window_attributes(&host.config);
@@ -457,11 +459,11 @@ impl<A: HostApp> Driver<A> {
         if host.dock.is_none() {
             window.pending = Some(SurfaceId::ROOT);
         }
-        window.window.request_redraw();
+        window.request_redraw();
         Ok(())
     }
 
-    fn commands(&mut self, event_loop: &ActiveEventLoop, commands: Vec<HostCommand>) {
+    fn commands(&mut self, event_loop: &dyn ActiveEventLoop, commands: Vec<HostCommand>) {
         for command in commands {
             if let Err(error) = self.command(event_loop, command) {
                 self.app.on_error(HostWindowId::PRIMARY, &error.to_string());
@@ -471,7 +473,7 @@ impl<A: HostApp> Driver<A> {
 
     fn command(
         &mut self,
-        event_loop: &ActiveEventLoop,
+        event_loop: &dyn ActiveEventLoop,
         command: HostCommand,
     ) -> Result<(), HostError> {
         use HostCommand::*;
@@ -503,8 +505,8 @@ impl<A: HostApp> Driver<A> {
                 if let Some(id) = host.prepare_show(&mut self.app, surface)? {
                     let window = live_window(&mut host.windows, id)
                         .ok_or(HostError::WindowUnavailable(id))?;
-                    window.window.focus_window();
-                    window.window.request_redraw();
+                    window.activate();
+                    window.request_redraw();
                 } else if host.dock.is_some() {
                     self.request_dock_redraw();
                 } else {
@@ -512,7 +514,7 @@ impl<A: HostApp> Driver<A> {
                     let window = live_window(&mut host.windows, id)
                         .ok_or(HostError::WindowUnavailable(id))?;
                     window.pending = (window.active != Some(surface)).then_some(surface);
-                    window.window.request_redraw();
+                    window.request_redraw();
                 }
             }
             CloseTab(surface) => self.close_tab(event_loop, surface)?,
@@ -525,7 +527,7 @@ impl<A: HostApp> Driver<A> {
                 {
                     window.coordinates.set_zoom(factor.clamp(0.25, 4.0));
                     window.extracted = None;
-                    window.window.request_redraw();
+                    window.request_redraw();
                 }
                 self.sync_environment(id, None, false);
             }
@@ -536,7 +538,7 @@ impl<A: HostApp> Driver<A> {
                     && let Some(window) = live_window(&mut host.windows, id)
                 {
                     window.semantic_flush |= flush;
-                    window.window.request_redraw();
+                    window.request_redraw();
                 }
             }
             #[cfg(feature = "vello")]
@@ -557,7 +559,7 @@ impl<A: HostApp> Driver<A> {
                     &mut self.app,
                     |id, action| {
                         live_window(&mut host.windows, id)
-                            .map_or(Ok(()), |window| action.apply(&window.window))
+                            .map_or(Ok(()), |window| action.apply(window.window.as_ref()))
                     },
                 );
                 debug_assert!(unhandled.is_none());
@@ -568,13 +570,13 @@ impl<A: HostApp> Driver<A> {
 
     pub(super) fn request_dock_redraw(&self) {
         if let Some(window) = self.session.windows.get(&HostWindowId::PRIMARY) {
-            window.window.request_redraw();
+            window.request_redraw();
         }
     }
 
     pub(super) fn open_independent(
         &mut self,
-        event_loop: &ActiveEventLoop,
+        event_loop: &dyn ActiveEventLoop,
         surface: SurfaceId,
         id: HostWindowId,
         attributes: WindowAttributes,
@@ -596,7 +598,7 @@ impl<A: HostApp> Driver<A> {
             .get_mut(&id)
             .ok_or(HostError::WindowUnavailable(id))?;
         window.pending = Some(surface);
-        window.window.request_redraw();
+        window.request_redraw();
         Ok(())
     }
 
@@ -611,7 +613,7 @@ impl<A: HostApp> Driver<A> {
 
     fn close_tab(
         &mut self,
-        event_loop: &ActiveEventLoop,
+        event_loop: &dyn ActiveEventLoop,
         surface: SurfaceId,
     ) -> Result<(), HostError> {
         if self.session.exiting || self.session.exit_pending.is_some() {
@@ -634,7 +636,7 @@ impl<A: HostApp> Driver<A> {
 
     pub(super) fn approve_dock_closes(
         &mut self,
-        event_loop: &ActiveEventLoop,
+        event_loop: &dyn ActiveEventLoop,
     ) -> Result<(), HostError> {
         let Some(dock) = &self.session.dock else {
             return Ok(());
@@ -671,7 +673,12 @@ impl<A: HostApp> Driver<A> {
         Ok(())
     }
 
-    fn close(&mut self, event_loop: &ActiveEventLoop, plan: ClosePlan, decision: CloseDecision) {
+    fn close(
+        &mut self,
+        event_loop: &dyn ActiveEventLoop,
+        plan: ClosePlan,
+        decision: CloseDecision,
+    ) {
         let host = &mut self.session;
         if let Some(waiting) = &mut host.exit_pending
             && let Some((expected, previous)) = waiting.get_mut(&plan.window)
@@ -750,7 +757,7 @@ impl<A: HostApp> Driver<A> {
             .active_document_context(self.session.active_document_context());
     }
 
-    pub(super) fn suspend(&mut self, event_loop: &ActiveEventLoop, surface: SurfaceId) {
+    pub(super) fn suspend(&mut self, event_loop: &dyn ActiveEventLoop, surface: SurfaceId) {
         self.settle_surface_drag(event_loop, surface);
         let host = &mut self.session;
         let id = host
@@ -766,14 +773,14 @@ impl<A: HostApp> Driver<A> {
         self.commands(event_loop, commands);
     }
 
-    fn destroy_surface(&mut self, event_loop: &ActiveEventLoop, surface: SurfaceId) {
+    fn destroy_surface(&mut self, event_loop: &dyn ActiveEventLoop, surface: SurfaceId) {
         if let Some((_, lifecycle)) = self.session.surfaces.get_mut(&surface) {
             *lifecycle = KeepLifecycle::Destroy;
         }
         self.suspend(event_loop, surface);
     }
 
-    fn request_close(&mut self, event_loop: &ActiveEventLoop, id: HostWindowId) {
+    fn request_close(&mut self, event_loop: &dyn ActiveEventLoop, id: HostWindowId) {
         if self.session.exiting || self.session.exit_pending.is_some() {
             return;
         }
@@ -788,7 +795,7 @@ impl<A: HostApp> Driver<A> {
         }
     }
 
-    fn request_exit(&mut self, event_loop: &ActiveEventLoop) {
+    fn request_exit(&mut self, event_loop: &dyn ActiveEventLoop) {
         if self.session.exiting || self.session.exit_pending.is_some() {
             return;
         }
@@ -816,7 +823,7 @@ impl<A: HostApp> Driver<A> {
         self.resolve_exit(event_loop);
     }
 
-    fn resolve_exit(&mut self, event_loop: &ActiveEventLoop) {
+    fn resolve_exit(&mut self, event_loop: &dyn ActiveEventLoop) {
         let Some(pending) = &self.session.exit_pending else {
             return;
         };
@@ -840,7 +847,7 @@ impl<A: HostApp> Driver<A> {
         }
     }
 
-    fn force_shutdown(&mut self, event_loop: &ActiveEventLoop) {
+    fn force_shutdown(&mut self, event_loop: &dyn ActiveEventLoop) {
         if self.session.exiting {
             return;
         }
@@ -857,26 +864,15 @@ impl<A: HostApp> Driver<A> {
     }
 }
 
-impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.session.fatal.is_some() || self.session.windows.contains_key(&HostWindowId::PRIMARY)
-        {
-            return;
-        }
-        if let Err(error) = self.open_startup_windows(event_loop) {
-            self.session.fatal = Some(error);
-            event_loop.exit();
-        }
-    }
-
-    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: HostEvent) {
+impl<A: HostApp> Driver<A> {
+    pub(super) fn handle_host_event(&mut self, event_loop: &dyn ActiveEventLoop, event: HostEvent) {
         self.flush_mouse_motion(event_loop);
         match event {
-            HostEvent::Accessibility(event) => {
-                let Some(&id) = self.session.native.get(&event.window_id) else {
+            HostEvent::Accessibility { window_id, event } => {
+                let Some(&id) = self.session.native.get(&window_id) else {
                     return;
                 };
-                if matches!(event.window_event, AccessEventKind::ActionRequested(_))
+                if matches!(event, AccessEventKind::ActionRequested(_))
                     && self.session.modal_blocks_window(id)
                 {
                     return;
@@ -884,7 +880,7 @@ impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
                 if id == HostWindowId::PRIMARY
                     && let Some(dock) = &mut self.session.dock
                 {
-                    match event.window_event {
+                    match event {
                         AccessEventKind::InitialTreeRequested => {
                             dock.a11y.set_active(true);
                             self.request_dock_redraw();
@@ -948,7 +944,7 @@ impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
                 let Some(window) = live_window(&mut self.session.windows, id) else {
                     return;
                 };
-                match event.window_event {
+                match event {
                     AccessEventKind::InitialTreeRequested => {
                         window.a11y.set_active(true);
                         window.semantic_flush = true;
@@ -965,7 +961,7 @@ impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
                         if handled {
                             self.actions(event_loop, id, None, InputResponse::default());
                         } else if caret_changed {
-                            window.window.request_redraw();
+                            window.request_redraw();
                         }
                     }
                 }
@@ -973,6 +969,7 @@ impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
             HostEvent::Commands(commands) => self.commands(event_loop, commands),
             HostEvent::ResolveClose { plan, decision } => self.close(event_loop, plan, decision),
             HostEvent::GpuDrained(ticket) => self.finish_retirement(ticket),
+            #[cfg(feature = "backend-wgpu")]
             HostEvent::GpuError {
                 device,
                 error,
@@ -990,16 +987,50 @@ impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
             }
         }
     }
+}
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, native: WindowId, event: WindowEvent) {
+impl<A: HostApp> ApplicationHandler for Driver<A> {
+    fn can_create_surfaces(&mut self, event_loop: &dyn ActiveEventLoop) {
+        if self.session.fatal.is_some() || self.session.windows.contains_key(&HostWindowId::PRIMARY)
+        {
+            return;
+        }
+        if let Err(error) = self.open_startup_windows(event_loop) {
+            self.session.fatal = Some(error);
+            event_loop.exit();
+        }
+    }
+
+    fn proxy_wake_up(&mut self, event_loop: &dyn ActiveEventLoop) {
+        while let Some(event) = self
+            .session
+            .events
+            .as_ref()
+            .and_then(|events| events.try_recv().ok())
+        {
+            self.handle_host_event(event_loop, event);
+        }
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &dyn ActiveEventLoop,
+        native: WindowId,
+        event: WindowEvent,
+    ) {
         self.route_window_event(event_loop, native, event);
     }
 
-    fn device_event(&mut self, event_loop: &ActiveEventLoop, device: DeviceId, event: DeviceEvent) {
+    fn device_event(
+        &mut self,
+        event_loop: &dyn ActiveEventLoop,
+        device: Option<DeviceId>,
+        event: DeviceEvent,
+    ) {
         self.route_device_event(event_loop, device, event);
     }
 
-    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+    fn about_to_wait(&mut self, event_loop: &dyn ActiveEventLoop) {
         self.wait(event_loop);
     }
 }
@@ -1685,7 +1716,9 @@ mod workspace_tests {
     use fret_core::{NodeKind, NodeStyle, UiTree};
 
     use super::*;
-    use crate::{HostConfig, session::gpu::GpuOwnership};
+    use crate::HostConfig;
+    #[cfg(feature = "backend-wgpu")]
+    use crate::session::gpu::GpuOwnership;
 
     fn surface() -> HostedSurface {
         let mut tree = UiTree::new();
@@ -1842,7 +1875,9 @@ mod workspace_tests {
         let mut session = HostSession::with_instance(
             HostConfig::default(),
             panel(1),
+            #[cfg(feature = "backend-wgpu")]
             GpuOwnership::Owned(Default::default()),
+            #[cfg(feature = "backend-wgpu")]
             None,
         );
         *session.text_cache_mut() = fret_core::text::TextLayoutCache::new();

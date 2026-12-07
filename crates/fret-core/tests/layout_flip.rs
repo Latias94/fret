@@ -34,6 +34,82 @@ fn displayed(tree: &UiTree, node: NodeId) -> [f32; 4] {
     [rect.x, rect.y, rect.width, rect.height]
 }
 
+fn displayed_corners(tree: &UiTree, node: NodeId) -> [[f32; 2]; 3] {
+    let bounds = tree.local_bounds(node).unwrap();
+    let transform = tree.world_affine(node).unwrap();
+    [[0.0, 0.0], [bounds.width, 0.0], [0.0, bounds.height]].map(|point| transform.point(point))
+}
+
+#[test]
+fn a_rotated_flip_preserves_corners_and_tangents_across_nonuniform_resizes() {
+    for curve in [
+        Curve::Linear,
+        Curve::Spring {
+            response: 0.4,
+            damping: 0.8,
+        },
+    ] {
+        let mut tree = UiTree::new();
+        let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let node = tree
+            .spawn_child(root, NodeKind::Box, NodeStyle::default())
+            .unwrap();
+        tree.node_mut(node)
+            .unwrap()
+            .set_transform(Transform2d {
+                rotation: std::f32::consts::FRAC_PI_2,
+                ..Default::default()
+            })
+            .unwrap();
+        place(&mut tree, node, [30.0, 60.0, 20.0, 20.0]);
+        layout(&mut tree);
+        tree.set_layout_transition(
+            node,
+            Some(TransitionSpec {
+                duration: 0.4,
+                curve,
+            }),
+        );
+
+        let original = displayed_corners(&tree, node);
+        place(&mut tree, node, [100.0, 40.0, 40.0, 20.0]);
+        layout(&mut tree);
+        for (before, after) in original
+            .into_iter()
+            .flatten()
+            .zip(displayed_corners(&tree, node).into_iter().flatten())
+        {
+            assert!((before - after).abs() < 0.0001, "{before} -> {after}");
+        }
+
+        let dt = 0.0002;
+        assert!(tree.tick_animations(0.08));
+        let before = displayed_corners(&tree, node);
+        assert!(tree.tick_animations(dt));
+        let interrupted = displayed_corners(&tree, node);
+        place(&mut tree, node, [80.0, 90.0, 24.0, 58.0]);
+        layout(&mut tree);
+        let rebased = displayed_corners(&tree, node);
+        assert!(tree.tick_animations(dt));
+        let after = displayed_corners(&tree, node);
+        for (((before, interrupted), rebased), after) in before
+            .into_iter()
+            .flatten()
+            .zip(interrupted.into_iter().flatten())
+            .zip(rebased.into_iter().flatten())
+            .zip(after.into_iter().flatten())
+        {
+            assert!((interrupted - rebased).abs() < 0.0001);
+            let incoming = (interrupted - before) / dt;
+            let outgoing = (after - rebased) / dt;
+            assert!(
+                (incoming - outgoing).abs() < 5.0,
+                "{curve:?}: {incoming} -> {outgoing}"
+            );
+        }
+    }
+}
+
 #[test]
 fn retarget_preserves_displayed_position_and_velocity_under_an_affine_parent() {
     for curve in [

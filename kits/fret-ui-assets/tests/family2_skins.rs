@@ -399,14 +399,13 @@ fn replay(
     for delta in update(&mut bridge, &ui, &mut text) {
         consumer.update_and_process_changes(delta, &mut DiscardChanges);
     }
-    let active_label = |consumer: &Tree, ui: &FretTester| {
-        let owner = consumer.state().node_by_tree_local_id(
-            accesskit::NodeId(ui.tree.semantics_id(owner)),
-            accesskit::TreeId::ROOT,
-        )?;
+    let active_label = |consumer: &Tree, bridge: &Accessibility| {
+        let owner = consumer
+            .state()
+            .node_by_tree_local_id(bridge.published_id(owner)?, accesskit::TreeId::ROOT)?;
         owner.active_descendant()?.label()
     };
-    if active_label(&consumer, &ui).as_deref() != Some("Aster") {
+    if active_label(&consumer, &bridge).as_deref() != Some("Aster") {
         return Err("opening derives the same initial native highlight");
     }
     let control = ui
@@ -558,22 +557,30 @@ fn replay(
         for delta in update(&mut bridge, &ui, &mut text) {
             consumer.update_and_process_changes(delta, &mut DiscardChanges);
         }
-        let native_owner = consumer.state().node_by_tree_local_id(
-            accesskit::NodeId(ui.tree.semantics_id(owner)),
-            accesskit::TreeId::ROOT,
-        );
+        let native_owner = bridge.published_id(owner).and_then(|id| {
+            consumer
+                .state()
+                .node_by_tree_local_id(id, accesskit::TreeId::ROOT)
+        });
         let active = ui
             .tree
             .semantic_node(owner)
             .and_then(|node| node.active_descendant);
+        let expected_active = active
+            .map(|node| {
+                bridge
+                    .published_id(node)
+                    .ok_or("current active row was not published")
+            })
+            .transpose()?;
         if native_owner
             .and_then(|owner| owner.active_descendant())
             .map(|node| node.locate().0)
-            != active.map(|node| accesskit::NodeId(ui.tree.semantics_id(node)))
+            != expected_active
         {
             return Err("the live consumer follows or clears the current active row");
         }
-        if active_label(&consumer, &ui).as_deref() == Some("Birch") {
+        if active_label(&consumer, &bridge).as_deref() == Some("Birch") {
             return Err("disabled rows never receive the active descendant");
         }
         if check_commit {
@@ -587,20 +594,18 @@ fn replay(
                         Some(cedar_key.as_str()),
                         "{kind:?} official={official}"
                     );
-                    assert_eq!(active_label(&consumer, &ui).as_deref(), Some("Cedar"));
+                    assert_eq!(active_label(&consumer, &bridge).as_deref(), Some("Cedar"));
                     assert_eq!(ui.tree.focused(), Some(owner));
                     assert_eq!(
                         consumer.state().focus().map(|node| node.locate().0),
-                        Some(accesskit::NodeId(ui.tree.semantics_id(active)))
+                        Some(bridge.published_id(active).unwrap())
                     );
                 }
                 UiOp::Frame => {
                     assert_eq!(ui.tree.focused(), Some(launcher));
                     assert_eq!(
                         consumer.state().focus().map(|node| node.locate().0),
-                        Some(accesskit::NodeId(
-                            ui.tree.semantics_id(active.unwrap_or(launcher))
-                        ))
+                        Some(bridge.published_id(active.unwrap_or(launcher)).unwrap())
                     );
                     assert!(ui.take_output().actions.is_empty());
                     if let Some(popup) = popup {

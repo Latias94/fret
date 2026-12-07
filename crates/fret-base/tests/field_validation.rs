@@ -121,7 +121,10 @@ impl Harness {
 
     fn submit_actions(&mut self) -> usize {
         self.store
-            .drain_actions(&mut self.tree)
+            .publish_frame(&mut self.tree, [])
+            .unwrap()
+            .into_actions()
+            .collect::<Vec<_>>()
             .iter()
             .filter(|action| matches!(action, UiAction::Trigger { .. }))
             .count()
@@ -185,7 +188,7 @@ fn direct_text_edits_update_dirty_validation_and_field_owned_commit() {
             !ui.runtime
                 .resolve_field_validation(&mut ui.tree, pending, Err(duplicate()))
         );
-        assert!(ui.store.drain_actions(&mut ui.tree).iter().any(|action| matches!(action,
+        assert!(ui.store.publish_frame(&mut ui.tree, []).unwrap().into_actions().collect::<Vec<_>>().iter().any(|action| matches!(action,
             UiAction::SetPath { source, source_kind: origin, phase: fret_core::EditPhase::Commit,
                 mode: fret_core::EditMode::Absolute(value), .. }
                 if *source == field_root && *origin == source_kind && value.as_str() == Some("Updated")
@@ -356,7 +359,13 @@ fn commit_native_text_area(ui: &mut Harness) {
         ui.dispatch(InputEvent::TextCommit(" changed".into()))
             .consumed
     );
-    assert!(ui.store.drain_actions(&mut ui.tree).is_empty());
+    assert!(
+        ui.store
+            .publish_frame(&mut ui.tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
     assert!(
         ui.dispatch(InputEvent::KeyDown {
             stroke: KeyStroke::logical(
@@ -380,7 +389,12 @@ fn primary_enter_commits_a_blur_bound_editor_before_form_submit() {
         let mut ui = Harness::with_source(&native_text_area_form());
         commit_native_text_area(&mut ui);
         let editor = ui.tree.occupant_id(ui.node("editor")).unwrap();
-        let actions = ui.store.drain_actions(&mut ui.tree);
+        let actions = ui
+            .store
+            .publish_frame(&mut ui.tree, [])
+            .unwrap()
+            .into_actions()
+            .collect::<Vec<_>>();
         let [
             UiAction::SetPath {
                 source,
@@ -496,7 +510,12 @@ fn native_receipt_for_a_rebound_editor_cannot_submit_the_form() {
     let mut ui = Harness::with_source(&source);
     commit_native_text_area(&mut ui);
     let editor = ui.tree.occupant_id(ui.node("editor")).unwrap();
-    let actions = ui.store.drain_actions(&mut ui.tree);
+    let actions = ui
+        .store
+        .publish_frame(&mut ui.tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     let [UiAction::SetPath { tx, .. }] = actions.as_slice() else {
         panic!("expected one editor commit, got {actions:?}");
     };
@@ -884,7 +903,13 @@ fn same_length_secret_edits_invalidate_validation_and_can_restore_the_baseline()
             ui.tree.snapshot(fret_core::observe::SnapshotMode::Public)
         );
         assert!(!public.contains("abc") && !public.contains("xyz"));
-        assert!(ui.store.drain_actions(&mut ui.tree).is_empty());
+        assert!(
+            ui.store
+                .publish_frame(&mut ui.tree, [])
+                .unwrap()
+                .actions
+                .is_empty()
+        );
     }
 }
 

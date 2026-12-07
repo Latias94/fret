@@ -17,9 +17,12 @@ const STANDARD_PACKAGES: &[&str] = &[
     "fret-data",
     "fret-datetime",
     "fret-devtools",
+    "fret-game",
+    "fret-graph",
     "fret-grid",
     "fret-inspector",
     "fret-table",
+    "fret-timeline",
 ];
 
 /// Projects the standard controls and primitive Fret tags into owned descriptors.

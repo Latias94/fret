@@ -1,4 +1,4 @@
-use winit::{error::ExternalError, window::Window};
+use winit::{error::RequestError, window::Window};
 
 use super::{
     Fullscreen, HostApp, HostCommand, Icon, ResizeDirection, UserAttentionType, WindowLevel,
@@ -20,7 +20,7 @@ pub(super) enum WindowAction {
 }
 
 impl WindowAction {
-    pub(super) fn apply(self, window: &Window) -> Result<(), ExternalError> {
+    pub(super) fn apply(self, window: &dyn Window) -> Result<(), RequestError> {
         match self {
             Self::Title(title) => window.set_title(&title),
             Self::Icon(icon) => window.set_window_icon(icon),
@@ -49,7 +49,7 @@ impl WindowAction {
 pub(super) fn dispatch_window_action(
     command: HostCommand,
     app: &mut impl HostApp,
-    apply: impl FnOnce(HostWindowId, WindowAction) -> Result<(), ExternalError>,
+    apply: impl FnOnce(HostWindowId, WindowAction) -> Result<(), RequestError>,
 ) -> Option<HostCommand> {
     use HostCommand::*;
     let (window, action) = match command {

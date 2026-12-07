@@ -107,11 +107,11 @@ impl ScrollOwner {
         }
     }
 
-    fn legacy(root: NodeId, pointer: PointerId) -> Self {
+    fn legacy(root: NodeId, device: InputDeviceId, pointer: PointerId) -> Self {
         Self {
             root,
             source: ScrollSourceId {
-                device: InputDeviceId::DEFAULT,
+                device,
                 pointer,
                 sequence: PhysicalSequenceId(0),
             },
@@ -160,16 +160,18 @@ impl AxisOwner {
 struct AxisStep {
     offset: f32,
     overshoot: f32,
+    prior_overshoot: f32,
     residual: f32,
     contains: bool,
 }
 
-fn axis_step(limit: f32, offset: f32, mut overshoot: f32, delta: f32, contain: bool) -> AxisStep {
+fn axis_step(limit: f32, offset: f32, overshoot: f32, delta: f32, contain: bool) -> AxisStep {
     let delta = if delta.is_finite() { delta } else { 0.0 };
     if limit == 0.0 {
         return AxisStep {
             offset: 0.0,
             overshoot: 0.0,
+            prior_overshoot: 0.0,
             residual: delta,
             contains: false,
         };
@@ -179,14 +181,14 @@ fn axis_step(limit: f32, offset: f32, mut overshoot: f32, delta: f32, contain: b
     } else {
         0.0
     };
-    overshoot += unwind;
     let step = delta - unwind;
     let low = limit.min(0.0);
     let high = limit.max(0.0);
     let applied = step.clamp((low - offset).min(0.0), (high - offset).max(0.0));
     AxisStep {
         offset: (offset + applied).clamp(low, high),
-        overshoot,
+        overshoot: overshoot + unwind,
+        prior_overshoot: overshoot,
         residual: step - applied,
         contains: contain && delta != 0.0,
     }
@@ -195,6 +197,7 @@ fn axis_step(limit: f32, offset: f32, mut overshoot: f32, delta: f32, contain: b
 pub(crate) enum WheelRoute {
     Locked(NodeId),
     Exhausted(NodeId),
+    Number(NodeId),
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -202,13 +205,14 @@ enum WheelLock {
     #[default]
     Unlocked,
     Target(OccupantId, usize),
+    Number(OccupantId),
     SwallowingUntilEnded(NodeId),
 }
 
 impl WheelLock {
-    fn target(self) -> Option<(OccupantId, usize)> {
+    fn target(self) -> Option<OccupantId> {
         match self {
-            Self::Target(id, axis) => Some((id, axis)),
+            Self::Target(id, _) | Self::Number(id) => Some(id),
             _ => None,
         }
     }
@@ -288,7 +292,7 @@ impl ScrollSession {
     fn targets(&self) -> impl Iterator<Item = OccupantId> {
         [
             self.boundary,
-            self.lock.target().map(|(target, _)| target),
+            self.lock.target(),
             self.origin,
             self.pan.map(|pan| pan.origin),
         ]
@@ -319,6 +323,9 @@ pub(crate) struct ScrollMotion {
     wheel_targets: SparseSecondaryMap<NodeId, NodeId>,
     sessions: FxHashMap<ScrollOwner, ScrollSession>,
     sample: Option<ScrollSample>,
+    legacy_device: InputDeviceId,
+    number_candidate: Option<(NodeId, OccupantId)>,
+    number_sample: Option<(NodeId, OccupantId)>,
     generation: u32,
 }
 
@@ -398,6 +405,7 @@ impl UiTree {
         options: DispatchOptions<'_>,
         handle: impl FnOnce(&mut UiTree, &InputEvent) -> Option<InputResponse>,
     ) -> InputResponse {
+        self.start_number_wheel_dispatch();
         let owner = ScrollOwner::physical(root, sample.source);
         let prior = self.scroll_motion.sessions.get(&owner);
         // A sample can be offered to multiple surfaces. Each receiver begins its own participation.
@@ -459,6 +467,7 @@ impl UiTree {
         options: DispatchOptions<'_>,
         handle: impl FnOnce(&mut UiTree, &InputEvent) -> Option<InputResponse>,
     ) -> InputResponse {
+        self.start_number_wheel_dispatch();
         let previous = self.scroll_motion.sample.replace(sample);
         let response = if let Some(response) = handle(self, &event) {
             self.finish_input_dispatch(root, SeatId::PRIMARY, response)
@@ -490,7 +499,7 @@ impl UiTree {
 
     fn wheel_owner(&self, root: NodeId, pointer: PointerId) -> ScrollOwner {
         self.scroll_motion.sample.map_or_else(
-            || ScrollOwner::legacy(root, pointer),
+            || ScrollOwner::legacy(root, self.scroll_motion.legacy_device, pointer),
             |sample| ScrollOwner::physical(root, sample.source),
         )
     }
@@ -502,7 +511,88 @@ impl UiTree {
     pub(crate) fn scroll_sample_device(&self) -> InputDeviceId {
         self.scroll_motion
             .sample
-            .map_or(InputDeviceId::DEFAULT, |sample| sample.source.device)
+            .map_or(self.scroll_motion.legacy_device, |sample| {
+                sample.source.device
+            })
+    }
+
+    pub(crate) fn set_legacy_wheel_device(&mut self, device: InputDeviceId) -> InputDeviceId {
+        mem::replace(&mut self.scroll_motion.legacy_device, device)
+    }
+
+    /// Offers an eligible numeric control for the next wheel dispatch on this surface.
+    /// An established scroll route, a wheel capture, or a retired tail has priority.
+    pub fn set_number_wheel_candidate(&mut self, surface: NodeId, target: Option<NodeId>) {
+        self.scroll_motion.number_candidate = target
+            .and_then(|target| self.occupant_id(target))
+            .map(|target| (surface, target));
+        self.scroll_motion.number_sample = None;
+    }
+
+    /// Takes the control that owns the most recent numeric wheel sample on this surface.
+    pub fn take_number_wheel_sample(&mut self, surface: NodeId) -> Option<NodeId> {
+        let (root, target) = self.scroll_motion.number_sample?;
+        if root != surface {
+            return None;
+        }
+        self.scroll_motion.number_sample = None;
+        self.valid_number_wheel_target(surface, target)
+            .then_some(target.node)
+    }
+
+    pub(crate) fn start_number_wheel_dispatch(&mut self) {
+        self.scroll_motion.number_sample = None;
+    }
+
+    pub(crate) fn finish_number_wheel_dispatch(&mut self) {
+        self.scroll_motion.number_candidate = None;
+    }
+
+    pub(crate) fn claim_number_wheel(
+        &mut self,
+        root: NodeId,
+        pointer: PointerId,
+        smooth: bool,
+        path: &[NodeId],
+    ) -> Option<NodeId> {
+        let (surface, target) = self.scroll_motion.number_candidate?;
+        if surface != root || !self.valid_number_wheel_target(root, target) {
+            return None;
+        }
+        let reachable = path
+            .iter()
+            .copied()
+            .find(|&node| node == target.node || self.scroll_chain_boundary(root, node));
+        if reachable != Some(target.node) {
+            return None;
+        }
+        if smooth {
+            let owner = self.wheel_owner(root, pointer);
+            let now = self.scroll_input_time();
+            let session = self
+                .scroll_motion
+                .insert_session(owner, WheelSequence::Implied, now);
+            session.lock = WheelLock::Number(target);
+            self.refresh_smooth_wheel(root, pointer);
+        }
+        self.scroll_motion.number_sample = Some((root, target));
+        Some(target.node)
+    }
+
+    pub(crate) fn deliver_number_wheel(
+        &mut self,
+        root: NodeId,
+        pointer: PointerId,
+        target: NodeId,
+    ) {
+        self.scroll_motion.number_sample = self.occupant_id(target).map(|target| (root, target));
+        self.refresh_smooth_wheel(root, pointer);
+    }
+
+    fn valid_number_wheel_target(&self, root: NodeId, target: OccupantId) -> bool {
+        target.is_live_in(self)
+            && self.input_route_policy(root, target.node).allows_ui()
+            && self.can_interact_in(root, target.node, Interaction::Edit)
     }
 
     fn scroll_input_time(&self) -> f64 {
@@ -649,6 +739,7 @@ impl UiTree {
         let index = usize::from(axis);
         if *self.scroll_limit(node).get(index)? == 0.0
             || !self.can_interact_in(surface, node, Interaction::Pointer)
+            || !self.input_route_policy(surface, node).allows_ui()
         {
             return None;
         }
@@ -1211,6 +1302,9 @@ impl UiTree {
             } else {
                 step.overshoot
             };
+            if step.offset == before[axis] && !step.contains && overshoot == step.prior_overshoot {
+                continue;
+            }
             if let Some(lease) = self.session_scroll_lease(owner, id, axis) {
                 let track = &mut self.scroll_motion.tracks.entry(id).or_default().axes[axis];
                 changed |= track.overshoot != overshoot;
@@ -1282,7 +1376,17 @@ impl UiTree {
             self.finish_smooth_wheel(root, pointer, false);
             return None;
         }
-        let (target, axis) = gesture.lock.target()?;
+        let (target, axis) = match gesture.lock {
+            WheelLock::Number(target) => {
+                if self.valid_number_wheel_target(root, target) {
+                    return Some(WheelRoute::Number(target.node));
+                }
+                self.retire_wheel_gesture(owner, target.node);
+                return None;
+            }
+            WheelLock::Target(target, axis) => (target, axis),
+            _ => return None,
+        };
         let id = target.node;
         if !target.is_live_in(self)
             || !self.valid_smooth_wheel_target(root, id)
@@ -1319,6 +1423,7 @@ impl UiTree {
             .get(id)
             .is_some_and(|flags| flags.scrolls())
             && self.can_interact_in(root, id, Interaction::Pointer)
+            && self.input_route_policy(root, id).allows_ui()
     }
 
     pub(crate) fn refresh_smooth_wheel(&mut self, root: NodeId, pointer: PointerId) {
@@ -1561,7 +1666,11 @@ impl UiTree {
     }
 
     pub(crate) fn cancel_smooth_wheel(&mut self, root: NodeId, pointer: PointerId) -> bool {
-        self.cancel_scroll_owner(ScrollOwner::legacy(root, pointer))
+        self.cancel_scroll_owner(ScrollOwner::legacy(
+            root,
+            self.scroll_motion.legacy_device,
+            pointer,
+        ))
     }
 
     pub(crate) fn cancel_scroll_phase(&mut self, root: NodeId, pointer: PointerId) -> bool {
@@ -1593,7 +1702,23 @@ impl UiTree {
         self.retire_sessions(|tree, root, target| {
             !target.is_live_in(tree)
                 || !tree.can_interact_in(root, target.node, Interaction::Pointer)
+                || !tree.input_route_policy(root, target.node).allows_ui()
         });
+    }
+
+    pub(crate) fn retire_engine_only_scroll_tracks(&mut self) {
+        while let Some((node, axes)) =
+            self.scroll_motion.tracks.iter().find_map(|(&node, track)| {
+                let axes = track.axes.map(|axis| {
+                    axis.owner.is_some_and(|owner| {
+                        !self.input_route_policy(owner.root(), node).allows_ui()
+                    })
+                });
+                (axes != [false; 2]).then_some((node, axes))
+            })
+        {
+            self.stop_scroll_axes(node, axes);
+        }
     }
 
     fn retire_sessions(&mut self, retire: impl Fn(&Self, NodeId, OccupantId) -> bool) {
@@ -2120,7 +2245,7 @@ fn tick_fling_axis(
 mod tests {
     use super::*;
     use crate::{
-        InputEvent, NodeKind, NodeStyle, PointerButton,
+        CaptureIntercept, CaptureRule, InputEvent, NodeKind, NodeStyle, PointerButton,
         behaviors::{Layer, LayerKind},
         layout::{LayoutPass, Length, Overflow, ViewportMetrics},
     };
@@ -2309,6 +2434,131 @@ mod tests {
         assert!(scroll(&mut tree, root, source, ScrollPhase::Moved, [0.0, 40.0], 2).consumed);
         assert_eq!(tree.scroll_offset(root), [0.0, 10.0]);
         assert_eq!(tree.scroll_write_lease(root, 1), None);
+    }
+
+    #[test]
+    fn pure_residual_chaining_preserves_the_inner_scrollbar_lease() {
+        let mut tree = UiTree::new();
+        let scroller = |height| NodeStyle {
+            overflow_y: Overflow::Scroll,
+            ..sized(100.0, height)
+        };
+        let root = tree.spawn(NodeKind::Box, scroller(100.0));
+        let inner = tree
+            .spawn_child(root, NodeKind::Box, scroller(80.0))
+            .unwrap();
+        tree.spawn_child(inner, NodeKind::Box, sized(100.0, 300.0))
+            .unwrap();
+        tree.spawn_child(root, NodeKind::Box, sized(100.0, 300.0))
+            .unwrap();
+        layout(&mut tree);
+        let source = source(1);
+        let _ = scroll(
+            &mut tree,
+            root,
+            source,
+            ScrollPhase::Started,
+            [0.0, 10.0],
+            0,
+        );
+        assert_eq!(tree.scroll_offset(inner), [0.0, 10.0]);
+        assert_eq!(tree.scroll_offset(root), [0.0; 2]);
+        let limit = tree.scroll_limit(inner)[1];
+        let scrollbar = tree.acquire_scroll_write_lease(root, inner, 1).unwrap();
+        assert!(tree.write_leased_scroll(scrollbar, limit));
+
+        let _ = scroll(&mut tree, root, source, ScrollPhase::Moved, [0.0, 20.0], 1);
+        assert_eq!(tree.scroll_offset(root), [0.0, 20.0]);
+        assert_eq!(tree.scroll_offset(inner), [0.0, limit]);
+        assert_eq!(tree.scroll_write_lease(inner, 1), Some(scrollbar));
+        assert!(tree.write_leased_scroll(scrollbar, limit - 10.0));
+    }
+
+    #[test]
+    fn number_wheel_claim_respects_existing_routes_and_expires_on_retirement() {
+        let (mut tree, root) = page();
+        let content = tree.children(root)[0];
+        let number = tree
+            .spawn_child(content, NodeKind::Box, sized(80.0, 40.0))
+            .unwrap();
+        layout(&mut tree);
+        let direct = ScrollSample {
+            source: source(1),
+            phase: ScrollPhase::Started,
+            delta: [0.0, 10.0],
+            point: [20.0, 20.0],
+            time_ns: 0,
+        };
+        assert_eq!(
+            tree.dispatch_scroll_sample(root, direct).target,
+            Some(number)
+        );
+        tree.set_number_wheel_candidate(root, Some(number));
+        let moved = ScrollSample {
+            phase: ScrollPhase::Moved,
+            time_ns: 1,
+            ..direct
+        };
+        assert_eq!(tree.dispatch_scroll_sample(root, moved).target, Some(root));
+        assert_eq!(tree.take_number_wheel_sample(root), None);
+        assert_eq!(tree.scroll_offset(root), [0.0, 20.0]);
+
+        tree.set_capture_rules(
+            root,
+            &[CaptureRule {
+                events: CaptureIntercept::WHEEL,
+                stop: true,
+                action: None,
+            }],
+        );
+        tree.set_number_wheel_candidate(root, Some(number));
+        let intercepted = ScrollSample {
+            source: source(3),
+            ..direct
+        };
+        assert_eq!(
+            tree.dispatch_scroll_sample(root, intercepted).verdict,
+            InputRoutingVerdict::Capture
+        );
+        assert_eq!(tree.take_number_wheel_sample(root), None);
+        assert_eq!(tree.scroll_offset(root), [0.0, 20.0]);
+        tree.set_capture_rules(root, &[]);
+
+        let other = ScrollSample {
+            source: source(2),
+            time_ns: 2,
+            ..direct
+        };
+        tree.set_number_wheel_candidate(root, Some(number));
+        assert_eq!(
+            tree.dispatch_scroll_sample(root, other).target,
+            Some(number)
+        );
+        assert_eq!(tree.take_number_wheel_sample(root), Some(number));
+        assert_eq!(tree.take_number_wheel_sample(root), None);
+        let outside = ScrollSample {
+            point: [90.0, 90.0],
+            source: other.source,
+            ..moved
+        };
+        assert_eq!(
+            tree.dispatch_scroll_sample(root, outside).target,
+            Some(number)
+        );
+        assert_eq!(tree.take_number_wheel_sample(root), Some(number));
+        assert_eq!(tree.scroll_offset(root), [0.0, 20.0]);
+
+        tree.retire_occupant(number).unwrap();
+        assert_eq!(
+            tree.scroll_session_state(root, other.source),
+            Some(ScrollSessionState::RetiredTail)
+        );
+        assert_eq!(
+            tree.dispatch_scroll_sample(root, outside).verdict,
+            InputRoutingVerdict::CleanupOnly
+        );
+        assert_eq!(tree.take_number_wheel_sample(root), None);
+        assert_eq!(tree.scroll_offset(root), [0.0, 20.0]);
     }
 
     #[test]

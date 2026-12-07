@@ -38,9 +38,11 @@ impl WgpuUiRenderer {
         if let Some(slot) = self.textures.get(&id).filter(|slot| slot.flags == flags) {
             slot.replace_binding(binding);
         } else {
-            let revision = self.next_registration();
-            self.textures
-                .insert(id, Arc::new(TextureSlot::new(revision, flags, binding)));
+            let geometry_revision = self.next_registration();
+            self.textures.insert(
+                id,
+                Arc::new(TextureSlot::new(geometry_revision, flags, binding)),
+            );
         }
         Ok(())
     }

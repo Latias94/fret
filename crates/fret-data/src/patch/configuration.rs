@@ -14,7 +14,7 @@ use super::reconcile::ActiveProps;
 use super::semantics::LinkIndex;
 use super::style::find_prop;
 use super::{CompiledModule, MountedNode};
-use crate::asset::{texture_id, texture_resolution};
+use crate::asset::{binding_uri, texture_id, texture_resolution};
 use crate::blueprint::{SourceSpan, SpanCheck, invalid};
 use crate::sandbox::Checked;
 use crate::store::MountToken;
@@ -36,15 +36,15 @@ pub(super) fn sync_texture_resource(
     let Some(changes) = store.mount_changes(mount) else {
         return;
     };
-    let resolution = node
-        .asset_binding(store, "texture")
-        .map(|_| texture_resolution(changes.prop(id, "texture")));
+    let asset = node.asset_binding(store, "texture");
+    let uri = asset.and_then(|path| binding_uri(store.resolve_path(path)?));
+    let resolution = asset.map(|_| texture_resolution(changes.prop(id, "texture")));
     let resource = TextureResource {
         resolution,
         fallback_texture: changes.prop(id, "fallback-texture").and_then(texture_id),
         fallback_color: changes.prop(id, "fallback-color").and_then(resource_color),
     };
-    let _ = tree.set_texture_resource(id, resource);
+    let _ = tree.set_texture_asset_resource(id, uri, resource);
 }
 
 pub(super) fn patch_texture_resource_binding(
@@ -607,4 +607,187 @@ fn parse_placement(text: &str) -> Option<Placement> {
         align,
         ..Placement::default()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use fret_core::{
+        AtlasRegion, NodeStyle, PseudoState, TextureResolution,
+        layout::{LayoutPass, ViewportMetrics},
+        paint::{PaintCache, extract_draw_list},
+        text::TextLayoutCache,
+    };
+    use fret_render::{DrawCmd, DrawList, NineSliceInsets, Rect, TextureId, UvRect};
+
+    use super::*;
+    use crate::{VirtualRowPool, asset::AssetUri, parse_blueprint, patch::mount_blueprint};
+
+    const IDLE: &str = "asset://sprites/idle";
+    const HOVER: &str = "asset://sprites/hover";
+    const PAGE: TextureResource = TextureResource {
+        resolution: Some(TextureResolution::Ready(TextureId(42))),
+        fallback_texture: None,
+        fallback_color: None,
+    };
+    const REGION: AtlasRegion = AtlasRegion {
+        uv: UvRect {
+            u0: 0.25,
+            v0: 0.0,
+            u1: 0.5,
+            v1: 0.25,
+        },
+        source_size: [32, 24],
+        trim_offset: [4, 2],
+        visible_size: [24, 20],
+        rotated: false,
+        nine_slice: Some(NineSliceInsets {
+            left: 2.0,
+            right: 2.0,
+            top: 2.0,
+            bottom: 2.0,
+            inset_scale: 1.0,
+        }),
+    };
+
+    #[test]
+    fn changing_the_cascade_asset_withdraws_atlas_paint_on_the_same_page() {
+        let source = r#"@fret(1)
+style (sprite) { texture: "asset://sprites/idle" }
+style (sprite:hover) { texture: "asset://sprites/hover" }
+template Main { sprite { width: 32px; height: 24px } }"#;
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        for asset in [IDLE, HOVER] {
+            assert!(
+                store.set_texture_resolution(
+                    &AssetUri::new(asset).unwrap(),
+                    PAGE.resolution.unwrap()
+                )
+            );
+        }
+        let mut mounted = mount_blueprint(
+            &mut tree,
+            &mut store,
+            parse_blueprint(source).unwrap(),
+            "Main",
+            None,
+        )
+        .unwrap();
+        let id = tree.children(mounted.root())[0];
+        let occupant = tree.occupant_id(id).unwrap();
+        assert!(tree.set_atlas_region(id, Some(REGION)).unwrap());
+        tree.layout(LayoutPass::new(ViewportMetrics::new([32.0, 24.0])));
+        let mut list = DrawList::new();
+        let mut text = TextLayoutCache::new();
+        let mut paint = PaintCache::new();
+        extract_draw_list(&tree, id, &mut text, &mut paint, 1.0, &mut list);
+        let [
+            DrawCmd::Sprite {
+                texture: TextureId(42),
+                bounds,
+                uv,
+                paint: Some(caps),
+                ..
+            },
+        ] = list.commands()
+        else {
+            panic!("expected an atlas sprite with nine-slice insets");
+        };
+        assert_eq!(*uv, REGION.uv);
+        assert_eq!(*bounds, Rect::new(4.0, 2.0, 24.0, 20.0));
+        assert_eq!(
+            list.texture_paint(*caps).unwrap().nine_slice,
+            REGION.nine_slice
+        );
+
+        assert!(mounted.force_pseudo(&mut tree, &mut store, id, Some(PseudoState::HOVERED)));
+        assert_eq!(mounted.asset_uri(&store, id, "texture"), Some(HOVER));
+        assert_eq!(tree.occupant_id(id), Some(occupant));
+        assert_eq!(tree.texture_resource(id), Some(&PAGE));
+        assert_eq!(tree.atlas_region(id), None);
+        assert!(
+            !tree
+                .publish_sprite_atlas(occupant, Some(IDLE), PAGE, REGION)
+                .unwrap()
+        );
+        extract_draw_list(&tree, id, &mut text, &mut paint, 1.0, &mut list);
+        assert!(matches!(list.commands(),
+            [DrawCmd::Sprite { texture: TextureId(42), bounds, uv: UvRect::FULL, paint: None, .. }]
+                if *bounds == Rect::new(0.0, 0.0, 32.0, 24.0)));
+    }
+
+    #[test]
+    fn a_recycled_sprite_needs_a_fresh_atlas_publication_for_the_same_asset() {
+        let module = parse_blueprint(
+            r#"@fret(1)
+template Row { sprite { texture: "asset://sprites/idle" } }"#,
+        )
+        .unwrap()
+        .compile(&[])
+        .unwrap();
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let uri = AssetUri::new(IDLE).unwrap();
+        assert!(store.set_texture_resolution(&uri, PAGE.resolution.unwrap()));
+        let parent = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let mut pool = VirtualRowPool::new(module, "Row", 1, std::iter::empty::<&str>());
+        pool.reconcile(&mut tree, &mut store, parent, [(0, &[][..])])
+            .unwrap();
+        let root = pool.row_mount(&0).unwrap().root();
+        let id = tree.children(root)[0];
+        let old = tree.occupant_id(id).unwrap();
+        assert!(
+            tree.publish_sprite_atlas(old, Some(IDLE), PAGE, REGION)
+                .unwrap()
+        );
+
+        let resource = TextureResource {
+            resolution: Some(TextureResolution::Ready(TextureId(43))),
+            ..PAGE
+        };
+        let repack = AtlasRegion {
+            uv: UvRect::FULL,
+            ..REGION
+        };
+        assert!(
+            tree.publish_sprite_atlas(old, Some(IDLE), resource, repack)
+                .unwrap()
+        );
+        assert_eq!(tree.texture_resource(id), Some(&resource));
+        assert_eq!(tree.atlas_region(id), Some(&repack));
+        assert!(
+            !tree
+                .publish_sprite_atlas(old, Some(IDLE), resource, repack)
+                .unwrap()
+        );
+
+        assert!(store.set_texture_resolution(&uri, resource.resolution.unwrap()));
+        pool.flush(&mut tree, &mut store).unwrap();
+        assert_eq!(tree.atlas_region(id), Some(&repack));
+        pool.reconcile(&mut tree, &mut store, parent, [(1, &[][..])])
+            .unwrap();
+        let row = pool.row_mount(&1).unwrap();
+        assert_eq!(row.root(), root);
+        assert_eq!(tree.children(root), [id]);
+        assert_eq!(row.asset_uri(&store, id, "texture"), Some(IDLE));
+        assert_eq!(tree.texture_resource(id), Some(&resource));
+        assert_eq!(tree.atlas_region(id), None);
+        assert!(
+            !tree
+                .publish_sprite_atlas(old, Some(IDLE), PAGE, REGION)
+                .unwrap()
+        );
+        assert_eq!(tree.texture_resource(id), Some(&resource));
+        let current = tree.occupant_id(id).unwrap();
+        assert!(
+            tree.publish_sprite_atlas(current, Some(IDLE), resource, repack)
+                .unwrap()
+        );
+        assert_eq!(tree.atlas_region(id), Some(&repack));
+
+        assert!(store.set_texture_resolution(&uri, PAGE.resolution.unwrap()));
+        pool.flush(&mut tree, &mut store).unwrap();
+        assert_eq!(tree.texture_resource(id), Some(&PAGE));
+        assert_eq!(tree.atlas_region(id), None);
+    }
 }

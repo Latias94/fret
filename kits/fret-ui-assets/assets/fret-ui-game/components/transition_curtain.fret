@@ -20,12 +20,22 @@ style (.game-curtain) {
     :starting { opacity: $(env.reduced-motion) == true ? 1.0 : 0.0 }
     :is(:ending, [data-state="closed"]) { opacity: 0 }
 }
+style (.game-curtain-loading) {
+    max-width: 100%
+    color: $(hud.ink)
+    font-family: $(hud.font)
+    font-size: $(hud.title-size) * $(view.scale)
+    font-weight: 600
+    text-align: "center"
+    overflow-wrap: "anywhere"
+}
 
 // Mount at the surface root, above the scene and HUD. Loading content is passive.
 export template TransitionCurtain {
     param covered: Bool = false
     param label: String = "Loading"
     param tip: String = ""
+    param loading_text: String? = null
     forward root: Props<Layout, Paint, A11y>
     col &curtain ...root export @part(root) {
         key: "game-curtain"
@@ -40,6 +50,11 @@ export template TransitionCurtain {
                 root { width: $(hud.banner-width) * $(view.scale); max-width: 100%; text-align: "center" }
             }
         }
-        slot loading
+        slot loading {
+            text(loading_text ?? label) {
+                key: "game-curtain-loading"
+                class: "game-curtain-loading"
+            }
+        }
     }
 }

@@ -222,6 +222,7 @@ impl LiveAccess {
         ui: &mut FretTester,
         bridge: &mut Accessibility,
     ) -> Vec<fret_a11y::accesskit::TreeUpdate> {
+        ui.pump(Duration::ZERO).unwrap();
         let mut text = std::mem::take(ui.text_cache());
         let updates = bridge.update(
             &ui.tree,
@@ -233,7 +234,6 @@ impl LiveAccess {
             },
         );
         *ui.text_cache() = text;
-        ui.pump(Duration::ZERO).unwrap();
         updates
     }
 
@@ -244,11 +244,10 @@ impl LiveAccess {
         }
     }
 
-    fn node(&self, ui: &FretTester, node: NodeId) -> Option<NodeRef<'_>> {
-        self.tree.state().node_by_tree_local_id(
-            fret_a11y::accesskit::NodeId(ui.tree.semantics_id(node)),
-            TreeId::ROOT,
-        )
+    fn node(&self, node: NodeId) -> Option<NodeRef<'_>> {
+        self.tree
+            .state()
+            .node_by_tree_local_id(self.bridge.published_id(node)?, TreeId::ROOT)
     }
 
     fn action(
@@ -258,7 +257,7 @@ impl LiveAccess {
         action: Action,
         data: Option<ActionData>,
     ) -> SemanticActionRequest {
-        let (target_node, target_tree) = self.node(ui, node).unwrap().locate();
+        let (target_node, target_tree) = self.node(node).unwrap().locate();
         let request = ActionRequest {
             action,
             target_node,
@@ -305,7 +304,7 @@ fn official_calendar_projects_keyed_days_and_mirrors_navigation() {
         project_calendar(&mut ui, &calendar, &state, &labels);
         focus(&mut ui, grid);
         let mut live = LiveAccess::new(&mut ui);
-        let accessible_grid = live.node(&ui, grid).unwrap();
+        let accessible_grid = live.node(grid).unwrap();
         assert_eq!(accessible_grid.role(), Role::Grid);
         assert_eq!(accessible_grid.data().column_count(), Some(7));
         assert_eq!(accessible_grid.children().count(), 6);
@@ -361,7 +360,7 @@ fn official_calendar_projects_keyed_days_and_mirrors_navigation() {
         live.update(&mut ui);
         assert_eq!(part(&calendar, "grid"), grid);
         assert_eq!(
-            live.node(&ui, grid).unwrap().label().as_deref(),
+            live.node(grid).unwrap().label().as_deref(),
             Some("March 2024")
         );
     }
@@ -394,8 +393,8 @@ fn official_calendar_renders_exact_rows_and_range_preview() {
     project_calendar(&mut ui, &calendar, &state, &labels);
     let mut live = LiveAccess::new(&mut ui);
     let grid = part(&calendar, "grid");
-    assert_eq!(live.node(&ui, grid).unwrap().children().count(), 5);
-    assert!(live.node(&ui, grid).unwrap().data().is_multiselectable());
+    assert_eq!(live.node(grid).unwrap().children().count(), 5);
+    assert!(live.node(grid).unwrap().data().is_multiselectable());
     assert_eq!(
         calendar
             .parts()
@@ -415,7 +414,7 @@ fn official_calendar_renders_exact_rows_and_range_preview() {
     flush(&mut ui, &mut [&mut calendar]);
     project_calendar(&mut ui, &calendar, &state, &labels);
     live.update(&mut ui);
-    let grid = live.node(&ui, grid).unwrap();
+    let grid = live.node(grid).unwrap();
     assert_eq!(
         grid.children()
             .flat_map(|row| row.children())
@@ -470,13 +469,13 @@ fn official_date_picker_anchors_and_routes_live_accesskit_edits() {
     };
     project(&mut ui, &mut date, &mut calendar, &picker);
     let mut live = LiveAccess::new(&mut ui);
-    let combo = live.node(&ui, input).unwrap();
+    let combo = live.node(input).unwrap();
     assert_eq!(combo.role(), Role::EditableComboBox);
     assert_eq!(combo.label().as_deref(), Some("Visit date"));
     assert_eq!(combo.value().as_deref(), Some("2024-02-14"));
     assert_eq!(combo.data().has_popup(), Some(HasPopup::Dialog));
     assert_eq!(combo.data().is_expanded(), Some(false));
-    assert!(live.node(&ui, dialog).is_none());
+    assert!(live.node(dialog).is_none());
 
     let request = live.action(&mut ui, trigger, Action::Click, None);
     assert_eq!(
@@ -490,12 +489,10 @@ fn official_date_picker_anchors_and_routes_live_accesskit_edits() {
     project(&mut ui, &mut date, &mut calendar, &picker);
     focus(&mut ui, grid);
     live.update(&mut ui);
-    let popup = live.node(&ui, dialog).unwrap();
+    let popup = live.node(dialog).unwrap();
     assert_eq!(popup.role(), Role::Dialog);
-    assert_eq!(
-        live.node(&ui, input).unwrap().data().controls(),
-        &[popup.locate().0]
-    );
+    let (popup_id, popup_tree) = popup.locate();
+    assert_eq!(live.node(input).unwrap().data().controls(), &[popup_id]);
     let field = date.bounds(&ui.tree, input).unwrap();
     let popup = date.bounds(&ui.tree, dialog).unwrap();
     assert!((popup.x - field.x).abs() <= 1.0 && popup.y >= field.y + field.height);
@@ -505,7 +502,7 @@ fn official_date_picker_anchors_and_routes_live_accesskit_edits() {
         .parts()
         .nodes(PartId("day"))
         .find(|&node| {
-            live.node(&ui, node).unwrap().label().as_deref() == Some("Friday, February 16, 2024")
+            live.node(node).unwrap().label().as_deref() == Some("Friday, February 16, 2024")
         })
         .unwrap();
     let point = center(&ui, choice);
@@ -533,9 +530,15 @@ fn official_date_picker_anchors_and_routes_live_accesskit_edits() {
     focus(&mut ui, input);
     assert_eq!(date.editor_text(&ui.tree), Some("2024-02-16"));
     live.update(&mut ui);
-    assert!(live.node(&ui, dialog).is_none());
+    assert!(live.node(dialog).is_none());
+    assert!(
+        live.tree
+            .state()
+            .node_by_tree_local_id(popup_id, popup_tree)
+            .is_none()
+    );
     assert_eq!(
-        live.node(&ui, input).unwrap().value().as_deref(),
+        live.node(input).unwrap().value().as_deref(),
         Some("2024-02-16")
     );
 
@@ -557,14 +560,14 @@ fn official_date_picker_anchors_and_routes_live_accesskit_edits() {
     );
     project(&mut ui, &mut date, &mut calendar, &picker);
     live.update(&mut ui);
-    let combo = live.node(&ui, input).unwrap();
+    let combo = live.node(input).unwrap();
     assert_eq!(combo.data().invalid(), Some(Invalid::True));
     assert_eq!(combo.value().as_deref(), Some("2025-02-29"));
     let error = ui.tree.find_by_key(ui.root(), "date_picker_error").unwrap();
-    assert_eq!(live.node(&ui, error).unwrap().role(), Role::Alert);
+    assert_eq!(live.node(error).unwrap().role(), Role::Alert);
     assert_eq!(
         combo.data().error_message(),
-        Some(live.node(&ui, error).unwrap().locate().0)
+        Some(live.node(error).unwrap().locate().0)
     );
     cpu_preview::write(&ui, "date-picker-invalid");
 }
@@ -617,15 +620,12 @@ fn official_time_picker_routes_segments_and_slot_selection() {
     let meridiem = part(&picker, "meridiem");
     assert!(picker.time_segment_node(TimeSegment::Second).is_some());
     let mut live = LiveAccess::new(&mut ui);
-    let segment = live.node(&ui, minute).unwrap();
+    let segment = live.node(minute).unwrap();
     assert_eq!(segment.role(), Role::SpinButton);
     assert_eq!(segment.label().as_deref(), Some("Minutes"));
     assert_eq!(segment.data().numeric_value(), Some(7.0));
     assert_eq!(segment.data().numeric_value_step(), Some(5.0));
-    assert_eq!(
-        live.node(&ui, meridiem).unwrap().value().as_deref(),
-        Some("PM")
-    );
+    assert_eq!(live.node(meridiem).unwrap().value().as_deref(), Some("PM"));
     let step = live.action(&mut ui, minute, Action::Increment, None);
     assert!(
         picker
@@ -635,10 +635,8 @@ fn official_time_picker_routes_segments_and_slot_selection() {
     project(&mut ui, &mut picker, &state);
     focus(&mut ui, minute);
     live.update(&mut ui);
-    assert_eq!(
-        live.node(&ui, minute).unwrap().value().as_deref(),
-        Some("12")
-    );
+    let (meridiem_id, meridiem_tree) = live.node(meridiem).unwrap().locate();
+    assert_eq!(live.node(minute).unwrap().value().as_deref(), Some("12"));
     cpu_preview::write(&ui, "time-picker-12h");
 
     ui.click(&Finder::Label("01:30:00 PM"), true).unwrap();
@@ -670,8 +668,14 @@ fn official_time_picker_routes_segments_and_slot_selection() {
     project(&mut ui, &mut picker, &state);
     live.update(&mut ui);
     assert_eq!(part(&picker, "hour"), hour);
-    assert_eq!(live.node(&ui, hour).unwrap().value().as_deref(), Some("18"));
-    assert!(live.node(&ui, meridiem).is_none());
+    assert_eq!(live.node(hour).unwrap().value().as_deref(), Some("18"));
+    assert!(live.node(meridiem).is_none());
+    assert!(
+        live.tree
+            .state()
+            .node_by_tree_local_id(meridiem_id, meridiem_tree)
+            .is_none()
+    );
     assert!(picker.time_segment_node(TimeSegment::Second).is_none());
     focus(&mut ui, hour);
     cpu_preview::write(&ui, "time-picker-24h");
@@ -746,7 +750,7 @@ fn datetime_story_routes_its_host_views_and_authored_actions() {
     );
     let live = LiveAccess::new(&mut ui);
     assert_eq!(
-        live.node(&ui, part(calendar, "grid"))
+        live.node(part(calendar, "grid"))
             .unwrap()
             .label()
             .as_deref(),

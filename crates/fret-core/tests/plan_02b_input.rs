@@ -1,8 +1,8 @@
 use fret_core::{
     ActionId, ActiveInputDevice, ChangeSource, ClipboardIntent, DispatchOptions, EventKind,
-    FocusMode, GamepadAxis, InputEvent, InputResponse, KeyCode, KeyStroke, Modifiers, NavDirection,
-    NodeId, NodeKind, NodeStyle, PointerButton, PointerFilter, PointerId, PseudoState, ScrollPhase,
-    SeatId, ShortcutPlatform, UiAction, UiTree,
+    FocusMode, GamepadAxis, InputEvent, InputResponse, InputRoutePolicy, KeyCode, KeyStroke,
+    Modifiers, NavDirection, NodeId, NodeKind, NodeStyle, PointerButton, PointerFilter, PointerId,
+    PseudoState, RoutingVerdict, ScrollPhase, SeatId, ShortcutPlatform, UiAction, UiTree,
     behaviors::{
         FocusScope, Layer, LayerKind, NavNeighbors, NavTarget, Placement, PlacementSide, SpatialNav,
     },
@@ -812,6 +812,73 @@ fn gamepad_axes_coalesce_into_eight_directions_and_keep_explicit_links_first() {
     let _ = tree.tick_animations(0.0);
     assert_eq!(tree.gamepad_axis(seat, GamepadAxis::R2), 0.0);
     assert_eq!(tree.focused_for_seat(seat), Some(center));
+}
+
+#[test]
+fn engine_only_axes_cannot_queue_or_retain_navigation_for_the_blocked_seat() {
+    let mut tree = UiTree::new();
+    let surface = |tree: &mut UiTree| {
+        let root = box_at(
+            tree,
+            None,
+            Rect::new(0.0, 0.0, 160.0, 80.0),
+            FocusMode::None,
+        );
+        let items = [10.0, 60.0, 110.0].map(|x| {
+            box_at(
+                tree,
+                Some(root),
+                Rect::new(x, 10.0, 20.0, 20.0),
+                FocusMode::All,
+            )
+        });
+        (root, items)
+    };
+    let (root, [current, blocked, next]) = surface(&mut tree);
+    let (other_root, [other_current, other_next, _]) = surface(&mut tree);
+    let (seat, other_seat) = (SeatId(3), SeatId(9));
+    let sample = |tree: &mut UiTree, root, seat, value| {
+        tree.dispatch(
+            root,
+            InputEvent::GamepadAxis {
+                seat,
+                axis: GamepadAxis::LeftStickX,
+                value,
+            },
+            Default::default(),
+        )
+    };
+    assert!(tree.set_focus_for_seat(root, seat, current));
+    assert!(tree.set_focus_for_seat(other_root, other_seat, other_current));
+    tree.set_active_stack_scope(current, Some(InputRoutePolicy::EngineOnly));
+    let response = sample(&mut tree, root, seat, 1.0);
+    assert_eq!(response.verdict, RoutingVerdict::PassToEngine);
+    assert_eq!(tree.gamepad_axis(seat, GamepadAxis::LeftStickX), 0.0);
+    let _ = tree.tick_animations(0.0);
+    assert_eq!(tree.focused_for_seat(seat), Some(current));
+
+    tree.set_active_stack_scope(current, Some(InputRoutePolicy::UiOnly));
+    let response = sample(&mut tree, root, seat, 1.0);
+    assert_eq!(response.verdict, RoutingVerdict::ConsumedByUi);
+    let _ = sample(&mut tree, other_root, other_seat, 1.0);
+    tree.set_active_stack_scope(current, Some(InputRoutePolicy::EngineOnly));
+    assert_eq!(tree.gamepad_axis(seat, GamepadAxis::LeftStickX), 0.0);
+    let _ = tree.tick_animations(0.0);
+    assert_eq!(tree.focused_for_seat(seat), Some(current));
+    assert_eq!(tree.focused_for_seat(other_seat), Some(other_next));
+
+    tree.set_active_stack_scope(current, None);
+    tree.set_active_stack_scope(blocked, Some(InputRoutePolicy::EngineOnly));
+    tree.set_nav_neighbors(
+        current,
+        Some(NavNeighbors {
+            right: NavTarget::Node(blocked),
+            ..Default::default()
+        }),
+    );
+    let _ = sample(&mut tree, root, seat, 1.0);
+    let _ = tree.tick_animations(0.0);
+    assert_eq!(tree.focused_for_seat(seat), Some(next));
 }
 
 #[test]

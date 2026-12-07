@@ -501,8 +501,10 @@ fn find(ui: &FretTester, role: SemanticsRole, label: &str) -> Option<NodeId> {
     })
 }
 
-fn access(ui: &FretTester, node: NodeId) -> accesskit::NodeId {
-    accesskit::NodeId(ui.tree.semantics_id(node))
+fn projected<'a>(consumer: &'a Tree, bridge: &Accessibility, node: NodeId) -> Option<NodeRef<'a>> {
+    consumer
+        .state()
+        .node_by_tree_local_id(bridge.published_id(node)?, accesskit::TreeId::ROOT)
 }
 
 fn key(ui: &mut FretTester, code: KeyCode) {
@@ -514,10 +516,12 @@ fn key(ui: &mut FretTester, code: KeyCode) {
 
 fn click(ui: &mut FretTester, bridge: &Accessibility, target: NodeId) -> bool {
     let root = ui.root();
-    let target = access(ui, target);
+    let Some(target_node) = bridge.published_id(target) else {
+        return false;
+    };
     let action = accesskit::ActionRequest {
         target_tree: accesskit::TreeId::ROOT,
-        target_node: target,
+        target_node,
         action: accesskit::Action::Click,
         data: None,
     };
@@ -664,12 +668,7 @@ fn replay(source: &'static str, orientation: &str, ops: &[UiOp]) -> Result<(), &
         (toolbar, accesskit::Role::Toolbar),
         (launcher, accesskit::Role::MenuItem),
     ] {
-        if consumer
-            .state()
-            .node_by_tree_local_id(access(&ui, node), accesskit::TreeId::ROOT)
-            .map(|node| node.role())
-            != Some(role)
-        {
+        if projected(&consumer, &bridge, node).map(|node| node.role()) != Some(role) {
             return Err("consumer role drift");
         }
     }
@@ -728,10 +727,7 @@ fn replay(source: &'static str, orientation: &str, ops: &[UiOp]) -> Result<(), &
                 replay_consumer(&ui, &mut bridge, &mut text, &mut consumer, &mut observer);
                 let nested = find(&ui, SemanticsRole::MenuItem, "Nested")
                     .ok_or("submenu did not present its leaf")?;
-                if consumer
-                    .state()
-                    .node_by_tree_local_id(access(&ui, nested), accesskit::TreeId::ROOT)
-                    .map(|node| node.role())
+                if projected(&consumer, &bridge, nested).map(|node| node.role())
                     != Some(accesskit::Role::MenuItem)
                 {
                     return Err("submenu leaf missing from consumer");
@@ -803,21 +799,20 @@ fn replay(source: &'static str, orientation: &str, ops: &[UiOp]) -> Result<(), &
                 let panel = find(&ui, SemanticsRole::Menu, "Scene")
                     .ok_or("ShowContextMenu did not present a panel")?;
                 replay_consumer(&ui, &mut bridge, &mut text, &mut consumer, &mut observer);
-                if consumer
-                    .state()
-                    .node_by_tree_local_id(access(&ui, panel), accesskit::TreeId::ROOT)
-                    .map(|node| node.role())
-                    != Some(accesskit::Role::Menu)
-                {
+                let projected_panel = projected(&consumer, &bridge, panel)
+                    .ok_or("open context menu missing from consumer")?;
+                if projected_panel.role() != accesskit::Role::Menu {
                     return Err("open context menu missing from consumer");
                 }
+                let (panel_id, tree_id) = projected_panel.locate();
                 key(&mut ui, KeyCode::Escape);
                 ui.pump(Duration::from_millis(160)).unwrap();
                 replay_consumer(&ui, &mut bridge, &mut text, &mut consumer, &mut observer);
-                if consumer
-                    .state()
-                    .node_by_tree_local_id(access(&ui, panel), accesskit::TreeId::ROOT)
-                    .is_some()
+                if bridge.published_id(panel).is_some()
+                    || consumer
+                        .state()
+                        .node_by_tree_local_id(panel_id, tree_id)
+                        .is_some()
                 {
                     return Err("closed context menu remained in consumer");
                 }
@@ -891,10 +886,7 @@ fn replay(source: &'static str, orientation: &str, ops: &[UiOp]) -> Result<(), &
         }
         if menu_open {
             let copy = copy.ok_or("missing plain item")?;
-            if consumer
-                .state()
-                .node_by_tree_local_id(access(&ui, copy), accesskit::TreeId::ROOT)
-                .map(|node| node.role())
+            if projected(&consumer, &bridge, copy).map(|node| node.role())
                 != Some(accesskit::Role::MenuItem)
             {
                 return Err("missing consumer leaf");
@@ -920,10 +912,7 @@ fn replay(source: &'static str, orientation: &str, ops: &[UiOp]) -> Result<(), &
                     .pseudo_state(indicator)
                     .contains(PseudoState::CHECKED)
                     != expected
-                    || consumer
-                        .state()
-                        .node_by_tree_local_id(access(&ui, entry), accesskit::TreeId::ROOT)
-                        .and_then(|node| node.toggled())
+                    || projected(&consumer, &bridge, entry).and_then(|node| node.toggled())
                         != Some(if expected {
                             accesskit::Toggled::True
                         } else {

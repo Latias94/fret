@@ -88,7 +88,11 @@ template Row { toggle &control { key: "control"; value <=> selected; box &target
         .unwrap()
     };
     let stale = commit(&mut base, &mut tree, &mut store);
-    let _ = store.drain_actions(&mut tree);
+    let _ = store
+        .publish_frame(&mut tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     base.tick(&mut tree, 1);
 
     pool.reconcile(&mut tree, &mut store, surface, [("new", &[][..])])
@@ -162,7 +166,7 @@ template Main {
         let key = edit(ControlEvent::Begin);
         if drain_through.is_some() {
             assert!(matches!(
-                store.drain_actions(&mut tree).as_slice(),
+                store.publish_frame(&mut tree, []).unwrap().into_actions().collect::<Vec<_>>().as_slice(),
                 [UiAction::SetPath { phase: EditPhase::Begin, tx, .. }] if tx.0 == key.tx
             ));
         }
@@ -181,21 +185,17 @@ template Main {
             Some(key)
         );
 
-        // Resolve an interleaved authored event without draining the host edit.
+        // Queue an authored event alongside the edit to exercise the publication order.
         assert!(tree.trigger(notice, &EventKind::Click, ChangeSource::Keyboard));
-        store.resolve_authored_events(&mut tree, |_, _, _| false);
         assert!(tree.pending_actions().iter().any(|action| matches!(action,
             UiAction::SetPath { phase: EditPhase::Commit, tx, .. } if tx.0 == key.tx
         )));
         if drain_through == Some(EditPhase::Commit) {
-            assert!(
-                store
-                    .drain_actions(&mut tree)
-                    .iter()
-                    .any(|action| matches!(action,
-                        UiAction::SetPath { phase: EditPhase::Commit, tx, .. } if tx.0 == key.tx
-                    ))
-            );
+            let batch = store.publish_frame(&mut tree, []).unwrap();
+            assert!(matches!(batch.actions.as_slice(), [commit, notice_action]
+                if matches!(commit.action, UiAction::SetPath { phase: EditPhase::Commit, tx, .. } if tx.0 == key.tx)
+                    && matches!(notice_action.action, UiAction::Trigger { source, .. } if source == notice)
+            ));
         }
         tree.retire_occupant(target).unwrap();
         let queued: Vec<_> = tree
@@ -225,8 +225,9 @@ template Main {
         ));
         base.cancel_mount_edits(&mut tree, &mount);
         let published: Vec<_> = store
-            .drain_actions(&mut tree)
-            .into_iter()
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .into_actions()
             .filter_map(|action| match action {
                 UiAction::SetPath { phase, tx, .. } if tx.0 == key.tx => Some(phase),
                 _ => None,

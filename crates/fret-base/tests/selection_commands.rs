@@ -369,7 +369,12 @@ fn select_keeps_focus_and_popup_until_write_acceptance() {
         assert_eq!(ui.tree.focused(), Some(opener));
         assert!(ui.pointer(cedar, false).consumed);
         let first = ui.state(skin).edit_key().unwrap();
-        let actions = ui.store.drain_actions(&mut ui.tree);
+        let actions = ui
+            .store
+            .publish_frame(&mut ui.tree, [])
+            .unwrap()
+            .into_actions()
+            .collect::<Vec<_>>();
         assert!(actions.iter().any(|action| matches!(action,
             UiAction::SetPath { mode: EditMode::Absolute(value), phase: EditPhase::Commit, source_kind: ChangeSource::Mouse, .. }
                 if value.as_str() == Some("cedar") && ui.runtime.edit_key_for_action(action) == Some(first)

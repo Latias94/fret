@@ -280,8 +280,9 @@ impl Cabinet {
 
     fn actions(&mut self) -> Vec<(UiAction, AssetPickerRequest)> {
         self.store
-            .drain_actions(&mut self.tree)
-            .into_iter()
+            .publish_frame(&mut self.tree, [])
+            .unwrap()
+            .into_actions()
             .filter_map(|action| {
                 let request = self.picker.request(&self.tree, &self.runtime, &action)?;
                 Some((action, request))

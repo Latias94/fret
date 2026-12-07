@@ -324,7 +324,14 @@ fn hold_timers_are_admitted_per_mount_and_released_on_cancel_and_retirement() {
             Duration::from_millis(50),
         );
     }
-    assert_eq!(ui.store.drain_actions(&mut ui.tree).len(), 1);
+    assert_eq!(
+        ui.store
+            .publish_frame(&mut ui.tree, [])
+            .unwrap()
+            .actions
+            .len(),
+        1
+    );
     ui.pointer(b_pointer, b_point, false);
     assert!(ui.tree.reserve_mount_timer(b_first).is_ok());
 }
@@ -351,7 +358,12 @@ fn base_dialog_honors_overlay_admission_and_routes_local_backdrop_dismissal() {
     assert_eq!(ui.tree.hit_test(ui.surface, backdrop), None);
     ui.pointer(PointerId::Mouse, backdrop, true);
     ui.pointer(PointerId::Mouse, backdrop, false);
-    let actions = ui.store.drain_actions(&mut ui.tree);
+    let actions = ui
+        .store
+        .publish_frame(&mut ui.tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     let edit = actions
         .iter()
         .find_map(|action| ui.base.edit_key_for_action(action))

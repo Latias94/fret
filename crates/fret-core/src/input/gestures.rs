@@ -16,6 +16,7 @@ const CLICK_WINDOW: f64 = 0.5;
 #[derive(Debug, Default)]
 pub(super) struct GestureClock {
     now: f64,
+    frame_sample: f64,
     advanced_ns: u64,
     clicks: SmallVec<[Click; 4]>,
     blink_elapsed: f32,
@@ -921,6 +922,16 @@ impl UiTree {
             (click.surface, click.device, click.pointer) != (surface, device, pointer)
                 || button.is_some_and(|button| button != click.button)
         });
+    }
+
+    /// Advances the part of a frame that the input adapter has yet to advance.
+    pub(crate) fn tick_frame_caret(&mut self, dt: f32) -> bool {
+        let clock = &self.input.gestures;
+        // Compare at frame-delta precision to preserve an adapter's exact input clock.
+        let sampled = (clock.now - clock.frame_sample) as f32;
+        let changed = self.tick_caret(dt - sampled);
+        self.input.gestures.frame_sample = self.input.gestures.now;
+        changed
     }
 
     /// Advances the virtual click and caret clock in seconds. Returns whether the caret changed visibility.

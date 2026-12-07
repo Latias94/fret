@@ -451,7 +451,12 @@ fn drag(coverage: &mut Coverage) {
         "drop-allow-ui-descendant"
     );
     let _ = scene.dispatch(PointerPhase::Up(primary).at(PointerId::Mouse, [70.0, 65.0]));
-    let actions = scene.store.drain_actions(&mut scene.tree);
+    let actions = scene
+        .store
+        .publish_frame(&mut scene.tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     assert!(actions.iter().any(|action| matches!(action, UiAction::DragDrop { target: node, zone: DropZone::After, .. } if *node == target)), "drop-zones: {actions:?}");
     let triggers = |scene: &Fixture, actions: &[UiAction]| -> Vec<String> {
         actions
@@ -472,7 +477,12 @@ fn drag(coverage: &mut Coverage) {
     start(&mut scene);
     assert!(scene.tree.drag_over().is_none(), "drop-kinds");
     let _ = scene.dispatch(InputEvent::WindowFocus(false));
-    let actions = scene.store.drain_actions(&mut scene.tree);
+    let actions = scene
+        .store
+        .publish_frame(&mut scene.tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     assert_eq!(triggers(&scene, &actions), ["started", "cancelled"]);
 
     scene.set("enabled", false);

@@ -1064,3 +1064,76 @@ fn wake_diagnostics_report_live_leases_and_drop_retired_occupants() {
     assert_eq!(parked.demand, WakeDemand::Parked);
     assert!(parked.leases.is_empty());
 }
+
+#[test]
+fn wake_view_uses_the_injected_clock_and_attributes_builtin_work() {
+    use fret_core::{
+        WakeDemand, WakeReason,
+        behaviors::{Animation, KeyframeTrack, MotionProperty},
+    };
+    use std::time::Duration;
+
+    let mut scene = Scene::new();
+    let owner = scene.child(scene.root, size(80.0, 24.0));
+    let occupant = scene.tree.occupant_id(owner).unwrap();
+    let now = 5_000_000_000;
+    scene.tree.sample_frame_time(now);
+    let _timer = scene
+        .tree
+        .register_scoped_wake(
+            scene.root,
+            occupant,
+            WakeReason::Toast,
+            WakeDemand::OneShotDeadline {
+                deadline_ns: 3_500_000_000,
+            },
+            Some(Duration::from_secs(2)),
+        )
+        .unwrap();
+    scene.tree.set_animation(
+        owner,
+        Some(Animation {
+            tracks: vec![
+                KeyframeTrack::new(
+                    MotionProperty::Opacity,
+                    vec![(0.0, 1.into()), (1.0, 0.into())],
+                )
+                .unwrap(),
+            ],
+            ..Default::default()
+        }),
+    );
+    scene.tree.request_anim_frame(owner);
+    scene.sync();
+
+    let events = scene.model("events").as_object().unwrap();
+    let wake = events["wake"].as_object().unwrap();
+    assert_eq!(wake.get("monotonic_ns"), Some(&(now as f64).into()));
+    assert_eq!(wake["demand"].as_str(), Some("ContinuousFrame"));
+    let sources = wake["sources"].as_list().unwrap();
+    let source = |reason| {
+        sources
+            .iter()
+            .filter_map(UiValue::as_object)
+            .find(|source| source["reason"].as_str() == Some(reason))
+            .unwrap()
+    };
+    assert_eq!(
+        source("Animation")["demand"].as_str(),
+        Some("ContinuousFrame")
+    );
+    let request = source("ExternalFrameRequest");
+    assert_eq!(request["demand"].as_str(), Some("OneShotDeadline"));
+    assert_eq!(request["deadline_ns"], (now as f64).into());
+    assert_eq!(request["owner"], source("Animation")["owner"]);
+    let timer = wake["leases"].as_list().unwrap()[0].as_object().unwrap();
+    assert_eq!(timer["deadline_ns"], 6_500_000_000_f64.into());
+
+    assert!(scene.tree.pause_animation(owner, None));
+    assert!(scene.tree.admit_anim_frame_requests(scene.root));
+    scene.sync();
+    let events = scene.model("events").as_object().unwrap();
+    let wake = events["wake"].as_object().unwrap();
+    assert_eq!(wake["demand"].as_str(), Some("OneShotDeadline"));
+    assert_eq!(wake["deadline_ns"], 6_500_000_000_f64.into());
+}

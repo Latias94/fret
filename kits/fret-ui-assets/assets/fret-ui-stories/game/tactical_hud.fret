@@ -1,0 +1,58 @@
+// fret-story {"schema": 1, "id": "game.tactical-hud", "title": "Tactical HUD", "symbols": ["Scoreboard", "DeathRecap", "ObjectiveBanner", "HudLabel", "HudProgress"], "viewport": [800, 600]}
+@fret(1)
+
+@story("game.tactical-hud")
+
+import "@fret-ui/game/tokens.fret" as game
+import "@fret-ui/game/components/_primitives.fret"
+import "@fret-ui/game/components/death_recap.fret"
+import "@fret-ui/game/components/objective_banner.fret"
+import "@fret-ui/game/components/scoreboard.fret"
+
+state teams: List<ScoreboardTeam> = [
+    {
+        id: "blue", label: "Relay crew", faction: friendly, affiliation: "Allies",
+        players: [
+            { id: "local", rank: 1, callsign: "Beacon", kills: 8, deaths: 2, assists: 4, ping_ms: 28 },
+            { id: "echo", rank: 2, callsign: "Echo", kills: 5, deaths: 3, assists: 6, ping_ms: 36 },
+        ],
+    },
+    {
+        id: "red", label: "North squad", faction: enemy, affiliation: "Opponents",
+        players: [{ id: "rover", rank: 1, callsign: "Rover", kills: 6, deaths: 4, assists: 2, ping_ms: 31 }],
+    },
+]
+
+export template Story {
+    col {
+        width: 100vw
+        min-height: 100vh
+        padding: 24px
+        gap: 16px
+        bg: $(game::hud.curtain)
+        ObjectiveBanner(title: "Secure the relay", urgency: urgent, progress: 0.65)
+        row {
+            gap: 16px
+            align-items: "start"
+            flex-wrap: "wrap"
+            Scoreboard(teams: teams, local_player: "local") {
+                root { width: 100%; max-width: 390px }
+            }
+            DeathRecap(
+                killer: "Rover", lethal_source: "Pulse carbine", respawn_countdown: "Respawn in 5 s",
+                damage: [
+                    { id: "pulse", label: "Pulse carbine", share: 0.72 },
+                    { id: "fall", label: "Fall damage", share: 0.28 },
+                ],
+            ) {
+                root { width: 100%; max-width: 320px }
+            }
+        }
+        col {
+            class: "game-panel"
+            width: 240px
+            HudLabel(label: "Shield charge")
+            HudProgress(label: "Shield charge", progress: 0.6, ink: $(game::resource.shield), meter: true)
+        }
+    }
+}

@@ -14,7 +14,7 @@ layer components {
     }
     style (.workbench-filter) {
         width: 100%
-        height: $(density.chrome)
+        height: max($(density.chrome) * 1px, $(font.size-sm) * 1.6 + 8px)
         flex-shrink: 0
         padding-x: $(space.sm)
         align-items: "center"
@@ -28,9 +28,11 @@ layer components {
         min-height: 0px
         flex-direction: "column"
     }
+    style (.workbench-option, .workbench-input, .workbench-number) {
+        height: max($(density.input) * 1px, $(font.size-sm) * 1.6 + 2px)
+    }
     style (.workbench-option) {
         width: 100%
-        height: $(density.input)
         flex-shrink: 0
         padding-x: $(space.sm)
         color: $(text.primary)
@@ -45,7 +47,6 @@ layer components {
         bg: $(surface.hover)
     }
     style (.workbench-input) {
-        height: $(density.input)
         width: 0px
         min-width: 0px
         flex-grow: 1
@@ -87,17 +88,19 @@ layer components {
         vertical-align: "center"
         text-align: "center"
         radius: $(radius.xs)
+        @transition(bg, 80ms, "ease-out")
     }
-    style (.workbench-command:hover) {
+    style (.workbench-command:hover:not(:disabled)) {
         bg: $(surface.hover)
         color: $(text.primary)
-    }
-    style (.workbench-command:active) {
-        bg: $(surface.pressed)
     }
     style (.workbench-command.pinned) {
         bg: $(accent.subtle)
         color: $(accent.text)
+    }
+    style (.workbench-command:active:not(:disabled)) {
+        bg: $(surface.pressed)
+        @transition(bg, 0ms, "linear")
     }
     style (.workbench-command:focus-visible) {
         inset-shadow-color: $(border.focus)
@@ -109,7 +112,6 @@ layer components {
     style (.workbench-number) {
         width: 100%
         min-width: 0px
-        height: $(density.input)
         align-items: "stretch"
         bg: $(surface.input)
         border-width: 1
@@ -348,6 +350,7 @@ template WorkbenchScalar {
             value: match (scalar.text) { Same(value) => value, _ => "" }
             on change(value) => emit (edit_request)({ channel: scalar.id, value: value })
             text_input @part(input) {
+                key: "inspector-text"
                 class: "workbench-input"
                 text-box-trim: "none"
                 aria-label: label
@@ -385,7 +388,9 @@ template WorkbenchInspector {
         row {
             class: "workbench-filter"
             text_input &inspector_filter @part(filter) {
+                key: "inspector-filter"
                 class: "workbench-input"
+                text-box-trim: "none"
                 placeholder: "Filter properties…"
                 aria-label: "Filter properties"
                 value <=> query using change

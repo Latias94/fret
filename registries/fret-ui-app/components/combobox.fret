@@ -131,6 +131,68 @@ style (.app-combobox-results) {
     padding: $(space.xs)
     overscroll-behavior: "contain"
 }
+style (.app-tag-input) {
+    width: 100%
+    min-width: 0px
+    flex-direction: "column"
+}
+style (.app-tag-input-frame) {
+    flex-wrap: "wrap"
+    padding: $(space.xs)
+}
+style (.app-tag-input-query) {
+    align-self: "center"
+    min-width: min(100%, 6rem)
+    min-height: max($(control.height-xs) * 1px, 1.5rem)
+    padding-x: $(space.xs)
+    text-box-trim: "none"
+    cursor: "text"
+    :disabled { cursor: "auto" }
+}
+style (.app-tag-input-chip) {
+    min-width: 0px
+    max-width: 100%
+    min-height: max($(control.height-xs) * 1px, $(font.size-md) * 1.5 + 2px)
+    padding-start: $(space.sm)
+    gap: $(space.xs)
+    align-items: "center"
+    bg: $(accent.subtle)
+    border-width: 1
+    border-color: $(border.default)
+    radius: min($(radius.sm), max(0, $(radius.md) - $(space.xs) - 1))
+    :disabled { bg: $(surface.raised) }
+}
+style (.app-tag-input-label) {
+    text-box-trim: "none"
+}
+style (.app-tag-input-remove) {
+    width: 24px
+    height: 24px
+    flex-shrink: 0
+    justify-content: "center"
+    align-items: "center"
+    radius: min($(radius.xs), max(0, $(radius.md) - $(space.xs) - 2))
+    cursor: "pointer"
+    @transition(bg, 80ms, "ease-out")
+    :hover:not(:disabled) { bg: $(surface.hover) }
+    :active:not(:disabled) {
+        bg: $(surface.pressed)
+        @transition(bg, 0ms, "linear")
+    }
+    :focus-visible {
+        ring-width: 2
+        ring-offset: -2
+        ring-color: $(border.focus)
+    }
+    :disabled { cursor: "auto" }
+}
+style (.app-tag-input-empty) {
+    line-height: max(22px, $(font.size-sm) * 1.5)
+}
+style (.app-tag-input-check) {
+    opacity: 0
+    [data-visual-selected] { opacity: 1 }
+}
 export template Combobox {
     param items: List<ChoiceItem>
     param inout value: RowKey?
@@ -217,6 +279,97 @@ export template Combobox {
                                 aria-live: "polite"
                                 value: empty_label
                             }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+export template TagInput {
+    param items: List<RowKey>
+    param inout value: List<RowKey>
+    param label: String = "Tags"
+    param description: String = ""
+    param error: String = ""
+    param placeholder: String = "Find tags"
+    param empty_label: String = "No matching tags"
+    param results_height: Length? = null
+    param inout open: Bool? = null
+    param disabled: Bool = false
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    let result_row_height = max($(control.row-height) * 1px, $(font.size-md) * 1.5 + 2px)
+    let result_limit = results_height ?? (result_row_height * 6 + $(space.xs) * 2px)
+    Field(label: label, description: description, error: error, disabled: disabled) ...root {
+        slot default(label_ref, description_ref, invalid) {
+            combobox &tags {
+                key: "tags"
+                class: "app-tag-input"
+                multiple: true
+                value <=>? value
+                open <=>? open
+                row &tag_frame @class(invalid, invalid) @visual-from(&tag_query, invalid) {
+                    key: "tag_frame"
+                    class: "app-input-group app-tag-input-frame"
+                    forward-focus: &tag_query
+                    for tag in (value) key (tag.self) {
+                        let caption = f"{tag}"
+                        row &tag_chip @part(chip) {
+                            class: "app-tag-input-chip"
+                            item-key: tag
+                            text(caption) {
+                                class: "app-combobox-caption app-tag-input-label"
+                                selectable: false
+                            }
+                            button &tag_remove @part(chip-remove) {
+                                item-key: tag
+                                class: "app-tag-input-remove"
+                                aria-label: f"Remove {caption}"
+                                icons::Icon(path: $(icons::icon.close), size: 12, color: disabled ? $(text.disabled) : $(text.secondary)) {
+                                    root { pointer-filter: "ignore-tree" }
+                                }
+                            }
+                        }
+                    }
+                    text_input &tag_query @part(input) {
+                        key: "tag_query"
+                        class: "app-field-control app-tag-input-query"
+                        labelled-by: label_ref
+                        described-by: description_ref
+                        aria-invalid: invalid
+                        placeholder: placeholder
+                    }
+                }
+                box &tag_results @part(content) {
+                    key: "tag_results"
+                    class: "app-combobox-popup app-overlay-motion"
+                    labelled-by: label_ref
+                    scroll_view {
+                        class: "app-combobox-results"
+                        max-height: result_limit
+                        scroll-axis: "vertical"
+                        focusable: false
+                        for tag in (items) key (tag.self) {
+                            box &tag_option @part(option) {
+                                class: "app-combobox-option"
+                                min-height: result_row_height
+                                item-key: tag
+                                aria-label: f"{tag}"
+                                text(f"{tag}") @part(option-label) {
+                                    class: "app-combobox-caption app-tag-input-label"
+                                    selectable: false
+                                }
+                                box &selected_mark @visual-from(&tag_option, selected) {
+                                    class: "app-tag-input-check"
+                                    pointer-filter: "ignore-tree"
+                                    icons::Icon(path: $(icons::icon.check), size: 16, color: $(accent.brand))
+                                }
+                            }
+                        }
+                        text(empty_label) @part(empty) {
+                            class: "app-combobox-empty app-tag-input-empty"
+                            role: "status"
+                            aria-live: "polite"
                         }
                     }
                 }

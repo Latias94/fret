@@ -223,7 +223,12 @@ fn controlled_select_applies_only_the_open_requests_first_key() {
             });
         }
         assert!(!fixture.collection().open_state(&fixture.tree).presented);
-        let actions = fixture.store.drain_actions(&mut fixture.tree);
+        let actions = fixture
+            .store
+            .publish_frame(&mut fixture.tree, [])
+            .unwrap()
+            .into_actions()
+            .collect::<Vec<_>>();
         let [
             UiAction::SetPath {
                 source,
@@ -265,7 +270,12 @@ fn replacing_a_select_open_request_discards_its_first_key() {
 
     let request = |fixture: &mut Fixture, key| {
         fixture.key(key);
-        let actions = fixture.store.drain_actions(&mut fixture.tree);
+        let actions = fixture
+            .store
+            .publish_frame(&mut fixture.tree, [])
+            .unwrap()
+            .into_actions()
+            .collect::<Vec<_>>();
         let [UiAction::SetPath { source, tx, .. }] = actions.as_slice() else {
             panic!("expected one open proposal, got {actions:?}");
         };
@@ -516,7 +526,12 @@ fn authored_palette_keeps_its_opening_context_live_for_the_host_callback() {
     ));
     fixture.layout();
     fixture.key(KeyCode::Enter);
-    let actions = fixture.store.drain_actions(&mut fixture.tree);
+    let actions = fixture
+        .store
+        .publish_frame(&mut fixture.tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     let [UiAction::Trigger { payload, .. }] = actions.as_slice() else {
         panic!("expected one selection callback");
     };
@@ -582,7 +597,12 @@ fn modal_palette_requires_a_deliverable_exit_after_template_forwarding() {
         );
         if presented {
             fixture.key(KeyCode::Escape);
-            let actions = fixture.store.drain_actions(&mut fixture.tree);
+            let actions = fixture
+                .store
+                .publish_frame(&mut fixture.tree, [])
+                .unwrap()
+                .into_actions()
+                .collect::<Vec<_>>();
             assert!(
                 matches!(actions.as_slice(), [UiAction::Trigger { action, .. }]
                 if fixture.store.action_interner().resolve(*action) == Some("dismissed"))
@@ -738,7 +758,12 @@ fn select_handles_press_drag_and_guards_against_an_early_placement_flip() {
                 .as_str(),
             selected.then_some("first")
         );
-        let actions = fixture.store.drain_actions(&mut fixture.tree);
+        let actions = fixture
+            .store
+            .publish_frame(&mut fixture.tree, [])
+            .unwrap()
+            .into_actions()
+            .collect::<Vec<_>>();
         if selected {
             let select = fixture.store.action_interner_mut().intern("select");
             assert!(matches!(actions.as_slice(), [UiAction::Trigger {
@@ -1151,7 +1176,12 @@ fn combobox_enter_submits_the_form_if_the_active_option_cannot_write() {
         assert!(fixture.collection().open_state(&fixture.tree).presented);
         assert_eq!(fixture.collection().highlighted_key(), Some("cypress"));
         fixture.key(KeyCode::Enter);
-        let actions = fixture.store.drain_actions(&mut fixture.tree);
+        let actions = fixture
+            .store
+            .publish_frame(&mut fixture.tree, [])
+            .unwrap()
+            .into_actions()
+            .collect::<Vec<_>>();
         let accepted = fixture
             .runtime
             .state(fixture.id())

@@ -1,9 +1,9 @@
 use std::{collections::VecDeque, iter::successors, num::NonZeroUsize};
 
 use fret_core::{
-    NodeId, PointerFilter, PseudoState, RoutingEvent, RoutingReason, RoutingTraceEntry,
-    RoutingTraceSubscription, ScrollCandidate, ScrollDecision, UiTree, WakeDemand,
-    WakeLeaseSnapshot, WakeReason,
+    EffectiveWakeSource, NodeId, OccupantId, PointerFilter, PseudoState, RoutingEvent,
+    RoutingReason, RoutingTraceEntry, RoutingTraceSubscription, ScrollCandidate, ScrollDecision,
+    UiTree, WakeDemand, WakeLeaseSnapshot, WakeReason,
     behaviors::LayerKind,
     layout::{Display, FlexDirection, Length, Overflow, Position},
 };
@@ -515,21 +515,25 @@ impl LayoutBlame {
     }
 }
 
-/// Live scheduling demand and registered wake leases for the inspected surface.
+/// Effective scheduling demand and its producers for the inspected surface.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WakeDiagnostics {
     pub surface: NodeId,
+    pub monotonic_ns: u64,
     pub demand: WakeDemand,
+    pub sources: Vec<EffectiveWakeSource>,
     pub leases: Vec<WakeLeaseSnapshot>,
 }
 
 impl WakeDiagnostics {
     pub fn inspect(tree: &UiTree, surface: NodeId, monotonic_ns: u64) -> Option<Self> {
-        tree.kind(surface)?;
+        let snapshot = tree.surface_wake_snapshot(surface, monotonic_ns)?;
         Some(Self {
             surface,
-            demand: tree.surface_wake_demand(surface, monotonic_ns).demand,
-            leases: tree.wake_leases(surface).collect(),
+            monotonic_ns: snapshot.monotonic_ns,
+            demand: snapshot.wake.demand,
+            sources: snapshot.sources,
+            leases: snapshot.leases,
         })
     }
 
@@ -537,25 +541,36 @@ impl WakeDiagnostics {
         let (kind, deadline) = wake_demand_fields(self.demand);
         object([
             ("surface", node_value(Some(self.surface))),
+            ("monotonic_ns", (self.monotonic_ns as f64).into()),
             ("demand", kind.into()),
             ("deadline_ns", deadline),
             (
+                "sources",
+                list(
+                    self.sources.iter().map(|source| {
+                        wake_source_model(source.owner, source.reason, source.demand)
+                    }),
+                ),
+            ),
+            (
                 "leases",
                 list(self.leases.iter().map(|snapshot| {
-                    let (lease_kind, lease_deadline) = wake_demand_fields(snapshot.lease.demand);
-                    object([
-                        (
-                            "owner",
-                            node_value(snapshot.lease.owner.map(|owner| owner.node)),
-                        ),
-                        ("reason", wake_reason_name(snapshot.lease.reason).into()),
-                        ("demand", lease_kind.into()),
-                        ("deadline_ns", lease_deadline),
-                    ])
+                    let lease = snapshot.lease;
+                    wake_source_model(lease.owner, lease.reason, lease.demand)
                 })),
             ),
         ])
     }
+}
+
+fn wake_source_model(owner: Option<OccupantId>, reason: WakeReason, demand: WakeDemand) -> UiValue {
+    let (kind, deadline) = wake_demand_fields(demand);
+    object([
+        ("owner", node_value(owner.map(|owner| owner.node))),
+        ("reason", wake_reason_name(reason).into()),
+        ("demand", kind.into()),
+        ("deadline_ns", deadline),
+    ])
 }
 
 fn wake_demand_fields(demand: WakeDemand) -> (&'static str, UiValue) {
@@ -571,12 +586,20 @@ fn wake_demand_fields(demand: WakeDemand) -> (&'static str, UiValue) {
 fn wake_reason_name(reason: WakeReason) -> &'static str {
     match reason {
         WakeReason::Animation => "Animation",
+        WakeReason::Transition => "Transition",
+        WakeReason::Entrance => "Entrance",
+        WakeReason::Exit => "Exit",
         WakeReason::Flip => "Flip",
         WakeReason::Scroll => "Scroll",
         WakeReason::Toast => "Toast",
         WakeReason::Tooltip => "Tooltip",
         WakeReason::Caret => "Caret",
         WakeReason::ShortcutChord => "ShortcutChord",
+        WakeReason::PointerWork => "PointerWork",
+        WakeReason::TextEffect => "TextEffect",
+        WakeReason::TextSelectionScroll => "TextSelectionScroll",
+        WakeReason::ExternalFrameRequest => "ExternalFrameRequest",
+        WakeReason::TransferRevocation => "TransferRevocation",
         WakeReason::Controller => "Controller",
         WakeReason::Custom(name) => name,
         _ => "Unknown",

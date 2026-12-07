@@ -1,6 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use fret_a11y::accesskit::{Action, Node, NodeId as AccessId, Role, TreeUpdate};
+use fret_a11y::{
+    Accessibility,
+    accesskit::{Action, Node, NodeId as AccessId, Role, TreeUpdate},
+};
 use fret_core::{NodeId, UiTree, semantics::SemanticsFlags};
 use fret_data::{DataStore, patch::MountedBlueprint};
 use fret_tooling::oracle::OracleFinding;
@@ -115,12 +118,9 @@ pub(in crate::preview) fn collect_accessibility(
     tree: &UiTree,
     locations: &HashMap<NodeId, NodeLocation>,
     bindings: NameBindings<'_>,
+    bridge: &Accessibility,
     updates: &[TreeUpdate],
 ) {
-    let location = |id: AccessId| {
-        tree.node_for_semantics_id(id.0)
-            .and_then(|id| locations.get(&id))
-    };
     let [update] = updates else {
         fail(
             report,
@@ -142,8 +142,11 @@ pub(in crate::preview) fn collect_accessibility(
         return;
     };
     report.phases.semantics = Status::Passed;
+    let retained_node = |id| bridge.published_node(update.tree_id, id);
+    let locate = |id| retained_node(id).and_then(|node| Some((node, locations.get(&node)?)));
+    let location = |id| locate(id).map(|(_, at)| at);
     let nodes: BTreeMap<_, _> = update.nodes.iter().map(|(id, node)| (*id, node)).collect();
-    validate_topology(report, tree, update, info.root, &nodes, location);
+    validate_topology(report, tree, update, info.root, &nodes, locate);
     let path = |id| location(id).map(|node| node.path.as_str());
     let paths = |ids: &[AccessId]| {
         ids.iter()
@@ -154,10 +157,7 @@ pub(in crate::preview) fn collect_accessibility(
     };
     let mut test_ids = HashSet::new();
     for (&id, &node) in &nodes {
-        let Some((retained, at)) = tree
-            .node_for_semantics_id(id.0)
-            .and_then(|node| Some((node, locations.get(&node)?)))
-        else {
+        let Some((retained, at)) = locate(id) else {
             continue;
         };
         let secret = tree
@@ -169,7 +169,7 @@ pub(in crate::preview) fn collect_accessibility(
         } else {
             accessible_name(id, node, &nodes, location, |source, role| {
                 if missing.is_none()
-                    && let Some(source) = tree.node_for_semantics_id(source.0)
+                    && let Some(source) = retained_node(source)
                     && !tree.semantic_flags(source).contains(SemanticsFlags::SECRET)
                 {
                     missing = bindings.missing_for(source, role);
@@ -336,11 +336,10 @@ fn validate_topology<'a>(
     update: &TreeUpdate,
     root: AccessId,
     nodes: &BTreeMap<AccessId, &Node>,
-    location: impl Fn(AccessId) -> Option<&'a NodeLocation>,
+    locate: impl Fn(AccessId) -> Option<(NodeId, &'a NodeLocation)>,
 ) {
     let mut issue = |kind, message: &str, id: AccessId| {
-        let at = tree.node_for_semantics_id(id.0).zip(location(id));
-        fail(report, tree, kind, message, at);
+        fail(report, tree, kind, message, locate(id));
     };
     if nodes.len() != update.nodes.len() {
         issue(

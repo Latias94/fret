@@ -44,8 +44,8 @@ use fret_data::frame::SurfaceFrameInput;
 use fret_data::patch::{CompiledModule, MountOptions, MountedBlueprint};
 use fret_data::{BlueprintError, DataStore, UiBlueprint};
 use fret_host::session::{
-    ClipboardService, HostApp, HostCommand, HostConfig, HostEvent, HostSession, HostedSurface,
-    NativePopup, SharedGpuContext,
+    ClipboardService, HostApp, HostCommand, HostConfig, HostEvent, HostEventProxy, HostSession,
+    HostedSurface, NativePopup, SharedGpuContext,
 };
 use fret_host::{CloseDecision, ClosePlan, CloseReason, HostWindowId, SurfaceId, SurfaceRole};
 use fret_inspector::MergeMode;
@@ -53,7 +53,6 @@ use fret_inspector::TargetId;
 use fret_render::{Color, DrawList, Rect, UiSurface};
 use fret_ui_assets::BuiltinAssetProvider;
 use fret_wgpu::{BatchBreak, FrameStats, WgpuUiRenderer};
-use winit::event_loop::EventLoopProxy;
 
 use assets::AssetBrowser;
 use console::{Console, LOG_COUNT};
@@ -611,7 +610,7 @@ struct Editor {
     console_floating: bool,
     preview_floating: bool,
     dock_items: Option<docking::PaneItems>,
-    proxy: Option<EventLoopProxy<HostEvent>>,
+    proxy: Option<HostEventProxy>,
     smoke: Option<SmokeRun>,
     popup_in_owner: bool,
     frame_started: Option<Instant>,
@@ -997,7 +996,7 @@ impl HostApp for Editor {
         Some(self)
     }
 
-    fn ready(&mut self, proxy: EventLoopProxy<HostEvent>) {
+    fn ready(&mut self, proxy: HostEventProxy) {
         self.proxy = Some(proxy.clone());
         if let Some(smoke) = &self.smoke {
             let seconds = if smoke.mode == SmokeMode::Drag {

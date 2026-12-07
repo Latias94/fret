@@ -296,7 +296,10 @@ impl Ui {
             },
         );
         self.store
-            .drain_actions(&mut self.tree)
+            .publish_frame(&mut self.tree, [])
+            .unwrap()
+            .into_actions()
+            .collect::<Vec<_>>()
             .iter()
             .any(|action| matches!(action, UiAction::Trigger { .. }))
     }
@@ -309,7 +312,7 @@ impl Ui {
         ] {
             self.pointer(phase, PointerId::Mouse, point);
         }
-        self.store.drain_actions(&mut self.tree).iter().any(|action| {
+        self.store.publish_frame(&mut self.tree, []).unwrap().into_actions().collect::<Vec<_>>().iter().any(|action| {
             matches!(action, UiAction::Trigger { action, .. } if self.store.action_interner().resolve(*action) == Some("save"))
         })
     }
@@ -639,7 +642,7 @@ fn releasing_snap_reanchors_linear_and_logarithmic_curves() {
         };
         assert!((ui.state("number").displayed_value().as_f64().unwrap() - expected).abs() < 1e-10);
         ui.pointer(PointerPhase::Up(button), pointer, next);
-        assert!(ui.store.drain_actions(&mut ui.tree).iter().any(|action| matches!(
+        assert!(ui.store.publish_frame(&mut ui.tree, []).unwrap().into_actions().collect::<Vec<_>>().iter().any(|action| matches!(
             action,
             UiAction::SetPath { path, phase: EditPhase::Commit, mode: EditMode::RelativeDelta(delta), .. }
                 if *path == reading && (*delta - (expected - 20.0)).abs() < 1e-10
@@ -786,7 +789,13 @@ fn bound_steppers_do_not_offer_or_submit_an_edit() {
         ui.focus("entry");
         ui.key(KeyCode::Arrow(arrow), false);
         assert!(ui.state("number").edit_key().is_none());
-        assert!(ui.store.drain_actions(&mut ui.tree).is_empty());
+        assert!(
+            ui.store
+                .publish_frame(&mut ui.tree, [])
+                .unwrap()
+                .actions
+                .is_empty()
+        );
     }
 }
 
@@ -823,7 +832,13 @@ fn click_and_arrow_submit_one_step_from_a_valid_text_draft() {
                 PointerId::Mouse,
                 point,
             );
-            assert!(ui.store.drain_actions(&mut ui.tree).is_empty());
+            assert!(
+                ui.store
+                    .publish_frame(&mut ui.tree, [])
+                    .unwrap()
+                    .actions
+                    .is_empty()
+            );
             ui.pointer(
                 PointerPhase::Up(PointerButton::Primary),
                 PointerId::Mouse,
@@ -1102,7 +1117,12 @@ template Main {
         .resolve_field_validation(&mut ui.tree, validation, Ok(()));
     ui.replace_text("second", "Updated");
     ui.key(KeyCode::Enter, false);
-    let actions = ui.store.drain_actions(&mut ui.tree);
+    let actions = ui
+        .store
+        .publish_frame(&mut ui.tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     let [
         UiAction::SetPath {
             phase: EditPhase::Begin,

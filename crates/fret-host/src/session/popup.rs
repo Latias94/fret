@@ -9,7 +9,9 @@ use fret_render::{Rect, UiSurface};
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event_loop::ActiveEventLoop;
 use winit::monitor::MonitorHandle;
-use winit::window::{Window, WindowAttributes, WindowLevel};
+#[cfg(target_os = "windows")]
+use winit::window::Window;
+use winit::window::{WindowAttributes, WindowLevel};
 
 use super::driver::{Driver, remove_surface};
 use super::window::NativeWindow;
@@ -361,7 +363,7 @@ impl InTreePopups {
 impl<A: HostApp> Driver<A> {
     pub(super) fn open_popup(
         &mut self,
-        event_loop: &ActiveEventLoop,
+        event_loop: &dyn ActiveEventLoop,
         request: NativePopup,
     ) -> Result<(), HostError> {
         if self.session.modal_blocks_target(request.owner, None) {
@@ -408,7 +410,7 @@ impl<A: HostApp> Driver<A> {
             return self.open_in_tree_popup(request);
         }
         // Wayland reports an unavailable client origin for top-level windows.
-        let origin = owner.window.inner_position().ok();
+        let origin = super::window::surface_origin(owner.window.as_ref());
         present_popup(
             self,
             origin,
@@ -425,14 +427,14 @@ impl<A: HostApp> Driver<A> {
             .active_mut(request.owner)
             .ok_or(HostError::PopupUnavailable)?;
         window.in_tree_popups.open(ui, request)?;
-        window.window.request_redraw();
+        window.request_redraw();
         self.check_popup_lifetimes = true;
         Ok(())
     }
 
     fn open_positioned_popup(
         &mut self,
-        event_loop: &ActiveEventLoop,
+        event_loop: &dyn ActiveEventLoop,
         request: NativePopup,
         owner_surface: SurfaceId,
         origin: PhysicalPosition<i32>,
@@ -496,7 +498,7 @@ impl<A: HostApp> Driver<A> {
                 popup_attributes(
                     frame,
                     #[cfg(target_os = "windows")]
-                    &owner_window,
+                    owner_window.as_ref(),
                 ),
                 options,
             )?;
@@ -530,7 +532,7 @@ impl<A: HostApp> Driver<A> {
         Ok(())
     }
 
-    pub(super) fn close_popup(&mut self, event_loop: &ActiveEventLoop, surface: SurfaceId) {
+    pub(super) fn close_popup(&mut self, event_loop: &dyn ActiveEventLoop, surface: SurfaceId) {
         let id = self.session.windows.iter().find_map(|(&id, window)| {
             (!window.retiring
                 && window
@@ -548,7 +550,7 @@ impl<A: HostApp> Driver<A> {
             if let Some((_, ui)) = window.active_surface(&mut host.surfaces)
                 && window.in_tree_popups.close(ui, surface)
             {
-                window.window.request_redraw();
+                window.request_redraw();
                 break;
             }
         }
@@ -556,7 +558,7 @@ impl<A: HostApp> Driver<A> {
 
     pub(super) fn close_popup_at(
         &mut self,
-        event_loop: &ActiveEventLoop,
+        event_loop: &dyn ActiveEventLoop,
         id: HostWindowId,
     ) -> bool {
         let Some(popup) = self
@@ -575,7 +577,7 @@ impl<A: HostApp> Driver<A> {
         true
     }
 
-    pub(super) fn dismiss_inactive_popups(&mut self, event_loop: &ActiveEventLoop) {
+    pub(super) fn dismiss_inactive_popups(&mut self, event_loop: &dyn ActiveEventLoop) {
         for window in self.session.windows.values_mut() {
             sync_in_tree_popups(window, &mut self.session.surfaces, true);
         }
@@ -590,9 +592,9 @@ impl<A: HostApp> Driver<A> {
         if popups.is_empty() {
             return;
         }
-        let focused = windows.iter().find_map(|(&id, window)| {
-            (!window.retiring && window.window.has_focus()).then_some(id)
-        });
+        let focused = windows
+            .iter()
+            .find_map(|(&id, window)| (!window.retiring && window.has_focus()).then_some(id));
         for id in popup_dismissals(&popups, focused, |owner| {
             windows
                 .get(&owner)
@@ -602,7 +604,7 @@ impl<A: HostApp> Driver<A> {
         }
     }
 
-    pub(super) fn sync_popups(&mut self, event_loop: &ActiveEventLoop, owner: HostWindowId) {
+    pub(super) fn sync_popups(&mut self, event_loop: &dyn ActiveEventLoop, owner: HostWindowId) {
         if let Some(window) = self.session.windows.get_mut(&owner) {
             sync_in_tree_popups(window, &mut self.session.surfaces, false);
         }
@@ -635,14 +637,14 @@ impl<A: HostApp> Driver<A> {
                                 || ui.tree.has_dirty_visuals()
                         }))
             {
-                window.window.request_redraw();
+                window.request_redraw();
             }
         }
     }
 
     pub(super) fn sync_popup(
         &mut self,
-        event_loop: &ActiveEventLoop,
+        event_loop: &dyn ActiveEventLoop,
         id: HostWindowId,
         placement_only: bool,
     ) -> bool {
@@ -661,6 +663,7 @@ impl<A: HostApp> Driver<A> {
 
     fn position_popup(&mut self, id: HostWindowId, placement_only: bool) -> Result<(), HostError> {
         let host = &mut self.session;
+        let limit = host.max_surface_extent();
         let window = host.windows.get(&id).ok_or(HostError::PopupUnavailable)?;
         let Some(popup) = window.popup.as_ref() else {
             return Ok(());
@@ -684,10 +687,8 @@ impl<A: HostApp> Driver<A> {
         let target = popup_target(
             owner,
             owner_ui,
-            owner
-                .window
-                .inner_position()
-                .map_err(|_| HostError::PopupUnavailable)?,
+            super::window::surface_origin(owner.window.as_ref())
+                .ok_or(HostError::PopupUnavailable)?,
             popup.request,
             popup.hop.presentation.logical_opener,
             Some(&popup.target),
@@ -747,13 +748,15 @@ impl<A: HostApp> Driver<A> {
             window.extracted = None;
         }
         if frame.position != popup.frame.position {
-            window.window.set_outer_position(frame.position);
+            window.window.set_outer_position(frame.position.into());
         }
-        let size_after_dpi = popup.dpi_resize_pending.then(|| window.window.inner_size());
+        let size_after_dpi = popup
+            .dpi_resize_pending
+            .then(|| window.window.surface_size());
         if frame.needs_resize(popup.frame, size_after_dpi)
-            && let Some(size) = window.window.request_inner_size(frame.size)
+            && let Some(size) = window.window.request_surface_size(frame.size.into())
         {
-            window.resize(host.gpu.as_ref(), size);
+            window.resize(size, limit);
         }
         let popup = window.popup.as_mut().ok_or(HostError::PopupUnavailable)?;
         popup.target = target;
@@ -787,14 +790,14 @@ fn sync_in_tree_popups(
     let native_focus = if window.window.is_minimized() == Some(true) {
         Some(false)
     } else {
-        dismiss_on_blur.then(|| window.window.has_focus())
+        dismiss_on_blur.then(|| window.has_focus())
     };
     let ui = window.active_surface(surfaces).map(|(_, ui)| ui);
     if window
         .in_tree_popups
         .sync_owner(ui, owner_available, native_focus)
     {
-        window.window.request_redraw();
+        window.request_redraw();
     }
 }
 
@@ -873,9 +876,11 @@ fn popup_target(
     let monitor = owner
         .window
         .available_monitors()
-        .find(|monitor| monitor_bounds(monitor).contains(center[0], center[1]))
+        .find(|monitor| {
+            monitor_bounds(monitor).is_some_and(|bounds| bounds.contains(center[0], center[1]))
+        })
         .unwrap_or(monitor);
-    let monitor_bounds = monitor_bounds(&monitor);
+    let monitor_bounds = monitor_bounds(&monitor)?;
     let area = if let Some(area) = request.working_area {
         area.intersection(monitor_bounds)?
     } else if let Some(previous) = previous
@@ -919,45 +924,47 @@ fn anchor_bounds(ui: &HostedSurface, anchor: NodeId) -> Option<Rect> {
     tree.visual_bounds(anchor)
 }
 
-fn monitor_bounds(monitor: &MonitorHandle) -> Rect {
-    let position = monitor.position();
-    let size = monitor.size();
-    Rect::new(
+fn monitor_bounds(monitor: &MonitorHandle) -> Option<Rect> {
+    let position = monitor.position()?;
+    let size = monitor.current_video_mode()?.size();
+    Some(Rect::new(
         position.x as f32,
         position.y as f32,
         size.width as f32,
         size.height as f32,
-    )
+    ))
 }
 
 fn popup_attributes(
     frame: Frame,
-    #[cfg(target_os = "windows")] owner: &Window,
+    #[cfg(target_os = "windows")] owner: &dyn Window,
 ) -> WindowAttributes {
-    let attributes = Window::default_attributes()
+    let attributes = WindowAttributes::default()
         .with_visible(false)
         .with_active(false)
         .with_decorations(false)
         .with_resizable(false)
         .with_window_level(WindowLevel::AlwaysOnTop)
-        .with_inner_size(frame.size)
+        .with_surface_size(frame.size)
         .with_position(frame.position);
     #[cfg(target_os = "windows")]
     {
-        use winit::platform::windows::WindowAttributesExtWindows;
+        use winit::platform::windows::WindowAttributesWindows;
         use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        let attributes = attributes.with_skip_taskbar(true);
+        let mut platform = WindowAttributesWindows::default().with_skip_taskbar(true);
         if let Ok(RawWindowHandle::Win32(handle)) =
             owner.window_handle().map(|handle| handle.as_raw())
         {
-            return attributes.with_owner_window(handle.hwnd.get());
+            platform = platform.with_owner_window(handle.hwnd.get() as *mut _);
         }
-        attributes
+        attributes.with_platform_attributes(Box::new(platform))
     }
     #[cfg(target_os = "linux")]
     {
-        use winit::platform::x11::{WindowAttributesExtX11, WindowType};
-        attributes.with_x11_window_type(vec![WindowType::PopupMenu])
+        use winit::platform::x11::{WindowAttributesX11, WindowType};
+        attributes.with_platform_attributes(Box::new(
+            WindowAttributesX11::default().with_x11_window_type(vec![WindowType::PopupMenu]),
+        ))
     }
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     attributes
@@ -983,7 +990,6 @@ fn working_area(_monitor: &MonitorHandle, [x, y]: [f32; 2]) -> Option<Rect> {
 fn working_area(monitor: &MonitorHandle, _center: [f32; 2]) -> Option<Rect> {
     use objc2_app_kit::NSScreen;
     use objc2_foundation::{MainThreadMarker, NSNumber, NSString};
-    use winit::platform::macos::MonitorHandleExtMacOS;
     let screens = NSScreen::screens(MainThreadMarker::new()?);
     let key = NSString::from_str("NSScreenNumber");
     let screen = screens.iter().find(|screen| {
@@ -991,12 +997,12 @@ fn working_area(monitor: &MonitorHandle, _center: [f32; 2]) -> Option<Rect> {
             .deviceDescription()
             .objectForKey(&key)
             .and_then(|value| value.downcast::<NSNumber>().ok())
-            .is_some_and(|number| number.unsignedIntValue() == monitor.native_id())
+            .is_some_and(|number| u64::from(number.unsignedIntValue()) == monitor.native_id())
     })?;
     let frame = screen.frame();
     let visible = screen.visibleFrame();
     let scale = monitor.scale_factor();
-    let origin = monitor.position();
+    let origin = monitor.position()?;
     Some(Rect::new(
         (f64::from(origin.x) + (visible.origin.x - frame.origin.x) * scale) as f32,
         (f64::from(origin.y)

@@ -361,16 +361,15 @@ impl Smoke<'_, '_> {
             );
             return false;
         }
-        let tree = &*self.probe.runtime.tree;
         let toggled = if expected {
             Toggled::True
         } else {
             Toggled::False
         };
         if self
-            .access
-            .nodes
-            .get(&AccessId(tree.semantics_id(node)))
+            .bridge
+            .published_id(node)
+            .and_then(|id| self.access.nodes.get(&id))
             .and_then(Node::toggled)
             != Some(toggled)
         {
@@ -411,7 +410,7 @@ impl Smoke<'_, '_> {
             && !tree
                 .semantic_flags(node)
                 .intersects(SemanticsFlags::HIDDEN | SemanticsFlags::DEBUG_OVERLAY)
-            && self.access.focus != Some(AccessId(tree.semantics_id(node)))
+            && self.access.focus != self.bridge.published_id(node)
         {
             self.report.fail(
                 Phase::Semantics,
@@ -421,7 +420,7 @@ impl Smoke<'_, '_> {
             );
         }
         for (&id, node) in &self.access.nodes {
-            let retained = tree.node_for_semantics_id(id.0);
+            let retained = self.bridge.published_node(self.target.tree_id, id);
             let expected = retained
                 .is_some_and(|node| tree.semantic_flags(node).contains(SemanticsFlags::DISABLED));
             let mutable = [

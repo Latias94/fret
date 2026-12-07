@@ -1,9 +1,19 @@
-use fret_core::{EditPhase, EditSession, TransactionId};
+use fret_base::WriteOutcome;
+use fret_core::{ChangeSource, ControlledValue, EditPhase, EditSession, TransactionId};
+
+/// Identifies an edit from a particular binding of a mounted picker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PickerEditKey {
+    pub(crate) binding: TransactionId,
+    tx: TransactionId,
+}
 
 /// A typed edit intent. Persist committed values through the host's model and Undo system.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PickerEdit<T> {
     pub tx: TransactionId,
+    /// Use this key to settle a host-controlled commit through `DateTimeMount`.
+    pub key: Option<PickerEditKey>,
     pub phase: EditPhase,
     pub baseline: T,
     pub value: T,
@@ -39,68 +49,160 @@ impl<T: Copy> PickerUpdate<T> {
 }
 
 #[derive(Debug)]
-pub(crate) struct PickerSession<T>(EditSession<T, T>);
+pub(crate) struct PickerSession<T> {
+    session: EditSession<T, T>,
+    value: ControlledValue<T>,
+    binding: Option<TransactionId>,
+    pending: Vec<TransactionId>,
+    displayed_commit: Option<TransactionId>,
+}
 
 impl<T: Copy + PartialEq> PickerSession<T> {
-    pub(crate) fn new() -> Self {
-        Self(EditSession::default())
+    pub(crate) fn new(value: T) -> Self {
+        Self {
+            session: EditSession::default(),
+            value: ControlledValue::new(value, ChangeSource::Programmatic),
+            binding: None,
+            pending: Vec::new(),
+            displayed_commit: None,
+        }
     }
 
     pub(crate) fn session(&self) -> &EditSession<T, T> {
-        &self.0
+        &self.session
     }
 
-    pub(crate) fn begin(&mut self, baseline: T, update: &mut PickerUpdate<T>) {
-        if self.0.is_active() {
+    pub(crate) fn accepted(&self) -> T {
+        self.value.accepted
+    }
+
+    pub(crate) fn displayed(&self) -> T {
+        self.session
+            .draft()
+            .copied()
+            .unwrap_or(*self.value.displayed())
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.value.revision
+    }
+
+    pub(crate) fn binding(&self) -> Option<TransactionId> {
+        self.binding
+    }
+
+    pub(crate) fn observe(&mut self, value: T, revision: u64) -> bool {
+        self.value
+            .observe_external(value, revision, ChangeSource::Programmatic)
+    }
+
+    pub(crate) fn replace(&mut self, value: T, update: &mut PickerUpdate<T>) {
+        self.cancel(update);
+        self.pending.clear();
+        self.clear_commit_preview();
+        self.observe(value, self.revision());
+    }
+
+    pub(crate) fn bind(&mut self, binding: TransactionId, update: &mut PickerUpdate<T>) -> bool {
+        if self.binding == Some(binding) {
+            return false;
+        }
+        self.replace(self.accepted(), update);
+        self.binding = Some(binding);
+        self.value.revision = 0;
+        true
+    }
+
+    pub(crate) fn awaits_receipt(&self, key: PickerEditKey) -> bool {
+        self.binding == Some(key.binding) && self.pending.contains(&key.tx)
+    }
+
+    pub(crate) fn settle(&mut self, key: PickerEditKey, outcome: WriteOutcome<T>) -> bool {
+        if self.binding != Some(key.binding) {
+            return false;
+        }
+        let Some(index) = self.pending.iter().position(|&tx| tx == key.tx) else {
+            return false;
+        };
+        self.pending.swap_remove(index);
+        if self.displayed_commit == Some(key.tx) {
+            self.clear_commit_preview();
+        }
+        if let WriteOutcome::Accepted {
+            canonical,
+            revision,
+        }
+        | WriteOutcome::Conflict {
+            current: canonical,
+            revision,
+        } = outcome
+        {
+            self.observe(canonical, revision);
+        }
+        true
+    }
+
+    pub(crate) fn begin(&mut self, update: &mut PickerUpdate<T>) {
+        if self.session.is_active() {
             return;
         }
         let tx = TransactionId::allocate();
-        if self.0.begin(tx, baseline, baseline) {
-            update.begin = Some(PickerEdit {
-                tx,
-                phase: EditPhase::Begin,
-                baseline,
-                value: baseline,
-            });
+        let baseline = self.accepted();
+        let displayed = self.displayed();
+        if self.session.begin(tx, baseline, displayed) {
+            self.clear_commit_preview();
+            update.begin = Some(self.edit(tx, EditPhase::Begin, baseline, baseline));
         }
     }
 
     pub(crate) fn live(&mut self, value: T, update: &mut PickerUpdate<T>) {
-        if let (Some(tx), Some(&baseline)) = (self.0.active_tx(), self.0.baseline())
-            && self.0.draft() != Some(&value)
-            && self.0.update_live(tx, value)
+        if let (Some(tx), Some(&baseline)) = (self.session.active_tx(), self.session.baseline())
+            && self.session.draft() != Some(&value)
+            && self.session.update_live(tx, value)
         {
-            update.change = Some(PickerEdit {
-                tx,
-                phase: EditPhase::Live,
-                baseline,
-                value,
-            });
+            update.change = Some(self.edit(tx, EditPhase::Live, baseline, value));
         }
     }
 
-    pub(crate) fn commit(&mut self, value: T, update: &mut PickerUpdate<T>) -> Option<T> {
-        let tx = self.0.active_tx()?;
-        self.0.update_live(tx, value);
-        let (baseline, value) = self.0.commit(tx)?;
-        update.change = Some(PickerEdit {
-            tx,
-            phase: EditPhase::Commit,
-            baseline,
-            value,
-        });
-        Some(value)
+    pub(crate) fn commit(&mut self, value: T, update: &mut PickerUpdate<T>) {
+        let Some(tx) = self.session.active_tx() else {
+            return;
+        };
+        self.session.update_live(tx, value);
+        if let Some((baseline, value)) = self.session.commit(tx) {
+            update.change = Some(self.edit(tx, EditPhase::Commit, baseline, value));
+            if self.binding.is_some() {
+                self.pending.push(tx);
+                self.displayed_commit = Some(tx);
+                self.value.stage_draft(value);
+            } else {
+                self.observe(value, self.revision());
+            }
+        }
     }
 
-    pub(crate) fn cancel(&mut self, update: &mut PickerUpdate<T>) -> Option<T> {
-        let tx = self.0.active_tx()?;
-        let baseline = self.0.cancel(tx)?;
-        update.change = Some(PickerEdit {
+    pub(crate) fn cancel(&mut self, update: &mut PickerUpdate<T>) -> bool {
+        if let Some(tx) = self.session.active_tx()
+            && let Some(baseline) = self.session.cancel(tx)
+        {
+            update.change = Some(self.edit(tx, EditPhase::Cancel, baseline, baseline));
+            return true;
+        }
+        false
+    }
+
+    fn clear_commit_preview(&mut self) {
+        self.displayed_commit = None;
+        self.value.cancel_draft();
+    }
+
+    fn edit(&self, tx: TransactionId, phase: EditPhase, baseline: T, value: T) -> PickerEdit<T> {
+        PickerEdit {
             tx,
-            phase: EditPhase::Cancel,
+            key: self.binding.map(|binding| PickerEditKey { binding, tx }),
+            phase,
             baseline,
-            value: baseline,
-        });
-        Some(baseline)
+            value,
+        }
     }
 }

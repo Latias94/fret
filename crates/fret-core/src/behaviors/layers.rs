@@ -783,19 +783,17 @@ impl UiTree {
         if self.layers.portals.contains_key(&id) {
             return Err(TreeError::InvalidLayer);
         }
-        let opener = self
-            .stored_layer_opener(id)
-            .map(|opener| opener.node)
-            .or_else(|| Self::overlay_anchor(layer));
-        layer.parent_layer = self.logical_layer_parent(surface, layer, opener, false);
         let Some(entry) = self.layers.open_layer(id).filter(|entry| {
             entry.surface == surface
                 && entry.layer.kind == layer.kind
-                && entry.layer.parent_layer == layer.parent_layer
+                && layer
+                    .parent_layer
+                    .is_none_or(|parent| Some(parent) == entry.layer.parent_layer)
         }) else {
             return Ok(false);
         };
         let old = entry.layer;
+        layer.parent_layer = old.parent_layer;
         if old == layer {
             return Ok(true);
         }
@@ -1252,16 +1250,26 @@ impl UiTree {
         None
     }
 
+    pub(super) fn is_menu_activation_opener(&self, menu: NodeId, id: NodeId) -> bool {
+        self.menu_openers(menu).any(|(_, opener)| opener == id)
+    }
+
     pub(crate) fn is_menu_toggle_opener(&self, menu: NodeId, id: NodeId) -> bool {
-        self.layers.menu_group(menu).is_some_and(|group| {
-            self.layers.open.iter().any(|entry| {
-                entry.layer.kind == LayerKind::Menu
-                    && entry.menu_group == group
-                    && entry.layer.toggle_opener
-                    && self
-                        .layer_logical_opener(entry.layer.root)
-                        .is_some_and(|opener| self.is_within(id, opener.node))
-            })
+        self.menu_openers(menu)
+            .any(|(layer, opener)| layer.toggle_opener && self.is_within(id, opener))
+    }
+
+    fn menu_openers(&self, menu: NodeId) -> impl Iterator<Item = (Layer, NodeId)> + '_ {
+        let group = self.layers.menu_group(menu);
+        self.layers.open.iter().filter_map(move |entry| {
+            let layer = entry.layer;
+            if layer.kind != LayerKind::Menu
+                || Some(entry.menu_group) != group
+                || !self.layer_presentation_is_live(layer.root)
+            {
+                return None;
+            }
+            Some((layer, self.layer_logical_opener(layer.root)?.node))
         })
     }
 

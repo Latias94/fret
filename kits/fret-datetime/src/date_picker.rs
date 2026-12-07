@@ -1,7 +1,8 @@
 //! Date entry and calendar popup coordination.
 
+use fret_base::WriteOutcome;
 use fret_core::{
-    EditSession, Modifiers,
+    EditSession, Modifiers, TransactionId,
     input::{KeyCode, NavDirection},
 };
 use smol_str::SmolStr;
@@ -9,7 +10,7 @@ use thiserror::Error;
 
 use crate::{
     CalendarKeyAction, CalendarSelection, CalendarSelectionMode, CalendarState, Date,
-    DateFormatSpec, DateTimeParseError, PickerUpdate, edit::PickerSession,
+    DateFormatSpec, DateTimeParseError, PickerEditKey, PickerUpdate, edit::PickerSession,
 };
 
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
@@ -37,7 +38,6 @@ pub enum DatePickerValidation {
 pub struct DatePickerState {
     calendar: CalendarState,
     format: DateFormatSpec,
-    value: CalendarSelection,
     draft: SmolStr,
     draft_is_text: bool,
     focused: bool,
@@ -57,14 +57,13 @@ impl DatePickerState {
         Self {
             calendar,
             format,
-            value,
             draft: format_selection(format, value),
             draft_is_text: false,
             focused: false,
             open: false,
             preedit: None,
             validation: DatePickerValidation::Valid,
-            edit: PickerSession::new(),
+            edit: PickerSession::new(value),
         }
     }
 
@@ -77,7 +76,7 @@ impl DatePickerState {
     }
 
     pub fn value(&self) -> CalendarSelection {
-        self.value
+        self.edit.accepted()
     }
 
     pub fn draft(&self) -> &str {
@@ -175,7 +174,7 @@ impl DatePickerState {
         }
         let mut update = PickerUpdate::handled();
         self.open = true;
-        self.edit.begin(self.value, &mut update);
+        self.edit.begin(&mut update);
         update
     }
 
@@ -265,16 +264,14 @@ impl DatePickerState {
             return PickerUpdate::ignored();
         }
         let mut update = PickerUpdate::handled();
-        if let Some(baseline) = self.edit.cancel(&mut update) {
-            self.value = baseline;
-        }
-        self.calendar.restore_selection(self.value);
+        self.edit.cancel(&mut update);
+        self.calendar.restore_selection(self.edit.displayed());
         self.reset_draft();
         self.close_calendar();
         update
     }
 
-    /// Retires any active edit and observes the host's new baseline. Focused raw text and
+    /// Replaces the baseline and retires active edits and pending commits. Focused raw text and
     /// composition survive so the next local edit can use the new baseline.
     pub fn sync_external(
         &mut self,
@@ -282,8 +279,7 @@ impl DatePickerState {
     ) -> Result<PickerUpdate<CalendarSelection>, DatePickerError> {
         self.validate(value)?;
         let mut update = PickerUpdate::handled();
-        self.edit.cancel(&mut update);
-        self.value = value;
+        self.edit.replace(value, &mut update);
         self.calendar.restore_selection(value);
         if !(self.is_composing() || self.focused && self.draft_is_text) {
             self.reset_draft();
@@ -291,9 +287,86 @@ impl DatePickerState {
         Ok(update)
     }
 
+    /// Observes a revision of the current binding while preserving newer local edits.
+    pub(crate) fn observe_external(
+        &mut self,
+        value: CalendarSelection,
+        revision: u64,
+    ) -> Result<bool, DatePickerError> {
+        if revision < self.edit.revision() {
+            return Ok(false);
+        }
+        self.validate(value)?;
+        let previous = self.edit.displayed();
+        self.edit.observe(value, revision);
+        self.refresh_display(previous);
+        Ok(true)
+    }
+
+    pub(crate) fn bind_edits(&mut self, binding: TransactionId) -> PickerUpdate<CalendarSelection> {
+        let mut update = PickerUpdate::handled();
+        if self.edit.bind(binding, &mut update) {
+            self.restore_display_selection();
+            self.reset_draft();
+            self.close_calendar();
+        }
+        update
+    }
+
+    pub(crate) fn edit_binding(&self) -> Option<TransactionId> {
+        self.edit.binding()
+    }
+
+    pub(crate) fn settle_edit(
+        &mut self,
+        key: PickerEditKey,
+        outcome: WriteOutcome<CalendarSelection>,
+    ) -> Result<bool, DatePickerError> {
+        if !self.edit.awaits_receipt(key) {
+            return Ok(false);
+        }
+        if let WriteOutcome::Accepted {
+            canonical,
+            revision,
+        }
+        | WriteOutcome::Conflict {
+            current: canonical,
+            revision,
+        } = &outcome
+            && *revision >= self.edit.revision()
+        {
+            self.validate(*canonical)?;
+        }
+        let previous = self.edit.displayed();
+        let settled = self.edit.settle(key, outcome);
+        self.refresh_display(previous);
+        Ok(settled)
+    }
+
+    pub(crate) fn commit_semantic_text(&mut self, text: &str) -> PickerUpdate<CalendarSelection> {
+        if self.is_composing() {
+            return PickerUpdate::ignored();
+        }
+        self.draft_is_text = true;
+        match self.parse_draft(text, self.format) {
+            Ok(selection) => self.finish(selection),
+            Err(error) => {
+                self.draft = SmolStr::new(text);
+                self.validation = DatePickerValidation::Invalid(error);
+                let mut update = PickerUpdate::handled();
+                // An open calendar keeps its edit until selection or dismissal.
+                if !self.open {
+                    self.edit.cancel(&mut update);
+                    self.restore_display_selection();
+                }
+                update
+            }
+        }
+    }
+
     fn stage_text(&mut self, text: SmolStr) -> PickerUpdate<CalendarSelection> {
         let mut update = PickerUpdate::handled();
-        self.edit.begin(self.value, &mut update);
+        self.edit.begin(&mut update);
         self.focused = true;
         self.draft_is_text = true;
         self.draft = text;
@@ -332,7 +405,7 @@ impl DatePickerState {
             }
             CalendarKeyAction::SelectionChanged(CalendarSelection::RangePending(date)) => {
                 let mut update = PickerUpdate::handled();
-                self.edit.begin(self.value, &mut update);
+                self.edit.begin(&mut update);
                 self.edit
                     .live(CalendarSelection::RangePending(date), &mut update);
                 self.draft_is_text = false;
@@ -392,22 +465,38 @@ impl DatePickerState {
 
     fn finish(&mut self, selection: CalendarSelection) -> PickerUpdate<CalendarSelection> {
         let mut update = PickerUpdate::handled();
-        if self.draft_is_text || self.open || self.value != selection {
-            self.edit.begin(self.value, &mut update);
+        if self.draft_is_text || self.open || self.edit.displayed() != selection {
+            self.edit.begin(&mut update);
         }
-        if let Some(accepted) = self.edit.commit(selection, &mut update) {
-            self.value = accepted;
-        }
-        if self.calendar.selection() != self.value {
-            self.calendar.restore_selection(self.value);
-        }
+        self.edit.commit(selection, &mut update);
+        self.restore_display_selection();
         self.reset_draft();
         self.close_calendar();
         update
     }
 
+    fn refresh_display(&mut self, previous: CalendarSelection) {
+        if previous == self.edit.displayed()
+            || self.draft_is_text
+            || self.edit.session().is_active()
+        {
+            return;
+        }
+        self.restore_display_selection();
+        if !self.is_composing() {
+            self.reset_draft();
+        }
+    }
+
+    fn restore_display_selection(&mut self) {
+        let selection = self.edit.displayed();
+        if self.calendar.selection() != selection {
+            self.calendar.restore_selection(selection);
+        }
+    }
+
     fn reset_draft(&mut self) {
-        self.draft = format_selection(self.format, self.value);
+        self.draft = format_selection(self.format, self.edit.displayed());
         self.draft_is_text = false;
         self.preedit = None;
         self.validation = DatePickerValidation::Valid;

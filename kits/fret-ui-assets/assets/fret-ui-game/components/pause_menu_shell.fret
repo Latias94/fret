@@ -3,12 +3,17 @@
 import "../tokens.fret"
 import "_primitives.fret"
 
-style (.game-pause) {
+style (.game-pause-host) {
     position: "absolute"
     inset-top: 0px
     inset-left: 0px
-    width: 100vw
-    height: 100vh
+    width: 100%
+    height: 100%
+    pointer-filter: "ignore-self"
+}
+style (.game-pause) {
+    width: 100%
+    height: 100%
     padding: $(hud.space-lg) * $(view.scale)
     align-items: "center"
     justify-content: "center"
@@ -31,37 +36,47 @@ style (.game-pause-hints) {
     border-color: $(hud.outline)
 }
 
-// The host supplies the action controls and owns pause state and focus routing.
+// Supply the underlying HUD in content to include it in the local focus scope.
 export template PauseMenuShell {
     param title: String = "Paused"
     param status: String = ""
     param controller_hint: String = ""
     param keyboard_hint: String = ""
+    param open: Bool = true
     forward root: Props<Layout, Paint, A11y>
-    col &pause ...root export @part(root) {
-        key: "game-pause"
-        class: "game-pause"
-        role: "group"
-        aria-label: title
-        col &pause_panel export @part(panel) {
-            key: "game-pause-panel"
-            class: "game-panel game-pause-panel"
-            HudLabel(label: title, heading: true) { root { role: "heading" } }
-            if (status != "") {
-                col &pause_status export @part(status) {
-                    class: "game-pause-status"
-                    HudLabel(label: status) { root { role: "status"; aria-live: "polite" } }
-                }
-            }
-            slot actions
-            if (controller_hint != "" || keyboard_hint != "") {
-                col &pause_hints export @part(hints) {
-                    class: "game-pause-hints"
-                    if (controller_hint != "") {
-                        HudLabel(label: controller_hint) { root { color: $(hud.muted) } }
+    col &pause_host @portal-host(space: local, clip: panel, modal: local) {
+        key: "game-pause-host"
+        class: "game-pause-host"
+        slot content
+        col &pause @portal(to: &pause_host) ...root export @part(root) {
+            key: "game-pause"
+            class: "game-pause"
+            layer: "modal"
+            open: open
+            dismiss-on-escape: false
+            dismiss-on-backdrop: false
+            role: "dialog"
+            aria-label: title
+            col &pause_panel export @part(panel) {
+                key: "game-pause-panel"
+                class: "game-panel game-pause-panel"
+                HudLabel(label: title, heading: true) { root { role: "heading" } }
+                if (status != "") {
+                    col &pause_status export @part(status) {
+                        class: "game-pause-status"
+                        HudLabel(label: status) { root { role: "status"; aria-live: "polite" } }
                     }
-                    if (keyboard_hint != "") {
-                        HudLabel(label: keyboard_hint) { root { color: $(hud.muted) } }
+                }
+                slot actions
+                if (controller_hint != "" || keyboard_hint != "") {
+                    col &pause_hints export @part(hints) {
+                        class: "game-pause-hints"
+                        if (controller_hint != "") {
+                            HudLabel(label: controller_hint) { root { color: $(hud.muted) } }
+                        }
+                        if (keyboard_hint != "") {
+                            HudLabel(label: keyboard_hint) { root { color: $(hud.muted) } }
+                        }
                     }
                 }
             }

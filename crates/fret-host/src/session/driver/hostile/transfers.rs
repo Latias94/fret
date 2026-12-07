@@ -10,14 +10,13 @@ use super::super::drag::{MouseDrag, MouseRoute};
 use super::super::input::{InputStamp, dispatch_stamped_input, native_touch_input, wheel_phase};
 use super::*;
 use crate::session::input::{
-    NativeInput, TouchPositions, TrackpadHandoff, mouse_button, surface_input,
+    NativeInput, ScrollMotion, TouchPositions, TrackpadHandoff, surface_input,
 };
+use crate::session::window::{ContactPhase, TouchSample, mouse_button};
 use crate::session::{ClipboardService, HostApp, SurfaceCoordinates, Surfaces};
 use std::time::{Duration, Instant};
 use winit::dpi::PhysicalPosition;
-use winit::event::{
-    DeviceId, ElementState, MouseButton, MouseScrollDelta, Touch, TouchPhase, WindowEvent,
-};
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, ScrollSource, TouchPhase};
 
 const KIND: DragKindId = DragKindId(1);
 const HANDLES: [[u64; 3]; 2] = [[11, 22, 33], [44, 55, 66]];
@@ -159,23 +158,22 @@ fn native_scroll_momentum_is_scoped_to_the_device_and_sequence() {
                 delta,
                 phase,
                 millis| {
-        let event = WindowEvent::MouseWheel {
-            device_id: DeviceId::dummy(),
-            delta,
-            phase,
-        };
-        let WindowEvent::MouseWheel { delta, phase, .. } = event else {
-            unreachable!()
-        };
         let scroll = adapter
             .sample(
                 native,
                 (device, PointerId::Mouse),
-                wheel_phase(delta, phase, mapping, Default::default()),
+                wheel_phase(
+                    delta,
+                    phase,
+                    ScrollSource::Unknown,
+                    mapping,
+                    Default::default(),
+                )
+                .unwrap(),
                 [20.0; 2],
                 Some(SurfaceId::ROOT),
                 now + Duration::from_millis(millis),
-                true,
+                ScrollMotion::InferMomentum,
                 |_| false,
             )
             .unwrap();
@@ -330,12 +328,11 @@ fn native_touch_contacts_with_the_same_id_keep_independent_sequences() {
     }
     let mut send = |ui: &mut HostedSurface, index: usize, phase, x| {
         let device = InputDeviceId(7 + index as u64);
-        let touch = Touch {
-            device_id: DeviceId::dummy(),
+        let touch = TouchSample {
+            device_id: Some(index as i64),
             id: 23,
             phase,
             location: PhysicalPosition::new(x, 15.0),
-            force: None,
         };
         let (event, press) =
             native_touch_input(&mut touches, &mut native, device, mapping, touch, time).unwrap();
@@ -351,7 +348,7 @@ fn native_touch_contacts_with_the_same_id_keep_independent_sequences() {
     };
     let [first, second] = [0, 1].map(|index| {
         let x = [15.0, 75.0][index];
-        let (press, response) = send(&mut ui, index, TouchPhase::Started, x);
+        let (press, response) = send(&mut ui, index, ContactPhase::Started, x);
         assert_eq!(response.target, Some(nodes[index]));
         press
     });
@@ -374,14 +371,14 @@ fn native_touch_contacts_with_the_same_id_keep_independent_sequences() {
             nodes[index]
         );
         assert_eq!(
-            send(&mut ui, index, TouchPhase::Moved, [17.0, 77.0][index]).0,
+            send(&mut ui, index, ContactPhase::Moved, [17.0, 77.0][index]).0,
             press
         );
     }
-    assert_eq!(send(&mut ui, 0, TouchPhase::Ended, 17.0).0, first);
+    assert_eq!(send(&mut ui, 0, ContactPhase::Ended, 17.0).0, first);
     assert!(ui.tree.gesture_arena().active_id(first).is_none());
     assert!(ui.tree.gesture_arena().active_id(second).is_some());
-    assert_eq!(send(&mut ui, 1, TouchPhase::Cancelled, 77.0).0, second);
+    assert_eq!(send(&mut ui, 1, ContactPhase::Cancelled, 77.0).0, second);
     assert!(ui.tree.gesture_arena().active_id(second).is_none());
     assert!(ui.active_touches.is_empty());
     assert_eq!(ui.tree.pending_actions().len(), 1);
@@ -407,16 +404,12 @@ fn native_mice_keep_independent_transfers_within_and_across_windows() {
     let mut mouse = MouseDrag::default();
     let _ = mouse.native.sequence();
     let mut presses = Vec::new();
-    let native_button = |state, button| {
-        let event = WindowEvent::MouseInput {
-            device_id: DeviceId::dummy(),
-            state,
-            button,
-        };
-        let WindowEvent::MouseInput { state, button, .. } = event else {
-            unreachable!()
-        };
-        mouse_button(button, state)
+    let native_button = |state: ElementState, button| {
+        if state.is_pressed() {
+            PointerPhase::Down(mouse_button(button))
+        } else {
+            PointerPhase::Up(mouse_button(button))
+        }
     };
     for (device, x) in [(InputDeviceId(4), 15.0), (InputDeviceId(5), 75.0)] {
         mouse.native.cursor_mut(window, device).position = Some(PhysicalPosition::new(x, 15.0));

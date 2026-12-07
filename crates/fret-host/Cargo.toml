@@ -17,27 +17,37 @@ exclude = ["/tests/", "/examples/"]
 workspace = true
 
 [features]
-default = ["system-fonts", "hot-reload", "devtools"]
-backend-cpu = ["dep:fret-cpu", "dep:softbuffer", "dep:wasm-bindgen", "dep:web-sys", "dep:wgpu"]
+default = ["backend-wgpu", "system-fonts", "hot-reload", "devtools"]
+backend-cpu = ["dep:fret-cpu", "dep:softbuffer", "dep:wasm-bindgen", "dep:web-sys"]
+backend-wgpu = ["dep:fret-wgpu", "dep:wgpu", "dep:pollster", "dep:web-sys"]
 bundled-fonts = ["fret-core/bundled-fonts"]
 complex-scripts = ["fret-core/complex-scripts"]
 devtools = ["dep:fret-devtools"]
 hot-reload = ["dep:notify"]
 system-fonts = ["fret-core/system-fonts"]
-vello = ["fret-wgpu/vello"]
+vello = ["backend-wgpu", "fret-wgpu/vello"]
 
 [[example]]
 name = "editor"
-required-features = ["devtools"]
+required-features = ["backend-wgpu", "devtools"]
 test = true
 
 [[example]]
 name = "gallery"
+required-features = ["backend-wgpu"]
 test = true
 
 [[example]]
 name = "live_hud"
-required-features = ["hot-reload"]
+required-features = ["backend-wgpu", "hot-reload"]
+
+[[example]]
+name = "phantom_hud"
+required-features = ["backend-wgpu"]
+
+[[test]]
+name = "phantom_hud"
+required-features = ["backend-wgpu"]
 
 [dependencies]
 fret-a11y = { workspace = true }
@@ -48,20 +58,22 @@ thiserror = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 accesskit = { workspace = true }
-accesskit_winit = "0.34.2"
+accesskit_xplat = "0.2.2"
 arboard = { version = "3.7", features = ["wayland-data-control"] }
 dockspace = { version = "0.2.1", default-features = false, features = ["serde"] }
 fret-base = { workspace = true }
 fret-core = { workspace = true }
 fret-devtools = { workspace = true, optional = true }
 fret-dockspace = { version = "0.2.0", path = "../../kits/fret-dockspace" }
-fret-wgpu = { workspace = true }
+fret-wgpu = { workspace = true, optional = true }
 notify = { version = "9", default-features = false, features = ["macos_fsevent"], optional = true }
-pollster = { workspace = true }
+pollster = { workspace = true, optional = true }
 softbuffer = { version = "0.4", default-features = false, optional = true, features = ["wayland", "wayland-dlopen", "x11", "x11-dlopen"] }
 sys-locale = "0.3"
+unicode-segmentation = "1"
+url = "2"
 uuid = { version = "1", features = ["v4"] }
-wgpu = { workspace = true }
+wgpu = { workspace = true, optional = true }
 winit = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
@@ -88,6 +100,7 @@ winsafe = { version = "0.0.29", default-features = false, features = ["user"] }
 serde_json = "1"
 
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]

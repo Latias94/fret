@@ -358,22 +358,30 @@ impl PlayInEditor {
             let Some(index) = self.owners.iter().position(|&owner| owner == node) else {
                 return;
             };
-            press
-                .register(GestureRegistration {
-                    owner: OwnerStamp {
-                        node,
-                        occupant: press.tree().occupant_epoch(node).unwrap(),
-                        registration_gen: 0,
-                    },
-                    spec: GestureSpec::FreeDrag { slop: 0.0 },
-                    depth: std::iter::successors(press.tree().parent(node), |&parent| {
-                        press.tree().parent(parent)
+            let owner = OwnerStamp {
+                node,
+                occupant: press.tree().occupant_epoch(node).unwrap(),
+                registration_gen: 0,
+            };
+            let depth = std::iter::successors(press.tree().parent(node), |&parent| {
+                press.tree().parent(parent)
+            })
+            .count();
+            if let Some(stick) = self.sticks.get_mut(index) {
+                if stick.register_candidate(press, owner, depth).is_err() {
+                    return;
+                }
+            } else {
+                press
+                    .register(GestureRegistration {
+                        owner,
+                        spec: GestureSpec::FreeDrag { slop: 0.0 },
+                        depth,
+                        immediate: true,
+                        strict_tap: false,
                     })
-                    .count(),
-                    immediate: true,
-                    strict_tap: false,
-                })
-                .unwrap();
+                    .unwrap();
+            }
             assert!(
                 self.gestures[index]
                     .replace(GestureCursor {
@@ -828,7 +836,7 @@ fn telemetry_at_120_hz_preserves_layout_and_the_active_graph_view() {
         play.assert_drag_captures();
         play.assert_sticks(MOVING);
     }
-    let width = play.ui.tree.visual_bounds(ghost).unwrap().width;
+    let width = play.ui.tree.paint_bounds(ghost).unwrap().width;
     assert!((width / ghost_bounds.width - 0.75).abs() < 0.0001);
     let input = play.screen(INPUT_ANCHOR);
     assert_eq!(play.graph.hit_test(input), GraphHit::Port(INPUT));
@@ -836,4 +844,36 @@ fn telemetry_at_120_hz_preserves_layout_and_the_active_graph_view() {
     assert_eq!(play.preview().cubic[3], INPUT_ANCHOR);
     play.cancel(MOUSE);
     assert!(play.host.edges.is_empty());
+}
+
+#[test]
+fn second_touch_cannot_claim_a_busy_stick_and_can_tap() {
+    let mut play = PlayInEditor::new();
+    let [point, _] = play.stick_origins();
+    play.pointer(MOVE, PointerPhase::Down(PRIMARY), point);
+    play.pointer(AIM, PointerPhase::Down(PRIMARY), point);
+    assert_eq!(play.sticks[0].active_pointer(), Some(MOVE.1));
+    let secondary = play
+        .ui
+        .tree
+        .pointer_gesture_for_device(play.ui.root(), AIM.0, AIM.1, PRIMARY)
+        .unwrap();
+    let sequence = play.ui.tree.gesture_arena().sequence(secondary).unwrap();
+    assert!(!sequence.click_suppressed);
+    let _ = play.ui.tree.dispatch_with_pointer_options(
+        play.ui.root(),
+        PointerPhase::Up(PRIMARY).at(AIM.1, point),
+        Default::default(),
+        PointerDispatchOptions {
+            device: Some(AIM.0),
+            ..Default::default()
+        },
+    );
+    assert!(
+        matches!(play.ui.tree.pending_actions(), [UiAction::Trigger { action: CLICK, source, .. }] if *source == play.owners[0])
+    );
+    play.ui.tree.drain_actions().for_each(drop);
+    play.cancel(MOVE);
+    play.pointer(AIM, PointerPhase::Down(PRIMARY), point);
+    assert_eq!(play.sticks[0].active_pointer(), Some(AIM.1));
 }

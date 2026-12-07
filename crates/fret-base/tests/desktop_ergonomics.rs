@@ -2,8 +2,8 @@ use std::time::Duration;
 
 use fret_base::{BaseRuntime, ControlId, Toast, ToastId, ToastTimer, UiSurfaceRuntime, WakeDemand};
 use fret_core::{
-    InputEvent, InputResponse, InputRoutePolicy, InputRoutingVerdict, KeyCode, KeyStroke, NodeId,
-    PointerButton, PointerId, PseudoState, UiAction, UiTree,
+    InputDeviceId, InputEvent, InputResponse, InputRoutePolicy, InputRoutingVerdict, KeyCode,
+    KeyStroke, NodeId, PointerButton, PointerId, PseudoState, UiAction, UiTree,
     input::PointerPhase,
     layout::{LayoutPass, ViewportMetrics},
     semantics::{SemanticsActions, SemanticsFlags, SemanticsRole},
@@ -226,7 +226,12 @@ fn tabs() -> Scene {
 }
 
 fn assert_tab_closed(scene: &mut Scene, tab: &str) {
-    let actions = scene.store.drain_actions(&mut scene.tree);
+    let actions = scene
+        .store
+        .publish_frame(&mut scene.tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     assert!(
         matches!(actions.as_slice(), [UiAction::Trigger { payload: Some(key), .. }]
         if key.as_str() == Some(tab))
@@ -265,6 +270,47 @@ fn tab_close_button_locks_remaining_geometry_until_pointer_leave() {
     assert_eq!(style.min_width, fret_core::layout::Length::Px(45.0));
     assert_eq!(style.flex_grow, 1.0);
     assert_eq!(scene.tree.focused(), Some(three));
+}
+
+#[test]
+fn tab_close_width_lock_waits_for_the_mouse_that_closed_the_tab() {
+    let mut scene = tabs();
+    let width = scene.bounds("three").width;
+    let point = scene.point("close-one");
+    let pointer = PointerId::Mouse;
+    let device = InputDeviceId(17);
+    let surface = scene.root();
+    let input = |scene: &mut Scene, event| {
+        scene.base.dispatch_for_pointer(
+            &mut scene.tree,
+            &mut scene.store,
+            surface,
+            event,
+            Default::default(),
+            (Some(device), None),
+        )
+    };
+    input(
+        &mut scene,
+        PointerPhase::Down(PointerButton::Primary).at(pointer, point),
+    );
+    assert!(
+        input(
+            &mut scene,
+            PointerPhase::Up(PointerButton::Primary).at(pointer, point),
+        )
+        .consumed
+    );
+    assert_tab_closed(&mut scene, "one");
+    scene.set("first", false.into());
+    assert_eq!(scene.bounds("three").width, width);
+
+    scene.leave();
+    assert_eq!(scene.bounds("three").width, width);
+
+    input(&mut scene, InputEvent::PointerLeave { id: pointer });
+    scene.layout();
+    assert!(scene.bounds("three").width > width);
 }
 
 #[test]

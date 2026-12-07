@@ -1,15 +1,83 @@
 use fret_core::EventKind;
 use fret_core::behaviors::{Curve, Layer, LayerKind, MotionProperty, TransitionSpec};
-use fret_core::input::PointerPhase;
+use fret_core::input::{PointerDispatchOptions, PointerPhase};
 use fret_core::layout::{Display, FlexDirection, LayoutPass, Length, Overflow, ViewportMetrics};
 use fret_core::{
-    ActionId, CursorIcon, DispatchOptions, FocusMode, InputEvent, NodeId, NodeKind, NodeStyle,
-    PointerButton, PointerFilter, PointerId, PseudoState, ScrollPhase, Transform2d, UiAction,
-    UiTree,
+    ActionId, CursorIcon, DispatchOptions, FocusMode, InputDeviceId, InputEvent, NodeId, NodeKind,
+    NodeStyle, PointerButton, PointerFilter, PointerId, PseudoState, ScrollPhase, Transform2d,
+    UiAction, UiTree,
 };
 use fret_render::{BorderWidths, Color, Rect};
 
 const MOUSE: PointerId = PointerId::Mouse;
+
+#[test]
+fn physical_pointer_hover_survives_another_devices_leave_and_cancel() {
+    let mut tree = UiTree::new();
+    let first = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let second = tree.spawn(NodeKind::Box, NodeStyle::default());
+    for root in [first, second] {
+        tree.node_mut(root)
+            .and_then(|mut node| node.set_bounds(Rect::new(0.0, 0.0, 20.0, 20.0)))
+            .unwrap();
+    }
+    let dispatch = |tree: &mut UiTree, root, device, event| {
+        let _ = tree.dispatch_with_pointer_options(
+            root,
+            event,
+            Default::default(),
+            PointerDispatchOptions {
+                device: Some(device),
+                ..Default::default()
+            },
+        );
+    };
+    let a = InputDeviceId(1);
+    let b = InputDeviceId(2);
+    let moved = || PointerPhase::Move([12.0, 0.0]).at(MOUSE, [5.0; 2]);
+    dispatch(&mut tree, first, a, moved());
+    dispatch(&mut tree, second, b, moved());
+    assert!(hovered(&tree, first) && hovered(&tree, second));
+    assert_eq!(tree.pointer_hit_in_for_device(first, a, MOUSE), Some(first));
+    assert_eq!(tree.pointer_hit_in_for_device(first, b, MOUSE), None);
+    assert!(tree.pointer_hovers_for_device(b, MOUSE, second));
+    dispatch(&mut tree, first, b, InputEvent::PointerLeave { id: MOUSE });
+    dispatch(
+        &mut tree,
+        second,
+        a,
+        InputEvent::PointerCancel { id: MOUSE },
+    );
+    assert!(hovered(&tree, first) && hovered(&tree, second));
+    dispatch(&mut tree, first, a, InputEvent::PointerLeave { id: MOUSE });
+    assert!(!hovered(&tree, first) && hovered(&tree, second));
+    dispatch(
+        &mut tree,
+        second,
+        b,
+        InputEvent::PointerCancel { id: MOUSE },
+    );
+    assert!(!hovered(&tree, second));
+
+    dispatch(&mut tree, first, a, moved());
+    dispatch(&mut tree, first, b, moved());
+    dispatch(&mut tree, first, a, InputEvent::PointerLeave { id: MOUSE });
+    assert!(hovered(&tree, first));
+    assert!(!tree.pointer_hovers_for_device(a, MOUSE, first));
+    assert!(tree.pointer_hovers_for_device(b, MOUSE, first));
+    dispatch(&mut tree, first, b, InputEvent::PointerLeave { id: MOUSE });
+    assert!(!hovered(&tree, first));
+
+    let allocations = allocation_counter::measure(|| {
+        for _ in 0..8 {
+            dispatch(&mut tree, first, a, moved());
+            dispatch(&mut tree, second, b, moved());
+            dispatch(&mut tree, first, a, InputEvent::PointerLeave { id: MOUSE });
+            dispatch(&mut tree, second, b, InputEvent::PointerLeave { id: MOUSE });
+        }
+    });
+    assert_eq!(allocations.count_total, 0);
+}
 
 fn hover(tree: &mut UiTree, root: NodeId, point: [f32; 2]) {
     let _ = tree.dispatch(

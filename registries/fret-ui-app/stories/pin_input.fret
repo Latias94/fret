@@ -1,0 +1,55 @@
+@fret(1)
+
+import "../components/pin_input.fret"
+import "../themes/light.fret"
+
+theme light {
+    import "../themes/light.fret"
+}
+theme dark {
+    import "../themes/dark.fret"
+}
+theme high_contrast {
+    import "../themes/high-contrast.fret"
+}
+
+state sample: String = "28"
+state retry: String = "138"
+state inactive: String = "4729"
+state completed: Bool = false
+
+export template PinInputStory {
+    col {
+        width: 100vw
+        min-height: 100vh
+        padding: 24px
+        gap: 20px
+        bg: $(surface.base)
+        col {
+            key: "sample-code"
+            test-id: "sample-code"
+            PinInput(value <=> sample, separator_at: 3) {
+                on complete => set completed = true
+            }
+            if (completed) {
+                text("Code entered") {
+                    role: "status"
+                    aria-live: "polite"
+                    color: $(text.secondary)
+                    font-family: $(font.ui)
+                    font-size: $(font.size-sm)
+                }
+            }
+        }
+        col {
+            key: "invalid-code"
+            test-id: "invalid-code"
+            PinInput(value <=> retry, label: "New code", error: "The previous code expired.")
+        }
+        col {
+            key: "disabled-code"
+            test-id: "disabled-code"
+            PinInput(value <=> inactive, label: "Code used", length: 4, disabled: true)
+        }
+    }
+}

@@ -417,8 +417,9 @@ impl Harness {
 
     fn action_count(&mut self, name: &str) -> usize {
         self.store
-            .drain_actions(&mut self.tree)
-            .into_iter()
+            .publish_frame(&mut self.tree, [])
+            .unwrap()
+            .into_actions()
             .filter(|action| match action {
                 UiAction::Trigger { action, .. } => self
                     .store
@@ -503,7 +504,11 @@ fn trigger_uses_core_press_and_keyboard_activation_once() {
     let _ = ui.dispatch(InputEvent::KeyUp {
         stroke: KeyStroke::logical(KeyCode::Space, Default::default()),
     });
-    let mut actions = ui.store.drain_actions(&mut ui.tree).into_iter();
+    let mut actions = ui
+        .store
+        .publish_frame(&mut ui.tree, [])
+        .unwrap()
+        .into_actions();
     assert!(matches!(actions.next(), Some(UiAction::Trigger {
         payload: Some(UiValue::Str(payload)), ..
     }) if payload.as_ref() == "signal"));
@@ -1242,7 +1247,12 @@ fn local_and_host_text_fields_use_the_same_draft_and_commit_path() {
         );
         let edit = state.edit_key().unwrap();
         ui.key(KeyCode::Enter);
-        let actions = ui.store.drain_actions(&mut ui.tree);
+        let actions = ui
+            .store
+            .publish_frame(&mut ui.tree, [])
+            .unwrap()
+            .into_actions()
+            .collect::<Vec<_>>();
         if local {
             assert!(actions.is_empty());
             assert_eq!(
@@ -1372,7 +1382,13 @@ fn candidate_confirmation_in_the_same_frame_does_not_submit_the_form() {
         assert!(response.ime_owned && response.consumed);
         assert_eq!(ui.tree.active_input_device(), device);
         assert!(ui.dispatch(InputEvent::KeyUp { stroke }).ime_owned);
-        assert!(ui.store.drain_actions(&mut ui.tree).is_empty());
+        assert!(
+            ui.store
+                .publish_frame(&mut ui.tree, [])
+                .unwrap()
+                .actions
+                .is_empty()
+        );
         assert_eq!(ui.tree.focused(), Some(ui.node("origin-editor")));
     }
 }
@@ -1425,7 +1441,12 @@ fn enter_confirms_the_field_before_the_form_can_submit() {
     );
     assert!(ui.activate("archive-pad").is_none());
     ui.key(KeyCode::Enter);
-    let actions = ui.store.drain_actions(&mut ui.tree);
+    let actions = ui
+        .store
+        .publish_frame(&mut ui.tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     let [
         UiAction::SetPath {
             phase: EditPhase::Begin,

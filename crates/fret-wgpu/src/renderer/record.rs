@@ -328,23 +328,20 @@ impl WgpuUiRenderer {
         if !Arc::ptr_eq(&self.id, &state.renderer_id) {
             return Err(RenderError::ForeignPassState);
         }
-        if state
-            .prepared
-            .as_ref()
-            .is_some_and(|frame| frame.awaiting_staging_submission)
-        {
-            return Err(RenderError::StagingUploadNotSubmitted);
+        if let Some(frame) = &state.prepared {
+            if state.revisions.textures.values().any(|texture| {
+                texture
+                    .binding
+                    .as_ref()
+                    .is_some_and(|slot| slot.is_invalidated())
+            }) {
+                return Err(RenderError::InvalidatedTextureCandidate);
+            }
+            if frame.awaiting_staging_submission {
+                return Err(RenderError::StagingUploadNotSubmitted);
+            }
         }
         Ok(())
-    }
-
-    pub(super) fn validate_attachment_size(&self, size: [u32; 2]) -> Result<(), RenderError> {
-        let max = self.device.limits().max_texture_dimension_2d;
-        if size.into_iter().all(|size| (1..=max).contains(&size)) {
-            Ok(())
-        } else {
-            Err(RenderError::InvalidAttachmentExtent)
-        }
     }
 
     fn record<'encoder>(
@@ -580,10 +577,12 @@ impl WgpuUiRenderer {
                 let pipelines = pipelines.expect("pipelines for a drawable batch");
                 match resources {
                     BatchResources::Quad => pass.set_pipeline(&pipelines[0]),
-                    BatchResources::Sprite(texture) | BatchResources::External(texture) => {
-                        let Some(binding) = texture.current_binding() else {
-                            continue;
-                        };
+                    BatchResources::Sprite(id) | BatchResources::External(id) => {
+                        let binding = state.revisions.textures[id]
+                            .binding
+                            .as_ref()
+                            .expect("prepared texture binding")
+                            .current_binding()?;
                         if let Some(owner) = binding.owner {
                             retained.textures.retain(owner);
                         }

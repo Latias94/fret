@@ -2,14 +2,14 @@ use std::{f32::consts::TAU, sync::Arc, time::Duration};
 
 use fret_core::{
     ChangeReason, ChangeSource, CommandContext, EditPhase, FocusMode, InputEvent, NodeId,
-    PointerId, PseudoState as P, SeatId, UiTree,
+    PointerId, PseudoState as P, SeatId, TransactionId, UiTree,
     behaviors::{
         FocusScope, Interaction, Layer, LayerKind, Placement, PlacementSide, PlacementSize,
         PlacementTarget,
     },
     input::{
-        ControlKeys, EventKind, GestureSpec, HitFilter, KeyCode, NavDirection, PointerButton,
-        PointerCapture, PointerLockCursor,
+        ControlKeys, EventKind, GestureSpec, HitFilter, InputDeviceId, KeyCode, NavDirection,
+        PointerButton, PointerCapture, PointerLockCursor,
     },
     layout::LayoutDirection,
     semantics::{
@@ -34,9 +34,9 @@ use crate::{
     ControlProjector, ControlSpec, ControlState, DismissAttempt, EditKey, EditOrigin, EditProposal,
     OverlayOpenState, PartCardinality as Count, PartId, PortDelta, PortKind, PortMode, Typeahead,
     controls::{Behavior, drag_number::scalar},
-    port::WriteRoute,
     projector::{Projection, activation},
     registry::{CONTENT, ITEM, TRIGGER, action_port, project, schema_parts, value_ports},
+    runtime::PointerContact,
 };
 
 const OPEN: ControlPortSpec = ControlPortSpec {
@@ -258,7 +258,6 @@ pub(super) struct RadioEdit {
 
 #[derive(Debug, Clone, Copy)]
 pub(super) enum RadioEditState {
-    Deferred(WriteRoute),
     Pending,
     Applied { revision: u64, readback: bool },
 }
@@ -300,7 +299,7 @@ pub(crate) struct Menus {
     confirm_radius: Option<f32>,
     start_angle: f32,
     aims: SmallVec<[RadialAim; 1]>,
-    pointer: Option<(PointerId, NodeId)>,
+    pointer: Option<(PointerContact, NodeId)>,
     typeahead: SmallVec<[(NodeId, SeatId, MenuSearch); 1]>,
 }
 
@@ -802,16 +801,16 @@ impl BaseRuntime {
         let held: SmallVec<[_; 1]> = self
             .menu_bar_presses
             .iter()
-            .filter_map(|(&(root, pointer), press)| {
+            .filter_map(|(&(root, contact @ (device, pointer)), press)| {
                 (press.bar == owner.filter(|_| from_bar)
                     && press.menu == id
                     && press.panel.is_none()
                     && root == surface
                     && tree.semantics_id(press.trigger) == press.identity
                     && tree
-                        .pointer_capture(pointer)
+                        .pointer_capture_for_device(device, pointer)
                         .is_some_and(|capture| capture.target == press.capture))
-                .then_some(pointer)
+                .then_some(contact)
             })
             .collect();
         let Behavior::Menus(menu) = &mut self.controls[id].behavior else {
@@ -1156,19 +1155,21 @@ impl BaseRuntime {
         if let Some(layer) = menu.layer.take() {
             tree.unregister_layer(layer);
         }
-        if let Some((pointer, _)) = menu.pointer.take() {
-            let _ = tree.release_pointer_capture(pointer, root);
+        if let Some((contact @ (device, pointer), _)) = menu.pointer.take() {
+            self.radials.remove(&contact);
+            let _ = tree.release_pointer_capture_for_device(device, pointer, root);
         }
-        self.menu_bar_presses.retain(|&(_, pointer), press| {
-            if press.bar != Some(id)
-                && press.menu != id
-                && press.panel.is_none_or(|(owner, _)| owner != id)
-            {
-                return true;
-            }
-            let _ = tree.release_pointer_capture(pointer, press.capture);
-            false
-        });
+        self.menu_bar_presses
+            .retain(|&(_, (device, pointer)), press| {
+                if press.bar != Some(id)
+                    && press.menu != id
+                    && press.panel.is_none_or(|(owner, _)| owner != id)
+                {
+                    return true;
+                }
+                let _ = tree.release_pointer_capture_for_device(device, pointer, press.capture);
+                false
+            });
         self.radial_aims.retain(|_, active| {
             active.retain(|owner| *owner != id);
             !active.is_empty()
@@ -1480,7 +1481,7 @@ impl BaseRuntime {
             return None;
         }
         let reason = ChangeReason::TriggerToggle;
-        let winner = self.prepare_menu_radio_edit(tree, id, origin, true, reason)?;
+        let winner = self.prepare_menu_radio_edit(tree, id, origin, true, None)?;
         if let Behavior::Menus(menu) = &mut self.controls[id].behavior {
             menu.selected_close = selection.map(|selection| (winner, true, selection));
         }
@@ -1489,9 +1490,13 @@ impl BaseRuntime {
                 target: self.controls[loser].root,
                 ..origin
             };
-            if let Some(loser_key) =
-                self.prepare_menu_radio_edit(tree, loser, origin, false, reason)
-            {
+            if let Some(loser_key) = self.prepare_menu_radio_edit(
+                tree,
+                loser,
+                origin,
+                false,
+                Some(TransactionId(winner.tx)),
+            ) {
                 let submitted = self.submit_menu_radio_group(tree, store, winner, loser_key);
                 if submitted.is_none() && self.controls[loser].edit_key() == Some(loser_key) {
                     self.cancel_edit(tree, loser, false, reason);
@@ -1515,12 +1520,13 @@ impl BaseRuntime {
         id: ControlId,
         origin: EditOrigin,
         checked: bool,
-        reason: ChangeReason,
+        tx: Option<TransactionId>,
     ) -> Option<EditKey> {
         if self.controls[id].draft.is_some() {
             self.cancel(tree, id, false);
         }
-        self.begin_edit(tree, id, origin, reason)?;
+        let reason = ChangeReason::TriggerToggle;
+        self.begin_edit_in(tree, id, origin, reason, tx)?;
         let key = self.preview_edit(
             tree,
             id,
@@ -1958,25 +1964,28 @@ impl BaseRuntime {
             let mut handoff = None;
             let instant = if let Some(MenuAfter::Switch {
                 target: Some(target),
-                pointer,
+                contact,
             }) = &close.after
             {
-                if let (MenuSwitchScope::Bar(bar), Some(pointer), Some(previous)) =
-                    (target.scope, *pointer, close.steps.last())
+                if let (
+                    MenuSwitchScope::Bar(bar),
+                    Some(contact @ (device, pointer)),
+                    Some(previous),
+                ) = (target.scope, *contact, close.steps.last())
                 {
-                    let gesture = (close.surface, pointer);
+                    let gesture = (close.surface, contact);
                     if self.menu_bar_presses.get(&gesture).is_some_and(|press| {
                         press.bar == Some(bar)
                             && press.menu == previous.id
                             && press.armed
                             && tree
-                                .pointer_capture(pointer)
+                                .pointer_capture_for_device(device, pointer)
                                 .is_some_and(|capture| capture.target == press.capture)
                     }) {
                         handoff = self
                             .menu_bar_presses
                             .remove(&gesture)
-                            .map(|press| (pointer, press));
+                            .map(|press| (contact, press));
                     }
                 }
                 true
@@ -2016,17 +2025,20 @@ impl BaseRuntime {
                     target: Some(target),
                     ..
                 }) => {
-                    if let Some((pointer, mut press)) = handoff
+                    if let Some((contact @ (device, pointer), mut press)) = handoff
                         && tree.semantics_id(target.trigger) == target.trigger_identity
                         && let Some(owner) = self.part_owner(target.trigger)
                         && self.menu_trigger_enabled(tree, owner.control, target.trigger)
-                        && tree.capture_pointer(PointerCapture {
-                            id: pointer,
-                            target: target.trigger,
-                            button: PointerButton::Primary,
-                            pointer_lock: false,
-                            cancel_on_escape: true,
-                        })
+                        && tree.capture_pointer_for_device(
+                            device,
+                            PointerCapture {
+                                id: pointer,
+                                target: target.trigger,
+                                button: PointerButton::Primary,
+                                pointer_lock: false,
+                                cancel_on_escape: true,
+                            },
+                        )
                     {
                         press.menu = owner.control;
                         press.trigger = target.trigger;
@@ -2034,7 +2046,7 @@ impl BaseRuntime {
                         press.capture = target.trigger;
                         press.panel = None;
                         self.menu_bar_presses
-                            .insert((close.surface, pointer), press);
+                            .insert((close.surface, contact), press);
                     }
                     self.perform_menu_switch(tree, store, target, true);
                 }
@@ -2318,7 +2330,7 @@ impl BaseRuntime {
                             focus: intent.focus,
                             point: intent.point,
                         },
-                        intent.hover.map(|hover| hover.pointer),
+                        intent.hover.map(|hover| hover.contact),
                     )
                     .edit();
             }
@@ -2492,10 +2504,13 @@ impl BaseRuntime {
         store: &mut DataStore,
         surface: NodeId,
         event: &InputEvent,
+        device: InputDeviceId,
         filter: Option<&HitFilter<'_>>,
     ) {
-        if let InputEvent::PointerMove { id, point, .. } = *event
-            && let Some(press) = self.menu_bar_presses.get_mut(&(surface, id))
+        let contact = event.pointer_id().map(|id| (device, id));
+        if let InputEvent::PointerMove { point, .. } = *event
+            && let Some(contact) = contact
+            && let Some(press) = self.menu_bar_presses.get_mut(&(surface, contact))
         {
             press.armed |= press.moved(point);
         }
@@ -2537,13 +2552,13 @@ impl BaseRuntime {
                 }
                 match *event {
                     InputEvent::WindowFocus(false) => true,
-                    InputEvent::PointerLeave { id }
-                    | InputEvent::PointerCancel { id }
-                    | InputEvent::PointerDown { id, .. } => id == hover.pointer,
-                    InputEvent::PointerMove { id, .. } if id == hover.pointer => {
+                    InputEvent::PointerLeave { .. }
+                    | InputEvent::PointerCancel { .. }
+                    | InputEvent::PointerDown { .. } => contact == Some(hover.contact),
+                    InputEvent::PointerMove { id, .. } if contact == Some(hover.contact) => {
                         !self.valid_menu_hover(tree, hover)
                             || tree
-                                .pointer_hit_in(surface, id)
+                                .pointer_hit_in_for_device(surface, device, id)
                                 .and_then(|hit| self.current_menu_item(tree, hit))
                                 != Some((hover.parent.id, hover.target))
                     }
@@ -2555,17 +2570,23 @@ impl BaseRuntime {
             self.cancel(tree, id, true);
             self.project(tree, id);
         }
-        if let InputEvent::PointerMove { id, point, .. } = *event
-            && tree.pointer_hover_eligible(id)
-            && (tree.pointer_capture(id).is_none()
-                || self.menu_bar_press(tree, surface, id).is_some())
-        {
-            let hit = if tree.pointer_capture(id).is_none() {
-                tree.pointer_hit_in(surface, id)
+        let motion = match *event {
+            InputEvent::PointerMove { id, point, .. }
+                if tree.pointer_hover_eligible(id)
+                    && (tree.pointer_capture_for_device(device, id).is_none()
+                        || self.menu_bar_press(tree, surface, (device, id)).is_some()) =>
+            {
+                Some((id, point))
+            }
+            _ => None,
+        };
+        if let Some((id, point)) = motion {
+            let hit = if tree.pointer_capture_for_device(device, id).is_none() {
+                tree.pointer_hit_in_for_device(surface, device, id)
             } else {
                 tree.hit_test_with(surface, point, filter)
             };
-            self.update_menu_hover(tree, surface, id, hit);
+            self.update_menu_hover(tree, surface, (device, id), hit);
         } else if matches!(
             event,
             InputEvent::PointerMove { .. }
@@ -2574,29 +2595,24 @@ impl BaseRuntime {
                 | InputEvent::PointerCancel { .. }
                 | InputEvent::WindowFocus(false)
         ) {
-            self.cancel_menu_hover(surface, event.pointer_id());
+            self.cancel_menu_hover(surface, contact);
             if let InputEvent::PointerLeave { id } = *event
                 && tree.pointer_hover_eligible(id)
             {
-                self.update_menu_hover(tree, surface, id, None);
+                self.update_menu_hover(tree, surface, (device, id), None);
             }
         }
-        let (pointer, point) = match *event {
-            InputEvent::PointerMove { id, point, .. }
-                if tree.pointer_hover_eligible(id)
-                    && (tree.pointer_capture(id).is_none()
-                        || self.menu_bar_press(tree, surface, id).is_some()) =>
-            {
-                (Some(id), Some(point))
-            }
-            InputEvent::PointerMove { id, .. }
-            | InputEvent::PointerLeave { id }
-            | InputEvent::PointerCancel { id } => (Some(id), None),
-            InputEvent::WindowFocus(false) => (None, None),
-            _ => return,
-        };
-        let mut hovered = pointer.zip(point).and_then(|(pointer, point)| {
-            self.hovered_menu_switch(tree, surface, event.seat(), pointer, point, filter)
+        if !matches!(
+            event,
+            InputEvent::PointerMove { .. }
+                | InputEvent::PointerLeave { .. }
+                | InputEvent::PointerCancel { .. }
+                | InputEvent::WindowFocus(false)
+        ) {
+            return;
+        }
+        let mut hovered = motion.and_then(|(id, point)| {
+            self.hovered_menu_switch(tree, surface, event.seat(), (device, id), point, filter)
         });
         for id in self.active_edits.iter().copied() {
             let control = &mut self.controls[id];
@@ -2613,14 +2629,14 @@ impl BaseRuntime {
                         after:
                             Some(MenuAfter::Switch {
                                 target,
-                                pointer: Some(pending_pointer),
+                                contact: Some(pending_contact),
                             }),
                         steps,
                         ..
                     },
                 )) = &mut menu.completion
                 && *key == pending_key
-                && pointer.is_none_or(|pointer| *pending_pointer == pointer)
+                && contact.is_none_or(|contact| *pending_contact == contact)
             {
                 // Keep the close transaction and replace its continuation with the current hit.
                 *target = if hovered.as_ref().is_some_and(|(previous, _)| {
@@ -2631,11 +2647,11 @@ impl BaseRuntime {
                     .as_ref()
                     .and_then(|target| target.hover)
                     .is_some_and(|hover| {
-                        pointer
-                            .zip(point)
-                            .is_some_and(|(pointer, _)| pointer == hover.pointer)
-                            && tree.pointer_hovers(hover.pointer, hover.target)
-                            && tree.pointer_capture(hover.pointer).is_none()
+                        let (device, pointer) = hover.contact;
+                        motion.is_some()
+                            && contact == Some(hover.contact)
+                            && tree.pointer_hovers_for_device(device, pointer, hover.target)
+                            && tree.pointer_capture_for_device(device, pointer).is_none()
                     })
                 {
                     target.take()
@@ -2645,11 +2661,11 @@ impl BaseRuntime {
             }
         }
         if let Some((previous, switch)) = hovered {
-            self.close_for_menu_switch(tree, store, previous, switch, pointer);
+            self.close_for_menu_switch(tree, store, previous, switch, contact);
         }
     }
 
-    fn cancel_menu_hover(&mut self, surface: NodeId, pointer: Option<PointerId>) {
+    fn cancel_menu_hover(&mut self, surface: NodeId, contact: Option<PointerContact>) {
         self.timed.retain(|&id| {
             let Some(control) = self.controls.get_mut(id) else {
                 return false;
@@ -2657,7 +2673,7 @@ impl BaseRuntime {
             if let Behavior::Menus(menu) = &mut control.behavior
                 && menu.hover.as_ref().is_some_and(|hover| {
                     hover.surface == surface
-                        && pointer.is_none_or(|pointer| pointer == hover.pointer)
+                        && contact.is_none_or(|contact| contact == hover.contact)
                 })
             {
                 menu.hover = None;
@@ -2692,11 +2708,18 @@ impl BaseRuntime {
         &mut self,
         tree: &mut UiTree,
         surface: NodeId,
-        pointer: PointerId,
+        contact: PointerContact,
         hit: Option<NodeId>,
     ) {
-        self.menu_pointer_focus = None;
-        self.schedule_menu_hover_leaves(tree, surface, pointer, hit);
+        if hit.is_some()
+            || self
+                .menu_pointer_focus
+                .is_some_and(|owner| owner.surface == surface && owner.contact == contact)
+        {
+            self.menu_pointer_focus = None;
+        }
+        let (device, pointer) = contact;
+        self.schedule_menu_hover_leaves(tree, surface, contact, hit);
         let raw_hit = hit;
         let hit = hit.and_then(|hit| self.current_menu_item(tree, hit));
         self.timed.retain(|&id| {
@@ -2707,7 +2730,7 @@ impl BaseRuntime {
                 && menu
                     .hover
                     .as_ref()
-                    .is_some_and(|hover| hover.surface == surface && hover.pointer == pointer)
+                    .is_some_and(|hover| hover.surface == surface && hover.contact == contact)
             {
                 if hit == menu.hover.as_ref().map(|hover| (id, hover.target)) {
                     return true;
@@ -2725,7 +2748,9 @@ impl BaseRuntime {
         let protected = next.is_none()
             && child
                 .and_then(|child| self.controls[child].part(TRIGGER))
-                .is_some_and(|anchor| anchor != target && tree.pointer_hovers(pointer, anchor));
+                .is_some_and(|anchor| {
+                    anchor != target && tree.pointer_hovers_for_device(device, pointer, anchor)
+                });
         if protected {
             return;
         }
@@ -2734,7 +2759,7 @@ impl BaseRuntime {
         {
             self.menu_pointer_focus = Some(MenuPointerFocus {
                 surface,
-                pointer,
+                contact,
                 hit: raw_hit,
                 focus_revision: tree.focus_revision_for_seat(SeatId::PRIMARY),
             });
@@ -2754,7 +2779,7 @@ impl BaseRuntime {
         }
         menu.hover = Some(MenuHover {
             surface,
-            pointer,
+            contact,
             target,
             identity: tree.semantics_id(target),
             parent: parent_layer,
@@ -2767,7 +2792,7 @@ impl BaseRuntime {
         &mut self,
         tree: &mut UiTree,
         surface: NodeId,
-        pointer: PointerId,
+        contact: PointerContact,
         hit: Option<NodeId>,
     ) {
         let panels: SmallVec<[_; 4]> = tree
@@ -2796,7 +2821,7 @@ impl BaseRuntime {
             } else if menu.hover_leave.is_none() && self.timed.insert(tree, id, control.root) {
                 menu.hover_leave = Some(MenuLeave {
                     surface,
-                    pointer,
+                    contact,
                     presentation: menu.presentation,
                     remaining: SUBMENU_DELAY,
                 });
@@ -2858,13 +2883,14 @@ impl BaseRuntime {
     }
 
     fn valid_menu_hover(&self, tree: &UiTree, hover: MenuHover) -> bool {
+        let (device, pointer) = hover.contact;
         self.valid_menu_parent(tree, hover.surface, hover.parent)
             && tree.semantics_id(hover.target) == hover.identity
             && tree.window_has_focus(hover.surface)
-            && tree.pointer_hover_eligible(hover.pointer)
-            && tree.pointer_capture(hover.pointer).is_none()
+            && tree.pointer_hover_eligible(pointer)
+            && tree.pointer_capture_for_device(device, pointer).is_none()
             && tree
-                .pointer_hit_in(hover.surface, hover.pointer)
+                .pointer_hit_in_for_device(hover.surface, device, pointer)
                 .and_then(|hit| self.current_menu_item(tree, hit))
                 == Some((hover.parent.id, hover.target))
     }
@@ -2873,24 +2899,25 @@ impl BaseRuntime {
         let Some(owner) = self.menu_pointer_focus else {
             return;
         };
+        let (device, pointer) = owner.contact;
         if tree.focus_revision_for_seat(SeatId::PRIMARY) != owner.focus_revision
             || !tree.window_has_focus(owner.surface)
-            || !tree.pointer_hover_eligible(owner.pointer)
-            || tree.pointer_capture(owner.pointer).is_some()
+            || !tree.pointer_hover_eligible(pointer)
+            || tree.pointer_capture_for_device(device, pointer).is_some()
         {
             self.menu_pointer_focus = None;
             return;
         }
-        let hit = tree.pointer_hit_in(owner.surface, owner.pointer);
+        let hit = tree.pointer_hit_in_for_device(owner.surface, device, pointer);
         if hit != owner.hit {
-            self.update_menu_hover(tree, owner.surface, owner.pointer, hit);
+            self.update_menu_hover(tree, owner.surface, owner.contact, hit);
         }
     }
 
     pub(super) fn advance_menu_corridors(&mut self, tree: &mut UiTree) {
-        while let Some((surface, hit, source)) = tree.take_rested_submenu_hover_update() {
-            if source == ChangeSource::Mouse {
-                self.update_menu_hover(tree, surface, PointerId::Mouse, hit);
+        while let Some((surface, contact, hit)) = tree.take_rested_submenu_pointer_hover() {
+            if contact.1.source() == ChangeSource::Mouse {
+                self.update_menu_hover(tree, surface, contact, hit);
             }
         }
     }
@@ -2906,10 +2933,11 @@ impl BaseRuntime {
             && let Behavior::Menus(menu) = &mut control.behavior
             && let Some(hold) = &mut menu.context_hold
         {
+            let (device, pointer) = hold.contact;
             if !tree.window_has_focus(hold.surface)
                 || tree.semantics_id(hold.target) != hold.identity
                 || !tree.can_interact_in(hold.surface, hold.target, Interaction::Pointer)
-                || tree.pointer_capture(hold.pointer) != hold.capture
+                || tree.pointer_capture_for_device(device, pointer) != hold.capture
             {
                 menu.context_hold = None;
             } else {
@@ -2922,14 +2950,15 @@ impl BaseRuntime {
                 menu.context_hold = None;
                 self.timed.remove(&id);
                 if let Some(capture) = hold.capture {
-                    let _ = tree.release_pointer_capture(hold.pointer, capture.target);
+                    let _ =
+                        tree.release_pointer_capture_for_device(device, pointer, capture.target);
                 }
                 self.invoke_context_menu(
                     tree,
                     store,
                     hold.surface,
                     SeatId::PRIMARY,
-                    hold.pointer.source(),
+                    pointer.source(),
                     hold.target,
                     Some(hold.point),
                 );
@@ -2943,16 +2972,17 @@ impl BaseRuntime {
         if let Behavior::Menus(menu) = &mut self.controls[id].behavior
             && let Some(mut leave) = menu.hover_leave.take()
         {
+            let (device, pointer) = leave.contact;
             leave.remaining = leave.remaining.saturating_sub(elapsed);
             if leave.presentation == menu.presentation
                 && tree.window_has_focus(leave.surface)
-                && tree.pointer_hover_eligible(leave.pointer)
+                && tree.pointer_hover_eligible(pointer)
                 && !self.hit_in_hovered_branch(
                     tree,
                     id,
                     leave.surface,
                     panel,
-                    tree.pointer_hit_in(leave.surface, leave.pointer),
+                    tree.pointer_hit_in_for_device(leave.surface, device, pointer),
                 )
             {
                 if leave.remaining.is_zero() {
@@ -2962,7 +2992,7 @@ impl BaseRuntime {
                         id,
                         MenuClose {
                             surface: leave.surface,
-                            source: leave.pointer.source(),
+                            source: pointer.source(),
                             reason: ChangeReason::Blur,
                             ..MenuClose::default()
                         },
@@ -3009,7 +3039,7 @@ impl BaseRuntime {
         let surface = hover.surface;
         let target = hover.target;
         let seat = SeatId::PRIMARY;
-        let source = hover.pointer.source();
+        let source = hover.contact.1.source();
         if let Some(next) = next {
             let _ = self.open_menu(
                 tree,
@@ -3050,7 +3080,7 @@ impl BaseRuntime {
         tree: &UiTree,
         surface: NodeId,
         seat: SeatId,
-        pointer: PointerId,
+        contact: PointerContact,
         point: [f32; 2],
         filter: Option<&HitFilter<'_>>,
     ) -> Option<(ControlId, MenuTarget)> {
@@ -3071,12 +3101,12 @@ impl BaseRuntime {
         let previous = self.part_owner(active.root)?.control;
         if self
             .menu_bar_presses
-            .get(&(surface, pointer))
+            .get(&(surface, contact))
             .is_some_and(|press| press.bar.is_some() && !press.armed)
         {
             return None;
         }
-        let hit = tree.menu_bar_hit_test(surface, top.root, point, filter)?;
+        let hit = tree.menu_bar_hit_test_for_device(surface, top.root, contact, point, filter)?;
         let (next, trigger) = self.target(tree, hit)?;
         if previous == next
             || self.controls[next].part(TRIGGER) != Some(trigger)
@@ -3106,7 +3136,7 @@ impl BaseRuntime {
                 trigger_identity: tree.semantics_id(trigger),
                 surface,
                 seat,
-                source: pointer.source(),
+                source: contact.1.source(),
                 hover: None,
                 focus: MenuInitialFocus::FirstEnabled,
                 point: None,
@@ -3171,6 +3201,15 @@ impl BaseRuntime {
             return handled;
         }
         if input.cleanup_only || input.composing {
+            if matches!(
+                input.event,
+                InputEvent::PointerUp { .. }
+                    | InputEvent::PointerLeave { .. }
+                    | InputEvent::PointerCancel { .. }
+                    | InputEvent::WindowFocus(false)
+            ) {
+                self.route_context_hold(input);
+            }
             return false;
         }
         self.route_context_hold(input);
@@ -3660,10 +3699,10 @@ impl BaseRuntime {
     }
 
     fn route_context_hold(&mut self, input: &mut RoutedInput<'_>) {
-        let pointer = match *input.event {
+        let contact = match *input.event {
             InputEvent::WindowFocus(false) => None,
-            _ => match input.event.pointer_id() {
-                Some(pointer @ PointerId::Touch(_)) => Some(pointer),
+            _ => match input.pointer_contact() {
+                Some(contact @ (_, PointerId::Touch(_))) => Some(contact),
                 _ => return,
             },
         };
@@ -3682,7 +3721,7 @@ impl BaseRuntime {
                 return true;
             }
             let cancel = match *input.event {
-                InputEvent::PointerDown { .. } => {
+                InputEvent::PointerDown { .. } if input.pointer_device == hold.contact.0 => {
                     let same_mount = input.target.is_some_and(|target| {
                         input.tree.same_interaction_mount(hold.target, target)
                     });
@@ -3690,13 +3729,13 @@ impl BaseRuntime {
                     same_mount
                 }
                 InputEvent::WindowFocus(false) => true,
-                InputEvent::PointerMove { id, point, .. } if id == hold.pointer => {
+                InputEvent::PointerMove { id, point, .. } if contact == Some(hold.contact) => {
                     (point[0] - hold.point[0]).hypot(point[1] - hold.point[1])
                         > input.tree.gesture_slop(id)
                 }
-                InputEvent::PointerUp { id, .. }
-                | InputEvent::PointerLeave { id }
-                | InputEvent::PointerCancel { id } => id == hold.pointer,
+                InputEvent::PointerUp { .. }
+                | InputEvent::PointerLeave { .. }
+                | InputEvent::PointerCancel { .. } => contact == Some(hold.contact),
                 _ => false,
             };
             if cancel {
@@ -3715,20 +3754,21 @@ impl BaseRuntime {
         if busy || !point.iter().all(|value| value.is_finite()) {
             return;
         }
-        if let (Some(pointer), Some(target)) = (pointer, input.target)
+        if let (Some(contact @ (device, pointer)), Some(target)) = (contact, input.target)
             && input
                 .tree
                 .can_interact_in(input.surface, target, Interaction::Activate)
             && let Some(id) = self.context_menu_at(input.tree, target)
             && self.timed.insert(input.tree, id, self.controls[id].root)
             && let Behavior::Menus(menu) = &mut self.controls[id].behavior
+            && menu.context_hold.is_none()
         {
             menu.context_hold = Some(ContextHold {
                 surface: input.surface,
-                pointer,
+                contact,
                 target,
                 identity: input.tree.semantics_id(target),
-                capture: input.tree.pointer_capture(pointer),
+                capture: input.tree.pointer_capture_for_device(device, pointer),
                 point,
                 remaining: CONTEXT_HOLD_DELAY,
             });
@@ -3747,9 +3787,9 @@ impl BaseRuntime {
         &self,
         tree: &UiTree,
         surface: NodeId,
-        pointer: PointerId,
+        contact: PointerContact,
     ) -> Option<ControlId> {
-        let press = self.menu_bar_presses.get(&(surface, pointer))?;
+        let press = self.menu_bar_presses.get(&(surface, contact))?;
         press
             .bar
             .filter(|_| tree.semantics_id(press.trigger) == press.identity)
@@ -3762,44 +3802,49 @@ impl BaseRuntime {
         id: ControlId,
         content: NodeId,
         surface: NodeId,
-        held: &[PointerId],
+        held: &[PointerContact],
     ) {
         let Behavior::Menus(popup) = &self.controls[id].behavior else {
             return;
         };
         let presentation = popup.presentation;
         let open = popup.open.presented;
-        self.menu_bar_presses.retain(|&(root, pointer), press| {
-            if root != surface || press.bar != bar || bar.is_none() && press.menu != id {
-                return true;
-            }
-            if tree.semantics_id(press.trigger) != press.identity {
-                return false;
-            }
-            let live = tree.pointer_capture(pointer);
-            if open && press.menu == id && press.panel.is_none() && held.contains(&pointer) {
-                let captured = if live.is_some_and(|capture| capture.target == press.capture) {
-                    tree.transfer_pointer_capture(pointer, content)
-                } else {
-                    live.is_none()
-                        && tree.capture_pointer(PointerCapture {
-                            id: pointer,
-                            target: content,
-                            button: PointerButton::Primary,
-                            pointer_lock: false,
-                            cancel_on_escape: true,
-                        })
-                };
-                if !captured {
-                    let _ = tree.release_pointer_capture(pointer, press.capture);
+        self.menu_bar_presses
+            .retain(|&(root, contact @ (device, pointer)), press| {
+                if root != surface || press.bar != bar || bar.is_none() && press.menu != id {
+                    return true;
+                }
+                if tree.semantics_id(press.trigger) != press.identity {
                     return false;
                 }
-                press.capture = content;
-                press.panel = Some((id, presentation));
-                return true;
-            }
-            live.is_some_and(|capture| capture.target == press.capture)
-        });
+                let live = tree.pointer_capture_for_device(device, pointer);
+                if open && press.menu == id && press.panel.is_none() && held.contains(&contact) {
+                    let captured = if live.is_some_and(|capture| capture.target == press.capture) {
+                        tree.transfer_pointer_capture_for_device(device, pointer, content)
+                    } else {
+                        live.is_none()
+                            && tree.capture_pointer_for_device(
+                                device,
+                                PointerCapture {
+                                    id: pointer,
+                                    target: content,
+                                    button: PointerButton::Primary,
+                                    pointer_lock: false,
+                                    cancel_on_escape: true,
+                                },
+                            )
+                    };
+                    if !captured {
+                        let _ =
+                            tree.release_pointer_capture_for_device(device, pointer, press.capture);
+                        return false;
+                    }
+                    press.capture = content;
+                    press.panel = Some((id, presentation));
+                    return true;
+                }
+                live.is_some_and(|capture| capture.target == press.capture)
+            });
     }
 
     fn route_menu_bar_press(&mut self, input: &mut RoutedInput<'_>) -> Option<bool> {
@@ -3807,8 +3852,8 @@ impl BaseRuntime {
             self.menu_bar_presses
                 .retain(|&(surface, _), _| surface != input.surface);
         }
-        let pointer = input.event.pointer_id()?;
-        let gesture = (input.surface, pointer);
+        let contact @ (device, pointer) = input.pointer_contact()?;
+        let gesture = (input.surface, contact);
         match *input.event {
             InputEvent::PointerDown {
                 button: PointerButton::Primary,
@@ -3835,13 +3880,16 @@ impl BaseRuntime {
                     || !input
                         .tree
                         .can_interact_in(input.surface, trigger, Interaction::Activate)
-                    || !input.tree.capture_pointer(PointerCapture {
-                        id: pointer,
-                        target: trigger,
-                        button: PointerButton::Primary,
-                        pointer_lock: false,
-                        cancel_on_escape: true,
-                    })
+                    || !input.tree.capture_pointer_for_device(
+                        device,
+                        PointerCapture {
+                            id: pointer,
+                            target: trigger,
+                            button: PointerButton::Primary,
+                            pointer_lock: false,
+                            cancel_on_escape: true,
+                        },
+                    )
                 {
                     return None;
                 }
@@ -3929,7 +3977,11 @@ impl BaseRuntime {
             }
             InputEvent::PointerCancel { .. } | InputEvent::PointerLeave { .. } => {
                 if let Some(press) = self.menu_bar_presses.remove(&gesture) {
-                    let _ = input.tree.release_pointer_capture(pointer, press.capture);
+                    let _ = input.tree.release_pointer_capture_for_device(
+                        device,
+                        pointer,
+                        press.capture,
+                    );
                 }
                 None
             }
@@ -4056,7 +4108,7 @@ impl BaseRuntime {
         store: &mut DataStore,
         id: ControlId,
         switch: MenuTarget,
-        pointer: Option<PointerId>,
+        contact: Option<PointerContact>,
     ) -> MenuCloseResult {
         self.close_menu(
             tree,
@@ -4069,7 +4121,7 @@ impl BaseRuntime {
                 reason: ChangeReason::TriggerToggle,
                 after: Some(MenuAfter::Switch {
                     target: Some(switch),
-                    pointer,
+                    contact,
                 }),
                 ..MenuClose::default()
             },
@@ -4154,6 +4206,7 @@ impl BaseRuntime {
     }
 
     fn route_radial(&mut self, input: &mut RoutedInput<'_>) -> Option<bool> {
+        let contact = input.pointer_contact();
         let released = match *input.event {
             InputEvent::PointerUp {
                 id,
@@ -4165,28 +4218,26 @@ impl BaseRuntime {
             _ => None,
         };
         let mut lost = SmallVec::<[_; 2]>::new();
-        self.radials.retain(|pointer, id| {
+        self.radials.retain(|&(device, pointer), id| {
             let keep = self.controls.get(*id).is_some_and(|control| {
-                released
-                    .is_some_and(|capture| capture.target == control.root && capture.id == *pointer)
+                (contact == Some((device, pointer))
+                    && released.is_some_and(|capture| capture.target == control.root))
                     || input
                         .tree
-                        .pointer_capture(*pointer)
+                        .pointer_capture_for_device(device, pointer)
                         .is_some_and(|capture| capture.target == control.root)
             });
             if !keep {
-                lost.push((*pointer, *id));
+                lost.push(((device, pointer), *id));
             }
             keep
         });
-        let lost_current = lost
-            .iter()
-            .any(|(pointer, _)| Some(*pointer) == input.event.pointer_id());
-        for (pointer, id) in lost {
+        let lost_current = lost.iter().any(|(lost, _)| Some(*lost) == contact);
+        for (lost, id) in lost {
             if let Some(control) = self.controls.get_mut(id)
                 && let Behavior::Menus(menu) = &mut control.behavior
                 && let Some((owner, surface)) = menu.pointer
-                && owner == pointer
+                && owner == lost
             {
                 menu.pointer = None;
                 self.clear_radial_aim(input.tree, id, surface, SeatId::PRIMARY);
@@ -4213,42 +4264,35 @@ impl BaseRuntime {
             }
             _ => {}
         }
-        let pointer = match input.event {
-            InputEvent::PointerDown { id, .. }
-            | InputEvent::PointerMove { id, .. }
-            | InputEvent::PointerUp { id, .. }
-            | InputEvent::PointerCancel { id }
-            | InputEvent::PointerLeave { id } => *id,
-            _ => {
-                if let Some((id, _)) = input.before.and_then(|node| self.target(input.tree, node))
-                    && self.controls[id].spec.kind == ControlKind::RadialMenu
-                {
-                    let seat = input.event.seat();
-                    if input.key() == Some(KeyCode::Escape) {
-                        self.clear_radial_aim(input.tree, id, input.surface, seat);
-                        return Some(true);
-                    }
-                    if let Some(KeyCode::Arrow(direction)) = input.key()
-                        && input.tree.input_control_key().is_some()
-                    {
-                        let vector = match direction {
-                            NavDirection::Left => [-1.0, 0.0],
-                            NavDirection::Right => [1.0, 0.0],
-                            NavDirection::Up => [0.0, -1.0],
-                            NavDirection::Down => [0.0, 1.0],
-                            NavDirection::UpLeft => [-1.0, -1.0],
-                            NavDirection::UpRight => [1.0, -1.0],
-                            NavDirection::DownLeft => [-1.0, 1.0],
-                            NavDirection::DownRight => [1.0, 1.0],
-                        };
-                        self.aim_radial_menu(input.tree, input.surface, seat, id, vector, 0.0);
-                        return Some(true);
-                    }
+        let Some(contact @ (device, pointer)) = contact else {
+            if let Some((id, _)) = input.before.and_then(|node| self.target(input.tree, node))
+                && self.controls[id].spec.kind == ControlKind::RadialMenu
+            {
+                let seat = input.event.seat();
+                if input.key() == Some(KeyCode::Escape) {
+                    self.clear_radial_aim(input.tree, id, input.surface, seat);
+                    return Some(true);
                 }
-                return None;
+                if let Some(KeyCode::Arrow(direction)) = input.key()
+                    && input.tree.input_control_key().is_some()
+                {
+                    let vector = match direction {
+                        NavDirection::Left => [-1.0, 0.0],
+                        NavDirection::Right => [1.0, 0.0],
+                        NavDirection::Up => [0.0, -1.0],
+                        NavDirection::Down => [0.0, 1.0],
+                        NavDirection::UpLeft => [-1.0, -1.0],
+                        NavDirection::UpRight => [1.0, -1.0],
+                        NavDirection::DownLeft => [-1.0, 1.0],
+                        NavDirection::DownRight => [1.0, 1.0],
+                    };
+                    self.aim_radial_menu(input.tree, input.surface, seat, id, vector, 0.0);
+                    return Some(true);
+                }
             }
+            return None;
         };
-        let id = self.radials.get(&pointer).copied().or_else(|| {
+        let id = self.radials.get(&contact).copied().or_else(|| {
             let (id, _) = self.target(input.tree, input.target?)?;
             (self.controls.get(id)?.spec.kind == ControlKind::RadialMenu).then_some(id)
         })?;
@@ -4272,7 +4316,7 @@ impl BaseRuntime {
         {
             return None;
         }
-        let session = Some((pointer, surface));
+        let session = Some((contact, surface));
         let point = match input.event {
             InputEvent::PointerDown {
                 button: PointerButton::Primary,
@@ -4287,9 +4331,12 @@ impl BaseRuntime {
                     cancel_on_escape: true,
                 };
                 if menu.confirm_radius.is_some() {
-                    let gesture = input
-                        .tree
-                        .pointer_gesture(surface, pointer, capture.button)?;
+                    let gesture = input.tree.pointer_gesture_for_device(
+                        surface,
+                        device,
+                        pointer,
+                        capture.button,
+                    )?;
                     let candidate = self
                         .register_control_gesture(
                             input.tree,
@@ -4309,13 +4356,17 @@ impl BaseRuntime {
                         input.tree.cancel_gesture_candidate(gesture, candidate);
                         return None;
                     }
-                } else if !input.tree.capture_controller_edit_pointer(capture) {
+                } else if !input.tree.capture_controller_edit_pointer_for_device(
+                    device,
+                    capture,
+                    PointerLockCursor::Visible,
+                ) {
                     return None;
                 }
                 if let Behavior::Menus(menu) = &mut self.controls[id].behavior {
                     menu.pointer = session;
                 }
-                self.radials.insert(pointer, id);
+                self.radials.insert(contact, id);
                 Some(*point)
             }
             InputEvent::PointerMove { point, .. } if menu.pointer == session => Some(*point),
@@ -4384,7 +4435,7 @@ impl BaseRuntime {
                 .is_some_and(|(radius, [x, y])| x.hypot(y) > radius)
             && input
                 .tree
-                .pointer_gesture(surface, pointer, PointerButton::Primary)
+                .pointer_gesture_for_device(surface, device, pointer, PointerButton::Primary)
                 .and_then(|gesture| input.tree.gesture_arena().sequence(gesture))
                 .is_some_and(|sequence| sequence.max_excursion > 0.0)
             && chosen.is_some_and(|target| {
@@ -4404,8 +4455,10 @@ impl BaseRuntime {
             && let Behavior::Menus(menu) = &mut self.controls[id].behavior
         {
             menu.pointer = None;
-            self.radials.remove(&pointer);
-            let _ = input.tree.release_pointer_capture(pointer, root);
+            self.radials.remove(&contact);
+            let _ = input
+                .tree
+                .release_pointer_capture_for_device(device, pointer, root);
         }
         self.set_radial_aim(input.tree, id, surface, seat, active);
         if terminal && let Some(target) = chosen {
@@ -4707,7 +4760,7 @@ enum MenuAfter {
     FocusHovered(MenuHover),
     Switch {
         target: Option<MenuTarget>,
-        pointer: Option<PointerId>,
+        contact: Option<PointerContact>,
     },
     Tab(MenuTab),
     Reposition {
@@ -4749,7 +4802,7 @@ enum MenuSwitchScope {
 #[derive(Clone, Copy, Debug)]
 struct MenuHover {
     surface: NodeId,
-    pointer: PointerId,
+    contact: PointerContact,
     target: NodeId,
     identity: u64,
     parent: MenuLayer,
@@ -4759,7 +4812,7 @@ struct MenuHover {
 #[derive(Clone, Copy, Debug)]
 struct MenuLeave {
     surface: NodeId,
-    pointer: PointerId,
+    contact: PointerContact,
     presentation: u64,
     remaining: Duration,
 }
@@ -4767,7 +4820,7 @@ struct MenuLeave {
 #[derive(Clone, Copy, Debug)]
 struct ContextHold {
     surface: NodeId,
-    pointer: PointerId,
+    contact: PointerContact,
     target: NodeId,
     identity: u64,
     capture: Option<PointerCapture>,
@@ -4796,7 +4849,7 @@ impl MenuBarPress {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct MenuPointerFocus {
     surface: NodeId,
-    pointer: PointerId,
+    contact: PointerContact,
     hit: Option<NodeId>,
     focus_revision: u64,
 }
@@ -4892,6 +4945,7 @@ mod tests {
             extern initial_rows: List<Row> = "initial_rows"
             template Main {
                 state rows: List<Row> = initial_rows
+                state mounted_checked: Bool = false
                 menu {
                     box @part(trigger) { key: "trigger"; width: 100px; height: 32px }
                     col @part(content) {
@@ -4906,6 +4960,9 @@ mod tests {
                         menu_item_radio &local @part(entry) { key: "local"; height: 24px }
                         menu_item_radio &next @part(entry) {
                             key: "next"; value <=> next_checked; height: 24px
+                        }
+                        menu_item_radio &mounted @part(entry) {
+                            key: "mounted"; value <=> mounted_checked; height: 24px
                         }
                     }
                 }
@@ -4927,11 +4984,14 @@ mod tests {
             UiValue::List([row].into())
         };
 
-        for (loser_name, winner_name, transactional) in [
-            ("host", "local", false),
-            ("host", "next", false),
-            ("projected", "local", true),
-            ("projected", "local", false),
+        for (loser_name, winner_name, transactional, compatible) in [
+            ("host", "local", false, true),
+            ("host", "next", false, true),
+            ("projected", "local", true, true),
+            ("projected", "local", false, true),
+            ("projected", "mounted", false, true),
+            ("host", "mounted", false, false),
+            ("projected", "mounted", true, false),
         ] {
             let projected = loser_name == "projected";
             let mut tree = UiTree::new();
@@ -4987,16 +5047,43 @@ mod tests {
                             event: ControlEvent::Activate,
                         },
                     )
-                    .unwrap()
                 };
             tree.layout(LayoutPass::new(ViewportMetrics::new([200.0, 160.0])));
-            activate(&mut base, &mut tree, &mut store, trigger);
+            activate(&mut base, &mut tree, &mut store, trigger).unwrap();
             tree.layout(LayoutPass::new(ViewportMetrics::new([200.0, 160.0])));
             base.sync_layout(&mut tree);
             base.take_delta();
             let key = activate(&mut base, &mut tree, &mut store, winner);
+            if !compatible {
+                assert!(key.is_none());
+                let batch = store.publish_frame(&mut tree, [&mut mount]).unwrap();
+                assert!(batch.actions.is_empty() && batch.settlements.is_empty());
+                let mounted = mount.write_binding(winner, "value").unwrap().path;
+                assert_eq!(store.get(mounted), Some(&UiValue::Bool(false)));
+                assert_eq!(store.get(backing), Some(&original));
+                for id in [loser_id, winner_id] {
+                    assert!(base.state(id).unwrap().edit_key().is_none());
+                }
+                assert!(tree.pseudo_state(loser).contains(P::CHECKED));
+                assert!(!tree.pseudo_state(winner).contains(P::CHECKED));
+                continue;
+            }
+            let key = key.unwrap();
 
             if projected && !transactional {
+                let batch = store.publish_frame(&mut tree, [&mut mount]).unwrap();
+                assert!(batch.actions.is_empty());
+                assert_eq!(
+                    batch.settlements.len(),
+                    if winner_name == "mounted" { 2 } else { 1 }
+                );
+                assert!(batch.settlements.iter().all(|settlement| {
+                    settlement.tx.0 == key.tx
+                        && matches!(
+                            settlement.outcome,
+                            fret_data::frame::SettlementOutcome::Applied { .. }
+                        )
+                }));
                 base.flush(&mut tree, &mut store, &mut mount).unwrap();
                 assert_eq!(store.get(rows), Some(&row_model(false)));
             } else {
@@ -5008,20 +5095,14 @@ mod tests {
                 } else {
                     WriterAuthority::HostPath(path)
                 };
-                let mut routed = Vec::new();
-                let actions = store.drain_actions_intercepting(
-                    &mut tree,
-                    |_, _, _| false,
-                    |_, _, published| {
-                        if published.occupant == Some(occupant) && published.writer == Some(writer)
-                        {
-                            routed.push(published.clone());
-                            true
-                        } else {
-                            false
-                        }
-                    },
-                );
+                let (routed, actions): (Vec<_>, Vec<_>) = store
+                    .publish_frame(&mut tree, [&mut mount])
+                    .unwrap()
+                    .actions
+                    .into_iter()
+                    .partition(|published| {
+                        published.occupant == Some(occupant) && published.writer == Some(writer)
+                    });
                 let [begin, commit] = routed.as_slice() else {
                     panic!("expected the loser's Begin and Commit, got {routed:?} and {actions:?}");
                 };
@@ -5103,7 +5184,13 @@ mod tests {
             assert_eq!(store.get(path), Some(&UiValue::Bool(false)));
             assert!(!tree.pseudo_state(loser).contains(P::CHECKED));
             assert!(tree.pseudo_state(winner).contains(P::CHECKED));
-            assert!(store.drain_actions(&mut tree).is_empty());
+            assert!(
+                store
+                    .publish_frame(&mut tree, [&mut mount])
+                    .unwrap()
+                    .actions
+                    .is_empty()
+            );
         }
     }
 }

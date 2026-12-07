@@ -279,7 +279,11 @@ fn blocks_stage_local_values_and_supply_one_undo_transaction_for_each_click() {
                 Default::default(),
             );
         }
-        let actions = store.drain_actions(&mut tree);
+        let actions = store
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .into_actions()
+            .collect::<Vec<_>>();
         assert_eq!(actions.len(), count * 3);
         let mut undo = Vec::<(fret_core::TransactionId, Vec<(fret_data::PathId, UiValue)>)>::new();
         let (blocks, remainder) = actions.as_chunks::<3>();
@@ -364,7 +368,7 @@ fn trailing_denial_and_confirmation_leave_the_entire_block_unpublished() {
     let action = store.path("host.action");
     assert!(store.set(action, "blocked".into()));
     let draft = BlueprintDraft::new(parse_blueprint(EVENTS).unwrap());
-    let mount = draft
+    let mut mount = draft
         .mount(
             &mut tree,
             &mut store,
@@ -379,20 +383,23 @@ fn trailing_denial_and_confirmation_leave_the_entire_block_unpublished() {
         .unwrap();
     let revision = store.revision(local);
     assert!(tree.trigger(button, &EventKind::Click, ChangeSource::Mouse));
-    assert!(store.drain_actions(&mut tree).is_empty());
+    let blocked = store.publish_frame(&mut tree, [&mut mount]).unwrap();
+    assert!(blocked.actions.is_empty() && blocked.confirmations.is_empty());
     assert!(tree.pending_actions().is_empty());
     assert_eq!(store.revision(local), revision);
     assert!(store.set(action, "save".into()));
-    assert!(tree.trigger(button, &EventKind::Click, ChangeSource::Mouse));
-    store.resolve_authored_events(&mut tree, |_, _, prompt| {
-        assert_eq!(prompt, "Save?");
-        false
-    });
-    assert_eq!(store.revision(local), revision);
-    assert!(tree.pending_actions().is_empty());
-    assert!(tree.trigger(button, &EventKind::Click, ChangeSource::Mouse));
-    store.resolve_authored_events(&mut tree, |_, _, _| true);
-    assert_eq!(store.drain_actions(&mut tree).len(), 3);
+    for (approved, expected_actions) in [(false, 0), (true, 3)] {
+        assert!(tree.trigger(button, &EventKind::Click, ChangeSource::Mouse));
+        let batch = store.publish_frame(&mut tree, [&mut mount]).unwrap();
+        assert!(batch.actions.is_empty());
+        let [request] = batch.confirmations.try_into().unwrap();
+        assert_eq!(request.actions()[0].1, "Save?");
+        assert_eq!(store.revision(local), revision);
+        assert!(store.resolve_confirmation(&tree, request, approved));
+        let batch = store.publish_frame(&mut tree, [&mut mount]).unwrap();
+        assert_eq!(batch.actions.len(), expected_actions);
+        assert!(batch.confirmations.is_empty());
+    }
     assert_eq!(store.get(local), Some(&1_i64.into()));
 
     policy.limits.max_event_ops = 3;
@@ -450,7 +457,11 @@ fn sandboxed_pool_handlers_write_their_own_slot_and_use_the_module_action_grant(
 
     let button = tree.children(pool.row_mount(&1).unwrap().root())[0];
     assert!(tree.trigger(button, &EventKind::Click, ChangeSource::Mouse));
-    let actions = store.drain_actions(&mut tree);
+    let actions = store
+        .publish_frame(&mut tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     assert!(matches!(
         actions.as_slice(),
         [UiAction::Trigger { action, payload: Some(UiValue::I64(11)), .. }]
@@ -548,7 +559,7 @@ fn projected_writes_validate_the_staged_row_before_publishing() {
         ])])
     };
     assert!(store.set(seed, rows("original")));
-    let mount = compiled(source)
+    let mut mount = compiled(source)
         .mount(&mut tree, &mut store, "Main", MountOptions::default())
         .unwrap();
     let save = find(&tree, mount.root(), "save");
@@ -559,7 +570,13 @@ fn projected_writes_validate_the_staged_row_before_publishing() {
     let revision = store.value_revision();
 
     assert!(tree.trigger(save, &EventKind::Click, ChangeSource::Mouse));
-    assert!(store.drain_actions(&mut tree).is_empty());
+    assert!(
+        store
+            .publish_frame(&mut tree, [&mut mount])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
     assert_eq!(store.value_revision(), revision);
     assert_eq!(store.get(count), Some(&0_i64.into()));
     assert_eq!(store.get(local_rows), Some(&rows("original")));
@@ -567,7 +584,11 @@ fn projected_writes_validate_the_staged_row_before_publishing() {
     assert!(store.set(replacement, details("middle")));
     let previous = store.revision(local_rows).unwrap();
     assert!(tree.trigger(save, &EventKind::Click, ChangeSource::Mouse));
-    let actions = store.drain_actions(&mut tree);
+    let actions = store
+        .publish_frame(&mut tree, [&mut mount])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     let [
         UiAction::Trigger {
             payload: Some(first),
@@ -643,16 +664,16 @@ fn authored_events_read_queued_controls_and_recompute_staged_dependencies_in_ord
         }
     }
 
-    store.resolve_authored_events(&mut tree, |_, _, _| false);
-    let actions = store.drain_actions(&mut tree);
-    let samples: Vec<_> = actions
+    let batch = store.publish_frame(&mut tree, [&mut mount]).unwrap();
+    let samples: Vec<_> = batch
+        .actions
         .iter()
         .map(|action| {
             let UiAction::Trigger {
                 action,
                 payload: Some(UiValue::I64(value)),
                 ..
-            } = action
+            } = &action.action
             else {
                 panic!("{action:?}")
             };
@@ -671,8 +692,7 @@ fn authored_events_read_queued_controls_and_recompute_staged_dependencies_in_ord
         ]
     );
     assert_eq!(store.get(base), Some(&30_i64.into()));
-    assert_eq!(store.revision(derived), revision);
-    mount.flush(&mut tree, &mut store).unwrap();
+    assert!(store.revision(derived) > revision);
     assert_eq!(store.get(derived), Some(&61_i64.into()));
 }
 
@@ -843,7 +863,11 @@ fn flat_keys_and_vector_channels_share_a_manifest_and_merge_only_the_edited_axis
                 source_kind: ChangeSource::Mouse
             }
         ));
-        let actions = store.drain_actions(&mut tree);
+        let actions = store
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .into_actions()
+            .collect::<Vec<_>>();
         let [
             UiAction::SetPath {
                 path,
@@ -923,7 +947,11 @@ fn vector_write_intent_uses_the_base_permission_and_rejects_a_followup_host_read
     );
     assert!(!writes.iter().any(|entry| entry.name == "host.position.x"));
     assert!(tree.trigger(button, &EventKind::Click, ChangeSource::Mouse));
-    let actions = store.drain_actions(&mut tree);
+    let actions = store
+        .publish_frame(&mut tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     assert!(
         matches!(actions.as_slice(), [UiAction::SetPath { path: base, channel: Some(VectorChannel::X), phase: EditPhase::Commit,
         mode: EditMode::Absolute(UiValue::I64(7)), .. }, UiAction::Trigger { .. }] if *base == path)
@@ -940,7 +968,13 @@ fn vector_write_intent_uses_the_base_permission_and_rejects_a_followup_host_read
     .unwrap_err();
     assert!(error.message.contains("reads a host path after writing it"));
     assert_eq!(find(&tree, mount.root(), "edit"), button);
-    assert!(store.drain_actions(&mut tree).is_empty());
+    assert!(
+        store
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
     assert_eq!(store.get(path), Some(&UiValue::Vec3([1., 2., 3.])));
 }
 
@@ -1030,14 +1064,21 @@ fn trigger_payload_distinguishes_omission_explicit_null_and_null_target() {
         let node = find(&tree, mount.root(), id);
         let _ = tree.trigger(node, &EventKind::Click, ChangeSource::Programmatic);
         assert!(
-            matches!(store.drain_actions(&mut tree).as_slice(), [UiAction::Trigger { payload, .. }] if payload == &expected),
+            matches!(store.publish_frame(&mut tree, []).unwrap().into_actions().collect::<Vec<_>>().as_slice(), [UiAction::Trigger { payload, .. }] if payload == &expected),
             "{id}"
         );
     }
     for id in ["no_target", "emit_no_target"] {
         let node = find(&tree, mount.root(), id);
         let _ = tree.trigger(node, &EventKind::Click, ChangeSource::Programmatic);
-        assert!(store.drain_actions(&mut tree).is_empty(), "{id}");
+        assert!(
+            store
+                .publish_frame(&mut tree, [])
+                .unwrap()
+                .actions
+                .is_empty(),
+            "{id}"
+        );
     }
 }
 
@@ -1121,7 +1162,7 @@ fn event_input_reads_originating_seat_while_presentation_roles_remain_scoped() {
             Default::default(),
         );
         assert!(
-            matches!(store.drain_actions(&mut tree).as_slice(), [UiAction::Trigger { payload: Some(value), seat: SeatId(1), .. }] if value.as_str() == Some("gamepad")),
+            matches!(store.publish_frame(&mut tree, []).unwrap().into_actions().collect::<Vec<_>>().as_slice(), [UiAction::Trigger { payload: Some(value), seat: SeatId(1), .. }] if value.as_str() == Some("gamepad")),
             "{id}"
         );
     }
@@ -1221,7 +1262,8 @@ fn queued_input_events_are_invalidated_by_role_rebind_and_seat_reuse() {
 
         action save(Value) = "save"
         template Main {
-            text {
+            text &device {
+                key: "device"
                 value: $(input.player.device)
             }
             button &save {
@@ -1246,6 +1288,7 @@ fn queued_input_events_are_invalidated_by_role_rebind_and_seat_reuse() {
         .unwrap();
     let root = mount.root();
     let button = find(&tree, root, "save");
+    let device = find(&tree, root, "device");
     let observe = |tree: &mut UiTree, seat| {
         let _ = tree.dispatch(
             root,
@@ -1263,28 +1306,28 @@ fn queued_input_events_are_invalidated_by_role_rebind_and_seat_reuse() {
     mount
         .set_input_role(&tree, &mut store, "player", second)
         .unwrap();
-    assert!(store.drain_actions(&mut tree).is_empty());
     assert!(
-        mount
-            .flush(&mut tree, &mut store)
+        store
+            .publish_frame(&mut tree, [&mut mount])
             .unwrap()
-            .bindings_evaluated
-            > 0
+            .actions
+            .is_empty()
     );
+    assert_eq!(tree.kind(device), Some(&NodeKind::Text("gamepad".into())));
     assert!(tree.trigger(button, &EventKind::Click, ChangeSource::Programmatic));
     tree.disconnect_gamepad_seat(second);
     observe(&mut tree, second);
-    assert!(store.drain_actions(&mut tree).is_empty());
     assert!(
-        mount
-            .flush(&mut tree, &mut store)
+        store
+            .publish_frame(&mut tree, [&mut mount])
             .unwrap()
-            .bindings_evaluated
-            > 0
+            .actions
+            .is_empty()
     );
+    assert_eq!(tree.kind(device), Some(&NodeKind::Text("gamepad".into())));
     assert!(tree.trigger(button, &EventKind::Click, ChangeSource::Programmatic));
     assert!(
-        matches!(store.drain_actions(&mut tree).as_slice(), [UiAction::Trigger { payload: Some(value), .. }] if value.as_str() == Some("gamepad"))
+        matches!(store.publish_frame(&mut tree, []).unwrap().into_actions().collect::<Vec<_>>().as_slice(), [UiAction::Trigger { payload: Some(value), .. }] if value.as_str() == Some("gamepad"))
     );
 }
 
@@ -1396,12 +1439,23 @@ fn failed_shorthand_argument_suppresses_dispatch_but_explicit_null_dispatches() 
     assert!(store.set(argument, "x".repeat(33).as_str().into()));
     mount.flush(&mut tree, &mut store).unwrap();
     let _ = tree.trigger(button, &EventKind::Click, ChangeSource::Programmatic);
-    assert!(store.drain_actions(&mut tree).is_empty());
+    assert!(
+        store
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
     assert!(store.set(argument, UiValue::Null));
     mount.flush(&mut tree, &mut store).unwrap();
     assert!(tree.trigger(button, &EventKind::Click, ChangeSource::Programmatic));
     assert!(matches!(
-        store.drain_actions(&mut tree).as_slice(),
+        store
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .into_actions()
+            .collect::<Vec<_>>()
+            .as_slice(),
         [UiAction::Trigger {
             payload: Some(UiValue::Null),
             ..

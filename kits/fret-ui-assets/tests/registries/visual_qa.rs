@@ -2506,17 +2506,18 @@ fn assert_password_accesskit(
     use super::accessibility::{access_id, bridge, project, published};
     use fret_a11y::accesskit::{Action, Role};
 
-    let update = project(&mut bridge(), ui);
-    let editor = published(&update, ui, input);
+    let mut a11y = bridge();
+    let update = project(&mut a11y, ui);
+    let editor = published(&update, &a11y, input);
     assert_eq!(editor.role(), Role::PasswordInput);
-    assert_eq!(editor.labelled_by(), [access_id(ui, label)]);
-    assert_eq!(editor.described_by(), [access_id(ui, description)]);
+    assert_eq!(editor.labelled_by(), [access_id(&a11y, label)]);
+    assert_eq!(editor.described_by(), [access_id(&a11y, description)]);
     assert_eq!(
-        published(&update, ui, label).value(),
+        published(&update, &a11y, label).value(),
         Some("Account password")
     );
     assert_eq!(
-        published(&update, ui, description).value(),
+        published(&update, &a11y, description).value(),
         Some("Required to unlock")
     );
     assert!(

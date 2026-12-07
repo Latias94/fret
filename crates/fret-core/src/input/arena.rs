@@ -76,7 +76,7 @@ pub struct TransferDragHandoff {
 }
 
 impl TransferDragHandoff {
-    pub fn key(self) -> PointerSequenceKey {
+    pub const fn key(self) -> PointerSequenceKey {
         PointerSequenceKey {
             device: self.device,
             pointer: self.pointer,
@@ -84,6 +84,23 @@ impl TransferDragHandoff {
             sequence: self.sequence,
         }
     }
+
+    /// Stable across surfaces and effect changes.
+    pub const fn identity(self) -> TransferDragIdentity {
+        TransferDragIdentity {
+            key: self.key(),
+            seat: self.seat,
+            source: self.source,
+        }
+    }
+}
+
+/// Correlates a physical transfer's handoff, drop, and source completion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TransferDragIdentity {
+    pub key: PointerSequenceKey,
+    pub seat: SeatId,
+    pub source: OccupantId,
 }
 
 /// A press credential supplied by the input adapter. Pointer IDs may repeat across devices.

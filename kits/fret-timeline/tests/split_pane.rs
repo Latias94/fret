@@ -1,8 +1,18 @@
 mod support;
 
+use fret_core::{
+    Modifiers, SeatId, UiValue,
+    layout::{Direction, Length},
+};
 use fret_render::{DrawCmd, Rect};
 use fret_test::{Finder, golden::CpuGoldenRenderer};
+use fret_timeline::{KeyId, TimeSnapMode, TimelineMount, TimelineSelectId, TrackId};
 use support::{HEIGHT, NARROW, SplitScene, WIDE};
+
+const _: fn() = {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<TimelineMount>
+};
 
 #[test]
 fn split_pane_container_switches_toolbar_and_inspector_and_settles() {
@@ -104,4 +114,124 @@ fn split_pane_container_switches_toolbar_and_inspector_and_settles() {
             .and_then(|value| value.as_f64()),
         Some(4.0)
     );
+}
+
+#[test]
+fn split_pane_ruler_uses_physical_x_in_rtl() {
+    let mut scene = SplitScene::new(WIDE);
+    scene
+        .tester
+        .store
+        .set_system_locale(Some("ar"), Direction::Rtl);
+    let [dope, curve] = scene.settle(WIDE);
+    assert_eq!(scene.tester.tree.root_direction(), Direction::Rtl);
+    let ruler = scene.node("ruler");
+    let tree = &scene.tester.tree;
+    let ruler_bounds = tree.bounds(ruler).unwrap();
+    assert_eq!([ruler_bounds.x, ruler_bounds.width], [dope.x, dope.width]);
+    assert_eq!(ruler_bounds.x, curve.x);
+    let store = &scene.tester.store;
+    let ticks = store
+        .get(store.find_path("timeline.ruler").unwrap())
+        .and_then(UiValue::as_list)
+        .unwrap();
+    let nodes = tree.children(ruler);
+    assert!(nodes.len() > 2);
+    assert_eq!(nodes.len(), ticks.len());
+    let mut last = f32::NEG_INFINITY;
+    for (node, tick) in nodes.iter().zip(ticks) {
+        let Some(Length::Px(relative_x)) = tick.as_object().unwrap()["x"].as_length() else {
+            panic!("expected a physical pixel offset")
+        };
+        let actual = tree.bounds(*node).unwrap().x;
+        assert!((actual - (dope.x + relative_x)).abs() <= 0.5);
+        assert!(actual > last);
+        last = actual;
+    }
+}
+
+#[test]
+fn mounted_rows_and_ruler_allocate_nothing_during_live_key_updates() {
+    let mut scene = SplitScene::new(WIDE);
+    let [pane, _] = scene.settle(WIDE);
+    let paths =
+        ["timeline.rows", "timeline.ruler"].map(|name| scene.tester.store.find_path(name).unwrap());
+    scene.timeline.set_snap_mode(TimeSnapMode::None);
+    let x = scene.timeline.time_axis().time_to_screen(2.0);
+    let target = TimelineSelectId::Key(TrackId(4), KeyId::Event(2));
+    assert!(scene.timeline.select(
+        SeatId::PRIMARY,
+        target,
+        Modifiers {
+            ctrl: true,
+            ..Default::default()
+        }
+    ));
+    let edit = scene.timeline.begin_key_drag(target, x).unwrap();
+    assert!(scene.timeline.drag_keys(edit, [x, 0.0]));
+    scene
+        .projection
+        .publish(&scene.timeline, &mut scene.tester.store, pane);
+    let revisions = paths.map(|path| scene.tester.store.revision(path));
+    let (_, allocations) = fret_test::measure_allocations(|| {
+        for frame in 1..=120 {
+            assert!(
+                scene
+                    .timeline
+                    .drag_keys(edit, [x + f64::from(frame) / 5.0, 0.0])
+            );
+            assert!(
+                !scene
+                    .projection
+                    .publish(&scene.timeline, &mut scene.tester.store, pane)
+            );
+        }
+    });
+    assert_eq!(allocations, 0);
+    assert_eq!(
+        paths.map(|path| scene.tester.store.revision(path)),
+        revisions
+    );
+    let time = scene
+        .timeline
+        .snapshot()
+        .track(TrackId(4))
+        .unwrap()
+        .key_position(KeyId::Event(2))
+        .unwrap()[0];
+    assert!((scene.timeline.time_axis().time_to_screen(time) - x - 24.0).abs() < 1e-9);
+    assert!(!scene.extract().commands().is_empty());
+
+    assert!(scene.timeline.set_playhead(1.8));
+    assert!(
+        scene
+            .projection
+            .publish(&scene.timeline, &mut scene.tester.store, pane)
+    );
+    assert_eq!(
+        paths.map(|path| scene.tester.store.revision(path)),
+        revisions
+    );
+    assert!(scene.timeline.time_axis_mut().pan_by(3.0));
+    assert!(
+        scene
+            .projection
+            .publish(&scene.timeline, &mut scene.tester.store, pane)
+    );
+    assert_eq!(scene.tester.store.revision(paths[0]), revisions[0]);
+    assert_ne!(scene.tester.store.revision(paths[1]), revisions[1]);
+
+    let rows = scene.tester.store.get(paths[0]).unwrap().clone();
+    assert!(
+        scene
+            .tester
+            .store
+            .set(paths[0], Vec::<UiValue>::new().into())
+    );
+    assert!(
+        scene
+            .projection
+            .publish(&scene.timeline, &mut scene.tester.store, pane)
+    );
+    assert_eq!(scene.tester.store.get(paths[0]), Some(&rows));
 }

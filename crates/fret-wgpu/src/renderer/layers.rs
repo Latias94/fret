@@ -666,14 +666,18 @@ impl WgpuUiRenderer {
             return Ok(());
         };
         self.validate_attachment_size(attachment_size)?;
-        if state.backdrop.is_some() {
+        if let Some(backdrop) = &mut state.backdrop {
             validate_backdrop_viewport(attachment_size, viewport, scissor)?;
             validate_backdrop_extent(attachment_size, frame.viewport_size)?;
+            backdrop.invalidate();
+            backdrop.validate_root_capture(
+                self,
+                frame.signature.target,
+                attachment_size,
+                source,
+            )?;
         }
         let layer_target = self.isolated_layer_target();
-        if let Some(backdrop) = &mut state.backdrop {
-            backdrop.invalidate();
-        }
         if let Some(layers) = &mut state.layers {
             layers.ready = false;
             self.prepare_layer_textures(&state.geometry.layers.draws, layers, layer_target)?;

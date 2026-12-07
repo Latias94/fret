@@ -422,7 +422,12 @@ impl Harness {
     }
 
     fn open_request(&mut self, menu: &str, open: bool) -> EditKey {
-        let actions = self.store.drain_actions(&mut self.tree);
+        let actions = self
+            .store
+            .publish_frame(&mut self.tree, [])
+            .unwrap()
+            .into_actions()
+            .collect::<Vec<_>>();
         let [
             action @ UiAction::Trigger {
                 source,
@@ -545,7 +550,12 @@ fn bound_menu_radios_project_one_selection_per_group() {
         "tree_choice"
     };
     assert!(ui.activate(next));
-    let actions = ui.store.drain_actions(&mut ui.tree);
+    let actions = ui
+        .store
+        .publish_frame(&mut ui.tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     let receipt = |name| {
         let node = ui.node(name);
         actions
@@ -1116,7 +1126,13 @@ fn radial_capture_cannot_outlive_a_reloaded_control() {
             ui.dispatch(next.clone());
         }
         assert_eq!(ui.value("dial"), &UiValue::Null);
-        assert!(ui.store.drain_actions(&mut ui.tree).is_empty());
+        assert!(
+            ui.store
+                .publish_frame(&mut ui.tree, [])
+                .unwrap()
+                .actions
+                .is_empty()
+        );
     }
 }
 
@@ -1195,7 +1211,12 @@ fn dock_tabs_request_close_from_middle_click_and_close_button() {
             button,
             point,
         });
-        let actions = ui.store.drain_actions(&mut ui.tree);
+        let actions = ui
+            .store
+            .publish_frame(&mut ui.tree, [])
+            .unwrap()
+            .into_actions()
+            .collect::<Vec<_>>();
         if node == "autumn_tab" {
             assert!(actions.is_empty());
         } else {
@@ -1247,7 +1268,13 @@ fn middle_button_closes_only_the_tab_where_that_pointer_pressed() {
             button,
             point: end,
         });
-        assert!(ui.store.drain_actions(&mut ui.tree).is_empty());
+        assert!(
+            ui.store
+                .publish_frame(&mut ui.tree, [])
+                .unwrap()
+                .actions
+                .is_empty()
+        );
     }
     ui.dispatch(InputEvent::PointerDown {
         id,
@@ -1260,7 +1287,13 @@ fn middle_button_closes_only_the_tab_where_that_pointer_pressed() {
         button,
         point: summer,
     });
-    assert!(ui.store.drain_actions(&mut ui.tree).is_empty());
+    assert!(
+        ui.store
+            .publish_frame(&mut ui.tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
 
     ui.dispatch(InputEvent::PointerDown {
         id,
@@ -1272,9 +1305,11 @@ fn middle_button_closes_only_the_tab_where_that_pointer_pressed() {
         button,
         point: summer,
     });
-    assert!(matches!(ui.store.drain_actions(&mut ui.tree).as_slice(),
+    assert!(
+        matches!(ui.store.publish_frame(&mut ui.tree, []).unwrap().into_actions().collect::<Vec<_>>().as_slice(),
         [UiAction::Trigger { action, payload: Some(value), .. }]
-        if ui.store.action_interner().resolve(*action) == Some("close_page") && value.as_str() == Some("summer")));
+        if ui.store.action_interner().resolve(*action) == Some("close_page") && value.as_str() == Some("summer"))
+    );
 }
 
 #[test]
@@ -1379,7 +1414,13 @@ fn controlled_menu_group_uses_the_latest_hover_at_the_close_receipt() {
                 id: PointerId::Mouse,
             });
         }
-        assert!(ui.store.drain_actions(&mut ui.tree).is_empty());
+        assert!(
+            ui.store
+                .publish_frame(&mut ui.tree, [])
+                .unwrap()
+                .actions
+                .is_empty()
+        );
         ui.acknowledge(closing, false, 2);
         assert_eq!(ui.value("tools"), &UiValue::Bool(false));
         assert_eq!(ui.value("plants"), &UiValue::Bool(false));

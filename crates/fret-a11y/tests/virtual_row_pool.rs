@@ -133,12 +133,12 @@ fn scrolling_ten_thousand_rows_reuses_mounts_and_retires_the_recycled_identity()
     let deferred = pool.guard_action(&tree, &store, queued).unwrap();
     assert!(tree.trigger(input, &EventKind::Click, ChangeSource::Programmatic));
 
-    let old_access_id = AccessId(tree.semantics_id(input));
     let [initial]: [_; 1] = bridge
         .update(&tree, root, &mut text, target)
         .try_into()
         .unwrap();
     let mut consumer = Tree::new(initial, true);
+    let old_access_id = bridge.published_id(input).unwrap();
     let stale_request = ActionRequest {
         action: Action::Click,
         target_tree: AccessTreeId::ROOT,
@@ -163,7 +163,7 @@ fn scrolling_ten_thousand_rows_reuses_mounts_and_retires_the_recycled_identity()
     assert!(pool.validate_action(&tree, deferred).is_none());
     assert!(!pool.set_guarded(&tree, &mut store, old_token, path, "late write".into()));
     assert!(
-        !store.drain_actions(&mut tree).iter().any(|action| matches!(
+        !store.publish_frame(&mut tree, []).unwrap().into_actions().collect::<Vec<_>>().iter().any(|action| matches!(
             action,
             UiAction::Trigger { source, .. } | UiAction::SetPath { source, .. } if *source == input
         ))
@@ -175,8 +175,6 @@ fn scrolling_ten_thousand_rows_reuses_mounts_and_retires_the_recycled_identity()
     );
 
     tree.layout(LayoutPass::new(viewport).with_text(&mut text, 1.0));
-    let fresh = AccessId(tree.semantics_id(input));
-    assert_ne!(old_access_id, fresh);
     assert_eq!(
         bridge.action(&mut tree, stale_request),
         ActionResult::Ignored
@@ -186,6 +184,8 @@ fn scrolling_ten_thousand_rows_reuses_mounts_and_retires_the_recycled_identity()
         assert!(update.tree.is_none());
         consumer.update_and_process_changes(update, &mut changes);
     }
+    let fresh = bridge.published_id(input).unwrap();
+    assert_ne!(old_access_id, fresh);
     assert!(changes.removed.contains(&old_access_id));
     assert!(changes.added.contains(&fresh));
     assert!(
@@ -282,7 +282,11 @@ template Row {
             tree.dispatch(root, release.clone(), Default::default())
                 .consumed
         );
-        let completed = store.drain_actions(&mut tree);
+        let completed = store
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .into_actions()
+            .collect::<Vec<_>>();
         let action = completed.into_iter().find(|action| matches!(action,
             UiAction::DragDrop { source: Some(from), target: to, .. } if (*from, *to) == (source, target)
         )).unwrap();
@@ -297,7 +301,11 @@ template Row {
         assert!(pool.validate_action(&tree, deferred).is_none());
         assert!(tree.dispatch(root, release, Default::default()).consumed);
         assert_eq!(
-            store.drain_actions(&mut tree),
+            store
+                .publish_frame(&mut tree, [])
+                .unwrap()
+                .into_actions()
+                .collect::<Vec<_>>(),
             [UiAction::DragCancel {
                 source,
                 payload,

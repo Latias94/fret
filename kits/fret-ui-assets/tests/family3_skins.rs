@@ -190,11 +190,15 @@ impl Replay {
         }
     }
 
-    fn get(&self, ui: &FretTester, node: NodeId) -> Option<NodeRef<'_>> {
+    fn get(&self, node: NodeId) -> Option<NodeRef<'_>> {
+        self.get_published(self.bridge.published_id(node)?)
+    }
+
+    fn get_published(&self, id: accesskit::NodeId) -> Option<NodeRef<'_>> {
         self.consumer
             .as_ref()?
             .state()
-            .node_by_tree_local_id(accesskit::NodeId(ui.tree.semantics_id(node)), TreeId::ROOT)
+            .node_by_tree_local_id(id, TreeId::ROOT)
     }
 }
 
@@ -336,8 +340,8 @@ fn both_skins_replay_modal_anchored_and_hover_semantics() {
             let id = controller(&ui, overlay.key());
             let trigger = part(&ui, id, "trigger");
             let content = part(&ui, id, "content");
-            assert!(replay.get(&ui, content).is_none(), "{overlay:?}");
-            let label = replay.get(&ui, trigger).unwrap().label();
+            assert!(replay.get(content).is_none(), "{overlay:?}");
+            let label = replay.get(trigger).unwrap().label();
             if matches!(overlay, Overlay::Tooltip | Overlay::HoverCard) {
                 let point = point(&ui, trigger);
                 ui.dispatch(PointerPhase::Move([0.0; 2]).at(PointerId::Mouse, point));
@@ -350,8 +354,9 @@ fn both_skins_replay_modal_anchored_and_hover_semantics() {
             }
             replay.update(&ui);
             let panel = replay
-                .get(&ui, content)
+                .get(content)
                 .unwrap_or_else(|| panic!("no {overlay:?} panel, official={official}"));
+            let panel_id = panel.locate().0;
             assert_eq!(panel.data().role(), overlay.role());
             if matches!(overlay, Overlay::Alert) {
                 let safe = part(&ui, id, "safe-action");
@@ -367,20 +372,18 @@ fn both_skins_replay_modal_anchored_and_hover_semantics() {
                 assert!(ui.tree.layers().contains(content));
             }
             if matches!(overlay, Overlay::Tooltip) {
-                let anchor = replay.get(&ui, trigger).unwrap();
+                let anchor = replay.get(trigger).unwrap();
                 assert_eq!(anchor.label().as_deref(), label.as_deref());
-                assert_eq!(
-                    anchor.data().described_by(),
-                    [accesskit::NodeId(ui.tree.semantics_id(content))]
-                );
+                assert_eq!(anchor.data().described_by(), [panel_id]);
             }
             key(&mut ui, KeyCode::Escape);
             pump(&mut ui, 0);
             replay.update(&ui);
             assert!(
-                replay.get(&ui, content).is_none(),
+                replay.get(content).is_none(),
                 "{overlay:?} still exposed during exit"
             );
+            assert!(replay.get_published(panel_id).is_none());
         }
     }
 }
@@ -932,7 +935,7 @@ fn expanded_cards_have_distinct_rects_and_urgent_events_have_no_slot_dependency(
             .unwrap()
             .node
             .unwrap();
-        assert!(replay.get(&ui, second_node).is_none());
+        assert!(replay.get(second_node).is_none());
         let root = ui.root();
         let expand = part(&ui, viewport, "trigger");
         assert!(ui.tree.set_focus_for_seat(root, SeatId::PRIMARY, expand));
@@ -946,7 +949,7 @@ fn expanded_cards_have_distinct_rects_and_urgent_events_have_no_slot_dependency(
             .unwrap()
             .node
             .unwrap();
-        assert!(replay.get(&ui, second_node).is_some());
+        assert!(replay.get(second_node).is_some());
         assert!(
             ui.tree
                 .visual_bounds(first_node)
@@ -955,6 +958,7 @@ fn expanded_cards_have_distinct_rects_and_urgent_events_have_no_slot_dependency(
                 .is_none()
         );
         let old = ui.tree.semantics_id(first_node);
+        let old_access = replay.get(first_node).unwrap().locate().0;
         let first_dismiss = ui
             .tree
             .find_by_key(first_node, "toast_dismiss")
@@ -980,7 +984,8 @@ fn expanded_cards_have_distinct_rects_and_urgent_events_have_no_slot_dependency(
         assert!(ui.base.dismiss_toast(&mut ui.tree, viewport, first));
         pump(&mut ui, 0);
         replay.update(&ui);
-        assert!(replay.get(&ui, first_node).is_none());
+        assert!(replay.get(first_node).is_none());
+        assert!(replay.get_published(old_access).is_none());
         let focus = ui.tree.focused().unwrap();
         assert!(
             std::iter::successors(Some(focus), |&node| ui.tree.parent(node))
@@ -991,7 +996,7 @@ fn expanded_cards_have_distinct_rects_and_urgent_events_have_no_slot_dependency(
         }
         replay.update(&ui);
         assert!(ui.tree.node_for_semantics_id(old).is_none());
-        assert!(replay.get(&ui, second_node).is_some());
+        assert!(replay.get(second_node).is_some());
     }
 }
 
@@ -1015,12 +1020,12 @@ fn first_accesskit_snapshot_includes_urgent_toast_behind_persistent_card() {
         .unwrap();
     let mut replay = Replay::default();
     replay.update(&ui);
-    assert!(replay.get(&ui, card).is_none());
+    assert!(replay.get(card).is_none());
     let published = ui
         .tree
         .children(find(&ui, "toast_viewport"))
         .iter()
-        .filter_map(|&node| replay.get(&ui, node))
+        .filter_map(|&node| replay.get(node))
         .filter(|node| {
             node.live() == Live::Assertive
                 && node.label().as_deref() == Some("Urgent before subscription")
@@ -1209,7 +1214,7 @@ fn normalized_meter_values_match_the_live_consumer_in_both_skins() {
         let fill = part(&ui, id, "fill");
         let mut replay = Replay::default();
         replay.update(&ui);
-        let meter = replay.get(&ui, root).unwrap();
+        let meter = replay.get(root).unwrap();
         assert_eq!(meter.data().role(), Role::Meter);
         assert_eq!(meter.label().as_deref(), Some("Limit"));
         assert_eq!(meter.data().numeric_value(), Some(72.0));
@@ -1222,7 +1227,7 @@ fn normalized_meter_values_match_the_live_consumer_in_both_skins() {
         set(&mut ui, "maximum", UiValue::I64(0));
         pump(&mut ui, 0);
         replay.update(&ui);
-        let meter = replay.get(&ui, root).unwrap();
+        let meter = replay.get(root).unwrap();
         assert_eq!(meter.data().numeric_value(), None);
         assert_eq!(meter.data().value(), Some("Unavailable"));
         assert_eq!(meter.data().invalid(), Some(accesskit::Invalid::True));
@@ -1356,7 +1361,7 @@ fn replay_ops(official: bool, ops: &[UiOp]) -> Result<(), &'static str> {
         }
         pump(&mut ui, if matches!(op, UiOp::Advance) { 160 } else { 0 });
         replay.update(&ui);
-        if replay.get(&ui, content).is_some() != shown {
+        if replay.get(content).is_some() != shown {
             return Err("dialog exposure diverged from its accepted open state");
         }
         let cards = ui.base.toast_presentations(viewport);
@@ -1373,7 +1378,7 @@ fn replay_ops(official: bool, ops: &[UiOp]) -> Result<(), &'static str> {
         }
         if !shown {
             let meter = replay
-                .get(&ui, meter)
+                .get(meter)
                 .ok_or("meter disappeared with the dialog closed")?;
             if meter.data().numeric_value() != valid.then_some(72.0) {
                 return Err("meter semantic value diverged from range validity");
@@ -1382,7 +1387,7 @@ fn replay_ops(official: bool, ops: &[UiOp]) -> Result<(), &'static str> {
                 .tree
                 .children(find(&ui, "toast_viewport"))
                 .iter()
-                .filter_map(|&node| replay.get(&ui, node))
+                .filter_map(|&node| replay.get(node))
                 .filter(|node| node.data().role() == Role::Alert && node.live() == Live::Assertive)
                 .filter_map(|node| node.label())
                 .collect::<Vec<_>>();

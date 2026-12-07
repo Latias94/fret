@@ -209,6 +209,22 @@ impl UiTree {
         Ok(())
     }
 
+    pub(in crate::behaviors) fn can_admit_mount_overlay(
+        &self,
+        layer: Layer,
+        replacing: Option<NodeId>,
+    ) -> bool {
+        let owner = self.layer_mount_owner(layer);
+        self.interaction_mount_live(layer.root)
+            && match self.check_mount_overlay(owner) {
+                Ok(()) => true,
+                Err(TreeError::MountOverlayLimit(_)) => replacing.is_some_and(|root| {
+                    self.layers.contains(root) && self.layer_mount(root) == owner
+                }),
+                Err(_) => false,
+            }
+    }
+
     /// Reports whether two nodes share the same restricted mount or are both trusted.
     pub fn same_interaction_mount(&self, a: NodeId, b: NodeId) -> bool {
         self.mount_scope(a) == self.mount_scope(b)

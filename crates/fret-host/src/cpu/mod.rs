@@ -10,7 +10,7 @@ mod web;
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::CpuPresenter;
 #[cfg(target_arch = "wasm32")]
-pub use web::{BrowserPresentError, BrowserPresenter, CpuPresenter};
+pub use web::CpuPresenter;
 
 /// A software frame could not be rendered or presented.
 #[derive(Debug, Error)]

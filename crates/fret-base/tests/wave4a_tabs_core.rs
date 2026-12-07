@@ -98,7 +98,11 @@ impl TestUi {
     }
 
     fn actions(&mut self) -> Vec<UiAction> {
-        self.store.drain_actions(&mut self.tree)
+        self.store
+            .publish_frame(&mut self.tree, [])
+            .unwrap()
+            .into_actions()
+            .collect::<Vec<_>>()
     }
 
     fn assert_selected(&self, tab: &str, panel: &str) {
@@ -269,9 +273,11 @@ fn activating_a_numeric_tab_while_previewing_another_header_emits_the_typed_key(
             ui.base.state(key.control).unwrap().draft_value(),
             Some(&preview)
         );
-        let actions =
-            ui.store
-                .drain_actions_intercepting(&mut ui.tree, |_, _, _| false, |_, _, _| false);
+        let actions = ui
+            .store
+            .publish_frame(&mut ui.tree, [&mut ui.mount])
+            .unwrap()
+            .actions;
         let [begin, live] = actions.as_slice() else {
             panic!("expected tab preview Begin and Live, got {actions:?}");
         };
@@ -280,9 +286,11 @@ fn activating_a_numeric_tab_while_previewing_another_header_emits_the_typed_key(
         assert_eq!(begin.edit.as_ref().unwrap().tx.0, key.tx);
         assert_eq!(live.edit.as_ref().unwrap().tx.0, key.tx);
         assert_eq!(handle(&mut ui, "signed", ControlEvent::Activate), Some(key));
-        let actions =
-            ui.store
-                .drain_actions_intercepting(&mut ui.tree, |_, _, _| false, |_, _, _| false);
+        let actions = ui
+            .store
+            .publish_frame(&mut ui.tree, [&mut ui.mount])
+            .unwrap()
+            .actions;
         let [commit] = actions.as_slice() else {
             panic!("expected one tab activation Commit, got {actions:?}");
         };
