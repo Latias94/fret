@@ -1,0 +1,63 @@
+name: Install Rust
+description: Install Fret's pinned Rust toolchain with minimal profile and optional components/targets.
+
+inputs:
+  channel:
+    description: "`stable` (pinned centrally), `msrv-host` (1.95.0), `msrv-core` (1.92.0), or an explicit toolchain version."
+    required: false
+    default: stable
+  components:
+    description: Comma-separated rustup components (e.g. `clippy,rustfmt`).
+    required: false
+    default: ""
+  target:
+    description: Optional extra rustup target (e.g. `wasm32-unknown-unknown`).
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Resolve and install Rust toolchain
+      id: rust
+      shell: bash
+      env:
+        CHANNEL: ${{ inputs.channel }}
+        COMPONENTS: ${{ inputs.components }}
+        TARGET: ${{ inputs.target }}
+      run: |
+        set -euo pipefail
+        case "$CHANNEL" in
+          stable)
+            # Single centrally pinned stable toolchain (Bevy-style) so surprise compiler releases
+            # never break open PRs overnight; bump intentionally in one line.
+            toolchain="1.100.0"
+            ;;
+          msrv-host)
+            toolchain="1.95.0"
+            ;;
+          msrv-core)
+            toolchain="1.92.0"
+            ;;
+          *)
+            toolchain="$CHANNEL"
+            ;;
+        esac
+        args=(toolchain install "$toolchain" --no-self-update --profile=minimal)
+        if [ -n "$COMPONENTS" ]; then
+          IFS=',' read -ra comp_list <<< "$COMPONENTS"
+          for comp in "${comp_list[@]}"; do
+            comp="${comp// /}"
+            if [ -n "$comp" ]; then
+              args+=(--component "$comp")
+            fi
+          done
+        fi
+        rustup "${args[@]}"
+        if [ -n "$TARGET" ]; then
+          rustup target add "$TARGET" --toolchain "$toolchain"
+        fi
+        rustup override set "$toolchain"
+        echo "toolchain=$toolchain" >> "$GITHUB_OUTPUT"
+        rustc -V
+        cargo -V

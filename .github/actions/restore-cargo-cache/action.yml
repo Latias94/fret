@@ -1,0 +1,67 @@
+name: Restore Tiered Cargo Cache
+description: Read-only restore of Fret's pre-warmed Tier-1 Cargo dependency & baseline target caches (zero PR save thrashing).
+
+inputs:
+  toolchain:
+    description: Resolved toolchain bucket name (`stable`, `msrv-host`, etc.).
+    required: false
+    default: stable
+  target:
+    description: Target bucket (`native`, `wasm32-unknown-unknown`, `msrv-host`).
+    required: false
+    default: native
+  workspaces:
+    description: Which workspace targets to restore (`all`, `root`, `kits`, `root-kits`).
+    required: false
+    default: all
+
+outputs:
+  cache-hit:
+    description: Whether an exact lockfile cache was restored.
+    value: ${{ steps.restore.outputs.cache-hit }}
+
+runs:
+  using: composite
+  steps:
+    - name: Compute cache paths
+      id: paths
+      shell: bash
+      env:
+        WORKSPACES: ${{ inputs.workspaces }}
+      run: |
+        {
+          echo "paths<<EOF"
+          echo "~/.cargo/registry/index/"
+          echo "~/.cargo/registry/cache/"
+          echo "~/.cargo/git/db/"
+          case "$WORKSPACES" in
+            root)
+              echo "target/"
+              ;;
+            kits)
+              echo "kits/target/"
+              ;;
+            root-kits)
+              echo "target/"
+              echo "kits/target/"
+              ;;
+            *)
+              echo "target/"
+              echo "kits/target/"
+              echo "fuzz/target/"
+              ;;
+          esac
+          echo "EOF"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Restore pre-warmed Cargo cache (read-only)
+      id: restore
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ steps.paths.outputs.paths }}
+        # Exact match intentionally left open-ended so restore-keys pick the latest daily snapshot
+        # produced by `.github/workflows/update-caches.yml`.
+        key: fret-ci-v1-${{ runner.os }}-${{ inputs.toolchain }}-${{ inputs.target }}-${{ hashFiles('Cargo.lock', 'kits/Cargo.lock', 'fuzz/Cargo.lock') }}-
+        restore-keys: |
+          fret-ci-v1-${{ runner.os }}-${{ inputs.toolchain }}-${{ inputs.target }}-${{ hashFiles('Cargo.lock', 'kits/Cargo.lock', 'fuzz/Cargo.lock') }}-
+          fret-ci-v1-${{ runner.os }}-${{ inputs.toolchain }}-${{ inputs.target }}-

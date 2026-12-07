@@ -12,6 +12,7 @@ on:
       - 'examples/hud_glow.wgsl'
       - 'examples/hud_particles.wgsl'
       - 'crates/fret-wgpu/examples/embedded_3d_sandbox*'
+      - '.github/actions/**'
       - '.github/workflows/pages.yml'
   workflow_dispatch:
 
@@ -20,6 +21,14 @@ permissions:
   pages: write
   id-token: write
 
+# Keep identical to `update-caches.yml` so Pages shares the pre-warmed `wasm32` Tier-1 cache!
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+  CARGO_NET_RETRY: 10
+
 concurrency:
   group: pages
   cancel-in-progress: true
@@ -27,16 +36,24 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: wasm32-unknown-unknown
+          persist-credentials: false
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/restore-cargo-cache
+        with:
+          toolchain: stable
+          target: wasm32-unknown-unknown
+          workspaces: root
 
-      - name: Install wasm-bindgen-cli (pinned to Cargo.lock)
+      - uses: ./.github/actions/install-rust
+        with:
+          target: wasm32-unknown-unknown
+
+      - name: Read pinned wasm-bindgen version from Cargo.lock
+        id: wbg
         run: |
           VER=$(python3 -c '
           import re
@@ -45,8 +62,12 @@ jobs:
           assert m, "wasm-bindgen not found in Cargo.lock"
           print(m.group(1))
           ')
-          echo "Installing wasm-bindgen-cli ${VER}"
-          cargo install wasm-bindgen-cli --version "${VER}" --locked
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Install prebuilt wasm-bindgen-cli & wasm-opt (~2s)
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen-cli@${{ steps.wbg.outputs.version }},wasm-opt
 
       - name: Build static site and WASM demos
         run: python3 site/build_site.py --out _site --with-wasm
@@ -60,6 +81,7 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     needs: build
     steps:
       - id: deployment
