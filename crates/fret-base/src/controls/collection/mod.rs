@@ -214,6 +214,7 @@ pub(crate) const LISTBOX: ControlSpec = ControlSpec {
     keyed_parts: &[OPTION],
     visual_outputs: STATUS,
     parked_input_keepalive: false,
+    metadata: crate::spec::TagMetadata::EMPTY,
     projections: &[
         project(None, Role::ListBox, P::INVALID.union(P::READ_ONLY), STATUS),
         OPTION_PROJECTION,
@@ -240,6 +241,7 @@ pub(crate) const SELECT: ControlSpec = ControlSpec {
     keyed_parts: &[OPTION],
     visual_outputs: STATUS,
     parked_input_keepalive: false,
+    metadata: crate::spec::TagMetadata::EMPTY,
     projections: &[
         project(None, Role::Box, OPEN, STATUS),
         project(Some(TRIGGER), Role::ComboBox, OPEN, STATUS),
@@ -299,6 +301,7 @@ pub(crate) const AUTOCOMPLETE: ControlSpec = ControlSpec {
     keyed_parts: &[OPTION],
     visual_outputs: STATUS,
     parked_input_keepalive: true,
+    metadata: crate::spec::TagMetadata::EMPTY,
     projections: &EDITOR_PROJECTIONS,
 };
 
@@ -315,6 +318,7 @@ pub(crate) const COMMAND_PALETTE: ControlSpec = ControlSpec {
     keyed_parts: &[OPTION],
     visual_outputs: STATUS,
     parked_input_keepalive: false,
+    metadata: crate::spec::TagMetadata::EMPTY,
     projections: &[
         project(None, Role::Box, OPEN, STATUS),
         project(Some(TRIGGER), Role::Button, OPEN, STATUS),
@@ -378,6 +382,7 @@ pub struct Collection {
     close_on_select: bool,
     chip_removals: FxHashMap<NodeId, RowKey>,
     external: bool,
+    authored_virtual: bool,
     items: Vec<OptionItem>,
     deferred_items: Option<Vec<OptionItem>>,
     indices: FxHashMap<RowKey, usize>,
@@ -447,6 +452,7 @@ impl Collection {
             close_on_select: false,
             chip_removals: FxHashMap::default(),
             external: false,
+            authored_virtual: false,
             items: Vec::new(),
             deferred_items: None,
             indices: FxHashMap::default(),

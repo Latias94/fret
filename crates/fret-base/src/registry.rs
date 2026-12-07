@@ -30,7 +30,7 @@ macro_rules! catalog {
 }
 
 use crate::{
-    controls::{drag_number, tabs, toggle},
+    controls::{carousel, drag_number, input_capture, slot_transfer, tabs, toggle, typewriter},
     runtime::{choices, collection, disclosure, form, layers, menus, range, toasts, tree_view},
 };
 
@@ -78,9 +78,13 @@ catalog![
     toasts::TOAST_VIEWPORT,
     toasts::METER,
     tree_view::TREE_VIEW,
+    carousel::SPEC,
+    typewriter::SPEC,
+    slot_transfer::SPEC,
+    input_capture::SPEC,
 ];
 
-const _: () = assert!(CONTROL_TAGS.len() == 43);
+const _: () = assert!(CONTROL_TAGS.len() == 47);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PartOwner {
@@ -138,6 +142,17 @@ mod descriptor_tests {
                 .modes
                 .contains(&BindingMode::Write)
         );
+        for key in ["placement-inset", "backdrop-blur"] {
+            assert_eq!(
+                palette
+                    .properties
+                    .iter()
+                    .find(|prop| prop.key == key)
+                    .unwrap()
+                    .kind,
+                "Length"
+            );
+        }
         let tree = catalog.get("fret-base", "tree_view").unwrap();
         assert!(
             matches!(&tree.events.iter().find(|event| event.key == "rename").unwrap().payload, PayloadDescriptor::Value { kind, nullable: false, .. } if kind == "Object")

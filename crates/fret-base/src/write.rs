@@ -41,6 +41,41 @@ pub enum DraftPhase {
     AwaitingReceipt,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum DraftMode {
+    Absolute,
+    RelativeDelta(f64),
+    ScaleRatio(f64),
+}
+
+impl From<&EditMode> for DraftMode {
+    fn from(mode: &EditMode) -> Self {
+        match mode {
+            EditMode::Absolute(_) => Self::Absolute,
+            EditMode::RelativeDelta(delta) => Self::RelativeDelta(*delta),
+            EditMode::ScaleRatio(ratio) => Self::ScaleRatio(*ratio),
+        }
+    }
+}
+
+impl DraftMode {
+    pub(crate) fn with_value(self, value: impl FnOnce() -> UiValue) -> EditMode {
+        match self {
+            Self::Absolute => EditMode::Absolute(value()),
+            Self::RelativeDelta(delta) => EditMode::RelativeDelta(delta),
+            Self::ScaleRatio(ratio) => EditMode::ScaleRatio(ratio),
+        }
+    }
+
+    pub(crate) fn baseline(self, value: impl FnOnce() -> UiValue) -> EditMode {
+        match self {
+            Self::Absolute => EditMode::Absolute(value()),
+            Self::RelativeDelta(_) => EditMode::RelativeDelta(0.0),
+            Self::ScaleRatio(_) => EditMode::ScaleRatio(1.0),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Draft {
     pub key: EditKey,
@@ -53,7 +88,7 @@ pub(crate) struct Draft {
     pub surface_occupant: OccupantId,
     pub source: ChangeSource,
     pub reason: ChangeReason,
-    pub relative_delta: Option<f64>,
+    pub mode: DraftMode,
     pub phase: DraftPhase,
     pub text: Option<SmolStr>,
     pub scrub: Option<Scrub>,
@@ -107,18 +142,12 @@ impl Draft {
     }
 
     pub(crate) fn edit_mode(&self, value: &UiValue) -> EditMode {
-        self.relative_delta.map_or_else(
-            || EditMode::Absolute(value.clone()),
-            EditMode::RelativeDelta,
-        )
+        self.mode.with_value(|| value.clone())
     }
 
-    pub(crate) fn begin_mode(&self, relative: bool) -> EditMode {
-        if relative {
-            EditMode::RelativeDelta(0.0)
-        } else {
-            EditMode::Absolute(self.session.baseline().cloned().unwrap_or_default())
-        }
+    pub(crate) fn begin_mode(&self) -> EditMode {
+        self.mode
+            .baseline(|| self.session.baseline().cloned().unwrap_or_default())
     }
 
     pub(crate) fn preview(&self) -> Option<&Self> {

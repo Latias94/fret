@@ -423,36 +423,35 @@ impl WriteDomain {
         })
     }
 
-    pub(super) fn samples(self) -> impl Iterator<Item = UiValue> {
-        let samples = if self.row_key {
+    pub(super) fn accepts_destination(self, mut accepts: impl FnMut(&UiValue) -> bool) -> bool {
+        let accepts_value = if self.row_key {
+            // The destination can select a single key representation. The store checks
+            // each actual key on write, preserving the destination's declared type.
             [
-                Some(UiValue::from("key")),
-                Some(UiValue::I64(0)),
-                Some(UiValue::U64(u64::MAX)),
+                UiValue::from("key"),
+                UiValue::I64(0),
+                UiValue::U64(u64::MAX),
             ]
+            .iter()
+            .any(&mut accepts)
         } else {
-            [
-                match self.kind {
-                    ValueKind::F64 => Some(UiValue::F64(0.0)),
-                    ValueKind::I64 => Some(UiValue::I64(0)),
-                    _ => None,
-                },
-                None,
-                None,
-            ]
+            let sample = match self.kind {
+                ValueKind::F64 => Some(UiValue::F64(0.0)),
+                ValueKind::I64 => Some(UiValue::I64(0)),
+                _ => None,
+            };
+            sample.as_ref().is_none_or(&mut accepts)
         };
-        samples
-            .into_iter()
-            .flatten()
-            .chain(self.nullable.then_some(UiValue::Null))
+        accepts_value && (!self.nullable || accepts(&UiValue::Null))
     }
 
     fn check(self, target: DeclaredType<'_>, span: Span) -> Parsed<()> {
         let target_row_key = target.name.trim_end_matches('?') == "RowKey";
+        let is_key_kind = |kind| matches!(kind, ValueKind::I64 | ValueKind::U64 | ValueKind::Str);
         let accepts = if self.row_key {
-            target_row_key
+            target_row_key || is_key_kind(target.kind)
         } else if target_row_key {
-            matches!(self.kind, ValueKind::I64 | ValueKind::U64 | ValueKind::Str)
+            is_key_kind(self.kind)
         } else {
             target.kind == self.kind || target.kind == ValueKind::F64 && self.kind == ValueKind::I64
         };

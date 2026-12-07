@@ -63,7 +63,7 @@ fn accept_numeric_commit(session: &mut MatrixSession<'_>, start: usize) -> Resul
             let ui = session.tester();
             let canonical = match mode {
                 EditMode::Absolute(value) => Some(value.clone()),
-                EditMode::RelativeDelta(_) => {
+                EditMode::RelativeDelta(_) | EditMode::ScaleRatio(_) => {
                     ui.store.get(*path).and_then(|value| mode.apply_to(value))
                 }
             }

@@ -85,6 +85,12 @@ pub(crate) const SPEC: ControlSpec = ControlSpec {
     keyed_parts: &[],
     visual_outputs: OUTPUTS,
     parked_input_keepalive: false,
+    metadata: crate::spec::TagMetadata {
+        port_domains: &[fret_data::schema::PortDomainSpec::new("value")
+            .with_integer_prop("integer")
+            .with_nullable_prop("allow-empty")],
+        ..crate::spec::TagMetadata::RESETTABLE
+    },
 };
 
 #[derive(Debug)]
@@ -202,7 +208,14 @@ pub(crate) fn step(
                     cancel_on_escape: true,
                 }));
                 let value = view.accepted.clone();
-                output.proposal = if state.relative {
+                output.proposal = if state.relative && state.logarithmic && baseline > 0.0 {
+                    EditProposal::scale_ratio(
+                        UiValue::F64(baseline),
+                        1.0,
+                        EditPhase::Begin,
+                        ChangeReason::Drag,
+                    )
+                } else if state.relative {
                     EditProposal::relative(
                         UiValue::F64(baseline),
                         0.0,
@@ -240,7 +253,10 @@ pub(crate) fn step(
             if let Some(value) =
                 state.scrub_value(scrub.baseline, scrub.anchor, travel, scrub.snapped)
             {
-                output.proposal = if state.relative {
+                output.proposal = if state.relative && state.logarithmic && scrub.baseline > 0.0 {
+                    let ratio = scalar(&value).unwrap_or(scrub.baseline) / scrub.baseline;
+                    EditProposal::scale_ratio(value, ratio, EditPhase::Live, ChangeReason::Drag)
+                } else if state.relative {
                     let delta = scalar(&value).unwrap_or(scrub.baseline) - scrub.baseline;
                     let (value, delta) = if delta.is_finite() {
                         (value, delta)

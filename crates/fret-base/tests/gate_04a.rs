@@ -1957,7 +1957,7 @@ fn managed_nonmodal_dismissal_keeps_layers_and_focus_until_accepted() {
         let attempt = tree.drain_dismiss_attempts().next().unwrap();
         assert_eq!(
             (attempt.root, attempt.reason),
-            (overlay, DismissReason::Backdrop)
+            (overlay, DismissReason::PointerDownOutside)
         );
         assert!(tree.layers().contains(overlay));
         assert_eq!(tree.focused(), before);

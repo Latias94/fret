@@ -745,7 +745,7 @@ impl InspectorController {
                             value.clone()
                         }
                     }
-                    mode @ EditMode::RelativeDelta(_) => {
+                    mode @ (EditMode::RelativeDelta(_) | EditMode::ScaleRatio(_)) => {
                         let base = baseline.value.as_ref().ok_or_else(invalid_value)?;
                         let back = channel
                             .map_or_else(|| Some(base.clone()), |channel| component(base, channel));

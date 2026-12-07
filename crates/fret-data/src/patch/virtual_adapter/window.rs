@@ -333,6 +333,17 @@ impl VirtualWindowSnapshot {
         self
     }
 
+    /// Adds persisted keys while retaining the caller's existing requests.
+    pub fn pin_keys(self, keys: impl IntoIterator<Item = VirtualKeyLease>) -> Self {
+        let pins: Vec<_> = self
+            .persisted
+            .iter()
+            .flat_map(|pins| pins.keys.iter().cloned())
+            .chain(keys)
+            .collect();
+        self.with_persisted_keys(pins)
+    }
+
     /// Returns the persisted keys carried by the snapshot. Published snapshots contain the
     /// admitted set after expired requests and duplicates have been discarded.
     pub fn persisted_keys(&self) -> impl Iterator<Item = &VirtualItemKey> {

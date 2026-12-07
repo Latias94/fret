@@ -127,10 +127,13 @@ impl BaseRuntime {
                         && interactive_modal_close(tree, close, content)
                 });
         }
-        if collection.external {
+        collection.authored_virtual |= control.parts.iter().any(|part| {
+            part.owner.part == OPTION && mount.virtual_row_lease_for_node(tree, part.node).is_some()
+        });
+        if collection.external && !collection.authored_virtual {
             return;
         }
-        if collection.palette() {
+        if collection.palette() && !collection.external {
             collection.authored_palette =
                 control.parts.iter().any(|part| {
                     part.owner.part == OPTION
@@ -143,6 +146,11 @@ impl BaseRuntime {
             .content
             .filter(|_| collection.popup())
             .unwrap_or(control.root);
+        let focus_owner = match collection.kind {
+            ControlKind::Listbox => Some(control.root),
+            ControlKind::Select => collection.parts.trigger,
+            _ => collection.parts.input,
+        };
         let mut items = Vec::new();
         let mut rows = Vec::new();
         let mut keys = FxHashSet::default();
@@ -158,13 +166,40 @@ impl BaseRuntime {
                 continue;
             }
             let index = rows.len();
-            let row = Row {
+            let mut row = Row {
                 node,
                 occupant: tree.occupant_id(node),
                 index,
                 ..Default::default()
             };
-            if !collection.registered_palette() {
+            if collection.external {
+                let Some(lease) = mount.virtual_row_lease_for_node(tree, node) else {
+                    continue;
+                };
+                let Some(fret_data::patch::VirtualItemKey::Row(key)) =
+                    mount.virtual_item_key(tree, lease.occupant().node)
+                else {
+                    continue;
+                };
+                let key = match key {
+                    fret_data::ValueKey::Str(key) => RowKey::from(key.as_ref()),
+                    fret_data::ValueKey::I64(key) => RowKey::from(*key),
+                    fret_data::ValueKey::U64(key) => RowKey::from(*key),
+                    _ => continue,
+                };
+                let Some(&index) = collection
+                    .indices
+                    .get(&key)
+                    .filter(|_| keys.insert(key.clone()))
+                else {
+                    tree.set_control_hidden(node, true);
+                    continue;
+                };
+                row.index = index;
+                if let Some(owner) = focus_owner {
+                    tree.set_logical_focus_item(node, owner, key.focus_key(), index);
+                }
+            } else if !collection.registered_palette() {
                 let value = mount
                     .active_prop(store, node, "item-key")
                     .filter(is_row_key)
@@ -195,7 +230,8 @@ impl BaseRuntime {
             .authored_keys
             .iter()
             .filter_map(|(&node, previous)| {
-                (mount.is_live_node(node)
+                (!collection.authored_virtual
+                    && mount.is_live_node(node)
                     && self
                         .owners
                         .get(&node)
@@ -262,7 +298,7 @@ impl BaseRuntime {
             .retain(|node, _| row_index.contains_key(node));
         collection.rows = rows;
         let mut previous = None;
-        if !collection.registered_palette() {
+        if !collection.external && !collection.registered_palette() {
             if collection.exiting {
                 collection.deferred_items = (collection.items != items).then_some(items);
             } else if collection.items != items {

@@ -3182,7 +3182,7 @@ impl<'program> Expansion<'program> {
             .iter()
             .cloned()
             .collect::<SmallVec<[_; 2]>>();
-        if let Some(site) = self.program.attachments.primary_site(call.span) {
+        for &site in self.program.attachments.owner_sites(call.span) {
             sites.push((
                 site,
                 attachment_handle(caller, call),
@@ -3697,9 +3697,9 @@ impl<'program> Expansion<'program> {
                 self.check_write(path, entry.span)?;
                 if let Some(domain) =
                     super::validation::WriteDomain::for_port(self.program, node, prop)
-                    && !domain.samples().all(|value| {
-                        (value != Null || self.store.vector_projection(path).is_none())
-                            && self.store.can_set_value(path, &value)
+                    && !domain.accepts_destination(|value| {
+                        (*value != Null || self.store.vector_projection(path).is_none())
+                            && self.store.can_set_value(path, value)
                     })
                 {
                     return Err(invalid(
@@ -4032,7 +4032,11 @@ impl<'program> Expansion<'program> {
                 .then(|| identity.key.clone())
             });
         let mut endpoint = super::attachments::Endpoint::default();
-        if program.attachments.primary_site(node.span).is_some() {
+        if program
+            .attachments
+            .owner_sites(node.span)
+            .contains(&node.span)
+        {
             endpoint.handles.extend(attachment_handle(scope, node));
             endpoint.attachment = attachment_from(scope, node);
         }

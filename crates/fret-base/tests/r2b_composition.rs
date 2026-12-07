@@ -6,7 +6,7 @@ use fret_data::{DataStore, UiValue, parse_blueprint};
 fn root_presentation_grants_reach_every_base_control_tag() {
     use fret_data::schema::{BindingMode, EngineRegistryPins, StyleGroup};
 
-    assert_eq!(CONTROL_TAGS.len(), 43);
+    assert_eq!(CONTROL_TAGS.len(), 47);
     for tag in CONTROL_TAGS {
         let descriptor = tag.authoring_descriptor().unwrap();
         fret_data::schema::validate_descriptor(&descriptor)

@@ -124,6 +124,10 @@ pub(crate) const SPEC: ControlSpec = ControlSpec {
     keyed_parts: &[TAB, PANEL, CLOSE, DIRTY_INDICATOR],
     visual_outputs: ORIENTED,
     parked_input_keepalive: true,
+    metadata: crate::spec::TagMetadata {
+        port_domains: &[fret_data::schema::PortDomainSpec::new("value").with_row_key()],
+        ..crate::spec::TagMetadata::EMPTY
+    },
 };
 
 #[derive(Debug)]

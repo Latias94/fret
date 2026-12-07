@@ -823,7 +823,7 @@ impl BaseRuntime {
 }
 
 impl BaseRuntime {
-    /// Supplies the full ordered model for a virtual Listbox or Select.
+    /// Supplies the full ordered model for a virtual collection.
     /// The control must declare a `content` part for the pool and leave its options to the caller.
     /// Returns false for duplicate keys, an incompatible control, or a different tree.
     pub fn set_collection_items(
@@ -835,7 +835,7 @@ impl BaseRuntime {
         self.replace_collection_items(tree, id, items)
     }
 
-    /// Supplies the ordered model for a virtual Listbox or Select with typed keys.
+    /// Supplies the ordered model for a virtual collection with typed keys.
     pub fn set_collection_items_by_key(
         &mut self,
         tree: &mut UiTree,
@@ -857,18 +857,15 @@ impl BaseRuntime {
         let Some(control) = self.controls.get_mut(id) else {
             return false;
         };
-        if !matches!(
-            control.spec.kind,
-            ControlKind::Listbox | ControlKind::Select
-        ) || control.part(CONTENT).is_none()
-            || control.part(OPTION).is_some()
+        let Behavior::Collection(collection) = &control.behavior else {
+            return false;
+        };
+        if control.part(CONTENT).is_none()
+            || control.part(OPTION).is_some() && !collection.authored_virtual
         {
             return false;
         }
-        let focus_owner = match &control.behavior {
-            Behavior::Collection(collection) => collection.editor_owner(control),
-            _ => None,
-        };
+        let focus_owner = collection.editor_owner(control);
         let Behavior::Collection(collection) = &mut control.behavior else {
             return false;
         };
@@ -901,6 +898,9 @@ impl BaseRuntime {
         }
         let first_window = !collection.external;
         collection.external = true;
+        if collection.palette() {
+            collection.authored_palette = true;
+        }
         collection.replace_external_items(tree, items, focus_owner, &mut self.owners);
         if first_window && !collection.popup() {
             collection.active = collection

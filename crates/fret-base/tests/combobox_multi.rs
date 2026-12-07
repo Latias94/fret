@@ -365,7 +365,7 @@ fn chip_click_and_empty_backspace_keep_editor_focus() {
         let attempt = fixture.tree.drain_dismiss_attempts().next().unwrap();
         assert_eq!(
             (attempt.root, attempt.reason),
-            (content, DismissReason::Backdrop)
+            (content, DismissReason::PointerDownOutside)
         );
         assert!(
             fixture
