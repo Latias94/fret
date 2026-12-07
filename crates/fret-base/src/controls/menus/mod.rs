@@ -380,4 +380,4 @@ impl Menus {
 }
 
 #[cfg(test)]
-mod tests;
+mod menus_tests;

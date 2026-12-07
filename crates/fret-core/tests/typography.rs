@@ -4,7 +4,7 @@ use font_test_data::{AHEM, NOTOSERIF_AUTOHINT_SHAPING, NOTOSERIFHEBREW_AUTOHINT_
 use fret_core::layout::{AvailableSpace, Direction, LayoutPass, Length, ViewportMetrics};
 use fret_core::paint::{PaintCache, extract_draw_list};
 use fret_core::text::{
-    InlineBox, InlineBoxKind, RichText, TextEditConfig, TextLayoutCache, TextStyle, VerticalAlign,
+    InlineBox, RichText, TextEditConfig, TextLayoutCache, TextStyle, VerticalAlign,
 };
 use fret_core::{NodeId, NodeKind, NodeStyle, UiTree, UiValue};
 use fret_render::{DrawCmd, DrawList};
@@ -672,7 +672,6 @@ fn ellipsis_preserves_the_position_of_visible_inline_boxes() {
             inline_boxes: vec![InlineBox {
                 id: 42,
                 index: 1,
-                kind: InlineBoxKind::InFlow,
                 width: 10.0,
                 height: 10.0,
                 baseline: None,

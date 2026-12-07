@@ -22,7 +22,7 @@ tower-lsp-server = "0.23"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["io-util", "time"] }
-toml = "0.8"
+toml = "1.2"
 
 [lints]
 workspace = true

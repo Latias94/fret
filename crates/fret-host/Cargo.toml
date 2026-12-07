@@ -11,7 +11,7 @@ documentation = "https://docs.rs/fret-host"
 keywords = ["ui", "winit", "accessibility", "dockspace"]
 categories = ["gui", "game-development"]
 description = "Optional standalone multi-window winit host, native accessibility, hot reload, and dockspace integration for Fret."
-exclude = ["/tests/", "/examples/", "/src/**/tests.rs"]
+exclude = ["/tests/", "/examples/"]
 
 [lints]
 workspace = true
@@ -43,6 +43,10 @@ required-features = ["backend-wgpu", "hot-reload"]
 
 [[example]]
 name = "phantom_hud"
+required-features = ["backend-wgpu"]
+
+[[example]]
+name = "three_kingdoms_menu"
 required-features = ["backend-wgpu"]
 
 [[test]]

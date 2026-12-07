@@ -8,9 +8,8 @@ use fret_core::layout::{
 use fret_core::paint::{PaintCache, extract_draw_list};
 use fret_core::semantics::{SemanticsFlags, SemanticsNode};
 use fret_core::text::{
-    Alignment, Blob, FontWeight, GenericFamily, ImePurpose, InlineBox, InlineBoxKind,
-    ResolvedTextStyle, RichText, TextDirection, TextLayoutCache, TextSpan, TextStyle,
-    VerticalAlign,
+    Alignment, Blob, FontWeight, GenericFamily, ImePurpose, InlineBox, ResolvedTextStyle, RichText,
+    TextDirection, TextLayoutCache, TextSpan, TextStyle, VerticalAlign,
 };
 use fret_core::{
     ChangeSource, CommitPolicy, DirtyFlags, EditPhase, InputEvent, NavDirection, NodeId, NodeKind,
@@ -1172,7 +1171,6 @@ fn rich_text_measures_and_paints_span_style_and_a_native_inline_box() {
             inline_boxes: vec![InlineBox {
                 id: 42,
                 index: 1,
-                kind: InlineBoxKind::InFlow,
                 width: 30.0,
                 height: 12.0,
                 baseline: None,

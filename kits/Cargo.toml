@@ -51,9 +51,9 @@ fret-wgpu = { version = "0.2.0", path = "../crates/fret-wgpu" }
 allocation-counter = "0.8"
 accesskit_consumer = "0.39.2"
 arbitrary = "1.5"
-base64 = "0.22"
+base64 = "0.23"
 bitflags = "2"
-jiff = { version = "0.2", default-features = false, features = ["alloc"] }
+jiff = { version = "1.1", default-features = false, features = ["alloc"] }
 png = "0.18"
 pollster = "1"
 proc-macro2 = "1"
@@ -63,7 +63,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 smallvec = "1"
 smol_str = "0.3"
-syn = "2"
+syn = "3"
 thiserror = "2"
 tempfile = "3"
 ttf-noto-sans = "0.1"

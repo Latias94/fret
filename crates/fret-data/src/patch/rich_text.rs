@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use fret_core::text::{InlineBox, InlineBoxKind, RichText};
+use fret_core::text::{InlineBox, RichText};
 use fret_core::{NodeId, NodeKind, UiTree};
 use smol_str::SmolStr;
 
@@ -144,7 +144,6 @@ fn read(value: &UiValue) -> Option<(RichText, &str)> {
         }
         inline_boxes.push(InlineBox {
             id: id as u64,
-            kind: InlineBoxKind::InFlow,
             index,
             width,
             height,

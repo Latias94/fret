@@ -763,7 +763,10 @@ mod tests {
     #[test]
     fn one_completion_fence_releases_all_draws_in_the_native_pass() {
         let instance = wgpu::Instance::default();
-        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+            eprintln!("Skipping fret-wgpu record test: no GPU adapter");
+            return;
+        };
         let (device, queue) =
             pollster::block_on(adapter.request_device(&Default::default())).unwrap();
         let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();

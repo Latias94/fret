@@ -33,9 +33,9 @@ use smol_str::SmolStr;
 
 use super::{
     Alignment, Blob, Brush, FirstLine, FontData, FontFeatureSettings, FontStyle, GenericFamily,
-    InlineBoxKind, LineHeight, ResolvedTextStyle, RichText, SemanticTextRun, TextBlock,
-    TextBoxTrim, TextContent, TextDecorationLine, TextDirection, TextLayout, TextPresentation,
-    TextStyle, TextVerticalAlign, VisibleCharsMode,
+    LineHeight, ResolvedTextStyle, RichText, SemanticTextRun, TextBlock, TextBoxTrim, TextContent,
+    TextDecorationLine, TextDirection, TextLayout, TextPresentation, TextStyle, TextVerticalAlign,
+    VisibleCharsMode,
     bidi::BidiMap,
     geometry::{DisplayMap, EditGeometry, EditorView, MaskMap},
     logical_rect, positive_or,
@@ -519,7 +519,7 @@ impl TextShaper {
         synthesis.skew().map(f32::to_bits).hash(&mut hash);
         for (tag, value) in synthesis.variation_settings() {
             tag.hash(&mut hash);
-            (if *value == 0.0 { 0 } else { value.to_bits() }).hash(&mut hash);
+            (if value == 0.0 { 0 } else { value.to_bits() }).hash(&mut hash);
         }
         let ids = self.by_face.entry(hash.finish()).or_default();
         if let Some(id) = ids.iter().copied().find(|&id| {
@@ -898,7 +898,6 @@ impl TextShaper {
                     {
                         continue;
                     }
-                    slot.kind = InlineBoxKind::InFlow;
                     slot.width *= scale;
                     slot.height *= scale;
                     slot.baseline = slot.baseline.map(|v| v * scale);

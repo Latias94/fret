@@ -4,11 +4,11 @@ mod cascade;
 mod controls;
 mod icons;
 mod keyed;
+#[cfg(test)]
+mod lint_tests;
 mod overlays;
 mod parts;
 mod styles;
-#[cfg(test)]
-mod tests;
 
 use fret_data::{
     BlueprintEntry, BlueprintNode, PropExpr, SourceSpan, UiBlueprint, UiValue,

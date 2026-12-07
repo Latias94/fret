@@ -706,7 +706,10 @@ fn vector_length(array: &TypeArray) -> Result<Option<usize>> {
 }
 
 fn primitive(ty: &Type) -> Option<String> {
-    let Type::Path(TypePath { qself: None, path }) = ungroup_type(ty) else {
+    let Type::Path(TypePath {
+        qself: None, path, ..
+    }) = ungroup_type(ty)
+    else {
         return None;
     };
     let name = path.segments.last()?.ident.to_string();
@@ -719,7 +722,10 @@ fn qualified<'a>(
     first: &[&str],
     second: &[&str],
 ) -> Option<&'a PathArguments> {
-    let Type::Path(TypePath { qself: None, path }) = ungroup_type(ty) else {
+    let Type::Path(TypePath {
+        qself: None, path, ..
+    }) = ungroup_type(ty)
+    else {
         return None;
     };
     let last = path.segments.last()?;
