@@ -1,0 +1,49 @@
+# Plan 21: Component Extension Cookbook, Debug DX & Zero-Drift Doc Hygiene
+
+- **Priority**: P2 (bounded parallel tracks alongside Plans 15–20; ongoing App/Studio/Game visual & UX audits continue in the standing [Component Craft Standards](../component-craft-standards.md) ledger rather than an open-ended plan)
+- **Status**: Planned ([execution index](README.md#plan-index-by-priority))
+- **Owning ADRs**: [ADR-0002](../adr/0002-capability-placement.md), [ADR-0012](../adr/0012-skin-agnostic-controls.md), [ADR-0024](../adr/0024-validated-tooling.md), [ADR-0025](../adr/0025-open-registry-delivery.md)
+- **Crates & Paths**: `docs/custom-controls-cookbook.md`, `docs/component-craft-standards.md`, `crates/fret-devtools`, `kits/fret-cli`, `kits/fret-lsp`, `tools/`, `.github/workflows/`
+
+---
+
+## Goal
+
+Give external teams a clear, example-backed path to build custom brand skins and domain widgets on top of Fret's primitives, sharpen day-to-day debugging/diagnostic ergonomics, and enforce a **zero-bloat, zero-drift documentation system** where examples are compiled and prose stays short.
+
+---
+
+## 1. Parallel Tracks
+
+### Track `21a` — 3-Tier Component Extension Cookbook & Brand Token Customization
+Extend [docs/custom-controls-cookbook.md](../custom-controls-cookbook.md) (staying concise and pointing directly to CI-compiled test/example files rather than hand-maintained prose) across the three progressive extension tiers external teams actually use:
+1. **Tier 1 (Zero Rust — Pure `.fret` Composition & Theme Overrides)**: Customizing `@fret-ui/app` or `@fret-ui/studio` via `@tokens`, `forward root`, `export @part`, and slots without forking official skins; add an OKLCH semantic token derivation helper + `fret tokens check` WCAG contrast gate and W3C DTCG JSON ↔ `.fret @tokens` sync.
+2. **Tier 2 (Zero Rust Controller — Headless `fret-base` Primitives + Custom Skin)**: Pairing existing headless primitives (`base_button`, `slider`, `combobox`, `dialog`, `tree_view`, `radial_menu`, `hold_button`) with a custom game or brand skin, backed by a minimal L1 dual-skin test example.
+3. **Tier 3 (Custom Rust Controller)**: Keep the existing `CustomTagSpec` + `PaintOverlay` + `MountDelta` + `Begin/Live/Commit/Cancel` Undo recipe (`crates/fret-canvas/tests/custom_control_cookbook.rs`) current and cross-linked from Tiers 1–2.
+
+### Track `21b` — Visual Debug Overlays, Top-20 Diagnostics & Zero-Compile Tool Distribution
+- **In-canvas debug overlays (`fret-devtools`)**: Toggleable overlays visualizing `DamageRegion` dirty rects, GPU batch breaks, isolated-layer boundaries, `@container` axes, and `AlphaHitMask` hit regions, plus a non-fatal hot-reload error corner overlay on atomic rollback.
+- **Elm/Rust-grade diagnostic polish (`fret-syntax`, `fret-data`, `fret-lsp`)**: Audit the Top-20 beginner and Coding Agent `.fret` mistakes (e.g. trailing `&ref`, concave `clip-path: polygon`, undeclared `extern`, missing `inout` forwarding, quoting mismatches) and pair each with concise `help:` text and an `fret-lsp` quick-fix.
+- **Minimal scaffolding & prebuilt binaries**: Add `fret init --template <app|studio|hud>` (CI-smoke-tested so templates never bitrot) and prebuilt `fret-cli` / `fret-lsp` GitHub Release archives so VS Code and Zed users get zero-compile IDE setup.
+
+### Track `21c` — Zero-Bloat, Zero-Drift Documentation Hygiene (Anti-Rot Contract)
+Prevent documentation from silently drifting or growing unbounded as Fret evolves:
+1. **Single Source of Truth (SSOT)**: Every rule has exactly one owner doc (`contracts.md` = runtime invariants/budgets, `fret-language-spec.md` = syntax/semantics, `architecture.md` = topology, `engine-integration.md` = embedding, `custom-controls-cookbook.md` = Tiers 1–3 extension, `component-craft-standards.md` = living App/Studio/Game craft & audit ledger). Other docs link instead of copying.
+2. **Edit-in-Place, Never Append-Only**: Rewrite the owning paragraph in place and delete superseded prose when behavior changes; enforce soft line ceilings (`README.md <= 200 lines`, each cookbook/guide `<= 180 lines`).
+3. **Defer Broad Tutorials Until Post-Plan-19 API Freeze**: Pre-freeze, maintain only canonical specs + compiled minimal examples; author the thin Day-0 quickstart guides only after Plan 19 locks public Rust APIs.
+4. **Mechanical CI Drift Check (`tools/check_docs.py`)**: Verify zero dead relative links across `README.md` and `docs/`, and parse-check fenced ` ```fret ` code blocks in key user-facing docs (`README.md`, `docs/custom-controls-cookbook.md`, `skills/fret-authoring/SKILL.md`) against `fret-syntax` in CI.
+
+---
+
+## 2. Standing Dogfooding & Craft Cadence (Owned by `docs/component-craft-standards.md`)
+
+Ongoing polish of `@fret-ui/app`, `@fret-ui/studio`, and `@fret-ui/game` is intentionally **not** a blocking milestone in this plan; instead, after each major Plan merges, run one lightweight three-pillar visual & real-window sweep (`gallery`, `editor`, `phantom_hud` / `three_kingdoms_menu` across DPI scales, CJK/RTL, and narrow panes) and promote every recurring defect into a permanent DSL lint or Headless QA Oracle rule in [Component Craft Standards Section 5](../component-craft-standards.md).
+
+---
+
+## 3. Acceptance Criteria
+
+- Tiers 1–3 component extension recipes all map to CI-compiled tests/examples and pass `cargo test` + `fret check --builtin`.
+- `fret-devtools` debug overlays, Top-20 diagnostic quick-fixes, `fret init` template smoke tests, and prebuilt `fret-cli`/`fret-lsp` release packaging pass CI.
+- `tools/check_docs.py` runs in `preflight` CI confirming zero broken relative markdown links and 100% valid `@fret(1)` fenced blocks in user-facing docs.
+- All [shared plan checks](README.md#shared-non-negotiable-invariants-every-plan) pass 100%.

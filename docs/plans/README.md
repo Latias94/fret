@@ -34,6 +34,7 @@ flowchart TD
   P17 --> P18
   P18 --> P19["19 Public API Hardening, Typed Action Schemas & Downstream Bridges<br/>(Parallel 19a | 19b -> 19c)"]
   P14 --> P20["20 Official Website & Live WASM Showcase (GitHub Pages)<br/>(Parallel alongside 15-17; zero kernel coupling)"]
+  P14 --> P21["21 Component Extension Cookbook, Debug DX & Zero-Drift Doc Hygiene<br/>(Parallel 21a | 21b | 21c; bounded deliverables)"]
 ```
 
 ## Plan Index (By Priority)
@@ -60,6 +61,7 @@ flowchart TD
 | **18** | [18-adversarial-cross-audit-blind-spots-and-fearless-refactor.md](./18-adversarial-cross-audit-blind-spots-and-fearless-refactor.md) | P0 Gate | Parallel (`18a` \| `18b`) → `18c` | Planned | All ADRs |
 | **19** | [19-api-hardening-typed-actions-and-downstream-ecosystem-bridges.md](./19-api-hardening-typed-actions-and-downstream-ecosystem-bridges.md) | P1 | Parallel (`19a` \| `19b`) → `19c` | Planned | ADR-0001, ADR-0002, ADR-0003, ADR-0006, ADR-0011, ADR-0021, ADR-0024 |
 | **20** | [20-official-site-and-live-wasm-showcase.md](./20-official-site-and-live-wasm-showcase.md) | P2 | Parallel (`site/` + `.github/workflows/pages.yml` + `wasm-demos`) | In Progress | ADR-0001, ADR-0021, ADR-0022 |
+| **21** | [21-dx-extension-cookbook-and-doc-hygiene.md](./21-dx-extension-cookbook-and-doc-hygiene.md) | P2 | Parallel (`21a` \| `21b` \| `21c`) | Planned | ADR-0002, ADR-0012, ADR-0024, ADR-0025 |
 
 ### Active sub-tracks
 
