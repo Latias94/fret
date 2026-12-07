@@ -80,10 +80,6 @@ fn key(code: KeyCode) -> InputEvent {
     }
 }
 
-fn access_id(ui: &FretTester, node: NodeId) -> AccessId {
-    AccessId(ui.tree.semantics_id(node))
-}
-
 #[cfg(feature = "registry-goldens")]
 fn capture_skin(ui: &FretTester, name: &str) {
     use fret_test::golden::CpuGoldenRenderer;
@@ -148,6 +144,12 @@ impl Consumer {
 
     fn get(&self, id: AccessId) -> Option<NodeRef<'_>> {
         self.tree.state().node_by_tree_local_id(id, TreeId::ROOT)
+    }
+
+    fn id(&self, node: NodeId) -> AccessId {
+        self.bridge
+            .published_id(node)
+            .unwrap_or_else(|| panic!("unpublished AccessKit node {node:?}"))
     }
 
     fn node(&self, id: AccessId) -> NodeRef<'_> {
@@ -241,19 +243,16 @@ fn tree_skins_keep_leaf_semantics_and_retire_collapsed_rows() {
         assert_eq!(ui.tree.find_by_key(folder, item_id), Some(folder));
         assert!(ui.tree.set_focus_in(root, outline));
 
-        let outline_id = access_id(&ui, outline);
-        let folder_id = access_id(&ui, folder);
-        let light_id = access_id(
-            &ui,
-            row(&ui, "light").unwrap_or_else(|| {
-                panic!(
-                    "{template}: light is not mounted; outline {:?}; viewport {:?}",
-                    ui.tree.bounds(outline),
-                    ui.tree.scroll_viewport_rect(keyed(&ui, "rows"))
-                )
-            }),
-        );
         let mut consumer = Consumer::new(&ui);
+        let outline_id = consumer.id(outline);
+        let folder_id = consumer.id(folder);
+        let light_id = consumer.id(row(&ui, "light").unwrap_or_else(|| {
+            panic!(
+                "{template}: light is not mounted; outline {:?}; viewport {:?}",
+                ui.tree.bounds(outline),
+                ui.tree.scroll_viewport_rect(keyed(&ui, "rows"))
+            )
+        }));
         assert_eq!(consumer.node(outline_id).role(), Role::Tree);
         assert_eq!(consumer.node(folder_id).data().is_expanded(), Some(false));
         assert_eq!(consumer.node(light_id).data().is_expanded(), None);
@@ -265,7 +264,7 @@ fn tree_skins_keep_leaf_semantics_and_retire_collapsed_rows() {
         consumer.replay(&ui);
         assert_eq!(consumer.node(folder_id).data().is_expanded(), Some(true));
         let camera = row(&ui, "camera").unwrap();
-        let camera_id = access_id(&ui, camera);
+        let camera_id = consumer.id(camera);
         let leaf = consumer.node(camera_id);
         assert_eq!(leaf.role(), Role::TreeItem);
         assert_eq!(leaf.data().level(), Some(1));
@@ -303,7 +302,7 @@ fn tree_skins_keep_leaf_semantics_and_retire_collapsed_rows() {
         assert!(ui.run_semantic_action(expand));
         ui.pump(Duration::ZERO).unwrap();
         consumer.replay(&ui);
-        let fresh_camera = access_id(&ui, row(&ui, "camera").unwrap());
+        let fresh_camera = consumer.id(row(&ui, "camera").unwrap());
         assert_ne!(fresh_camera, camera_id);
         assert_eq!(consumer.node(fresh_camera).data().is_expanded(), None);
     }
@@ -482,17 +481,17 @@ fn table_skins_replay_fixed_headers_selected_cells_and_sorted_rows() {
             .unwrap();
         ui.pump(Duration::ZERO).unwrap();
 
-        let table_id = access_id(&ui, keyed(&ui, table_key));
-        let header_id = access_id(&ui, header);
+        let mut consumer = Consumer::new(&ui);
+        let table_id = consumer.id(keyed(&ui, table_key));
+        let header_id = consumer.id(header);
         let [alpha, beta, gamma] = ["alpha", "beta", "gamma"]
             .map(|key| table.row_node(&TableRowKey::Data(key.into())).unwrap());
-        let [alpha_id, beta_id, gamma_id] = [alpha, beta, gamma].map(|node| access_id(&ui, node));
+        let [alpha_id, beta_id, gamma_id] = [alpha, beta, gamma].map(|node| consumer.id(node));
         let rank_cell = CellKey {
             row: "beta".into(),
             column: "rank".into(),
         };
-        let rank_id = access_id(&ui, table.cell_node(&rank_cell).unwrap());
-        let mut consumer = Consumer::new(&ui);
+        let rank_id = consumer.id(table.cell_node(&rank_cell).unwrap());
         let data = consumer.node(table_id);
         assert_eq!(data.role(), Role::Table);
         assert_eq!(data.data().row_count(), Some(5));
@@ -540,8 +539,8 @@ fn table_skins_replay_fixed_headers_selected_cells_and_sorted_rows() {
         assert_eq!(rank.role(), Role::Cell);
         assert_eq!(rank.data().column_index(), Some(1));
         assert_eq!(rank.data().is_selected(), Some(true));
-        let name_header = access_id(&ui, keyed(&ui, "name"));
-        let rank_header = access_id(&ui, keyed(&ui, "rank"));
+        let name_header = consumer.id(keyed(&ui, "name"));
+        let rank_header = consumer.id(keyed(&ui, "rank"));
         #[cfg(feature = "registry-goldens")]
         capture_skin(&ui, table_key);
 
@@ -555,7 +554,7 @@ fn table_skins_replay_fixed_headers_selected_cells_and_sorted_rows() {
         ui.pump(Duration::ZERO).unwrap();
         consumer.replay(&ui);
         let delta = table.row_node(&TableRowKey::Data("delta".into())).unwrap();
-        let delta_id = access_id(&ui, delta);
+        let delta_id = consumer.id(delta);
         assert_row_order(
             &consumer,
             table_id,
@@ -686,12 +685,10 @@ fn sync_grid(ui: &mut FretTester, grid: &mut Grid, viewport: NodeId) {
     ui.pump(Duration::ZERO).unwrap();
 }
 
-fn grid_item(ui: &FretTester, grid: &Grid, key: &str) -> AccessId {
-    access_id(
-        ui,
-        grid.node(&GridSlot::Item(key.into()))
-            .unwrap_or_else(|| panic!("{key} is not mounted at {:?}", grid.scroll_offset())),
-    )
+fn grid_item(consumer: &Consumer, grid: &Grid, key: &str) -> AccessId {
+    consumer.id(grid
+        .node(&GridSlot::Item(key.into()))
+        .unwrap_or_else(|| panic!("{key} is not mounted at {:?}", grid.scroll_offset())))
 }
 
 #[test]
@@ -705,9 +702,9 @@ fn responsive_grid_skins_keep_listbox_options_after_selection() {
         }])
         .unwrap();
         sync_grid(&mut ui, grid, viewport);
-        let root_id = access_id(&ui, viewport);
-        let [atlas, river] = ["atlas", "river"].map(|key| grid_item(&ui, grid, key));
         let mut consumer = Consumer::new(&ui);
+        let root_id = consumer.id(viewport);
+        let [atlas, river] = ["atlas", "river"].map(|key| grid_item(&consumer, grid, key));
         assert_eq!(consumer.node(root_id).role(), Role::ListBox);
         assert_eq!(consumer.node(atlas).data().is_selected(), Some(false));
         assert!(grid.select_item(&"atlas".into(), Default::default()));
@@ -918,9 +915,9 @@ fn matrix_grid_skins_replay_row_and_cell_coordinates_after_scrolling() {
     for (source, key) in GRID_SKINS {
         let (mut ui, viewport, mut grids) = mount_matrix_grid(source, key);
         let grid = grids.get_mut(viewport).unwrap();
-        let root_id = access_id(&ui, viewport);
-        let start = grid_item(&ui, grid, "start");
         let mut consumer = Consumer::new(&ui);
+        let root_id = consumer.id(viewport);
+        let start = grid_item(&consumer, grid, "start");
         let root = consumer.node(root_id);
         assert_eq!(root.role(), Role::Grid);
         assert_eq!(root.data().row_count(), Some(6));
@@ -957,7 +954,7 @@ fn matrix_grid_skins_replay_row_and_cell_coordinates_after_scrolling() {
         sync_grid(&mut ui, grid, viewport);
         consumer.replay(&ui);
         assert!(consumer.get(start).is_none());
-        let tail = consumer.node(grid_item(&ui, grid, "tail"));
+        let tail = consumer.node(grid_item(&consumer, grid, "tail"));
         assert_eq!(tail.role(), Role::GridCell);
         assert_eq!(tail.data().column_index(), Some(2));
         assert_eq!(tail.data().is_selected(), Some(true));
@@ -1081,7 +1078,7 @@ fn check_window(
         .clone()
         .map(|index| {
             let node = node(index)?;
-            Some((index, (node, access_id(ui, node))))
+            Some((index, (node, consumer.bridge.published_id(node)?)))
         })
         .collect::<Option<HashMap<_, _>>>()
     else {
@@ -1090,7 +1087,7 @@ fn check_window(
     let expected: Vec<_> = visible.clone().map(|index| current[&index].1).collect();
     let mut observed = Vec::new();
     collect_visible_ids(
-        &consumer.node(access_id(ui, owner)),
+        &consumer.node(consumer.id(owner)),
         role,
         &expected,
         &mut observed,

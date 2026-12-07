@@ -1103,6 +1103,7 @@ fn render_entry(
             mounted: probe.mounted,
             missing: &missing,
         },
+        &accessibility,
         &updates,
     );
     if skin_suite {

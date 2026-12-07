@@ -3,7 +3,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use fret_base::{BaseRuntime, CONTROL_TAGS, Toast, ToastTimer, TreeViewSkin, UiSurfaceRuntime};
@@ -1437,13 +1437,19 @@ fn mount_story_catalog(
 struct HeadlessGallery {
     app: GalleryApp,
     text_cache: TextLayoutCache,
+    frame_times: BTreeMap<SurfaceId, Instant>,
 }
 
 impl HeadlessGallery {
     fn new() -> Result<(Self, GallerySurfaces)> {
         let (app, surfaces) = build_all()?;
         let text_cache = showcase_fonts(true);
-        Ok((Self { app, text_cache }, surfaces))
+        let gallery = Self {
+            app,
+            text_cache,
+            frame_times: BTreeMap::new(),
+        };
+        Ok((gallery, surfaces))
     }
 
     fn settle_input(
@@ -1713,9 +1719,12 @@ fn step_headless(
     screen: UiSurface,
 ) -> Result<()> {
     let mut input = headless_frame_input(ui.root, screen);
-    // Overlay timelines start after placement during the first layout.
-    for elapsed in [0.0, 0.20] {
-        input.delta_seconds = elapsed;
+    // The first frame places overlays. The next advances their motion and dwell together.
+    for elapsed in [Duration::ZERO, Duration::from_millis(200)] {
+        let now = gallery.frame_times.entry(id).or_insert_with(Instant::now);
+        *now += elapsed;
+        let now = *now;
+        input.delta_seconds = elapsed.as_secs_f32();
         prepare_headless_frame(&mut gallery.app, id, ui, input);
         if ui.store.has_pending_publication(&ui.tree) {
             let mut response = InputResponse::default();
@@ -1724,7 +1733,7 @@ fn step_headless(
                 return Err("Gallery frame failed to publish pending effects".into());
             }
         }
-        ui.step_with_app(id, input, &mut gallery.text_cache, &mut gallery.app)?;
+        ui.step_with_app_at(id, input, now, &mut gallery.text_cache, &mut gallery.app)?;
     }
     Ok(())
 }
@@ -2160,7 +2169,6 @@ mod tests {
     #[test]
     fn interleaved_appearance_and_show_requests_redraw_without_errors() -> Result<()> {
         use fret_core::layout::Direction;
-        use std::time::Instant;
 
         let (mut gallery, [(_, primary), (studio_id, studio), (dual_id, dual)]) =
             HeadlessGallery::new()?;
@@ -2312,7 +2320,8 @@ mod tests {
         let provider = BuiltinAssetProvider::new();
         let catalog = StoryCatalog::discover(provider.story_sources())?;
         let mut views = mount_story_catalog(&mut gallery.app, &mut showcases, &catalog)?;
-        assert_eq!(views.len(), 12);
+        assert_eq!(views.len(), catalog.iter().count());
+        assert_eq!(views.len(), 19);
         for ((id, ui), story) in views.iter_mut().zip(catalog.iter()) {
             let palette_open = ui.store.path(PALETTE_OPEN_PATH);
             let mut backgrounds = Vec::new();
@@ -2786,7 +2795,7 @@ mod tests {
     #[test]
     fn packaged_password_input_keeps_plaintext_out_of_actions_inspector_accesskit_and_clipboard()
     -> Result<()> {
-        use accesskit::{NodeId as AccessId, Role, TreeId};
+        use accesskit::{Role, TreeId};
         use fret_a11y::{Accessibility, GraftTarget};
 
         const SENTINEL: &str = "ExampleDraftOnly9";
@@ -2864,7 +2873,10 @@ mod tests {
                 .find(|(published, _)| *published == id)
                 .map(|(_, node)| node)
         };
-        let editor = published(AccessId(ui.tree.semantics_id(input))).unwrap();
+        let editor_id = bridge
+            .published_id(input)
+            .ok_or("missing AccessKit password input")?;
+        let editor = published(editor_id).unwrap();
         assert_eq!(editor.role(), Role::PasswordInput);
         assert!(
             editor.children().is_empty()

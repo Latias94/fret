@@ -335,7 +335,7 @@ fn select_falls_back_when_the_controlled_key_is_disabled_or_removed() {
 fn select_projects_and_handles_native_accesskit_expansion() {
     use fret_a11y::{
         Accessibility, ActionResult, GraftTarget,
-        accesskit::{Action, ActionRequest, HasPopup, NodeId as AccessId, Role, TreeId},
+        accesskit::{Action, ActionRequest, HasPopup, Role, TreeId},
     };
     use fret_core::text::TextLayoutCache;
 
@@ -347,8 +347,6 @@ fn select_projects_and_handles_native_accesskit_expansion() {
     let root = ui.root();
     let trigger = keyed(&ui, "select_trigger");
     let popup = keyed(&ui, "select_options");
-    let trigger_id = AccessId(ui.tree.semantics_id(trigger));
-    let popup_id = AccessId(ui.tree.semantics_id(popup));
     let mut a11y = Accessibility::default();
     a11y.set_active(true);
     let mut text = TextLayoutCache::new();
@@ -359,6 +357,7 @@ fn select_projects_and_handles_native_accesskit_expansion() {
     for expanded in [false, true] {
         let action = Action::Click;
         let projected = a11y.update(&ui.tree, root, &mut text, target);
+        let trigger_id = a11y.published_id(trigger).unwrap();
         let projected_node = |id| {
             projected
                 .iter()
@@ -371,16 +370,17 @@ fn select_projects_and_handles_native_accesskit_expansion() {
         assert_eq!(node.has_popup(), Some(HasPopup::Listbox));
         assert_eq!(
             node.described_by(),
-            &[AccessId(ui.tree.semantics_id(keyed(&ui, "select_value")))]
+            &[a11y.published_id(keyed(&ui, "select_value")).unwrap()]
         );
         assert_eq!(node.is_expanded(), Some(expanded));
         assert!(node.supports_action(action));
         if expanded {
+            let popup_id = a11y.published_id(popup).unwrap();
             assert_eq!(node.controls(), &[popup_id]);
             assert_eq!(projected_node(popup_id).role(), Role::ListBox);
             assert_eq!(
                 node.active_descendant(),
-                Some(AccessId(ui.tree.semantics_id(option(&ui, "High"))))
+                Some(a11y.published_id(option(&ui, "High")).unwrap())
             );
         }
         let ActionResult::Widget(request) = a11y.action(
@@ -398,6 +398,7 @@ fn select_projects_and_handles_native_accesskit_expansion() {
         if expanded {
             assert_select_closed(&ui, trigger, popup);
             let delta = a11y.update(&ui.tree, root, &mut text, target);
+            assert!(a11y.published_id(popup).is_none());
             let collapsed = delta
                 .iter()
                 .flat_map(|update| &update.nodes)

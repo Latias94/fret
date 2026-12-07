@@ -330,7 +330,7 @@ fn replay_toggle(ui: &mut FretTester, finder: Finder<'_>, path: &str, role: Sema
         assert_eq!(semantic.role, role);
         #[cfg(not(target_arch = "wasm32"))]
         {
-            use fret_a11y::accesskit::{NodeId, Toggled, TreeId};
+            use fret_a11y::accesskit::{Toggled, TreeId};
             let mut bridge = fret_a11y::Accessibility::default();
             bridge.set_active(true);
             let update = bridge
@@ -348,7 +348,7 @@ fn replay_toggle(ui: &mut FretTester, finder: Finder<'_>, path: &str, role: Sema
             let tree = accesskit_consumer::Tree::new(update, true);
             let native = tree
                 .state()
-                .node_by_tree_local_id(NodeId(ui.tree.semantics_id(*id)), TreeId::ROOT)
+                .node_by_tree_local_id(bridge.published_id(*id).unwrap(), TreeId::ROOT)
                 .unwrap();
             assert_eq!(
                 native.data().toggled(),

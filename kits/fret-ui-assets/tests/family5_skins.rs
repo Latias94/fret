@@ -764,13 +764,21 @@ impl Replay {
             .node_by_tree_local_id(id, TreeId::ROOT)
     }
 
-    fn node(&self, ui: &FretTester, node: NodeId) -> NodeRef<'_> {
-        self.get(access_id(ui, node))
+    fn id(&self, node: NodeId) -> AccessId {
+        self.bridge
+            .published_id(node)
+            .unwrap_or_else(|| panic!("unpublished AccessKit node {node:?}"))
+    }
+
+    fn node(&self, node: NodeId) -> NodeRef<'_> {
+        self.get(self.id(node))
             .unwrap_or_else(|| panic!("missing AccessKit node {node:?}"))
     }
 
     fn deliver(&self, ui: &mut FretTester, node: NodeId, action: Action) -> bool {
-        let target_node = access_id(ui, node);
+        let Some(target_node) = self.bridge.published_id(node) else {
+            return false;
+        };
         let result = self.bridge.action(
             &mut ui.tree,
             ActionRequest {
@@ -791,10 +799,6 @@ impl Replay {
     }
 }
 
-fn access_id(ui: &FretTester, node: NodeId) -> AccessId {
-    AccessId(ui.tree.semantics_id(node))
-}
-
 #[derive(Clone, Copy, Debug)]
 enum UiOp {
     MiddleDown,
@@ -811,8 +815,8 @@ fn tabs_replay(source: &str, ops: &[UiOp]) -> Result<(), &'static str> {
     let mut native = Replay::new(&ui);
     let first = node(&ui, "tab_a");
     let last = node(&ui, "tab_c");
-    let tabs = native.node(&ui, node(&ui, "tabs"));
-    let list = native.node(&ui, node(&ui, "tabs_list"));
+    let tabs = native.node(node(&ui, "tabs"));
+    let list = native.node(node(&ui, "tabs_list"));
     if tabs.role() == Role::TabList || list.role() != Role::TabList {
         return Err("only the strip is a TabList");
     }
@@ -820,11 +824,11 @@ fn tabs_replay(source: &str, ops: &[UiOp]) -> Result<(), &'static str> {
         return Err("the vertical strip arranges headers along its navigation axis");
     }
     let middle = node(&ui, "tab_b");
-    let middle_id = access_id(&ui, middle);
+    let middle_id = native.id(middle);
     let panel = part(&ui, "tabs", "panel", "b");
-    let panel_id = access_id(&ui, panel);
-    let data = native.node(&ui, panel);
-    let header = native.node(&ui, middle);
+    let panel_id = native.id(panel);
+    let data = native.node(panel);
+    let header = native.node(middle);
     if data.role() != Role::TabPanel
         || data.data().labelled_by() != [middle_id]
         || header.role() != Role::Tab
@@ -950,7 +954,7 @@ fn tabs_replay(source: &str, ops: &[UiOp]) -> Result<(), &'static str> {
         if removed && native.get(middle_id).is_some() {
             return Err("removed header must retire from the native consumer");
         }
-        if removed && native.node(&ui, last).data().is_selected() != Some(true) {
+        if removed && native.node(last).data().is_selected() != Some(true) {
             return Err("removing the selected header selects its successor");
         }
         if (removed || blocked) && ui.tree.focused() == Some(middle) {
@@ -1000,7 +1004,7 @@ fn controlled_null_accordion_and_disabled_button_retain_their_nodes() {
     native.update(&ui);
     assert_eq!(node(&ui, "accordion_sections"), accordion);
     assert_eq!(part(&ui, "accordion_sections", "trigger", "a"), alpha);
-    assert_eq!(native.node(&ui, alpha).data().is_expanded(), Some(false));
+    assert_eq!(native.node(alpha).data().is_expanded(), Some(false));
     let id = ui.base.control(accordion).unwrap();
     assert_eq!(
         ui.base.state(id).unwrap().port().mode(),
@@ -1010,7 +1014,7 @@ fn controlled_null_accordion_and_disabled_button_retain_their_nodes() {
     tap(&mut ui, KeyCode::Enter);
     assert_eq!(payloads(&mut ui, "select"), [Some("a".into())]);
     native.update(&ui);
-    assert_eq!(native.node(&ui, alpha).data().is_expanded(), Some(false));
+    assert_eq!(native.node(alpha).data().is_expanded(), Some(false));
 
     let button = node(&ui, "button");
     for (path, value) in [
@@ -1059,12 +1063,7 @@ fn studio_parts_keep_activation_projection_styling_and_tab_order() {
             ui.tree.state_attr(close, name)
         );
     }
-    assert!(
-        native
-            .node(&ui, close)
-            .data()
-            .supports_action(Action::Focus)
-    );
+    assert!(native.node(close).data().supports_action(Action::Focus));
     for backward in [false, true] {
         let (start, end) = if backward {
             (after, before)
@@ -1085,7 +1084,7 @@ fn studio_parts_keep_activation_projection_styling_and_tab_order() {
     assert_eq!(toggle_style.content.x - toggle_style.padding.x, 9.0);
     let body_style = ui.tree.box_model(body).unwrap();
     assert_eq!(body_style.content.y - body_style.padding.y, 13.0);
-    assert_eq!(native.node(&ui, toggle).data().is_expanded(), Some(true));
+    assert_eq!(native.node(toggle).data().is_expanded(), Some(true));
     focus(&mut ui, toggle);
     tap(&mut ui, KeyCode::Enter);
     ui.pump(Duration::ZERO).unwrap();
@@ -1128,15 +1127,18 @@ fn disclosures_replay_expanded_state_and_read_only_visual_projection() {
     for source in [OFFICIAL, INDEPENDENT] {
         let mut ui = mount(source, "DisclosureTest");
         let toggle = node(&ui, "collapsible_toggle");
-        let body_id = access_id(&ui, node(&ui, "collapsible_body"));
+        let body = node(&ui, "collapsible_body");
         let mut native = Replay::new(&ui);
-        assert_eq!(native.node(&ui, toggle).data().is_expanded(), Some(false));
-        assert!(native.get(body_id).is_none());
+        assert_eq!(native.node(toggle).data().is_expanded(), Some(false));
+        assert!(native.bridge.published_id(body).is_none());
         assert!(native.deliver(&mut ui, toggle, Action::Expand));
         ui.pump(Duration::ZERO).unwrap();
         native.update(&ui);
-        assert_eq!(native.node(&ui, toggle).data().is_expanded(), Some(true));
-        assert_eq!(native.node(&ui, toggle).data().controls(), [body_id]);
+        assert_eq!(native.node(toggle).data().is_expanded(), Some(true));
+        assert_eq!(
+            native.node(toggle).data().controls(),
+            [native.node(body).locate().0]
+        );
         let root = "accordion_sections";
         let alpha = part(&ui, root, "trigger", "a");
         let gamma = part(&ui, root, "trigger", "c");
@@ -1151,7 +1153,7 @@ fn disclosures_replay_expanded_state_and_read_only_visual_projection() {
                     .and_then(|mark| ui.tree.find_by_key(mark, "accordion_glyph"))
                     .or_else(|| ui.tree.find_by_key(section, "accordion_mark"))
                     .unwrap();
-                let entry = native.node(&ui, trigger);
+                let entry = native.node(trigger);
                 assert_eq!(entry.role(), Role::Button);
                 assert_eq!(entry.data().is_expanded(), Some(open));
                 if multiple || source == INDEPENDENT {
@@ -1170,9 +1172,9 @@ fn disclosures_replay_expanded_state_and_read_only_visual_projection() {
                 }
                 if open {
                     let content = part(&ui, root, "content", key);
-                    assert_eq!(entry.data().controls(), [access_id(&ui, content)]);
+                    assert_eq!(entry.data().controls(), [native.id(content)]);
                 }
-                let heading = native.node(&ui, ui.tree.parent(trigger).unwrap());
+                let heading = native.node(ui.tree.parent(trigger).unwrap());
                 assert_eq!(heading.role(), Role::Heading);
                 assert_eq!(heading.data().level(), Some(4));
             }
@@ -1180,7 +1182,7 @@ fn disclosures_replay_expanded_state_and_read_only_visual_projection() {
         focus(&mut ui, alpha);
         tap(&mut ui, KeyCode::Enter);
         native.update(&ui);
-        let active = native.node(&ui, alpha);
+        let active = native.node(alpha);
         assert_eq!(active.data().is_expanded(), Some(true));
         assert!(!active.data().supports_action(Action::Collapse));
         assert_eq!(ui.tree.focused(), Some(alpha));
@@ -1196,7 +1198,7 @@ fn button_and_hold_skins_deliver_one_payload_after_a_valid_press() {
         let child = ui.tree.find_by_key(hold, "caption").unwrap();
         let mut native = Replay::new(&ui);
         for target in [button, hold] {
-            let target = native.node(&ui, target);
+            let target = native.node(target);
             assert_eq!(target.role(), Role::Button);
             assert_eq!(target.data().toggled(), None);
             assert!(target.data().supports_action(Action::Click));
@@ -1261,19 +1263,16 @@ fn choices_replay_accepted_state_and_controlled_roving() {
             (all, Role::CheckBox, Toggled::Mixed),
             (switch, Role::Switch, Toggled::False),
         ] {
-            let entry = native.node(&ui, node);
+            let entry = native.node(node);
             assert_eq!(entry.role(), role);
             assert_eq!(entry.data().toggled(), Some(state));
         }
-        assert_eq!(native.node(&ui, group).data().toggled(), None);
+        assert_eq!(native.node(group).data().toggled(), None);
         assert_eq!(ui.tree.state_attr(glyph, "data-state"), Some("mixed"));
         focus(&mut ui, checkbox);
         tap(&mut ui, KeyCode::Enter);
         native.update(&ui);
-        assert_eq!(
-            native.node(&ui, checkbox).data().toggled(),
-            Some(Toggled::Mixed)
-        );
+        assert_eq!(native.node(checkbox).data().toggled(), Some(Toggled::Mixed));
         tap(&mut ui, KeyCode::Space);
         assert_eq!(ui.tree.state_attr(glyph, "data-state"), Some("checked"));
         for (target, on) in [
@@ -1286,17 +1285,14 @@ fn choices_replay_accepted_state_and_controlled_roving() {
             ui.pump(Duration::ZERO).unwrap();
             native.update(&ui);
             assert_eq!(
-                native.node(&ui, target).data().toggled(),
+                native.node(target).data().toggled(),
                 Some(if on { Toggled::True } else { Toggled::False })
             );
         }
-        assert_eq!(
-            native.node(&ui, toggle_a).data().toggled(),
-            Some(Toggled::False)
-        );
+        assert_eq!(native.node(toggle_a).data().toggled(), Some(Toggled::False));
         assert_eq!(
             native
-                .node(&ui, part(&ui, "checkbox_group", "item", "b"))
+                .node(part(&ui, "checkbox_group", "item", "b"))
                 .data()
                 .toggled(),
             Some(Toggled::False)
@@ -1317,7 +1313,7 @@ fn choices_replay_accepted_state_and_controlled_roving() {
             }
             native.update(&ui);
             assert_eq!(
-                native.node(&ui, switch).data().toggled(),
+                native.node(switch).data().toggled(),
                 Some(if checked {
                     Toggled::True
                 } else {
@@ -1335,7 +1331,7 @@ fn choices_replay_accepted_state_and_controlled_roving() {
         let gamma = part(&ui, "radio_options", "item", "c");
         let gamma_dot = ui.tree.find_by_key(gamma, "radio_dot").unwrap();
         assert_eq!(
-            native.node(&ui, node(&ui, "radio_options")).role(),
+            native.node(node(&ui, "radio_options")).role(),
             Role::RadioGroup
         );
         focus(&mut ui, before);
@@ -1345,11 +1341,8 @@ fn choices_replay_accepted_state_and_controlled_roving() {
         assert_eq!(ui.tree.focused(), Some(gamma));
         tap(&mut ui, KeyCode::Enter);
         native.update(&ui);
-        assert_eq!(native.node(&ui, gamma).role(), Role::RadioButton);
-        assert_eq!(
-            native.node(&ui, gamma).data().toggled(),
-            Some(Toggled::False)
-        );
+        assert_eq!(native.node(gamma).role(), Role::RadioButton);
+        assert_eq!(native.node(gamma).data().toggled(), Some(Toggled::False));
         assert_eq!(
             ui.tree.state_attr(gamma_dot, "data-state"),
             Some("unchecked")
@@ -1360,10 +1353,7 @@ fn choices_replay_accepted_state_and_controlled_roving() {
         tap(&mut ui, KeyCode::Tab);
         assert_eq!(ui.tree.focused(), Some(gamma));
         native.update(&ui);
-        assert_eq!(
-            native.node(&ui, gamma).data().toggled(),
-            Some(Toggled::True)
-        );
+        assert_eq!(native.node(gamma).data().toggled(), Some(Toggled::True));
         assert_eq!(ui.tree.state_attr(gamma_dot, "data-state"), Some("checked"));
     }
 }
@@ -1549,7 +1539,7 @@ fn replay_controls(source: &str, ops: &[ControlOp]) -> Result<(), &'static str> 
             (alpha_fold, true),
             (gamma_fold, gamma_open),
         ] {
-            if disclosure_tree.node(&disclosure, node).data().is_expanded() != Some(expanded) {
+            if disclosure_tree.node(node).data().is_expanded() != Some(expanded) {
                 return Err("expanded state diverged in the incremental tree");
             }
         }
@@ -1561,7 +1551,7 @@ fn replay_controls(source: &str, ops: &[ControlOp]) -> Result<(), &'static str> 
             (switch_node, state(switch)),
             (gamma_radio, state(radio)),
         ] {
-            if choices_tree.node(&choices, node).data().toggled() != Some(expected) {
+            if choices_tree.node(node).data().toggled() != Some(expected) {
                 return Err("choice state diverged in the incremental tree");
             }
         }

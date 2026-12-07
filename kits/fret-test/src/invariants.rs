@@ -63,13 +63,13 @@ impl FretTester {
         let audit = self.surface_audit.get_or_insert_with(Box::default);
         let mut controls = HashSet::new();
         let mut parts = HashSet::new();
-        let mut access_ids = HashSet::new();
+        let mut semantics_ids = HashSet::new();
         let mut occupants = HashMap::new();
         for node in tree.node_ids() {
             let occupant = tree.occupant_id(node).expect("live occupant");
             let semantic = tree.semantics_id(node);
             assert!(
-                access_ids.insert(semantic),
+                semantics_ids.insert(semantic),
                 "duplicate retained semantics ID"
             );
             assert_eq!(
@@ -126,13 +126,7 @@ impl FretTester {
         audit.controls = controls;
         audit.parts = parts;
         audit.occupants = occupants;
-        audit.replay(
-            tree,
-            self.root,
-            &mut self.text,
-            self.scale_factor,
-            &access_ids,
-        );
+        audit.replay(tree, self.root, &mut self.text, self.scale_factor);
     }
 
     /// Compares local border boxes on the tested surface against a full Taffy solve
@@ -321,14 +315,7 @@ impl TreeChangeHandler for IgnoreChanges {
 }
 
 impl SurfaceAudit {
-    fn replay(
-        &mut self,
-        tree: &UiTree,
-        root: NodeId,
-        text: &mut TextLayoutCache,
-        scale: f32,
-        access_ids: &HashSet<u64>,
-    ) {
+    fn replay(&mut self, tree: &UiTree, root: NodeId, text: &mut TextLayoutCache, scale: f32) {
         let target = GraftTarget {
             tree_id: GRAFT,
             scale: f64::from(scale),
@@ -345,7 +332,10 @@ impl SurfaceAudit {
             .consumer
             .as_ref()
             .expect("initial AccessKit publication");
-        assert_consumer_focus(consumer, expected_focus(tree, root, text, target.scale));
+        assert_consumer_focus(
+            consumer,
+            expected_focus(tree, root, text, target.scale, &self.bridge),
+        );
         let state = consumer.state();
         assert!(
             state.subtree_root(GRAFT).is_some(),
@@ -355,8 +345,7 @@ impl SurfaceAudit {
         while let Some(node) = pending.pop() {
             let (id, tree_id) = state.locate_node(node.id()).unwrap();
             if tree_id == GRAFT && (1..1 << 63).contains(&id.0) {
-                assert!(access_ids.contains(&id.0), "stale projected node {id:?}");
-                assert_projected_descendant(tree, node, id, tree_id);
+                assert_projected_descendant(tree, &self.bridge, node, id, tree_id);
             }
             for child in node.children() {
                 pending.push(child);
@@ -365,17 +354,25 @@ impl SurfaceAudit {
     }
 }
 
-fn assert_projected_descendant(tree: &UiTree, owner: NodeRef<'_>, id: AccessId, graft: TreeId) {
-    let source = tree
-        .node_for_semantics_id(id.0)
-        .expect("retained semantic owner");
+fn assert_projected_descendant(
+    tree: &UiTree,
+    bridge: &Accessibility,
+    owner: NodeRef<'_>,
+    id: AccessId,
+    graft: TreeId,
+) {
+    let source = bridge
+        .published_node(graft, id)
+        .unwrap_or_else(|| panic!("stale projected node {id:?}"));
+    live(tree, source, "retained semantic owner");
+    assert_eq!(bridge.published_id(source), Some(id));
     let expected = tree
         .semantic_node(source)
         .and_then(|node| node.active_descendant)
         .and_then(|target| {
             live(tree, target, "retained active_descendant");
             let flags = tree.semantic_flags(target);
-            let id = AccessId(tree.semantics_id(target));
+            let id = bridge.published_id(target)?;
             (target != source
                 && NodeEligibility::semantics_allow_interaction(flags)
                 && !flags.contains(SemanticsFlags::SECRET)
@@ -394,6 +391,7 @@ fn expected_focus(
     root: NodeId,
     text: &mut TextLayoutCache,
     scale: f64,
+    bridge: &Accessibility,
 ) -> (TreeId, AccessId, AccessId) {
     if !tree.window_has_focus(root) {
         return (TreeId::ROOT, ROOT_ACCESS_ID, ROOT_ACCESS_ID);
@@ -426,7 +424,18 @@ fn expected_focus(
         .1
         .active_descendant()
         .unwrap_or(focus);
-    (GRAFT, focus, resolved)
+    let consumer_id = |id| {
+        if id == ROOT_ACCESS_ID {
+            return id;
+        }
+        let node = reference
+            .published_node(TreeId::ROOT, id)
+            .expect("retained node in the fresh projection");
+        bridge
+            .published_id(node)
+            .expect("node in the consumer projection")
+    };
+    (GRAFT, consumer_id(focus), consumer_id(resolved))
 }
 
 fn assert_consumer_focus(
@@ -555,17 +564,12 @@ mod tests {
         ui.layout();
         ui.assert_surface_invariants();
         project(&mut ui.tree, new);
-        let consumer = ui
-            .surface_audit
-            .as_ref()
-            .unwrap()
-            .consumer
-            .as_ref()
-            .unwrap();
+        let audit = ui.surface_audit.as_ref().unwrap();
+        let consumer = audit.consumer.as_ref().unwrap();
         assert_consumer(consumer);
-        let id = AccessId(ui.tree.semantics_id(owner));
+        let id = audit.bridge.published_id(owner).unwrap();
         let projected = consumer.state().node_by_tree_local_id(id, GRAFT).unwrap();
-        assert_projected_descendant(&ui.tree, projected, id, GRAFT);
+        assert_projected_descendant(&ui.tree, &audit.bridge, projected, id, GRAFT);
     }
 
     #[test]
@@ -608,22 +612,11 @@ mod tests {
         assert!(ui.tree.set_focus_in(root, old));
         ui.assert_surface_invariants();
         assert!(ui.tree.set_focus_in(root, new));
-        let expected = expected_focus(&ui.tree, root, &mut ui.text, 1.0);
-        assert_eq!(
-            expected,
-            (
-                GRAFT,
-                AccessId(ui.tree.semantics_id(new)),
-                AccessId(ui.tree.semantics_id(new))
-            )
-        );
-        let consumer = ui
-            .surface_audit
-            .as_ref()
-            .unwrap()
-            .consumer
-            .as_ref()
-            .unwrap();
+        let audit = ui.surface_audit.as_ref().unwrap();
+        let expected = expected_focus(&ui.tree, root, &mut ui.text, 1.0, &audit.bridge);
+        let new_id = audit.bridge.published_id(new).unwrap();
+        assert_eq!(expected, (GRAFT, new_id, new_id));
+        let consumer = audit.consumer.as_ref().unwrap();
         assert_consumer(consumer);
         assert_consumer_focus(consumer, expected);
     }

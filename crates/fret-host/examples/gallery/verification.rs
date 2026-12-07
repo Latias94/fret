@@ -87,7 +87,7 @@ fn check_settings_error(
     field: NodeId,
     text_cache: &mut TextLayoutCache,
 ) -> Result<()> {
-    use accesskit::{Invalid, NodeId as AccessId, TreeId};
+    use accesskit::{Invalid, TreeId};
     use fret_a11y::{Accessibility, GraftTarget};
 
     let hint = ui
@@ -107,7 +107,7 @@ fn check_settings_error(
         },
     );
     let published = |id| {
-        let access_id = AccessId(ui.tree.semantics_id(id));
+        let access_id = bridge.published_id(id)?;
         updates
             .iter()
             .flat_map(|update| &update.nodes)
@@ -120,7 +120,7 @@ fn check_settings_error(
     assert!(
         editor
             .described_by()
-            .contains(&AccessId(ui.tree.semantics_id(hint)))
+            .contains(&bridge.published_id(hint).unwrap())
     );
     assert_eq!(
         error.label().or(error.value()),
@@ -327,7 +327,7 @@ fn verify_radios(
     screen: UiSurface,
     next_control: NodeId,
 ) -> Result<()> {
-    use accesskit::{NodeId as AccessId, Role, Toggled, TreeId};
+    use accesskit::{Role, Toggled, TreeId};
     use fret_a11y::{Accessibility, GraftTarget};
 
     let group = required(ui, "radio_options")?;
@@ -387,7 +387,7 @@ fn verify_radios(
         },
     );
     let published = |node| {
-        let access_id = AccessId(ui.tree.semantics_id(node));
+        let access_id = bridge.published_id(node)?;
         updates
             .iter()
             .flat_map(|update| &update.nodes)
@@ -401,7 +401,7 @@ fn verify_radios(
     assert!(
         updates
             .iter()
-            .any(|update| update.focus == AccessId(ui.tree.semantics_id(high)))
+            .any(|update| Some(update.focus) == bridge.published_id(high))
     );
     for radio in [draft, balanced, high, ultra] {
         let entry = published(radio).ok_or("AccessKit did not publish a radio option")?;

@@ -213,8 +213,8 @@ template Row {
         .try_into()
         .unwrap();
     let mut consumer = Tree::new(initial, true);
-    let editor_id = accesskit::NodeId(ui.tree.semantics_id(editor));
-    let button_id = accesskit::NodeId(ui.tree.semantics_id(button));
+    let editor_id = bridge.published_id(editor).unwrap();
+    let button_id = bridge.published_id(button).unwrap();
     let lookup = |id| {
         consumer
             .state()
@@ -366,7 +366,7 @@ template Row {
             .node_by_tree_local_id(button_id, TreeId::ROOT)
             .is_none()
     );
-    let new_editor_id = accesskit::NodeId(ui.tree.semantics_id(editor));
+    let new_editor_id = bridge.published_id(editor).unwrap();
     assert_eq!(
         consumer
             .state()

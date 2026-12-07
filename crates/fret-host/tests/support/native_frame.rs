@@ -1189,7 +1189,7 @@ mod live {
     use crate::session::{
         HostBackend, HostCommand, HostConfig, HostEvent, HostEventProxy, HostSession,
     };
-    use accesskit::{Action, ActionRequest, NodeId as AccessId};
+    use accesskit::{Action, ActionRequest};
     use dockspace::model::{DockspaceAxis, DockspaceLayout, DockspaceNode, ItemId};
     use fret_core::{ActionId, UiAction, UiScalePolicy, behaviors::KeepLifecycle};
     use winit::application::ApplicationHandler;
@@ -1552,10 +1552,11 @@ mod live {
 
     fn access_request(driver: &Driver<App>, surface: SurfaceId, action: Action) -> ActionRequest {
         let ui = &driver.session.surfaces[&surface].0;
+        let bridge = &driver.session.dock.as_ref().unwrap().a11y.panes[&surface];
         ActionRequest {
             action,
             target_tree: ui.tree_id,
-            target_node: AccessId(ui.tree.semantics_id(ui.root)),
+            target_node: bridge.published_id(ui.root).unwrap(),
             data: None,
         }
     }
@@ -1603,8 +1604,10 @@ mod live {
         let old_focus = access_request(&driver, SURFACE, Action::Focus);
         let utility_click = access_request(&driver, UTILITY, Action::Click);
         let utility_focus = access_request(&driver, UTILITY, Action::Focus);
-        let sibling_click = access_request(&driver, SIBLING, Action::Click);
-        let sibling_focus = access_request(&driver, SIBLING, Action::Focus);
+        let unpublished_sibling_click = ActionRequest {
+            target_tree: driver.session.surfaces[&SIBLING].0.tree_id,
+            ..old_click.clone()
+        };
 
         driver.native_test_command(events, HostCommand::Show(SIBLING));
         driver.native_test_command(
@@ -1645,12 +1648,18 @@ mod live {
 
         access_event(&mut driver, events, ActionRequested(old_click.clone()));
         access_event(&mut driver, events, ActionRequested(utility_click));
-        access_event(&mut driver, events, ActionRequested(sibling_click.clone()));
+        access_event(
+            &mut driver,
+            events,
+            ActionRequested(unpublished_sibling_click),
+        );
         assert_eq!(driver.app.clicks, [SURFACE, SURFACE, UTILITY]);
 
         driver.native_test_event(events, PRIMARY, WindowEvent::RedrawRequested);
         assert_eq!(driver.app.presentations, 2);
         assert_ne!(driver.session.windows[&PRIMARY].input_mapping(), mapping);
+        let sibling_click = access_request(&driver, SIBLING, Action::Click);
+        let sibling_focus = access_request(&driver, SIBLING, Action::Focus);
         access_event(&mut driver, events, ActionRequested(sibling_click));
         access_event(&mut driver, events, ActionRequested(utility_focus));
         assert_eq!(driver.session.windows[&PRIMARY].active, Some(UTILITY));
@@ -1824,7 +1833,6 @@ impl Consumer {
 fn idle_semantic_flush_keeps_pending_work_and_withholds_partial_updates() {
     use crate::a11y::Accessibility;
     use crate::session::{HostError, SurfaceCoordinates, UiSurfaceRuntime};
-    use accesskit::NodeId as AccessId;
     use fret_core::semantics::{SemanticsNode, SemanticsRole};
     use fret_data::BlueprintError;
 
@@ -1871,11 +1879,12 @@ fn idle_semantic_flush_keeps_pending_work_and_withholds_partial_updates() {
     let mut text = TextLayoutCache::new();
     let coordinates = SurfaceCoordinates::new([100, 30], 1.0, 1.0);
     ui.layout(coordinates.surface(), &mut text);
-    let (node_id, tree_id) = (AccessId(ui.tree.semantics_id(status)), ui.tree_id);
+    let tree_id = ui.tree_id;
     let mut bridge = Accessibility::default();
     bridge.set_active(true);
     let mut consumer = Consumer::default();
     consumer.publish(&mut bridge, Some(&mut ui), coordinates, &mut text);
+    let node_id = bridge.published_id(status).unwrap();
     let updates = consumer.updates;
     let assert_label = |consumer: &Consumer, label| {
         let status = consumer
@@ -1916,7 +1925,7 @@ fn idle_semantic_flush_keeps_pending_work_and_withholds_partial_updates() {
 fn idle_status_is_coalesced_per_window_without_a_gpu_submission() {
     use crate::a11y::Accessibility;
     use crate::session::{HostConfig, HostSession, SurfaceCoordinates};
-    use accesskit::{Live, NodeId as AccessId, Role};
+    use accesskit::{Live, Role};
     use fret_core::semantics::{LiveRegion, SemanticsNode, SemanticsRole};
 
     let mut tree = UiTree::new();
@@ -1977,7 +1986,7 @@ fn idle_status_is_coalesced_per_window_without_a_gpu_submission() {
     let status = first
         .tree()
         .state()
-        .node_by_tree_local_id(AccessId(ui.tree.semantics_id(status)), ui.tree_id)
+        .node_by_tree_local_id(front.published_id(status).unwrap(), ui.tree_id)
         .unwrap();
     assert_eq!(status.role(), Role::Status);
     assert_eq!(status.label().as_deref(), Some("Saved"));

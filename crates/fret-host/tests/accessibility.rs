@@ -22,8 +22,9 @@ use fret_host::{
 };
 use fret_render::{Rect, UiSurface};
 
-fn access_id(id: NodeId) -> AccessId {
-    AccessId(id.semantics_id())
+#[track_caller]
+fn access_id(bridge: &Accessibility, id: NodeId) -> AccessId {
+    bridge.published_id(id).expect("published AccessKit ID")
 }
 
 fn node(update: &TreeUpdate, id: AccessId) -> &Node {
@@ -65,11 +66,17 @@ fn update(
     update
 }
 
-fn request(id: NodeId, action: Action, data: Option<ActionData>) -> ActionRequest {
+#[track_caller]
+fn request(
+    bridge: &Accessibility,
+    id: NodeId,
+    action: Action,
+    data: Option<ActionData>,
+) -> ActionRequest {
     ActionRequest {
         action,
         target_tree: TreeId::ROOT,
-        target_node: access_id(id),
+        target_node: access_id(bridge, id),
         data,
     }
 }
@@ -161,9 +168,9 @@ template TabRail {
         let mut bridge = Accessibility::default();
         bridge.set_active(true);
         let projected = update(&mut bridge, &tree, root, &mut text);
-        assert_eq!(projected.focus, access_id(tab));
+        assert_eq!(projected.focus, access_id(&bridge, tab));
         assert_eq!(
-            node(&projected, access_id(tab)).role(),
+            node(&projected, access_id(&bridge, tab)).role(),
             accesskit::Role::Button
         );
     }
@@ -219,11 +226,11 @@ fn property_row_custom_slot_keeps_the_control_labelled() {
     bridge.set_active(true);
     let projected = update(&mut bridge, &tree, root, &mut text);
     assert_eq!(
-        node(&projected, access_id(editor)).labelled_by(),
-        [access_id(column)]
+        node(&projected, access_id(&bridge, editor)).labelled_by(),
+        [access_id(&bridge, column)]
     );
     assert_eq!(
-        node(&projected, access_id(column)).label(),
+        node(&projected, access_id(&bridge, column)).label(),
         Some("Exposure")
     );
 }
@@ -334,7 +341,7 @@ impl HostedAccessibility {
                 SurfaceId::ROOT,
                 &mut app,
                 &self.bridge,
-                request(id, action, data),
+                request(&self.bridge, id, action, data),
             ),
             "{action:?} was not handled for {id:?}; host requests: {:?}",
             app.requests
@@ -385,7 +392,7 @@ fn native_hold_click_wakes_an_idle_surface_and_confirms_once_after_a_tick() {
     let trigger = surface.node("trigger");
     surface.tick(0.0);
     let snapshot = surface.publish();
-    assert!(node(&snapshot, access_id(trigger)).supports_action(Action::Click));
+    assert!(node(&snapshot, access_id(&surface.bridge, trigger)).supports_action(Action::Click));
     assert!(!surface.ui.tree.has_anim_frame_request());
 
     surface.send(trigger, Action::Click, None);
@@ -441,15 +448,9 @@ fn native_edits_open_and_refilter_editable_collections_in_the_published_tree() {
         let cedar = surface.node("cedar");
         let maple = surface.node("maple");
         let mut consumer = Tree::new(surface.publish(), true);
-        let published = |consumer: &Tree, id| {
-            consumer
-                .state()
-                .node_by_tree_local_id(access_id(id), TreeId::ROOT)
-                .is_some()
-        };
         let editor_node = consumer
             .state()
-            .node_by_tree_local_id(access_id(editor), TreeId::ROOT)
+            .node_by_tree_local_id(access_id(&surface.bridge, editor), TreeId::ROOT)
             .unwrap();
         assert_eq!(
             editor_node.role(),
@@ -462,7 +463,7 @@ fn native_edits_open_and_refilter_editable_collections_in_the_published_tree() {
             editor_node.data().supports_action(Action::SetValue),
             "{kind}"
         );
-        assert!(!published(&consumer, popup), "{kind}");
+        assert!(surface.bridge.published_id(popup).is_none(), "{kind}");
 
         surface.send(
             editor,
@@ -470,26 +471,28 @@ fn native_edits_open_and_refilter_editable_collections_in_the_published_tree() {
             Some(ActionData::Value("Cedar".into())),
         );
         consumer.update_and_process_changes(surface.publish(), &mut IgnoreAccessibilityChanges);
-        let assert_results = |consumer: &Tree, value: &str, active, filtered| {
-            let editor_node = consumer
-                .state()
-                .node_by_tree_local_id(access_id(editor), TreeId::ROOT)
-                .unwrap();
-            assert_eq!(editor_node.value().as_deref(), Some(value), "{kind}");
-            assert_eq!(editor_node.data().is_expanded(), Some(true), "{kind}");
-            let list = editor_node.controls().next().unwrap();
-            assert_eq!(list.locate().0, access_id(popup), "{kind}");
-            assert_eq!(list.role(), accesskit::Role::ListBox, "{kind}");
-            let option = editor_node.active_descendant().unwrap();
-            assert_eq!(option.locate().0, access_id(active), "{kind}");
-            assert_eq!(option.role(), accesskit::Role::ListBoxOption, "{kind}");
-            assert!(!published(consumer, filtered), "{kind}");
-        };
-        assert_results(&consumer, "Cedar", cedar, maple);
+        let assert_results =
+            |consumer: &Tree, bridge: &Accessibility, value: &str, active, filtered| {
+                let editor_node = consumer
+                    .state()
+                    .node_by_tree_local_id(access_id(bridge, editor), TreeId::ROOT)
+                    .unwrap();
+                assert_eq!(editor_node.value().as_deref(), Some(value), "{kind}");
+                assert_eq!(editor_node.data().is_expanded(), Some(true), "{kind}");
+                let list = editor_node.controls().next().unwrap();
+                assert_eq!(list.locate().0, access_id(bridge, popup), "{kind}");
+                assert_eq!(list.role(), accesskit::Role::ListBox, "{kind}");
+                let option = editor_node.active_descendant().unwrap();
+                assert_eq!(option.locate().0, access_id(bridge, active), "{kind}");
+                assert_eq!(option.role(), accesskit::Role::ListBoxOption, "{kind}");
+                assert!(bridge.published_id(filtered).is_none(), "{kind}");
+            };
+        assert_results(&consumer, &surface.bridge, "Cedar", cedar, maple);
+        let cedar_id = access_id(&surface.bridge, cedar);
 
         let editor_node = consumer
             .state()
-            .node_by_tree_local_id(access_id(editor), TreeId::ROOT)
+            .node_by_tree_local_id(access_id(&surface.bridge, editor), TreeId::ROOT)
             .unwrap();
         assert!(
             editor_node
@@ -509,13 +512,20 @@ fn native_edits_open_and_refilter_editable_collections_in_the_published_tree() {
             Action::SetTextSelection,
             Some(ActionData::SetTextSelection(selection)),
         );
+        consumer.update_and_process_changes(surface.publish(), &mut IgnoreAccessibilityChanges);
         surface.send(
             editor,
             Action::ReplaceSelectedText,
             Some(ActionData::Value("Maple".into())),
         );
         consumer.update_and_process_changes(surface.publish(), &mut IgnoreAccessibilityChanges);
-        assert_results(&consumer, "Maple", maple, cedar);
+        assert_results(&consumer, &surface.bridge, "Maple", maple, cedar);
+        assert!(
+            consumer
+                .state()
+                .node_by_tree_local_id(cedar_id, TreeId::ROOT)
+                .is_none()
+        );
     }
 }
 
@@ -543,8 +553,8 @@ fn native_text_replacements_commit_and_invalidate_field_feedback() {
             .controls
             .begin_field_validation(&mut surface.ui.tree, control)
             .unwrap();
-        surface.publish();
         assert!(surface.ui.tree.set_text_selection_utf16(editor, [5, 5]));
+        surface.publish();
 
         surface.send(editor, action, Some(ActionData::Value(replacement.into())));
 
@@ -753,7 +763,10 @@ fn native_listbox_option_click_selects_and_delivers_the_authored_action_once() {
     surface.send(option, Action::Click, None);
     surface.assert_trigger(option, "pick_two", None);
     let snapshot = surface.publish();
-    assert_eq!(node(&snapshot, access_id(option)).is_selected(), Some(true));
+    assert_eq!(
+        node(&snapshot, access_id(&surface.bridge, option)).is_selected(),
+        Some(true)
+    );
 }
 
 #[test]
@@ -786,7 +799,7 @@ fn native_custom_palette_option_click_delivers_the_authored_action_once() {
     surface.publish();
     surface.send(trigger, Action::Click, None);
     let snapshot = surface.publish();
-    assert!(node(&snapshot, access_id(option)).supports_action(Action::Click));
+    assert!(node(&snapshot, access_id(&surface.bridge, option)).supports_action(Action::Click));
     surface.send(option, Action::Click, None);
     surface.assert_trigger(option, "pick_command", Some("run"));
 }
@@ -827,7 +840,10 @@ fn native_show_context_menu_opens_and_relocates_the_same_menu() {
         Some(PlacementTarget::Point([bounds.x, bounds.y + bounds.height]))
     };
     let snapshot = surface.publish();
-    assert!(node(&snapshot, access_id(trigger)).supports_action(Action::ShowContextMenu));
+    assert!(
+        node(&snapshot, access_id(&surface.bridge, trigger))
+            .supports_action(Action::ShowContextMenu)
+    );
     assert!(
         surface
             .ui
@@ -894,12 +910,12 @@ fn native_context_menu_routes_from_the_requested_row_to_its_outliner_handler() {
     let mut bridge = Accessibility::default();
     bridge.set_active(true);
     let snapshot = update(&mut bridge, &ui.tree, root, &mut text);
-    assert!(node(&snapshot, access_id(row)).supports_action(Action::ShowContextMenu));
+    assert!(node(&snapshot, access_id(&bridge, row)).supports_action(Action::ShowContextMenu));
     assert!(ui.accessibility_action(
         SurfaceId::ROOT,
         &mut SemanticHost::default(),
         &bridge,
-        request(row, Action::ShowContextMenu, None),
+        request(&bridge, row, Action::ShowContextMenu, None),
     ));
 
     let [
@@ -1030,7 +1046,7 @@ fn host_gets_first_claim_before_all_bound_widget_actions() {
                 SurfaceId(1),
                 &mut app,
                 &bridge,
-                request(root, native, data)
+                request(&bridge, root, native, data)
             ));
             assert_eq!(
                 app.requests.pop(),
@@ -1063,7 +1079,7 @@ fn host_gets_first_claim_before_all_bound_widget_actions() {
         SurfaceId(1),
         &mut app,
         &bridge,
-        request(root, Action::Click, None)
+        request(&bridge, root, Action::Click, None)
     ));
 
     use fret_core::{PointerButton, PointerId, input::PointerCapture};
@@ -1081,7 +1097,7 @@ fn host_gets_first_claim_before_all_bound_widget_actions() {
         SurfaceId(1),
         &mut app,
         &bridge,
-        request(root, Action::Click, None)
+        request(&bridge, root, Action::Click, None)
     ));
     assert!(ui.tree.pointer_capture(PointerId::Mouse).is_none());
     assert_eq!(ui.tree.take_pointer_lock_request(), Some(false));
@@ -1160,16 +1176,17 @@ fn accessibility_can_close_an_open_select_via_only_its_trigger() {
     bridge.set_active(true);
     update(&mut bridge, &ui.tree, root, &mut text);
     let mut app = SemanticHost::default();
-    let click = |id| request(id, Action::Click, None);
-    assert!(ui.accessibility_action(SurfaceId(1), &mut app, &bridge, click(menu)));
+    let menu_click = request(&bridge, menu, Action::Click, None);
+    assert!(ui.accessibility_action(SurfaceId(1), &mut app, &bridge, menu_click.clone()));
     assert_eq!(
         ui.tree.layers().top_overlay(ui.root).unwrap().kind,
         LayerKind::Popover
     );
     update(&mut bridge, &ui.tree, root, &mut text);
-    assert!(ui.accessibility_action(SurfaceId(1), &mut app, &bridge, click(peer)));
+    let peer_click = request(&bridge, peer, Action::Click, None);
+    assert!(ui.accessibility_action(SurfaceId(1), &mut app, &bridge, peer_click));
     assert!(ui.tree.layers().top_overlay(ui.root).is_some());
-    assert!(ui.accessibility_action(SurfaceId(1), &mut app, &bridge, click(menu)));
+    assert!(ui.accessibility_action(SurfaceId(1), &mut app, &bridge, menu_click));
     assert!(ui.tree.layers().top_overlay(ui.root).is_none());
     assert!(
         matches!(ui.store.drain_actions(&mut ui.tree).as_slice(), [UiAction::Trigger { source, .. }] if *source == peer)
@@ -1247,7 +1264,10 @@ fn host_and_default_scrollbar_handler_use_live_signed_offsets_between_frames() {
     let mut bridge = Accessibility::default();
     bridge.set_active(true);
     let first = update(&mut bridge, &ui.tree, root, &mut text);
-    assert_eq!(node(&first, access_id(bar)).numeric_value(), Some(0.0));
+    assert_eq!(
+        node(&first, access_id(&bridge, bar)).numeric_value(),
+        Some(0.0)
+    );
     assert_eq!(ui.tree.scroll_limit(viewport), [0.0, -100.0]);
     assert!(ui.tree.set_scroll_offset(viewport, [0.0, -80.0]));
 
@@ -1266,7 +1286,7 @@ fn host_and_default_scrollbar_handler_use_live_signed_offsets_between_frames() {
             SurfaceId(1),
             &mut app,
             &bridge,
-            request(bar, action, None)
+            request(&bridge, bar, action, None)
         ));
         assert_eq!(app.requests.pop().unwrap().numeric, Some(proposed));
         assert_eq!(ui.tree.scroll_offset(viewport), [0.0, offset]);
@@ -1276,7 +1296,7 @@ fn host_and_default_scrollbar_handler_use_live_signed_offsets_between_frames() {
         SurfaceId(1),
         &mut app,
         &bridge,
-        request(bar, Action::Increment, None),
+        request(&bridge, bar, Action::Increment, None),
     ));
     assert_eq!(app.requests.pop().unwrap().numeric, Some(-40.0));
     assert_eq!(ui.tree.scroll_offset(viewport), [0.0, -20.0]);
@@ -1310,7 +1330,9 @@ fn modal_and_focus_scope_block_every_background_semantic_request() {
     let mut bridge = Accessibility::default();
     bridge.set_active(true);
     let first = update(&mut bridge, &ui.tree, root, &mut text);
-    let selection = *node(&first, access_id(field)).text_selection().unwrap();
+    let selection = *node(&first, access_id(&bridge, field))
+        .text_selection()
+        .unwrap();
     let mut app = SemanticHost {
         claim: true,
         ..Default::default()
@@ -1357,7 +1379,7 @@ fn modal_and_focus_scope_block_every_background_semantic_request() {
                     SurfaceId(1),
                     &mut app,
                     &bridge,
-                    request(field, action, data)
+                    request(&bridge, field, action, data)
                 ),
                 "{action:?}"
             );

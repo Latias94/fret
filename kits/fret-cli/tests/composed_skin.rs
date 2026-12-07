@@ -24,6 +24,7 @@ struct Cabinet {
     mount: MountedBlueprint,
     tables: Tables,
     text: TextLayoutCache,
+    bridge: Accessibility,
 }
 
 impl Cabinet {
@@ -76,6 +77,7 @@ impl Cabinet {
             mount,
             tables,
             text: TextLayoutCache::new(),
+            bridge: Accessibility::default(),
         };
         ui.layout();
         ui
@@ -108,9 +110,9 @@ impl Cabinet {
 
     fn project(&mut self) -> Tree {
         self.layout();
-        let mut bridge = Accessibility::default();
-        bridge.set_active(true);
-        let [update]: [_; 1] = bridge
+        self.bridge.set_active(true);
+        let [update]: [_; 1] = self
+            .bridge
             .update(
                 &self.tree,
                 self.mount.root(),
@@ -126,7 +128,7 @@ impl Cabinet {
     }
 
     fn access_id(&self, node: NodeId) -> AccessId {
-        AccessId(self.tree.semantics_id(node))
+        self.bridge.published_id(node).unwrap()
     }
 
     fn access<'a>(&self, projection: &'a Tree, node: NodeId) -> NodeRef<'a> {

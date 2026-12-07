@@ -1076,7 +1076,9 @@ mod tests {
                         scale: 1.0,
                     },
                 );
-                let target_node = accesskit::NodeId(scene.tree.semantics_id(input));
+                let target_node = bridge
+                    .published_id(input)
+                    .ok_or("Inspector input absent in AccessKit")?;
                 assert!(
                     scene.accessibility_action(
                         SCENE,
@@ -2090,7 +2092,7 @@ mod tests {
 
     #[test]
     fn select_presence_replays_removal_into_live_accesskit_tree() -> Result<()> {
-        use accesskit::{NodeId as AccessId, TreeId};
+        use accesskit::TreeId;
         use accesskit_consumer::{NodeRef, Tree, TreeChangeHandler};
         use fret_a11y::{Accessibility, GraftTarget};
         use fret_base::BaseRuntime;
@@ -2167,7 +2169,7 @@ mod tests {
             });
         let mut bridge = Accessibility::default();
         bridge.set_active(true);
-        let mut publish = |tree: &mut UiTree| {
+        let mut publish = |bridge: &mut Accessibility, tree: &mut UiTree| {
             tree.layout(
                 LayoutPass::new(ViewportMetrics::new([320.0, 240.0])).with_text(&mut text, 1.0),
             );
@@ -2181,16 +2183,16 @@ mod tests {
                 },
             )
         };
-        let mut consumer = Tree::new(publish(&mut tree).pop().unwrap(), true);
+        let mut consumer = Tree::new(publish(&mut bridge, &mut tree).pop().unwrap(), true);
         assert!(tree.set_focus_in(root, opener));
         let id = controls.control(picker).unwrap();
         assert!(controls.open_collection(&mut tree, root, id, SeatId::PRIMARY));
         tree.set_exit_transition(popup, true);
-        let [opener_id, popup_id, first_id, second_id] =
-            [opener, popup, one, two].map(|node| AccessId(tree.semantics_id(node)));
-        for update in publish(&mut tree) {
+        for update in publish(&mut bridge, &mut tree) {
             consumer.update_and_process_changes(update, &mut IgnoreChanges);
         }
+        let [opener_id, popup_id, first_id, second_id] =
+            [opener, popup, one, two].map(|node| bridge.published_id(node).unwrap());
         let node = |consumer: &Tree, id| {
             consumer
                 .state()
@@ -2229,15 +2231,13 @@ mod tests {
                 tree.finish_exit_transition(popup);
                 let _ = tree.tick_animations(0.0);
             }
-            for update in publish(&mut tree) {
+            for update in publish(&mut bridge, &mut tree) {
                 consumer.update_and_process_changes(update, &mut IgnoreChanges);
             }
             assert_eq!(tree.layer_surface(popup).is_none(), exit_complete);
-            assert!(
-                [popup_id, first_id, second_id]
-                    .into_iter()
-                    .all(|id| !node(&consumer, id))
-            );
+            assert!([popup_id, first_id, second_id].into_iter().all(
+                |id| !node(&consumer, id) && bridge.published_node(TreeId::ROOT, id).is_none()
+            ));
             assert_eq!(active(&consumer), None);
         }
         Ok(())
@@ -2264,7 +2264,9 @@ mod tests {
             .ok_or("Missing AccessKit tree")?;
         let consumer = accesskit_consumer::Tree::new(update, true);
         let outline = editor.app.workspace.hierarchy.outline;
-        let id = accesskit::NodeId(scene.tree.semantics_id(outline));
+        let id = bridge
+            .published_id(outline)
+            .ok_or("Outliner absent in AccessKit")?;
         let node = consumer
             .state()
             .node_by_tree_local_id(id, accesskit::TreeId::ROOT)
@@ -2276,17 +2278,21 @@ mod tests {
             .hierarchy
             .row(0)
             .ok_or("Outliner row is missing")?;
-        assert!(scene.accessibility_action(
-            SCENE,
-            editor.app.as_mut(),
-            &bridge,
-            accesskit::ActionRequest {
-                action: accesskit::Action::Click,
-                target_tree: accesskit::TreeId::ROOT,
-                target_node: accesskit::NodeId(scene.tree.semantics_id(row)),
-                data: None,
-            }
-        ));
+        assert!(
+            scene.accessibility_action(
+                SCENE,
+                editor.app.as_mut(),
+                &bridge,
+                accesskit::ActionRequest {
+                    action: accesskit::Action::Click,
+                    target_tree: accesskit::TreeId::ROOT,
+                    target_node: bridge
+                        .published_id(row)
+                        .ok_or("Outliner row absent in AccessKit")?,
+                    data: None,
+                }
+            )
+        );
 
         scene
             .store

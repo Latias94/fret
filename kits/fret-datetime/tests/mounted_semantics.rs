@@ -4,13 +4,12 @@ use accesskit_consumer::{NodeRef, Tree};
 use fret_a11y::{
     Accessibility, ActionResult, GraftTarget,
     accesskit::{
-        Action, ActionData, ActionRequest, AriaCurrent, HasPopup, Invalid, NodeId as AccessId,
-        Role, TreeId, TreeUpdate,
+        Action, ActionData, ActionRequest, AriaCurrent, HasPopup, Invalid, Role, TreeId, TreeUpdate,
     },
 };
 use fret_base::{PartId, WriteOutcome, WriteRejection};
 use fret_core::{
-    EditPhase, InputEvent, KeyStroke, Modifiers, NodeId, PseudoState, UiTree,
+    EditPhase, InputEvent, KeyStroke, Modifiers, NodeId, PseudoState,
     input::{InputRoutingVerdict, KeyCode, NavDirection},
     semantics::SemanticActionRequest,
 };
@@ -102,14 +101,10 @@ fn date(day: i8) -> Date {
     Date::new(2024, 2, day).unwrap()
 }
 
-fn lookup<'a>(tree: &UiTree, live: &'a Tree, node: NodeId) -> NodeRef<'a> {
+fn lookup<'a>(bridge: &Accessibility, live: &'a Tree, node: NodeId) -> NodeRef<'a> {
     live.state()
-        .node_by_tree_local_id(access_id(tree, node), TreeId::ROOT)
+        .node_by_tree_local_id(bridge.published_id(node).unwrap(), TreeId::ROOT)
         .unwrap()
-}
-
-fn access_id(tree: &UiTree, node: NodeId) -> AccessId {
-    AccessId(tree.semantics_id(node))
 }
 
 fn request(node: NodeRef<'_>, action: Action, data: Option<ActionData>) -> ActionRequest {
@@ -282,7 +277,7 @@ fn mounted_parts_publish_and_route_actions_through_a_live_accesskit_tree() {
     bridge.set_active(true);
     let [initial]: [_; 1] = updates(&mut tester, &mut bridge).try_into().unwrap();
     let mut live = Tree::new(initial, true);
-    let combo = lookup(&tester.tree, &live, input);
+    let combo = lookup(&bridge, &live, input);
     assert_eq!(combo.role(), Role::EditableComboBox);
     assert_eq!(combo.data().has_popup(), Some(HasPopup::Dialog));
     assert_eq!(combo.data().is_expanded(), Some(false));
@@ -299,12 +294,13 @@ fn mounted_parts_publish_and_route_actions_through_a_live_accesskit_tree() {
     project(&mut tester, &mut mounts, &date, &time);
     apply(&mut tester, &mut bridge, &mut live);
 
-    let combo = lookup(&tester.tree, &live, input);
+    let combo = lookup(&bridge, &live, input);
     assert_eq!(combo.data().is_expanded(), Some(true));
-    let popup = lookup(&tester.tree, &live, dialog);
+    let popup = lookup(&bridge, &live, dialog);
     assert_eq!(popup.role(), Role::Dialog);
-    assert_eq!(combo.data().controls(), &[access_id(&tester.tree, dialog)]);
-    let accessible_grid = lookup(&tester.tree, &live, grid);
+    let dialog_id = popup.locate().0;
+    assert_eq!(combo.data().controls(), &[dialog_id]);
+    let accessible_grid = lookup(&bridge, &live, grid);
     assert_eq!(accessible_grid.role(), Role::Grid);
     assert_eq!(accessible_grid.data().row_count(), Some(6));
     assert_eq!(accessible_grid.data().column_count(), Some(7));
@@ -350,11 +346,11 @@ fn mounted_parts_publish_and_route_actions_through_a_live_accesskit_tree() {
     );
     project(&mut tester, &mut mounts, &date, &time);
     apply(&mut tester, &mut bridge, &mut live);
-    let combo = lookup(&tester.tree, &live, input);
+    let combo = lookup(&bridge, &live, input);
     assert_eq!(combo.data().invalid(), Some(Invalid::True));
     assert_eq!(combo.value().as_deref(), Some("2025-02-29"));
 
-    let day_action = widget(bridge.action(&mut tester.tree, day_click));
+    let day_action = widget(bridge.action(&mut tester.tree, day_click.clone()));
     let calendar_mount = &mounts[0];
     let target = tester
         .with_mount(|tree, store, _, mount| {
@@ -382,22 +378,22 @@ fn mounted_parts_publish_and_route_actions_through_a_live_accesskit_tree() {
     project(&mut tester, &mut mounts, &date, &time);
     apply(&mut tester, &mut bridge, &mut live);
     assert_eq!(
-        lookup(&tester.tree, &live, input).data().is_expanded(),
+        lookup(&bridge, &live, input).data().is_expanded(),
         Some(false)
     );
-    assert_eq!(lookup(&tester.tree, &live, input).data().invalid(), None);
+    assert_eq!(lookup(&bridge, &live, input).data().invalid(), None);
     assert!(
         live.state()
-            .node_by_tree_local_id(access_id(&tester.tree, dialog), TreeId::ROOT)
+            .node_by_tree_local_id(dialog_id, TreeId::ROOT)
             .is_none()
     );
 
-    let hour = lookup(&tester.tree, &live, hour);
+    let hour = lookup(&bridge, &live, hour);
     assert_eq!(hour.role(), Role::SpinButton);
     assert_eq!(hour.label().as_deref(), Some("Start hour"));
     assert_eq!(hour.data().min_numeric_value(), Some(1.0));
     assert_eq!(hour.data().max_numeric_value(), Some(12.0));
-    let segment = lookup(&tester.tree, &live, minute);
+    let segment = lookup(&bridge, &live, minute);
     assert_eq!(segment.role(), Role::SpinButton);
     assert_eq!(segment.data().numeric_value(), Some(7.0));
     assert_eq!(segment.data().min_numeric_value(), Some(0.0));
@@ -405,7 +401,7 @@ fn mounted_parts_publish_and_route_actions_through_a_live_accesskit_tree() {
     assert_eq!(segment.data().numeric_value_step(), Some(5.0));
     assert_eq!(segment.value().as_deref(), Some("07"));
     assert_eq!(
-        lookup(&tester.tree, &live, meridiem).value().as_deref(),
+        lookup(&bridge, &live, meridiem).value().as_deref(),
         Some("Afternoon")
     );
     let increment = request(segment, Action::Increment, None);
@@ -418,7 +414,7 @@ fn mounted_parts_publish_and_route_actions_through_a_live_accesskit_tree() {
     project(&mut tester, &mut mounts, &date, &time);
     apply(&mut tester, &mut bridge, &mut live);
     assert_eq!(
-        lookup(&tester.tree, &live, minute).data().numeric_value(),
+        lookup(&bridge, &live, minute).data().numeric_value(),
         Some(12.0)
     );
 
@@ -432,11 +428,16 @@ fn mounted_parts_publish_and_route_actions_through_a_live_accesskit_tree() {
     );
     project(&mut tester, &mut mounts, &date, &time);
     apply(&mut tester, &mut bridge, &mut live);
+    assert_ne!(lookup(&bridge, &live, dialog).locate().0, dialog_id);
+    assert!(matches!(
+        bridge.action(&mut tester.tree, day_click),
+        ActionResult::Ignored
+    ));
     assert_eq!(
-        lookup(&tester.tree, &live, day_action.target).is_selected(),
+        lookup(&bridge, &live, day_action.target).is_selected(),
         Some(true)
     );
-    let accessible_grid = lookup(&tester.tree, &live, grid);
+    let accessible_grid = lookup(&bridge, &live, grid);
     assert!(
         accessible_grid
             .children()
@@ -472,7 +473,7 @@ fn mounted_parts_publish_and_route_actions_through_a_live_accesskit_tree() {
         Some("Thursday, February 29, 2024")
     );
 
-    let button = lookup(&tester.tree, &live, next_month);
+    let button = lookup(&bridge, &live, next_month);
     assert_eq!(button.role(), Role::Button);
     let next = widget(bridge.action(&mut tester.tree, request(button, Action::Click, None)));
     let target = tester
@@ -484,7 +485,7 @@ fn mounted_parts_publish_and_route_actions_through_a_live_accesskit_tree() {
     project(&mut tester, &mut mounts, &date, &time);
     apply(&mut tester, &mut bridge, &mut live);
     assert_eq!(
-        lookup(&tester.tree, &live, grid).label().as_deref(),
+        lookup(&bridge, &live, grid).label().as_deref(),
         Some("March 2024")
     );
     assert!(
@@ -511,7 +512,7 @@ fn mounted_parts_publish_and_route_actions_through_a_live_accesskit_tree() {
     project(&mut tester, &mut mounts, &blocked, &time);
     apply(&mut tester, &mut bridge, &mut live);
     assert_eq!(
-        lookup(&tester.tree, &live, grid).data().active_descendant(),
+        lookup(&bridge, &live, grid).data().active_descendant(),
         None
     );
     let confirm = blocked.handle_calendar_key(&KeyCode::Enter, Modifiers::default(), false);
@@ -536,17 +537,15 @@ fn mounted_parts_publish_and_route_actions_through_a_live_accesskit_tree() {
     range.click_date(self::date(27));
     project(&mut tester, &mut mounts, &range, &time);
     apply(&mut tester, &mut bridge, &mut live);
-    let crossed = lookup(&tester.tree, &live, grid)
+    let crossed = lookup(&bridge, &live, grid)
         .children()
         .flat_map(|row| row.children())
         .find(|cell| cell.label().as_deref() == Some("Friday, March 1, 2024"))
         .unwrap();
     assert!(crossed.is_disabled());
     assert!(!crossed.data().supports_action(Action::Click));
-    let mounted_target = tester
-        .tree
-        .node_for_semantics_id(crossed.locate().0.0)
-        .unwrap();
+    let (id, tree_id) = crossed.locate();
+    let mounted_target = bridge.published_node(tree_id, id).unwrap();
     assert!(
         tester
             .with_mount(|tree, store, _, mount| {
@@ -754,9 +753,13 @@ template Pickers {
         message: "The host declined the change.".into(),
     });
 
-    let set_date = |tester: &mut FretTester, picker: &mut DatePickerState, draft: &str| {
+    let set_date = |tester: &mut FretTester,
+                    picker: &mut DatePickerState,
+                    bridge: &Accessibility,
+                    live: &Tree,
+                    draft: &str| {
         let set = request(
-            lookup(&tester.tree, &live, input),
+            lookup(bridge, live, input),
             Action::SetValue,
             Some(ActionData::Value(draft.into())),
         );
@@ -764,12 +767,19 @@ template Pickers {
         date_mount.date_picker_action(&tester.tree, picker, action)
     };
     assert_ne!(tester.tree.focused(), Some(input));
-    let invalid = set_date(&mut tester, &mut date_picker, "2025-02-29");
+    let invalid = set_date(&mut tester, &mut date_picker, &bridge, &live, "2025-02-29");
     assert!(invalid.handled);
     assert_eq!(invalid.edits().count(), 0);
     assert!(!date_picker.edit_session().is_active());
     assert!(date_mount.project_date_picker(&mut tester.tree, &date_picker));
-    let first = atomic_commit(set_date(&mut tester, &mut date_picker, "2024-02-22"));
+    apply(&mut tester, &mut bridge, &mut live);
+    let first = atomic_commit(set_date(
+        &mut tester,
+        &mut date_picker,
+        &bridge,
+        &live,
+        "2024-02-22",
+    ));
     assert_eq!(first.baseline, selection(20));
     assert_eq!(first.value, selection(22));
     assert_eq!(date_picker.value(), selection(20));
@@ -777,7 +787,9 @@ template Pickers {
     assert!(!date_picker.edit_session().is_active());
     let root = tester.root();
     assert!(tester.tree.set_focus_in(root, input));
-    let newer = set_date(&mut tester, &mut date_picker, " 2024-2-24 ");
+    assert!(date_mount.project_date_picker(&mut tester.tree, &date_picker));
+    apply(&mut tester, &mut bridge, &mut live);
+    let newer = set_date(&mut tester, &mut date_picker, &bridge, &live, " 2024-2-24 ");
     assert_eq!(
         newer.edits().map(|edit| edit.phase).collect::<Vec<_>>(),
         [EditPhase::Begin, EditPhase::Live]
@@ -838,7 +850,7 @@ template Pickers {
             clock(24),
         ),
     ] {
-        let request = request(lookup(&tester.tree, &live, minute), action, data);
+        let request = request(lookup(&bridge, &live, minute), action, data);
         let action = widget(bridge.action(&mut tester.tree, request));
         let edit =
             atomic_commit(time_mount.time_picker_action(&tester.tree, &mut time_picker, action));

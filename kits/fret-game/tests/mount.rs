@@ -389,15 +389,12 @@ impl TreeChangeHandler for Changes {
 
 fn accessible<'a>(
     consumer: &'a Tree,
-    ui: &FretTester,
+    bridge: &Accessibility,
     node: NodeId,
 ) -> accesskit_consumer::NodeRef<'a> {
     consumer
         .state()
-        .node_by_tree_local_id(
-            accesskit::NodeId(ui.tree.semantics_id(node)),
-            accesskit::TreeId::ROOT,
-        )
+        .node_by_tree_local_id(bridge.published_id(node).unwrap(), accesskit::TreeId::ROOT)
         .unwrap()
 }
 
@@ -453,20 +450,20 @@ fn single_tree_pie_preserves_lexical_themes_and_updates_live_accesskit() {
         consumer.update_and_process_changes(update, &mut changes);
     }
     assert_eq!(
-        accessible(&consumer, &ui, studio).role(),
+        accessible(&consumer, &bridge, studio).role(),
         accesskit::Role::Status
     );
     assert_eq!(
-        accessible(&consumer, &ui, studio).label().as_deref(),
+        accessible(&consumer, &bridge, studio).label().as_deref(),
         Some("Scene ready")
     );
-    let meter = accessible(&consumer, &ui, health_node);
+    let meter = accessible(&consumer, &bridge, health_node);
     assert_eq!(meter.role(), accesskit::Role::ProgressIndicator);
     assert_eq!(meter.label().as_deref(), Some("Health"));
     assert_eq!(meter.numeric_value(), Some(75.0));
     assert_eq!(meter.max_numeric_value(), Some(100.0));
     assert_eq!(
-        accessible(&consumer, &ui, objective_meter).numeric_value(),
+        accessible(&consumer, &bridge, objective_meter).numeric_value(),
         Some(25.0)
     );
 
@@ -494,11 +491,11 @@ fn single_tree_pie_preserves_lexical_themes_and_updates_live_accesskit() {
     changes.values.sort_unstable_by(f64::total_cmp);
     assert_eq!(changes.values, [50.0, 75.0]);
     assert_eq!(
-        accessible(&consumer, &ui, health_node).numeric_value(),
+        accessible(&consumer, &bridge, health_node).numeric_value(),
         Some(50.0)
     );
     assert_eq!(
-        accessible(&consumer, &ui, objective_meter).numeric_value(),
+        accessible(&consumer, &bridge, objective_meter).numeric_value(),
         Some(75.0)
     );
     environment.high_contrast = true;

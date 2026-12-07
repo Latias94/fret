@@ -375,11 +375,11 @@ impl A11y {
         }
     }
 
-    fn node(&self, ui: &FretTester, node: NodeId) -> NodeRef<'_> {
+    fn node(&self, node: NodeId) -> NodeRef<'_> {
         self.consumer
             .state()
             .node_by_tree_local_id(
-                accesskit::NodeId(ui.tree.semantics_id(node)),
+                self.bridge.published_id(node).unwrap(),
                 accesskit::TreeId::ROOT,
             )
             .unwrap()
@@ -411,9 +411,9 @@ fn dialog_reveal_uses_supplied_progress_and_respects_reduced_motion() {
     let reveal = |ui: &FretTester| ui.tree.text_style(line).unwrap().visible_ratio;
     let mut a11y = A11y::new(&ui);
     assert_eq!(reveal(&ui), Some(0.25));
-    assert_eq!(a11y.node(&ui, status).role(), accesskit::Role::Status);
+    assert_eq!(a11y.node(status).role(), accesskit::Role::Status);
     assert_eq!(
-        a11y.node(&ui, status).label().as_deref(),
+        a11y.node(status).label().as_deref(),
         Some("Guide: Take the stairs.")
     );
     let mut changes = LiveChanges::default();
@@ -618,14 +618,15 @@ fn color_picker_skins_keep_hdr_swatches_and_reject_stale_samples() {
                 .zip(["Saturation", "Value"])
                 .zip([0.4, 0.6])
             {
-                let published = a11y.node(&ui, axis);
+                let published = a11y.node(axis);
                 assert_eq!(published.role(), accesskit::Role::SpinButton);
                 assert_eq!(published.label().as_deref(), Some(label));
                 assert!(published.data().numeric_value().is_some());
+                let (target_node, target_tree) = published.locate();
                 let request = accesskit::ActionRequest {
                     action: accesskit::Action::SetValue,
-                    target_tree: accesskit::TreeId::ROOT,
-                    target_node: accesskit::NodeId(ui.tree.semantics_id(axis)),
+                    target_tree,
+                    target_node,
                     data: Some(accesskit::ActionData::NumericValue(value)),
                 };
                 let fret_a11y::ActionResult::Widget(request) =
@@ -644,7 +645,7 @@ fn color_picker_skins_keep_hdr_swatches_and_reject_stale_samples() {
                     if edit.phase == EditPhase::Commit && edit.before == before && edit.after == picker.picker().linear()));
                 pump(&mut ui);
                 a11y.update(&ui);
-                let numeric = a11y.node(&ui, axis).data().numeric_value().unwrap();
+                let numeric = a11y.node(axis).data().numeric_value().unwrap();
                 assert!((numeric - value).abs() < 1e-6);
             }
             picker
@@ -966,10 +967,7 @@ fn outliner_skins_expose_the_same_visible_indent_guide_slots() {
                 assert!(guide_bounds.x >= row_bounds.x);
                 assert!(guide_bounds.x + guide_bounds.width <= row_bounds.x + row_bounds.width);
             }
-            assert_eq!(
-                A11y::new(&ui).node(&ui, row).role(),
-                accesskit::Role::TreeItem
-            );
+            assert_eq!(A11y::new(&ui).node(row).role(), accesskit::Role::TreeItem);
         }
         if imports == studio {
             let source = view.row_node("root").unwrap();
@@ -1184,7 +1182,7 @@ fn devtools_commands_are_outside_the_five_tab_tablist() {
         (560.0, 400.0),
     );
     let a11y = A11y::new(&ui);
-    let tablist = a11y.node(&ui, node(&ui, "devtools_tabs"));
+    let tablist = a11y.node(node(&ui, "devtools_tabs"));
     assert_eq!(tablist.role(), accesskit::Role::TabList);
     assert_eq!(
         tablist
@@ -1194,7 +1192,7 @@ fn devtools_commands_are_outside_the_five_tab_tablist() {
         [accesskit::Role::Tab; 5]
     );
     for key in ["devtools_pick", "devtools-close"] {
-        let command = a11y.node(&ui, node(&ui, key));
+        let command = a11y.node(node(&ui, key));
         assert_eq!(command.role(), accesskit::Role::Button);
         assert!(
             std::iter::successors(command.parent(), |parent| parent.parent())
@@ -1310,7 +1308,7 @@ fn hud_pointer_and_gamepad_agree_without_stealing_the_other_seat() {
                 }
                 pump(&mut ui);
             } else {
-                assert_eq!(a11y.node(&ui, binding).role(), accesskit::Role::Button);
+                assert_eq!(a11y.node(binding).role(), accesskit::Role::Button);
                 click(&mut ui, binding);
             }
             let pointer = triggers(&mut ui);
@@ -1747,7 +1745,7 @@ fn app_requests_remain_host_owned_and_carousel_is_bounded() {
         let mut a11y = A11y::new(&ui);
         let first_step = ui.tree.children(node(&ui, "stepper"))[0];
         assert_eq!(
-            a11y.node(&ui, first_step).data().aria_current(),
+            a11y.node(first_step).data().aria_current(),
             Some(accesskit::AriaCurrent::Step)
         );
         let done = ui
@@ -1760,9 +1758,9 @@ fn app_requests_remain_host_owned_and_carousel_is_bounded() {
             ui.tree.semantic_node(done).unwrap().label.as_deref(),
             Some("Completed")
         );
-        assert_eq!(a11y.node(&ui, browse).role(), accesskit::Role::Button);
-        assert!(a11y.node(&ui, blocked).is_disabled());
-        assert!(a11y.node(&ui, previous).is_disabled());
+        assert_eq!(a11y.node(browse).role(), accesskit::Role::Button);
+        assert!(a11y.node(blocked).is_disabled());
+        assert!(a11y.node(previous).is_disabled());
         let paths = vec![PathBuf::from("image.png")];
         let location = point(&ui, zone);
         ui.dispatch(InputEvent::ExternalFileHover {
@@ -1821,12 +1819,12 @@ fn app_requests_remain_host_owned_and_carousel_is_bounded() {
         click(&mut ui, next);
         assert_eq!(node(&ui, "slide"), slide);
         a11y.update(&ui);
-        assert!(a11y.node(&ui, next).is_disabled());
-        assert!(!a11y.node(&ui, previous).is_disabled());
+        assert!(a11y.node(next).is_disabled());
+        assert!(!a11y.node(previous).is_disabled());
         let status = node(&ui, "pagination_page");
-        assert_eq!(a11y.node(&ui, status).role(), accesskit::Role::Status);
+        assert_eq!(a11y.node(status).role(), accesskit::Role::Status);
         assert_eq!(
-            a11y.node(&ui, status).data().live(),
+            a11y.node(status).data().live(),
             Some(accesskit::Live::Polite)
         );
         assert_eq!(
@@ -1903,7 +1901,7 @@ fn carousel_defaults_null_then_clamps_async_shrinks_without_rewriting_the_page()
     pump(&mut ui);
     assert_page(&ui, "East", "1 / 1");
     assert_eq!(ui.store.get(page), Some(&UiValue::I64(2)));
-    assert!(A11y::new(&ui).node(&ui, next).is_disabled());
+    assert!(A11y::new(&ui).node(next).is_disabled());
 }
 
 #[test]
@@ -2023,10 +2021,7 @@ fn two_submenu_levels_route_keyboard_and_restore_focus() {
                 .pseudo_state(blocked)
                 .contains(PseudoState::DISABLED)
         );
-        assert_eq!(
-            a11y.node(&ui, snap).role(),
-            accesskit::Role::MenuItemCheckBox
-        );
+        assert_eq!(a11y.node(snap).role(), accesskit::Role::MenuItemCheckBox);
         let nested: Vec<_> = ui
             .tree
             .layers()
@@ -2094,10 +2089,7 @@ fn two_submenu_levels_route_keyboard_and_restore_focus() {
         assert_eq!(layer_count(&ui), 0);
         assert_eq!(ui.tree.focused(), Some(launcher));
         a11y.update(&ui);
-        assert_eq!(
-            a11y.node(&ui, launcher).label().as_deref(),
-            Some("Commands")
-        );
+        assert_eq!(a11y.node(launcher).label().as_deref(), Some("Commands"));
     }
 }
 
@@ -2143,7 +2135,7 @@ fn tall_submenu_scrolls_to_last_enabled_item_and_rejects_unsupported_branches() 
     key(&mut ui, KeyCode::Arrow(NavDirection::Right));
     let panel = ui.tree.layers().paint_order().last().unwrap().root;
     let blocked = labelled(&ui, "Unsupported branch");
-    assert!(A11y::new(&ui).node(&ui, blocked).is_disabled());
+    assert!(A11y::new(&ui).node(blocked).is_disabled());
     click(&mut ui, blocked);
     assert!(triggers(&mut ui).is_empty());
     let last = labelled(&ui, "Last command");
@@ -2312,7 +2304,7 @@ fn inspector_enum_projects_mixed_values_and_rejects_invalid_or_stale_keys() {
     assert!(trigger_bounds.y >= row.y);
     assert!(trigger_bounds.y + trigger_bounds.height <= row.y + row.height);
     let mut a11y = A11y::new(&ui);
-    assert!(!a11y.node(&ui, trigger).is_disabled());
+    assert!(!a11y.node(trigger).is_disabled());
     let write = |value: &str, ui: &FretTester| UiAction::SetPath {
         source: trigger,
         path: write_path,
@@ -2408,7 +2400,7 @@ fn inspector_enum_projects_mixed_values_and_rejects_invalid_or_stale_keys() {
     pump(&mut ui);
     let trigger = node(&ui, "select_trigger");
     a11y.update(&ui);
-    assert!(a11y.node(&ui, trigger).is_disabled());
+    assert!(a11y.node(trigger).is_disabled());
     let reason = ui
         .tree
         .semantic_node(trigger)
@@ -2416,8 +2408,8 @@ fn inspector_enum_projects_mixed_values_and_rejects_invalid_or_stale_keys() {
         .described_by
         .unwrap();
     assert_eq!(
-        a11y.node(&ui, trigger).data().described_by(),
-        &[accesskit::NodeId(ui.tree.semantics_id(reason))]
+        a11y.node(trigger).data().described_by(),
+        &[a11y.node(reason).locate().0]
     );
     assert_eq!(
         ui.tree.semantic_node(reason).unwrap().label.as_deref(),

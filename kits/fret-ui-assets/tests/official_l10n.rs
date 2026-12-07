@@ -4,10 +4,10 @@ use std::time::Duration;
 
 use fret_a11y::{
     Accessibility, GraftTarget,
-    accesskit::{NodeId as AccessId, Role, TreeId},
+    accesskit::{Role, TreeId},
 };
 use fret_base::TreeRow;
-use fret_core::{InputEvent, KeyCode, KeyStroke, layout::Direction, text::TextLayoutCache};
+use fret_core::{InputEvent, KeyCode, KeyStroke, NodeId, layout::Direction, text::TextLayoutCache};
 use fret_data::{
     DataStore, UiValue,
     asset::{
@@ -147,8 +147,7 @@ fn mounted_controls_republish_accessible_names_on_locale_changes() {
         ),
         (*toggle, Role::Button),
         (editor, Role::TextInput),
-    ]
-    .map(|(node, role)| (AccessId(ui.tree.semantics_id(node)), role));
+    ];
 
     assert!(ui.tree.set_focus_in(root, outline));
     assert!(
@@ -163,7 +162,7 @@ fn mounted_controls_republish_accessible_names_on_locale_changes() {
     let mut bridge = Accessibility::default();
     bridge.set_active(true);
     let mut text = TextLayoutCache::new();
-    let mut assert_names = |ui: &FretTester, targets: &[(AccessId, Role)], names: &[&str]| {
+    let mut assert_names = |ui: &FretTester, targets: &[(NodeId, Role)], names: &[&str]| {
         let update = bridge
             .update(
                 &ui.tree,
@@ -176,7 +175,8 @@ fn mounted_controls_republish_accessible_names_on_locale_changes() {
             )
             .pop()
             .expect("an accessibility update");
-        for (&(id, role), &expected) in targets.iter().zip(names) {
+        for (&(node, role), &expected) in targets.iter().zip(names) {
+            let id = bridge.published_id(node).unwrap();
             let actual = update
                 .nodes
                 .iter()

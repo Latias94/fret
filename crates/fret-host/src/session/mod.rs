@@ -259,7 +259,7 @@ impl HostedSurface {
                 accesskit::Action::SetValue | accesskit::Action::ReplaceSelectedText,
                 Some(accesskit::ActionData::Value(_)),
             ))
-                .then(|| self.tree.node_for_semantics_id(request.target_node.0))
+                .then(|| bridge.published_node(request.target_tree, request.target_node))
                 .flatten()
                 .and_then(|node| Some((node, self.tree.text_edit(node)?.content_revision())));
             let notify = |ui: &mut Self, target| {
@@ -270,7 +270,12 @@ impl HostedSurface {
             };
             match bridge.action(&mut self.tree, request) {
                 ActionResult::Ignored => false,
-                ActionResult::Handled => true,
+                ActionResult::Handled => {
+                    if let Some((target, _)) = editor {
+                        notify(self, target);
+                    }
+                    true
+                }
                 ActionResult::TextEdited(target) => {
                     notify(self, target);
                     true
