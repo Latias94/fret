@@ -374,7 +374,7 @@ fn expression_shapes() {
 }
 
 #[test]
-fn match_node_patterns_are_soft_through_the_arrow() {
+fn match_node_patterns_use_soft_lines_through_the_arrow() {
     use ast::{AstNode, MatchNode};
 
     let source = include_str!("fixtures/multiline_match_node.fret");
@@ -401,12 +401,49 @@ fn match_node_patterns_are_soft_through_the_arrow() {
     }
 
     for source in [
+        "match (status) { A\n => {} }",
+        "match (status) { A\n | B => {} }",
+    ] {
+        check("soft line within arm head", source, parse_body_item, true);
+    }
+
+    for source in [
         "match (status) { Status::Pending || Status::Running => {} }",
-        "match (status) { _ =>\n{} }",
-        "match (status) { _ => { width: 1px +\n2px } }",
+        "match (status) { A => @key(\"a\")\n {} }",
+        "match (status) { _ => { width: 1px\n+ 2px } }",
     ] {
         check("node arm hard boundary", source, parse_body_item, false);
     }
+}
+
+#[test]
+fn match_node_allows_a_line_break_after_the_arrow() {
+    check(
+        "trailing arrow continuation",
+        "match (status) { A =>\n {} }",
+        parse_body_item,
+        true,
+    );
+}
+
+#[test]
+fn match_node_allows_a_multiline_comment_before_the_arrow() {
+    check(
+        "soft comment before the arrow",
+        "match (status) { A /*\n*/ => {} }",
+        parse_body_item,
+        true,
+    );
+}
+
+#[test]
+fn match_node_allows_a_line_break_after_a_multi_scrutinee_fallback() {
+    check(
+        "multi-scrutinee fallback",
+        "match (x, y) { (A, B) => {} _\n => {} }",
+        parse_body_item,
+        true,
+    );
 }
 
 #[test]
@@ -709,7 +746,7 @@ fn key_sliced_numeric_candidates_keep_frozen_checkpoints_across_edits() {
 }
 
 #[test]
-fn motion_track_distinguishes_quoted_subjects_and_bare_phases() {
+fn motion_track_accepts_nominal_and_legacy_subjects_with_bare_phases() {
     let parse_track = |track: &str| {
         let source = format!(
             "template Main {{ let enter = \"exit\"; choreography flow(status) {{ from Hidden -> Open {{ &panel {{ {track} }} }} }} }}"
@@ -722,6 +759,8 @@ fn motion_track_distinguishes_quoted_subjects_and_bare_phases() {
         r#"play "fade" duration: 120ms curve: "linear" phase: enter"#,
         r#"play "fx::fade" phase: exit curve: "linear" duration: 120ms at 2ms"#,
         r##"play r#"fx::fade"# duration: 120ms curve: "linear""##,
+        r#"play fade duration: 120ms curve: "linear""#,
+        r#"play fx::fade duration: 120ms curve: "linear""#,
         r#"transition opacity duration: 120ms curve: "linear" phase: enter"#,
     ] {
         let parsed = parse_track(track);
@@ -735,12 +774,9 @@ fn motion_track_distinguishes_quoted_subjects_and_bare_phases() {
             1
         );
     }
-    for subject in ["fade", "fx::fade"] {
+    for subject in ["::fade", "fade()", "fx::fade::<Int>"] {
         let track = format!(r#"play {subject} duration: 120ms curve: "linear""#);
-        assert_eq!(
-            parse_track(&track).diagnostics()[0].message,
-            "expected string"
-        );
+        assert!(!parse_track(&track).is_ok(), "{track}");
     }
     for phase in [
         r#""enter""#,
@@ -782,8 +818,8 @@ fn predictive_successors() {
         ),
         (
             parse_top_item,
-            "export theme dark { export style (.a) {} }",
-            "theme dark { export import \"a\" }",
+            "export theme dark { export(package) import \"a\"; export style (.a) {} }",
+            "theme dark { export const a: Int = 1 }",
         ),
         (
             parse_top_item,
@@ -827,7 +863,7 @@ fn predictive_successors() {
         ),
         (
             parse_body_item,
-            "box { text(r\"a\nb\") export @part(caption) }",
+            "box { export @part(caption)\n text(r\"a\nb\") }",
             "box { text(\"a\")\nexport @part(caption) }",
         ),
         (
@@ -837,8 +873,8 @@ fn predictive_successors() {
         ),
         (
             parse_body_item,
-            "match (x) @key(\"m\") { A(_) | B(_) => {} -1 | -2px => {} }",
-            "match (x) { A(true) => {} }",
+            "match (x) @key(\"m\") { A(true) | B(_) => {} -1 | -2px => {} }",
+            "match (x) { A(x) if (x) => {} }",
         ),
         (
             parse_body_item,
@@ -848,7 +884,7 @@ fn predictive_successors() {
         (
             parse_body_item,
             "on click-event(v) => { let x: Int = v\n emit write_intent(target, x) }",
-            "on click => emit save(1, 2)",
+            "on click => emit save(x <=> y)",
         ),
         (
             parse_body_item,
@@ -882,7 +918,7 @@ fn predictive_successors() {
 
 #[test]
 fn binder_and_removed_constructs() {
-    for binder in ["true", "false", "null", "match"] {
+    for binder in ["true", "false", "null", "match", "auto", "let"] {
         for source in [
             format!("extern {binder}: Int"),
             format!("action {binder}()"),
@@ -1152,6 +1188,7 @@ fn remaining_line_and_context_guards() {
         "box { text(r\"a\nb\") export @part(footer = inner-footer, styles: [paint, typography,],) }",
         "box { text(r\"a\nb\") @key(\"a\"); row {} col {} grid {} spacer {} }",
         "box { width: 1 /* newline\ncomment */ height: 2 }",
+        "box { width: 1 + /* newline\ncomment */ 2 }",
         "box { if (true) {}\n else if (false) {}\n else {} }",
         "box { slot item(anchor: true, handle: target, part: trigger, row: value) {} }",
     ] {
@@ -1160,7 +1197,7 @@ fn remaining_line_and_context_guards() {
     for source in [
         "box { text(r\"a\nb\") row {} }",
         "box\n{}",
-        "box { width: 1 + /* newline\ncomment */ 2 }",
+        "box { width: 1 /* newline\ncomment */ + 2 }",
         "slot item(anchor: true, handle: null)",
         "slot item(relay: true, row: x)",
     ] {
@@ -1202,4 +1239,544 @@ fn remaining_line_and_context_guards() {
         parse_top_item,
         false,
     );
+}
+
+#[test]
+fn wave_one_declarations_and_path_dispatch() {
+    for source in [
+        "export(package) import {\n A, Box as Card, foo as type,\n } from \"ui.fret\"",
+        "export(package) type ResultList<\nT, E,\n> =\n List<Result<T, E>>",
+        "export struct Choice<T> { let:\n String =\n \"Label\", value: T }",
+        "export enum Result<T> { Idle, legacy(auto: Bool), Ready(T), Pair(first: T, second: T) }",
+        "export const limit:\n Int =\n 1_000",
+        "export context theme: Theme = dark",
+        "context required: Theme",
+        "export fn choose<T>(\n_: Int, _unused: T, current: T,\n) ->\n T {\n let selected = current\n selected\n }",
+        "fn pack(label: String) -> Data = { label }",
+        "fn typed() -> List<Int>=[]",
+        "computed selection: Item { let x = first; x }",
+        "export template Select<T> { param options: List<T>=[]\n event select(item: T, auto: Bool)\n out size: Size { auto }\n }",
+        "action resize(col: RowKey, width: Length) = \"table.resize\"",
+        "layer components { export(package) style (.panel) {} }",
+    ] {
+        check("declaration", source, parse_top_item, true);
+    }
+    for source in [
+        "export() template View {}",
+        "export(public) template View {}",
+        "export(package, other) template View {}",
+        "export(package) @part(view)",
+        "export(package) state count: Int = 0",
+        "import {} from \"views.fret\"",
+        "import { Card as card } from \"views.fret\"",
+        "import { card as Card } from \"views.fret\"",
+        "import { foo as auto } from \"views.fret\"",
+        "import { let } from \"views.fret\"",
+        "import { Card } as views",
+        "struct Pair<t> {}",
+        "enum Result<> { Empty }",
+        "type ListOf<T = Int> = List<T>",
+        "const required: Int",
+        "fn f(x: Int) Int = x",
+        "fn f(x: Int) -> Int {}",
+        "fn f(x: Int) -> Int { x; x }",
+        "fn f(x: Int) -> Int { x\n x }",
+        "fn f(x: Int) -> Int { x\n let y = x\n }",
+        "fn f(x: Int) -> Int { let y = x }",
+        "computed selection: Item { first\n second }",
+        "template View { out width: Int { let n = 1 } }",
+        "action resize(width: Length, RowKey)",
+        "enum E { Some() }",
+        "enum E { Some(_value: Int) }",
+    ] {
+        check("invalid declaration", source, parse_top_item, false);
+    }
+    for (parser, source, valid) in [
+        (
+            parse_body_item as fn(&str) -> Parse,
+            "app::Select::<\nList<User>,\n>(options: [])",
+            true,
+        ),
+        (parse_expr, "app::AsyncState::<User>::Idle", true),
+        (parse_expr, "math::clamp_opt::<Int>(value, min: 0)", true),
+        (parse_expr, "a < b", true),
+        (parse_expr, "::clamp::<Int>(x)", false),
+        (parse_expr, "State::<A>::<B>::Idle", false),
+        (parse_expr, "State::<A>::Inner::<B>", false),
+        (parse_expr, "f::<>(x)", false),
+        (parse_body_item, "View::<Int>::", false),
+    ] {
+        check("path dispatch", source, parser, valid);
+    }
+}
+
+#[test]
+fn wave_one_trailing_operator_continuations() {
+    for newline in ["\n", "\r\n", " /* comment\n */ "] {
+        for operator in [
+            "*", "/", "%", "+", "-", "<", "<=", ">", ">=", "==", "!=", "&&", "||", "??", "recover",
+        ] {
+            check(
+                "trailing operator",
+                &format!("lhs {operator}{newline}rhs"),
+                parse_expr,
+                true,
+            );
+            check(
+                "leading operator",
+                &format!("lhs{newline}{operator} rhs"),
+                parse_expr,
+                false,
+            );
+        }
+        for source in [
+            "let _unused:|Int =|x ?|y :|z",
+            "width:|x",
+            "value <=>|rows[1_024].value using change",
+            "value <=>?|outer ??|inner",
+            "provide ui::theme:|dark",
+            "provide \"shared\" <=>|value",
+            "consume inout ui::theme as t:|Theme =|dark",
+            "on open_change =>|{ set target =|value }",
+        ] {
+            let source = source.replace('|', newline);
+            check("binding continuation", &source, parse_body_item, true);
+        }
+        check(
+            "arm continuation",
+            &format!("match (value) {{ A |{newline}B =>{newline}{{}} }}"),
+            parse_body_item,
+            true,
+        );
+        check(
+            "type continuation",
+            &format!("type Mode ={newline}\"light\" |{newline}\"dark\""),
+            parse_top_item,
+            true,
+        );
+    }
+    let source = "box { let x = a /*\n*/ let y = b }";
+    let parsed = parse_body_item(source);
+    assert_leaves(&parsed, source);
+    assert!(parsed.is_ok(), "{:?}", parsed.diagnostics());
+    assert_eq!(
+        parsed
+            .root()
+            .descendants()
+            .filter(|n| n.kind() == SyntaxKind::Let)
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn wave_one_local_bindings_payloads_and_match_arity() {
+    for source in [
+        "let _ = 4",
+        "for _, _ in (rows) key (1) {}",
+        "for _row, _idx in (rows) key (1) {}",
+        "consume ui::theme as theme",
+        "consume inout ui::theme as theme = dark",
+        "consume \"theme\" as theme: Theme = dark",
+        "on drop(src, dst: _dst, auto: _, _) => emit save(src: src, dst: null)",
+        "on open-change => emit (target)(1)",
+        "on drop(src, dst) => { match (src,\n dst) { (Ready, Ready) |\n (Ready, _) =>\n emit save()\n _ => { set open = false } } }",
+        "match (drag, role) { (Drop(src: Active(_value), ...), Admin) => { box {} } _ => {} }",
+        "match (drag) { Drop(src, ...) => {} Msg(_msg) => {} }",
+    ] {
+        check("binding and match", source, parse_body_item, true);
+    }
+    for source in [
+        "let _Bad = 4",
+        "let __unused = 4",
+        "let _1 = 4",
+        "consume ui::theme as _theme",
+        "on drop(_src) => emit save()",
+        "on drop(_: x) => emit save()",
+        "on drop(auto) => emit save()",
+        "on drop() => emit save()",
+        "on drop(src: true) => emit save()",
+        "on drop => { match (src, dst) { Ready => emit save() } }",
+        "match (drag, role) { (_, _, _) => {} }",
+        "match (drag, role) { (_, _) | (_) => {} }",
+        "match (drag, role) { _ | _ => {} }",
+        "match (drag) { (Ready) => {} }",
+        "match (drag) { Some(let) => {} }",
+        "match (drag) { Drop(..., dst) => {} }",
+    ] {
+        check("invalid binding or match", source, parse_body_item, false);
+    }
+    for (source, valid) in [
+        (
+            "match (x) { Some(Active(value)) => value, auto => 0, _ => 1 }",
+            true,
+        ),
+        (
+            "match (x, y) { (A, B | C) | (_, D) => auto, _ => null }",
+            true,
+        ),
+        ("match (x, y) { _ => match (y) { _ => true } }", true),
+        ("match (a, b, c, d, e, f, g, h) { _ => 0 }", true),
+        ("match (a, b, c, d, e, f, g, h, i) { _ => 0 }", false),
+        ("match (x) { (A) => 0 }", false),
+        ("match (x, y) { A => 0 }", false),
+        ("match () { _ => 0 }", false),
+    ] {
+        check("value match", source, parse_expr, valid);
+    }
+}
+
+#[test]
+fn payload_accessors_are_independent_of_trailing_commas() {
+    use ast::{AstNode, Case, On};
+
+    for comma in ["", ","] {
+        let source = format!("on resize(x{comma}) => emit save()");
+        let parsed = parse_body_item(&source);
+        assert!(parsed.is_ok(), "{:?}", parsed.diagnostics());
+        assert_leaves(&parsed, &source);
+        let on = parsed.root().children().find_map(On::cast).unwrap();
+        let binders: Vec<_> = on.binding_fields().collect();
+        assert_eq!(binders.len(), 1);
+        assert_eq!(binders[0].syntax().text(), "x");
+
+        let source = format!("match (value) {{ Some(x{comma}) => x, Some(_) => 0 }}");
+        let parsed = parse_expr(&source);
+        assert!(parsed.is_ok(), "{:?}", parsed.diagnostics());
+        assert_leaves(&parsed, &source);
+        let case = parsed.root().descendants().find_map(Case::cast).unwrap();
+        let args: Vec<_> = case.arguments().collect();
+        assert_eq!(args.len(), 1);
+        assert_eq!(args[0].pattern().unwrap().syntax().text(), "x");
+    }
+}
+
+#[test]
+fn wave_one_spreads_and_reserved_shorthand() {
+    for (source, valid) in [
+        ("[...xs, auto, 1_000, ...ys]", true),
+        ("{ ...base, x, auto: 1, let: value, true: false }", true),
+        ("[...xs ?? ys, item]", true),
+        ("{ true }", false),
+        ("{ auto }", false),
+        ("{ let }", false),
+        ("{ _field }", false),
+        ("{ ... }", false),
+        ("[..., x]", false),
+    ] {
+        check("spread and shorthand", source, parse_expr, valid);
+    }
+    check(
+        "keyword properties",
+        "box { auto: auto; let: 1 }",
+        parse_body_item,
+        true,
+    );
+}
+
+#[test]
+fn wave_one_typed_directives_and_edge_lists() {
+    use DirectiveOwner::*;
+    for (owner, standalone, source, valid) in [
+        (Module, true, r#"@deprecated(note: "Use Ready")"#, false),
+        (
+            Declaration,
+            false,
+            r#"@deprecated(since: "1.2", note: r"Use Ready")"#,
+            true,
+        ),
+        (Declaration, false, r#"@deprecated(since: "1.2")"#, false),
+        (
+            Declaration,
+            false,
+            r#"@deprecated(note: "x", note: "y")"#,
+            false,
+        ),
+        (Declaration, false, "@deprecated(note: Ready)", false),
+        (Node, false, r#"@deprecated(note: "Use a new tag")"#, false),
+        (
+            Node,
+            true,
+            "@focus { request: seq ??\n fallback; left: auto }",
+            true,
+        ),
+        (Node, false, "@theme(apply: app::night)", true),
+        (Node, false, "@theme(apply: [...base, app::night])", true),
+        (Node, false, r#"@theme(apply: "app::night")"#, true),
+        (Node, false, "@theme(apply: current ?? app::night)", false),
+        (
+            Node,
+            false,
+            r#"@animation(track: "pulse", frames: fx::pulse, duration: 120ms, curve: "linear", delay: index * 10ms, restart: seq + 1)"#,
+            true,
+        ),
+        (
+            Node,
+            false,
+            r#"@animation(track: "pulse", frames: choose(), duration: 120ms, curve: "linear")"#,
+            false,
+        ),
+        (
+            VirtualFor,
+            true,
+            r#"@virtual(adapter: "rows", capacity: max_rows)"#,
+            true,
+        ),
+        (
+            VirtualFor,
+            true,
+            r#"@virtual(adapter: "rows", capacity: 1_024, overscan: 1_023)"#,
+            true,
+        ),
+        (
+            VirtualFor,
+            true,
+            r#"@virtual(adapter: "rows", capacity: 1_024, overscan: 1_024)"#,
+            false,
+        ),
+    ] {
+        let parsed = parse_directive(source, owner, standalone);
+        assert_leaves(&parsed, source);
+        assert_eq!(
+            parsed.is_ok(),
+            valid,
+            "{source}: {:?}",
+            parsed.diagnostics()
+        );
+    }
+    for (edge, valid) in [
+        ("from A | B -> C | D {}", true),
+        ("from A | /*\n*/ B ->\n * {}", true),
+        ("from * -> phase::A |\n B {}", true),
+        ("from * | A -> B {}", false),
+        ("from A -> B | * {}", false),
+        ("from A\n | B -> C {}", false),
+    ] {
+        let source = format!("template View {{ choreography flow(phase) {{ {edge} }} }}");
+        check("choreography edge", &source, parse_top_item, valid);
+    }
+}
+
+#[test]
+fn deprecated_is_owned_by_the_declaration_it_annotates() {
+    for source in [
+        "@fret(1)\n@deprecated(note: \"orphan\")",
+        "@fret(1)\n@deprecated(note: \"orphan\")\nextern size: Int",
+        "@fret(1)\ntemplate Main { @deprecated(note: \"orphan\"); box {} }",
+    ] {
+        let parsed = parse(source);
+        assert_leaves(&parsed, source);
+        assert_eq!(
+            parsed.diagnostics().len(),
+            1,
+            "{source}: {:?}",
+            parsed.diagnostics()
+        );
+        assert_eq!(
+            parsed.diagnostics()[0].code,
+            DiagnosticCode::InvalidDirective
+        );
+    }
+
+    check(
+        "deprecation attaches to eligible declarations and members",
+        "@fret(1)\nconst size: Int = 2 @deprecated(note: \"Use height\")\ntemplate Main { param title: String @deprecated(note: \"Use label\") }",
+        parse,
+        true,
+    );
+}
+
+#[test]
+fn export_part_leaves_custom_suffixes_on_the_node() {
+    use ast::{AstNode, DirectiveAttachment, Node};
+
+    for annotation in ["", " @deprecated(note: \"Use label\")"] {
+        let source =
+            format!("text export @part(title){annotation} @deprecated-extra(yes) @key(\"title\")");
+        let parsed = parse_body_item(&source);
+        assert_leaves(&parsed, &source);
+        assert!(parsed.is_ok(), "{source}: {:?}", parsed.diagnostics());
+        let node = parsed.root().children().find_map(Node::cast).unwrap();
+        let part = node.exported_parts().next().unwrap();
+        assert_eq!(
+            part.syntax().text(),
+            format!("export @part(title){annotation}")
+        );
+        assert_eq!(
+            ast::children::<DirectiveAttachment>(part.syntax()).count(),
+            usize::from(!annotation.is_empty())
+        );
+        let mut directives = node.directives();
+        let custom = directives.next().unwrap();
+        assert_eq!(custom.key().unwrap().syntax().text(), "deprecated-extra");
+        assert_eq!(
+            custom
+                .payload()
+                .unwrap()
+                .opaque()
+                .next()
+                .unwrap()
+                .syntax()
+                .text(),
+            "yes"
+        );
+        assert_eq!(
+            directives.next().unwrap().key().unwrap().syntax().text(),
+            "key"
+        );
+        assert!(directives.next().is_none());
+    }
+}
+
+#[test]
+fn virtual_overscan_overflow_is_reported_on_the_value() {
+    for capacity in ["cap", "18446744073709551615"] {
+        let source = format!(
+            r#"for x @virtual(adapter: "rows", capacity: {capacity}, overscan: 18446744073709551616) {{}}"#
+        );
+        let parsed = parse_body_item(&source);
+        assert_leaves(&parsed, &source);
+        let [diagnostic] = parsed.diagnostics() else {
+            panic!("{source}: {:?}", parsed.diagnostics());
+        };
+        assert_eq!(diagnostic.code, DiagnosticCode::InvalidDirective);
+        assert_eq!(
+            &source[diagnostic.range.start as usize..diagnostic.range.end as usize],
+            "18446744073709551616"
+        );
+    }
+
+    for (fields, valid) in [
+        ("capacity: cap, overscan: 18446744073709551615", true),
+        (
+            "capacity: 18446744073709551615, overscan: 18446744073709551615",
+            false,
+        ),
+        (
+            "capacity: 18446744073709551615, overscan: 18446744073709551614",
+            true,
+        ),
+        ("capacity: 1", true),
+    ] {
+        let source = format!(r#"for x @virtual(adapter: "rows", {fields}) {{}}"#);
+        check("virtual overscan bounds", &source, parse_body_item, valid);
+    }
+}
+
+#[test]
+fn virtual_grid_accepts_static_names_and_checks_literal_bounds() {
+    for (fields, valid) in [
+        ("rows: cap, cols: 4", true),
+        ("rows: 4, cols: limits::cap", true),
+        ("rows: limits::rows, cols: limits::cols", true),
+        ("rows: cap, cols: 0", false),
+        ("rows: cap, cols: 4, overscan: 4", false),
+        ("rows: 18446744073709551615, cols: 2", false),
+    ] {
+        let source = format!(r#"for x @virtual(adapter: "cells", {fields}) {{}}"#);
+        check("virtual grid capacities", &source, parse_body_item, valid);
+    }
+}
+
+#[test]
+fn bounded_requires_an_eager_for_owner() {
+    for source in [
+        r#"for row @virtual(adapter: "rows", capacity: 32) @bounded(max: 4) {}"#,
+        r#"for row { @virtual(adapter: "rows", capacity: 32); @bounded(max: 4); box {} }"#,
+    ] {
+        let parsed = parse_body_item(source);
+        assert_leaves(&parsed, source);
+        let [diagnostic] = parsed.diagnostics() else {
+            panic!("{source}: {:?}", parsed.diagnostics());
+        };
+        assert_eq!(diagnostic.code, DiagnosticCode::InvalidDirective);
+        assert_eq!(
+            &source[diagnostic.range.start as usize..diagnostic.range.end as usize],
+            "bounded"
+        );
+    }
+}
+
+#[test]
+fn animation_allows_node_and_style_owners_but_rejects_frames() {
+    let animation = r#"@animation(track: "pulse", frames: pulse, duration: 1s, curve: "linear", restart: sequence)"#;
+    check(
+        "node animation",
+        &format!("box {animation}"),
+        parse_body_item,
+        true,
+    );
+    check(
+        "style animation",
+        &format!("style (.box) {{ {animation} }}"),
+        parse_top_item,
+        true,
+    );
+    let cue = r#"@cue(done, "ui/ok")"#;
+    check(
+        "frame cue",
+        &format!("keyframes pulse {{ to {{ {cue} }} }}"),
+        parse_top_item,
+        true,
+    );
+
+    let source = format!("keyframes pulse {{ to {{ {animation}; {cue} }} }}");
+    let parsed = parse_top_item(&source);
+    assert_leaves(&parsed, &source);
+    let [diagnostic] = parsed.diagnostics() else {
+        panic!("{source}: {:?}", parsed.diagnostics());
+    };
+    assert_eq!(diagnostic.code, DiagnosticCode::InvalidDirective);
+    assert_eq!(
+        &source[diagnostic.range.start as usize..diagnostic.range.end as usize],
+        "animation"
+    );
+}
+
+#[test]
+fn wave_one_block_head_ownership() {
+    let accepted = [
+        "Card() { @key(\"card\"); @fact(open, true); @visual-from(&child, hover); export @part(panel); ...root; box &child {} }",
+        "box { for row in (rows) key (row.id) { @bounded(max: 4); box {} } }",
+        "for row { @virtual(adapter: \"rows\", capacity: 32); box {} }",
+        "if (open) { @key(\"yes\"); box {} } else { @key(\"no\"); col {} }",
+        "match (role) { @key(\"role\"); A => { @key(\"active\"); box {} } }",
+        "slot body { @future(foo); box {} }",
+        "box { box { @key(\"child\"); export @part(child) } }",
+    ];
+    for source in accepted {
+        check("block head", source, parse_body_item, true);
+    }
+    for source in [
+        "Card() { box {}; @key(\"late\") }",
+        "box { if (true) {} @fact(open, true) }",
+        "box { slot body {} ...root }",
+        "box { for row in (rows) key (1) {} export @part(late) }",
+        "if (open) { box {}; @key(\"late\") }",
+        "if (open) {} else { box {}; @future(foo) }",
+        "for row in (rows) key (1) { box {}; @bounded(max: 4) }",
+        "match (role) { A => {} @key(\"late\") }",
+        "match (role) { A => { box {}; @key(\"late\") } }",
+        "slot body { box {}; @key(\"late\") }",
+    ] {
+        let parsed = parse_body_item(source);
+        assert_leaves(&parsed, source);
+        assert!(
+            parsed.diagnostics()[0]
+                .message
+                .contains("must appear before child nodes"),
+            "{source}: {:?}",
+            parsed.diagnostics()
+        );
+    }
+    for source in [
+        "export @part(root)",
+        "if (open) { ...root }",
+        "for row in (rows) key (1) { export @part(row) }",
+        "match (role) { ...root; A => {} }",
+        "match (role) { A => { ...root } }",
+        "slot body { export @part(body) }",
+    ] {
+        check("self-modifier owner", source, parse_body_item, false);
+    }
 }

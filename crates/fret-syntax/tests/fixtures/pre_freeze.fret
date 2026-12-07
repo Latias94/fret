@@ -1,0 +1,65 @@
+@fret(1)
+export(package) import {Select as Picker, AsyncState,highlight as accent} from "ui.fret"
+/// An editable field.
+export(package) struct Field<T> @deprecated(note: "Use Choice instead",since:"1.2") {
+   /// Stable label.
+   label:String @deprecated(note: "Use name")
+   value:T
+}
+enum Reply<T>{Idle, Pending(T), Ready(item:T,active:Bool), legacy(String) @deprecated(note: "Use Ready",since: "1.2")}
+export type Choices<T>=List<Field<T>>
+type Mode="quiet" | /* keep this
+    explanation */ "full"
+export const limit:Int=1_024
+export context color: Color=#fff
+fn choose<T>(_unused:Int,current:T) ->
+T {let _=current
+let selected=current; selected
+}
+fn field(label: String) -> Field<String> = {label}
+fn response() -> Reply<Field<Int>>=app::Reply::<Field<Int>>::Idle
+action drop(src: RowKey, dst: RowKey)= "ui.drop"
+theme night {export(package) style (.dim){opacity:0.5}}
+export template Demo<T> @deprecated(note:"Use Picker") {
+  param entries:Choices<T>=[]
+  event select(item: T,auto:Bool)
+  out size:Size {let w=auto; w}
+  computed options:Choices<T> {let list=[...entries]; list}
+  let details={...base,label,auto:1}
+  let value=math::choose::<Field<Int>>(0, item)
+  let adjustment = 0.0_1e-1_0 + /* continuation
+   across a block comment */ 1_000
+  provide ui::color: color
+  consume inout ui::color as tint =
+   #000
+  choreography flow(state) {
+    from Idle |
+    Pending ->
+     Active | Ready { &card {play motion::pulse duration: 180ms curve:"linear"} }
+    from Ready -> * {}
+  }
+  Picker::<T> &card(options:options) {
+     /// Public caption endpoint.
+     export @part(caption)
+     ...root
+     @theme(apply: [...base_themes, ui::night])
+     @animation(frames:motion::pulse, track:"change", delay: min(index * 30ms, 300ms), duration:180ms, curve:"linear", restart:revision)
+     @focus { up:&up; request:revision }
+     Card()
+     Card() {}
+     Card() {@key("card")}
+     slot body { @key("body"); text("empty fallback") @theme(apply: ui::night) }
+     on drop(src, dst:target,auto:_) =>
+       {match (drag, target) {
+         (Ready(item: Drag::Active(_item),...), Admin) |
+         (Idle, Owner) => emit drop(src: src,dst: target)
+         _ => {set sel = null}
+       }}
+     match (phase, role) {
+       (Ready, Admin) =>
+         { @key("admin"); text(match (phase, role) { (Ready, Admin) => "admin", _ => "other" }) }
+       _ => { text("idle") }
+     }
+     for _row,_index in (entries) key (1) {@bounded(max: limit); text("entry")}
+  }
+}

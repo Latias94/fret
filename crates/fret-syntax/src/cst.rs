@@ -62,6 +62,7 @@ pub struct SyntaxNode {
     green: Arc<GreenNode>,
     offset: u32,
     parent: Option<Arc<SyntaxNode>>,
+    index_in_parent: usize,
 }
 #[derive(Clone, Debug)]
 pub struct SyntaxToken {
@@ -82,6 +83,7 @@ impl SyntaxNode {
             green,
             offset: 0,
             parent: None,
+            index_in_parent: 0,
         }
     }
     pub fn kind(&self) -> SyntaxKind {
@@ -103,24 +105,29 @@ impl SyntaxNode {
     pub fn children_with_tokens(&self) -> impl Iterator<Item = SyntaxElement> + '_ {
         let mut offset = self.offset;
         let parent = Arc::new(self.clone());
-        self.green.children.iter().map(move |child| {
-            let result = match child {
-                GreenElement::Node(green) => SyntaxElement::Node(Self {
-                    source: self.source.clone(),
-                    green: green.clone(),
-                    offset,
-                    parent: Some(parent.clone()),
-                }),
-                GreenElement::Token(green) => SyntaxElement::Token(SyntaxToken {
-                    source: self.source.clone(),
-                    green: *green,
-                    offset,
-                    parent: parent.clone(),
-                }),
-            };
-            offset += child.text_len();
-            result
-        })
+        self.green
+            .children
+            .iter()
+            .enumerate()
+            .map(move |(index, child)| {
+                let result = match child {
+                    GreenElement::Node(green) => SyntaxElement::Node(Self {
+                        source: self.source.clone(),
+                        green: green.clone(),
+                        offset,
+                        parent: Some(parent.clone()),
+                        index_in_parent: index,
+                    }),
+                    GreenElement::Token(green) => SyntaxElement::Token(SyntaxToken {
+                        source: self.source.clone(),
+                        green: *green,
+                        offset,
+                        parent: parent.clone(),
+                    }),
+                };
+                offset += child.text_len();
+                result
+            })
     }
     pub fn children(&self) -> impl Iterator<Item = SyntaxNode> + '_ {
         self.children_with_tokens().filter_map(|e| match e {
@@ -137,6 +144,49 @@ impl SyntaxNode {
             Some(node)
         })
     }
+
+    /// The contiguous `///` lines immediately above this node, in source order.
+    /// Each token retains its original spelling and byte range.
+    pub fn leading_doc_comments(&self) -> Vec<SyntaxToken> {
+        let mut head = self;
+        // A wrapper and its first child may share their leading trivia.
+        while let Some(parent) = head.parent().filter(|parent| parent.offset == self.offset) {
+            head = parent;
+        }
+        let Some(parent) = &head.parent else {
+            return Vec::new();
+        };
+        let mut comments = Vec::new();
+        let mut following = self.offset;
+        for token in preceding_tokens(parent.clone(), head.index_in_parent, self.offset) {
+            match token.kind() {
+                SyntaxKind::Whitespace | SyntaxKind::Newline => continue,
+                SyntaxKind::DocComment => {}
+                _ => break,
+            }
+            let range = token.range();
+            let prefix = &self.source[..range.start as usize];
+            let indent = prefix
+                .rsplit('\n')
+                .next()
+                .unwrap_or_default()
+                .trim_start_matches('\u{feff}');
+            let gap = &self.source[range.end as usize..following as usize];
+            if !indent.bytes().all(horizontal_space)
+                || !gap
+                    .strip_prefix("\r\n")
+                    .or_else(|| gap.strip_prefix('\n'))
+                    .is_some_and(|indent| indent.bytes().all(horizontal_space))
+            {
+                break;
+            }
+            following = range.start;
+            comments.push(token);
+        }
+        comments.reverse();
+        comments
+    }
+
     pub fn lossless_print(&self) -> String {
         let mut output = String::with_capacity(self.green.text_len as usize);
         let mut offset = self.offset as usize;
@@ -155,6 +205,52 @@ impl SyntaxNode {
         }
         output
     }
+}
+
+// An optional tail such as `else` can consume a newline and its preceding
+// docs while looking ahead. Read across trailing trivia of earlier siblings.
+fn preceding_tokens(
+    parent: Arc<SyntaxNode>,
+    index: usize,
+    mut offset: u32,
+) -> impl Iterator<Item = SyntaxToken> {
+    let mut stack = vec![(parent, index)];
+    std::iter::from_fn(move || {
+        while let Some((parent, before)) = stack.last_mut() {
+            let Some(index) = before.checked_sub(1) else {
+                stack.pop();
+                continue;
+            };
+            *before = index;
+            match &parent.green.children()[index] {
+                GreenElement::Node(green) => {
+                    let node = SyntaxNode {
+                        source: parent.source.clone(),
+                        green: green.clone(),
+                        offset: offset - green.text_len(),
+                        parent: Some(parent.clone()),
+                        index_in_parent: index,
+                    };
+                    let len = green.children().len();
+                    stack.push((Arc::new(node), len));
+                }
+                GreenElement::Token(green) => {
+                    offset -= green.width;
+                    return Some(SyntaxToken {
+                        source: parent.source.clone(),
+                        green: *green,
+                        offset,
+                        parent: parent.clone(),
+                    });
+                }
+            }
+        }
+        None
+    })
+}
+
+fn horizontal_space(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t')
 }
 impl SyntaxToken {
     pub fn kind(&self) -> SyntaxKind {

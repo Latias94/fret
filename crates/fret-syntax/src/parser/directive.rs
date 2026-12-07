@@ -19,15 +19,25 @@ fn directive_rule(key: &str) -> Option<(&'static [Owner], &'static [Form])> {
             &[Attachment],
         ),
         "codec" => (&[Extern, Action], &[Attachment]),
+        "deprecated" => (
+            &[Declaration, Theme, Template, Param, Action, Slot, Keyframes],
+            &[Attachment],
+        ),
         "layer" | "story" => (&[Module], &[Leaf]),
         "theme" => (&[Theme, Node], &[Attachment]),
-        "tokens" => (&[Module, Theme, Template, Node, Style, Body], &[Block]),
+        "tokens" => (
+            &[
+                Module, Theme, Template, Node, Style, Body, Arm, For, VirtualFor, Slot,
+            ],
+            &[Block],
+        ),
         "style-facts" => (&[Module], &[Block]),
         "part" | "attach-to" | "anchor-to" | "portal-host" | "portal" | "visual-from" | "class"
         | "fact" | "container" => (&[Node], &[Attachment]),
         "focus" => (&[Node], &[Block]),
         "shortcut" => (&[Keymap], &[Leaf]),
-        "animation" | "transition" | "cue" => (&[Node, Style, Frame], &[Attachment, Leaf]),
+        "animation" => (&[Node, Style], &[Attachment, Leaf]),
+        "transition" | "cue" => (&[Node, Style, Frame], &[Attachment, Leaf]),
         "material" => (&[Node, Style], &[Attachment, Leaf]),
         "virtual" => (&[Node, VirtualFor], &[Attachment]),
         "bounded" => (&[For], &[Attachment]),
@@ -44,7 +54,10 @@ enum Read {
     Key,
     Ref,
     Record,
+    MotionName,
+    ThemeApplication,
     Uint,
+    StaticCount,
     Positive,
     Iterations,
     FocusTarget,
@@ -66,15 +79,31 @@ impl<'a> Parser<'a> {
     }
 
     pub(super) fn directive(&mut self, owner: Owner, standalone: bool) -> &'a str {
+        self.directive_with_owner(standalone, |_| owner)
+    }
+
+    pub(super) fn directive_with_owner(
+        &mut self,
+        standalone: bool,
+        owner: impl FnOnce(&str) -> Owner,
+    ) -> &'a str {
         let mark = self.mark();
         if !self.expect(K::At) {
             return "";
         }
         let start = self.peek(0).range.start;
         let key = self.key();
+        let owner = owner(key);
         let range = TextRange::new(start, self.previous.max(start));
         let rule = directive_rule(key);
         let block_only = rule.is_some_and(|(_, forms)| forms == [Form::Block]);
+        if matches!(owner, Owner::Declaration | Owner::Param) && key != "deprecated" {
+            self.error_at(
+                D::InvalidDirective,
+                range,
+                "expected @deprecated on this declaration",
+            );
+        }
         if matches!(key, "when" | "a11y" | "forward") {
             self.error_at(D::InvalidDirective, range, "removed directive");
         }
@@ -103,7 +132,10 @@ impl<'a> Parser<'a> {
             Form::Attachment
         };
         if let Some((owners, forms)) = rule
-            && (!owners.contains(&owner) || !forms.contains(&form) || args == block_only)
+            && (!owners.contains(&owner)
+                || !form_allowed(owner, form, forms)
+                || key == "deprecated" && standalone
+                || args == block_only)
         {
             self.error_at(
                 D::InvalidDirective,
@@ -209,6 +241,7 @@ impl<'a> Parser<'a> {
                     ("right", FocusTarget),
                     ("unavailable", Symbol(&["auto", "block"])),
                     ("scope", String),
+                    ("request", Expr),
                 ],
                 &mut fields,
             );
@@ -273,15 +306,34 @@ impl<'a> Parser<'a> {
                 self.key();
             }
             Read::Ref => self.reference(),
-            Read::Record => self.node(K::RecordExpr, |p| {
-                p.args(K::LBrace, K::RBrace, true, Self::record_field)
+            Read::Record => self.record_expr(),
+            Read::MotionName => self.motion_reference(|p| {
+                p.string();
             }),
-            Read::Uint => {
+            Read::ThemeApplication if self.kind() == K::LBracket => self.list_expr(),
+            Read::ThemeApplication => {
+                self.motion_reference(|p| p.node(K::LiteralExpr, Self::literal))
+            }
+            Read::StaticCount if self.kind() == K::Ident => self.name(),
+            Read::StaticCount => {
                 self.numeric(Num::Uint);
+            }
+            Read::Uint => {
+                let start = self.peek(0).range.start;
+                let text = self.numeric(Num::Uint);
+                if lexer::uint_value(text).is_none()
+                    && lexer::number_kind(text) == Some(lexer::NumberKind::Uint)
+                {
+                    self.error_at(
+                        D::InvalidDirective,
+                        TextRange::new(start, self.previous),
+                        "unsigned integer exceeds u64",
+                    );
+                }
             }
             Read::Positive => {
                 let range = self.peek(0).range;
-                if self.numeric(Num::Uint).parse::<u64>() == Ok(0) {
+                if lexer::uint_value(self.numeric(Num::Uint)) == Some(0) {
                     self.error_at(D::InvalidDirective, range, "expected positive integer");
                 }
             }
@@ -331,6 +383,10 @@ impl<'a> Parser<'a> {
             }
             "codec" | "story" => {
                 self.string();
+            }
+            "deprecated" => {
+                self.fields(&[("note", String), ("since", String)], &["note"]);
+                return;
             }
             "layer" => {
                 self.choice(LAYERS);
@@ -395,7 +451,7 @@ impl<'a> Parser<'a> {
                         self.error(D::InvalidDirective, "expected one theme classification");
                     }
                 } else {
-                    self.fields(&[("apply", Expr)], &["apply"]);
+                    self.fields(&[("apply", ThemeApplication)], &["apply"]);
                 }
                 return;
             }
@@ -418,10 +474,11 @@ impl<'a> Parser<'a> {
                 let fields = self.fields(
                     &[
                         ("track", String),
-                        ("frames", String),
+                        ("frames", MotionName),
                         ("duration", Expr),
                         ("curve", String),
                         ("delay", Expr),
+                        ("restart", Expr),
                         ("iterations", Iterations),
                         (
                             "direction",
@@ -450,7 +507,7 @@ impl<'a> Parser<'a> {
                 return;
             }
             "bounded" => {
-                self.fields(&[("max", Uint)], &["max"]);
+                self.fields(&[("max", StaticCount)], &["max"]);
                 return;
             }
             "container" => {
@@ -482,25 +539,60 @@ impl<'a> Parser<'a> {
         let fields = self.fields(
             &[
                 ("adapter", String),
-                ("capacity", Positive),
-                ("rows", Positive),
-                ("cols", Positive),
+                ("capacity", StaticCount),
+                ("rows", StaticCount),
+                ("cols", StaticCount),
                 ("overscan", Uint),
             ],
             &["adapter"],
         );
-        let number = |key| fields.get(key).and_then(|value| value.parse::<u64>().ok());
-        let capacity = match (number("capacity"), number("rows"), number("cols")) {
-            (Some(cap), None, None) => Some(cap),
-            (None, Some(rows), Some(cols)) if rows.checked_mul(cols).is_some() => {
-                Some(rows.min(cols))
+        let overscan = match fields.get("overscan") {
+            Some(text) => {
+                let Some(value) = lexer::uint_value(text) else {
+                    // The unsigned field reader has already diagnosed the value.
+                    return;
+                };
+                value
             }
-            _ => None,
+            None => 0,
         };
-        if !capacity.is_some_and(|cap| number("overscan").unwrap_or(0) < cap) {
+        let capacity = |text: &str| {
+            if text.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) {
+                // Check symbolic bounds after linking the constant.
+                return Ok(None);
+            }
+            lexer::uint_value(text)
+                .filter(|&size| overscan < size)
+                .map(Some)
+                .ok_or(())
+        };
+        let valid = match (
+            fields.get("capacity"),
+            fields.get("rows"),
+            fields.get("cols"),
+        ) {
+            (Some(cap), None, None) => capacity(cap).is_ok(),
+            (None, Some(rows), Some(cols)) => match (capacity(rows), capacity(cols)) {
+                (Ok(Some(rows)), Ok(Some(cols))) => rows.checked_mul(cols).is_some(),
+                (Ok(_), Ok(_)) => true,
+                _ => false,
+            },
+            _ => false,
+        };
+        if !valid {
             self.error(D::InvalidDirective, "invalid virtual capacity or overscan");
         }
     }
+}
+
+fn form_allowed(owner: Owner, form: Form, forms: &[Form]) -> bool {
+    forms.contains(&form)
+        || form == Form::Leaf
+            && matches!(
+                owner,
+                Owner::Node | Owner::Arm | Owner::For | Owner::VirtualFor | Owner::Slot
+            )
+            && forms.contains(&Form::Attachment)
 }
 
 pub(super) fn decode(s: &str) -> String {

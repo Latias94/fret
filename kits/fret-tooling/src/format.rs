@@ -158,31 +158,35 @@ fn error_island(kind: K) -> bool {
 /// An indivisible CST subtree. An opaque directive includes its spelling and
 /// delimiters, so a newer grammar can assign any meaning to its interior trivia.
 fn indivisible(node: &GreenNode) -> bool {
-    matches!(
-        node.kind(),
+    match node.kind() {
         K::Selector
-            | K::FlatSelector
-            | K::PredRun
-            | K::Query
-            | K::FmtString
-            | K::TokenPath
-            | K::SurfaceKey
-            | K::Name
-            | K::Ref
-            | K::Writable
-            | K::OpaqueTree
-    ) || (matches!(
-        node.kind(),
-        K::ExportPart | K::DirectiveAttachment | K::StandaloneLeaf | K::StandaloneBlock
-    ) && node.children().iter().any(|child| match child {
-        GreenElement::Node(child) if child.kind() == K::OpaqueTree => true,
-        GreenElement::Node(child) if child.kind() == K::DirectivePayload => {
-            child.children().iter().any(
-                |child| matches!(child, GreenElement::Node(child) if child.kind() == K::OpaqueTree),
-            )
+        | K::FlatSelector
+        | K::PredRun
+        | K::Query
+        | K::FmtString
+        | K::TokenPath
+        | K::SurfaceKey
+        | K::Ref
+        | K::Writable
+        | K::OpaqueTree => true,
+        K::Name => !node.children().iter().any(
+            |child| matches!(child, GreenElement::Node(child) if child.kind() == K::Turbofish),
+        ),
+        K::ExportPart | K::DirectiveAttachment | K::StandaloneLeaf | K::StandaloneBlock => {
+            node.children().iter().any(|child| {
+                match child {
+                GreenElement::Node(child) if child.kind() == K::OpaqueTree => true,
+                GreenElement::Node(child) if child.kind() == K::DirectivePayload => {
+                    child.children().iter().any(|child| {
+                        matches!(child, GreenElement::Node(child) if child.kind() == K::OpaqueTree)
+                    })
+                }
+                _ => false,
+            }
+            })
         }
         _ => false,
-    }))
+    }
 }
 
 fn content_range(node: &GreenNode, start: usize) -> Option<Range<usize>> {
@@ -217,13 +221,13 @@ enum Delimited {
     List { flat_padding: usize },
 }
 
-fn delimited(owner: K, token: K, emit_target: bool) -> Option<(K, Delimited)> {
+fn delimited(owner: K, token: K, fixed_emit_args: bool) -> Option<(K, Delimited)> {
     let list = |close, flat_padding| Some((close, Delimited::List { flat_padding }));
     match (owner, token) {
-        (K::Enum | K::RecordExpr | K::MatchExpr, K::LBrace) => list(K::RBrace, 1),
+        (K::Enum | K::ImportList | K::RecordExpr | K::MatchExpr, K::LBrace) => list(K::RBrace, 1),
         (_, K::LBrace) => Some((K::RBrace, Delimited::Block)),
         (K::ListExpr, K::LBracket) => list(K::RBracket, 0),
-        (K::TypeExpr, K::Lt) => list(K::Gt, 0),
+        (K::TypeExpr | K::TypeParams | K::Turbofish, K::Lt) => list(K::Gt, 0),
         (
             K::SharedStyle
             | K::InlineStyle
@@ -231,12 +235,22 @@ fn delimited(owner: K, token: K, emit_target: bool) -> Option<(K, Delimited)> {
             | K::Actuals
             | K::SlotArgs
             | K::CallExpr
+            | K::FnParams
+            | K::On
+            | K::MatchExpr
+            | K::MatchNode
+            | K::MatchHandler
+            | K::TuplePattern
+            | K::Case
+            | K::EnumCase
+            | K::Event
+            | K::Action
             | K::DirectiveAttachment
             | K::StandaloneLeaf
             | K::StandaloneBlock,
             K::LParen,
         ) => list(K::RParen, 0),
-        (K::EmitOp, K::LParen) if !emit_target => list(K::RParen, 0),
+        (K::EmitOp, K::LParen) if !fixed_emit_args => list(K::RParen, 0),
         _ => None,
     }
 }
@@ -279,7 +293,7 @@ fn collect_atoms(node: &GreenNode, start: usize, source: &str, atoms: &mut Vec<A
                 if offset != end
                     && (!token.kind.is_trivia()
                         || comment(token.kind)
-                        || token.kind == K::BareCr) =>
+                        || matches!(token.kind, K::BareCr | K::Bom)) =>
             {
                 let kind = token.kind;
                 let index = atoms.len();
@@ -295,12 +309,18 @@ fn collect_atoms(node: &GreenNode, start: usize, source: &str, atoms: &mut Vec<A
                         atom.after = Edge::Soft(1);
                     }
                 } else {
-                    let emit_target = owner == K::EmitOp
+                    let fixed_emit_args = owner == K::EmitOp
                         && atoms
                             .iter()
                             .rfind(|prev| !comment(prev.kind))
-                            .is_some_and(|prev| &source[prev.range.clone()] == "emit");
-                    if let Some((close, layout)) = delimited(owner, kind, emit_target) {
+                            .is_some_and(|prev| {
+                                prev.kind == K::Ident
+                                    && matches!(
+                                        &source[prev.range.clone()],
+                                        "emit" | "write_intent"
+                                    )
+                            });
+                    if let Some((close, layout)) = delimited(owner, kind, fixed_emit_args) {
                         delimiter = Some((close, index, layout));
                     }
                 }
@@ -351,7 +371,13 @@ fn close_delimiter(atoms: &mut [Atom], closer: &mut Atom, opener: usize, layout:
                 && last.kind != K::Comma
                 && !matches!(
                     closer.owner,
-                    K::ExportPart | K::DirectiveAttachment | K::StandaloneLeaf | K::StandaloneBlock
+                    K::ExportPart
+                        | K::DirectiveAttachment
+                        | K::StandaloneLeaf
+                        | K::StandaloneBlock
+                        | K::EnumCase
+                        | K::Event
+                        | K::Action
                 )
             {
                 last.append_broken_comma = true;
@@ -373,6 +399,9 @@ fn gap(source: &str, left: &Atom, right: &Atom) -> Gap {
     if error_island(left.kind) || error_island(right.kind) {
         return Gap::Original;
     }
+    if left.kind == K::Bom {
+        return Gap::Spaces(0);
+    }
     let lines = line_breaks(original);
     let hard = || Gap::Lines(lines.clamp(1, 2));
     if comment(right.kind) {
@@ -393,13 +422,13 @@ fn gap(source: &str, left: &Atom, right: &Atom) -> Gap {
 fn space_between(source: &str, left: &Atom, right: &Atom) -> bool {
     match (left.kind, right.kind) {
         (_, K::Colon) => right.owner == K::TernaryExpr,
-        (_, K::Lt | K::Gt | K::Question) if matches!(right.owner, K::TypeExpr | K::Forward) => {
-            false
-        }
-        (K::Lt, _) if matches!(left.owner, K::TypeExpr | K::Forward) => false,
+        (_, K::Lt | K::Gt | K::Question) if type_delimiter(right.owner) => false,
+        (K::Lt, _) if type_delimiter(left.owner) => false,
         (K::Bang | K::Minus, _) if left.owner == K::PrefixExpr => false,
-        (K::At | K::Ellipsis | K::LParen | K::LBracket | K::Dot, _)
-        | (_, K::Comma | K::Semicolon | K::RParen | K::RBracket | K::Dot) => false,
+        (K::Minus, _) if left.owner == K::Case => false,
+        (K::NumCandidate, K::Dot) if right.owner == K::PostfixField => true,
+        (K::At | K::Ellipsis | K::LParen | K::LBracket | K::Dot | K::ColonColon, _)
+        | (_, K::Comma | K::Semicolon | K::RParen | K::RBracket | K::Dot | K::ColonColon) => false,
         (_, K::LBracket) if right.owner == K::PostfixIndex => false,
         (_, K::LParen) => {
             matches!(
@@ -408,6 +437,8 @@ fn space_between(source: &str, left: &Atom, right: &Atom) -> bool {
                     | K::IfHandler
                     | K::MatchExpr
                     | K::MatchNode
+                    | K::MatchHandler
+                    | K::TuplePattern
                     | K::ForNode
                     | K::SharedStyle
                     | K::InlineStyle
@@ -416,6 +447,13 @@ fn space_between(source: &str, left: &Atom, right: &Atom) -> bool {
         (K::LBrace, K::RBrace) => false,
         _ => true,
     }
+}
+
+fn type_delimiter(owner: K) -> bool {
+    matches!(
+        owner,
+        K::TypeExpr | K::Forward | K::TypeParams | K::Turbofish
+    )
 }
 
 struct Printed {
@@ -760,7 +798,6 @@ pub(super) fn owned_item_range(node: &SyntaxNode) -> TextRange {
     };
     let parent = node.parent().unwrap_or(node);
     let base = parent.range().start as usize;
-    let mut previous = None;
     let mut next = base + parent.text().len();
     for element in parent.children_with_tokens() {
         let range = element.range();
@@ -771,38 +808,17 @@ pub(super) fn owned_item_range(node: &SyntaxNode) -> TextRange {
             }
             _ => None,
         };
-        if let Some(bounds) = bounds {
-            if bounds.end <= core.start {
-                previous = Some(bounds.end);
-            } else if bounds.start >= core.end {
-                next = bounds.start;
-                break;
-            }
-        }
-    }
-    let mut leading = Vec::new();
-    collect_comments(
-        parent.green(),
-        base,
-        previous.unwrap_or(base)..core.start,
-        &mut leading,
-    );
-    let mut start = core.start;
-    for (index, (kind, range)) in leading.iter().enumerate().rev() {
-        let preceding_end = if index > 0 {
-            Some(leading[index - 1].1.end)
-        } else {
-            previous
-        };
-        if *kind != K::DocComment
-            || line_breaks(&parent.text()[range.end - base..start - base]) != 1
-            || preceding_end
-                .is_some_and(|end| line_breaks(&parent.text()[end - base..range.start - base]) == 0)
+        if let Some(bounds) = bounds
+            && bounds.start >= core.end
         {
+            next = bounds.start;
             break;
         }
-        start = range.start;
     }
+    let start = node
+        .leading_doc_comments()
+        .first()
+        .map_or(core.start, |doc| doc.range().start as usize);
     let mut trailing = Vec::new();
     collect_comments(parent.green(), base, core.end..next, &mut trailing);
     let mut end = core.end;

@@ -736,8 +736,9 @@ fn set_computed_validates_a_bounded_hard_newline_fragment() {
         )
     };
     replace("(1 +\n2)").unwrap();
+    replace("1 +\n2").unwrap();
     for source in [
-        "1 +\n2",
+        "1\n+2",
         "1;",
         "1\ncomputed injected: Int = 2",
         "(((((((((1)))))))))",
