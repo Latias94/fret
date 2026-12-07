@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Fret · Live .fret Hot-Reload Playground (Canvas2D)</title>
+  <title>Fret · Live .fret Hot-Reload Playground (WebGPU + Canvas2D)</title>
   <link rel="icon" href="../../assets/fret-icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="../../assets/style.css">
   <style>
@@ -58,9 +58,10 @@
     <div class="demo-topbar-left">
       <a class="btn btn-sm" href="../">← All Demos</a>
       <strong style="font-size: 0.95rem;">Live <code>.fret</code> Hot-Reload Playground</strong>
-      <span class="badge badge-green">Canvas2D · fret-cpu</span>
+      <span id="backend-badge" class="badge badge-cyan">Auto · WebGPU + Canvas2D</span>
     </div>
     <div class="demo-topbar-left">
+      <button id="btn-backend" class="btn btn-sm" type="button" title="Toggle shared DrawList between WebGPU (fret-wgpu) and Canvas2D (fret-cpu)">Backend: Auto</button>
       <button id="btn-reload" class="btn btn-primary btn-sm" type="button">Hot-Reload In Place</button>
       <a class="btn btn-sm" href="https://github.com/Latias94/fret/blob/main/docs/plans/20-official-site-and-live-wasm-showcase.md">Plan 20</a>
     </div>
@@ -110,9 +111,10 @@ export template Playground {
         <canvas id="canvas" tabindex="0" aria-label="Live Fret Canvas2D playground output"></canvas>
         <div id="placeholder" class="fallback-box" hidden>
           <span class="badge badge-blue" style="margin-bottom: 10px;">Phase 1 WASM Module Pending Build</span>
-          <h2 style="margin: 6px 0 8px;">Interactive <code>fret-cpu</code> Playground Shell Ready</h2>
+          <h2 style="margin: 6px 0 8px;">Interactive <code>fret-wgpu</code> / <code>fret-cpu</code> Playground Shell Ready</h2>
           <p style="color: var(--text-muted); margin: 0 0 16px;">
-            This route hosts the live <code>fret-core</code> + <code>fret-data</code> + <code>fret-base</code> + <code>fret-cpu</code> Canvas2D runtime.
+            This route hosts the live <code>fret-core</code> + <code>fret-data</code> + <code>fret-base</code> runtime — defaulting to
+            <code>fret-wgpu</code> (WebGPU) with automatic <code>fret-cpu</code> (Canvas2D) fallback and live backend switching.
             Meanwhile, try the live WebGPU 3D Embedded Sandbox right now.
           </p>
           <a class="btn btn-primary btn-sm" href="../sandbox/">Launch 3D Embedded Sandbox →</a>
@@ -123,7 +125,7 @@ export template Playground {
 
   <footer class="demo-statusbar">
     <span id="status" role="status">Loading playground WASM…</span>
-    <span>Canvas2D dirty-rect software backend · Works in every browser</span>
+    <span>Shared <code>DrawList</code> ABI · WebGPU (<code>fret-wgpu</code>) + Canvas2D (<code>fret-cpu</code>) fallback</span>
   </footer>
 
   <script type="module">
@@ -133,19 +135,32 @@ export template Playground {
     const report = document.getElementById('report');
     const source = document.getElementById('source');
     const reloadBtn = document.getElementById('btn-reload');
+    const backendBtn = document.getElementById('btn-backend');
+    const backendBadge = document.getElementById('backend-badge');
 
     try {
       const mod = await import('./pkg/fret_web_demos.js');
       await mod.default();
-      const runner = mod.PlaygroundApp.create(canvas, source.value);
+      const runner = await mod.PlaygroundApp.create(canvas, source.value);
+      const syncBackendUi = () => {
+        const active = runner.backend();
+        backendBtn.textContent = `Backend: ${active}`;
+        backendBadge.textContent = active === 'WebGPU' ? 'WebGPU · fret-wgpu' : 'Canvas2D · fret-cpu';
+      };
+      syncBackendUi();
       status.textContent = 'Live · Edit .fret on the left for sub-millisecond in-place reconciliation.';
       reloadBtn.addEventListener('click', () => {
         report.textContent = runner.reload(source.value);
       });
+      backendBtn.addEventListener('click', async () => {
+        await runner.toggle_backend();
+        syncBackendUi();
+      });
     } catch {
       canvas.hidden = true;
       placeholder.hidden = false;
-      status.textContent = 'Static shell ready · Wire site/wasm-demos (Plan 20 Phase 1) to enable live Canvas2D execution.';
+      backendBtn.disabled = true;
+      status.textContent = 'Static shell ready · Wire site/wasm-demos (Plan 20 Phase 1) to enable live WebGPU + Canvas2D execution.';
     }
   </script>
 </body>

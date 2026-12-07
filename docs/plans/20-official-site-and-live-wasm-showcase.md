@@ -16,8 +16,8 @@ Ship a fast, zero-bloat GitHub Pages site (`https://<org>.github.io/fret/`) with
 - **Zero `.wasm` binaries committed to Git**: All `.wasm` artifacts and `wasm-bindgen` glue are built on CI in `.github/workflows/pages.yml` (`wasm32-unknown-unknown --release` + pinned `wasm-bindgen-cli` matching `Cargo.lock` + `wasm-opt -Oz`) and deployed via `actions/upload-pages-artifact` / `actions/deploy-pages`.
 - **Zero workspace pollution**: Browser-specific WASM demo entrypoints live outside the root Cargo workspace (`site/wasm-demos/`, excluded from `Cargo.toml`) or reuse existing `wasm32`-ready examples (`fret-wgpu/examples/embedded_3d_sandbox.rs`), preserving `tools/check_boundaries.py` and published crate tarballs.
 - **Universal browser reach (Graceful degradation)**:
-  - 2D demos (`playground`, `gallery`, `three-kingdoms`) target `fret-cpu` → Canvas2D (and optionally `WebGPU`) so every desktop/mobile browser works immediately with zero WebGPU gate.
-  - 3D WebGPU demos (`sandbox`, `phantom-hud`, `studio`) probe `navigator.gpu` cleanly and display an explicit capability banner + high-res real-GPU showcase GIF when WebGPU is unavailable (never a silent black canvas).
+  - **Playground & Gallery (`Auto` Dual-Backend)**: Default to **`fret-wgpu` (WebGPU)** when `navigator.gpu` succeeds (unlocking `BackdropBlur`, 2.5D transforms, HDR/OKLCH shaders), automatically fall back to **`fret-cpu` (Canvas2D)** when WebGPU is unavailable, and expose a live **`WebGPU ⇄ Canvas2D`** toolbar toggle proving one shared retained `UiTree` + `DrawList` ABI across both backends!
+  - **3D Engine Demos (`sandbox`, `phantom-hud`, `studio`)**: Target `fret-wgpu` (WebGPU) directly and display an explicit capability banner + high-res real-GPU showcase GIF when WebGPU is unavailable (never a silent black canvas).
 - **Relative paths everywhere**: All asset, stylesheet, script, and sub-route links resolve relative to the current page so the site works identically under `http://127.0.0.1:8000/`, custom domains, and `https://<user>.github.io/fret/`.
 
 ## Phased Delivery
@@ -27,12 +27,12 @@ Ship a fast, zero-bloat GitHub Pages site (`https://<org>.github.io/fret/`) with
   - `site/index.html` (`/`) — Official site landing page.
   - `site/demos/index.html` (`/demos/`) — Interactive showcase directory with backend filter (`All`, `Canvas2D`, `WebGPU`) and preview cards.
   - `site/demos/sandbox/index.html` (`/demos/sandbox/`) — Live **3D Embedded Sandbox** (`WebGPU`), wired directly to `crates/fret-wgpu/examples/embedded_3d_sandbox.rs` (Reverse-Z 3D occluder, world-space UI ray picking, custom WGSL shaders, Hebrew RTL toggle, Gamepad API).
-  - `site/demos/playground/index.html` (`/demos/playground/`) — Live **`.fret` Hot-Reload Playground** (`Canvas2D` via `fret-cpu`, works in every desktop/mobile browser):
-    - Edit `.fret` source on the left, live retained `fret-core` + `fret-data` + `fret-base` + `fret-cpu` execution on the right with millisecond in-place hot-reload.
+  - `site/demos/playground/index.html` (`/demos/playground/`) — Live **`.fret` Hot-Reload Playground** (**`Auto` Dual-Backend: `fret-wgpu` WebGPU default + `fret-cpu` Canvas2D automatic fallback & live toggle**, works in every desktop/mobile browser):
+    - Edit `.fret` source on the left, live retained `fret-core` + `fret-data` + `fret-base` + (`fret-wgpu` / `fret-cpu`) execution on the right with millisecond in-place hot-reload and live **`WebGPU ⇄ Canvas2D`** backend toggle.
     - Syntax highlighting & byte-exact diagnostics powered directly by `fret-syntax` inside the WASM bundle (zero regex drift).
     - Live **Survivor Map (`PatchImpactReport`)** inspector panel showing preserved focus, scroll, and edit drafts across structural edits.
-    - Curated presets (`Focus & Draft Hot-Reload`, `OKLCH & Pseudo-States`, `App/Studio Dual-Skin`, `Virtual List`, `Atomic 2PC Rollback Demo`) + one-click shareable URL hash (`#code=...`).
-  - `site/demos/gallery/index.html` (`/demos/gallery/`) — Live **App & Studio Component Gallery** (`Canvas2D` via `fret-cpu`): interactive `@fret-ui/app` + `@fret-ui/studio` stories with live Dark / Light / High-Contrast / RTL theme switching.
+    - Curated presets (`Focus & Draft Hot-Reload`, `OKLCH & BackdropBlur`, `App/Studio Dual-Skin`, `Virtual List`, `Atomic 2PC Rollback Demo`) + one-click shareable URL hash (`#code=...`).
+  - `site/demos/gallery/index.html` (`/demos/gallery/`) — Live **App & Studio Component Gallery** (`Auto`: `fret-wgpu` WebGPU + `fret-cpu` Canvas2D fallback): interactive `@fret-ui/app` + `@fret-ui/studio` stories with live Dark / Light / High-Contrast / RTL theme switching.
 - **`.github/workflows/pages.yml`**: Automated Pages build & deploy workflow triggered on pushes to `main` (touching `site/`, `examples/`, `docs/media/`, or `crates/`) and manual `workflow_dispatch`.
 
 ### Phase 2: Full Flagship Demo Coverage

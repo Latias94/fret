@@ -77,16 +77,16 @@
         </div>
       </article>
 
-      <article class="demo-card" data-backend="canvas2d">
+      <article class="demo-card" data-backend="both">
         <div class="demo-thumb">
           <div class="demo-thumb-placeholder">
             <div class="demo-meta">
-              <span class="badge badge-blue">Phase 1 · Canvas2D</span>
+              <span class="badge badge-cyan">WebGPU + Canvas2D Auto</span>
               <span class="badge badge-green">All Browsers</span>
             </div>
             <div>
               <div style="font-family: var(--font-mono); font-size: 0.78rem; color: var(--green); margin-bottom: 4px;">
-                @fret(1) → PatchImpactReport → fret-cpu
+                @fret(1) → PatchImpactReport → fret-wgpu / fret-cpu
               </div>
               <div style="font-size: 1.05rem; font-weight: 700;">Live Hot-Reload Playground</div>
             </div>
@@ -96,7 +96,7 @@
           <h3>Live <code>.fret</code> Hot-Reload Playground</h3>
           <p>
             Edit <code>.fret</code> syntax on the left and watch Fret reconcile the retained tree in place on the right —
-            preserving focus and edit drafts while inspecting the live Survivor Map.
+            defaulting to WebGPU with automatic Canvas2D fallback and a live backend switch.
           </p>
           <div class="demo-foot">
             <a class="btn btn-sm" href="./playground/">Open Playground →</a>
@@ -230,7 +230,8 @@
         pill.classList.add('active');
         const mode = pill.dataset.filter;
         for (const card of cards) {
-          card.style.display = (mode === 'all' || card.dataset.backend === mode) ? '' : 'none';
+          const b = card.dataset.backend;
+          card.style.display = (mode === 'all' || b === 'both' || b === mode) ? '' : 'none';
         }
       });
     }
