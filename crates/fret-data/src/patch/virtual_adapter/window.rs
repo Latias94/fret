@@ -3,7 +3,7 @@ use std::{ops::Range, sync::Arc};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::geometry::{GridGeometry, GridPlacement};
-use super::{VirtualAdapterError, stable_key};
+use super::{VirtualAdapterError, VirtualKeyLease, stable_key};
 use crate::{UiValue, ValueKey};
 
 /// The provider lifetime and the immutable data/window revision within that lifetime.
@@ -110,13 +110,15 @@ impl VirtualAxisWindow {
         capacity: usize,
         frozen: usize,
         overscan: usize,
+        persisted: &[usize],
     ) -> Result<Vec<usize>, VirtualAdapterError> {
         // Merge a constant number of sorted bands, stopping at the first excess occupant.
         let mut bands = [
             (0..frozen.min(self.count)).peekable(),
             self.visible.clone().peekable(),
         ];
-        let mut extra = [self.sticky.iter().peekable(), self.pinned.iter().peekable()];
+        let mut extra = [self.sticky.as_slice(), self.pinned.as_slice(), persisted]
+            .map(|indices| indices.iter().peekable());
         let mut mandatory = Vec::new();
         while let Some(index) = bands
             .iter_mut()
@@ -244,6 +246,14 @@ pub struct VirtualWindowSnapshot {
     oracle: Arc<dyn VirtualKeyOracle>,
     data: Arc<WindowData>,
     geometry: Option<Arc<GridGeometry>>,
+    persisted: Option<Arc<PersistedKeys>>,
+}
+
+#[derive(Debug)]
+struct PersistedKeys {
+    keys: Vec<VirtualKeyLease>,
+    rows: Vec<usize>,
+    columns: Vec<usize>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -304,7 +314,62 @@ impl VirtualWindowSnapshot {
                 items: values,
             }),
             geometry: None,
+            persisted: None,
         })
+    }
+
+    /// Pins live business keys in addition to the requested visible, sticky and pinned bands.
+    /// Supply item payloads and, for positioned grids, offsets for the selected tracks.
+    /// Each key is resolved against this revision when the adapter input is staged.
+    pub fn with_persisted_keys(mut self, keys: impl IntoIterator<Item = VirtualKeyLease>) -> Self {
+        let keys: Vec<_> = keys.into_iter().collect();
+        self.persisted = (!keys.is_empty()).then(|| {
+            Arc::new(PersistedKeys {
+                keys,
+                rows: Vec::new(),
+                columns: Vec::new(),
+            })
+        });
+        self
+    }
+
+    /// Returns the persisted keys carried by the snapshot. Published snapshots contain the
+    /// admitted set after expired requests and duplicates have been discarded.
+    pub fn persisted_keys(&self) -> impl Iterator<Item = &VirtualItemKey> {
+        self.persisted
+            .iter()
+            .flat_map(|pins| pins.keys.iter().map(VirtualKeyLease::key))
+    }
+
+    pub(super) fn resolve_persisted_keys(
+        &mut self,
+        mut resolve: impl FnMut(&VirtualKeyLease) -> Option<(usize, Option<usize>)>,
+    ) {
+        let Some(pins) = &self.persisted else { return };
+        let mut keys = Vec::new();
+        let mut rows = Vec::new();
+        let mut columns = Vec::new();
+        let mut seen = FxHashSet::default();
+        for lease in &pins.keys {
+            if let Some((row, column)) = resolve(lease)
+                && seen.insert(lease.key())
+            {
+                keys.push(lease.clone());
+                rows.push(row);
+                columns.extend(column);
+            }
+        }
+        for axis in [&mut rows, &mut columns] {
+            axis.sort_unstable();
+            axis.dedup();
+        }
+        self.persisted = (!keys.is_empty()).then(|| {
+            Arc::new(PersistedKeys {
+                keys,
+                rows,
+                columns,
+            })
+        });
     }
 
     /// Enables provider-positioned layout and clipping for a two-dimensional viewport.
@@ -478,15 +543,26 @@ impl VirtualWindowSnapshot {
         budget: WindowBudget,
     ) -> Result<AdmittedWindow, VirtualAdapterError> {
         self.check_revision()?;
-        let rows = self
-            .data
-            .rows
-            .select(budget.rows, budget.frozen_rows, budget.overscan)?;
+        let rows = self.data.rows.select(
+            budget.rows,
+            budget.frozen_rows,
+            budget.overscan,
+            self.persisted
+                .as_ref()
+                .map_or(&[], |pins| pins.rows.as_slice()),
+        )?;
         let columns = match (&self.data.columns, budget.columns) {
             (None, None) => None,
-            (Some(axis), Some(capacity)) => {
-                Some(axis.select(capacity, budget.frozen_columns, budget.overscan)?)
-            }
+            (Some(axis), Some(capacity)) => Some(
+                axis.select(
+                    capacity,
+                    budget.frozen_columns,
+                    budget.overscan,
+                    self.persisted
+                        .as_ref()
+                        .map_or(&[], |pins| pins.columns.as_slice()),
+                )?,
+            ),
             _ => return Err(VirtualAdapterError::Dimensions),
         };
         let count = rows.len().checked_mul(columns.as_ref().map_or(1, Vec::len));

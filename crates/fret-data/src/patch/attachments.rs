@@ -92,9 +92,19 @@ impl Topology {
                 self.roots.insert(owner.span, site);
                 self.roots.insert(node.span, decorator_site);
                 node.span.ensure(
-                    owner.span != node.span && owner.prop("@attach-target").is_none(),
+                    owner.span != node.span,
                     "attachment target must own a primary",
                 )?;
+                let mut chain = FxHashSet::default();
+                chain.insert(node.span);
+                let mut ancestor = Some(*owner);
+                while let Some(target) = ancestor {
+                    node.span
+                        .ensure(chain.insert(target.span), "cyclic decorator attachment")?;
+                    ancestor = target
+                        .text("@attach-target")
+                        .and_then(|name| visible.get(name).copied().flatten());
+                }
                 if let Some(route) = node.text("@attach-route") {
                     let admits = |descriptor: &TagDescriptor, role| {
                         descriptor
@@ -153,34 +163,22 @@ fn root(
             );
             continue;
         }
-        if let Some(descriptor) = program
-            .custom_tag(&candidate.tag)
-            .and_then(|tag| tag.authoring_descriptor())
-        {
-            let has_role = match role {
-                PartRole::Primary => {
-                    !descriptor
-                        .parts
-                        .iter()
-                        .any(|part| part.role == PartRole::Decorator)
-                        && descriptor
-                            .parts
-                            .iter()
-                            .any(|part| part.role == PartRole::Primary)
-                }
-                PartRole::Decorator => descriptor
-                    .parts
-                    .iter()
-                    .any(|part| part.role == PartRole::Decorator),
-            };
-            if has_role {
+        let custom = program.custom_tag(&candidate.tag);
+        if let Some(tag) = custom.or_else(|| crate::schema::builtin_tag(&candidate.tag).copied()) {
+            let descriptor = tag
+                .authoring_descriptor()
+                .unwrap_or_else(|| tag.descriptor("fret-data", 1, tag.tag));
+            if descriptor.parts.iter().any(|part| part.role == role) {
                 node.span.ensure(
                     result.is_none(),
                     "attachment requires one unambiguous owner",
                 )?;
                 result = Some((candidate.span, descriptor));
+                continue;
             }
-            continue;
+            if custom.is_some() {
+                continue;
+            }
         }
         pending.extend(candidate.children.iter().map(|node| (node, depth + 1)));
     }
@@ -201,16 +199,23 @@ pub(super) fn validate_candidate(nodes: &[Desired]) -> Parsed<()> {
                     "ambiguous mounted attachment handle",
                 )?;
             }
-            attachments.extend(endpoint.attachment.as_ref());
+            attachments.extend(
+                endpoint
+                    .attachment
+                    .as_ref()
+                    .map(|attachment| (owner, attachment)),
+            );
         }
         pending.extend(&node.children);
     }
     let mut counts = FxHashMap::default();
     let mut claims = FxHashSet::default();
-    for attachment in attachments {
+    let mut parents = FxHashMap::default();
+    for (decorator, attachment) in attachments {
         let Some(&owner) = handles.get(&attachment.target) else {
             continue;
         };
+        parents.insert(decorator, (owner, attachment.span));
         let count = counts.entry(owner).or_insert(0);
         *count += 1;
         attachment
@@ -223,6 +228,14 @@ pub(super) fn validate_candidate(nodes: &[Desired]) -> Parsed<()> {
                 .is_none_or(|route| claims.insert((owner, route))),
             "conflicting exclusive attachment route",
         )?;
+    }
+    for &decorator in parents.keys() {
+        let mut seen = FxHashSet::default();
+        let mut current = decorator;
+        while let Some(&(primary, span)) = parents.get(&current) {
+            span.ensure(seen.insert(current), "cyclic decorator attachment")?;
+            current = primary;
+        }
     }
     Ok(())
 }

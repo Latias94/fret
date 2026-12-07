@@ -169,6 +169,139 @@ impl PropSpec {
     }
 }
 
+/// Conversion at a tag's authored property boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PropertyCoercion {
+    DurationToMs,
+    LengthPxToF64,
+}
+
+impl PropertyCoercion {
+    pub(crate) const fn source_kind(self) -> PropType {
+        match self {
+            Self::DurationToMs => PropType::Scalar,
+            Self::LengthPxToF64 => PropType::Length,
+        }
+    }
+
+    pub(crate) const fn source_type(self) -> &'static str {
+        match self {
+            Self::DurationToMs => "Duration",
+            Self::LengthPxToF64 => "Length",
+        }
+    }
+
+    pub(crate) fn convert(self, value: &crate::UiValue) -> Option<crate::UiValue> {
+        use crate::UiValue;
+        use fret_core::layout::Length;
+        let number = match (self, value) {
+            (_, UiValue::Null) => return Some(UiValue::Null),
+            (Self::LengthPxToF64, UiValue::Length(Length::Px(value))) => f64::from(*value),
+            (_, UiValue::I64(value)) => *value as f64,
+            (_, UiValue::F64(value)) => *value,
+            _ => return None,
+        };
+        (number.is_finite() && number >= 0.0).then_some(UiValue::F64(number))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PropertyCoercionSpec {
+    pub property: &'static str,
+    pub runtime: &'static str,
+    pub conversion: PropertyCoercion,
+}
+
+impl PropertyCoercionSpec {
+    pub const fn new(
+        property: &'static str,
+        runtime: &'static str,
+        conversion: PropertyCoercion,
+    ) -> Self {
+        Self {
+            property,
+            runtime,
+            conversion,
+        }
+    }
+}
+
+/// Optional refinements to a registered payload port's write domain.
+/// A RowKey port uses `PortKind::Value` for its runtime representation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PortDomainSpec {
+    pub port: &'static str,
+    pub row_key: bool,
+    pub integer_prop: Option<&'static str>,
+    pub nullable_prop: Option<&'static str>,
+}
+
+impl PortDomainSpec {
+    pub const fn new(port: &'static str) -> Self {
+        Self {
+            port,
+            row_key: false,
+            integer_prop: None,
+            nullable_prop: None,
+        }
+    }
+
+    pub const fn with_row_key(mut self) -> Self {
+        self.row_key = true;
+        self
+    }
+
+    pub const fn with_integer_prop(mut self, property: &'static str) -> Self {
+        self.integer_prop = Some(property);
+        self
+    }
+
+    pub const fn with_nullable_prop(mut self, property: &'static str) -> Self {
+        self.nullable_prop = Some(property);
+        self
+    }
+}
+
+/// Selects the owner of a virtual viewport before acquiring its adapter.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum VirtualSourcePolicy {
+    #[default]
+    Adapter,
+    /// An explicitly supplied slot (including an empty one) wins over a non-null
+    /// list in the lexical scope. The adapter is used only when both are absent.
+    SlotThenRows {
+        slot: &'static str,
+        rows: &'static str,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FocusScopePolicy {
+    Remember,
+    Trap,
+    Roving,
+}
+
+impl FocusScopePolicy {
+    pub(crate) fn named(name: &str) -> Option<Self> {
+        Some(match name {
+            "remember" => Self::Remember,
+            "trap" => Self::Trap,
+            "roving" => Self::Roving,
+            _ => return None,
+        })
+    }
+}
+
+/// A static reset proof published by a controller registration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResetSpec {
+    pub id: &'static str,
+    pub revoke: &'static [&'static str],
+    pub restore: &'static [&'static str],
+}
+
 /// The allowed parent of a part within its owning controller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PartPlacement {
@@ -190,6 +323,8 @@ pub struct PartSpec {
     pub placement: PartPlacement,
     pub live_bindings: bool,
     pub paired_key: Option<&'static str>,
+    pub role: PartRole,
+    pub routes: &'static [&'static str],
 }
 
 impl PartSpec {
@@ -210,6 +345,8 @@ impl PartSpec {
             placement: PartPlacement::Descendant,
             live_bindings: false,
             paired_key: None,
+            role: PartRole::Primary,
+            routes: &[],
         }
     }
 
@@ -239,6 +376,16 @@ impl PartSpec {
 
     pub const fn with_paired_key(mut self, counterpart: &'static str) -> Self {
         self.paired_key = Some(counterpart);
+        self
+    }
+
+    pub const fn with_role(mut self, role: PartRole) -> Self {
+        self.role = role;
+        self
+    }
+
+    pub const fn with_routes(mut self, routes: &'static [&'static str]) -> Self {
+        self.routes = routes;
         self
     }
 }
@@ -346,15 +493,15 @@ general_properties! {
         "inset-end", "inset-left", "inset-right", "inset-start", "inset-top", "inset-x", "inset-y", "letter-spacing",
         "line-height", "margin", "margin-bottom", "margin-end", "margin-left", "margin-right",
         "margin-start", "margin-top", "margin-x", "margin-y", "max-height", "max-width",
-        "min-height", "min-width", "padding", "padding-bottom", "padding-end", "padding-left",
+        "min-height", "min-width", "backdrop-blur", "placement-inset", "padding", "padding-bottom", "padding-end", "padding-left",
         "padding-right", "padding-start", "padding-top", "padding-x", "padding-y", "row-gap", "width", "word-spacing",
     ],
     Scalar => [
-        "animation-delay", "aria-valuenow", "backdrop-blur", "backdrop-saturation", "border-bottom-width", "border-end-width", "border-left-width",
+        "animation-delay", "aria-valuenow", "backdrop-saturation", "border-bottom-width", "border-end-width", "border-left-width",
         "border-right-width", "border-start-width", "border-top-width", "border-width", "flex-grow",
         "flex-shrink", "font-weight", "font-width", "gradient-angle", "inset-shadow-blur", "inset-shadow-offset-x",
         "inset-shadow-offset-y", "inset-shadow-spread", "layout-transition", "max-lines", "opacity", "origin-x", "origin-y",
-        "perspective", "placement-inset", "radius", "radius-bottom-left", "radius-bottom-right", "radius-top-left", "reveal-height", "reveal-width",
+        "perspective", "radius", "radius-bottom-left", "radius-bottom-right", "radius-top-left", "reveal-height", "reveal-width",
         "radius-top-right", "ring-offset", "ring-width", "rotate-x", "rotate-y", "rotation", "scale-x", "scale-y", "shadow-blur",
         "shadow-offset-x", "shadow-offset-y", "shadow-spread", "skew-x", "skew-y", "tab-index", "text-decoration-thickness",
         "text-shadow-offset-x", "text-shadow-offset-y", "text-stroke-width", "text-underline-offset",
@@ -447,7 +594,7 @@ const SPRITE_PROPS: &[PropSpec] = &[
 
 /// Tags implemented by `fret-data` and `fret-core` without a widget registry.
 pub const BUILTIN_TAGS: &[TagSpec] = &[
-    TagSpec::new("box", &[]),
+    TagSpec::new("box", &[]).with_root_part(PartRole::Primary, &["context"]),
     TagSpec::new("row", &[]),
     TagSpec::new("col", &[]),
     TagSpec::new("grid", &[]),
@@ -461,7 +608,9 @@ pub const BUILTIN_TAGS: &[TagSpec] = &[
             kind: Text,
             required: true,
         }]),
-    TagSpec::new("button", &[]).with_sandbox_tag(SandboxTags::TEXT),
+    TagSpec::new("button", &[])
+        .with_root_part(PartRole::Primary, &["context"])
+        .with_sandbox_tag(SandboxTags::TEXT),
     TagSpec::new("text", &[])
         .with_sandbox_tag(SandboxTags::TEXT)
         .with_properties(&[PropSpec::new("selectable", Bool)]),
@@ -469,18 +618,22 @@ pub const BUILTIN_TAGS: &[TagSpec] = &[
         .with_sandbox_tag(SandboxTags::TEXT)
         .with_properties(&[PropSpec::new("value", Any)]),
     TagSpec::new("text_input", &[])
+        .with_root_part(PartRole::Primary, &["context"])
         .with_sandbox_tag(SandboxTags::TEXT)
         .with_properties(TEXT_INPUT_PROPS)
         .with_value_events(&[("change", "String")]),
     TagSpec::new("text-input", &[])
+        .with_root_part(PartRole::Primary, &["context"])
         .with_sandbox_tag(SandboxTags::TEXT)
         .with_properties(TEXT_INPUT_PROPS)
         .with_value_events(&[("change", "String")]),
     TagSpec::new("text_area", &[])
+        .with_root_part(PartRole::Primary, &["context"])
         .with_sandbox_tag(SandboxTags::TEXT)
         .with_properties(TEXT_INPUT_PROPS)
         .with_value_events(&[("change", "String")]),
     TagSpec::new("text-area", &[])
+        .with_root_part(PartRole::Primary, &["context"])
         .with_sandbox_tag(SandboxTags::TEXT)
         .with_properties(TEXT_INPUT_PROPS)
         .with_value_events(&[("change", "String")]),
@@ -563,11 +716,9 @@ fn tag_property_kind(tags: &[TagSpec], tag: &str, name: &str) -> Option<PropType
     if tag.is_empty() {
         return tags
             .iter()
-            .find_map(|spec| spec.property(name).map(|prop| prop.kind));
+            .find_map(|spec| spec.authored_property_kind(name));
     }
-    registered_tag(tags, tag)?
-        .property(name)
-        .map(|prop| prop.kind)
+    registered_tag(tags, tag)?.authored_property_kind(name)
 }
 
 pub(crate) fn registered_tag<'a>(tags: &'a [TagSpec], name: &str) -> Option<&'a TagSpec> {

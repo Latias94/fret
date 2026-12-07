@@ -292,7 +292,8 @@ pub(super) fn focus_property(name: &str) -> bool {
 #[derive(Debug, Default, PartialEq)]
 pub(super) struct FocusConfig {
     occupant: Option<OccupantId>,
-    scope: Option<(bool, bool)>,
+    scope: Option<(crate::schema::FocusScopePolicy, bool)>,
+    tab_order: Vec<NodeId>,
     return_focus: Option<NodeId>,
     trap: NavTrap,
     neighbors: Option<NavNeighbors>,
@@ -301,22 +302,44 @@ pub(super) struct FocusConfig {
 }
 
 impl FocusConfig {
-    fn scope(values: &[(SmolStr, UiValue)]) -> Option<(bool, bool)> {
+    fn scope(values: &[(SmolStr, UiValue)]) -> Option<(crate::schema::FocusScopePolicy, bool)> {
+        use crate::schema::FocusScopePolicy;
         let trap_pointer = find_prop(values, "trap-pointer")
             .and_then(UiValue::as_bool)
             .unwrap_or_default();
-        let trap = match find_prop(values, "focus-scope") {
-            Some(UiValue::Bool(true)) => Some(false),
-            Some(value) if matches!(value.as_str(), Some("group" | "remember")) => Some(false),
-            Some(value) if value.as_str() == Some("trap") => Some(true),
-            _ => None,
+        let policy = match find_prop(values, "focus-scope") {
+            Some(UiValue::Bool(true)) => Some(FocusScopePolicy::Remember),
+            Some(value) => value.as_str().and_then(FocusScopePolicy::named),
+            None => None,
         };
-        (trap.is_some()
+        (policy.is_some()
             || trap_pointer
             || find_prop(values, "return-focus")
                 .and_then(UiValue::as_str)
                 .is_some())
-        .then_some((trap.unwrap_or_default(), trap_pointer))
+        .then_some((policy.unwrap_or(FocusScopePolicy::Remember), trap_pointer))
+    }
+
+    pub(super) fn is_roving(&self) -> bool {
+        self.scope
+            .is_some_and(|(policy, _)| policy == crate::schema::FocusScopePolicy::Roving)
+    }
+
+    fn core_scope(
+        (policy, trap_pointer): (crate::schema::FocusScopePolicy, bool),
+        return_focus: Option<NodeId>,
+        tab_order: Vec<NodeId>,
+    ) -> FocusScope {
+        use crate::schema::FocusScopePolicy;
+        FocusScope {
+            trap: policy == FocusScopePolicy::Trap,
+            trap_pointer,
+            return_focus,
+            remember_last: true,
+            roving: policy == FocusScopePolicy::Roving,
+            tab_order,
+            last_focused: None,
+        }
     }
 
     /// Installs scope boundaries before resolving navigation links. Returns whether membership changed.
@@ -333,12 +356,12 @@ impl FocusConfig {
         if scope != old || reinstall {
             tree.set_focus_scope(
                 id,
-                scope.map(|(trap, trap_pointer)| FocusScope {
-                    trap,
-                    trap_pointer,
-                    return_focus: current.and_then(|config| config.return_focus),
-                    remember_last: true,
-                    ..FocusScope::default()
+                scope.map(|scope| {
+                    Self::core_scope(
+                        scope,
+                        current.and_then(|config| config.return_focus),
+                        Vec::new(),
+                    )
                 }),
             );
         }
@@ -412,9 +435,22 @@ impl FocusConfig {
                 })
             })
             .map(NavTarget::Node);
+        let policy = Self::scope(values);
+        let mut tab_order = Vec::new();
+        if policy.is_some_and(|(policy, _)| policy == crate::schema::FocusScopePolicy::Roving) {
+            let mut pending = Vec::new();
+            pending.extend(tree.children(id).iter().rev().copied());
+            while let Some(child) = pending.pop() {
+                if tree.navigation_scope(child) == id {
+                    tab_order.push(child);
+                    pending.extend(tree.children(child).iter().rev().copied());
+                }
+            }
+        }
         Self {
             occupant: tree.occupant_id(id),
-            scope: Self::scope(values),
+            scope: policy,
+            tab_order,
             return_focus: links.and_then(|links| links.resolve(tree, id, prop("return-focus"))),
             trap,
             neighbors,
@@ -425,18 +461,19 @@ impl FocusConfig {
 
     pub(super) fn apply(&self, tree: &mut UiTree, id: NodeId, previous: &Self) {
         let replaced = self.occupant != previous.occupant;
-        if (self.return_focus != previous.return_focus || replaced && self.return_focus.is_some())
-            && let Some((trap, trap_pointer)) = self.scope
+        if (self.scope != previous.scope
+            || self.return_focus != previous.return_focus
+            || self.tab_order != previous.tab_order
+            || replaced)
+            && let Some(scope) = self.scope
         {
             tree.set_focus_scope(
                 id,
-                Some(FocusScope {
-                    trap,
-                    trap_pointer,
-                    return_focus: self.return_focus,
-                    remember_last: true,
-                    ..FocusScope::default()
-                }),
+                Some(Self::core_scope(
+                    scope,
+                    self.return_focus,
+                    self.tab_order.clone(),
+                )),
             );
         }
         if self.trap != previous.trap || replaced && !self.trap.is_empty() {

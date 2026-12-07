@@ -51,7 +51,7 @@ style (.studio-dock-close[tab-dirty=true][data-visual-hover],
 export template DockTabBar {
     param label: String = "Workspace"
     param tabs: List<DockTab>? = null
-    param inout active: String? = null
+    param inout active: RowKey? = null
     param on_close: Action? = dock_close
     forward root: Props<Layout, Paint, A11y>
     tabs &tabs @part(tabs) ...root { key: "tabs";  value <=>? active;

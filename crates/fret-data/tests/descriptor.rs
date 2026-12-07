@@ -744,23 +744,34 @@ fn validates_uniform_layout_variants_and_two_axis_adapter_resource_contracts() {
 }
 
 #[test]
-fn generated_base_trigger_roles_distinguish_observers_and_context_routes() {
+fn projected_part_roles_and_routes_are_declared() {
     use fret_data::schema::PartRole;
-    const PARTS: &[PartSpec] = &[PartSpec::required("trigger").with_max_count(1)];
-    for (tag, role, context) in [
-        ("base_button", PartRole::Primary, true),
-        ("hold_button", PartRole::Primary, true),
-        ("tooltip", PartRole::Decorator, false),
-        ("hover_card", PartRole::Decorator, false),
-        ("popover", PartRole::Decorator, true),
+    const PARTS: &[PartSpec] = &[PartSpec::required("anchor")
+        .with_max_count(1)
+        .with_role(PartRole::Decorator)
+        .with_routes(&["context"])];
+    for tag in [
+        "base_button",
+        "hold_button",
+        "tooltip",
+        "hover_card",
+        "popover",
+        "other",
     ] {
         let descriptor =
             CustomTagSpec::new(tag, &[])
                 .with_parts(PARTS)
-                .descriptor("fret-base", 1, tag);
-        let trigger = descriptor.part("trigger").unwrap();
-        assert_eq!(trigger.role, role, "{tag}");
-        assert_eq!(trigger.routes.contains("context"), context, "{tag}");
-        assert_eq!(trigger.routes.len(), usize::from(context), "{tag}");
+                .descriptor("third-party", 1, tag);
+        let anchor = descriptor.part("anchor").unwrap();
+        assert_eq!(anchor.role, PartRole::Decorator);
+        assert_eq!(
+            anchor.routes.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["context"]
+        );
+        let default = CustomTagSpec::new(tag, &[])
+            .with_parts(const { &[PartSpec::required("trigger")] })
+            .descriptor("fret-base", 1, tag);
+        assert_eq!(default.part("trigger").unwrap().role, PartRole::Primary);
+        assert!(default.part("trigger").unwrap().routes.is_empty());
     }
 }

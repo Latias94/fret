@@ -693,19 +693,23 @@ impl CompiledExpr {
     /// Bounds literal results of a conditional independently of its condition.
     pub(crate) fn max_literal_result(
         &self,
-        measure: &impl Fn(&UiValue) -> Option<f32>,
+        measure: &dyn Fn(&UiValue) -> Option<f32>,
     ) -> Option<f32> {
         let StackOps(code) = self else { return None };
-        let bound = |operand: &ExprOp| match operand {
-            Literal(value) => measure(value),
-            Nested(expression) => expression.max_literal_result(measure),
-            _ => None,
-        };
-        match code.0.ops.as_slice() {
-            [operand] => bound(operand),
-            [_, JumpIfFalse(4), yes, Jump(5), no] => Some(bound(yes)?.max(bound(no)?)),
-            _ => None,
+        fn bound(ops: &[ExprOp], measure: &dyn Fn(&UiValue) -> Option<f32>) -> Option<f32> {
+            match ops {
+                [Literal(value)] => measure(value),
+                [Nested(expression)] => expression.max_literal_result(measure),
+                [_, JumpIfFalse(4), yes, Jump(5), no] => Some(
+                    bound(slice::from_ref(yes), measure)?.max(bound(slice::from_ref(no), measure)?),
+                ),
+                [operands @ .., op @ Coerce(_)] => bound(operands, &|value| {
+                    measure(&op.evaluate(slice::from_ref(value)))
+                }),
+                _ => None,
+            }
         }
+        bound(&code.0.ops, measure)
     }
 
     pub(crate) fn is_present(&self) -> Self {
@@ -746,6 +750,10 @@ impl CompiledExpr {
         let mut ops: Ops = expressions.into_iter().map(Self::into_operand).collect();
         ops.push(ClassList(ops.len()));
         Self::stack(ops)
+    }
+
+    pub(crate) fn coerce_property(self, conversion: crate::schema::PropertyCoercion) -> Self {
+        Self::stack(smallvec![self.into_operand(), PropertyCoerce(conversion)])
     }
 
     pub(crate) fn coerce(mut self, kind: ValueKind) -> Self {

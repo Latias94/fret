@@ -1,7 +1,7 @@
 use std::{
     hash::{Hash, Hasher},
     ops::Range,
-    sync::Arc,
+    sync::{Arc, Weak},
 };
 
 use fret_core::{NodeId, OccupantId};
@@ -22,7 +22,7 @@ pub(super) mod window;
 pub use super::row_pool::VirtualFieldSource;
 pub(super) use window::WindowBudget;
 pub use window::{
-    VirtualAxis, VirtualCell, VirtualItemKey, VirtualRegion, VirtualWindowItem,
+    VirtualAxis, VirtualCell, VirtualItemKey, VirtualRegion, VirtualRevision, VirtualWindowItem,
     VirtualWindowSnapshot,
 };
 
@@ -65,6 +65,28 @@ impl VirtualRowLease {
     /// Returns the credential issued by Core for the row root.
     pub fn occupant(self) -> OccupantId {
         self.0
+    }
+}
+
+/// A persisted or deferred request for a business key in one provider lifetime.
+#[derive(Debug, Clone)]
+pub struct VirtualKeyLease {
+    generation: u64,
+    key: VirtualItemKey,
+    proof: Arc<()>,
+}
+
+impl VirtualKeyLease {
+    pub fn provider_generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn key(&self) -> &VirtualItemKey {
+        &self.key
+    }
+
+    fn matches(&self, generation: u64, proof: &Weak<()>) -> bool {
+        self.generation == generation && proof.as_ptr() == Arc::as_ptr(&self.proof)
     }
 }
 
@@ -194,6 +216,22 @@ impl VirtualAdapterSnapshot {
         }
     }
 
+    fn item_indices(
+        &self,
+        key: &VirtualItemKey,
+    ) -> Result<Option<(usize, Option<usize>)>, VirtualAdapterError> {
+        match &self.data {
+            SnapshotData::Window(snapshot) => snapshot.item_indices(key),
+            SnapshotData::Eager(data) => match key {
+                VirtualItemKey::Row(key) if stable_key(key) => {
+                    Ok(data.lookup.get(key).map(|&row| (row, None)))
+                }
+                VirtualItemKey::Row(_) => Err(VirtualAdapterError::InvalidKey),
+                VirtualItemKey::Cell { .. } => Err(VirtualAdapterError::Dimensions),
+            },
+        }
+    }
+
     pub(super) fn window(
         &self,
         capacity: usize,
@@ -241,7 +279,14 @@ fn stable_key(key: &ValueKey) -> bool {
 /// changes. A different provider or an attachment after removal uses a new generation.
 #[derive(Debug, Default)]
 pub struct VirtualAdapters {
-    entries: FxHashMap<SmolStr, (u64, u64, Option<VirtualAdapterSnapshot>)>,
+    entries: FxHashMap<SmolStr, AdapterEntry>,
+}
+
+#[derive(Debug)]
+struct AdapterEntry {
+    revision: VirtualRevision,
+    snapshot: Option<VirtualAdapterSnapshot>,
+    leases: FxHashMap<VirtualItemKey, Weak<()>>,
 }
 
 impl VirtualAdapters {
@@ -251,31 +296,109 @@ impl VirtualAdapters {
         snapshot: impl Into<VirtualAdapterSnapshot>,
     ) -> Result<(), VirtualAdapterError> {
         let id = id.into();
-        let snapshot = snapshot.into();
-        let version = (snapshot.generation(), snapshot.revision());
-        if self
-            .entries
-            .get(&id)
-            .is_some_and(|(generation, revision, active)| {
-                let old = (*generation, *revision);
-                version <= old || active.is_none() && version.0 == old.0
-            })
-        {
-            return Err(VirtualAdapterError::StaleRevision);
+        let mut snapshot = snapshot.into();
+        let revision = VirtualRevision {
+            generation: snapshot.generation(),
+            revision: snapshot.revision(),
+        };
+        let mut leases = FxHashMap::default();
+        let mut positions = FxHashMap::default();
+        if let Some(old) = self.entries.get(&id) {
+            if revision.generation < old.revision.generation
+                || revision.generation == old.revision.generation
+                    && (revision.revision <= old.revision.revision || old.snapshot.is_none())
+            {
+                return Err(VirtualAdapterError::StaleRevision);
+            }
+            if revision.generation == old.revision.generation {
+                for (key, proof) in &old.leases {
+                    if proof.strong_count() != 0
+                        && let Some(position) = snapshot.item_indices(key)?
+                    {
+                        leases.insert(key.clone(), proof.clone());
+                        positions.insert(key.clone(), position);
+                    }
+                }
+            }
         }
-        self.entries
-            .insert(id, (version.0, version.1, Some(snapshot)));
+        if let SnapshotData::Window(window) = &mut snapshot.data {
+            window.check_revision()?;
+            window.resolve_persisted_keys(|lease| {
+                lease
+                    .matches(revision.generation, leases.get(lease.key())?)
+                    .then(|| positions[lease.key()])
+            });
+        }
+        self.entries.insert(
+            id,
+            AdapterEntry {
+                revision,
+                snapshot: Some(snapshot),
+                leases,
+            },
+        );
         Ok(())
     }
 
     pub fn remove(&mut self, id: &str) -> bool {
-        self.entries
-            .get_mut(id)
-            .is_some_and(|(_, _, entry)| entry.take().is_some())
+        self.entries.get_mut(id).is_some_and(|entry| {
+            entry.leases.clear();
+            entry.snapshot.take().is_some()
+        })
     }
 
     pub fn get(&self, id: &str) -> Option<&VirtualAdapterSnapshot> {
-        self.entries.get(id)?.2.as_ref()
+        self.entries.get(id)?.snapshot.as_ref()
+    }
+
+    /// Captures a key for persistence or reveal, including a key outside the realized window.
+    pub fn lease_key(
+        &mut self,
+        id: &str,
+        key: VirtualItemKey,
+    ) -> Result<Option<VirtualKeyLease>, VirtualAdapterError> {
+        let Some(entry) = self.entries.get_mut(id) else {
+            return Ok(None);
+        };
+        let Some(snapshot) = &entry.snapshot else {
+            return Ok(None);
+        };
+        if snapshot.item_indices(&key)?.is_none() {
+            return Ok(None);
+        }
+        entry.leases.retain(|_, proof| proof.strong_count() != 0);
+        let proof = entry
+            .leases
+            .get(&key)
+            .and_then(Weak::upgrade)
+            .unwrap_or_else(|| {
+                let proof = Arc::new(());
+                entry.leases.insert(key.clone(), Arc::downgrade(&proof));
+                proof
+            });
+        Ok(Some(VirtualKeyLease {
+            generation: entry.revision.generation,
+            key,
+            proof,
+        }))
+    }
+
+    /// Resolves the request against the latest staged provider revision.
+    /// Removal of a key or replacement of its provider expires the request permanently.
+    pub fn resolve_key_lease(
+        &self,
+        id: &str,
+        lease: &VirtualKeyLease,
+    ) -> Result<Option<(usize, Option<usize>)>, VirtualAdapterError> {
+        let Some(entry) = self.entries.get(id) else {
+            return Ok(None);
+        };
+        match (&entry.snapshot, entry.leases.get(lease.key())) {
+            (Some(snapshot), Some(proof)) if lease.matches(entry.revision.generation, proof) => {
+                snapshot.item_indices(lease.key())
+            }
+            _ => Ok(None),
+        }
     }
 }
 

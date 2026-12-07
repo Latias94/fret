@@ -78,6 +78,10 @@ impl LinkedType {
         (ValueKind::named(name), nullable)
     }
 
+    pub(crate) fn is_row_key(&self) -> bool {
+        self.graph.types[self.graph.nonnull(self.id).0] == Type::RowKey
+    }
+
     pub(crate) fn accepts_kind(&self, kind: ValueKind) -> bool {
         self.graph.accepts_kind(self.id, kind)
     }
@@ -761,8 +765,85 @@ fn scalar(name: &str) -> Option<ValueKind> {
     })
 }
 
-pub(crate) fn portable_link(source: &UiBlueprint) -> Parsed<Arc<TypeGraph>> {
+impl Linker {
+    fn register_adapters(&mut self, descriptor: &crate::schema::TagDescriptor) -> Parsed<()> {
+        if !descriptor.adapters.is_empty() {
+            let span = SourceSpan::default();
+            crate::schema::validate_descriptor(descriptor)
+                .map_err(|error| invalid(span, error.to_string()))?;
+            for adapter in &descriptor.adapters {
+                span.ensure(
+                    self.adapters
+                        .insert(adapter.id.as_str().into(), adapter.clone())
+                        .is_none(),
+                    "duplicate virtual adapter descriptor ID",
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn link_registered_types(linker: &mut Linker, tags: &[CustomTagSpec]) -> Parsed<()> {
+    let (descriptors, fallback) = tags.iter().fold(
+        (Vec::new(), Vec::new()),
+        |(mut descriptors, mut fallback), tag| {
+            if let Some(descriptor) = tag.authoring_descriptor() {
+                descriptors.push(descriptor);
+            } else {
+                fallback.extend(tag.record_types());
+            }
+            (descriptors, fallback)
+        },
+    );
+    for descriptor in &descriptors {
+        linker.register_adapters(descriptor)?;
+    }
+    link_descriptor_types(
+        linker,
+        descriptors
+            .iter()
+            .flat_map(|descriptor| {
+                descriptor
+                    .types
+                    .iter()
+                    .map(|record| (Some(descriptor.package.as_str()), record))
+            })
+            .chain(fallback.iter().map(|record| (None, record))),
+        descriptors.iter().flat_map(|descriptor| {
+            descriptor
+                .variants
+                .iter()
+                .map(|variant| (descriptor.package.as_str(), variant))
+        }),
+    )
+}
+
+pub(crate) fn portable_link(
+    source: &UiBlueprint,
+    tags: &[CustomTagSpec],
+) -> Parsed<Arc<TypeGraph>> {
     let mut linker = Linker::default();
+    link_registered_types(&mut linker, tags)?;
+    let mut nodes: Vec<_> = source.declarations.iter().collect();
+    while let Some(node) = nodes.pop() {
+        nodes.extend(&node.children);
+        if let Some(entry) = node.prop("@virtual-adapter") {
+            let adapter = need(
+                entry.as_str().and_then(|id| linker.adapters.get(id)),
+                entry.span,
+                "unknown virtual adapter descriptor",
+            )?;
+            let payload = need(
+                adapter.row_type.as_ref().or(adapter.cell_type.as_ref()),
+                entry.span,
+                "virtual adapter requires a payload type",
+            )?
+            .clone();
+            let ty = linker.read(node.span, &payload)?;
+            linker.graph.declarations.insert(node.span, ty);
+        }
+    }
     for node in &source.declarations {
         if !matches!(
             node.tag.as_str(),
@@ -779,8 +860,13 @@ pub(crate) fn portable_link(source: &UiBlueprint) -> Parsed<Arc<TypeGraph>> {
         let suffix = spelling.strip_suffix('?');
         let name = suffix.unwrap_or(spelling);
         let nullable = suffix.is_some();
-        let kind = need(scalar(name), entry.span, "unsupported portable type")?;
-        let mut id = linker.intern(Type::Scalar(name.into(), kind));
+        let ty = if name == "RowKey" {
+            Type::RowKey
+        } else {
+            let kind = need(scalar(name), entry.span, "unsupported portable type")?;
+            Type::Scalar(name.into(), kind)
+        };
+        let mut id = linker.intern(ty);
         if nullable {
             id = linker.intern(Type::Nullable(id));
         }
@@ -1094,35 +1180,7 @@ pub(crate) fn link(source: &mut UiBlueprint, tags: &[CustomTagSpec]) -> Parsed<A
             _ => {}
         }
     }
-    let (descriptors, fallback) = tags.iter().fold(
-        (Vec::new(), Vec::new()),
-        |(mut descriptors, mut fallback), tag| {
-            if let Some(descriptor) = tag.authoring_descriptor() {
-                descriptors.push(descriptor);
-            } else {
-                fallback.extend(tag.record_types());
-            }
-            (descriptors, fallback)
-        },
-    );
-    link_descriptor_types(
-        &mut linker,
-        descriptors
-            .iter()
-            .flat_map(|descriptor| {
-                descriptor
-                    .types
-                    .iter()
-                    .map(|record| (Some(descriptor.package.as_str()), record))
-            })
-            .chain(fallback.iter().map(|record| (None, record))),
-        descriptors.iter().flat_map(|descriptor| {
-            descriptor
-                .variants
-                .iter()
-                .map(|variant| (descriptor.package.as_str(), variant))
-        }),
-    )?;
+    link_registered_types(&mut linker, tags)?;
     for &(index, node) in &nominals {
         let mut names = FxHashSet::default();
         let mut cases = Vec::new();
@@ -1204,20 +1262,6 @@ pub(crate) fn link(source: &mut UiBlueprint, tags: &[CustomTagSpec]) -> Parsed<A
         if !descriptor.material_uniforms.is_empty() {
             crate::schema::validate_descriptor(&descriptor)
                 .map_err(|error| invalid(SourceSpan::default(), error.to_string()))?;
-        }
-        if !descriptor.adapters.is_empty() {
-            let span = SourceSpan::default();
-            crate::schema::validate_descriptor(&descriptor)
-                .map_err(|error| invalid(span, error.to_string()))?;
-            for adapter in &descriptor.adapters {
-                span.ensure(
-                    linker
-                        .adapters
-                        .insert(adapter.id.as_str().into(), adapter.clone())
-                        .is_none(),
-                    "duplicate virtual adapter descriptor ID",
-                )?;
-            }
         }
         let outputs: Vec<_> = descriptor
             .outputs

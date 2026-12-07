@@ -1317,6 +1317,7 @@ impl CompiledModule {
 #[derive(Clone, Debug, Default)]
 pub(super) struct Scope<'a> {
     outer: Option<&'a Self>,
+    input_role: Option<&'a str>,
     pub(super) group: SmolStr,
     pub(super) theme: ThemeScope,
     pub(super) theme_links: Option<&'a ThemeLinks<'a>>,
@@ -1555,6 +1556,7 @@ impl<'a> Scope<'a> {
         pub(super) fn for_theme(theme: ThemeScope) -> Self = Self { theme, ..Self::default() };
         fn child(&'a self, group: SmolStr) -> Self = Self {
             outer: Some(self), group, theme: self.theme.clone(), theme_links: self.theme_links,
+            input_role: self.input_role,
             slots: self.slots, positional: self.positional,
             link_scope: self.link_scope, instance: self.instance, local_instance: self.local_instance,
             rows: self.rows.clone(), context: self.context, slot_context: self.slot_context,
@@ -1907,9 +1909,13 @@ impl<'program> Expansion<'program> {
         nodes: &[Node],
         template: &'a str,
         pool: Option<&mut super::row_pool::InitialRowSeed<'_>>,
-    ) -> Checked<Vec<Desired>> {
+    ) -> Checked<Vec<Desired>>
+    where
+        'program: 'a,
+    {
         let mut out = Vec::new();
         root.component = Some(template);
+        root.input_role = self.program.template_input_role(template);
         root.at_component_root = true;
         self.template_body(&root, nodes, &mut out, 1, None, pool)?;
         Self::validate_siblings(&out)?;
@@ -2573,8 +2579,13 @@ impl<'program> Expansion<'program> {
     }
 
     #[inline(never)]
-    fn element_scope<'a>(&mut self, scope: &'a Scope<'a>, node: &Node) -> Checked<Box<Scope<'a>>> {
+    fn element_scope<'a>(
+        &mut self,
+        scope: &'a Scope<'a>,
+        node: &'a Node,
+    ) -> Checked<Box<Scope<'a>>> {
         let mut child = scope.boxed_child(SmolStr::default());
+        child.input_role = node.text("@input-seat").or(child.input_role);
         if scope.theme_links.is_some()
             && let Some(anchor) = self.opener_reference(&child, scope, node)?
         {
@@ -2853,7 +2864,7 @@ impl<'program> Expansion<'program> {
                 has_block: false,
             };
             let empty_component = Box::new(Scope::default());
-            self.element(scope, &empty_component, &wrapper, identity, depth, out)?;
+            self.element(&child, &empty_component, &wrapper, identity, depth, out)?;
             let retained = out.last_mut().expect("expanded slot wrapper");
             self.expand(&child, children, &mut retained.children, depth + 1)?;
             return Ok(());
@@ -2900,17 +2911,24 @@ impl<'program> Expansion<'program> {
     }
 
     #[inline(never)]
-    fn expand_use(
+    fn expand_use<'a>(
         &mut self,
-        caller: &Scope<'_>,
-        frame: Box<Scope<'_>>,
-        call: &Node,
+        caller: &'a Scope<'a>,
+        mut frame: Box<Scope<'a>>,
+        call: &'a Node,
         out: &mut Vec<Desired>,
         depth: usize,
         probe: Option<&str>,
-    ) -> Checked<()> {
+    ) -> Checked<()>
+    where
+        'program: 'a,
+    {
         let name = self.program.template_name(call.span.file_id, call.name()?);
         let template = self.program.template(&name, call.span)?;
+        frame.input_role = call
+            .text("@input-seat")
+            .or_else(|| self.program.template_input_role(&name))
+            .or(frame.input_role);
         let prepared = self.prepare_call(caller, call, &frame.theme, &name, template)?;
         let scope = prepared.scope(frame);
         self.template_body(&scope, template, out, depth, probe, None)
@@ -3342,9 +3360,10 @@ impl<'program> Expansion<'program> {
                     (false, None),
                 )?,
             };
+            let runtime = spec.map_or(prop, |spec| spec.runtime_property(prop));
             styles
                 .props
-                .push(Property(prop.into(), value, Some(decl.span)));
+                .push(Property(runtime.into(), value, Some(decl.span)));
         }
         styles.track(start, rule, selector, tag, state, runtime);
         Ok(())
@@ -3678,7 +3697,7 @@ impl<'program> Expansion<'program> {
                 self.check_write(path, entry.span)?;
                 if let Some(domain) =
                     super::validation::WriteDomain::for_port(self.program, node, prop)
-                    && !domain.numeric_or_empty_samples().all(|value| {
+                    && !domain.samples().all(|value| {
                         (value != Null || self.store.vector_projection(path).is_none())
                             && self.store.can_set_value(path, &value)
                     })
@@ -3708,7 +3727,8 @@ impl<'program> Expansion<'program> {
                 };
                 child_values.push(("$self.checked", value));
             }
-            props.push(Property(prop.into(), value, Some(entry.span)));
+            let runtime = spec.map_or(prop, |spec| spec.runtime_property(prop));
+            props.push(Property(runtime.into(), value, Some(entry.span)));
         }
         for name in ["class", "@caller-class"] {
             if props
@@ -4036,6 +4056,7 @@ impl<'program> Expansion<'program> {
                 identity,
                 owner: scope.instance.filter(|&id| Some(id) != self.root_owner),
                 tag: node.tag.clone(),
+                input_role: scope.input_role.map(Into::into),
                 span: node.span,
                 props,
                 rules,
@@ -4398,6 +4419,7 @@ impl<'program> Expansion<'program> {
                 }
                 return Ok(PropertyValue::Literal(UiValue::Str(uri.as_str().into())));
             }
+            let conversion = spec.and_then(|spec| spec.property_coercion(name)).map(|spec| spec.conversion);
             let schema = PropSchema::lookup(tag, name).kind;
             let schema_kind = schema.value_kind().or_else(|| matches!(name, "translate-z" | "perspective").then_some(ValueKind::Length));
             let custom_kind = spec.and_then(|spec| spec.kind(name));
@@ -4417,7 +4439,11 @@ impl<'program> Expansion<'program> {
                 }
                 expr.set_fallback(fallback);
                 if expr.dependencies().next().is_some() || expr.self_metrics() != 0 {
-                    if let Some(kind) = custom_kind.or(schema_kind) {
+                    if let Some(conversion) = conversion {
+                        let sample = self.evaluate(&expr, entry.span)?;
+                        entry.span.ensure(conversion.convert(&sample).is_some(), "invalid property unit conversion")?;
+                        expr = expr.coerce_property(conversion);
+                    } else if let Some(kind) = custom_kind.or(schema_kind) {
                         expr = expr.coerce(kind);
                     }
                     return Ok(PropertyValue::Bound(expr.into()));
@@ -4429,6 +4455,13 @@ impl<'program> Expansion<'program> {
                     result => result?,
                 }
             };
+            if let Some(conversion) = conversion {
+                let value = entry.need(conversion.convert(&value), "invalid property unit conversion")?;
+                return Ok(PropertyValue::Literal(value));
+            }
+            if spec.is_some_and(|spec| spec.is_row_key_property(name)) {
+                entry.span.ensure(matches!(value, UiValue::Str(_) | UiValue::I64(_) | UiValue::U64(_) | Null), "property requires a RowKey")?;
+            }
             if (tag, name) == ("render-slot", "id") {
                 validate_render_slot_id(&value, entry.span)?;
             }
@@ -4590,7 +4623,14 @@ pub(super) fn node_metadata(field: &str) -> bool {
         || field.starts_with("@fact:")
         || matches!(
             field,
-            "@handle" | "@anchor" | "@site-key" | "@derived-key" | "@type" | "@index" | "@pattern"
+            "@handle"
+                | "@anchor"
+                | "@input-seat"
+                | "@site-key"
+                | "@derived-key"
+                | "@type"
+                | "@index"
+                | "@pattern"
         )
         || matches!(
             field,

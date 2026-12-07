@@ -72,6 +72,8 @@ data_records! {
     [Clone, PartialEq, Eq, Default] pub struct BlueprintManifest {
         pub read_paths: Vec<ManifestEntry>, pub write_paths: Vec<ManifestEntry>, pub actions: Vec<ManifestEntry>,
         pub templates: Vec<ManifestEntry>, pub assets: Vec<ManifestEntry>,
+        /// Host seat roles declared by reachable templates and retained sites.
+        pub input_roles: Vec<ManifestEntry>,
     }
     [Clone, PartialEq, Serialize, Deserialize] pub enum PropExpr {
         Literal(UiValue), WriteTarget(SmolStr), Token(SmolStr), Asset(AssetRef), Expression(SmolStr),
