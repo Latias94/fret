@@ -82,11 +82,21 @@ fn text_value_forwarded_through_wrappers_owns_its_subscription_write_target_and_
     assert!(tree.set_focus_in(root, field));
     dispatch(&mut tree, InputEvent::TextCommit(" edited".into()));
     assert_eq!(tree.text_edit(field).unwrap().draft(), "B updated edited");
-    assert!(store.drain_actions(&mut tree).is_empty());
+    assert!(
+        store
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
     assert_eq!(store.get(b).and_then(UiValue::as_str), Some("B updated"));
 
     dispatch(&mut tree, enter());
-    let actions = store.drain_actions(&mut tree);
+    let actions = store
+        .publish_frame(&mut tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     let [
         UiAction::SetPath {
             source,
@@ -130,9 +140,21 @@ fn text_value_forwarded_through_wrappers_owns_its_subscription_write_target_and_
     assert!(tree.set_focus_in(root, field));
     dispatch(&mut tree, InputEvent::TextCommit(" draft".into()));
     assert_eq!(tree.text_edit(field).unwrap().draft(), "Literal draft");
-    assert!(store.drain_actions(&mut tree).is_empty());
+    assert!(
+        store
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
     dispatch(&mut tree, enter());
-    assert!(store.drain_actions(&mut tree).is_empty());
+    assert!(
+        store
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
     assert_eq!(
         store.get(a).and_then(UiValue::as_str),
         Some("A after reload")
@@ -192,10 +214,20 @@ fn bound_value_parameter_writes_back_to_the_document_on_enter() {
     assert!(tree.set_focus_in(root, field));
     dispatch(&mut tree, InputEvent::TextCommit(" edited".into()));
     assert_eq!(tree.text_edit(field).unwrap().draft(), "Original edited");
-    assert!(store.drain_actions(&mut tree).is_empty());
+    assert!(
+        store
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
     assert_eq!(store.get(name).and_then(UiValue::as_str), Some("Original"));
     dispatch(&mut tree, enter());
-    let actions = store.drain_actions(&mut tree);
+    let actions = store
+        .publish_frame(&mut tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     let [
         UiAction::SetPath {
             path,
@@ -234,9 +266,21 @@ fn bound_value_parameter_writes_back_to_the_document_on_enter() {
         assert_eq!(tree.kind(field), Some(&NodeKind::Text(display.into())));
         assert!(tree.set_focus_in(root, field));
         dispatch(&mut tree, InputEvent::TextCommit(" ignored".into()));
-        assert!(store.drain_actions(&mut tree).is_empty());
+        assert!(
+            store
+                .publish_frame(&mut tree, [])
+                .unwrap()
+                .actions
+                .is_empty()
+        );
         dispatch(&mut tree, enter());
-        assert!(store.drain_actions(&mut tree).is_empty());
+        assert!(
+            store
+                .publish_frame(&mut tree, [])
+                .unwrap()
+                .actions
+                .is_empty()
+        );
         assert_eq!(
             store.get(name).and_then(UiValue::as_str),
             Some("Original edited")
@@ -299,7 +343,11 @@ template Main {{
             ),
             "{template}"
         );
-        let actions = store.drain_actions(&mut tree);
+        let actions = store
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .into_actions()
+            .collect::<Vec<_>>();
         let [
             UiAction::SetPath {
                 path,

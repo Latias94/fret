@@ -1,6 +1,6 @@
 use fret_core::{
     ChangeReason, ChangeSource, EditMode, EditPhase, InputEvent, InputRoutePolicy, NavDirection,
-    NodeId, PointerId, SeatId, TransactionId, UiTree,
+    NodeId, PointerId, ScrollPhase, SeatId, SequencePhase, TransactionId, UiTree,
     behaviors::{DismissReason, Interaction},
     input::{
         ArenaCandidateId, CandidateState, DispatchOptions, DragAxis, GestureAdmissionError,
@@ -16,7 +16,7 @@ use fret_render::Rect;
 use smallvec::{SmallVec, smallvec};
 use smol_str::SmolStr;
 
-use super::{BaseRuntime, form::PinPasteSnapshot};
+use super::{BaseRuntime, PointerContact, form::PinPasteSnapshot};
 use crate::{
     ControlId, ControlKind, DraftPhase, EditKey, EditOrigin, EditProposal, EffectOp, ValuePort,
     WriteIssue, WriteRejection,
@@ -25,7 +25,7 @@ use crate::{
         drag_number::{self, INVALID_NUMBER, committed_text},
         tabs,
     },
-    registry::{CLOSE, DECREASE, HANDLE, INCREASE, INPUT, TAB},
+    registry::{CLOSE, DECREASE, HANDLE, INCREASE, INPUT},
 };
 
 #[derive(Debug)]
@@ -51,12 +51,6 @@ pub struct SemanticDispatch {
     pub handled: bool,
     pub edit_key: Option<EditKey>,
     pub consumed_activate: bool,
-}
-
-struct MiddleTabPress {
-    credential: (ControlId, NodeId, u64),
-    surface: NodeId,
-    key: crate::RowKey,
 }
 
 #[derive(Debug)]
@@ -95,7 +89,6 @@ pub struct ControlInputSnapshot {
     capture: Option<PointerCapture>,
     capture_token: Option<TransactionId>,
     gesture: Option<GestureId>,
-    scrub_release: Option<NodeId>,
     action_start: usize,
     physical_pointer: bool,
     pointer_device: InputDeviceId,
@@ -132,6 +125,10 @@ impl RoutedInput<'_> {
 
     pub fn source(&self) -> ChangeSource {
         input_source(self.tree, self.event)
+    }
+
+    pub fn pointer_contact(&self) -> Option<PointerContact> {
+        Some((self.pointer_device, self.event.pointer_id()?))
     }
 }
 
@@ -249,14 +246,6 @@ impl BaseRuntime {
                     capture.button,
                 )
             }),
-            scrub_release: match *event {
-                InputEvent::PointerUp {
-                    id,
-                    button: PointerButton::Primary,
-                    ..
-                } => self.captured_scrub(tree, (device, id)),
-                _ => None,
-            },
         }
     }
 
@@ -473,16 +462,42 @@ impl BaseRuntime {
         event: impl Into<InputSample>,
         options: DispatchOptions<'_>,
     ) -> InputResponse {
+        self.dispatch_for_pointer(tree, store, surface, event, options, (None, None))
+    }
+
+    /// Routes an input through Core and Base with the adapter's physical device and
+    /// optional press credential. A press credential supplies its own device.
+    pub fn dispatch_for_pointer(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        surface: NodeId,
+        event: impl Into<InputSample>,
+        options: DispatchOptions<'_>,
+        pointer: (Option<InputDeviceId>, Option<PointerSequenceKey>),
+    ) -> InputResponse {
         let sample = event.into();
         let event = &sample.event;
-        let snapshot = self.capture_input_with_origin(tree, event, sample.origin);
-        if sample.origin != fret_core::input::InputOrigin::TouchEmulated
+        let (device, press) = pointer;
+        let device = press
+            .map(|press| press.device)
+            .or(device)
+            .unwrap_or_default();
+        let snapshot = self.capture_input_for_device(tree, event, sample.origin, device);
+        if sample.origin != InputOrigin::TouchEmulated
             && let Some(response) =
-                self.pre_dispatch(tree, store, surface, event, options, snapshot)
+                self.prepare_input(tree, store, surface, event, options, snapshot)
         {
             return response;
         }
-        let mut response = self.dispatch_core_input(tree, store, surface, sample.clone(), options);
+        let mut response = self.dispatch_core_input_for_pointer(
+            tree,
+            store,
+            surface,
+            sample.clone(),
+            options,
+            pointer,
+        );
         self.route_input_with_hit_filter(
             tree,
             store,
@@ -510,6 +525,8 @@ impl BaseRuntime {
     }
 
     /// Dispatches native pointer input with the adapter's device and optional press credential.
+    /// Capture the pre-dispatch state with [`Self::capture_input_for_device`] using the press
+    /// credential's device, or the adapter's device when there is no press credential.
     pub fn dispatch_core_input_for_pointer(
         &mut self,
         tree: &mut UiTree,
@@ -524,6 +541,9 @@ impl BaseRuntime {
             && let Some(response) = self.filter_pin_input_sample(tree, surface, &mut sample)
         {
             return response;
+        }
+        if sample.origin != InputOrigin::TouchEmulated {
+            self.offer_number_wheel(tree, store, surface, &sample.event, options);
         }
         let collect_primary = matches!(
             sample.event,
@@ -547,9 +567,25 @@ impl BaseRuntime {
         }
     }
 
-    /// Handles input that Base must consume before dispatch to the tree or other controllers.
+    /// Prepares Base controllers for split dispatch, including offering a wheel candidate.
     /// When this returns a response, skip dispatch and [`Self::route_input`] for the event.
     pub fn pre_dispatch(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        surface: NodeId,
+        event: &InputEvent,
+        options: DispatchOptions<'_>,
+        snapshot: ControlInputSnapshot,
+    ) -> Option<InputResponse> {
+        let response = self.prepare_input(tree, store, surface, event, options, snapshot);
+        if response.is_none() {
+            self.offer_number_wheel(tree, store, surface, event, options);
+        }
+        response
+    }
+
+    fn prepare_input(
         &mut self,
         tree: &mut UiTree,
         store: &mut DataStore,
@@ -574,9 +610,6 @@ impl BaseRuntime {
             && tree.can_interact_in(surface, node, Interaction::Edit)
         {
             tree.set_text_editing(node, true);
-        }
-        if let Some(response) = self.number_wheel(tree, store, surface, event, options) {
-            return Some(response);
         }
         if matches!(event, InputEvent::KeyDown { stroke, .. } if stroke.key == KeyCode::Space)
             && let Some(node) = snapshot.focus
@@ -660,6 +693,12 @@ impl BaseRuntime {
         if response.suppressed || !self.owns(tree, store) {
             return;
         }
+        if event.scroll_delta().is_some()
+            && let Some(target) = tree.take_number_wheel_sample(surface)
+        {
+            self.commit_number_wheel(tree, store, surface, event, target);
+            return;
+        }
         if response.ime_owned {
             self.project_focused_pin_slots(tree, event.seat(), snapshot.focus);
             if matches!(event, InputEvent::KeyDown { stroke, .. } if stroke.key == KeyCode::Escape)
@@ -695,7 +734,7 @@ impl BaseRuntime {
             }
             return;
         }
-        self.hover_switch_menu(tree, store, surface, event, filter);
+        self.hover_switch_menu(tree, store, surface, event, snapshot.pointer_device, filter);
         let seat = event.seat();
         let ControlInputSnapshot {
             focus: before,
@@ -705,7 +744,6 @@ impl BaseRuntime {
             capture: capture_before,
             capture_token: capture_token_before,
             gesture: gesture_before,
-            scrub_release,
             action_start,
             physical_pointer,
             pointer_device,
@@ -780,12 +818,11 @@ impl BaseRuntime {
         } = *event
         {
             let pointer = (pointer_device, id);
-            let submit = scrub_release.is_some_and(|target| response.target == Some(target))
-                && self.number_press(pointer).is_none_or(|press| {
-                    tree.gesture_arena()
-                        .winner_registration(press.gesture)
-                        .is_some_and(|winner| winner.spec == GestureSpec::Tap)
-                });
+            let submit = capture_before.is_some_and(|capture| {
+                capture.button == PointerButton::Primary
+                    && response.target == Some(capture.target)
+                    && self.released_scrub(tree, surface, pointer, capture.target, gesture_before)
+            });
             response.consumed |=
                 self.finish_scrub(tree, store, pointer, submit, ChangeReason::CaptureLost);
         } else {
@@ -956,7 +993,14 @@ impl BaseRuntime {
                 | InputEvent::PointerCancel { .. }
                 | InputEvent::PointerLeave { .. }
         ) {
-            self.hover_switch_menu(input.tree, input.store, surface, event, None);
+            self.hover_switch_menu(
+                input.tree,
+                input.store,
+                surface,
+                event,
+                input.pointer_device,
+                None,
+            );
             if window_blurred
                 && let Some(node) = input
                     .before
@@ -1023,93 +1067,6 @@ impl BaseRuntime {
             consumed |= self.dismiss_attempt(tree, store, attempt);
         }
         consumed
-    }
-
-    fn route_tabs_input(&mut self, input: &mut RoutedInput<'_>) -> bool {
-        let (pointer, down) = match *input.event {
-            InputEvent::PointerDown {
-                id,
-                button: PointerButton::Middle,
-                ..
-            } => (id, true),
-            InputEvent::PointerUp {
-                id,
-                button: PointerButton::Middle,
-                ..
-            } => (id, false),
-            InputEvent::PointerLeave { .. } => {
-                self.cleanup_tab_presses(input);
-                return false;
-            }
-            _ => return self.route_tabs_close(input),
-        };
-        let previous = self.take_middle_tab_press(pointer);
-        let source = input.source();
-        let seat = input.event.seat();
-        let hit = input.target;
-        let surface = input.surface;
-        let tree = &mut *input.tree;
-        if !down && tree.take_middle_click(surface, pointer).is_none() {
-            return false;
-        }
-        // Explicit primary capture retargets other buttons to its owner.
-        if input
-            .capture_before
-            .is_some_and(|capture| capture.button == PointerButton::Primary)
-            && tree.pointer_press_count(pointer).is_none()
-        {
-            return false;
-        }
-        let Some((id, target)) =
-            std::iter::successors(hit, |&node| tree.parent(node)).find_map(|node| {
-                let owner = self.part_owner(node)?;
-                matches!(owner.part, TAB | CLOSE).then_some((owner.control, node))
-            })
-        else {
-            return false;
-        };
-        let Behavior::Tabs(tabs) = &mut self.controls[id].behavior else {
-            return false;
-        };
-        let Some(tab) = tabs
-            .tabs
-            .iter()
-            .find(|tab| tab.closable && (tab.header == target || tab.close == Some(target)))
-        else {
-            return false;
-        };
-        let header = tab.header;
-        let press = (id, header, tree.semantics_id(header));
-        if down {
-            if tree.can_interact_for_seat(surface, seat, target, Interaction::Activate)
-                && tree.can_interact_for_seat(surface, seat, header, Interaction::Activate)
-            {
-                self.tab_close_presses.insert(pointer, press);
-                tabs.press_keys
-                    .insert(pointer, (surface, header, tab.row_key.clone()));
-            }
-            return false;
-        }
-        previous.is_some_and(|previous| {
-            previous.credential == press
-                && previous.surface == surface
-                && previous.key == tab.row_key
-        }) && self
-            .request_tab_close(tree, surface, id, target, seat, source)
-            .is_some()
-    }
-
-    fn take_middle_tab_press(&mut self, pointer: PointerId) -> Option<MiddleTabPress> {
-        let credential = self.tab_close_presses.remove(&pointer)?;
-        let Behavior::Tabs(tabs) = &mut self.controls.get_mut(credential.0)?.behavior else {
-            return None;
-        };
-        let (surface, _, key) = tabs.press_keys.remove(&pointer)?;
-        Some(MiddleTabPress {
-            credential,
-            surface,
-            key,
-        })
     }
 
     /// Whether a layer dismissal must be routed through its Base value port.
@@ -1801,7 +1758,7 @@ impl BaseRuntime {
             })
     }
 
-    fn number_press(&self, identity: (InputDeviceId, PointerId)) -> Option<drag_number::Pressed> {
+    fn number_press(&self, identity: PointerContact) -> Option<drag_number::Pressed> {
         let control = self.controls.get(*self.scrubs.get(&identity)?)?;
         let Behavior::DragNumber(number) = &control.behavior else {
             return None;
@@ -1893,11 +1850,7 @@ impl BaseRuntime {
         true
     }
 
-    fn captured_scrub(
-        &self,
-        tree: &UiTree,
-        identity: (InputDeviceId, PointerId),
-    ) -> Option<NodeId> {
+    fn captured_scrub(&self, tree: &UiTree, identity: PointerContact) -> Option<NodeId> {
         let (device, pointer) = identity;
         let &id = self.scrubs.get(&identity)?;
         let control = self.controls.get(id)?;
@@ -1931,6 +1884,41 @@ impl BaseRuntime {
             && capture.button == PointerButton::Primary
             && tree.kind(target).is_some())
         .then_some(capture.target)
+    }
+
+    fn released_scrub(
+        &self,
+        tree: &UiTree,
+        surface: NodeId,
+        contact: PointerContact,
+        target: NodeId,
+        gesture: Option<GestureId>,
+    ) -> bool {
+        let Some(&id) = self.scrubs.get(&contact) else {
+            return false;
+        };
+        let pending = self.number_press(contact);
+        let Some(press) =
+            pending.or_else(|| Some(self.controls.get(id)?.draft.as_ref()?.scrub?.press))
+        else {
+            return false;
+        };
+        if gesture != Some(press.gesture) || self.target(tree, target) != Some((id, press.target)) {
+            return false;
+        }
+        let arena = tree.gesture_arena();
+        let Some(sequence) = arena.sequence(press.gesture) else {
+            return false;
+        };
+        sequence.surface == surface
+            && sequence.phase == SequencePhase::Ended
+            && if pending.is_some() {
+                arena
+                    .winner_registration(press.gesture)
+                    .is_some_and(|winner| winner.spec == GestureSpec::Tap)
+            } else {
+                sequence.winner == Some(press.candidate)
+            }
     }
 
     fn route_number_key(&mut self, input: &mut RoutedInput<'_>) -> bool {
@@ -1991,44 +1979,61 @@ impl BaseRuntime {
         .is_some()
     }
 
-    fn number_wheel(
-        &mut self,
+    fn offer_number_wheel(
+        &self,
         tree: &mut UiTree,
-        store: &mut DataStore,
+        store: &DataStore,
         surface: NodeId,
         event: &InputEvent,
         options: DispatchOptions<'_>,
-    ) -> Option<InputResponse> {
-        let (point, modifiers, pointer) = match *event {
-            InputEvent::Wheel {
-                point,
-                modifiers,
-                id,
-                ..
-            }
+    ) {
+        let point = match *event {
+            InputEvent::Wheel { point, .. }
             | InputEvent::TrackpadScroll {
                 point,
-                modifiers,
-                id,
+                phase: ScrollPhase::Started | ScrollPhase::Moved,
                 ..
-            } => (point, modifiers, id),
+            } => point,
+            _ => return,
+        };
+        let candidate = if self.owns(tree, store) && event.scroll_delta().is_some() {
+            tree.hit_test_with(surface, point, options.hit_filter)
+                .and_then(|hit| self.target(tree, hit))
+                .map(|(_, target)| target)
+                .filter(|&target| {
+                    self.number_wheel_proposal(tree, store, surface, event, target)
+                        .is_some()
+                })
+        } else {
+            None
+        };
+        tree.set_number_wheel_candidate(surface, candidate);
+    }
+
+    fn number_wheel_proposal(
+        &self,
+        tree: &UiTree,
+        store: &DataStore,
+        surface: NodeId,
+        event: &InputEvent,
+        target: NodeId,
+    ) -> Option<EditProposal> {
+        let modifiers = match *event {
+            InputEvent::Wheel { modifiers, .. } | InputEvent::TrackpadScroll { modifiers, .. } => {
+                modifiers
+            }
             _ => return None,
         };
         let [horizontal, vertical] = event.scroll_delta()?;
-        if matches!(event, InputEvent::TrackpadScroll { phase, .. }
-            if !matches!(phase, fret_core::input::ScrollPhase::Started))
-            && tree.has_retired_wheel_gesture(surface, pointer)
-            || vertical.abs() <= horizontal.abs()
+        if vertical.abs() <= horizontal.abs()
             || matches!(event, InputEvent::TrackpadScroll { .. })
                 && (modifiers.ctrl || modifiers.shift)
         {
             return None;
         }
-        let raw_target = tree.hit_test_with(surface, point, options.hit_filter)?;
-        if tree.input_route_policy(surface, raw_target) == InputRoutePolicy::EngineOnly {
-            return None;
-        }
-        let (id, target) = self.target(tree, raw_target)?;
+        let id = self
+            .control(target)
+            .or_else(|| Some(self.part_owner(target)?.control))?;
         let control = &self.controls[id];
         let Behavior::DragNumber(number) = &control.behavior else {
             return None;
@@ -2037,9 +2042,9 @@ impl BaseRuntime {
         if !(number.wheel_adjust || modifiers.shortcut() || modifiers.shift)
             || control.draft_phase().is_some()
             || number.pressed.is_some()
+            || control.port.is_secret(store)
             || tree.marked_range_utf16(input).is_some()
-            || !tree.can_interact_in(surface, target, Interaction::Pointer)
-            || tree.wheel_dismissal_pending(surface, pointer, point, options.hit_filter)
+            || !tree.can_interact_in(surface, target, Interaction::Edit)
         {
             return None;
         }
@@ -2047,33 +2052,42 @@ impl BaseRuntime {
             steps: -f64::from(vertical.signum()),
             modifiers,
         };
-        let proposal = drag_number::step(number, wheel, control.read_view()).proposal?;
+        drag_number::step(number, wheel, control.read_view())
+            .proposal
+            .filter(|proposal| control.accepts_edit(&proposal.value))
+    }
+
+    fn commit_number_wheel(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        surface: NodeId,
+        event: &InputEvent,
+        target: NodeId,
+    ) {
+        let Some(proposal) = self.number_wheel_proposal(tree, store, surface, event, target) else {
+            return;
+        };
+        let source = input_source(tree, event);
         self.handle_with_reason(
             tree,
             store,
             surface,
             ControlInput {
                 target,
-                source: pointer.source(),
-                seat: SeatId::PRIMARY,
+                source,
+                seat: event.seat(),
                 event: ControlEvent::Commit(proposal.value),
             },
             proposal.reason,
-        )?;
-        tree.track_consumed_wheel(surface, event, target);
-        Some(InputResponse {
-            target: Some(raw_target),
-            consumed: true,
-            verdict: InputRoutingVerdict::ConsumedByUi,
-            ..Default::default()
-        })
+        );
     }
 
     fn finish_scrub(
         &mut self,
         tree: &mut UiTree,
         store: &mut DataStore,
-        identity: (InputDeviceId, PointerId),
+        identity: PointerContact,
         submit: bool,
         reason: ChangeReason,
     ) -> bool {

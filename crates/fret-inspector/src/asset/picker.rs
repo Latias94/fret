@@ -287,18 +287,18 @@ impl AssetPicker {
         }
         let parts = AssetPickerParts::read(tree, mount, root)?;
         let model = model_path(mount, store, root).ok_or(AssetPickerError::ModelPath)?;
-        let search = runtime.control(parts.search).filter(|&id| {
-            runtime.state(id).is_some_and(|state| {
-                state.spec().kind == ControlKind::Combobox
-                    && match state.port() {
-                        ValuePort::Controlled { request: Some(request), .. } => {
-                            store.action_interner().resolve(*request) == Some(config.pick_action.as_str())
-                        }
-                        ValuePort::AuthoredControlled { request: "change", .. } => true,
-                        _ => false,
-                    }
+        let search = runtime
+            .control(parts.search)
+            .filter(|&id| {
+                runtime.state(id).is_some_and(|state| {
+                    state.spec().kind == ControlKind::Combobox
+                        && matches!(state.port(), ValuePort::AuthoredControlled { request: "change", .. })
+                })
             })
-        }).ok_or(AssetPickerError::Part { part: SEARCH, requirement: "must be a combobox with a controlled value and the configured pick action" })?;
+            .ok_or(AssetPickerError::Part {
+                part: SEARCH,
+                requirement: "must be a combobox with a controlled value and the configured pick action",
+            })?;
         let popup = runtime
             .state(search)
             .and_then(|state| state.part(CONTENT))

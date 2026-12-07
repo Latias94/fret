@@ -14,8 +14,8 @@ use thiserror::Error;
 
 use super::finite;
 use crate::{
-    ChangeSource, DirtyFlags, EventKind, NodeId, NodeStyle, PseudoState, SeatId, Transform2d,
-    UiTree, UiValue,
+    ChangeSource, DirtyFlags, EventKind, NodeId, NodeStyle, OccupantId, PseudoState, SeatId,
+    Transform2d, UiTree, UiValue,
     tree::{
         accessors, records,
         style::{
@@ -134,6 +134,7 @@ records! {
     pub enum AnimationIterations { Count(NonZeroU32), Infinite }
     #[derive()]
     struct TransitionTrack {
+        occupant: OccupantId,
         property: MotionProperty,
         spec: TransitionSpec,
         running: Option<RunningTransition>,
@@ -144,6 +145,7 @@ records! {
     #[derive()]
     struct Timeline {
         animation: Arc<Animation>, elapsed: f64, sampled: Option<(f32, bool)>, markers: MarkerCursor,
+        occupant: Option<OccupantId>,
         resume_from: Option<ResumeSamples>,
         origin: (ChangeSource, SeatId), started: bool, settled: bool, rate: f32, paused: bool,
         hold_delay: bool,
@@ -548,6 +550,13 @@ impl RunningTransition {
 }
 
 impl TransitionTrack {
+    fn retire(&mut self, occupant: OccupantId) -> Option<(MotionProperty, Sample, bool)> {
+        self.occupant = occupant;
+        self.retained_for_reopen = false;
+        let remove_shadow = std::mem::take(&mut self.remove_shadow_on_end);
+        Some((self.property, self.running.take()?.target(), remove_shadow))
+    }
+
     fn retarget(&mut self, from: Sample, to: Sample, reduced: bool) -> bool {
         if reduced {
             self.running = None;
@@ -669,6 +678,7 @@ impl Timeline {
         animation: Arc<Animation>,
         origin: (ChangeSource, SeatId),
         resume_from: Option<ResumeSamples>,
+        occupant: Option<OccupantId>,
     ) -> Self {
         let elapsed = -f64::from(animation.delay);
         Self {
@@ -676,6 +686,7 @@ impl Timeline {
             animation,
             elapsed,
             origin,
+            occupant,
             resume_from,
             sampled: None,
             started: false,
@@ -710,6 +721,9 @@ impl Timeline {
     }
 
     fn event(&self, tree: &mut UiTree, id: NodeId, event: EventKind) {
+        if self.occupant.is_some_and(|owner| !owner.is_live_in(tree)) {
+            return;
+        }
         let (source_kind, seat) = self.origin;
         let _ = tree.trigger_for_seat(id, &event, source_kind, seat);
         let cue = match event {
@@ -728,6 +742,11 @@ impl Timeline {
         exit: bool,
         budget: &mut MarkerBudget,
     ) -> bool {
+        if self.occupant.is_some_and(|owner| !owner.is_live_in(tree)) {
+            self.sampled = None;
+            self.settled = true;
+            return true;
+        }
         if !self.needs_tick(tree.motion.reduced) {
             return self.update_sample(tree.motion.reduced, exit, false);
         }
@@ -1436,7 +1455,10 @@ impl UiTree {
         }
     }
     pub fn set_transitions(&mut self, id: NodeId, specs: &[(MotionProperty, TransitionSpec)]) {
-        if self.kind(id).is_none() || specs.is_empty() && !self.motion.nodes.contains_key(&id) {
+        let Some(occupant) = self.occupant_id(id) else {
+            return;
+        };
+        if specs.is_empty() && !self.motion.nodes.contains_key(&id) {
             return;
         }
         let node = self.motion.nodes.entry(id).or_default();
@@ -1446,24 +1468,20 @@ impl UiTree {
             .filter(|(_, spec)| valid_duration(spec.duration))
         {
             let index = old.iter().position(|t| t.property == property);
-            let (running, remove_shadow_on_end, retained_for_reopen) = index
-                .map(|i| {
-                    let old_track = old.swap_remove(i);
-                    (
-                        old_track.running,
-                        old_track.remove_shadow_on_end,
-                        old_track.retained_for_reopen,
-                    )
-                })
-                .unwrap_or((None, false, false));
-            node.transitions.push(TransitionTrack {
-                property,
-                spec,
-                running,
-                remove_shadow_on_end,
-                retained_for_reopen,
-                temporary: false,
-            });
+            let mut track = index
+                .map(|i| old.swap_remove(i))
+                .unwrap_or(TransitionTrack {
+                    occupant,
+                    property,
+                    spec,
+                    running: None,
+                    remove_shadow_on_end: false,
+                    retained_for_reopen: false,
+                    temporary: false,
+                });
+            track.spec = spec;
+            track.temporary = false;
+            node.transitions.push(track);
         }
         let mut targets = SmallVec::<[_; 2]>::new();
         for mut track in old {
@@ -1632,6 +1650,9 @@ impl UiTree {
 
     /// Starts the queued entrance timelines at the settled layer position.
     pub fn start_deferred_animation(&mut self, id: NodeId) {
+        let Some(occupant) = self.occupant_id(id) else {
+            return;
+        };
         if self.pseudo_state(id).contains(PseudoState::EXITING)
             || !self
                 .motion
@@ -1660,8 +1681,12 @@ impl UiTree {
                 };
                 let resume_from = std::mem::take(&mut entrance.resume)
                     .then(|| tree.live_animation_samples(id, &entrance.animation));
-                let mut timeline =
-                    Timeline::new(Arc::clone(&entrance.animation), origin, resume_from);
+                let mut timeline = Timeline::new(
+                    Arc::clone(&entrance.animation),
+                    origin,
+                    resume_from,
+                    Some(occupant),
+                );
                 timeline.hold_delay = true;
                 timeline.tick(tree, id, 0.0, false, &mut budget);
                 slot.timeline = Some(timeline);
@@ -1678,7 +1703,10 @@ impl UiTree {
         origin: (ChangeSource, SeatId),
         deferred: bool,
     ) {
-        if self.kind(id).is_none() || self.pseudo_state(id).contains(PseudoState::EXITING) {
+        let Some(occupant) = self.occupant_id(id) else {
+            return;
+        };
+        if self.pseudo_state(id).contains(PseudoState::EXITING) {
             return;
         }
         let animation = animation.filter(Animation::valid);
@@ -1739,7 +1767,7 @@ impl UiTree {
             if let Some(animation) = animation.filter(|_| !deferred) {
                 let resume_from =
                     pending_resume.then(|| tree.live_animation_samples(id, &animation));
-                let mut timeline = Timeline::new(animation, origin, resume_from);
+                let mut timeline = Timeline::new(animation, origin, resume_from, Some(occupant));
                 timeline.tick(tree, id, 0.0, false, &mut MarkerBudget::default());
                 slot.timeline = Some(timeline);
             }
@@ -1818,6 +1846,39 @@ impl UiTree {
     /// Leaves the current native animation samples in place for a visually retiring node.
     pub fn freeze_motion_samples(&mut self, id: NodeId) {
         self.with_node_motion(id, |_, node| node.frozen = true);
+    }
+
+    /// Drops recycled motion samples and completion routes. Presence keeps its own exit state.
+    pub(crate) fn retire_motion_occupant(&mut self, occupant: OccupantId) {
+        let id = occupant.node;
+        if self.motion.starting.remove(&id) {
+            self.set_pseudo_state(id, PseudoState::STARTING, false);
+        }
+        if !self.motion.nodes.contains_key(&id) {
+            return;
+        }
+        let mut targets = SmallVec::<[_; 2]>::new();
+        self.with_node_motion(id, |tree, node| {
+            if node.exit_phase.is_none() {
+                for track in &mut node.transitions {
+                    targets.extend(track.retire(occupant));
+                }
+                node.transitions.retain(|track| !track.temporary);
+            }
+            if let Some(player) = &mut node.player {
+                player.timelines.clear();
+                player.manual.clear();
+                player.marker_next = 0;
+            }
+            if node.frozen {
+                targets.clear();
+            } else {
+                node.update_player(tree, id);
+            }
+        });
+        for (property, target, remove) in targets {
+            self.write_transition_target(id, property, target, remove);
+        }
     }
 
     /// Captures the input or programmatic origin at a motion commit.
@@ -2107,7 +2168,7 @@ impl UiTree {
                         .as_ref()
                         .is_some_and(|player| !player.animation.tracks.is_empty());
                 let resume_from = from_live.then(|| tree.live_animation_samples(id, &animation));
-                let mut exit = Timeline::new(animation, (source_kind, seat), resume_from);
+                let mut exit = Timeline::new(animation, (source_kind, seat), resume_from, None);
                 exit.tick(tree, id, 0.0, true, &mut MarkerBudget::default());
                 node.player.get_or_insert_with(Box::default).exit =
                     (!exit.settled || waits_for_styles).then_some(exit);
@@ -2175,6 +2236,15 @@ impl UiTree {
         let origin = self.cue_origin();
         self.with_node_motion(id, |tree, node| {
             node.exit_phase = None;
+            if let Some(occupant) = tree.occupant_id(id) {
+                for track in &mut node.transitions {
+                    if track.occupant != occupant {
+                        track.retire(occupant);
+                    }
+                }
+                node.transitions
+                    .retain(|track| !track.temporary || track.running.is_some());
+            }
             if let Some(player) = &mut node.player
                 && let Some(mut exit) = player.exit.take()
             {
@@ -2220,7 +2290,9 @@ impl UiTree {
         if let Ok(delta) = Duration::try_from_secs_f32(dt) {
             self.motion.elapsed = self.motion.elapsed.saturating_add(delta);
         }
-        let mut busy = self.reap_mount_interaction_scopes();
+        let mut busy = self.reap_mount_interaction_scopes()
+            | self.reconcile_revoked_transfer_drags()
+            | self.tick_frame_caret(dt);
         while let Some(id) = self.motion.starting.pop_first() {
             self.set_pseudo_state(id, PseudoState::STARTING, false);
             busy = true;
@@ -2245,7 +2317,14 @@ impl UiTree {
                 && !reduced
                 && !node.transitions_suspended;
             let mut remove_shadow = [false; 2];
+            let occupant = self.occupant_id(id);
             for transition in &mut node.transitions {
+                if node.exit_phase.is_none() && occupant != Some(transition.occupant) {
+                    transition.running = None;
+                    transition.retained_for_reopen = false;
+                    transition.remove_shadow_on_end = false;
+                    continue;
+                }
                 if let Some(value) = transition.tick(dt, reduced) {
                     let property = transition.property;
                     busy |= if !matches!(property, MotionProperty::MaterialParam(_))
@@ -2331,6 +2410,9 @@ impl UiTree {
                 node.exit_phase = None;
                 for track in &mut node.transitions {
                     track.retained_for_reopen = false;
+                    if let Some(occupant) = occupant {
+                        track.occupant = occupant;
+                    }
                 }
                 if self.layers.contains(id) {
                     if let Some(player) = &mut node.player {
@@ -2509,13 +2591,153 @@ impl KeyframeTrack {
 #[cfg(test)]
 mod tests {
     use crate::{
-        ActionId, ChangeSource, EventKind, NodeKind, NodeStyle, SeatId, UiAction, UiTree,
+        ActionId, ChangeSource, EventKind, NodeId, NodeKind, NodeStyle, SeatId, UiAction, UiTree,
+        UiValue,
         behaviors::{AnimationMarker, Layer, LayerKind, MarkerEvent, PlacementTarget},
         input::{CueId, CueSpec, CueTrigger, HapticKind},
         layout::{LayoutPass, ViewportMetrics},
     };
 
-    use super::{Animation, Curve, MotionProperty, TransitionSpec};
+    use super::{Animation, Curve, KeyframeTrack, MotionProperty, TransitionSpec};
+
+    fn slide() -> Animation {
+        Animation {
+            tracks: vec![
+                KeyframeTrack::new(
+                    MotionProperty::TranslateX,
+                    vec![(0.0, UiValue::F64(0.0)), (1.0, UiValue::F64(16.0))],
+                )
+                .unwrap(),
+            ],
+            ..Animation::default()
+        }
+    }
+
+    fn transition_opacity(tree: &mut UiTree, id: NodeId, opacity: f32) {
+        tree.set_transitions(
+            id,
+            &[(
+                MotionProperty::Opacity,
+                TransitionSpec {
+                    duration: 1.0,
+                    curve: Curve::Linear,
+                },
+            )],
+        );
+        tree.node_mut(id).unwrap().set_opacity(opacity).unwrap();
+    }
+
+    fn triggers(tree: &mut UiTree) -> Vec<ActionId> {
+        tree.drain_actions()
+            .map(|action| match action {
+                UiAction::Trigger { action, .. } => action,
+                _ => panic!("unexpected action {action:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn recycling_retires_ordinary_timelines_markers_and_transitions() {
+        let mut tree = UiTree::new();
+        let id = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let mut animation = slide();
+        let marker = ActionId(3);
+        animation.markers.push(AnimationMarker {
+            offset: 0.75,
+            event: MarkerEvent::Emit(marker),
+        });
+        tree.set_event_actions(
+            id,
+            &[
+                (EventKind::AnimationEnd, ActionId(1)),
+                (EventKind::TransitionEnd, ActionId(2)),
+            ],
+        );
+        tree.set_animation(id, Some(animation.clone()));
+        transition_opacity(&mut tree, id, 0.5);
+        assert!(tree.tick_animations(0.25));
+        assert_eq!(tree.style(id).unwrap().opacity, 0.875);
+        assert_eq!(
+            tree.motion_sample(id, MotionProperty::TranslateX).unwrap()[0],
+            4.0
+        );
+        assert!(triggers(&mut tree).is_empty());
+
+        let old = tree.occupant_id(id).unwrap();
+        assert!(tree.retire_occupant(id).is_some());
+        assert!(!old.is_live_in(&tree));
+        let (animation_end, transition_end) = (ActionId(4), ActionId(5));
+        tree.set_event_actions(
+            id,
+            &[
+                (EventKind::AnimationEnd, animation_end),
+                (EventKind::TransitionEnd, transition_end),
+            ],
+        );
+        assert!(!tree.animation_running(id));
+        assert_eq!(tree.style(id).unwrap().opacity, 0.5);
+        assert_eq!(
+            tree.motion_sample(id, MotionProperty::TranslateX).unwrap()[0],
+            0.0
+        );
+        let _ = tree.tick_animations(1.0);
+        assert!(triggers(&mut tree).is_empty());
+
+        tree.set_animation(id, Some(animation));
+        tree.node_mut(id).unwrap().set_opacity(1.0).unwrap();
+        assert!(tree.tick_animations(1.0));
+        assert_eq!(triggers(&mut tree), [transition_end, marker, animation_end]);
+    }
+
+    #[test]
+    fn presence_exit_retains_its_epoch_and_samples_across_retirement() {
+        let mut tree = UiTree::new();
+        let id = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let (animation_end, transition_end) = (ActionId(1), ActionId(2));
+        tree.set_event_actions(
+            id,
+            &[
+                (EventKind::AnimationEnd, animation_end),
+                (EventKind::TransitionEnd, transition_end),
+            ],
+        );
+        tree.set_exit_transition(id, true);
+        tree.set_exit_animation(id, Some(slide().into()));
+        assert!(tree.start_branch_exit(id));
+        let exit = tree.transition_epoch(id).unwrap();
+        transition_opacity(&mut tree, id, 0.0);
+        tree.finish_exit_transition(id);
+        assert!(tree.tick_animations(0.25));
+        let opacity = tree.style(id).unwrap().opacity;
+        assert_eq!(opacity, 0.75);
+        assert!(tree.retire_occupant(id).is_some());
+        assert_eq!(tree.transition_epoch(id), Some(exit));
+        assert_eq!(tree.style(id).unwrap().opacity, opacity);
+        assert!(tree.animation_running(id));
+        assert!(triggers(&mut tree).is_empty());
+
+        assert!(tree.tick_animations(0.75));
+        assert_eq!(tree.finish_branch_exit(id), Some(exit));
+        assert_eq!(triggers(&mut tree), [transition_end, animation_end]);
+    }
+
+    #[test]
+    fn retirement_leaves_frozen_presence_paint_in_place() {
+        let mut tree = UiTree::new();
+        let id = tree.spawn(NodeKind::Box, NodeStyle::default());
+        tree.set_animation(id, Some(slide()));
+        transition_opacity(&mut tree, id, 0.0);
+        assert!(tree.tick_animations(0.25));
+        tree.freeze_motion_samples(id);
+        assert!(tree.retire_occupant(id).is_some());
+        let _ = tree.tick_animations(1.0);
+        assert_eq!(tree.style(id).unwrap().opacity, 0.75);
+        assert_eq!(
+            tree.motion_sample(id, MotionProperty::TranslateX).unwrap()[0],
+            4.0
+        );
+        assert!(!tree.animation_running(id));
+    }
 
     #[test]
     fn closing_a_placed_menu_cancels_its_entrance_and_rearms_it_for_reopen() {

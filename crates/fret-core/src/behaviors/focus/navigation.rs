@@ -161,7 +161,7 @@ impl UiTree {
             |id| {
                 self.has_role(id, SemanticsRole::Option)
                     && self.is_within(id, popup)
-                    && self.can_interact_for_seat(root, seat, id, Interaction::Focus)
+                    && self.can_navigate_input_to(root, seat, id)
             },
             |id| SpatialNav::score(bounds, self.spatial_bounds(id, from)?, direction),
         );
@@ -186,7 +186,7 @@ impl UiTree {
             .unwrap_or(root);
         let Some(from) = current else {
             let next = self.tab_candidate(scope, None, false, true, seat, &|id| {
-                self.can_interact_for_seat(root, seat, id, Interaction::Focus)
+                self.can_navigate_input_to(root, seat, id)
             });
             return self.navigate_to(root, seat, next) || trap.is_some();
         };
@@ -207,7 +207,7 @@ impl UiTree {
         {
             let enabled: SmallVec<[NodeId; 8]> = self
                 .radio_options(group)
-                .filter(|&id| self.can_interact_for_seat(root, seat, id, Interaction::Focus))
+                .filter(|&id| self.can_navigate_input_to(root, seat, id))
                 .collect();
             if let Some(next) =
                 RovingFocus::step(&enabled, Some(from), step).filter(|&next| next != from)
@@ -220,7 +220,7 @@ impl UiTree {
         }
 
         let from_bounds = self.visual_bounds(from).unwrap_or_default();
-        let eligible = |id| self.can_interact_for_seat(root, seat, id, Interaction::Focus);
+        let eligible = |id| self.can_navigate_input_to(root, seat, id);
         let axis = NavTrap::axis(direction);
         let manifold = self
             .focus
@@ -318,7 +318,7 @@ impl UiTree {
             else {
                 return block_unavailable.then_some(true);
             };
-            let eligible = |id| self.can_interact_for_seat(root, seat, id, Interaction::Focus);
+            let eligible = |id| self.can_navigate_input_to(root, seat, id);
             let focus = self.forwarded_focus(target, &eligible);
             if focus != from
                 && self.can_focus(focus)

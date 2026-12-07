@@ -2,7 +2,7 @@ use fret_base::{BaseRuntime, ControlId, EditKey, RowKey, TreeRow, WriteOutcome, 
 use fret_core::{
     ChangeSource, EditMode, EditPhase, InputEvent, KeyCode, KeyStroke, NodeId, PointerId,
     PseudoState, UiAction, UiTree,
-    input::{GestureSpec, InputOrigin, PointerButton},
+    input::{GestureSpec, InputDeviceId, InputOrigin, PointerButton},
     layout::{LayoutPass, ViewportMetrics},
     semantics::{SemanticsActions, SemanticsFlags, SemanticsRole},
 };
@@ -222,7 +222,11 @@ impl Ui {
     }
 
     fn actions(&mut self) -> Vec<UiAction> {
-        self.store.drain_actions(&mut self.tree)
+        self.store
+            .publish_frame(&mut self.tree, [])
+            .unwrap()
+            .into_actions()
+            .collect::<Vec<_>>()
     }
 
     fn assert_radial_commit(&mut self, expected: &str) -> EditKey {
@@ -308,6 +312,65 @@ fn radial_default_commits_on_release() {
     ui.move_to(east);
     assert!(ui.actions().is_empty());
     ui.up(east);
+    ui.assert_radial_commit("east");
+}
+
+#[test]
+fn radial_ignores_a_release_and_cancel_from_another_mouse() {
+    let mut ui = Ui::radial("deadzone: 20");
+    let radial = ui.control_node();
+    let center = ui.center(radial);
+    let east = [center[0] + 60.0, center[1]];
+    let owner = InputDeviceId(1);
+    let other = InputDeviceId(2);
+    let root = ui.mount.root();
+    let dispatch = |ui: &mut Ui, device, event| {
+        ui.base.dispatch_for_pointer(
+            &mut ui.tree,
+            &mut ui.store,
+            root,
+            event,
+            Default::default(),
+            (Some(device), None),
+        );
+    };
+    dispatch(
+        &mut ui,
+        owner,
+        InputEvent::PointerDown {
+            id: MOUSE,
+            button: PRIMARY,
+            point: center,
+        },
+    );
+    assert_eq!(
+        ui.tree
+            .pointer_capture_for_device(owner, MOUSE)
+            .unwrap()
+            .target,
+        radial
+    );
+    dispatch(
+        &mut ui,
+        other,
+        InputEvent::PointerUp {
+            id: MOUSE,
+            button: PRIMARY,
+            point: east,
+        },
+    );
+    dispatch(&mut ui, other, InputEvent::PointerCancel { id: MOUSE });
+    assert!(ui.actions().is_empty());
+    assert!(ui.tree.pointer_capture_for_device(owner, MOUSE).is_some());
+    dispatch(
+        &mut ui,
+        owner,
+        InputEvent::PointerUp {
+            id: MOUSE,
+            button: PRIMARY,
+            point: east,
+        },
+    );
     ui.assert_radial_commit("east");
 }
 

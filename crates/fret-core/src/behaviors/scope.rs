@@ -7,8 +7,8 @@ use smallvec::SmallVec;
 
 use super::{DismissReason, Layer, LayerKind, NavTrap, PlacementTarget};
 use crate::{
-    CommandContext, NodeId, OccupantEpoch, OccupantId, PseudoState, TreeError, TreeId, UiTree,
-    tree::next_identity,
+    CommandContext, NodeId, OccupantEpoch, OccupantId, PseudoState, SeatId, TreeError, TreeId,
+    UiTree, tree::next_identity,
 };
 
 /// A boundary registration issued by the scope tree of one [`TreeId`].
@@ -33,6 +33,12 @@ pub enum InputRoutePolicy {
     UiOnly,
     UiThenEngine,
     EngineOnly,
+}
+
+impl InputRoutePolicy {
+    pub(crate) fn allows_ui(self) -> bool {
+        self != Self::EngineOnly
+    }
 }
 
 /// Independent routing rules of a registered scope boundary.
@@ -380,19 +386,27 @@ impl UiTree {
         node: NodeId,
         policy: Option<InputRoutePolicy>,
     ) -> Option<ScopeId> {
-        let Some(input_route_policy) = policy else {
+        let old = self
+            .live_scope_at(node, ScopeKind::ActiveStack)
+            .map(|scope| scope.policy.input_route_policy);
+        let scope = if let Some(input_route_policy) = policy {
+            self.register_retained_scope(
+                node,
+                ScopeKind::ActiveStack,
+                Some(self.interaction_root(node)),
+                ScopePolicy {
+                    input_route_policy,
+                    ..ScopePolicy::default()
+                },
+            )
+        } else {
             self.scope_tree.unregister(node, ScopeKind::ActiveStack);
-            return None;
+            None
         };
-        self.register_retained_scope(
-            node,
-            ScopeKind::ActiveStack,
-            Some(self.interaction_root(node)),
-            ScopePolicy {
-                input_route_policy,
-                ..ScopePolicy::default()
-            },
-        )
+        if old != policy && (scope.is_some() || old.is_some()) {
+            self.reconcile_input_route_policy();
+        }
+        scope
     }
 
     pub(crate) fn register_retained_scope(
@@ -446,8 +460,8 @@ impl UiTree {
             })
     }
 
-    /// Projects a registration's current parent and surface from retained ancestry. This also
-    /// covers a boundary registered before its enclosing mount or before an authored reparent.
+    /// Projects a registration's live state. Ordinary boundaries follow retained ancestry.
+    /// Presentations keep the logical parent and surface recorded at opening.
     pub fn scope_record(&self, id: ScopeId) -> Option<ScopeRecord> {
         let mut scope = self.scope_tree.get(id)?;
         if self.occupant_epoch(scope.node) != Some(scope.occupant) {
@@ -466,21 +480,6 @@ impl UiTree {
                 && (scope.kind != ScopeKind::KeyContext || self.key_context_scope_live(scope.node));
         } else {
             scope.active &= self.layer_presentation_is_live(scope.node);
-            scope.logical_parent = scope
-                .logical_opener
-                .filter(|opener| opener.is_live_in(self))
-                .and_then(|opener| self.nearest_scope(opener.node))
-                .or_else(|| {
-                    scope
-                        .parent_presentation
-                        .filter(|&parent| self.scope_tree.get(parent).is_some())
-                })
-                .or_else(|| {
-                    scope
-                        .mount_scope
-                        .and_then(|mount| self.scope_tree.scope_for(mount, ScopeKind::Mount))
-                })
-                .or(scope.surface_registration);
         }
         Some(scope)
     }
@@ -526,12 +525,36 @@ impl UiTree {
             if scope.active && scope.kind == ScopeKind::ActiveStack {
                 return scope.policy.input_route_policy;
             }
-            next = scope.logical_parent;
+            next = if scope.kind.is_presentation() {
+                // Policy follows the opener's current stack even if that stack was registered
+                // after the presentation opened. The opening's logical parent stays pinned.
+                self.layer_logical_opener(scope.node)
+                    .and_then(|opener| self.nearest_scope(opener.node))
+                    .or(scope.logical_parent)
+            } else {
+                scope.logical_parent
+            };
         }
         self.live_scope_at(surface, ScopeKind::ActiveStack)
             .map_or(InputRoutePolicy::UiThenEngine, |scope| {
                 scope.policy.input_route_policy
             })
+    }
+
+    pub(crate) fn focused_input_route_policy(
+        &self,
+        surface: NodeId,
+        seat: SeatId,
+    ) -> InputRoutePolicy {
+        let target = self.focused_for_seat(seat).filter(|&node| {
+            self.can_interact_for_seat(surface, seat, node, super::Interaction::Focus)
+        });
+        self.input_route_policy(
+            surface,
+            target
+                .or_else(|| self.focus_trap(surface, seat))
+                .unwrap_or(surface),
+        )
     }
 
     pub(super) fn overlay_anchor(layer: Layer) -> Option<NodeId> {
@@ -645,9 +668,6 @@ impl UiTree {
     pub(super) fn update_layer_scope(&mut self, layer: Layer) {
         if let Some(mut scope) = self.scope_tree.presentation(layer.root) {
             scope.policy = Self::layer_policy(layer);
-            scope.logical_opener = scope
-                .logical_opener
-                .or_else(|| self.occupant_id(Self::overlay_anchor(layer)?));
             self.scope_tree.update(scope);
         }
     }

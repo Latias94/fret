@@ -16,7 +16,10 @@ use fret_data::{
     DataStore, UiValue,
     frame::{AuthoredEdit, SettlementOutcome, SurfaceFrame, SurfaceFrameInput},
     parse_blueprint,
-    patch::{MountDelta, MountOptions, MountedBlueprint, patch_blueprint},
+    patch::{
+        MountAdmission, MountDelta, MountOptions, MountedBlueprint, ResidentMountCandidate,
+        patch_blueprint,
+    },
 };
 use fret_render::DrawList;
 
@@ -870,21 +873,21 @@ fn shared_tree_clocks_advance_once_per_epoch_after_input_refresh() {
                     },
                     &mut controls,
                 );
-                let input =
+                let mut input =
                     SurfaceFrameInput::new(root, ViewportMetrics::new([24.0; 2]), 1.0, dt_seconds)
                         .with_frame_epoch(epoch);
-                let base_before = runtime.controls.frame_counter();
-                let core_before = runtime.frame.tree.motion_time();
-                runtime.refresh_for_input(input, []).unwrap();
-                assert_eq!(runtime.controls.frame_counter(), base_before);
-                assert_eq!(runtime.frame.tree.motion_time(), core_before);
                 if explicit_sample {
-                    runtime = runtime.with_clock(FrameClockSample {
+                    input = input.with_clock(FrameClockSample {
                         frame_epoch: epoch,
                         dt_seconds,
                         monotonic_ns: epoch * 125_000_000,
                     });
                 }
+                let base_before = runtime.controls.frame_counter();
+                let core_before = runtime.frame.tree.motion_time();
+                runtime.refresh_for_input(input, []).unwrap();
+                assert_eq!(runtime.controls.frame_counter(), base_before);
+                assert_eq!(runtime.frame.tree.motion_time(), core_before);
                 runtime.step(input, []).unwrap();
                 assert_eq!(controls.frame_counter(), epoch);
                 assert_eq!(
@@ -894,6 +897,299 @@ fn shared_tree_clocks_advance_once_per_epoch_after_input_refresh() {
             }
         }
     }
+}
+
+#[test]
+fn input_refresh_buffers_earlier_authored_reads_before_local_edits() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut controls = BaseRuntime::default();
+    let mut mount = controls
+        .mount(
+            &mut tree,
+            &mut store,
+            parse_blueprint(
+                r#"@fret(1)
+                action observe(Bool)
+                state flag: Bool = false
+                template Root {
+                    button { key: "observe"; on click => emit observe(flag) }
+                    toggle { key: "toggle"; value <=> flag; box @part(trigger) { key: "change" } }
+                }"#,
+            )
+            .unwrap(),
+            "Root",
+            Default::default(),
+        )
+        .unwrap();
+    let root = mount.root();
+    let observer = tree.find_by_key(root, "observe").unwrap();
+    let change = tree.find_by_key(root, "change").unwrap();
+    let flag = mount.module_local_path(&store, observer, "flag").unwrap();
+    assert!(tree.trigger(observer, &EventKind::Click, ChangeSource::Mouse));
+    assert!(
+        controls
+            .handle(
+                &mut tree,
+                &mut store,
+                root,
+                ControlInput {
+                    target: change,
+                    seat: SeatId::PRIMARY,
+                    source: ChangeSource::Mouse,
+                    event: ControlEvent::Activate,
+                },
+            )
+            .is_some()
+    );
+    let mut text = TextLayoutCache::new();
+    let mut paint_cache = PaintCache::default();
+    let mut draw_list = DrawList::default();
+    let mut runtime = UiSurfaceRuntime::new(
+        SurfaceFrame {
+            tree: &mut tree,
+            store: &mut store,
+            text: &mut text,
+            paint_cache: &mut paint_cache,
+            draw_list: &mut draw_list,
+        },
+        &mut controls,
+    );
+    let input = SurfaceFrameInput::new(root, ViewportMetrics::new([100.0; 2]), 1.0, 0.0);
+    runtime.refresh_for_input(input, [&mut mount]).unwrap();
+    assert_eq!(runtime.frame.store.get(flag), Some(&UiValue::Bool(true)));
+    assert!(
+        runtime
+            .frame
+            .tree
+            .trigger(observer, &EventKind::Click, ChangeSource::Mouse)
+    );
+    let actions: Vec<_> = runtime
+        .publish([&mut mount], |_, _, _, _| {})
+        .unwrap()
+        .into_actions()
+        .collect();
+    assert!(
+        matches!(
+            actions.as_slice(),
+            [
+                UiAction::Trigger {
+                    payload: Some(UiValue::Bool(false)),
+                    ..
+                },
+                UiAction::Trigger {
+                    payload: Some(UiValue::Bool(true)),
+                    ..
+                },
+            ]
+        ),
+        "{actions:?}"
+    );
+    assert!(
+        runtime
+            .publish([&mut mount], |_, _, _, _| {})
+            .unwrap()
+            .actions
+            .is_empty()
+    );
+}
+
+#[test]
+fn single_mount_reload_cannot_publish_unadmitted_peer_structure() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut controls = BaseRuntime::default();
+    let rows = store.path("rows");
+    assert!(store.set(rows, vec![1_i64.into(), 1_i64.into()].into()));
+    let first = |text| parse_blueprint(text).unwrap();
+    let mut first_mount = controls
+        .mount(
+            &mut tree,
+            &mut store,
+            first("@fret(1)\ntemplate Root { text { value: \"original\" } }"),
+            "Root",
+            Default::default(),
+        )
+        .unwrap();
+    let mut peer = controls
+        .mount(
+            &mut tree,
+            &mut store,
+            parse_blueprint(
+                r#"@fret(1)
+                state show: Bool = false
+                template Root {
+                    toggle { key: "toggle"; value <=> show; box @part(trigger) { key: "change" } }
+                    if (show) { for row in (rows) key (row.self) { text { value: row } } }
+                }"#,
+            )
+            .unwrap(),
+            "Root",
+            Default::default(),
+        )
+        .unwrap();
+    let peer_root = peer.root();
+    let change = tree.find_by_key(peer_root, "change").unwrap();
+    let show = peer.module_local_path(&store, change, "show").unwrap();
+    assert!(
+        controls
+            .handle(
+                &mut tree,
+                &mut store,
+                peer_root,
+                ControlInput {
+                    target: change,
+                    seat: SeatId::PRIMARY,
+                    source: ChangeSource::Mouse,
+                    event: ControlEvent::Activate,
+                }
+            )
+            .is_some()
+    );
+    let replacement = "@fret(1)\ntemplate Root { text { value: \"replacement\" } }";
+    let before = store.value_revision();
+    assert!(
+        controls
+            .reload(&mut tree, &mut store, &mut first_mount, first(replacement))
+            .is_err()
+    );
+    assert_eq!(store.value_revision(), before);
+    assert_eq!(store.get(show), Some(&UiValue::Bool(false)));
+    assert_eq!(
+        tree.kind(tree.children(first_mount.root())[0]),
+        Some(&NodeKind::Text("original".into()))
+    );
+    assert!(
+        controls
+            .flush(&mut tree, &mut store, &mut peer)
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate row key")
+    );
+
+    struct NoKit;
+    impl MountAdmission for NoKit {
+        fn prepare(
+            &mut self,
+            _: &UiTree,
+            _: &mut DataStore,
+            _: &MountedBlueprint,
+            _: &ResidentMountCandidate<'_>,
+        ) -> Result<(), fret_data::BlueprintError> {
+            Ok(())
+        }
+        fn commit(&mut self, _: &mut UiTree, _: &DataStore, _: &MountedBlueprint, _: &MountDelta) {}
+    }
+    assert!(store.set(rows, vec![1_i64.into(), 2_i64.into()].into()));
+    controls
+        .reload_with_mount_admission(
+            &mut tree,
+            &mut store,
+            &mut first_mount,
+            first(replacement),
+            [&mut peer],
+            &mut NoKit,
+        )
+        .unwrap();
+    assert_eq!(store.get(show), Some(&UiValue::Bool(true)));
+}
+
+#[test]
+fn kit_admission_failure_preserves_live_bindings_and_source() {
+    #[derive(Default)]
+    struct Kit {
+        slot: Option<NodeId>,
+        commits: usize,
+    }
+    impl MountAdmission for Kit {
+        fn prepare(
+            &mut self,
+            tree: &UiTree,
+            store: &mut DataStore,
+            mount: &MountedBlueprint,
+            candidate: &ResidentMountCandidate<'_>,
+        ) -> Result<(), fret_data::BlueprintError> {
+            let mut keys = std::collections::HashSet::new();
+            for control in candidate.controllers(tree, "toggle") {
+                for part in control
+                    .owned_parts(tree, mount)
+                    .filter(|part| part.is_part("trigger"))
+                {
+                    let key = part
+                        .property(store, "item-key")
+                        .and_then(|value| value.as_str()?.parse::<usize>().ok());
+                    if !key.is_some_and(|key| keys.insert(key)) {
+                        return Err(fret_data::BlueprintError::new(
+                            part.span(),
+                            "kit requires a unique numeric slot key",
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        }
+        fn commit(
+            &mut self,
+            tree: &mut UiTree,
+            _: &DataStore,
+            mount: &MountedBlueprint,
+            _: &MountDelta,
+        ) {
+            self.commits += 1;
+            self.slot = tree.find_by_key(mount.root(), "slot");
+        }
+    }
+    let blueprint = |key: &str| {
+        parse_blueprint(&format!(r#"@fret(1)
+        template Root {{ toggle {{ key: "owner"; box @part(trigger) {{ key: "slot"; item-key: "{key}" }} }} }}"#)).unwrap()
+    };
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut controls = BaseRuntime::default();
+    let mut mount = controls
+        .mount(
+            &mut tree,
+            &mut store,
+            blueprint("0"),
+            "Root",
+            Default::default(),
+        )
+        .unwrap();
+    let slot = tree.find_by_key(mount.root(), "slot").unwrap();
+    let occupant = tree.occupant_id(slot);
+    let original = std::sync::Arc::clone(mount.module());
+    let mut kit = Kit {
+        slot: Some(slot),
+        ..Default::default()
+    };
+    let error = controls
+        .reload_with_mount_admission(
+            &mut tree,
+            &mut store,
+            &mut mount,
+            blueprint("bad"),
+            [],
+            &mut kit,
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("unique numeric slot key"));
+    assert_eq!(kit.commits, 0);
+    assert_eq!(kit.slot, Some(slot));
+    assert!(std::sync::Arc::ptr_eq(mount.module(), &original));
+    assert_eq!(tree.occupant_id(slot), occupant);
+    assert!(controls.part_owner(slot).is_some());
+    controls
+        .reload_with_mount_admission(
+            &mut tree,
+            &mut store,
+            &mut mount,
+            blueprint("1"),
+            [],
+            &mut kit,
+        )
+        .unwrap();
+    assert_eq!(kit.commits, 1);
+    assert_eq!(kit.slot, Some(slot));
 }
 
 #[test]

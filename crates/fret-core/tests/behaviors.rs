@@ -1,8 +1,8 @@
 use fret_core::behaviors::{
     Animation, AnimationFill, AnimationIterations, Curve, FocusCause, FocusDirection,
     FocusRecovery, FocusScope, FocusStep, KeyframeTrack, Layer, LayerKind, MotionProperty,
-    NavNeighbors, NavTarget, Placement, PlacementSide, PlacementTarget, RovingFocus, SelectionMode,
-    SelectionModel, SelectionOp, SpringState, TransitionSpec, compute_placement,
+    NavNeighbors, NavTarget, Placement, PlacementSide, PlacementTarget, RovingFocus, SpringState,
+    TransitionSpec, compute_placement,
 };
 use fret_core::input::{KeyCode, KeyStroke, Modifiers};
 use fret_core::layout::{Display, LayoutPass, Overflow, ViewportMetrics};
@@ -340,19 +340,6 @@ fn spacing_selection_and_roving_focus_are_headless() {
         (rect, side),
         (Rect::new(68.0, 60.0, 30.0, 20.0), PlacementSide::Above)
     );
-    let rows = ["a", "b", "c"].map(fret_core::behaviors::RowKey::new);
-    let mut selection = SelectionModel::new(SelectionMode::Multiple);
-    assert!(selection.is_empty());
-    assert_eq!(selection.anchor(), None);
-    selection.select(rows[2].clone(), &rows, SelectionOp::Replace);
-    selection.select(rows[0].clone(), &rows, SelectionOp::Extend);
-    let mut selected: Vec<_> = selection.iter().map(|key| key.as_str()).collect();
-    selected.sort_unstable();
-    assert_eq!(selected, ["a", "b", "c"]);
-    assert_eq!(selection.len(), 3);
-    assert_eq!(selection.anchor(), Some(&rows[2]));
-    selection.select(rows[1].clone(), &rows, SelectionOp::Toggle);
-    assert!(!selection.contains("b"));
     assert_eq!(
         RovingFocus::step(
             &[1, 2, 3],

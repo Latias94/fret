@@ -11,7 +11,7 @@ use rustc_hash::{FxHashSet, FxHasher};
 use smol_str::SmolStr;
 
 use crate::{
-    DirtyFlags, NodeId, PseudoState, UiTree,
+    DirtyFlags, NodeId, OccupantId, PseudoState, UiTree,
     semantics::{SemanticsFlags, SemanticsNode, SemanticsProperties},
     state::BoundaryBuffer,
     tree::{accessors, records},
@@ -55,6 +55,19 @@ pub trait UiObserver: Send + Sync {
     /// The callback may reenter observation.
     fn on_invalidation(&self, _node: NodeId, _flags: DirtyFlags, _cause: InvalidationCause) {}
 
+    /// Receives an invalidation stamped with the occupant at the time of the mutation.
+    fn on_occupant_invalidation(
+        &self,
+        owner: OccupantId,
+        flags: DirtyFlags,
+        cause: InvalidationCause,
+    ) {
+        self.on_invalidation(owner.node, flags, cause);
+    }
+
+    /// Revokes an occupant's observation history at the next settled boundary.
+    fn on_occupant_retired(&self, _owner: OccupantId) {}
+
     /// Opts in to computing a public semantic snapshot for each reported frame.
     /// Otherwise `CoreFrameStats::semantics_fingerprint` is zero.
     fn wants_semantics_fingerprint(&self) -> bool {
@@ -62,12 +75,16 @@ pub trait UiObserver: Send + Sync {
     }
 }
 
-type Invalidation = (NodeId, DirtyFlags, InvalidationCause);
+#[derive(Debug)]
+enum ObservationRecord {
+    Invalidated(OccupantId, DirtyFlags, InvalidationCause),
+    Retired(OccupantId),
+}
 
 #[derive(Default)]
 pub(crate) struct Observation {
     observer: Option<Arc<dyn UiObserver>>,
-    pending: BoundaryBuffer<Invalidation, CoreFrameStats>,
+    pending: BoundaryBuffer<ObservationRecord, CoreFrameStats>,
     private_paint: bool,
 }
 
@@ -230,14 +247,29 @@ impl UiTree {
                 .get_or_insert_with(Default::default)
                 .private_paint = true;
         }
+        if self.observer().is_some()
+            && let Some(owner) = self.occupant_id(id)
+            && let Some(observation) = &mut self.observation
+        {
+            let pending = observation.pending.get_mut();
+            pending.summary.invalidations += 1;
+            pending
+                .records
+                .push(ObservationRecord::Invalidated(owner, flags, cause));
+        }
+    }
+
+    pub(crate) fn observe_occupant_retired(&mut self, owner: OccupantId) {
         if let Some(observation) = self
             .observation
             .as_mut()
             .filter(|observation| observation.observer.is_some())
         {
-            let pending = observation.pending.get_mut();
-            pending.summary.invalidations += 1;
-            pending.records.push((id, flags, cause));
+            observation
+                .pending
+                .get_mut()
+                .records
+                .push(ObservationRecord::Retired(owner));
         }
     }
 
@@ -298,8 +330,13 @@ impl UiTree {
     }
 }
 
-fn deliver_invalidations(observer: &dyn UiObserver, records: &[Invalidation]) {
-    for &(node, flags, cause) in records {
-        observer.on_invalidation(node, flags, cause);
+fn deliver_invalidations(observer: &dyn UiObserver, records: &[ObservationRecord]) {
+    for record in records {
+        match *record {
+            ObservationRecord::Invalidated(owner, flags, cause) => {
+                observer.on_occupant_invalidation(owner, flags, cause)
+            }
+            ObservationRecord::Retired(owner) => observer.on_occupant_retired(owner),
+        }
     }
 }

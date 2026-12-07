@@ -183,7 +183,14 @@ impl Scene {
             self.tree
                 .trigger(node, &EventKind::Click, ChangeSource::Mouse)
         );
-        let [action] = self.store.drain_actions(&mut self.tree).try_into().unwrap();
+        let [action] = self
+            .store
+            .publish_frame(&mut self.tree, [])
+            .unwrap()
+            .into_actions()
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
         self.route(&action);
         if self.tools.is_open() {
             self.sync();
@@ -368,7 +375,10 @@ fn two_panels_and_the_host_drain_independent_traces_from_one_tree() {
     );
     let [action] = scene
         .store
-        .drain_actions(&mut scene.tree)
+        .publish_frame(&mut scene.tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>()
         .try_into()
         .unwrap();
     assert_eq!(
@@ -458,7 +468,10 @@ fn independent_skin_mounts_replaces_and_switches_all_five_views() {
     );
     let [action] = scene
         .store
-        .drain_actions(&mut scene.tree)
+        .publish_frame(&mut scene.tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>()
         .try_into()
         .unwrap();
     scene.route(&action);
@@ -614,7 +627,13 @@ fn hard_reset_action_targets_the_selected_mount_and_cancels_preedit() {
     );
     assert!(tree.marked_range_utf16(field).is_some());
     assert!(tree.trigger(reset, &EventKind::Click, ChangeSource::Mouse));
-    let [action] = store.drain_actions(&mut tree).try_into().unwrap();
+    let [action] = store
+        .publish_frame(&mut tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
     assert_eq!(
         tools
             .handle_action(
@@ -662,7 +681,13 @@ fn hard_reset_action_targets_the_selected_mount_and_cancels_preedit() {
             .contains(&field)
     );
     assert!(sibling.take_delta(&mut store).sessions_reset.is_empty());
-    assert!(store.drain_actions(&mut tree).is_empty());
+    assert!(
+        store
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
 }
 
 #[derive(Default)]
@@ -714,6 +739,112 @@ fn observer_and_host_taps_live_only_for_an_open_session() {
     drop(scene.tools);
     scene.tree.observe_frame(&draw);
     assert_eq!(host.0.load(Ordering::Relaxed), 4);
+}
+
+#[test]
+fn retired_subject_drops_selection_preview_collapse_and_history() {
+    let mut scene = Scene::new();
+    scene.open();
+    let leaf = scene.leaf;
+    let row = scene.tools.element_row_root(leaf).unwrap();
+    let branch = scene.tree.find_by_key(row, "fold").unwrap();
+    assert!(
+        scene
+            .tree
+            .trigger(branch, &EventKind::Click, ChangeSource::Mouse)
+    );
+    let [toggle] = scene
+        .store
+        .publish_frame(&mut scene.tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    scene.route(&toggle);
+    scene.sync();
+    assert!(
+        scene
+            .tools
+            .elements()
+            .iter()
+            .any(|row| row.node == leaf && !row.expanded)
+    );
+    scene
+        .tools
+        .select(
+            &mut scene.tree,
+            &mut scene.store,
+            &mut [&mut scene.subject],
+            Some(leaf),
+        )
+        .unwrap();
+    let background = scene.tree.style(leaf).unwrap().background;
+    scene.click("force_hover");
+    assert_ne!(scene.tree.style(leaf).unwrap().background, background);
+    assert!(scene.tools.last_invalidation(leaf).is_some());
+
+    let inspector = scene.tree.find_by_key(row, "inspect").unwrap();
+    assert!(
+        scene
+            .tree
+            .trigger(inspector, &EventKind::Click, ChangeSource::Mouse)
+    );
+    let [select] = scene
+        .store
+        .publish_frame(&mut scene.tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    let select = scene
+        .tools
+        .guard_element_action(&scene.tree, &scene.store, select)
+        .unwrap();
+    scene.tools.set_overlays(OverlayToggles {
+        dirty: true,
+        ..Default::default()
+    });
+    scene.tree.mark_dirty(leaf, fret_core::DirtyFlags::LAYOUT);
+    let _ = scene.tree.retire_occupant(leaf);
+    assert!(scene.tools.layout_blame(&scene.tree).is_none());
+    scene
+        .tools
+        .handle_guarded_element_action(
+            &mut scene.tree,
+            &mut scene.store,
+            &mut [&mut scene.subject],
+            select,
+        )
+        .unwrap();
+    scene.tree.flush_observer_invalidations();
+    assert_eq!(scene.tools.selected(), None);
+    assert!(
+        scene
+            .tools
+            .last_invalidation(leaf)
+            .is_none_or(|record| record.occupant.is_live_in(&scene.tree))
+    );
+    assert!(scene.tools.overlay_descriptors(&scene.tree, &scene.store).iter().all(|overlay| {
+        overlay.node != Some(leaf) || !matches!(overlay.kind, OverlayKind::Dirty { flags, .. } if flags.contains(fret_core::DirtyFlags::LAYOUT))
+    }));
+    scene.sync();
+    assert_eq!(scene.tree.style(leaf).unwrap().background, background);
+    assert!(
+        scene
+            .tools
+            .elements()
+            .iter()
+            .any(|row| row.node == leaf && row.expanded && !row.selected)
+    );
+
+    scene.tree.mark_dirty(leaf, fret_core::DirtyFlags::LAYOUT);
+    scene.tree.flush_observer_invalidations();
+    assert!(scene.tools.last_invalidation(leaf).is_some());
+    assert!(scene.tree.remove_subtree(leaf));
+    scene.tree.flush_observer_invalidations();
+    assert!(scene.tools.last_invalidation(leaf).is_none());
 }
 
 #[test]

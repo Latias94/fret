@@ -2,7 +2,9 @@ use fret_base::{
     BandInsert, NodePool, PoolChange, ScrollAnchor, ScrollFrame, SegmentTree, SizeModel,
     VirtualAxis,
 };
-use fret_core::behaviors::{RowKey, SelectionMode, SelectionModel};
+use fret_core::behaviors::{
+    CollectionTopology, ItemEligibility, RowKey, SelectionCore, SelectionDelta, SelectionMode,
+};
 use fret_core::semantics::{SemanticsNode, SemanticsRole};
 use fret_core::{NodeKind, NodeStyle, PointerButton, PointerId, UiTree, input::PointerCapture};
 
@@ -432,13 +434,25 @@ fn virtual_item_set_metadata_tracks_insertions_and_recycling() {
 
 #[test]
 fn pinned_focus_and_keyed_selection_survive_recycling() {
+    struct Rows<'a>(&'a [RowKey]);
+    impl CollectionTopology<RowKey> for Rows<'_> {
+        fn eligibility(&self, key: &RowKey) -> ItemEligibility {
+            if self.0.contains(key) {
+                ItemEligibility::all()
+            } else {
+                ItemEligibility::empty()
+            }
+        }
+        fn presentation_order<'a>(&'a self) -> impl DoubleEndedIterator<Item = &'a RowKey>
+        where
+            RowKey: 'a,
+        {
+            self.0.iter()
+        }
+    }
     let rows = ["focused", "selected", "incoming"].map(RowKey::new);
-    let mut selection = SelectionModel::new(SelectionMode::Multiple);
-    selection.select(
-        rows[1].clone(),
-        &rows,
-        fret_core::behaviors::SelectionOp::Replace,
-    );
+    let mut selection = SelectionCore::new(SelectionMode::Multiple);
+    selection.add(&rows[1], &Rows(&rows), &mut SelectionDelta::default());
     let mut tree = UiTree::new();
     let root = tree.spawn(NodeKind::Box, NodeStyle::default());
     let mut pool = NodePool::default();

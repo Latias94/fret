@@ -645,7 +645,13 @@ fn style_and_element_cues_cascade_and_drain_separately_from_actions() {
             ),
         ]
     );
-    assert!(store.drain_actions(&mut tree).is_empty());
+    assert!(
+        store
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
 
     tree.set_pseudo_state(target, PseudoState::DISABLED, false);
     let clear = source.replace(
@@ -1217,7 +1223,13 @@ fn authored_exits_keep_if_and_keyed_rows_inert_until_completion_or_reuse() {
         assert_eq!(tree.style(id).unwrap().opacity, 0.4);
     }
     let _ = tree.tick_animations(1.0);
-    assert!(store.drain_actions(&mut tree).is_empty());
+    assert!(
+        store
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
     for id in [branch, row] {
         assert_eq!(tree.style(id).unwrap().opacity, 0.8);
     }
@@ -1230,8 +1242,9 @@ fn authored_exits_keep_if_and_keyed_rows_inert_until_completion_or_reuse() {
     assert!(tree.children(mounted.root()).is_empty());
     assert!(tree.kind(branch).is_none());
     let mut ended = store
-        .drain_actions(&mut tree)
-        .into_iter()
+        .publish_frame(&mut tree, [])
+        .unwrap()
+        .into_actions()
         .map(|action| match action {
             UiAction::Trigger { source, action, .. } => {
                 assert_eq!(store.action_interner().resolve(action), Some("ended"));
@@ -1398,11 +1411,17 @@ fn synchronous_if_exit_delivers_each_authored_end_after_removal() {
             mounted.flush(&mut tree, &mut store).unwrap();
             assert!(tree.kind(branch).is_none());
             assert!(matches!(
-                store.drain_actions(&mut tree).as_slice(),
+                store.publish_frame(&mut tree, []).unwrap().into_actions().collect::<Vec<_>>().as_slice(),
                 [UiAction::Trigger { source, action, .. }]
                     if *source == branch && store.action_interner().resolve(*action) == Some("ended")
             ));
-            assert!(store.drain_actions(&mut tree).is_empty());
+            assert!(
+                store
+                    .publish_frame(&mut tree, [])
+                    .unwrap()
+                    .actions
+                    .is_empty()
+            );
         }
     }
 }
@@ -1466,7 +1485,13 @@ fn canceled_layer_exit_reconciles_the_current_open_port() {
         }
         let _ = tree.tick_animations(1.0);
         assert_eq!(tree.style(overlay).unwrap().opacity, 1.0);
-        assert!(store.drain_actions(&mut tree).is_empty());
+        assert!(
+            store
+                .publish_frame(&mut tree, [])
+                .unwrap()
+                .actions
+                .is_empty()
+        );
     }
 }
 
@@ -1524,7 +1549,13 @@ fn logically_deleted_exits_freeze_subscriptions_and_revoke_queued_descendant_han
     assert!(store.set(rows, Vec::<UiValue>::new().into()));
     mounted.flush(&mut tree, &mut store).unwrap();
     assert!(tree.animation_running(row));
-    assert!(store.drain_actions(&mut tree).is_empty());
+    assert!(
+        store
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
 
     assert!(store.set(label, "After exit".into()));
     let _ = tree.tick_animations(0.5);
@@ -1537,7 +1568,7 @@ fn logically_deleted_exits_freeze_subscriptions_and_revoke_queued_descendant_han
     assert_eq!(tree.children(mounted.root()), [row]);
     assert_eq!(tree.kind(text), Some(&NodeKind::Text("After exit".into())));
     assert!(tree.trigger(button, &EventKind::Click, ChangeSource::Mouse));
-    assert_eq!(store.drain_actions(&mut tree).len(), 1);
+    assert_eq!(store.publish_frame(&mut tree, []).unwrap().actions.len(), 1);
 }
 
 #[test]
@@ -1801,17 +1832,21 @@ template Main {{
                 assert!(epoch > previous);
                 previous = epoch;
                 let _ = tree.tick_animations(0.2);
-                if resolve_first {
-                    store.resolve_authored_events(&mut tree, |_, _, _| false);
-                }
+                let published = resolve_first.then(|| {
+                    let batch = store.publish_frame(&mut tree, []).unwrap();
+                    let [completion] = batch.actions.try_into().unwrap();
+                    completion
+                });
                 if reopen {
                     assert!(store.set(open, true.into()));
                     mounted.flush(&mut tree, &mut store).unwrap();
                     assert!(tree.layers().contains(overlay));
-                    assert!(store.drain_actions(&mut tree).is_empty());
-                } else {
-                    assert_eq!(store.drain_actions(&mut tree).len(), 1);
                 }
+                if let Some(published) = published {
+                    assert_eq!(published.is_deliverable_in(&tree), !reopen);
+                }
+                let batch = store.publish_frame(&mut tree, []).unwrap();
+                assert_eq!(batch.actions.len(), usize::from(!reopen && !resolve_first));
             }
         }
     }
@@ -1858,7 +1893,7 @@ fn synchronous_modal_exits_restore_base_paint_and_emit_one_end_action() {
         assert!(!tree.has_active_animations());
         let _ = tree.tick_animations(1.0);
         assert!(matches!(
-            store.drain_actions(&mut tree).as_slice(),
+            store.publish_frame(&mut tree, []).unwrap().into_actions().collect::<Vec<_>>().as_slice(),
             [UiAction::Trigger { source, action, .. }]
                 if *source == dialog && store.action_interner().resolve(*action) == Some("ended")
         ));
@@ -1917,7 +1952,7 @@ fn layout_transition_moves_visual_geometry_without_running_layout_again() {
     assert_eq!(tree.visual_bounds(item).unwrap().x, 60.0);
     assert!(!tree.has_active_animations());
     assert!(
-        matches!(store.drain_actions(&mut tree).as_slice(), [UiAction::Trigger { source, action, .. }]
+        matches!(store.publish_frame(&mut tree, []).unwrap().into_actions().collect::<Vec<_>>().as_slice(), [UiAction::Trigger { source, action, .. }]
         if *source == item && store.action_interner().resolve(*action) == Some("settled"))
     );
 }
@@ -2043,8 +2078,9 @@ fn timeline_markers_follow_crossings_and_preserve_source_order_on_reverse_passes
     let id = tree.children(mounted.root())[0];
     let names = |tree: &mut UiTree, store: &mut DataStore| {
         store
-            .drain_actions(tree)
-            .into_iter()
+            .publish_frame(tree, [])
+            .unwrap()
+            .into_actions()
             .map(|action| {
                 let UiAction::Trigger {
                     source,
@@ -2155,7 +2191,11 @@ fn focus_animation_lifecycle_and_markers_retain_the_gamepad_seat() {
         mounted.flush(&mut tree, &mut store).unwrap();
         let _ = tree.tick_animations(0.25);
     }
-    let actions = store.drain_actions(&mut tree);
+    let actions = store
+        .publish_frame(&mut tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     let names: Vec<_> = actions
         .iter()
         .map(|action| match action {
@@ -2244,12 +2284,13 @@ fn two_seats_change_the_same_buttons_animation_before_a_single_flush() {
         .consumed
     );
     assert!(tree.gamepad_engaged_for_seat(two));
-    assert_eq!(store.drain_actions(&mut tree).len(), 1);
+    assert_eq!(store.publish_frame(&mut tree, []).unwrap().actions.len(), 1);
 
     mounted.flush(&mut tree, &mut store).unwrap();
     let observed = store
-        .drain_actions(&mut tree)
-        .into_iter()
+        .publish_frame(&mut tree, [])
+        .unwrap()
+        .into_actions()
         .map(|action| match action {
             UiAction::Trigger {
                 source,
@@ -2334,7 +2375,11 @@ action old() = "old"; template Main { box &live { width: 32px } }"#,
         fret_core::layout::Length::Px(48.0)
     );
     let _ = tree.tick_animations(0.25);
-    let actions = store.drain_actions(&mut tree);
+    let actions = store
+        .publish_frame(&mut tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     assert!(
         matches!(actions.as_slice(), [UiAction::Trigger { source, action, .. }]
         if *source == id && store.action_interner().resolve(*action) == Some("ready"))
@@ -2384,13 +2429,23 @@ fn placed_layer_starts_its_timeline_and_zero_offset_marker_after_layout() {
     );
     let id = tree.children(mounted.root())[0];
     assert!(tree.layer_placement(id).is_none());
-    assert!(store.drain_actions(&mut tree).is_empty());
+    assert!(
+        store
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
     assert_eq!(tree.style(id).unwrap().opacity, 1.0);
     let viewport = ViewportMetrics::new([240.0, 100.0]);
     tree.layout(LayoutPass::new(viewport));
     assert!(tree.layer_placement(id).is_some());
     assert_eq!(tree.style(id).unwrap().opacity, 0.0);
-    let actions = store.drain_actions(&mut tree);
+    let actions = store
+        .publish_frame(&mut tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     let names: Vec<_> = actions
         .iter()
         .map(|action| match action {
@@ -2400,7 +2455,13 @@ fn placed_layer_starts_its_timeline_and_zero_offset_marker_after_layout() {
         .collect();
     assert_eq!(names, ["started", "placed"]);
     tree.layout(LayoutPass::new(viewport));
-    assert!(store.drain_actions(&mut tree).is_empty());
+    assert!(
+        store
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
 }
 
 #[test]
@@ -2440,7 +2501,13 @@ template Main {
     let root = mounted.root();
     let popup = tree.children(root)[0];
     tree.park_layer(popup).unwrap();
-    assert!(store.drain_actions(&mut tree).is_empty());
+    assert!(
+        store
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
     let seat = SeatId(3);
     tree.set_deferred_animation_origin(popup, ChangeSource::Gamepad, seat);
     tree.open_layer(
@@ -2450,10 +2517,16 @@ template Main {
         }),
     )
     .unwrap();
-    assert!(store.drain_actions(&mut tree).is_empty());
+    assert!(
+        store
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
     tree.layout(LayoutPass::new(ViewportMetrics::new([240.0, 100.0])));
     assert!(
-        matches!(store.drain_actions(&mut tree).as_slice(), [UiAction::Trigger {
+        matches!(store.publish_frame(&mut tree, []).unwrap().into_actions().collect::<Vec<_>>().as_slice(), [UiAction::Trigger {
         source, action, seat: origin, source_kind: ChangeSource::Gamepad, ..
     }] if *source == popup && *origin == seat && store.action_interner().resolve(*action) == Some("opened"))
     );
@@ -2518,7 +2591,13 @@ fn sandbox_timeline_emits_only_granted_namespaced_actions_and_cues() {
             .unwrap_err();
         assert_eq!(issues[0].kind, denied);
         assert!(tree.is_empty());
-        assert!(store.drain_actions(&mut tree).is_empty());
+        assert!(
+            store
+                .publish_frame(&mut tree, [])
+                .unwrap()
+                .actions
+                .is_empty()
+        );
         policy.allow_action(
             "mod.hud.strike",
             ActionPermission {
@@ -2539,7 +2618,7 @@ fn sandbox_timeline_emits_only_granted_namespaced_actions_and_cues() {
     let id = tree.children(mounted.root())[0];
     let _ = tree.tick_animations(0.5);
     assert!(
-        matches!(store.drain_actions(&mut tree).as_slice(), [UiAction::Trigger { source, action, .. }]
+        matches!(store.publish_frame(&mut tree, []).unwrap().into_actions().collect::<Vec<_>>().as_slice(), [UiAction::Trigger { source, action, .. }]
         if *source == id && store.action_interner().resolve(*action) == Some("mod.hud.strike")
             && mounted.action_confirmation(&store, *action) == Some("Confirm strike"))
     );
@@ -2564,7 +2643,13 @@ style (.anim) { @animation(track: "timeline", frames: "timeline", duration: 2000
     assert_eq!(tree.children(mounted.root()), &[id]);
     let _ = tree.tick_animations(0.5);
     assert!(!tree.animation_running(id));
-    assert!(store.drain_actions(&mut tree).is_empty());
+    assert!(
+        store
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
     assert!(tree.drain_cues().next().is_none());
 }
 

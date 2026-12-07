@@ -56,7 +56,13 @@ fn failed_mount_preserves_tree_and_surface_registry() {
     assert!(tree.is_empty());
     assert_eq!(tree.drain_removals(&mut removals).unwrap().count(), 0);
     assert_eq!(store.value_revision(), revision);
-    assert!(store.drain_actions(&mut tree).is_empty());
+    assert!(
+        store
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
 
     policy.gpu_surface = self::policy().1.gpu_surface;
     let mount = blueprint
@@ -548,7 +554,13 @@ template Main {
     assert_eq!(tree.style(node).unwrap(), snapshot);
     assert_eq!(store.value_revision(), revision);
     assert_eq!(mount.take_delta(&mut store), Default::default());
-    assert!(store.drain_actions(&mut tree).is_empty());
+    assert!(
+        store
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
     mount.flush(&mut tree, &mut store).unwrap();
     assert_eq!(store.flush(&mut observer), Default::default());
     assert_eq!(observer.style(observed).unwrap().opacity, 1.0);
@@ -626,7 +638,13 @@ template Main {
     assert!(mount.flush(&mut tree, &mut store).is_err());
     assert_eq!(tree.children(mount.root()), &[previous]);
     assert!(!tree.pseudo_state(previous).contains(PseudoState::EXITING));
-    assert!(store.drain_actions(&mut tree).is_empty());
+    assert!(
+        store
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
 }
 
 #[test]

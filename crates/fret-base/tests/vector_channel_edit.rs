@@ -166,7 +166,11 @@ fn escape_cancels_a_slider_channel_edit_and_preserves_a_concurrent_host_edit() {
     let mut transaction = None;
     let mut drain_edit =
         |tree: &mut UiTree, store: &mut DataStore, expected_phase, expected_value| {
-            let actions = store.drain_actions(tree);
+            let actions = store
+                .publish_frame(tree, [])
+                .unwrap()
+                .into_actions()
+                .collect::<Vec<_>>();
             let [
                 UiAction::SetPath {
                     source,
@@ -242,7 +246,13 @@ fn escape_cancels_a_slider_channel_edit_and_preserves_a_concurrent_host_edit() {
         tree.pointer_capture(PointerId::Mouse).unwrap().target,
         thumb
     );
-    assert!(store.drain_actions(&mut tree).is_empty());
+    assert!(
+        store
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
 
     let escape = InputEvent::KeyDown {
         stroke: KeyStroke::logical(KeyCode::Escape, Default::default()),
@@ -265,7 +275,13 @@ fn escape_cancels_a_slider_channel_edit_and_preserves_a_concurrent_host_edit() {
     let up = pointer(PointerPhase::Up(PointerButton::Primary), 40.0);
     let _ = controls.dispatch(&mut tree, &mut store, root, up, Default::default());
     assert!(tree.pending_actions().is_empty());
-    assert!(store.drain_actions(&mut tree).is_empty());
+    assert!(
+        store
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
     assert_eq!(store.get(position), Some(&restored));
 }
 
@@ -343,7 +359,11 @@ fn removing_a_dragging_slider_delivers_one_cancel_for_the_original_channel() {
                 .dispatch(&mut tree, &mut store, root, down, Default::default())
                 .consumed
         );
-        let begin = store.drain_actions(&mut tree);
+        let begin = store
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .into_actions()
+            .collect::<Vec<_>>();
         let [
             UiAction::SetPath {
                 path,
@@ -383,7 +403,11 @@ fn removing_a_dragging_slider_delivers_one_cancel_for_the_original_channel() {
         assert!(tree.kind(slider).is_none());
         assert!(tree.pointer_capture(PointerId::Mouse).is_none());
 
-        let actions = store.drain_actions(&mut tree);
+        let actions = store
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .into_actions()
+            .collect::<Vec<_>>();
         let [
             UiAction::SetPath {
                 source,
@@ -411,7 +435,13 @@ fn removing_a_dragging_slider_delivers_one_cancel_for_the_original_channel() {
         );
         assert_eq!(*mode, EditMode::Absolute(UiValue::Null));
         assert_eq!(store.get(position), Some(&UiValue::Vec3([42.0, 20.0, 3.0])));
-        assert!(store.drain_actions(&mut tree).is_empty());
+        assert!(
+            store
+                .publish_frame(&mut tree, [])
+                .unwrap()
+                .actions
+                .is_empty()
+        );
         assert_eq!(store.revision(projected), None);
     }
 }

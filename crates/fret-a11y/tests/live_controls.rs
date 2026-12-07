@@ -73,7 +73,7 @@ impl Ui {
     }
 
     fn id(&self, key: &str) -> AccessId {
-        AccessId(self.tree.semantics_id(self.node(key)))
+        self.bridge.published_id(self.node(key)).unwrap()
     }
 
     fn focus(&mut self, key: &str) {
@@ -199,16 +199,16 @@ template Main {{
         ));
         ui.layout();
         ui.focus("entry");
-        let [entry, results, beta, remove] =
-            ["entry", "results", "beta", "remove"].map(|key| ui.id(key));
         let mut consumer = ui.consumer();
-        assert!(lookup(&consumer, results).is_none());
+        let remove = ui.id("remove");
+        assert!(ui.bridge.published_id(ui.node("results")).is_none());
         let chip = lookup(&consumer, remove).unwrap();
         assert_eq!(chip.role(), Role::Button);
         assert!(chip.data().supports_action(Action::Click));
 
         ui.event(InputEvent::TextCommit("Be".into()));
         ui.refresh(&mut consumer);
+        let [results, beta] = ["results", "beta"].map(|key| ui.id(key));
         let list = lookup(&consumer, results).unwrap();
         assert_eq!(list.role(), Role::ListBox);
         assert!(list.is_multiselectable());
@@ -217,6 +217,7 @@ template Main {{
         for selected in [true, false] {
             ui.key(KeyCode::Enter);
             ui.refresh(&mut consumer);
+            let entry = ui.id("entry");
             let input = lookup(&consumer, entry).unwrap();
             assert_eq!(input.role(), Role::EditableComboBox);
             assert_eq!(input.value().as_deref(), Some("Be"));
@@ -242,7 +243,7 @@ template Main {{
         ui.refresh(&mut consumer);
         assert!(lookup(&consumer, results).is_none());
         assert!(lookup(&consumer, beta).is_none());
-        assert_eq!(focus(&consumer), entry);
+        assert_eq!(focus(&consumer), ui.id("entry"));
 
         ui.click("remove");
         ui.refresh(&mut consumer);
@@ -250,7 +251,7 @@ template Main {{
             lookup(&consumer, remove)
                 .is_none_or(|chip| !chip.data().supports_action(Action::Click))
         );
-        assert_eq!(focus(&consumer), entry);
+        assert_eq!(focus(&consumer), ui.id("entry"));
     }
 }
 
@@ -282,11 +283,9 @@ template Main {{
             ));
             ui.layout();
             ui.focus("entry");
-            let entry = ui.id("entry");
             let slots: Vec<_> = ["first", "digit", "second", "third"]
                 .into_iter()
                 .filter_map(|key| ui.tree.find_by_key(ui.mount.root(), key))
-                .map(|node| AccessId(ui.tree.semantics_id(node)))
                 .collect();
             assert!(slots.len() >= 3);
             let mut consumer = ui.consumer();
@@ -294,10 +293,11 @@ template Main {{
             for (chunk, plaintext) in [("a2b8", "28"), ("1", "281")] {
                 ui.event(InputEvent::TextCommit(chunk.into()));
                 ui.refresh(&mut consumer);
+                let entry = ui.id("entry");
                 let editor = lookup(&consumer, entry).unwrap();
                 assert_eq!(focus(&consumer), entry);
                 assert_eq!(editor.label().as_deref(), Some("Security code"));
-                assert!(slots.iter().all(|&id| lookup(&consumer, id).is_none()));
+                assert!(slots.iter().all(|&id| ui.bridge.published_id(id).is_none()));
                 if mask {
                     assert!(editor.is_password_input());
                     assert!(
@@ -337,9 +337,8 @@ template Main {
     );
     for source in [source, wrapped.as_str()] {
         let mut ui = Ui::new(source);
-        let ids = [ui.id("x"), ui.id("y")];
         let mut consumer = ui.consumer();
-        let values = |consumer: &Tree| {
+        let values = |consumer: &Tree, ids: [AccessId; 2]| {
             ids.map(|id| {
                 let node = lookup(consumer, id).unwrap();
                 assert_eq!(node.role(), Role::SpinButton);
@@ -350,15 +349,16 @@ template Main {
         ui.event(PointerPhase::Down(PointerButton::Primary).at(pointer, [10.0, 10.0]));
         ui.event(PointerPhase::Move([10.0, 32.0]).at(pointer, [20.0, 42.0]));
         ui.refresh(&mut consumer);
-        assert_eq!(values(&consumer), [10.0, 20.0]);
+        assert_eq!(values(&consumer, [ui.id("x"), ui.id("y")]), [10.0, 20.0]);
         ui.event(PointerPhase::Up(PointerButton::Primary).at(pointer, [20.0, 42.0]));
         let [update]: [_; 1] = ui.update().try_into().unwrap();
+        let ids = [ui.id("x"), ui.id("y")];
         assert!(
             ids.iter()
                 .all(|id| update.nodes.iter().any(|(updated, _)| id == updated))
         );
         consumer.update_and_process_changes(update, &mut IgnoreChanges);
-        assert_eq!(values(&consumer), [20.0, 30.0]);
+        assert_eq!(values(&consumer, ids), [20.0, 30.0]);
     }
 }
 
@@ -395,8 +395,8 @@ template Main {
         );
     for source in [source, wrapped.as_str()] {
         let mut ui = Ui::with_values(source, &[("first", true.into())]);
-        let [close, second] = [ui.id("close-first"), ui.id("second")];
         let mut consumer = ui.consumer();
+        let [close, second] = [ui.id("close-first"), ui.id("second")];
         let width = lookup(&consumer, second)
             .unwrap()
             .bounding_box()
@@ -465,8 +465,8 @@ template Main {
                 .push_toast(&mut ui.tree, deck, Toast::new(message, None))
                 .unwrap();
         }
-        let [first, second] = [ui.id("close-first"), ui.id("close-second")];
         let mut consumer = ui.consumer();
+        let [first, second] = [ui.id("close-first"), ui.id("close-second")];
         let original = lookup(&consumer, second).unwrap().bounding_box().unwrap();
         ui.click("close-first");
         ui.refresh(&mut consumer);
@@ -517,13 +517,13 @@ template Main {
 "#;
     for source in [nested, direct] {
         let mut ui = Ui::with_values(source, &[("wide", true.into())]);
-        let [trigger, help] = [ui.id("trigger"), ui.id("help")];
         let mut consumer = ui.consumer();
+        let trigger = ui.id("trigger");
         ui.pointer(PointerPhase::Move([0.0, 0.0]), [15.0, 15.0]);
         ui.base
             .advance(&mut ui.tree, &mut ui.store, 1, Duration::from_millis(30));
         ui.refresh(&mut consumer);
-        assert!(lookup(&consumer, help).is_none());
+        assert!(ui.bridge.published_id(ui.node("help")).is_none());
         assert!(
             lookup(&consumer, trigger)
                 .unwrap()
@@ -541,6 +541,7 @@ template Main {
         ui.base
             .advance(&mut ui.tree, &mut ui.store, 2, Duration::from_millis(30));
         ui.refresh(&mut consumer);
+        let help = ui.id("help");
         assert_eq!(lookup(&consumer, help).unwrap().role(), Role::Tooltip);
         assert_eq!(
             lookup(&consumer, trigger).unwrap().data().described_by(),
@@ -562,7 +563,6 @@ template Main {
     let labels = source.replace("box @part(item)", "text(\"Direction\") @part(item)");
     for source in [source, labels.as_str()] {
         let mut ui = Ui::new(source);
-        let [radial, east] = [ui.id("radial"), ui.id("east")];
         let mut consumer = ui.consumer();
         let [center_x, center_y] = ui.center(ui.node("radial"));
         ui.pointer(
@@ -571,6 +571,7 @@ template Main {
         );
         ui.pointer(PointerPhase::Move([32.0, 0.0]), [center_x + 32.0, center_y]);
         ui.refresh(&mut consumer);
+        let [radial, east] = ["radial", "east"].map(|key| ui.id(key));
         assert_eq!(
             lookup(&consumer, radial)
                 .unwrap()
@@ -642,9 +643,9 @@ template Row {
                 .unwrap();
             ui.tree.find_by_key(row, "toggle").unwrap()
         });
-        let ids = toggles.map(|node| AccessId(ui.tree.semantics_id(node)));
-        let checked = |consumer: &Tree| {
-            ids.map(|id| {
+        let checked = |ui: &Ui, consumer: &Tree| {
+            toggles.map(|id| {
+                let id = ui.bridge.published_id(id).unwrap();
                 let node = lookup(consumer, id).unwrap();
                 assert_eq!(node.role(), Role::CheckBox);
                 node.toggled().unwrap()
@@ -654,12 +655,19 @@ template Row {
         ui.pointer(PointerPhase::Down(PointerButton::Primary), from);
         ui.pointer(PointerPhase::Move([0.0, to[1] - from[1]]), to);
         ui.pointer(PointerPhase::Up(PointerButton::Primary), to);
-        assert_eq!(ui.store.drain_actions(&mut ui.tree).len(), 2);
+        assert_eq!(
+            ui.store
+                .publish_frame(&mut ui.tree, [])
+                .unwrap()
+                .actions
+                .len(),
+            2
+        );
         ui.refresh(&mut consumer);
-        assert_eq!(checked(&consumer), [Toggled::False; 2]);
+        assert_eq!(checked(&ui, &consumer), [Toggled::False; 2]);
 
         set_rows(&mut ui, "Checked");
         ui.refresh(&mut consumer);
-        assert_eq!(checked(&consumer), [Toggled::True; 2]);
+        assert_eq!(checked(&ui, &consumer), [Toggled::True; 2]);
     }
 }

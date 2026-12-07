@@ -116,7 +116,13 @@ fn a_forwarded_value_port_preserves_typed_row_keys() {
         EditPhase::Commit,
         ChangeSource::Programmatic,
     );
-    assert!(store.drain_actions(&mut tree).is_empty());
+    assert!(
+        store
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
     mount.flush(&mut tree, &mut store).unwrap();
     assert_eq!(mount.active_prop(&store, picker, "value"), Some(selected));
 }
@@ -274,7 +280,11 @@ fn wrappers_accumulate_classes_and_forward_ordered_handlers() {
     mount.flush(&mut tree, &mut store).unwrap();
     assert_eq!(tree.style(button).unwrap().width, Length::Px(94.0));
     assert!(tree.trigger(button, &EventKind::Click, ChangeSource::Programmatic));
-    let actions = store.drain_actions(&mut tree);
+    let actions = store
+        .publish_frame(&mut tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     let names: Vec<_> = actions
         .iter()
         .filter_map(|action| match action {
@@ -321,12 +331,22 @@ fn forwarded_event_block_keeps_all_effects_atomic() {
     let button = tree.children(mounted.root())[0];
     assert!(store.set(incoming, UiValue::List([].into())));
     assert!(tree.trigger(button, &EventKind::Click, ChangeSource::Programmatic));
-    assert!(store.drain_actions(&mut tree).is_empty());
+    assert!(
+        store
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
 
     let valid = UiValue::List([UiValue::U64(8)].into());
     assert!(store.set(incoming, valid.clone()));
     assert!(tree.trigger(button, &EventKind::Click, ChangeSource::Programmatic));
-    let actions = store.drain_actions(&mut tree);
+    let actions = store
+        .publish_frame(&mut tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     let [
         UiAction::Trigger {
             action: snapshot,
@@ -518,7 +538,11 @@ fn writable_context_aliases_keep_vector_component_access() {
             source_kind: ChangeSource::Keyboard,
         }
     ));
-    let actions = store.drain_actions(&mut tree);
+    let actions = store
+        .publish_frame(&mut tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     assert_eq!(actions.len(), 2);
     let baseline = UiValue::Vec2([1.0, 2.0]);
     for (action, expected) in actions.iter().zip([7.0, 9.0]) {
@@ -596,7 +620,11 @@ fn slot_exports_drive_projected_style_and_click_handlers() {
     mount.flush(&mut tree, &mut store).unwrap();
     assert_eq!(tree.style(button).unwrap().width, Length::Px(26.0));
     assert!(tree.trigger(button, &EventKind::Click, ChangeSource::Programmatic));
-    let actions = store.drain_actions(&mut tree);
+    let actions = store
+        .publish_frame(&mut tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     let names: Vec<_> = actions
         .iter()
         .filter_map(|action| match action {
@@ -743,7 +771,13 @@ fn nested_compounds_export_only_their_declared_slot_context() {
     let [inner_caption, inner_content]: [_; 2] = tree.children(inner).try_into().unwrap();
     let inner_trigger = tree.children(inner_content)[0];
     assert!(tree.trigger(first, &EventKind::Click, ChangeSource::Programmatic));
-    assert!(store.drain_actions(&mut tree).is_empty());
+    assert!(
+        store
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
     mount.flush(&mut tree, &mut store).unwrap();
     assert_eq!(tree.kind(caption), Some(&NodeKind::Text("open".into())));
     assert_eq!(
@@ -752,7 +786,13 @@ fn nested_compounds_export_only_their_declared_slot_context() {
     );
     assert!(tree.trigger(inner_trigger, &EventKind::Click, ChangeSource::Programmatic));
     assert!(tree.trigger(last, &EventKind::Click, ChangeSource::Programmatic));
-    assert!(store.drain_actions(&mut tree).is_empty());
+    assert!(
+        store
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
     mount.flush(&mut tree, &mut store).unwrap();
     assert_eq!(tree.kind(caption), Some(&NodeKind::Text("closed".into())));
     assert_eq!(

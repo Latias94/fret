@@ -224,7 +224,12 @@ fn submenu_back_and_hover_defer_closing_to_the_opening_owner() {
                 repeat: false
             }));
         }
-        let actions = scene.store.drain_actions(&mut scene.tree);
+        let actions = scene
+            .store
+            .publish_frame(&mut scene.tree, [])
+            .unwrap()
+            .into_actions()
+            .collect::<Vec<_>>();
         assert!(
             matches!(actions.as_slice(), [UiAction::Trigger { source, .. }] if *source == child)
         );
@@ -321,7 +326,12 @@ fn rejecting_the_radio_loser_keeps_the_previous_selection_after_the_winner_recei
             },
         )
         .unwrap();
-    let actions = scene.store.drain_actions(&mut scene.tree);
+    let actions = scene
+        .store
+        .publish_frame(&mut scene.tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     let commits: Vec<_> = actions
         .iter()
         .filter_map(|action| match action {
@@ -412,16 +422,13 @@ fn rejecting_the_radio_loser_keeps_the_previous_selection_after_the_winner_recei
 }
 
 #[test]
-fn controlled_radio_readbacks_settle_both_members_together() {
+fn controlled_radio_readback_settles_its_local_slot_peer() {
     let source = HOST_RADIO
         .replace(
             "template Main",
             "action change(Bool) = \"change\"\n        template Main",
         )
-        .replace(
-            "value <=> old",
-            "value: old; on change(checked) => emit change(checked)",
-        )
+        .replace("value <=> old", "default-value: true")
         .replace(
             "value <=> next",
             "value: next; on change(checked) => emit change(checked)",
@@ -430,10 +437,14 @@ fn controlled_radio_readbacks_settle_both_members_together() {
     let [old, next] = [scene.node("old"), scene.node("next")];
     let [old_id, next_id] = [old, next].map(|node| scene.base.control(node).unwrap());
     scene.activate("next");
-    assert_eq!(scene.store.drain_actions(&mut scene.tree).len(), 2);
-
-    scene.set("next", true);
-    scene.flush();
+    let batch = scene
+        .store
+        .publish_frame(&mut scene.tree, [&mut scene.mount])
+        .unwrap();
+    assert!(matches!(
+        batch.actions.as_slice(),
+        [action] if matches!(action.action, UiAction::Trigger { source, .. } if source == next)
+    ));
     assert_eq!(
         scene.base.state(old_id).unwrap().accepted_value(),
         &UiValue::Bool(true)
@@ -447,7 +458,7 @@ fn controlled_radio_readbacks_settle_both_members_together() {
     let panel = scene.node("panel");
     assert!(scene.tree.layer_open_generation(panel).is_some());
 
-    scene.set("old", false);
+    scene.set("next", true);
     scene.flush();
     let changes: Vec<_> = scene
         .base
@@ -474,7 +485,7 @@ fn retiring_one_radio_occupant_releases_both_members_for_a_new_selection() {
     let winner = scene.base.control(scene.node("next")).unwrap();
     scene.activate("next");
     let first = scene.base.state(winner).unwrap().edit_key().unwrap();
-    scene.store.drain_actions(&mut scene.tree);
+    drop(scene.store.publish_frame(&mut scene.tree, []).unwrap());
     scene.tree.retire_occupant(old).unwrap();
 
     scene.activate("next");
@@ -494,7 +505,7 @@ fn retiring_one_radio_occupant_releases_both_members_for_a_new_selection() {
 }
 
 #[test]
-fn a_host_radio_rejection_does_not_commit_its_mounted_local_peer() {
+fn mixed_host_and_mounted_local_radio_writers_reject_the_group_before_delivery() {
     for (mounted, host) in [("old", "next"), ("next", "old")] {
         let mounted_was_checked = mounted == "old";
         let source = HOST_RADIO
@@ -515,99 +526,53 @@ fn a_host_radio_rejection_does_not_commit_its_mounted_local_peer() {
             .unwrap()
             .path;
         let host_path = scene.store.path(host);
-        let revision = scene.store.revision(host_path).unwrap() + 1;
         let [old, next] = [scene.node("old"), scene.node("next")];
         let [old_id, next_id] = [old, next].map(|node| scene.base.control(node).unwrap());
-        for accepted in [false, true] {
-            scene.activate("next");
-            scene.flush();
-            let actions = scene.store.drain_actions(&mut scene.tree);
-            let key = actions
-                .iter()
-                .find_map(|action| match action {
-                    UiAction::SetPath {
-                        path,
-                        phase: EditPhase::Commit,
-                        mode: EditMode::Absolute(UiValue::Bool(checked)),
-                        ..
-                    } => {
-                        assert_eq!((*path, *checked), (host_path, mounted_was_checked));
-                        scene.base.edit_key_for_action(action)
-                    }
-                    _ => None,
-                })
-                .unwrap();
-            assert_eq!(actions.len(), 2); // The host member's Begin and Commit.
-            let outcome = if accepted {
-                WriteOutcome::Accepted {
-                    canonical: UiValue::Bool(mounted_was_checked),
-                    revision,
-                }
-            } else {
-                WriteOutcome::Rejected(WriteRejection {
-                    code: "veto".into(),
-                    message: "Keep the current selection".into(),
-                })
-            };
-            assert_eq!(
-                scene.store.get(mounted_path),
-                Some(&UiValue::Bool(mounted_was_checked))
-            );
-            assert!(
-                scene
-                    .base
-                    .acknowledge_write(&mut scene.tree, &mut scene.store, key, outcome)
-            );
-            assert_eq!(
-                scene.store.get(mounted_path),
-                Some(&UiValue::Bool(mounted_was_checked))
-            );
-            assert_eq!(
-                scene.base.state(old_id).unwrap().accepted_value(),
-                &UiValue::Bool(true)
-            );
-            assert_eq!(
-                scene.base.state(next_id).unwrap().accepted_value(),
-                &UiValue::Bool(false)
-            );
-            let cached = (accepted && mounted_was_checked).then(|| {
-                let batch = scene
-                    .store
-                    .publish_frame(&mut scene.tree, [&mut scene.mount])
-                    .unwrap();
-                let [receipt] = batch.settlements.as_slice() else {
-                    panic!("expected one deferred local receipt, got {batch:?}");
-                };
-                assert_eq!(receipt.occupant.node, old);
-                assert_eq!(receipt.tx.0, key.tx);
-                assert!(scene.tree.pseudo_state(old).contains(PseudoState::CHECKED));
-                (receipt.occupant, receipt.tx)
-            });
-            scene.flush();
-            if let Some((occupant, tx)) = cached {
-                assert!(scene.store.take_edit_settlement_for(occupant, tx).is_none());
-            }
-            assert_eq!(
-                scene.store.get(mounted_path),
-                Some(&UiValue::Bool(mounted_was_checked != accepted))
-            );
-            assert_eq!(
-                scene.base.state(old_id).unwrap().accepted_value(),
-                &UiValue::Bool(!accepted)
-            );
-            assert_eq!(
-                scene.base.state(next_id).unwrap().accepted_value(),
-                &UiValue::Bool(accepted)
-            );
-            assert_eq!(
-                scene.tree.pseudo_state(old).contains(PseudoState::CHECKED),
-                !accepted
-            );
-            assert_eq!(
-                scene.tree.pseudo_state(next).contains(PseudoState::CHECKED),
-                accepted
-            );
-        }
+        let root = scene.root();
+        let revisions = [mounted_path, host_path].map(|path| scene.store.revision(path));
+        assert!(
+            scene
+                .base
+                .handle(
+                    &mut scene.tree,
+                    &mut scene.store,
+                    root,
+                    ControlInput {
+                        target: next,
+                        source: ChangeSource::Programmatic,
+                        seat: SeatId::PRIMARY,
+                        event: ControlEvent::Activate,
+                    },
+                )
+                .is_none()
+        );
+        let batch = scene
+            .store
+            .publish_frame(&mut scene.tree, [&mut scene.mount])
+            .unwrap();
+        assert!(batch.actions.is_empty() && batch.settlements.is_empty());
+        assert_eq!(
+            [mounted_path, host_path].map(|path| scene.store.revision(path)),
+            revisions
+        );
+        assert_eq!(
+            scene.store.get(mounted_path),
+            Some(&UiValue::Bool(mounted_was_checked))
+        );
+        assert_eq!(
+            scene.store.get(host_path),
+            Some(&UiValue::Bool(!mounted_was_checked))
+        );
+        assert_eq!(scene.base.state(old_id).unwrap().edit_key(), None);
+        assert_eq!(scene.base.state(next_id).unwrap().edit_key(), None);
+        assert!(scene.tree.pseudo_state(old).contains(PseudoState::CHECKED));
+        assert!(!scene.tree.pseudo_state(next).contains(PseudoState::CHECKED));
+        assert!(
+            scene
+                .tree
+                .layer_open_generation(scene.node("panel"))
+                .is_some()
+        );
     }
 }
 
@@ -647,7 +612,14 @@ fn stale_mounted_local_radio_edit_rejects_both_writes() {
             scene.flush();
         },
         |scene| {
-            assert!(scene.store.drain_actions(&mut scene.tree).is_empty());
+            assert!(
+                scene
+                    .store
+                    .publish_frame(&mut scene.tree, [])
+                    .unwrap()
+                    .actions
+                    .is_empty()
+            );
             scene.flush();
         },
     ];
@@ -809,11 +781,18 @@ fn a_late_attached_modal_requires_a_deliverable_dismiss_route() {
                 scene
                     .base
                     .dismiss_attempt(&mut scene.tree, &mut scene.store, stale);
-                assert!(scene.store.drain_actions(&mut scene.tree).is_empty());
+                assert!(
+                    scene
+                        .store
+                        .publish_frame(&mut scene.tree, [])
+                        .unwrap()
+                        .actions
+                        .is_empty()
+                );
             }
             assert!(scene.input(escape()));
             assert!(
-                matches!(scene.store.drain_actions(&mut scene.tree).as_slice(),
+                matches!(scene.store.publish_frame(&mut scene.tree, []).unwrap().into_actions().collect::<Vec<_>>().as_slice(),
                 [UiAction::Trigger { source, .. }] if *source == panel)
             );
             assert_eq!(scene.tree.layer_open_generation(panel), Some(opening));
@@ -976,7 +955,12 @@ fn edge_panel_swipe_uses_the_dismiss_handler_and_keeps_its_opening_until_accepte
             scene.node("handle")
         );
         assert!(scene.input(PointerPhase::Up(PointerButton::Primary).at(pointer, end)));
-        let actions = scene.store.drain_actions(&mut scene.tree);
+        let actions = scene
+            .store
+            .publish_frame(&mut scene.tree, [])
+            .unwrap()
+            .into_actions()
+            .collect::<Vec<_>>();
         assert!(
             matches!(actions.as_slice(), [UiAction::Trigger { source, .. }] if *source == panel)
         );
@@ -1015,7 +999,12 @@ fn a_rejected_drawer_swipe_recovers_the_current_opening_for_retry() {
         scene.input(PointerPhase::Down(PointerButton::Primary).at(pointer, start));
         scene.move_pointer(pointer, end);
         assert!(scene.input(PointerPhase::Up(PointerButton::Primary).at(pointer, end)));
-        let actions = scene.store.drain_actions(&mut scene.tree);
+        let actions = scene
+            .store
+            .publish_frame(&mut scene.tree, [])
+            .unwrap()
+            .into_actions()
+            .collect::<Vec<_>>();
         let close = actions
             .iter()
             .find(|action| {

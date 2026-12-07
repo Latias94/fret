@@ -1,4 +1,4 @@
-use fret_core::behaviors::{DismissReason, Layer, LayerKind, Tooltip};
+use fret_core::behaviors::{DismissReason, Interaction, Layer, LayerKind, Tooltip};
 use fret_core::input::PointerPhase;
 use fret_core::{
     ActionId, EventKind, FocusMode, InputEvent, InputResponse, KeyCode, KeyStroke, NodeId,
@@ -27,6 +27,72 @@ fn key(tree: &mut UiTree, surface: NodeId, key: KeyCode) -> InputResponse {
         },
         Default::default(),
     )
+}
+
+#[test]
+fn reanchoring_a_menu_preserves_its_logical_opener_and_parent() {
+    let mut tree = UiTree::new();
+    let surface = box_at(&mut tree, None, Rect::new(0.0, 0.0, 240.0, 180.0), false);
+    let parent = box_at(&mut tree, None, Rect::new(0.0, 0.0, 80.0, 80.0), false);
+    let opener = box_at(
+        &mut tree,
+        Some(parent),
+        Rect::new(10.0, 10.0, 30.0, 20.0),
+        true,
+    );
+    let anchor = box_at(
+        &mut tree,
+        Some(surface),
+        Rect::new(150.0, 10.0, 30.0, 20.0),
+        true,
+    );
+    let menu = box_at(&mut tree, None, Rect::new(90.0, 45.0, 80.0, 70.0), true);
+    tree.set_click_action(opener, Some(ActionId(1)));
+    tree.set_click_action(anchor, Some(ActionId(2)));
+    tree.open_layer(surface, Layer::new(parent, LayerKind::Popover))
+        .unwrap();
+    let mut layer = Layer::new(menu, LayerKind::Menu).with(|layer| {
+        layer.anchor = Some(opener);
+        layer.toggle_opener = true;
+    });
+    tree.open_layer(surface, layer).unwrap();
+    let generation = tree.layer_open_generation(menu).unwrap();
+    let scope = tree.nearest_scope(menu).unwrap();
+    let logical_parent = tree.scope_record(scope).unwrap().logical_parent;
+
+    layer.anchor = Some(anchor);
+    assert!(tree.update_open_layer(surface, layer).unwrap());
+    let layer = tree
+        .layers()
+        .paint_order()
+        .find(|layer| layer.root == menu)
+        .unwrap();
+    assert_eq!(layer.anchor, Some(anchor));
+    assert_eq!(layer.parent_layer, Some(parent));
+    assert_eq!(tree.layer_open_generation(menu), Some(generation));
+    assert_eq!(
+        tree.scope_record(scope).unwrap().logical_parent,
+        logical_parent
+    );
+    assert_eq!(tree.layer_logical_opener(menu), tree.occupant_id(opener));
+    assert!(tree.can_interact_in(surface, opener, Interaction::Activate));
+    assert!(!tree.can_interact_in(surface, anchor, Interaction::Activate));
+
+    for x in [160.0, 15.0] {
+        for phase in [
+            PointerPhase::Down(PointerButton::Primary),
+            PointerPhase::Up(PointerButton::Primary),
+        ] {
+            let _ = tree.dispatch(
+                surface,
+                phase.at(PointerId::Mouse, [x, 15.0]),
+                Default::default(),
+            );
+        }
+    }
+    assert!(
+        matches!(tree.pending_actions(), [UiAction::Trigger { source, action: ActionId(1), .. }] if *source == opener)
+    );
 }
 
 #[test]

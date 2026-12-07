@@ -1047,6 +1047,22 @@ impl UiTree {
         (&self.input.handlers.pending, &self.input.handlers.stamps)
     }
 
+    /// Consumes the prefix admitted by a successful data publication.
+    #[doc(hidden)]
+    pub fn consume_published_input(&mut self, actions: usize, events: usize) {
+        if events != 0 {
+            self.input.handlers.pending.drain(..events);
+        }
+        if actions != 0 {
+            let mut remaining = actions;
+            self.retain_actions(|_| {
+                let keep = remaining == 0;
+                remaining = remaining.saturating_sub(1);
+                keep
+            });
+        }
+    }
+
     /// Cancels deferred requests made by a retired control edit.
     pub fn cancel_authored_transaction(&mut self, source: NodeId, tx: TransactionId) {
         self.input.handlers.pending.retain(|(_, event)| {

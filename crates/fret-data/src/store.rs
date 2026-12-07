@@ -135,6 +135,7 @@ impl FlushStats {
 
 struct MountRuntime {
     tree: TreeId,
+    root: NodeId,
     gpu: (NodeId, GpuAdmissionBudget),
     input: Option<MountInput>,
     namespace: MountId,
@@ -863,6 +864,7 @@ pub struct DataStore {
     local_edits: FxHashMap<LocalAddress, LocalEdit>,
     pub(crate) published_begins: FxHashMap<(TreeId, TransactionId), SmallVec<[PublishedAction; 2]>>,
     pub(crate) confirmation_decisions: Vec<(ConfirmationRequest, bool)>,
+    pub(crate) deferred_frame_actions: FxHashMap<TreeId, crate::patch::events::StagedActions>,
     local_receipts: FxHashMap<TreeId, SmallVec<[crate::frame::EditSettlement; 4]>>,
     retiring_projections: FxHashMap<TreeId, FxHashSet<PathId>>,
     pub(crate) events: FxHashMap<(TreeId, NodeId), RegisteredEvents>,
@@ -887,6 +889,7 @@ impl Default for DataStore {
             row_watches: FxHashMap::default(), dropped_mounts: Arc::default(), local_edits: FxHashMap::default(),
             retiring_projections: FxHashMap::default(), events: FxHashMap::default(),
             published_begins: FxHashMap::default(), confirmation_decisions: Vec::new(),
+            deferred_frame_actions: FxHashMap::default(),
             local_receipts: FxHashMap::default(),
             choreography: Default::default(),
             materials: Default::default(), material_sources: FxHashMap::default(), material_paint_revisions: FxHashMap::default(),
@@ -1111,6 +1114,7 @@ impl DataStore {
     /// Whether the next publication has actions, confirmation decisions, or retired edits to release.
     pub fn has_pending_publication(&self, tree: &UiTree) -> bool {
         tree.has_input_output()
+            || self.deferred_frame_actions.contains_key(&tree.id())
             || self
                 .confirmation_decisions
                 .iter()
@@ -2672,7 +2676,13 @@ impl DataStore {
             .iter()
             .filter(|(key, _)| key.0 == tree.id())
             .flat_map(|(_, begins)| begins.iter().map(|begin| &begin.action));
-        let mut pending = self.action_projections(tree.pending_actions().iter().chain(open));
+        let deferred = self
+            .deferred_frame_actions
+            .get(&tree.id())
+            .into_iter()
+            .flat_map(|staged| staged.actions.iter().map(|item| &item.action));
+        let mut pending =
+            self.action_projections(tree.pending_actions().iter().chain(open).chain(deferred));
         if let Some(batch) = &self.batch {
             pending.extend(&batch.action_projections);
         }
@@ -3093,16 +3103,12 @@ impl DataStore {
             if localizer.is_some() { self.state.environment.locale_revision = None; }
             localizer
         };
-        /// Applies UI-local edits and returns host edits and triggers in their original order.
+        /// Compatibility wrapper for actions that do not require an additional mount candidate.
+        /// Use [`Self::publish_frame`] to supply affected mounts and receive admission errors.
         pub fn drain_actions(&mut self, tree: &mut UiTree) -> Vec<UiAction> =
             {
-                self.drain_actions_intercepting(tree, |_, _, _| false, |_, _, _| false)
-                    .into_iter().map(|item| item.action).collect()
+                self.publish_frame(tree, []).map_or_else(|_| Vec::new(), |batch| batch.into_actions().collect())
             };
-        /// Routes one action after any host-owned action consumers have inspected it.
-        pub fn route_action(&mut self, tree: TreeId, action: UiAction) -> Option<UiAction> = {
-            self.route_edit(tree, action, None, None, None).0
-        };
         pub(crate) fn evaluate_derived(&mut self, tree: &mut UiTree) -> usize = {
             self.reap_dropped_mounts();
             if self.batch.is_none() {
@@ -3503,6 +3509,62 @@ impl DataStore {
                         && watched(path)
                 })
             })
+    }
+
+    pub(crate) fn check_affected_mounts(
+        &self,
+        tree: &UiTree,
+        includes: impl Fn(MountToken) -> bool,
+    ) -> Checked<()> {
+        let missing = |owner: MountToken| {
+            !includes(owner)
+                && self
+                    .mounts
+                    .get(&owner)
+                    .is_some_and(|mount| mount.tree != tree.id() || tree.kind(mount.root).is_some())
+        };
+        let subscriptions = self.trees.get(&tree.id()).map(|tree| &tree.subs);
+        let affected = self.staged_paths_since(0).find_map(|path| {
+            [&self.watches, &self.row_watches]
+                .into_iter()
+                .filter_map(|watches| watches.get(&path))
+                .flatten()
+                .copied()
+                .find(|&owner| missing(owner))
+                .or_else(|| {
+                    let subs = subscriptions?;
+                    let readers = subs.paths.get(&path)?;
+                    readers
+                        .direct
+                        .iter()
+                        .chain(readers.selectors.values().flatten())
+                        .map(|&(id, _)| &subs.bindings[id])
+                        .find_map(|binding| {
+                            let owner = binding.owner;
+                            (missing(owner)
+                                && !self.mounts[&owner].pooled
+                                && (binding.is_presence
+                                    || binding.prop == "part"
+                                    || self.mounts[&owner]
+                                        .changes
+                                        .presence_default_property(binding.node)
+                                        == Some(binding.prop.as_str())))
+                            .then_some(owner)
+                        })
+                })
+        });
+        if let Some(owner) = affected {
+            let namespace = &self.mounts[&owner].namespace;
+            return Err(crate::blueprint::invalid(
+                SourceSpan::default(),
+                format!(
+                    "affected mount `{}` must participate in publication",
+                    namespace.0
+                ),
+            )
+            .into());
+        }
+        Ok(())
     }
 
     pub(crate) fn mount_reads_for_admission(
@@ -4213,6 +4275,7 @@ impl DataStore {
             .retain(|(owner, _), _| *owner != tree);
         self.local_edits.retain(|_, edit| edit.owner.tree != tree);
         self.local_receipts.remove(&tree);
+        self.deferred_frame_actions.remove(&tree);
         self.published_begins.retain(|&(owner, _), _| owner != tree);
         self.confirmation_decisions
             .retain(|(request, _)| request.event.source_occupant().tree != tree);
@@ -4260,6 +4323,7 @@ impl DataStore {
             token,
             MountRuntime {
                 tree,
+                root: NodeId::default(),
                 gpu: Default::default(),
                 input: None,
                 namespace: namespace.clone(),
@@ -4280,6 +4344,10 @@ impl DataStore {
             batch.new_mounts.insert(token);
         }
         Some(Arc::downgrade(&self.dropped_mounts))
+    }
+
+    pub(crate) fn set_mount_root(&mut self, token: MountToken, root: NodeId) {
+        self.mounts.get_mut(&token).expect("active mount").root = root;
     }
 
     pub(crate) fn retire_instance_path(&mut self, token: MountToken, path: PathId) {

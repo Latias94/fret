@@ -138,7 +138,7 @@ template Main {
     }
     assert!(tree.trigger(hold, &EventKind::named("press"), ChangeSource::Programmatic));
     assert!(
-        matches!(store.drain_actions(&mut tree).as_slice(), [UiAction::Trigger { source, action, payload: None, .. }]
+        matches!(store.publish_frame(&mut tree, []).unwrap().into_actions().collect::<Vec<_>>().as_slice(), [UiAction::Trigger { source, action, payload: None, .. }]
         if *source == hold && store.action_interner().resolve(*action) == Some("saved"))
     );
 }
@@ -201,7 +201,11 @@ template Main { Editor; }
                 )
                 .is_some()
         );
-        let requests = store.drain_actions(&mut tree);
+        let requests = store
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .into_actions()
+            .collect::<Vec<_>>();
         if mode == PortMode::TwoWay {
             assert_eq!(store.get(alternate), Some(&UiValue::Bool(true)));
             assert!(requests.is_empty());
@@ -273,7 +277,12 @@ template Main {
             .is_some()
     );
     assert!(matches!(
-        store.drain_actions(&mut tree).as_slice(),
+        store
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .into_actions()
+            .collect::<Vec<_>>()
+            .as_slice(),
         [UiAction::Trigger {
             payload: Some(UiValue::Bool(false)),
             ..

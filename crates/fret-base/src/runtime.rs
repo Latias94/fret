@@ -251,11 +251,11 @@ pub struct BaseRuntime {
     anchored_overlays: FxHashSet<ControlId>,
     tabs_count: usize,
     tabs_lifecycle: FxHashSet<ControlId>,
-    tab_close_width_locks: FxHashSet<ControlId>,
-    tab_close_presses: FxHashMap<PointerId, (ControlId, NodeId, u64)>,
-    radials: FxHashMap<PointerId, ControlId>,
+    tab_close_width_locks: FxHashMap<ControlId, InputDeviceId>,
+    tab_close_presses: FxHashMap<(NodeId, PointerContact), tabs::MiddleTabPress>,
+    radials: FxHashMap<PointerContact, ControlId>,
     radial_aims: FxHashMap<(NodeId, SeatId), SmallVec<[ControlId; 1]>>,
-    menu_bar_presses: FxHashMap<(NodeId, PointerId), menus::MenuBarPress>,
+    menu_bar_presses: FxHashMap<(NodeId, PointerContact), menus::MenuBarPress>,
     menu_pointer_focus: Option<menus::MenuPointerFocus>,
     delegated_menu_closes: Vec<menus::MenuSwitch>,
     range_drags: FxHashMap<PointerContact, ControlId>,
@@ -806,6 +806,12 @@ impl BaseRuntime {
                 .configure(|prop| mount.active_prop(store, root, prop).unwrap_or_default());
             if let Behavior::Tabs(tabs) = &mut control.behavior {
                 tabs.sync_parts(tree, root, mount, store, &control.parts);
+                self.tab_close_presses.retain(|_, press| {
+                    press.control != id
+                        || tabs.tabs.iter().any(|tab| {
+                            tab.header == press.header && tab.row_key == press.key && tab.closable
+                        })
+                });
                 tabs.prepare_headers(tree);
             }
             match control.behavior {
@@ -918,7 +924,7 @@ impl BaseRuntime {
         }
         if owner.part == registry::TAB {
             self.tab_close_presses
-                .retain(|_, &mut (_, header, _)| header != node);
+                .retain(|_, press| press.header != node);
         }
         let control = &mut self.controls[owner.control];
         control.parts.retain(|binding| binding.node != node);
@@ -969,7 +975,7 @@ impl BaseRuntime {
         if matches!(self.controls[id].behavior, Behavior::Tabs(_)) {
             self.tabs_count -= 1;
             self.tab_close_presses
-                .retain(|_, &mut (owner, _, _)| owner != id);
+                .retain(|_, press| press.control != id);
         }
         let Some(control) = self.controls.remove(id) else {
             return;
@@ -1110,15 +1116,6 @@ impl BaseRuntime {
         self.sync_form(tree, id);
     }
 
-    /// Reports active controller timers on the given presentation.
-    pub fn surface_has_timed_controls(&self, tree: &UiTree, surface: NodeId) -> bool {
-        self.owner.is_some_and(|(owner, _)| owner == tree.id())
-            && self.timed.iter().any(|&id| {
-                let root = self.controls[id].root;
-                tree.kind(root).is_some() && tree.interaction_root(root) == surface
-            })
-    }
-
     /// The most recent frame advanced by the runtime.
     pub fn frame_counter(&self) -> u64 {
         self.frame
@@ -1163,6 +1160,7 @@ impl BaseRuntime {
         self.advance_timer_clock(tree, elapsed);
         self.tick(tree, frame);
         self.advance_menu_corridors(tree);
+        self.reconcile_pending_layer_hover(tree);
         let mut active: SmallVec<[_; 8]> = self.timed.iter().copied().collect();
         active.sort_unstable();
         for id in active {

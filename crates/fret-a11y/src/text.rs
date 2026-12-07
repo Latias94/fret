@@ -1,8 +1,9 @@
 use std::{borrow::Cow, ops::Range};
 
 use accesskit::{Node, NodeId as AccessId, Role, TextPosition, TextSelection};
-use fret_core::text::{
-    Affinity, Caret, DocRevision, SemanticTextRun, TextDirection, TextEditState,
+use fret_core::{
+    NodeId, UiTree,
+    text::{Affinity, Caret, DocRevision, SemanticTextRun, TextDirection, TextEditState},
 };
 
 use crate::{Nodes, bounds, synthetic_id};
@@ -24,17 +25,25 @@ struct TextRun {
     node: Node,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-struct EditorRevision {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct EditorRevision {
     document: DocRevision,
     run_epoch: u64,
+    wrap_width: Option<u32>,
 }
 
-impl From<&TextEditState> for EditorRevision {
-    fn from(edit: &TextEditState) -> Self {
+impl EditorRevision {
+    pub(super) fn current(tree: &UiTree, id: NodeId, edit: &TextEditState) -> Self {
+        // Caller-managed bounds may change before the editor installs its next layout.
+        let wrap_width = if edit.config().is_none_or(|config| config.multiline) {
+            tree.content_bounds(id).map(|bounds| bounds.width.to_bits())
+        } else {
+            None
+        };
         Self {
             document: edit.doc_revision(),
             run_epoch: edit.text_run_epoch(),
+            wrap_width,
         }
     }
 }
@@ -50,13 +59,10 @@ impl PublishedText {
     pub(super) fn build(
         value: &str,
         geometry: Vec<SemanticTextRun>,
-        edit: Option<&TextEditState>,
+        editor: Option<EditorRevision>,
         previous: Option<Self>,
         next_id: &mut u64,
     ) -> (Self, Nodes) {
-        let editor = edit
-            .filter(|edit| edit.draft() == value)
-            .map(EditorRevision::from);
         let previous = previous.as_ref().filter(|old| {
             // A caller-managed layout can reflow text before installing editor geometry.
             old.editor == editor && (editor.is_none() || old.has_same_mapping(&geometry))
@@ -137,13 +143,12 @@ impl PublishedText {
         self.runs.iter().map(|run| run.id)
     }
 
-    pub(super) fn selection_revision(&self, edit: Option<&TextEditState>) -> Option<DocRevision> {
-        let editor = self.editor.as_ref()?;
-        (editor == &EditorRevision::from(edit?)).then_some(editor.document)
+    pub(super) fn selection_revision(&self) -> Option<DocRevision> {
+        Some(self.editor?.document)
     }
 
     pub(super) fn selection(&self, edit: &TextEditState) -> Option<TextSelection> {
-        self.selection_revision(Some(edit))?;
+        self.selection_revision()?;
         let [anchor, focus] = edit.visual_selection().map(|p| self.position(p));
         Some(TextSelection { anchor, focus })
     }

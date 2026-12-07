@@ -3,8 +3,9 @@
 use std::sync::{Arc, Weak};
 
 use fret_render::{Color, MaterialId, NineSliceInsets, TextureId, UvRect};
+use smol_str::SmolStr;
 
-use crate::{DirtyFlags, NodeId, NodeKind, TreeError, UiTree};
+use crate::{DirtyFlags, NodeId, NodeKind, OccupantId, TreeError, UiTree};
 
 /// A retained paint grant that expires when its owner drops the registration.
 #[derive(Debug, Clone)]
@@ -146,6 +147,27 @@ impl AtlasRegion {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct SpriteAtlasBinding {
+    occupant: OccupantId,
+    asset: Option<SmolStr>,
+    metadata: Option<AtlasMetadata>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct AtlasMetadata {
+    region: AtlasRegion,
+    page: Option<TextureId>,
+    direct: TextureId,
+}
+
+fn ready_page(resource: TextureResource) -> Option<TextureId> {
+    match resource.resolution {
+        Some(TextureResolution::Ready(page)) if page.0 != 0 => Some(page),
+        _ => None,
+    }
+}
+
 impl UiTree {
     /// Invalidates cached paint when the host registry changes. The rejected
     /// lease stays attached so its node cannot fall back to an unmanaged ID.
@@ -188,7 +210,7 @@ impl UiTree {
         ) {
             return Ok(false);
         }
-        let changed = if resource == TextureResource::default() {
+        let mut changed = if resource == TextureResource::default() {
             self.texture_resources.remove(id).is_some()
         } else if self.texture_resources.get(id) != Some(&resource) {
             self.texture_resources.insert(id, resource);
@@ -196,10 +218,55 @@ impl UiTree {
         } else {
             false
         };
+        if let Some(page) = ready_page(resource)
+            && let Some(binding) = self.atlas_regions.get_mut(id)
+            && let Some(metadata) = &mut binding.metadata
+        {
+            if let Some(previous) = metadata.page {
+                if previous != page {
+                    binding.metadata = None;
+                    changed = true;
+                }
+            } else {
+                metadata.page = Some(page);
+            }
+        }
         if changed {
             self.mark_dirty(id, DirtyFlags::PAINT | DirtyFlags::HIT);
         }
         Ok(changed)
+    }
+
+    /// Sets the resource for a sprite or viewport's canonical asset URI.
+    /// Changing the asset withdraws the sprite's previous atlas metadata.
+    pub fn set_texture_asset_resource(
+        &mut self,
+        id: NodeId,
+        asset: Option<&str>,
+        resource: TextureResource,
+    ) -> Result<bool, TreeError> {
+        let mut changed = false;
+        if let Some(NodeKind::Sprite { .. }) = self.kind(id) {
+            let occupant = self.occupant_id(id).ok_or(TreeError::MissingNode)?;
+            let previous = self.atlas_regions.get(id);
+            if previous.and_then(|binding| binding.asset.as_deref()) != asset {
+                changed = true;
+                if let Some(asset) = asset {
+                    self.atlas_regions.insert(
+                        id,
+                        SpriteAtlasBinding {
+                            occupant,
+                            asset: Some(asset.into()),
+                            metadata: None,
+                        },
+                    );
+                } else {
+                    self.atlas_regions.remove(id);
+                }
+                self.mark_dirty(id, DirtyFlags::PAINT | DirtyFlags::HIT);
+            }
+        }
+        Ok(self.set_texture_resource(id, resource)? || changed)
     }
 
     pub fn texture_resource(&self, id: NodeId) -> Option<&TextureResource> {
@@ -212,10 +279,9 @@ impl UiTree {
 
     /// Sets an atlas region for a sprite without changing its authored kind.
     ///
-    /// Publish its registered page through [`Self::set_texture_resource`].
-    /// Only a nonzero `Ready` resolution uses this region. Loading, error, and direct
-    /// textures use the authored UVs and insets instead. Pass `None` when replacing
-    /// the atlas binding with a regular texture resource.
+    /// Pairs the region with the current registered page, or the first page published
+    /// through [`Self::set_texture_resource`]. Loading, error, and direct textures use
+    /// the authored UVs and insets. A replacement page needs its own region.
     ///
     /// Fit uses the original image size, then places the visible trim in that rectangle.
     pub fn set_atlas_region(
@@ -223,30 +289,109 @@ impl UiTree {
         id: NodeId,
         region: Option<AtlasRegion>,
     ) -> Result<bool, TreeError> {
-        if !matches!(
-            self.kind(id).ok_or(TreeError::MissingNode)?,
-            NodeKind::Sprite { .. }
-        ) {
+        let NodeKind::Sprite { texture, .. } = *self.kind(id).ok_or(TreeError::MissingNode)? else {
             return Err(TreeError::NotSprite);
-        }
+        };
         if region.is_some_and(|region| !region.is_valid()) {
             return Err(TreeError::InvalidAtlasRegion);
         }
-        let changed = crate::tree::update_sparse(&mut self.atlas_regions, id, region);
+        let occupant = self.occupant_id(id).ok_or(TreeError::MissingNode)?;
+        let page = self.texture_resource(id).copied().and_then(ready_page);
+        let metadata = region.map(|region| AtlasMetadata {
+            region,
+            page,
+            direct: texture,
+        });
+        let changed = if let Some(binding) = self.atlas_regions.get_mut(id) {
+            let changed = crate::value::update(&mut binding.metadata, metadata);
+            if binding.asset.is_none() && binding.metadata.is_none() {
+                self.atlas_regions.remove(id);
+            }
+            changed
+        } else if metadata.is_some() {
+            self.atlas_regions.insert(
+                id,
+                SpriteAtlasBinding {
+                    occupant,
+                    asset: None,
+                    metadata,
+                },
+            );
+            true
+        } else {
+            false
+        };
         if changed {
             self.mark_dirty(id, DirtyFlags::PAINT | DirtyFlags::HIT);
         }
         Ok(changed)
     }
 
+    /// Publishes a page and its atlas region together for the captured sprite and asset.
+    /// Returns `false` for a retired occupant, a different asset, or an unchanged binding.
+    pub fn publish_sprite_atlas(
+        &mut self,
+        occupant: OccupantId,
+        asset: Option<&str>,
+        resource: TextureResource,
+        region: AtlasRegion,
+    ) -> Result<bool, TreeError> {
+        let id = occupant.node;
+        let binding = self.atlas_regions.get(id);
+        if !occupant.is_live_in(self)
+            || binding.is_some_and(|binding| binding.occupant != occupant)
+            || binding.and_then(|binding| binding.asset.as_deref()) != asset
+        {
+            return Ok(false);
+        }
+        if !matches!(self.kind(id), Some(NodeKind::Sprite { .. })) {
+            return Err(TreeError::NotSprite);
+        }
+        if !region.is_valid() {
+            return Err(TreeError::InvalidAtlasRegion);
+        }
+        let changed = self.set_texture_resource(id, resource)?;
+        Ok(self.set_atlas_region(id, Some(region))? || changed)
+    }
+
     /// Returns the retained metadata even while the atlas page is unresolved.
     pub fn atlas_region(&self, id: NodeId) -> Option<&AtlasRegion> {
-        self.atlas_regions.get(id)
+        Some(&self.atlas_metadata(id)?.region)
+    }
+
+    fn atlas_metadata(&self, id: NodeId) -> Option<&AtlasMetadata> {
+        let binding = self.atlas_regions.get(id)?;
+        let metadata = binding.metadata.as_ref()?;
+        if !binding.occupant.is_live_in(self) {
+            return None;
+        }
+        let NodeKind::Sprite { texture, .. } = self.kind(id)? else {
+            return None;
+        };
+        (binding.asset.is_some() || *texture == metadata.direct).then_some(metadata)
     }
 
     pub(crate) fn resolved_atlas_region(&self, id: NodeId) -> Option<AtlasRegion> {
-        let region = *self.atlas_region(id)?;
-        (self.resource_status(id) == Some(ResourceStatus::Ready)).then_some(region)
+        let metadata = self.atlas_metadata(id)?;
+        let page = ready_page(*self.texture_resource(id)?)?;
+        (metadata.page == Some(page)).then_some(metadata.region)
+    }
+
+    pub(crate) fn retire_sprite_atlas(&mut self, occupant: OccupantId) {
+        let id = occupant.node;
+        let Some(binding) = self.atlas_regions.get_mut(id) else {
+            return;
+        };
+        let had_metadata = binding.metadata.take().is_some();
+        if binding.asset.is_some() {
+            // A recycled slot can keep its authored asset without rerunning the cascade.
+            binding.occupant = occupant;
+        } else {
+            self.atlas_regions.remove(id);
+        }
+        if had_metadata {
+            self.mark_dirty(id, DirtyFlags::PAINT | DirtyFlags::HIT);
+        }
     }
 }
 

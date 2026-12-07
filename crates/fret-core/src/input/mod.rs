@@ -24,7 +24,7 @@ pub use crate::behaviors::RoutingVerdict as InputRoutingVerdict;
 pub use arena::{
     ArenaCandidateId, CandidateState, DragAxis, GestureAdmissionError, GestureArena,
     GestureDelivery, GestureEvent, GestureEvents, GestureId, GestureRegistration, GestureSpec,
-    OwnerStamp, PointerSequenceKey, SequencePhase, TransferDragHandoff,
+    OwnerStamp, PointerSequenceKey, SequencePhase, TransferDragHandoff, TransferDragIdentity,
 };
 pub use capture::{CaptureIntercept, CaptureRule};
 pub use clipboard::{ClipboardIntent, ClipboardRequest};
@@ -306,6 +306,16 @@ records! {
 }
 
 impl UiAction {
+    /// Physical identity for a live drag delivery or completion.
+    pub const fn transfer_identity(&self) -> Option<TransferDragIdentity> {
+        match self {
+            Self::DragDrop { payload, .. }
+            | Self::DragEnd { payload, .. }
+            | Self::DragCancel { payload, .. } => payload.transfer_identity(),
+            _ => None,
+        }
+    }
+
     /// Returns the presenting surface recorded when the action was queued.
     pub const fn surface(&self) -> SurfaceOrigin {
         match self {
@@ -431,6 +441,12 @@ impl DragKindId {
 }
 
 impl DragPayload {
+    /// Identifies the in-process transfer that delivered this payload. The stamp is transient
+    /// and independent of payload equality and serialization.
+    pub const fn transfer_identity(&self) -> Option<TransferDragIdentity> {
+        self.handles.transfer_identity()
+    }
+
     pub fn new(kind: DragKindId, handle: u64) -> Self {
         Self::with_handles(kind, [handle])
     }
@@ -719,10 +735,12 @@ records! {
     #[derive(Clone, Copy)]
     struct PointerInput { id: PointerId, point: [f32; 2], phase: PointerPhase }
     #[derive(Clone, Copy)]
-    struct PointerPosition { root: NodeId, id: PointerId, point: [f32; 2], filtered: bool, hit: Option<NodeId>, corridor: Option<submenu::HoverCorridor> }
+    struct PointerPosition { root: NodeId, id: PointerId, device: InputDeviceId, point: [f32; 2], filtered: bool, hit: Option<NodeId>, corridor: Option<submenu::HoverCorridor> }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct HoverKey { root: NodeId, device: InputDeviceId, id: PointerId }
     #[derive(Default)]
     pub(crate) struct InputState {
-        captures: SmallVec<[Capture; 4]>, hovers: SmallVec<[(PointerId, InputPath); 4]>, hover_path: InputPath,
+        captures: SmallVec<[Capture; 4]>, hovers: SmallVec<[(HoverKey, InputPath); 4]>, hover_path: InputPath,
         pointer_positions: SmallVec<[PointerPosition; 4]>, hover_dirty: bool,
         gesture_slop: GestureSlop,
         gestures: gestures::GestureClock,
@@ -789,6 +807,16 @@ impl InputResponse {
 
     fn with_verdict(mut self, verdict: InputRoutingVerdict) -> Self {
         self.verdict = verdict;
+        self
+    }
+
+    fn with_route_policy(mut self, policy: crate::InputRoutePolicy) -> Self {
+        if policy == crate::InputRoutePolicy::UiOnly {
+            self.consumed = true;
+            if self.verdict == InputRoutingVerdict::PassToEngine {
+                self.verdict = InputRoutingVerdict::ConsumedByUi;
+            }
+        }
         self
     }
 }
@@ -882,7 +910,7 @@ impl UiTree {
                     .transfers()
                     .any(|(_, transfer)| transfer.root == root))
                 && self.has_edge_scroll_work()
-            || self.input.root == Some(root) && self.has_gamepad_work()
+            || self.has_gamepad_work_on(root)
     }
 
     fn input_node(&mut self, id: NodeId, create: bool) -> Option<&mut NodeInput> {
@@ -1089,7 +1117,9 @@ impl UiTree {
             })
         };
         pub(crate) fn pointer_point_in(&self, root: NodeId, id: PointerId) -> Option<[f32; 2]> = self.input.pointer_positions.iter()
-            .find(|position| position.root == root && position.id == id).map(|position| position.point);
+            .rfind(|position| position.root == root && position.id == id).map(|position| position.point);
+        fn pointer_point_for(&self, key: HoverKey) -> Option<[f32; 2]> = self.input.pointer_positions.iter()
+            .find(|position| position.key() == key).map(|position| position.point);
     }
 
     pub fn emit_trigger(
@@ -1447,6 +1477,7 @@ impl UiTree {
         if key.is_some_and(|key| !self.accepts_pointer_sequence(root, &sample.event, key))
             || self.suppress_emulated_input(&sample.event, sample.origin)
         {
+            self.start_number_wheel_dispatch();
             return self.finish_input_dispatch(root, sample.event.seat(), suppressed_input());
         }
         self.dispatch_classified_input_with(
@@ -1490,6 +1521,7 @@ impl UiTree {
         pointer: PointerDispatchOptions<'_>,
         press: Option<PointerSequenceKey>,
     ) -> InputResponse {
+        self.start_number_wheel_dispatch();
         if let InputEvent::KeyedScrollCancel { mut sample, .. } = event {
             sample.phase = ScrollPhase::Cancelled;
             sample.delta = [0.0; 2];
@@ -1503,6 +1535,7 @@ impl UiTree {
         self.reap_mount_interaction_scopes();
         self.reap_portals();
         let seat = event.seat();
+        let previous_device = self.set_legacy_wheel_device(pointer.device.unwrap_or_default());
         let filters = InputFilters {
             drop: options.drop_allowed,
             hit: options.hit_filter,
@@ -1520,6 +1553,7 @@ impl UiTree {
             }
             tree.route_input::<false>(root, event, filters)
         });
+        self.set_legacy_wheel_device(previous_device);
         self.finish_input_dispatch(root, seat, response)
     }
 
@@ -1529,6 +1563,7 @@ impl UiTree {
         seat: SeatId,
         mut response: InputResponse,
     ) -> InputResponse {
+        self.finish_number_wheel_dispatch();
         if response.verdict == InputRoutingVerdict::PassToEngine && response.consumed {
             response.verdict = InputRoutingVerdict::ConsumedByUi;
         }
@@ -1548,8 +1583,7 @@ impl UiTree {
         filters: InputFilters<'_, '_>,
     ) -> InputResponse {
         let hit_filter = filters.hit;
-        let physical_device = filters.pointer.device;
-        let device = physical_device.unwrap_or_default();
+        let device = filters.pointer.device.unwrap_or_default();
         self.track_observation(|stats| stats.input_events += 1);
         let seat = event.seat();
         let primary = seat == SeatId::PRIMARY;
@@ -1594,7 +1628,8 @@ impl UiTree {
         } else {
             match event {
                 InputEvent::PointerCancel { id } => {
-                    let scrolled = physical_device.is_none() && self.cancel_smooth_wheel(root, id);
+                    self.forget_pointer_in_for_device(root, device, id);
+                    let scrolled = self.cancel_smooth_wheel(root, id);
                     let cancelled = self.cancel_sequences_where(|tree, gesture, sequence| {
                         !tree.input.arena.is_legacy(gesture)
                             && sequence.surface == root
@@ -1602,12 +1637,6 @@ impl UiTree {
                             && sequence.key.pointer == id
                     }) != 0;
                     if self.pointer_owned_elsewhere_for(root, device, id)
-                        || physical_device.is_none()
-                            && self
-                                .input
-                                .pointer_positions
-                                .iter()
-                                .any(|p| p.id == id && p.root != root)
                         || self.input.buttons.iter().any(|press| {
                             press.device == device
                                 && press.key.0 == id
@@ -1619,7 +1648,6 @@ impl UiTree {
                             .with_verdict(InputRoutingVerdict::CleanupOnly)
                     } else {
                         self.break_pointer_clicks(root, device, id, None);
-                        self.forget_pointer(id);
                         let mut response =
                             self.cancel_pointer_for(device, id, ChangeReason::CaptureLost);
                         self.release_buttons_for(device, id);
@@ -1628,9 +1656,12 @@ impl UiTree {
                     }
                 }
                 InputEvent::PointerLeave { id } => {
-                    let ui_hover = self.pointer_hit_in(root, id).is_some_and(|target| {
-                        self.input_route_policy(root, target) != crate::InputRoutePolicy::EngineOnly
-                    });
+                    let ui_hover = self
+                        .pointer_hit_in_for_device(root, device, id)
+                        .is_some_and(|target| {
+                            self.input_route_policy(root, target)
+                                != crate::InputRoutePolicy::EngineOnly
+                        });
                     let mut cleared = false;
                     for index in 0..self.input.captures.len() {
                         let capture = &mut self.input.captures[index];
@@ -1646,11 +1677,12 @@ impl UiTree {
                         self.refresh_press_path(capture);
                         cleared = true;
                     }
-                    self.forget_pointer_in(root, id);
+                    self.forget_pointer_in_for_device(root, device, id);
                     cleared |= self.leave_transfer_pointer(root, device, id);
                     InputResponse::default().with_verdict(if cleared {
                         InputRoutingVerdict::CleanupOnly
-                    } else if ui_hover && self.pointer_hit_in(root, id).is_none() {
+                    } else if ui_hover && self.pointer_hit_in_for_device(root, device, id).is_none()
+                    {
                         InputRoutingVerdict::ControlDefault
                     } else {
                         InputRoutingVerdict::PassToEngine

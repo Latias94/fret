@@ -278,7 +278,13 @@ fn touch_slider_delivers_live_then_restores_baseline_on_cancel() {
     ui.dispatch(PointerPhase::Move([0.0, 25.0]).at(pointer, off_axis));
     ui.dispatch(PointerPhase::Up(PointerButton::Primary).at(pointer, off_axis));
     assert!(ui.control("slider").edit_key().is_none());
-    assert!(ui.store.drain_actions(&mut ui.tree).is_empty());
+    assert!(
+        ui.store
+            .publish_frame(&mut ui.tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
     ui.dispatch(PointerPhase::Down(PointerButton::Primary).at(pointer, start));
     ui.dispatch(PointerPhase::Move([12.0, 0.0]).at(pointer, [start[0] + 12.0, start[1]]));
     assert!(ui.control("slider").edit_key().is_none());
@@ -287,7 +293,12 @@ fn touch_slider_delivers_live_then_restores_baseline_on_cancel() {
     let tx = ui.control("slider").edit_key().unwrap().tx;
     assert_eq!(ui.tree.pointer_capture(pointer).unwrap().target, thumb);
     assert_eq!(ui.control("slider").displayed_value().as_f64(), Some(60.0));
-    let actions = ui.store.drain_actions(&mut ui.tree);
+    let actions = ui
+        .store
+        .publish_frame(&mut ui.tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     assert!(
         matches!(actions.as_slice(), [
         UiAction::SetPath { phase: EditPhase::Begin, tx: begin, mode: EditMode::Absolute(UiValue::F64(40.0)), .. },
@@ -301,9 +312,11 @@ fn touch_slider_delivers_live_then_restores_baseline_on_cancel() {
     assert!(ui.control("slider").edit_key().is_none());
     assert!(ui.tree.pointer_capture(pointer).is_none());
     assert_eq!(ui.store.get(path), Some(&UiValue::F64(40.0)));
-    assert!(matches!(ui.store.drain_actions(&mut ui.tree).as_slice(), [
+    assert!(
+        matches!(ui.store.publish_frame(&mut ui.tree, []).unwrap().into_actions().collect::<Vec<_>>().as_slice(), [
         UiAction::SetPath { phase: EditPhase::Cancel, tx: cancel, .. }
-    ] if cancel.0 == tx));
+    ] if cancel.0 == tx)
+    );
 }
 
 const FORM: &str = r#"
@@ -410,7 +423,12 @@ fn secret_validation_pending_stays_private_and_explicit_results_still_publish() 
             .is_some()
     );
     assert!(matches!(
-        ui.store.drain_actions(&mut ui.tree).as_slice(),
+        ui.store
+            .publish_frame(&mut ui.tree, [])
+            .unwrap()
+            .into_actions()
+            .collect::<Vec<_>>()
+            .as_slice(),
         [UiAction::Trigger { .. }]
     ));
     assert!(ui.base.resolve_field_validation(
@@ -668,12 +686,23 @@ fn host_owned_segmented_value_waits_for_a_receipt() {
     ui.dispatch(PointerPhase::Move([20.0, 0.0]).at(pointer, end));
     ui.dispatch(PointerPhase::Move([-20.0, 0.0]).at(pointer, start));
     ui.dispatch(PointerPhase::Up(PointerButton::Primary).at(pointer, start));
-    assert!(ui.store.drain_actions(&mut ui.tree).is_empty());
+    assert!(
+        ui.store
+            .publish_frame(&mut ui.tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
 
     ui.dispatch(PointerPhase::Down(PointerButton::Primary).at(pointer, start));
     ui.dispatch(PointerPhase::Up(PointerButton::Primary).at(pointer, start));
     let key = ui.control("group").edit_key().unwrap();
-    let actions = ui.store.drain_actions(&mut ui.tree);
+    let actions = ui
+        .store
+        .publish_frame(&mut ui.tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     assert!(
         matches!(actions.as_slice(), [
         UiAction::SetPath { path: begin_path, tx: begin, phase: EditPhase::Begin, mode: EditMode::Absolute(UiValue::Null), .. },

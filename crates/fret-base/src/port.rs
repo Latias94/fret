@@ -1,6 +1,6 @@
 use fret_core::input::AuthoredEventInput;
 use fret_core::{
-    ActionId, ChangeReason, ChangeSource, CoreEditProposal, EventKind, NodeId, UiTree, WriteBinding,
+    ChangeReason, ChangeSource, CoreEditProposal, EventKind, NodeId, UiTree, WriteBinding,
 };
 use fret_data::{
     DataStore, PathId, PathOrigin, PathPrivacy, UiValue, WriterAuthority,
@@ -34,7 +34,6 @@ pub enum ValuePort {
     Local(LocalSlotId),
     Controlled {
         read: ReadPort,
-        request: Option<ActionId>,
     },
     AuthoredControlled {
         read: ReadPort,
@@ -59,7 +58,6 @@ pub(crate) enum WriteRoute {
     Local,
     LocalPath(PathId),
     HostPath(PathId),
-    Request(ActionId),
     AuthoredRequest {
         event: &'static str,
         generation: u64,
@@ -85,7 +83,7 @@ impl ValuePort {
     }
 
     pub(crate) fn writable(&self) -> bool {
-        !matches!(self, Self::Controlled { request: None, .. })
+        !matches!(self, Self::Controlled { .. })
     }
 
     pub(crate) fn writes_locally(&self, store: &DataStore) -> bool {
@@ -135,10 +133,7 @@ impl ValuePort {
         if let Some(write) = mount.write_binding(root, spec.name) {
             Self::TwoWay { read, write }
         } else if mount.property_source(root, spec.name).is_some() {
-            Self::Controlled {
-                read,
-                request: None,
-            }
+            Self::Controlled { read }
         } else {
             Self::Local(LocalSlotId(control))
         }
@@ -169,7 +164,6 @@ impl ValuePort {
 
     pub(crate) fn request_route(&self) -> Option<WriteRoute> {
         match *self {
-            Self::Controlled { request, .. } => request.map(WriteRoute::Request),
             Self::AuthoredControlled {
                 request,
                 generation,
@@ -199,7 +193,7 @@ impl WriteRoute {
         match self {
             Self::AuthoredRequest { event, generation } => EventRoute::Authored(generation)
                 .dispatch_proposal(tree, root, root, &EventKind::named(event), input, proposal),
-            _ => self.dispatch_request(tree, root, input),
+            _ => false,
         }
     }
 
@@ -210,17 +204,6 @@ impl WriteRoute {
         input: AuthoredEventInput,
     ) -> bool {
         match self {
-            Self::Request(action) => tree.try_emit_action(fret_core::UiAction::Trigger {
-                source: root,
-                action,
-                payload: input.payload,
-                source_kind: input.source_kind,
-                seat: input.seat,
-                surface: input.surface,
-                tx: input.tx,
-                point: input.point,
-                command_context: input.command_context,
-            }),
             Self::AuthoredRequest { event, generation } => EventRoute::Authored(generation)
                 .dispatch(tree, root, root, &EventKind::named(event), input),
             _ => false,

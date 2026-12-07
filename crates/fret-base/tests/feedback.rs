@@ -748,7 +748,11 @@ impl Harness {
     }
 
     fn actions(&mut self) -> Vec<UiAction> {
-        self.store.drain_actions(&mut self.tree)
+        self.store
+            .publish_frame(&mut self.tree, [])
+            .unwrap()
+            .into_actions()
+            .collect::<Vec<_>>()
     }
 
     fn acknowledge(&mut self, key: fret_base::EditKey, outcome: WriteOutcome) {

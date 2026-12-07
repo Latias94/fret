@@ -1,12 +1,14 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
     sync::{Arc, Mutex, PoisonError, Weak},
 };
 
 use fret_core::{
-    DirtyFlags, NodeId, TreeId, UiTree,
+    DirtyFlags, NodeId, OccupantId, TreeId, UiTree,
     observe::{CoreFrameStats, InvalidationCause, UiObserver},
 };
+
+use crate::Preview;
 
 const INVALIDATION_LIMIT: usize = 512;
 static INSPECTED_TREES: Mutex<BTreeMap<TreeId, TreeObservers>> = Mutex::new(BTreeMap::new());
@@ -50,6 +52,7 @@ impl From<CoreFrameStats> for FrameCounters {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Invalidation {
     pub node: NodeId,
+    pub occupant: OccupantId,
     pub flags: DirtyFlags,
     pub cause: InvalidationCause,
 }
@@ -61,6 +64,9 @@ pub(crate) struct Observed {
     pub counters: Option<FrameCounters>,
     pub hierarchy_revision: u64,
     pub hierarchy_candidates: BTreeSet<NodeId>,
+    pub selected: Option<OccupantId>,
+    pub preview: Option<Preview>,
+    pub collapsed: HashSet<OccupantId>,
     pub recent_invalidations: VecDeque<Invalidation>,
 }
 
@@ -140,10 +146,7 @@ impl Observer {
     fn for_each_sample(&self, mut update: impl FnMut(&mut Observed)) {
         let samples = self.observed.lock().unwrap_or_else(PoisonError::into_inner);
         for sample in samples.iter().filter_map(Weak::upgrade) {
-            let mut observed = sample.lock().unwrap_or_else(PoisonError::into_inner);
-            if !observed.paused {
-                update(&mut observed);
-            }
+            update(&mut sample.lock().unwrap_or_else(PoisonError::into_inner));
         }
     }
 }
@@ -151,31 +154,68 @@ impl Observer {
 impl UiObserver for Observer {
     fn on_frame(&self, stats: CoreFrameStats) {
         self.for_each_sample(|observed| {
-            observed.frames = observed.frames.saturating_add(1);
-            observed.counters = Some(stats.into());
+            if !observed.paused {
+                observed.frames = observed.frames.saturating_add(1);
+                observed.counters = Some(stats.into());
+            }
         });
         if let Some(previous) = &self.previous {
             previous.on_frame(stats);
         }
     }
 
-    fn on_invalidation(&self, node: NodeId, flags: DirtyFlags, cause: InvalidationCause) {
+    fn on_occupant_invalidation(
+        &self,
+        occupant: OccupantId,
+        flags: DirtyFlags,
+        cause: InvalidationCause,
+    ) {
         self.for_each_sample(|observed| {
+            if observed.paused {
+                return;
+            }
             if matches!(
                 cause,
                 InvalidationCause::Topology | InvalidationCause::Semantics
             ) {
-                observed.hierarchy_candidates.insert(node);
+                observed.hierarchy_candidates.insert(occupant.node);
             }
             if observed.recent_invalidations.len() == INVALIDATION_LIMIT {
                 observed.recent_invalidations.pop_front();
             }
-            observed
-                .recent_invalidations
-                .push_back(Invalidation { node, flags, cause });
+            observed.recent_invalidations.push_back(Invalidation {
+                node: occupant.node,
+                occupant,
+                flags,
+                cause,
+            });
         });
         if let Some(previous) = &self.previous {
-            previous.on_invalidation(node, flags, cause);
+            previous.on_occupant_invalidation(occupant, flags, cause);
+        }
+    }
+
+    fn on_occupant_retired(&self, occupant: OccupantId) {
+        self.for_each_sample(|observed| {
+            if observed.selected == Some(occupant) {
+                observed.selected = None;
+            }
+            if observed
+                .preview
+                .is_some_and(|preview| preview.owner == occupant)
+            {
+                observed.preview = None;
+            }
+            observed.collapsed.remove(&occupant);
+            observed
+                .recent_invalidations
+                .retain(|event| event.occupant != occupant);
+            if !observed.paused {
+                observed.hierarchy_candidates.insert(occupant.node);
+            }
+        });
+        if let Some(previous) = &self.previous {
+            previous.on_occupant_retired(occupant);
         }
     }
 

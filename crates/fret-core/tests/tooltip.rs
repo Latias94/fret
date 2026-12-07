@@ -405,6 +405,43 @@ fn tab_opens_the_focused_tooltip_immediately_and_escape_suppresses_it() {
 }
 
 #[test]
+fn a_focused_tooltip_parks_until_its_mount_has_overlay_capacity() {
+    use std::sync::Arc;
+
+    use fret_core::WakeDemand;
+
+    let mut tree = UiTree::new();
+    let root = box_at(&mut tree, None, Rect::new(0.0, 0.0, 240.0, 120.0), false);
+    let (anchor, content) = tooltip(&mut tree, root, 60.0);
+    let lifetime = Arc::new(());
+    tree.set_mount_interaction_limits(root, Arc::downgrade(&lifetime), 0, 1)
+        .unwrap();
+    assert!(key(&mut tree, root, KeyCode::Tab, false).consumed);
+    assert_eq!(tree.focused(), Some(anchor));
+    assert!(tree.focus_visible());
+    let _ = tree.tick_tooltips(root, 0.0);
+    assert!(!tree.layers().contains(content));
+    assert_eq!(
+        tree.surface_wake_demand(root, 10).demand,
+        WakeDemand::Parked
+    );
+    assert!(!tree.has_active_animations());
+
+    tree.set_mount_interaction_limits(root, Arc::downgrade(&lifetime), 1, 1)
+        .unwrap();
+    assert_eq!(
+        tree.surface_wake_demand(root, 30).demand,
+        WakeDemand::OneShotDeadline { deadline_ns: 30 }
+    );
+    assert!(tree.tick_tooltips(root, 0.0));
+    assert!(tree.layers().contains(content));
+    assert_eq!(
+        tree.surface_wake_demand(root, 30).demand,
+        WakeDemand::Parked
+    );
+}
+
+#[test]
 fn focused_tooltip_and_anchored_popup_detach_in_the_round_corner() {
     use fret_core::{
         Transform2d,

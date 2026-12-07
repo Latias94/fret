@@ -22,10 +22,8 @@ const PAGE_SIZE: usize = 128;
 
 pub(crate) fn elements(session: &Session, tree: &UiTree, can_reset_state: bool) -> UiValue {
     let overlays = session.overlays.toggles;
-    let forced = session
-        .forced
-        .map_or(PseudoState::empty(), |preview| preview.mask);
-    let selected = session.selected.and_then(|id| tree.kind(id).map(|_| id));
+    let forced = session.preview_mask(tree);
+    let selected = session.selected_subject(tree);
     object([
         ("count", count(session.elements.rows().len())),
         ("selected", node_value(selected)),
@@ -125,14 +123,15 @@ impl Session {
         store: &DataStore,
         mounts: &[&mut MountedBlueprint],
     ) -> UiValue {
-        let properties = self.selected.and_then(|node| {
+        let selected = self.selected_subject(tree);
+        let properties = selected.and_then(|node| {
             let mount = mounts
                 .iter()
                 .find(|mount| mount.tree_id() == tree.id() && mount.is_live_node(node))?;
             Some(mount.cascade_trace(tree, store, node))
         });
         object([
-            ("selected", node_value(self.selected)),
+            ("selected", node_value(selected)),
             ("available", properties.is_some().into()),
             (
                 "properties",
@@ -251,7 +250,7 @@ pub(crate) fn events(
         (
             "wake",
             session
-                .wake_diagnostics(tree, 0)
+                .wake_diagnostics(tree, tree.frame_monotonic_ns())
                 .as_ref()
                 .map_or(UiValue::Null, |wake| wake.model()),
         ),
@@ -630,7 +629,7 @@ impl Session {
             .and_then(|path| store.inspect_path(path))
             .map_or(UiValue::Null, |info| {
                 let invalidation = |node| {
-                    self.last_invalidation(node)
+                    self.live_invalidation(tree, node)
                         .map_or(UiValue::Null, invalidation)
                 };
                 path_info(store, info, |subscriber| {
@@ -669,8 +668,8 @@ impl Session {
             ("issue", issue),
             (
                 "last_invalidation",
-                self.selected
-                    .and_then(|node| self.last_invalidation(node))
+                self.selected_subject(tree)
+                    .and_then(|node| self.live_invalidation(tree, node))
                     .map_or(UiValue::Null, invalidation),
             ),
         ])

@@ -12,7 +12,7 @@ use super::{
     history::{EditKind, EditSelection},
 };
 use crate::{
-    NodeId, UiTree,
+    NodeId, OccupantId, UiTree,
     behaviors::Interaction,
     input::{ChangeReason, ChangeSource, CommitPolicy},
     tree::{accessors, records},
@@ -31,10 +31,17 @@ impl Utf16Range {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ImeRange {
     epoch: u64,
     range: RevisionRange,
+}
+
+/// The editor occupant, IME epoch, and document range of an in-flight composition commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImeCommitStamp {
+    occupant: OccupantId,
+    range: ImeRange,
 }
 
 #[derive(Debug, Default)]
@@ -42,8 +49,7 @@ pub(super) enum ImeCommitState {
     #[default]
     Idle,
     Pending(ImeRange),
-    /// An authoritative external sync interrupted an active composition on this occupant;
-    /// reject late commits while still permitting a new preedit to start.
+    /// A document or selection change interrupted the composition. A new preedit can start.
     Superseded,
     /// A replacement editor waits for focus, keyboard input, or native IME enable.
     Retired,
@@ -69,7 +75,7 @@ impl TextEditState {
 
     pub(super) fn retire_pending_ime(&mut self) {
         if matches!(self.ime_commit, ImeCommitState::Pending(_)) {
-            self.advance_ime_epoch(ImeCommitState::Idle);
+            self.advance_ime_epoch(ImeCommitState::Superseded);
         }
     }
 
@@ -104,6 +110,16 @@ impl TextEditState {
             return None;
         };
         self.validate_ime_range(owned)
+    }
+
+    fn composition_commit_range(&self) -> Option<ImeRange> {
+        if let Some(mark) = &self.document.composition {
+            Some(mark.owned)
+        } else if let ImeCommitState::Pending(owned) = self.ime_commit {
+            Some(owned)
+        } else {
+            None
+        }
     }
 
     fn update_mark(&mut self, span: Range<usize>, text: &str, selected: Option<Range<usize>>) {
@@ -286,24 +302,66 @@ impl UiTree {
         let Some(edit) = self.active_text_edit(id) else {
             return false;
         };
-        let (range, reason) = if edit.composing() {
-            (edit.marked_range(), ChangeReason::ImeCommit)
-        } else {
-            match edit.ime_commit {
-                ImeCommitState::Pending(_) => (edit.pending_ime_range(), ChangeReason::ImeCommit),
-                ImeCommitState::Idle => (Some(edit.selection()), ChangeReason::Typing),
-                ImeCommitState::Superseded | ImeCommitState::Retired => return false,
-            }
-        };
-        let Some(range) = range else {
+        if edit.composition_commit_range().is_some() {
+            return self
+                .capture_ime_commit(id)
+                .is_some_and(|stamp| self.commit_ime_text(root, stamp, text, source));
+        }
+        matches!(edit.ime_commit, ImeCommitState::Idle) && self.insert_text(root, id, text, source)
+    }
+
+    /// Captures the current marked or pending range when queuing an IME composition commit.
+    pub fn capture_ime_commit(&self, id: NodeId) -> Option<ImeCommitStamp> {
+        let edit = self.active_text_edit(id)?;
+        let range = edit.composition_commit_range()?;
+        edit.validate_ime_range(range)?;
+        Some(ImeCommitStamp {
+            occupant: self.occupant_id(id)?,
+            range,
+        })
+    }
+
+    /// Commits only the composition that was current when the stamp was captured.
+    #[must_use]
+    pub fn commit_ime_text(
+        &mut self,
+        root: NodeId,
+        stamp: ImeCommitStamp,
+        text: &str,
+        source: ChangeSource,
+    ) -> bool {
+        let id = stamp.occupant.node;
+        if self.capture_ime_commit(id) != Some(stamp) {
+            return false;
+        }
+        self.replace_draft(
+            root,
+            id,
+            stamp.range.range.start..stamp.range.range.end,
+            text,
+            source,
+            (EditKind::Isolated, ChangeReason::ImeCommit),
+        )
+    }
+
+    /// Inserts ordinary text at the editor's current selection.
+    #[must_use]
+    pub fn insert_text(
+        &mut self,
+        root: NodeId,
+        id: NodeId,
+        text: &str,
+        source: ChangeSource,
+    ) -> bool {
+        let Some(range) = self.active_text_edit(id).map(TextEditState::selection) else {
             return false;
         };
-        let kind = if reason == ChangeReason::ImeCommit || text.graphemes(true).nth(1).is_some() {
+        let kind = if text.graphemes(true).nth(1).is_some() {
             EditKind::Isolated
         } else {
             EditKind::Typing
         };
-        self.replace_draft(root, id, range, text, source, (kind, reason))
+        self.replace_draft(root, id, range, text, source, (kind, ChangeReason::Typing))
     }
 
     accessors! {
@@ -524,23 +582,51 @@ mod tests {
         assert_eq!(restored.draft(), "x😀y");
         assert_eq!(tree.selected_range_utf16(id), Some(Utf16Range::new(1, 3)));
         assert!(tree.pending_actions().is_empty());
-        let ImeCommitState::Pending(pending) = restored.ime_commit else {
-            panic!("missing deferred commit");
-        };
+        let pending = tree.capture_ime_commit(id).expect("pending composition");
 
-        assert!(tree.set_text_selection_utf16(id, [0, 0]));
+        let stroke = KeyStroke::logical(KeyCode::Home, Default::default());
+        assert!(
+            tree.dispatch(
+                id,
+                InputEvent::KeyDown {
+                    stroke,
+                    repeat: false
+                },
+                Default::default()
+            )
+            .consumed
+        );
+        assert_eq!(tree.selected_range_utf16(id), Some(Utf16Range::new(0, 0)));
         let edit = tree.text_edit(id).unwrap();
         let revision = edit.doc_revision();
         let selection = edit.visual_selection();
-        assert_ne!(tree.text_ime_epoch(id), Some(pending.epoch));
-        tree.text_edits[id].ime_commit = ImeCommitState::Pending(pending);
-        assert!(!tree.commit_text(id, id, "late", ChangeSource::Keyboard));
+        assert_ne!(tree.text_ime_epoch(id), Some(pending.range.epoch));
+        assert!(!tree.commit_ime_text(id, pending, "late", ChangeSource::Keyboard));
+        assert!(
+            !tree
+                .dispatch(
+                    id,
+                    InputEvent::TextCommit("late".into()),
+                    Default::default()
+                )
+                .consumed
+        );
         assert!(!tree.discard_text_preedit(id, id));
         let edit = tree.text_edit(id).unwrap();
         assert_eq!(edit.doc_revision(), revision);
         assert_eq!(edit.draft(), "x😀y");
         assert_eq!(edit.visual_selection(), selection);
         assert!(tree.pending_actions().is_empty());
+
+        assert!(tree.insert_text(id, id, "n", ChangeSource::Keyboard));
+        assert_eq!(tree.text_edit(id).unwrap().draft(), "nx😀y");
+        assert!(preedit(&mut tree, id, "新", None));
+        assert!(preedit(&mut tree, id, "", None));
+        let fresh = tree.capture_ime_commit(id).expect("new composition");
+        assert!(!tree.commit_ime_text(id, pending, "late", ChangeSource::Keyboard));
+        assert!(tree.commit_ime_text(id, fresh, "新", ChangeSource::Keyboard));
+        assert!(!tree.commit_ime_text(id, fresh, "again", ChangeSource::Keyboard));
+        assert_eq!(tree.text_edit(id).unwrap().draft(), "n新x😀y");
     }
 
     #[test]

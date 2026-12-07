@@ -346,8 +346,8 @@ impl Cabinet {
             .unwrap()
     }
 
-    fn access_id(&self, key: &str) -> AccessId {
-        AccessId(self.tree.semantics_id(self.node(key)))
+    fn access_id(&self, bridge: &Accessibility, key: &str) -> AccessId {
+        bridge.published_id(self.node(key)).unwrap()
     }
 
     fn activate(&mut self, key: &str) {
@@ -386,10 +386,10 @@ impl Cabinet {
         );
     }
 
-    fn consumer(&mut self) -> Tree {
+    fn consumer(&mut self) -> (Tree, Accessibility) {
         let mut bridge = Accessibility::default();
         bridge.set_active(true);
-        Tree::new(self.publish(&mut bridge), true)
+        (Tree::new(self.publish(&mut bridge), true), bridge)
     }
 
     fn publish(&mut self, bridge: &mut Accessibility) -> TreeUpdate {
@@ -419,11 +419,11 @@ fn replacement_skin_preserves_choices_ranges_and_combobox_active_descendant() {
     assert!(ui.tree.set_focus_in(ui.mount.root(), ui.node("entry")));
     ui.key(KeyCode::Arrow(NavDirection::Down));
     assert_eq!(ui.tree.focused(), Some(ui.node("entry")));
-    let consumer = ui.consumer();
+    let (consumer, bridge) = ui.consumer();
     let access = |key| {
         consumer
             .state()
-            .node_by_tree_local_id(ui.access_id(key), TreeId::ROOT)
+            .node_by_tree_local_id(ui.access_id(&bridge, key), TreeId::ROOT)
             .unwrap()
     };
 
@@ -443,7 +443,7 @@ fn replacement_skin_preserves_choices_ranges_and_combobox_active_descendant() {
     assert_eq!(editor.controls().next().unwrap().role(), Role::ListBox);
     let option = editor.active_descendant().unwrap();
     assert_eq!(option.role(), Role::ListBoxOption);
-    assert_eq!(option.locate().0, ui.access_id("quartz"));
+    assert_eq!(option.locate().0, ui.access_id(&bridge, "quartz"));
     assert_eq!(access("humidity").role(), Role::Meter);
     assert_eq!(access("humidity").numeric_value(), Some(65.0));
     assert_eq!(access("handle").role(), Role::Slider);
@@ -484,10 +484,10 @@ fn select_publishes_the_selected_label_and_field_validation_on_the_trigger() {
         "##,
     );
     let field = ui.runtime.control(ui.node("field")).unwrap();
-    let [trigger, hint, error] = ["trigger", "hint", "error"].map(|key| ui.access_id(key));
     let mut bridge = Accessibility::default();
     bridge.set_active(true);
     let mut consumer = Tree::new(ui.publish(&mut bridge), true);
+    let [trigger, hint] = ["trigger", "hint"].map(|key| ui.access_id(&bridge, key));
     let assert_trigger = |consumer: &Tree, value: &str, invalid: bool| {
         let node = consumer
             .state()
@@ -500,10 +500,11 @@ fn select_publishes_the_selected_label_and_field_validation_on_the_trigger() {
         assert_eq!(data.auto_complete(), None);
         assert!(data.is_required());
         assert_eq!(data.invalid(), invalid.then_some(Invalid::True));
-        assert_eq!(data.error_message(), invalid.then_some(error));
         if invalid {
+            let error = data.error_message().unwrap();
             assert_eq!(data.described_by(), [hint, error]);
         } else {
+            assert!(data.error_message().is_none());
             assert_eq!(data.described_by(), [hint]);
         }
     };
@@ -522,6 +523,15 @@ fn select_publishes_the_selected_label_and_field_validation_on_the_trigger() {
         }),
     ));
     consumer.update_and_process_changes(ui.publish(&mut bridge), &mut IgnoreChanges);
+    assert_eq!(
+        consumer
+            .state()
+            .node_by_tree_local_id(trigger, TreeId::ROOT)
+            .unwrap()
+            .data()
+            .error_message(),
+        Some(ui.access_id(&bridge, "error"))
+    );
     assert_trigger(&consumer, "Blue flint", true);
 
     let selection = ui.store.path("selection");
@@ -594,7 +604,7 @@ fn pressed_buttons_update_the_live_consumer_without_republishing_plain_buttons()
         .unwrap();
     let mut consumer = Tree::new(initial, true);
     let [toggle_id, group_id, plain_id] =
-        [toggle, group, plain].map(|node| AccessId(tree.semantics_id(node)));
+        [toggle, group, plain].map(|node| bridge.published_id(node).unwrap());
     let assert_pressed = |consumer: &Tree, pressed| {
         for (id, expected) in [
             (toggle_id, Some(pressed)),
@@ -646,11 +656,11 @@ fn pressed_buttons_update_the_live_consumer_without_republishing_plain_buttons()
 fn replacement_skin_projects_modal_layers_safe_focus_and_disabled_menu_entries() {
     let mut ui = Cabinet::new();
     ui.activate("inventory_trigger");
-    let consumer = ui.consumer();
+    let (consumer, bridge) = ui.consumer();
     let access = |key| {
         consumer
             .state()
-            .node_by_tree_local_id(ui.access_id(key), TreeId::ROOT)
+            .node_by_tree_local_id(ui.access_id(&bridge, key), TreeId::ROOT)
             .unwrap()
     };
     assert_eq!(access("inventory_contents").role(), Role::Menu);
@@ -663,26 +673,26 @@ fn replacement_skin_projects_modal_layers_safe_focus_and_disabled_menu_entries()
 
     ui.key(KeyCode::Escape);
     ui.activate("invoice_trigger");
-    let consumer = ui.consumer();
+    let (consumer, bridge) = ui.consumer();
     let dialog = consumer
         .state()
-        .node_by_tree_local_id(ui.access_id("invoice_body"), TreeId::ROOT)
+        .node_by_tree_local_id(ui.access_id(&bridge, "invoice_body"), TreeId::ROOT)
         .unwrap();
     assert_eq!(dialog.role(), Role::Dialog);
     assert!(dialog.is_modal());
     ui.activate("invoice_close");
 
     ui.activate("removal_trigger");
-    let consumer = ui.consumer();
+    let (consumer, bridge) = ui.consumer();
     let warning = consumer
         .state()
-        .node_by_tree_local_id(ui.access_id("warning"), TreeId::ROOT)
+        .node_by_tree_local_id(ui.access_id(&bridge, "warning"), TreeId::ROOT)
         .unwrap();
     assert_eq!(warning.role(), Role::AlertDialog);
     assert!(warning.is_modal());
     assert_eq!(
         consumer.state().focus().unwrap().locate().0,
-        ui.access_id("keep_invoice")
+        ui.access_id(&bridge, "keep_invoice")
     );
 }
 
@@ -695,13 +705,13 @@ fn roving_focus_publishes_a_disabled_menu_item_without_activation() {
     let mut bridge = Accessibility::default();
     bridge.set_active(true);
     let initial = ui.publish(&mut bridge);
-    assert_eq!(initial.focus, ui.access_id("flagged"));
+    assert_eq!(initial.focus, ui.access_id(&bridge, "flagged"));
     let mut consumer = Tree::new(initial, true);
 
     ui.key(KeyCode::Arrow(NavDirection::Up));
     assert_eq!(ui.tree.focused(), Some(ui.node("archived")));
-    let archived = ui.access_id("archived");
     let delta = ui.publish(&mut bridge);
+    let archived = ui.access_id(&bridge, "archived");
     assert_eq!(delta.focus, archived);
     consumer.update_and_process_changes(delta, &mut IgnoreChanges);
     let item = consumer.state().focus().unwrap();
@@ -767,16 +777,20 @@ fn virtual_tree_view_projects_hierarchy_selection_and_active_descendant() {
         )
         .unwrap();
     let view = ui.runtime.tree_view(id).unwrap();
-    let parent = AccessId(ui.tree.semantics_id(view.row_node("shelf").unwrap()));
-    let child = AccessId(ui.tree.semantics_id(view.row_node("ledger").unwrap()));
+    let parent = view.row_node("shelf").unwrap();
+    let child = view.row_node("ledger").unwrap();
     assert!(ui.tree.set_focus_in(ui.mount.root(), ui.node("archives")));
-    let consumer = ui.consumer();
+    let (consumer, bridge) = ui.consumer();
     let state = consumer.state();
     let tree = state
-        .node_by_tree_local_id(ui.access_id("archives"), TreeId::ROOT)
+        .node_by_tree_local_id(ui.access_id(&bridge, "archives"), TreeId::ROOT)
         .unwrap();
-    let parent = state.node_by_tree_local_id(parent, TreeId::ROOT).unwrap();
-    let child = state.node_by_tree_local_id(child, TreeId::ROOT).unwrap();
+    let parent = state
+        .node_by_tree_local_id(bridge.published_id(parent).unwrap(), TreeId::ROOT)
+        .unwrap();
+    let child = state
+        .node_by_tree_local_id(bridge.published_id(child).unwrap(), TreeId::ROOT)
+        .unwrap();
     assert_eq!(tree.role(), Role::Tree);
     assert_eq!(tree.active_descendant().unwrap().locate(), child.locate());
     assert_eq!(parent.role(), Role::TreeItem);
@@ -854,7 +868,7 @@ fn independent_skin_projects_control_roles_values_and_focus() {
         .unwrap();
     let consumer = Tree::new(update, true);
     let nodes = consumer.state();
-    let access_id = |node| AccessId(tree.semantics_id(node));
+    let access_id = |node| bridge.published_id(node).unwrap();
     let access = |node| {
         nodes
             .node_by_tree_local_id(access_id(node), TreeId::ROOT)
@@ -876,11 +890,7 @@ fn independent_skin_projects_control_roles_values_and_focus() {
         access(panel).labelled_by().next().unwrap().locate().0,
         access_id(selected)
     );
-    assert!(
-        nodes
-            .node_by_tree_local_id(access_id(hidden), TreeId::ROOT)
-            .is_none()
-    );
+    assert!(bridge.published_id(hidden).is_none());
     assert_eq!(access(editor).role(), Role::SpinButton);
     assert_eq!(access(editor).numeric_value(), Some(12.0));
     assert_eq!(access(editor).min_numeric_value(), Some(0.0));

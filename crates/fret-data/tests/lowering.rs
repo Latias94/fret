@@ -151,7 +151,11 @@ template Main {
     let mounted = mount_blueprint(&mut tree, &mut store, blueprint, "Main", None).unwrap();
     let valid = tree.find_by_key(mounted.root(), "valid").unwrap();
     assert!(tree.trigger(valid, &EventKind::Click, ChangeSource::Programmatic));
-    let actions = store.drain_actions(&mut tree);
+    let actions = store
+        .publish_frame(&mut tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     let [
         UiAction::Trigger {
             action: absent,
@@ -174,7 +178,13 @@ template Main {
     assert_eq!(store.action_interner().resolve(*nullable), Some("nullable"));
     let invalid = tree.find_by_key(mounted.root(), "invalid").unwrap();
     assert!(tree.trigger(invalid, &EventKind::Click, ChangeSource::Programmatic));
-    assert!(store.drain_actions(&mut tree).is_empty());
+    assert!(
+        store
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
     let edited = store
         .find_path(&mounted.namespace().qualify("edited"))
         .unwrap();

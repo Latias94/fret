@@ -56,6 +56,16 @@ impl Projection {
         update
     }
 
+    fn id(&self, id: NodeId) -> AccessId {
+        self.bridge.published_id(id).unwrap()
+    }
+
+    fn published<'a>(&self, consumer: &'a Tree, id: NodeId) -> Option<NodeRef<'a>> {
+        consumer
+            .state()
+            .node_by_tree_local_id(self.bridge.published_id(id)?, self.target.tree_id)
+    }
+
     fn act(
         &self,
         tree: &mut UiTree,
@@ -69,14 +79,10 @@ impl Projection {
                 action,
                 data,
                 target_tree: self.target.tree_id,
-                target_node: access_id(id),
+                target_node: self.bridge.published_id(id).unwrap_or(AccessId(u64::MAX)),
             },
         )
     }
-}
-
-fn access_id(id: NodeId) -> AccessId {
-    AccessId(id.semantics_id())
 }
 
 fn node(update: &TreeUpdate, id: AccessId) -> &Node {
@@ -105,6 +111,147 @@ fn replay(consumer: &mut Tree, update: TreeUpdate) {
     assert_eq!(node.id(), state.root_id());
 }
 
+fn request(consumer: &Tree, id: AccessId, action: Action) -> ActionRequest {
+    let node = consumer
+        .state()
+        .node_by_tree_local_id(id, TreeId::ROOT)
+        .unwrap();
+    assert!(node.data().supports_action(action));
+    let (target_node, target_tree) = node.locate();
+    ActionRequest {
+        action,
+        target_node,
+        target_tree,
+        data: None,
+    }
+}
+
+#[test]
+fn native_root_revokes_actions_when_the_source_tree_changes_or_the_bridge_resets() {
+    let make_tree = |action| {
+        let mut tree = UiTree::new();
+        let root = box_node(&mut tree, None);
+        let button = box_node(&mut tree, Some(root));
+        tree.set_click_action(button, Some(ActionId(action)));
+        (tree, root, button)
+    };
+    let (mut first, root, button) = make_tree(1);
+    let (mut second, next_root, next_button) = make_tree(2);
+    assert_eq!((root, button), (next_root, next_button));
+    assert_eq!(first.semantics_id(button), second.semantics_id(button));
+
+    let mut projection = Projection::new(TreeId::ROOT);
+    let mut consumer = Tree::new(projection.update(&mut first, root), true);
+    let original = request(&consumer, projection.id(button), Action::Click);
+    assert!(matches!(
+        projection.bridge.action(&mut first, original.clone()),
+        ActionResult::Widget(action) if action.target == button
+    ));
+    assert_eq!(
+        projection.bridge.action(&mut second, original.clone()),
+        ActionResult::Ignored
+    );
+
+    replay(&mut consumer, projection.update(&mut second, next_root));
+    assert!(
+        consumer
+            .state()
+            .node_by_tree_local_id(original.target_node, TreeId::ROOT)
+            .is_none()
+    );
+    assert_eq!(
+        projection.bridge.action(&mut second, original),
+        ActionResult::Ignored
+    );
+    let swapped = request(&consumer, projection.id(next_button), Action::Click);
+    assert!(matches!(
+        projection.bridge.action(&mut second, swapped.clone()),
+        ActionResult::Widget(action) if action.target == next_button
+    ));
+
+    projection.bridge.reset();
+    assert_eq!(
+        projection.bridge.action(&mut second, swapped.clone()),
+        ActionResult::Ignored
+    );
+    replay(&mut consumer, projection.update(&mut second, next_root));
+    assert_eq!(
+        projection.bridge.action(&mut second, swapped.clone()),
+        ActionResult::Ignored
+    );
+    assert!(
+        consumer
+            .state()
+            .node_by_tree_local_id(swapped.target_node, TreeId::ROOT)
+            .is_none()
+    );
+    let fresh = request(&consumer, projection.id(next_button), Action::Click);
+    assert!(matches!(
+        projection.bridge.action(&mut second, fresh),
+        ActionResult::Widget(action) if action.target == next_button
+    ));
+}
+
+#[test]
+fn reopening_a_retained_dialog_revokes_actions_from_the_previous_opening() {
+    let mut tree = UiTree::new();
+    let root = box_node(&mut tree, None);
+    let dialog = box_node(&mut tree, None);
+    let button = box_node(&mut tree, Some(dialog));
+    tree.set_click_action(button, Some(ActionId(1)));
+    let layer = Layer::new(dialog, LayerKind::Modal);
+    tree.open_layer(root, layer).unwrap();
+
+    let mut projection = Projection::new(TreeId::ROOT);
+    let mut consumer = Tree::new(projection.update(&mut tree, root), true);
+    let dialog_id = projection.id(dialog);
+    let stale = request(&consumer, projection.id(button), Action::Click);
+    let occupant = tree.occupant_id(button).unwrap();
+    let opening = tree.layer_open_generation(dialog).unwrap();
+
+    tree.set_click_action(button, Some(ActionId(2)));
+    for update in projection.updates(&mut tree, root) {
+        replay(&mut consumer, update);
+    }
+    assert_eq!(projection.id(button), stale.target_node);
+    assert!(matches!(
+        projection.bridge.action(&mut tree, stale.clone()),
+        ActionResult::Widget(action) if action.target == button
+    ));
+
+    assert!(tree.close_layer(dialog));
+    assert_eq!(
+        projection.bridge.action(&mut tree, stale.clone()),
+        ActionResult::Ignored
+    );
+    tree.open_layer(root, layer).unwrap();
+    assert!(occupant.is_live_in(&tree));
+    assert_ne!(tree.layer_open_generation(dialog), Some(opening));
+    assert_eq!(
+        projection.bridge.action(&mut tree, stale.clone()),
+        ActionResult::Ignored
+    );
+
+    replay(&mut consumer, projection.update(&mut tree, root));
+    for old in [dialog_id, stale.target_node] {
+        assert!(
+            consumer
+                .state()
+                .node_by_tree_local_id(old, TreeId::ROOT)
+                .is_none()
+        );
+    }
+    assert_eq!(
+        projection.bridge.action(&mut tree, stale),
+        ActionResult::Ignored
+    );
+    let fresh = request(&consumer, projection.id(button), Action::Click);
+    assert!(matches!(
+        projection.bridge.action(&mut tree, fresh),
+        ActionResult::Widget(action) if action.target == button
+    ));
+}
+
 #[test]
 fn focus_moves_between_nested_projections_without_changing_the_focused_node() {
     let mut tree = UiTree::new();
@@ -124,7 +271,7 @@ fn focus_moves_between_nested_projections_without_changing_the_focused_node() {
     let mut outer_consumer = Tree::new(outer_projection.update(&mut tree, outer), true);
     let mut inner_consumer = Tree::new(inner_projection.update(&mut tree, inner), true);
     let focus = |consumer: &Tree| consumer.state().focus().unwrap().locate().0;
-    assert_eq!(focus(&outer_consumer), access_id(target));
+    assert_eq!(focus(&outer_consumer), outer_projection.id(target));
     assert_eq!(focus(&inner_consumer), ROOT);
 
     for surface in [inner, outer] {
@@ -136,7 +283,11 @@ fn focus_moves_between_nested_projections_without_changing_the_focused_node() {
         replay(&mut outer_consumer, outer_update);
         replay(&mut inner_consumer, inner_update);
         let mut expected = [ROOT, ROOT];
-        expected[usize::from(surface == inner)] = access_id(target);
+        expected[usize::from(surface == inner)] = if surface == inner {
+            inner_projection.id(target)
+        } else {
+            outer_projection.id(target)
+        };
         assert_eq!([focus(&outer_consumer), focus(&inner_consumer)], expected);
     }
 }
@@ -162,7 +313,7 @@ fn projected_focus_falls_back_through_eligible_containers_before_emission() {
     assert_eq!((window.tree_id, window.focus), (TreeId::ROOT, ROOT));
     assert_eq!(
         (subtree.tree_id, subtree.focus),
-        (tree_id, access_id(target))
+        (tree_id, projection.id(target))
     );
     assert_eq!((focus.tree_id, focus.focus), (TreeId::ROOT, graft));
     let mut consumer = Tree::new(window, true);
@@ -174,12 +325,12 @@ fn projected_focus_falls_back_through_eligible_containers_before_emission() {
     replay(&mut consumer, focus);
     assert_eq!(
         consumer.state().focus().unwrap().locate(),
-        (access_id(target), tree_id)
+        (projection.id(target), tree_id)
     );
 
     for (disabled, expected) in [
-        (target, access_id(target)),
-        (group, access_id(root)),
+        (target, projection.id(target)),
+        (group, projection.id(root)),
         (root, ROOT),
     ] {
         tree.set_control_semantics(
@@ -203,7 +354,7 @@ fn projected_focus_falls_back_through_eligible_containers_before_emission() {
         replay(&mut consumer, projection.update(&mut tree, root));
         assert_eq!(
             consumer.state().focus().unwrap().locate(),
-            (access_id(target), tree_id)
+            (projection.id(target), tree_id)
         );
     }
 }
@@ -235,9 +386,12 @@ fn attaching_a_layer_to_the_projection_dirties_its_authored_parent() {
             .any(|change| change == (group, A11yChange::Full))
     );
     let delta = projection.update(&mut tree, root);
-    assert_eq!(delta.focus, access_id(target));
-    assert!(node(&delta, access_id(group)).children().is_empty());
-    assert_eq!(node(&delta, ROOT).children(), [root, popup].map(access_id));
+    assert_eq!(delta.focus, projection.id(target));
+    assert!(node(&delta, projection.id(group)).children().is_empty());
+    assert_eq!(
+        node(&delta, ROOT).children(),
+        [root, popup].map(|id| projection.id(id))
+    );
     replay(&mut consumer, delta);
 }
 
@@ -260,6 +414,7 @@ fn incremental_consumer_retires_nodes_and_reaches_focus_after_a_removal_storm() 
     assert!(tree.set_focus_in(root, old_focus));
     let mut projection = Projection::new(TreeId::ROOT);
     let mut consumer = Tree::new(projection.update(&mut tree, root), true);
+    let retired: Vec<_> = storm.iter().map(|&id| projection.id(id)).collect();
     let mut stream = tree.subscribe_a11y();
 
     tree.append_child(survivors, moved).unwrap();
@@ -272,8 +427,8 @@ fn incremental_consumer_retires_nodes_and_reaches_focus_after_a_removal_storm() 
     let delta = projection.update(&mut tree, root);
     assert!(delta.tree.is_none());
     assert_eq!(
-        node(&delta, access_id(survivors)).children(),
-        [moved, focus_after_storm].map(access_id)
+        node(&delta, projection.id(survivors)).children(),
+        [moved, focus_after_storm].map(|id| projection.id(id))
     );
     replay(&mut consumer, delta);
 
@@ -282,22 +437,29 @@ fn incremental_consumer_retires_nodes_and_reaches_focus_after_a_removal_storm() 
     assert_eq!(tree.focused(), Some(focus_after_storm));
     let recovery = projection.update(&mut tree, root);
     assert!(recovery.tree.is_none());
-    assert_eq!(recovery.focus, access_id(focus_after_storm));
+    assert_eq!(recovery.focus, projection.id(focus_after_storm));
     replay(&mut consumer, recovery);
-    let lookup = |id| {
-        consumer
-            .state()
-            .node_by_tree_local_id(access_id(id), TreeId::ROOT)
-    };
-    assert!(storm.into_iter().all(|id| lookup(id).is_none()));
-    assert!(lookup(removed).unwrap().children().next().is_none());
+    let lookup = |id| consumer.state().node_by_tree_local_id(id, TreeId::ROOT);
+    assert!(retired.into_iter().all(|id| lookup(id).is_none()));
+    assert!(
+        lookup(projection.id(removed))
+            .unwrap()
+            .children()
+            .next()
+            .is_none()
+    );
     assert_eq!(
-        lookup(moved).unwrap().parent().unwrap().locate().0,
-        access_id(survivors)
+        lookup(projection.id(moved))
+            .unwrap()
+            .parent()
+            .unwrap()
+            .locate()
+            .0,
+        projection.id(survivors)
     );
     assert_eq!(
         consumer.state().focus().unwrap().locate().0,
-        access_id(focus_after_storm)
+        projection.id(focus_after_storm)
     );
     assert!(projection.updates(&mut tree, root).is_empty());
 }
@@ -333,7 +495,7 @@ fn accessibility_focus_is_exposed_for_all_and_accessibility_modes() {
     for (mode, target) in modes.into_iter().zip(targets) {
         let eligible = matches!(mode, FocusMode::All | FocusMode::Accessibility);
         assert_eq!(
-            node(&first, access_id(target)).supports_action(Action::Focus),
+            node(&first, projection.id(target)).supports_action(Action::Focus),
             eligible
         );
         assert_eq!(
@@ -348,7 +510,7 @@ fn accessibility_focus_is_exposed_for_all_and_accessibility_modes() {
     assert_eq!(tree.focused(), Some(targets[3]));
     assert_eq!(
         projection.update(&mut tree, root).focus,
-        access_id(targets[3])
+        projection.id(targets[3])
     );
 }
 
@@ -393,12 +555,22 @@ fn sticky_offsets_reach_the_accesskit_consumer_on_scroll_without_layout() {
     assert!(tree.set_scroll_offset(root, [0.0, 46.0]));
     assert!(!tree.needs_layout(&pass()));
     let delta = projection.update(&mut tree, root);
-    assert!(delta.nodes.iter().any(|(id, _)| *id == access_id(header)));
-    assert!(delta.nodes.iter().all(|(id, _)| *id != access_id(content)));
+    assert!(
+        delta
+            .nodes
+            .iter()
+            .any(|(id, _)| *id == projection.id(header))
+    );
+    assert!(
+        delta
+            .nodes
+            .iter()
+            .all(|(id, _)| *id != projection.id(content))
+    );
     consumer.update_and_process_changes(delta, &mut IgnoreChanges);
     let bounds = consumer
         .state()
-        .node_by_tree_local_id(access_id(header), TreeId::ROOT)
+        .node_by_tree_local_id(projection.id(header), TreeId::ROOT)
         .unwrap()
         .bounding_box()
         .unwrap();
@@ -484,25 +656,11 @@ fn recycled_row_revokes_consumer_actions_and_replaces_incremental_references() {
         update
     };
     let initial = publish(&mut projection, &tree);
-    let [old_row, old_label, old_editor] = [row, label, editor].map(access_id);
+    let [old_row, old_label, old_editor] = [row, label, editor].map(|id| projection.id(id));
     let old_scroll = node(&initial, old_row).children()[0];
     let old_content = node(&initial, old_scroll).children()[0];
     let old_selection = *node(&initial, old_editor).text_selection().unwrap();
     let mut consumer = Tree::new(initial, true);
-    fn request(consumer: &Tree, id: AccessId, action: Action) -> ActionRequest {
-        let node = consumer
-            .state()
-            .node_by_tree_local_id(id, TreeId::ROOT)
-            .unwrap();
-        assert!(node.data().supports_action(action));
-        let (target_node, target_tree) = node.locate();
-        ActionRequest {
-            action,
-            target_node,
-            target_tree,
-            data: None,
-        }
-    }
     let stale = [old_row, old_editor].map(|id| request(&consumer, id, Action::Click));
     let reject_stale = |projection: &Projection, tree: &mut UiTree| {
         for action in &stale {
@@ -518,27 +676,15 @@ fn recycled_row_revokes_consumer_actions_and_replaces_incremental_references() {
     reject_stale(&projection, &mut tree);
     bind_actions(&mut tree, 3, 4);
     reject_stale(&projection, &mut tree);
-    let [new_row, new_label, new_editor] =
-        [row, label, editor].map(|id| AccessId(tree.semantics_id(id)));
-    assert_eq!(
-        projection.bridge.action(
-            &mut tree,
-            ActionRequest {
-                target_node: new_editor,
-                ..stale[1].clone()
-            }
-        ),
-        ActionResult::Ignored
-    );
-
     let delta = publish(&mut projection, &tree);
+    let [new_row, new_label, new_editor] = [row, label, editor].map(|id| projection.id(id));
     assert!(delta.tree.is_none());
     assert_eq!(delta.focus, new_editor);
     assert!(
         !delta
             .nodes
             .iter()
-            .any(|(id, _)| *id == access_id(unrelated) || *id == ROOT)
+            .any(|(id, _)| *id == projection.id(unrelated) || *id == ROOT)
     );
     consumer.update_and_process_changes(delta, &mut IgnoreChanges);
     let get = |id| consumer.state().node_by_tree_local_id(id, TreeId::ROOT);
@@ -554,7 +700,7 @@ fn recycled_row_revokes_consumer_actions_and_replaces_incremental_references() {
     }
     assert_eq!(
         get(new_row).unwrap().parent().unwrap().locate().0,
-        access_id(root)
+        projection.id(root)
     );
     let editor_projection = get(new_editor).unwrap();
     assert_eq!(editor_projection.data().labelled_by(), [new_label]);
@@ -573,7 +719,7 @@ fn recycled_row_revokes_consumer_actions_and_replaces_incremental_references() {
             .0,
         new_editor
     );
-    let watcher_node = get(access_id(watcher)).unwrap();
+    let watcher_node = get(projection.id(watcher)).unwrap();
     // Recycling the row retires the previous occupant's active-descendant reference while
     // structural relations update incrementally to the replacement IDs.
     assert_eq!(watcher_node.data().active_descendant(), None);
@@ -596,12 +742,15 @@ fn recycled_row_revokes_consumer_actions_and_replaces_incremental_references() {
         !rebound_delta
             .nodes
             .iter()
-            .any(|(id, _)| *id == access_id(unrelated) || *id == ROOT)
+            .any(|(id, _)| *id == projection.id(unrelated) || *id == ROOT)
     );
     consumer.update_and_process_changes(rebound_delta, &mut IgnoreChanges);
     let get = |id| consumer.state().node_by_tree_local_id(id, TreeId::ROOT);
     assert_eq!(
-        get(access_id(watcher)).unwrap().data().active_descendant(),
+        get(projection.id(watcher))
+            .unwrap()
+            .data()
+            .active_descendant(),
         Some(new_editor)
     );
 
@@ -728,8 +877,8 @@ fn lifecycle_transitions_keep_input_paint_and_accessibility_in_sync() {
         );
         assert!(tree.marked_range_utf16(editor).is_some());
         let initial = projection.update(&mut tree, root);
-        assert_eq!(initial.focus, access_id(editor));
-        assert!(node(&initial, access_id(editor)).supports_action(Action::ReplaceSelectedText));
+        assert_eq!(initial.focus, projection.id(editor));
+        assert!(node(&initial, projection.id(editor)).supports_action(Action::ReplaceSelectedText));
         let mut consumer = Tree::new(initial, true);
         let mut paint = PaintCache::new();
         let mut draws = DrawList::new();
@@ -887,13 +1036,11 @@ fn lifecycle_transitions_keep_input_paint_and_accessibility_in_sync() {
             update.focus,
             new_focus
                 .filter(|_| transition != Blur)
-                .map_or(ROOT, access_id),
+                .map_or(ROOT, |id| projection.id(id)),
             "{transition:?}"
         );
         consumer.update_and_process_changes(update, &mut IgnoreChanges);
-        let published = consumer
-            .state()
-            .node_by_tree_local_id(access_id(editor), TreeId::ROOT);
+        let published = projection.published(&consumer, editor);
         assert_eq!(
             published.is_some(),
             matches!(transition, Disable | ReadOnly | Blur),
@@ -949,17 +1096,18 @@ fn vector_icons_project_as_images_when_named() {
         })
         .unwrap();
 
-    let update = Projection::new(TreeId::ROOT).update(&mut tree, root);
+    let mut projection = Projection::new(TreeId::ROOT);
+    let update = projection.update(&mut tree, root);
     assert_eq!(
-        node(&update, access_id(decorative)).role(),
+        node(&update, projection.id(decorative)).role(),
         Role::GenericContainer
     );
-    assert_eq!(node(&update, access_id(named)).role(), Role::Image);
-    assert_eq!(node(&update, access_id(named)).label(), Some("Status"));
-    assert_eq!(node(&update, access_id(linked)).role(), Role::Image);
+    assert_eq!(node(&update, projection.id(named)).role(), Role::Image);
+    assert_eq!(node(&update, projection.id(named)).label(), Some("Status"));
+    assert_eq!(node(&update, projection.id(linked)).role(), Role::Image);
     assert_eq!(
-        node(&update, access_id(linked)).labelled_by(),
-        [access_id(label)]
+        node(&update, projection.id(linked)).labelled_by(),
+        [projection.id(label)]
     );
 }
 
@@ -976,6 +1124,7 @@ fn modal_scope_blocks_stale_background_requests_and_keeps_its_descendant_overlay
         .unwrap();
     let mut projection = Projection::new(TreeId::ROOT);
     let mut consumer = Tree::new(projection.update(&mut tree, root), true);
+    let covered = [root, background, unrelated, unrelated_button].map(|id| projection.id(id));
 
     assert!(tree.trigger(background, &EventKind::Click, ChangeSource::Mouse));
     let modal = box_node(&mut tree, None);
@@ -1032,16 +1181,21 @@ fn modal_scope_blocks_stale_background_requests_and_keeps_its_descendant_overlay
     assert!(opened.tree.is_none());
     assert_eq!(
         node(&opened, ROOT).children(),
-        [modal, popup, nested].map(access_id)
+        [modal, popup, nested].map(|id| projection.id(id))
     );
-    assert!(node(&opened, access_id(modal)).is_modal());
-    assert!(node(&opened, access_id(anchor)).described_by().is_empty());
+    assert!(node(&opened, projection.id(modal)).is_modal());
+    assert!(
+        node(&opened, projection.id(anchor))
+            .described_by()
+            .is_empty()
+    );
     consumer.update_and_process_changes(opened, &mut IgnoreChanges);
-    for hidden in [root, background, unrelated, unrelated_button, foreign] {
+    assert!(projection.bridge.published_id(foreign).is_none());
+    for hidden in covered {
         assert!(
             consumer
                 .state()
-                .node_by_tree_local_id(access_id(hidden), TreeId::ROOT)
+                .node_by_tree_local_id(hidden, TreeId::ROOT)
                 .is_none()
         );
     }
@@ -1049,24 +1203,25 @@ fn modal_scope_blocks_stale_background_requests_and_keeps_its_descendant_overlay
         matches!(projection.act(&mut tree, nested_button, Action::Click, None), ActionResult::Widget(request) if request.target == nested_button)
     );
 
+    let old_nested = projection.id(nested);
     assert!(tree.close_layer(modal));
     let restored = projection.update(&mut tree, root);
     assert!(restored.tree.is_none());
     assert_eq!(
         node(&restored, ROOT).children(),
-        [root, unrelated].map(access_id)
+        [root, unrelated].map(|id| projection.id(id))
     );
     consumer.update_and_process_changes(restored, &mut IgnoreChanges);
     assert!(
         consumer
             .state()
-            .node_by_tree_local_id(access_id(background), TreeId::ROOT)
+            .node_by_tree_local_id(projection.id(background), TreeId::ROOT)
             .is_some()
     );
     assert!(
         consumer
             .state()
-            .node_by_tree_local_id(access_id(nested), TreeId::ROOT)
+            .node_by_tree_local_id(old_nested, TreeId::ROOT)
             .is_none()
     );
     assert!(projection.updates(&mut tree, root).is_empty());
@@ -1115,22 +1270,16 @@ fn mount_modal_suppresses_its_background_and_preserves_sibling_actions() {
     ));
 
     let opened = projection.update(&mut tree, root);
-    assert!(node(&opened, access_id(dialog)).is_modal());
+    assert!(node(&opened, projection.id(dialog)).is_modal());
     assert!(
         opened
             .nodes
             .iter()
-            .all(|(id, _)| *id != access_id(right_button))
+            .all(|(id, _)| *id != projection.id(right_button))
     );
     replay(&mut consumer, opened);
-    let published = |consumer: &Tree, id| {
-        consumer
-            .state()
-            .node_by_tree_local_id(access_id(id), TreeId::ROOT)
-            .is_some()
-    };
-    assert!(!published(&consumer, left_button));
-    assert!(published(&consumer, right_button));
+    assert!(projection.published(&consumer, left_button).is_none());
+    assert!(projection.published(&consumer, right_button).is_some());
     for button in [dialog_button, right_button] {
         assert!(matches!(
             activate(&projection, &mut tree, button),
@@ -1140,9 +1289,9 @@ fn mount_modal_suppresses_its_background_and_preserves_sibling_actions() {
 
     assert!(tree.close_layer(dialog));
     replay(&mut consumer, projection.update(&mut tree, root));
-    assert!(!published(&consumer, dialog));
-    assert!(published(&consumer, left_button));
-    assert!(published(&consumer, right_button));
+    assert!(projection.published(&consumer, dialog).is_none());
+    assert!(projection.published(&consumer, left_button).is_some());
+    assert!(projection.published(&consumer, right_button).is_some());
 }
 
 #[test]
@@ -1182,12 +1331,13 @@ fn large_label_and_description_relations_preserve_order_and_filter_ineligible_ta
         .unwrap()
         .set_semantics(Some(semantic))
         .unwrap();
-    let update = Projection::new(TreeId::ROOT).update(&mut tree, root);
-    let projected = node(&update, access_id(source));
+    let mut projection = Projection::new(TreeId::ROOT);
+    let update = projection.update(&mut tree, root);
+    let projected = node(&update, projection.id(source));
     let expected: Vec<_> = targets
         .into_iter()
         .filter(|id| ![secret, hidden, removed].contains(id))
-        .map(access_id)
+        .map(|id| projection.id(id))
         .collect();
     assert_eq!(projected.described_by(), expected);
     assert!(
@@ -1222,23 +1372,25 @@ fn reverse_links_follow_scope_visibility_privacy_and_removal_without_touching_si
         })
         .unwrap();
     let mut projection = Projection::new(TreeId::ROOT);
-    let check = |delta: &TreeUpdate, displayed: bool, active: bool| {
-        let projected = node(delta, access_id(source));
-        let linked = displayed.then_some(access_id(target));
+    let check = |projection: &Projection, delta: TreeUpdate, displayed: bool, active: bool| {
+        let projected = node(&delta, projection.id(source));
+        let linked = displayed.then(|| projection.id(target));
         assert_eq!(projected.labelled_by(), linked.as_slice());
         assert_eq!(projected.described_by(), linked.as_slice());
         assert_eq!(projected.owns(), linked.as_slice());
         assert_eq!(
             projected.active_descendant(),
-            active.then_some(access_id(target))
+            active.then(|| projection.id(target))
         );
-        let controls: Vec<_> = [access_id(stable)].into_iter().chain(linked).collect();
+        let controls: Vec<_> = [projection.id(stable)].into_iter().chain(linked).collect();
         assert_eq!(projected.controls(), controls);
     };
-    check(&projection.update(&mut tree, root), false, false);
+    let delta = projection.update(&mut tree, root);
+    check(&projection, delta, false, false);
 
     tree.append_child(root, branch).unwrap();
-    check(&projection.update(&mut tree, root), true, true);
+    let delta = projection.update(&mut tree, root);
+    check(&projection, delta, true, true);
     for (flags, shown, active) in [
         (F::DISABLED, true, false),
         (F::SECRET, false, false),
@@ -1252,24 +1404,27 @@ fn reverse_links_follow_scope_visibility_privacy_and_removal_without_touching_si
             })
             .unwrap();
         let delta = projection.update(&mut tree, root);
-        check(&delta, shown, active);
         assert!(
             !delta
                 .nodes
                 .iter()
-                .any(|(id, _)| *id == access_id(unrelated))
+                .any(|(id, _)| *id == projection.id(unrelated))
         );
+        check(&projection, delta, shown, active);
     }
     tree.node_mut(branch)
         .and_then(|mut node| node.edit_style(|style| style.display = Display::None))
         .unwrap();
-    check(&projection.update(&mut tree, root), false, false);
+    let delta = projection.update(&mut tree, root);
+    check(&projection, delta, false, false);
     tree.node_mut(branch)
         .and_then(|mut node| node.edit_style(|style| style.display = Display::Flex))
         .unwrap();
-    check(&projection.update(&mut tree, root), true, true);
+    let delta = projection.update(&mut tree, root);
+    check(&projection, delta, true, true);
     assert!(tree.remove_subtree(target));
-    check(&projection.update(&mut tree, root), false, false);
+    let delta = projection.update(&mut tree, root);
+    check(&projection, delta, false, false);
 
     tree.node_mut(source)
         .and_then(|mut node| node.set_semantics(None))
@@ -1287,7 +1442,7 @@ fn reverse_links_follow_scope_visibility_privacy_and_removal_without_touching_si
             .update(&mut tree, root)
             .nodes
             .iter()
-            .any(|(id, _)| *id == access_id(source))
+            .any(|(id, _)| *id == projection.id(source))
     );
 }
 
@@ -1308,15 +1463,15 @@ fn password_label_relation_follows_public_target_eligibility() {
     let mut projection = Projection::new(TreeId::ROOT);
     let initial = projection.update(&mut tree, root);
     assert_eq!(
-        node(&initial, access_id(password)).labelled_by(),
-        [access_id(label)]
+        node(&initial, projection.id(password)).labelled_by(),
+        [projection.id(label)]
     );
 
-    for (flags, expected) in [
-        (F::SECRET, None),
-        (F::empty(), Some(access_id(label))),
-        (F::AGENT_HIDDEN, None),
-        (F::empty(), Some(access_id(label))),
+    for (flags, linked) in [
+        (F::SECRET, false),
+        (F::empty(), true),
+        (F::AGENT_HIDDEN, false),
+        (F::empty(), true),
     ] {
         tree.node_mut(label)
             .and_then(|mut node| {
@@ -1324,8 +1479,9 @@ fn password_label_relation_follows_public_target_eligibility() {
             })
             .unwrap();
         let update = projection.update(&mut tree, root);
+        let expected = linked.then(|| projection.id(label));
         assert_eq!(
-            node(&update, access_id(password)).labelled_by(),
+            node(&update, projection.id(password)).labelled_by(),
             expected.as_slice()
         );
     }
@@ -1399,11 +1555,11 @@ fn projects_live_regions_virtual_collection_metadata_and_new_roles() {
     }
     let mut projection = Projection::new(TreeId::ROOT);
     let initial = projection.update(&mut tree, root);
-    assert_eq!(node(&initial, access_id(list)).size_of_set(), Some(200));
-    let option = node(&initial, access_id(item));
+    assert_eq!(node(&initial, projection.id(list)).size_of_set(), Some(200));
+    let option = node(&initial, projection.id(item));
     assert_eq!(option.position_in_set(), Some(142));
     assert_eq!(option.size_of_set(), None);
-    let combo_node = node(&initial, access_id(combo));
+    let combo_node = node(&initial, projection.id(combo));
     assert_eq!(combo_node.role(), Role::ComboBox);
     assert_eq!(combo_node.has_popup(), Some(accesskit::HasPopup::Listbox));
     assert_eq!(
@@ -1412,9 +1568,9 @@ fn projects_live_regions_virtual_collection_metadata_and_new_roles() {
     );
     assert_eq!(combo_node.placeholder(), Some("Choose a project"));
     assert_eq!(combo_node.invalid(), Some(accesskit::Invalid::True));
-    assert_eq!(combo_node.active_descendant(), Some(access_id(item)));
+    assert_eq!(combo_node.active_descendant(), Some(projection.id(item)));
     for (id, role) in roles {
-        let node = node(&initial, access_id(id));
+        let node = node(&initial, projection.id(id));
         assert_eq!(node.role(), role);
         if matches!(role, Role::Switch | Role::RadioButton) {
             assert_eq!(node.toggled(), Some(Toggled::False));
@@ -1424,7 +1580,7 @@ fn projects_live_regions_virtual_collection_metadata_and_new_roles() {
         (status, Role::Status, accesskit::Live::Polite),
         (alert, Role::Alert, accesskit::Live::Assertive),
     ] {
-        let node = node(&initial, access_id(id));
+        let node = node(&initial, projection.id(id));
         assert_eq!(node.role(), role);
         assert_eq!(node.live(), Some(live));
     }
@@ -1446,8 +1602,8 @@ fn projects_live_regions_virtual_collection_metadata_and_new_roles() {
         .unwrap();
     let delta = projection.update(&mut tree, root);
     assert_eq!(delta.nodes.len(), 2);
-    assert_eq!(node(&delta, access_id(item)).position_in_set(), None);
-    let status = node(&delta, access_id(status));
+    assert_eq!(node(&delta, projection.id(item)).position_in_set(), None);
+    let status = node(&delta, projection.id(status));
     assert_eq!(status.label(), Some("Project opened"));
     assert_eq!(status.live(), Some(accesskit::Live::Polite));
 }
@@ -1483,11 +1639,11 @@ fn collection_members_inherit_counts_from_their_nearest_container() {
     let mut projection = Projection::new(TreeId::ROOT);
     let initial = projection.update(&mut tree, root);
     let mut consumer = Tree::new(initial, true);
-    let check = |consumer: &Tree, rows, columns, items| {
+    let check = |projection: &Projection, consumer: &Tree, rows, columns, items| {
         let get = |id| {
             consumer
                 .state()
-                .node_by_tree_local_id(access_id(id), TreeId::ROOT)
+                .node_by_tree_local_id(projection.id(id), TreeId::ROOT)
                 .unwrap()
         };
         assert_eq!(get(table).data().row_count(), Some(rows));
@@ -1505,7 +1661,7 @@ fn collection_members_inherit_counts_from_their_nearest_container() {
         assert_eq!(get(cell).size_of_set(), None);
         assert_eq!(get(item).size_of_set(), None);
     };
-    check(&consumer, 12, 4, 200);
+    check(&projection, &consumer, 12, 4, 200);
 
     for (id, size) in [(table, 13), (row, 6), (list, 250)] {
         let sem = tree.authored_semantics(id).unwrap().clone();
@@ -1520,10 +1676,10 @@ fn collection_members_inherit_counts_from_their_nearest_container() {
         delta
             .nodes
             .iter()
-            .all(|(id, _)| ![cell, item].map(access_id).contains(id))
+            .all(|(id, _)| ![cell, item].map(|id| projection.id(id)).contains(id))
     );
     consumer.update_and_process_changes(delta, &mut IgnoreChanges);
-    check(&consumer, 13, 6, 250);
+    check(&projection, &consumer, 13, 6, 250);
 
     tree.node_mut(row)
         .unwrap()
@@ -1533,13 +1689,13 @@ fn collection_members_inherit_counts_from_their_nearest_container() {
         })))
         .unwrap();
     replay(&mut consumer, projection.update(&mut tree, root));
-    check(&consumer, 13, 9, 250);
+    check(&projection, &consumer, 13, 9, 250);
 
     assert!(tree.remove_subtree(row_band));
     replay(&mut consumer, projection.update(&mut tree, root));
     let state = consumer.state();
     let table = state
-        .node_by_tree_local_id(access_id(table), TreeId::ROOT)
+        .node_by_tree_local_id(projection.id(table), TreeId::ROOT)
         .unwrap();
     assert_eq!(table.data().row_count(), Some(13));
     assert_eq!(table.data().column_count(), None);
@@ -1560,10 +1716,11 @@ fn explicit_column_counts_survive_empty_or_unmounted_rows() {
             .unwrap();
         let mut projection = Projection::new(TreeId::ROOT);
         let mut consumer = Tree::new(projection.update(&mut tree, root), true);
+        let table_id = projection.id(table);
         let columns = |consumer: &Tree| {
             consumer
                 .state()
-                .node_by_tree_local_id(access_id(table), TreeId::ROOT)
+                .node_by_tree_local_id(table_id, TreeId::ROOT)
                 .unwrap()
                 .data()
                 .column_count()
@@ -1625,7 +1782,7 @@ fn button_press_state_is_explicit_in_consumer_replay() {
     let projected = |consumer: &Tree, id| {
         let node = consumer
             .state()
-            .node_by_tree_local_id(access_id(id), TreeId::ROOT)
+            .node_by_tree_local_id(id, TreeId::ROOT)
             .unwrap();
         assert_eq!(node.role(), Role::Button);
         node.toggled()
@@ -1633,15 +1790,17 @@ fn button_press_state_is_explicit_in_consumer_replay() {
     set_pressed(&mut tree, Some(false));
     let mut projection = Projection::new(TreeId::ROOT);
     let mut consumer = Tree::new(projection.update(&mut tree, root), true);
-    assert_eq!(projected(&consumer, toggle), Some(Toggled::False));
-    assert_eq!(projected(&consumer, plain), None);
-    assert_eq!(projected(&consumer, checked), Some(Toggled::True));
-    assert_eq!(projected(&consumer, mixed), Some(Toggled::Mixed));
+    let [toggle_id, plain_id, checked_id, mixed_id] =
+        [toggle, plain, checked, mixed].map(|id| projection.id(id));
+    assert_eq!(projected(&consumer, toggle_id), Some(Toggled::False));
+    assert_eq!(projected(&consumer, plain_id), None);
+    assert_eq!(projected(&consumer, checked_id), Some(Toggled::True));
+    assert_eq!(projected(&consumer, mixed_id), Some(Toggled::Mixed));
     for (pressed, expected) in [(Some(true), Some(Toggled::True)), (None, None)] {
         set_pressed(&mut tree, pressed);
         replay(&mut consumer, projection.update(&mut tree, root));
-        assert_eq!(projected(&consumer, toggle), expected);
-        assert_eq!(projected(&consumer, plain), None);
+        assert_eq!(projected(&consumer, toggle_id), expected);
+        assert_eq!(projected(&consumer, plain_id), None);
     }
 }
 
@@ -1667,15 +1826,15 @@ fn table_columns_follow_intermediate_roles_and_child_order_incrementally() {
     set(&mut tree, narrow, R::Row, Some(2));
     let mut projection = Projection::new(TreeId::ROOT);
     let mut consumer = Tree::new(projection.update(&mut tree, root), true);
-    let columns = |consumer: &Tree| {
+    let columns = |consumer: &Tree, table_id| {
         consumer
             .state()
-            .node_by_tree_local_id(access_id(table), TreeId::ROOT)
+            .node_by_tree_local_id(table_id, TreeId::ROOT)
             .unwrap()
             .data()
             .column_count()
     };
-    assert_eq!(columns(&consumer), Some(5));
+    assert_eq!(columns(&consumer, projection.id(table)), Some(5));
 
     for (role, order, expected) in [
         (R::Grid, [nested, narrow], 2),
@@ -1687,8 +1846,11 @@ fn table_columns_follow_intermediate_roles_and_child_order_incrementally() {
         replay(&mut consumer, projection.update(&mut tree, root));
         let mut fresh = Projection::new(TreeId::ROOT);
         let snapshot = Tree::new(fresh.update(&mut tree, root), true);
-        assert_eq!(columns(&consumer), columns(&snapshot));
-        assert_eq!(columns(&consumer), Some(expected));
+        assert_eq!(
+            columns(&consumer, projection.id(table)),
+            columns(&snapshot, fresh.id(table))
+        );
+        assert_eq!(columns(&consumer, projection.id(table)), Some(expected));
     }
 }
 
@@ -1714,11 +1876,11 @@ fn editable_combo_box_replays_native_text_edits_and_notifies_its_controller() {
     assert!(tree.set_focus_in(root, editor));
     let mut projection = Projection::new(TreeId::ROOT);
     let mut consumer = Tree::new(projection.update(&mut tree, root), true);
-    let check = |consumer: &Tree, value| {
+    let check = |projection: &Projection, consumer: &Tree, value| {
         let get = |id| {
             consumer
                 .state()
-                .node_by_tree_local_id(access_id(id), TreeId::ROOT)
+                .node_by_tree_local_id(projection.id(id), TreeId::ROOT)
                 .unwrap()
         };
         assert_eq!(get(trigger).role(), Role::ComboBox);
@@ -1731,7 +1893,7 @@ fn editable_combo_box_replays_native_text_edits_and_notifies_its_controller() {
                 .supports_action(Action::ReplaceSelectedText)
         );
     };
-    check(&consumer, "initial");
+    check(&projection, &consumer, "initial");
 
     for (action, value, expected) in [
         (Action::SetValue, "abc", "abc"),
@@ -1739,6 +1901,7 @@ fn editable_combo_box_replays_native_text_edits_and_notifies_its_controller() {
     ] {
         if action == Action::ReplaceSelectedText {
             assert!(tree.set_text_selection_utf16(editor, [1, 2]));
+            replay(&mut consumer, projection.update(&mut tree, root));
         }
         let expected_notification =
             fret_core::semantics::SemanticActionRequest::new(&tree, editor, A::EDIT_TEXT, None);
@@ -1752,7 +1915,7 @@ fn editable_combo_box_replays_native_text_edits_and_notifies_its_controller() {
             ActionResult::Widget(expected_notification)
         );
         replay(&mut consumer, projection.update(&mut tree, root));
-        check(&consumer, expected);
+        check(&projection, &consumer, expected);
     }
 }
 
@@ -1781,10 +1944,11 @@ fn editable_spin_button_preserves_explicit_value_text_and_numeric_value() {
     set_valuetext(&mut tree, Some("12 hours"));
     let mut projection = Projection::new(TreeId::ROOT);
     let mut consumer = Tree::new(projection.update(&mut tree, root), true);
+    let editor_id = projection.id(editor);
     let check = |consumer: &Tree, value| {
         let node = consumer
             .state()
-            .node_by_tree_local_id(access_id(editor), TreeId::ROOT)
+            .node_by_tree_local_id(editor_id, TreeId::ROOT)
             .unwrap();
         assert_eq!(node.role(), Role::SpinButton);
         assert_eq!(node.raw_value(), Some(value));
@@ -1819,8 +1983,8 @@ fn flat_tree_item_keeps_model_metadata_and_rejects_a_recycled_disclosure_id() {
     };
     bind(&mut tree, 3, 2, 5, false);
     let mut projection = Projection::new(TreeId::ROOT);
-    let old_id = access_id(row);
     let mut consumer = Tree::new(projection.update(&mut tree, root), true);
+    let old_id = projection.id(row);
     fn get(consumer: &Tree, id: AccessId) -> Option<NodeRef<'_>> {
         consumer.state().node_by_tree_local_id(id, TreeId::ROOT)
     }
@@ -1853,7 +2017,7 @@ fn flat_tree_item_keeps_model_metadata_and_rejects_a_recycled_disclosure_id() {
     );
     consumer.update_and_process_changes(projection.update(&mut tree, root), &mut IgnoreChanges);
     assert!(get(&consumer, old_id).is_none());
-    let new_id = AccessId(tree.semantics_id(row));
+    let new_id = projection.id(row);
     let published = get(&consumer, new_id).unwrap();
     assert_eq!(published.level(), Some(0));
     assert_eq!(published.position_in_set(), Some(0));
@@ -1909,7 +2073,7 @@ fn native_and_grafted_focus_follow_window_activation() {
         for active in [true, false, true] {
             let _ = tree.dispatch(root, InputEvent::WindowFocus(active), Default::default());
             let updates = projection.updates(&mut tree, root);
-            let focus = if active { access_id(target) } else { ROOT };
+            let focus = if active { projection.id(target) } else { ROOT };
             if let Some(graft) = graft {
                 let [first, second] = updates.as_slice() else {
                     panic!("expected native and graft updates");
@@ -1945,8 +2109,8 @@ fn native_and_grafted_focus_follow_window_activation() {
 
         tree.rotate_semantic_ids(root);
         let delta = projection.update(&mut tree, root);
-        let new_root = AccessId(tree.semantics_id(root));
-        let new_focus = AccessId(tree.semantics_id(target));
+        let new_root = projection.id(root);
+        let new_focus = projection.id(target);
         assert_eq!(delta.tree_id, tree_id);
         assert_eq!(node(&delta, ROOT).children(), [new_root]);
         assert_eq!(delta.focus, new_focus);
@@ -2001,7 +2165,7 @@ fn scroll_routes_in_logical_pixels_and_preserves_descendant_projections() {
     solve(&mut tree);
     let mut projection = Projection::new(TreeId::ROOT);
     let initial = projection.update(&mut tree, root);
-    let scroller = node(&initial, access_id(root));
+    let scroller = node(&initial, projection.id(root));
     let transform = scroller.children()[0];
     let contents = node(&initial, transform).children()[0];
     assert_eq!(scroller.role(), Role::ScrollView);
@@ -2046,7 +2210,7 @@ fn scroll_routes_in_logical_pixels_and_preserves_descendant_projections() {
         ),
     ];
     for (id, action, _, _) in &steps {
-        assert!(node(&initial, access_id(*id)).supports_action(*action));
+        assert!(node(&initial, projection.id(*id)).supports_action(*action));
     }
     let mut consumer = Tree::new(initial, true);
     for (id, action, data, [x, y]) in steps {
@@ -2057,7 +2221,7 @@ fn scroll_routes_in_logical_pixels_and_preserves_descendant_projections() {
         assert_eq!(tree.scroll_offset(root), [x, y]);
         let delta = projection.update(&mut tree, root);
         assert_eq!(delta.nodes.len(), 2);
-        let scroller = node(&delta, access_id(root));
+        let scroller = node(&delta, projection.id(root));
         assert_eq!(scroller.children(), [transform]);
         let [x, y] = [x, y].map(f64::from);
         assert_eq!(
@@ -2074,7 +2238,7 @@ fn scroll_routes_in_logical_pixels_and_preserves_descendant_projections() {
         assert!(
             consumer
                 .state()
-                .node_by_tree_local_id(access_id(item), TreeId::ROOT)
+                .node_by_tree_local_id(projection.id(item), TreeId::ROOT)
                 .is_some()
         );
     }
@@ -2100,13 +2264,16 @@ fn scroll_routes_in_logical_pixels_and_preserves_descendant_projections() {
         .unwrap();
     solve(&mut tree);
     let resized = projection.update(&mut tree, root);
-    assert_eq!(node(&resized, access_id(root)).scroll_y_max(), Some(300.0));
-    assert_eq!(node(&resized, access_id(root)).scroll_y(), Some(250.0));
+    assert_eq!(
+        node(&resized, projection.id(root)).scroll_y_max(),
+        Some(300.0)
+    );
+    assert_eq!(node(&resized, projection.id(root)).scroll_y(), Some(250.0));
     assert!(
         !resized
             .nodes
             .iter()
-            .any(|(id, _)| [transform, contents, access_id(item)].contains(id))
+            .any(|(id, _)| [transform, contents, projection.id(item)].contains(id))
     );
     consumer.update_and_process_changes(resized, &mut IgnoreChanges);
 }
@@ -2142,7 +2309,7 @@ fn context_menu_blur_and_tooltip_actions_stay_in_the_projected_surface() {
         Action::ShowTooltip,
         Action::HideTooltip,
     ] {
-        assert!(node(&initial, access_id(anchor)).supports_action(action));
+        assert!(node(&initial, projection.id(anchor)).supports_action(action));
     }
     assert_eq!(
         projection.act(&mut tree, anchor, Action::ShowContextMenu, None),
@@ -2156,7 +2323,7 @@ fn context_menu_blur_and_tooltip_actions_stay_in_the_projected_surface() {
 
     tree.set_event_actions(surface, &[(EventKind::ContextMenu, ActionId(2))]);
     let local = projection.update(&mut tree, surface);
-    assert!(node(&local, access_id(surface)).supports_action(Action::ShowContextMenu));
+    assert!(node(&local, projection.id(surface)).supports_action(Action::ShowContextMenu));
     assert_eq!(
         projection.act(
             &mut tree,
@@ -2187,10 +2354,10 @@ fn context_menu_blur_and_tooltip_actions_stay_in_the_projected_surface() {
     );
     assert_eq!(tree.layer_surface(tooltip), Some(surface));
     let opened = projection.update(&mut tree, surface);
-    assert_eq!(opened.focus, access_id(anchor));
+    assert_eq!(opened.focus, projection.id(anchor));
     assert_eq!(
         node(&opened, ROOT).children(),
-        [surface, tooltip].map(access_id)
+        [surface, tooltip].map(|id| projection.id(id))
     );
     assert_eq!(
         projection.act(&mut tree, anchor, Action::Blur, None),
@@ -2204,7 +2371,7 @@ fn context_menu_blur_and_tooltip_actions_stay_in_the_projected_surface() {
     );
     assert!(!tree.layers().contains(tooltip));
     let hidden = projection.update(&mut tree, surface);
-    assert_eq!(node(&hidden, ROOT).children(), [access_id(surface)]);
+    assert_eq!(node(&hidden, ROOT).children(), [projection.id(surface)]);
 
     assert!(tree.remove_subtree(anchor));
     assert_eq!(

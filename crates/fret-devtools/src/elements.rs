@@ -1,12 +1,12 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, HashSet},
     iter::successors,
     ops::Range,
 };
 
 use fret_base::{ScrollAnchor, SizeModel, VirtualAxis};
 use fret_core::{
-    NodeId, NodeKind, NodeStyle, PointerFilter, UiAction, UiTree,
+    NodeId, NodeKind, NodeStyle, OccupantId, PointerFilter, UiAction, UiTree,
     layout::{Length, OverflowAnchor, Position},
     semantics::SemanticsFlags,
 };
@@ -24,6 +24,7 @@ const ROW_FIELDS: [&str; 5] = ["label", "depth", "branch", "expanded", "selected
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ElementRow {
     pub node: NodeId,
+    pub occupant: OccupantId,
     pub depth: usize,
     pub label: SmolStr,
     pub branch: bool,
@@ -50,7 +51,6 @@ struct Entry {
 
 #[derive(Default)]
 pub(crate) struct Elements {
-    collapsed: BTreeSet<NodeId>,
     rows: Vec<ElementRow>,
     query: SmolStr,
     revision: Option<u64>,
@@ -61,22 +61,26 @@ impl Elements {
         &self.rows
     }
 
-    pub fn toggle(&mut self, node: NodeId) {
-        if self.rows.iter().any(|row| row.node == node && row.branch) {
-            if !self.collapsed.remove(&node) {
-                self.collapsed.insert(node);
+    pub fn toggle(&mut self, occupant: OccupantId, collapsed: &mut HashSet<OccupantId>) {
+        if self
+            .rows
+            .iter()
+            .any(|row| row.occupant == occupant && row.branch)
+        {
+            if !collapsed.remove(&occupant) {
+                collapsed.insert(occupant);
             }
             self.revision = None;
         }
     }
 
-    pub fn select(&mut self, previous: Option<NodeId>, selected: Option<NodeId>) {
+    pub fn select(&mut self, previous: Option<OccupantId>, selected: Option<OccupantId>) {
         for row in self
             .rows
             .iter_mut()
-            .filter(|row| Some(row.node) == previous || Some(row.node) == selected)
+            .filter(|row| Some(row.occupant) == previous || Some(row.occupant) == selected)
         {
-            row.selected = Some(row.node) == selected;
+            row.selected = Some(row.occupant) == selected;
         }
     }
 
@@ -84,9 +88,10 @@ impl Elements {
         &mut self,
         tree: &UiTree,
         surface: NodeId,
-        selected: Option<NodeId>,
+        selected: Option<OccupantId>,
         revision: u64,
         query: &str,
+        collapsed: &HashSet<OccupantId>,
     ) -> bool {
         if self.revision == Some(revision) && self.query == query {
             return false;
@@ -94,7 +99,6 @@ impl Elements {
         let query_changed = self.query != query;
         self.revision = Some(revision);
         self.query = query.into();
-        self.collapsed.retain(|&node| tree.kind(node).is_some());
         let query = query.trim().to_lowercase();
         let searching = !query.is_empty();
         let mut entries: Vec<Entry> = Vec::new();
@@ -109,10 +113,10 @@ impl Elements {
             if is_debug_root(tree, node) {
                 continue;
             }
-            let Some(kind) = tree.kind(node) else {
+            let Some((kind, occupant)) = tree.kind(node).zip(tree.occupant_id(node)) else {
                 continue;
             };
-            let expanded = searching || !self.collapsed.contains(&node);
+            let expanded = searching || !collapsed.contains(&occupant);
             let index = entries.len();
             let layers = if node == surface {
                 layers.as_slice()
@@ -135,11 +139,12 @@ impl Elements {
             entries.push(Entry {
                 row: ElementRow {
                     node,
+                    occupant,
                     depth,
                     label: label(tree, node, kind),
                     branch,
                     expanded: branch && expanded,
-                    selected: selected == Some(node),
+                    selected: selected == Some(occupant),
                 },
                 parent,
             });
@@ -206,14 +211,14 @@ fn label(tree: &UiTree, node: NodeId, kind: &NodeKind) -> SmolStr {
 }
 
 pub(crate) struct ElementRows {
-    pool: VirtualRowPool<NodeId>,
+    pool: VirtualRowPool<OccupantId>,
     canvas: NodeId,
     viewport: NodeId,
     row_height: f32,
     capacity: usize,
     rendered: Range<usize>,
-    window: Vec<NodeId>,
-    resident: BTreeMap<NodeId, NodeId>,
+    window: Vec<OccupantId>,
+    resident: BTreeMap<NodeId, OccupantId>,
 }
 
 impl ElementRows {
@@ -242,7 +247,9 @@ impl ElementRows {
             skin.row_capacity,
             ROW_FIELDS,
         );
-        let probe = NodeId::default();
+        let probe = tree
+            .occupant_id(canvas)
+            .ok_or(VirtualRowPoolError::Detached)?;
         let values = [
             "".into(),
             0.into(),
@@ -319,7 +326,7 @@ impl ElementRows {
                 .window
                 .iter()
                 .copied()
-                .ne(projected.iter().map(|row| row.node));
+                .ne(projected.iter().map(|row| row.occupant));
         let values: Vec<_> = projected.iter().map(ElementRow::values).collect();
         if membership_changed {
             self.pool.reconcile(
@@ -329,18 +336,18 @@ impl ElementRows {
                 projected
                     .iter()
                     .zip(&values)
-                    .map(|(row, values)| (row.node, values.as_slice())),
+                    .map(|(row, values)| (row.occupant, values.as_slice())),
             )?;
             self.resident.clear();
             self.window.clear();
-            self.window.extend(projected.iter().map(|row| row.node));
+            self.window.extend(projected.iter().map(|row| row.occupant));
         }
 
         for ((index, row), values) in plan.visible.clone().zip(projected).zip(values) {
             if membership_changed {
                 let mount = self
                     .pool
-                    .row_mount(&row.node)
+                    .row_mount(&row.occupant)
                     .ok_or(VirtualRowPoolError::Detached)?;
                 let root = mount.root();
                 tree.node_mut(root)?.edit_style(|style| {
@@ -352,11 +359,11 @@ impl ElementRows {
                     style.overflow_anchor = OverflowAnchor::None;
                     style.pointer_filter = PointerFilter::IgnoreSelf;
                 })?;
-                self.resident.insert(root, row.node);
+                self.resident.insert(root, row.occupant);
             }
-            if let Some(token) = self.pool.slot_token(&row.node) {
+            if let Some(token) = self.pool.slot_token(&row.occupant) {
                 for (field, value) in ROW_FIELDS.into_iter().zip(values) {
-                    if let Some(path) = self.pool.row_path(&row.node, field)
+                    if let Some(path) = self.pool.row_path(&row.occupant, field)
                         && store.public_value(path) != Some(&value)
                     {
                         let _ = self.pool.set_guarded(tree, store, token, path, value);
@@ -372,7 +379,7 @@ impl ElementRows {
         Ok(())
     }
 
-    pub fn target(&self, tree: &UiTree, source: NodeId) -> Option<NodeId> {
+    pub fn target(&self, tree: &UiTree, source: NodeId) -> Option<OccupantId> {
         successors(Some(source), |&node| tree.parent(node))
             .find_map(|node| self.resident.get(&node).copied())
     }
@@ -391,7 +398,8 @@ impl ElementRows {
     }
 
     pub fn row_root(&self, node: NodeId) -> Option<NodeId> {
-        Some(self.pool.row_mount(&node)?.root())
+        let occupant = self.window.iter().find(|occupant| occupant.node == node)?;
+        Some(self.pool.row_mount(occupant)?.root())
     }
 
     pub fn resident_slots(&self) -> usize {

@@ -39,6 +39,7 @@ use crate::{
     port::{ValuePort, WriteRoute},
     projector::{Projection, activatable, activation},
     registry::{CONTENT, INPUT, TRIGGER, action_port, project, schema_parts, value_ports},
+    runtime::PointerContact,
     virtual_axis::{VirtualFocus, VirtualFocusOutcome, VirtualFocusRequest, VirtualRange},
 };
 
@@ -399,7 +400,7 @@ struct CollectionParts {
 
 #[derive(Debug)]
 struct SelectPress {
-    pointer: PointerId,
+    contact: PointerContact,
     origin: [f32; 2],
     dragged: bool,
 }
@@ -3649,6 +3650,7 @@ impl BaseRuntime {
         pointer: PointerId,
         origin: [f32; 2],
     ) -> bool {
+        let device = input.pointer_device;
         if !input.physical_pointer
             || input.composing
             || !origin.into_iter().all(f32::is_finite)
@@ -3678,13 +3680,16 @@ impl BaseRuntime {
         if !input
             .tree
             .can_interact_for_seat(input.surface, seat, trigger, Interaction::Activate)
-            || !input.tree.capture_pointer(PointerCapture {
-                id: pointer,
-                target: trigger,
-                button: PointerButton::Primary,
-                pointer_lock: false,
-                cancel_on_escape: true,
-            })
+            || !input.tree.capture_pointer_for_device(
+                device,
+                PointerCapture {
+                    id: pointer,
+                    target: trigger,
+                    button: PointerButton::Primary,
+                    pointer_lock: false,
+                    cancel_on_escape: true,
+                },
+            )
         {
             return false;
         }
@@ -3699,14 +3704,20 @@ impl BaseRuntime {
             source,
             false,
         );
-        if result.handled && input.tree.transfer_pointer_capture(pointer, content) {
+        if result.handled
+            && input
+                .tree
+                .transfer_pointer_capture_for_device(device, pointer, content)
+        {
             self.collection_mut(id).expect("select exists").select_press = Some(SelectPress {
-                pointer,
+                contact: (device, pointer),
                 origin,
                 dragged: false,
             });
         } else {
-            let _ = input.tree.release_pointer_capture(pointer, trigger);
+            let _ = input
+                .tree
+                .release_pointer_capture_for_device(device, pointer, trigger);
         }
         true
     }
@@ -3734,7 +3745,7 @@ impl BaseRuntime {
             || !collection
                 .select_press
                 .as_ref()
-                .is_some_and(|press| Some(press.pointer) == input.event.pointer_id())
+                .is_some_and(|press| Some(press.contact) == input.pointer_contact())
         {
             return false;
         }
@@ -3975,7 +3986,9 @@ impl BaseRuntime {
             let Some(collection) = self.collection(id) else {
                 return false;
             };
-            if (input.tree.pointer_hovers(pointer, target)
+            if (input
+                .tree
+                .pointer_hovers_for_device(input.pointer_device, pointer, target)
                 || resumed_hover
                     && input
                         .tree
@@ -4749,7 +4762,8 @@ impl Collection {
 
     fn clear_select_press(&mut self, tree: &mut UiTree) {
         if let (Some(press), Some(content)) = (self.select_press.take(), self.content) {
-            let _ = tree.release_pointer_capture(press.pointer, content);
+            let (device, pointer) = press.contact;
+            let _ = tree.release_pointer_capture_for_device(device, pointer, content);
         }
     }
 }

@@ -979,6 +979,11 @@ fn hover_chords_keep_first_stroke_scope_through_repeats_completion_and_timeout()
     assert!(function(&mut tree, surface, 5));
     move_pointer(&mut tree, surface, [12.0, 12.0]);
     tree.set_focus(Some(first));
+    assert_eq!(
+        tree.surface_wake_demand(surface, 0).demand,
+        WakeDemand::OneShotDeadline { deadline_ns: 0 }
+    );
+    assert!(tree.admit_anim_frame_requests(surface));
     let deadline_ns = 1_000_000_000;
     assert_eq!(
         tree.surface_wake_demand(surface, 0).demand,
@@ -988,6 +993,7 @@ fn hover_chords_keep_first_stroke_scope_through_repeats_completion_and_timeout()
     assert!(tree.pending_actions().is_empty());
     assert!(tree.advance_keymap_clock(Duration::from_nanos(deadline_ns)));
     assert_eq!(emitted_command(&mut tree, short).target(), second);
+    assert!(tree.admit_anim_frame_requests(surface));
     assert_eq!(
         tree.surface_wake_demand(surface, deadline_ns).demand,
         WakeDemand::Parked

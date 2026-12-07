@@ -42,6 +42,7 @@ impl<'a> UiSurfaceRuntime<'a> {
 
     /// Supplies a clock sample shared by every projection of this tree frame.
     pub fn with_clock(mut self, clock: FrameClockSample) -> Self {
+        self.frame.tree.sample_frame_time(clock.monotonic_ns);
         self.clock = Some(clock);
         self
     }
@@ -49,6 +50,9 @@ impl<'a> UiSurfaceRuntime<'a> {
     /// Stages updated dimensions with the next mount publication.
     pub fn set_frame_metrics(&mut self, input: SurfaceFrameInput) {
         self.clock = self.clock.or(input.clock());
+        if let Some(clock) = self.clock {
+            self.frame.tree.sample_frame_time(clock.monotonic_ns);
+        }
         self.metrics = Some(input);
     }
 
@@ -125,6 +129,7 @@ impl<'a> UiSurfaceRuntime<'a> {
         mut layout: impl FnMut(SurfaceFrameInput, &mut UiTree, &mut TextLayoutCache),
         overlay: Option<&mut dyn PaintOverlay>,
     ) -> Result<SurfaceFrameResult, BlueprintError> {
+        self.frame.tree.admit_anim_frame_requests(input.root);
         self.set_frame_metrics(input);
         self.advance(elapsed(input));
         flush(&mut self)?;
@@ -206,7 +211,13 @@ impl<'a> UiSurfaceRuntime<'a> {
         receive: impl FnMut(&mut UiTree, &DataStore, &MountedBlueprint, &MountDelta),
         additional: Option<(InstanceId, &mut BaseRuntime)>,
     ) -> Result<(), BlueprintError> {
-        let batch = self.flush_mounts(mounts, receive, self.publish_on_flush, additional)?;
+        let batch = self.flush_mounts(
+            mounts,
+            receive,
+            self.publish_on_flush,
+            additional,
+            FrameStage::Publication,
+        )?;
         if self.publish_on_flush {
             let mut batch = batch;
             if let Some(previous) = self.published.take() {
@@ -231,7 +242,7 @@ impl<'a> UiSurfaceRuntime<'a> {
         mounts: impl IntoIterator<Item = &'mount mut MountedBlueprint>,
         receive: impl FnMut(&mut UiTree, &DataStore, &MountedBlueprint, &MountDelta),
     ) -> Result<PublishedBatch, BlueprintError> {
-        self.flush_mounts(mounts, receive, true, None)
+        self.flush_mounts(mounts, receive, true, None, FrameStage::Publication)
     }
 
     /// Publishes actions with a mount and its independently dispatched controller.
@@ -247,6 +258,7 @@ impl<'a> UiSurfaceRuntime<'a> {
             |_, _, _, _| {},
             true,
             Some((instance, controls)),
+            FrameStage::Publication,
         )
     }
 
@@ -268,7 +280,17 @@ impl<'a> UiSurfaceRuntime<'a> {
         mounts: impl IntoIterator<Item = &'mount mut MountedBlueprint>,
     ) -> Result<(), BlueprintError> {
         self.set_frame_metrics(input);
-        self.flush(mounts)?;
+        if let Some(clock) = self.clock {
+            self.controls
+                .sample_timer_time(self.frame.tree, clock.monotonic_ns);
+        }
+        self.flush_mounts(
+            mounts,
+            |_, _, _, _| {},
+            false,
+            None,
+            FrameStage::InputArbitration,
+        )?;
         self.layout_for_input(input, SurfaceFrameInput::layout);
         Ok(())
     }
@@ -301,15 +323,21 @@ impl<'a> UiSurfaceRuntime<'a> {
         mut receive: impl FnMut(&mut UiTree, &DataStore, &MountedBlueprint, &MountDelta),
         publish_actions: bool,
         additional: Option<(InstanceId, &mut BaseRuntime)>,
+        stage: FrameStage,
     ) -> Result<PublishedBatch, BlueprintError> {
         self.controls
             .check_owner(self.frame.tree, self.frame.store)?;
         if let Some((_, controls)) = &additional {
             controls.check_owner(self.frame.tree, self.frame.store)?;
         }
-        if self.clock.is_some() {
+        if stage == FrameStage::Publication && self.clock.is_some() {
             self.advance(Duration::ZERO);
+            let _ = self.frame.tree.resolve_keymap_deadlines();
         }
+        let epoch = self
+            .clock
+            .map(|clock| clock.frame_epoch)
+            .or_else(|| self.metrics.and_then(SurfaceFrameInput::frame_epoch));
         let SurfaceFrame {
             tree, store, text, ..
         } = &mut self.frame;
@@ -322,8 +350,10 @@ impl<'a> UiSurfaceRuntime<'a> {
             publish_actions,
             &mut publication,
         );
-        if let Some(clock) = self.clock {
-            tree.flush_diagnostics(clock.frame_epoch, FrameStage::Publication);
+        if stage == FrameStage::Publication
+            && let Some(epoch) = epoch
+        {
+            tree.flush_diagnostics(epoch, stage);
         }
         let batch = batch?;
         self.metrics = None;
@@ -340,6 +370,7 @@ impl<'a> UiSurfaceRuntime<'a> {
     }
 
     /// Presents a frame after the caller has advanced and flushed its mounts.
+    /// In a split frame, admit redraw requests before publication.
     /// Supply a clock or call [`Self::advance`] before flushing in a split frame.
     /// Use [`Self::finish_with_context`] to reuse custom measurement on layout corrections.
     pub fn finish<'overlay>(

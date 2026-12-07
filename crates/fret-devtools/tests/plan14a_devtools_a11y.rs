@@ -492,7 +492,10 @@ fn assert_skin_wires_pick_and_renders_accessibility_details(
         );
         let [action] = scene
             .store
-            .drain_actions(&mut scene.tree)
+            .publish_frame(&mut scene.tree, [])
+            .unwrap()
+            .into_actions()
+            .collect::<Vec<_>>()
             .try_into()
             .unwrap();
         assert_eq!(

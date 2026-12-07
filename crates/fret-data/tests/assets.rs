@@ -132,7 +132,13 @@ export template Second { button { key: "second"; value: label; on click => set c
             &fret_core::EventKind::Click,
             fret_core::ChangeSource::Programmatic
         ));
-        assert!(store.drain_actions(&mut tree).is_empty());
+        assert!(
+            store
+                .publish_frame(&mut tree, [])
+                .unwrap()
+                .actions
+                .is_empty()
+        );
         mounted.flush(&mut tree, &mut store).unwrap();
         for (node, label) in [first, second].into_iter().zip(expected) {
             assert_eq!(

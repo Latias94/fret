@@ -1042,6 +1042,22 @@ impl UiTree {
     /// Once the host supplies this clock, animation steps no longer advance shortcut time.
     #[must_use]
     pub fn advance_keymap_clock(&mut self, elapsed: Duration) -> bool {
+        self.sample_keymap_clock(elapsed);
+        self.resolve_keymap_deadlines()
+    }
+
+    /// Samples the frame clock's time domain without resolving queued prefixes.
+    pub fn sample_keymap_time(&mut self, monotonic_ns: u64) {
+        self.sample_keymap_clock(Duration::from_nanos(monotonic_ns));
+    }
+
+    /// Resolves prefixes due at the sampled time before frame publication.
+    #[must_use]
+    pub fn resolve_keymap_deadlines(&mut self) -> bool {
+        self.prune_key_chord() | self.expire_key_chords()
+    }
+
+    fn sample_keymap_clock(&mut self, elapsed: Duration) {
         let map = &mut self.input.keymap;
         if map.host_time.is_none() {
             for pending in &mut map.pending {
@@ -1049,7 +1065,6 @@ impl UiTree {
             }
         }
         map.host_time = Some(map.now().max(elapsed));
-        self.prune_key_chord() | self.expire_key_chords()
     }
 
     /// The next timeout in units of the host clock supplied to `advance_keymap_clock`.
@@ -1088,7 +1103,7 @@ impl UiTree {
     pub(crate) fn tick_keymap(&mut self, dt: f32) -> bool {
         let map = &mut self.input.keymap;
         if map.host_time.is_some() {
-            return false;
+            return self.resolve_keymap_deadlines();
         }
         let dt = Duration::try_from_secs_f32(dt).unwrap_or(Duration::MAX);
         for pending in &mut map.pending {

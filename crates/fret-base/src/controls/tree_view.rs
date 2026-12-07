@@ -15,8 +15,8 @@ use fret_core::{
     behaviors::{Interaction, LogicalFocusRow, RowKey as TextRowKey, SelectionMode},
     input::{
         ControlKeys, DragAxis, DragKindId, DragPayload, DragPreview, DropTarget, DropZone,
-        DropZones, GestureId, GestureSpec, PointerButton, PointerCapture, PointerLockCursor,
-        PointerSequenceKey,
+        DropZones, GestureId, GestureSpec, InputDeviceId, PointerButton, PointerCapture,
+        PointerLockCursor, PointerSequenceKey,
     },
     layout::{Length, Overflow, OverflowAnchor, Position},
     semantics::{SemanticActionRequest, SemanticsActions, SemanticsFlags, SemanticsRole as Role},
@@ -50,6 +50,7 @@ use crate::{
     fuzzy::{FuzzyMatch, fuzzy_match},
     projector::{Projection, activation},
     registry::{CONTENT, INPUT, ITEM, TRIGGER, action_port, project, schema_parts, value_ports},
+    runtime::PointerContact,
     spec::ControlPortSpec,
     virtual_axis::{
         ReadingAnchor, ScrollAlign, ScrollAnchor, SegmentTree, SizeModel, VirtualAxis,
@@ -1044,7 +1045,7 @@ impl DropHover {
 #[derive(Debug)]
 struct RowDrag {
     surface: NodeId,
-    pointer: PointerId,
+    contact: PointerContact,
     source: OccupantId,
     token: SlotToken,
     keys: SmallVec<[RowKey; 2]>,
@@ -1057,7 +1058,7 @@ struct RowDrag {
 
 #[derive(Debug)]
 struct RowSwipe {
-    pointer: PointerId,
+    contact: PointerContact,
     surface: NodeId,
     source: OccupantId,
     slot: SlotToken,
@@ -1070,10 +1071,11 @@ struct RowSwipe {
 
 impl RowSwipe {
     fn has_capture(&self, tree: &UiTree) -> bool {
-        tree.pointer_gesture(self.surface, self.pointer, PointerButton::Primary)
+        let (device, pointer) = self.contact;
+        tree.pointer_gesture_for_device(self.surface, device, pointer, PointerButton::Primary)
             == Some(self.gesture)
             && tree
-                .pointer_capture(self.pointer)
+                .pointer_capture_for_device(device, pointer)
                 .is_some_and(|capture| capture.target == self.source.node)
     }
 
@@ -1086,11 +1088,12 @@ impl RowSwipe {
 
 impl RowDrag {
     fn is_current(&self, tree: &UiTree, pool: &VirtualRowPool<RowKey>) -> bool {
+        let (device, pointer) = self.contact;
         self.source.is_live_in(tree)
             && pool.accepts_slot_token_in(tree, self.token)
-            && (tree.drag_source_active(self.source.node)
+            && (self.transfer.is_some() && tree.drag_source_active(self.source.node)
                 || tree
-                    .pointer_capture(self.pointer)
+                    .pointer_capture_for_device(device, pointer)
                     .is_some_and(|capture| within(tree, capture.target, self.source.node)))
     }
 
@@ -1156,6 +1159,7 @@ fn validate_row_drop(
 #[derive(Clone, Copy)]
 struct TreeDragSample<'a> {
     surface: NodeId,
+    device: InputDeviceId,
     event: &'a InputEvent,
 }
 
@@ -1165,7 +1169,7 @@ impl TreeDragSample<'_> {
             && self
                 .event
                 .pointer_id()
-                .is_none_or(|pointer| pointer == drag.pointer)
+                .is_none_or(|pointer| (self.device, pointer) == drag.contact)
     }
 }
 
@@ -2118,7 +2122,8 @@ impl Rows {
         if let Some(swipe) = self.swipe.take()
             && swipe.has_capture(tree)
         {
-            let _ = tree.release_pointer_capture(swipe.pointer, swipe.source.node);
+            let (device, pointer) = swipe.contact;
+            let _ = tree.release_pointer_capture_for_device(device, pointer, swipe.source.node);
         }
     }
 
@@ -2511,6 +2516,10 @@ impl Rows {
         let source = tree.occupant_id(node)?;
         self.drags.iter().find(|drag| {
             drag.source == source
+                && payload.transfer_identity().is_none_or(|transfer| {
+                    (transfer.key.device, transfer.key.pointer) == drag.contact
+                        && drag.transfer.is_none_or(|key| key == transfer.key)
+                })
                 && drag.payload.kind == payload.kind
                 && drag.payload.text == payload.text
                 && drag.payload.handles == payload.handles
@@ -2546,7 +2555,7 @@ impl Rows {
             .find(|transfer| {
                 let handoff = transfer.session.handoff();
                 transfer.surface == drag.surface
-                    && handoff.pointer == drag.pointer
+                    && (handoff.device, handoff.pointer) == drag.contact
                     && handoff.source == drag.source
             })
             .map(|transfer| transfer.key);
@@ -2571,7 +2580,8 @@ impl Rows {
         let count = self.drags.len();
         let mut changed = false;
         for index in (0..count).rev() {
-            let drag = &self.drags[index];
+            let drag = &mut self.drags[index];
+            Self::attach_drop_validator(tree, drag);
             let sample = sample.filter(|sample| sample.matches(drag));
             if !drag.is_current(tree, &self.pool)
                 || sample.is_some_and(|sample| {
@@ -2599,7 +2609,6 @@ impl Rows {
                 }
                 continue;
             }
-            Self::attach_drop_validator(tree, &mut self.drags[index]);
             let candidate = self.drop_hover(tree, &self.drags[index]);
             let drag = &mut self.drags[index];
             if drag.hover != candidate {
@@ -4266,7 +4275,13 @@ impl BaseRuntime {
                     view.focus_requests.set_cursor(seat, key);
                 }
                 if !swiping {
-                    self.arm_tree_drag(input.tree, id, node, input.surface, pointer);
+                    self.arm_tree_drag(
+                        input.tree,
+                        id,
+                        node,
+                        input.surface,
+                        (input.pointer_device, pointer),
+                    );
                 }
                 self.project(input.tree, id);
                 return swiping;
@@ -4405,9 +4420,12 @@ impl BaseRuntime {
         }
         let source = input.tree.occupant_id(node)?;
         let slot = rows.pool.slot_token(key)?;
-        let gesture = input
-            .tree
-            .pointer_gesture(surface, pointer, PointerButton::Primary)?;
+        let gesture = input.tree.pointer_gesture_for_device(
+            surface,
+            input.pointer_device,
+            pointer,
+            PointerButton::Primary,
+        )?;
         let last = input.tree.gesture_arena().sequence(gesture)?.last;
         let candidate = self
             .register_control_gesture(
@@ -4439,7 +4457,7 @@ impl BaseRuntime {
         }
         let checked = !input.tree.pseudo_state(node).contains(PseudoState::CHECKED);
         self.tree_view_mut(id)?.rows.as_mut()?.swipe = Some(RowSwipe {
-            pointer,
+            contact: (input.pointer_device, pointer),
             surface,
             source,
             slot,
@@ -4510,7 +4528,8 @@ impl BaseRuntime {
             return false;
         };
         let Some(swipe) = rows.swipe.as_ref().filter(|swipe| {
-            (swipe.surface, swipe.pointer, swipe.source.node) == (surface, pointer, capture.target)
+            (swipe.surface, swipe.contact, swipe.source.node)
+                == (surface, (input.pointer_device, pointer), capture.target)
         }) else {
             return false;
         };
@@ -5208,6 +5227,7 @@ impl BaseRuntime {
     fn route_tree_hover(&mut self, input: &mut RoutedInput<'_>) {
         let sample = TreeDragSample {
             surface: input.surface,
+            device: input.pointer_device,
             event: input.event,
         };
         let affected: SmallVec<[_; 2]> = self
@@ -5233,10 +5253,11 @@ impl BaseRuntime {
         id: ControlId,
         node: NodeId,
         surface: NodeId,
-        pointer: PointerId,
+        contact: PointerContact,
     ) {
+        let (device, pointer) = contact;
         if !tree
-            .pointer_capture(pointer)
+            .pointer_capture_for_device(device, pointer)
             .is_some_and(|capture| within(tree, capture.target, node))
         {
             return;
@@ -5260,7 +5281,7 @@ impl BaseRuntime {
         if rows
             .drags
             .iter()
-            .any(|drag| drag.pointer == pointer && drag.is_current(tree, &rows.pool))
+            .any(|drag| drag.contact == contact && drag.is_current(tree, &rows.pool))
         {
             return;
         }
@@ -5295,7 +5316,7 @@ impl BaseRuntime {
         };
         rows.drags.push(RowDrag {
             surface,
-            pointer,
+            contact,
             source,
             token,
             keys,

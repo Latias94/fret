@@ -170,7 +170,11 @@ template Main { button { key: "submit"; on click => emit save(); } }
     let event = EventKind::Click;
     let dispatch = |tree: &mut UiTree, store: &mut DataStore| {
         assert!(tree.trigger(submit, &event, ChangeSource::Programmatic));
-        let actions = store.drain_actions(tree);
+        let actions = store
+            .publish_frame(tree, [])
+            .unwrap()
+            .into_actions()
+            .collect::<Vec<_>>();
         let [
             fret_core::UiAction::Trigger {
                 tx, payload: None, ..
@@ -249,7 +253,7 @@ template Main { button { key: "submit"; on click => emit save(); } }
         Err(SubmitReceiptError::Expired)
     );
     assert!(tree.trigger(submit, &event, ChangeSource::Programmatic));
-    assert_eq!(store.drain_actions(&mut tree).len(), 1);
+    assert_eq!(store.publish_frame(&mut tree, []).unwrap().actions.len(), 1);
 }
 
 #[test]

@@ -296,7 +296,12 @@ fn rename_blur_commits_once_without_returning_focus_to_the_tree() {
     scene.refresh();
     scene.refresh();
     assert_eq!(scene.tree.focused(), Some(other));
-    let actions = scene.store.drain_actions(&mut scene.tree);
+    let actions = scene
+        .store
+        .publish_frame(&mut scene.tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     assert_eq!(
         actions
             .iter()
@@ -402,7 +407,12 @@ fn selected_tree_drag_carries_the_live_model_order_and_rejects_cycles_for_every_
             button,
             point: valid,
         });
-        let actions = scene.store.drain_actions(&mut scene.tree);
+        let actions = scene
+            .store
+            .publish_frame(&mut scene.tree, [])
+            .unwrap()
+            .into_actions()
+            .collect::<Vec<_>>();
         let expected: Vec<_> = expected.iter().copied().map(UiValue::from).collect();
         assert!(actions.iter().any(|action| matches!(action, UiAction::Trigger { action, payload: Some(value), .. }
             if scene.store.action_interner().resolve(*action) == Some("move_rows")
@@ -446,7 +456,12 @@ fn delete_never_falls_back_from_an_explicit_ineligible_selection() {
     ] {
         bind_selection(&mut scene, selected);
         assert!(scene.key(KeyCode::Delete).consumed);
-        let actions = scene.store.drain_actions(&mut scene.tree);
+        let actions = scene
+            .store
+            .publish_frame(&mut scene.tree, [])
+            .unwrap()
+            .into_actions()
+            .collect::<Vec<_>>();
         assert!(
             matches!(actions.as_slice(), [UiAction::Trigger { action, payload: Some(value), .. }]
             if scene.store.action_interner().resolve(*action) == Some("remove_rows") && value.as_list() == Some(&[UiValue::from(expected)])),
@@ -455,10 +470,24 @@ fn delete_never_falls_back_from_an_explicit_ineligible_selection() {
     }
     bind_selection(&mut scene, &["gone", "disabled"]);
     scene.key(KeyCode::Delete);
-    assert!(scene.store.drain_actions(&mut scene.tree).is_empty());
+    assert!(
+        scene
+            .store
+            .publish_frame(&mut scene.tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
     scene.set_rows([]);
     scene.key(KeyCode::Delete);
-    assert!(scene.store.drain_actions(&mut scene.tree).is_empty());
+    assert!(
+        scene
+            .store
+            .publish_frame(&mut scene.tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
 }
 
 #[test]
@@ -1244,7 +1273,12 @@ fn logical_keyboard_navigation_and_ime_rename_keep_the_editors_slot() {
     assert_eq!(scene.view().resident_slots(), 5);
     assert!(scene.dispatch(InputEvent::TextCommit("林".into())).consumed);
     assert!(scene.key(KeyCode::Enter).consumed);
-    let actions = scene.store.drain_actions(&mut scene.tree);
+    let actions = scene
+        .store
+        .publish_frame(&mut scene.tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     let [
         UiAction::Trigger {
             source,
@@ -1497,7 +1531,14 @@ fn rename_keeps_its_begin_name_and_rejects_a_changed_model_version() {
             scene.set_rows([TreeRow::new("moss", "Moss")]);
         }
         assert!(scene.key(KeyCode::Enter).consumed);
-        assert!(scene.store.drain_actions(&mut scene.tree).is_empty());
+        assert!(
+            scene
+                .store
+                .publish_frame(&mut scene.tree, [])
+                .unwrap()
+                .actions
+                .is_empty()
+        );
     }
 }
 
@@ -1517,13 +1558,20 @@ fn delete_during_offscreen_reveal_does_not_target_the_old_active_row() {
         SeatId::PRIMARY
     ));
     let _ = scene.key(KeyCode::Delete);
-    assert!(scene.store.drain_actions(&mut scene.tree).is_empty());
+    assert!(
+        scene
+            .store
+            .publish_frame(&mut scene.tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
     scene.refresh();
     scene.layout();
     scene.refresh();
     assert!(scene.key(KeyCode::Delete).consumed);
     assert!(
-        matches!(scene.store.drain_actions(&mut scene.tree).as_slice(), [UiAction::Trigger { payload: Some(UiValue::List(keys)), .. }] if keys.as_ref() == [UiValue::from(row_key(15).as_str())])
+        matches!(scene.store.publish_frame(&mut scene.tree, []).unwrap().into_actions().collect::<Vec<_>>().as_slice(), [UiAction::Trigger { payload: Some(UiValue::List(keys)), .. }] if keys.as_ref() == [UiValue::from(row_key(15).as_str())])
     );
 }
 
@@ -2015,7 +2063,12 @@ fn drop_zones_reject_cycles_and_expand_after_a_caller_clocked_dwell() {
         point: inside,
         button: PointerButton::Primary,
     });
-    let actions = scene.store.drain_actions(&mut scene.tree);
+    let actions = scene
+        .store
+        .publish_frame(&mut scene.tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     assert!(actions.iter().any(|action| matches!(
         action, UiAction::DragDrop { source: Some(from), target: to, zone: DropZone::Inside, payload, .. }
             if *from == source && *to == target && payload.text.as_deref() == Some("moving")
@@ -2070,7 +2123,12 @@ fn drop_zones_reject_cycles_and_expand_after_a_caller_clocked_dwell() {
         point: inside,
         button: PointerButton::Primary,
     });
-    let actions = scene.store.drain_actions(&mut scene.tree);
+    let actions = scene
+        .store
+        .publish_frame(&mut scene.tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     assert!(
         matches!(actions.as_slice(), [UiAction::DragCancel { source: node, .. }] if *node == source)
     );
@@ -2173,7 +2231,12 @@ fn tree_drop_veto_precedes_core_authored_events_and_cues() {
             Default::default(),
         );
         assert!(scene.tree.drain_cues().next().is_none());
-        let actions = scene.store.drain_actions(&mut scene.tree);
+        let actions = scene
+            .store
+            .publish_frame(&mut scene.tree, [])
+            .unwrap()
+            .into_actions()
+            .collect::<Vec<_>>();
         assert!(
             matches!(actions.as_slice(), [UiAction::DragCancel { source, .. }] if *source == peer),
             "{actions:?}"
@@ -2220,7 +2283,12 @@ fn authored_tree_actions_report_activation_expansion_and_delete() {
             .is_some()
     );
     assert!(scene.key(KeyCode::Delete).consumed);
-    let actions = scene.store.drain_actions(&mut scene.tree);
+    let actions = scene
+        .store
+        .publish_frame(&mut scene.tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     let payload = |name| {
         actions
             .iter()
@@ -2311,7 +2379,12 @@ fn authored_outliner_indents_pooled_rows_and_reports_multiple_selection() {
         scene.runtime.state(scene.id).unwrap().accepted_value(),
         &expected
     );
-    let actions = scene.store.drain_actions(&mut scene.tree);
+    let actions = scene
+        .store
+        .publish_frame(&mut scene.tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     assert!(
         matches!(actions.last(), Some(UiAction::Trigger { action, payload: Some(selection), .. })
         if scene.store.action_interner().resolve(*action) == Some("choose_rows") && selection == &expected)

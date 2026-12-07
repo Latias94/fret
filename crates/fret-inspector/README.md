@@ -26,10 +26,12 @@ the reflected field, draft, and transaction with the canonical row.
 ## Inspector skins with local row state
 
 Skins with local row state register `InspectorParts::TAG_SPEC` with the compiler, then use
-`InspectorParts::attach`. Call `publish` after refreshing or handling input. Use
-`DataStore::drain_actions_intercepting` to deliver the panel's `UiAction`s to `handle_action`
-before local edits reach the store. Consume `Handled`, `Applied`, and `Rejected`. Return `false`
-for `InspectorAction::Forward` to keep the regular dispatch path.
+`InspectorParts::attach`. Register `parts.rows` with `DataStore::register_transactional_row_source`
+so reflected row edits reach the document sink. Call `DataStore::publish_frame` and pass the
+published actions to `InspectorParts::handle_published_action`. Forward `InspectorAction::Forward`
+to the rest of the application. After an applied settlement for the filter editor, read
+`parts.query` and pass it to `InspectorController::set_filter`. Call `InspectorParts::publish`
+after refreshing the reflected state or handling input.
 
 - The controller's template declares the local sources `state query: String = ""` and `state rows: List<InspectorFieldRow>? = null`.
 - The `text_input` marked `@part(filter)` binds `value <=> query using change`.
@@ -75,8 +77,12 @@ For structural edits, expose optional absence as `UiValue::Null` and return aggr
 snapshots from `UiReflect::get_field`. Their setters receive an updated aggregate, which lets undo
 restore the collection in one transaction.
 
-Route asset picker or drag assignments through `InspectorController::assign_asset`. Apply a picker
-result through `apply_color` to submit the authoritative linear color. `commit_curve` and
-`commit_gradient` submit one edit per completed canvas gesture. The host supplies a codec for its
-own reflected curve and ramp representation. The field widget registry maps kinds and custom tags
-to the skin's `widget` port.
+Route asset picker or drag assignments through `InspectorController::assign_asset`. Route picker
+edits through `InspectorController::route_color_edit` or the application's own color sink.
+After a successful Commit, call `ColorPickerController::accept_edit` with the edit's transaction ID
+and the canonical color of the displayed target. Read back that target for no-op receipts and
+multi-selection edits with per-target values. This acceptance records the Recent swatch. After
+rejection, call `ColorPickerController::replace_color` with the authoritative value to restore
+the picker. `commit_curve` and `commit_gradient` submit one edit per completed canvas gesture.
+The host supplies a codec for its reflected curve and ramp representation. The field widget
+registry maps kinds and custom tags to the skin's `widget` port.

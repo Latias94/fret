@@ -14,11 +14,11 @@ use fret_base::{
 use fret_core::{
     ChangeReason, ChangeSource, DirtyFlags, EditMode, EditPhase, FrameDiagnosticRecord,
     FrameDiagnosticSink, FrameStage, InputEvent, KeyCode, KeyStroke, NavDirection, NodeId,
-    NodeKind, NodeStyle, PointerButton, PointerId, PseudoState, SeatId, Transform2d, TreeId,
-    UiAction, UiTree,
+    NodeKind, NodeStyle, PhysicalSequenceId, PointerButton, PointerId, PseudoState, ScrollPhase,
+    ScrollSample, ScrollSourceId, SeatId, Transform2d, TreeId, UiAction, UiTree,
     behaviors::{Animation, AnimationIterations, KeyframeTrack, MotionProperty},
     input::PointerPhase,
-    layout::{Direction, Display, LayoutPass, ViewportMetrics},
+    layout::{Direction, Display, LayoutPass, Length, Overflow, ViewportMetrics},
     observe::{CoreFrameStats, InvalidationCause, UiObserver},
     paint::PaintCache,
     text::TextLayoutCache,
@@ -156,7 +156,11 @@ impl Scene {
     }
 
     fn actions(&mut self) -> Vec<UiAction> {
-        self.store.drain_actions(&mut self.tree)
+        self.store
+            .publish_frame(&mut self.tree, [])
+            .unwrap()
+            .into_actions()
+            .collect::<Vec<_>>()
     }
 
     fn acknowledge(&mut self, key: EditKey, outcome: WriteOutcome) -> bool {
@@ -563,11 +567,6 @@ fn persistent_suspended_and_hover_paused_toasts_park_their_deadlines() {
         delta: [0.0; 2],
     });
     assert_eq!(scene.wake(SECOND / 4), WakeDemand::Parked);
-    assert!(
-        !scene
-            .base
-            .surface_has_timed_controls(&scene.tree, scene.root())
-    );
     scene.clock(3, 5 * SECOND);
     assert_eq!(
         scene.base.toast_presentations(deck).next().unwrap().timer,
@@ -589,6 +588,57 @@ fn persistent_suspended_and_hover_paused_toasts_park_their_deadlines() {
     );
     scene.clock(5, deadline);
     assert!(scene.base.toast_presentations(deck).next().is_none());
+}
+
+#[test]
+fn tooltip_wakes_at_its_absolute_dwell_and_warm_deadlines() {
+    let mut scene = Scene::new(
+        r#"
+        @fret(1)
+        template Main {
+            box { width: 480px; height: 360px
+                tooltip { key: "tip"; delay: 500
+                    box @part(trigger) { key: "trigger"; width: 100px; height: 30px }
+                    box @part(content) { key: "content"; width: 60px; height: 24px }
+                }
+            }
+        }
+        "#,
+    );
+    let trigger = scene.point("trigger");
+    let content = scene.node("content");
+    let root = scene.root();
+    let now = 8 * SECOND;
+    scene.base.sample_timer_time(&scene.tree, now);
+    scene.input(PointerPhase::Move([0.0; 2]).at(PointerId::Mouse, trigger));
+    let dwell = now + 500_000_000;
+    assert_eq!(
+        scene.wake(now),
+        WakeDemand::OneShotDeadline { deadline_ns: dwell }
+    );
+    assert!(scene.tree.layer_open_generation(content).is_none());
+
+    let (frame, _) = scene.present(
+        root,
+        FrameClockSample {
+            frame_epoch: 1,
+            dt_seconds: 0.001,
+            monotonic_ns: dwell,
+        },
+    );
+    assert!(!frame.motion_busy);
+    assert!(scene.tree.layer_open_generation(content).is_some());
+    assert_eq!(scene.wake(dwell), WakeDemand::Parked);
+
+    scene.input(PointerPhase::Move([0.0; 2]).at(PointerId::Mouse, [400.0, 300.0]));
+    assert!(scene.tree.layer_open_generation(content).is_none());
+    let warm = dwell + 400_000_000;
+    assert_eq!(
+        scene.wake(dwell),
+        WakeDemand::OneShotDeadline { deadline_ns: warm }
+    );
+    scene.clock(2, warm);
+    assert_eq!(scene.wake(warm), WakeDemand::Parked);
 }
 
 const INDICATOR: &str = r#"
@@ -649,6 +699,142 @@ fn marker_draw_bounds(draw: &DrawList) -> Rect {
         }
     }
     panic!("missing indicator draw command");
+}
+
+#[test]
+fn transformed_tab_indicator_tracks_an_animated_header_without_layout() {
+    let mut scene = Scene::new(INDICATOR);
+    let root = scene.root();
+    let marker = scene.node("marker");
+    let header = scene.node("a");
+    let _ = scene.present(
+        root,
+        FrameClockSample {
+            frame_epoch: 1,
+            dt_seconds: 0.0,
+            monotonic_ns: 0,
+        },
+    );
+    let anchor = scene.tree.bounds(marker);
+    let probe = Arc::new(IndicatorProbe {
+        node: marker,
+        layout_passes: AtomicUsize::new(0),
+        dirty_flags: AtomicUsize::new(0),
+    });
+    scene.tree.set_observer(Some(probe.clone()));
+    scene.tree.set_animation(
+        header,
+        Some(Animation {
+            duration: 1.0,
+            tracks: vec![
+                KeyframeTrack::new(
+                    MotionProperty::TranslateX,
+                    vec![(0.0, 0.0.into()), (1.0, 80.0.into())],
+                )
+                .unwrap(),
+                KeyframeTrack::new(
+                    MotionProperty::ScaleX,
+                    vec![(0.0, 1.0.into()), (1.0, 1.5.into())],
+                )
+                .unwrap(),
+            ],
+            ..Default::default()
+        }),
+    );
+    for epoch in 2..=5 {
+        probe.dirty_flags.store(0, Ordering::Relaxed);
+        let (_, draw) = scene.present(
+            root,
+            FrameClockSample {
+                frame_epoch: epoch,
+                dt_seconds: 0.1,
+                monotonic_ns: epoch * 100_000_000,
+            },
+        );
+        let painted = marker_draw_bounds(&draw);
+        let target = scene.tree.visual_bounds(header).unwrap();
+        assert_eq!(scene.tree.bounds(marker), anchor);
+        assert_eq!(probe.layout_passes.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            probe.dirty_flags.load(Ordering::Relaxed),
+            DirtyFlags::PAINT.bits() as usize
+        );
+        assert!(
+            (painted.x - target.x).abs() < 1.0,
+            "{painted:?} vs {target:?}"
+        );
+        assert!(
+            (painted.width - target.width).abs() < 1.0,
+            "{painted:?} vs {target:?}"
+        );
+    }
+}
+
+#[test]
+fn transformed_tab_indicator_shares_the_headers_scroll_overshoot() {
+    let mut scene = Scene::new(INDICATOR);
+    let root = scene.root();
+    let strip = scene.node("strip");
+    let header = scene.node("a");
+    let marker = scene.node("marker");
+    scene
+        .tree
+        .node_mut(strip)
+        .unwrap()
+        .edit_style(|style| {
+            style.width = Length::Px(155.0);
+            style.overflow_x = Overflow::Scroll;
+        })
+        .unwrap();
+    for key in ["a", "b", "c"] {
+        let node = scene.node(key);
+        scene
+            .tree
+            .node_mut(node)
+            .unwrap()
+            .edit_style(|style| style.flex_shrink = 0.0)
+            .unwrap();
+    }
+    scene.layout();
+    assert!(scene.tree.scroll_limit(strip)[0] > 0.0);
+    let anchor = scene.tree.bounds(marker);
+    let before = scene.tree.visual_bounds(header).unwrap().x;
+    let point = scene.point("a");
+    let _ = scene.tree.dispatch_scroll_sample(
+        root,
+        ScrollSample {
+            source: ScrollSourceId {
+                device: Default::default(),
+                pointer: PointerId::Mouse,
+                sequence: PhysicalSequenceId(1),
+            },
+            phase: ScrollPhase::Started,
+            delta: [-24.0, 0.0],
+            point,
+            time_ns: SECOND,
+        },
+    );
+    assert_eq!(scene.tree.scroll_offset(strip)[0], 0.0);
+    assert!((scene.tree.visual_bounds(header).unwrap().x - before).abs() > 2.0);
+    let (_, draw) = scene.present(
+        root,
+        FrameClockSample {
+            frame_epoch: 1,
+            dt_seconds: 0.0,
+            monotonic_ns: SECOND,
+        },
+    );
+    let painted = marker_draw_bounds(&draw);
+    let target = scene.tree.visual_bounds(header).unwrap();
+    assert_eq!(scene.tree.bounds(marker), anchor);
+    assert!(
+        (painted.x - target.x).abs() < 1.0,
+        "{painted:?} vs {target:?}"
+    );
+    assert!(
+        (painted.width - target.width).abs() < 1.0,
+        "{painted:?} vs {target:?}"
+    );
 }
 
 #[test]

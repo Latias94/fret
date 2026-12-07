@@ -1298,8 +1298,9 @@ mod tests {
             }
         ));
         let action = store
-            .drain_actions(&mut tree)
-            .into_iter()
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .into_actions()
             .find(|action| {
                 matches!(action, UiAction::SetPath { path, mode: EditMode::Absolute(value), .. }
                 if *path == a && *value == UiValue::from("edited"))
@@ -1486,7 +1487,13 @@ mod tests {
                 source_kind: ChangeSource::Programmatic,
             }
         ));
-        let [action]: [UiAction; 1] = store.drain_actions(&mut tree).try_into().unwrap();
+        let [action]: [UiAction; 1] = store
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .into_actions()
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
         let scope = mounted
             .virtual_write_scope_for_action(&tree, &store, &action)
             .unwrap();

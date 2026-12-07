@@ -115,10 +115,15 @@ impl Skin {
                 &mut response,
             )
             .unwrap();
-        self.store
-            .resolve_authored_events(&mut self.tree, |_, _, _| false);
-        let actions: Vec<_> = self.tree.drain_actions().collect();
-        for action in actions {
+        self.picker.capture_text_commits(&self.tree, &self.store);
+        let batch = self
+            .store
+            .publish_frame(&mut self.tree, [&mut self.mount])
+            .unwrap();
+        self.picker
+            .settle_text_commits(&mut self.tree, &mut self.store, &self.mount)
+            .unwrap();
+        for action in batch.into_actions() {
             if !self
                 .picker
                 .handle_action(&mut self.tree, &mut self.store, &self.mount, &action)
@@ -807,6 +812,12 @@ fn independent_skin_uses_saved_recent_colors_and_rejects_stale_sampling_replies(
         ..sampled
     };
     assert_eq!(skin.color(), chosen);
+    assert!(skin.picker.picker().recent_swatches().is_empty());
+    assert!(
+        skin.picker
+            .accept_edit(&mut skin.tree, &mut skin.store, next.id, chosen)
+            .unwrap()
+    );
     skin.flush();
     let recent = skin
         .mount
@@ -815,12 +826,30 @@ fn independent_skin_uses_saved_recent_colors_and_rejects_stale_sampling_replies(
         .unwrap();
     skin.click_node(saved);
     assert_eq!(skin.color(), HDR);
+    let events = skin.events();
+    let [ColorPickerEvent::Edit(_), ColorPickerEvent::Edit(edit)] = events.as_slice() else {
+        panic!("expected both swatch edits");
+    };
+    assert!(
+        skin.picker
+            .accept_edit(&mut skin.tree, &mut skin.store, edit.tx, HDR)
+            .unwrap()
+    );
+    skin.flush();
     skin.click_node(recent);
     assert_eq!(skin.color(), chosen);
+    let events = skin.events();
+    let [ColorPickerEvent::Edit(edit)] = events.as_slice() else {
+        panic!("expected one swatch edit");
+    };
+    assert!(
+        skin.picker
+            .accept_edit(&mut skin.tree, &mut skin.store, edit.tx, chosen)
+            .unwrap()
+    );
     assert_eq!(skin.picker.picker().saved_swatches(), &[HDR]);
     assert_eq!(skin.picker.picker().recent_swatches(), &[chosen, HDR]);
 
-    let _ = skin.events();
     let before_close = skin.eyedropper();
     skin.click("dismiss");
     assert_eq!(

@@ -1,9 +1,9 @@
 use fret_core::{NodeId, UiTree};
 use fret_data::{
-    BlueprintError,
+    BlueprintError, UiBlueprint,
     frame::{EditSettlement, SettlementOutcome},
     patch::{
-        ControllerCandidate, ControllerProjections, MountDelta, MountPublication,
+        ControllerCandidate, ControllerProjections, MountAdmission, MountDelta, MountPublication,
         ResidentMountCandidate,
     },
 };
@@ -14,6 +14,44 @@ use super::{BaseRuntime, ControlId, DataStore, InstanceId, MountedBlueprint, UiV
 use crate::{CONTROL_SPECS, ValuePort, controls::Behavior, port::ReadPort};
 
 impl BaseRuntime {
+    /// Admits a reload and its affected peers together. The kit sees the final candidate
+    /// during admission and receives committed deltas only after a successful publication.
+    pub fn reload_with_mount_admission<'mount>(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        mount: &'mount mut MountedBlueprint,
+        blueprint: UiBlueprint,
+        peers: impl IntoIterator<Item = &'mount mut MountedBlueprint>,
+        admission: &mut dyn MountAdmission,
+    ) -> Result<(), BlueprintError> {
+        self.check_owner(tree, store)?;
+        let mut peers = peers.into_iter().collect::<SmallVec<[_; 4]>>();
+        let mut publication = BasePublication::new(self);
+        publication.admission = Some(admission);
+        store.reload_mount_group_with(
+            tree,
+            mount,
+            blueprint,
+            peers.iter_mut().map(|peer| &mut **peer),
+            &mut publication,
+        )?;
+        let admission = publication
+            .admission
+            .take()
+            .expect("installed admission hook");
+        for instance in std::mem::take(&mut publication.admitted) {
+            if let Some(mount) = std::iter::once(&*mount)
+                .chain(peers.iter().map(|peer| &**peer))
+                .find(|mount| mount.root_instance() == instance)
+            {
+                let delta = publication.take_delta(mount).unwrap_or_default();
+                admission.commit(tree, store, mount, &delta);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn queue_value_output(&mut self, id: ControlId) {
         let control = &self.controls[id];
         if let Some(instance) = control.mount_instance.filter(|_| control.has_value_output) {
@@ -29,6 +67,8 @@ impl BaseRuntime {
 pub(crate) struct BasePublication<'a> {
     controls: &'a mut BaseRuntime,
     additional: Option<(InstanceId, &'a mut BaseRuntime)>,
+    admission: Option<&'a mut dyn MountAdmission>,
+    admitted: SmallVec<[InstanceId; 4]>,
     deltas: SmallVec<[(InstanceId, MountDelta); 4]>,
     resident_reloads: SmallVec<[(InstanceId, TreeViewPoolReloads); 2]>,
     replacement_pools: SmallVec<[(InstanceId, TreeViewPoolMounts); 2]>,
@@ -40,6 +80,8 @@ impl<'a> BasePublication<'a> {
         Self {
             controls,
             additional: None,
+            admission: None,
+            admitted: SmallVec::new(),
             deltas: SmallVec::new(),
             resident_reloads: SmallVec::new(),
             replacement_pools: SmallVec::new(),
@@ -83,6 +125,12 @@ impl<'a> BasePublication<'a> {
 }
 
 impl MountPublication for BasePublication<'_> {
+    fn admission(&mut self, mount: &MountedBlueprint) -> Option<&mut dyn MountAdmission> {
+        let hook = self.admission.as_mut()?;
+        self.admitted.push(mount.root_instance());
+        Some(&mut **hook)
+    }
+
     fn pending(&self, tree: &UiTree, store: &DataStore, mount: &MountedBlueprint) -> bool {
         let controls = self.controls_for(mount);
         if controls.tabs_count == 0 && controls.tree_views.is_empty() {

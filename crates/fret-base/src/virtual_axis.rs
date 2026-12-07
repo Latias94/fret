@@ -1104,7 +1104,8 @@ impl<K: Eq + Hash> NodePool<K> {
 
     /// Keeps surviving keys, recycles leaving slots, then removes excess slots from the tree.
     /// New keys bind in order of first occurrence. A surviving key retains its content,
-    /// even if the pool was previously reconciled with a different factory.
+    /// even if the pool was previously reconciled with a different factory. If the
+    /// tree has retired a surviving slot, the pool binds it again with its new occupant.
     pub fn reconcile(
         &mut self,
         tree: &mut UiTree,
@@ -1119,6 +1120,7 @@ impl<K: Eq + Hash> NodePool<K> {
 
     /// A changed revision refreshes surviving keys with `previous == Some(key)`,
     /// without retiring their slot, input session, or accessibility identity.
+    /// Retirement by the tree also rebinds a surviving key at the same revision.
     pub fn reconcile_revision(
         &mut self,
         tree: &mut UiTree,
@@ -1152,11 +1154,14 @@ impl<K: Eq + Hash> NodePool<K> {
             });
         }
         let leaving = self.live.extract_if(|key, slot| {
-            tree.kind(slot.node).is_none() || self.incoming.remove(key).is_none()
-        });
-        self.spare.extend(leaving);
-        if refresh {
-            for (key, slot) in &self.live {
+            let Some(epoch) = tree.occupant_epoch(slot.node) else {
+                return true;
+            };
+            if self.incoming.remove(key).is_none() {
+                return true;
+            }
+            if refresh || slot.epoch != epoch {
+                slot.epoch = epoch;
                 change(
                     tree,
                     PoolChange::Bind {
@@ -1166,7 +1171,9 @@ impl<K: Eq + Hash> NodePool<K> {
                     },
                 );
             }
-        }
+            false
+        });
+        self.spare.extend(leaving);
         self.spare.retain(|(key, slot)| {
             let node = slot.node;
             let exists = tree.kind(node).is_some();

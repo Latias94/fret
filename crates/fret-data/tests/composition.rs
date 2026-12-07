@@ -89,9 +89,11 @@ fn a_component_retains_its_root_while_class_attributes_and_action_change() {
         Color::from_srgb8(255, 0, 0, 255)
     );
     assert!(tree.trigger(button, &EventKind::Click, ChangeSource::Programmatic));
-    assert!(matches!(&store.drain_actions(&mut tree)[..],
+    assert!(
+        matches!(&store.publish_frame(&mut tree, []).unwrap().into_actions().collect::<Vec<_>>()[..],
         [UiAction::Trigger { action, payload: Some(UiValue::I64(17)), .. }]
-        if store.action_interner().resolve(*action) == Some("submit")));
+        if store.action_interner().resolve(*action) == Some("submit"))
+    );
 
     tree.clear_dirty();
     assert!(store.set(variant, "solid".into()));
@@ -104,9 +106,11 @@ fn a_component_retains_its_root_while_class_attributes_and_action_change() {
     assert_eq!(tree.style(button).unwrap().background, Color::TRANSPARENT);
     assert_eq!(tree.style(button).unwrap().width, Length::Px(52.0));
     assert!(tree.trigger(button, &EventKind::Click, ChangeSource::Keyboard));
-    assert!(matches!(&store.drain_actions(&mut tree)[..],
+    assert!(
+        matches!(&store.publish_frame(&mut tree, []).unwrap().into_actions().collect::<Vec<_>>()[..],
         [UiAction::Trigger { action, payload: Some(UiValue::I64(29)), .. }]
-        if store.action_interner().resolve(*action) == Some("rename")));
+        if store.action_interner().resolve(*action) == Some("rename"))
+    );
 }
 
 #[test]
@@ -622,9 +626,14 @@ fn an_authored_modal_traps_focus_and_dismisses_through_its_binding() {
     );
     let attempt = tree.drain_dismiss_attempts().next().unwrap();
     assert!(tree.resolve_dismiss_attempt(attempt, true));
-    assert!(store.drain_actions(&mut tree).is_empty());
+    assert!(
+        store
+            .publish_frame(&mut tree, [&mut mount])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
     assert_eq!(store.get(open), Some(&UiValue::Bool(false)));
-    mount.flush(&mut tree, &mut store).unwrap();
     assert_eq!(tree.layer_surface(popup), None);
     assert_eq!(tree.focused(), Some(trigger));
     assert!(tree.semantic_flags(label).contains(SemanticsFlags::HIDDEN));
