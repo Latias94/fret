@@ -1,15 +1,15 @@
 #[path = "controls/choices.rs"]
 pub(crate) mod choices;
-#[path = "controls/collection.rs"]
+#[path = "controls/collection/mod.rs"]
 pub(crate) mod collection;
 #[path = "controls/disclosure.rs"]
 pub(crate) mod disclosure;
 #[path = "controls/form.rs"]
 pub(crate) mod form;
 mod input;
-#[path = "controls/layers.rs"]
+#[path = "controls/layers/mod.rs"]
 pub(crate) mod layers;
-#[path = "controls/menus.rs"]
+#[path = "controls/menus/mod.rs"]
 pub(crate) mod menus;
 #[path = "controls/range.rs"]
 pub(crate) mod range;
@@ -18,7 +18,7 @@ mod timers;
 #[path = "controls/toasts.rs"]
 pub(crate) mod toasts;
 mod transaction;
-#[path = "controls/tree_view.rs"]
+#[path = "controls/tree_view/mod.rs"]
 pub(crate) mod tree_view;
 pub(crate) mod value_outputs;
 
