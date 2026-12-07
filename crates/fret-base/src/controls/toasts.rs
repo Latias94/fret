@@ -461,17 +461,15 @@ impl Deck {
         self.suspended = self.should_suspend(tree, root);
     }
 
-    fn sync_timers(&mut self, now: Duration) -> bool {
+    fn sync_timers(&mut self, now: Duration) {
         self.timer_time = now;
         let expanded = self.expanded;
         let running = !self.paused && !self.suspended;
-        let mut started = false;
         for (index, entry) in self.queue.iter_mut().enumerate() {
             let active = running && entry.node.is_some() && (expanded || index == 0);
             match (active, entry.deadline) {
                 (true, Some(ToastDeadline::Remaining(remaining))) => {
                     entry.deadline = Some(ToastDeadline::Running(now.saturating_add(remaining)));
-                    started = true;
                 }
                 (false, Some(ToastDeadline::Running(deadline))) => {
                     entry.deadline = Some(ToastDeadline::Remaining(deadline.saturating_sub(now)));
@@ -479,7 +477,6 @@ impl Deck {
                 _ => {}
             }
         }
-        started
     }
 
     fn project(&self, projector: &ControlProjector, tree: &mut UiTree, control: &ControlState) {
@@ -1084,21 +1081,25 @@ impl BaseRuntime {
             return;
         };
         deck.paused = deck.should_pause(tree, root);
-        if deck.sync_timers(now) {
-            tree.request_anim_frame(root);
-        }
+        deck.sync_timers(now);
         if deck.paused && !deck.suspended && deck.countdowns().next().is_some() {
             self.paused_toasts.insert(id);
         } else {
             self.paused_toasts.remove(&id);
         }
-        self.timed
-            .schedule_toast_deck(id, deck.next_deadline(), !deck.exiting.is_empty());
+        self.timed.schedule_toast_deck(
+            tree,
+            id,
+            root,
+            deck.next_deadline(),
+            !deck.exiting.is_empty(),
+        );
     }
 
-    pub(super) fn rebase_toast_deadlines(&mut self, old: Duration, now: Duration) {
+    pub(super) fn rebase_toast_deadlines(&mut self, tree: &UiTree, old: Duration, now: Duration) {
         let decks: SmallVec<[_; 4]> = self.timed.toast_decks().collect();
         for id in decks {
+            let root = self.controls[id].root;
             let Some(deck) = self.toast_deck_mut(id) else {
                 continue;
             };
@@ -1110,7 +1111,8 @@ impl BaseRuntime {
             }
             let deadline = deck.next_deadline();
             let exiting = !deck.exiting.is_empty();
-            self.timed.schedule_toast_deck(id, deadline, exiting);
+            self.timed
+                .schedule_toast_deck(tree, id, root, deadline, exiting);
         }
     }
 

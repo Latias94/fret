@@ -1477,6 +1477,19 @@ impl UiTree {
 
     /// Margin, border, padding, and content boxes in surface coordinates.
     pub fn box_model(&self, id: NodeId) -> Option<BoxModel> {
+        let boxes = self.layout_box_model(id)?.rects();
+        let world = self.node_to_surface(id)?;
+        let [margin, border, padding, content] = boxes.map(|rect| world.bounds(rect));
+        Some(BoxModel {
+            margin: margin?,
+            border: border?,
+            padding: padding?,
+            content: content?,
+        })
+    }
+
+    /// The box model in untransformed layout coordinates.
+    pub fn layout_box_model(&self, id: NodeId) -> Option<BoxModel> {
         let state = &self.layout;
         let entry = state.nodes.get(id)?;
         if entry.contents {
@@ -1485,19 +1498,11 @@ impl UiTree {
         let layout = entry.measured;
         let border = self.bounds(id)?;
         let padding = inset_rect(border, self.viewport_insets(id));
-        let boxes = [
-            inset_rect(border, layout.margin.map(|v| -v)),
+        Some(BoxModel {
+            margin: inset_rect(border, layout.margin.map(|v| -v)),
             border,
             padding,
-            inset_rect(padding, layout.padding),
-        ];
-        let world = self.node_to_surface(id)?;
-        let [margin, border, padding, content] = boxes.map(|rect| world.bounds(rect));
-        Some(BoxModel {
-            margin: margin?,
-            border: border?,
-            padding: padding?,
-            content: content?,
+            content: inset_rect(padding, layout.padding),
         })
     }
 }

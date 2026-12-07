@@ -4,7 +4,7 @@ use fret_render::{Affine2d, ClipBox, ClipContour, Homography2d, PixelSnap, Rect}
 use slotmap::{SecondaryMap, SparseSecondaryMap};
 use smallvec::SmallVec;
 
-use crate::{NodeId, UiTree, value::update};
+use crate::{DirtyFlags, NodeId, UiTree, tree::update_sparse, value::update};
 
 pub(crate) type Matrix4 = [[f32; 4]; 4];
 
@@ -106,6 +106,7 @@ impl TransformSpace {
 pub(crate) struct SpatialCache {
     bounds: SecondaryMap<NodeId, Rect>,
     transformed: SparseSecondaryMap<NodeId, TransformSpace>,
+    paint_transforms: SparseSecondaryMap<NodeId, Affine2d>,
     dirty_transforms: bool,
 }
 
@@ -117,6 +118,7 @@ impl SpatialCache {
     pub(crate) fn remove(&mut self, id: NodeId) {
         self.bounds.remove(id);
         self.transformed.remove(id);
+        self.paint_transforms.remove(id);
     }
 
     pub(crate) fn write(&mut self, id: NodeId, local: Rect) -> bool {
@@ -127,6 +129,51 @@ impl SpatialCache {
 }
 
 impl UiTree {
+    /// Overrides a decorative node's paint in border-box coordinates. Hit testing,
+    /// semantics, and layout continue to use the geometry without this transform.
+    pub fn set_paint_transform(&mut self, id: NodeId, transform: Option<Affine2d>) {
+        if self.kind(id).is_some()
+            && update_sparse(
+                &mut self.spatial.paint_transforms,
+                id,
+                transform.filter(|&t| t != Affine2d::IDENTITY),
+            )
+        {
+            self.mark_dirty(id, DirtyFlags::PAINT);
+        }
+    }
+
+    pub(crate) fn has_paint_transforms(&self) -> bool {
+        !self.spatial.paint_transforms.is_empty()
+    }
+
+    pub(crate) fn paint_space_for_bounds(
+        &self,
+        id: NodeId,
+        bounds: Rect,
+    ) -> Option<TransformSpace> {
+        let geometry = self.space_for_bounds(id, bounds);
+        let Some(&transform) = self.spatial.paint_transforms.get(id) else {
+            return geometry;
+        };
+        let origin = [bounds.x, bounds.y];
+        let paint = TransformSpace::Affine(
+            Affine2d::translation(origin)
+                .compose(transform)
+                .compose(Affine2d::translation(origin.map(|px| -px))),
+        );
+        Some(geometry.map_or(paint, |geometry| paint.compose(geometry)))
+    }
+
+    /// The border box projected with the paint-only effects of this node and its ancestors.
+    pub fn paint_bounds(&self, id: NodeId) -> Option<Rect> {
+        let bounds = self.local_bounds(id)?;
+        self.world_space_with(id, |id, parent| {
+            self.parent_space_with(id, parent, Self::paint_space_for_bounds)
+        })?
+        .bounds(Rect::new(0.0, 0.0, bounds.width, bounds.height))
+    }
+
     /// The untransformed border box relative to its Taffy parent.
     pub fn local_bounds(&self, id: NodeId) -> Option<Rect> {
         self.spatial.bounds.get(id).copied()
@@ -188,6 +235,15 @@ impl UiTree {
         id: NodeId,
         parent: Option<NodeId>,
     ) -> Option<TransformSpace> {
+        self.parent_space_with(id, parent, Self::space_for_bounds)
+    }
+
+    fn parent_space_with(
+        &self,
+        id: NodeId,
+        parent: Option<NodeId>,
+        effect: impl FnOnce(&Self, NodeId, Rect) -> Option<TransformSpace>,
+    ) -> Option<TransformSpace> {
         let local = self.local_bounds(id)?;
         let position = if parent == self.layout.parent(id) {
             local
@@ -200,10 +256,8 @@ impl UiTree {
         let origin = [position.x, position.y];
         let local = Rect::new(0.0, 0.0, local.width, local.height);
         Some(
-            TransformSpace::Affine(Affine2d::translation(origin)).compose(
-                self.space_for_bounds(id, local)
-                    .unwrap_or(TransformSpace::IDENTITY),
-            ),
+            TransformSpace::Affine(Affine2d::translation(origin))
+                .compose(effect(self, id, local).unwrap_or(TransformSpace::IDENTITY)),
         )
     }
 

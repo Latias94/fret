@@ -128,7 +128,7 @@ impl Footprints {
                 && let Some(bounds) = node.rect(tree, Some([parent_bounds.x, parent_bounds.y]))
             {
                 let world = if spatial.0 {
-                    tree.space_for_bounds(node.id, bounds)
+                    tree.paint_space_for_bounds(node.id, bounds)
                         .map_or(parent_world, |local| parent_world.compose(local))
                 } else {
                     parent_world

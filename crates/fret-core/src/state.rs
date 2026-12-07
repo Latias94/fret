@@ -183,6 +183,21 @@ impl WakeDemand {
             _ => None,
         }
     }
+
+    /// Continuous work takes precedence over the earliest outstanding deadline.
+    #[must_use]
+    pub fn combine(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::ContinuousFrame, _) | (_, Self::ContinuousFrame) => Self::ContinuousFrame,
+            (Self::Parked, demand) | (demand, Self::Parked) => demand,
+            (
+                Self::OneShotDeadline { deadline_ns: left },
+                Self::OneShotDeadline { deadline_ns: right },
+            ) => Self::OneShotDeadline {
+                deadline_ns: left.min(right),
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -340,9 +355,8 @@ impl UiTree {
         } else if self.has_surface_motion(surface_root) {
             WakeDemand::ContinuousFrame
         } else {
-            [
+            let timers = [
                 self.caret_redraw_after(surface_root),
-                self.pending_shortcut_after(surface_root),
                 self.tooltip_wake_after(surface_root),
             ]
             .into_iter()
@@ -350,7 +364,15 @@ impl UiTree {
             .reduce(f32::min)
             .map_or(WakeDemand::Parked, |seconds| WakeDemand::OneShotDeadline {
                 deadline_ns: monotonic_ns.saturating_add((f64::from(seconds) * 1e9).ceil() as u64),
-            })
+            });
+            let chord = self
+                .shortcut_wake_deadline(surface_root, monotonic_ns)
+                .map_or(WakeDemand::Parked, |deadline_ns| {
+                    WakeDemand::OneShotDeadline { deadline_ns }
+                });
+            timers
+                .combine(chord)
+                .combine(self.registered_wake_demand(surface_root, monotonic_ns))
         };
         SurfaceWakeDemand {
             surface_root,

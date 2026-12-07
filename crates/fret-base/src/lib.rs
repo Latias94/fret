@@ -26,7 +26,8 @@ pub use fret_core::input::{
 pub use fret_core::{
     ChangeReason, ControlledValue, CoreEditProposal, EditSession, FrameClockSample, FrameStage,
     ItemEligibility, OccupantEpoch, OccupantId, RoutingVerdict, SeatSelectionCursor,
-    SelectionDelta, SurfaceWakeDemand, WakeDemand,
+    SelectionDelta, SurfaceWakeDemand, WakeDemand, WakeLease, WakeLeaseId, WakeLeaseSnapshot,
+    WakeReason, WakeRegistry,
 };
 pub use fret_data::WriterAuthority;
 pub use fret_data::schema::{ControlAttachError, ControlAttachErrorKind};

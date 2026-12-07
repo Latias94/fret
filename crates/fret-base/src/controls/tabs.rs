@@ -3,7 +3,7 @@ use std::time::Duration;
 use fret_core::{
     ChangeReason, CollectionTopology, EditPhase, FocusMode, ItemEligibility, NodeId, OccupantId,
     PointerFilter, PointerId, PseudoState, SelectionCore, SelectionDelta, UiTree,
-    behaviors::{FocusScope, KeepLifecycle, LogicalFocusRow, SelectionMode},
+    behaviors::{FocusScope, KeepLifecycle, LogicalFocusRow, SelectionMode, SpringState},
     input::ControlKeys,
     layout::{Display, Length, Position},
     semantics::{Orientation, SemanticsFlags, SemanticsRole as Role},
@@ -14,6 +14,7 @@ use fret_data::{
     patch::MountedBlueprint,
     schema::{PropSpec, PropType},
 };
+use fret_render::Affine2d;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
@@ -644,7 +645,10 @@ impl Tabs {
             }
         }
         if let Some(node) = control.part(INDICATOR) {
-            tree.set_control_hidden(node, selected.is_none() || !self.indicator.valid(node));
+            tree.set_control_hidden(
+                node,
+                selected.is_none() || !self.indicator.valid(tree, node),
+            );
             projector.project(
                 tree,
                 control.spec,
@@ -762,8 +766,14 @@ pub(crate) fn clear_part_focus(tree: &mut UiTree, node: NodeId, part: crate::Par
     if matches!(part, TAB | STRIP) {
         tree.set_focus_scope(node, None);
     }
+    if part == INDICATOR {
+        tree.set_paint_transform(node, None);
+    }
     if matches!(part, TAB | PANEL | CLOSE) {
         tree.clear_logical_focus_item(node);
+    }
+    if part == INDICATOR {
+        tree.set_paint_transform(node, None);
     }
 }
 
@@ -793,46 +803,53 @@ pub(crate) fn sync_panel_focus(tree: &mut UiTree, panel: NodeId) {
 
 #[derive(Debug, Default)]
 pub(crate) struct Indicator {
-    from: Option<[f32; 2]>,
-    value: Option<[f32; 2]>,
-    target: Option<[f32; 2]>,
+    edges: Option<[SpringState; 2]>,
     elapsed: Duration,
     duration: Duration,
     transformed: bool,
     axis: usize,
+    forward: bool,
     applied: Option<IndicatorStyle>,
 }
 
 #[derive(Debug)]
 struct IndicatorStyle {
-    node: NodeId,
+    owner: OccupantId,
     axis: usize,
-    authored: [Option<Length>; 3],
-    written: [Option<Length>; 3],
+    authored: IndicatorFields,
+    written: IndicatorFields,
 }
 
-fn indicator_fields(style: &mut fret_core::NodeStyle, axis: usize) -> [Option<Length>; 3] {
+type IndicatorFields = [Option<Length>; 5];
+
+fn indicator_fields(style: &fret_core::NodeStyle, axis: usize) -> IndicatorFields {
     if axis == 0 {
-        [style.inset.left, style.inset.right, Some(style.width)]
+        [
+            style.inset.left,
+            style.inset.right,
+            Some(style.width),
+            Some(style.inset.start),
+            Some(style.inset.end),
+        ]
     } else {
         [
             Some(style.inset.top),
             Some(style.inset.bottom),
             Some(style.height),
+            None,
+            None,
         ]
     }
 }
 
-fn set_indicator_fields(
-    style: &mut fret_core::NodeStyle,
-    axis: usize,
-    fields: [Option<Length>; 3],
-) {
-    let [first, second, size] = fields;
+fn set_indicator_fields(style: &mut fret_core::NodeStyle, axis: usize, fields: IndicatorFields) {
+    let [first, second, size, inline_start, inline_end] = fields;
     if axis == 0 {
         style.inset.left = first;
         style.inset.right = second;
         style.width = size.unwrap_or(Length::Auto);
+        style.inset.start = inline_start.unwrap_or(Length::Auto);
+        style.inset.end = inline_end.unwrap_or(Length::Auto);
     } else {
         style.inset.top = first.unwrap_or(Length::Auto);
         style.inset.bottom = second.unwrap_or(Length::Auto);
@@ -840,161 +857,212 @@ fn set_indicator_fields(
     }
 }
 
+fn authored_fields(style: &fret_core::NodeStyle, previous: &IndicatorStyle) -> IndicatorFields {
+    let current = indicator_fields(style, previous.axis);
+    std::array::from_fn(|i| {
+        if current[i] == previous.written[i] {
+            previous.authored[i]
+        } else {
+            current[i]
+        }
+    })
+}
+
 impl Indicator {
-    pub fn valid(&self, node: NodeId) -> bool {
-        self.value.is_some()
+    pub fn valid(&self, tree: &UiTree, node: NodeId) -> bool {
+        self.edges.is_some()
             && self
                 .applied
                 .as_ref()
-                .is_some_and(|style| style.node == node)
+                .is_some_and(|style| style.owner.node == node && style.owner.is_live_in(tree))
     }
 
-    pub fn clear(&mut self) {
-        self.from = None;
-        self.value = None;
-        self.target = None;
-        self.elapsed = Duration::ZERO;
+    pub fn clear(&mut self, tree: &mut UiTree) {
+        if let Some(style) = &self.applied
+            && style.owner.is_live_in(tree)
+        {
+            tree.set_paint_transform(style.owner.node, None);
+        }
+        self.edges = None;
     }
 
-    pub fn update(
+    pub fn sync_target(
         &mut self,
-        tree: &UiTree,
+        tree: &mut UiTree,
         node: NodeId,
         header: NodeId,
         orientation: Orientation,
-    ) -> Option<[f32; 2]> {
+    ) -> Option<()> {
+        let owner = tree.occupant_id(node)?;
         if self
             .applied
             .as_ref()
-            .is_some_and(|style| style.node != node)
+            .is_some_and(|style| style.owner != owner)
         {
+            self.clear(tree);
             self.applied = None;
-            self.clear();
         }
-        let parent = tree.parent(node)?;
         let axis = usize::from(orientation == Orientation::Vertical);
-        let parent_bounds = tree.bounds(parent)?;
-        let header_rect = if self.transformed {
-            tree.visual_bounds(header)?
-        } else {
-            tree.bounds(header)?
-        };
-        if header_rect.width <= 0.0 || header_rect.height <= 0.0 {
-            return None;
-        }
-        let start = [header_rect.x, header_rect.y];
-        let end = [start[0] + header_rect.width, start[1] + header_rect.height];
-        let projected = if self.transformed {
-            let corners = [start, end, [start[0], end[1]], [end[0], start[1]]];
-            let mut first = f32::INFINITY;
-            let mut last = f32::NEG_INFINITY;
-            for corner in corners {
-                let point = tree.layout_point(parent, corner)?[axis];
-                first = first.min(point);
-                last = last.max(point);
-            }
-            [first + tree.scroll_offset(parent)[axis], last - first]
-        } else {
-            [start[axis], [header_rect.width, header_rect.height][axis]]
-        };
-        if projected[1] <= 0.0 || !projected.iter().all(|value| value.is_finite()) {
-            return None;
-        }
-        let parent_border = tree.box_model(parent).map_or(0.0, |model| {
-            if axis == 0 {
-                model.padding.x - model.border.x
-            } else {
-                model.padding.y - model.border.y
-            }
-        });
-        let target = [
-            projected[0] - [parent_bounds.x, parent_bounds.y][axis] - parent_border,
-            projected[1],
-        ];
-        if self.target != Some(target) {
-            self.from = self.value;
-            self.target = Some(target);
-            self.elapsed = Duration::ZERO;
-        }
-        if self.value.is_none()
-            || self.duration.is_zero()
-            || tree.reduced_motion()
-            || self.axis != axis
+        let target = self.target_edges(tree, node, header, axis)?;
+        if let Some(edges) = &mut self.edges
+            && self.axis == axis
         {
-            self.value = Some(target);
-            self.from = Some(target);
-            self.elapsed = self.duration;
+            if edges
+                .iter()
+                .zip(target)
+                .any(|(edge, to)| (edge.target - to).abs() > 0.0001)
+            {
+                self.forward = target[0].midpoint(target[1]) >= edges[0].pos.midpoint(edges[1].pos);
+                for (edge, to) in edges.iter_mut().zip(target) {
+                    edge.target = to;
+                }
+                self.elapsed = Duration::ZERO;
+            }
+        } else {
+            self.edges = Some(target.map(|to| SpringState::new(to, to)));
         }
         self.axis = axis;
-        self.value
+        if self.duration.is_zero() || tree.reduced_motion() {
+            self.settle();
+        }
+        self.apply_layout(tree, owner, self.edges?.map(|edge| edge.target));
+        Some(())
     }
 
-    pub fn advance(&mut self, elapsed: Duration) {
-        let (Some(from), Some(target)) = (self.from, self.target) else {
+    fn target_edges(
+        &self,
+        tree: &UiTree,
+        node: NodeId,
+        header: NodeId,
+        axis: usize,
+    ) -> Option<[f32; 2]> {
+        let parent = tree.parent(node)?;
+        if !tree.is_painted(parent) || !tree.is_painted(header) {
+            return None;
+        }
+        let model = tree.layout_box_model(parent)?;
+        let rect = tree.bounds(header)?;
+        if rect.width <= 0.0 || rect.height <= 0.0 {
+            return None;
+        }
+        let padding_start = [model.padding.x, model.padding.y][axis];
+        let [start, end] = if self.transformed {
+            let header_space = tree.world_homography(header)?;
+            let parent_space = tree.world_homography(parent)?;
+            let parent_origin = [model.border.x, model.border.y][axis];
+            let scroll = tree.scroll_offset(parent)[axis];
+            let mut edges = [f32::INFINITY, f32::NEG_INFINITY];
+            for corner in [
+                [0.0, 0.0],
+                [rect.width, 0.0],
+                [0.0, rect.height],
+                [rect.width, rect.height],
+            ] {
+                let px = parent_space.unproject(header_space.point(corner)?)?[axis]
+                    + parent_origin
+                    + scroll;
+                edges = [edges[0].min(px), edges[1].max(px)];
+            }
+            edges
+        } else {
+            let start = [rect.x, rect.y][axis];
+            [start, start + [rect.width, rect.height][axis]]
+        };
+        (end > start && [start, end].into_iter().all(f32::is_finite))
+            .then_some([start - padding_start, end - padding_start])
+    }
+
+    fn apply_layout(&mut self, tree: &mut UiTree, owner: OccupantId, [start, end]: [f32; 2]) {
+        let node = owner.node;
+        let axis = self.axis;
+        let horizontal = (axis == 0).then_some(Length::Auto);
+        let written = [
+            Some(Length::Px(start)),
+            Some(Length::Auto),
+            Some(Length::Px(end - start)),
+            horizontal,
+            horizontal,
+        ];
+        let Some(style) = tree.style(node) else {
             return;
         };
-        self.elapsed = self.elapsed.saturating_add(elapsed).min(self.duration);
-        if self.elapsed == self.duration {
-            self.value = Some(target);
+        if self
+            .applied
+            .as_ref()
+            .is_some_and(|old| old.axis == axis && old.written == written)
+            && indicator_fields(&style, axis) == written
+            && style.position == Position::Absolute
+            && style.pointer_filter == PointerFilter::IgnoreTree
+            && tree.focus_mode(node) == FocusMode::None
+        {
             return;
         }
-        let fraction = self.elapsed.as_secs_f32() / self.duration.as_secs_f32();
-        let eased = fraction * fraction * (3.0 - 2.0 * fraction);
-        self.value = Some(std::array::from_fn(|index| {
-            from[index] + (target[index] - from[index]) * eased
-        }));
-    }
-
-    pub fn moving(&self) -> bool {
-        self.value != self.target
-    }
-
-    pub fn apply(&mut self, tree: &mut UiTree, node: NodeId) {
-        if let Some([start, length]) = self.value
-            && let Ok(mut marker) = tree.node_mut(node)
-        {
+        let previous = self.applied.take();
+        let authored = previous
+            .as_ref()
+            .filter(|old| old.axis == axis)
+            .map_or_else(
+                || indicator_fields(&style, axis),
+                |old| authored_fields(&style, old),
+            );
+        if let Ok(mut marker) = tree.node_mut(node) {
             let _ = marker.edit_style(|style| {
                 style.position = Position::Absolute;
                 style.pointer_filter = PointerFilter::IgnoreTree;
                 style.focus_mode = FocusMode::None;
-                let previous = self.applied.take();
-                if let Some(previous) = previous.as_ref().filter(|old| old.axis != self.axis) {
-                    let current = indicator_fields(style, previous.axis);
-                    let restored = std::array::from_fn(|index| {
-                        if current[index] == previous.written[index] {
-                            previous.authored[index]
-                        } else {
-                            current[index]
-                        }
-                    });
-                    set_indicator_fields(style, previous.axis, restored);
+                if let Some(old) = previous.as_ref().filter(|old| old.axis != axis) {
+                    let restored = authored_fields(style, old);
+                    set_indicator_fields(style, old.axis, restored);
                 }
-                let current = indicator_fields(style, self.axis);
-                let authored =
-                    previous
-                        .filter(|old| old.axis == self.axis)
-                        .map_or(current, |old| {
-                            std::array::from_fn(|index| {
-                                if current[index] == old.written[index] {
-                                    old.authored[index]
-                                } else {
-                                    current[index]
-                                }
-                            })
-                        });
-                let written = [
-                    Some(Length::Px(start)),
-                    Some(Length::Auto),
-                    Some(Length::Px(length)),
-                ];
-                set_indicator_fields(style, self.axis, written);
-                self.applied = Some(IndicatorStyle {
-                    node,
-                    axis: self.axis,
-                    authored,
-                    written,
-                });
+                set_indicator_fields(style, axis, written);
             });
         }
+        self.applied = Some(IndicatorStyle {
+            owner,
+            axis,
+            authored,
+            written,
+        });
+    }
+
+    pub fn advance(&mut self, elapsed: Duration) {
+        self.elapsed = self.elapsed.saturating_add(elapsed);
+        if self.elapsed >= self.duration {
+            self.settle();
+        } else if let Some(edges) = &mut self.edges {
+            let duration = self.duration.as_secs_f32();
+            let mut response = [duration * 0.7, duration * 0.55];
+            if !self.forward {
+                response.reverse();
+            }
+            for (edge, response) in edges.iter_mut().zip(response) {
+                edge.advance(elapsed.as_secs_f32(), response, 1.0);
+            }
+        }
+    }
+
+    pub fn settle(&mut self) {
+        if let Some(edges) = &mut self.edges {
+            *edges = edges.map(|edge| SpringState::new(edge.target, edge.target));
+        }
+    }
+
+    pub fn moving(&self) -> bool {
+        self.edges.is_some_and(|edges| {
+            edges
+                .iter()
+                .any(|edge| edge.pos != edge.target || edge.vel != 0.0)
+        })
+    }
+
+    pub fn apply_paint(&self, tree: &mut UiTree, node: NodeId) {
+        let transform = self.edges.filter(|_| self.moving()).map(|[start, end]| {
+            let mut translate = [0.0; 2];
+            let mut scale = [1.0; 2];
+            translate[self.axis] = start.pos - start.target;
+            scale[self.axis] = (end.pos - start.pos).max(0.0) / (end.target - start.target);
+            Affine2d::from_cols([scale[0], 0.0], [0.0, scale[1]], translate)
+        });
+        tree.set_paint_transform(node, transform);
     }
 }

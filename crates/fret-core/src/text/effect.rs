@@ -204,7 +204,7 @@ impl UiTree {
         changed
     }
 
-    fn text_effect_visible(&self, id: NodeId, animated_only: bool) -> bool {
+    pub(crate) fn text_effect_visible(&self, id: NodeId, animated_only: bool) -> bool {
         let Some(effect) = self.text_style(id).and_then(|style| style.text_effect) else {
             return false;
         };

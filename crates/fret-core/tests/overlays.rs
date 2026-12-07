@@ -11,7 +11,7 @@ use fret_core::paint::{PaintCache, extract_draw_list};
 use fret_core::text::TextLayoutCache;
 use fret_core::{
     ActionId, InputEvent, KeyCode, KeyStroke, Modifiers, NodeId, NodeKind, NodeStyle,
-    PointerButton, PointerId, PseudoState, SeatId, Transform2d, UiAction, UiTree,
+    PointerButton, PointerId, PseudoState, SeatId, Transform2d, UiAction, UiTree, WakeDemand,
 };
 use fret_render::{Color, DrawCmd, DrawList, Rect};
 
@@ -2364,17 +2364,36 @@ fn tooltip_waits_through_jitter_transfers_warm_and_cancels_without_stealing_hove
     let b = boxed(&mut tree, Some(root), Rect::new(45.0, 0.0, 50.0, 22.0));
     let popup_a = boxed(&mut tree, None, Rect::new(0.0, 0.0, 45.0, 20.0));
     let popup_b = boxed(&mut tree, None, Rect::new(0.0, 0.0, 50.0, 20.0));
-    tree.set_tooltip(a, Some(Tooltip::new(popup_a))).unwrap();
+    tree.set_tooltip(
+        a,
+        Some(Tooltip {
+            dwell_seconds: 0.5,
+            ..Tooltip::new(popup_a)
+        }),
+    )
+    .unwrap();
     tree.set_tooltip(b, Some(Tooltip::new(popup_b))).unwrap();
     assert!(!tree.has_active_animations());
     let mv = PointerPhase::Move([12.0, 0.0]);
     let hovered = |tree: &UiTree, id| tree.pseudo_state(id).contains(PseudoState::HOVERED);
     send(&mut tree, root, mv, [5.0, 5.0]);
+    assert_eq!(
+        tree.surface_wake_demand(root, 1_000_000_000).demand,
+        WakeDemand::OneShotDeadline {
+            deadline_ns: 1_500_000_000
+        }
+    );
     assert!(!tree.tick_tooltips(root, 0.3));
     send(&mut tree, root, mv, [11.0, 5.0]);
-    assert!(!tree.tick_tooltips(root, 0.3));
+    assert!(!tree.tick_tooltips(root, 0.375));
     send(&mut tree, root, mv, [13.0, 5.0]);
-    assert!(tree.tick_tooltips(root, 0.16));
+    assert_eq!(
+        tree.surface_wake_demand(root, 1_675_000_000).demand,
+        WakeDemand::OneShotDeadline {
+            deadline_ns: 1_800_000_000
+        }
+    );
+    assert!(tree.tick_tooltips(root, 0.125));
     assert!(hovered(&tree, a) && tree.layers().contains(popup_a));
     assert_eq!(tree.hit_test(root, [6.0, 36.0]), Some(root));
     send(&mut tree, root, mv, [55.0, 5.0]);

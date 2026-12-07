@@ -342,14 +342,26 @@ impl ScrollMotion {
     }
 
     pub(crate) fn running(&self) -> bool {
-        self.tracks
-            .values()
-            .any(|track| track.axes.iter().any(|axis| !axis.held && axis.active()))
-            || self.sessions.values().any(|session| {
-                session.pan.is_none()
-                    && session.sequence == WheelSequence::Implied
-                    && session.state != ScrollSessionState::RetiredTail
-            })
+        self.has_motion(|_| true, |_| true)
+    }
+
+    pub(crate) fn running_on(&self, root: NodeId, on_surface: impl Fn(NodeId) -> bool) -> bool {
+        self.has_motion(on_surface, |owner| owner.root == root)
+    }
+
+    fn has_motion(
+        &self,
+        on_surface: impl Fn(NodeId) -> bool,
+        owns: impl Fn(ScrollOwner) -> bool,
+    ) -> bool {
+        self.tracks.iter().any(|(&node, track)| {
+            on_surface(node) && track.axes.iter().any(|axis| !axis.held && axis.active())
+        }) || self.sessions.iter().any(|(&owner, session)| {
+            owns(owner)
+                && session.pan.is_none()
+                && session.sequence == WheelSequence::Implied
+                && session.state != ScrollSessionState::RetiredTail
+        })
     }
 }
 

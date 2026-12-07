@@ -2,6 +2,7 @@ use std::{num::NonZeroU32, sync::Arc};
 
 use fret_core::{
     ActionId, ChangeSource, NodeId, NodeKind, NodeStyle, PseudoState, SeatId, UiAction, UiTree,
+    WakeDemand,
     behaviors::{
         Animation, AnimationDirection, AnimationFill, AnimationIterations, AnimationMarker, Curve,
         KeyframeTrack, Layer, LayerKind, MarkerEvent, MotionProperty, TransitionSpec,
@@ -85,11 +86,19 @@ fn hidden_repeating_animation_stops_waking_and_resumes_from_its_sample() {
     ] {
         assert!(tree.has_active_animations());
         assert!(tree.active_wake_sources(surface).contains(&wake));
+        assert_eq!(
+            tree.surface_wake_demand(surface, 0).demand,
+            WakeDemand::ContinuousFrame
+        );
         assert_eq!(opacity(&tree, spinner), sample);
 
         set_hidden(&mut tree, target, semantic, true);
         assert!(!tree.has_active_animations());
         assert!(!tree.active_wake_sources(surface).contains(&wake));
+        assert_eq!(
+            tree.surface_wake_demand(surface, 0).demand,
+            WakeDemand::Parked
+        );
         assert!(tree.animation_running(spinner));
         tree.clear_dirty();
         assert!(!tree.tick_animations(10.5));

@@ -21,6 +21,7 @@ pub mod text;
 pub mod tree;
 pub mod value;
 
+pub use behaviors::wake::{WakeLease, WakeLeaseId, WakeLeaseSnapshot, WakeReason, WakeRegistry};
 pub use behaviors::{
     CollectionTopology, ControlledValue, CoreEditProposal, EditAddress, EditSession,
     InputRoutePolicy, ItemEligibility, NavDelegate, PopupHopCredential, RoutingVerdict, ScopeId,

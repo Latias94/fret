@@ -3,7 +3,7 @@ use std::sync::Arc;
 use fret_core::{
     ActionId, ChangeSource, CommitPolicy, CursorIcon, EventKind, InputEvent, Modifiers, NodeId,
     NodeKind, NodeStyle, PathId, PointerButton, PointerId, PseudoState, UiAction, UiTree,
-    Utf16Range, WriteBinding,
+    Utf16Range, WakeDemand, WriteBinding,
     input::PointerPhase,
     layout::{LayoutPass, Length, Overflow, ViewportMetrics},
     paint::{PaintCache, extract_draw_list},
@@ -382,6 +382,15 @@ fn custom_caret_intervals_respect_solid_none_and_zero() {
         assert!(has_mark(&tree, id, &mut cache, 1.0));
         let blinks = interval == Some(125);
         assert_eq!(tree.caret_redraw_after(id), blinks.then_some(0.125));
+        let now = 1_000_000_000;
+        let expected = if blinks {
+            WakeDemand::OneShotDeadline {
+                deadline_ns: now + 125_000_000,
+            }
+        } else {
+            WakeDemand::Parked
+        };
+        assert_eq!(tree.surface_wake_demand(id, now).demand, expected);
         assert_eq!(tree.tick_caret(0.125), blinks);
         assert_eq!(has_mark(&tree, id, &mut cache, 1.0), !blinks);
     }

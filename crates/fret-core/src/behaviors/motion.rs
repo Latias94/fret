@@ -27,6 +27,7 @@ use crate::{
 };
 
 mod flip;
+pub use flip::FlipState;
 mod marker;
 mod material {
     include!("motion/material.rs");
@@ -229,23 +230,7 @@ impl Curve {
         let sample = match self {
             Self::Linear => p,
             Self::CubicBezier(..) if p == 0.0 => 0.0,
-            Self::CubicBezier(x1, y1, x2, y2) => {
-                let bezier = |t: f32, a, b| {
-                    let u = 1.0 - t;
-                    3.0 * u * t * (u * a + t * b) + t * t * t
-                };
-                let [x1, x2] = [x1, x2].map(|x| x.clamp(0.0, 1.0));
-                let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
-                for _ in 0..16 {
-                    let t = lo.midpoint(hi);
-                    if bezier(t, x1, x2) < p {
-                        lo = t;
-                    } else {
-                        hi = t;
-                    }
-                }
-                bezier(lo.midpoint(hi), y1, y2)
-            }
+            Self::CubicBezier(x1, y1, x2, y2) => cubic_value(cubic_parameter(p, x1, x2), y1, y2),
             Self::Spring { response, damping } => {
                 let mut spring = SpringState::new(0.0, 1.0);
                 spring.advance(p, response, damping);
@@ -258,6 +243,44 @@ impl Curve {
         };
         if sample.is_finite() { sample } else { p }
     }
+
+    fn slope_at(self, progress: f32) -> f32 {
+        match self {
+            Self::Linear => 1.0,
+            Self::CubicBezier(x1, y1, x2, y2) => {
+                let [x1, x2] = [x1, x2].map(|x| x.clamp(0.0, 1.0));
+                let t = cubic_parameter(progress, x1, x2).max(f32::EPSILON);
+                let slope = |a, b| {
+                    let u = 1.0 - t;
+                    u * u * a + 2.0 * u * t * (b - a) + t * t * (1.0 - b)
+                };
+                finite(slope(y1, y2) / slope(x1, x2))
+            }
+            _ => 0.0,
+        }
+    }
+}
+
+fn cubic_value(t: f32, a: f32, b: f32) -> f32 {
+    let u = 1.0 - t;
+    3.0 * u * t * (u * a + t * b) + t * t * t
+}
+
+fn cubic_parameter(progress: f32, x1: f32, x2: f32) -> f32 {
+    if progress == 0.0 {
+        return 0.0;
+    }
+    let [x1, x2] = [x1, x2].map(|x| x.clamp(0.0, 1.0));
+    let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
+    for _ in 0..16 {
+        let t = lo.midpoint(hi);
+        if cubic_value(t, x1, x2) < progress {
+            lo = t;
+        } else {
+            hi = t;
+        }
+    }
+    lo.midpoint(hi)
 }
 
 type Sample = [f32; 4];
@@ -676,11 +699,7 @@ impl Timeline {
     }
 
     fn paint_eligible(&self, tree: &UiTree, id: NodeId, painted: &mut Option<bool>) -> bool {
-        !self.repeats_forever()
-            || *painted.get_or_insert_with(|| {
-                tree.surface_ancestors(id)
-                    .all(|node| tree.eligibility(node).is_painted())
-            })
+        !self.repeats_forever() || *painted.get_or_insert_with(|| tree.is_painted(id))
     }
 
     fn needs_tick(&self, reduced: bool) -> bool {

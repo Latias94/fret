@@ -1,8 +1,9 @@
-use std::{collections::hash_map::Entry, time::Duration};
+use std::time::Duration;
 
 use crate::ControlId;
 use fret_core::{
-    FrameClockSample, NodeId, SurfaceWakeDemand, UiTree, WakeDemand, behaviors::MountTimer,
+    FrameClockSample, NodeId, OccupantId, SurfaceWakeDemand, UiTree, WakeDemand, WakeReason,
+    behaviors::{MountTimer, wake::ScopedWakeLease},
 };
 use fret_data::DataStore;
 use rustc_hash::FxHashMap;
@@ -10,14 +11,12 @@ use rustc_hash::FxHashMap;
 use super::BaseRuntime;
 
 #[derive(Debug)]
-enum Timer {
-    Continuous {
-        _reservation: Option<MountTimer>,
-    },
-    Toast {
-        deadline: Option<Duration>,
-        exiting: bool,
-    },
+struct Timer {
+    owner: OccupantId,
+    surface: NodeId,
+    wake: ScopedWakeLease,
+    reason: WakeReason,
+    _reservation: Option<MountTimer>,
 }
 
 #[derive(Debug, Default)]
@@ -36,29 +35,87 @@ pub(super) struct TimedControls {
 
 impl TimedControls {
     pub(super) fn insert(&mut self, tree: &UiTree, id: ControlId, owner: NodeId) -> bool {
-        if let Entry::Vacant(entry) = self.slots.entry(id) {
-            let Ok(reservation) = tree.reserve_mount_timer(owner) else {
-                return false;
-            };
-            entry.insert(Timer::Continuous {
-                _reservation: reservation,
-            });
-        }
-        true
+        self.schedule_motion(tree, id, owner, WakeReason::Controller)
+    }
+
+    pub(super) fn schedule_motion(
+        &mut self,
+        tree: &UiTree,
+        id: ControlId,
+        owner: NodeId,
+        reason: WakeReason,
+    ) -> bool {
+        self.schedule(tree, id, owner, reason, WakeDemand::ContinuousFrame)
     }
 
     /// Each expiring toast carries its own reservation. The deck advances them in one step.
     pub(super) fn schedule_toast_deck(
         &mut self,
+        tree: &UiTree,
         id: ControlId,
+        owner: NodeId,
         deadline: Option<Duration>,
         exiting: bool,
     ) {
-        if deadline.is_some() || exiting {
-            self.slots.insert(id, Timer::Toast { deadline, exiting });
+        let demand = if exiting {
+            WakeDemand::ContinuousFrame
+        } else if let Some(deadline) = deadline {
+            WakeDemand::OneShotDeadline {
+                deadline_ns: u64::try_from(deadline.as_nanos()).unwrap_or(u64::MAX),
+            }
         } else {
             self.remove(&id);
+            return;
+        };
+        self.schedule(tree, id, owner, WakeReason::Toast, demand);
+    }
+
+    fn schedule(
+        &mut self,
+        tree: &UiTree,
+        id: ControlId,
+        node: NodeId,
+        reason: WakeReason,
+        demand: WakeDemand,
+    ) -> bool {
+        let Some(owner) = tree.occupant_id(node) else {
+            self.remove(&id);
+            return false;
+        };
+        let surface = tree.interaction_root(node);
+        let elapsed_sample =
+            (!self.clock.injected && demand.deadline_ns().is_some()).then_some(self.clock.now);
+        if let Some(timer) = self.slots.get(&id)
+            && timer.owner == owner
+            && timer.surface == surface
+            && timer.reason == reason
+            && timer.wake.update(demand, elapsed_sample)
+        {
+            return true;
         }
+        self.remove(&id);
+        let reservation = if reason == WakeReason::Toast {
+            None
+        } else if let Ok(reservation) = tree.reserve_mount_timer(node) {
+            reservation
+        } else {
+            return false;
+        };
+        let Some(wake) = tree.register_scoped_wake(surface, owner, reason, demand, elapsed_sample)
+        else {
+            return false;
+        };
+        self.slots.insert(
+            id,
+            Timer {
+                owner,
+                surface,
+                wake,
+                reason,
+                _reservation: reservation,
+            },
+        );
+        true
     }
 
     pub(super) fn remove(&mut self, id: &ControlId) {
@@ -76,7 +133,7 @@ impl TimedControls {
     pub(super) fn toast_decks(&self) -> impl Iterator<Item = ControlId> + '_ {
         self.slots
             .iter()
-            .filter_map(|(&id, timer)| matches!(timer, Timer::Toast { .. }).then_some(id))
+            .filter_map(|(&id, timer)| (timer.reason == WakeReason::Toast).then_some(id))
     }
 
     pub(super) fn sampled_time(&self) -> Duration {
@@ -106,16 +163,6 @@ impl TimedControls {
 }
 
 impl BaseRuntime {
-    pub(crate) fn needs_timed_frame(&self, tree: &UiTree, surface_root: NodeId) -> bool {
-        if self.timed.clock.injected {
-            self.surface_timer_wake_demand(tree, surface_root, 0).demand
-                == WakeDemand::ContinuousFrame
-        } else {
-            // Elapsed-only callers rely on frame ticks to progress countdowns.
-            self.surface_has_timed_controls(tree, surface_root)
-        }
-    }
-
     pub(super) fn advance_timer_clock(&mut self, tree: &mut UiTree, elapsed: Duration) {
         if !self.timed.clock.injected {
             self.pause_elapsed_toasts(tree);
@@ -137,7 +184,7 @@ impl BaseRuntime {
             let old = self.timed.now(tree);
             self.timed.clock.now = time;
             self.timed.clock.injected = true;
-            self.rebase_toast_deadlines(old, time);
+            self.rebase_toast_deadlines(tree, old, time);
         }
     }
 
@@ -170,38 +217,15 @@ impl BaseRuntime {
     ) -> SurfaceWakeDemand {
         let mut demand = WakeDemand::Parked;
         if self.owner.is_some_and(|(owner, _)| owner == tree.id()) {
-            let now = self.timed.now(tree);
-            for (&id, timer) in &self.timed.slots {
-                let root = self.controls[id].root;
-                if tree.kind(root).is_none()
-                    || !tree.interaction_mount_live(root)
-                    || tree.interaction_root(root) != surface_root
-                {
-                    continue;
-                }
-                match timer {
-                    Timer::Continuous { .. } | Timer::Toast { exiting: true, .. } => {
-                        demand = WakeDemand::ContinuousFrame;
-                        break;
-                    }
-                    Timer::Toast { deadline, .. } => {
-                        if let Some(deadline) = deadline {
-                            let deadline = if self.timed.clock.injected {
-                                *deadline
-                            } else {
-                                Duration::from_nanos(monotonic_ns)
-                                    .saturating_add(deadline.saturating_sub(now))
-                            };
-                            let deadline_ns =
-                                u64::try_from(deadline.as_nanos()).unwrap_or(u64::MAX);
-                            if demand
-                                .deadline_ns()
-                                .is_none_or(|current| deadline_ns < current)
-                            {
-                                demand = WakeDemand::OneShotDeadline { deadline_ns };
-                            }
-                        }
-                    }
+            for timer in self
+                .timed
+                .slots
+                .values()
+                .filter(|timer| timer.surface == surface_root)
+            {
+                demand = demand.combine(timer.wake.demand(tree, surface_root, monotonic_ns));
+                if demand == WakeDemand::ContinuousFrame {
+                    break;
                 }
             }
         }

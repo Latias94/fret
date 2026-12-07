@@ -431,6 +431,9 @@ fn rejected_resize_keeps_resident_rows_and_goes_idle_until_viewport_changes() {
     let _ = scene.tree.take_anim_frame_request();
     for _ in 0..2 {
         assert!(!scene.frame(Duration::from_millis(16)));
+        let root = scene.mount.root();
+        let wake = scene.tree.surface_wake_demand(root, 0);
+        assert_eq!(wake.demand, fret_core::WakeDemand::Parked);
         assert!(!scene.tree.take_anim_frame_request());
         assert_eq!(scene.view().mounted_rows().count(), 8);
         assert_eq!(scene.view().row_node("0"), Some(node));

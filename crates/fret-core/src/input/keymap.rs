@@ -1063,6 +1063,24 @@ impl UiTree {
             .min()
     }
 
+    pub(crate) fn shortcut_wake_deadline(&self, root: NodeId, monotonic_ns: u64) -> Option<u64> {
+        let map = &self.input.keymap;
+        let deadline = map
+            .pending
+            .iter()
+            .filter(|pending| {
+                pending.context.surface == root && self.pending_chord_is_live(pending)
+            })
+            .map(|pending| pending.deadline)
+            .min()?;
+        let deadline = if map.host_time.is_some() {
+            deadline
+        } else {
+            Duration::from_nanos(monotonic_ns).saturating_add(deadline)
+        };
+        Some(u64::try_from(deadline.as_nanos()).unwrap_or(u64::MAX))
+    }
+
     pub(crate) fn keymap_needs_frame(&self) -> bool {
         self.input.keymap.host_time.is_none() && self.pending_key_chord().is_some()
     }
