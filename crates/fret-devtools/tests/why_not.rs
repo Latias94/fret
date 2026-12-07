@@ -1009,3 +1009,58 @@ fn unplaced_layer_keeps_its_containing_box_in_layout_diagnostics() {
             .all(|issue| !matches!(issue, LayoutIssue::Clipped { by, .. } if *by == pane))
     );
 }
+
+#[test]
+fn wake_diagnostics_report_live_leases_and_drop_retired_occupants() {
+    use fret_core::{WakeDemand, WakeReason};
+
+    let mut scene = Scene::new();
+    let owner = scene.child(scene.root, size(80.0, 24.0));
+    let occupant = scene.tree.occupant_id(owner).unwrap();
+    let deadline = 2_000_000_000_u64;
+
+    // Closed DevTools returns None without inspecting the tree.
+    assert!(
+        fret_devtools::DevTools::default()
+            .wake_diagnostics(&scene.tree, 0)
+            .is_none()
+    );
+
+    let initial = scene.tools.wake_diagnostics(&scene.tree, 0).unwrap();
+    assert_eq!(initial.surface, scene.root);
+    assert_eq!(initial.demand, WakeDemand::Parked);
+    assert!(initial.leases.is_empty());
+
+    let lease = scene.tree.acquire_wake_lease(
+        scene.root,
+        Some(occupant),
+        WakeReason::Toast,
+        WakeDemand::OneShotDeadline {
+            deadline_ns: deadline,
+        },
+    );
+    scene.sync();
+    let scheduled = scene.tools.wake_diagnostics(&scene.tree, 500_000).unwrap();
+    assert_eq!(
+        scheduled.demand,
+        WakeDemand::OneShotDeadline {
+            deadline_ns: deadline,
+        }
+    );
+    assert_eq!(scheduled.leases.len(), 1);
+    assert_eq!(scheduled.leases[0].id, lease);
+    assert_eq!(scheduled.leases[0].lease.reason, WakeReason::Toast);
+    assert_eq!(scheduled.leases[0].lease.owner, Some(occupant));
+
+    let events = scene.model("events").as_object().unwrap();
+    let wake_model = events["wake"].as_object().unwrap();
+    assert_eq!(wake_model["demand"].as_str(), Some("OneShotDeadline"));
+    assert_eq!(wake_model["leases"].as_list().unwrap().len(), 1);
+
+    // Retiring the occupant immediately revokes its wake lease and parks the surface.
+    let _ = scene.tree.retire_occupant(owner);
+    scene.sync();
+    let parked = scene.tools.wake_diagnostics(&scene.tree, 500_000).unwrap();
+    assert_eq!(parked.demand, WakeDemand::Parked);
+    assert!(parked.leases.is_empty());
+}

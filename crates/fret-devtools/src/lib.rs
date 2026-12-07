@@ -39,7 +39,7 @@ pub use perf::{FrameTiming, PerfHistory, StageTiming, TimingDevice, TimingSeries
 pub use skin::{DevToolsParts, DevToolsSkin};
 pub use why_not::{
     InputDiagnostic, LayoutBlame, LayoutIssue, NodeDependencyTrace, ReactiveBinding, ReactiveEdge,
-    ReactiveEdgeDiagnostic, ReactivePath,
+    ReactiveEdgeDiagnostic, ReactivePath, WakeDiagnostics,
 };
 
 use elements::{ElementRows, Elements, is_subject};
@@ -495,6 +495,11 @@ impl DevTools {
             .flat_map(|session| session.container_diagnostics(tree))
     }
 
+    /// Reads the inspected surface's live wake demand and registered [`fret_core::WakeLease`]s.
+    pub fn wake_diagnostics(&self, tree: &UiTree, monotonic_ns: u64) -> Option<WakeDiagnostics> {
+        self.session.as_ref()?.wake_diagnostics(tree, monotonic_ns)
+    }
+
     /// Inspects the current store graph around a path in both directions.
     pub fn reactive_edges(
         &self,
@@ -940,6 +945,12 @@ impl Session {
         self.selected_subject(tree)
             .into_iter()
             .flat_map(|node| LayoutBlame::inspect_containers(tree, node))
+    }
+
+    fn wake_diagnostics(&self, tree: &UiTree, monotonic_ns: u64) -> Option<WakeDiagnostics> {
+        (self.tree == tree.id())
+            .then(|| WakeDiagnostics::inspect(tree, self.surface, monotonic_ns))
+            .flatten()
     }
 
     fn node_dependencies<'a>(

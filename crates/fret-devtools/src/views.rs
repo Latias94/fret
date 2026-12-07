@@ -248,6 +248,13 @@ pub(crate) fn events(
                 .as_ref()
                 .map_or(UiValue::Null, NodeDependencyTrace::model),
         ),
+        (
+            "wake",
+            session
+                .wake_diagnostics(tree, 0)
+                .as_ref()
+                .map_or(UiValue::Null, |wake| wake.model()),
+        ),
     ])
 }
 

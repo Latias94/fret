@@ -2,7 +2,8 @@ use std::{collections::VecDeque, iter::successors, num::NonZeroUsize};
 
 use fret_core::{
     NodeId, PointerFilter, PseudoState, RoutingEvent, RoutingReason, RoutingTraceEntry,
-    RoutingTraceSubscription, ScrollCandidate, ScrollDecision, UiTree,
+    RoutingTraceSubscription, ScrollCandidate, ScrollDecision, UiTree, WakeDemand,
+    WakeLeaseSnapshot, WakeReason,
     behaviors::LayerKind,
     layout::{Display, FlexDirection, Length, Overflow, Position},
 };
@@ -511,6 +512,74 @@ impl LayoutBlame {
                 list(self.issues.into_iter().map(LayoutIssue::model)),
             ),
         ])
+    }
+}
+
+/// Live scheduling demand and registered wake leases for the inspected surface.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WakeDiagnostics {
+    pub surface: NodeId,
+    pub demand: WakeDemand,
+    pub leases: Vec<WakeLeaseSnapshot>,
+}
+
+impl WakeDiagnostics {
+    pub fn inspect(tree: &UiTree, surface: NodeId, monotonic_ns: u64) -> Option<Self> {
+        tree.kind(surface)?;
+        Some(Self {
+            surface,
+            demand: tree.surface_wake_demand(surface, monotonic_ns).demand,
+            leases: tree.wake_leases(surface).collect(),
+        })
+    }
+
+    pub(crate) fn model(&self) -> UiValue {
+        let (kind, deadline) = wake_demand_fields(self.demand);
+        object([
+            ("surface", node_value(Some(self.surface))),
+            ("demand", kind.into()),
+            ("deadline_ns", deadline),
+            (
+                "leases",
+                list(self.leases.iter().map(|snapshot| {
+                    let (lease_kind, lease_deadline) = wake_demand_fields(snapshot.lease.demand);
+                    object([
+                        (
+                            "owner",
+                            node_value(snapshot.lease.owner.map(|owner| owner.node)),
+                        ),
+                        ("reason", wake_reason_name(snapshot.lease.reason).into()),
+                        ("demand", lease_kind.into()),
+                        ("deadline_ns", lease_deadline),
+                    ])
+                })),
+            ),
+        ])
+    }
+}
+
+fn wake_demand_fields(demand: WakeDemand) -> (&'static str, UiValue) {
+    match demand {
+        WakeDemand::Parked => ("Parked", UiValue::Null),
+        WakeDemand::ContinuousFrame => ("ContinuousFrame", UiValue::Null),
+        WakeDemand::OneShotDeadline { deadline_ns } => {
+            ("OneShotDeadline", (deadline_ns as f64).into())
+        }
+    }
+}
+
+fn wake_reason_name(reason: WakeReason) -> &'static str {
+    match reason {
+        WakeReason::Animation => "Animation",
+        WakeReason::Flip => "Flip",
+        WakeReason::Scroll => "Scroll",
+        WakeReason::Toast => "Toast",
+        WakeReason::Tooltip => "Tooltip",
+        WakeReason::Caret => "Caret",
+        WakeReason::ShortcutChord => "ShortcutChord",
+        WakeReason::Controller => "Controller",
+        WakeReason::Custom(name) => name,
+        _ => "Unknown",
     }
 }
 
