@@ -1,0 +1,481 @@
+//! Mount fixtures and drive audited surface frames with injected time and assets.
+
+use accesskit_consumer::{NodeRef, Tree};
+use fret_a11y::{
+    ActionResult,
+    accesskit::{Action, ActionData, ActionRequest, TreeId},
+};
+use fret_base::{CONTROL_TAGS, PartId};
+use fret_core::{InputEvent, InputResponse, NodeId, SeatId, WakeDemand, layout::ViewportMetrics};
+use fret_data::{
+    DataStore, SurfaceEnvironment, UiBlueprint,
+    asset::{
+        AssetBytes, AssetProvider, AssetUri, LoadOutcome, MemoryAssetProvider, PackageRoots,
+        load_blueprint,
+    },
+    i18n::document_direction,
+    patch::{EnvironmentScope, MountOptions},
+};
+
+use super::{
+    Locator, Modality, OracleMask, Perturbation, SkinFixture, StepError, StepOracles,
+    accesskit::LiveAccessKit,
+    oracles::{Transactions, audit_focus, audit_topology, wake_demand},
+};
+use crate::{Finder, FretTester, Output, TestError};
+
+/// Source bytes and package registrations for a fixture's in-memory asset provider.
+#[derive(Clone, Copy, Debug)]
+pub struct MemoryFixtureAssets<'a> {
+    files: &'a [(&'a str, &'a str)],
+    libraries: &'a [&'a str],
+}
+
+impl<'a> MemoryFixtureAssets<'a> {
+    pub const fn new(files: &'a [(&'a str, &'a str)]) -> Self {
+        Self {
+            files,
+            libraries: &[],
+        }
+    }
+
+    #[must_use]
+    pub const fn with_libraries(mut self, libraries: &'a [&'a str]) -> Self {
+        self.libraries = libraries;
+        self
+    }
+
+    pub fn load(self, entry: &str) -> Result<UiBlueprint, StepError> {
+        self.load_revision(entry, &[])
+    }
+
+    fn load_revision(
+        self,
+        entry: &str,
+        replacements: &[(&str, &str)],
+    ) -> Result<UiBlueprint, StepError> {
+        let mut roots = PackageRoots::new();
+        for package in self.libraries {
+            roots
+                .insert_library(package)
+                .map_err(|error| StepError::contract(error.to_string()))?;
+        }
+        let mut assets = MemoryAssetProvider::new(roots);
+        for (uri, source) in self.files {
+            assets
+                .insert(uri, AssetBytes::Shared(source.as_bytes().into()))
+                .map_err(|error| StepError::contract(error.to_string()))?;
+        }
+        let mut changed = false;
+        for (uri, source) in replacements {
+            let previous = assets.revision(uri);
+            let revision = assets
+                .insert(uri, AssetBytes::Shared(source.as_bytes().into()))
+                .map_err(|error| StepError::contract(error.to_string()))?;
+            changed |= previous != Some(revision);
+        }
+        if !replacements.is_empty() && !changed {
+            return Err(StepError::contract(
+                "reload source matches the original fixture",
+            ));
+        }
+        let uri = AssetUri::new(entry).map_err(|error| StepError::contract(error.to_string()))?;
+        match load_blueprint(&mut assets, &uri)
+            .map_err(|error| StepError::contract(format!("load {entry}: {error}")))?
+        {
+            LoadOutcome::Ready(blueprint) => Ok(blueprint),
+            LoadOutcome::Pending { uris, .. } => Err(StepError::contract(format!(
+                "load {entry} is waiting for {uris:?}"
+            ))),
+        }
+    }
+}
+
+/// A mounted cell with independent time, action history, and AccessKit state.
+#[derive(Debug)]
+pub struct MatrixSession<'a> {
+    ui: FretTester,
+    fixture: SkinFixture<'a>,
+    modality: Modality,
+    perturbation: Perturbation,
+    oracles: StepOracles,
+    accesskit: Option<LiveAccessKit>,
+    transactions: Option<Transactions>,
+    output: Output,
+    step_index: usize,
+    step_name: String,
+    perturbed: bool,
+}
+
+impl<'a> MatrixSession<'a> {
+    pub fn mount(
+        fixture: SkinFixture<'a>,
+        modality: Modality,
+        perturbation: Perturbation,
+        oracles: StepOracles,
+    ) -> Result<Self, StepError> {
+        if oracles.frame_step.is_zero() || oracles.frame_budget == 0 {
+            return Err(TestError::Clock.into());
+        }
+        if let Modality::MultiSeat { primary, secondary } = modality
+            && primary == secondary
+        {
+            return Err(StepError::contract(
+                "multi-seat input requires two distinct seats",
+            ));
+        }
+        let blueprint = fixture.assets.load(fixture.entry)?;
+        let custom_tags;
+        let tags = if fixture.custom_tags.is_empty() {
+            CONTROL_TAGS
+        } else {
+            custom_tags = [CONTROL_TAGS, fixture.custom_tags].concat();
+            &custom_tags
+        };
+        let mut store = (fixture.store)();
+        let environment = initial_environment(&mut store, fixture.size, perturbation);
+        let mut ui = FretTester::mount_with_options(
+            blueprint,
+            fixture.template,
+            fixture.size,
+            tags,
+            store,
+            MountOptions {
+                environment: EnvironmentScope::Initial(environment),
+                presentation_seat: modality.seat(),
+                ..MountOptions::default()
+            },
+        )?;
+        ui.set_viewport(environment.viewport);
+        if let Some(reduced) = environment.reduced_motion {
+            ui.tree.set_reduced_motion(reduced);
+        }
+        let mut session = Self {
+            ui,
+            fixture,
+            modality,
+            perturbation,
+            oracles,
+            accesskit: (oracles.mask.contains(OracleMask::ACCESS_KIT)
+                || modality == Modality::AccessKit)
+                .then(LiveAccessKit::new),
+            transactions: oracles
+                .mask
+                .contains(OracleMask::TRANSACTIONS)
+                .then(Transactions::default),
+            output: Output::default(),
+            step_index: 0,
+            step_name: "mount".into(),
+            perturbed: false,
+        };
+        session.present()?;
+        Ok(session)
+    }
+
+    pub fn tester(&self) -> &FretTester {
+        &self.ui
+    }
+
+    pub fn modality(&self) -> Modality {
+        self.modality
+    }
+
+    pub fn perturbation(&self) -> Perturbation {
+        self.perturbation
+    }
+
+    pub fn step_index(&self) -> usize {
+        self.step_index
+    }
+
+    pub fn step_name(&self) -> &str {
+        &self.step_name
+    }
+
+    /// Cumulative output in publication order, including output produced during follow-up frames.
+    pub fn output(&self) -> &Output {
+        &self.output
+    }
+
+    /// The persistent native consumer for this cell, when enabled by the oracle or modality.
+    pub fn accesskit(&self) -> Option<&Tree> {
+        self.accesskit.as_ref()?.consumer()
+    }
+
+    pub fn accesskit_node(&self, node: NodeId) -> Option<NodeRef<'_>> {
+        self.accesskit.as_ref()?.node(node)
+    }
+
+    pub fn has_locator(&self, endpoint: &str) -> bool {
+        self.fixture
+            .locators
+            .iter()
+            .any(|(name, _)| *name == endpoint)
+    }
+
+    /// Finds an endpoint if present in the current skin. Ambiguous and unknown locators fail.
+    pub fn find(&self, endpoint: &str) -> Result<Option<NodeId>, StepError> {
+        let locator = self
+            .fixture
+            .locators
+            .iter()
+            .find_map(|&(name, locator)| (name == endpoint).then_some(locator))
+            .ok_or_else(|| {
+                StepError::contract(format!("fixture has no locator for {endpoint:?}"))
+            })?;
+        let finder = match locator {
+            Locator::TestId(id) => Finder::TestId(id),
+            Locator::Key(key) => Finder::Key(key),
+            Locator::Part { owner_key, part } => {
+                return Ok(self
+                    .control_state(owner_key)?
+                    .and_then(|control| control.part(PartId(part))));
+            }
+            Locator::ItemPart {
+                owner_key,
+                part,
+                item_key,
+            } => {
+                let Some(control) = self.control_state(owner_key)? else {
+                    return Ok(None);
+                };
+                return Ok(control.parts().iter().find_map(|binding| {
+                    let node = binding.node;
+                    (binding.owner.part == PartId(part) && control.part_key(node) == Some(item_key))
+                        .then_some(node)
+                }));
+            }
+        };
+        self.find_unique(&finder)
+    }
+
+    pub fn node(&self, endpoint: &str) -> Result<NodeId, StepError> {
+        self.find(endpoint)?.ok_or_else(|| {
+            StepError::contract(format!("{endpoint:?} is absent from the current surface"))
+        })
+    }
+
+    fn control_state(
+        &self,
+        owner_key: &str,
+    ) -> Result<Option<&fret_base::ControlState>, StepError> {
+        Ok(self
+            .find_unique(&Finder::Key(owner_key))?
+            .and_then(|owner| self.ui.base.control(owner))
+            .and_then(|control| self.ui.base.state(control)))
+    }
+
+    fn find_unique(&self, finder: &Finder<'_>) -> Result<Option<NodeId>, StepError> {
+        let matches = finder.find(&self.ui.snapshot());
+        match matches.as_slice() {
+            [] => Ok(None),
+            [node] => Ok(Some(*node)),
+            _ => Err(StepError::contract(format!(
+                "{finder:?} matched {} nodes",
+                matches.len()
+            ))),
+        }
+    }
+
+    /// Applies one interaction and runs the enabled oracles after each resulting frame.
+    pub fn step_and_audit<T>(
+        &mut self,
+        name: &str,
+        interact: impl FnOnce(&mut FretTester) -> Result<T, StepError>,
+    ) -> Result<T, StepError> {
+        self.step(name, |session| interact(&mut session.ui))
+    }
+
+    pub fn dispatch(&mut self, name: &str, event: InputEvent) -> Result<InputResponse, StepError> {
+        self.step_and_audit(name, |ui| Ok(ui.dispatch(event)))
+    }
+
+    /// Routes a native action through the current AccessKit publication and FretTester.
+    pub fn accesskit_action(
+        &mut self,
+        name: &str,
+        target: NodeId,
+        action: Action,
+        data: Option<ActionData>,
+    ) -> Result<(), StepError> {
+        self.step(name, |session| {
+            let accesskit = session
+                .accesskit
+                .as_ref()
+                .ok_or_else(|| StepError::contract("AccessKit is disabled"))?;
+            let target_node = accesskit.address(target).ok_or_else(|| {
+                StepError::contract(format!(
+                    "{target:?} has no live AccessKit address for {action:?}"
+                ))
+            })?;
+            let handled = match accesskit.action(
+                &mut session.ui.tree,
+                ActionRequest {
+                    action,
+                    target_tree: TreeId::ROOT,
+                    target_node,
+                    data,
+                },
+            ) {
+                ActionResult::Widget(request) => session.ui.run_semantic_action(request),
+                ActionResult::Handled | ActionResult::TextEdited(_) => true,
+                _ => false,
+            };
+            require(handled, || {
+                format!("AccessKit {action:?} was ignored for {target:?}")
+            })
+        })
+    }
+
+    /// Applies the selected disruption at a suite-defined point in the interaction.
+    /// Both the loss and restoration of window focus are presented and audited.
+    pub fn interrupt(&mut self) -> Result<(), StepError> {
+        match self.perturbation {
+            Perturbation::WindowBlur => {
+                self.dispatch("blur window", InputEvent::WindowFocus(false))?;
+                require(!self.ui.tree.window_has_focus(self.ui.root()), || {
+                    "window retained focus after blur".into()
+                })?;
+                self.dispatch("restore window focus", InputEvent::WindowFocus(true))?;
+                require(self.ui.tree.window_has_focus(self.ui.root()), || {
+                    "window did not regain focus".into()
+                })?;
+            }
+            Perturbation::MidGestureHotReload => {
+                let fixture = self.fixture;
+                self.step_and_audit("reload fixture", |ui| {
+                    require(!fixture.reload.is_empty(), || {
+                        "fixture needs a reload source revision".into()
+                    })?;
+                    ui.reload(
+                        fixture
+                            .assets
+                            .load_revision(fixture.entry, fixture.reload)?,
+                    )?;
+                    Ok(())
+                })?;
+            }
+            _ => return Ok(()),
+        }
+        self.perturbed = true;
+        Ok(())
+    }
+
+    /// Completes the contract and checks that it reached its disruption and closed its edits.
+    pub fn finish(&self) -> Result<(), StepError> {
+        if self.perturbation.needs_checkpoint() && !self.perturbed {
+            return Err(StepError::contract(
+                "contract never reached its perturbation checkpoint",
+            ));
+        }
+        if let Some(transactions) = &self.transactions {
+            transactions.finish()?;
+        }
+        Ok(())
+    }
+
+    fn step<T>(
+        &mut self,
+        name: &str,
+        interact: impl FnOnce(&mut Self) -> Result<T, StepError>,
+    ) -> Result<T, StepError> {
+        self.step_index += 1;
+        self.step_name.clear();
+        self.step_name.push_str(name);
+        let result = interact(self)?;
+        self.collect_output()?;
+        self.present()?;
+        Ok(result)
+    }
+
+    fn present(&mut self) -> Result<(), StepError> {
+        let settle = self.oracles.mask.contains(OracleMask::QUIESCENCE);
+        let frame_budget = if settle { self.oracles.frame_budget } else { 1 };
+        let mut demand = WakeDemand::Parked;
+        for _ in 0..frame_budget {
+            // Admit work already scheduled for this surface, leaving new requests queued.
+            self.ui.tree.admit_anim_frame_requests(self.ui.root());
+            self.ui.pump(self.oracles.frame_step)?;
+            self.collect_output()?;
+            self.audit_frame()?;
+            if !settle {
+                return Ok(());
+            }
+            demand = wake_demand(&self.ui);
+            if demand == WakeDemand::Parked && !self.ui.needs_paint() {
+                return Ok(());
+            }
+        }
+        let now = self.ui.tree.frame_monotonic_ns();
+        let snapshot = self.ui.tree.surface_wake_snapshot(self.ui.root(), now);
+        Err(StepError::oracle(
+            "quiescence",
+            format!(
+                "did not settle within {frame_budget} frames (wake={demand:?}, needs_paint={}); {snapshot:?}",
+                self.ui.needs_paint()
+            ),
+        ))
+    }
+
+    fn collect_output(&mut self) -> Result<(), StepError> {
+        let Output {
+            actions,
+            cues,
+            confirmations,
+        } = self.ui.take_output();
+        if let Some(transactions) = &mut self.transactions {
+            transactions.observe(&self.ui, &actions)?;
+        }
+        self.output.actions.extend(actions);
+        self.output.cues.extend(cues);
+        self.output.confirmations.extend(confirmations);
+        Ok(())
+    }
+
+    fn audit_frame(&mut self) -> Result<(), StepError> {
+        if self.oracles.mask.contains(OracleMask::RETAINED_TOPOLOGY) {
+            audit_topology(&self.ui)?;
+        }
+        if self.oracles.mask.contains(OracleMask::FOCUS_SCOPE) {
+            audit_focus(&self.ui)?;
+        }
+        if let Some(accesskit) = &mut self.accesskit {
+            accesskit.publish(
+                &mut self.ui,
+                self.oracles.mask.contains(OracleMask::ACCESS_KIT),
+            )?;
+        }
+        Ok(())
+    }
+}
+
+fn initial_environment(
+    store: &mut DataStore,
+    size: (f32, f32),
+    perturbation: Perturbation,
+) -> SurfaceEnvironment {
+    let mut environment = SurfaceEnvironment::new(ViewportMetrics::new(size.into()), 1.0, 1.0);
+    match perturbation {
+        Perturbation::Rtl => {
+            let locale = Some("ar");
+            store.set_system_locale(locale, document_direction(locale));
+        }
+        Perturbation::HighContrast => environment.high_contrast = true,
+        Perturbation::ReducedMotion => environment.reduced_motion = Some(true),
+        Perturbation::TextScale2x => environment = environment.with_font_scale(2.0),
+        _ => {}
+    }
+    environment
+}
+
+pub(super) fn require(condition: bool, message: impl FnOnce() -> String) -> Result<(), StepError> {
+    if condition {
+        Ok(())
+    } else {
+        Err(StepError::contract(message()))
+    }
+}
+
+pub(super) fn focused(session: &MatrixSession<'_>, seat: SeatId) -> Option<NodeId> {
+    session.tester().tree.focused_for_seat(seat)
+}

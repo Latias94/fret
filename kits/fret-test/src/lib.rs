@@ -33,6 +33,8 @@ pub mod golden;
 #[cfg(feature = "surface-audit")]
 mod invariants;
 mod layout_anomalies;
+#[cfg(feature = "surface-audit")]
+pub mod matrix;
 mod semantics;
 #[cfg(any(feature = "stateful", all(test, feature = "surface-audit")))]
 pub mod stateful;
@@ -541,19 +543,19 @@ impl FretTester {
 
     /// Routes a controller-owned accessibility request and collects the resulting output.
     pub fn run_semantic_action(&mut self, request: SemanticActionRequest) -> bool {
-        // Like input dispatch, activation delivers the authored click and the control behavior.
-        let clicked = request.action == SemanticsActions::ACTIVATE
-            && request.semantics_id == self.tree.semantics_id(request.target)
-            && self.tree.activate_semantic(self.root, request.target);
-        let controlled = self.base.dispatch_semantic(
+        let routed = self.base.dispatch_semantic_detailed(
             &mut self.tree,
             &mut self.store,
             self.root,
             SeatId::PRIMARY,
             request,
         );
+        let clicked = request.action == SemanticsActions::ACTIVATE
+            && !routed.consumed_activate
+            && request.semantics_id == self.tree.semantics_id(request.target)
+            && self.tree.activate_semantic(self.root, request.target);
         self.collect_output();
-        clicked || controlled.is_some()
+        clicked || routed.handled
     }
 
     /// Moves the mouse to the center of a matched node, without pressing a button.
@@ -605,29 +607,38 @@ impl FretTester {
                 matches: matches.len(),
             });
         };
-        let bounds = self.tree.visual_bounds(*target).unwrap_or_default();
+        self.gesture_point_for_node(*target, PointerId::Mouse, check)
+    }
+
+    fn gesture_point_for_node(
+        &self,
+        target: NodeId,
+        pointer: PointerId,
+        check: bool,
+    ) -> Result<[f32; 2], TestError> {
+        let bounds = self.tree.visual_bounds(target).unwrap_or_default();
         let [x, y] = [
             bounds.x + bounds.width * 0.5,
             bounds.y + bounds.height * 0.5,
         ];
         let start = [x, y];
         if check {
-            // An active drag keeps routing mouse events after it releases pointer capture.
+            // An active drag keeps routing pointer events after it releases pointer capture.
             if self
                 .tree
                 .drag_session()
-                .is_some_and(|drag| drag.pointer() == PointerId::Mouse)
+                .is_some_and(|drag| drag.pointer() == pointer)
             {
                 return Err(TestError::Missed {
-                    node: *target,
+                    node: target,
                     point: start,
                     hit: self.tree.drag_over().map(|(node, _)| node),
                 });
             }
             // A new press cannot take over an existing gesture, even on the same node.
-            if let Some(capture) = self.tree.pointer_capture(PointerId::Mouse) {
+            if let Some(capture) = self.tree.pointer_capture(pointer) {
                 return Err(TestError::Missed {
-                    node: *target,
+                    node: target,
                     point: start,
                     hit: Some(capture.target),
                 });
@@ -641,10 +652,10 @@ impl FretTester {
                     .parent(id)
                     .filter(|_| id != self.root && !self.tree.layers().is_layer_root(id))
             })
-            .any(|id| id == *target);
+            .any(|id| id == target);
             if bounds.width <= 0.0 || bounds.height <= 0.0 || !hits_target {
                 return Err(TestError::Missed {
-                    node: *target,
+                    node: target,
                     point: start,
                     hit,
                 });

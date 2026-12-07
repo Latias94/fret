@@ -18,6 +18,12 @@ incomplete CST. Publication, bindgen and source compilation require strict proof
 Diagnostics carry physical source revisions and byte spans. Bindgen preserves
 nominal enums and structs, payload arity, nullability and lossless `u64`.
 
+Fix Once, Ratchet Forever requires a regression check in the same change as every
+systemic authoring, styling, control-protocol, or boundary fix. Add a `fret check`
+lint for statically provable violations, a `fret preview --check` oracle for measured
+runtime behavior, a `check_boundaries.py` rule for crate boundaries, or a `fret-test`
+matrix case for interaction and control protocols.
+
 `PatchOp` identifies the physical declaration, lexical site and syntactic role.
 Pin baseline bytes, ordered projections, dependency locks and old value or absence.
 Reject ambiguous or overlapping edits. Recompile every affected projection and

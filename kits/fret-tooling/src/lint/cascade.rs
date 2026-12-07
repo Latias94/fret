@@ -3,7 +3,11 @@ use fret_data::{
 };
 use fret_syntax::{SyntaxKind as K, SyntaxNode, ast, decode_string_literal};
 
-use super::{descendants, has_class, literal_bool, text};
+use super::{
+    descendants, literal_bool,
+    styles::{has_class, style_visible},
+    text,
+};
 use crate::semantic::index::{child, key, trimmed};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -214,10 +218,14 @@ impl Selector {
     }
 
     pub(super) fn presence_poses(&self) -> impl Iterator<Item = Self> + '_ {
+        self.poses_for(Atom::is_presence)
+    }
+
+    fn poses_for(&self, predicate: fn(&Atom) -> bool) -> impl Iterator<Item = Self> + '_ {
         std::iter::once(self.clone()).chain(self.any_of.iter().enumerate().flat_map(
             move |(group, arms)| {
                 arms.iter()
-                    .filter(|arm| arm.iter().any(Atom::is_presence))
+                    .filter(move |arm| arm.iter().any(predicate))
                     .filter_map(move |arm| {
                         let mut pose = self.clone();
                         pose.any_of.remove(group);
@@ -578,16 +586,60 @@ impl<'a> NodeStyles<'a, '_> {
     }
 
     pub(super) fn definite_property(&self, name: &str) -> Option<&'a BlueprintEntry> {
+        self.property_in_pose(name, None)
+    }
+
+    fn property_in_pose(&self, name: &str, pose: Option<&Selector>) -> Option<&'a BlueprintEntry> {
         if let Some(fixed) = fixed_property(self.node, name) {
             return Some(fixed);
         }
-        let properties = || self.matching(|rule| rule.property(name));
-        let (rank, _, winner, _) = properties()
-            .filter(|(_, matches, _, _)| *matches == Match::Certain)
-            .max_by_key(|(rank, _, _, _)| *rank)?;
+        let properties = || {
+            self.matching(|rule| rule.property(name)).filter_map(
+                |(rank, matches, entry, selector)| {
+                    let mut certain = matches == Match::Certain;
+                    if let Some(pose) = pose {
+                        selector.intersection(pose)?;
+                        certain |= rank.1 != 1 && pose.implies(selector);
+                    }
+                    Some((rank, certain, entry))
+                },
+            )
+        };
+        let (rank, _, winner) = properties()
+            .filter(|(_, certain, _)| *certain)
+            .max_by_key(|(rank, _, _)| *rank)?;
         properties()
-            .all(|(other, _, entry, _)| other <= rank || entry.value == winner.value)
+            .all(|(other, _, entry)| other <= rank || entry.value == winner.value)
             .then_some(winner)
+    }
+
+    pub(super) fn rtl_rotation_rules(&self) -> impl Iterator<Item = &'a BlueprintEntry> + '_ {
+        self.matching(|rule| rule.property("rotation"))
+            .filter_map(|(_, _, entry, selector)| {
+                selector
+                    .poses_for(|atom| matches!(atom, Atom::State(name) if name == "rtl"))
+                    .filter(|pose| {
+                        pose.state("rtl")
+                            && pose.conditions_possible(&[])
+                            && pose.could_match_on(self.node)
+                    })
+                    .any(|pose| {
+                        self.property_in_pose("rotation", Some(&pose))
+                            .is_some_and(|winner| std::ptr::eq(winner, entry))
+                            && literal_bool(self.property_in_pose("mirror-rtl", Some(&pose)), true)
+                    })
+                    .then_some(entry)
+            })
+    }
+
+    pub(super) fn mirrored_rtl_rotation(&self) -> Option<&'a BlueprintEntry> {
+        let pose = Selector {
+            positive: vec![Atom::State("rtl".into())],
+            ..Selector::default()
+        };
+        literal_bool(self.property_in_pose("mirror-rtl", Some(&pose)), true)
+            .then(|| self.property_in_pose("rotation", Some(&pose)))
+            .flatten()
     }
 
     // Fixed timing wins over style timing. For style rules, use the last ranked
@@ -704,8 +756,8 @@ fn collisions<'a>(
                                 .iter()
                                 .copied()
                                 .filter(|node| {
-                                    super::style_visible(earlier.node, node)
-                                        && super::style_visible(later.node, node)
+                                    style_visible(earlier.node, node)
+                                        && style_visible(later.node, node)
                                         && overlap.matches(node) != Match::Never
                                 })
                                 .peekable();

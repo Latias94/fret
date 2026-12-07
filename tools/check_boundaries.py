@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Enforce Fret crate layering, hostless dependency boundaries, and the built-in WGSL manifest.
+"""Enforce Fret crate layering, hostless runtime boundaries, and the built-in WGSL manifest.
 
 Following Goodhart's Law (ADR-0002 / ADR-0022), Fret enforces explicit responsibility boundaries
 and allowlisted manifests rather than arbitrary numeric count caps on crates, controls, or shaders.
@@ -9,10 +9,14 @@ measurable cost justify them — register their edges or manifest entries below.
 
 from __future__ import annotations
 
+import argparse
 import json
+import re
 import subprocess
 import sys
 import tomllib
+from bisect import bisect_right
+from collections.abc import Iterator
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -78,12 +82,14 @@ HOST_DEPS = {
     "wl-clipboard-rs", "clipboard-win", "wasm-bindgen", "web-sys", "softbuffer",
 }
 
-HOSTLESS = {
+HOSTLESS_RUNTIME = {
     "fret-syntax",
     "fret-render", "fret-core", "fret-cpu", "fret-data", "fret-dockspace", "fret-base", "fret-canvas",
     "fret-inspector", "fret-devtools", "fret-datetime", "fret-fluent", "fret-game", "fret-graph",
-    "fret-grid", "fret-table", "fret-timeline", "fret-tooling", "fret-ui-assets", "fret-lsp",
+    "fret-grid", "fret-table", "fret-timeline",
 }
+HOSTLESS = HOSTLESS_RUNTIME | {"fret-tooling", "fret-ui-assets", "fret-lsp"}
+RUNTIME_SOURCE_CRATES = HOSTLESS_RUNTIME | {"fret-wgpu"}
 
 FORBIDDEN_EXTERNAL_DEPS: dict[str, set[str]] = {
     "fret-render": {"wgpu", "winit", "accesskit", "taffy", "parley"} | PROC_MACRO_DEPS,
@@ -144,6 +150,196 @@ BUILTIN_WGSL_MANIFEST: set[str] = {
     "src/shaders/vello_resolve.wgsl",
 }
 
+# Keep literals as single tokens so their contents and delimiters never become code.
+RUST_TOKEN = re.compile(
+    r'(?P<line>//[^\n]*)|(?P<block>/\*)|(?P<raw>(?:br|cr|r)(?P<hashes>\#*)")'
+    r'|[bc]?"(?:\\[\s\S]|[^"\\])*"'
+    r"|b?'(?:\\(?:u\{[\da-fA-F_]+\}|x[\da-fA-F]{2}|.)|[^'\\\n])'"
+    r"|(?:r\#)?(?:[^\W\d]|_)\w*|::|\S"
+)
+BLOCK_COMMENT = re.compile(r"/\*|\*/")
+RUNTIME_API = re.compile(r"\b(?:Instant|SystemTime|fs)\b")
+
+
+def rust_tokens(source: str) -> Iterator[tuple[str, int]]:
+    position = 0
+    while (match := RUST_TOKEN.search(source, position)) is not None:
+        position = match.end()
+        if match.lastgroup == "line":
+            continue
+        if match.lastgroup == "block":
+            depth = 1
+            for delimiter in BLOCK_COMMENT.finditer(source, position):
+                depth += 1 if delimiter[0] == "/*" else -1
+                if depth == 0:
+                    position = delimiter.end()
+                    break
+            else:
+                return
+            continue
+        if match.lastgroup == "raw":
+            end = '"' + match["hashes"]
+            start = source.find(end, position)
+            if start < 0:
+                return
+            position = start + len(end)
+        yield source[match.start():position].removeprefix("r#"), match.start()
+
+
+def rust_groups(tokens: list[str]) -> dict[int, int]:
+    groups = {}
+    stack = []
+    opening = {"}": "{", "]": "[", ")": "("}
+    for index, token in enumerate(tokens):
+        if token in opening.values():
+            stack.append(index)
+        elif token in opening and stack and tokens[stack[-1]] == opening[token]:
+            groups[stack.pop()] = index
+    return groups
+
+
+def production_cfg(tokens: list[str]) -> bool | None:
+    """Evaluate a cfg predicate with test=false and all platform/feature values unknown."""
+    if tokens == ["test"]:
+        return False
+    if len(tokens) < 3 or tokens[1] != "(" or tokens[-1] != ")":
+        return None
+    depth = 0
+    start = 2
+    values = []
+    for index in range(start, len(tokens) - 1):
+        token = tokens[index]
+        if token == "," and depth == 0:
+            values.append(production_cfg(tokens[start:index]))
+            start = index + 1
+        depth += (token == "(") - (token == ")")
+    if start < len(tokens) - 1:
+        values.append(production_cfg(tokens[start:-1]))
+    match tokens[0]:
+        case "all":
+            return False if False in values else True if None not in values else None
+        case "any":
+            return True if True in values else False if None not in values else None
+        case "not" if len(values) == 1 and values[0] is not None:
+            return not values[0]
+    return None
+
+
+def scan_runtime_file(
+    path: Path, source: str, files: set[Path],
+) -> tuple[list[tuple[int, str]], list[tuple[Path, bool]]]:
+    violations: list[tuple[int, str]] = []
+    # Record every external module edge, including test-only edges, so a file
+    # reached through a production module is still checked even if tests reuse it.
+    modules: list[tuple[Path, bool]] = []
+    lexed = list(rust_tokens(source))
+    tokens = [token for token, _ in lexed]
+    groups = rust_groups(tokens)
+
+    def attributes(index: int, marker: list[str]) -> tuple[int, bool, str | None]:
+        test_only = False
+        path_override = None
+        while tokens[index:index + len(marker)] == marker:
+            bracket = index + len(marker) - 1
+            end = groups.get(bracket)
+            if end is None:
+                break
+            attr = tokens[bracket + 1:end]
+            test_only |= attr == ["test"] or (
+                attr[:2] == ["cfg", "("] and production_cfg(attr[2:-1]) is False
+            )
+            if len(attr) == 3 and attr[:2] == ["path", "="] and attr[2].startswith('"'):
+                path_override = attr[2][1:-1]
+            index = end + 1
+        return index, test_only, path_override
+
+    def skip_item(index: int, end: int) -> int:
+        # A test-only import or initializer can contain a braced group before its semicolon.
+        semicolon_item = tokens[index] in {"use", "static", "let"} or (
+            tokens[index] == "const" and tokens[index + 1:index + 2] not in (["fn"], ["unsafe"])
+        )
+        while index < end and tokens[index] not in {";", ","}:
+            if index in groups:
+                if tokens[index] == "{" and not semicolon_item:
+                    return groups[index] + 1
+                index = groups[index]
+            index += 1
+        return index + 1
+
+    def scan(start: int, end: int, module_dir: Path, path_dir: Path, test_only: bool = False) -> None:
+        index, inner_test, _ = attributes(start, ["#", "!", "["])
+        test_only |= inner_test
+        while index < end:
+            index, item_test, override = attributes(index, ["#", "["])
+            if index >= end:
+                break
+            head = index
+            if tokens[head] == "pub":
+                head += 1
+                if tokens[head:head + 1] == ["("]:
+                    head = groups[head] + 1
+            if head + 2 < end and tokens[head] == "mod":
+                name, terminator = tokens[head + 1:head + 3]
+                body = head + 2
+                if terminator == ";":
+                    candidates = ((path_dir / override,) if override else (
+                        module_dir / f"{name}.rs", module_dir / name / "mod.rs",
+                    ))
+                    for candidate in candidates:
+                        candidate = candidate.resolve()
+                        if candidate in files:
+                            modules.append((candidate, test_only or item_test))
+                    index = body + 1
+                    continue
+                if terminator == "{" and body in groups:
+                    child_dir = module_dir / name
+                    scan(body + 1, groups[body], child_dir, child_dir, test_only or item_test)
+                    index = groups[body] + 1
+                    continue
+            if item_test:
+                index = skip_item(head, end)
+                continue
+            if not test_only:
+                token = tokens[index]
+                suffix = tokens[index + 1:index + 3]
+                if token in {"Instant", "SystemTime"} and suffix == ["::", "now"]:
+                    violations.append((lexed[index][1], f"{token}::now"))
+                if token in {"std", "tokio"} and suffix == ["::", "fs"]:
+                    violations.append((lexed[index][1], f"{token}::fs"))
+                if token in {"std", "tokio"} and suffix == ["::", "{"]:
+                    member = index + 3
+                    while member < groups.get(index + 2, member):
+                        if tokens[member] == "fs":
+                            violations.append((lexed[member][1], f"{token}::fs"))
+                            break
+                        member = groups.get(member, member) + 1
+            index += 1
+
+    module_dir = path.parent if path.name in {"lib.rs", "main.rs", "mod.rs"} else path.with_suffix("")
+    scan(0, len(tokens), module_dir, path.parent)
+    newlines = [match.start() for match in re.finditer("\n", source)] if violations else []
+    return [(bisect_right(newlines, offset) + 1, api) for offset, api in violations], modules
+
+
+def check_runtime_sources(sources: dict[Path, str], errors: list[str]) -> None:
+    if not any(RUNTIME_API.search(source) for source in sources.values()):
+        return
+    files = set(sources)
+    scans = {path: scan_runtime_file(path, source, files) for path, source in sources.items()}
+    referenced = {target for _, modules in scans.values() for target, _ in modules}
+    pending = list(files - referenced)
+    production = set(pending)
+    while pending:
+        _, modules = scans[pending.pop()]
+        for target, test_only in modules:
+            if not test_only and target not in production:
+                production.add(target)
+                pending.append(target)
+    for path in sorted(production):
+        report_path = path.relative_to(ROOT).as_posix() if path.is_relative_to(ROOT) else path
+        for line, api in scans[path][0]:
+            errors.append(f"{report_path}:{line}: {api} is forbidden in hostless runtime source; inject time and assets")
+
 
 def read_manifest(path: Path) -> dict:
     with path.open("rb") as file:
@@ -168,17 +364,17 @@ def check_dependency_policy(
     if path.is_relative_to(ROOT):
         path = path.relative_to(ROOT)
     if workspace_member and "chrono" in dependencies:
-        errors.append(f"{path}: chrono is forbidden in Fret workspace dependencies")
+        errors.append(f"{path.as_posix()}: chrono is forbidden in Fret workspace dependencies")
     if "fret-dock" in dependencies:
-        errors.append(f"{path}: fret-dock is a retired package")
+        errors.append(f"{path.as_posix()}: fret-dock is a retired package")
     if "dockspace" in dependencies and path not in DOCKSPACE_OWNERS:
-        errors.append(f"{path}: dockspace may only be declared by fret-host and fret-dockspace")
+        errors.append(f"{path.as_posix()}: dockspace may only be declared by fret-host and fret-dockspace")
 
 
 def check_patches(path: Path, manifest: dict, errors: list[str]) -> None:
     patches = declared_package_names(manifest.get("patch", {}).get("crates-io", {}))
     for name in sorted(patches & BANNED_PACKAGES):
-        errors.append(f"{path}: {name} is forbidden in [patch.crates-io]")
+        errors.append(f"{path.as_posix()}: {name} is forbidden in [patch.crates-io]")
 
 
 def check_workspace(manifest: str, allowed: dict[str, set[str]], errors: list[str]) -> None:
@@ -193,7 +389,7 @@ def check_workspace(manifest: str, allowed: dict[str, set[str]], errors: list[st
     lock = read_manifest(ROOT / lockfile)
     locked_names = {pkg["name"] for pkg in lock.get("package", []) + lock.get("patch", {}).get("unused", [])}
     for name in sorted(locked_names & BANNED_PACKAGES):
-        errors.append(f"{lockfile}: {name} is forbidden in the workspace lockfile")
+        errors.append(f"{lockfile.as_posix()}: {name} is forbidden in the workspace lockfile")
 
     # Metadata declarations include inactive dependencies and use the actual package name.
     # All features expose additional optional packages whose own declarations must be checked.
@@ -265,6 +461,12 @@ def check_workspace(manifest: str, allowed: dict[str, set[str]], errors: list[st
             "proc-macro" in target["kind"] for target in pkg["targets"]
         ):
             errors.append(f"{name}: runtime crates cannot expose proc-macros")
+
+        if name in RUNTIME_SOURCE_CRATES:
+            check_runtime_sources({
+                source: source.read_text(encoding="utf-8")
+                for source in (path.parent / "src").rglob("*.rs")
+            }, errors)
 
         status = "OK" if len(errors) == error_count else "FAILED"
         print(f"  {name:16s}  [{status}]")
@@ -349,6 +551,49 @@ def check_cpu_host(errors: list[str]) -> None:
                 errors.append(f"{manifest}: could not check CPU-only dependency closure for {target}: {error}")
 
 
+def self_test() -> int:
+    cases = (
+        ("monotonic clock", "fn tick() { let _ = Instant::now(); }", ("Instant::now",)),
+        ("wall clock", "fn tick() { let _ = std::time::SystemTime :: now(); }", ("SystemTime::now",)),
+        ("filesystem", 'fn load() { let _ = std::fs::read("asset"); }', ("std::fs",)),
+        ("Tokio filesystem", 'async fn load() { let _ = tokio :: fs::read("asset").await; }', ("tokio::fs",)),
+        ("grouped import", "use std::{io, fs as files, time::Duration};", ("std::fs",)),
+        ("test module", '#[cfg(test)] mod tests { fn read() { std::fs::read("asset"); Instant::now(); } }', ()),
+        ("test-only import", "#[cfg(test)] use std::{fs, time::Instant};", ()),
+        ("platform test module", '#[cfg(all(test, feature = "fixture"))] mod tests { fn tick() { SystemTime::now(); } }', ()),
+        ("platform production module", '#[cfg(any(test, feature = "runtime"))] mod both { fn tick() { SystemTime::now(); } }', ("SystemTime::now",)),
+        ("production after test", '#[cfg(test)] mod tests { fn fake() { let x = "}"; } }\nfn tick() { Instant::now(); }', ("Instant::now",)),
+        ("line and nested block comments", "// Instant::now()\n/* outer /* std::fs */ SystemTime::now() */", ()),
+        ("escaped literal", r'const SRC: &str = "\" Instant::now(); std::fs::read(\"x\");";', ()),
+        ("raw and byte literals", 'const SRC: &str = r##" #[cfg(test)] " tokio::fs "##; const BYTES: &[u8] = br#"SystemTime::now()"#;', ()),
+        ("character and lifetime", "fn tick<'a>(_: &'a str) { let _ = ('}', '\\''); Instant::now(); }", ("Instant::now",)),
+        ("injected time", "use std::time::{Duration, Instant}; fn tick(now: Instant) {}", ()),
+    )
+    root = ROOT / "src" / "lib.rs"
+    failed = False
+    for label, source, expected in cases:
+        errors: list[str] = []
+        check_runtime_sources({root: source}, errors)
+        if len(errors) != len(expected) or any(api not in error for api, error in zip(expected, errors)):
+            print(f"{label}: expected {expected}, got {errors}", file=sys.stderr)
+            failed = True
+
+    child = root.with_name("fixture.rs")
+    nested = child.with_suffix("") / "nested.rs"
+    for declaration, expected in (("#[cfg(test)] mod fixture;", 0), ("mod fixture;", 1)):
+        errors = []
+        check_runtime_sources({
+            root: declaration, child: "mod nested;", nested: 'fn load() { std::fs::read("asset"); }',
+        }, errors)
+        if len(errors) != expected:
+            print(f"out-of-line module {declaration}: expected {expected} findings, got {errors}", file=sys.stderr)
+            failed = True
+    if failed:
+        return 1
+    print(f"Hostless runtime source self-test passed ({len(cases) + 2} cases).")
+    return 0
+
+
 def main() -> int:
     errors: list[str] = []
     print("Fret Layering & Boundary Report:")
@@ -396,4 +641,6 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--self-test", action="store_true", help="run synthetic runtime source checks")
+    raise SystemExit(self_test() if parser.parse_args().self_test else main())
