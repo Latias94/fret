@@ -1,6 +1,5 @@
 use fret_render::{Affine2d, Rect};
 use rustc_hash::FxHashMap;
-use smallvec::SmallVec;
 
 use super::{Curve, SpringState, TransitionSpec, valid_duration};
 use crate::{ChangeSource, DirtyFlags, EventKind, NodeId, OccupantEpoch, UiTree};
@@ -9,15 +8,29 @@ use crate::{ChangeSource, DirtyFlags, EventKind, NodeId, OccupantEpoch, UiTree};
 pub(crate) struct LayoutTransitions {
     specs: FxHashMap<NodeId, TransitionSpec>,
     tracks: FxHashMap<NodeId, Flip>,
+    changed_scratch: Vec<NodeId>,
+    completed_scratch: Vec<(NodeId, OccupantEpoch)>,
     tick_count: u64,
+}
+
+/// A FLIP sample in the layout parent's coordinates, before inherited transforms.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FlipState {
+    pub bounds: Rect,
+    /// Velocity of x, y, width, and height in logical pixels per second.
+    pub velocity: [f32; 4],
 }
 
 #[derive(Debug, Clone, Copy)]
 struct Flip {
     occupant: OccupantEpoch,
-    translation: [f32; 2],
-    scale: [f32; 2],
     track: FlipTrack,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Sample {
+    offset: [f32; 4],
+    velocity: [f32; 4],
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -25,35 +38,56 @@ enum FlipTrack {
     Timed {
         spec: TransitionSpec,
         elapsed: f32,
-        progress: f32,
+        initial: [f32; 4],
+        correction: [f32; 4],
+        sample: Sample,
     },
     Spring {
-        state: SpringState,
+        axes: [SpringState; 4],
         response: f32,
         damping: f32,
     },
 }
 
 impl FlipTrack {
-    fn new(spec: TransitionSpec) -> Self {
+    fn new(spec: TransitionSpec, offset: [f32; 4], velocity: Option<[f32; 4]>) -> Self {
         match spec.curve {
             Curve::Spring { response, damping } => Self::Spring {
-                state: SpringState::new(0.0, 1.0),
+                axes: std::array::from_fn(|axis| SpringState {
+                    pos: offset[axis],
+                    vel: velocity.map_or(0.0, |v| v[axis]),
+                    target: 0.0,
+                }),
                 response,
                 damping,
             },
-            _ => Self::Timed {
-                spec,
-                elapsed: 0.0,
-                progress: 0.0,
-            },
+            _ => {
+                let slope = spec.curve.slope_at(0.0);
+                let correction = velocity.map_or([0.0; 4], |velocity| {
+                    std::array::from_fn(|i| velocity[i] * spec.duration + offset[i] * slope)
+                });
+                Self::Timed {
+                    spec,
+                    elapsed: 0.0,
+                    initial: offset,
+                    correction,
+                    sample: Sample {
+                        offset,
+                        velocity: velocity
+                            .unwrap_or_else(|| offset.map(|px| -px * slope / spec.duration)),
+                    },
+                }
+            }
         }
     }
 
-    fn progress(self) -> f32 {
+    fn sample(self) -> Sample {
         match self {
-            Self::Timed { progress, .. } => progress,
-            Self::Spring { state, .. } => state.pos,
+            Self::Timed { sample, .. } => sample,
+            Self::Spring { axes, .. } => Sample {
+                offset: axes.map(|spring| spring.pos),
+                velocity: axes.map(|spring| spring.vel),
+            },
         }
     }
 
@@ -62,31 +96,41 @@ impl FlipTrack {
             Self::Timed {
                 spec,
                 elapsed,
-                progress,
+                initial,
+                correction,
+                sample,
             } => {
+                if seconds == 0.0 {
+                    return true;
+                }
                 *elapsed += seconds;
-                *progress = spec.curve.sample(*elapsed / spec.duration);
-                *elapsed < spec.duration
+                if *elapsed >= spec.duration {
+                    return false;
+                }
+                let t = *elapsed / spec.duration;
+                let remaining = 1.0 - spec.curve.sample(t);
+                let slope = spec.curve.slope_at(t);
+                // This Hermite term matches the incoming tangent and vanishes at the end.
+                let blend = t * (1.0 - t).powi(2);
+                let blend_slope = (1.0 - t) * (1.0 - 3.0 * t);
+                sample.offset =
+                    std::array::from_fn(|i| initial[i] * remaining + correction[i] * blend);
+                sample.velocity = std::array::from_fn(|i| {
+                    (-initial[i] * slope + correction[i] * blend_slope) / spec.duration
+                });
+                true
             }
             Self::Spring {
-                state,
+                axes,
                 response,
                 damping,
             } => {
-                state.advance(seconds, *response, *damping);
-                !state.settled()
+                for axis in axes.iter_mut() {
+                    axis.advance(seconds, *response, *damping);
+                }
+                !axes.iter().all(|axis| axis.settled())
             }
         }
-    }
-}
-
-impl Flip {
-    fn current(self) -> ([f32; 2], [f32; 2]) {
-        let progress = self.track.progress();
-        (
-            self.translation.map(|offset| offset * (1.0 - progress)),
-            self.scale.map(|scale| scale + (1.0 - scale) * progress),
-        )
     }
 }
 
@@ -101,7 +145,11 @@ impl LayoutTransitions {
     }
 
     pub(crate) fn affine(&self, id: NodeId, bounds: Rect) -> Option<Affine2d> {
-        let ([x, y], [width, height]) = self.tracks.get(&id)?.current();
+        let [x, y, dw, dh] = self.tracks.get(&id)?.track.sample().offset;
+        if bounds.width <= 0.0 || bounds.height <= 0.0 {
+            return None;
+        }
+        let (width, height) = (1.0 + dw / bounds.width, 1.0 + dh / bounds.height);
         Some(Affine2d::from_cols(
             [width, 0.0],
             [0.0, height],
@@ -111,6 +159,20 @@ impl LayoutTransitions {
 }
 
 impl UiTree {
+    /// Reads the displayed border box and velocity contributed by an active FLIP.
+    pub fn flip_state(&self, id: NodeId) -> Option<FlipState> {
+        let flip = self.motion.flips.tracks.get(&id)?;
+        let rect = self.local_bounds(id)?;
+        let Sample {
+            offset: [x, y, w, h],
+            velocity,
+        } = flip.track.sample();
+        Some(FlipState {
+            bounds: Rect::new(rect.x + x, rect.y + y, rect.width + w, rect.height + h),
+            velocity,
+        })
+    }
+
     /// Counts accepted Core animation ticks, including zero-delta ticks.
     pub fn animation_tick_count(&self) -> u64 {
         self.motion.flips.tick_count
@@ -141,10 +203,14 @@ impl UiTree {
                         }))
             })
             || self.text_selection_scroll_active(root)
-            || self.scroll_motion.running()
+            || self.scroll_motion.running_on(root, on_surface)
             || self.has_surface_pointer_work(root)
-            || self.has_text_effect_work() && self.text_effect_nodes.iter().copied().any(on_surface)
-            || self.has_anim_frame_request()
+            || !self.reduced_motion()
+                && self
+                    .text_effect_nodes
+                    .iter()
+                    .copied()
+                    .any(|id| on_surface(id) && self.text_effect_visible(id, true))
     }
 
     /// Animates subsequent layout changes with an independent paint-space transform.
@@ -167,17 +233,19 @@ impl UiTree {
     }
 
     pub(crate) fn retire_subtree_flips(&mut self, roots: &[NodeId]) {
-        let retired: SmallVec<[_; 8]> = self
-            .motion
-            .flips
-            .tracks
-            .keys()
-            .copied()
-            .filter(|&id| roots.iter().any(|&root| self.is_within(id, root)))
-            .collect();
-        for id in retired {
+        let mut retired = std::mem::take(&mut self.motion.flips.changed_scratch);
+        retired.extend(
+            self.motion
+                .flips
+                .tracks
+                .keys()
+                .copied()
+                .filter(|&id| roots.iter().any(|&root| self.is_within(id, root))),
+        );
+        for id in retired.drain(..) {
             self.retire_flip_occupant(id);
         }
+        self.motion.flips.changed_scratch = retired;
     }
 
     pub(crate) fn layout_transition_changed(&mut self, id: NodeId, previous: Rect, bounds: Rect) {
@@ -196,29 +264,30 @@ impl UiTree {
             self.retire_flip_occupant(id);
             return;
         }
-        let ([prior_x, prior_y], [prior_w, prior_h]) = self
+        let prior = self
             .motion
             .flips
             .tracks
             .get(&id)
             .filter(|flip| flip.occupant == occupant)
-            .map_or(([0.0; 2], [1.0; 2]), |flip| flip.current());
-        let translation = [
-            previous.x - bounds.x + prior_x,
-            previous.y - bounds.y + prior_y,
+            .map(|flip| flip.track.sample());
+        let delta = [
+            previous.x - bounds.x,
+            previous.y - bounds.y,
+            previous.width - bounds.width,
+            previous.height - bounds.height,
         ];
-        let scale = [
-            previous.width * prior_w / bounds.width,
-            previous.height * prior_h / bounds.height,
-        ];
-        if translation.into_iter().chain(scale).all(f32::is_finite) {
+        // Both rectangles and the live tangent share a parent basis. The inherited
+        // transform projects the rebased rectangle and tangent together at paint time.
+        let offset = prior.map_or(delta, |sample| {
+            std::array::from_fn(|i| delta[i] + sample.offset[i])
+        });
+        if offset.into_iter().all(f32::is_finite) {
             self.motion.flips.tracks.insert(
                 id,
                 Flip {
                     occupant,
-                    translation,
-                    scale,
-                    track: FlipTrack::new(spec),
+                    track: FlipTrack::new(spec, offset, prior.map(|sample| sample.velocity)),
                 },
             );
             self.invalidate_flip(id);
@@ -228,32 +297,31 @@ impl UiTree {
     pub(super) fn tick_layout_transitions(&mut self, seconds: f32) -> bool {
         self.motion.flips.tick_count = self.motion.flips.tick_count.wrapping_add(1);
         let reduced = self.reduced_motion();
-        let mut changed = SmallVec::<[_; 8]>::new();
-        let mut completed = SmallVec::<[_; 8]>::new();
+        let mut changed = std::mem::take(&mut self.motion.flips.changed_scratch);
+        let mut completed = std::mem::take(&mut self.motion.flips.completed_scratch);
         self.motion.flips.tracks.retain(|&id, flip| {
-            let progress = flip.track.progress();
+            let offset = flip.track.sample().offset;
             if reduced || !flip.track.advance(seconds) {
                 completed.push((id, flip.occupant));
                 false
             } else {
-                if flip.track.progress() != progress {
+                if flip.track.sample().offset != offset {
                     changed.push(id);
                 }
                 true
             }
         });
         let busy = self.motion.flips.running() || !completed.is_empty();
-        for id in changed
-            .into_iter()
-            .chain(completed.iter().map(|&(id, _)| id))
-        {
+        for id in changed.drain(..).chain(completed.iter().map(|&(id, _)| id)) {
             self.invalidate_flip(id);
         }
-        for (id, occupant) in completed {
+        for (id, occupant) in completed.drain(..) {
             if self.occupant_epoch(id) == Some(occupant) {
                 let _ = self.trigger(id, &EventKind::TransitionEnd, ChangeSource::Programmatic);
             }
         }
+        self.motion.flips.changed_scratch = changed;
+        self.motion.flips.completed_scratch = completed;
         busy
     }
 

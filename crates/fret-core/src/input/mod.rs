@@ -864,23 +864,6 @@ impl UiTree {
         true
     }
 
-    pub(crate) fn pending_shortcut_after(&self, root: NodeId) -> Option<f32> {
-        self.pending_key_chords()
-            .filter(|chord| chord.surface == root)
-            .map(|chord| chord.remaining_seconds)
-            .reduce(f32::min)
-    }
-
-    pub(crate) fn tooltip_wake_after(&self, root: NodeId) -> Option<f32> {
-        (self.has_tooltip_work()
-            && (self.pointer_surfaces().any(|surface| surface == root)
-                || self
-                    .focus_seats()
-                    .any(|seat| self.focus_surface(seat) == Some(root))))
-        // Tooltip dwell is stepped by the retained tooltip clock.
-        .then_some(1.0 / 60.0)
-    }
-
     pub(crate) fn has_surface_pointer_work(&self, root: NodeId) -> bool {
         self.input
             .pointer_positions

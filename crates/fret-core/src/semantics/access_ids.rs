@@ -104,11 +104,13 @@ impl UiTree {
             epoch: old_epoch,
         };
         let new_epoch = self.occupants.advance(node);
+        self.wake_registry.retire_owner(node);
         self.cancel_gestures_for_occupant(old_occupant);
         self.cancel_target_input(node, false);
         self.cancel_path_edits(node);
         self.retire_text_occupant(node);
         self.retire_flip_occupant(node);
+        self.set_paint_transform(node, None);
         self.clear_reveal_start_extents(node);
         self.retire_anim_frame_request(node);
         self.scope_tree.retire_node(node);

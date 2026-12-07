@@ -89,7 +89,7 @@ use fret_core::{
     ActiveInputDevice, ChangeSource, InputEvent, InputRoutePolicy, InputRoutingVerdict, KeyCode,
     KeyStroke, Modifiers, NavDirection, NodeId, NodeKind, PointerButton, PointerId, PseudoState,
     SeatId, UiAction, UiTree,
-    layout::{LayoutPass, Length, ViewportMetrics},
+    layout::{LayoutPass, ViewportMetrics},
     semantics::{SemanticsActions, SemanticsFlags, SemanticsRole},
     text::TextLayoutCache,
 };
@@ -350,10 +350,12 @@ impl Harness {
     }
 
     fn layout(&mut self) {
-        self.tree.layout(
-            LayoutPass::new(ViewportMetrics::new([480.0, 640.0])).with_text(&mut self.text, 1.0),
-        );
-        self.runtime.sync_layout(&mut self.tree);
+        let viewport = ViewportMetrics::new([480.0, 640.0]);
+        for _ in 0..2 {
+            self.tree
+                .layout(LayoutPass::new(viewport).with_text(&mut self.text, 1.0));
+            self.runtime.sync_layout(&mut self.tree);
+        }
     }
 
     fn find(&self, key: &str) -> Option<NodeId> {
@@ -912,7 +914,7 @@ fn tabs_remount_inactive_children_fall_back_by_recency_and_reverse_the_indicator
     let mut ui = Harness::new();
     let old_buds = ui.node("buds");
     let marker = ui.node("marker");
-    let offset = |ui: &Harness| ui.tree.style(marker).unwrap().inset.left.unwrap();
+    let offset = |ui: &Harness| ui.tree.paint_bounds(marker).unwrap().x;
     let at_spring = offset(&ui);
     assert!(ui.find("fruit").is_none());
     assert!(ui.activate("summer_tab"));
@@ -926,11 +928,10 @@ fn tabs_remount_inactive_children_fall_back_by_recency_and_reverse_the_indicator
     assert!(ui.activate("spring_tab"));
     ui.flush();
     ui.layout();
-    assert_eq!(offset(&ui), between);
+    assert!((offset(&ui) - between).abs() < 0.0001);
     ui.advance(2, 100);
     assert_eq!(offset(&ui), at_spring);
     assert_ne!(ui.node("buds"), old_buds);
-    assert!(matches!(at_spring, Length::Px(_)));
 
     assert!(ui.activate("autumn_tab"));
     assert!(ui.activate("summer_tab"));

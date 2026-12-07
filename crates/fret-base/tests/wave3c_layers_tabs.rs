@@ -1,16 +1,35 @@
-use std::time::Duration;
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use fret_base::{
     BaseRuntime, ControlEvent, ControlId, ControlInput, DismissAttempt, EditKey, FrameClockSample,
-    Toast, ToastTimer, WakeDemand, WriteOutcome, WriteRejection, WriterAuthority,
+    Toast, ToastTimer, UiSurfaceRuntime, WakeDemand, WakeReason, WriteOutcome, WriteRejection,
+    WriterAuthority,
 };
 use fret_core::{
-    ChangeReason, ChangeSource, EditMode, EditPhase, InputEvent, KeyCode, KeyStroke, NavDirection,
-    NodeId, PointerButton, PointerId, PseudoState, SeatId, UiAction, UiTree,
+    ChangeReason, ChangeSource, DirtyFlags, EditMode, EditPhase, FrameDiagnosticRecord,
+    FrameDiagnosticSink, FrameStage, InputEvent, KeyCode, KeyStroke, NavDirection, NodeId,
+    NodeKind, NodeStyle, PointerButton, PointerId, PseudoState, SeatId, Transform2d, TreeId,
+    UiAction, UiTree,
+    behaviors::{Animation, AnimationIterations, KeyframeTrack, MotionProperty},
     input::PointerPhase,
-    layout::{LayoutPass, ViewportMetrics},
+    layout::{Direction, Display, LayoutPass, ViewportMetrics},
+    observe::{CoreFrameStats, InvalidationCause, UiObserver},
+    paint::PaintCache,
+    text::TextLayoutCache,
 };
-use fret_data::{DataStore, UiValue, parse_blueprint, patch::MountedBlueprint};
+use fret_data::{
+    DataStore, UiValue,
+    frame::{SurfaceFrame, SurfaceFrameInput, SurfaceFrameResult},
+    parse_blueprint,
+    patch::MountedBlueprint,
+};
+use fret_render::{Affine2d, Color, DrawCmd, DrawList, Rect};
 
 struct Scene {
     tree: UiTree,
@@ -21,7 +40,12 @@ struct Scene {
 
 impl Scene {
     fn new(source: &str) -> Self {
+        Self::new_in_direction(source, Direction::Ltr)
+    }
+
+    fn new_in_direction(source: &str, direction: Direction) -> Self {
         let mut tree = UiTree::new();
+        tree.set_root_language(direction, None);
         let mut store = DataStore::new();
         let mut base = BaseRuntime::default();
         let mount = base
@@ -153,9 +177,35 @@ impl Scene {
     }
 
     fn wake(&self, now: u64) -> WakeDemand {
-        self.base
+        let controls = self
+            .base
             .surface_timer_wake_demand(&self.tree, self.root(), now)
-            .demand
+            .demand;
+        assert_eq!(
+            self.tree.surface_wake_demand(self.root(), now).demand,
+            controls
+        );
+        controls
+    }
+
+    fn present(&mut self, root: NodeId, clock: FrameClockSample) -> (SurfaceFrameResult, DrawList) {
+        let mut draw = DrawList::default();
+        let input = SurfaceFrameInput::new(root, ViewportMetrics::new([480.0, 360.0]), 1.0, 0.0);
+        let mount = (root == self.mount.root()).then_some(&mut self.mount);
+        let result = UiSurfaceRuntime::new(
+            SurfaceFrame {
+                tree: &mut self.tree,
+                store: &mut self.store,
+                text: &mut TextLayoutCache::new(),
+                paint_cache: &mut PaintCache::default(),
+                draw_list: &mut draw,
+            },
+            &mut self.base,
+        )
+        .with_clock(clock)
+        .step(input, mount)
+        .unwrap();
+        (result, draw)
     }
 }
 
@@ -364,6 +414,127 @@ fn toast_expires_once_at_the_injected_deadline() {
     assert_eq!(scene.wake(12 * SECOND), WakeDemand::Parked);
 }
 
+#[derive(Default)]
+struct WakeLog(Mutex<Vec<(u64, NodeId, WakeDemand)>>);
+
+impl FrameDiagnosticSink for WakeLog {
+    fn on_stage_boundary(
+        &self,
+        _: TreeId,
+        epoch: u64,
+        stage: FrameStage,
+        records: &[FrameDiagnosticRecord],
+    ) {
+        for &record in records {
+            if let FrameDiagnosticRecord::WakeDecision {
+                surface_root,
+                demand,
+            } = record
+            {
+                assert_eq!(stage, FrameStage::LayoutAndMotion);
+                self.0.lock().unwrap().push((epoch, surface_root, demand));
+            }
+        }
+    }
+}
+
+#[test]
+fn both_root_orders_share_one_clock_and_each_surface_publishes_its_own_wake() {
+    for reversed in [false, true] {
+        let mut scene = Scene::new(TOAST);
+        let a = scene.root();
+        let b = scene.tree.spawn(NodeKind::Box, NodeStyle::default());
+        let hidden = scene
+            .tree
+            .spawn_child(
+                a,
+                NodeKind::Box,
+                NodeStyle::default().with(|style| {
+                    style.display = Display::None;
+                }),
+            )
+            .unwrap();
+        for node in [b, hidden] {
+            scene.tree.set_animation(
+                node,
+                Some(Animation {
+                    iterations: AnimationIterations::Infinite,
+                    tracks: vec![
+                        KeyframeTrack::new(
+                            MotionProperty::Opacity,
+                            vec![(0.0, 0.0.into()), (1.0, 1.0.into())],
+                        )
+                        .unwrap(),
+                    ],
+                    ..Default::default()
+                }),
+            );
+        }
+        let deck = scene.control("deck");
+        let log = Arc::new(WakeLog::default());
+        scene.tree.set_diagnostic_sink(Some(log.clone()));
+        let start = 8 * SECOND;
+        let deadline = start + SECOND;
+        scene.base.sample_timer_time(&scene.tree, start);
+        let toast = scene
+            .base
+            .push_toast(
+                &mut scene.tree,
+                deck,
+                Toast::new("Ready", Some(Duration::from_secs(1))),
+            )
+            .unwrap();
+        let order = if reversed { [b, a] } else { [a, b] };
+        let ticks = scene.tree.animation_tick_count();
+        let base_frame = scene.base.frame_counter();
+        let mut decisions = Vec::new();
+        for (epoch, now) in [
+            (1, start),
+            (2, deadline - 1),
+            (3, deadline),
+            (4, deadline + SECOND),
+        ] {
+            let clock = FrameClockSample {
+                frame_epoch: epoch,
+                dt_seconds: 0.125,
+                monotonic_ns: now,
+            };
+            for root in order {
+                let (frame, _) = scene.present(root, clock);
+                let expected = if root == b {
+                    WakeDemand::ContinuousFrame
+                } else if now < deadline {
+                    WakeDemand::OneShotDeadline {
+                        deadline_ns: deadline,
+                    }
+                } else {
+                    WakeDemand::Parked
+                };
+                assert_eq!(frame.motion_busy, root == b);
+                assert_eq!(scene.tree.surface_wake_demand(root, now).demand, expected);
+                decisions.push((epoch, root, expected));
+                assert_eq!(scene.tree.animation_tick_count(), ticks + epoch);
+                assert_eq!(scene.base.frame_counter(), base_frame + epoch);
+                assert_eq!(scene.tree.style(b).unwrap().opacity, epoch as f32 * 0.125);
+            }
+            assert_eq!(
+                scene.base.toast_presentations(deck).count(),
+                usize::from(now < deadline)
+            );
+            if now < deadline {
+                assert_eq!(
+                    scene.tree.wake_leases(a).next().unwrap().lease.reason,
+                    WakeReason::Toast
+                );
+            } else {
+                assert!(scene.tree.wake_leases(a).next().is_none());
+            }
+        }
+        assert!(!scene.base.dismiss_toast(&mut scene.tree, deck, toast));
+        assert_eq!(*log.0.lock().unwrap(), decisions);
+    }
+}
+
 #[test]
 fn persistent_suspended_and_hover_paused_toasts_park_their_deadlines() {
     let mut scene = Scene::new(TOAST);
@@ -418,6 +589,220 @@ fn persistent_suspended_and_hover_paused_toasts_park_their_deadlines() {
     );
     scene.clock(5, deadline);
     assert!(scene.base.toast_presentations(deck).next().is_none());
+}
+
+const INDICATOR: &str = r#"
+@fret(1)
+template Main {
+    tabs { key: "tabs"; orientation: "horizontal"; indicator-space: "transformed"
+        indicator-duration: 160; default-value: "a"
+        box @part(strip) { key: "strip"; flex-direction: "row"; width: 260px; height: 210px
+            padding: 4px; border: 2px
+            box @part(tab) { key: "c"; item-key: "c"; width: 54px; height: 30px }
+            box @part(tab) { key: "a"; item-key: "a"; width: 66px; height: 42px }
+            box @part(tab) { key: "b"; item-key: "b"; width: 82px; height: 52px }
+            box @part(indicator) { key: "marker"; position: "absolute"; width: 3px; height: 3px; background: #ffffff }
+        }
+    }
+}
+"#;
+
+struct IndicatorProbe {
+    node: NodeId,
+    layout_passes: AtomicUsize,
+    dirty_flags: AtomicUsize,
+}
+
+impl UiObserver for IndicatorProbe {
+    fn on_frame(&self, stats: CoreFrameStats) {
+        self.layout_passes
+            .store(stats.layout_passes, Ordering::Relaxed);
+    }
+
+    fn on_invalidation(&self, node: NodeId, flags: DirtyFlags, _: InvalidationCause) {
+        if node == self.node {
+            self.dirty_flags
+                .fetch_or(flags.bits() as usize, Ordering::Relaxed);
+        }
+    }
+}
+
+fn marker_draw_bounds(draw: &DrawList) -> Rect {
+    let mut transforms = vec![Affine2d::IDENTITY];
+    for command in draw.commands() {
+        match command {
+            DrawCmd::PushTransform(id) => {
+                let [x, y, _, offset] = *draw.transform(*id).unwrap();
+                transforms.push(transforms.last().unwrap().compose(Affine2d::from_cols(
+                    [x[0], x[1]],
+                    [y[0], y[1]],
+                    [offset[0], offset[1]],
+                )));
+            }
+            DrawCmd::PopTransform => {
+                transforms.pop();
+            }
+            DrawCmd::SdfQuad { bounds, fill, .. } if *fill == Color::WHITE => {
+                return transforms.last().unwrap().bounds(*bounds);
+            }
+            _ => {}
+        }
+    }
+    panic!("missing indicator draw command");
+}
+
+#[test]
+fn tab_indicator_keeps_both_edge_velocities_and_animates_without_layout() {
+    for (vertical, direction) in [
+        (false, Direction::Ltr),
+        (false, Direction::Rtl),
+        (true, Direction::Rtl),
+    ] {
+        let source = if vertical {
+            INDICATOR
+                .replace("\"horizontal\"", "\"vertical\"")
+                .replace("\"row\"", "\"column\"")
+        } else {
+            INDICATOR.to_owned()
+        };
+        let mut scene = Scene::new_in_direction(&source, direction);
+        for (key, scale, translate) in [
+            ("strip", [1.25, 1.5], [12.0, 16.0]),
+            ("b", [1.125, 1.125], [4.0, 5.0]),
+            ("c", [0.875, 0.875], [3.0, -2.0]),
+        ] {
+            let node = scene.node(key);
+            scene
+                .tree
+                .node_mut(node)
+                .unwrap()
+                .set_transform(Transform2d {
+                    scale,
+                    translate,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let root = scene.root();
+        let marker = scene.node("marker");
+        let probe = Arc::new(IndicatorProbe {
+            node: marker,
+            layout_passes: AtomicUsize::new(0),
+            dirty_flags: AtomicUsize::new(0),
+        });
+        scene.tree.set_observer(Some(probe.clone()));
+        let edges = |r: Rect| {
+            if vertical {
+                [r.y, r.y + r.height]
+            } else {
+                [r.x, r.x + r.width]
+            }
+        };
+        let actual = |scene: &Scene| edges(scene.tree.paint_bounds(marker).unwrap());
+
+        let mut epoch = 0;
+        let mut now = 0;
+        let mut sample = |scene: &mut Scene, dt: f32, animation_tick: bool| {
+            epoch += 1;
+            now += (f64::from(dt) * 1e9).round() as u64;
+            probe.dirty_flags.store(0, Ordering::Relaxed);
+            let (frame, draw) = scene.present(
+                root,
+                FrameClockSample {
+                    frame_epoch: epoch,
+                    dt_seconds: dt,
+                    monotonic_ns: now,
+                },
+            );
+            if animation_tick {
+                assert_eq!(probe.layout_passes.load(Ordering::Relaxed), 0);
+                assert_eq!(
+                    probe.dirty_flags.load(Ordering::Relaxed),
+                    DirtyFlags::PAINT.bits() as usize
+                );
+            }
+            for (drawn, expected) in edges(marker_draw_bounds(&draw))
+                .into_iter()
+                .zip(actual(scene))
+            {
+                assert!(
+                    (drawn - expected).abs() < 1.0,
+                    "indicator draw bounds {drawn} vs {expected}"
+                );
+            }
+            assert_eq!(
+                frame.motion_busy,
+                scene.wake(now) == WakeDemand::ContinuousFrame
+            );
+            frame.motion_busy
+        };
+        assert!(!sample(&mut scene, 0.0, false), "{vertical}, {direction:?}");
+        let a = actual(&scene);
+        scene.activate("b");
+        assert!(sample(&mut scene, 0.0, false));
+        let b_layout = scene.tree.bounds(marker).unwrap();
+        assert!(sample(&mut scene, 0.035, true));
+        let before = actual(&scene);
+        assert_eq!(scene.tree.bounds(marker), Some(b_layout));
+        assert!(((before[0] - a[0]) - (before[1] - a[1])).abs() > 1.0);
+        let dt = 0.00005;
+        assert!(sample(&mut scene, dt, true));
+        let interruption = actual(&scene);
+        scene.activate("c");
+        assert!(sample(&mut scene, 0.0, false));
+        let rebased = actual(&scene);
+        let c_layout = scene.tree.bounds(marker).unwrap();
+        assert!(sample(&mut scene, dt, true));
+        let after = actual(&scene);
+        for i in 0..2 {
+            assert!((interruption[i] - rebased[i]).abs() < 0.0001);
+            let incoming = (interruption[i] - before[i]) / dt;
+            let outgoing = (after[i] - rebased[i]) / dt;
+            assert!(incoming.abs() > 50.0);
+            assert!(
+                (incoming - outgoing).abs() < incoming.abs() * 0.035 + 5.0,
+                "{vertical}, {direction:?}, edge {i}: {incoming} -> {outgoing}"
+            );
+        }
+        for step in 1..=8 {
+            assert_eq!(sample(&mut scene, 0.020, true), step != 8);
+            assert_eq!(scene.tree.bounds(marker), Some(c_layout));
+        }
+        assert_eq!(
+            scene.tree.paint_bounds(marker),
+            scene.tree.visual_bounds(marker)
+        );
+        let selected = scene.tree.visual_bounds(scene.node("c")).unwrap();
+        for (indicator, tab) in actual(&scene).into_iter().zip(edges(selected)) {
+            assert!(
+                (indicator - tab).abs() < 0.0001,
+                "{vertical}, {direction:?}: {indicator} vs {tab}"
+            );
+        }
+
+        scene.activate("a");
+        assert!(sample(&mut scene, 0.0, false));
+        scene.tree.set_reduced_motion(true);
+        assert!(!sample(&mut scene, 0.0, false));
+        assert_eq!(
+            scene.tree.paint_bounds(marker),
+            scene.tree.visual_bounds(marker)
+        );
+
+        scene.tree.set_reduced_motion(false);
+        scene.activate("b");
+        assert!(sample(&mut scene, 0.0, false));
+        assert_ne!(
+            scene.tree.paint_bounds(marker),
+            scene.tree.visual_bounds(marker)
+        );
+        scene.tree.retire_occupant(marker).unwrap();
+        assert_eq!(
+            scene.tree.paint_bounds(marker),
+            scene.tree.visual_bounds(marker)
+        );
+        assert_eq!(scene.wake(now), WakeDemand::Parked);
+    }
 }
 
 #[test]

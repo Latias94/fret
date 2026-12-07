@@ -131,6 +131,7 @@ pub struct SurfaceFrameInput {
     surface: UiSurface,
     mapping: Option<SurfaceMapping>,
     frame_epoch: Option<u64>,
+    monotonic_ns: Option<u64>,
     pub delta_seconds: f32,
     pub root_sizing: RootSizing,
     pub force_extract: bool,
@@ -149,6 +150,7 @@ impl SurfaceFrameInput {
             },
             mapping: None,
             frame_epoch: None,
+            monotonic_ns: None,
             delta_seconds,
             root_sizing: RootSizing::Surface,
             force_extract: false,
@@ -162,6 +164,23 @@ impl SurfaceFrameInput {
     pub fn with_frame_epoch(mut self, epoch: u64) -> Self {
         self.frame_epoch = Some(epoch);
         self
+    }
+
+    /// Supplies the monotonic clock used for this frame's wake decision.
+    #[must_use]
+    pub fn with_clock(mut self, clock: fret_core::FrameClockSample) -> Self {
+        self.frame_epoch = Some(clock.frame_epoch);
+        self.monotonic_ns = Some(clock.monotonic_ns);
+        self.delta_seconds = clock.dt_seconds;
+        self
+    }
+
+    pub fn clock(self) -> Option<fret_core::FrameClockSample> {
+        Some(fret_core::FrameClockSample {
+            frame_epoch: self.frame_epoch?,
+            dt_seconds: self.delta_seconds,
+            monotonic_ns: self.monotonic_ns?,
+        })
     }
 
     /// Matches geometry and glyph density to the actual render surface.
@@ -331,9 +350,10 @@ impl SurfaceFrame<'_> {
         mut layout: impl FnMut(&mut T, SurfaceFrameInput, &mut UiTree, &mut TextLayoutCache),
         overlay: impl FnOnce(T) -> Option<&'overlay mut dyn PaintOverlay>,
     ) -> SurfaceFrameResult {
-        let motion_busy =
-            self.store
-                .advance_frame(self.tree, input.frame_epoch, input.delta_seconds);
+        use fret_core::{FrameStage, WakeDemand};
+
+        self.store
+            .advance_frame(self.tree, input.frame_epoch, input.delta_seconds);
         layout(&mut context, input, self.tree, self.text);
         self.settle_container_metrics(input, |input, tree, text| {
             layout(&mut context, input, tree, text);
@@ -341,6 +361,19 @@ impl SurfaceFrame<'_> {
         let overlay = overlay(context);
         self.store.sync_material_paint(self.tree);
         self.tree.reconcile_active_pointer_hover();
+        let now = input.monotonic_ns.unwrap_or_else(|| {
+            u64::try_from(self.tree.motion_time().as_nanos()).unwrap_or(u64::MAX)
+        });
+        let wake = if let Some(epoch) = input.frame_epoch
+            && self.tree.diagnostic_sink().is_some()
+        {
+            let wake = self.tree.record_surface_wake(input.root, now);
+            self.tree
+                .flush_diagnostics(epoch, FrameStage::LayoutAndMotion);
+            wake
+        } else {
+            self.tree.surface_wake_demand(input.root, now)
+        };
         let repainted = input.force_extract
             || self.tree.has_dirty_surface_visuals(input.root)
             || self.draw_list.font_scope() != self.text.font_scope();
@@ -368,10 +401,15 @@ impl SurfaceFrame<'_> {
         }
         self.tree.clear_surface_visuals(input.root);
         self.tree.clear_dirty();
+        if let Some(epoch) = input.frame_epoch
+            && self.tree.diagnostic_sink().is_some()
+        {
+            self.tree
+                .flush_diagnostics(epoch, FrameStage::ProjectionAndPresent);
+        }
         SurfaceFrameResult {
             repainted,
-            // Initial placement can start an entrance after the animation tick.
-            motion_busy: motion_busy || self.tree.has_active_animations(),
+            motion_busy: wake.demand == WakeDemand::ContinuousFrame,
         }
     }
 

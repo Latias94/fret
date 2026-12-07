@@ -8,6 +8,7 @@ mod placement;
 pub mod scope;
 pub mod selection;
 pub mod tooltip;
+pub mod wake;
 
 pub use edit_session::{
     ControlledValue, CoreEditProposal, EditAddress, EditSession, TransactionSink,
@@ -24,8 +25,8 @@ pub use layers::{
 };
 pub use motion::{
     Animation, AnimationDirection, AnimationFill, AnimationIterations, AnimationMarker, Curve,
-    KeyframeError, KeyframeTrack, MarkerEvent, MaterialParam, MotionProperty, SpringState,
-    TransitionSpec,
+    FlipState, KeyframeError, KeyframeTrack, MarkerEvent, MaterialParam, MotionProperty,
+    SpringState, TransitionSpec,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) use placement::LayerFit;

@@ -502,6 +502,7 @@ tree_columns! {
         pub(crate) scope_tree: ScopeTree,
         pub(crate) input: InputState,
         pub(crate) motion: MotionState,
+        pub(crate) wake_registry: crate::WakeRegistry,
         pub(crate) scroll_motion: crate::layout::scroll::ScrollMotion,
         pub(crate) tooltips: crate::behaviors::tooltip::TooltipState,
         pub(crate) observation: Option<Observation>,
@@ -916,6 +917,8 @@ impl UiTree {
             self.retire_active_descendant(curr);
             self.retire_control_descriptions(curr);
             self.a11y_changes.remove_node(curr);
+            self.wake_registry.retire_owner(curr);
+            self.wake_registry.retire_surface(curr);
             self.occupants.remove(curr);
             self.remove_input_node(curr);
             self.remove_focus_node(curr);

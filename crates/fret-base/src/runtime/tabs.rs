@@ -3,6 +3,7 @@ use std::{iter::successors, time::Duration};
 use fret_core::{
     ChangeReason, ChangeSource, CollectionTopology, EditMode, EditPhase, InputEvent,
     ItemEligibility, KeyCode, NavDirection, NodeId, PointerId, PseudoState, SeatId, UiTree,
+    WakeReason,
     behaviors::{Interaction, KeepLifecycle, selection::LinearNavDelegate},
     input::TransactionId,
     semantics::Orientation,
@@ -592,6 +593,9 @@ impl BaseRuntime {
         if indicator {
             self.indicators.insert(id);
         } else {
+            if let Behavior::Tabs(tabs) = &mut self.controls[id].behavior {
+                tabs.indicator.clear(tree);
+            }
             self.indicators.remove(&id);
             self.timed.remove(&id);
         }
@@ -961,32 +965,50 @@ impl BaseRuntime {
         };
         let header = tabs.selected_tab().map(|tab| tab.header);
         let valid = header
-            .and_then(|header| tabs.indicator.update(tree, node, header, tabs.orientation))
+            .and_then(|header| {
+                tabs.indicator
+                    .sync_target(tree, node, header, tabs.orientation)
+            })
             .is_some();
         tree.set_control_hidden(node, !valid);
-        if valid {
-            tabs.indicator.apply(tree, node);
-        } else {
-            tabs.indicator.clear();
+        if !valid {
+            tabs.indicator.clear(tree);
         }
         if tabs.indicator.moving() {
-            if self.timed.insert(tree, id, control.root) {
-                tree.request_anim_frame(node);
-            } else {
-                tabs.indicator.advance(Duration::MAX);
-                tabs.indicator.apply(tree, node);
+            if !self
+                .timed
+                .schedule_motion(tree, id, node, WakeReason::Animation)
+            {
+                tabs.indicator.settle();
             }
         } else {
             self.timed.remove(&id);
         }
+        tabs.indicator.apply_paint(tree, node);
     }
 
     pub(super) fn advance_tabs(&mut self, tree: &mut UiTree, id: ControlId, elapsed: Duration) {
-        let Behavior::Tabs(tabs) = &mut self.controls[id].behavior else {
+        let control = &mut self.controls[id];
+        let node = control.part(INDICATOR);
+        let Behavior::Tabs(tabs) = &mut control.behavior else {
             return;
         };
-        tabs.indicator.advance(elapsed);
-        self.sync_indicator(tree, id);
+        let Some(node) =
+            node.filter(|&node| tabs.indicator.valid(tree, node) && tree.is_painted(node))
+        else {
+            tabs.indicator.clear(tree);
+            self.timed.remove(&id);
+            return;
+        };
+        if tree.reduced_motion() {
+            tabs.indicator.settle();
+        } else {
+            tabs.indicator.advance(elapsed);
+        }
+        tabs.indicator.apply_paint(tree, node);
+        if !tabs.indicator.moving() {
+            self.timed.remove(&id);
+        }
     }
 }
 

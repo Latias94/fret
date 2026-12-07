@@ -300,6 +300,41 @@ impl UiTree {
             })
     }
 
+    pub(crate) fn tooltip_wake_after(&self, root: NodeId) -> Option<f32> {
+        if self.tooltips.providers.is_empty() {
+            return None;
+        }
+        let surface = self.tooltips.surfaces.get(&root);
+        if let Some(pending) = surface.and_then(|surface| surface.pending)
+            && let Some((candidate, provider)) = self.tooltip_candidate(root)
+            && pending.within_jitter(candidate, finite(provider.spec.jitter).max(0.0))
+        {
+            return Some((finite(provider.spec.dwell_seconds) - pending.elapsed).max(0.0));
+        }
+        let focus_update = self.tooltip_focus_candidates(root).any(|focus| {
+            surface.is_none_or(|surface| {
+                surface.tracked_focus() != Some(focus)
+                    && !surface.suppressed_focus.contains(&focus)
+                    && !surface.shown.is_some_and(|shown| {
+                        matches!(shown.trigger, Trigger::Semantic)
+                            || self.tooltip_contains_focus(root, shown)
+                    })
+            })
+        });
+        let hover_update =
+            self.tooltips.rescan && self.pointer_surfaces().any(|surface| surface == root);
+        let pending_cleanup = surface.is_some_and(|surface| {
+            surface.pending.is_some()
+                || surface.tracked_focus().is_some_and(|anchor| {
+                    !self.tooltip_focus_candidates(root).any(|id| id == anchor)
+                        && !surface
+                            .shown
+                            .is_some_and(|shown| self.tooltip_contains_focus(root, shown))
+                })
+        });
+        (focus_update || hover_update || pending_cleanup).then_some(0.0)
+    }
+
     pub(crate) fn tick_all_tooltips(&mut self, dt: f32) -> bool {
         if !self.has_tooltip_work() {
             return false;

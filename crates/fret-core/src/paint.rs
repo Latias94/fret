@@ -416,7 +416,7 @@ fn extract<const PUBLIC: bool>(
         out.push(PushClip(ClipShape::Box(shape)));
         Some(shape.resolve(plain_snap).coarse_bounds(Affine2d::IDENTITY))
     });
-    let has_transforms = tree.has_visual_transforms();
+    let has_transforms = tree.has_visual_transforms() || tree.has_paint_transforms();
     let plain_geometry = !has_transforms && hooks.overlay.is_none() && previews.active.is_empty();
     let styles = &tree.styles;
     let has_clip_paths = !styles.clip_paths.is_empty();
@@ -645,7 +645,7 @@ fn extract<const PUBLIC: bool>(
         let mut child_clip = clips.then(|| tree.padding_clip(id, bounds, clip_axes));
         // The preview's outer transform already includes the source root's local transform.
         let local = (has_transforms && Some(id) != preview.map(|(subtree, _)| subtree))
-            .then(|| tree.space_for_bounds(id, bounds))
+            .then(|| tree.paint_space_for_bounds(id, bounds))
             .flatten();
         let world = local.map_or(ctx.world, |local| ctx.world.compose(local));
         let translation = match world.affine().map(Affine2d::to_cols_array) {

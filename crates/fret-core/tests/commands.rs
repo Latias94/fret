@@ -11,7 +11,7 @@ use fret_core::{
     ContextDomain, ContextFallback, ContextLookup, ContextOrigin, ContextSlotValue, ContextTag,
     EventKind, InputEvent, KeyBinding, KeyChord, KeyCode, KeyRoutePolicy, KeyStroke, Modifiers,
     NodeId, NodeKind, NodeStyle, PointerButton, PointerId, PseudoState, SeatId, ShortcutPlatform,
-    ShortcutStroke, UiAction, UiTree, UiValue, UndoPolicy,
+    ShortcutStroke, UiAction, UiTree, UiValue, UndoPolicy, WakeDemand,
 };
 use fret_render::Rect;
 
@@ -979,8 +979,19 @@ fn hover_chords_keep_first_stroke_scope_through_repeats_completion_and_timeout()
     assert!(function(&mut tree, surface, 5));
     move_pointer(&mut tree, surface, [12.0, 12.0]);
     tree.set_focus(Some(first));
-    assert!(tree.advance_keymap_clock(Duration::from_secs(1)));
+    let deadline_ns = 1_000_000_000;
+    assert_eq!(
+        tree.surface_wake_demand(surface, 0).demand,
+        WakeDemand::OneShotDeadline { deadline_ns }
+    );
+    assert!(!tree.advance_keymap_clock(Duration::from_nanos(deadline_ns - 1)));
+    assert!(tree.pending_actions().is_empty());
+    assert!(tree.advance_keymap_clock(Duration::from_nanos(deadline_ns)));
     assert_eq!(emitted_command(&mut tree, short).target(), second);
+    assert_eq!(
+        tree.surface_wake_demand(surface, deadline_ns).demand,
+        WakeDemand::Parked
+    );
     assert_eq!(tree.focused(), Some(first));
 
     assert!(function(&mut tree, surface, 5));

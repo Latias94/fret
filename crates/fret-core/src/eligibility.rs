@@ -113,6 +113,12 @@ impl UiTree {
         self.interaction_root(node) == surface_root || self.is_within(node, surface_root)
     }
 
+    /// Whether the node and its presenting ancestors participate in paint.
+    pub fn is_painted(&self, node: NodeId) -> bool {
+        self.surface_ancestors(node)
+            .all(|id| self.eligibility(id).is_painted())
+    }
+
     pub fn eligibility(&self, id: NodeId) -> NodeEligibility {
         let mut presentation = self
             .authored_semantics(id)

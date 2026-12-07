@@ -34,7 +34,8 @@ use UiValue::{Bool, I64, Null, Str};
 use fret_core::{
     ActionInterner, CoreEditProposal, EditMode, EditPhase, FrameDiagnosticRecord,
     MaterialPaintLease, NodeId, NodeKind, OccupantId, PseudoState, RemovalCursor, SeatId,
-    TransactionId, TreeId, UiAction, UiTree, WriterAuthority,
+    TransactionId, TreeId, UiAction, UiTree, WakeDemand, WakeReason, WriterAuthority,
+    behaviors::wake::ScopedWakeLease,
     input::{AuthoredInputRoute, InputRoleBinding},
     layout::Direction,
 };
@@ -870,7 +871,7 @@ pub struct DataStore {
     journal: Option<Journal>,
     publication: Option<MountPublication>,
     batch: Option<PublicationBatch>,
-    motion_epochs: FxHashMap<TreeId, (u64, bool)>,
+    choreography_wakes: FxHashMap<(TreeId, MountToken), (NodeId, ScopedWakeLease)>,
     retired_deltas: FxHashMap<MountToken, crate::patch::MountDelta>,
     mounts: FxHashMap<MountToken, MountRuntime>,
     watches: FxHashMap<PathId, FxHashSet<MountToken>>,
@@ -882,7 +883,7 @@ impl Default for DataStore {
     accessors! {
         fn default() -> Self = Self {
             id: StoreId(next_id()), value_revision: 0, privacy_generation: 0, evaluation_faults: EvaluationFaultCounts::default(), trees: FxHashMap::default(), surface_env: BTreeMap::new(), surface_removals: FxHashMap::default(), scratch: EvalScratch::default(),
-            projection_work: SmallVec::new(), journal: None, publication: None, batch: None, motion_epochs: FxHashMap::default(), retired_deltas: FxHashMap::default(), mounts: FxHashMap::default(), watches: FxHashMap::default(),
+            projection_work: SmallVec::new(), journal: None, publication: None, batch: None, choreography_wakes: FxHashMap::default(), retired_deltas: FxHashMap::default(), mounts: FxHashMap::default(), watches: FxHashMap::default(),
             row_watches: FxHashMap::default(), dropped_mounts: Arc::default(), local_edits: FxHashMap::default(),
             retiring_projections: FxHashMap::default(), events: FxHashMap::default(),
             published_begins: FxHashMap::default(), confirmation_decisions: Vec::new(),
@@ -1142,28 +1143,62 @@ impl DataStore {
         })
     }
 
-    pub(crate) fn advance_frame(&mut self, tree: &mut UiTree, epoch: Option<u64>, dt: f32) -> bool {
-        let motion_busy = if let Some(epoch) = epoch {
-            if let Some(&(last, busy)) = self.motion_epochs.get(&tree.id())
-                && epoch <= last
-            {
-                // A drained cue queue can accept pending markers at the existing time sample.
-                return self.advance_choreography(tree) || busy || tree.has_active_animations();
-            }
-            tree.tick_animations_for_frame(epoch, dt)
-        } else {
-            tree.tick_animations(dt)
-        };
-        let busy = self.advance_choreography(tree) || motion_busy;
+    pub(crate) fn advance_frame(&mut self, tree: &mut UiTree, epoch: Option<u64>, dt: f32) {
         if let Some(epoch) = epoch {
-            self.motion_epochs.insert(tree.id(), (epoch, busy));
+            let _ = tree.tick_animations_for_frame(epoch, dt);
+        } else {
+            let _ = tree.tick_animations(dt);
         }
-        busy
+        // A drained cue queue can accept pending markers at the existing time sample.
+        self.advance_choreography(tree);
     }
 
-    fn advance_choreography(&mut self, tree: &mut UiTree) -> bool {
-        self.choreography
-            .advance(tree, &mut self.state.actions, self.privacy_generation)
+    fn advance_choreography(&mut self, tree: &mut UiTree) {
+        let tree_id = tree.id();
+        let wakes = &mut self.choreography_wakes;
+        let ran = self
+            .choreography
+            .advance(tree, &mut self.state.actions, self.privacy_generation);
+        if !ran {
+            wakes.retain(|&(owner, _), _| owner != tree_id);
+            return;
+        }
+        // The choreography store reports whether anything ran. Reuse that time sample
+        // to distinguish settled playbacks from mounts that still need a frame.
+        for (&token, mount) in &self.mounts {
+            if mount.tree != tree_id {
+                continue;
+            }
+            let key = (tree_id, token);
+            let surface = mount.gpu.0;
+            let Some(owner) = tree.occupant_id(surface) else {
+                wakes.remove(&key);
+                continue;
+            };
+            let mut playback = self.choreography.take(tree_id, token);
+            let pending = playback.advance(tree, &mut self.state.actions, self.privacy_generation);
+            self.choreography.put(tree_id, token, playback);
+            if !pending {
+                wakes.remove(&key);
+                continue;
+            }
+            let demand = WakeDemand::ContinuousFrame;
+            if wakes
+                .get(&key)
+                .is_some_and(|(root, wake)| *root == surface && wake.update(demand, None))
+            {
+                continue;
+            }
+            if let Some(wake) = tree.register_scoped_wake(
+                surface,
+                owner,
+                WakeReason::Custom("choreography"),
+                demand,
+                None,
+            ) {
+                wakes.insert(key, (surface, wake));
+            }
+        }
     }
 
     pub fn material_registry(&self) -> &MaterialRegistry {
@@ -4171,7 +4206,8 @@ impl DataStore {
     pub fn remove_tree(&mut self, tree: TreeId) {
         self.trees.remove(&tree);
         self.material_paint_revisions.remove(&tree);
-        self.motion_epochs.remove(&tree);
+        self.choreography_wakes
+            .retain(|(owner, _), _| *owner != tree);
         self.surface_removals.remove(&tree);
         self.gpu_surface_limits
             .retain(|(owner, _), _| *owner != tree);
@@ -4266,6 +4302,7 @@ impl DataStore {
         self.watch_rows(token, FxHashSet::default());
         let mount = self.mounts.remove(&token)?;
         self.choreography.remove(mount.tree, token);
+        self.choreography_wakes.remove(&(mount.tree, token));
         self.events.retain(|_, events| events.mount != token);
         if let Some(tree) = self.trees.get_mut(&mount.tree) {
             tree.subs.work.remove(&token);

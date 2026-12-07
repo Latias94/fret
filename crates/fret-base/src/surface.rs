@@ -48,6 +48,7 @@ impl<'a> UiSurfaceRuntime<'a> {
 
     /// Stages updated dimensions with the next mount publication.
     pub fn set_frame_metrics(&mut self, input: SurfaceFrameInput) {
+        self.clock = self.clock.or(input.clock());
         self.metrics = Some(input);
     }
 
@@ -375,14 +376,14 @@ impl<'a> UiSurfaceRuntime<'a> {
         mut layout: impl FnMut(&mut T, SurfaceFrameInput, &mut UiTree, &mut TextLayoutCache),
         overlay: impl FnOnce(T) -> Option<&'overlay mut dyn PaintOverlay>,
     ) -> SurfaceFrameResult {
-        if let Some(clock) = self.clock {
-            input = input.with_frame_epoch(clock.frame_epoch);
-            input.delta_seconds = clock.dt_seconds;
+        if let Some(clock) = self.clock.or(input.clock()) {
+            self.clock = Some(clock);
+            input = input.with_clock(clock);
+            self.advance(Duration::ZERO);
         }
         self.refresh_input_state();
-        let clock = self.clock;
         let controls = self.controls;
-        let mut result = SurfaceFrame {
+        SurfaceFrame {
             tree: self.frame.tree,
             store: self.frame.store,
             text: self.frame.text,
@@ -399,22 +400,9 @@ impl<'a> UiSurfaceRuntime<'a> {
                 if controls.tree_view_layout_changed(tree) {
                     tree.request_anim_frame(input.root);
                 }
-                if let Some(clock) = clock
-                    && tree.diagnostic_sink().is_some()
-                {
-                    tree.record_surface_wake(input.root, clock.monotonic_ns);
-                    tree.flush_diagnostics(clock.frame_epoch, FrameStage::LayoutAndMotion);
-                }
             },
             overlay,
-        );
-        if let Some(clock) = self.clock {
-            self.frame
-                .tree
-                .flush_diagnostics(clock.frame_epoch, FrameStage::ProjectionAndPresent);
-        }
-        result.motion_busy |= controls.needs_timed_frame(self.frame.tree, input.root);
-        result
+        )
     }
 }
 
