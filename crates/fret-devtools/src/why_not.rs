@@ -1,7 +1,7 @@
 use std::{collections::VecDeque, iter::successors, num::NonZeroUsize};
 
 use fret_core::{
-    NodeId, PointerFilter, RoutingEvent, RoutingReason, RoutingTraceEntry,
+    NodeId, PointerFilter, PseudoState, RoutingEvent, RoutingReason, RoutingTraceEntry,
     RoutingTraceSubscription, ScrollCandidate, ScrollDecision, UiTree,
     behaviors::LayerKind,
     layout::{Display, FlexDirection, Length, Overflow, Position},
@@ -14,6 +14,12 @@ use crate::{
     views::{enum_name, node_value},
 };
 
+mod reactive;
+
+pub use reactive::{
+    NodeDependencyTrace, ReactiveBinding, ReactiveEdge, ReactiveEdgeDiagnostic, ReactivePath,
+};
+
 /// A recorded route with context from the current tree. The route keeps the original
 /// blocker identity even if the node has since been removed.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -24,15 +30,29 @@ pub struct InputDiagnostic<'a> {
     pub blocker_pointer_filter: Option<PointerFilter>,
     pub blocker_clip_axes: Option<[bool; 2]>,
     pub blocker_layer: Option<LayerKind>,
+    /// A recorded blocker or skipped candidate belongs to a currently exiting branch.
+    pub blocker_exiting: bool,
 }
 
 impl<'a> InputDiagnostic<'a> {
     fn new(sequence: u64, route: &'a RoutingTraceEntry, tree: &UiTree) -> Self {
         let blocker = route.blocked_by;
+        let exiting = |node| exiting_in_route(tree, route.surface, node);
+        let blocked_by_exit = blocker.is_some_and(exiting);
+        let skipped_exit = route.skipped_hits.iter().any(|hit| exiting(hit.node));
         Self {
             sequence,
             route,
-            explanation: explain_route(route),
+            explanation: match (route.reason, blocked_by_exit, skipped_exit) {
+                (RoutingReason::SwallowingUntilEnded, true, _) => {
+                    "The scroll owner is exiting. The gesture is swallowed until it ends."
+                }
+                (_, true, _) => {
+                    "The recorded blocker belongs to an exiting subtree that is retiring input."
+                }
+                (_, false, true) => "Hit-testing skipped a candidate in an exiting subtree.",
+                _ => explain_route(route),
+            },
             blocker_pointer_filter: blocker.and_then(|id| Some(tree.style(id)?.pointer_filter)),
             blocker_clip_axes: blocker
                 .filter(|&id| tree.kind(id).is_some())
@@ -45,6 +65,7 @@ impl<'a> InputDiagnostic<'a> {
                         .find(|layer| layer.root == id)
                         .map(|layer| layer.kind)
                 }),
+            blocker_exiting: blocked_by_exit || skipped_exit,
         }
     }
 
@@ -79,6 +100,7 @@ impl<'a> InputDiagnostic<'a> {
             ("blocked_by", node_value(route.blocked_by)),
             ("reason", enum_name(route.reason)),
             ("explanation", self.explanation.into()),
+            ("blocker_exiting", self.blocker_exiting.into()),
             (
                 "blocker_pointer_filter",
                 self.blocker_pointer_filter.map_or(UiValue::Null, enum_name),
@@ -93,6 +115,23 @@ impl<'a> InputDiagnostic<'a> {
             ),
         ])
     }
+}
+
+fn exiting_in_route(tree: &UiTree, surface: NodeId, node: NodeId) -> bool {
+    let mut next = Some(node);
+    let mut exiting = false;
+    while let Some(node) = next {
+        exiting |= tree.pseudo_state(node).contains(PseudoState::EXITING);
+        if node == surface {
+            return exiting;
+        }
+        next = tree
+            .portal_host(node)
+            .map(|host| host.panel())
+            .or_else(|| tree.layer_surface(node))
+            .or_else(|| tree.parent(node));
+    }
+    false
 }
 
 fn explain_route(route: &RoutingTraceEntry) -> &'static str {
@@ -201,7 +240,15 @@ pub struct LayoutBlame {
     /// The nearest ancestor with a layout box. `Display::Contents` wrappers are skipped.
     pub parent: Option<NodeId>,
     pub parent_bounds: Option<Rect>,
+    /// Available content box before scrolling and visual transforms.
+    pub content_bounds: Option<Rect>,
+    pub parent_content_bounds: Option<Rect>,
+    /// Settled `self.width`, `self.height`, `self.content-width` and `self.content-height`.
+    pub layout_metrics: [f32; 4],
+    /// Placement constraint for `self.available-width` and `self.available-height`, when present.
+    pub available_size: Option<[f32; 2]>,
     pub overflow: [Overflow; 2],
+    pub clip_axes: [bool; 2],
     pub display: Display,
     pub flex_shrink: f32,
     /// Signed far-edge offsets measured from the layout origin.
@@ -266,18 +313,28 @@ impl LayoutIssue {
 }
 
 impl LayoutBlame {
-    /// Inspects box geometry and overflow clips along the node's layer-local ancestry.
+    /// Inspects the node and each containing layout ancestor, nearest first. Each entry
+    /// reports its own collapse and overflow issues and the clips affecting it.
+    pub fn inspect_containers(tree: &UiTree, node: NodeId) -> impl Iterator<Item = Self> + '_ {
+        successors(Some(node), |&node| tree.layout_parent(node))
+            .filter_map(|node| Self::inspect(tree, node))
+    }
+
+    /// Inspects the physical layout ancestry and the node's layer-local overflow clips.
     /// Clip issues compare bounds in the clipping ancestor's coordinate space.
     pub fn inspect(tree: &UiTree, node: NodeId) -> Option<Self> {
         let style = tree.style(node)?;
         let bounds = tree.bounds(node)?;
-        let ancestors = successors(Some(node), |&id| layout_parent(tree, id))
+        let ancestors = successors(Some(node), |&id| tree.layout_parent(id))
             .filter_map(|id| Some((id, tree.style(id)?)));
         let parent = ancestors
             .clone()
             .skip(1)
             .find(|(_, style)| style.display != Display::Contents);
         let parent_id = parent.as_ref().map(|(id, _)| *id);
+        let parent_content_bounds = parent_id.and_then(|parent| tree.content_bounds(parent));
+        let content_bounds = tree.content_bounds(node);
+        let layout_metrics = tree.layout_metrics(node);
         let scroll_limit = tree.scroll_limit(node);
         let mut issues = Vec::new();
         if let Some((by, _)) = ancestors
@@ -304,12 +361,11 @@ impl LayoutBlame {
                 };
                 let max = [style.max_width, style.max_height][axis];
                 let reveal = [style.reveal_width, style.reveal_height][axis];
-                let content = tree.content_bounds(*parent);
                 let positive_size = match requested {
                     Length::Px(px) => px > 0.0,
                     Length::Percent(fraction) => {
                         fraction > 0.0
-                            && content
+                            && parent_content_bounds
                                 .is_some_and(|content| [content.width, content.height][axis] > 0.0)
                     }
                     _ => false,
@@ -327,7 +383,7 @@ impl LayoutBlame {
                         axis,
                     });
                 }
-                if let Some(content) = content {
+                if let Some(content) = parent_content_bounds {
                     let axes = outside_axes(bounds, content);
                     if axes.contains(&true) {
                         issues.push(LayoutIssue::ParentOverflow {
@@ -337,10 +393,10 @@ impl LayoutBlame {
                     }
                 }
             }
-            let overflow = tree.content_bounds(node).map_or_else(
+            let overflow = content_bounds.map_or_else(
                 || scroll_limit.map(|limit| limit != 0.0),
                 |content| {
-                    let [_, _, width, height] = tree.layout_metrics(node);
+                    let [_, _, width, height] = layout_metrics;
                     [
                         width > content.width || scroll_limit[0] != 0.0,
                         height > content.height || scroll_limit[1] != 0.0,
@@ -352,7 +408,9 @@ impl LayoutBlame {
             }
             if let Some(world) = tree.world_homography(node) {
                 let local = Rect::new(0.0, 0.0, bounds.width, bounds.height);
-                for (by, clip_style) in ancestors {
+                let clip_ancestors = successors(Some(node), |&id| clip_parent(tree, id))
+                    .filter_map(|id| Some((id, tree.style(id)?)));
+                for (by, clip_style) in clip_ancestors {
                     if clip_style.display == Display::Contents {
                         continue;
                     }
@@ -405,7 +463,14 @@ impl LayoutBlame {
             bounds,
             parent: parent_id,
             parent_bounds: parent_id.and_then(|parent| tree.bounds(parent)),
+            content_bounds,
+            parent_content_bounds,
+            layout_metrics,
+            available_size: tree
+                .layer_placement(node)
+                .map(|placement| placement.available_size),
             overflow: [style.overflow_x, style.overflow_y],
+            clip_axes: tree.clip_axes(node),
             display: style.display,
             flex_shrink: style.flex_shrink,
             scroll_limit,
@@ -423,7 +488,21 @@ impl LayoutBlame {
                 "parent_bounds",
                 self.parent_bounds.map_or(UiValue::Null, rect),
             ),
+            (
+                "content_bounds",
+                self.content_bounds.map_or(UiValue::Null, rect),
+            ),
+            (
+                "parent_content_bounds",
+                self.parent_content_bounds.map_or(UiValue::Null, rect),
+            ),
+            ("layout_metrics", numbers(self.layout_metrics)),
+            (
+                "available_size",
+                self.available_size.map_or(UiValue::Null, numbers),
+            ),
             ("overflow", list(self.overflow.map(enum_name))),
+            ("clip_axes", axes_model(self.clip_axes)),
             ("display", enum_name(self.display)),
             ("flex_shrink", number(self.flex_shrink)),
             ("scroll_limit", numbers(self.scroll_limit)),
@@ -435,7 +514,7 @@ impl LayoutBlame {
     }
 }
 
-fn layout_parent(tree: &UiTree, node: NodeId) -> Option<NodeId> {
+fn clip_parent(tree: &UiTree, node: NodeId) -> Option<NodeId> {
     (!tree.layers().is_layer_root(node))
         .then(|| tree.parent(node))
         .flatten()

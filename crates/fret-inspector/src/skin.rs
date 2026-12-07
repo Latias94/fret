@@ -51,6 +51,8 @@ fn descriptor() -> TagDescriptor {
         ("override", "String"),
         ("read_only", "Bool"),
         ("driven", "Bool"),
+        ("favorite", "Bool"),
+        ("in_favorites", "Bool"),
         ("read_only_reason", "String"),
         ("reason", "String"),
         ("error_code", "String"),
@@ -228,8 +230,15 @@ impl InspectorParts {
                 controller,
                 values: Vec::new(),
                 routes: HashMap::new(),
+                prefix: SmolStr::default(),
             };
-            for section in controller.view().sections {
+            let view = controller.view();
+            for field in &view.favorites {
+                projection.prefix = favorite_row_prefix(&field.meta.path);
+                projection.field(field, 0);
+            }
+            projection.prefix = SmolStr::default();
+            for section in view.sections {
                 projection.row(
                     format_smolstr!("section/{}", section.id.0),
                     "",
@@ -242,7 +251,7 @@ impl InspectorParts {
                 );
                 if section.expanded {
                     for field in &section.fields {
-                        projection.field(field, 0, None);
+                        projection.field(field, 0);
                     }
                 }
             }
@@ -575,6 +584,12 @@ struct Projection<'a> {
     controller: &'a InspectorController,
     values: Vec<UiValue>,
     routes: HashMap<SmolStr, RowRoute>,
+    prefix: SmolStr,
+}
+
+/// A favorite root may also contain another favorite. Each occurrence has its own UI identity.
+pub(crate) fn favorite_row_prefix(path: &str) -> SmolStr {
+    format_smolstr!("favorite/{}:{path}/", path.len())
 }
 
 impl Projection<'_> {
@@ -586,23 +601,27 @@ impl Projection<'_> {
         data: impl IntoIterator<Item = (&'static str, UiValue)>,
     ) {
         let generation = self.controller.row_generation(path);
-        let id = format_smolstr!("{}/{}/{id}", generation.0, generation.1);
+        let id = format_smolstr!("{}/{}/{}{id}", generation.0, generation.1, self.prefix);
         self.values.push(UiValue::Object(
             data.into_iter()
                 .map(|(key, value)| (key.into(), value))
-                .chain([("id".into(), id.as_str().into())])
+                .chain([
+                    ("id".into(), id.as_str().into()),
+                    ("in_favorites".into(), (!self.prefix.is_empty()).into()),
+                ])
                 .collect::<std::collections::BTreeMap<_, _>>()
                 .into(),
         ));
         self.routes.insert(id, RowRoute { generation, row });
     }
 
-    fn field(&mut self, field: &FieldView, depth: i64, parent: Option<&str>) {
+    fn field(&mut self, field: &FieldView, depth: i64) {
         let path = field.meta.path.as_str();
         let kind = FieldKindId::of(payload_kind(&field.meta.kind));
-        let item = parent
-            .zip(field.list_index)
-            .map(|(path, index)| (path.into(), index));
+        let item = field.list_index.and_then(|index| {
+            let (parent, _) = path.rsplit_once('[')?;
+            Some((parent.into(), index))
+        });
         let keyframed = state(&field.keyframe, |mark| match mark {
             KeyframeMark::Unsupported => "unsupported",
             KeyframeMark::Unanimated => "unanimated",
@@ -681,6 +700,7 @@ impl Projection<'_> {
                 ("override", overridden.into()),
                 ("read_only", field.read_only.into()),
                 ("driven", field.driven.into()),
+                ("favorite", field.favorite.into()),
                 ("read_only_reason", text(field.read_only_reason.as_ref())),
                 ("reason", reason(&field.value)),
                 ("error_code", code),
@@ -754,6 +774,7 @@ impl Projection<'_> {
                     ("editor", display_text(&value)),
                     ("reason", reason(consensus)),
                     ("read_only", field.read_only.into()),
+                    ("favorite", field.favorite.into()),
                     ("error_code", code),
                     ("error", message),
                 ],
@@ -763,7 +784,7 @@ impl Projection<'_> {
             if let Some(draft) = child.map_key.and_then(|id| self.controller.map_draft(id)) {
                 self.map_key(draft, depth + 1, field.read_only);
             }
-            self.field(child, depth + 1, Some(path));
+            self.field(child, depth + 1);
         }
         if kind == FieldKindId::Map {
             for draft in self.controller.map_drafts(path) {

@@ -19,7 +19,7 @@ use std::{
 use fret_base::{BaseRuntime, ControlInputSnapshot};
 use fret_canvas::{Painter2D, Stroke};
 use fret_core::{
-    InputEvent, InputResponse, KeyCode, NodeId, PointerButton, PointerId, PseudoState,
+    InputEvent, InputResponse, KeyCode, NodeId, PathId, PointerButton, PointerId, PseudoState,
     SurfaceOrigin, TreeError, TreeId, UiAction, UiTree,
 };
 use fret_data::{
@@ -37,7 +37,10 @@ pub use observe::{FrameCounters, Invalidation};
 pub use overlays::{BatchTrace, OverlayDescriptor, OverlayKind, OverlayToggles};
 pub use perf::{FrameTiming, PerfHistory, StageTiming, TimingDevice, TimingSeries, TimingStage};
 pub use skin::{DevToolsParts, DevToolsSkin};
-pub use why_not::{InputDiagnostic, LayoutBlame, LayoutIssue};
+pub use why_not::{
+    InputDiagnostic, LayoutBlame, LayoutIssue, NodeDependencyTrace, ReactiveBinding, ReactiveEdge,
+    ReactiveEdgeDiagnostic, ReactivePath,
+};
 
 use elements::{ElementRows, Elements, is_subject};
 use observe::{Observed, Observer, ObserverSlot};
@@ -482,6 +485,40 @@ impl DevTools {
         self.session.as_ref()?.layout_blame(tree)
     }
 
+    /// Reports the picked node's settled container metrics and blame along its ancestry.
+    pub fn container_diagnostics<'a>(
+        &'a self,
+        tree: &'a UiTree,
+    ) -> impl Iterator<Item = LayoutBlame> + 'a {
+        self.session
+            .iter()
+            .flat_map(|session| session.container_diagnostics(tree))
+    }
+
+    /// Inspects the current store graph around a path in both directions.
+    pub fn reactive_edges(
+        &self,
+        store: &DataStore,
+        path: PathId,
+    ) -> Option<ReactiveEdgeDiagnostic> {
+        self.session
+            .as_ref()
+            .filter(|session| session.store == store.id())?;
+        ReactiveEdgeDiagnostic::inspect(store, path)
+    }
+
+    /// Traces the picked node's subscribed properties back to their source paths.
+    pub fn node_dependencies(
+        &self,
+        tree: &UiTree,
+        store: &DataStore,
+        mounts: &[&MountedBlueprint],
+    ) -> Option<NodeDependencyTrace> {
+        self.session
+            .as_ref()?
+            .node_dependencies(tree, store, mounts.iter().copied())
+    }
+
     pub fn perf_tap(&mut self) -> Option<&mut PerfHistory> {
         let session = self.session.as_mut()?;
         (!session.picking).then_some(&mut session.perf)
@@ -689,7 +726,7 @@ impl DevTools {
                         .input_trace
                         .collect(subscription, self.event_capacity);
                 }
-                views::events(session, tree, store)
+                views::events(session, tree, store, mounts)
             }
             DevToolsView::Perf => views::perf(
                 &session.perf,
@@ -888,11 +925,35 @@ impl Session {
     }
 
     fn layout_blame(&self, tree: &UiTree) -> Option<LayoutBlame> {
-        let selected = self.selected?;
-        if self.tree != tree.id() || !is_subject(tree, self.surface, selected) {
-            return None;
-        }
-        LayoutBlame::inspect(tree, selected)
+        LayoutBlame::inspect(tree, self.selected_subject(tree)?)
+    }
+
+    fn selected_subject(&self, tree: &UiTree) -> Option<NodeId> {
+        self.selected
+            .filter(|&node| self.tree == tree.id() && is_subject(tree, self.surface, node))
+    }
+
+    fn container_diagnostics<'a>(
+        &'a self,
+        tree: &'a UiTree,
+    ) -> impl Iterator<Item = LayoutBlame> + 'a {
+        self.selected_subject(tree)
+            .into_iter()
+            .flat_map(|node| LayoutBlame::inspect_containers(tree, node))
+    }
+
+    fn node_dependencies<'a>(
+        &self,
+        tree: &UiTree,
+        store: &DataStore,
+        mounts: impl Iterator<Item = &'a MountedBlueprint>,
+    ) -> Option<NodeDependencyTrace> {
+        self.check_owner(tree, store).ok()?;
+        let node = self.selected_subject(tree)?;
+        let mount = mounts
+            .filter(|mount| self.is_subject_mount(tree, mount))
+            .find(|mount| mount.is_live_node(node));
+        NodeDependencyTrace::inspect(tree, store, node, mount)
     }
 
     fn observed(&self) -> Option<MutexGuard<'_, Observed>> {

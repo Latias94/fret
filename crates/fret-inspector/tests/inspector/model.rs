@@ -34,7 +34,7 @@ template Main {
                     }
                     if (channel.editable) {
                         button("Edit") {
-                            test-id: f"{row.label}/{idx}"
+                            test-id: row.in_favorites == true ? f"Favorite {row.label}/{idx}" : f"{row.label}/{idx}"
                             on click => emit edit({ channel: channel.id, value: 12.0 })
                         }
                     }
@@ -61,6 +61,10 @@ struct StudioInspector {
 
 impl StudioInspector {
     fn new() -> Self {
+        Self::with_favorites(&[])
+    }
+
+    fn with_favorites(favorites: &[&str]) -> Self {
         let mut assets = MemoryAssetProvider::default();
         for (path, bytes) in [
             ("test.fret", &br#"@fret(1)
@@ -105,7 +109,8 @@ impl StudioInspector {
             .find_by_key(mount.root(), "property-inspector")
             .unwrap();
         let parts = ModelInspectorParts::attach(&tree, &store, &mount, panel).unwrap();
-        let inspector = InspectorController::default();
+        let mut inspector = InspectorController::default();
+        inspector.set_favorites(SchemaId("Entry".into()), favorites.iter().copied());
         let entries = Entries(BTreeMap::from([
             (target(A), Entry::new()),
             (target(B), Entry::new()),
@@ -132,10 +137,17 @@ impl StudioInspector {
         ui.input = ui
             .mount
             .live_nodes()
-            .find(|&node| {
+            .filter(|&node| {
                 ui.tree
                     .semantic_node(node)
                     .is_some_and(|sem| sem.label.as_deref() == Some("Position Y"))
+            })
+            .min_by(|&a, &b| {
+                ui.tree
+                    .bounds(a)
+                    .unwrap()
+                    .y
+                    .total_cmp(&ui.tree.bounds(b).unwrap().y)
             })
             .unwrap();
         let owner = ui.base.part_owner(ui.input).unwrap();
@@ -233,6 +245,122 @@ impl StudioInspector {
         }
         actions
     }
+}
+
+#[test]
+fn studio_favorite_scrub_uses_the_same_route_and_undo_as_the_canonical_field() {
+    let mut ui = StudioInspector::with_favorites(&["position"]);
+    let before = ui.positions();
+    let assert_shared = |ui: &StudioInspector| {
+        let view = ui.inspector.view();
+        let canonical = view
+            .sections
+            .iter()
+            .flat_map(|section| &section.fields)
+            .find(|field| field.meta.path == "position")
+            .unwrap();
+        assert!(canonical.favorite);
+        assert_eq!(&view.favorites()[0], canonical);
+        canonical.channels[1].clone()
+    };
+    let projected_drafts = |ui: &StudioInspector| {
+        let rows = ui
+            .store
+            .inspect_paths(usize::MAX)
+            .find_map(|(_, name, value)| {
+                name.ends_with(":&property_inspector.rows")
+                    .then_some(value)?
+                    .and_then(UiValue::as_list)
+            })
+            .unwrap();
+        rows.iter()
+            .filter_map(|row| {
+                let row = row.as_object()?;
+                (row["path"].as_str() == Some("position")).then(|| {
+                    assert_eq!(row["favorite"], true.into());
+                    row["channels"].as_list().unwrap()[1].as_object().unwrap()["draft"].clone()
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(assert_shared(&ui).value, Consensus::Mixed);
+    for terminal in [EditPhase::Cancel, EditPhase::Commit] {
+        assert!(
+            ui.drag(PointerPhase::Down(PointerButton::Primary), 0.0)
+                .is_empty()
+        );
+        let actions = ui.scrub(200.0, 200.0);
+        assert_eq!(actions.len(), 2);
+        for published in &actions {
+            let UiAction::Trigger {
+                payload: Some(payload),
+                ..
+            } = &published.action
+            else {
+                panic!("expected a favorite row request");
+            };
+            assert!(
+                payload.as_object().unwrap()["channel"]
+                    .as_str()
+                    .unwrap()
+                    .contains("/favorite/")
+            );
+        }
+        ui.scrub(300.0, 500.0);
+        assert_eq!(
+            assert_shared(&ui).draft.unwrap().mode,
+            EditMode::RelativeDelta(5.0)
+        );
+        assert_eq!(ui.positions(), before);
+        assert_eq!(ui.history.undo_len(), 0);
+        ui.refresh();
+        let drafts = projected_drafts(&ui);
+        assert_eq!(drafts.len(), 2);
+        assert_eq!(drafts[0], drafts[1]);
+        let draft = drafts[0].as_object().unwrap();
+        assert_eq!(draft["mode"].as_str(), Some("relative_delta"));
+        assert_eq!(draft["value"].as_f64(), Some(5.0));
+        let actions = if terminal == EditPhase::Cancel {
+            ui.dispatch(InputEvent::PointerCancel {
+                id: PointerId::Mouse,
+            })
+        } else {
+            ui.drag(PointerPhase::Up(PointerButton::Primary), 500.0)
+        };
+        let [action]: [_; 1] = actions.try_into().unwrap();
+        assert_eq!(action.edit_phase(), Some(terminal));
+        let result = ui.deliver(&action);
+        if terminal == EditPhase::Cancel {
+            assert_eq!(result, InspectorAction::Handled);
+            assert_eq!(ui.positions(), before);
+        } else {
+            assert!(
+                matches!(result, InspectorAction::Applied(receipt) if receipt.applied.changes.len() == 2)
+            );
+            assert_eq!(
+                ui.positions(),
+                [
+                    UiValue::Vec3([1.0, 15.0, 3.0]),
+                    UiValue::Vec3([4.0, 35.0, 9.0])
+                ]
+            );
+        }
+        assert!(assert_shared(&ui).draft.is_none());
+        ui.refresh();
+        assert_eq!(projected_drafts(&ui), [UiValue::Null, UiValue::Null]);
+    }
+    assert_eq!(ui.history.undo_len(), 1);
+    ui.refresh();
+    assert!(
+        ui.history
+            .try_undo(|edits| ReflectedSink(&mut ui.entries)
+                .apply(edits[0].reversed())
+                .map(drop))
+            .unwrap()
+    );
+    assert_eq!(ui.positions(), before);
+    ui.refresh();
+    assert_eq!(assert_shared(&ui).value, Consensus::Mixed);
 }
 
 #[test]
@@ -502,6 +630,7 @@ fn native_channel_loops_and_requests_use_live_model_and_latest_accepted_value() 
     let panel = tree.find_by_key(mount.root(), "panel").unwrap();
     let mut parts = ModelInspectorParts::attach(&tree, &store, &mount, panel).unwrap();
     let mut controller = InspectorController::default();
+    controller.set_favorites(SchemaId("Entry".into()), ["tint", "rotation", "position"]);
     parts
         .publish(&mut controller, &entries, &mut tree, &mut store, &mut mount)
         .unwrap();
@@ -521,7 +650,7 @@ fn native_channel_loops_and_requests_use_live_model_and_latest_accepted_value() 
             .unwrap()
     };
     let x = button(&tree, &mount, "Position/0");
-    let y = button(&tree, &mount, "Position/1");
+    let y = button(&tree, &mount, "Favorite Position/1");
     let labels: Vec<_> = mount
         .live_nodes()
         .filter_map(|node| mount.active_prop(&store, node, "value"))
@@ -539,7 +668,14 @@ fn native_channel_loops_and_requests_use_live_model_and_latest_accepted_value() 
         tree.semantic_node(node).is_some_and(|semantics| {
             matches!(
                 semantics.test_id.as_deref(),
-                Some("Optional UV/0" | "UV/0" | "Rotation/0" | "Tint/0")
+                Some(
+                    "Optional UV/0"
+                        | "UV/0"
+                        | "Rotation/0"
+                        | "Tint/0"
+                        | "Favorite Rotation/0"
+                        | "Favorite Tint/0"
+                )
             )
         })
     }));

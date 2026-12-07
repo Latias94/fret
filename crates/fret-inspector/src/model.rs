@@ -19,9 +19,9 @@ use fret_data::{
 use smol_str::{SmolStr, format_smolstr};
 
 use crate::{
-    Consensus, DocumentEditSink, DocumentId, FieldView, InspectorAction, InspectorController,
-    InspectorPin, InspectorSkinError, TargetId,
-    skin::{TAG, edit_result, find_part, within},
+    Consensus, DocumentEditSink, DocumentId, FieldDraft, FieldView, InspectorAction,
+    InspectorController, InspectorPin, InspectorSkinError, TargetId,
+    skin::{TAG, edit_result, favorite_row_prefix, find_part, within},
 };
 
 const MODEL: &str = "model";
@@ -83,6 +83,7 @@ fn descriptor() -> TagDescriptor {
         record(
             "InspectorModel",
             [("document", "u64", false), ("targets", "List<u64>", false)],
+            [],
         ),
         record(
             "InspectorRow",
@@ -91,6 +92,11 @@ fn descriptor() -> TagDescriptor {
                 ("label", "String", false),
                 ("channels", "List<InspectorChannel>", false),
                 ("scalar", "InspectorScalar", false),
+            ],
+            [
+                ("path", "String"),
+                ("favorite", "Bool"),
+                ("in_favorites", "Bool"),
             ],
         ),
         record(
@@ -103,6 +109,7 @@ fn descriptor() -> TagDescriptor {
                 ("editable", "Bool", false),
                 ("read_only_reason", "String", true),
             ],
+            [("draft", "InspectorDraft")],
         ),
         record(
             "InspectorScalar",
@@ -117,27 +124,53 @@ fn descriptor() -> TagDescriptor {
                 ("driven", "Bool", false),
                 ("read_only_reason", "String", true),
             ],
+            [("draft", "InspectorDraft")],
         ),
-        record("InspectorChoice", [("id", "String", false)]),
+        record(
+            "InspectorDraft",
+            [
+                ("mode", "String", false),
+                ("value", "Value", true),
+                ("issue", "InspectorEditIssue", true),
+            ],
+            [],
+        ),
+        record(
+            "InspectorEditIssue",
+            [("code", "String", false), ("message", "String", false)],
+            [],
+        ),
+        record("InspectorChoice", [("id", "String", false)], []),
         record(
             "InspectorEditRequest",
             [("channel", "RowKey", false), ("value", "Value", false)],
+            [],
         ),
     ];
     descriptor
 }
 
-fn record<const N: usize>(id: &str, fields: [(&str, &str, bool); N]) -> TypeDescriptor {
+fn record<const N: usize, const M: usize>(
+    id: &str,
+    fields: [(&str, &str, bool); N],
+    optional: [(&str, &str); M],
+) -> TypeDescriptor {
     TypeDescriptor {
         id: id.into(),
         codec: "record".into(),
         fields: fields
             .into_iter()
-            .map(|(key, kind, nullable)| FieldDescriptor {
+            .map(|(key, kind, nullable)| (key, kind, nullable, true))
+            .chain(
+                optional
+                    .into_iter()
+                    .map(|(key, kind)| (key, kind, true, false)),
+            )
+            .map(|(key, kind, nullable, required)| FieldDescriptor {
                 key: key.into(),
                 kind: kind.into(),
                 nullable,
-                required: true,
+                required,
                 writable: false,
             })
             .collect(),
@@ -263,32 +296,43 @@ impl ModelInspectorParts {
             mount.is_live_node(node) && within(tree, self.sections, node)
         });
 
-        let mut rows = Vec::new();
-        let mut routes = HashMap::new();
-        for section in controller
-            .view()
-            .sections
-            .into_iter()
-            .filter(|section| section.expanded)
-        {
-            for field in section.fields {
+        let has_request = request.as_str().is_some();
+        loop {
+            let mut rows = Vec::new();
+            let mut routes = HashMap::new();
+            let view = controller.view();
+            for field in view.favorites {
+                let prefix = favorite_row_prefix(&field.meta.path);
                 project_field(
                     controller,
                     field,
-                    request.as_str().is_some(),
+                    has_request,
+                    &prefix,
                     &mut rows,
                     &mut routes,
                 );
             }
+            for section in view.sections.into_iter().filter(|section| section.expanded) {
+                for field in section.fields {
+                    project_field(controller, field, has_request, "", &mut rows, &mut routes);
+                }
+            }
+            mount.publish_typed_controller_output(
+                store,
+                self.root,
+                ROWS,
+                &UiValue::List(rows.into()),
+            );
+            mount.flush(tree, store)?;
+            self.routes = routes;
+            if !controller.retire_dead_input(tree, |node| {
+                mount.is_live_node(node) && within(tree, self.sections, node)
+            }) {
+                break;
+            }
         }
-        mount.publish_typed_controller_output(store, self.root, ROWS, &UiValue::List(rows.into()));
-        mount.flush(tree, store)?;
         self.model = model;
         self.request = request;
-        self.routes = routes;
-        controller.retire_dead_input(tree, |node| {
-            mount.is_live_node(node) && within(tree, self.sections, node)
-        });
         Ok(())
     }
 
@@ -425,12 +469,13 @@ fn project_field(
     controller: &InspectorController,
     field: FieldView,
     has_request: bool,
+    prefix: &str,
     rows: &mut Vec<UiValue>,
     routes: &mut HashMap<SmolStr, ChannelRoute>,
 ) {
     let path = &field.meta.path;
     let generation = controller.row_generation(path);
-    let row = format_smolstr!("{}/{}/field/{path}", generation.0, generation.1);
+    let row = format_smolstr!("{}/{}/{prefix}field/{path}", generation.0, generation.1);
     // Presence is independent of consensus: mixed numeric values can be edited, while
     // a selection with absent optional vectors must first acquire a value.
     let editable = has_request
@@ -450,6 +495,7 @@ fn project_field(
                 ("value", channel_consensus(channel.value)),
                 ("driven", field.driven.into()),
                 ("editable", editable.into()),
+                ("draft", draft_model(channel.draft)),
                 (
                     "read_only_reason",
                     field
@@ -532,6 +578,7 @@ fn project_field(
             ("choices", UiValue::List(choices.into())),
             ("editable", editable.into()),
             ("driven", field.driven.into()),
+            ("draft", draft_model(field.draft)),
             (
                 "read_only_reason",
                 field
@@ -549,12 +596,44 @@ fn project_field(
     rows.push(object([
         ("id", row.into()),
         ("label", label.into()),
+        ("path", path.clone().into()),
+        ("favorite", field.favorite.into()),
+        ("in_favorites", (!prefix.is_empty()).into()),
         ("channels", UiValue::List(channels)),
         ("scalar", scalar),
     ]));
     for child in field.children {
-        project_field(controller, child, has_request, rows, routes);
+        project_field(controller, child, has_request, prefix, rows, routes);
     }
+}
+
+fn draft_model(draft: Option<FieldDraft>) -> UiValue {
+    let Some(draft) = draft else {
+        return UiValue::Null;
+    };
+    let (mode, value) = match draft.mode {
+        EditMode::Absolute(value) => ("absolute", value),
+        EditMode::RelativeDelta(delta) => ("relative_delta", delta.into()),
+    };
+    // Native scalar and channel editors carry scalar drafts on the typed wire.
+    let value = match value {
+        UiValue::Bool(_) | UiValue::I64(_) | UiValue::U64(_) | UiValue::Str(_) => value,
+        UiValue::F64(value) if value.is_finite() => value.into(),
+        _ => UiValue::Null,
+    };
+    object([
+        ("mode", mode.into()),
+        ("value", value),
+        (
+            "issue",
+            draft.issue.map_or(UiValue::Null, |issue| {
+                object([
+                    ("code", issue.code.into()),
+                    ("message", issue.message.into()),
+                ])
+            }),
+        ),
+    ])
 }
 
 fn channel_consensus(value: Consensus<UiValue>) -> UiValue {

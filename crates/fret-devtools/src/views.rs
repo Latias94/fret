@@ -13,7 +13,7 @@ use std::iter::successors;
 
 use crate::{
     ActionKind, EventRecord, EventTrace, FrameCounters, InputDiagnostic, Invalidation, LayoutBlame,
-    PerfHistory, Session,
+    NodeDependencyTrace, PerfHistory, ReactiveEdgeDiagnostic, ReactivePath, Session,
     elements::{ElementRow, node_label},
     skin::{count, list, object},
 };
@@ -207,9 +207,18 @@ fn cascade_property(store: &DataStore, trace: CascadePropertyTrace) -> UiValue {
     ])
 }
 
-pub(crate) fn events(session: &Session, tree: &UiTree, store: &DataStore) -> UiValue {
+pub(crate) fn events(
+    session: &Session,
+    tree: &UiTree,
+    store: &DataStore,
+    mounts: &[&mut MountedBlueprint],
+) -> UiValue {
     let tap = &session.events;
     let filter = session.event_filter;
+    let containers: Vec<_> = session
+        .container_diagnostics(tree)
+        .map(LayoutBlame::model)
+        .collect();
     object([
         (
             "rows",
@@ -229,9 +238,15 @@ pub(crate) fn events(session: &Session, tree: &UiTree, store: &DataStore) -> UiV
         ),
         (
             "layout_blame",
+            containers.first().cloned().unwrap_or(UiValue::Null),
+        ),
+        ("container_diagnostics", UiValue::List(containers.into())),
+        (
+            "node_dependencies",
             session
-                .layout_blame(tree)
-                .map_or(UiValue::Null, LayoutBlame::model),
+                .node_dependencies(tree, store, mounts.iter().map(|mount| &**mount))
+                .as_ref()
+                .map_or(UiValue::Null, NodeDependencyTrace::model),
         ),
     ])
 }
@@ -480,26 +495,26 @@ impl StoreView {
             self.page = 0;
         }
         let query = query.trim().to_lowercase();
-        let includes = |name: &str| {
+        let includes = |name: &str, public: bool| {
             !name.starts_with(excluded_prefix)
-                && (query.is_empty() || name.to_lowercase().contains(&query))
+                && (query.is_empty() || public && name.to_lowercase().contains(&query))
         };
         let total = store
             .inspect_paths(usize::MAX)
-            .filter(|(_, name, _)| includes(name))
+            .filter(|(_, name, value)| includes(name, value.is_some()))
             .count();
         let last = total.saturating_sub(1) / PAGE_SIZE;
         self.page = self.page.min(last);
         let rows = list(
             store
                 .inspect_paths(usize::MAX)
-                .filter(|(_, name, _)| includes(name))
+                .filter(|(_, name, value)| includes(name, value.is_some()))
                 .skip(self.page * PAGE_SIZE)
                 .take(PAGE_SIZE)
                 .map(|(id, name, value)| {
                     object([
                         ("id", id.0.into()),
-                        ("name", name.into()),
+                        ("name", value.map_or(UiValue::Null, |_| name.into())),
                         ("redacted", value.is_none().into()),
                         ("selected", (self.selected == Some(id)).into()),
                     ])
@@ -636,6 +651,14 @@ impl Session {
             ("has_previous", (self.store_view.page > 0).into()),
             ("has_next", has_next.into()),
             ("selected", selected),
+            (
+                "reactive_edges",
+                self.store_view
+                    .selected
+                    .and_then(|path| ReactiveEdgeDiagnostic::inspect(store, path))
+                    .as_ref()
+                    .map_or(UiValue::Null, ReactiveEdgeDiagnostic::model),
+            ),
             ("issue", issue),
             (
                 "last_invalidation",
@@ -659,7 +682,14 @@ fn path_info(
     };
     object([
         ("id", info.id.0.into()),
-        ("name", info.name.map_or(UiValue::Null, UiValue::from)),
+        (
+            "name",
+            if matches!(info.value, InspectedValue::Redacted) {
+                UiValue::Null
+            } else {
+                info.name.map_or(UiValue::Null, UiValue::from)
+            },
+        ),
         ("kind", info.kind.map_or(UiValue::Null, enum_name)),
         ("origin", enum_name(info.origin)),
         ("status", status.into()),
@@ -698,16 +728,7 @@ fn path_info(
 }
 
 fn path_edge(store: &DataStore, path: PathId) -> UiValue {
-    object([
-        ("id", path.0.into()),
-        (
-            "name",
-            store
-                .resolve_path(path)
-                .map_or(UiValue::Null, UiValue::from),
-        ),
-        ("redacted", store.is_diagnostic_redacted(path).into()),
-    ])
+    ReactivePath::inspect(store, path).model()
 }
 
 fn rejection(error: InspectionWriteError) -> WriteRejection {

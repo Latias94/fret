@@ -61,6 +61,7 @@ pub struct InspectorController {
     pin: InspectorPin,
     pinned: Option<TargetRef>,
     schema: Option<SchemaId>,
+    favorites: BTreeMap<SchemaId, Vec<SmolStr>>,
     groups: Vec<(GroupId, Vec<SmolStr>)>,
     fields: HashMap<SmolStr, FieldSnapshot>,
     drafts: HashMap<(SmolStr, Option<VectorChannel>), DraftSession>,
@@ -230,6 +231,75 @@ impl InspectorController {
         &self.query
     }
 
+    /// Restores host-owned preferences in their original order, keeping the first occurrence.
+    /// Paths that are absent from the current schema remain available for saving.
+    pub fn set_favorites(
+        &mut self,
+        schema: SchemaId,
+        paths: impl IntoIterator<Item = impl Into<SmolStr>>,
+    ) {
+        let mut seen = HashSet::new();
+        let paths: Vec<SmolStr> = paths
+            .into_iter()
+            .map(Into::into)
+            .filter(|path| seen.insert(path.clone()))
+            .collect();
+        if self.favorites(schema.clone()) == paths {
+            return;
+        }
+        self.favorites_changed(&schema);
+        if paths.is_empty() {
+            self.favorites.remove(&schema);
+        } else {
+            self.favorites.insert(schema, paths);
+        }
+    }
+
+    /// Returns the ordered field paths for a schema, including currently absent paths.
+    pub fn favorites(&self, schema: SchemaId) -> &[SmolStr] {
+        self.favorites.get(&schema).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn is_favorite(&self, schema: SchemaId, path: &str) -> bool {
+        self.favorites(schema)
+            .iter()
+            .any(|favorite| favorite == path)
+    }
+
+    /// Toggles a path and returns its new favorite state.
+    pub fn toggle_favorite(&mut self, schema: SchemaId, path: impl Into<SmolStr>) -> bool {
+        let path = path.into();
+        self.favorites_changed(&schema);
+        let paths = self.favorites.entry(schema.clone()).or_default();
+        if let Some(index) = paths.iter().position(|favorite| *favorite == path) {
+            paths.remove(index);
+            if paths.is_empty() {
+                self.favorites.remove(&schema);
+            }
+            false
+        } else {
+            paths.push(path);
+            true
+        }
+    }
+
+    pub fn clear_favorites(&mut self, schema: SchemaId) {
+        if self.favorites.remove(&schema).is_some() {
+            self.favorites_changed(&schema);
+        }
+    }
+
+    fn favorites_changed(&mut self, schema: &SchemaId) {
+        if self.schema.as_ref() == Some(schema) {
+            self.structure_revision += 1;
+        }
+    }
+
+    /// Changes on list structure edits and changes to the active schema's favorites.
+    pub fn structure_revision(&self) -> u64 {
+        self.structure_revision
+    }
+
     /// Marks whether the inspected selection's field is driven by an external value source.
     pub fn set_field_driven(&mut self, path: &str, driven: bool) {
         if driven {
@@ -252,7 +322,13 @@ impl InspectorController {
 
     pub fn view(&self) -> InspectorView {
         let query = self.query.trim().to_lowercase();
-        let sections = self
+        let favorite_paths = self
+            .schema
+            .as_ref()
+            .and_then(|schema| self.favorites.get(schema))
+            .map_or(&[][..], Vec::as_slice);
+        let favorites: HashSet<&str> = favorite_paths.iter().map(SmolStr::as_str).collect();
+        let sections: Vec<_> = self
             .schema
             .iter()
             .flat_map(|schema| {
@@ -261,7 +337,9 @@ impl InspectorController {
                     let include_all = group.0.to_lowercase().contains(&query);
                     let fields: Vec<_> = paths
                         .iter()
-                        .filter_map(|path| self.field_view(schema, path, &query, include_all))
+                        .filter_map(|path| {
+                            self.field_view(schema, path, &query, include_all, &favorites)
+                        })
                         .collect();
                     (!fields.is_empty()).then(|| SectionView {
                         id: group.clone(),
@@ -271,9 +349,20 @@ impl InspectorController {
                 })
             })
             .collect();
+        let mut matched = HashMap::new();
+        if !favorites.is_empty() {
+            for section in &sections {
+                collect_favorites(&section.fields, &mut matched);
+            }
+        }
+        let favorites = favorite_paths
+            .iter()
+            .filter_map(|path| matched.get(path.as_str()).map(|&field| field.clone()))
+            .collect();
         InspectorView {
             schema: self.schema.clone(),
             filter: self.query.clone(),
+            favorites,
             sections,
         }
     }
@@ -284,6 +373,7 @@ impl InspectorController {
         path: &str,
         query: &str,
         all: bool,
+        favorites: &HashSet<&str>,
     ) -> Option<FieldView> {
         let field = self.fields.get(path)?;
         let all = all
@@ -292,12 +382,13 @@ impl InspectorController {
         let children: Vec<_> = field
             .children
             .iter()
-            .filter_map(|path| self.field_view(schema, path, query, all))
+            .filter_map(|path| self.field_view(schema, path, query, all, favorites))
             .collect();
         (all || !children.is_empty()).then(|| {
             field.view(
                 self.widgets.resolve(schema, path, &field.meta.kind),
                 self.driven.contains(path),
+                favorites.contains(path),
                 |channel| self.draft(path, channel).cloned(),
                 children,
             )
@@ -885,6 +976,15 @@ impl InspectorController {
 
     pub(crate) fn row_generation(&self, path: &str) -> (u64, u64) {
         row_generation(self.generation, &self.list_revisions, path)
+    }
+}
+
+fn collect_favorites<'a>(fields: &'a [FieldView], found: &mut HashMap<&'a str, &'a FieldView>) {
+    for field in fields {
+        if field.favorite {
+            found.insert(field.meta.path.as_str(), field);
+        }
+        collect_favorites(&field.children, found);
     }
 }
 

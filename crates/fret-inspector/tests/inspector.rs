@@ -142,6 +142,8 @@ fn object(values: impl IntoIterator<Item = (&'static str, UiValue)>) -> UiValue 
 
 #[derive(Clone)]
 struct Entry {
+    schema_name: &'static str,
+    omitted_field: Option<&'static str>,
     values: BTreeMap<&'static str, UiValue>,
     local: Option<UiValue>,
     playhead: u64,
@@ -153,11 +155,14 @@ struct Entry {
     widget_writes: usize,
     weight_locked: bool,
     tint_locked: bool,
+    title_locked: bool,
 }
 
 impl Entry {
     fn new() -> Self {
         Self {
+            schema_name: "Entry",
+            omitted_field: None,
             values: [
                 ("title", "Cloth".into()),
                 ("maybe", UiValue::Null),
@@ -191,13 +196,14 @@ impl Entry {
             widget_writes: 0,
             weight_locked: false,
             tint_locked: false,
+            title_locked: false,
         }
     }
 }
 
 impl UiReflect for Entry {
     fn schema(&self) -> Cow<'static, UiSchema> {
-        Cow::Owned(fret_schema!("Entry";
+        let mut schema = fret_schema!("Entry";
             "title" => "Fabric", FieldKind::String, category = "Description";
             "maybe" => "Optional text", FieldKind::Optional(Box::new(FieldKind::String)), category = "Description";
             "items" => "Samples", FieldKind::List(Box::new(FieldKind::Int { min: None, max: None })), category = "Data";
@@ -210,7 +216,12 @@ impl UiReflect for Entry {
             "weight" => "Weight", FieldKind::Float { min: None, max: None, drag_speed: 1.0 }, category = "Values";
             "curve" => "Curve", FieldKind::List(Box::new(FieldKind::Vec2 { drag_speed: 1.0 })), category = "Values";
             "ramp" => "Ramp", FieldKind::List(Box::new(FieldKind::Color)), category = "Values";
-        ))
+        );
+        schema.type_name = self.schema_name.into();
+        schema
+            .fields
+            .retain(|field| self.omitted_field != Some(field.path.as_str()));
+        Cow::Owned(schema)
     }
 
     fn get_field(&self, path: &str) -> Option<UiValue> {
@@ -290,7 +301,9 @@ impl UiReflect for Entry {
     }
 
     fn read_only_reason(&self, path: &str) -> Option<fret_data::reflect::SmolStr> {
-        ((self.weight_locked && path == "weight") || (self.tint_locked && path == "tint"))
+        ((self.weight_locked && path == "weight")
+            || (self.tint_locked && path == "tint")
+            || (self.title_locked && path == "title"))
             .then(|| "Locked by permissions".into())
     }
 
@@ -591,6 +604,10 @@ impl Harness {
 
     fn editor(&self, role: &str, label: &str) -> NodeId {
         let id = self.row(role, label)["id"].as_str().unwrap();
+        self.editor_for_row(id)
+    }
+
+    fn editor_for_row(&self, id: &str) -> NodeId {
         self.mount
             .live_nodes()
             .find(|&node| {
@@ -941,6 +958,295 @@ fn view_field(ui: &Harness, path: &str) -> fret_inspector::FieldView {
         .flat_map(|section| section.fields)
         .find(|field| field.meta.path == path)
         .unwrap()
+}
+
+fn favorite_paths(controller: &InspectorController) -> Vec<smol_str::SmolStr> {
+    controller
+        .view()
+        .favorites()
+        .iter()
+        .map(|field| field.meta.path.clone())
+        .collect()
+}
+
+#[test]
+fn favorites_restore_in_host_order_across_schemas_and_search() {
+    let mut entries = Entries(BTreeMap::from([
+        (target(A), Entry::new()),
+        (target(B), Entry::new()),
+    ]));
+    entries.0.get_mut(&target(B)).unwrap().schema_name = "Other";
+    let entry = SchemaId("Entry".into());
+    let other = SchemaId("Other".into());
+    let mut controller = InspectorController::default();
+    controller.set_favorites(
+        entry.clone(),
+        ["position", "missing", "title", "position", "items[0]"],
+    );
+    controller.set_favorites(other.clone(), ["tint", "title"]);
+    assert_eq!(
+        controller.favorites(entry.clone()),
+        ["position", "missing", "title", "items[0]"]
+    );
+    assert!(controller.view().favorites().is_empty());
+    controller.set_selection(DOCUMENT, [A]);
+    controller.refresh(&entries);
+    assert_eq!(
+        favorite_paths(&controller),
+        ["position", "title", "items[0]"]
+    );
+    assert!(controller.is_favorite(entry.clone(), "missing"));
+
+    let revision = controller.structure_revision();
+    controller.set_favorites(
+        entry.clone(),
+        ["position", "missing", "title", "items[0]", "position"],
+    );
+    assert_eq!(controller.structure_revision(), revision);
+    assert!(controller.toggle_favorite(other.clone(), "weight"));
+    assert_eq!(controller.structure_revision(), revision);
+    assert!(!controller.toggle_favorite(entry.clone(), "title"));
+    assert!(controller.toggle_favorite(entry.clone(), "title"));
+    assert_eq!(controller.structure_revision(), revision + 2);
+    assert_eq!(
+        favorite_paths(&controller),
+        ["position", "items[0]", "title"]
+    );
+
+    let view = controller.view();
+    let items = view
+        .sections
+        .iter()
+        .flat_map(|section| &section.fields)
+        .find(|field| field.meta.path == "items")
+        .unwrap();
+    assert_eq!(view.favorites()[1], items.children[0]);
+    assert!(items.children[0].favorite);
+    assert!(!items.favorite);
+    controller
+        .folds
+        .set(entry.clone(), GroupId("Description".into()), true);
+    assert_eq!(
+        favorite_paths(&controller),
+        ["position", "items[0]", "title"]
+    );
+    for (filter, expected) in [
+        ("  FABRIC ", vec!["title"]),
+        ("data", vec!["items[0]"]),
+        ("position", vec!["position"]),
+        ("no-matching-field", vec![]),
+    ] {
+        controller.set_filter(filter);
+        assert_eq!(favorite_paths(&controller), expected);
+    }
+    controller.set_filter("");
+
+    // Persist the public lists and restore them on a fresh pane before selecting anything.
+    let saved = [entry.clone(), other.clone()].map(|schema| {
+        let paths = controller.favorites(schema.clone()).to_vec();
+        (schema, paths)
+    });
+    let mut restored = InspectorController::default();
+    for (schema, paths) in saved {
+        restored.set_favorites(schema, paths);
+    }
+    restored.set_selection(DOCUMENT, [B]);
+    restored.refresh(&entries);
+    assert_eq!(favorite_paths(&restored), ["tint", "title", "weight"]);
+    restored.set_selection(DOCUMENT, [A]);
+    restored.refresh(&entries);
+    assert_eq!(favorite_paths(&restored), ["position", "items[0]", "title"]);
+
+    entries.0.get_mut(&target(A)).unwrap().omitted_field = Some("title");
+    restored.refresh(&entries);
+    assert_eq!(favorite_paths(&restored), ["position", "items[0]"]);
+    assert!(restored.is_favorite(entry.clone(), "title"));
+    let revision = restored.structure_revision();
+    restored.clear_favorites(other.clone());
+    assert_eq!(restored.structure_revision(), revision);
+    restored.clear_favorites(entry.clone());
+    restored.clear_favorites(entry.clone());
+    assert_eq!(restored.structure_revision(), revision + 1);
+    assert!(restored.favorites(entry).is_empty());
+    assert!(restored.view().favorites().is_empty());
+    restored.clear_selection();
+    restored.refresh(&entries);
+    assert!(restored.view().favorites().is_empty());
+}
+
+#[test]
+fn favorite_rows_share_drafts_permissions_and_history_with_canonical_rows() {
+    let mut ui = Harness::new();
+    let schema = SchemaId("Entry".into());
+    ui.inspector
+        .set_favorites(schema.clone(), ["title", "items", "items[0]"]);
+    ui.entries
+        .0
+        .get_mut(&target(B))
+        .unwrap()
+        .values
+        .insert("title", "Linen".into());
+    ui.inspector.set_selection(DOCUMENT, [A, B]);
+    ui.refresh();
+    let rows = |ui: &Harness| {
+        ui.rows()
+            .filter(|row| {
+                row.get("role").and_then(UiValue::as_str) == Some("field")
+                    && row.get("path").and_then(UiValue::as_str) == Some("title")
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let pair = rows(&ui);
+    assert_eq!(pair.len(), 2);
+    assert_eq!(pair[0]["in_favorites"], true.into());
+    assert_eq!(pair[1]["in_favorites"], false.into());
+    assert_ne!(pair[0]["id"], pair[1]["id"]);
+    for row in &pair {
+        assert_eq!(row["favorite"], true.into());
+        assert_eq!(row["state"], "mixed".into());
+    }
+    let favorite = ui.editor_for_row(pair[0]["id"].as_str().unwrap());
+    let canonical = ui.editor_for_row(pair[1]["id"].as_str().unwrap());
+    let unique_ids: std::collections::HashSet<_> =
+        ui.rows().map(|row| row["id"].as_str().unwrap()).collect();
+    assert_eq!(unique_ids.len(), ui.rows().count());
+    let mut history = EditHistory::<DocumentEdit>::default();
+    let deliver = |ui: &mut Harness,
+                   history: &mut EditHistory<DocumentEdit>,
+                   source,
+                   tx,
+                   phase,
+                   text: &str| {
+        let binding = ui.mount.write_binding(source, "value").unwrap();
+        let action = UiAction::SetPath {
+            source,
+            path: binding.path,
+            mode: EditMode::Absolute(text.into()),
+            phase,
+            reason: fret_core::ChangeReason::Typing,
+            source_kind: ChangeSource::Keyboard,
+            seat: SeatId::PRIMARY,
+            surface: ui.tree.surface_origin(ui.mount.root()),
+            tx,
+            channel: None,
+        };
+        ui.parts.handle_action(
+            &mut ui.inspector,
+            &ui.tree,
+            &ui.store,
+            &ui.mount,
+            &action,
+            &mut history.recording(&mut ReflectedSink(&mut ui.entries)),
+        )
+    };
+    let assert_same_view = |ui: &Harness| {
+        let canonical = view_field(ui, "title");
+        assert_eq!(&ui.inspector.view().favorites()[0], &canonical);
+        canonical
+    };
+    assert_eq!(assert_same_view(&ui).value, Consensus::Mixed);
+    for terminal in [EditPhase::Cancel, EditPhase::Commit] {
+        let tx = TransactionId::allocate();
+        for phase in [EditPhase::Begin, EditPhase::Live] {
+            assert_eq!(
+                deliver(&mut ui, &mut history, favorite, tx, phase, "Wool"),
+                InspectorAction::Handled
+            );
+            assert_eq!(
+                assert_same_view(&ui).draft.unwrap().mode,
+                EditMode::Absolute("Wool".into())
+            );
+            assert_eq!(history.undo_len(), 0);
+        }
+        ui.refresh();
+        for row in rows(&ui) {
+            assert_eq!(row["value"], "Wool".into());
+        }
+        // The canonical editor addresses the same field and cannot take over an active gesture.
+        assert_eq!(
+            deliver(
+                &mut ui,
+                &mut history,
+                canonical,
+                TransactionId::allocate(),
+                EditPhase::Commit,
+                "Other"
+            ),
+            InspectorAction::Handled
+        );
+        let result = deliver(&mut ui, &mut history, favorite, tx, terminal, "Wool");
+        if terminal == EditPhase::Cancel {
+            assert_eq!(result, InspectorAction::Handled);
+            assert_eq!(assert_same_view(&ui).value, Consensus::Mixed);
+        } else {
+            assert!(
+                matches!(result, InspectorAction::Applied(receipt) if receipt.applied.changes.len() == 2)
+            );
+            assert_eq!(assert_same_view(&ui).value, Consensus::Same("Wool".into()));
+        }
+        assert!(assert_same_view(&ui).draft.is_none());
+        ui.refresh();
+    }
+    assert_eq!(history.undo_len(), 1);
+    assert!(
+        history
+            .try_undo(|edits| ReflectedSink(&mut ui.entries)
+                .apply(edits[0].reversed())
+                .map(drop))
+            .unwrap()
+    );
+    ui.refresh();
+    assert_eq!(assert_same_view(&ui).value, Consensus::Mixed);
+
+    ui.entries.0.get_mut(&target(B)).unwrap().title_locked = true;
+    ui.refresh();
+    for source in [favorite, canonical] {
+        assert!(
+            matches!(deliver(&mut ui, &mut history, source, TransactionId::allocate(), EditPhase::Commit, "Blocked"), InspectorAction::Rejected(issue) if issue.code == "field.read_only")
+        );
+    }
+    assert!(assert_same_view(&ui).read_only);
+    assert_eq!(
+        assert_same_view(&ui).read_only_reason.as_deref(),
+        Some("Locked by permissions")
+    );
+    ui.entries.0.get_mut(&target(B)).unwrap().title_locked = false;
+    ui.inspector.set_field_driven("title", true);
+    ui.refresh();
+    for source in [favorite, canonical] {
+        assert!(
+            matches!(deliver(&mut ui, &mut history, source, TransactionId::allocate(), EditPhase::Begin, "Blocked"), InspectorAction::Rejected(issue) if issue.code == "field.read_only")
+        );
+    }
+    assert!(assert_same_view(&ui).driven);
+    assert_eq!(history.undo_len(), 0);
+
+    ui.inspector.set_field_driven("title", false);
+    ui.entries.0.get_mut(&target(B)).unwrap().rejects_title = true;
+    ui.refresh();
+    assert!(
+        matches!(deliver(&mut ui, &mut history, favorite, TransactionId::allocate(), EditPhase::Commit, "reserved"), InspectorAction::Rejected(issue) if issue.code == "name.reserved")
+    );
+    assert_eq!(
+        assert_same_view(&ui).draft.unwrap().issue.unwrap().code,
+        "name.reserved"
+    );
+    ui.refresh();
+    for row in rows(&ui) {
+        assert_eq!(row["error_code"], "name.reserved".into());
+    }
+    assert_eq!(history.undo_len(), 0);
+
+    ui.inspector.set_selection(DOCUMENT, [A]);
+    ui.refresh();
+    let pair = rows(&ui);
+    let favorite = ui.editor_for_row(pair[0]["id"].as_str().unwrap());
+    assert!(
+        matches!(deliver(&mut ui, &mut history, favorite, TransactionId::allocate(), EditPhase::Commit, "Silk"), InspectorAction::Applied(receipt) if receipt.applied.changes.len() == 1)
+    );
+    assert_eq!(assert_same_view(&ui).value, Consensus::Same("Silk".into()));
+    assert_eq!(history.undo_len(), 1);
 }
 
 #[test]
