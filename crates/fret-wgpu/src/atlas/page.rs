@@ -73,11 +73,8 @@ impl Page {
         }
     }
 
-    pub fn touch(&mut self, serial: u64, pins: &mut Vec<Arc<()>>) {
-        if self.used != serial {
-            self.used = serial;
-            pins.push(Arc::clone(&self.pin));
-        }
+    pub fn touch(&mut self, serial: u64) -> Option<Arc<()>> {
+        (std::mem::replace(&mut self.used, serial) != serial).then(|| Arc::clone(&self.pin))
     }
 
     pub fn is_pinned(&self) -> bool {

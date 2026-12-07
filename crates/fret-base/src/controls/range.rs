@@ -7,8 +7,8 @@ use fret_core::{
     behaviors::Interaction,
     input::{
         ArenaCandidateId, CandidateState, ControlKeys, DragAxis, GestureCollector, GestureId,
-        GestureRegistration, GestureSpec, OwnerStamp, PointerCapture, PointerLockCursor,
-        SequencePhase,
+        GestureRegistration, GestureSpec, InputDeviceId, OwnerStamp, PointerCapture,
+        PointerLockCursor, SequencePhase,
     },
     layout::{FlexDirection, Length, Position},
     semantics::{
@@ -25,7 +25,8 @@ use fret_render::Rect;
 use smallvec::SmallVec;
 
 use super::{
-    BaseRuntime, ControlEvent, ControlInput, ControlState, RoutedInput, authored_order, rtl,
+    BaseRuntime, ControlEvent, ControlInput, ControlState, PointerContact, RoutedInput,
+    authored_order, rtl,
 };
 use crate::{
     ControlId, ControlKind, ControlPartSpec, ControlPortSpec, ControlProjector, ControlSpec,
@@ -702,6 +703,7 @@ impl ScrollOverlay {
 
 #[derive(Clone, Copy, Debug)]
 struct Drag {
+    device: InputDeviceId,
     pointer: PointerId,
     target: NodeId,
     original_target: NodeId,
@@ -718,6 +720,10 @@ struct Drag {
 }
 
 impl Drag {
+    fn contact(self) -> PointerContact {
+        (self.device, self.pointer)
+    }
+
     fn capture_target(self) -> NodeId {
         match self.capture {
             RangeCapture::Pending { target, .. } => target,
@@ -753,12 +759,13 @@ struct RangePress {
 impl RangePress {
     fn drag(
         self,
-        pointer: PointerId,
+        (device, pointer): PointerContact,
         point: [f32; 2],
         gesture: GestureId,
         candidate: ArenaCandidateId,
     ) -> Drag {
         Drag {
+            device,
             pointer,
             target: self.target.node,
             original_target: self.target.node,
@@ -1978,7 +1985,7 @@ impl BaseRuntime {
                 || range.target(control, drag.target).is_none_or(|target| {
                     target.axis != drag.axis || range.track(control, target) != Some(drag.track)
                 }))
-            && self.captured_range_target(tree, drag.pointer).is_none()
+            && self.captured_range_target(tree, drag.contact()).is_none()
         {
             self.cancel_edit(tree, id, false, fret_core::ChangeReason::CaptureLost);
         }
@@ -2056,17 +2063,21 @@ impl BaseRuntime {
     }
 
     pub(super) fn route_range(&mut self, input: &mut RoutedInput<'_>) -> bool {
+        let device = input.pointer_device;
         let consumed = match *input.event {
             InputEvent::PointerDown {
                 id,
                 point,
                 button: PointerButton::Primary,
-            } => self.begin_range_drag(input, id, point),
-            InputEvent::PointerMove { id, point, .. } if self.range_drags.contains_key(&id) => {
-                if self.captured_range_target(input.tree, id).is_some() {
-                    self.move_range_drag(input, id, point);
+            } => self.begin_range_drag(input, (device, id), point),
+            InputEvent::PointerMove { id, point, .. }
+                if self.range_drags.contains_key(&(device, id)) =>
+            {
+                let contact = (device, id);
+                if self.captured_range_target(input.tree, contact).is_some() {
+                    self.move_range_drag(input, contact, point);
                 } else {
-                    self.finish_range_drag(input, id, false);
+                    self.finish_range_drag(input, contact, false);
                 }
                 true
             }
@@ -2074,9 +2085,11 @@ impl BaseRuntime {
                 id,
                 point,
                 button: PointerButton::Primary,
-            } if self.range_drags.contains_key(&id) => self.release_range_drag(input, id, point),
-            InputEvent::PointerCancel { id } if self.range_drags.contains_key(&id) => {
-                self.finish_range_drag(input, id, false);
+            } if self.range_drags.contains_key(&(device, id)) => {
+                self.release_range_drag(input, (device, id), point)
+            }
+            InputEvent::PointerCancel { id } if self.range_drags.contains_key(&(device, id)) => {
+                self.finish_range_drag(input, (device, id), false);
                 true
             }
             InputEvent::DoubleTap { .. } => self.reset_split(input),
@@ -2212,7 +2225,8 @@ impl BaseRuntime {
             return;
         };
         let pointer = sequence.key.pointer;
-        if self.range_drags.contains_key(&pointer) {
+        let contact = (sequence.key.device, pointer);
+        if self.range_drags.contains_key(&contact) {
             return;
         }
         let Some((id, press)) = self.range_press(
@@ -2251,39 +2265,40 @@ impl BaseRuntime {
         }) else {
             return;
         };
-        self.store_range_drag(id, press.drag(pointer, sequence.down, gesture, candidate));
+        self.store_range_drag(id, press.drag(contact, sequence.down, gesture, candidate));
     }
 
     fn store_range_drag(&mut self, id: ControlId, drag: Drag) {
         if let Behavior::Range(range) = &mut self.controls[id].behavior {
             range.drag = Some(drag);
-            self.range_drags.insert(drag.pointer, id);
+            self.range_drags.insert(drag.contact(), id);
         }
     }
 
     fn begin_range_drag(
         &mut self,
         input: &mut RoutedInput<'_>,
-        pointer: PointerId,
+        contact: PointerContact,
         point: [f32; 2],
     ) -> bool {
+        let (device, pointer) = contact;
         let Some(hit) = input.target else {
             return false;
         };
         let Some(capture) = input
             .tree
-            .pointer_capture(pointer)
+            .pointer_capture_for_device(device, pointer)
             .filter(|capture| capture.target == hit)
         else {
             return false;
         };
-        let (id, mut drag) = if let Some(drag) = self.range_drag(pointer) {
+        let (id, mut drag) = if let Some(drag) = self.range_drag(contact) {
             if drag.capture_target() != capture.target
-                || self.captured_range_target(input.tree, pointer).is_none()
+                || self.captured_range_target(input.tree, contact).is_none()
             {
                 return false;
             }
-            (self.range_drags[&pointer], drag)
+            (self.range_drags[&contact], drag)
         } else {
             let Some((id, press)) =
                 self.range_press(input.tree, input.store, input.surface, hit, pointer, point)
@@ -2296,7 +2311,9 @@ impl BaseRuntime {
             };
             match &range.model {
                 Model::Slider(_) => return false,
-                Model::Split(split) if input.tree.pointer_press_count(pointer) == Some(2) => {
+                Model::Split(split)
+                    if input.tree.pointer_press_count_for_device(device, pointer) == Some(2) =>
+                {
                     return range
                         .adjust(control, press.target, split.reset)
                         .is_some_and(|(next, value)| {
@@ -2306,11 +2323,12 @@ impl BaseRuntime {
                 }
                 _ => {}
             }
-            let Some(gesture) =
-                input
-                    .tree
-                    .pointer_gesture(input.surface, pointer, PointerButton::Primary)
-            else {
+            let Some(gesture) = input.tree.pointer_gesture_for_device(
+                input.surface,
+                device,
+                pointer,
+                PointerButton::Primary,
+            ) else {
                 return false;
             };
             let Ok(candidate) = self.register_control_gesture(
@@ -2323,7 +2341,7 @@ impl BaseRuntime {
             ) else {
                 return false;
             };
-            (id, press.drag(pointer, point, gesture, candidate))
+            (id, press.drag(contact, point, gesture, candidate))
         };
         let immediate = input
             .tree
@@ -2386,7 +2404,7 @@ impl BaseRuntime {
                     if let Behavior::Range(range) = &mut self.controls[id].behavior {
                         range.drag = None;
                     }
-                    self.range_drags.remove(&drag.pointer);
+                    self.range_drags.remove(&drag.contact());
                     self.cancel_edit(input.tree, id, false, ChangeReason::Drag);
                 }
                 self.handle_with_reason(
@@ -2417,11 +2435,11 @@ impl BaseRuntime {
     fn release_range_drag(
         &mut self,
         input: &mut RoutedInput<'_>,
-        pointer: PointerId,
+        contact: PointerContact,
         point: [f32; 2],
     ) -> bool {
-        let release = self.range_drag(pointer).filter(|&drag| {
-            self.valid_range_drag(input.tree, self.range_drags[&pointer], drag)
+        let release = self.range_drag(contact).filter(|&drag| {
+            self.valid_range_drag(input.tree, self.range_drags[&contact], drag)
                 && input
                     .tree
                     .gesture_arena()
@@ -2444,12 +2462,12 @@ impl BaseRuntime {
                 }
                 RangeCapture::Pending { .. } => {}
                 RangeCapture::Editing if point != drag.point => {
-                    self.preview_range_drag(input, self.range_drags[&pointer], point, false);
+                    self.preview_range_drag(input, self.range_drags[&contact], point, false);
                 }
                 RangeCapture::Editing => {}
             }
         }
-        self.finish_range_drag(input, pointer, release.is_some());
+        self.finish_range_drag(input, contact, release.is_some());
         true
     }
 
@@ -2459,7 +2477,7 @@ impl BaseRuntime {
         drag: Drag,
         point: [f32; 2],
     ) -> bool {
-        let id = self.range_drags[&drag.pointer];
+        let id = self.range_drags[&drag.contact()];
         let _ = self.take_range_drag(input.tree, id);
         if input
             .tree
@@ -2500,31 +2518,36 @@ impl BaseRuntime {
             .is_some()
     }
 
-    fn range_drag(&self, pointer: PointerId) -> Option<Drag> {
-        let id = *self.range_drags.get(&pointer)?;
+    fn range_drag(&self, contact: PointerContact) -> Option<Drag> {
+        let id = *self.range_drags.get(&contact)?;
         let Behavior::Range(range) = &self.controls.get(id)?.behavior else {
             return None;
         };
-        range.drag.filter(|drag| drag.pointer == pointer)
+        range.drag.filter(|drag| drag.contact() == contact)
     }
 
     pub(super) fn captured_range_target(
         &self,
         tree: &UiTree,
-        pointer: PointerId,
+        contact: PointerContact,
     ) -> Option<NodeId> {
-        let drag = self.range_drag(pointer)?;
-        let capture = tree.pointer_capture(pointer)?;
+        let (device, pointer) = contact;
+        let drag = self.range_drag(contact)?;
+        let capture = tree.pointer_capture_for_device(device, pointer)?;
         (capture.target == drag.capture_target()
             && capture.button == PointerButton::Primary
-            && tree.pointer_gesture(tree.interaction_root(drag.target), pointer, capture.button)
-                == Some(drag.gesture)
+            && tree.pointer_gesture_for_device(
+                tree.interaction_root(drag.target),
+                device,
+                pointer,
+                capture.button,
+            ) == Some(drag.gesture)
             && matches!(
                 tree.gesture_arena()
                     .candidate_state(drag.gesture, drag.candidate),
                 Some(CandidateState::Pending | CandidateState::Claimed)
             )
-            && self.valid_range_drag(tree, self.range_drags[&pointer], drag))
+            && self.valid_range_drag(tree, self.range_drags[&contact], drag))
         .then_some(drag.target)
     }
 
@@ -2552,13 +2575,13 @@ impl BaseRuntime {
     fn move_range_drag(
         &mut self,
         input: &mut RoutedInput<'_>,
-        pointer: PointerId,
+        contact: PointerContact,
         point: [f32; 2],
     ) {
-        let Some(mut drag) = self.range_drag(pointer).filter(|drag| drag.point != point) else {
+        let Some(mut drag) = self.range_drag(contact).filter(|drag| drag.point != point) else {
             return;
         };
-        let id = self.range_drags[&pointer];
+        let id = self.range_drags[&contact];
         if matches!(drag.capture, RangeCapture::Pending { .. }) {
             if input
                 .tree
@@ -2569,7 +2592,7 @@ impl BaseRuntime {
                 return;
             }
             if !self.claim_range_edit(input, id, &mut drag) {
-                self.finish_range_drag(input, pointer, false);
+                self.finish_range_drag(input, contact, false);
                 return;
             }
             self.store_range_drag(id, drag);
@@ -2617,7 +2640,14 @@ impl BaseRuntime {
                     next,
                     Interaction::Edit,
                 );
-            if !eligible || captured && !input.tree.transfer_pointer_capture(drag.pointer, next) {
+            if !eligible
+                || captured
+                    && !input.tree.transfer_pointer_capture_for_device(
+                        drag.device,
+                        drag.pointer,
+                        next,
+                    )
+            {
                 return;
             }
             if let Some(draft) = self.controls[id].draft.as_mut() {
@@ -2647,8 +2677,13 @@ impl BaseRuntime {
         }
     }
 
-    fn finish_range_drag(&mut self, input: &mut RoutedInput<'_>, pointer: PointerId, submit: bool) {
-        let Some(&id) = self.range_drags.get(&pointer) else {
+    fn finish_range_drag(
+        &mut self,
+        input: &mut RoutedInput<'_>,
+        contact: PointerContact,
+        submit: bool,
+    ) {
+        let Some(&id) = self.range_drags.get(&contact) else {
             return;
         };
         if !submit || self.controls[id].port.is_secret(input.store) {
@@ -2694,7 +2729,7 @@ impl BaseRuntime {
             return None;
         };
         let drag = range.drag.take()?;
-        self.range_drags.remove(&drag.pointer);
+        self.range_drags.remove(&drag.contact());
         tree.cancel_gesture_candidate(drag.gesture, drag.candidate);
         Some(drag)
     }

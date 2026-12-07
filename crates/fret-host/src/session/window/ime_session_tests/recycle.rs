@@ -145,21 +145,20 @@ template Row {
     ui.tree.set_text_editing(editor, true);
     let mut native_ime = ImeCache::default();
     assert!(settle(&mut native_ime, &ui, &mut text).contains(&ImeUpdate::Allowed(true)));
-    let old_session = enable(&mut native_ime, &mut ui);
+    let enabled = enable(&mut native_ime, &mut ui);
     let preedit = Ime::Preedit("編".into(), Some((3, 3)));
     assert_eq!(
         native_ime.admit_event(SURFACE, &ui, &preedit),
-        Some(old_session)
+        Some(enabled)
     );
     assert!(send(&mut ui, ime_input(preedit).unwrap()).consumed);
     let mark = ui.tree.marked_range_utf16(editor).unwrap();
     let ime = ui.tree.text_ime_epoch(editor);
     let up = PointerPhase::Up(primary).at(finger, moved);
     let late_ime = Ime::Commit("late composition".into());
-    assert_eq!(
-        native_ime.admit_event(SURFACE, &ui, &late_ime),
-        Some(old_session)
-    );
+    let old_session = native_ime.admit_event(SURFACE, &ui, &late_ime).unwrap();
+    assert_eq!(old_session.ime_session_epoch, enabled.ime_session_epoch);
+    assert_ne!(old_session.doc_revision, enabled.doc_revision);
     let spec = TransitionSpec {
         duration: 0.4,
         curve: Curve::Linear,

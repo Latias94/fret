@@ -114,6 +114,7 @@ impl std::error::Error for CpuRenderError {}
 /// Scratch capacity grows on demand and is reused on subsequent frames.
 pub struct CpuUiRenderer {
     glyphs: CpuGlyphCache,
+    private_glyphs: Option<Box<CpuGlyphCache>>,
     textures: FxHashMap<TextureId, CpuTexture>,
     scene: Scene,
     scratch: Scratch,
@@ -142,6 +143,7 @@ impl Default for CpuUiRenderer {
     fn default() -> Self {
         Self {
             glyphs: CpuGlyphCache::default(),
+            private_glyphs: None,
             textures: FxHashMap::default(),
             scene: Scene::default(),
             scratch: Scratch::default(),
@@ -190,6 +192,7 @@ impl CpuUiRenderer {
         self.material = hook;
     }
 
+    /// Configures the shared public cache. Secret text uses a separate 256 KiB cache.
     pub fn glyph_cache_mut(&mut self) -> &mut CpuGlyphCache {
         &mut self.glyphs
     }
@@ -253,7 +256,7 @@ impl CpuUiRenderer {
                 scale,
                 backdrop: self.backdrop,
             },
-            &mut self.glyphs,
+            (&mut self.glyphs, &mut self.private_glyphs),
         );
         let result = stats.map(|mut stats| {
             let frame = Frame {

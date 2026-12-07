@@ -54,7 +54,7 @@ use fret_core::text::{ResolvedTextStyle, TextLayoutCache};
 use fret_core::{
     ChangeSource, CursorIcon, CursorResolver, EventKind, FrameClockSample, InputEvent,
     InputResponse, NodeId, NodeKind, PointerId, SeatId, ShortcutPlatform, SurfaceOrigin,
-    SurfaceWakeDemand, UiAction, UiCue, UiTree, WakeDemand,
+    SurfaceWakeDemand, TransactionId, UiAction, UiCue, UiTree, WakeDemand,
 };
 use fret_data::frame::{
     PublishedAction, PublishedBatch, SurfaceFrame, SurfaceFrameInput, SurfaceFrameResult,
@@ -157,6 +157,8 @@ records! {
         CpuBackendDisabled,
         #[error("a shared GPU requires the Auto or Wgpu backend")]
         CpuWithSharedGpu,
+        #[error("the selected rendering backend is unavailable")]
+        BackendUnavailable,
         #[error(transparent)]
         Blueprint(#[from] fret_data::BlueprintError),
         #[cfg(feature = "devtools")]
@@ -167,8 +169,24 @@ records! {
         Vello(#[from] fret_wgpu::VelloLayerError),
         #[error("native popup positioning is unavailable for this owner and anchor")]
         PopupUnavailable,
+        #[error("popup surface {0:?} is already open")]
+        PopupAlreadyOpen(SurfaceId),
+        #[error("surface {0:?} is not registered and could not be restored")]
+        MissingSurface(SurfaceId),
+        #[error("surface {0:?} already has a presentation")]
+        SurfaceAlreadyPresented(SurfaceId),
+        #[error("window {0:?} is unavailable")]
+        WindowUnavailable(HostWindowId),
+        #[error("surface {0:?} has no window presentation")]
+        SurfaceNotPresented(SurfaceId),
+        #[error("window {0:?} rejected the pointer lock request")]
+        PointerLockRejected(HostWindowId),
+        #[error("the session is closing")]
+        SessionClosing,
         #[error("dock transaction was rejected")]
         Dock,
+        #[error("a dock pane produced an incompatible or invalid draw list")]
+        InvalidDockDrawList,
         #[error(transparent)]
         DockRuntime(#[from] dockspace::runtime::DockspaceRuntimeError),
         #[error(transparent)]
@@ -190,6 +208,7 @@ records! {
         active_touches: Vec<PointerId>,
         shortcut_epoch: Instant,
         published_actions: Vec<PublishedAction>,
+        delivered_edits: HashMap<TransactionId, Vec<PublishedAction>>,
     }
 }
 
@@ -210,6 +229,7 @@ impl HostedSurface {
                 active_touches: Vec::new(),
                 shortcut_epoch: Instant::now(),
                 published_actions: Vec::new(),
+                delivered_edits: HashMap::new(),
             }
         };
         /// Routes a native request through the published tree, host, and built-in controls.
@@ -331,11 +351,12 @@ impl HostedSurface {
         self.tree.surface_origin(self.root)
     }
 
-    /// Metadata from the current native action batch, available during `on_actions`.
+    /// Metadata for an item borrowed from the current native batch during `on_actions`.
+    /// An equal action copied or queued elsewhere does not identify the batch item.
     pub fn published_action(&self, action: &UiAction) -> Option<&PublishedAction> {
         self.published_actions
             .iter()
-            .find(|item| item.action == *action)
+            .find(|item| std::ptr::eq(&item.action, action))
     }
 
     /// The current native batch, available during `HostApp::on_actions`.
@@ -347,6 +368,13 @@ impl HostedSurface {
     /// Actions queued by the callback remain pending for the next publication.
     pub fn take_published_actions(&mut self) -> Vec<PublishedAction> {
         std::mem::take(&mut self.published_actions)
+    }
+
+    fn request_publication_after(&mut self, revision: u64) {
+        if self.store.value_revision() != revision || self.store.has_pending_publication(&self.tree)
+        {
+            self.tree.request_anim_frame(self.root);
+        }
     }
 
     fn sample_control_clock(&mut self, now: Instant) {
@@ -361,15 +389,16 @@ impl HostedSurface {
         u64::try_from(nanos).unwrap_or(u64::MAX)
     }
 
-    fn advance_native_frame(&mut self, input: &mut SurfaceFrameInput, now: Instant) {
-        let clock = FrameClockSample {
-            frame_epoch: self.controls.frame_counter().saturating_add(1),
-            dt_seconds: input.delta_seconds,
+    fn next_native_frame_epoch(&self) -> u64 {
+        self.controls.frame_counter().saturating_add(1)
+    }
+
+    fn native_frame_clock(&self, dt_seconds: f32, now: Instant) -> FrameClockSample {
+        FrameClockSample {
+            frame_epoch: self.next_native_frame_epoch(),
+            dt_seconds,
             monotonic_ns: self.control_clock_ns(now),
-        };
-        self.controls
-            .advance_for_frame(&mut self.tree, &mut self.store, clock);
-        *input = input.with_frame_epoch(clock.frame_epoch);
+        }
     }
 
     fn advance_shortcut_clock(&mut self, now: Instant) -> bool {
@@ -605,7 +634,38 @@ impl HostedSurface {
     pub fn step_with_app(
         &mut self,
         surface: SurfaceId,
+        input: SurfaceFrameInput,
+        text: &mut TextLayoutCache,
+        app: &mut impl HostApp,
+    ) -> Result<SurfaceFrameResult, HostError> {
+        self.step_with_app_at(surface, input, Instant::now(), text, app)
+    }
+
+    /// Runs a surface frame with a caller-sampled native monotonic time.
+    pub fn step_with_app_at(
+        &mut self,
+        surface: SurfaceId,
         mut input: SurfaceFrameInput,
+        now: Instant,
+        text: &mut TextLayoutCache,
+        app: &mut impl HostApp,
+    ) -> Result<SurfaceFrameResult, HostError> {
+        input.root = self.root;
+        let mut clock = self.native_frame_clock(input.delta_seconds, now);
+        clock.frame_epoch = input.frame_epoch().unwrap_or(clock.frame_epoch);
+        self.tree
+            .flush_diagnostics(clock.frame_epoch, fret_core::FrameStage::InputArbitration);
+        let mut runtime = self.control_frame(text).with_clock(clock);
+        runtime.set_frame_metrics(input);
+        app.flush_surface_mounts(surface, &mut runtime)?;
+        self.finish_app_frame(surface, input, clock, text, app)
+    }
+
+    fn finish_app_frame(
+        &mut self,
+        surface: SurfaceId,
+        mut input: SurfaceFrameInput,
+        clock: FrameClockSample,
         text: &mut TextLayoutCache,
         app: &mut impl HostApp,
     ) -> Result<SurfaceFrameResult, HostError> {
@@ -614,7 +674,7 @@ impl HostedSurface {
         let inspector = &mut self.inspector;
         #[cfg(feature = "devtools")]
         let started = inspector.is_open().then(Instant::now);
-        let mut runtime = UiSurfaceRuntime::new(
+        let runtime = UiSurfaceRuntime::new(
             SurfaceFrame {
                 tree: &mut self.tree,
                 store: &mut self.store,
@@ -623,12 +683,10 @@ impl HostedSurface {
                 draw_list: &mut self.list,
             },
             &mut self.controls,
-        );
-        runtime.set_frame_metrics(input);
-        runtime.advance(
-            std::time::Duration::try_from_secs_f32(input.delta_seconds).unwrap_or_default(),
-        );
-        app.flush_surface_mounts(surface, &mut runtime)?;
+        )
+        .with_clock(clock);
+        #[cfg(feature = "devtools")]
+        let mut runtime = runtime;
         let layout = |app: &mut &mut _,
                       input: SurfaceFrameInput,
                       tree: &mut UiTree,
@@ -678,8 +736,17 @@ impl HostedSurface {
         text: &mut TextLayoutCache,
         app: &mut impl HostApp,
     ) -> Result<(), HostError> {
+        if self.store.has_pending_publication(&self.tree) {
+            return Ok(());
+        }
+        let epoch = self.next_native_frame_epoch();
         let mut runtime = self.control_frame(text);
-        app.flush_surface_mounts(surface, &mut runtime)?;
+        let result = app.flush_surface_mounts(surface, &mut runtime);
+        runtime
+            .frame
+            .tree
+            .flush_diagnostics(epoch, fret_core::FrameStage::Publication);
+        result?;
         runtime.refresh_input_state();
         Ok(())
     }
@@ -689,8 +756,14 @@ impl HostedSurface {
         surface: SurfaceId,
         text: &mut TextLayoutCache,
         app: &mut impl HostApp,
+        frame: Option<(SurfaceFrameInput, FrameClockSample)>,
     ) -> Result<(PublishedBatch, Option<BlueprintError>), HostError> {
         let mut runtime = self.control_frame(text);
+        if let Some((input, clock)) = frame {
+            runtime = runtime.with_clock(clock);
+            runtime.set_frame_metrics(input);
+            runtime.advance(std::time::Duration::ZERO);
+        }
         runtime.capture_publication();
         let result = app.flush_surface_mounts(surface, &mut runtime);
         if let Some(batch) = runtime.take_publication() {
@@ -919,10 +992,10 @@ pub trait HostApp {
         std::iter::empty()
     }
 
-    /// Resolves mounts before input layout, presentation, or accessibility publication.
+    /// Supplies mounts for input layout, presentation, or accessibility publication.
     ///
     /// Override this to call [`UiSurfaceRuntime::flush_with_mount_deltas`] for external kit
-    /// controllers. Supply all interdependent mounts in the same call. See
+    /// controllers. Supply all interdependent mounts in a single runtime flush. See
     /// [`HostedSurface::flush_with_mount_deltas`] for tracking and unmount
     /// behavior. Expose the same mounts through [`Self::frame_mounts`] for DevTools.
     fn flush_surface_mounts(
@@ -979,13 +1052,15 @@ pub trait HostApp {
         /// Claims a validated accessibility request before the built-in widget controller.
         /// For a relative numeric action, the proposed value uses current surface state.
         fn handle_semantic_action(&mut self, _id: SurfaceId, _ui: &mut HostedSurface, _request: SemanticActionRequest) -> bool = false;
-        /// Prepares application resources before a WGPU frame.
+        /// Prepares application resources after mount publication and before WGPU rendering.
+        /// Changes to source values schedule a new frame to publish their mounted bindings.
         fn before_frame(
             &mut self, _id: SurfaceId, _ui: &mut HostedSurface, _gpu: &mut SharedGpuContext,
             _encoder: &mut wgpu::CommandEncoder, _input: SurfaceFrameInput, _text: &mut TextLayoutCache,
         ) -> FrameRequests = FrameRequests::default();
         #[cfg(feature = "backend-cpu")]
-        /// Prepares application resources and requests redraws before a software frame.
+        /// Prepares application resources after mount publication and before software rendering.
+        /// Changes to source values schedule a new frame to publish their mounted bindings.
         fn before_cpu_frame(
             &mut self, _id: SurfaceId, _ui: &mut HostedSurface, _cpu: &mut SharedCpuContext,
             _input: SurfaceFrameInput, _text: &mut TextLayoutCache,
@@ -1092,6 +1167,31 @@ accessors! {
 }
 
 impl HostSession {
+    #[doc(hidden)]
+    pub fn prepare_show(
+        &mut self,
+        app: &mut impl HostApp,
+        surface: SurfaceId,
+    ) -> Result<Option<HostWindowId>, HostError> {
+        if let Some(window) = self.window_for_surface(surface)
+            && window != HostWindowId::PRIMARY
+        {
+            return Ok(Some(window));
+        }
+        if !restore_surface(app, &mut self.surfaces, surface) {
+            return Err(HostError::MissingSurface(surface));
+        }
+        if let Some(dock) = &mut self.dock {
+            dock.show(surface)?;
+        }
+        Ok(None)
+    }
+
+    /// Borrows a registered surface, including one that is not currently presented.
+    pub fn surface_mut(&mut self, surface: SurfaceId) -> Option<&mut HostedSurface> {
+        self.surfaces.get_mut(&surface).map(|(ui, _)| ui.as_mut())
+    }
+
     /// Returns the most recently active committed document, excluding utility surfaces.
     pub fn active_document_context(&self) -> Option<ActiveDocumentPane> {
         self.documents.iter().rev().copied().find(|document| {

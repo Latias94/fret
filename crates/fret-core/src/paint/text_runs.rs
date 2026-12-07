@@ -97,7 +97,8 @@ pub fn inspect_text_runs(
                 clips.pop();
             }
             DrawCmd::GlyphRun {
-                source: GlyphRunSource::Text { start, count },
+                source:
+                    GlyphRunSource::Text { start, count } | GlyphRunSource::PrivateText { start, count },
                 color,
                 offset,
                 stroke_width,

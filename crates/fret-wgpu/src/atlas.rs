@@ -88,22 +88,19 @@ impl Tile {
 }
 
 /// Prepared states and recorded passes independently retain their tiles.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct GlyphPins {
-    pub pages: Vec<Arc<()>>,
+    pub pages: Vec<GlyphPagePin>,
     retired: AtomicBool,
+}
+
+#[derive(Debug)]
+pub(crate) struct GlyphPagePin {
+    page: Arc<()>,
     collect_pages: Arc<AtomicBool>,
 }
 
 impl GlyphPins {
-    pub fn new(collect_pages: &Arc<AtomicBool>) -> Self {
-        Self {
-            pages: Vec::new(),
-            retired: AtomicBool::new(false),
-            collect_pages: Arc::clone(collect_pages),
-        }
-    }
-
     pub fn retire(&self) {
         self.retired.store(true, Ordering::Relaxed);
     }
@@ -111,9 +108,15 @@ impl GlyphPins {
 
 impl Drop for GlyphPins {
     fn drop(&mut self) {
-        if self.retired.load(Ordering::Relaxed) && !self.pages.is_empty() {
-            self.pages.clear();
-            self.collect_pages.store(true, Ordering::Release);
+        if self.retired.load(Ordering::Relaxed) {
+            for GlyphPagePin {
+                page,
+                collect_pages,
+            } in self.pages.drain(..)
+            {
+                drop(page);
+                collect_pages.store(true, Ordering::Release);
+            }
         }
     }
 }
@@ -201,10 +204,6 @@ impl GlyphAtlas {
         self.pages.iter().flatten().count()
     }
 
-    pub fn empty_pins(&self) -> Arc<GlyphPins> {
-        Arc::new(GlyphPins::new(&self.collect_pages))
-    }
-
     pub fn collect_retired_pages(&mut self) {
         if self.collect_pages.swap(false, Ordering::Acquire) {
             self.reclaim_unused_pages();
@@ -289,7 +288,7 @@ impl GlyphAtlas {
         (font_scope, glyph, stroke_width): (FontScope, PositionedGlyph, f32),
         raster: GlyphRaster,
         fonts: &impl Fn(u32) -> Option<FontSource<'a>>,
-        pins: &mut Vec<Arc<()>>,
+        pins: &mut Vec<GlyphPagePin>,
         mut visible: impl FnMut(Rect) -> bool,
     ) -> Result<Option<Tile>, RenderError> {
         let Some(placement) = raster.placement(glyph, stroke_width) else {
@@ -341,11 +340,17 @@ impl GlyphAtlas {
         Ok(Some(tile.placed(placement)))
     }
 
-    fn pin(&mut self, tile: Tile, pins: &mut Vec<Arc<()>>) {
-        self.pages[tile.page as usize]
+    fn pin(&mut self, tile: Tile, pins: &mut Vec<GlyphPagePin>) {
+        if let Some(page) = self.pages[tile.page as usize]
             .as_mut()
             .expect("resident glyph page")
-            .touch(self.serial, pins);
+            .touch(self.serial)
+        {
+            pins.push(GlyphPagePin {
+                page,
+                collect_pages: Arc::clone(&self.collect_pages),
+            });
+        }
     }
 
     fn rasterize(

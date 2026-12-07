@@ -1,6 +1,6 @@
 //! Extract drawable instances, bounds, and batching barriers from a draw list.
 
-use std::sync::{Arc, PoisonError};
+use std::sync::PoisonError;
 
 use fret_render::{
     Color, DrawCmd, DrawList, FontSource, GlyphRunSource, Homography2d, Icon, PositionedGlyph,
@@ -18,9 +18,11 @@ use super::{
     IDENTITY, LayerState, Matrix, Pipeline, PreparedPass, RenderError, RenderSlotEntry,
     ResourceRevisions, WgpuUiRenderer, affine_xy, mul, quad_style, transformed_bounds,
 };
+use crate::TextureSamplerDesc;
+use crate::atlas::{GlyphAtlas, GlyphAtlasBudget, GlyphPagePin};
 
 enum GlyphSource<'a> {
-    Text(&'a [PositionedGlyph]),
+    Text(&'a [PositionedGlyph], bool),
     Icon(&'a Icon, Rect),
 }
 
@@ -29,12 +31,15 @@ fn resolve_glyph_run(
     source: GlyphRunSource,
 ) -> Result<GlyphSource<'_>, RenderError> {
     match source {
-        GlyphRunSource::Text { start, count } => {
+        GlyphRunSource::Text { start, count } | GlyphRunSource::PrivateText { start, count } => {
+            let private = matches!(source, GlyphRunSource::PrivateText { .. });
             let start = start as usize;
             let end = start
                 .checked_add(count as usize)
                 .ok_or(RenderError::InvalidGlyphRange)?;
-            list.glyphs().get(start..end).map(GlyphSource::Text)
+            list.glyphs()
+                .get(start..end)
+                .map(|glyphs| GlyphSource::Text(glyphs, private))
         }
         GlyphRunSource::Icon { index, bounds } => list
             .icons()
@@ -52,7 +57,7 @@ impl WgpuUiRenderer {
         (pass, previous_layers): (&mut PreparedPass, Option<&LayerState>),
         revisions: &mut ResourceRevisions,
         fonts: &impl Fn(u32) -> Option<FontSource<'a>>,
-        mut pins: Option<&mut Vec<Arc<()>>>,
+        mut pins: Option<&mut Vec<GlyphPagePin>>,
     ) -> Result<FrameStats, RenderError> {
         let (width, height) = pass.signature.logical_size;
         let scale = pass.signature.scale;
@@ -298,7 +303,8 @@ impl WgpuUiRenderer {
                     tint_color_glyphs,
                 } => {
                     let source = resolve_glyph_run(list, source)?;
-                    if hidden || clip.rect.is_empty() || matches!(source, GlyphSource::Text([])) {
+                    if hidden || clip.rect.is_empty() || matches!(source, GlyphSource::Text([], _))
+                    {
                         continue;
                     }
                     let Some(pins) = pins.as_deref_mut() else {
@@ -311,6 +317,7 @@ impl WgpuUiRenderer {
                         continue;
                     };
                     pass.consulted_atlas = true;
+                    let private = matches!(source, GlyphSource::Text(_, true));
                     let color = color.to_array();
                     let clipped_bounds = |geometry: &Geometry, bounds| {
                         geometry.clipped_bounds(Bounds::from_rect(bounds), clip, transform)
@@ -327,8 +334,13 @@ impl WgpuUiRenderer {
                             } else {
                                 tile.mask
                             };
+                            let pipeline = if private {
+                                Pipeline::PrivateGlyph(tile.page)
+                            } else {
+                                Pipeline::Glyph(tile.page)
+                            };
                             geometry.push_visible(
-                                BatchKey::quad(Pipeline::Glyph(tile.page), transform),
+                                BatchKey::quad(pipeline, transform),
                                 clip,
                                 clipped,
                                 |_, clip| GlyphInstance {
@@ -341,7 +353,24 @@ impl WgpuUiRenderer {
                         }
                     };
                     match source {
-                        GlyphSource::Text(glyphs) => {
+                        GlyphSource::Text(glyphs, private) => {
+                            let atlas = if private {
+                                self.private_atlas
+                                    .get_or_insert_with(|| {
+                                        let linear = &self.samplers[&TextureSamplerDesc::LINEAR];
+                                        let mut atlas =
+                                            GlyphAtlas::new(&self.textures_layout, linear);
+                                        atlas.set_budget(GlyphAtlasBudget {
+                                            max_pages: 4,
+                                            max_bytes: 4 * 1024 * 1024,
+                                        });
+                                        atlas.begin_frame();
+                                        Box::new(atlas)
+                                    })
+                                    .as_mut()
+                            } else {
+                                &mut self.atlas
+                            };
                             for &glyph in glyphs {
                                 let glyph = fret_render::PositionedGlyph {
                                     x: glyph.x + offset[0],
@@ -349,7 +378,7 @@ impl WgpuUiRenderer {
                                     ..glyph
                                 };
                                 let mut clipped = None;
-                                let tile = self.atlas.tile(
+                                let tile = atlas.tile(
                                     &self.device,
                                     (font_scope, glyph, stroke_width),
                                     raster,

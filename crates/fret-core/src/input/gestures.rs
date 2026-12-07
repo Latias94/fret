@@ -557,12 +557,19 @@ impl UiTree {
         {
             let _ = self.cancel_gesture(old);
         }
+        let sequence = self
+            .input
+            .buttons
+            .iter()
+            .find(|press| press.device == device && press.key == (pointer, button))
+            .and_then(|press| press.sequence);
         let Ok(id) = self.input.arena.begin_legacy(
             root,
             (device, pointer, button),
             point,
             self.input_time_ns(),
             self.gesture_slop(pointer),
+            sequence,
         ) else {
             return false;
         };

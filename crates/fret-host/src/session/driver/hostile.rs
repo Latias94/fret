@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use fret_base::BaseRuntime;
-use fret_core::behaviors::{Layer, LayerKind, PopupHopCredential};
+use fret_core::behaviors::{Layer, LayerKind};
 use fret_core::input::PointerPhase;
 use fret_core::text::TextLayoutCache;
 use fret_core::{
@@ -242,15 +242,11 @@ template PaneB {
         window: m,
         pane: Some(pane),
     };
-    let credential = |id: HostWindowId,
-                      child: &HostedSurface,
-                      parent: &HostedSurface,
-                      node: NodeId| PopupHopCredential {
-        presented: true,
-        tree: child.tree.id(),
-        surface_root: child.root,
-        logical_opener: parent.tree.occupant_id(node).unwrap(),
-        opening_generation: id.0,
+    let credential = |id, child: &HostedSurface, parent: &HostedSurface, node| {
+        use crate::session::popup::{NativePopupHop, popup_opener};
+        let mut hop = NativePopupHop::new(id, child, popup_opener(parent, node).unwrap());
+        hop.presentation.presented = true;
+        hop
     };
     let sibling_edge = credential(sibling, &sibling_ui, &ui, drag);
     assert!(authorizes_popup_hop(

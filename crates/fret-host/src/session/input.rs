@@ -3,13 +3,13 @@ use std::iter::successors;
 use std::time::{Duration, Instant};
 
 use fret_core::input::{
-    InputDeviceId, PhysicalSequenceId, PointerPhase as Mouse, ScrollPhase, ScrollSample,
-    ScrollSessionState, ScrollSourceId,
+    InputDeviceId, PhysicalSequenceId, PointerPhase as Mouse, PointerSequenceKey, ScrollPhase,
+    ScrollSample, ScrollSessionState, ScrollSourceId,
 };
 use fret_core::layout::LayoutPass;
 use fret_core::{
-    ClipboardIntent, CursorIcon, InputEvent, InputOrigin, InputResponse, Modifiers, PointerButton,
-    PointerId,
+    ClipboardIntent, CursorIcon, InputEvent, InputOrigin, InputResponse, InputSample, Modifiers,
+    PointerButton, PointerId,
 };
 use fret_data::frame::SurfaceFrameInput;
 use winit::dpi::PhysicalPosition;
@@ -72,26 +72,31 @@ pub(super) fn native_ime_process_key(key: &Key) -> bool {
 
 pub(super) const MOMENTUM_HANDOFF_WINDOW: Duration = Duration::from_millis(120);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) struct PhysicalPress {
-    pub(super) device: InputDeviceId,
-    pub(super) pointer: PointerId,
-    pub(super) sequence: PhysicalSequenceId,
-}
+pub(super) type PhysicalPress = PointerSequenceKey;
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub(super) struct NativePress {
     pub(super) id: PhysicalPress,
     pub(super) window: HostWindowId,
+    pub(super) position: Option<PhysicalPosition<f64>>,
 }
 
 #[derive(Default)]
 pub(in crate::session) struct NativeInput {
     devices: HashMap<DeviceId, InputDeviceId>,
     presses: HashMap<(InputDeviceId, PointerId, PointerButton), NativePress>,
+    cursors: HashMap<(HostWindowId, InputDeviceId), NativeCursor>,
+    cursor_windows: HashMap<InputDeviceId, HostWindowId>,
+    last_cursor: Option<(HostWindowId, InputDeviceId)>,
     releases: Vec<NativePress>,
     serial: u64,
     epoch: Option<Instant>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct NativeCursor {
+    pub(super) position: Option<PhysicalPosition<f64>>,
+    pub(super) outside: bool,
 }
 
 impl NativeInput {
@@ -124,25 +129,30 @@ impl NativeInput {
         let id = PhysicalPress {
             device,
             pointer,
+            button,
             sequence: self.sequence(),
         };
-        let press = NativePress { id, window };
+        let cursor = self.cursor(window, device);
+        let press = NativePress {
+            id,
+            window,
+            position: cursor.position.filter(|_| !cursor.outside),
+        };
         self.presses.insert((device, pointer, button), press);
         press
     }
 
     pub(super) fn primary_press(&self, device: InputDeviceId) -> Option<NativePress> {
-        self.presses
-            .get(&(device, PointerId::Mouse, PointerButton::Primary))
-            .copied()
+        self.press(device, PointerId::Mouse, PointerButton::Primary)
     }
 
-    pub(super) fn another_mouse_press(&self, device: InputDeviceId, window: HostWindowId) -> bool {
-        self.presses.values().any(|press| {
-            press.id.device != device
-                && press.id.pointer == PointerId::Mouse
-                && press.window == window
-        })
+    pub(super) fn press(
+        &self,
+        device: InputDeviceId,
+        pointer: PointerId,
+        button: PointerButton,
+    ) -> Option<NativePress> {
+        self.presses.get(&(device, pointer, button)).copied()
     }
 
     pub(super) fn end_press(
@@ -169,7 +179,7 @@ impl NativeInput {
     /// A native window release or a subsequent press can supersede a raw release.
     pub(super) fn reconcile_release(&mut self, released: NativePress) -> Option<NativePress> {
         let press = released.id;
-        let key = (press.device, press.pointer, PointerButton::Primary);
+        let key = (press.device, press.pointer, press.button);
         if self.presses.get(&key)?.id != press {
             return None;
         }
@@ -179,6 +189,11 @@ impl NativeInput {
     pub(super) fn forget_window(&mut self, window: HostWindowId) {
         self.presses.retain(|_, press| press.window != window);
         self.releases.retain(|press| press.window != window);
+        self.cursors.retain(|&(id, _), _| id != window);
+        self.cursor_windows.retain(|_, id| *id != window);
+        if self.last_cursor.is_some_and(|(id, _)| id == window) {
+            self.last_cursor = None;
+        }
     }
 
     pub(super) fn forget_uncaptured_presses(
@@ -188,6 +203,34 @@ impl NativeInput {
     ) {
         self.presses
             .retain(|_, press| press.window != window || retained(press.id));
+    }
+
+    pub(super) fn cursor(&self, window: HostWindowId, device: InputDeviceId) -> NativeCursor {
+        self.cursors
+            .get(&(window, device))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    pub(super) fn cursor_mut(
+        &mut self,
+        window: HostWindowId,
+        device: InputDeviceId,
+    ) -> &mut NativeCursor {
+        self.cursors.entry((window, device)).or_default()
+    }
+
+    pub(super) fn note_cursor(&mut self, window: HostWindowId, device: InputDeviceId) {
+        self.cursor_windows.insert(device, window);
+        self.last_cursor = Some((window, device));
+    }
+
+    pub(super) fn has_cursor_from(&self, window: HostWindowId, device: InputDeviceId) -> bool {
+        self.last_cursor == Some((window, device))
+    }
+
+    pub(super) fn cursor_window(&self, device: InputDeviceId) -> Option<HostWindowId> {
+        self.cursor_windows.get(&device).copied()
     }
 }
 
@@ -302,14 +345,23 @@ pub(super) struct TrackpadStream {
 }
 
 impl TrackpadHandoff {
-    pub(super) fn retire(&mut self, now: Instant) {
-        self.streams.retain(|_, stream| {
-            if stream.sequence.is_none() {
+    pub(super) fn retire(&mut self, now: Instant) -> Vec<ScrollSourceId> {
+        let mut retired = Vec::new();
+        self.streams.retain(|&(device, pointer), stream| {
+            let Some(sequence) = stream.sequence else {
                 return false;
+            };
+            if !matches!(stream.state, TrackpadState::RetiredTail(_)) {
+                stream.retire(now);
+                retired.push(ScrollSourceId {
+                    device,
+                    pointer,
+                    sequence,
+                });
             }
-            stream.retire(now);
             true
         });
+        retired
     }
 
     pub(super) fn retire_source(&mut self, source: ScrollSourceId, now: Instant) {
@@ -342,6 +394,24 @@ impl TrackpadHandoff {
         for stream in self.streams.values_mut() {
             stream.interrupt();
         }
+    }
+
+    pub(super) fn interrupt_device(&mut self, device: InputDeviceId) {
+        if let Some(stream) = self.streams.get_mut(&(device, PointerId::Mouse)) {
+            stream.interrupt();
+        }
+    }
+
+    pub(super) fn source(
+        &self,
+        (device, pointer): (InputDeviceId, PointerId),
+    ) -> Option<ScrollSourceId> {
+        let sequence = self.streams.get(&(device, pointer))?.sequence?;
+        Some(ScrollSourceId {
+            device,
+            pointer,
+            sequence,
+        })
     }
 
     pub(super) fn cursor_moved(
@@ -449,6 +519,20 @@ pub(super) struct NativeScroll {
 }
 
 impl NativeScroll {
+    pub(super) fn cancel(source: ScrollSourceId, time_ns: u64) -> Self {
+        Self {
+            sample: ScrollSample {
+                source,
+                phase: ScrollPhase::Cancelled,
+                delta: [0.0; 2],
+                point: [f32::NAN; 2],
+                time_ns,
+            },
+            modifiers: Modifiers::default(),
+            state: Some(ScrollSessionState::Direct),
+        }
+    }
+
     pub(super) fn event(self) -> InputEvent {
         let ScrollSample {
             source,
@@ -764,8 +848,14 @@ fn fractional_wheel_tail_is_stationary_directional_and_bounded() {
 
 #[derive(Debug, Default)]
 pub(super) struct TouchPositions {
-    positions: HashMap<u64, PhysicalPosition<f64>>,
-    mouse_echo: TouchMouseEcho,
+    positions: HashMap<(InputDeviceId, u64), NativeTouch>,
+    mouse_echo: HashMap<DeviceId, TouchMouseEcho>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct NativeTouch {
+    press: PhysicalPress,
+    position: PhysicalPosition<f64>,
 }
 
 #[derive(Debug, Default)]
@@ -945,7 +1035,9 @@ impl TouchPositions {
         &self,
         device_id: DeviceId,
     ) -> Option<PhysicalPosition<f64>> {
-        self.mouse_echo.observed_position(device_id)
+        self.mouse_echo
+            .get(&device_id)?
+            .observed_position(device_id)
     }
 
     pub(super) fn native_mouse_origin(
@@ -953,56 +1045,90 @@ impl TouchPositions {
         event: &WindowEvent,
         cursor: Option<PhysicalPosition<f64>>,
     ) -> InputOrigin {
-        if cfg!(target_os = "windows") {
-            self.mouse_echo.origin(event, cursor, Instant::now())
-        } else {
-            InputOrigin::Real
+        if cfg!(target_os = "windows")
+            && let WindowEvent::CursorMoved { device_id, .. }
+            | WindowEvent::CursorLeft { device_id }
+            | WindowEvent::MouseInput { device_id, .. } = *event
+        {
+            return self.mouse_echo.entry(device_id).or_default().origin(
+                event,
+                cursor,
+                Instant::now(),
+            );
         }
+        InputOrigin::Real
     }
 
     pub(super) fn route(
         &mut self,
+        input: &mut NativeInput,
+        device: InputDeviceId,
         mapping: fret_render::SurfaceMapping,
         touch: Touch,
-    ) -> Option<InputEvent> {
-        let pointer = PointerId::Touch(touch.id);
+        now: Instant,
+    ) -> Option<(InputEvent, PhysicalPress)> {
+        let key = (device, touch.id);
         let point = mapping.logical_point([touch.location.x as f32, touch.location.y as f32]);
         let button = PointerButton::Primary;
-        let event = match touch.phase {
+        let (event, press) = match touch.phase {
             TouchPhase::Started => {
-                self.positions.insert(touch.id, touch.location);
-                Mouse::Down(button).at(pointer, point)
+                let std::collections::hash_map::Entry::Vacant(contact) = self.positions.entry(key)
+                else {
+                    return None;
+                };
+                let sequence = input.sequence();
+                let pointer = PointerId::Touch(sequence.0);
+                let press = PhysicalPress {
+                    device,
+                    pointer,
+                    button,
+                    sequence,
+                };
+                contact.insert(NativeTouch {
+                    press,
+                    position: touch.location,
+                });
+                (Mouse::Down(button).at(pointer, point), press)
             }
             TouchPhase::Moved => {
-                let previous = self.positions.get_mut(&touch.id)?;
+                let contact = self.positions.get_mut(&key)?;
+                let previous = contact.position;
                 let delta = [touch.location.x - previous.x, touch.location.y - previous.y]
                     .map(|delta| (delta / f64::from(mapping.scale())) as f32);
-                *previous = touch.location;
-                Mouse::Move(delta).at(pointer, point)
+                contact.position = touch.location;
+                (
+                    Mouse::Move(delta).at(contact.press.pointer, point),
+                    contact.press,
+                )
             }
-            TouchPhase::Ended => {
-                self.positions.remove(&touch.id)?;
-                Mouse::Up(button).at(pointer, point)
-            }
-            TouchPhase::Cancelled => {
-                self.positions.remove(&touch.id)?;
-                InputEvent::PointerCancel { id: pointer }
+            TouchPhase::Ended | TouchPhase::Cancelled => {
+                let press = self.positions.remove(&key)?.press;
+                let event = if touch.phase == TouchPhase::Ended {
+                    Mouse::Up(button).at(press.pointer, point)
+                } else {
+                    InputEvent::PointerCancel { id: press.pointer }
+                };
+                (event, press)
             }
         };
         if cfg!(target_os = "windows") {
-            self.mouse_echo.note_touch(touch, Instant::now());
+            self.mouse_echo
+                .entry(touch.device_id)
+                .or_default()
+                .note_touch(touch, now);
         }
-        Some(event)
+        Some((event, press))
     }
 
     pub(super) fn clear(&mut self) {
         self.positions.clear();
-        self.mouse_echo = TouchMouseEcho::default();
+        self.mouse_echo.clear();
     }
 
     pub(super) fn forget(&mut self, pointer: PointerId) {
-        if let PointerId::Touch(id) = pointer {
-            self.positions.remove(&id);
+        if matches!(pointer, PointerId::Touch(_)) {
+            self.positions
+                .retain(|_, contact| contact.press.pointer != pointer);
         }
     }
 }
@@ -1112,10 +1238,22 @@ pub(super) fn surface_input(
     surface_input_with_origin(ui, event, InputOrigin::Real, clipboard)
 }
 
+#[cfg(test)]
 pub(super) fn surface_input_with_origin(
     ui: &mut HostedSurface,
     event: &InputEvent,
     origin: InputOrigin,
+    clipboard: impl FnOnce(Option<&str>) -> Option<String>,
+) -> InputResponse {
+    dispatch_surface_input(ui, event, origin, None, (None, None), clipboard)
+}
+
+pub(super) fn dispatch_surface_input(
+    ui: &mut HostedSurface,
+    event: &InputEvent,
+    origin: InputOrigin,
+    scroll: Option<NativeScroll>,
+    pointer: (Option<InputDeviceId>, Option<PhysicalPress>),
     clipboard: impl FnOnce(Option<&str>) -> Option<String>,
 ) -> InputResponse {
     ui.sample_control_clock(Instant::now());
@@ -1138,28 +1276,72 @@ pub(super) fn surface_input_with_origin(
         InputEvent::WindowFocus(false) => ui.active_touches.clear(),
         _ => {}
     }
-    let before = ui
-        .controls
-        .capture_input_with_origin(&ui.tree, event, origin);
-    if origin != InputOrigin::TouchEmulated
-        && let Some(response) = ui.controls.pre_dispatch(
-            &mut ui.tree,
-            &mut ui.store,
-            ui.root,
-            event,
-            Default::default(),
-            before,
-        )
-    {
-        return response;
-    }
-    let mut response = ui.controls.dispatch_core_input(
-        &mut ui.tree,
-        &ui.store,
-        ui.root,
-        event.clone().with_origin(origin),
-        Default::default(),
+    let before = ui.controls.capture_input_for_device(
+        &ui.tree,
+        event,
+        origin,
+        pointer.0.unwrap_or_default(),
     );
+    let mut response = if let Some(scroll) = scroll {
+        let mut handled = false;
+        let handle = |tree: &mut fret_core::UiTree, event: &InputEvent| {
+            if origin == InputOrigin::TouchEmulated {
+                return None;
+            }
+            let response = ui.controls.pre_dispatch(
+                tree,
+                &mut ui.store,
+                ui.root,
+                event,
+                Default::default(),
+                before,
+            );
+            handled = response.is_some();
+            response
+        };
+        let response = if scroll.state.is_some() {
+            ui.tree.dispatch_scroll_sample_with(
+                ui.root,
+                scroll.sample,
+                scroll.modifiers,
+                Default::default(),
+                handle,
+            )
+        } else {
+            ui.tree.dispatch_discrete_scroll_with(
+                ui.root,
+                scroll.sample,
+                scroll.modifiers,
+                Default::default(),
+                handle,
+            )
+        };
+        if handled {
+            return response;
+        }
+        response
+    } else {
+        if origin != InputOrigin::TouchEmulated
+            && let Some(response) = ui.controls.pre_dispatch(
+                &mut ui.tree,
+                &mut ui.store,
+                ui.root,
+                event,
+                Default::default(),
+                before,
+            )
+        {
+            return response;
+        }
+        ui.controls.dispatch_core_input_for_pointer(
+            &mut ui.tree,
+            &ui.store,
+            ui.root,
+            event.clone().with_origin(origin),
+            Default::default(),
+            pointer,
+        )
+    };
     if let Some(request) = response.clipboard.take() {
         match request.intent() {
             ClipboardIntent::Paste => {
@@ -1190,6 +1372,55 @@ pub(super) fn surface_input_with_origin(
     response
 }
 
+pub(super) fn intercept_skips_input(
+    ui: &mut HostedSurface,
+    event: &InputEvent,
+    intercepted: bool,
+) -> bool {
+    if intercepted
+        && !matches!(
+            event,
+            InputEvent::WindowFocus(_)
+                | InputEvent::PointerCancel { .. }
+                | InputEvent::TrackpadScroll {
+                    phase: ScrollPhase::Cancelled,
+                    ..
+                }
+        )
+    {
+        if let InputEvent::KeyUp { stroke } = event {
+            ui.controls
+                .cancel_intercepted_key_release(&mut ui.tree, ui.root, stroke);
+        }
+        return true;
+    }
+    false
+}
+
+pub(super) fn prepare_native_input<A: HostApp>(
+    ui: &mut HostedSurface,
+    (surface, input): (SurfaceId, Option<SurfaceFrameInput>),
+    sample: &InputSample,
+    text: &mut fret_core::text::TextLayoutCache,
+    app: &mut A,
+    mut validate: impl FnMut(&mut HostedSurface) -> bool,
+    intercept: impl FnOnce(&mut A, &mut HostedSurface) -> bool,
+) -> Result<Option<bool>, HostError> {
+    if let Some(input) = input {
+        ui.prepare_input_layout(surface, &sample.event, input, text, app)?;
+    }
+    if !validate(ui) {
+        return Ok(None);
+    }
+    if sample.origin == InputOrigin::TouchEmulated || ui.tree.ime_owns_input(ui.root, &sample.event)
+    {
+        return Ok(Some(false));
+    }
+    let intercepted = intercept(app, ui);
+    Ok(validate(ui).then_some(intercepted))
+}
+
+#[cfg(test)]
 pub(super) fn surface_input_after_intercept(
     ui: &mut HostedSurface,
     event: &InputEvent,
@@ -1197,16 +1428,7 @@ pub(super) fn surface_input_after_intercept(
     intercepted: bool,
     clipboard: impl FnOnce(Option<&str>) -> Option<String>,
 ) -> Option<InputResponse> {
-    if intercepted
-        && !matches!(
-            event,
-            InputEvent::WindowFocus(_) | InputEvent::PointerCancel { .. }
-        )
-    {
-        if let InputEvent::KeyUp { stroke } = event {
-            ui.controls
-                .cancel_intercepted_key_release(&mut ui.tree, ui.root, stroke);
-        }
+    if intercept_skips_input(ui, event, intercepted) {
         return None;
     }
     let mut response = surface_input_with_origin(ui, event, origin, clipboard);

@@ -649,6 +649,7 @@ struct InputFilters<'a, 'b> {
     hit: Option<&'a HitFilter<'a>>,
     hover: HoverTracking,
     pointer: PointerDispatchOptions<'b>,
+    press: Option<PointerSequenceKey>,
 }
 
 pub type GestureCollection<'a> = dyn FnMut(&mut GestureCollector<'_>) + 'a;
@@ -714,7 +715,7 @@ records! {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum ButtonState { Held, Suppressed, AwaitRelease, }
     #[derive(Clone, Copy)]
-    struct ButtonPress { key: (PointerId, PointerButton), device: InputDeviceId, state: ButtonState, surface: Option<NodeId> }
+    struct ButtonPress { key: (PointerId, PointerButton), device: InputDeviceId, sequence: Option<PhysicalSequenceId>, state: ButtonState, surface: Option<NodeId> }
     #[derive(Clone, Copy)]
     struct PointerInput { id: PointerId, point: [f32; 2], phase: PointerPhase }
     #[derive(Clone, Copy)]
@@ -1434,9 +1435,35 @@ impl UiTree {
         options: DispatchOptions<'_>,
         pointer: PointerDispatchOptions<'_>,
     ) -> InputResponse {
+        self.dispatch_pointer_input(root, event.into(), options, pointer, None)
+    }
+
+    /// Routes an adapter-stamped press through ordinary input and gesture collection.
+    #[must_use]
+    pub fn dispatch_with_pointer_sequence(
+        &mut self,
+        root: NodeId,
+        event: impl Into<InputSample>,
+        options: DispatchOptions<'_>,
+        mut pointer: PointerDispatchOptions<'_>,
+        key: PointerSequenceKey,
+    ) -> InputResponse {
+        pointer.device = Some(key.device);
+        self.dispatch_pointer_input(root, event.into(), options, pointer, Some(key))
+    }
+
+    fn dispatch_pointer_input(
+        &mut self,
+        root: NodeId,
+        sample: InputSample,
+        options: DispatchOptions<'_>,
+        pointer: PointerDispatchOptions<'_>,
+        key: Option<PointerSequenceKey>,
+    ) -> InputResponse {
         self.input.keymap_claimed = false;
-        let sample = event.into();
-        if self.suppress_emulated_input(&sample.event, sample.origin) {
+        if key.is_some_and(|key| !self.accepts_pointer_sequence(root, &sample.event, key))
+            || self.suppress_emulated_input(&sample.event, sample.origin)
+        {
             return self.finish_input_dispatch(root, sample.event.seat(), suppressed_input());
         }
         self.dispatch_classified_input_with(
@@ -1445,6 +1472,7 @@ impl UiTree {
             options,
             HoverTracking::Surface,
             pointer,
+            key,
         )
     }
 
@@ -1466,6 +1494,7 @@ impl UiTree {
             options,
             hover,
             PointerDispatchOptions::default(),
+            None,
         )
     }
 
@@ -1476,6 +1505,7 @@ impl UiTree {
         options: DispatchOptions<'_>,
         hover: HoverTracking,
         pointer: PointerDispatchOptions<'_>,
+        press: Option<PointerSequenceKey>,
     ) -> InputResponse {
         if let InputEvent::KeyedScrollCancel { mut sample, .. } = event {
             sample.phase = ScrollPhase::Cancelled;
@@ -1495,6 +1525,7 @@ impl UiTree {
             hit: options.hit_filter,
             hover,
             pointer,
+            press,
         };
         let response = self.with_input_origin(root, seat, |tree| {
             if tree.is_routing_trace_enabled(root)
@@ -1575,10 +1606,12 @@ impl UiTree {
         }
         let mut response = if let Some(pointer) = pointer {
             self.pointer::<TRACE>(root, pointer, &mut path, filters)
+        } else if let (InputEvent::PointerCancel { .. }, Some(press)) = (&event, filters.press) {
+            self.cancel_dispatched_press(root, press)
         } else {
             match event {
                 InputEvent::PointerCancel { id } => {
-                    let scrolled = self.cancel_smooth_wheel(root, id);
+                    let scrolled = physical_device.is_none() && self.cancel_smooth_wheel(root, id);
                     let cancelled = self.cancel_sequences_where(|tree, gesture, sequence| {
                         !tree.input.arena.is_legacy(gesture)
                             && sequence.surface == root

@@ -609,6 +609,8 @@ struct GalleryApp {
     motion: BTreeMap<SurfaceId, StoryMotion>,
     story_fixtures: BTreeMap<SurfaceId, StoryFixture>,
     story_surfaces: BTreeMap<String, SurfaceId>,
+    #[cfg(test)]
+    errors: Vec<String>,
 }
 
 impl GalleryApp {
@@ -890,7 +892,7 @@ impl HostApp for GalleryApp {
         event: Option<&InputEvent>,
         response: &mut InputResponse,
         clipboard: &mut ClipboardService,
-        text_cache: &mut TextLayoutCache,
+        _text_cache: &mut TextLayoutCache,
     ) -> Vec<HostCommand> {
         let mut commands = Vec::new();
         if id == APP_SURFACE
@@ -899,33 +901,11 @@ impl HostApp for GalleryApp {
             self.collections
                 .input_after(&mut ui.tree, ui.root, event, response);
         }
-        let mut actions = ui.take_published_actions().into_iter();
-        while let Some(action) = actions
-            .next()
-            .or_else(|| {
-                if !ui.tree.has_input_output() {
-                    return None;
-                }
-                let result = ui.publish_with_mount_deltas(
-                    text_cache,
-                    self.mounts.get_mut(&id),
-                    |tree, store, mount, delta| {
-                        if id == APP_SURFACE
-                            && let Err(error) =
-                                self.collections.apply_delta(tree, store, mount, delta)
-                        {
-                            eprintln!("Fret gallery error: {error}");
-                        }
-                    },
-                );
-                match result {
-                    Ok(batch) => actions = batch.actions.into_iter(),
-                    Err(error) => eprintln!("Fret gallery error: {error}"),
-                }
-                actions.next()
-            })
-            .map(|published| published.action)
-        {
+        for published in ui.take_published_actions() {
+            if !published.is_deliverable_in(&ui.tree) {
+                continue;
+            }
+            let action = published.action;
             if let UiAction::SetPath {
                 path,
                 mode,
@@ -1231,6 +1211,8 @@ impl HostApp for GalleryApp {
     }
 
     fn on_error(&mut self, _window: HostWindowId, error: &str) {
+        #[cfg(test)]
+        self.errors.push(error.to_owned());
         eprintln!("Fret gallery error: {error}");
     }
 }
@@ -1298,6 +1280,8 @@ fn build_all() -> Result<(GalleryApp, GallerySurfaces)> {
         motion: BTreeMap::from([(APP_SURFACE, StoryMotion::default())]),
         story_surfaces: BTreeMap::new(),
         story_fixtures: BTreeMap::new(),
+        #[cfg(test)]
+        errors: Vec::new(),
     };
     Ok((
         app,
@@ -1473,19 +1457,19 @@ impl HeadlessGallery {
         Ok((Self { app, text_cache }, surfaces))
     }
 
-    fn actions(
+    fn settle_input(
         &mut self,
         id: SurfaceId,
         ui: &mut HostedSurface,
         event: Option<&InputEvent>,
         response: &mut InputResponse,
     ) -> Vec<HostCommand> {
-        self.app.on_actions(
-            id,
-            ui,
+        ui.settle_input_with_app(
+            &mut self.app,
+            &mut ClipboardService::default(),
+            (HostWindowId::PRIMARY, id),
             event,
             response,
-            &mut ClipboardService::default(),
             &mut self.text_cache,
         )
     }
@@ -1691,12 +1675,7 @@ fn dispatch_gallery_event(
         event.clone(),
         Default::default(),
     );
-    let attempts: Vec<_> = ui.tree.drain_dismiss_attempts().collect();
-    for attempt in attempts {
-        let accept = gallery.app.accept_dismiss_attempt(id, ui, attempt);
-        let _ = ui.tree.resolve_dismiss_attempt(attempt, accept);
-    }
-    let commands = gallery.actions(id, ui, Some(&event), &mut response);
+    let commands = gallery.settle_input(id, ui, Some(&event), &mut response);
     (response, commands)
 }
 
@@ -1710,19 +1689,17 @@ fn headless_frame_input(root: NodeId, screen: UiSurface) -> SurfaceFrameInput {
     .for_surface(screen)
 }
 
-fn step_headless(
-    gallery: &mut HeadlessGallery,
+fn prepare_headless_frame(
+    app: &mut GalleryApp,
     id: SurfaceId,
     ui: &mut HostedSurface,
-    screen: UiSurface,
-) -> Result<()> {
-    let HeadlessGallery { app, text_cache } = gallery;
+    input: SurfaceFrameInput,
+) {
     let scheme = match app.theme.system_theme() {
         Theme::Dark => ColorScheme::Dark,
         Theme::Light => ColorScheme::Light,
     };
-    let mut input = headless_frame_input(ui.root, screen);
-    let scale = screen.scale_factor();
+    let scale = input.render_surface().scale_factor();
     let mut environment = SurfaceEnvironment::new(input.viewport, scale, scale);
     environment.color_scheme = Some(scheme);
     environment.high_contrast = app.theme == GalleryTheme::HighContrast;
@@ -1738,12 +1715,28 @@ fn step_headless(
     );
     app.advance_frame(id, ui, input);
     app.sync_shared_paths(id, ui);
-    ui.step_with_app(id, input, text_cache, app)?;
+}
+
+fn step_headless(
+    gallery: &mut HeadlessGallery,
+    id: SurfaceId,
+    ui: &mut HostedSurface,
+    screen: UiSurface,
+) -> Result<()> {
+    let mut input = headless_frame_input(ui.root, screen);
     // Overlay timelines start after placement during the first layout.
-    input.delta_seconds = 0.20;
-    app.advance_frame(id, ui, input);
-    app.sync_shared_paths(id, ui);
-    ui.step_with_app(id, input, text_cache, app)?;
+    for elapsed in [0.0, 0.20] {
+        input.delta_seconds = elapsed;
+        prepare_headless_frame(&mut gallery.app, id, ui, input);
+        if ui.store.has_pending_publication(&ui.tree) {
+            let mut response = InputResponse::default();
+            gallery.settle_input(id, ui, None, &mut response);
+            if response.suppressed {
+                return Err("Gallery frame failed to publish pending effects".into());
+            }
+        }
+        ui.step_with_app(id, input, &mut gallery.text_cache, &mut gallery.app)?;
+    }
     Ok(())
 }
 
@@ -2176,6 +2169,94 @@ mod tests {
     };
 
     #[test]
+    fn interleaved_appearance_and_show_requests_redraw_without_errors() -> Result<()> {
+        use fret_core::layout::Direction;
+        use std::time::Instant;
+
+        let (mut gallery, [(_, primary), (studio_id, studio), (dual_id, dual)]) =
+            HeadlessGallery::new()?;
+        let mut config = HostConfig::default();
+        config.backend = fret_host::HostBackend::Cpu;
+        let mut host = HostSession::new(config, primary);
+        assert!(host.add_tab(studio_id, studio, KeepLifecycle::Keep));
+        assert!(host.add_tab(dual_id, dual, KeepLifecycle::Keep));
+
+        let interval = Duration::from_millis(4);
+        let redraw =
+            |host: &mut HostSession, gallery: &mut HeadlessGallery, id, now| -> Result<Color> {
+                let ui = host.surface_mut(id).ok_or("Gallery surface missing")?;
+                let mut input = headless_frame_input(ui.root, SCREEN);
+                input.delta_seconds = interval.as_secs_f32();
+                prepare_headless_frame(&mut gallery.app, id, ui, input);
+                let frame =
+                    ui.step_with_app_at(id, input, now, &mut gallery.text_cache, &mut gallery.app)?;
+                assert!(frame.repainted, "{id:?}");
+                assert!(!ui.draw_list().commands().is_empty(), "{id:?}");
+                assert_eq!(
+                    ui.tree.root_direction(),
+                    if gallery.app.rtl {
+                        Direction::Rtl
+                    } else {
+                        Direction::Ltr
+                    }
+                );
+                let chrome = verification::required(ui, "showcase_bar")?;
+                Ok(ui
+                    .tree
+                    .style(chrome)
+                    .ok_or("Gallery chrome style missing")?
+                    .background)
+            };
+
+        let mut now = Instant::now();
+        let mut active = APP_SURFACE;
+        let dark = redraw(&mut host, &mut gallery, active, now)?;
+        for (round, (nav, next)) in [
+            ("nav-studio", STUDIO_SURFACE),
+            ("nav-dual", DUAL_SURFACE),
+            ("nav-app", APP_SURFACE),
+        ]
+        .into_iter()
+        .cycle()
+        .take(24)
+        .enumerate()
+        {
+            let light = round % 4 < 2;
+            let theme = if light { "theme-light" } else { "theme-dark" };
+            let ui = host
+                .surface_mut(active)
+                .ok_or("Active Gallery surface missing")?;
+            let mut commands = Vec::new();
+            for test_id in ["dir-toggle", theme, nav] {
+                let button = verification::by_test_id(ui, test_id)?;
+                commands.extend(click_node(&mut gallery, active, ui, button, SCREEN)?.0);
+            }
+            let [
+                HostCommand::Redraw(direction),
+                HostCommand::Redraw(appearance),
+                HostCommand::Show(show),
+                HostCommand::Redraw(target),
+            ] = commands.as_slice()
+            else {
+                panic!("round {round}: unexpected commands {commands:?}");
+            };
+            assert_eq!(
+                (*direction, *appearance, *show, *target),
+                (active, active, next, next)
+            );
+            assert_eq!(host.prepare_show(&mut gallery.app, *show)?, None);
+            assert_eq!(gallery.app.rtl, round % 2 == 0);
+            assert_eq!(gallery.app.theme == GalleryTheme::Light, light);
+            now += interval;
+            let background = redraw(&mut host, &mut gallery, *target, now)?;
+            assert_eq!(background != dark, light, "round {round}");
+            active = *show;
+        }
+        assert!(gallery.app.errors.is_empty(), "{:?}", gallery.app.errors);
+        Ok(())
+    }
+
+    #[test]
     fn gallery_mount_and_paint_fit_on_a_one_mib_stack() -> Result<()> {
         std::thread::Builder::new()
             .stack_size(1024 * 1024)
@@ -2536,6 +2617,16 @@ mod tests {
         assert!(ui.tree.snapshot(SnapshotMode::Public).nodes.iter().any(|node| {
             matches!(ui.tree.kind(node.id), Some(NodeKind::Text(label)) if label == "Cover.png")
         }));
+        let name = find_node_by_key(&ui.tree, headers, "name").ok_or("missing name header")?;
+        let paginated = ui
+            .tree
+            .bounds(name)
+            .ok_or("missing paginated header bounds")?
+            .width;
+        assert!(
+            (paginated - resized).abs() < 0.01,
+            "name width changed on Next: {resized} -> {paginated}"
+        );
         let grid = verification::required(&ui, "data_grid_viewport")?;
         let tile = verification::required(&ui, "hero-preview")?;
         assert_eq!(ui.tree.parent(tile), Some(grid));
@@ -2868,7 +2959,7 @@ mod tests {
                     Default::default(),
                 );
                 assert!(response.consumed);
-                let _ = gallery.actions(id, ui, Some(&event), &mut response);
+                let _ = gallery.settle_input(id, ui, Some(&event), &mut response);
                 step_headless(gallery, id, ui, screen)
             };
 
@@ -2944,13 +3035,16 @@ mod tests {
         );
         let result = find_node_by_key(&ui.tree, root, "showcase_palette_result")
             .ok_or("missing Rename result")?;
+        let previous = gallery.app.status.clone();
         click_node(&mut gallery, id, &mut ui, result, screen)?;
+        assert_eq!(gallery.app.status, previous);
+        assert!(ui.store.has_pending_publication(&ui.tree));
+        step_headless(&mut gallery, id, &mut ui, screen)?;
         assert_eq!(
             gallery.app.status,
             "Rename requested for scene object camera"
         );
         assert_eq!(ui.tree.focused(), Some(outline));
-        step_headless(&mut gallery, id, &mut ui, screen)?;
         assert_eq!(ui.tree.surface_layers(root).count(), 0);
         Ok(())
     }

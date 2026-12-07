@@ -6,7 +6,7 @@ use accesskit_winit::Adapter;
 use fret_core::{
     CursorIcon, ImePurpose, ImeQuery, InputEvent, KeyCode, LockOwner, NodeId, OccupantId, SeatId,
     SurfaceMapping, TreeId, UiScalePolicy, UiScaleSnap, behaviors::Interaction, layout::Edges,
-    semantics::SemanticsFlags,
+    semantics::SemanticsFlags, text::DocRevision,
 };
 use fret_data::frame::SurfaceFrameInput;
 use fret_render::{Color, ColorTransfer, UiSurface};
@@ -302,6 +302,7 @@ pub(super) struct ImeSessionStamp {
     surface: SurfaceId,
     occupant: OccupantId,
     ime_session_epoch: u64,
+    doc_revision: DocRevision,
 }
 
 impl ImeTarget {
@@ -524,6 +525,7 @@ impl ImeCache {
     fn stamp(&self, surface: SurfaceId, ui: &HostedSurface) -> Option<ImeSessionStamp> {
         let target = self.target?;
         let occupant = self.occupant?;
+        let doc_revision = ui.tree.text_edit(target.node)?.doc_revision();
         (!self.draining
             && self.last_ime_allowed
             && occupant.node == target.node
@@ -534,6 +536,7 @@ impl ImeCache {
             surface,
             occupant,
             ime_session_epoch: self.ime_session_epoch,
+            doc_revision,
         })
     }
 
@@ -703,6 +706,163 @@ mod ime_session_tests {
     }
 
     #[test]
+    fn native_ime_rejects_passwords_including_after_switching_from_a_public_editor() {
+        use fret_core::text::TextEditConfig;
+
+        let (mut ui, mut text, [public, password]) = editors();
+        ui.tree.set_text_input(
+            password,
+            Some(TextEditConfig::default().with(|config| {
+                config.ime_purpose = ImePurpose::Password;
+            })),
+        );
+        let mut cache = ImeCache::default();
+        assert!(settle(&mut cache, &ui, &mut text).contains(&ImeUpdate::Allowed(true)));
+        let _ = enable(&mut cache, &mut ui);
+        let commit = Ime::Commit("native composition".into());
+        let preedit = Ime::Preedit("native composition".into(), None);
+        assert!(cache.admit_event(SURFACE, &ui, &commit).is_some());
+
+        assert!(ui.tree.set_focus_in(ui.root, password));
+        let revision = ui.tree.text_edit(password).unwrap().doc_revision();
+        let mut updates = Vec::new();
+        assert!(cache.validate_target(Some((SURFACE, &mut ui)), |update| updates.push(update)));
+        assert_eq!(updates, [ImeUpdate::Allowed(false)]);
+        assert!(cache.finish_event_batch());
+        let updates = settle(&mut cache, &ui, &mut text);
+        assert!(!updates.contains(&ImeUpdate::Allowed(true)));
+        assert!(cache.target.is_none());
+        for event in [&Ime::Enabled, &preedit, &commit, &Ime::Disabled, &commit] {
+            assert!(cache.admit_event(SURFACE, &ui, event).is_none());
+        }
+        assert_eq!(ui.tree.focused(), Some(password));
+        assert!(ui.tree.is_text_editing(password));
+        assert_eq!(
+            ui.tree.text_edit(password).unwrap().doc_revision(),
+            revision
+        );
+        assert!(ui.tree.text_edit(password).unwrap().draft() == "second");
+        assert!(ui.tree.marked_range_utf16(password).is_none());
+
+        assert!(ui.tree.set_focus_in(ui.root, public));
+        assert!(settle(&mut cache, &ui, &mut text).contains(&ImeUpdate::Allowed(true)));
+        assert_eq!(enable(&mut cache, &mut ui).occupant.node, public);
+    }
+
+    #[test]
+    fn standalone_native_ime_commit_is_bound_to_the_admitted_document() {
+        let (mut ui, mut text, [editor, _]) = editors();
+        let mut cache = ImeCache::default();
+        settle(&mut cache, &ui, &mut text);
+        enable(&mut cache, &mut ui);
+        let commit = Ime::Commit("🐱".into());
+        let admitted = cache.admit_event(SURFACE, &ui, &commit).unwrap();
+        let ime_epoch = ui.tree.text_ime_epoch(editor);
+
+        assert!(ui.tree.set_text_selection_utf16(editor, [0, 2]));
+        assert_eq!(ui.tree.text_ime_epoch(editor), ime_epoch);
+        let current = cache.stamp(SURFACE, &ui).unwrap();
+        assert_eq!(current.occupant, admitted.occupant);
+        assert_eq!(current.ime_session_epoch, admitted.ime_session_epoch);
+        assert_ne!(current, admitted);
+
+        assert_eq!(cache.admit_event(SURFACE, &ui, &commit), Some(current));
+        assert!(surface_input(&mut ui, &ime_input(commit).unwrap(), |_| None).consumed);
+        assert_eq!(ui.tree.text_edit(editor).unwrap().draft(), "🐱rst");
+    }
+
+    #[test]
+    fn native_ime_commit_revalidates_after_preflush_and_interception() {
+        use crate::session::{HostApp, frame_input, input::prepare_native_input};
+        use fret_base::UiSurfaceRuntime;
+
+        struct App {
+            editor: NodeId,
+            change_in_flush: bool,
+            change_in_intercept: bool,
+            intercepts: usize,
+        }
+
+        impl HostApp for App {
+            fn flush_surface_mounts(
+                &mut self,
+                surface: SurfaceId,
+                runtime: &mut UiSurfaceRuntime<'_>,
+            ) -> Result<(), fret_data::BlueprintError> {
+                if self.change_in_flush {
+                    assert!(
+                        runtime
+                            .frame
+                            .tree
+                            .set_text_selection_utf16(self.editor, [0, 2])
+                    );
+                }
+                runtime.flush(self.frame_mounts(surface))
+            }
+
+            fn intercept_input(
+                &mut self,
+                _: SurfaceId,
+                ui: &mut HostedSurface,
+                _: &InputEvent,
+            ) -> bool {
+                self.intercepts += 1;
+                if self.change_in_intercept {
+                    assert!(ui.tree.set_text_selection_utf16(self.editor, [0, 2]));
+                }
+                false
+            }
+        }
+
+        for (change_in_flush, change_in_intercept) in [(true, false), (false, true), (false, false)]
+        {
+            let (mut ui, mut text, [editor, _]) = editors();
+            let mut cache = ImeCache::default();
+            settle(&mut cache, &ui, &mut text);
+            enable(&mut cache, &mut ui);
+            let ime = Ime::Commit("X".into());
+            let stamp = cache.admit_event(SURFACE, &ui, &ime).unwrap();
+            let sample = ime_input(ime).unwrap().into();
+            let input = frame_input(
+                ui.root,
+                SurfaceCoordinates::new([240, 80], 1.0, 1.0).surface(),
+                0.0,
+            );
+            let mut app = App {
+                editor,
+                change_in_flush,
+                change_in_intercept,
+                intercepts: 0,
+            };
+            let admitted = prepare_native_input(
+                &mut ui,
+                (SURFACE, Some(input)),
+                &sample,
+                &mut text,
+                &mut app,
+                |ui| cache.stamp(SURFACE, ui) == Some(stamp),
+                |app, ui| app.intercept_input(SURFACE, ui, &sample.event),
+            )
+            .unwrap();
+            assert_eq!(app.intercepts, usize::from(!change_in_flush));
+            assert_eq!(
+                admitted,
+                (!change_in_flush && !change_in_intercept).then_some(false)
+            );
+            if admitted.is_some() {
+                assert!(surface_input(&mut ui, &sample.event, |_| None).consumed);
+                assert!(ui.tree.text_edit(editor).unwrap().draft().contains('X'));
+            } else {
+                assert_eq!(ui.tree.text_edit(editor).unwrap().draft(), "first");
+                assert_eq!(
+                    cache.stamp(SURFACE, &ui).unwrap().ime_session_epoch,
+                    stamp.ime_session_epoch
+                );
+            }
+        }
+    }
+
+    #[test]
     fn changing_editors_and_refocusing_retires_admitted_and_unstamped_commits() {
         let (mut ui, mut text, [first, second]) = editors();
         let mut cache = ImeCache::default();
@@ -796,7 +956,6 @@ records! {
         pub(super) semantic_flush: bool,
         pub(super) cursor: Option<PhysicalPosition<f64>>, pub(super) lock: LockOwner, pub(super) frame: Option<Instant>,
         pub(super) cursor_outside: bool,
-        pub(super) mouse_press: Option<PhysicalPosition<f64>>,
         pub(super) trackpad: TrackpadHandoff,
         #[cfg(target_os = "windows")]
         pub(super) fractional_wheel: super::input::FractionalWheelTail,
@@ -809,6 +968,7 @@ records! {
         pub(super) dock_cursor: Option<CursorIcon>,
         lock_cursor_visible: bool,
         pub(super) scrub_mapping: Option<SurfaceMapping>,
+        pub(super) scrub_press: Option<super::input::PhysicalPress>,
         pub(super) touches: TouchPositions,
         pub(super) files: FileDrag,
         pub(super) popup: Option<PopupWindow>,
@@ -841,7 +1001,7 @@ impl NativeWindow {
                 a11y: Accessibility::default(),
                 semantic_flush: false,
                 modifiers: NativeModifiers::default(), cursor: None, lock: LockOwner::None,
-                cursor_outside: false, mouse_press: None, trackpad: TrackpadHandoff::default(),
+                cursor_outside: false, trackpad: TrackpadHandoff::default(),
                 #[cfg(target_os = "windows")]
                 fractional_wheel: super::input::FractionalWheelTail::default(),
                 caret_clock: CaretClock::new(Instant::now()), ime: ImeCache::default(),
@@ -850,6 +1010,7 @@ impl NativeWindow {
                 dock_cursor: None,
                 lock_cursor_visible: true,
                 scrub_mapping: None,
+                scrub_press: None,
                 touches: TouchPositions::default(),
                 files: FileDrag::default(),
                 popup: None,
@@ -888,8 +1049,7 @@ impl NativeWindow {
         if self.dock_mapping.is_none() {
             self.touches.clear();
             self.files = FileDrag::default();
-            self.mouse_press = None;
-            self.trackpad.retire(now);
+            let _ = self.trackpad.retire(now);
         }
         self.pane_placement = None;
         self.set_lock(LockOwner::None);
@@ -1159,6 +1319,7 @@ impl NativeWindow {
         );
         if owner == LockOwner::None {
             self.scrub_mapping = None;
+            self.scrub_press = None;
             if !applied {
                 self.window.set_cursor_visible(true);
             }
@@ -1247,6 +1408,14 @@ impl NativeWindow {
 
     pub(super) fn matches_ime_session(&self, stamp: ImeSessionStamp, ui: &HostedSurface) -> bool {
         self.active == Some(stamp.surface) && self.ime.stamp(stamp.surface, ui) == Some(stamp)
+    }
+
+    pub(super) fn matches_ime_owner(&self, stamp: ImeSessionStamp, ui: &HostedSurface) -> bool {
+        self.active == Some(stamp.surface)
+            && self.ime.stamp(stamp.surface, ui).is_some_and(|current| {
+                current.occupant == stamp.occupant
+                    && current.ime_session_epoch == stamp.ime_session_epoch
+            })
     }
 
     pub(super) fn ime_event(

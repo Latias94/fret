@@ -2082,7 +2082,8 @@ impl BaseRuntime {
         let control = &self.controls[id];
         self.delta.cancelled.push(draft.key);
         if let Some(scrub) = &draft.scrub {
-            self.scrubs.remove(&scrub.press.pointer);
+            self.scrubs
+                .remove(&(scrub.press.device, scrub.press.pointer));
             tree.cancel_gesture_candidate(scrub.press.gesture, scrub.press.candidate);
         }
         if let Some(input) = control.part(INPUT) {

@@ -109,6 +109,7 @@ pub(crate) struct DragNumber {
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Pressed {
+    pub device: fret_core::input::InputDeviceId,
     pub pointer: PointerId,
     pub target: NodeId,
     pub gesture: GestureId,

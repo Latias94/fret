@@ -1,8 +1,6 @@
-use std::sync::Arc;
-
 use fret_render::{Icon, Rect, raster::IconRasterSize};
 
-use super::{GlyphAtlas, GlyphMaskKind, PADDING, Tile};
+use super::{GlyphAtlas, GlyphMaskKind, GlyphPagePin, PADDING, Tile};
 use crate::renderer::RenderError;
 
 impl GlyphAtlas {
@@ -11,7 +9,7 @@ impl GlyphAtlas {
         device: &wgpu::Device,
         icon: &Icon,
         (raster_bounds, placement, density): (Rect, Rect, [f32; 2]),
-        pins: &mut Vec<Arc<()>>,
+        pins: &mut Vec<GlyphPagePin>,
         visible: impl FnOnce(Rect) -> bool,
     ) -> Result<Option<Tile>, RenderError> {
         let mask_kind = GlyphMaskKind::LinearIcon;

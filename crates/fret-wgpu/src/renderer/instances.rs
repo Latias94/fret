@@ -122,7 +122,7 @@ impl Pipeline {
     fn words(self) -> u32 {
         let bytes = match self {
             Self::Quad => size_of::<QuadInstance>(),
-            Self::Glyph(_) => size_of::<GlyphInstance>(),
+            Self::Glyph(_) | Self::PrivateGlyph(_) => size_of::<GlyphInstance>(),
             Self::Sprite(_) | Self::External(_) | Self::Backdrop(_) | Self::Layer(_) => {
                 size_of::<ImageInstance>()
             }
@@ -247,7 +247,7 @@ impl Instances {
             pad.copy_from_slice(&[0; 80][..padding]);
             let (output, remaining) = remaining.split_at(entries.len() * stride);
             match batch.key.pipeline {
-                Pipeline::Glyph(_) => {
+                Pipeline::Glyph(_) | Pipeline::PrivateGlyph(_) => {
                     self.write_batch::<{ size_of::<GlyphInstance>() }>(output, entries)
                 }
                 Pipeline::Custom(_) => {

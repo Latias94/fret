@@ -167,6 +167,9 @@ impl WgpuUiRenderer {
             return Err(RenderError::ForeignPassState);
         }
         self.atlas.collect_retired_pages();
+        if let Some(atlas) = self.private_atlas.as_mut() {
+            atlas.collect_retired_pages();
+        }
         let signature = PrepareSignature {
             draw_list: list.cache_key(),
             logical_size: surface.logical_size(),
@@ -194,7 +197,7 @@ impl WgpuUiRenderer {
             state.resources.clear();
             state.pipeline_pins = [None, None];
             state.glyph_pins.retire();
-            state.glyph_pins = self.atlas.empty_pins();
+            state.glyph_pins = Arc::default();
             return Err(RenderError::InvalidSurface);
         }
         if let Some(frame) = state.prepared.as_mut().filter(|frame| {
@@ -240,14 +243,17 @@ impl WgpuUiRenderer {
             && let Err(error) = self.validate_target(target)
         {
             state.glyph_pins.retire();
-            state.glyph_pins = self.atlas.empty_pins();
+            state.glyph_pins = Arc::default();
             return Err(error);
         }
         self.atlas.begin_frame();
+        if let Some(atlas) = self.private_atlas.as_mut() {
+            atlas.begin_frame();
+        }
         // Recorded passes keep the old pin set until their GPU work completes.
         if Arc::get_mut(&mut state.glyph_pins).is_none() {
             state.glyph_pins.retire();
-            state.glyph_pins = self.atlas.empty_pins();
+            state.glyph_pins = Arc::default();
         }
         let pins = &mut Arc::get_mut(&mut state.glyph_pins)
             .expect("unique frame glyph pins")
@@ -321,6 +327,9 @@ impl WgpuUiRenderer {
         stats.instance_upload_bytes = size + clips.len() as u64;
         stats.atlas_rasterizations = self.atlas.rasterizations;
         stats.atlas_upload_bytes = self.atlas.flush(queue);
+        if let Some(atlas) = self.private_atlas.as_mut() {
+            atlas.flush(queue);
+        }
         self.pipelines
             .entry(target)
             .or_insert_with(|| self.shaders.pipelines(&self.device, target));
@@ -348,6 +357,13 @@ impl WgpuUiRenderer {
             let resources = match batch.key.pipeline {
                 Pipeline::Quad => BatchResources::Quad,
                 Pipeline::Glyph(page) => BatchResources::Glyph(self.atlas.binding(page).clone()),
+                Pipeline::PrivateGlyph(page) => BatchResources::Glyph(
+                    self.private_atlas
+                        .as_ref()
+                        .expect("prepared private glyph atlas")
+                        .binding(page)
+                        .clone(),
+                ),
                 Pipeline::Sprite(id) | Pipeline::External(id) => {
                     let id = TextureId(id);
                     let slot = Arc::clone(&self.textures[&id]);

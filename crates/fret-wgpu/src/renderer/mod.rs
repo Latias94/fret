@@ -213,8 +213,9 @@ pub struct FrameStats {
     pub batch_breaks: BatchBreakCounts,
     /// Bytes uploaded to instance storage, including shared clip and decoration records.
     pub instance_upload_bytes: u64,
-    /// Text glyph and vector icon rasterizations, including attempts producing no ink.
+    /// Public text and vector icon rasterizations, including attempts producing no ink.
     pub atlas_rasterizations: u32,
+    /// Texels uploaded to the shared public atlas.
     pub atlas_upload_bytes: u64,
 }
 
@@ -408,6 +409,7 @@ pub struct WgpuUiRenderer {
     material_names: FxHashMap<Box<str>, MaterialId>,
     materials: FxHashMap<(MaterialId, PassTargetKey), Arc<Material>>,
     atlas: GlyphAtlas,
+    private_atlas: Option<Box<GlyphAtlas>>,
     gamma: GammaParams,
     registration_serial: u64,
     next_material_id: u32,
@@ -453,6 +455,7 @@ impl WgpuUiRenderer {
             material_names: FxHashMap::default(),
             materials: FxHashMap::default(),
             atlas,
+            private_atlas: None,
             gamma: GammaParams::platform_default(),
             registration_serial: 0,
             next_material_id: 1,
@@ -475,7 +478,7 @@ impl WgpuUiRenderer {
             resources: Vec::new(),
             revisions: ResourceRevisions::default(),
             pipeline_pins: [None, None],
-            glyph_pins: self.atlas.empty_pins(),
+            glyph_pins: Arc::default(),
             backdrop: None,
             layers: None,
             prepared: None,
@@ -494,7 +497,8 @@ impl WgpuUiRenderer {
         }
     }
 
-    /// Sets the page and texel-byte limits of the shared glyph and vector mask atlas.
+    /// Sets limits for the shared public glyph and vector mask atlas.
+    /// Secret text has a separate budget of four pages and 4 MiB of texels.
     pub fn set_glyph_atlas_budget(&mut self, budget: GlyphAtlasBudget) {
         self.atlas.set_budget(budget);
     }
@@ -503,14 +507,21 @@ impl WgpuUiRenderer {
     /// Previously prepared and recorded passes keep their pages.
     pub fn clear_glyph_atlas(&mut self) {
         self.atlas.clear();
+        if let Some(atlas) = self.private_atlas.as_mut() {
+            atlas.clear();
+        }
     }
 
     /// Releases atlas pages with no prepared or in-flight glyph tiles.
     /// The next prepare also collects pages retired by a dropped pass state.
     pub fn reclaim_unused_glyph_pages(&mut self) -> usize {
+        if let Some(atlas) = self.private_atlas.as_mut() {
+            atlas.reclaim_unused_pages();
+        }
         self.atlas.reclaim_unused_pages()
     }
 
+    /// Counts resident pages in the shared public atlas.
     pub fn glyph_atlas_page_count(&self) -> usize {
         self.atlas.page_count()
     }

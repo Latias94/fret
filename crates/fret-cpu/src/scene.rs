@@ -81,7 +81,7 @@ impl Scene {
     pub fn prepare(
         &mut self,
         setup: &Setup<'_>,
-        glyphs: &mut CpuGlyphCache,
+        (glyphs, private_glyphs): (&mut CpuGlyphCache, &mut Option<Box<CpuGlyphCache>>),
     ) -> Result<CpuFrameStats, CpuRenderError> {
         self.ops.clear();
         self.masks.clear();
@@ -219,7 +219,7 @@ impl Scene {
                     if let Some(space) = space {
                         self.draw(
                             setup,
-                            glyphs,
+                            (glyphs, private_glyphs),
                             &mut stats,
                             Draw {
                                 command: index,
@@ -250,7 +250,7 @@ impl Scene {
     fn draw(
         &mut self,
         setup: &Setup<'_>,
-        glyphs: &mut CpuGlyphCache,
+        (glyphs, private_glyphs): (&mut CpuGlyphCache, &mut Option<Box<CpuGlyphCache>>),
         stats: &mut CpuFrameStats,
         mut draw: Draw,
     ) {
@@ -322,7 +322,8 @@ impl Scene {
                     }
                 };
                 match source {
-                    GlyphRunSource::Text { start, count } => {
+                    GlyphRunSource::Text { start, count }
+                    | GlyphRunSource::PrivateText { start, count } => {
                         let start = start as usize;
                         let Some(glyph_run) = start
                             .checked_add(count as usize)
@@ -331,8 +332,14 @@ impl Scene {
                             stats.unsupported_commands += 1;
                             return;
                         };
+                        let cache = if matches!(source, GlyphRunSource::PrivateText { .. }) {
+                            private_glyphs
+                                .get_or_insert_with(|| Box::new(CpuGlyphCache::new(256 * 1024)))
+                        } else {
+                            glyphs
+                        };
                         for &glyph in glyph_run {
-                            match glyphs.glyph(
+                            match cache.glyph(
                                 setup.list.font_scope(),
                                 glyph,
                                 offset,

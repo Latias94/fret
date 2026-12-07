@@ -519,10 +519,20 @@ mod tests {
             &mut response,
             &mut text,
         );
+        assert!(app.actions.is_empty());
+        assert_eq!(response.pointer_lock, Some(false));
+        let _ = drain_actions(
+            &mut app,
+            &mut clipboard,
+            ids,
+            &mut ui,
+            None,
+            &mut response,
+            &mut text,
+        );
         assert!(matches!(app.actions.as_slice(), [UiAction::SetPath {
             source, path: target, phase: EditPhase::Cancel, tx: cancelled, ..
         }] if (*source, *target, *cancelled) == (number, path, tx)));
-        assert_eq!(response.pointer_lock, Some(false));
         assert!(ui.tree.pointer_capture(pointer).is_none());
         assert!(ui.controls.state(control).unwrap().edit_key().is_none());
         assert_eq!(ui.store.get(path).and_then(UiValue::as_f64), Some(20.0));

@@ -50,6 +50,8 @@ fn push_side_record<T>(table: &mut Vec<T>, record: T) -> NonZeroU32 {
 pub enum GlyphRunSource {
     /// Contiguous range into [`DrawList::glyphs`].
     Text { start: u32, count: u32 },
+    /// A text range from a secret presentation. Uses isolated glyph residency.
+    PrivateText { start: u32, count: u32 },
     /// Index into [`DrawList::icons`]. The square view box fits inside `bounds`.
     Icon { index: u32, bounds: Rect },
 }
@@ -735,7 +737,8 @@ impl DrawList {
             } => {
                 std::mem::discriminant(source).hash(hash);
                 match source {
-                    GlyphRunSource::Text { start, count } => {
+                    GlyphRunSource::Text { start, count }
+                    | GlyphRunSource::PrivateText { start, count } => {
                         if !resolve_glyphs {
                             start.hash(hash);
                         }

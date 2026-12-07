@@ -1,15 +1,17 @@
 //! Cross-window content drag sessions.
 
 use dockspace::host::PointerClearance;
+#[cfg(test)]
+use fret_core::PointerButton;
 use fret_core::input::{
     DragKindId, DragSession, InputDeviceId, PointerPhase as Mouse, TransferDragHandoff,
 };
-use fret_core::{InputEvent, InputOrigin, InputResponse, PointerButton, PointerId, SurfaceMapping};
+use fret_core::{InputEvent, InputResponse, PointerId, SurfaceMapping};
 use winit::dpi::PhysicalPosition;
 use winit::event::Modifiers as NativeModifiers;
 use winit::event_loop::{ActiveEventLoop, DeviceEvents};
 
-use super::super::input::{NativeInput, PhysicalPress, surface_input_with_origin};
+use super::super::input::{NativeInput, NativePress, PhysicalPress};
 use super::super::{HostApp, HostSession, HostedSurface, LockOwner, Surfaces};
 use super::super::{
     key::input_modifiers,
@@ -30,6 +32,40 @@ fn native_mouse_event(
         None => return None,
     };
     Some(event.at(PointerId::Mouse, point))
+}
+
+pub(super) fn dispatch_transfer(
+    ui: &mut HostedSurface,
+    press: PhysicalPress,
+    event: &InputEvent,
+) -> InputResponse {
+    let (phase, point) = match *event {
+        InputEvent::PointerCancel { id } if id == press.pointer => {
+            return InputResponse {
+                consumed: !ui.tree.cancel_pointer_sequence(press).is_empty(),
+                verdict: fret_core::InputRoutingVerdict::CleanupOnly,
+                ..Default::default()
+            };
+        }
+        InputEvent::PointerMove { id, point, delta } if id == press.pointer => {
+            (Mouse::Move(delta), point)
+        }
+        InputEvent::PointerUp { id, point, button }
+            if id == press.pointer && button == press.button =>
+        {
+            (Mouse::Up(button), point)
+        }
+        _ => return InputResponse::default(),
+    };
+    ui.tree
+        .dispatch_transfer_drag(ui.root, press, phase, point, Default::default())
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum MouseRoute {
+    Pointer(Option<PhysicalPress>),
+    Transfer(PhysicalPress),
+    Cancel(NativePress),
 }
 
 #[cfg(test)]
@@ -65,24 +101,14 @@ impl ActiveDrag {
         window: HostWindowId,
         surface: SurfaceId,
         press: PhysicalPress,
-        ui: &HostedSurface,
         drag: &DragSession,
     ) -> Option<Self> {
-        let source = ui.tree.occupant_id(drag.source())?;
-        (ui.tree.id() == drag.origin().tree && drag.pointer() == press.pointer).then_some(Self {
+        let handoff = drag.handoff();
+        (handoff.key() == press).then_some(Self {
             window,
             surface,
             state: Drag::Native {
-                handoff: TransferDragHandoff {
-                    device: press.device,
-                    pointer: press.pointer,
-                    button: drag.pointer_sequence().button,
-                    sequence: press.sequence,
-                    seat: drag.seat(),
-                    source,
-                    kind: drag.payload().kind,
-                    effect: drag.payload().effect,
-                },
+                handoff,
                 origin: surface,
                 detached: None,
             },
@@ -91,16 +117,13 @@ impl ActiveDrag {
 
     pub(super) fn press(&self) -> Option<PhysicalPress> {
         match self.state {
-            Drag::Native { handoff, .. } => Some(PhysicalPress {
-                device: handoff.device,
-                pointer: handoff.pointer,
-                sequence: handoff.sequence,
-            }),
+            Drag::Native { handoff, .. } => Some(handoff.key()),
             #[cfg(test)]
             _ => None,
         }
     }
 
+    #[cfg(test)]
     fn pointer(&self) -> PointerId {
         self.press().map_or(PointerId::Mouse, |press| press.pointer)
     }
@@ -131,21 +154,22 @@ impl ActiveDrag {
 
     fn detach(&self, surfaces: &mut Surfaces) -> Option<DragSession> {
         let (ui, _) = surfaces.get_mut(&self.surface)?;
-        if !ui
-            .tree
-            .drag_session()
-            .is_some_and(|session| self.matches_session(session))
-        {
-            return None;
+        if let Some(key) = self.press() {
+            ui.tree.leave_transfer_drag(ui.root, key);
+            return ui.tree.take_transfer_drag(key).map(|(_, session)| session);
         }
-        let session = ui.tree.take_drag_session()?;
-        surface_input_with_origin(
-            ui,
-            &InputEvent::PointerLeave { id: self.pointer() },
-            InputOrigin::Real,
-            |_| None,
-        );
-        Some(session)
+        #[cfg(test)]
+        {
+            let session = ui.tree.take_drag_session()?;
+            super::super::input::surface_input(
+                ui,
+                &InputEvent::PointerLeave { id: self.pointer() },
+                |_| None,
+            );
+            Some(session)
+        }
+        #[cfg(not(test))]
+        None
     }
 
     fn attach(
@@ -172,7 +196,14 @@ impl ActiveDrag {
         let Some(session) = session else {
             return false;
         };
-        match ui.tree.resume_drag_session(ui.root, session, point) {
+        let result = match self.state {
+            Drag::Native { handoff, .. } => ui
+                .tree
+                .resume_transfer_drag(ui.root, handoff, session, point),
+            #[cfg(test)]
+            _ => ui.tree.resume_drag_session(ui.root, session, point),
+        };
+        match result {
             Ok(()) => {
                 self.window = window;
                 self.surface = surface;
@@ -203,18 +234,30 @@ impl ActiveDrag {
         surfaces: &mut Surfaces,
         window_input: Option<(SurfaceId, NativeModifiers)>,
     ) -> Option<InputResponse> {
-        let event = InputEvent::PointerCancel { id: self.pointer() };
         let attached = self.is_attached() && self.session(surfaces).is_some();
+        let press = self.press();
+        #[cfg(test)]
+        let pointer = self.pointer();
         drop(self.state);
         let response = if attached {
             surfaces.get_mut(&self.surface).map(|(ui, _)| {
-                ui.controls.dispatch(
+                if let Some(press) = press {
+                    let changed = !ui.tree.cancel_pointer_sequence(press).is_empty();
+                    return InputResponse {
+                        consumed: changed,
+                        ..Default::default()
+                    };
+                }
+                #[cfg(test)]
+                return ui.controls.dispatch(
                     &mut ui.tree,
                     &mut ui.store,
                     ui.root,
-                    event,
+                    InputEvent::PointerCancel { id: pointer },
                     Default::default(),
-                )
+                );
+                #[cfg(not(test))]
+                InputResponse::default()
             })
         } else {
             surfaces
@@ -231,36 +274,24 @@ impl ActiveDrag {
 
     fn session<'a>(&'a self, surfaces: &'a Surfaces) -> Option<&'a DragSession> {
         self.detached().or_else(|| {
-            surfaces
-                .get(&self.surface)?
-                .0
-                .tree
-                .drag_session()
-                .filter(|session| self.matches_session(session))
-        })
-    }
-
-    pub(super) fn matches_session(&self, session: &DragSession) -> bool {
-        match self.state {
-            Drag::Native { handoff, .. } => {
-                session.pointer() == handoff.pointer
-                    && session.origin().tree == handoff.source.tree
-                    && session.source() == handoff.source.node
-                    && session.payload().kind == handoff.kind
+            let tree = &surfaces.get(&self.surface)?.0.tree;
+            match self.press() {
+                Some(press) => tree.transfer_drag(press),
+                #[cfg(test)]
+                None => tree.drag_session(),
+                #[cfg(not(test))]
+                None => None,
             }
-            #[cfg(test)]
-            _ => session.pointer() == self.pointer(),
-        }
+        })
     }
 
     fn source_is_live(&self, surfaces: &Surfaces) -> bool {
         match self.state {
             Drag::Native {
                 handoff, origin, ..
-            } => surfaces.get(&origin).is_some_and(|(ui, _)| {
-                handoff.source.is_live_in(&ui.tree)
-                    && super::super::popup::modal_branch_allows(ui, handoff.source.node)
-            }),
+            } => surfaces
+                .get(&origin)
+                .is_some_and(|(ui, _)| ui.tree.popup_opener_is_authorized(ui.root, handoff.source)),
             #[cfg(test)]
             _ => true,
         }
@@ -268,6 +299,106 @@ impl ActiveDrag {
 }
 
 impl MouseDrag {
+    pub(super) fn track_transfer(
+        &mut self,
+        window: HostWindowId,
+        surface: SurfaceId,
+        press: PhysicalPress,
+        ui: &HostedSurface,
+    ) -> Option<&ActiveDrag> {
+        if self.for_press(press).is_some() {
+            return None;
+        }
+        let session = ui.tree.transfer_drag(press)?;
+        self.insert(ActiveDrag::native(window, surface, press, session)?);
+        self.for_press(press)
+    }
+
+    pub(super) fn route(
+        &mut self,
+        window: HostWindowId,
+        device: InputDeviceId,
+        event: Mouse,
+    ) -> Option<MouseRoute> {
+        let pointer = PointerId::Mouse;
+        match event {
+            Mouse::Down(button) => Some(MouseRoute::Pointer(Some(
+                self.native.begin_press(device, pointer, button, window).id,
+            ))),
+            Mouse::Up(button) => {
+                let press = self.native.end_press(device, pointer, button)?;
+                if self.for_press(press.id).is_some() {
+                    Some(MouseRoute::Transfer(press.id))
+                } else if press.window == window {
+                    Some(MouseRoute::Pointer(Some(press.id)))
+                } else {
+                    Some(MouseRoute::Cancel(press))
+                }
+            }
+            Mouse::Move(_) => {
+                let Some(press) = self.native.primary_press(device) else {
+                    return Some(MouseRoute::Pointer(None));
+                };
+                if self
+                    .for_press(press.id)
+                    .is_some_and(ActiveDrag::is_transferable)
+                {
+                    Some(MouseRoute::Transfer(press.id))
+                } else if press.window == window {
+                    Some(MouseRoute::Pointer(Some(press.id)))
+                } else {
+                    Some(MouseRoute::Pointer(None))
+                }
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn input_event(
+        &self,
+        window: HostWindowId,
+        device: InputDeviceId,
+        event: Mouse,
+        mapping: SurfaceMapping,
+    ) -> Option<InputEvent> {
+        let cursor = self.native.cursor(window, device);
+        native_mouse_event(event, mapping, cursor.position, cursor.outside)
+    }
+
+    pub(super) fn attach_at(
+        &mut self,
+        surfaces: &mut Surfaces,
+        press: PhysicalPress,
+        window: HostWindowId,
+        surface: SurfaceId,
+        point: [f32; 2],
+    ) -> bool {
+        let Some((ui, _)) = surfaces.get_mut(&surface) else {
+            return false;
+        };
+        self.for_press_mut(press).is_some_and(|drag| {
+            if drag.is_attached() {
+                (drag.window, drag.surface) == (window, surface)
+            } else {
+                drag.attach(window, surface, ui, point)
+            }
+        })
+    }
+
+    pub(super) fn detach_from(
+        &mut self,
+        surfaces: &mut Surfaces,
+        press: PhysicalPress,
+    ) -> Option<HostWindowId> {
+        let active = self.for_press_mut(press)?;
+        let session = active
+            .is_transferable()
+            .then(|| active.detach(surfaces))
+            .flatten()?;
+        active.set_detached(session);
+        Some(active.window)
+    }
+
     pub(super) fn iter(&self) -> impl Iterator<Item = &ActiveDrag> {
         self.active.iter().chain(&self.additional)
     }
@@ -305,14 +436,6 @@ impl MouseDrag {
     pub(super) fn attached_at(&self, window: HostWindowId, surface: SurfaceId) -> bool {
         self.iter()
             .any(|drag| drag.is_attached() && drag.window == window && drag.surface == surface)
-    }
-
-    pub(super) fn has_other_drag(&self, window: HostWindowId, device: InputDeviceId) -> bool {
-        self.iter().any(|drag| {
-            drag.window == window
-                && drag.is_attached()
-                && drag.press().is_some_and(|press| press.device != device)
-        })
     }
 
     pub(super) fn set_modifiers(
@@ -476,18 +599,15 @@ impl<A: HostApp> Driver<A> {
 
     fn detach_drag(&mut self, event_loop: &ActiveEventLoop, press: PhysicalPress) {
         let host = &mut self.session;
-        let Some(active) = host
+        if !host
             .drag
-            .for_press_mut(press)
-            .filter(|drag| drag.is_attached())
-        else {
-            return;
-        };
-        if active.is_transferable()
-            && let Some(session) = active.detach(&mut host.surfaces)
+            .for_press(press)
+            .is_some_and(ActiveDrag::is_attached)
         {
-            active.set_detached(session);
-            if let Some(window) = host.windows.get_mut(&active.window) {
+            return;
+        }
+        if let Some(id) = host.drag.detach_from(&mut host.surfaces, press) {
+            if let Some(window) = host.windows.get_mut(&id) {
                 window.extracted = None;
                 window.window.request_redraw();
             }
@@ -523,9 +643,7 @@ impl<A: HostApp> Driver<A> {
         if host.drag.for_press(press).is_some_and(|drag| {
             drag.is_attached()
                 && (drag.window, drag.surface) == (id, surface)
-                && ui.tree.drag_session().is_some_and(|session| {
-                    drag.matches_session(session) && session.origin().tree == ui.tree.id()
-                })
+                && ui.tree.transfer_drag(press).is_some()
         }) {
             return Some((surface, local));
         }
@@ -533,10 +651,6 @@ impl<A: HostApp> Driver<A> {
         if window.lock != LockOwner::None
             || window.occluded
             || window.popup.is_some()
-            || host.drag.native.another_mouse_press(press.device, id)
-            || host.drag.iter().any(|drag| {
-                drag.is_attached() && drag.surface == surface && drag.press() != Some(press)
-            })
             || !mapping.contains_logical_point(point)
             || has_active_overlay(ui)
         {
@@ -553,73 +667,36 @@ impl<A: HostApp> Driver<A> {
         device: InputDeviceId,
         event: Mouse,
     ) {
-        let pointer = PointerId::Mouse;
-        let other_press = self.session.drag.native.another_mouse_press(device, id)
-            || self.session.drag.has_other_drag(id, device);
-        let press = match event {
-            Mouse::Down(button) if !other_press => {
-                if button == PointerButton::Primary
-                    && let Some(previous) = self.session.drag.native.primary_press(device)
+        if let Mouse::Down(button) = event
+            && let Some(previous) =
+                self.session
+                    .drag
+                    .native
+                    .end_press(device, PointerId::Mouse, button)
+        {
+            self.cancel_native_press(event_loop, previous);
+        }
+        match self.session.drag.route(id, device, event) {
+            Some(MouseRoute::Pointer(press)) => {
+                if let Some(window) = self.session.windows.get(&id)
+                    && let Some(input) =
+                        self.session
+                            .drag
+                            .input_event(id, device, event, window.input_mapping())
                 {
-                    self.cancel_drag_press(event_loop, previous.id);
+                    self.dispatch_native_pointer(event_loop, id, input, device, press);
                 }
-                Some(
-                    self.session
-                        .drag
-                        .native
-                        .begin_press(device, pointer, button, id),
-                )
             }
-            Mouse::Up(button) => {
-                let Some(press) = self.session.drag.native.end_press(device, pointer, button)
-                else {
-                    return;
-                };
-                if button == PointerButton::Primary && self.release_drag(event_loop, press.id, id) {
-                    return;
+            Some(MouseRoute::Transfer(press)) => {
+                let hit = self.session.transfer_hit(id, device);
+                if matches!(event, Mouse::Up(_)) {
+                    self.release_drag(event_loop, press, id, hit);
+                } else {
+                    self.route_transfer_for(event_loop, press, event, hit);
                 }
-                if press.window != id {
-                    if button == PointerButton::Primary {
-                        self.cancel_native_press(event_loop, press);
-                    }
-                    return;
-                }
-                if other_press {
-                    return;
-                }
-                Some(press)
             }
-            Mouse::Move(_) => self.session.drag.native.primary_press(device),
-            _ => return,
-        };
-        if let Mouse::Move(_) = event
-            && let Some(press) = press
-            && let Some(drag) = self.session.drag.for_press(press.id)
-        {
-            if drag.is_transferable() {
-                let hit = self
-                    .session
-                    .single_window_transfer_hit(id)
-                    .or_else(|| native_drop_target(&self.session, id));
-                self.route_transfer_for(event_loop, press.id, event, hit);
-                return;
-            }
-            if drag.window != id {
-                return;
-            }
-        }
-        if other_press {
-            return;
-        }
-        if let Some(window) = self.session.windows.get(&id)
-            && let Some(input) = native_mouse_event(
-                event,
-                window.input_mapping(),
-                window.cursor,
-                window.cursor_outside,
-            )
-        {
-            self.dispatch_native_pointer(event_loop, id, input, press.map(|press| press.id));
+            Some(MouseRoute::Cancel(press)) => self.cancel_native_press(event_loop, press),
+            None => {}
         }
     }
 
@@ -628,28 +705,23 @@ impl<A: HostApp> Driver<A> {
         event_loop: &ActiveEventLoop,
         press: PhysicalPress,
         id: HostWindowId,
+        hit: Option<(HostWindowId, PhysicalPosition<f64>)>,
     ) -> bool {
         let Some(drag) = self.session.drag.for_press(press) else {
             return false;
         };
-        let up = Mouse::Up(PointerButton::Primary);
+        let up = Mouse::Up(press.button);
         if drag.is_transferable() {
-            let hit = self
-                .session
-                .single_window_transfer_hit(id)
-                .or_else(|| native_drop_target(&self.session, drag.window));
             self.route_transfer_for(event_loop, press, up, hit);
         } else if drag.is_attached()
             && drag.window == id
             && let Some(window) = self.session.windows.get(&id)
-            && let Some(event) = native_mouse_event(
-                up,
-                window.input_mapping(),
-                window.cursor,
-                window.cursor_outside,
-            )
+            && let Some(event) =
+                self.session
+                    .drag
+                    .input_event(id, press.device, up, window.input_mapping())
         {
-            self.dispatch_native_pointer(event_loop, id, event, Some(press));
+            self.dispatch_transferred_pointer(event_loop, id, drag.surface, event, press);
         }
         self.cancel_drag_press(event_loop, press);
         true
@@ -708,13 +780,13 @@ impl<A: HostApp> Driver<A> {
         let Some(window) = host.windows.get_mut(&id) else {
             return;
         };
-        let Some((ui, _)) = host.surfaces.get_mut(&surface) else {
-            return;
-        };
-        let Some(drag) = host.drag.for_press_mut(press) else {
-            return;
-        };
-        if drag.is_attached() || drag.attach(id, surface, ui, point) {
+        if host
+            .drag
+            .attach_at(&mut host.surfaces, press, id, surface, point)
+        {
+            let observed = host.drag.native.cursor_mut(id, press.device);
+            observed.position = Some(cursor);
+            observed.outside = false;
             window.cursor = Some(cursor);
             window.cursor_outside = false;
             self.dispatch_transferred_pointer(
@@ -727,8 +799,8 @@ impl<A: HostApp> Driver<A> {
         }
     }
 
-    pub(super) fn cancel_drag(&mut self, event_loop: &ActiveEventLoop) {
-        while let Some(drag) = self.session.drag.take(None) {
+    pub(super) fn cancel_window_drags(&mut self, event_loop: &ActiveEventLoop, id: HostWindowId) {
+        while let Some(drag) = self.session.drag.take(Some(id)) {
             self.cancel_drag_with_actions(event_loop, drag);
         }
     }
@@ -742,8 +814,10 @@ impl<A: HostApp> Driver<A> {
     fn cancel_drag_with_actions(&mut self, event_loop: &ActiveEventLoop, drag: ActiveDrag) {
         // A detached drag can share its former surface with a new physical press.
         // Its completion is queued by DragSession; there is no pointer to cancel there.
-        let event = (drag.is_attached() && drag.session(&self.session.surfaces).is_some())
-            .then(|| InputEvent::PointerCancel { id: drag.pointer() });
+        let event = drag
+            .press()
+            .filter(|_| drag.is_attached() && drag.session(&self.session.surfaces).is_some())
+            .map(|press| InputEvent::PointerCancel { id: press.pointer });
         if let Some((id, surface, response)) = self.session.cancel_active_drag(event_loop, drag) {
             self.actions_for_surface(event_loop, id, surface, event.as_ref(), response);
         }
@@ -803,20 +877,36 @@ pub(super) const MOUSE_CANCEL: InputEvent = InputEvent::PointerCancel {
 };
 
 impl HostSession {
-    fn single_window_transfer_hit(
+    pub(super) fn observed_transfer_hit(
         &self,
         id: HostWindowId,
+        device: InputDeviceId,
     ) -> Option<(HostWindowId, PhysicalPosition<f64>)> {
         let window = self.windows.get(&id).filter(|window| !window.retiring)?;
-        if window.cursor_outside {
-            return None;
-        }
-        let cursor = window.cursor?;
-        window.point(cursor)?;
-        self.windows
+        let cursor = self.drag.native.cursor(id, device);
+        let position = cursor.position.filter(|_| !cursor.outside)?;
+        window.point(position)?;
+        Some((id, position))
+    }
+
+    pub(super) fn transfer_hit(
+        &self,
+        id: HostWindowId,
+        device: InputDeviceId,
+    ) -> Option<(HostWindowId, PhysicalPosition<f64>)> {
+        let observed = self.drag.native.cursor_window(device)?;
+        if self
+            .windows
             .iter()
             .all(|(&other, window)| other == id || window.retiring)
-            .then_some((id, cursor))
+        {
+            return self.observed_transfer_hit(observed, device);
+        }
+        if self.drag.native.has_cursor_from(observed, device) {
+            return native_drop_target(self, id)
+                .or_else(|| self.observed_transfer_hit(observed, device));
+        }
+        self.observed_transfer_hit(observed, device)
     }
 
     fn take_revoked_drag(&mut self) -> Option<ActiveDrag> {
@@ -854,7 +944,7 @@ impl HostSession {
         pub(super) fn cancel_active_drag(&mut self, event_loop: &ActiveEventLoop, drag: ActiveDrag) -> Option<(HostWindowId, SurfaceId, InputResponse)> {
             let id = drag.window;
             let surface = drag.surface;
-            if self.drag.is_empty() && self.dock.as_ref().is_none_or(|dock| !dock.host.has_active_manipulation(dockspace::host::DEFAULT_MOUSE_POINTER)) {
+            if self.drag.is_empty() && self.dock.as_ref().is_none_or(|dock| dock.active_manipulations().next().is_none()) {
                 event_loop.listen_device_events(DeviceEvents::WhenFocused);
             }
             let window_input = self.windows.get(&id).and_then(|window| {
@@ -904,16 +994,15 @@ mod physical_release_tests {
             .set_bounds(Rect::new(0.0, 0.0, 80.0, 40.0))
             .unwrap();
         tree.set_drag_source(root, Some(DragPayload::new(DragKindId(7), 42)));
-        for (phase, point) in [
-            (Mouse::Down(button), [5.0, 5.0]),
-            (Mouse::Move([20.0, 0.0]), [25.0, 5.0]),
-        ] {
-            let _ = tree.dispatch(root, phase.at(pointer, point), Default::default());
-        }
-        let ui = HostedSurface::new(tree, Default::default(), Default::default(), root);
-        let drag = ActiveDrag::native(window, surface, a.id, &ui, ui.tree.drag_session().unwrap())
+        let gesture = tree
+            .begin_pointer_sequence(root, fret_core::SeatId::PRIMARY, a.id, [5.0; 2], 1)
             .unwrap();
-        mouse.insert(drag);
+        tree.register_transfer_drag_candidate(gesture, root, 1, 6.0, false)
+            .unwrap();
+        let _ = tree.seal_pointer_sequence(gesture);
+        let _ = tree.advance_pointer_sequence(a.id, [25.0, 5.0], 2);
+        let ui = HostedSurface::new(tree, Default::default(), Default::default(), root);
+        assert!(mouse.track_transfer(window, surface, a.id, &ui).is_some());
 
         // A raw release can arrive without a corresponding window press.
         mouse.native.note_primary_release(device_b);

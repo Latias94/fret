@@ -401,13 +401,17 @@ impl GestureArena {
         point: [f32; 2],
         time_ns: u64,
         slop: f32,
+        sequence: Option<PhysicalSequenceId>,
     ) -> Result<GestureId, GestureAdmissionError> {
-        self.legacy_sequence = self.legacy_sequence.wrapping_add(1);
+        let sequence = sequence.unwrap_or_else(|| {
+            self.legacy_sequence = self.legacy_sequence.wrapping_add(1);
+            PhysicalSequenceId(self.legacy_sequence)
+        });
         let key = PointerSequenceKey {
             device: pointer.0,
             pointer: pointer.1,
             button: pointer.2,
-            sequence: PhysicalSequenceId(self.legacy_sequence),
+            sequence,
         };
         self.begin(key, SeatId::PRIMARY, surface, point, time_ns, slop)
             .inspect(|&id| self.set_legacy(id))

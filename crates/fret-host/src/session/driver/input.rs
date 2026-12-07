@@ -14,10 +14,11 @@ use fret_core::input::{
     InputDeviceId, PointerPhase as Mouse, ScrollPhase, ScrollSample, ScrollSessionState,
     ScrollSourceId,
 };
+#[cfg(test)]
 use fret_core::text::TextLayoutCache;
 use fret_core::{
-    CursorIcon, InputEvent, InputOrigin, InputResponse, InputSample, Modifiers, PointerButton,
-    PointerId, UiTree,
+    CursorIcon, FrameStage, InputEvent, InputOrigin, InputResponse, InputSample, Modifiers,
+    PointerButton, PointerId, UiTree,
 };
 use fret_dockspace::{PaneCapture, PointerRoute, pane_hit, raises_contained, route_pointer};
 use winit::dpi::PhysicalPosition;
@@ -30,16 +31,16 @@ use winit::event_loop::{ActiveEventLoop, DeviceEvents};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::WindowId;
 
-use super::super::docking::DOCK_SURFACE;
+use super::super::docking::{DOCK_SURFACE, DockContact};
 use super::super::input::{
     MOMENTUM_HANDOFF_WINDOW, NativeScroll, PhysicalPress, cancel_intercepted_key_chord,
-    mouse_button, native_ime_consumes_terminating_key, native_ime_process_key,
-    surface_input_after_intercept, surface_input_with_origin,
+    dispatch_surface_input, intercept_skips_input, mouse_button,
+    native_ime_consumes_terminating_key, native_ime_process_key, prepare_native_input,
 };
 use super::super::key::input_modifiers;
 use super::super::window::{ImeSessionStamp, PointerCaptureFallback, live_window};
 use super::super::{HostApp, HostEnvironment, HostError, HostedSurface, LockOwner, NativeKey};
-use super::drag::{ActiveDrag, MOUSE_CANCEL};
+use super::drag::MOUSE_CANCEL;
 use super::{Driver, drain_actions};
 #[cfg(test)]
 use crate::session::SurfaceCoordinates;
@@ -127,6 +128,9 @@ fn blocked_native_popup_touch_end_cancels_its_original_capture() {
     tree.set_click_action(root, Some(ActionId(1)));
     let mut popup = HostedSurface::new(tree, Default::default(), Default::default(), root);
     let mut touches = TouchPositions::default();
+    let mut native = super::super::input::NativeInput::default();
+    let device = native.device(DeviceId::dummy());
+    let now = Instant::now();
     let mapping = SurfaceCoordinates::new([80, 40], 1.0, 1.0).mapping();
     let location = PhysicalPosition::new(20.0, 10.0);
     let contact = |id, phase| Touch {
@@ -137,13 +141,27 @@ fn blocked_native_popup_touch_end_cancels_its_original_capture() {
         force: None,
     };
     let id = 7;
-    let pointer = PointerId::Touch(id);
-    let start = touches
-        .route(mapping, contact(id, TouchPhase::Started))
+    let (start, press) = touches
+        .route(
+            &mut native,
+            device,
+            mapping,
+            contact(id, TouchPhase::Started),
+            now,
+        )
         .unwrap();
-    surface_input_with_origin(&mut popup, &start, InputOrigin::Real, |_| None);
+    let pointer = press.pointer;
+    let stamp = InputStamp::Pointer(device, Some(press));
+    dispatch_stamped_input(&mut popup, &start, InputOrigin::Real, stamp, |_| None);
     assert_eq!(popup.active_touches, [pointer]);
-    assert_eq!(popup.tree.pointer_capture(pointer).unwrap().target, root);
+    assert_eq!(
+        popup
+            .tree
+            .pointer_capture_for_device(device, pointer)
+            .unwrap()
+            .target,
+        root,
+    );
     assert!(popup.tree.window_has_focus(root));
 
     let primary = HostWindowId::PRIMARY;
@@ -168,22 +186,42 @@ fn blocked_native_popup_touch_end_cancels_its_original_capture() {
     let WindowEvent::Touch(end) = end else {
         unreachable!()
     };
-    let mut event = touches.route(mapping, end).unwrap();
+    let (mut event, ended_press) = touches
+        .route(&mut native, device, mapping, end, now)
+        .unwrap();
+    assert_eq!(ended_press, press);
     assert!(matches!(event, InputEvent::PointerCancel { id } if id == pointer));
-    assert!(modal_cleanup(&mut event));
-    surface_input_with_origin(&mut popup, &event, InputOrigin::Real, |_| None);
+    assert!(stamp.modal_cleanup(&mut event));
+    dispatch_stamped_input(&mut popup, &event, InputOrigin::Real, stamp, |_| None);
     assert!(popup.active_touches.is_empty());
-    assert!(popup.tree.pointer_capture(pointer).is_none());
+    assert!(
+        popup
+            .tree
+            .pointer_capture_for_device(device, pointer)
+            .is_none()
+    );
     assert!(popup.tree.pending_actions().is_empty());
     assert!(popup.tree.window_has_focus(root));
     assert!(
         touches
-            .route(mapping, contact(id, TouchPhase::Moved))
+            .route(
+                &mut native,
+                device,
+                mapping,
+                contact(id, TouchPhase::Moved),
+                now
+            )
             .is_none()
     );
     assert!(
         touches
-            .route(mapping, contact(id + 1, TouchPhase::Cancelled))
+            .route(
+                &mut native,
+                device,
+                mapping,
+                contact(id + 1, TouchPhase::Cancelled),
+                now
+            )
             .is_none()
     );
 }
@@ -498,18 +536,35 @@ mod scroll_source_tests {
 }
 
 #[derive(Clone, Copy, Default)]
-enum InputStamp {
+pub(super) enum InputStamp {
     #[default]
     Unstamped,
-    Press(PhysicalPress),
+    Pointer(InputDeviceId, Option<PhysicalPress>),
+    Transfer(PhysicalPress),
     Scroll(NativeScroll),
     Ime(ImeSessionStamp),
 }
 
 impl InputStamp {
+    fn for_press(press: Option<PhysicalPress>) -> Self {
+        press.map_or(Self::Unstamped, |press| {
+            Self::Pointer(press.device, Some(press))
+        })
+    }
+
     fn press(self) -> Option<PhysicalPress> {
         match self {
-            Self::Press(press) => Some(press),
+            Self::Pointer(_, press) => press,
+            Self::Transfer(press) => Some(press),
+            _ => None,
+        }
+    }
+
+    fn device(self) -> Option<InputDeviceId> {
+        match self {
+            Self::Pointer(device, _) => Some(device),
+            Self::Transfer(press) => Some(press.device),
+            Self::Scroll(scroll) => Some(scroll.sample.source.device),
             _ => None,
         }
     }
@@ -519,6 +574,43 @@ impl InputStamp {
             Self::Scroll(scroll) => Some(scroll.routed(event)),
             _ => None,
         }
+    }
+
+    fn cancel_release(self, event: &mut InputEvent) -> bool {
+        if let InputEvent::PointerUp { id, button, .. } = *event
+            && self.press().is_some_and(|press| {
+                press.pointer == id && press.button == button && Some(press.device) == self.device()
+            })
+        {
+            *event = InputEvent::PointerCancel { id };
+            true
+        } else {
+            false
+        }
+    }
+
+    fn modal_cleanup(self, event: &mut InputEvent) -> bool {
+        self.cancel_release(event) || modal_cleanup(event)
+    }
+}
+
+pub(super) fn dispatch_stamped_input(
+    ui: &mut HostedSurface,
+    event: &InputEvent,
+    origin: InputOrigin,
+    stamp: InputStamp,
+    clipboard: impl FnOnce(Option<&str>) -> Option<String>,
+) -> InputResponse {
+    match stamp {
+        InputStamp::Transfer(press) => super::drag::dispatch_transfer(ui, press, event),
+        _ => dispatch_surface_input(
+            ui,
+            event,
+            origin,
+            stamp.scroll(event),
+            (stamp.device(), stamp.press()),
+            clipboard,
+        ),
     }
 }
 
@@ -603,7 +695,7 @@ impl MouseMotionBatch {
     }
 }
 
-fn wheel_phase(
+pub(super) fn wheel_phase(
     delta: MouseScrollDelta,
     phase: TouchPhase,
     mapping: fret_render::SurfaceMapping,
@@ -622,6 +714,17 @@ fn wheel_phase(
             Mouse::TrackpadScroll(delta, modifiers, phase)
         }
     }
+}
+
+pub(super) fn native_touch_input(
+    touches: &mut super::super::input::TouchPositions,
+    native: &mut super::super::input::NativeInput,
+    device: InputDeviceId,
+    mapping: fret_render::SurfaceMapping,
+    touch: winit::event::Touch,
+    now: Instant,
+) -> Option<(InputEvent, PhysicalPress)> {
+    touches.route(native, device, mapping, touch, now)
 }
 
 #[cfg(test)]
@@ -1204,47 +1307,27 @@ fn touchpad_translation_preserves_phase_delta_and_distinct_taps() {
     );
 }
 
-fn mouse_lock_hides_cursor(tree: &UiTree) -> bool {
-    // An application can request a native lock directly from `HostApp::on_actions`.
-    tree.pointer_capture(PointerId::Mouse)
-        .is_none_or(|capture| !capture.pointer_lock)
-        || tree.pointer_lock_hides_cursor(PointerId::Mouse)
-}
-
-fn settle_input_lock(
-    app: &mut impl HostApp,
-    surface: SurfaceId,
-    ui: &mut HostedSurface,
-    revision: u64,
-    response: &mut InputResponse,
-    text: &mut TextLayoutCache,
+pub(super) fn apply_input_lock(
+    tree: &UiTree,
+    request: Option<bool>,
+    press: Option<PhysicalPress>,
     apply: impl FnOnce(bool, bool, PointerCaptureFallback) -> bool,
-) -> (Result<(), HostError>, bool) {
-    let flushed = if !response.suppressed && ui.store.value_revision() != revision {
-        ui.flush_mounts_with_app(surface, text, app)
-    } else {
-        Ok(())
-    };
-    response.pointer_lock = ui
-        .tree
-        .take_pointer_lock_request()
-        .or(response.pointer_lock);
-    if flushed.is_err() || response.suppressed {
-        response.pointer_lock = response.pointer_lock.filter(|lock| !lock);
-    }
-    let applied = response.pointer_lock.is_none_or(|lock| {
-        let fallback = if ui
-            .tree
-            .pointer_capture(PointerId::Mouse)
-            .is_some_and(|capture| capture.pointer_lock)
-        {
+) -> bool {
+    request.is_none_or(|lock| {
+        let (device, pointer) = press.map_or((InputDeviceId::DEFAULT, PointerId::Mouse), |press| {
+            (press.device, press.pointer)
+        });
+        let captured = tree
+            .pointer_capture_for_device(device, pointer)
+            .is_some_and(|capture| capture.pointer_lock);
+        let fallback = if captured {
             PointerCaptureFallback::Retain
         } else {
             PointerCaptureFallback::Cancel
         };
-        apply(lock, mouse_lock_hides_cursor(&ui.tree), fallback)
-    });
-    (flushed, applied)
+        let hide_cursor = !captured || tree.pointer_lock_hides_cursor_for_device(device, pointer);
+        apply(lock, hide_cursor, fallback)
+    })
 }
 
 #[cfg(test)]
@@ -1356,6 +1439,18 @@ fn host_veto_leaves_modal_open_and_acceptance_settles_its_base_port() {
             &mut response,
             &mut text,
         );
+        assert_eq!(ui.store.get(path), Some(&UiValue::Bool(true)));
+        if accept {
+            drain_actions(
+                &mut app,
+                &mut ClipboardService::default(),
+                (HostWindowId::PRIMARY, SurfaceId::ROOT),
+                &mut ui,
+                None,
+                &mut InputResponse::default(),
+                &mut text,
+            );
+        }
         assert_eq!(ui.store.get(path), Some(&UiValue::Bool(!accept)));
         assert_eq!(
             ui.controls.state(control).unwrap().accepted_value(),
@@ -1425,15 +1520,10 @@ fn app_requested_mouse_lock_hides_cursor_without_a_locking_capture() {
             &mut TextLayoutCache::new(),
         );
         assert_eq!(response.pointer_lock, Some(true));
-        assert_eq!(mouse_lock_hides_cursor(&ui.tree), hide_cursor);
-        let revision = ui.store.value_revision();
-        let (flushed, applied) = settle_input_lock(
-            &mut App,
-            SurfaceId::ROOT,
-            &mut ui,
-            revision,
-            &mut response,
-            &mut TextLayoutCache::new(),
+        let applied = apply_input_lock(
+            &ui.tree,
+            response.pointer_lock,
+            None,
             |lock, hide, fallback| {
                 assert!(lock);
                 assert_eq!(hide, hide_cursor);
@@ -1444,45 +1534,28 @@ fn app_requested_mouse_lock_hides_cursor_without_a_locking_capture() {
                 fallback == PointerCaptureFallback::Retain
             },
         );
-        flushed.unwrap();
         assert_eq!(applied, capture_locks == Some(true));
     }
 }
 
 #[cfg(test)]
 #[test]
-fn disabling_a_scrubber_during_the_action_flush_unlocks_in_the_same_input() {
+fn disabling_a_scrubber_in_the_admitted_batch_releases_its_native_lock() {
     use fret_base::CONTROL_TAGS;
+    use fret_core::UiValue;
     use fret_core::layout::{LayoutPass, ViewportMetrics};
-    use fret_core::{PathId, UiValue};
     use fret_data::patch::{MountOptions, MountedBlueprint};
     use fret_data::{DataStore, parse_blueprint};
     use winit::window::CursorGrabMode;
 
     use super::super::window::apply_cursor_lock;
-    use crate::session::{ClipboardService, HostCommand};
+    use crate::session::ClipboardService;
 
-    struct DisableOnAction {
-        disabled: PathId,
-        mount: MountedBlueprint,
-    }
+    struct App(MountedBlueprint);
 
-    impl HostApp for DisableOnAction {
+    impl HostApp for App {
         fn frame_mounts(&mut self, _: SurfaceId) -> impl Iterator<Item = &mut MountedBlueprint> {
-            std::iter::once(&mut self.mount)
-        }
-
-        fn on_actions(
-            &mut self,
-            _: SurfaceId,
-            ui: &mut HostedSurface,
-            _: Option<&InputEvent>,
-            _: &mut InputResponse,
-            _: &mut ClipboardService,
-            _: &mut TextLayoutCache,
-        ) -> Vec<HostCommand> {
-            assert!(ui.store.set(self.disabled, UiValue::Bool(true)));
-            Vec::new()
+            std::iter::once(&mut self.0)
         }
     }
 
@@ -1507,7 +1580,7 @@ fn disabling_a_scrubber_during_the_action_flush_unlocks_in_the_same_input() {
                     width: 120px
                     height: 32px
                     disabled: disabled
-                    hide-scrub-cursor: true
+                    hide-scrub-cursor: false
                     box @part(handle) {
                         width: 60px
                         height: 32px
@@ -1539,29 +1612,42 @@ fn disabling_a_scrubber_during_the_action_flush_unlocks_in_the_same_input() {
     ui.controls
         .attach(&mut ui.tree, &mut ui.store, &mount)
         .unwrap();
-    let mut app = DisableOnAction { disabled, mount };
+    let mut app = App(mount);
     let mut text = TextLayoutCache::new();
     ui.flush_mounts_with_app(SurfaceId::ROOT, &mut text, &mut app)
         .unwrap();
     ui.tree
         .layout(LayoutPass::new(ViewportMetrics::new([120.0, 32.0])));
-    let _ = ui.controls.dispatch(
-        &mut ui.tree,
-        &mut ui.store,
-        root,
-        Mouse::Down(PointerButton::Primary).at(PointerId::Mouse, [10.0, 10.0]),
-        Default::default(),
+    let device = InputDeviceId(3);
+    let press = PhysicalPress {
+        device,
+        pointer: PointerId::Mouse,
+        button: PointerButton::Primary,
+        sequence: fret_core::PhysicalSequenceId(1),
+    };
+    let stamp = InputStamp::for_press(Some(press));
+    let _ = dispatch_stamped_input(
+        &mut ui,
+        &Mouse::Down(press.button).at(press.pointer, [10.0, 10.0]),
+        InputOrigin::Real,
+        stamp,
+        |_| None,
     );
-    let mut response = ui.controls.dispatch(
-        &mut ui.tree,
-        &mut ui.store,
-        root,
-        Mouse::Move([8.0, 0.0]).at(PointerId::Mouse, [18.0, 10.0]),
-        Default::default(),
+    let mut response = dispatch_stamped_input(
+        &mut ui,
+        &Mouse::Move([8.0, 0.0]).at(press.pointer, [18.0, 10.0]),
+        InputOrigin::Real,
+        stamp,
+        |_| None,
     );
     assert_eq!(response.pointer_lock, Some(true));
-    assert!(ui.tree.pointer_lock_hides_cursor(PointerId::Mouse));
-    let revision = ui.store.value_revision();
+    assert!(apply_input_lock(
+        &ui.tree,
+        response.pointer_lock,
+        Some(press),
+        |lock, hide, fallback| lock && !hide && fallback == PointerCaptureFallback::Retain,
+    ));
+    assert!(ui.store.set(disabled, UiValue::Bool(true)));
     drain_actions(
         &mut app,
         &mut ClipboardService::default(),
@@ -1573,13 +1659,10 @@ fn disabling_a_scrubber_during_the_action_flush_unlocks_in_the_same_input() {
     );
     let mut lock_owner = LockOwner::FretWidget;
     let mut visible = false;
-    let (flushed, applied) = settle_input_lock(
-        &mut app,
-        SurfaceId::ROOT,
-        &mut ui,
-        revision,
-        &mut response,
-        &mut text,
+    let applied = apply_input_lock(
+        &ui.tree,
+        response.pointer_lock,
+        Some(press),
         |lock, hide_cursor, _| {
             assert!(!lock);
             apply_cursor_lock(
@@ -1591,11 +1674,14 @@ fn disabling_a_scrubber_during_the_action_flush_unlocks_in_the_same_input() {
             )
         },
     );
-    flushed.unwrap();
     assert!(applied && visible);
     assert_eq!(lock_owner, LockOwner::None);
     assert_eq!(response.pointer_lock, Some(false));
-    assert!(ui.tree.pointer_capture(PointerId::Mouse).is_none());
+    assert!(
+        ui.tree
+            .pointer_capture_for_device(device, press.pointer)
+            .is_none()
+    );
     assert_eq!(ui.tree.take_pointer_lock_request(), None);
 }
 
@@ -1762,19 +1848,20 @@ impl<A: HostApp> Driver<A> {
         self.cancel_dock_pointers(event_loop, id, None)
     }
 
-    pub(super) fn cancel_dock_mouse(
+    fn cancel_dock_mouse(
         &mut self,
         event_loop: &ActiveEventLoop,
         id: HostWindowId,
+        device: InputDeviceId,
     ) -> bool {
-        self.cancel_dock_pointers(event_loop, id, Some(PointerId::Mouse))
+        self.cancel_dock_pointers(event_loop, id, Some((device, PointerId::Mouse)))
     }
 
     fn cancel_dock_pointers(
         &mut self,
         event_loop: &ActiveEventLoop,
         id: HostWindowId,
-        only: Option<PointerId>,
+        only: Option<DockContact>,
     ) -> bool {
         let Some(dock) = self
             .session
@@ -1784,12 +1871,9 @@ impl<A: HostApp> Driver<A> {
         else {
             return false;
         };
-        let mouse = dockspace::host::DEFAULT_MOUSE_POINTER;
-        let active: Vec<_> = std::iter::once((PointerId::Mouse, mouse))
-            .chain(dock.pointers.iter().map(|(&id, &pointer)| (id, pointer)))
-            .filter(|&(source, pointer)| {
-                only.is_none_or(|only| only == source) && dock.host.has_active_manipulation(pointer)
-            })
+        let active: Vec<_> = dock
+            .active_manipulations()
+            .filter(|&(source, _)| only.is_none_or(|only| only == source))
             .collect();
         for &(source, pointer) in &active {
             match dock.host.cancel_pointer(
@@ -1806,14 +1890,15 @@ impl<A: HostApp> Driver<A> {
             }
         }
         if !active.is_empty() {
-            dock.device_release = false;
-            if let Some(window) = self.session.windows.get_mut(&id) {
-                window.mouse_press = None;
-                if active.iter().any(|&(source, _)| source == PointerId::Mouse) {
-                    window.set_dock_cursor(None);
-                }
+            if let Some(window) = self.session.windows.get_mut(&id)
+                && active
+                    .iter()
+                    .any(|&((_, pointer), _)| pointer == PointerId::Mouse)
+                && dock.active_manipulations().next().is_none()
+            {
+                window.set_dock_cursor(None);
             }
-            if self.session.drag.is_empty() {
+            if self.session.drag.is_empty() && dock.active_manipulations().next().is_none() {
                 event_loop.listen_device_events(DeviceEvents::WhenFocused);
             }
             self.request_dock_redraw();
@@ -1825,7 +1910,7 @@ impl<A: HostApp> Driver<A> {
         let dock = self.session.dock.as_mut().expect("docked window");
         match dock.host.submit_pointer(logical) {
             Ok(report) => {
-                if dock.host.has_active_manipulation(logical.pointer) {
+                if dock.active_manipulations().next().is_some() {
                     event_loop.listen_device_events(DeviceEvents::Always);
                 } else if self.session.drag.is_empty() {
                     event_loop.listen_device_events(DeviceEvents::WhenFocused);
@@ -1844,31 +1929,36 @@ impl<A: HostApp> Driver<A> {
     fn retire_dock_pointer(
         &mut self,
         event_loop: &ActiveEventLoop,
-        source: PointerId,
+        contact: DockContact,
+        press: Option<PhysicalPress>,
     ) -> Option<SurfaceId> {
         let id = HostWindowId::PRIMARY;
         let dock = self.session.dock.as_mut()?;
+        if press.is_some_and(|press| dock.physical_presses.get(&contact) != Some(&press)) {
+            return None;
+        }
+        let source = contact.1;
         if let Some(window) = self.session.windows.get_mut(&id) {
             window.touches.forget(source);
             if source == PointerId::Mouse {
                 window.set_dock_cursor(None);
             }
         }
-        if source == PointerId::Mouse {
-            dock.device_release = false;
-        }
-        let pointer = dock.pointer(source);
-        dock.pointers.remove(&source);
-        dock.swallowed_release.remove(&source);
-        let hovered = dock.hovered.remove(&source);
+        let pointer = dock.known_pointer(contact);
+        dock.forget_pointer(contact);
+        dock.physical_presses.remove(&contact);
+        dock.swallowed_release.remove(&contact);
+        let hovered = dock.hovered.remove(&contact);
         let target = dock
             .captures
-            .remove(&source)
+            .remove(&contact)
             .map(|capture| capture.placement.item)
             .or(hovered)
             .map(|item| dock.surface(item));
-        let dock_press = dock.dock_presses.remove(&source) | dock.raised_presses.remove(&source);
-        if dock_press || dock.host.has_active_manipulation(pointer) {
+        let dock_press = dock.dock_presses.remove(&contact) | dock.raised_presses.remove(&contact);
+        if let Some(pointer) = pointer
+            && (dock_press || dock.host.has_active_manipulation(pointer))
+        {
             if let Err(error) = dock.host.cancel_pointer(
                 pointer,
                 DOCK_SURFACE,
@@ -1876,7 +1966,7 @@ impl<A: HostApp> Driver<A> {
             ) {
                 self.app.on_error(id, &error.to_string());
             }
-            if self.session.drag.is_empty() {
+            if self.session.drag.is_empty() && dock.active_manipulations().next().is_none() {
                 event_loop.listen_device_events(DeviceEvents::WhenFocused);
             }
             self.request_dock_redraw();
@@ -1888,16 +1978,26 @@ impl<A: HostApp> Driver<A> {
         &mut self,
         event_loop: &ActiveEventLoop,
         event: &InputEvent,
-        scroll_sample: Option<NativeScroll>,
+        stamp: InputStamp,
     ) -> Option<(SurfaceId, InputEvent)> {
         let id = HostWindowId::PRIMARY;
         let source = event.pointer_id()?;
+        let contact = (stamp.device().unwrap_or_default(), source);
+        let press = stamp.press();
+        let scroll_sample = stamp.scroll(event);
         let pane_lock = self
             .session
             .modal_input_lock()
             .filter(|lock| lock.window == id)
             .and_then(|lock| lock.pane);
         let dock = self.session.dock.as_mut()?;
+        if let Some(press) = press.filter(|press| press.button == PointerButton::Primary) {
+            if matches!(event, InputEvent::PointerDown { .. }) {
+                dock.physical_presses.insert(contact, press);
+            } else if dock.physical_presses.get(&contact) != Some(&press) {
+                return None;
+            }
+        }
         if matches!(
             event,
             InputEvent::PointerUp {
@@ -1905,7 +2005,7 @@ impl<A: HostApp> Driver<A> {
                 ..
             }
         ) && let Some(modal_pane) = pane_lock
-            && let Some(capture) = dock.captures.get(&source)
+            && let Some(capture) = dock.captures.get(&contact)
         {
             let surface = dock.surface(capture.placement.item);
             if surface != modal_pane {
@@ -1914,9 +2014,9 @@ impl<A: HostApp> Driver<A> {
                     id,
                     Some(surface),
                     InputEvent::PointerCancel { id: source }.into(),
-                    InputStamp::Unstamped,
+                    stamp,
                 );
-                self.retire_dock_pointer(event_loop, source);
+                self.retire_dock_pointer(event_loop, contact, press);
                 self.finish_dock_touch(event_loop, id, surface, source);
                 return None;
             }
@@ -1952,43 +2052,66 @@ impl<A: HostApp> Driver<A> {
             } => (Mouse::Rotate(delta, phase), position),
             InputEvent::DoubleTap { position, .. } => (Mouse::DoubleTap, position),
             InputEvent::PointerCancel { .. } => {
+                if press.is_some_and(|press| press.button != PointerButton::Primary) {
+                    return dock
+                        .hovered
+                        .get(&contact)
+                        .or_else(|| {
+                            dock.captures
+                                .get(&contact)
+                                .map(|capture| &capture.placement.item)
+                        })
+                        .map(|&item| (dock.surface(item), event.clone()));
+                }
                 return self
-                    .retire_dock_pointer(event_loop, source)
+                    .retire_dock_pointer(event_loop, contact, press)
                     .map(|surface| (surface, event.clone()));
             }
             InputEvent::PointerLeave { .. } => {
                 if source == PointerId::Mouse
-                    && !dock
-                        .host
-                        .has_active_manipulation(dockspace::host::DEFAULT_MOUSE_POINTER)
+                    && dock.active_manipulations().next().is_none()
                     && let Some(window) = self.session.windows.get_mut(&id)
                 {
                     window.set_dock_cursor(None);
                 }
                 return dock
                     .hovered
-                    .remove(&source)
+                    .remove(&contact)
                     .map(|item| (dock.surface(item), event.clone()));
             }
             _ => return None,
         };
         if matches!(phase, Mouse::Down(PointerButton::Primary)) {
-            dock.swallowed_release.remove(&source);
+            dock.swallowed_release.remove(&contact);
         }
         if source == PointerId::Mouse && matches!(phase, Mouse::Up(PointerButton::Primary)) {
-            dock.device_release = false;
-            if dock.mouse_outside && self.cancel_dock_mouse(event_loop, id) {
+            let outside = stamp.device().map_or_else(
+                || {
+                    self.session
+                        .windows
+                        .get(&id)
+                        .is_some_and(|window| window.cursor_outside)
+                },
+                |device| self.session.drag.native.cursor(id, device).outside,
+            );
+            if outside
+                && dock
+                    .known_pointer(contact)
+                    .is_some_and(|pointer| dock.host.has_active_manipulation(pointer))
+            {
+                self.retire_dock_pointer(event_loop, contact, press);
                 return None;
             }
         }
         let dock = self.session.dock.as_mut()?;
         if matches!(phase, Mouse::Up(PointerButton::Primary))
-            && dock.swallowed_release.remove(&source)
+            && dock.swallowed_release.remove(&contact)
         {
-            dock.pointers.remove(&source);
+            dock.forget_pointer(contact);
+            dock.physical_presses.remove(&contact);
             return None;
         }
-        let pointer = dock.pointer(source);
+        let pointer = dock.pointer(contact);
         let device = match source {
             PointerId::Mouse => PointerDeviceKind::Mouse,
             PointerId::Touch(_) => PointerDeviceKind::Touch,
@@ -1998,7 +2121,7 @@ impl<A: HostApp> Driver<A> {
         let window = self.session.windows.get_mut(&id)?;
         let frame = dock.presented.as_ref()?;
         let map = &frame.panes;
-        let capture = dock.captures.get(&source).copied();
+        let capture = dock.captures.get(&contact).copied();
         let position = LogicalPoint::new(f64::from(point[0]), f64::from(point[1])).ok();
         let clearance = if window.occluded || !frame.mapping.contains_logical_point(point) {
             PointerClearance::Blocked
@@ -2047,11 +2170,11 @@ impl<A: HostApp> Driver<A> {
                 ),
             ))
             .with_docking_enabled(!window.modifiers.state().alt_key());
-        let dock_press = dock.dock_presses.contains(&source);
+        let dock_press = dock.dock_presses.contains(&contact);
         let ending = matches!(phase, Mouse::Up(PointerButton::Primary));
-        let end_raise = ending && dock.raised_presses.remove(&source);
+        let end_raise = ending && dock.raised_presses.remove(&contact);
         if ending {
-            dock.dock_presses.remove(&source);
+            dock.dock_presses.remove(&contact);
         }
         let mut route = match scroll.and_then(|(_, receiver)| receiver) {
             Some(ScrollReceiver::Dock) => PointerRoute::Dock(logical),
@@ -2091,7 +2214,7 @@ impl<A: HostApp> Driver<A> {
                     route
                 }
                 PointerRoute::Dock(_) if end_raise || ending && dock_press => {
-                    self.cancel_dock_pointers(event_loop, id, Some(source));
+                    self.retire_dock_pointer(event_loop, contact, press);
                     return None;
                 }
                 PointerRoute::Dock(mut logical) => {
@@ -2171,10 +2294,11 @@ impl<A: HostApp> Driver<A> {
             }
         }
         if ending {
-            dock.captures.remove(&source);
+            dock.captures.remove(&contact);
+            dock.physical_presses.remove(&contact);
             if source != PointerId::Mouse {
-                dock.pointers.remove(&source);
-                dock.hovered.remove(&source);
+                dock.pointers.remove(&contact);
+                dock.hovered.remove(&contact);
             }
         }
         let target = match route {
@@ -2185,14 +2309,15 @@ impl<A: HostApp> Driver<A> {
             && !scrolling
             && let Some(previous) = dock
                 .hovered
-                .remove(&source)
+                .remove(&contact)
                 .filter(|previous| Some(*previous) != target)
             && let Some((ui, _)) = self.session.surfaces.get_mut(&dock.surface(previous))
         {
-            surface_input_with_origin(
+            dispatch_stamped_input(
                 ui,
                 &InputEvent::PointerLeave { id: source },
                 InputOrigin::Real,
+                InputStamp::Pointer(contact.0, None),
                 |_| None,
             );
             window.window.request_redraw();
@@ -2207,7 +2332,7 @@ impl<A: HostApp> Driver<A> {
                     && !outside_release
                     && (source == PointerId::Mouse || !matches!(phase, Mouse::Up(_)))
                 {
-                    dock.hovered.insert(source, item);
+                    dock.hovered.insert(contact, item);
                 }
                 if !scrolling
                     && !outside_release
@@ -2218,13 +2343,13 @@ impl<A: HostApp> Driver<A> {
                         .or(capture.map(|capture| capture.placement))
                 {
                     dock.captures
-                        .insert(source, PaneCapture { placement, local });
+                        .insert(contact, PaneCapture { placement, local });
                 }
                 if matches!(phase, Mouse::Down(_)) {
                     let raise = matches!(phase, Mouse::Down(PointerButton::Primary))
                         && raises_contained(dock.host.session(), map, logical);
                     if raise {
-                        dock.raised_presses.insert(source);
+                        dock.raised_presses.insert(contact);
                     }
                     let previous = self.session.active_document_context();
                     if raise {
@@ -2245,7 +2370,7 @@ impl<A: HostApp> Driver<A> {
             }
             PointerRoute::Dock(logical) => {
                 if matches!(phase, Mouse::Down(PointerButton::Primary)) {
-                    dock.dock_presses.insert(source);
+                    dock.dock_presses.insert(contact);
                 }
                 if !matches!(
                     phase,
@@ -2278,34 +2403,36 @@ impl<A: HostApp> Driver<A> {
         if window.lock != owner {
             return;
         }
+        let press = self
+            .session
+            .drag
+            .native
+            .primary_press(device)
+            .filter(|press| press.window == id)
+            .map(|press| press.id);
         if owner == LockOwner::FretWidget
-            && (self.session.drag.native.another_mouse_press(device, id)
-                || self.session.drag.has_other_drag(id, device))
+            && window.scrub_press.is_some_and(|held| Some(held) != press)
         {
             return;
         }
+        let scrub_mapping = window
+            .scrub_mapping
+            .filter(|_| window.scrub_press.is_none_or(|held| Some(held) == press));
         if owner == LockOwner::None {
-            let scale = window
-                .scrub_mapping
+            let scale = scrub_mapping
                 .unwrap_or_else(|| window.input_mapping())
                 .scale();
             let delta = delta.map(|delta| (delta / f64::from(scale)) as f32);
             self.mouse(event_loop, id, device, Mouse::Move(delta));
         } else if let Some(movement) = locked_motion(
             owner,
-            window.cursor,
+            self.session.drag.native.cursor(id, device).position,
             window.input_mapping(),
-            window.scrub_mapping,
+            scrub_mapping,
             delta,
         ) {
             if owner == LockOwner::FretWidget {
-                let press = self
-                    .session
-                    .drag
-                    .native
-                    .primary_press(device)
-                    .map(|press| press.id);
-                self.dispatch_native_pointer(event_loop, id, movement, press);
+                self.dispatch_native_pointer(event_loop, id, movement, device, press);
             } else {
                 self.actions(event_loop, id, Some(&movement), InputResponse::default());
             }
@@ -2341,24 +2468,26 @@ impl<A: HostApp> Driver<A> {
         event_loop: &ActiveEventLoop,
         id: HostWindowId,
         event: Option<&InputEvent>,
+        response: InputResponse,
+    ) -> InputResponse {
+        self.actions_with_press(event_loop, id, event, response, None)
+    }
+
+    fn actions_with_press(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        id: HostWindowId,
+        event: Option<&InputEvent>,
         mut response: InputResponse,
+        press: Option<PhysicalPress>,
     ) -> InputResponse {
         let host = &mut self.session;
         let Some(window) = live_window(&mut host.windows, id) else {
             return InputResponse::default();
         };
-        if matches!(
-            event,
-            Some(InputEvent::PointerCancel {
-                id: PointerId::Mouse
-            })
-        ) {
-            window.mouse_press = None;
-        }
         let Some((surface, ui)) = window.active_surface(&mut host.surfaces) else {
             return InputResponse::default();
         };
-        let revision = ui.store.value_revision();
         let mut commands = drain_actions(
             &mut self.app,
             &mut host.clipboard,
@@ -2368,28 +2497,27 @@ impl<A: HostApp> Driver<A> {
             &mut response,
             &mut host.text,
         );
-        let (flushed, applied) = settle_input_lock(
-            &mut self.app,
-            surface,
-            ui,
-            revision,
-            &mut response,
-            &mut host.text,
-            |lock, hide_cursor, fallback| window.pointer_lock(lock, hide_cursor, fallback),
-        );
-        if let Err(error) = &flushed {
-            self.app.on_error(id, &error.to_string());
+        let press = press.filter(|press| press.pointer == PointerId::Mouse);
+        let owns_lock = press
+            .zip(window.scrub_press)
+            .is_none_or(|(input, held)| input == held);
+        let lock = response
+            .pointer_lock
+            .filter(|&lock| owns_lock && (!lock || !response.suppressed));
+        let lock_press = press.or(window.scrub_press);
+        let applied =
+            apply_input_lock(&ui.tree, lock, lock_press, |lock, hide_cursor, fallback| {
+                window.pointer_lock(lock, hide_cursor, fallback)
+            });
+        if applied && lock == Some(true) {
+            window.scrub_press = lock_press;
         }
-        if !applied && !response.suppressed && flushed.is_ok() {
-            window.mouse_press = None;
-            let revision = ui.store.value_revision();
-            response = ui.controls.dispatch(
-                &mut ui.tree,
-                &mut ui.store,
-                ui.root,
-                MOUSE_CANCEL.with_origin(InputOrigin::Programmatic),
-                Default::default(),
-            );
+        if !applied && !response.suppressed {
+            let stamp = InputStamp::for_press(lock_press);
+            response =
+                dispatch_stamped_input(ui, &MOUSE_CANCEL, InputOrigin::Programmatic, stamp, |_| {
+                    None
+                });
             commands.extend(drain_actions(
                 &mut self.app,
                 &mut host.clipboard,
@@ -2399,18 +2527,12 @@ impl<A: HostApp> Driver<A> {
                 &mut response,
                 &mut host.text,
             ));
-            let (flushed, _) = settle_input_lock(
-                &mut self.app,
-                surface,
-                ui,
-                revision,
-                &mut response,
-                &mut host.text,
-                |lock, _, fallback| lock || window.pointer_lock(false, true, fallback),
+            apply_input_lock(
+                &ui.tree,
+                response.pointer_lock.filter(|&lock| !lock),
+                lock_press,
+                |lock, hide, fallback| window.pointer_lock(lock, hide, fallback),
             );
-            if let Err(error) = flushed {
-                self.app.on_error(id, &error.to_string());
-            }
         }
         let cursor_changed = window.set_ui_cursor(ui.cursor_with_app(surface, &self.app));
         window.validate_ime_session(Some(ui));
@@ -2428,7 +2550,18 @@ impl<A: HostApp> Driver<A> {
         id: HostWindowId,
         event: impl Into<InputSample>,
     ) -> InputResponse {
-        self.dispatch_native_sample(event_loop, id, event.into(), InputStamp::Unstamped)
+        let sample = event.into();
+        let press = match sample.event {
+            InputEvent::PointerCancel {
+                id: PointerId::Mouse,
+            } if sample.origin == InputOrigin::Programmatic => self
+                .session
+                .windows
+                .get(&id)
+                .and_then(|window| window.scrub_press),
+            _ => None,
+        };
+        self.dispatch_native_sample(event_loop, id, sample, InputStamp::for_press(press))
     }
 
     pub(super) fn dispatch_native_pointer(
@@ -2436,13 +2569,14 @@ impl<A: HostApp> Driver<A> {
         event_loop: &ActiveEventLoop,
         id: HostWindowId,
         event: InputEvent,
+        device: InputDeviceId,
         press: Option<PhysicalPress>,
     ) -> InputResponse {
         self.dispatch_native_sample(
             event_loop,
             id,
             event.into(),
-            press.map_or(InputStamp::Unstamped, InputStamp::Press),
+            InputStamp::Pointer(device, press),
         )
     }
 
@@ -2453,7 +2587,7 @@ impl<A: HostApp> Driver<A> {
         mut sample: InputSample,
         stamp: InputStamp,
     ) -> InputResponse {
-        if self.session.modal_blocks_window(id) && !modal_cleanup(&mut sample.event) {
+        if self.session.modal_blocks_window(id) && !stamp.modal_cleanup(&mut sample.event) {
             return InputResponse {
                 consumed: true,
                 ..Default::default()
@@ -2477,8 +2611,7 @@ impl<A: HostApp> Driver<A> {
                     self.end_dock_scroll_stream(event_loop, old, scroll.sample.time_ns, false);
                 }
             }
-            let Some((surface, event)) = self.dock_pointer(event_loop, &sample.event, scroll)
-            else {
+            let Some((surface, event)) = self.dock_pointer(event_loop, &sample.event, stamp) else {
                 return InputResponse::default();
             };
             let stamp = scroll.map_or(stamp, |scroll| InputStamp::Scroll(scroll.routed(&event)));
@@ -2520,7 +2653,7 @@ impl<A: HostApp> Driver<A> {
             id,
             surface,
             event.into(),
-            InputStamp::Press(press),
+            InputStamp::Transfer(press),
         )
     }
 
@@ -2580,34 +2713,47 @@ impl<A: HostApp> Driver<A> {
         InputSample { mut event, origin }: InputSample,
         stamp: InputStamp,
     ) -> InputResponse {
-        if self.session.modal_blocks_target(id, target) && !modal_cleanup(&mut event) {
+        if self.session.modal_blocks_target(id, target) && !stamp.modal_cleanup(&mut event) {
             return InputResponse {
                 consumed: true,
                 ..Default::default()
             };
         }
-        if let Some(scroll) = stamp.scroll(&event) {
-            event = scroll.event();
-        }
         let now = Instant::now();
         self.advance_window_shortcut_clock(event_loop, id, now);
+        let Some(surface) = self
+            .session
+            .windows
+            .get(&id)
+            .and_then(|window| target.or(window.active))
+        else {
+            return InputResponse::default();
+        };
+        if self
+            .session
+            .surfaces
+            .get(&surface)
+            .is_some_and(|(ui, _)| ui.store.has_pending_publication(&ui.tree))
+        {
+            let prior =
+                self.actions_for_surface(event_loop, id, surface, None, InputResponse::default());
+            if prior.suppressed {
+                return prior;
+            }
+        }
+        if self.session.modal_blocks_target(id, Some(surface)) && !stamp.modal_cleanup(&mut event) {
+            return InputResponse {
+                consumed: true,
+                ..Default::default()
+            };
+        }
         let host = &mut self.session;
         let Some(window) = live_window(&mut host.windows, id) else {
             return InputResponse::default();
         };
-        if origin != InputOrigin::TouchEmulated
-            && matches!(
-                event,
-                InputEvent::PointerCancel {
-                    id: PointerId::Mouse
-                }
-            )
-        {
-            window.mouse_press = None;
-        }
-        let Some(surface) = target.or(window.active) else {
+        if target.or(window.active) != Some(surface) {
             return InputResponse::default();
-        };
+        }
         let Some((ui, _)) = host.surfaces.get_mut(&surface) else {
             return InputResponse::default();
         };
@@ -2628,73 +2774,71 @@ impl<A: HostApp> Driver<A> {
         } else {
             Some(window.frame_input(ui, 0.0))
         };
-        if let Some(input) = input
-            && let Err(error) =
-                ui.prepare_input_layout(surface, &event, input, &mut host.text, &mut self.app)
-        {
-            if caret_changed {
-                window.window.request_redraw();
-            }
-            self.app.on_error(id, &error.to_string());
-            if ui.tree.take_pointer_lock_request() == Some(false) {
-                window.pointer_lock(false, true, PointerCaptureFallback::Cancel);
-            }
-            if window.active == Some(surface) {
-                window.validate_ime_session(Some(ui));
-            }
-            return InputResponse {
-                suppressed: true,
-                ..Default::default()
-            };
-        }
-        if window.active == Some(surface) {
-            window.validate_ime_session(Some(ui));
-        }
-        if matches!(stamp, InputStamp::Ime(ime) if !window.matches_ime_session(ime, ui)) {
-            window.window.request_redraw();
-            return InputResponse {
-                suppressed: true,
-                ..Default::default()
-            };
-        }
-        let application_input =
-            origin != InputOrigin::TouchEmulated && !ui.tree.ime_owns_input(ui.root, &event);
-        let intercepted = application_input && self.app.intercept_input(surface, ui, &event);
+        let sample = InputSample { event, origin };
         #[cfg(feature = "devtools")]
-        let intercepted = intercepted
-            || application_input
-                && ui
-                    .inspector_input(
-                        surface,
-                        &mut self.app,
-                        window.options.visual_inspector,
-                        &event,
-                    )
-                    .unwrap_or_else(|error| {
-                        self.app.on_error(id, &error.to_string());
-                        true
-                    });
-        if application_input && window.active == Some(surface) {
-            window.validate_ime_session(Some(ui));
+        let visual_inspector = window.options.visual_inspector;
+        let intercepted = prepare_native_input(
+            ui,
+            (surface, input),
+            &sample,
+            &mut host.text,
+            &mut self.app,
+            |ui| {
+                if window.active == Some(surface) {
+                    window.validate_ime_session(Some(ui));
+                }
+                !matches!(stamp, InputStamp::Ime(ime) if !window.matches_ime_session(ime, ui))
+            },
+            |app, ui| {
+                let intercepted = app.intercept_input(surface, ui, &sample.event);
+                #[cfg(feature = "devtools")]
+                let intercepted = intercepted
+                    || ui
+                        .inspector_input(surface, app, visual_inspector, &sample.event)
+                        .unwrap_or_else(|error| {
+                            app.on_error(id, &error.to_string());
+                            true
+                        });
+                intercepted
+            },
+        );
+        let intercepted = match intercepted {
+            Ok(Some(intercepted)) => intercepted,
+            failed => {
+                if let Err(error) = failed {
+                    self.app.on_error(id, &error.to_string());
+                    if ui.tree.take_pointer_lock_request() == Some(false) {
+                        window.pointer_lock(false, true, PointerCaptureFallback::Cancel);
+                    }
+                    if window.active == Some(surface) {
+                        window.validate_ime_session(Some(ui));
+                    }
+                }
+                window.window.request_redraw();
+                ui.tree
+                    .flush_diagnostics(ui.next_native_frame_epoch(), FrameStage::InputArbitration);
+                return InputResponse {
+                    suppressed: true,
+                    ..Default::default()
+                };
+            }
+        };
+        let InputSample { mut event, origin } = sample;
+        if intercepted
+            && !stamp.cancel_release(&mut event)
+            && let Some(scroll) = stamp.scroll(&event)
+            && scroll.state.is_some()
+            && scroll.sample.phase == ScrollPhase::Ended
+        {
+            event = NativeScroll::cancel(scroll.sample.source, scroll.sample.time_ns).event();
         }
-        if matches!(stamp, InputStamp::Ime(ime) if !window.matches_ime_session(ime, ui)) {
-            window.window.request_redraw();
-            return InputResponse {
-                suppressed: true,
-                ..Default::default()
-            };
-        }
-        let Some(response) =
-            surface_input_after_intercept(ui, &event, origin, intercepted, |write| match write {
-                Some(text) => host.clipboard.set_text(text).ok().map(|()| String::new()),
-                None => host.clipboard.get_text().ok(),
-            })
-        else {
+        if intercept_skips_input(ui, &event, intercepted) {
             cancel_intercepted_key_chord(ui, &event);
             if let Some(lock) = ui.tree.take_pointer_lock_request() {
-                return self.actions(
+                return self.actions_for_surface(
                     event_loop,
                     id,
+                    surface,
                     None,
                     InputResponse {
                         consumed: true,
@@ -2707,12 +2851,21 @@ impl<A: HostApp> Driver<A> {
             if redraw_after_input(&ui.tree, caret_changed || cursor_changed) {
                 window.window.request_redraw();
             }
+            ui.tree
+                .flush_diagnostics(ui.next_native_frame_epoch(), FrameStage::InputArbitration);
             return InputResponse {
                 consumed: true,
                 ..Default::default()
             };
-        };
+        }
+        let mut response = dispatch_stamped_input(ui, &event, origin, stamp, |write| match write {
+            Some(text) => host.clipboard.set_text(text).ok().map(|()| String::new()),
+            None => host.clipboard.get_text().ok(),
+        });
+        response.consumed |= intercepted;
         if response.suppressed {
+            ui.tree
+                .flush_diagnostics(ui.next_native_frame_epoch(), FrameStage::InputArbitration);
             return response;
         }
         if let Some(editor) = response.primary_paste
@@ -2720,37 +2873,24 @@ impl<A: HostApp> Driver<A> {
         {
             ui.apply_primary_paste(editor, &text);
         }
-        if let Some(press) = stamp.press() {
-            let drag = ui
-                .tree
-                .drag_session()
-                .filter(|drag| drag.pointer() == press.pointer);
-            if let Some(drag) = drag {
-                if host.drag.for_press(press).is_none()
-                    && !host.drag.iter().any(|active| {
-                        active.is_attached()
-                            && active.surface == surface
-                            && active.matches_session(drag)
-                    })
-                    && let Some(active) = ActiveDrag::native(id, surface, press, ui, drag)
-                {
-                    let transferable = active.is_transferable();
-                    host.drag.insert(active);
-                    event_loop.listen_device_events(DeviceEvents::Always);
-                    if transferable
-                        && press.pointer == PointerId::Mouse
-                        && id == HostWindowId::PRIMARY
-                        && host.dock.is_some()
-                    {
-                        // The drag owns the press and follows fresh hits across panes.
-                        self.retire_dock_pointer(event_loop, press.pointer);
-                    }
-                }
-            } else if let Some(active) = host.drag.take_press(press) {
-                host.cancel_active_drag(event_loop, active);
+        if let Some(press) = stamp.press()
+            && press.pointer == PointerId::Mouse
+            && let Some(active) = host.drag.track_transfer(id, surface, press, ui)
+        {
+            let transferable = active.is_transferable();
+            event_loop.listen_device_events(DeviceEvents::Always);
+            if transferable && id == HostWindowId::PRIMARY && host.dock.is_some() {
+                self.retire_dock_pointer(event_loop, (press.device, press.pointer), Some(press));
             }
         }
-        self.actions_for_surface(event_loop, id, surface, Some(&event), response)
+        self.actions_for_surface_with_press(
+            event_loop,
+            id,
+            surface,
+            Some(&event),
+            response,
+            stamp.press(),
+        )
     }
 
     pub(super) fn actions_for_surface(
@@ -2759,14 +2899,26 @@ impl<A: HostApp> Driver<A> {
         id: HostWindowId,
         surface: SurfaceId,
         event: Option<&InputEvent>,
+        response: InputResponse,
+    ) -> InputResponse {
+        self.actions_for_surface_with_press(event_loop, id, surface, event, response, None)
+    }
+
+    fn actions_for_surface_with_press(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        id: HostWindowId,
+        surface: SurfaceId,
+        event: Option<&InputEvent>,
         mut response: InputResponse,
+        press: Option<PhysicalPress>,
     ) -> InputResponse {
         let host = &mut self.session;
         let Some(window) = live_window(&mut host.windows, id) else {
             return InputResponse::default();
         };
         if window.active == Some(surface) {
-            return self.actions(event_loop, id, event, response);
+            return self.actions_with_press(event_loop, id, event, response, press);
         }
         let Some((ui, _)) = host.surfaces.get_mut(&surface) else {
             return InputResponse::default();
@@ -2840,10 +2992,13 @@ impl<A: HostApp> Driver<A> {
         let id = HostWindowId::PRIMARY;
         let dock = self.session.dock.as_mut().expect("docked window");
         let item = dock.item(surface);
-        let pointers: Vec<_> = dock
+        let captures: Vec<_> = dock
             .captures
             .iter()
-            .filter_map(|(&pointer, capture)| (capture.placement.item == item).then_some(pointer))
+            .filter_map(|(&contact, capture)| {
+                (capture.placement.item == item)
+                    .then_some((contact, dock.physical_presses.get(&contact).copied()))
+            })
             .collect();
         let file_leave = dock
             .file_target
@@ -2851,8 +3006,13 @@ impl<A: HostApp> Driver<A> {
         if file_leave {
             dock.file_target = None;
         }
-        for pointer in pointers {
-            self.dispatch(event_loop, id, InputEvent::PointerCancel { id: pointer });
+        for ((device, pointer), press) in captures {
+            self.dispatch_native_sample(
+                event_loop,
+                id,
+                InputEvent::PointerCancel { id: pointer }.into(),
+                InputStamp::Pointer(device, press),
+            );
         }
         if file_leave {
             self.dispatch_surface(
@@ -2911,23 +3071,35 @@ impl<A: HostApp> Driver<A> {
                     })
             })
             .collect();
-        for id in &blocked {
-            if let Some(window) = host.windows.get_mut(id) {
-                window.trackpad.retire(now);
-            }
-        }
-        let Some(dock) = &mut host.dock else {
-            return;
-        };
         let block_all = blocked.contains(&HostWindowId::PRIMARY);
-        let modal_item = modal
-            .and_then(|lock| lock.pane)
-            .map(|surface| dock.item(surface));
-        let retired = dock.scroll.retire(|receiver| {
-            block_all || modal_item.is_some_and(|modal| {
-                !matches!(receiver, ScrollReceiver::Pane(capture) if capture.placement.item == modal)
+        let retired = host.dock.as_mut().map_or_else(Vec::new, |dock| {
+            let modal_item = modal.and_then(|lock| lock.pane).map(|surface| dock.item(surface));
+            dock.scroll.retire(|receiver| {
+                block_all || modal_item.is_some_and(|modal| {
+                    !matches!(receiver, ScrollReceiver::Pane(capture) if capture.placement.item == modal)
+                })
             })
         });
+        let time_ns = host.drag.native.time_ns(now);
+        for id in blocked {
+            let docked = id == HostWindowId::PRIMARY && self.session.dock.is_some();
+            let Some(window) = live_window(&mut self.session.windows, id) else {
+                continue;
+            };
+            let sources = window.trackpad.retire(now);
+            if !docked && let Some(surface) = window.active {
+                for source in sources {
+                    let cancel = NativeScroll::cancel(source, time_ns);
+                    self.dispatch_surface_with_stamp(
+                        event_loop,
+                        id,
+                        surface,
+                        cancel.event().into(),
+                        InputStamp::Scroll(cancel),
+                    );
+                }
+            }
+        }
         self.retire_dock_scroll_streams(event_loop, retired, now);
     }
 
@@ -2961,7 +3133,7 @@ impl<A: HostApp> Driver<A> {
         let id = HostWindowId::PRIMARY;
         let source = stream.source;
         match stream.receiver {
-            ScrollReceiver::Pane(capture) if stream.await_until_ns.is_none() => {
+            ScrollReceiver::Pane(capture) if !finished => {
                 let surface = self
                     .session
                     .dock
@@ -3035,9 +3207,19 @@ impl<A: HostApp> Driver<A> {
                 .filter(|_| id == HostWindowId::PRIMARY)
             {
                 let surfaces: Vec<_> = dock.open_surfaces();
-                let pressed: Vec<_> = dock.dock_presses.iter().copied().collect();
-                for pointer in pressed {
-                    self.dispatch(event_loop, id, InputEvent::PointerCancel { id: pointer });
+                let pressed: Vec<_> = dock
+                    .dock_presses
+                    .iter()
+                    .map(|&contact| (contact, dock.physical_presses.get(&contact).copied()))
+                    .collect();
+                for ((device, pointer), press) in pressed {
+                    self.dispatch_native_pointer(
+                        event_loop,
+                        id,
+                        InputEvent::PointerCancel { id: pointer },
+                        device,
+                        press,
+                    );
                 }
                 self.cancel_dock_scroll(event_loop, None);
                 for surface in surfaces {
@@ -3060,8 +3242,7 @@ impl<A: HostApp> Driver<A> {
             window.set_dock_cursor(None);
             window.set_modifiers(NativeModifiers::default(), &mut self.session.surfaces);
             window.touches.clear();
-            window.mouse_press = None;
-            window.trackpad.retire(Instant::now());
+            let _ = window.trackpad.retire(Instant::now());
             window.files.leave();
             window.set_lock(LockOwner::None);
             window.invalidate_ime_session();
@@ -3334,7 +3515,6 @@ impl<A: HostApp> Driver<A> {
                                 .drag
                                 .native
                                 .end_press(device, PointerId::Mouse, button)
-                        && button == PointerButton::Primary
                     {
                         self.cancel_native_press(event_loop, press);
                     }
@@ -3342,25 +3522,43 @@ impl<A: HostApp> Driver<A> {
                 return;
             }
         }
-        if live_window(&mut self.session.windows, id).is_some_and(|window| {
-            window.touches.native_mouse_origin(&event, window.cursor) == InputOrigin::TouchEmulated
-        }) {
-            return;
-        }
-        let retracts = matches!(&event, WindowEvent::CursorMoved { position, .. }
-        if self.session.windows.get(&id).is_some_and(|window|
-            self.session.mouse_motion.cursor_retracts(window.mouse_press, window.cursor, *position)
-        ));
-        let motion_device = match event {
-            WindowEvent::CursorMoved { device_id, .. } => {
+        let mouse_device = match event {
+            WindowEvent::CursorMoved { device_id, .. }
+            | WindowEvent::CursorLeft { device_id }
+            | WindowEvent::MouseInput { device_id, .. }
+            | WindowEvent::MouseWheel { device_id, .. } => {
                 Some(self.session.drag.native.device(device_id))
             }
             _ => None,
         };
+        if let Some(device) = mouse_device
+            && let Some(window) = live_window(&mut self.session.windows, id)
+            && window
+                .touches
+                .native_mouse_origin(&event, self.session.drag.native.cursor(id, device).position)
+                == InputOrigin::TouchEmulated
+        {
+            return;
+        }
+        let movement = match (&event, mouse_device) {
+            (WindowEvent::CursorMoved { position, .. }, Some(device)) => Some((device, *position)),
+            _ => None,
+        };
+        let retracts = movement.is_some_and(|(device, position)| {
+            let native = &self.session.drag.native;
+            self.session.mouse_motion.cursor_retracts(
+                native
+                    .primary_press(device)
+                    .filter(|press| press.window == id)
+                    .and_then(|press| press.position),
+                native.cursor(id, device).position,
+                position,
+            )
+        });
         if self
             .session
             .mouse_motion
-            .precedes_window_event(id, motion_device)
+            .precedes_window_event(id, movement.map(|(device, _)| device))
             || retracts
         {
             self.flush_mouse_motion(event_loop);
@@ -3444,53 +3642,39 @@ impl<A: HostApp> Driver<A> {
                 self.session.cursor_window = Some(id);
             }
             WindowEvent::CursorMoved { position, .. } => {
-                let device = motion_device.expect("cursor device interned");
-                if self.session.drag.native.another_mouse_press(device, id)
-                    || self.session.drag.has_other_drag(id, device)
-                {
-                    return;
-                }
+                let device = mouse_device.expect("cursor device interned");
                 window.cursor_outside = false;
-                if id == HostWindowId::PRIMARY
-                    && let Some(dock) = &mut self.session.dock
-                {
-                    dock.mouse_outside = false;
-                }
                 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
                 {
                     self.session.cursor_window = Some(id);
                 }
                 let mapping = window.input_mapping();
                 window.trackpad.cursor_moved(device, position, mapping);
+                self.session.drag.native.note_cursor(id, device);
+                let cursor = self.session.drag.native.cursor_mut(id, device);
+                cursor.outside = false;
                 self.session.mouse_motion.cursor_moved(
                     id,
                     device,
                     window.lock,
-                    &mut window.cursor,
+                    &mut cursor.position,
                     position,
                 );
+                window.cursor = Some(position);
             }
             WindowEvent::CursorLeft { device_id } => {
                 let device = self.session.drag.native.device(device_id);
-                if self.session.drag.native.another_mouse_press(device, id)
-                    || self.session.drag.has_other_drag(id, device)
-                {
-                    return;
-                }
-                if id == HostWindowId::PRIMARY
-                    && let Some(dock) = &mut self.session.dock
-                {
-                    dock.mouse_outside = true;
-                }
+                self.session.drag.native.cursor_mut(id, device).outside = true;
                 if window.lock != LockOwner::None {
                     return;
                 }
                 window.cursor_outside = true;
                 let dragging = self.session.drag.attached_to(id);
+                let contact = (device, PointerId::Mouse);
                 let dock_drag = id == HostWindowId::PRIMARY
                     && self.session.dock.as_ref().is_some_and(|dock| {
-                        dock.host
-                            .has_active_manipulation(dockspace::host::DEFAULT_MOUSE_POINTER)
+                        dock.known_pointer(contact)
+                            .is_some_and(|pointer| dock.host.has_active_manipulation(pointer))
                     });
                 #[cfg(target_os = "linux")]
                 let wayland = matches!(
@@ -3520,10 +3704,12 @@ impl<A: HostApp> Driver<A> {
                             .active
                             .and_then(|surface| self.session.surfaces.get(&surface))
                             .is_none_or(|(ui, _)| {
-                                ui.tree.pointer_capture(PointerId::Mouse).is_none()
+                                ui.tree
+                                    .pointer_capture_for_device(device, PointerId::Mouse)
+                                    .is_none()
                             }))
                     && !self.session.dock.as_ref().is_some_and(|dock| {
-                        id == HostWindowId::PRIMARY && dock.captures.contains_key(&PointerId::Mouse)
+                        id == HostWindowId::PRIMARY && dock.captures.contains_key(&contact)
                     })
                 {
                     window.cursor = None;
@@ -3531,14 +3717,20 @@ impl<A: HostApp> Driver<A> {
                 // A continuing native tail must retain its device's sequence.
                 // Cursor leave by itself does not mean that another device scrolled.
                 if cancel_dock {
-                    self.cancel_dock_mouse(event_loop, id);
+                    self.cancel_dock_mouse(event_loop, id, device);
                 }
-                self.dispatch(
+                self.dispatch_native_pointer(
                     event_loop,
                     id,
                     InputEvent::PointerLeave {
                         id: PointerId::Mouse,
                     },
+                    device,
+                    self.session
+                        .drag
+                        .native
+                        .primary_press(device)
+                        .map(|press| press.id),
                 );
                 self.leave_drag_device(event_loop, id, device);
             }
@@ -3554,36 +3746,27 @@ impl<A: HostApp> Driver<A> {
                 {
                     return;
                 }
-                if self.session.drag.native.another_mouse_press(device, id)
-                    || self.session.drag.has_other_drag(id, device)
-                {
-                    if !matches!(input, Mouse::Up(_)) {
-                        return;
-                    }
-                    self.mouse(event_loop, id, device, input);
-                    return;
-                }
                 if matches!(input, Mouse::Down(_)) {
                     if window.lock == LockOwner::None
                         && let Some(position) = window.touches.observed_mouse_position(device_id)
                     {
                         window.cursor = Some(position);
+                        self.session.drag.native.note_cursor(id, device);
+                        let cursor = self.session.drag.native.cursor_mut(id, device);
+                        cursor.position = Some(position);
+                        cursor.outside = false;
                     }
-                    window.trackpad.interrupt();
-                }
-                match input {
-                    Mouse::Down(PointerButton::Primary) => window.mouse_press = window.cursor,
-                    Mouse::Up(PointerButton::Primary) => window.mouse_press = None,
-                    _ => {}
+                    window.trackpad.interrupt_device(device);
                 }
                 self.mouse(event_loop, id, device, input);
             }
             WindowEvent::MouseWheel {
-                device_id,
+                device_id: _device_id,
                 delta,
                 phase,
             } => {
-                let cursor = window.cursor;
+                let device = mouse_device.expect("wheel device interned");
+                let cursor = self.session.drag.native.cursor(id, device).position;
                 let modifiers = input_modifiers(window.modifiers);
                 let mapping = window.input_mapping();
                 #[cfg(target_os = "windows")]
@@ -3591,7 +3774,7 @@ impl<A: HostApp> Driver<A> {
                     if (x.fract() != 0.0 || y.fract() != 0.0) && !modifiers.ctrl);
                 #[cfg(target_os = "windows")]
                 if !fractional {
-                    window.fractional_wheel.clear(device_id);
+                    window.fractional_wheel.clear(_device_id);
                 }
                 let phase = wheel_phase(delta, phase, mapping, modifiers);
                 let point = match cursor {
@@ -3599,16 +3782,16 @@ impl<A: HostApp> Driver<A> {
                         Some(mapping.logical_point([cursor.x as f32, cursor.y as f32]))
                     }
                     Some(cursor) => window.point(cursor),
-                    None => self.session.file_pointer(id).or_else(|| {
+                    None => {
                         let [width, height] = mapping.logical_size();
                         Some([width * 0.5, height * 0.5])
-                    }),
+                    }
                 };
                 #[cfg(target_os = "windows")]
                 if fractional
                     && let Some(point) = point
                     && let Mouse::Wheel(delta, _) = phase
-                    && self.swallow_fractional_wheel(id, device_id, delta, point)
+                    && self.swallow_fractional_wheel(id, _device_id, delta, point)
                 {
                     return;
                 }
@@ -3627,7 +3810,7 @@ impl<A: HostApp> Driver<A> {
                     ),
                     _ => return,
                 };
-                self.route_scroll(event_loop, id, device_id, phase, point, Instant::now());
+                self.route_scroll(event_loop, id, device, phase, point, Instant::now());
             }
             event @ (WindowEvent::PinchGesture { .. }
             | WindowEvent::RotationGesture { .. }
@@ -3653,12 +3836,18 @@ impl<A: HostApp> Driver<A> {
                 }
             }
             WindowEvent::Touch(touch) => {
-                if matches!(touch.phase, TouchPhase::Started | TouchPhase::Cancelled) {
-                    window.trackpad.interrupt();
-                }
+                let native = &mut self.session.drag.native;
+                let device = native.device(touch.device_id);
                 let mapping = window.input_mapping();
-                if let Some(event) = window.touches.route(mapping, touch) {
-                    self.dispatch(event_loop, id, event);
+                if let Some((event, press)) = native_touch_input(
+                    &mut window.touches,
+                    native,
+                    device,
+                    mapping,
+                    touch,
+                    Instant::now(),
+                ) {
+                    self.dispatch_native_pointer(event_loop, id, event, device, Some(press));
                 }
             }
             WindowEvent::ModifiersChanged(modifiers) => {
@@ -3693,7 +3882,7 @@ impl<A: HostApp> Driver<A> {
                         && !response.suppressed
                         && let Some((window, active, ui, _)) = self.session.active_mut(id)
                         && active == surface
-                        && window.matches_ime_session(stamp, ui)
+                        && window.matches_ime_owner(stamp, ui)
                     {
                         ui.tree.finish_ime_key_sequence(ui.root);
                     }
@@ -3756,7 +3945,7 @@ impl<A: HostApp> Driver<A> {
                     .active_mut(id)
                     .is_none_or(|(_, _, ui, _)| !ui.tree.ime_owns_input(ui.root, &event))
             {
-                self.cancel_drag(event_loop);
+                self.cancel_window_drags(event_loop, id);
             }
             self.dispatch(event_loop, id, event)
         });
@@ -3794,12 +3983,6 @@ impl<A: HostApp> Driver<A> {
             };
             (id, owner) = target;
         }
-        if owner == LockOwner::FretWidget
-            && (self.session.drag.native.another_mouse_press(device, id)
-                || self.session.drag.has_other_drag(id, device))
-        {
-            return;
-        }
         self.session.mouse_motion.push(id, device, owner, [x, y]);
     }
 
@@ -3807,7 +3990,7 @@ impl<A: HostApp> Driver<A> {
         &mut self,
         event_loop: &ActiveEventLoop,
         id: HostWindowId,
-        device_id: DeviceId,
+        device: InputDeviceId,
         phase: Mouse,
         point: [f32; 2],
         now: Instant,
@@ -3815,12 +3998,12 @@ impl<A: HostApp> Driver<A> {
         self.retire_blocked_scrolls(event_loop, now);
         let host = &mut self.session;
         let native = &mut host.drag.native;
-        let device = native.device(device_id);
         let key = (device, PointerId::Mouse);
         let Some(window) = live_window(&mut host.windows, id) else {
             return;
         };
         let dock = host.dock.as_ref().filter(|_| id == HostWindowId::PRIMARY);
+        let previous_source = window.trackpad.source(key);
         let current_surface = if let Some(dock) = dock {
             dock.mouse_pane_hit(point).map(|(surface, _)| surface)
         } else {
@@ -3846,10 +4029,30 @@ impl<A: HostApp> Driver<A> {
             |surface| {
                 surface
                     .and_then(|surface| surfaces.get(&surface))
-                    .is_some_and(|(ui, _)| ui.tree.has_retired_wheel_gesture(ui.root, key.1))
+                    .is_some_and(|(ui, _)| {
+                        previous_source.is_some_and(|source| {
+                            ui.tree.scroll_session_state(ui.root, source)
+                                == Some(ScrollSessionState::RetiredTail)
+                        })
+                    })
             },
         );
+        let non_dock = dock.is_none();
         if let Some(scroll) = scroll {
+            if non_dock
+                && scroll.sample.phase == ScrollPhase::Started
+                && let Some(source) = previous_source
+                && let Some(surface) = owner_surface
+            {
+                let cancel = NativeScroll::cancel(source, scroll.sample.time_ns);
+                self.dispatch_surface_with_stamp(
+                    event_loop,
+                    id,
+                    surface,
+                    cancel.event().into(),
+                    InputStamp::Scroll(cancel),
+                );
+            }
             self.dispatch_native_sample(
                 event_loop,
                 id,
@@ -3861,9 +4064,15 @@ impl<A: HostApp> Driver<A> {
 
     pub(super) fn flush_native_releases(&mut self, event_loop: &ActiveEventLoop) {
         for released in self.session.drag.native.take_releases() {
-            if let Some(released) = self.session.drag.native.reconcile_release(released)
-                && !self.release_drag(event_loop, released.id, released.window)
-            {
+            let Some(released) = self.session.drag.native.reconcile_release(released) else {
+                continue;
+            };
+            let hit = self
+                .session
+                .drag
+                .for_press(released.id)
+                .and_then(|drag| self.session.transfer_hit(drag.window, released.id.device));
+            if !self.release_drag(event_loop, released.id, released.window, hit) {
                 self.cancel_native_press(event_loop, released);
             }
         }
@@ -3876,23 +4085,14 @@ impl<A: HostApp> Driver<A> {
     ) {
         if self.session.drag.for_press(press.id).is_some() {
             self.cancel_drag_press(event_loop, press.id);
-        } else if !self
-            .session
-            .drag
-            .native
-            .another_mouse_press(press.id.device, press.window)
-            && !self
-                .session
-                .drag
-                .has_other_drag(press.window, press.id.device)
-            && !self.cancel_dock_mouse(event_loop, press.window)
-        {
+        } else {
             self.dispatch_native_pointer(
                 event_loop,
                 press.window,
                 InputEvent::PointerCancel {
                     id: press.id.pointer,
                 },
+                press.id.device,
                 Some(press.id),
             );
         }

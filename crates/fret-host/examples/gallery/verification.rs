@@ -313,7 +313,6 @@ pub(super) fn verify_settings(
     assert!(settings::change_samples_in_host(&mut ui.store, 48));
     let external = ui.store.get(path).cloned();
     let external_revision = ui.store.revision(path);
-    gallery.actions(surface, ui, None, &mut Default::default());
     step_headless(gallery, surface, ui, screen)?;
     assert_eq!(ui.store.get(path), external.as_ref());
     assert_eq!(ui.store.revision(path), external_revision);

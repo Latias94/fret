@@ -4,9 +4,9 @@ use fret_core::{
     behaviors::{DismissReason, Interaction},
     input::{
         ArenaCandidateId, CandidateState, DispatchOptions, DragAxis, GestureAdmissionError,
-        GestureEvents, GestureId, GestureSpec, HitFilter, InputOrigin, InputResponse,
-        InputRoutingVerdict, InputSample, KeyCode, OwnerStamp, PointerButton, PointerCapture,
-        PointerDispatchOptions, PointerLockCursor, PointerSequenceKey,
+        GestureEvents, GestureId, GestureSpec, HitFilter, InputDeviceId, InputOrigin,
+        InputResponse, InputRoutingVerdict, InputSample, KeyCode, OwnerStamp, PointerButton,
+        PointerCapture, PointerDispatchOptions, PointerLockCursor, PointerSequenceKey,
     },
     semantics::{SemanticActionRequest, SemanticsActions, SemanticsFlags},
 };
@@ -85,6 +85,7 @@ pub struct ControlInputSnapshot {
     scrub_release: Option<NodeId>,
     action_start: usize,
     physical_pointer: bool,
+    pointer_device: InputDeviceId,
 }
 
 pub(super) struct RoutedInput<'a> {
@@ -103,6 +104,7 @@ pub(super) struct RoutedInput<'a> {
     pub hit_filter: Option<&'a HitFilter<'a>>,
     pub defer_dismissals: bool,
     pub physical_pointer: bool,
+    pub pointer_device: InputDeviceId,
     pub cleanup_only: bool,
 }
 
@@ -194,27 +196,41 @@ impl BaseRuntime {
         event: &InputEvent,
         origin: InputOrigin,
     ) -> ControlInputSnapshot {
+        self.capture_input_for_device(tree, event, origin, InputDeviceId::DEFAULT)
+    }
+
+    /// Captures pre-dispatch state belonging to the event's physical pointer device.
+    pub fn capture_input_for_device(
+        &self,
+        tree: &UiTree,
+        event: &InputEvent,
+        origin: InputOrigin,
+        device: InputDeviceId,
+    ) -> ControlInputSnapshot {
         let focus = tree.focused_for_seat(event.seat());
         let capture = match *event {
             InputEvent::PointerDown { id, .. }
             | InputEvent::PointerUp { id, .. }
             | InputEvent::PointerMove { id, .. }
             | InputEvent::PointerCancel { id }
-            | InputEvent::PointerLeave { id } => tree.pointer_capture(id),
+            | InputEvent::PointerLeave { id } => tree.pointer_capture_for_device(device, id),
             _ => None,
         };
         ControlInputSnapshot {
             focus,
             action_start: tree.pending_actions().len(),
             physical_pointer: origin == InputOrigin::Real,
+            pointer_device: device,
             composing: focus.is_some_and(|node| tree.marked_range_utf16(node).is_some()),
             ime_commit: matches!(event, InputEvent::TextCommit(_))
                 && focus.is_some_and(|node| tree.text_commit_is_ime(node)),
             capture,
-            capture_token: capture.and_then(|capture| tree.controller_capture_token(capture.id)),
+            capture_token: capture
+                .and_then(|capture| tree.controller_capture_token_for_device(device, capture.id)),
             gesture: capture.and_then(|capture| {
-                tree.pointer_gesture(
+                tree.pointer_gesture_for_device(
                     tree.interaction_root(capture.target),
+                    device,
                     capture.id,
                     capture.button,
                 )
@@ -224,7 +240,7 @@ impl BaseRuntime {
                     id,
                     button: PointerButton::Primary,
                     ..
-                } => self.captured_scrub(tree, id),
+                } => self.captured_scrub(tree, (device, id)),
                 _ => None,
             },
         }
@@ -475,29 +491,39 @@ impl BaseRuntime {
         sample: InputSample,
         options: DispatchOptions<'_>,
     ) -> InputResponse {
-        if !matches!(
+        self.dispatch_core_input_for_pointer(tree, store, surface, sample, options, (None, None))
+    }
+
+    /// Dispatches native pointer input with the adapter's device and optional press credential.
+    pub fn dispatch_core_input_for_pointer(
+        &mut self,
+        tree: &mut UiTree,
+        store: &DataStore,
+        surface: NodeId,
+        sample: InputSample,
+        options: DispatchOptions<'_>,
+        (device, press): (Option<InputDeviceId>, Option<PointerSequenceKey>),
+    ) -> InputResponse {
+        let collect_primary = matches!(
             sample.event,
             InputEvent::PointerDown {
                 button: PointerButton::Primary,
                 ..
             }
-        ) || !self.owns(tree, store)
-        {
-            return tree.dispatch(surface, sample, options);
-        }
+        ) && self.owns(tree, store);
         let mut collect = |collector: &mut fret_core::input::GestureCollector<'_>| {
             self.collect_choice_gesture(collector, store);
             self.collect_slider_gesture(collector, store);
         };
-        tree.dispatch_with_pointer_options(
-            surface,
-            sample,
-            options,
-            PointerDispatchOptions {
-                collect_gestures: Some(&mut collect),
-                ..Default::default()
-            },
-        )
+        let pointer = PointerDispatchOptions {
+            device,
+            collect_gestures: collect_primary.then_some(&mut collect),
+        };
+        if let Some(press) = press {
+            tree.dispatch_with_pointer_sequence(surface, sample, options, pointer, press)
+        } else {
+            tree.dispatch_with_pointer_options(surface, sample, options, pointer)
+        }
     }
 
     /// Handles input that Base must consume before dispatch to the tree or other controllers.
@@ -659,6 +685,7 @@ impl BaseRuntime {
             scrub_release,
             action_start,
             physical_pointer,
+            pointer_device,
         } = snapshot;
         if matches!(event, InputEvent::PointerUp { .. }) {
             self.emit_tree_drop(tree, surface, seat, action_start);
@@ -729,16 +756,18 @@ impl BaseRuntime {
             ..
         } = *event
         {
+            let pointer = (pointer_device, id);
             let submit = scrub_release.is_some_and(|target| response.target == Some(target))
-                && self.number_press(id).is_none_or(|press| {
+                && self.number_press(pointer).is_none_or(|press| {
                     tree.gesture_arena()
                         .winner_registration(press.gesture)
                         .is_some_and(|winner| winner.spec == GestureSpec::Tap)
                 });
             response.consumed |=
-                self.finish_scrub(tree, store, id, submit, ChangeReason::CaptureLost);
+                self.finish_scrub(tree, store, pointer, submit, ChangeReason::CaptureLost);
         } else {
-            response.consumed |= self.route_pointer(tree, store, surface, event, response.target);
+            response.consumed |=
+                self.route_pointer(tree, store, surface, event, response.target, pointer_device);
         }
         let mut input = RoutedInput {
             tree,
@@ -756,6 +785,7 @@ impl BaseRuntime {
             hit_filter: filter,
             defer_dismissals,
             physical_pointer,
+            pointer_device,
             cleanup_only: false,
         };
         let text_edit = self.route_text_field(&mut input);
@@ -878,6 +908,7 @@ impl BaseRuntime {
             hit_filter: None,
             defer_dismissals: defer_dismissals || !window_blurred,
             physical_pointer: snapshot.physical_pointer,
+            pointer_device: snapshot.pointer_device,
             cleanup_only: true,
         };
         self.cleanup_range_drags(&mut input);
@@ -1364,6 +1395,7 @@ impl BaseRuntime {
         surface: NodeId,
         event: &InputEvent,
         target: Option<NodeId>,
+        device: InputDeviceId,
     ) -> bool {
         match *event {
             InputEvent::PointerDown {
@@ -1371,10 +1403,11 @@ impl BaseRuntime {
                 button: PointerButton::Primary,
                 ..
             } => {
-                if self.scrubs.contains_key(&pointer)
-                    && self.captured_scrub(tree, pointer).is_none()
+                let identity = (device, pointer);
+                if self.scrubs.contains_key(&identity)
+                    && self.captured_scrub(tree, identity).is_none()
                 {
-                    self.finish_scrub(tree, store, pointer, false, ChangeReason::CaptureLost);
+                    self.finish_scrub(tree, store, identity, false, ChangeReason::CaptureLost);
                 }
                 let Some(hit) = target else {
                     return false;
@@ -1389,7 +1422,7 @@ impl BaseRuntime {
                 let shared = number.scrub_input && control.part(INPUT) == Some(target);
                 if !(control.part(HANDLE) == Some(target) || shared)
                     || number.pressed.is_some()
-                    || self.scrubs.contains_key(&pointer)
+                    || self.scrubs.contains_key(&identity)
                     || control.draft.is_some()
                         && !self.can_replace_rejected_draft(id, SeatId::PRIMARY)
                     || !control.writable()
@@ -1408,9 +1441,9 @@ impl BaseRuntime {
                     return false;
                 }
                 let Some(gesture) = tree
-                    .pointer_gesture(surface, pointer, PointerButton::Primary)
+                    .pointer_gesture_for_device(surface, device, pointer, PointerButton::Primary)
                     .filter(|_| {
-                        tree.pointer_capture(pointer)
+                        tree.pointer_capture_for_device(device, pointer)
                             .is_some_and(|capture| capture.target == hit)
                     })
                 else {
@@ -1450,29 +1483,31 @@ impl BaseRuntime {
                 self.set_number_press(
                     id,
                     Some(drag_number::Pressed {
+                        device,
                         pointer,
                         target,
                         gesture,
                         candidate,
                     }),
                 );
-                self.scrubs.insert(pointer, id);
+                self.scrubs.insert(identity, id);
                 !touch
             }
             InputEvent::PointerMove { id: pointer, .. } => {
-                if self.captured_scrub(tree, pointer).is_none() {
+                let identity = (device, pointer);
+                if self.captured_scrub(tree, identity).is_none() {
                     return self.finish_scrub(
                         tree,
                         store,
-                        pointer,
+                        identity,
                         false,
                         ChangeReason::CaptureLost,
                     );
                 }
-                let Some(&id) = self.scrubs.get(&pointer) else {
+                let Some(&id) = self.scrubs.get(&identity) else {
                     return false;
                 };
-                let press = self.number_press(pointer);
+                let press = self.number_press(identity);
                 let active = press.or_else(|| Some(self.controls[id].draft.as_ref()?.scrub?.press));
                 let Some(active) = active else {
                     return false;
@@ -1495,7 +1530,7 @@ impl BaseRuntime {
                     return self.finish_scrub(
                         tree,
                         store,
-                        pointer,
+                        identity,
                         false,
                         ChangeReason::CaptureLost,
                     );
@@ -1526,7 +1561,7 @@ impl BaseRuntime {
                 true
             }
             InputEvent::PointerCancel { id } => {
-                self.finish_scrub(tree, store, id, false, ChangeReason::CaptureLost)
+                self.finish_scrub(tree, store, (device, id), false, ChangeReason::CaptureLost)
             }
             _ => {
                 self.cancel_lost_scrubs(tree, store, event);
@@ -1573,12 +1608,14 @@ impl BaseRuntime {
             })
     }
 
-    fn number_press(&self, pointer: PointerId) -> Option<drag_number::Pressed> {
-        let control = self.controls.get(*self.scrubs.get(&pointer)?)?;
+    fn number_press(&self, identity: (InputDeviceId, PointerId)) -> Option<drag_number::Pressed> {
+        let control = self.controls.get(*self.scrubs.get(&identity)?)?;
         let Behavior::DragNumber(number) = &control.behavior else {
             return None;
         };
-        number.pressed.filter(|press| press.pointer == pointer)
+        number
+            .pressed
+            .filter(|press| (press.device, press.pointer) == identity)
     }
 
     fn set_number_press(&mut self, id: ControlId, press: Option<drag_number::Pressed>) {
@@ -1634,7 +1671,8 @@ impl BaseRuntime {
             )
             .is_none()
         {
-            let _ = tree.release_pointer_capture(press.pointer, press.target);
+            let _ =
+                tree.release_pointer_capture_for_device(press.device, press.pointer, press.target);
             return false;
         }
         let relative = matches!(proposal.mode, EditMode::RelativeDelta(_));
@@ -1650,20 +1688,29 @@ impl BaseRuntime {
         true
     }
 
-    fn captured_scrub(&self, tree: &UiTree, pointer: PointerId) -> Option<NodeId> {
-        let &id = self.scrubs.get(&pointer)?;
+    fn captured_scrub(
+        &self,
+        tree: &UiTree,
+        identity: (InputDeviceId, PointerId),
+    ) -> Option<NodeId> {
+        let (device, pointer) = identity;
+        let &id = self.scrubs.get(&identity)?;
         let control = self.controls.get(id)?;
         let Behavior::DragNumber(number) = &control.behavior else {
             return None;
         };
-        let capture = tree.pointer_capture(pointer)?;
+        let capture = tree.pointer_capture_for_device(device, pointer)?;
         let press = number
             .pressed
             .or_else(|| Some(control.draft.as_ref()?.scrub?.press))?;
         let target = press.target;
-        if press.pointer != pointer
-            || tree.pointer_gesture(tree.interaction_root(target), pointer, capture.button)
-                != Some(press.gesture)
+        if (press.device, press.pointer) != identity
+            || tree.pointer_gesture_for_device(
+                tree.interaction_root(target),
+                device,
+                pointer,
+                capture.button,
+            ) != Some(press.gesture)
             || !matches!(
                 tree.gesture_arena()
                     .candidate_state(press.gesture, press.candidate),
@@ -1821,11 +1868,11 @@ impl BaseRuntime {
         &mut self,
         tree: &mut UiTree,
         store: &mut DataStore,
-        pointer: PointerId,
+        identity: (InputDeviceId, PointerId),
         submit: bool,
         reason: ChangeReason,
     ) -> bool {
-        let Some(id) = self.scrubs.remove(&pointer) else {
+        let Some(id) = self.scrubs.remove(&identity) else {
             return false;
         };
         if !self.controls.contains_key(id) {
@@ -1847,7 +1894,7 @@ impl BaseRuntime {
                     let _ = tree.set_text_selection_utf16(input, [0, end]);
                 }
             }
-            return submit || !matches!(pointer, PointerId::Touch(_));
+            return submit || !matches!(identity.1, PointerId::Touch(_));
         }
         if let Some(draft) = self.controls[id].draft.as_mut()
             && let Some(scrub) = draft.scrub.take()
@@ -1919,7 +1966,8 @@ impl BaseRuntime {
                 .collect();
             for pointer in pointers {
                 self.scrubs.remove(&pointer);
-                if let Some(press) = press.filter(|press| press.pointer == pointer) {
+                if let Some(press) = press.filter(|press| (press.device, press.pointer) == pointer)
+                {
                     tree.cancel_gesture_candidate(press.gesture, press.candidate);
                 }
                 if let Behavior::DragNumber(number) = &mut self.controls[id].behavior {
@@ -1947,7 +1995,8 @@ impl BaseRuntime {
         } else if !control.writable()
             || !tree.can_interact_for_seat(surface, seat, editor, Interaction::Edit)
             || draft.scrub.is_some_and(|scrub| {
-                self.captured_scrub(tree, scrub.press.pointer).is_none()
+                self.captured_scrub(tree, (scrub.press.device, scrub.press.pointer))
+                    .is_none()
                     || !tree.can_interact_for_seat(
                         surface,
                         seat,
