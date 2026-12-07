@@ -550,8 +550,8 @@ fn raw_release_only_survives_for_the_drag_it_ended() {
 #[cfg(feature = "backend-cpu")]
 impl crate::session::driver::Driver<()> {
     pub(in crate::session) fn native_drag_across_panes(
-        events: &winit::event_loop::ActiveEventLoop,
-        proxy: &winit::event_loop::EventLoopProxy<crate::session::HostEvent>,
+        events: &dyn winit::event_loop::ActiveEventLoop,
+        proxy: &crate::session::HostEventProxy,
     ) {
         use crate::session::driver::Driver;
         use dockspace::host::PointerClearance;
@@ -771,8 +771,8 @@ impl crate::session::driver::Driver<()> {
     }
 
     pub(in crate::session) fn native_dock_escape(
-        events: &winit::event_loop::ActiveEventLoop,
-        proxy: &winit::event_loop::EventLoopProxy<crate::session::HostEvent>,
+        events: &dyn winit::event_loop::ActiveEventLoop,
+        proxy: &crate::session::HostEventProxy,
     ) {
         use crate::session::{driver::Driver, key::NativeKey};
         use dockspace::host::{DEFAULT_MOUSE_POINTER, SurfaceDisplayList};

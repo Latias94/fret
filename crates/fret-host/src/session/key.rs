@@ -1,8 +1,6 @@
 use fret_core::{InputEvent, InputResponse, KeyCode, KeyStroke, Modifiers, PhysicalKey};
 use winit::event::{ElementState, KeyEvent, Modifiers as NativeModifiers};
 use winit::keyboard::{Key, NamedKey};
-#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 
 use crate::records;
 
@@ -31,7 +29,7 @@ impl NativeKey<'_> {
         NativeKey {
             key: &event.logical_key,
             #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-            key_without_modifiers: Some(event.key_without_modifiers()),
+            key_without_modifiers: Some(event.key_without_modifiers.clone()),
             #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
             key_without_modifiers: None,
             physical_key: native_physical_key(event.physical_key),
@@ -130,11 +128,11 @@ impl NativeKey<'_> {
                 } else if modifiers.shortcut()
                     && let Some(base) = plain
                 {
-                    KeyCode::Character(base.into())
+                    character_key(base)
                 } else if let Some(logical) = logical {
                     logical
                 } else if let Some(text) = printable {
-                    KeyCode::Character(text.into())
+                    character_key(text)
                 } else if self.physical_key.is_some() {
                     KeyCode::Unidentified
                 } else {
@@ -180,7 +178,7 @@ pub(super) fn input_modifiers(modifiers: NativeModifiers) -> Modifiers {
         shift: state.shift_key(),
         ctrl: state.control_key(),
         alt: state.alt_key(),
-        meta: state.super_key(),
+        meta: state.meta_key(),
         caps_lock,
         num_lock,
     }
@@ -374,14 +372,22 @@ fn native_physical_key(key: winit::keyboard::PhysicalKey) -> Option<PhysicalKey>
         K::ControlLeft => 0xe0,
         K::ShiftLeft => 0xe1,
         K::AltLeft => 0xe2,
-        K::SuperLeft => 0xe3,
+        K::MetaLeft => 0xe3,
         K::ControlRight => 0xe4,
         K::ShiftRight => 0xe5,
         K::AltRight => 0xe6,
-        K::SuperRight => 0xe7,
+        K::MetaRight => 0xe7,
         _ => return None,
     };
     Some(PhysicalKey(usage))
+}
+
+fn character_key(text: &str) -> KeyCode {
+    if text == " " {
+        KeyCode::Space
+    } else {
+        KeyCode::Character(text.into())
+    }
 }
 
 records! {
@@ -389,14 +395,14 @@ records! {
         use fret_core::NavDirection::*;
         use KeyCode as K;
         let key = match key {
-            Key::Character(text) => return (!text.is_empty()).then(|| K::Character(text.as_str().into())),
+            Key::Character(text) => return (!text.is_empty()).then(|| character_key(text.as_str())),
             Key::Named(key) => key,
             _ => return None,
         };
         Some(match key {
             NamedKey::Enter => K::Enter, NamedKey::Escape => K::Escape, NamedKey::Tab => K::Tab,
             NamedKey::ContextMenu => K::ContextMenu,
-            NamedKey::Space => K::Space, NamedKey::Backspace => K::Backspace, NamedKey::Delete => K::Delete,
+            NamedKey::Backspace => K::Backspace, NamedKey::Delete => K::Delete,
             NamedKey::Home => K::Home, NamedKey::End => K::End,
             NamedKey::PageUp => K::PageUp, NamedKey::PageDown => K::PageDown,
             NamedKey::Insert => K::Insert, NamedKey::PrintScreen => K::PrintScreen,
@@ -411,7 +417,7 @@ records! {
             NamedKey::F4 => K::Function(4), NamedKey::F5 => K::Function(5), NamedKey::F6 => K::Function(6),
             NamedKey::F7 => K::Function(7), NamedKey::F8 => K::Function(8), NamedKey::F9 => K::Function(9),
             NamedKey::F10 => K::Function(10), NamedKey::F11 => K::Function(11), NamedKey::F12 => K::Function(12),
-            NamedKey::Shift | NamedKey::Control | NamedKey::Alt | NamedKey::Super | NamedKey::Meta => K::Modifier,
+            NamedKey::Shift | NamedKey::Control | NamedKey::Alt | NamedKey::Meta => K::Modifier,
             _ => return None,
         })
     }
@@ -624,8 +630,8 @@ mod tests {
                         KeyCode::Character(base.into()),
                     ),
                     None => (
-                        Key::Named(NamedKey::Space),
-                        Key::Named(NamedKey::Space),
+                        Key::Character(" ".into()),
+                        Key::Character(" ".into()),
                         KeyCode::Space,
                     ),
                 };

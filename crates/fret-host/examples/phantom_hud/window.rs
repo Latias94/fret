@@ -1,18 +1,20 @@
 use std::{
-    sync::Arc,
+    sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
 
-use accesskit_winit::{Adapter, Event as AccessEvent, WindowEvent as AccessWindowEvent};
+use accesskit_xplat::{Adapter, EventHandler, WindowEvent as AccessEvent};
 use fret_a11y::{Accessibility, GraftTarget};
 use fret_core::{InputEvent, InputResponse, PointerButton, PointerId, input::PointerPhase};
 use fret_host::session::{NativeKey, SurfaceCoordinates};
 use winit::{
     application::ApplicationHandler,
     dpi::LogicalSize,
-    event::{Modifiers, MouseButton, WindowEvent},
+    event::{ButtonSource, Modifiers, MouseButton, PointerKind, PointerSource, WindowEvent},
+    event_loop::run_on_demand::EventLoopExtRunOnDemand,
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
-    window::{Window, WindowId},
+    raw_window_handle::HasWindowHandle,
+    window::{Window, WindowAttributes, WindowId},
 };
 
 use super::{
@@ -21,44 +23,87 @@ use super::{
 };
 
 pub fn run() -> Result<()> {
-    let event_loop = EventLoop::<AccessEvent>::with_user_event().build()?;
+    let mut event_loop = EventLoop::new()?;
+    let (sender, events) = mpsc::channel();
     let mut app = App {
-        proxy: event_loop.create_proxy(),
+        access: Arc::new(AccessHandler {
+            sender,
+            proxy: event_loop.create_proxy(),
+        }),
+        events,
         window: None,
         error: None,
     };
-    event_loop.run_app(&mut app)?;
+    event_loop.run_app_on_demand(&mut app)?;
     app.error.map_or(Ok(()), Err)
 }
 
 struct App {
-    proxy: EventLoopProxy<AccessEvent>,
+    access: Arc<AccessHandler>,
+    events: mpsc::Receiver<AccessEvent>,
     window: Option<ArenaWindow>,
     error: Option<Box<dyn std::error::Error>>,
 }
 
-impl App {
-    fn stop(&mut self, event_loop: &ActiveEventLoop, error: Box<dyn std::error::Error>) {
-        self.error = Some(error);
-        event_loop.exit();
+struct AccessHandler {
+    sender: mpsc::Sender<AccessEvent>,
+    proxy: EventLoopProxy,
+}
+
+impl EventHandler for AccessHandler {
+    fn handle_accesskit_event(&self, event: AccessEvent) {
+        if self.sender.send(event).is_ok() {
+            self.proxy.wake_up();
+        }
     }
 }
 
-impl ApplicationHandler<AccessEvent> for App {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+impl App {
+    fn stop(&mut self, event_loop: &dyn ActiveEventLoop, error: Box<dyn std::error::Error>) {
+        self.error = Some(error);
+        event_loop.exit();
+    }
+
+    fn accessibility_event(&mut self, event_loop: &dyn ActiveEventLoop, event: AccessEvent) {
+        let Some(window) = self.window.as_mut() else {
+            return;
+        };
+        let result = match event {
+            AccessEvent::InitialTreeRequested => {
+                window.a11y.set_active(true);
+                Ok(())
+            }
+            AccessEvent::AccessibilityDeactivated => {
+                window.a11y.set_active(false);
+                Ok(())
+            }
+            AccessEvent::ActionRequested(request) => {
+                window.hud.accessibility_action(&window.a11y, request)
+            }
+        };
+        if let Err(error) = result.and_then(|()| window.redraw()) {
+            self.stop(event_loop, error);
+        }
+    }
+}
+
+impl ApplicationHandler for App {
+    fn can_create_surfaces(&mut self, event_loop: &dyn ActiveEventLoop) {
         if self.window.is_none() {
-            match ArenaWindow::new(event_loop, self.proxy.clone()) {
+            match ArenaWindow::new(event_loop, self.access.clone()) {
                 Ok(window) => self.window = Some(window),
                 Err(error) => self.stop(event_loop, error),
             }
         }
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, event_loop: &dyn ActiveEventLoop, id: WindowId, event: WindowEvent) {
         let Some(window) = self.window.as_mut().filter(|w| w.window.id() == id) else {
             return;
         };
-        window.adapter.process_event(&window.window, &event);
+        if let WindowEvent::Focused(focused) = &event {
+            window.adapter.set_focus(*focused);
+        }
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             event => {
@@ -69,33 +114,13 @@ impl ApplicationHandler<AccessEvent> for App {
         }
     }
 
-    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: AccessEvent) {
-        let Some(window) = self
-            .window
-            .as_mut()
-            .filter(|w| w.window.id() == event.window_id)
-        else {
-            return;
-        };
-        let result = match event.window_event {
-            AccessWindowEvent::InitialTreeRequested => {
-                window.a11y.set_active(true);
-                Ok(())
-            }
-            AccessWindowEvent::AccessibilityDeactivated => {
-                window.a11y.set_active(false);
-                Ok(())
-            }
-            AccessWindowEvent::ActionRequested(request) => {
-                window.hud.accessibility_action(&window.a11y, request)
-            }
-        };
-        if let Err(error) = result.and_then(|()| window.redraw()) {
-            self.stop(event_loop, error);
+    fn proxy_wake_up(&mut self, event_loop: &dyn ActiveEventLoop) {
+        while let Ok(event) = self.events.try_recv() {
+            self.accessibility_event(event_loop, event);
         }
     }
 
-    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+    fn about_to_wait(&mut self, event_loop: &dyn ActiveEventLoop) {
         let Some(window) = &mut self.window else {
             return;
         };
@@ -112,12 +137,12 @@ impl ApplicationHandler<AccessEvent> for App {
 }
 
 struct ArenaWindow {
-    window: Arc<Window>,
+    adapter: Adapter,
+    window: Arc<dyn Window>,
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     gpu: Gpu,
     hud: Hud,
-    adapter: Adapter,
     a11y: Accessibility,
     clock: Instant,
     cursor: Option<[f32; 2]>,
@@ -128,24 +153,25 @@ struct ArenaWindow {
 }
 
 impl ArenaWindow {
-    fn new(event_loop: &ActiveEventLoop, proxy: EventLoopProxy<AccessEvent>) -> Result<Self> {
-        let window = Arc::new(
+    fn new(event_loop: &dyn ActiveEventLoop, access: Arc<AccessHandler>) -> Result<Self> {
+        let window: Arc<dyn Window> = Arc::from(
             event_loop.create_window(
-                Window::default_attributes()
+                WindowAttributes::default()
                     .with_title("Phantom // Rift — The Cinder Vault")
                     .with_visible(false)
-                    .with_inner_size(LogicalSize::new(SIZE[0], SIZE[1]))
-                    .with_min_inner_size(LogicalSize::new(960, 640)),
+                    .with_surface_size(LogicalSize::new(SIZE[0], SIZE[1]))
+                    .with_min_surface_size(LogicalSize::new(960, 640)),
             )?,
         );
-        let adapter = Adapter::with_event_loop_proxy(event_loop, &window, proxy);
+        let mut adapter = Adapter::with_combined_handler(window.window_handle()?.as_raw(), access);
+        adapter.set_focus(window.has_focus());
         let instance = wgpu::Instance::default();
         let surface = instance.create_surface(Arc::clone(&window))?;
         let device = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             compatible_surface: Some(&surface),
             ..Default::default()
         }))?;
-        let size = window.inner_size();
+        let size = window.surface_size();
         let mut config = surface
             .get_default_config(&device, size.width.max(1), size.height.max(1))
             .ok_or("no compatible Vault surface")?;
@@ -187,7 +213,7 @@ impl ArenaWindow {
     }
 
     fn resize(&mut self) {
-        let size = self.window.inner_size();
+        let size = self.window.surface_size();
         if size.width > 0 && size.height > 0 {
             let limit = self.gpu.device.limits().max_texture_dimension_2d;
             self.config.width = size.width.min(limit);
@@ -198,13 +224,19 @@ impl ArenaWindow {
 
     fn event(&mut self, event: WindowEvent) -> Result<()> {
         match event {
-            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => self.resize(),
+            WindowEvent::SurfaceResized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                self.resize()
+            }
             WindowEvent::RedrawRequested => self.redraw()?,
             WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers,
             WindowEvent::Focused(focused) => {
                 self.hud.dispatch(InputEvent::WindowFocus(focused))?;
             }
-            WindowEvent::CursorMoved { position, .. } => {
+            WindowEvent::PointerMoved {
+                position,
+                source: PointerSource::Mouse,
+                ..
+            } => {
                 let dpi = self.window.scale_factor();
                 let point = [
                     position.x as f32 / dpi as f32,
@@ -215,25 +247,30 @@ impl ArenaWindow {
                 self.hud
                     .dispatch(PointerPhase::Move(delta).at(PointerId::Mouse, point))?;
             }
-            WindowEvent::CursorLeft { .. } => {
+            WindowEvent::PointerLeft {
+                kind: PointerKind::Mouse,
+                ..
+            } => {
                 self.cursor = None;
                 self.hud.dispatch(InputEvent::PointerLeave {
                     id: PointerId::Mouse,
                 })?;
             }
-            WindowEvent::MouseInput {
+            WindowEvent::PointerButton {
                 state,
-                button: MouseButton::Left,
+                position,
+                button: ButtonSource::Mouse(MouseButton::Left),
                 ..
             } => {
-                if let Some(point) = self.cursor {
-                    let phase = if state.is_pressed() {
-                        PointerPhase::Down(PointerButton::Primary)
-                    } else {
-                        PointerPhase::Up(PointerButton::Primary)
-                    };
-                    self.hud.dispatch(phase.at(PointerId::Mouse, point))?;
-                }
+                let dpi = self.window.scale_factor() as f32;
+                let point = [position.x as f32 / dpi, position.y as f32 / dpi];
+                self.cursor = Some(point);
+                let phase = if state.is_pressed() {
+                    PointerPhase::Down(PointerButton::Primary)
+                } else {
+                    PointerPhase::Up(PointerButton::Primary)
+                };
+                self.hud.dispatch(phase.at(PointerId::Mouse, point))?;
             }
             WindowEvent::KeyboardInput {
                 event,
@@ -260,7 +297,7 @@ impl ArenaWindow {
     }
 
     fn redraw(&mut self) -> Result<()> {
-        let size = self.window.inner_size();
+        let size = self.window.surface_size();
         if size.width == 0 || size.height == 0 {
             return Ok(());
         }

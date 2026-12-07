@@ -79,7 +79,7 @@ fn native_keys_type_printable_text_after_commands_and_outside_preedit() {
     ] {
         press(&mut tree, Key::Character("x".into()), "x", modifiers);
     }
-    press(&mut tree, Key::Named(NamedKey::Space), " ", plain);
+    press(&mut tree, Key::Character(" ".into()), " ", plain);
     press(
         &mut tree,
         Key::Character("A".into()),

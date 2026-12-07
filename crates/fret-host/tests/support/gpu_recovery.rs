@@ -561,7 +561,7 @@ fn host_owned_recovery_rebuilds_the_instance_and_device() {
 #[ignore = "requires a native window system and a GPU adapter"]
 fn live_windows_recreate_surfaces_and_can_open_during_device_loss() {
     use winit::application::ApplicationHandler;
-    use winit::event_loop::{ActiveEventLoop, EventLoop};
+    use winit::event_loop::{ActiveEventLoop, EventLoop, run_on_demand::EventLoopExtRunOnDemand};
     #[cfg(target_os = "windows")]
     use winit::platform::windows::EventLoopBuilderExtWindows;
     #[cfg(target_os = "linux")]
@@ -570,9 +570,11 @@ fn live_windows_recreate_surfaces_and_can_open_during_device_loss() {
     use crate::HostWindowId;
     use crate::session::window::{WindowOptions, window_attributes};
 
-    struct Smoke(Option<EventLoopProxy<HostEvent>>);
-    impl ApplicationHandler<HostEvent> for Smoke {
-        fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+    use crate::session::HostEventProxy;
+
+    struct Smoke(Option<HostEventProxy>);
+    impl ApplicationHandler for Smoke {
+        fn can_create_surfaces(&mut self, event_loop: &dyn ActiveEventLoop) {
             let mut session = HostSession::new(HostConfig::default(), primary_surface());
             session.proxy = self.0.take();
             let attributes = window_attributes(&session.config);
@@ -640,18 +642,19 @@ fn live_windows_recreate_surfaces_and_can_open_during_device_loss() {
 
         fn window_event(
             &mut self,
-            _: &ActiveEventLoop,
+            _: &dyn ActiveEventLoop,
             _: winit::window::WindowId,
             _: winit::event::WindowEvent,
         ) {
         }
     }
 
-    let mut builder = EventLoop::<HostEvent>::with_user_event();
+    let mut builder = EventLoop::builder();
     builder.with_any_thread(true);
-    let events = builder.build().unwrap();
-    let mut smoke = Smoke(Some(events.create_proxy()));
-    events.run_app(&mut smoke).unwrap();
+    let mut events = builder.build().unwrap();
+    let (proxy, _receiver) = HostEventProxy::channel(events.create_proxy());
+    let mut smoke = Smoke(Some(proxy));
+    events.run_app_on_demand(&mut smoke).unwrap();
     assert!(smoke.0.is_none());
 }
 

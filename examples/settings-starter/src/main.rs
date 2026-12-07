@@ -13,27 +13,27 @@ use fret_core::{
 use fret_data::{
     BlueprintError, DataStore, PathKey,
     asset::{AssetUri, LoadOutcome, load_blueprint},
+    frame::PublishedAction,
     patch::MountedBlueprint,
 };
 use fret_host::{
     ClipboardService, HostApp, HostBackend, HostCommand, HostConfig, HostSession, SurfaceId,
     UiSurfaceRuntime,
     hot_reload::{FsAssetProvider, LiveBlueprint},
-    session::{HostEvent, HostedSurface},
+    session::{HostEvent, HostEventProxy, HostedSurface},
 };
-use winit::event_loop::EventLoopProxy;
 
 struct SettingsApp {
     mount: MountedBlueprint,
     show_details: PathKey<bool>,
     assets: FsAssetProvider,
     live: LiveBlueprint,
-    proxy: Arc<OnceLock<EventLoopProxy<HostEvent>>>,
+    proxy: Arc<OnceLock<HostEventProxy>>,
 }
 
 impl SettingsApp {
     fn load(ui_dir: &Path) -> Result<(Self, HostedSurface), Box<dyn Error>> {
-        let proxy = Arc::<OnceLock<EventLoopProxy<HostEvent>>>::default();
+        let proxy = Arc::<OnceLock<HostEventProxy>>::default();
         let redraw = Arc::clone(&proxy);
         let mut assets = FsAssetProvider::with_wakeup(ui_dir, move || {
             if let Some(proxy) = redraw.get() {
@@ -61,7 +61,7 @@ impl SettingsApp {
 }
 
 impl HostApp for SettingsApp {
-    fn ready(&mut self, proxy: EventLoopProxy<HostEvent>) {
+    fn ready(&mut self, proxy: HostEventProxy) {
         let _ = self.proxy.set(proxy);
     }
 
@@ -104,7 +104,8 @@ impl HostApp for SettingsApp {
         _clipboard: &mut ClipboardService,
         _text: &mut TextLayoutCache,
     ) -> Vec<HostCommand> {
-        apply_settings_actions(self.show_details, ui);
+        let actions = ui.take_published_actions();
+        apply_settings_actions(self.show_details, ui, actions);
         Vec::new()
     }
 }
@@ -128,8 +129,16 @@ fn mount_settings(
     Ok((mount, show_details, surface))
 }
 
-fn apply_settings_actions(show_details: PathKey<bool>, ui: &mut HostedSurface) {
-    for action in ui.store.drain_actions(&mut ui.tree) {
+fn apply_settings_actions(
+    show_details: PathKey<bool>,
+    ui: &mut HostedSurface,
+    actions: Vec<PublishedAction>,
+) {
+    for published in actions {
+        if !published.is_deliverable_in(&ui.tree) {
+            continue;
+        }
+        let action = published.action;
         let UiAction::SetPath {
             path,
             mode: EditMode::Absolute(UiValue::Bool(value)),
@@ -213,20 +222,28 @@ mod tests {
         let heading = ui.tree.find_by_key(ui.root, "settings-heading").unwrap();
         let status = ui.tree.find_by_key(ui.root, "details-status").unwrap();
         assert!(ui.tree.set_focus_in(ui.root, toggle));
-        let event = InputEvent::KeyDown {
-            stroke: KeyStroke::logical(KeyCode::Space, Default::default()),
-            repeat: false,
-        };
-        let response = ui.controls.dispatch(
-            &mut ui.tree,
-            &mut ui.store,
-            ui.root,
-            event,
-            Default::default(),
-        );
-        assert!(response.consumed);
+        let stroke = KeyStroke::logical(KeyCode::Space, Default::default());
+        for event in [
+            InputEvent::KeyDown {
+                stroke: stroke.clone(),
+                repeat: false,
+            },
+            InputEvent::KeyUp { stroke },
+        ] {
+            let response = ui.controls.dispatch(
+                &mut ui.tree,
+                &mut ui.store,
+                ui.root,
+                event,
+                Default::default(),
+            );
+            assert!(response.consumed);
+        }
         assert_eq!(ui.store.get_typed(show_details), Some(false));
-        apply_settings_actions(show_details, &mut ui);
+        let batch = ui
+            .publish_with_mount_deltas(&mut text, [&mut mount], |_, _, _, _| {})
+            .unwrap();
+        apply_settings_actions(show_details, &mut ui, batch.actions);
         assert_eq!(ui.store.get_typed(show_details), Some(true));
         ui.step(input, &mut text, [&mut mount]).unwrap();
         assert_eq!(

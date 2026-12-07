@@ -10,11 +10,16 @@ use fret_host::session::{NativeKey, SurfaceCoordinates};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{
-    ElementState, Ime, Modifiers as NativeModifiers, MouseButton, MouseScrollDelta, WindowEvent,
+    ButtonSource, Ime, Modifiers as NativeModifiers, MouseButton, MouseScrollDelta, PointerKind,
+    PointerSource, WindowEvent,
 };
+use winit::event_loop::run_on_demand::EventLoopExtRunOnDemand;
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, NamedKey};
-use winit::window::{Window, WindowId};
+use winit::window::{
+    ImeCapabilities, ImeEnableRequest, ImeRequest, ImeRequestData, Window, WindowAttributes,
+    WindowId,
+};
 
 use super::gpu::{Gpu, ShaderChange, adapter};
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -22,27 +27,27 @@ use super::hud::Pad;
 use super::{Live, Result};
 
 pub(super) fn run(root: PathBuf) -> Result<()> {
-    let event_loop = EventLoop::with_user_event().build()?;
+    let mut event_loop = EventLoop::new()?;
     let mut app = App {
         root,
         proxy: event_loop.create_proxy(),
         state: None,
         startup_error: None,
     };
-    event_loop.run_app(&mut app)?;
+    event_loop.run_app_on_demand(&mut app)?;
     app.startup_error.map_or(Ok(()), Err)
 }
 
 struct App {
     root: PathBuf,
-    proxy: EventLoopProxy<()>,
+    proxy: EventLoopProxy,
     state: Option<Windowed>,
     startup_error: Option<Box<dyn std::error::Error>>,
 }
 
 struct Windowed {
-    window: Arc<Window>,
-    proxy: EventLoopProxy<()>,
+    window: Arc<dyn Window>,
+    proxy: EventLoopProxy,
     instance: wgpu::Instance,
     surface: Option<wgpu::Surface<'static>>,
     config: wgpu::SurfaceConfiguration,
@@ -55,8 +60,8 @@ struct Windowed {
     gamepads: Option<gilrs::Gilrs>,
 }
 
-impl ApplicationHandler<()> for App {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+impl ApplicationHandler for App {
+    fn can_create_surfaces(&mut self, event_loop: &dyn ActiveEventLoop) {
         if self.state.is_none() {
             match Windowed::new(event_loop, &self.root, self.proxy.clone()) {
                 Ok(state) => self.state = Some(state),
@@ -68,7 +73,7 @@ impl ApplicationHandler<()> for App {
         }
     }
 
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, (): ()) {
+    fn proxy_wake_up(&mut self, _event_loop: &dyn ActiveEventLoop) {
         if let Some(state) = &mut self.state {
             if state.live.gpu.errors.is_lost() {
                 state.window.request_redraw();
@@ -93,16 +98,16 @@ impl ApplicationHandler<()> for App {
         }
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, event_loop: &dyn ActiveEventLoop, id: WindowId, event: WindowEvent) {
         let Some(state) = self.state.as_mut().filter(|state| state.window.id() == id) else {
             return;
         };
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
-            WindowEvent::Resized(size) => state.resize(size),
+            WindowEvent::SurfaceResized(size) => state.resize(size),
             WindowEvent::ScaleFactorChanged {
                 scale_factor,
-                mut inner_size_writer,
+                mut surface_size_writer,
             } => {
                 let limit = (!state.window.is_maximized()
                     && state.window.fullscreen().is_none()
@@ -113,7 +118,7 @@ impl ApplicationHandler<()> for App {
                         .coordinates
                         .change_dpi(scale_factor, state.inner_size, limit)
                 {
-                    let _ = inner_size_writer.request_inner_size(size);
+                    let _ = surface_size_writer.request_surface_size(size);
                 }
                 state.window.request_redraw();
             }
@@ -134,7 +139,11 @@ impl ApplicationHandler<()> for App {
                 }
                 state.dispatch(InputEvent::WindowFocus(focused));
             }
-            WindowEvent::CursorMoved { position, .. } => {
+            WindowEvent::PointerMoved {
+                position,
+                source: PointerSource::Mouse,
+                ..
+            } => {
                 let previous = state.cursor.replace(position).unwrap_or(position);
                 let delta = state.logical(PhysicalPosition::new(
                     position.x - previous.x,
@@ -142,7 +151,10 @@ impl ApplicationHandler<()> for App {
                 ));
                 state.pointer(PointerPhase::Move(delta));
             }
-            WindowEvent::CursorLeft { .. } => {
+            WindowEvent::PointerLeft {
+                kind: PointerKind::Mouse,
+                ..
+            } => {
                 state.cursor = None;
                 if state
                     .live
@@ -156,20 +168,20 @@ impl ApplicationHandler<()> for App {
                     );
                 }
             }
-            WindowEvent::MouseInput {
+            WindowEvent::PointerButton {
                 state: press,
-                button,
+                button: ButtonSource::Mouse(button),
+                position,
                 ..
             } => {
+                state.cursor = Some(position);
                 let button = match button {
                     MouseButton::Left => PointerButton::Primary,
                     MouseButton::Right => PointerButton::Secondary,
                     MouseButton::Middle => PointerButton::Middle,
-                    MouseButton::Back => PointerButton::Other(4),
-                    MouseButton::Forward => PointerButton::Other(5),
-                    MouseButton::Other(value) => PointerButton::Other(value),
+                    other => PointerButton::Other(u16::from(other as u8) + 1),
                 };
-                let phase = if press == ElementState::Pressed {
+                let phase = if press.is_pressed() {
                     PointerPhase::Down(button)
                 } else {
                     PointerPhase::Up(button)
@@ -182,6 +194,7 @@ impl ApplicationHandler<()> for App {
                     MouseScrollDelta::PixelDelta(position) => {
                         state.logical(PhysicalPosition::new(-position.x, -position.y))
                     }
+                    _ => return,
                 };
                 let keys = state.modifiers.state();
                 state.pointer(PointerPhase::Wheel(
@@ -190,7 +203,7 @@ impl ApplicationHandler<()> for App {
                         shift: keys.shift_key(),
                         ctrl: keys.control_key(),
                         alt: keys.alt_key(),
-                        meta: keys.super_key(),
+                        meta: keys.meta_key(),
                         ..Default::default()
                     },
                 ));
@@ -233,7 +246,7 @@ impl ApplicationHandler<()> for App {
                         text: Default::default(),
                         selection_utf16: None,
                     },
-                    Ime::Enabled => return,
+                    Ime::Enabled | Ime::DeleteSurrounding { .. } => return,
                 };
                 state.dispatch(input);
             }
@@ -242,7 +255,7 @@ impl ApplicationHandler<()> for App {
     }
 
     #[cfg(any(target_os = "macos", target_os = "windows"))]
-    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+    fn about_to_wait(&mut self, event_loop: &dyn ActiveEventLoop) {
         use gilrs::{Button, EventType};
         use winit::event_loop::ControlFlow;
 
@@ -271,19 +284,19 @@ impl ApplicationHandler<()> for App {
 }
 
 impl Windowed {
-    fn new(event_loop: &ActiveEventLoop, root: &Path, proxy: EventLoopProxy<()>) -> Result<Self> {
-        let window = Arc::new(
+    fn new(event_loop: &dyn ActiveEventLoop, root: &Path, proxy: EventLoopProxy) -> Result<Self> {
+        let window: Arc<dyn Window> = Arc::from(
             event_loop.create_window(
-                Window::default_attributes()
+                WindowAttributes::default()
                     .with_title("Fret | Field operations")
-                    .with_inner_size(LogicalSize::new(800.0, 550.0))
-                    .with_min_inner_size(LogicalSize::new(576.0, 464.0)),
+                    .with_surface_size(LogicalSize::new(800.0, 550.0))
+                    .with_min_surface_size(LogicalSize::new(576.0, 464.0)),
             )?,
         );
         let instance = wgpu::Instance::default();
         let surface = instance.create_surface(window.clone())?;
         let adapter = adapter(&instance, Some(&surface))?;
-        let size = window.inner_size();
+        let size = window.surface_size();
         let mut config = surface_config(&surface, &adapter, size)?;
         let gpu = Gpu::new(&adapter, config.format)?;
         let limit = gpu.device.limits().max_texture_dimension_2d;
@@ -326,7 +339,7 @@ impl Windowed {
         let instance = wgpu::Instance::default();
         let surface = instance.create_surface(self.window.clone())?;
         let adapter = adapter(&instance, Some(&surface))?;
-        let size = self.window.inner_size();
+        let size = self.window.surface_size();
         let mut config = surface_config(&surface, &adapter, size)?;
         let gpu = self.live.gpu.rebuild(&adapter, config.format)?;
         watch_gpu(&gpu, self.proxy.clone());
@@ -342,7 +355,7 @@ impl Windowed {
         self.inner_size = size;
         self.coordinates.pixels = pixels;
         self.window.request_redraw();
-        let _ = self.proxy.send_event(());
+        self.proxy.wake_up();
         Ok(())
     }
 
@@ -400,14 +413,14 @@ impl Windowed {
         }
         let Some(surface) = &self.surface else {
             self.surface = Some(self.instance.create_surface(self.window.clone())?);
-            self.resize(self.window.inner_size());
+            self.resize(self.window.surface_size());
             return Ok(());
         };
         let (frame, suboptimal) = match surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame) => (frame, false),
             wgpu::CurrentSurfaceTexture::Suboptimal(frame) => (frame, true),
             wgpu::CurrentSurfaceTexture::Outdated => {
-                self.resize(self.window.inner_size());
+                self.resize(self.window.surface_size());
                 return Ok(());
             }
             wgpu::CurrentSurfaceTexture::Lost => {
@@ -428,18 +441,27 @@ impl Windowed {
             .gpu
             .draw(&mut self.live.hud, &view, surface, Instant::now())?;
         let query = self.live.hud.ime_query();
-        self.window.set_ime_allowed(query.is_some());
+        let enabled = self.window.ime_capabilities().is_some();
         if let Some(query) = query {
             let bounds = query.cursor_area;
-            self.window.set_ime_cursor_area(
-                LogicalPosition::new(bounds.x, bounds.y),
-                LogicalSize::new(bounds.width, bounds.height),
+            let data = ImeRequestData::default().with_cursor_area(
+                LogicalPosition::new(bounds.x, bounds.y).into(),
+                LogicalSize::new(bounds.width, bounds.height).into(),
             );
+            if enabled {
+                let _ = self.window.request_ime_update(ImeRequest::Update(data));
+            } else if let Some(enable) =
+                ImeEnableRequest::new(ImeCapabilities::new().with_cursor_area(), data)
+            {
+                let _ = self.window.request_ime_update(ImeRequest::Enable(enable));
+            }
+        } else if enabled {
+            let _ = self.window.request_ime_update(ImeRequest::Disable);
         }
         self.window.pre_present_notify();
         self.live.gpu.queue.present(frame);
         if suboptimal {
-            self.resize(self.window.inner_size());
+            self.resize(self.window.surface_size());
         } else if self.live.hud.needs_redraw() {
             self.window.request_redraw();
         }
@@ -466,13 +488,11 @@ fn surface_config(
     Ok(config)
 }
 
-fn wake_loop(proxy: EventLoopProxy<()>) -> impl Fn() + Send + 'static {
-    move || {
-        let _ = proxy.send_event(());
-    }
+fn wake_loop(proxy: EventLoopProxy) -> impl Fn() + Send + 'static {
+    move || proxy.wake_up()
 }
 
-fn watch_gpu(gpu: &Gpu, proxy: EventLoopProxy<()>) {
+fn watch_gpu(gpu: &Gpu, proxy: EventLoopProxy) {
     gpu.observe_loss(wake_loop(proxy));
 }
 

@@ -7,16 +7,15 @@ use std::time::{Duration, Instant};
 #[cfg(feature = "vello")]
 use fret_render::{TextureId, UiSurface, UvRect};
 use fret_wgpu::{GammaParams, WgpuUiRenderer};
-use winit::event_loop::EventLoopProxy;
 
 use super::window::WindowGpu;
-use super::{HostApp, HostBackend, HostError, HostEvent, HostSession};
+use super::{HostApp, HostBackend, HostError, HostEvent, HostEventProxy, HostSession};
 use crate::records;
 
 #[derive(Debug, Default)]
 struct DeviceStatus {
     latest: Option<Arc<str>>,
-    wake: Option<EventLoopProxy<HostEvent>>,
+    wake: Option<HostEventProxy>,
 }
 
 /// A per-device observer shared between the native host and an embedding engine.
@@ -64,7 +63,7 @@ impl DeviceErrorState {
         }
     }
 
-    fn attach(self: &Arc<Self>, wake: EventLoopProxy<HostEvent>) {
+    fn attach(self: &Arc<Self>, wake: HostEventProxy) {
         let mut status = self.lock_status();
         status.wake = Some(wake.clone());
         let pending = status.latest.clone();
@@ -79,7 +78,7 @@ impl DeviceErrorState {
         self.status.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn wake(self: &Arc<Self>, wake: &EventLoopProxy<HostEvent>, error: Arc<str>, lost: bool) {
+    fn wake(self: &Arc<Self>, wake: &HostEventProxy, error: Arc<str>, lost: bool) {
         let _ = wake.send_event(HostEvent::GpuError {
             device: Arc::clone(self),
             error,
@@ -461,7 +460,7 @@ impl HostSession {
             .map(|(&id, window)| {
                 instance
                     .create_surface(Arc::clone(&window.window))
-                    .map(|surface| (id, window.window.inner_size(), surface, window.options))
+                    .map(|surface| (id, window.window.surface_size(), surface, window.options))
                     .map_err(gpu_error)
             })
             .collect::<Result<Vec<_>, _>>()?;

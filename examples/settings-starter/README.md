@@ -1,20 +1,24 @@
 # Settings starter
 
-Copy this directory to an empty directory and run these commands from the copy. The
-project uses Rust 1.92 or later and pins the published Fret crates to `0.2.0`.
+Run these commands from this directory with Rust 1.95 or later. The project pins
+Fret to `0.2.0` and uses the local checkout so changes to the native host can be
+tested before publication.
 
 ```sh
 cargo run
 cargo run --no-default-features --features backend-cpu
+cargo run --no-default-features --features backend-wgpu
 ```
 
-The first command uses WGPU. The second presents through the software backend.
-The native `fret-host` dependency links WGPU in both builds.
+The first two commands use software presentation with system fonts, bundled
+fonts, and hot reload. The third selects WGPU with the same application features.
+The CPU-only dependency closure excludes `wgpu`, `naga`, and `fret-wgpu`.
 
 Click **Show connection details** or focus the switch with Tab and press Space.
-The authored `bind:value` produces a `UiAction::SetPath` for the writable
-`settings.show_details` extern. The host accepts the commit, writes the boolean to
-`DataStore`, and acknowledges the edit. The status line reads back the new value.
+The `value <=> settings_show_details` binding publishes a `UiAction::SetPath` for
+the writable `settings.show_details` extern. The host accepts the commit, writes
+the boolean to `DataStore`, and acknowledges the edit. The status line reads back
+the new value.
 
 With the app running, change the heading `Settings` or a color in `ui/settings.fret`
 and save. The file watcher wakes the host, which reloads the existing mount before
@@ -31,17 +35,8 @@ fret check ui/settings.fret --deny-warnings
 fret preview ui/settings.fret --check --backend cpu --size 420x260 --scale 1 --data ui/preview.json -o preview.png
 ```
 
-## Test with a local Fret checkout
+## Copy to a standalone project
 
-For testing against unreleased changes, append this block to the **copied**
-`Cargo.toml`, replacing `/path/to/fret` with the checkout path. The local crates
-must have version `0.2.0` to satisfy the pins. The path dependencies inside the
-patched crates bring in the rest of the local Fret library graph.
-
-```toml
-[patch.crates-io]
-fret-base = { path = "/path/to/fret/crates/fret-base" }
-fret-core = { path = "/path/to/fret/crates/fret-core" }
-fret-data = { path = "/path/to/fret/crates/fret-data" }
-fret-host = { path = "/path/to/fret/crates/fret-host" }
-```
+Copy this directory and adjust the relative `path` entries to point to your
+Fret checkout. After these host features become available in a published release,
+update the version pins to that release and remove the `path` entries.
