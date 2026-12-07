@@ -160,18 +160,37 @@ impl UiTree {
     }
 
     /// Retires a disconnected controller's seat, focus history, and prompt metadata.
-    /// The primary seat retains its system focus.
     pub fn disconnect_gamepad_seat(&mut self, seat: SeatId) {
-        self.forget_gamepad_axes(seat);
         self.retire_input_seat(seat);
-        self.cancel_key_chords_for_seat(seat);
+    }
+
+    pub(crate) fn retire_focus_seat(&mut self, seat: SeatId) {
+        self.focus
+            .continuations
+            .retain(|&(_, owner), _| owner != seat);
+        if let Some(surface) = self.focus_surface(seat) {
+            self.focus_in(surface, seat, None, FocusCause::Restored);
+        }
+        self.focus.restores.retain(|request| request.seat != seat);
+        for cursors in self.focus.logical_cursors.values_mut() {
+            cursors.seats.retain(|(owner, _)| *owner != seat);
+        }
         if seat == SeatId::PRIMARY {
-            self.focus.seats.primary.gamepad_glyphs = None;
-            if self.active_input_device() == ActiveInputDevice::Gamepad {
-                self.set_seat_device(seat, ActiveInputDevice::default(), false);
+            for rules in self.focus.rules.values_mut() {
+                rules.remembered = None;
+                if let Some(scope) = &mut rules.scope {
+                    scope.last_focused = None;
+                }
             }
-        } else if self.focus.seats.get(seat).is_some() {
-            self.clear_focus_for_seat(seat);
+            let focus = &mut self.focus.seats.primary;
+            let revision = focus.revision.wrapping_add(1);
+            let intent_revision = focus.intent_revision.wrapping_add(1);
+            *focus = SeatFocus {
+                revision,
+                intent_revision,
+                ..Default::default()
+            };
+        } else {
             self.focus.seats.additional.remove(&seat);
         }
     }

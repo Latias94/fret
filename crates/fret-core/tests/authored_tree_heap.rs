@@ -38,6 +38,8 @@ fn authored_tree_retains_measurable_heap_before_and_after_layout() {
     let authored = measure(|| fixture = Some(authored_tree()));
     let (mut tree, root) = fixture.unwrap();
     assert_eq!(tree.len(), NODE_COUNT);
+    let node_kind_bytes = std::mem::size_of::<NodeKind>();
+    assert!(node_kind_bytes <= 48, "NodeKind is {node_kind_bytes} bytes");
 
     let first_layout = measure(|| {
         tree.layout(LayoutPass::new(ViewportMetrics::new([2_400.0, 1_600.0])));
@@ -68,7 +70,7 @@ fn authored_tree_retains_measurable_heap_before_and_after_layout() {
         0
     );
     println!(
-        "{NODE_COUNT} nodes: authored_live_bytes={}, laid_out_live_bytes={laid_out_bytes}",
+        "{NODE_COUNT} nodes: authored_live_bytes={}, laid_out_live_bytes={laid_out_bytes}, node_kind_bytes={node_kind_bytes}",
         authored.bytes_current
     );
 }

@@ -1,10 +1,13 @@
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Duration};
 
 use smallvec::SmallVec;
 
-use crate::{ActiveInputDevice, NavDirection, NodeId, SeatId, UiTree};
+use crate::{
+    ActiveInputDevice, NavDirection, NodeId, SeatId, UiTree,
+    behaviors::wake::{InputClock, OneShotDeadline},
+};
 
-use super::InputResponse;
+use super::{InputEvent, InputResponse};
 
 /// Normalized stick axes (positive Y points down) and analog triggers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -38,50 +41,250 @@ impl GamepadAxis {
     }
 }
 
+/// Radial stick response and hysteresis thresholds, expressed in `[0, 1]`.
+/// Engage and release are measured after rescaling the deadzone-to-livezone range.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AxisSettings {
+    pub deadzone: f32,
+    pub livezone: f32,
+    pub engage_threshold: f32,
+    pub release_threshold: f32,
+}
+
+impl Default for AxisSettings {
+    fn default() -> Self {
+        Self {
+            deadzone: 0.15,
+            livezone: 0.95,
+            engage_threshold: 0.5,
+            release_threshold: 0.25,
+        }
+    }
+}
+
+impl AxisSettings {
+    fn is_valid(self) -> bool {
+        0.0 <= self.deadzone
+            && self.deadzone < self.livezone
+            && self.livezone <= 1.0
+            && 0.0 <= self.release_threshold
+            && self.release_threshold < self.engage_threshold
+            && self.engage_threshold <= 1.0
+    }
+
+    fn magnitude(self, stick: [f32; 2]) -> f32 {
+        ((stick[0].hypot(stick[1]) - self.deadzone) / (self.livezone - self.deadzone))
+            .clamp(0.0, 1.0)
+    }
+}
+
+/// Repeat timing for an active stick or digital navigation hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GamepadRepeatSettings {
+    pub initial_delay: Duration,
+    pub repeat_interval: Duration,
+    pub min_interval: Duration,
+}
+
+impl Default for GamepadRepeatSettings {
+    fn default() -> Self {
+        Self {
+            initial_delay: Duration::from_millis(350),
+            repeat_interval: Duration::from_millis(120),
+            min_interval: Duration::from_millis(55),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
-pub(super) struct Gamepads(BTreeMap<SeatId, AxisState>);
+pub(super) struct Gamepads {
+    states: BTreeMap<SeatId, AxisState>,
+    axes: BTreeMap<SeatId, AxisSettings>,
+    repeat: BTreeMap<SeatId, GamepadRepeatSettings>,
+}
 
 #[derive(Debug, Default)]
 struct AxisState {
     surface: NodeId,
     values: [f32; 6],
-    direction: Option<NavDirection>,
-    pending: bool,
+    stick: Option<NavDirection>,
+    stick_pending: bool,
+    digital: Option<NavDirection>,
+    digital_pending: bool,
+    hold: Option<DirectionHold>,
+    high_deflection: bool,
+    snap_back: Option<(NavDirection, OneShotDeadline)>,
 }
 
-fn stick_direction(stick: [f32; 2], previous: Option<NavDirection>) -> Option<NavDirection> {
+#[derive(Debug)]
+struct DirectionHold {
+    direction: NavDirection,
+    deadline: OneShotDeadline,
+    interval: Duration,
+}
+
+const SNAP_BACK_WINDOW: Duration = Duration::from_millis(80);
+const SNAP_BACK_DEFLECTION: f32 = 0.85;
+const OCTANTS: [NavDirection; 8] = {
     use NavDirection::*;
-    const OCTANTS: [NavDirection; 8] =
-        [Right, DownRight, Down, DownLeft, Left, UpLeft, Up, UpRight];
-    let [horizontal, vertical] = stick;
-    let length = horizontal.hypot(vertical);
-    if length < 0.35 {
-        return None;
+    [Right, DownRight, Down, DownLeft, Left, UpLeft, Up, UpRight]
+};
+
+impl AxisState {
+    fn pending(&self) -> bool {
+        self.stick_pending || self.digital_pending
     }
-    if length < 0.55 {
-        return previous;
+
+    fn reset(&mut self) {
+        *self = Self {
+            surface: self.surface,
+            ..Default::default()
+        };
     }
-    let angle = vertical.atan2(horizontal) / std::f32::consts::FRAC_PI_4;
-    if let Some(index) = OCTANTS
-        .iter()
-        .position(|&direction| Some(direction) == previous)
-    {
-        let distance = (angle - index as f32).abs().rem_euclid(8.0);
-        if distance.min(8.0 - distance) < 0.67 {
-            return previous;
+
+    fn update_stick(&mut self, settings: AxisSettings, clock: InputClock) {
+        let [x, y] = [self.values[0], self.values[1]];
+        let magnitude = settings.magnitude([x, y]);
+        if magnitude <= settings.release_threshold {
+            if let Some(previous) = self.stick.take()
+                && std::mem::take(&mut self.high_deflection)
+                && let Some(index) = OCTANTS.iter().position(|&direction| direction == previous)
+            {
+                let opposite = OCTANTS[(index + 4) % OCTANTS.len()];
+                self.snap_back = Some((opposite, OneShotDeadline::after(clock, SNAP_BACK_WINDOW)));
+            }
+            return;
         }
+        if magnitude < settings.engage_threshold {
+            return;
+        }
+        let angle = y.atan2(x) / std::f32::consts::FRAC_PI_4;
+        if let Some(index) = OCTANTS
+            .iter()
+            .position(|&direction| Some(direction) == self.stick)
+        {
+            let distance = (angle - index as f32).abs().rem_euclid(8.0);
+            if distance.min(8.0 - distance) < 0.67 {
+                self.high_deflection |= x.hypot(y) >= SNAP_BACK_DEFLECTION;
+                return;
+            }
+        }
+        let next = OCTANTS[(angle.round() as i32).rem_euclid(8) as usize];
+        if let Some((opposite, deadline)) = self.snap_back {
+            if opposite == next && !deadline.is_due(clock) {
+                return;
+            }
+            self.snap_back = None;
+        }
+        self.stick = Some(next);
+        self.high_deflection = x.hypot(y) >= SNAP_BACK_DEFLECTION;
     }
-    Some(OCTANTS[(angle.round() as i32).rem_euclid(8) as usize])
+
+    fn tick(
+        &mut self,
+        settings: AxisSettings,
+        repeat: GamepadRepeatSettings,
+        clock: InputClock,
+    ) -> Option<NavDirection> {
+        if std::mem::take(&mut self.stick_pending) {
+            self.update_stick(settings, clock);
+        }
+        self.digital_pending = false;
+        let Some(direction) = self.digital.or(self.stick) else {
+            self.hold = None;
+            return None;
+        };
+        if let Some(hold) = &mut self.hold
+            && hold.direction == direction
+        {
+            if !hold.deadline.is_due(clock) {
+                return None;
+            }
+            // Deliver at most one step after a delayed frame. Accelerate from that sample.
+            hold.deadline = OneShotDeadline::after(clock, hold.interval);
+            hold.interval = hold.interval.mul_f64(0.8).max(repeat.min_interval);
+        } else {
+            self.hold = Some(DirectionHold {
+                direction,
+                deadline: OneShotDeadline::after(clock, repeat.initial_delay),
+                interval: repeat.repeat_interval,
+            });
+        }
+        Some(direction)
+    }
 }
 
 impl UiTree {
+    /// Configures normalized left-stick navigation for this seat. Returns false for invalid ranges.
+    pub fn set_gamepad_axis_settings(&mut self, seat: SeatId, settings: AxisSettings) -> bool {
+        if !settings.is_valid() {
+            return false;
+        }
+        self.input.gamepads.axes.insert(seat, settings);
+        self.cancel_gamepad_hold(seat);
+        true
+    }
+
+    pub fn gamepad_axis_settings(&self, seat: SeatId) -> AxisSettings {
+        self.input
+            .gamepads
+            .axes
+            .get(&seat)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Configures repeat timing. Both repeat intervals must be positive and ordered.
+    pub fn set_gamepad_repeat_settings(
+        &mut self,
+        seat: SeatId,
+        settings: GamepadRepeatSettings,
+    ) -> bool {
+        if settings.min_interval.is_zero() || settings.repeat_interval < settings.min_interval {
+            return false;
+        }
+        self.input.gamepads.repeat.insert(seat, settings);
+        self.cancel_gamepad_hold(seat);
+        true
+    }
+
     /// Returns the last sanitized value of an axis for this seat, or zero at rest.
     pub fn gamepad_axis(&self, seat: SeatId, axis: GamepadAxis) -> f32 {
         self.input
             .gamepads
-            .0
+            .states
             .get(&seat)
             .map_or(0.0, |state| state.values[axis as usize])
+    }
+
+    fn gamepad_sample_policy(
+        &mut self,
+        root: NodeId,
+        seat: SeatId,
+    ) -> Option<crate::InputRoutePolicy> {
+        let policy = self.focused_input_route_policy(root, seat);
+        if self.is_available(root) && self.window_has_focus(root) && policy.allows_ui() {
+            return Some(policy);
+        }
+        if let Some(state) = self
+            .input
+            .gamepads
+            .states
+            .get_mut(&seat)
+            .filter(|state| state.surface == root)
+        {
+            state.reset();
+        }
+        None
+    }
+
+    fn gamepad_state_on(&mut self, root: NodeId, seat: SeatId) -> &mut AxisState {
+        let state = self.input.gamepads.states.entry(seat).or_default();
+        if state.surface != root {
+            state.surface = root;
+            state.reset();
+        }
+        state
     }
 
     pub(super) fn route_gamepad_axis(
@@ -91,76 +294,97 @@ impl UiTree {
         axis: GamepadAxis,
         value: f32,
     ) -> InputResponse {
-        if !self.is_available(root) || !self.window_has_focus(root) {
+        let Some(policy) = self.gamepad_sample_policy(root, seat) else {
             return InputResponse::default();
+        };
+        let value = axis.sanitize(value);
+        // A fresh identical sample can be intentional after snap-back suppression.
+        if value != 0.0 || self.input.gamepads.states.contains_key(&seat) {
+            let state = self.gamepad_state_on(root, seat);
+            state.stick_pending |= axis.navigates()
+                && (state.values[axis as usize] != value || state.snap_back.is_some());
+            state.values[axis as usize] = value;
         }
-        let policy = self.focused_input_route_policy(root, seat);
-        if !policy.allows_ui() {
-            if let Some(state) = self
+        InputResponse::default().with_route_policy(policy)
+    }
+
+    pub(super) fn route_gamepad_hold(
+        &mut self,
+        root: NodeId,
+        seat: SeatId,
+        direction: Option<NavDirection>,
+    ) -> InputResponse {
+        let Some(policy) = self.gamepad_sample_policy(root, seat) else {
+            return InputResponse::default();
+        };
+        if direction.is_some()
+            || self
                 .input
                 .gamepads
-                .0
-                .get_mut(&seat)
-                .filter(|state| state.surface == root)
-            {
-                *state = AxisState {
-                    surface: root,
-                    ..Default::default()
-                };
+                .states
+                .get(&seat)
+                .is_some_and(|state| state.surface == root)
+        {
+            let state = self.gamepad_state_on(root, seat);
+            if state.digital != direction {
+                state.digital = direction;
+                state.hold = None;
+                state.digital_pending = direction.is_some() || state.stick.is_some();
             }
-            return InputResponse::default();
         }
-        let response = InputResponse::default().with_route_policy(policy);
-        let value = axis.sanitize(value);
-        if value == 0.0 && !self.input.gamepads.0.contains_key(&seat) {
-            return response;
-        }
-        let state = self.input.gamepads.0.entry(seat).or_default();
-        if state.surface != root {
-            *state = AxisState {
-                surface: root,
-                ..Default::default()
-            };
-        }
-        if state.values[axis as usize] != value {
-            state.values[axis as usize] = value;
-            state.pending |= axis.navigates();
-        }
-        response
+        InputResponse::default().with_route_policy(policy)
     }
 
     pub(crate) fn has_gamepad_work(&self) -> bool {
-        self.input.gamepads.0.values().any(|state| state.pending)
+        self.input.gamepads.states.values().any(AxisState::pending)
     }
 
     pub(super) fn has_gamepad_work_on(&self, root: NodeId) -> bool {
         self.input
             .gamepads
-            .0
+            .states
             .values()
-            .any(|state| state.surface == root && state.pending)
+            .any(|state| state.surface == root && state.pending())
     }
 
     pub(super) fn has_gamepad_axis_state(&self) -> bool {
-        !self.input.gamepads.0.is_empty()
+        !self.input.gamepads.states.is_empty()
+    }
+
+    pub(crate) fn gamepad_repeat_wake(&self, root: NodeId, now: u64) -> Option<u64> {
+        let clock = self.input_clock();
+        self.input
+            .gamepads
+            .states
+            .iter()
+            .filter_map(|(&seat, state)| {
+                let hold = state.hold.as_ref()?;
+                (state.surface == root
+                    && !state.pending()
+                    && self.window_has_focus(root)
+                    && self.focused_input_route_policy(root, seat).allows_ui())
+                .then(|| hold.deadline.deadline_ns(clock, now))
+            })
+            .min()
     }
 
     pub(crate) fn tick_gamepad_navigation(&mut self) -> bool {
         self.retire_engine_only_gamepad_axes();
-        let directions: SmallVec<[_; 2]> = self
-            .input
-            .gamepads
-            .0
+        let clock = self.input_clock();
+        let Gamepads {
+            states,
+            axes,
+            repeat,
+        } = &mut self.input.gamepads;
+        let directions: SmallVec<[_; 2]> = states
             .iter_mut()
             .filter_map(|(&seat, state)| {
-                if !std::mem::take(&mut state.pending) {
-                    return None;
-                }
-                let stick = [state.values[0], state.values[1]];
-                let next = stick_direction(stick, state.direction);
-                let previous = std::mem::replace(&mut state.direction, next);
-                let next = next?;
-                (previous != Some(next)).then_some((state.surface, seat, next))
+                let direction = state.tick(
+                    axes.get(&seat).copied().unwrap_or_default(),
+                    repeat.get(&seat).copied().unwrap_or_default(),
+                    clock,
+                )?;
+                Some((state.surface, seat, direction))
             })
             .collect();
         let mut changed = false;
@@ -169,44 +393,51 @@ impl UiTree {
                 && self.window_has_focus(root)
                 && self.focused_input_route_policy(root, seat).allows_ui()
             {
-                changed |= self.with_input_origin(root, seat, |tree| {
-                    let switched =
-                        tree.active_input_device_for_seat(seat) != ActiveInputDevice::Gamepad;
-                    tree.switch_device(seat, ActiveInputDevice::Gamepad);
-                    let editing = seat == SeatId::PRIMARY
-                        && tree.focused().is_some_and(|id| tree.is_text_editing(id));
-                    tree.navigate_input(root, seat, direction, editing) || switched
-                });
+                let switched =
+                    self.active_input_device_for_seat(seat) != ActiveInputDevice::Gamepad;
+                let response = self.dispatch(
+                    root,
+                    InputEvent::Navigate {
+                        direction,
+                        device: ActiveInputDevice::Gamepad,
+                        seat,
+                    },
+                    Default::default(),
+                );
+                changed |= response.consumed || switched;
             }
         }
         changed
     }
 
     pub(crate) fn retire_engine_only_gamepad_axes(&mut self) {
-        let mut gamepads = std::mem::take(&mut self.input.gamepads);
-        for (&seat, state) in &mut gamepads.0 {
-            if (state.pending || state.values != [0.0; 6] || state.direction.is_some())
+        let mut states = std::mem::take(&mut self.input.gamepads.states);
+        for (&seat, state) in &mut states {
+            if (state.pending() || state.values != [0.0; 6] || state.hold.is_some())
                 && !self
                     .focused_input_route_policy(state.surface, seat)
                     .allows_ui()
             {
-                *state = AxisState {
-                    surface: state.surface,
-                    ..Default::default()
-                };
+                state.reset();
             }
         }
-        self.input.gamepads = gamepads;
+        self.input.gamepads.states = states;
+    }
+
+    pub(super) fn cancel_gamepad_hold(&mut self, seat: SeatId) {
+        if let Some(state) = self.input.gamepads.states.get_mut(&seat) {
+            state.reset();
+        }
     }
 
     pub(crate) fn clear_gamepad_axes(&mut self, root: NodeId) {
         self.input
             .gamepads
-            .0
+            .states
             .retain(|_, state| state.surface != root);
     }
 
     pub(crate) fn forget_gamepad_axes(&mut self, seat: SeatId) {
-        self.input.gamepads.0.remove(&seat);
+        self.input.gamepads.states.remove(&seat);
     }
 }

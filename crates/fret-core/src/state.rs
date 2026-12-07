@@ -420,6 +420,18 @@ impl UiTree {
                 );
             }
         }
+        for (reason, deadline) in [
+            (WakeReason::SafeCorridor, self.safe_corridor_wake(root, now)),
+            (WakeReason::SpringLoad, self.spring_load_wake(root, now)),
+            (
+                WakeReason::GamepadRepeat,
+                self.gamepad_repeat_wake(root, now),
+            ),
+        ] {
+            if let Some(deadline_ns) = deadline {
+                visit(reason, None, OneShotDeadline { deadline_ns });
+            }
+        }
         if let Some(deadline_ns) = self.shortcut_wake_deadline(root, now) {
             visit(
                 WakeReason::ShortcutChord,

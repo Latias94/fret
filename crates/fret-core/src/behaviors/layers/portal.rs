@@ -241,7 +241,7 @@ impl UiTree {
         } else {
             None
         };
-        self.open_layer_inner(surface, layer, context, Some(portal))
+        self.open_layer_inner(surface, layer, context, Some(portal), Some(seat))
     }
 
     pub fn portal_host(&self, root: NodeId) -> Option<PortalHost> {

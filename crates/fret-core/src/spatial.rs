@@ -452,7 +452,11 @@ impl UiTree {
         self.clip_in_surface_except(id, |_| false)
     }
 
-    fn clip_in_surface_except(&self, id: NodeId, except: impl Fn(NodeId) -> bool) -> Option<Rect> {
+    pub(crate) fn clip_in_surface_except(
+        &self,
+        id: NodeId,
+        except: impl Fn(NodeId) -> bool,
+    ) -> Option<Rect> {
         self.clip_surface_rect(id, ClipContour::UNBOUNDED, except, |_, _| true)
     }
 
@@ -572,16 +576,5 @@ impl UiTree {
         self.node_to_surface(id)?
             .bounds(bounds)?
             .intersection(self.clip_in_surface(id)?)
-    }
-
-    pub(crate) fn visible_rect_except(
-        &self,
-        id: NodeId,
-        bounds: Rect,
-        except: impl Fn(NodeId) -> bool,
-    ) -> Option<Rect> {
-        self.node_to_surface(id)?
-            .bounds(bounds)?
-            .intersection(self.clip_in_surface_except(id, except)?)
     }
 }

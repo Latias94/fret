@@ -1656,3 +1656,103 @@ fn touch_scroll_wins_against_a_drag_source_above_the_scroll_container() {
     assert_eq!(tree.scroll_offset(scroll), [0.0, 25.0]);
     assert!(tree.drag_session().is_none());
 }
+
+#[test]
+fn spring_load_requires_a_live_drag_and_delivers_once_per_dwell() {
+    use fret_core::{SpringLoad, WakeDemand, WakeReason};
+    use std::time::Duration;
+
+    let (mut tree, root, source, target) = fixture();
+    let config = SpringLoad {
+        dwell: Duration::from_millis(25),
+    };
+    tree.set_spring_load(target, Some(config));
+    let key = PointerSequenceKey {
+        device: InputDeviceId(9),
+        pointer: POINTER,
+        button: PointerButton::Primary,
+        sequence: PhysicalSequenceId(1),
+    };
+    let over = [75.0, 5.0];
+    let move_drag = |tree: &mut UiTree, point| {
+        tree.dispatch_transfer_drag(
+            root,
+            key,
+            PointerPhase::Move([0.0; 2]),
+            point,
+            Default::default(),
+        )
+    };
+    let wake = |tree: &UiTree| {
+        tree.surface_wake_snapshot(root, tree.frame_monotonic_ns())
+            .unwrap()
+            .sources
+            .into_iter()
+            .find(|source| source.reason == WakeReason::SpringLoad)
+            .map(|source| source.demand)
+    };
+    let tick = |tree: &mut UiTree, ms: u64| {
+        tree.sample_frame_time(ms * 1_000_000);
+        let _ = tree.tick_animations(0.0);
+    };
+
+    let _ = tree.dispatch(
+        root,
+        PointerPhase::Move([10.0, 0.0]).at(POINTER, over),
+        Default::default(),
+    );
+    tick(&mut tree, 50);
+    assert_eq!(wake(&tree), None);
+    assert_eq!(tree.take_spring_load(root), None);
+    start_keyed_drag(&mut tree, root, source, key, SeatId::PRIMARY);
+    let drag_id = tree.transfer_drag(key).unwrap().identity();
+    let _ = move_drag(&mut tree, over);
+    assert_eq!(
+        wake(&tree),
+        Some(WakeDemand::OneShotDeadline {
+            deadline_ns: 75_000_000
+        })
+    );
+    tick(&mut tree, 74);
+    assert_eq!(tree.take_spring_load(root), None);
+    tick(&mut tree, 75);
+    let event = tree.take_spring_load(root).unwrap();
+    assert_eq!(event.drag_id, drag_id);
+    assert_eq!(event.target, tree.occupant_id(target).unwrap());
+    assert_eq!(wake(&tree), None);
+    let _ = move_drag(&mut tree, over);
+    tick(&mut tree, 100);
+    assert_eq!(tree.take_spring_load(root), None);
+
+    let _ = move_drag(&mut tree, [65.0, 5.0]);
+    let _ = move_drag(&mut tree, over);
+    assert!(wake(&tree).is_some());
+    let _ = move_drag(&mut tree, [65.0, 5.0]);
+    assert_eq!(wake(&tree), None);
+    tick(&mut tree, 150);
+    assert_eq!(tree.take_spring_load(root), None);
+
+    let _ = move_drag(&mut tree, over);
+    tick(&mut tree, 175);
+    let _ = tree.retire_occupant(target);
+    assert_eq!(tree.take_spring_load(root), None);
+    let _ = move_drag(&mut tree, over);
+    assert!(wake(&tree).is_some());
+    let _ = tree.dispatch_transfer_drag(
+        root,
+        key,
+        PointerPhase::Up(key.button),
+        over,
+        Default::default(),
+    );
+    assert_eq!(wake(&tree), None);
+    tick(&mut tree, 225);
+    assert_eq!(tree.take_spring_load(root), None);
+
+    start_keyed_drag(&mut tree, root, source, key, SeatId::PRIMARY);
+    let _ = move_drag(&mut tree, over);
+    tick(&mut tree, 250);
+    let _ = tree.cancel_pointer_sequence(key);
+    assert_eq!(wake(&tree), None);
+    assert_eq!(tree.take_spring_load(root), None);
+}

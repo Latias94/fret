@@ -36,13 +36,16 @@ pub use commands::{
 pub use control::ControlKeys;
 pub use drag::{
     ActiveTransferDrag, DragHandles, DragPreview, DragPreviewContent, DragSession, DropReceipt,
-    TransferDropValidator,
+    SpringLoad, SpringLoadEvent, TransferDropValidator,
 };
-pub use gamepad::GamepadAxis;
+pub use gamepad::{AxisSettings, GamepadAxis, GamepadRepeatSettings};
 pub use gestures::GestureCollector;
 pub use hit::HitFilter;
 pub use hover::CursorResolver;
-pub use keymap::{KeyBinding, KeyChord, KeyRoutePolicy, Keymap, PendingKeyChord, ShortcutStroke};
+pub use keymap::{
+    KeyBinding, KeyChord, KeyRoutePolicy, Keymap, PendingKeyChord, ShortcutStroke,
+    WhenCompileError, WhenExpr, WhenExprId, WhenOperand,
+};
 pub use keys::{KeyCode, PhysicalKey, ShortcutPlatform};
 pub use pointer::FocusOnPointer;
 pub use submenu::SafeCorridor;
@@ -118,6 +121,8 @@ records! {
         Absolute(UiValue),
         /// Cumulative change from each target's value at `Begin`. `Cancel` restores those values.
         RelativeDelta(f64),
+        /// Cumulative multiplier of each target's value at `Begin`.
+        ScaleRatio(f64),
     }
 
     #[derive(Clone, PartialEq, Copy, Eq, Default)]
@@ -398,6 +403,31 @@ impl EditMode {
         let delta = match self {
             Self::Absolute(value) => return Some(value.clone()),
             Self::RelativeDelta(delta) => *delta,
+            Self::ScaleRatio(ratio) => {
+                if !ratio.is_finite() {
+                    return None;
+                }
+                return match baseline {
+                    UiValue::I64(_) | UiValue::U64(_) if *ratio == 1.0 => Some(baseline.clone()),
+                    UiValue::I64(base) => {
+                        let value = *base as f64 * ratio;
+                        value
+                            .is_finite()
+                            .then_some(UiValue::I64(value.round() as i64))
+                    }
+                    UiValue::U64(base) => {
+                        let value = *base as f64 * ratio;
+                        value
+                            .is_finite()
+                            .then_some(UiValue::U64(value.round() as u64))
+                    }
+                    UiValue::F64(base) => {
+                        let value = base * ratio;
+                        value.is_finite().then_some(UiValue::F64(value))
+                    }
+                    _ => None,
+                };
+            }
         };
         if !delta.is_finite() {
             return None;
@@ -626,6 +656,8 @@ input_events! {
         Navigate { direction: NavDirection, device: ActiveInputDevice, seat: SeatId },
         /// Samples a normalized analog axis. Frame ticks coalesce left-stick updates into navigation.
         GamepadAxis { seat: SeatId, axis: GamepadAxis, value: f32 },
+        /// Sets a digital direction hold, or releases it with `None`.
+        GamepadNavigationHold { seat: SeatId, direction: Option<NavDirection> },
         Confirm { device: ActiveInputDevice, seat: SeatId },
         Cancel { device: ActiveInputDevice, seat: SeatId },
     }
@@ -647,6 +679,7 @@ impl InputEvent {
         match *self {
             Self::Navigate { seat, .. }
             | Self::GamepadAxis { seat, .. }
+            | Self::GamepadNavigationHold { seat, .. }
             | Self::Confirm { seat, .. }
             | Self::Cancel { seat, .. } => seat,
             _ => SeatId::PRIMARY,
@@ -769,7 +802,11 @@ records! {
         ime: keyboard::ImeOwnership,
         last_real_touch: Option<f64>, emulated_buttons: SmallVec<[pointer::EmulatedPress; 2]>,
         context_points: SparseSecondaryMap<NodeId, ContextMenuOpening>,
-        pub(crate) activity: u64, pub(crate) root: Option<NodeId>, mouse_drift: [f32; 2],
+        pub(crate) activity: u64, pub(crate) root: Option<NodeId>,
+        pointer_drift: FxHashMap<SeatId, pointer::PointerDrift>,
+        pointer_seats: FxHashMap<InputDeviceId, SeatId>,
+        safe_corridor_stall: Option<std::time::Duration>,
+        spring_load_targets: FxHashMap<NodeId, drag::SpringLoad>,
         device_projections: SparseSecondaryMap<NodeId, SmallVec<[(SeatId, ActiveInputDevice); 2]>>,
         seat_generations: FxHashMap<SeatId, u64>,
         activation: Option<NodeId>, control_key: Option<NodeId>, navigation: Option<NavDirection>, pointer_lock: Option<bool>,
@@ -894,22 +931,17 @@ impl UiTree {
     }
 
     pub(crate) fn has_surface_pointer_work(&self, root: NodeId) -> bool {
-        self.input
-            .pointer_positions
+        (self
+            .input
+            .captures
             .iter()
-            .any(|position| position.root == root && position.corridor.is_some())
-            && self.has_safe_corridor_work()
-            || (self
+            .any(|capture| capture.surface == root)
+            || self
                 .input
-                .captures
-                .iter()
-                .any(|capture| capture.surface == root)
-                || self
-                    .input
-                    .arena
-                    .transfers()
-                    .any(|(_, transfer)| transfer.root == root))
-                && self.has_edge_scroll_work()
+                .arena
+                .transfers()
+                .any(|(_, transfer)| transfer.root == root))
+            && self.has_edge_scroll_work()
             || self.has_gamepad_work_on(root)
     }
 
@@ -979,7 +1011,7 @@ impl UiTree {
                 match mode {
                     EditMode::Absolute(value) if self.input.nodes.get(*source).and_then(|node| node.action_string_limit)
                         .is_some_and(|max| !value.strings_fit(max)) => return false,
-                    EditMode::RelativeDelta(delta) if !delta.is_finite() => return false,
+                    EditMode::RelativeDelta(delta) | EditMode::ScaleRatio(delta) if !delta.is_finite() => return false,
                     _ => {}
                 }
             }
@@ -1297,7 +1329,6 @@ impl UiTree {
     }
     accessors! {
         pub fn input_activity(&self) -> u64 = self.input.activity;
-        pub(crate) fn clear_pointer_hovers(&mut self) -> () = self.clear_hovers(None);
         /// Gives a control first claim on activation and pointer gestures over its ancestors.
         pub fn set_control_activation(&mut self, id: NodeId, enabled: bool) -> () = {
             if let Some(node) = self.input_node(id, enabled) { node.owns_activation = enabled; }
@@ -1327,6 +1358,7 @@ impl UiTree {
             self.retire_authored_input(id);
             self.input.drag_sources.remove(&id);
             self.input.drop_targets.remove(&id);
+            self.input.spring_load_targets.remove(&id);
             self.invalidate_drop_destination(id);
         };
     }
@@ -1339,12 +1371,24 @@ impl UiTree {
             .map_or_else(ActiveInputDevice::default, |(_, device)| *device)
     }
 
-    pub(crate) fn retire_input_seat(&mut self, seat: SeatId) {
+    pub fn retire_input_seat(&mut self, seat: SeatId) {
         let generation = self.input.seat_generations.entry(seat).or_default();
-        *generation += 1;
+        *generation = generation.wrapping_add(1);
+        self.clear_seat_pointer_hovers(seat);
+        self.input.pointer_drift.remove(&seat);
+        self.input.pointer_seats.retain(|_, owner| *owner != seat);
+        self.scope_tree.forget_seat(seat);
+        self.forget_gamepad_axes(seat);
+        self.cancel_key_chords_for_seat(seat);
+        self.retire_focus_seat(seat);
+        self.retire_seat_layers(seat);
         for (_, entries) in &mut self.input.device_projections {
             entries.retain(|(id, _)| *id != seat);
         }
+    }
+
+    pub(crate) fn current_input_seat(&self) -> Option<SeatId> {
+        self.input.action_origin.map(|(seat, _, _)| seat)
     }
 
     pub fn input_seat_generation(&self, seat: SeatId) -> u64 {
@@ -1378,10 +1422,17 @@ impl UiTree {
         }
         if seat == SeatId::PRIMARY {
             self.input.activity = crate::tree::next_identity();
-            self.input.mouse_drift = [0.0; 2];
         }
-        if self.set_seat_device(seat, device, preserve_focus_visible) && seat == SeatId::PRIMARY {
-            self.clear_pointer_hovers();
+        let now = self.input_clock().now();
+        if device != self.active_input_device_for_seat(seat) || device == ActiveInputDevice::Gamepad
+        {
+            self.input.pointer_drift.entry(seat).or_default().reset(now);
+        }
+        if self.set_seat_device(seat, device, preserve_focus_visible) {
+            self.clear_seat_pointer_hovers(seat);
+            if device != ActiveInputDevice::Gamepad {
+                self.cancel_gamepad_hold(seat);
+            }
         }
     }
 
@@ -1478,7 +1529,12 @@ impl UiTree {
             || self.suppress_emulated_input(&sample.event, sample.origin)
         {
             self.start_number_wheel_dispatch();
-            return self.finish_input_dispatch(root, sample.event.seat(), suppressed_input());
+            let seat = if sample.event.pointer_id().is_some() {
+                self.pointer_device_seat(pointer.device.unwrap_or_default())
+            } else {
+                sample.event.seat()
+            };
+            return self.finish_input_dispatch(root, seat, suppressed_input());
         }
         self.dispatch_classified_input_with(
             root,
@@ -1534,7 +1590,14 @@ impl UiTree {
         }
         self.reap_mount_interaction_scopes();
         self.reap_portals();
-        let seat = event.seat();
+        let seat = if event.pointer_id().is_some() {
+            self.pointer_device_seat(pointer.device.unwrap_or_default())
+        } else {
+            event.seat()
+        };
+        if event.pointer_id().is_none() {
+            self.note_seat_surface(root, seat);
+        }
         let previous_device = self.set_legacy_wheel_device(pointer.device.unwrap_or_default());
         let filters = InputFilters {
             drop: options.drop_allowed,
@@ -1699,6 +1762,9 @@ impl UiTree {
                 InputEvent::ExternalFileLeave => self.leave_external_files(root),
                 InputEvent::GamepadAxis { seat, axis, value } => {
                     self.route_gamepad_axis(root, seat, axis, value)
+                }
+                InputEvent::GamepadNavigationHold { seat, direction } => {
+                    self.route_gamepad_hold(root, seat, direction)
                 }
                 event => self.dispatch_keys::<TRACE>(root, event, &mut path, hit_filter),
             }

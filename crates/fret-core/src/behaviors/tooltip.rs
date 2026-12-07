@@ -1,12 +1,10 @@
 //! Clock-driven tooltip behavior for native and embedded surfaces.
 
-use fret_render::Rect;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use super::{
-    FocusCause, Interaction, Layer, LayerKind, MountTimer, Placement, PlacementSide,
-    PlacementTarget, finite, rect_axes,
+    FocusCause, Interaction, Layer, LayerKind, MountTimer, Placement, PlacementTarget, finite,
 };
 use crate::{NodeId, PointerId, TreeError, UiTree, layout::Display};
 
@@ -840,48 +838,17 @@ impl UiTree {
         if interactive && popup.contains(point[0], point[1]) {
             return false;
         }
-        hover_bridge_contains(anchor, popup, placement.side, point)
+        crate::input::SafeCorridor::rect_poly_contains(anchor, popup, placement.side, point)
     }
-}
-
-fn hover_bridge_contains(anchor: Rect, popup: Rect, side: PlacementSide, point: [f32; 2]) -> bool {
-    if popup.contains(point[0], point[1]) {
-        return true;
-    }
-    let axis = usize::from(matches!(side, PlacementSide::Above | PlacementSide::Below));
-    let [a, p] = [anchor, popup].map(rect_axes);
-    let [a0, a_size] = a[axis];
-    let [p0, p_size] = p[axis];
-    let (anchor_edge, gap) = match side {
-        PlacementSide::Below | PlacementSide::Right => (a0 + a_size, p0 - (a0 + a_size)),
-        PlacementSide::Above | PlacementSide::Left => (a0, a0 - (p0 + p_size)),
-    };
-    if gap <= 0.0 {
-        return false;
-    }
-    let distance = match side {
-        PlacementSide::Below | PlacementSide::Right => point[axis] - anchor_edge,
-        PlacementSide::Above | PlacementSide::Left => anchor_edge - point[axis],
-    };
-    let progress = distance / gap;
-    if !(0.0..=1.0).contains(&progress) {
-        return false;
-    }
-    let cross = 1 - axis;
-    let [a0, a_size] = a[cross];
-    let [p0, p_size] = p[cross];
-    let start = a0 + (p0 - a0) * progress;
-    let size = a_size + (p_size - a_size) * progress;
-    (start..=start + size).contains(&point[cross])
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use fret_render::Rect;
 
     #[test]
     fn hover_bridges_widen_toward_the_popup_on_all_four_sides() {
-        use PlacementSide::{Above, Below, Left, Right};
+        use crate::behaviors::PlacementSide::{Above, Below, Left, Right};
 
         for (side, anchor, popup, near_anchor, near_popup) in [
             (
@@ -914,18 +881,18 @@ mod tests {
             ),
         ] {
             assert!(
-                hover_bridge_contains(anchor, popup, side, near_anchor),
+                crate::input::SafeCorridor::rect_poly_contains(anchor, popup, side, near_anchor),
                 "{side:?}"
             );
             assert!(
-                hover_bridge_contains(anchor, popup, side, near_popup),
+                crate::input::SafeCorridor::rect_poly_contains(anchor, popup, side, near_popup),
                 "{side:?}"
             );
             let cross = usize::from(matches!(side, Left | Right));
             let mut outside = near_anchor;
             outside[cross] = near_popup[cross];
             assert!(
-                !hover_bridge_contains(anchor, popup, side, outside),
+                !crate::input::SafeCorridor::rect_poly_contains(anchor, popup, side, outside),
                 "{side:?}"
             );
         }

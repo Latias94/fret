@@ -296,13 +296,9 @@ impl UiTree {
         root: NodeId,
         seat: SeatId,
     ) -> Option<&PointerPosition> {
-        if seat != SeatId::PRIMARY {
-            return None;
-        }
-        self.input
-            .pointer_positions
-            .iter()
-            .rfind(|pointer| pointer.root == root)
+        self.input.pointer_positions.iter().rfind(|pointer| {
+            pointer.root == root && self.pointer_device_seat(pointer.device) == seat
+        })
     }
 
     pub(super) fn command_pointer_target(
@@ -361,7 +357,8 @@ impl UiTree {
     }
 
     pub(super) fn hover_at_for(&mut self, key: HoverKey, point: [f32; 2], hit: Option<NodeId>) {
-        let HoverKey { root, id, .. } = key;
+        let HoverKey { root, id, device } = key;
+        let seat = self.pointer_device_seat(device);
         let hit = hit.filter(|&hit| self.input_route_policy(root, hit).allows_ui());
         if let Some(position) = self
             .input
@@ -372,8 +369,8 @@ impl UiTree {
             position.hit = hit;
         }
         let target = hit.filter(|&hit| {
-            self.pointer_hover_eligible(id)
-                && (self.can_interact_in(root, hit, Interaction::Pointer)
+            self.pointer_hover_eligible_for_device(device, id)
+                && (self.can_interact_for_seat(root, seat, hit, Interaction::Pointer)
                     || self.is_corridor_menu_anchor(key, hit))
         });
         let mut path = std::mem::take(&mut self.input.hover_path);
@@ -387,16 +384,20 @@ impl UiTree {
 
     /// Returns whether this device may currently drive pointer hover and hover-driven controls.
     pub fn pointer_hover_eligible(&self, id: PointerId) -> bool {
-        !matches!(id, PointerId::Touch(_)) && self.active_input_device() == id.device()
+        self.pointer_hover_eligible_for_device(InputDeviceId::DEFAULT, id)
+    }
+
+    pub fn pointer_hover_eligible_for_device(&self, device: InputDeviceId, id: PointerId) -> bool {
+        !matches!(id, PointerId::Touch(_))
+            && self.active_input_device_for_seat(self.pointer_device_seat(device)) == id.device()
     }
 
     pub fn pointer_hovers(&self, id: PointerId, target: NodeId) -> bool {
-        self.pointer_hover_eligible(id)
-            && self
-                .input
-                .hovers
-                .iter()
-                .any(|(pointer, path)| pointer.id == id && path.contains(&target))
+        self.input.hovers.iter().any(|(pointer, path)| {
+            pointer.id == id
+                && self.pointer_hover_eligible_for_device(pointer.device, id)
+                && path.contains(&target)
+        })
     }
 
     /// Whether this physical pointer is hovering the target.
@@ -406,7 +407,7 @@ impl UiTree {
         id: PointerId,
         target: NodeId,
     ) -> bool {
-        self.pointer_hover_eligible(id)
+        self.pointer_hover_eligible_for_device(device, id)
             && self.input.hovers.iter().any(|(pointer, path)| {
                 pointer.device == device && pointer.id == id && path.contains(&target)
             })
@@ -554,8 +555,34 @@ impl UiTree {
         }
     }
 
+    pub(super) fn clear_seat_pointer_hovers(&mut self, seat: SeatId) {
+        while let Some(key) = self
+            .input
+            .hovers
+            .iter()
+            .find_map(|(key, _)| (self.pointer_device_seat(key.device) == seat).then_some(*key))
+        {
+            self.update_hover(key, InputPath::new(), [0.0; 2]);
+        }
+    }
+
+    pub(super) fn clear_pointer_device_hover(&mut self, device: InputDeviceId) {
+        while let Some(key) = self
+            .input
+            .hovers
+            .iter()
+            .find_map(|(key, _)| (key.device == device).then_some(*key))
+        {
+            self.update_hover(key, InputPath::new(), [0.0; 2]);
+        }
+        self.input
+            .pointer_positions
+            .retain(|position| position.device != device);
+    }
+
     fn update_hover(&mut self, key: HoverKey, path: InputPath, point: [f32; 2]) {
         let source = key.id.source();
+        let seat = self.pointer_device_seat(key.device);
         let old = take_by(&mut self.input.hovers, |(pointer, _)| *pointer == key)
             .map_or_else(InputPath::new, |(_, path)| path);
         if old != path {
@@ -570,14 +597,14 @@ impl UiTree {
                         .any(|(_, other)| other.contains(&node))
                 {
                     self.set_pseudo_state(node, PseudoState::HOVERED, false);
-                    let _ = self.trigger(node, &EventKind::PointerLeave, source);
+                    let _ = self.trigger_for_seat(node, &EventKind::PointerLeave, source, seat);
                 }
             }
             for &node in &path {
                 if !self.pseudo_state(node).contains(PseudoState::HOVERED) {
                     self.set_pseudo_state(node, PseudoState::HOVERED, true);
-                    let _ = self.trigger(node, &EventKind::PointerEnter, source);
-                    let _ = self.emit_cue(node, CueTrigger::Hover, source, SeatId::PRIMARY, point);
+                    let _ = self.trigger_for_seat(node, &EventKind::PointerEnter, source, seat);
+                    let _ = self.emit_cue(node, CueTrigger::Hover, source, seat, point);
                 }
             }
         }

@@ -552,3 +552,101 @@ fn effects_only_invalidate_painted_text_inside_the_view_and_clips() {
     assert!(tree.remove_subtree(text));
     assert!(!tree.tick_animations(0.25));
 }
+
+#[test]
+fn decorative_fixed_text_updates_glyphs_and_semantics_without_taffy() {
+    use std::sync::Mutex;
+
+    use fret_core::{
+        layout::{AlignItems, Overflow},
+        observe::{CoreFrameStats, UiObserver},
+    };
+
+    #[derive(Default)]
+    struct LayoutCounts(Mutex<Vec<usize>>);
+    impl UiObserver for LayoutCounts {
+        fn on_frame(&self, stats: CoreFrameStats) {
+            self.0.lock().unwrap().push(stats.layout_passes);
+        }
+    }
+
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let fixed = NodeStyle::default().with(|style| {
+        style.width = Length::Px(64.0);
+        style.height = Length::Px(24.0);
+        style.overflow_x = Overflow::Hidden;
+        style.overflow_y = Overflow::Hidden;
+    });
+    let make = |tree: &mut UiTree, parent| {
+        let node = tree
+            .spawn_child(parent, NodeKind::Text("9".into()), fixed.clone())
+            .unwrap();
+        style(
+            tree,
+            node,
+            TextStyle::default().with(|style| style.white_space = WhiteSpace::NoWrap),
+        );
+        node
+    };
+    let slot = make(&mut tree, root);
+    let baseline_parent = tree
+        .spawn_child(
+            root,
+            NodeKind::Box,
+            NodeStyle::default().with(|style| style.align_items = AlignItems::BASELINE),
+        )
+        .unwrap();
+    let baseline = make(&mut tree, baseline_parent);
+    let selectable = make(&mut tree, root);
+    tree.set_text_selectable(selectable, true);
+    let editable = make(&mut tree, root);
+    tree.set_text_input(editable, Some(Default::default()));
+    let multiline = make(&mut tree, root);
+    let observer = Arc::new(LayoutCounts::default());
+    tree.set_observer(Some(observer.clone()));
+    let mut cache = cache(AHEM);
+    solve(&mut tree, &mut cache);
+    let mut paint_cache = PaintCache::new();
+    let paint = |tree: &UiTree, cache: &mut TextLayoutCache, paint_cache: &mut PaintCache| {
+        let mut list = DrawList::new();
+        extract_draw_list(tree, slot, cache, paint_cache, 1.0, &mut list);
+        list
+    };
+    let initial = paint(&tree, &mut cache, &mut paint_cache);
+    assert_eq!(initial.glyphs().len(), 1);
+    let bounds = tree.bounds(slot);
+    for (text, glyphs) in [("100", 3), ("9", 1)] {
+        tree.clear_dirty();
+        tree.set_text_decorative_fixed(slot, text).unwrap();
+        assert_eq!(tree.dirty_flags(slot), DirtyFlags::PAINT | DirtyFlags::A11Y);
+        solve(&mut tree, &mut cache);
+        let current = paint(&tree, &mut cache, &mut paint_cache);
+        assert_eq!(observer.0.lock().unwrap().last().copied(), Some(0));
+        assert_eq!(tree.bounds(slot), bounds);
+        assert_eq!(
+            tree.semantic_node(slot).unwrap().label.as_deref(),
+            Some(text)
+        );
+        assert_eq!(current.glyphs().len(), glyphs);
+        if text == "9" {
+            assert_eq!(current.glyphs(), initial.glyphs());
+        } else {
+            assert_ne!(current.glyphs()[0].key, initial.glyphs()[0].key);
+        }
+    }
+    for (text, id) in [
+        ("100", baseline),
+        ("100", selectable),
+        ("100", editable),
+        ("1\n00", multiline),
+    ] {
+        tree.clear_dirty();
+        tree.set_text_decorative_fixed(id, text).unwrap();
+        assert!(tree.dirty_flags(id).contains(DirtyFlags::LAYOUT));
+        solve(&mut tree, &mut cache);
+        let _ = paint(&tree, &mut cache, &mut paint_cache);
+        let passes = observer.0.lock().unwrap().last().copied().unwrap();
+        assert!(passes > 0, "layout fallback for {id:?} with {text:?}");
+    }
+}

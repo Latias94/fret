@@ -14,6 +14,10 @@ use crate::{
     NodeId, RoutingVerdict, UiTree, UiValue, behaviors::scope::ScopeKind, tree::next_identity,
 };
 
+mod when;
+use when::CompiledWhen;
+pub use when::{WhenCompileError, WhenExpr, WhenExprId, WhenOperand};
+
 const CHORD_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// A key stroke with an optional runtime primary modifier.
@@ -73,6 +77,8 @@ impl TryFrom<Box<[ShortcutStroke]>> for KeyChord {
 pub struct KeyBinding {
     pub chord: KeyChord,
     pub context: Option<ContextTag>,
+    #[serde(default)]
+    pub when: Option<WhenExprId>,
     pub action: ActionId,
     pub args: Option<UiValue>,
     pub layer: i32,
@@ -96,6 +102,7 @@ impl KeyBinding {
             chord,
             action,
             context: None,
+            when: None,
             args: None,
             layer: 0,
             allow_in_text_input: false,
@@ -158,6 +165,7 @@ impl PendingKeyChord<'_> {
 pub struct Keymap {
     pub(super) commands: CommandRegistry,
     mounts: FxHashMap<NodeId, InstalledKeymap>,
+    when_exprs: FxHashMap<WhenExprId, CompiledWhen>,
     contexts: SparseSecondaryMap<NodeId, KeyContext>,
     hover_mounts: usize,
     pending: Vec<PendingChord>,
@@ -214,6 +222,26 @@ fn same_owner(left: Option<&Weak<()>>, right: Option<&Weak<()>>) -> bool {
 }
 
 impl Keymap {
+    /// Compiles a bounded predicate owned by this keymap. IDs from other keymaps fail closed.
+    pub fn compile_when(&mut self, expr: &WhenExpr) -> Result<WhenExprId, WhenCompileError> {
+        let compiled = CompiledWhen::compile(expr)?;
+        let id = WhenExprId::new();
+        self.when_exprs.insert(id, compiled);
+        Ok(id)
+    }
+
+    pub fn remove_when(&mut self, id: WhenExprId) -> bool {
+        self.when_exprs.remove(&id).is_some()
+    }
+
+    fn when_matches(&self, binding: &KeyBinding, context: &CommandContext) -> bool {
+        binding.when.is_none_or(|id| {
+            self.when_exprs
+                .get(&id)
+                .is_some_and(|expr| expr.matches(context))
+        })
+    }
+
     /// Adds a host binding. If the action is registered, it uses the command descriptor.
     pub fn bind(&mut self, binding: KeyBinding) {
         let registered = self.commands.get(binding.action).is_some();
@@ -279,8 +307,10 @@ impl Keymap {
                 .zip(&context.tag_sources)
                 .any(|(matched, &source)| matched == tag && self.context_is_live(source, tag))
         });
-        (tag_live && (!binding.registered || self.commands.get(binding.spec.action).is_some()))
-            .then_some(binding)
+        (tag_live
+            && self.when_matches(binding.spec, context)
+            && (!binding.registered || self.commands.get(binding.spec.action).is_some()))
+        .then_some(binding)
     }
 
     fn now(&self) -> Duration {
@@ -614,6 +644,11 @@ impl UiTree {
             move |binding: &'tree KeyBinding, id: BindingId, mount_depth, unscoped, registered| {
                 if context.route() == CommandRoute::Hover
                     && binding.route != KeyRoutePolicy::HoverThenFocus
+                {
+                    return None;
+                }
+                if !map.when_matches(binding, context)
+                    || binding.when.is_some() && !context.is_valid_in(self)
                 {
                     return None;
                 }

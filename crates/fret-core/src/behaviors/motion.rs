@@ -1393,7 +1393,6 @@ impl UiTree {
         /// Reports retained work that needs frame ticks, including caller-driven shortcut timeouts.
         /// Infinite animations only wake while their branch is eligible for paint.
         pub fn has_active_animations(&self) -> bool = self.scroll_motion.running() || self.has_tooltip_work()
-            || self.has_safe_corridor_work()
             || self.has_edge_scroll_work()
             || self.has_gamepad_work()
             || self.keymap_needs_frame()
@@ -2309,7 +2308,8 @@ impl UiTree {
             | self.tick_layout_transitions(dt)
             | self.tick_text_selection_scroll(dt)
             | self.tick_edge_scroll(dt)
-            | self.tick_safe_corridors(dt);
+            | self.tick_safe_corridors()
+            | self.tick_spring_loads();
         let mut nodes = std::mem::take(&mut self.motion.nodes);
         let mut active = std::mem::take(&mut self.motion.active);
         let marker_after = self.motion.marker_after;

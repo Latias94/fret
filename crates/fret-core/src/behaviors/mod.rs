@@ -16,7 +16,7 @@ pub use edit_session::{
 };
 pub use focus::{
     ControllerGlyphFamily, FocusCause, FocusDirection, FocusRecovery, FocusScope, FocusStep,
-    Interaction, NavNeighbors, NavTarget, NavTrap, RovingFocus, SpatialNav,
+    Interaction, NavContinuation, NavNeighbors, NavTarget, NavTrap, RovingFocus, SpatialNav,
 };
 pub use focus::{LogicalFocusRestore, LogicalFocusRow};
 pub use layers::{
@@ -36,8 +36,8 @@ pub use placement::{
     PlacementTarget, compute_placement,
 };
 pub use scope::{
-    InputRoutePolicy, PopupHopCredential, RoutingVerdict, ScopeId, ScopeKind, ScopePolicy,
-    ScopeTree,
+    FocusScopeBranch, InputRoutePolicy, PopupHopCredential, RoutingVerdict, ScopeExtent, ScopeId,
+    ScopeKind, ScopePolicy, ScopeTree,
 };
 pub use selection::{
     CollectionTopology, ItemEligibility, NavDelegate, SeatSelectionCursor, SelectionCore,

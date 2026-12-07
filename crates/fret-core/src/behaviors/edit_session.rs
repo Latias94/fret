@@ -355,14 +355,14 @@ impl CoreEditProposal {
     pub fn relative_delta(&self) -> Option<f64> {
         match self.mode {
             EditMode::RelativeDelta(delta) => Some(delta),
-            EditMode::Absolute(_) => None,
+            _ => None,
         }
     }
 
     pub fn absolute_value(&self) -> Option<&UiValue> {
         match &self.mode {
             EditMode::Absolute(value) => Some(value),
-            EditMode::RelativeDelta(_) => None,
+            _ => None,
         }
     }
 }

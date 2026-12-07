@@ -145,6 +145,7 @@ impl UiTree {
             } => {
                 self.invalidate_command_scope(root);
                 self.clear_layer_hover_corridors(root);
+                self.cancel_nav_continuations_in(root);
                 self.close_layer_animation(root, surface);
                 match editing {
                     LayerClose::Blur => self.blur_layer_edits(root),
@@ -270,6 +271,7 @@ impl UiTree {
     fn blur_window(&mut self, root: NodeId, source: ChangeSource, transferring: bool) -> bool {
         self.clear_dismiss_key(root);
         self.clear_gamepad_axes(root);
+        self.cancel_nav_continuations_in(root);
         let target = self
             .focused()
             .filter(|&id| self.can_interact_in(root, id, Interaction::Focus));
