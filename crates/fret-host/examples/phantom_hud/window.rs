@@ -22,6 +22,178 @@ use super::{
     hud::{Hud, Result, SIZE},
 };
 
+pub fn capture_reel(dir: &std::path::Path) -> Result<()> {
+    use std::fmt::Write as _;
+
+    use fret_core::{KeyCode, KeyStroke, Modifiers as CoreModifiers, SeatId, input::GamepadAxis};
+    use fret_render::UiSurface;
+
+    std::fs::create_dir_all(dir)?;
+    let mut hud = Hud::new()?;
+    let surface = UiSurface::ScreenOverlay {
+        width: SIZE[0] as f32,
+        height: SIZE[1] as f32,
+        scale_factor: 1.0,
+    };
+    let instance = wgpu::Instance::default();
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let mut gpu = Gpu::new(&adapter, format, &hud)?;
+
+    let extent = wgpu::Extent3d {
+        width: SIZE[0],
+        height: SIZE[1],
+        depth_or_array_layers: 1,
+    };
+    let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("Phantom reel target"),
+        size: extent,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = target.create_view(&Default::default());
+    let stride = (SIZE[0] * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+        * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let staging = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("Phantom reel readback"),
+        size: u64::from(stride) * u64::from(SIZE[1]),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+
+    let mut delays = String::new();
+    let mut index = 0usize;
+    let mut snap = |hud: &mut Hud, gpu: &mut Gpu, dt_ms: u64, delay_ms: u32| -> Result<()> {
+        hud.advance(surface, Duration::from_millis(dt_ms))?;
+        gpu.draw(hud, &view, surface)?;
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            target.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(stride),
+                    rows_per_image: None,
+                },
+            },
+            extent,
+        );
+        let submission = gpu.queue.submit([encoder.finish()]);
+        let (tx, rx) = mpsc::channel();
+        staging.map_async(wgpu::MapMode::Read, .., move |res| {
+            let _ = tx.send(res);
+        });
+        gpu.device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: Some(Duration::from_secs(10)),
+            })
+            .map_err(|e| format!("GPU poll failed: {e:?}"))?;
+        rx.recv()??;
+        let rgba: Vec<u8> = {
+            let mapped = staging.get_mapped_range(..)?;
+            mapped
+                .chunks_exact(stride as usize)
+                .flat_map(|row| row[..SIZE[0] as usize * 4].iter().copied())
+                .collect()
+        };
+        staging.unmap();
+        let name = format!("f{index:03}.png");
+        let file = std::fs::File::create(dir.join(&name))?;
+        let mut enc = png::Encoder::new(std::io::BufWriter::new(file), SIZE[0], SIZE[1]);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.write_header()?.write_image_data(&rgba)?;
+        let _ = writeln!(delays, "{name} {delay_ms}");
+        index += 1;
+        Ok(())
+    };
+
+    // 1. Live Reverse-Z 3D arena orbit + radial cooldown filling to Ready
+    for _ in 0..10 {
+        snap(&mut hud, &mut gpu, 95, 75)?;
+    }
+
+    // 2. Press R -> Dialogue box with wave-effect typewriter reveal
+    let _ = hud.dispatch(InputEvent::KeyDown {
+        stroke: KeyStroke::logical(KeyCode::Character("r".into()), CoreModifiers::default()),
+        repeat: false,
+    })?;
+    for step in 0..12 {
+        snap(&mut hud, &mut gpu, 140, if step == 11 { 180 } else { 75 })?;
+    }
+    let _ = hud.dispatch(InputEvent::KeyDown {
+        stroke: KeyStroke::logical(KeyCode::Character("r".into()), CoreModifiers::default()),
+        repeat: false,
+    })?;
+
+    // 3. Focus HoldButton and hold 750ms in <=50ms steps -> triggers frosted BackdropBlur + DstIn alpha cut-in!
+    if let Some(trigger) = hud.node("ult-trigger") {
+        let _ = hud.tree.set_focus_in(hud.root(), trigger);
+    }
+    let _ = hud.dispatch(InputEvent::KeyDown {
+        stroke: KeyStroke::logical(KeyCode::GamepadSouth, CoreModifiers::default()),
+        repeat: false,
+    })?;
+    for step in 0..16 {
+        if step % 2 == 1 {
+            snap(&mut hud, &mut gpu, 50, 70)?;
+        } else {
+            hud.advance(surface, Duration::from_millis(50))?;
+        }
+    }
+    let _ = hud.dispatch(InputEvent::KeyUp {
+        stroke: KeyStroke::logical(KeyCode::GamepadSouth, CoreModifiers::default()),
+    })?;
+    // Capture frosted BackdropBlur cut-in over live orbiting 3D arena
+    for step in 0..10 {
+        snap(&mut hud, &mut gpu, 95, if step == 4 { 240 } else { 85 })?;
+    }
+    // Let cut-in finish
+    hud.advance(surface, Duration::from_millis(800))?;
+
+    // 4. Open RadialMenu via Gamepad Right Stick and sweep sectors
+    for &(sx, sy) in &[
+        (0.0_f32, -0.9_f32),
+        (0.9, 0.0),
+        (0.0, 0.9),
+        (-0.9, 0.0),
+        (0.7, -0.7),
+    ] {
+        let _ = hud.dispatch(InputEvent::GamepadAxis {
+            seat: SeatId::PRIMARY,
+            axis: GamepadAxis::RightStickX,
+            value: sx,
+        })?;
+        let _ = hud.dispatch(InputEvent::GamepadAxis {
+            seat: SeatId::PRIMARY,
+            axis: GamepadAxis::RightStickY,
+            value: sy,
+        })?;
+        snap(&mut hud, &mut gpu, 95, 110)?;
+        snap(&mut hud, &mut gpu, 95, 110)?;
+    }
+    let _ = hud.dispatch(InputEvent::KeyDown {
+        stroke: KeyStroke::logical(KeyCode::Enter, CoreModifiers::default()),
+        repeat: false,
+    })?;
+    for _ in 0..4 {
+        snap(&mut hud, &mut gpu, 95, 95)?;
+    }
+
+    std::fs::write(dir.join("delays.txt"), delays)?;
+    println!(
+        "Captured {index} phantom_hud reel frames to {}",
+        dir.display()
+    );
+    Ok(())
+}
+
 pub fn run() -> Result<()> {
     let mut event_loop = EventLoop::new()?;
     let (sender, events) = mpsc::channel();

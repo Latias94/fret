@@ -485,6 +485,123 @@ fn benchmark(
     Ok(())
 }
 
+pub(super) fn capture_reel(dir: &std::path::Path) -> Result<()> {
+    use std::fmt::Write as _;
+
+    std::fs::create_dir_all(dir)?;
+    let (mut editor, mut scene, _logs, _preview) = HeadlessEditor::new()?;
+    let instance = wgpu::Instance::default();
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    let mut gpu = Gpu::new(&adapter)?;
+
+    let mut delays = String::new();
+    let mut index = 0usize;
+    let mut snap = |editor: &mut HeadlessEditor,
+                    scene: &mut HostedSurface,
+                    gpu: &mut Gpu,
+                    delay_ms: u32|
+     -> Result<()> {
+        let name = format!("f{index:03}.png");
+        gpu.dump_frame(editor, SCENE, scene, SIZE, &dir.join(&name))?;
+        let _ = writeln!(delays, "{name} {delay_ms}");
+        index += 1;
+        Ok(())
+    };
+
+    let panel = editor.app.workspace.hierarchy.panel;
+    let wheel_at = |scene: &HostedSurface| -> Result<[f32; 2]> {
+        let bounds = scene.tree.bounds(panel).ok_or("Missing hierarchy panel")?;
+        Ok([
+            bounds.x + bounds.width * 0.5,
+            bounds.y + bounds.height * 0.5,
+        ])
+    };
+
+    // Warm up layout & initial scene frame
+    editor.frame(SCENE, &mut scene, SIZE, Duration::from_millis(16))?;
+
+    // 1. Live 3D viewport orbit + outliner scrolling
+    for step in 0..14 {
+        editor.app.workspace.camera.orbit(3.2, 0.35);
+        editor.app.workspace.scene_dirty = true;
+        if step >= 3 {
+            let pt = wheel_at(&scene)?;
+            let _ = editor.dispatch(
+                SCENE,
+                &mut scene,
+                PointerPhase::Wheel([0.0, -42.0], Default::default()).at(PointerId::Mouse, pt),
+            )?;
+        }
+        editor.frame(SCENE, &mut scene, SIZE, Duration::from_millis(40))?;
+        snap(&mut editor, &mut scene, &mut gpu, 70)?;
+    }
+
+    // 2. Open OKHSL Color Picker popover while 3D viewport stays live
+    keyed_click(&mut editor, SCENE, &mut scene, "tint-swatch")?;
+    for step in 0..10 {
+        editor.app.workspace.camera.orbit(2.4, -0.25);
+        editor.app.workspace.scene_dirty = true;
+        editor.frame(SCENE, &mut scene, SIZE, Duration::from_millis(45))?;
+        snap(
+            &mut editor,
+            &mut scene,
+            &mut gpu,
+            if step == 9 { 180 } else { 85 },
+        )?;
+    }
+    key(
+        &mut editor,
+        SCENE,
+        &mut scene,
+        KeyCode::Escape,
+        Modifiers::default(),
+    )?;
+    editor.frame(SCENE, &mut scene, SIZE, Duration::from_millis(120))?;
+
+    // 3. Open Command Palette + filter query matching live commands
+    keyed_click(&mut editor, SCENE, &mut scene, "palette-open")?;
+    for step in 0..10 {
+        if step == 3 {
+            let _ = editor.dispatch(SCENE, &mut scene, InputEvent::TextCommit("cam".into()))?;
+        }
+        editor.app.workspace.camera.orbit(1.8, 0.15);
+        editor.app.workspace.scene_dirty = true;
+        editor.frame(SCENE, &mut scene, SIZE, Duration::from_millis(50))?;
+        snap(
+            &mut editor,
+            &mut scene,
+            &mut gpu,
+            if step == 9 { 200 } else { 90 },
+        )?;
+    }
+    key(
+        &mut editor,
+        SCENE,
+        &mut scene,
+        KeyCode::Escape,
+        Modifiers::default(),
+    )?;
+    editor.frame(SCENE, &mut scene, SIZE, Duration::from_millis(120))?;
+
+    // 4. Smooth return orbit & scroll back up
+    for _ in 0..10 {
+        editor.app.workspace.camera.orbit(3.0, -0.2);
+        editor.app.workspace.scene_dirty = true;
+        let pt = wheel_at(&scene)?;
+        let _ = editor.dispatch(
+            SCENE,
+            &mut scene,
+            PointerPhase::Wheel([0.0, 48.0], Default::default()).at(PointerId::Mouse, pt),
+        )?;
+        editor.frame(SCENE, &mut scene, SIZE, Duration::from_millis(40))?;
+        snap(&mut editor, &mut scene, &mut gpu, 75)?;
+    }
+
+    std::fs::write(dir.join("delays.txt"), delays)?;
+    println!("Captured {index} editor reel frames to {}", dir.display());
+    Ok(())
+}
+
 pub(super) fn run(enforce_budget: bool, dump_dir: Option<std::path::PathBuf>) -> Result<()> {
     let (mut editor, mut scene, mut logs, mut preview) = HeadlessEditor::new()?;
     let instance = wgpu::Instance::default();

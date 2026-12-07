@@ -5,4 +5,4 @@ mod mesh;
 mod window;
 
 pub use hud::Result;
-pub use window::run;
+pub use window::{capture_reel, run};

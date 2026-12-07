@@ -1599,11 +1599,12 @@ fn close_popup_and_dock() -> [HostCommand; 2] {
 }
 
 pub(super) fn run() -> Result<()> {
-    const USAGE: &str = "usage: editor [--restore-workspace <path> | --smoke | --smoke-drag | --headless [--enforce-budget] [--dump-dir <dir>]]";
+    const USAGE: &str = "usage: editor [--restore-workspace <path> | --smoke | --smoke-drag | --headless [--enforce-budget] [--dump-dir <dir>] [--capture-reel <dir>]]";
     let mut mode = None;
     let mut headless = false;
     let mut enforce = false;
     let mut dump_dir = None;
+    let mut reel_dir = None;
     let mut workspace = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -1617,6 +1618,11 @@ pub(super) fn run() -> Result<()> {
                 dump_dir = Some(PathBuf::from(path));
                 headless = true;
             }
+            "--capture-reel" if mode.is_none() => {
+                let path = args.next().ok_or("--capture-reel requires a path")?;
+                reel_dir = Some(PathBuf::from(path));
+                headless = true;
+            }
             "--restore-workspace" if workspace.is_none() => {
                 workspace = Some(PathBuf::from(
                     args.next().ok_or("--restore-workspace requires a path")?,
@@ -1627,6 +1633,9 @@ pub(super) fn run() -> Result<()> {
     }
     if (enforce && !headless) || (workspace.is_some() && (headless || mode.is_some())) {
         return Err(USAGE.into());
+    }
+    if let Some(dir) = reel_dir {
+        return headless::capture_reel(&dir);
     }
     if headless {
         return headless::run(enforce, dump_dir);
