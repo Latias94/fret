@@ -500,13 +500,10 @@ impl<'a> ProjectAnalysis<'a> {
         nodes: &[Node],
     ) -> Rc<LexicalScope> {
         let mut scope = Rc::clone(parent);
-        if let Some((node, theme)) = owner.and_then(|node| Some((node, node.text("theme")?))) {
-            Rc::make_mut(&mut scope).themes.insert(
-                self.module
-                    .source
-                    .canonical_name(node.span.file_id, theme)
-                    .into(),
-            );
+        if let Some(themes) = owner.and_then(|node| self.module.linked_themes(node)) {
+            Rc::make_mut(&mut scope)
+                .themes
+                .extend(themes.iter().cloned());
         }
         for token in
             inline_tokens(nodes).filter_map(|node| inline_token(&self.module.source, node).ok())
@@ -565,16 +562,9 @@ impl<'a> ProjectAnalysis<'a> {
                 return;
             }
         }
-        if node.tag == "theme"
-            && let Ok(name) = node.name()
-        {
+        if let Some(name) = self.module.theme_declarations.get(&node.span) {
             let mut scope = scope.clone();
-            scope.themes.insert(
-                self.module
-                    .source
-                    .canonical_name(node.span.file_id, name)
-                    .into(),
-            );
+            scope.themes.insert(name.clone());
             for node in &node.children {
                 self.declaration(node, &scope);
             }

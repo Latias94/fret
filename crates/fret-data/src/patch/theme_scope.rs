@@ -24,7 +24,7 @@ pub(super) struct ThemeScope(Option<Arc<ThemeFrame>>);
 struct ThemeFrame {
     id: InstanceId,
     parent: ThemeScope,
-    named: Option<SmolStr>,
+    named: Arc<[SmolStr]>,
     tokens: FxHashMap<SmolStr, PathId>,
 }
 
@@ -44,7 +44,8 @@ impl ThemeScope {
     }
 
     pub(super) fn names(&self) -> impl Iterator<Item = &str> {
-        self.frames().filter_map(|frame| frame.named.as_deref())
+        self.frames()
+            .flat_map(|frame| frame.named.iter().rev().map(SmolStr::as_str))
     }
 
     pub(super) fn find_path(
@@ -323,15 +324,9 @@ impl Expansion<'_> {
         owner: Option<&Node>,
         body: &[Node],
     ) -> Checked<ThemeScope> {
-        let named = owner.and_then(|node| {
-            Some(
-                self.program
-                    .source
-                    .canonical_name(node.span.file_id, node.text("theme")?),
-            )
-        });
+        let named = owner.and_then(|node| self.program.linked_themes(node));
         let blocks = || body.iter().filter(|node| node.tag == "tokens");
-        if named.is_none() && blocks().next().is_none() {
+        if named.is_none_or(|names| names.is_empty()) && blocks().next().is_none() {
             return Ok(scope.theme.clone());
         }
         let id = self.theme_instance(scope, owner);
@@ -354,7 +349,7 @@ impl Expansion<'_> {
         let frame = Arc::new(ThemeFrame {
             id,
             parent: scope.theme.clone(),
-            named: named.map(Into::into),
+            named: named.cloned().unwrap_or_default(),
             tokens,
         });
         let theme = ThemeScope(Some(frame.clone()));
@@ -407,7 +402,7 @@ impl Expansion<'_> {
         let frame = Arc::new(ThemeFrame {
             id: InstanceId(crate::store::next_id()),
             parent: scope.theme.clone(),
-            named: None,
+            named: Arc::default(),
             tokens,
         });
         let theme = ThemeScope(Some(frame.clone()));

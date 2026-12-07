@@ -175,11 +175,11 @@ impl<'a> Codecs<'a> {
                 (
                     format!("::std::collections::BTreeMap<{KEY}, {}>", item.rust),
                     format!(
-                        "let fields: ::fret_data::value::UiObject = value.into_iter().map(|(key, value)| {{\n    if key == \"$u64\" {{ return {OPTION}::None; }}\n    {OPTION}::Some((key, {}(value)?))\n}}).collect::<{OPTION}<_>>()?;\n{OPTION}::Some({VALUE}::Object(fields.into()))",
+                        "let fields: ::fret_data::value::UiObject = value.into_iter().map(|(key, value)| {OPTION}::Some((key, {}(value)?))).collect::<{OPTION}<_>>()?;\n{OPTION}::Some({VALUE}::Object(fields.into()))",
                         item.encode()
                     ),
                     format!(
-                        "value.as_object()?.iter().map(|(key, value)| {{\n    if key == \"$u64\" {{ return ::core::option::Option::None; }}\n    ::core::option::Option::Some((key.clone(), {}(value)?))\n}}).collect()",
+                        "value.as_object()?.iter().map(|(key, value)| {OPTION}::Some((key.clone(), {}(value)?))).collect()",
                         item.decode()
                     ),
                 )

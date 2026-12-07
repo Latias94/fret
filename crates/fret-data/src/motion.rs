@@ -1,6 +1,6 @@
 //! Lowering for cues, timelines, and typed material motion.
 
-use crate::asset::AssetRef;
+use crate::asset::{AssetRef, ModuleNames};
 use crate::blueprint::{
     BlueprintEntry as Entry, BlueprintNode as Node, ManifestEntry, Parsed as Result, PropExpr,
     SourceSpan, SpanCheck, UiBlueprint, fail, invalid, literal_string, need,
@@ -30,7 +30,21 @@ use std::{collections::BTreeMap, num::NonZeroU32, sync::Arc};
 
 pub(crate) mod choreography;
 
-pub(crate) type Keyframes = FxHashMap<SmolStr, KeyframeDefinition>;
+pub(crate) struct Keyframes {
+    names: ModuleNames,
+    visible: Arc<[FxHashSet<u32>]>,
+    frames: FxHashMap<SmolStr, KeyframeDefinition>,
+}
+
+impl Keyframes {
+    fn resolve(&self, source: &UiBlueprint, entry: &Entry) -> Result<&KeyframeDefinition> {
+        let name = entry.require_text("expected a keyframes name")?;
+        let key = self
+            .names
+            .resolve(source, &self.visible, name, entry.span)?;
+        entry.need(self.frames.get(key), "missing linked keyframes")
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct KeyframeDefinition {
@@ -252,24 +266,35 @@ pub(crate) fn authored_transform_number(property: MotionProperty, value: &UiValu
         .then_some(number)
 }
 
-pub(crate) fn keyframes(source: &UiBlueprint, sandbox: Option<&Sandbox>) -> Checked<Keyframes> {
-    let mut names = Keyframes::default();
+pub(crate) fn keyframes(
+    source: &UiBlueprint,
+    sandbox: Option<&Sandbox>,
+    visible: Arc<[FxHashSet<u32>]>,
+) -> Checked<Keyframes> {
+    let names = ModuleNames::index(source, "keyframes")?;
+    let mut definitions = FxHashMap::default();
     let mut declarations = source.declarations("keyframes").peekable();
     if declarations.peek().is_none() {
-        return Ok(names);
+        return Ok(Keyframes {
+            names,
+            visible,
+            frames: definitions,
+        });
     }
     let actions = source
         .declarations("action")
-        .map(Node::name)
+        .filter(|node| node.prop("@type").is_none())
+        .map(|node| Ok((node.span.file_id, node.name()?)))
         .collect::<Result<FxHashSet<_>>>()?;
     for node in declarations {
-        let name = source.qualified(node)?;
+        let name = names.declaration(source, node)?;
         let mut tracks = BTreeMap::<MotionProperty, Vec<_>>::new();
         let mut markers = Vec::new();
         let mut offsets = FxHashSet::default();
         for frame in &node.children {
             let entry = frame.require_arg(0)?;
             let offset = entry.need(unit_interval(entry), "expected an offset in 0..=1")?;
+            let terminal = matches!(entry.value, Literal(F64(1.0)) | Literal(I64(1)));
             let valid = frame.tag == "at" && frame.entries.len() == 1 && !frame.children.is_empty();
             frame
                 .span
@@ -279,9 +304,10 @@ pub(crate) fn keyframes(source: &UiBlueprint, sandbox: Option<&Sandbox>) -> Chec
             for node in &frame.children {
                 if let Some((mut event, span)) = parse_marker(source, node)? {
                     if let AuthoredMarkerEvent::Emit(name) = &mut event {
+                        span.ensure(terminal, "keyframes emit is allowed only at to or 100%")?;
                         span.ensure(
-                            actions.is_empty() || actions.contains(name.as_ref()),
-                            "action is not declared",
+                            actions.contains(&(span.file_id, name.as_ref())),
+                            "action is not declared without a payload in this module",
                         )?;
                         if let Some(sandbox) = sandbox {
                             *name = Arc::from(sandbox.action(name, span)?.as_str());
@@ -328,10 +354,13 @@ pub(crate) fn keyframes(source: &UiBlueprint, sandbox: Option<&Sandbox>) -> Chec
             tracks,
             markers: markers.into(),
         };
-        let unique = names.insert(name.into(), keyframes).is_none();
-        node.span.ensure(unique, "duplicate keyframes name")?;
+        definitions.insert(name, keyframes);
     }
-    Ok(names)
+    Ok(Keyframes {
+        names,
+        visible,
+        frames: definitions,
+    })
 }
 
 fn parse_marker(
@@ -424,10 +453,8 @@ impl Effect {
             if first.value == Literal(Null) && node.entries.len() == 1 + usize::from(track.is_some()) {
                 return Ok(Some(if tag == "exit" { Self::Exit(None) } else { Self::Animation(track, None) }));
             }
-            let name = source.canonical_name(first.span.file_id, first.require_text("expected a name")?);
-            let tracks = keyframes.get(name.as_ref()).ok_or_else(|| invalid(first.span, format!("unknown keyframes `{name}`")))?;
+            let tracks = keyframes.resolve(source, first)?;
             let TransitionSpec { duration, curve } = timing(node)?;
-            node.span.ensure(duration > 0.0 || true, "animation duration must be positive")?;
             let delay = node.prop("delay").map_or(Ok(0.0), |entry| entry.need(number(entry), "expected a finite delay in seconds or ms").map(|ms| ms / 1000.0))?;
             let fill = node.prop("fill").map_or(Ok(AnimationFill::None), |entry| Ok(match entry.as_str() {
                 Some("none") => AnimationFill::None, Some("forwards") => AnimationFill::Forwards,
@@ -441,13 +468,8 @@ impl Effect {
             }))?;
             let iterations = node.prop("iterations").map_or(Ok(AnimationIterations::Count(NonZeroU32::MIN)), parse_iterations)?;
             node.span.ensure(tag != "exit" || iterations != AnimationIterations::Infinite, "exit animations must be finite")?;
-            // The retained player requires a positive duration. Start a snap one
-            // duration into the timeline so it settles on its first update.
-            let (duration, delay) = if duration == 0.0 {
-                (f32::MIN_POSITIVE, delay - f32::MIN_POSITIVE)
-            } else {
-                (duration, delay)
-            };
+            node.span.ensure(duration > 0.0 || iterations != AnimationIterations::Infinite,
+                "infinite animation requires a positive duration")?;
             let timeline = Timeline::new(Animation {
                 duration, delay, curve, fill, iterations, direction,
                 essential: flag(node.prop("essential"))?, tracks: Vec::new(), markers: Vec::new(),

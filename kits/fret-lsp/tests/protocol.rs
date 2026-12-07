@@ -575,6 +575,62 @@ async fn completions_resolve_partial_documents_and_context() {
 }
 
 #[tokio::test]
+async fn quoted_motion_and_theme_references_navigate_to_visible_exports() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = dunce::canonicalize(directory.path()).unwrap();
+    let leaf = "@fret(1)\nexport keyframes pulse { to { opacity: 1 } }\nexport theme dark {}\ntheme private {}\n";
+    let barrel = "@fret(1)\nexport import \"motion.fret\" as skin\n";
+    let entry = r#"@fret(1)
+import "barrel.fret" as ui
+enum Stage { Ready, Done }
+template Main {
+    state step: Stage = Ready
+    choreography flow(step) {
+        from Ready -> Done { &panel { play "ui::skin::pulse" duration: 80ms curve: "linear" } }
+    }
+    box &panel @theme(apply: "ui::skin::dark") @animation(track: "base", frames: "ui::skin::pulse", duration: 80ms, curve: "linear")
+    box @theme(apply: "ui::skin::private")
+}
+"#;
+    for (name, text) in [
+        ("motion.fret", leaf),
+        ("barrel.fret", barrel),
+        ("main.fret", entry),
+    ] {
+        fs::write(root.join(name), text).unwrap();
+    }
+    let main_uri = uri(&root.join("main.fret"));
+    let motion_uri = uri(&root.join("motion.fret"));
+    let mut lsp = Session::new(&root).await;
+    lsp.open(&main_uri, 1, entry).await;
+    let diagnostics = lsp.diagnostics(&main_uri, Some(1)).await;
+    assert!(
+        diagnostics.iter().any(|item| item["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("unknown theme"))),
+        "{diagnostics:?}"
+    );
+    for (name, line) in [("pulse", 1), ("dark", 2)] {
+        let offset = entry.find(&format!("::{name}\"")).unwrap() + 2;
+        let site = at(&main_uri, entry, offset);
+        let definitions = lsp.request("textDocument/definition", site.clone()).await;
+        assert_eq!(definitions[0]["uri"], motion_uri.as_str());
+        assert_eq!(definitions[0]["range"]["start"]["line"], line);
+        if name == "pulse" {
+            let mut references = site;
+            references["context"] = json!({"includeDeclaration": false});
+            let locations = lsp.request("textDocument/references", references).await;
+            assert_eq!(locations.as_array().unwrap().len(), 2, "{locations}");
+        }
+    }
+    let offset = entry.find("::private").unwrap() + 2;
+    let private = lsp
+        .request("textDocument/definition", at(&main_uri, entry, offset))
+        .await;
+    assert!(private.as_array().is_none_or(Vec::is_empty), "{private}");
+}
+
+#[tokio::test]
 async fn navigation_and_rename_follow_namespaces_and_lexical_scopes() {
     let directory = tempfile::tempdir().unwrap();
     let root = dunce::canonicalize(directory.path()).unwrap();

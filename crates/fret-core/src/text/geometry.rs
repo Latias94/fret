@@ -96,6 +96,7 @@ impl TextPresentation {
         semantics: Option<&'a SemanticsNode>,
     ) -> Option<&'a str> {
         if self.is_masked() {
+            // Use the placeholder for intrinsic sizing and baselines at every draft length.
             edit?.config?;
             semantics?.placeholder.as_deref().filter(|s| !s.is_empty())
         } else {

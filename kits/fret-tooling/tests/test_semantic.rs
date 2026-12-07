@@ -370,6 +370,81 @@ fn rename_public_part_preserves_private_mapping_and_forwarding_alias() {
 }
 
 #[test]
+fn rename_linked_motion_and_themes_keeps_quotes_and_unrelated_strings() {
+    let definition = DocumentIndex::new(
+        "motion.fret",
+        "@fret(1)\nexport keyframes pulse { to { opacity: 1 } }\nexport theme dark {}\n",
+    );
+    let barrel = DocumentIndex::new(
+        "barrel.fret",
+        "@fret(1)\nexport import \"motion.fret\" as skin\n",
+    );
+    let text = r##"@fret(1)
+import "barrel.fret" as ui
+enum State { Start, End }
+template Main {
+    state phase: State = Start
+    choreography flow(phase) {
+        from Start -> End { &panel { play "ui::skin::p\u{75}lse" duration: 100ms curve: "linear" } }
+    }
+    box &panel @animation(track: "pulse", frames: r#"ui::skin::pulse"#, duration: 100ms, curve: "linear") @theme(apply: ["ui::skin::dark"]) { text("ui::skin::dark") }
+}
+"##;
+    let consumer = DocumentIndex::new("app.fret", text);
+    let projections = [
+        projection(&definition),
+        Projection {
+            index: &barrel,
+            imports: BTreeMap::from([("motion.fret".into(), "motion.fret".into())]),
+        },
+        Projection {
+            index: &consumer,
+            imports: BTreeMap::from([("barrel.fret".into(), "barrel.fret".into())]),
+        },
+    ];
+    for (old, new, expected) in [
+        (
+            "p\\u{75}lse",
+            "appear",
+            text.replace("p\\u{75}lse", "appear")
+                .replace("ui::skin::pulse", "ui::skin::appear"),
+        ),
+        (
+            "dark",
+            "dim",
+            text.replacen("ui::skin::dark", "ui::skin::dim", 1),
+        ),
+        (
+            "skin",
+            "motion",
+            text.replace("ui::skin::p", "ui::motion::p").replacen(
+                "ui::skin::dark",
+                "ui::motion::dark",
+                1,
+            ),
+        ),
+    ] {
+        let edits = plan_rename(
+            &projections,
+            consumer.uri(),
+            consumer.revision(),
+            at(&consumer, old),
+            new,
+        )
+        .unwrap();
+        assert_eq!(edits.len(), 2);
+        let plan = edits
+            .iter()
+            .find(|plan| plan.document == consumer.uri())
+            .unwrap();
+        let changed = Source::new(consumer.uri(), text)
+            .apply(&plan.revision, &plan.edits)
+            .unwrap();
+        assert_eq!(changed.text(), expected);
+    }
+}
+
+#[test]
 fn rename_private_part_expands_the_public_shorthand() {
     let index = DocumentIndex::new(
         "card.fret",

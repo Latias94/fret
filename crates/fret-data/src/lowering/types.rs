@@ -5,8 +5,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use super::*;
 use crate::{
     ValueKind,
+    action_wire::MAX_WIRE_DEPTH,
     blueprint::parameter_name,
-    expr::{EnumCase, ExprType, MatchDomain, TypedPattern},
+    expr::{EnumCase, ExprType, MatchDomain, TypedPattern, index_key_error},
     patch::CustomTagSpec,
 };
 
@@ -236,7 +237,7 @@ impl TypeGraph {
         })
     }
 
-    fn nonnull(&self, id: TypeId) -> TypeId {
+    pub(crate) fn nonnull(&self, id: TypeId) -> TypeId {
         match self.types[id.0] {
             Type::Nullable(inner) => inner,
             _ => id,
@@ -244,11 +245,19 @@ impl TypeGraph {
     }
 
     fn assignable(&self, actual: TypeId, expected: TypeId) -> bool {
-        if actual == expected || actual == self.nonnull(expected) {
+        let base = self.nonnull(expected);
+        if self.types[base.0] == Type::Value {
             return true;
         }
-        match (&self.types[actual.0], &self.types[self.nonnull(expected).0]) {
-            (_, Type::Value) => true,
+        let actual_base = self.nonnull(actual);
+        if actual == expected || actual == base {
+            return true;
+        }
+        if expected == base && actual != actual_base {
+            return false;
+        }
+        match (&self.types[actual_base.0], &self.types[base.0]) {
+            (Type::Scalar(_, ValueKind::Null), _) => expected != base,
             (Type::List(actual), Type::List(expected))
             | (Type::Map(actual), Type::Map(expected)) => self.assignable(*actual, *expected),
             (Type::Scalar(_, ValueKind::I64 | ValueKind::U64 | ValueKind::Str), Type::RowKey) => {
@@ -364,7 +373,7 @@ impl TypeGraph {
         (base, id != id_)
     }
 
-    fn case(&self, id: TypeId, name: &str) -> Option<Option<TypeId>> {
+    pub(crate) fn case(&self, id: TypeId, name: &str) -> Option<Option<TypeId>> {
         match &self.types[self.nonnull(id).0] {
             Type::Nominal(index) => match &self.nominal[*index].1 {
                 Members::Enum(cases) => cases
@@ -430,8 +439,8 @@ impl TypeGraph {
         }
     }
 
-    fn accepts(&self, id: TypeId, value: &UiValue, depth: usize) -> bool {
-        if depth >= 126 || !self.accepts_kind(id, value.into()) {
+    pub(crate) fn accepts(&self, id: TypeId, value: &UiValue, depth: usize) -> bool {
+        if depth >= MAX_WIRE_DEPTH || !self.accepts_kind(id, value.into()) {
             return false;
         }
         let next = depth + 1;
@@ -440,8 +449,8 @@ impl TypeGraph {
                 values.iter().all(|value| self.accepts(*item, value, next))
             }
             (Type::Map(item), UiValue::Object(values)) => values
-                .iter()
-                .all(|(key, value)| key != "$u64" && self.accepts(*item, value, next)),
+                .values()
+                .all(|value| self.accepts(*item, value, next)),
             (Type::Nominal(index), UiValue::Object(values)) => match &self.nominal[*index].1 {
                 Members::Struct(fields) => {
                     values
@@ -573,6 +582,16 @@ impl Linker {
             self.graph.types.push(ty.clone());
             id
         })
+    }
+
+    fn nullable(&mut self, id: TypeId) -> TypeId {
+        if self.graph.nonnull(id) != id
+            || matches!(self.graph.types[id.0], Type::Scalar(_, ValueKind::Null))
+        {
+            id
+        } else {
+            self.intern(Type::Nullable(id))
+        }
     }
 
     fn reserve(&mut self, span: SourceSpan, name: &str, exported: bool) -> Parsed<usize> {
@@ -1830,11 +1849,36 @@ impl Linker {
             }
             if let PropExpr::Expression(text) = &entry.value {
                 let parse = fret_syntax::parse_expr(text);
-                for field in parse
-                    .root()
-                    .descendants()
-                    .filter(|node| node.kind() == K::PostfixField)
-                {
+                for field in parse.root().descendants() {
+                    match field.kind() {
+                        K::PostfixField => {}
+                        K::PostfixIndex => {
+                            self.check_index(entry.span, &field, scope)?;
+                            continue;
+                        }
+                        K::BinaryExpr | K::PrefixExpr
+                            if tokens(&field).any(|token| {
+                                matches!(
+                                    token.kind(),
+                                    K::Plus | K::Minus | K::Star | K::Slash | K::Percent
+                                )
+                            }) =>
+                        {
+                            for operand in expressions(&field) {
+                                if self
+                                    .infer_expr(entry.span, &operand, scope)
+                                    .is_some_and(|ty| self.graph.nonnull(ty) != ty)
+                                {
+                                    return Err(invalid(
+                                        entry.span,
+                                        "invalid arithmetic operand types",
+                                    ));
+                                }
+                            }
+                            continue;
+                        }
+                        _ => continue,
+                    }
                     let reference = compact(&field);
                     entry.span.ensure(
                         !reference.starts_with('&')
@@ -2088,12 +2132,15 @@ impl Linker {
                 })
             }
             K::ParenExpr => self.infer_expr(span, &expressions(expr).next()?, scope),
-            K::TernaryExpr | K::MatchExpr => {
-                let mut results = value_branches(expr);
-                let first = self.infer_expr(span, &results.next()?, scope)?;
-                results
-                    .all(|result| self.infer_expr(span, &result, scope) == Some(first))
-                    .then_some(first)
+            K::TernaryExpr | K::MatchExpr => self.infer_common(span, value_branches(expr), scope),
+            K::BinaryExpr if has_token(expr, K::Coalesce) => {
+                let mut operands = expressions(expr);
+                let left = self.infer_expr(span, &operands.next()?, scope)?;
+                let right = self.infer_expr(span, &operands.next()?, scope)?;
+                let base = self.graph.nonnull(left);
+                (matches!(self.graph.types[base.0], Type::Scalar(_, ValueKind::Null))
+                    || base != left && base == self.graph.nonnull(right))
+                .then_some(right)
             }
             K::LiteralExpr | K::PrefixExpr => {
                 let value = crate::expr::leaf_literal(expr).ok()??;
@@ -2106,7 +2153,8 @@ impl Linker {
                 }
                 let base = self.infer_expr(span, &expressions(expr).next()?, scope)?;
                 let field = tokens(expr).find(|token| token.kind() == K::Ident)?;
-                match self.graph.types[self.graph.nonnull(base).0] {
+                let nonnull = self.graph.nonnull(base);
+                let ty = match self.graph.types[nonnull.0] {
                     Type::Nominal(index) => {
                         if let Members::Struct(fields) = &self.graph.nominal[index].1 {
                             fields
@@ -2116,12 +2164,118 @@ impl Linker {
                             None
                         }
                     }
-                    Type::Map(item) => Some(item),
+                    Type::Map(item) => return Some(self.nullable(item)),
                     _ => None,
-                }
+                }?;
+                Some(if base == nonnull {
+                    ty
+                } else {
+                    self.nullable(ty)
+                })
+            }
+            K::PostfixIndex => {
+                let base = self.infer_index_base(span, &expressions(expr).next()?, scope)?;
+                let item = match self.graph.types[self.graph.nonnull(base).0] {
+                    Type::List(item) | Type::Map(item) => item,
+                    Type::Scalar(_, ValueKind::Vec2 | ValueKind::Vec3 | ValueKind::Vec4) => {
+                        self.intern(Type::Scalar("Number".into(), ValueKind::F64))
+                    }
+                    _ => return None,
+                };
+                Some(self.nullable(item))
             }
             _ => None,
         }
+    }
+
+    fn infer_common(
+        &mut self,
+        span: SourceSpan,
+        mut values: impl Iterator<Item = SyntaxNode>,
+        scope: &Locals,
+    ) -> Option<TypeId> {
+        let first = self.infer_expr(span, &values.next()?, scope)?;
+        values.try_fold(first, |left, right| {
+            let right = self.infer_expr(span, &right, scope)?;
+            if left == right {
+                Some(left)
+            } else if matches!(self.graph.types[left.0], Type::Scalar(_, ValueKind::Null)) {
+                Some(self.nullable(right))
+            } else if matches!(self.graph.types[right.0], Type::Scalar(_, ValueKind::Null))
+                || self.graph.nonnull(left) == self.graph.nonnull(right)
+            {
+                Some(self.nullable(left))
+            } else {
+                None
+            }
+        })
+    }
+
+    fn infer_index_base(
+        &mut self,
+        span: SourceSpan,
+        expr: &SyntaxNode,
+        scope: &Locals,
+    ) -> Option<TypeId> {
+        let list = match expr.kind() {
+            K::ParenExpr => return self.infer_index_base(span, &expressions(expr).next()?, scope),
+            K::ListExpr => true,
+            K::RecordExpr => false,
+            _ => return self.infer_expr(span, expr, scope),
+        };
+        let mut values = expr
+            .children()
+            .filter_map(|node| {
+                if list {
+                    Some(node)
+                } else {
+                    expressions(&node).next()
+                }
+            })
+            .peekable();
+        let item = if values.peek().is_some() {
+            self.infer_common(span, values, scope)?
+        } else {
+            self.intern(Type::Scalar("Null".into(), ValueKind::Null))
+        };
+        Some(self.intern(if list {
+            Type::List(item)
+        } else {
+            Type::Map(item)
+        }))
+    }
+
+    fn check_index(&mut self, span: SourceSpan, expr: &SyntaxNode, scope: &Locals) -> Parsed<()> {
+        let mut operands = expressions(expr);
+        let Some(base) = operands
+            .next()
+            .and_then(|expr| self.infer_index_base(span, &expr, scope))
+        else {
+            return Ok(());
+        };
+        let container = match self.graph.types[self.graph.nonnull(base).0] {
+            Type::List(_) => ValueKind::List,
+            Type::Map(_) => ValueKind::Object,
+            Type::Scalar(_, kind @ (ValueKind::Vec2 | ValueKind::Vec3 | ValueKind::Vec4)) => kind,
+            _ => return Ok(()),
+        };
+        let Some(key) = operands
+            .next()
+            .and_then(|expr| self.infer_expr(span, &expr, scope))
+        else {
+            return Ok(());
+        };
+        let key = match self.graph.types[self.graph.nonnull(key).0] {
+            Type::Scalar(_, kind) => kind,
+            Type::Union(_) => ValueKind::Str,
+            // These types can carry the required key kind, which is checked at lookup.
+            Type::Value | Type::RowKey => return Ok(()),
+            _ => ValueKind::Object,
+        };
+        if let Some(message) = index_key_error(container, key) {
+            return Err(invalid(span, message));
+        }
+        Ok(())
     }
 
     fn check_entry(&mut self, entry: &mut Entry, expected: TypeId, scope: &Locals) -> Parsed<()> {

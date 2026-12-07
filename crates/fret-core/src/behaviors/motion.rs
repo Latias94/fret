@@ -727,7 +727,9 @@ impl Timeline {
         let (source_kind, seat) = self.origin;
         let _ = tree.trigger_for_seat(id, &event, source_kind, seat);
         let cue = match event {
-            EventKind::AnimationStart => crate::CueTrigger::AnimationStart,
+            EventKind::AnimationStart if !self.snaps(tree.motion.reduced) => {
+                crate::CueTrigger::AnimationStart
+            }
             EventKind::AnimationCancel => crate::CueTrigger::AnimationCancel,
             _ => return,
         };
@@ -754,7 +756,7 @@ impl Timeline {
         let reopening = exit && reverse;
         let total = self.animation.total();
         let held = self.held(tree.motion.reduced);
-        let snap = self.snaps(tree.motion.reduced);
+        let snap = self.snaps(tree.motion.reduced) || self.markers.snapping();
         let advance = !held && !self.paused && self.rate != 0.0;
         let had_pending_markers = self.markers.pending();
         if snap {
@@ -771,15 +773,20 @@ impl Timeline {
             self.started = true;
             self.event(tree, id, EventKind::AnimationStart);
         }
-        if self.started && !snap && !reopening {
-            self.animation.queue_markers(
-                tree,
-                id,
-                self.origin,
-                self.elapsed,
-                &mut self.markers,
-                budget,
-            );
+        if self.started && !reopening {
+            if !snap {
+                self.animation.queue_markers(
+                    tree,
+                    id,
+                    self.origin,
+                    self.elapsed,
+                    &mut self.markers,
+                    budget,
+                );
+            } else {
+                self.animation
+                    .queue_snap_emits(tree, id, self.origin, &mut self.markers, budget);
+            }
         }
         let reached_edge = snap
             || (advance || had_pending_markers)
@@ -788,7 +795,7 @@ impl Timeline {
                 } else {
                     self.elapsed >= total
                 };
-        self.settled = reached_edge && (snap || !self.markers.pending());
+        self.settled = reached_edge && !self.markers.pending();
         let changed = self.update_sample(tree.motion.reduced, exit, reached_edge);
         if self.settled && !reopening {
             if exit && let Some(epoch) = tree.transition_epoch(id) {
@@ -2719,6 +2726,38 @@ mod tests {
         assert!(tree.tick_animations(0.75));
         assert_eq!(tree.finish_branch_exit(id), Some(exit));
         assert_eq!(triggers(&mut tree), [transition_end, animation_end]);
+    }
+
+    #[test]
+    fn reduced_motion_does_not_emit_terminal_markers_when_rewinding() {
+        let end = ActionId(2);
+        for (exit, expected) in [(false, Some(end)), (true, None)] {
+            let mut tree = UiTree::new();
+            let id = tree.spawn(NodeKind::Box, NodeStyle::default());
+            let mut animation = slide();
+            animation.markers.push(AnimationMarker {
+                offset: 1.0,
+                event: MarkerEvent::Emit(ActionId(1)),
+            });
+            tree.set_event_actions(id, &[(EventKind::AnimationEnd, end)]);
+            if exit {
+                tree.set_exit_animation(id, Some(animation.into()));
+                assert!(tree.start_exit(id));
+            } else {
+                tree.set_animation(id, Some(animation));
+            }
+            assert!(tree.tick_animations(0.5));
+            assert!(triggers(&mut tree).is_empty());
+            if exit {
+                tree.cancel_exit(id);
+            } else {
+                assert!(tree.set_animation_playback_rate(id, None, -1.0));
+            }
+
+            tree.set_reduced_motion(true);
+            assert!(triggers(&mut tree).into_iter().eq(expected));
+            assert!(!tree.animation_running(id));
+        }
     }
 
     #[test]

@@ -308,7 +308,7 @@ fn forwarded_event_block_keeps_all_effects_atomic() {
         action last() = "last"
         action snapshot(Value) = "snapshot"
         extern score: Int = "score"
-        extern incoming: List<u64>
+        extern incoming: Value
         template Button {
             event activate()
             button("Run") { on click => emit self::activate() }

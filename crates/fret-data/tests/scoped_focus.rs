@@ -191,23 +191,23 @@ fn explicit_seat_focus_reaches_timeline_markers_without_an_intermediate_animatio
         action cancelled() = "cancelled"
         action partial() = "partial"
         keyframes enter {
-            12.5% {
+            to {
                 emit arrived()
             }
         }
         keyframes partial {
-            12.5% {
+            to {
                 emit partial()
             }
         }
         style (.panel:focus-within) {
-            @animation(track: "enter", frames: "enter", duration: 1000.0ms, curve: "linear")
+            @animation(track: "enter", frames: "enter", duration: 200ms, curve: "linear")
         }
         style (.target:focus) {
-            @animation(track: "focus", frames: "partial", duration: 1000.0ms, curve: "linear")
+            @animation(track: "focus", frames: "partial", duration: 200ms, curve: "linear")
         }
         style (.target:focus:focus-visible) {
-            @animation(track: "focus", frames: "enter", duration: 1000.0ms, curve: "linear")
+            @animation(track: "focus", frames: "enter", duration: 200ms, curve: "linear")
         }
         template Main {
             box {

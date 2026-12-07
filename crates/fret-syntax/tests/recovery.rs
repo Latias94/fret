@@ -56,6 +56,56 @@ fn missing_delimiters_preserve_siblings() {
             .any(|n| n.kind() == SyntaxKind::Node && n.text().starts_with("text &label"))
     );
 }
+
+#[test]
+fn trailing_node_handle_reports_placement_and_preserves_the_node_body() {
+    use ast::{AstNode, Node, Template};
+
+    for misplaced in ["&save_button", "&"] {
+        let source = format!(
+            "@fret(1)\ntemplate Main {{\n    Button(label: \"Save\") {misplaced} @key(\"save\") {{ text(\"Save\") }}\n    Button &cancel_button(label: \"Cancel\")\n}}\n"
+        );
+        let parsed = parse(&source);
+        assert_lossless(&parsed, &source);
+        let [diagnostic] = parsed.diagnostics() else {
+            panic!("{:?}", parsed.diagnostics());
+        };
+        assert_eq!(diagnostic.code, DiagnosticCode::UnexpectedToken);
+        assert_eq!(
+            diagnostic.message,
+            "node handle `&name` must appear before `(...)`, e.g. `Tag &name(...)`"
+        );
+        let start = source.find(misplaced).unwrap() as u32;
+        let range = TextRange::new(start, start + misplaced.len() as u32);
+        assert_eq!(diagnostic.range, range);
+        let template = parsed
+            .root()
+            .descendants()
+            .find_map(Template::cast)
+            .unwrap();
+        let nodes: Vec<_> = template
+            .items()
+            .filter_map(|item| Node::cast(item.syntax().clone()))
+            .collect();
+        assert_eq!(nodes.len(), 2);
+        assert!(nodes[0].reference().is_none());
+        assert!(
+            nodes[0]
+                .syntax()
+                .children()
+                .any(|node| node.kind() == SyntaxKind::ErrorNode && node.range() == range)
+        );
+        assert_eq!(nodes[0].directives().count(), 1);
+        assert!(nodes[0].items().any(|item| {
+            item.syntax().kind() == SyntaxKind::Node && item.syntax().text() == r#"text("Save")"#
+        }));
+        assert_eq!(
+            nodes[1].reference().unwrap().syntax().text(),
+            "&cancel_button"
+        );
+    }
+}
+
 #[test]
 fn incremental_sweeps_match_cold() {
     let source = "@fret(1)\r\n// title 😀\r\ntemplate Demo {\nbox &root {\n width: 2px\n /* outer /* inner */ comment */\n text(f\"你好 {a ? b : c:.2}\")\n text(r##\"raw\n{a}\"##)\n}\n}\nexport template Other { box {} }\n";

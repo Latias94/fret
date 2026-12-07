@@ -5,11 +5,13 @@ use fret_core::layout::{Length, SafeEdge};
 use crate::{
     ActionId, ActionInterner, UiValue, ValueKind,
     blueprint::{Parsed, invalid},
-    lowering::types::LinkedType,
+    lowering::types::{LinkedType, Members, Type, TypeGraph, TypeId},
+    patch::CompiledModule,
     schema::canonical_json::{JsonValue, canonical_u64, parse_json, quote},
+    value::UiObject,
 };
 
-const MAX_WIRE_DEPTH: usize = 126;
+pub(crate) const MAX_WIRE_DEPTH: usize = 126;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WireCodec {
@@ -157,11 +159,8 @@ pub(crate) fn valid_dynamic_payload(value: &UiValue, depth: usize) -> bool {
             UiValue::Object(fields) => fields
                 .iter()
                 .all(|(key, value)| key != "$u64" && valid_dynamic_payload(value, depth + 1)),
-            UiValue::Null
-            | UiValue::Bool(_)
-            | UiValue::I64(_)
-            | UiValue::U64(_)
-            | UiValue::Str(_) => true,
+            UiValue::Null | UiValue::Bool(_) | UiValue::I64(_) | UiValue::Str(_) => true,
+            UiValue::U64(_) => depth + 1 < MAX_WIRE_DEPTH,
             UiValue::F64(value) => value.is_finite(),
             _ => false,
         }
@@ -196,16 +195,14 @@ impl ActionSignature {
     }
 
     pub(crate) fn accepts(&self, value: Option<&UiValue>) -> bool {
-        match (&self.payload, value) {
-            (None, None) => true,
-            (Some(ty), Some(value)) => match self.codec {
-                Some(codec) => codec
-                    .decode_action(value)
-                    .is_some_and(|decoded| ty.accepts(&decoded)),
-                None => ty.accepts(value),
-            },
-            _ => false,
+        ActionWireSchema {
+            payload: self.payload.as_ref().map(|ty| ValueSchema {
+                graph: &ty.graph,
+                id: ty.id,
+            }),
+            codec: self.codec,
         }
+        .accepts(value)
     }
 
     pub(crate) fn accepts_arity(&self, supplied: bool) -> bool {
@@ -229,6 +226,114 @@ impl ActionSignature {
             Some(WireCodec::FilterText) => actual == ValueKind::Str,
             None => payload.accepts_kind(actual),
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ActionWireSchema<'a> {
+    payload: Option<ValueSchema<'a>>,
+    codec: Option<WireCodec>,
+}
+
+impl<'a> ActionWireSchema<'a> {
+    fn for_action(module: &'a CompiledModule, action: &str) -> Result<Self, ActionWireError> {
+        let declaration = module
+            .documents()
+            .declarations("action")
+            .find(|node| node.name().ok() == Some(action))
+            .ok_or(ActionWireError::UnknownAction)?;
+        let graph = module.type_graph();
+        Ok(Self {
+            payload: graph
+                .declaration_type(declaration.span)
+                .map(|id| ValueSchema { graph, id }),
+            codec: declaration.text("@codec").and_then(WireCodec::named),
+        })
+    }
+
+    fn wire_type(self) -> Option<ValueSchema<'a>> {
+        if self.codec.is_some() {
+            // A codec validates its own representation before the logical type is checked.
+            None
+        } else {
+            self.payload
+        }
+    }
+
+    fn accepts(self, value: Option<&UiValue>) -> bool {
+        match (self.payload, value) {
+            (None, None) => true,
+            (Some(ty), Some(value)) => match self.codec {
+                Some(codec) => codec
+                    .decode_action(value)
+                    .is_some_and(|decoded| ty.accepts(&decoded)),
+                None => ty.accepts(value),
+            },
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ValueSchema<'a> {
+    graph: &'a TypeGraph,
+    id: TypeId,
+}
+
+impl<'a> ValueSchema<'a> {
+    fn ty(self) -> Option<&'a Type> {
+        self.graph.get_type(self.graph.nonnull(self.id))
+    }
+
+    fn accepts(self, value: &UiValue) -> bool {
+        self.graph.accepts(self.id, value, 0)
+    }
+
+    // RowKey includes an unsigned branch. Bare Object and List have dynamic contents.
+    fn recognizes_unsigned_tag(self) -> bool {
+        matches!(
+            self.ty(),
+            Some(
+                Type::Value
+                    | Type::RowKey
+                    | Type::Scalar(_, ValueKind::U64 | ValueKind::Object | ValueKind::List)
+            )
+        )
+    }
+
+    fn item(self) -> Option<Self> {
+        let Type::List(id) = self.ty()? else {
+            return None;
+        };
+        Some(Self { id: *id, ..self })
+    }
+
+    fn object<'value>(self, text: impl FnOnce(&str) -> Option<&'value str>) -> Self {
+        if let Some((_, Members::Tagged(tag, cases))) =
+            self.graph.nominal_type(self.graph.nonnull(self.id))
+            && let Some(case) = text(tag)
+            && let Some((_, id)) = cases.iter().find(|(name, _)| name == case)
+        {
+            return Self { id: *id, ..self };
+        }
+        self
+    }
+
+    fn field(self, key: &str) -> Option<Self> {
+        let base = self.graph.nonnull(self.id);
+        let id = match self.graph.get_type(base)? {
+            Type::Map(item) => *item,
+            Type::Nominal(_) => match self.graph.nominal_type(base)?.1 {
+                Members::Struct(fields) => fields
+                    .iter()
+                    .find_map(|(name, id, _)| (name == key).then_some(*id))?,
+                Members::Enum(_) => self.graph.case(base, key).flatten()?,
+                Members::Tagged(..) => return None,
+            },
+            Type::Consensus(_) => self.graph.case(base, key).flatten()?,
+            _ => return None,
+        };
+        Some(Self { id, ..self })
     }
 }
 
@@ -278,7 +383,21 @@ impl ActionWireEnvelope {
         })
     }
 
+    /// Decodes an envelope whose payload uses the dynamic `Value` representation.
     pub fn from_json(source: &str) -> Result<Self, ActionWireError> {
+        Self::decode_json(source, None)
+    }
+
+    /// Decodes and validates an envelope using the module's declared host action signature.
+    /// Codec-backed payloads retain their wire representation in the envelope.
+    pub fn from_json_with_schema(
+        source: &str,
+        module: &CompiledModule,
+    ) -> Result<Self, ActionWireError> {
+        Self::decode_json(source, Some(module))
+    }
+
+    fn decode_json(source: &str, module: Option<&CompiledModule>) -> Result<Self, ActionWireError> {
         let JsonValue::Object(mut fields) =
             parse_json(source).map_err(|error| ActionWireError::Json(error.to_string()))?
         else {
@@ -291,32 +410,66 @@ impl ActionWireEnvelope {
         if action.is_empty() || !fields.is_empty() {
             return Err(ActionWireError::InvalidEnvelope);
         }
-        let payload = match payload {
-            Some(JsonValue::String(kind)) if kind == "absent" => ActionWirePayload::NoPayload,
-            Some(JsonValue::Object(mut fields)) if fields.len() == 1 => {
-                ActionWirePayload::Payload(decode_value(
-                    fields
-                        .remove("value")
-                        .ok_or(ActionWireError::InvalidEnvelope)?,
-                )?)
-            }
+        let value = match payload {
+            Some(JsonValue::String(kind)) if kind == "absent" => None,
+            Some(JsonValue::Object(mut fields)) if fields.len() == 1 => Some(
+                fields
+                    .remove("value")
+                    .ok_or(ActionWireError::InvalidEnvelope)?,
+            ),
             _ => return Err(ActionWireError::InvalidEnvelope),
         };
+        let schema = module
+            .map(|module| ActionWireSchema::for_action(module, &action))
+            .transpose()?;
+        let value = value
+            .map(|value| decode_value(value, schema.and_then(ActionWireSchema::wire_type)))
+            .transpose()?;
+        if schema.is_some_and(|schema| !schema.accepts(value.as_ref())) {
+            return Err(ActionWireError::InvalidValue);
+        }
+        let payload = value.map_or(ActionWirePayload::NoPayload, ActionWirePayload::Payload);
         Ok(Self { action, payload })
     }
 
+    /// Encodes an envelope whose payload uses the dynamic `Value` representation.
     pub fn to_json(&self) -> Result<String, ActionWireError> {
+        self.encode_json(None)
+    }
+
+    /// Validates and encodes an envelope using the module's declared host action signature.
+    /// Supply the wire representation for payloads with a registered codec.
+    pub fn to_json_with_schema(&self, module: &CompiledModule) -> Result<String, ActionWireError> {
+        self.encode_json(Some(module))
+    }
+
+    fn encode_json(&self, module: Option<&CompiledModule>) -> Result<String, ActionWireError> {
         if self.action.is_empty() {
             return Err(ActionWireError::InvalidEnvelope);
+        }
+        let schema = module
+            .map(|module| ActionWireSchema::for_action(module, &self.action))
+            .transpose()?;
+        let value = match &self.payload {
+            ActionWirePayload::NoPayload => None,
+            ActionWirePayload::Payload(value) => Some(value),
+        };
+        if schema.is_some_and(|schema| !schema.accepts(value)) {
+            return Err(ActionWireError::InvalidValue);
         }
         let mut output = String::from("{\"action\":");
         quote(&self.action, &mut output);
         output.push_str(",\"payload\":");
-        match &self.payload {
-            ActionWirePayload::NoPayload => output.push_str("\"absent\""),
-            ActionWirePayload::Payload(value) => {
+        match value {
+            None => output.push_str("\"absent\""),
+            Some(value) => {
                 output.push_str("{\"value\":");
-                encode_value(value, &mut output, 0)?;
+                encode_value(
+                    value,
+                    schema.and_then(ActionWireSchema::wire_type),
+                    &mut output,
+                    0,
+                )?;
                 output.push('}');
             }
         }
@@ -325,21 +478,29 @@ impl ActionWireEnvelope {
     }
 }
 
-fn decode_value(value: JsonValue) -> Result<UiValue, ActionWireError> {
+fn decode_value(
+    value: JsonValue,
+    schema: Option<ValueSchema<'_>>,
+) -> Result<UiValue, ActionWireError> {
     Ok(match value {
         JsonValue::Null => UiValue::Null,
         JsonValue::Bool(value) => UiValue::Bool(value),
         JsonValue::Integer(value) => UiValue::I64(value),
         JsonValue::Number(value) => UiValue::F64(value),
         JsonValue::String(value) => UiValue::from(value.as_str()),
-        JsonValue::Array(values) => UiValue::List(
-            values
-                .into_iter()
-                .map(decode_value)
-                .collect::<Result<_, _>>()?,
-        ),
+        JsonValue::Array(values) => {
+            let item = schema.and_then(ValueSchema::item);
+            UiValue::List(
+                values
+                    .into_iter()
+                    .map(|value| decode_value(value, item))
+                    .collect::<Result<_, _>>()?,
+            )
+        }
         JsonValue::Object(mut fields) => {
-            if let Some(value) = fields.remove("$u64") {
+            if schema.is_none_or(ValueSchema::recognizes_unsigned_tag)
+                && let Some(value) = fields.remove("$u64")
+            {
                 if let JsonValue::String(value) = value
                     && fields.is_empty()
                     && let Some(value) = canonical_u64(&value)
@@ -348,18 +509,33 @@ fn decode_value(value: JsonValue) -> Result<UiValue, ActionWireError> {
                 }
                 return Err(ActionWireError::InvalidValue);
             }
+            let schema = schema.map(|schema| {
+                schema.object(|tag| match fields.get(tag) {
+                    Some(JsonValue::String(text)) => Some(text.as_str()),
+                    _ => None,
+                })
+            });
             UiValue::Object(
                 fields
                     .into_iter()
-                    .map(|(key, value)| Ok((key.into(), decode_value(value)?)))
-                    .collect::<Result<std::collections::BTreeMap<_, _>, _>>()?
+                    .map(|(key, value)| {
+                        let field = schema.and_then(|schema| schema.field(&key));
+                        let value = decode_value(value, field)?;
+                        Ok((key.into(), value))
+                    })
+                    .collect::<Result<UiObject, _>>()?
                     .into(),
             )
         }
     })
 }
 
-fn encode_value(value: &UiValue, output: &mut String, depth: usize) -> Result<(), ActionWireError> {
+fn encode_value(
+    value: &UiValue,
+    schema: Option<ValueSchema<'_>>,
+    output: &mut String,
+    depth: usize,
+) -> Result<(), ActionWireError> {
     if depth >= MAX_WIRE_DEPTH {
         return Err(ActionWireError::InvalidValue);
     }
@@ -368,19 +544,27 @@ fn encode_value(value: &UiValue, output: &mut String, depth: usize) -> Result<()
         UiValue::Bool(value) => output.push_str(if *value { "true" } else { "false" }),
         UiValue::I64(value) => write!(output, "{value}").unwrap(),
         UiValue::F64(value) if value.is_finite() => write!(output, "{value:e}").unwrap(),
-        UiValue::U64(value) => write!(output, "{{\"$u64\":\"{value}\"}}").unwrap(),
+        UiValue::U64(value) if depth + 1 < MAX_WIRE_DEPTH => {
+            write!(output, "{{\"$u64\":\"{value}\"}}").unwrap();
+        }
         UiValue::Str(value) => quote(value, output),
         UiValue::List(values) => {
+            let item = schema.and_then(ValueSchema::item);
             output.push('[');
             for (index, value) in values.iter().enumerate() {
                 if index != 0 {
                     output.push(',');
                 }
-                encode_value(value, output, depth + 1)?;
+                encode_value(value, item, output, depth + 1)?;
             }
             output.push(']');
         }
-        UiValue::Object(fields) if !fields.contains_key("$u64") => {
+        UiValue::Object(fields)
+            if !schema.is_none_or(ValueSchema::recognizes_unsigned_tag)
+                || !fields.contains_key("$u64") =>
+        {
+            let schema =
+                schema.map(|schema| schema.object(|tag| fields.get(tag).and_then(UiValue::as_str)));
             let mut fields = fields.iter().collect::<Vec<_>>();
             fields.sort_unstable_by(|(left, _), (right, _)| {
                 left.encode_utf16().cmp(right.encode_utf16())
@@ -392,7 +576,12 @@ fn encode_value(value: &UiValue, output: &mut String, depth: usize) -> Result<()
                 }
                 quote(key, output);
                 output.push(':');
-                encode_value(value, output, depth + 1)?;
+                encode_value(
+                    value,
+                    schema.and_then(|schema| schema.field(key)),
+                    output,
+                    depth + 1,
+                )?;
             }
             output.push('}');
         }
@@ -403,7 +592,26 @@ fn encode_value(value: &UiValue, output: &mut String, depth: usize) -> Result<()
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
+
+    fn module(declarations: &str) -> Arc<CompiledModule> {
+        crate::parse_blueprint(&format!("@fret(1)\n{declarations}\ntemplate Main {{}}"))
+            .unwrap()
+            .compile(&[])
+            .unwrap()
+    }
+
+    fn object<const N: usize>(fields: [(&str, UiValue); N]) -> UiValue {
+        UiValue::Object(
+            fields
+                .into_iter()
+                .map(|(key, value)| (key.into(), value))
+                .collect::<UiObject>()
+                .into(),
+        )
+    }
 
     #[test]
     fn round_trips_canonical_host_id_and_all_payload_states() {
@@ -432,6 +640,165 @@ mod tests {
             r#"{"action":"host.save","payload":{"value":null,"extra":1}}"#,
         ] {
             assert!(ActionWireEnvelope::from_json(malformed).is_err());
+        }
+    }
+
+    #[test]
+    fn typed_maps_keep_business_keys_even_when_the_object_looks_like_an_unsigned_tag() {
+        let module = module(
+            r#"action text_map(Map<String>) = "host.text"
+action int_map(Map<Int>) = "host.int""#,
+        );
+        for (action, payload, json) in [
+            (
+                "host.text",
+                object([("$u64", "18446744073709551615".into())]),
+                r#"{"action":"host.text","payload":{"value":{"$u64":"18446744073709551615"}}}"#,
+            ),
+            (
+                "host.text",
+                object([("$u64", "01".into()), ("other", "text".into())]),
+                r#"{"action":"host.text","payload":{"value":{"$u64":"01","other":"text"}}}"#,
+            ),
+            (
+                "host.int",
+                object([
+                    ("$u64", UiValue::I64(i64::MIN)),
+                    ("other", UiValue::I64(i64::MAX)),
+                ]),
+                r#"{"action":"host.int","payload":{"value":{"$u64":-9223372036854775808,"other":9223372036854775807}}}"#,
+            ),
+        ] {
+            let expected = ActionWireEnvelope {
+                action: action.into(),
+                payload: ActionWirePayload::Payload(payload),
+            };
+            assert_eq!(
+                ActionWireEnvelope::from_json_with_schema(json, &module).unwrap(),
+                expected,
+            );
+            assert_eq!(expected.to_json_with_schema(&module).unwrap(), json);
+        }
+        for json in [
+            r#"{"action":"host.text","payload":{"value":{"$u64":1}}}"#,
+            r#"{"action":"host.text","payload":{"value":{"$u64":"x","$u64":"y"}}}"#,
+            r#"{"action":"host.int","payload":{"value":{"$u64":"1"}}}"#,
+            r#"{"action":"host.int","payload":{"value":{"$u64":1.0}}}"#,
+            r#"{"action":"host.int","payload":{"value":{"$u64":9223372036854775808}}}"#,
+            r#"{"action":"host.int","payload":{"value":[1]}}"#,
+            r#"{"action":"host.int","payload":{"value":null}}"#,
+        ] {
+            assert!(
+                ActionWireEnvelope::from_json_with_schema(json, &module).is_err(),
+                "{json}",
+            );
+        }
+        let invalid = ActionWireEnvelope {
+            action: "host.text".into(),
+            payload: ActionWirePayload::Payload(object([("$u64", UiValue::U64(1))])),
+        };
+        assert!(matches!(
+            invalid.to_json_with_schema(&module),
+            Err(ActionWireError::InvalidValue),
+        ));
+    }
+
+    #[test]
+    fn linked_wire_schema_reaches_maps_inside_records_lists_and_enum_payloads() {
+        let module = module(
+            "export struct Data { counts: Map<u64?>; metadata: Map<Value>; }\n\
+             export enum Update { Delta(List<Data>) }\n\
+             action update(Update)",
+        );
+        let json = r#"{"action":"update","payload":{"value":{"Delta":[{"counts":{"$u64":{"$u64":"18446744073709551615"},"missing":null},"metadata":{"$u64":"01","dynamic":{"$u64":"0"}}}]}}}"#;
+        let envelope = ActionWireEnvelope::from_json_with_schema(json, &module).unwrap();
+        assert_eq!(
+            envelope.payload,
+            ActionWirePayload::Payload(object([(
+                "Delta",
+                UiValue::List(
+                    [object([
+                        (
+                            "counts",
+                            object([("$u64", UiValue::U64(u64::MAX)), ("missing", UiValue::Null)]),
+                        ),
+                        (
+                            "metadata",
+                            object([("$u64", "01".into()), ("dynamic", UiValue::U64(0))]),
+                        ),
+                    ])]
+                    .into(),
+                ),
+            )])),
+        );
+        assert_eq!(envelope.to_json_with_schema(&module).unwrap(), json);
+    }
+
+    #[test]
+    fn only_canonical_unsigned_wrappers_are_valid_in_dynamic_and_unsigned_positions() {
+        let module = module("action dynamic(Value)\naction unsigned(u64?)");
+        for wrapped in [
+            r#"{"$u64":"01"}"#,
+            r#"{"$u64":"+1"}"#,
+            r#"{"$u64":"18446744073709551616"}"#,
+            r#"{"$u64":1}"#,
+            r#"{"$u64":"1","other":0}"#,
+        ] {
+            for (action, value) in [
+                ("unsigned", wrapped.to_owned()),
+                ("dynamic", format!("[{wrapped}]")),
+            ] {
+                let json = format!(r#"{{"action":"{action}","payload":{{"value":{value}}}}}"#);
+                assert!(
+                    ActionWireEnvelope::from_json_with_schema(&json, &module).is_err(),
+                    "{json}",
+                );
+                assert!(ActionWireEnvelope::from_json(&json).is_err(), "{json}");
+            }
+        }
+        for (action, value, payload) in [
+            (
+                "unsigned",
+                r#"{"$u64":"18446744073709551615"}"#,
+                UiValue::U64(u64::MAX),
+            ),
+            ("unsigned", "null", UiValue::Null),
+            (
+                "dynamic",
+                r#"[{"$u64":"1"}]"#,
+                UiValue::List([UiValue::U64(1)].into()),
+            ),
+        ] {
+            let json = format!(r#"{{"action":"{action}","payload":{{"value":{value}}}}}"#);
+            let expected = ActionWireEnvelope {
+                action: action.into(),
+                payload: ActionWirePayload::Payload(payload),
+            };
+            assert_eq!(
+                ActionWireEnvelope::from_json_with_schema(&json, &module).unwrap(),
+                expected,
+            );
+            assert_eq!(expected.to_json_with_schema(&module).unwrap(), json);
+        }
+        let forged = ActionWireEnvelope {
+            action: "dynamic".into(),
+            payload: ActionWirePayload::Payload(UiValue::List(
+                [object([("$u64", "1".into())])].into(),
+            )),
+        };
+        assert!(matches!(
+            forged.to_json_with_schema(&module),
+            Err(ActionWireError::InvalidValue),
+        ));
+        assert!(matches!(
+            forged.to_json(),
+            Err(ActionWireError::InvalidValue)
+        ));
+        for invalid in [
+            r#"{"action":"unsigned","payload":{"value":1}}"#,
+            r#"{"action":"unsigned","payload":"absent"}"#,
+        ] {
+            assert!(ActionWireEnvelope::from_json_with_schema(invalid, &module).is_err());
         }
     }
 

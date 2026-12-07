@@ -98,6 +98,10 @@ impl MountedBlueprint {
                 && program.rtl_rules == self.program.rtl_rules
                 && sites.is_empty()
                 && (style_spans.is_some() || theme_only)
+                && !self.nodes.iter().any(|(id, node)| {
+                    self.is_live_node(id)
+                        && crate::patch::validation::has_private_geometry(program, store, node)
+                })
             {
                 return self.prepare_styles(
                     tree,
@@ -245,6 +249,7 @@ impl MountedBlueprint {
                     program,
                     expansion.store,
                     roots,
+                    next_themes,
                 )?;
                 crate::patch::portal::validate_candidate(roots)?;
                 self.preflight_virtual_owners(tree)?;

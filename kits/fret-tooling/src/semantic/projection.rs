@@ -5,6 +5,64 @@ use fret_data::schema::{DescriptorCatalog, TagDescriptor};
 use super::*;
 use crate::catalog::{TagResolveError, TagScope};
 
+// The asset loader applies the same bounds to the strict import graph.
+const MAX_IMPORT_DEPTH: usize = 32;
+const MAX_IMPORT_PROJECTIONS: usize = 512;
+
+impl DocumentIndex {
+    /// Visible module projections in authored order, following public edges after the first hop.
+    pub fn visible_imports<'a>(
+        &'a self,
+        offset: usize,
+        resolve: impl Fn(&DocumentIndex, &str) -> Option<&'a DocumentIndex>,
+    ) -> Vec<(Option<String>, &'a DocumentIndex)> {
+        let mut pending: Vec<_> = self
+            .imports()
+            .iter()
+            .rev()
+            .filter(|import| covers(import.scope, offset))
+            .filter_map(|import| {
+                Some((
+                    resolve(self, &import.path)?,
+                    import.alias.clone(),
+                    vec![self.uri()],
+                ))
+            })
+            .collect();
+        let mut seen = BTreeSet::new();
+        let mut visible = Vec::new();
+        while let Some((index, prefix, mut path)) = pending.pop() {
+            if visible.len() == MAX_IMPORT_PROJECTIONS {
+                break;
+            }
+            if path.len() == MAX_IMPORT_DEPTH
+                || path.contains(&index.uri())
+                || !seen.insert((index.uri(), prefix.clone()))
+            {
+                continue;
+            }
+            path.push(index.uri());
+            pending.extend(
+                index
+                    .imports()
+                    .iter()
+                    .rev()
+                    .filter(|import| import.exported)
+                    .filter_map(|import| {
+                        let target = resolve(index, &import.path)?;
+                        let name = match (&prefix, &import.alias) {
+                            (Some(parent), Some(alias)) => Some(format!("{parent}::{alias}")),
+                            (None, alias) | (alias, None) => alias.clone(),
+                        };
+                        Some((target, name, path.clone()))
+                    }),
+            );
+            visible.push((prefix, index));
+        }
+        visible
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct SlotBinding {
     pub span: ByteSpan,

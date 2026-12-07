@@ -3,11 +3,130 @@ use fret_core::{
     UiAction, UiTree, ValueEdit,
 };
 use fret_data::{
-    DataStore, UiValue,
+    BlueprintDraft, DataStore, MountId, SandboxPolicy, UiValue,
     expr::VectorChannel,
     parse_blueprint,
     patch::{mount_blueprint, patch_blueprint},
 };
+
+#[test]
+fn optional_forwarding_selects_the_first_supplied_writer_through_wrappers() {
+    let source = r#"@fret(1)
+        extern primary: String? = "document.primary"
+        extern secondary: String? = "document.secondary"
+        template Field {
+            param inout value: String? = null
+            text_input &input { value <=>? value }
+        }
+        template Inner {
+            param inout outer_param: String? = "Unused outer default"
+            param inout inner_param: String? = "Unused inner default"
+            state local_value: String = "Local"
+            Field(value <=>? FORWARD)
+        }
+        template Wrapper {
+            param inout first: String? = null
+            param inout second: String? = null
+            Inner(outer_param <=>? first, inner_param <=>? second)
+        }
+        template Main { Wrapper(ACTUALS) }
+    "#;
+    for (actuals, primary, display, writer, policy) in [
+        (
+            "first <=> primary using enter, second <=> secondary using blur",
+            Some("Primary"),
+            "Primary",
+            "document.primary",
+            CommitPolicy::Enter,
+        ),
+        (
+            "second <=> secondary using blur",
+            Some("Primary"),
+            "Secondary",
+            "document.secondary",
+            CommitPolicy::Blur,
+        ),
+        (
+            "",
+            Some("Primary"),
+            "Local",
+            "local_value",
+            CommitPolicy::Change,
+        ),
+        (
+            "first <=> primary using enter, second <=> secondary using blur",
+            None,
+            "Secondary",
+            "document.primary",
+            CommitPolicy::Enter,
+        ),
+    ] {
+        for forwarding in [
+            "outer_param ?? inner_param ?? local_value",
+            "(outer_param ?? (inner_param ?? local_value))",
+        ] {
+            let context = (actuals, primary, forwarding);
+            let blueprint = parse_blueprint(
+                &source
+                    .replace("FORWARD", forwarding)
+                    .replace("ACTUALS", actuals),
+            )
+            .unwrap();
+            let manifest = blueprint
+                .clone()
+                .compile(&[])
+                .unwrap()
+                .manifest("Main")
+                .unwrap();
+            let mut writes = manifest
+                .write_paths
+                .iter()
+                .map(|path| path.name.as_str())
+                .collect::<Vec<_>>();
+            writes.sort_unstable();
+            writes.dedup();
+            assert_eq!(writes, [writer], "{context:?}");
+
+            let mut tree = UiTree::new();
+            let mut store = DataStore::new();
+            let namespace = MountId("mod.editor".into());
+            let mut sandbox = SandboxPolicy::for_mount(namespace.clone());
+            sandbox.allow_read("document.primary");
+            sandbox.allow_read("document.secondary");
+            for (actual, path) in [
+                ("first <=>", "document.primary"),
+                ("second <=>", "document.secondary"),
+            ] {
+                if actuals.contains(actual) {
+                    sandbox.allow_write(path);
+                }
+            }
+            let [first, second] =
+                ["document.primary", "document.secondary"].map(|name| store.path(name));
+            let primary_value = primary.map_or(UiValue::Null, UiValue::from);
+            let _ = store.set(first, primary_value.clone());
+            assert_eq!(store.get(first), Some(&primary_value));
+            assert!(store.set(second, "Secondary".into()));
+            let mount = BlueprintDraft::new(blueprint)
+                .mount(&mut tree, &mut store, "Main", Some(namespace), &sandbox)
+                .unwrap_or_else(|error| panic!("{context:?}: {error:?}"));
+            let [input]: [_; 1] = tree.children(mount.root()).try_into().unwrap();
+            assert_eq!(
+                tree.kind(input),
+                Some(&NodeKind::Text(display.into())),
+                "{context:?}"
+            );
+            let binding = mount.write_binding(input, "value").unwrap();
+            assert_eq!(binding.commit, policy, "{context:?}");
+            let path = store.resolve_path(binding.path).unwrap();
+            if writer == "local_value" {
+                assert!(path.ends_with(".local_value"), "{path}");
+            } else {
+                assert_eq!(path, writer, "{context:?}");
+            }
+        }
+    }
+}
 
 #[test]
 fn text_value_forwarded_through_wrappers_owns_its_subscription_write_target_and_commit_policy() {

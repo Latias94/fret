@@ -353,6 +353,11 @@ impl DocumentIndex {
                 }
             }
             K::ExportPart => self.collect_public_part(node),
+            K::Track if identifier(node, 0).is_some_and(|token| token.text() == "play") => {
+                if let Some(token) = string_token(node) {
+                    self.string_reference(R::Keyframes, &token);
+                }
+            }
             K::DirectiveAttachment | K::StandaloneLeaf | K::StandaloneBlock => {
                 self.collect_directive(node)
             }
@@ -362,7 +367,10 @@ impl DocumentIndex {
     }
 
     fn collect_import(&mut self, node: &SyntaxNode) {
-        let alias = identifier(node, 2);
+        let alias = direct_tokens(node)
+            .skip_while(|token| token.text() != "as")
+            .nth(1)
+            .filter(|token| token.kind() == K::Ident);
         if let Some(token) = &alias {
             self.symbol(
                 node,
@@ -386,6 +394,9 @@ impl DocumentIndex {
                 span,
                 alias: alias.map(|token| token.text().to_owned()),
                 scope: scope_of(node, &[K::Theme, K::Module]),
+                exported: direct_tokens(node)
+                    .next()
+                    .is_some_and(|token| token.text() == "export"),
             });
         }
     }
@@ -477,7 +488,77 @@ impl DocumentIndex {
                     self.symbol_in_scope(node, S::PrivatePart, text, range, bytes(owner.range()));
                 }
             }
+            "animation" => {
+                if let Some(token) =
+                    directive_field(&payload, "frames").and_then(|field| string_token(&field))
+                {
+                    self.string_reference(ReferenceKind::Keyframes, &token);
+                }
+            }
+            "theme" => {
+                if let Some(field) = directive_field(&payload, "apply") {
+                    if let Some(literal) =
+                        child(&field, K::LiteralExpr).and_then(|node| string_token(&node))
+                    {
+                        self.string_reference(ReferenceKind::Theme, &literal);
+                    } else if let Some(list) = child(&field, K::ListExpr) {
+                        for literal in list.children().filter(|item| item.kind() == K::LiteralExpr)
+                        {
+                            if let Some(token) = string_token(&literal) {
+                                self.string_reference(ReferenceKind::Theme, &token);
+                            }
+                        }
+                    }
+                }
+            }
             _ => {}
+        }
+    }
+
+    fn string_reference(&mut self, kind: ReferenceKind, token: &SyntaxToken) {
+        let Some(decoded) = fret_syntax::decode_string_literal(token.text()) else {
+            return;
+        };
+        if !decoded.split("::").all(value_name) {
+            return;
+        }
+        let Some(opener) = token.text().find('"') else {
+            return;
+        };
+        let mut source = &token.text()[opener + 1..];
+        let mut start = token.range().start + opener as u32 + 1;
+        let mut segments = decoded.split("::").peekable();
+        let mut qualifier = None;
+        while let Some(segment) = segments.next() {
+            let alias = segments.peek().is_some();
+            // Valid names are ASCII. A cooked escape in a name can only be a Unicode scalar escape.
+            let Some(name) = encoded_prefix(source, segment.len()) else {
+                return;
+            };
+            let end = start + name.len() as u32;
+            self.reference(
+                if alias {
+                    ReferenceKind::ImportAlias
+                } else {
+                    kind
+                },
+                segment,
+                qualifier.clone(),
+                TextRange::new(start, end),
+                None,
+            );
+            if alias {
+                let Some(separator) = encoded_prefix(&source[name.len()..], 2) else {
+                    return;
+                };
+                let consumed = name.len() + separator.len();
+                source = &source[consumed..];
+                start += consumed as u32;
+                qualifier = Some(qualifier.map_or_else(
+                    || segment.to_owned(),
+                    |prefix| format!("{prefix}::{segment}"),
+                ));
+            }
         }
     }
 
@@ -655,4 +736,37 @@ impl DocumentIndex {
             });
         }
     }
+}
+
+fn directive_field(payload: &SyntaxNode, name: &str) -> Option<SyntaxNode> {
+    payload.children().find(|child| {
+        child.kind() == K::DirectiveField && key(child).is_some_and(|key| trimmed(&key).0 == name)
+    })
+}
+
+fn string_token(node: &SyntaxNode) -> Option<SyntaxToken> {
+    direct_tokens(node).find(|token| matches!(token.kind(), K::String | K::Raw))
+}
+
+pub(super) fn value_name(name: &str) -> bool {
+    name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        && name.split('_').all(|segment| {
+            !segment.is_empty()
+                && segment
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+        })
+}
+
+fn encoded_prefix(text: &str, decoded_len: usize) -> Option<&str> {
+    let mut rest = text;
+    for _ in 0..decoded_len {
+        let len = if rest.starts_with("\\u{") {
+            rest.find('}')? + 1
+        } else {
+            1
+        };
+        rest = rest.get(len..)?;
+    }
+    text.get(..text.len() - rest.len())
 }

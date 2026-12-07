@@ -325,10 +325,7 @@ impl Program {
                 let kind = match item.tag.as_str() {
                     "transition" => TrackKind::Transition(property(name, item.span)?),
                     "play" => {
-                        let name = source.canonical_name(item.span.file_id, name);
-                        let frames = keyframes.get(name.as_ref()).ok_or_else(|| {
-                            invalid(item.span, format!("unknown keyframes `{name}`"))
-                        })?;
+                        let frames = keyframes.resolve(source, item.require_arg(0)?)?;
                         let mut markers: Vec<_> = frames.markers.iter().collect();
                         // Keyframes store markers by time. A zero-duration play can collapse
                         // different offsets, so allocate IDs in authored order.
@@ -552,7 +549,7 @@ mod tests {
             PropExpr::Expression(_)
         ));
         let source = parse_blueprint(&format!("@fret(1)\n{frames}"))?;
-        let frames = keyframes(&source, None)?;
+        let frames = keyframes(&source, None, Arc::default())?;
         Program::link(
             &declaration,
             domain,
@@ -970,10 +967,9 @@ mod tests {
     fn reduced_motion_releases_leases_and_skips_decorative_markers() {
         let frames = r#"
             action finished() = "finished"
-            action intermediate() = "intermediate"
             keyframes fade {
                 from { opacity: 0; @cue(marker, "audio/decorative") }
-                50% { emit intermediate() }
+                50% { @cue(marker, "audio/intermediate") }
                 to { opacity: 1; emit finished() }
             }
         "#;

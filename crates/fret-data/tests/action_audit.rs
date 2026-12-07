@@ -143,7 +143,7 @@ fn nested_records_use_the_registered_field_contract() {
 }
 
 const COMPOSED: &str = r#"@fret(1)
-extern incoming: List<u64>
+extern incoming: Value
 state edited: Bool = false
 action first()
 action observed(Bool)

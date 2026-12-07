@@ -198,7 +198,8 @@ data_records! {
     [Default] pub struct CompiledModule {
         source: Arc<UiBlueprint>, authored_source: Option<Arc<UiBlueprint>>, sandbox: Option<Sandbox>, symbols: PathInterner,
         templates: FxHashMap<SmolStr, Template>, base: Theme, themes: FxHashMap<SmolStr, Theme>,
-        visible: Vec<FxHashSet<u32>>, named_templates: FxHashMap<(u32, SmolStr), SmolStr>,
+        visible: Arc<[FxHashSet<u32>]>, named_templates: FxHashMap<(u32, SmolStr), SmolStr>,
+        theme_declarations: FxHashMap<Span, SmolStr>, theme_references: FxHashMap<Span, Arc<[SmolStr]>>,
         sites: Option<instances::AuthoredSites>,
         keymaps: Vec<keymap::AuthoredKeyBinding>,
         color_schemes: [Option<SmolStr>; 2], high_contrast: Option<SmolStr>, anchors: bool, style_anchors: bool,

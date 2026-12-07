@@ -4,7 +4,10 @@ use fret_data::asset::{
     load_blueprint,
 };
 use fret_data::patch::mount_blueprint;
-use fret_data::{DataStore, UiBlueprint};
+use fret_data::{
+    ActionPermission, BlueprintDraft, DataStore, MountId, SandboxPolicy, UiBlueprint,
+    ValidationKind,
+};
 
 fn catalog(roots: PackageRoots, files: &[(&str, &'static str)]) -> MemoryAssetProvider {
     let mut provider = MemoryAssetProvider::new(roots);
@@ -22,6 +25,182 @@ fn root(provider: &mut MemoryAssetProvider) -> UiBlueprint {
         panic!("expected ready source graph");
     };
     blueprint
+}
+
+const NAMED_LAYERS: &str = r#"@fret(1)
+keyframes internal { to { opacity: 0.5 } }
+export keyframes appear { to { translate-x: 10px } }
+theme internal { style (.panel) { opacity: 0.4 } }
+export theme pale { export style (.panel) { opacity: 0.5 } }
+export theme dim { export style (.panel) { opacity: 0.25 } }
+export template Panel {
+    box @theme(apply: "internal") { key: "internal"; class: "panel" }
+}
+"#;
+
+const MOTION_IMPORTS: &[(&str, &str)] = &[
+    (
+        "barrel.fret",
+        "@fret(1)\nexport import \"skin.fret\" as skin\n",
+    ),
+    ("skin.fret", NAMED_LAYERS),
+];
+
+#[test]
+fn motion_and_theme_names_link_in_their_declaring_module() {
+    let entry = r#"@fret(1)
+import "barrel.fret" as ui
+enum Mode { Ready, Active }
+template Main {
+    state mode: Mode = Ready
+    choreography flow(mode) {
+        from Ready -> Active {
+            &panel { play "ui::skin::appear" duration: 100ms curve: "linear" }
+        }
+    }
+    box &panel @theme(apply: ["ui::skin::pale", r"ui::skin::dim"]) {
+        class: "panel"
+        key: "panel"
+    }
+    box @animation(track: "entrance", frames: "ui::skin::appear", duration: 100ms, curve: "linear")
+    ui::skin::Panel()
+}
+"#;
+    let files = [("root.fret", entry)]
+        .into_iter()
+        .chain(MOTION_IMPORTS.iter().copied());
+    let mut provider = catalog(PackageRoots::new(), &files.collect::<Vec<_>>());
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mounted =
+        mount_blueprint(&mut tree, &mut store, root(&mut provider), "Main", None).unwrap();
+    for (key, opacity) in [("panel", 0.25), ("internal", 0.4)] {
+        let node = tree.find_by_key(mounted.root(), key).unwrap();
+        assert_eq!(tree.style(node).unwrap().opacity, opacity);
+    }
+}
+
+#[test]
+fn motion_and_theme_names_require_visible_exports() {
+    for (imports, reference, diagnostic) in [
+        (
+            "import \"barrel.fret\" as ui",
+            "@theme(apply: \"ui::skin::internal\")",
+            "unknown theme",
+        ),
+        (
+            "import \"barrel.fret\" as ui",
+            "@animation(track: \"pulse\", frames: \"ui::skin::internal\", duration: 100ms, curve: \"linear\")",
+            "unknown keyframes",
+        ),
+        (
+            "import \"private.fret\" as ui",
+            "@theme(apply: \"ui::skin::pale\")",
+            "unknown theme",
+        ),
+        (
+            "import \"private.fret\" as ui",
+            "@animation(track: \"pulse\", frames: \"ui::skin::appear\", duration: 100ms, curve: \"linear\")",
+            "unknown keyframes",
+        ),
+    ] {
+        let mut provider = catalog(
+            PackageRoots::new(),
+            &[
+                MOTION_IMPORTS[0],
+                MOTION_IMPORTS[1],
+                ("private.fret", "@fret(1)\nimport \"skin.fret\" as skin\n"),
+            ],
+        );
+        let source = format!("@fret(1)\n{imports}\ntemplate Main {{ box {reference} }}");
+        provider
+            .insert("root.fret", AssetBytes::Shared(source.into_bytes().into()))
+            .unwrap();
+        let error = root(&mut provider).compile(&[]).unwrap_err();
+        assert!(error.message.contains(diagnostic), "{error}");
+    }
+}
+
+#[test]
+fn exported_keyframes_preserve_their_declaring_module_and_mount_action_grant() {
+    const ROOT: &str = r#"@fret(1)
+import "motion.fret" as ui
+action arrived() = "mod.editor.arrived"
+style (.pulse) {
+    @animation(track: "enter", frames: "ui::pulse", duration: 0ms, curve: "linear")
+}
+template Main { box { class: "pulse" } }
+"#;
+    let load = |motion| {
+        root(&mut catalog(
+            PackageRoots::new(),
+            &[("root.fret", ROOT), ("motion.fret", motion)],
+        ))
+    };
+    let undeclared = load(
+        r#"@fret(1)
+export keyframes pulse { to { emit ("mod.editor.arrived")() } }
+"#,
+    );
+    let error = undeclared.compile(&[]).unwrap_err();
+    assert!(
+        error
+            .message
+            .contains("action is not declared without a payload in this module"),
+        "{error}"
+    );
+
+    let declared = BlueprintDraft::new(load(
+        r#"@fret(1)
+action arrived() = "mod.editor.arrived"
+export keyframes pulse { to { emit arrived() } }
+"#,
+    ));
+    let namespace = MountId("mod.editor".into());
+    let mut policy = SandboxPolicy::for_mount(namespace.clone());
+    policy.allow_asset("motion.fret");
+    let mut tree = UiTree::new();
+    tree.set_reduced_motion(true);
+    let mut store = DataStore::new();
+    let error = declared
+        .mount(
+            &mut tree,
+            &mut store,
+            "Main",
+            Some(namespace.clone()),
+            &policy,
+        )
+        .unwrap_err();
+    assert_eq!(error[0].kind, ValidationKind::Action);
+    assert!(tree.pending_actions().is_empty());
+
+    policy.allow_action("mod.editor.arrived", ActionPermission::default());
+    let mut mount = declared
+        .mount(&mut tree, &mut store, "Main", Some(namespace), &policy)
+        .unwrap();
+    let node = tree.children(mount.root())[0];
+    let _ = tree.tick_animations(0.0);
+    let actions: Vec<_> = store
+        .publish_frame(&mut tree, [&mut mount])
+        .unwrap()
+        .into_actions()
+        .collect();
+    let [
+        fret_core::UiAction::Trigger {
+            source,
+            action,
+            payload: None,
+            ..
+        },
+    ] = actions.as_slice()
+    else {
+        panic!("expected one terminal marker, got {actions:?}");
+    };
+    assert_eq!(*source, node);
+    assert_eq!(
+        store.action_interner().resolve(*action),
+        Some("mod.editor.arrived")
+    );
 }
 
 const LEAF: &str = r#"@fret(1)

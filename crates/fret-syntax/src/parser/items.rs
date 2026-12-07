@@ -407,8 +407,10 @@ impl Parser<'_> {
                 p.attachments(Owner::Arm);
                 p.block(|p| {
                     p.node(K::NodeArm, |p| {
-                        p.pattern();
-                        p.expect(K::Arrow);
+                        p.mode(true, |p| {
+                            p.pattern();
+                            p.expect(K::Arrow);
+                        });
                         p.arm();
                         p.block_end();
                     })
@@ -473,6 +475,19 @@ impl Parser<'_> {
                         });
                     });
                 });
+                if p.kind() == K::Amp {
+                    p.node(K::ErrorNode, |p| {
+                        let start = p.bump().range.start;
+                        if p.kind() == K::Ident {
+                            p.bump();
+                        }
+                        p.error_at(
+                            D::UnexpectedToken,
+                            TextRange::new(start, p.previous),
+                            "node handle `&name` must appear before `(...)`, e.g. `Tag &name(...)`",
+                        );
+                    });
+                }
             }
             loop {
                 match p.kind() {

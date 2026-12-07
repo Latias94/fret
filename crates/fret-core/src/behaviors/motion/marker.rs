@@ -49,9 +49,15 @@ impl MarkerBudget {
 }
 
 #[derive(Debug)]
+enum MarkerResume {
+    Crossing { iteration: f64, next: usize },
+    Snap { next: usize },
+}
+
+#[derive(Debug)]
 pub(super) struct MarkerCursor {
     through: f64,
-    resume: Option<(f64, usize)>,
+    resume: Option<MarkerResume>,
     reversed: bool,
 }
 
@@ -71,6 +77,10 @@ impl MarkerCursor {
 
     pub(super) fn pending(&self) -> bool {
         self.resume.is_some()
+    }
+
+    pub(super) fn snapping(&self) -> bool {
+        matches!(self.resume, Some(MarkerResume::Snap { .. }))
     }
 
     pub(super) fn reposition(&mut self, elapsed: f64, animation: &Animation, reversed: bool) {
@@ -93,6 +103,80 @@ impl Animation {
                 .markers
                 .windows(2)
                 .all(|pair| pair[0].offset <= pair[1].offset)
+    }
+
+    fn pending_terminal_start(&self, cursor: &MarkerCursor) -> Option<usize> {
+        if let Some(MarkerResume::Snap { next }) = cursor.resume {
+            return Some(next);
+        }
+        if cursor.reversed {
+            return None;
+        }
+
+        let last = self.iteration_count() - 1.0;
+        // A reversed alternating iteration starts at the previous iteration's turn.
+        let iteration =
+            if last > 0.0 && self.direction.alternates() && self.direction.reversed(last) {
+                last - 1.0
+            } else {
+                last
+            };
+        let descending = self.direction.reversed(iteration);
+        let crossing = if descending {
+            iteration
+        } else {
+            iteration + 1.0
+        };
+        if cursor.through >= crossing {
+            return None;
+        }
+        if let Some(MarkerResume::Crossing {
+            iteration: queued,
+            next,
+        }) = cursor.resume
+        {
+            if queued > iteration {
+                return None;
+            }
+            if queued == iteration {
+                if self.markers[next].offset == 1.0 {
+                    return Some(next);
+                }
+                if descending {
+                    return None;
+                }
+            }
+        }
+        Some(self.markers.partition_point(|marker| marker.offset < 1.0))
+    }
+
+    pub(super) fn queue_snap_emits(
+        &self,
+        tree: &mut UiTree,
+        id: NodeId,
+        (source_kind, seat): (ChangeSource, SeatId),
+        cursor: &mut MarkerCursor,
+        budget: &mut MarkerBudget,
+    ) {
+        let first = self.pending_terminal_start(cursor);
+        cursor.through = self.iteration_count();
+        cursor.resume = None;
+        let end = self.markers.len();
+        let Some(first) = first.filter(|&first| first < end) else {
+            return;
+        };
+        budget.first.get_or_insert(id);
+        // Bound the scan even when cues are interleaved with terminal actions.
+        let next = first + (end - first).min(budget.remaining);
+        for marker in &self.markers[first..next] {
+            if let MarkerEvent::Emit(action) = marker.event {
+                tree.emit_trigger(id, action, None, source_kind, seat);
+            }
+        }
+        budget.remaining -= next - first;
+        if next < end {
+            cursor.resume = Some(MarkerResume::Snap { next });
+        }
     }
 
     pub(super) fn queue_markers(
@@ -120,12 +204,10 @@ impl Animation {
         let count = self.iteration_count();
         let alternate = self.direction.alternates();
         let first_iteration = before.max(0.0).floor().min(count - 1.0);
-        let (mut iteration, mut resume) = cursor
-            .resume
-            .take()
-            .map_or((first_iteration, None), |(iteration, index)| {
-                (iteration, Some(index))
-            });
+        let (mut iteration, mut resume) = match cursor.resume.take() {
+            Some(MarkerResume::Crossing { iteration, next }) => (iteration, Some(next)),
+            _ => (first_iteration, None),
+        };
         let mut point = None;
         let mut emit = |first: usize, end: usize| {
             if first >= end {
@@ -203,7 +285,7 @@ impl Animation {
                     // Cross offsets in reverse, retaining source order within each one.
                     let next = emit(resume.take().unwrap_or(group), end);
                     if next < end {
-                        cursor.resume = Some((iteration, next));
+                        cursor.resume = Some(MarkerResume::Crossing { iteration, next });
                         return;
                     }
                     end = group;
@@ -211,7 +293,7 @@ impl Animation {
             } else {
                 let next = emit(resume.take().unwrap_or(first), end);
                 if next < end {
-                    cursor.resume = Some((iteration, next));
+                    cursor.resume = Some(MarkerResume::Crossing { iteration, next });
                     return;
                 }
             }
@@ -233,6 +315,158 @@ mod tests {
 
     use super::*;
     use crate::behaviors::{AnimationDirection, AnimationIterations};
+
+    #[test]
+    fn reduced_motion_delivers_only_the_last_pending_terminal_crossing() {
+        use AnimationDirection::*;
+
+        for (direction, iterations, elapsed, pending) in [
+            (Normal, u32::MAX, 0.25, true),
+            (Reverse, 1, 0.25, false),
+            (Alternate, 2, 0.75, true),
+            (Alternate, 2, 1.25, false),
+            (AlternateReverse, 2, 1.25, true),
+        ] {
+            let mut tree = UiTree::new();
+            let id = tree.spawn(crate::NodeKind::Box, Default::default());
+            let terminal = ActionId(2);
+            tree.set_animation(
+                id,
+                Some(Animation {
+                    direction,
+                    iterations: AnimationIterations::Count(NonZeroU32::new(iterations).unwrap()),
+                    markers: vec![
+                        AnimationMarker {
+                            offset: 0.5,
+                            event: MarkerEvent::Emit(ActionId(1)),
+                        },
+                        AnimationMarker {
+                            offset: 1.0,
+                            event: MarkerEvent::Emit(terminal),
+                        },
+                    ],
+                    ..Animation::default()
+                }),
+            );
+            let _ = tree.tick_animations(elapsed);
+            drop(tree.drain_actions());
+
+            tree.set_reduced_motion(true);
+            let actions = tree.drain_actions().collect::<Vec<_>>();
+            assert_eq!(actions.len(), usize::from(pending), "{direction:?}");
+            if pending {
+                assert!(
+                    matches!(actions[0], UiAction::Trigger { action, .. } if action == terminal)
+                );
+            }
+            assert!(!tree.animation_running(id));
+        }
+    }
+
+    #[test]
+    fn a_snap_resumes_terminal_emits_in_source_order_with_the_existing_budget() {
+        let mut tree = UiTree::new();
+        let id = tree.spawn(crate::NodeKind::Box, Default::default());
+        let seat = SeatId(7);
+        let end = ActionId(1);
+        tree.set_event_actions(id, &[(EventKind::AnimationEnd, end)]);
+        tree.set_cue_capacity(1);
+        let expected = (0..2 * MARKER_BUDGET as u32 + 2)
+            .map(|index| ActionId(index + 10))
+            .collect::<Vec<_>>();
+        let mut markers = expected
+            .iter()
+            .map(|&action| AnimationMarker {
+                offset: 1.0,
+                event: MarkerEvent::Emit(action),
+            })
+            .collect::<Vec<_>>();
+        markers.insert(
+            MARKER_BUDGET,
+            AnimationMarker {
+                offset: 1.0,
+                event: MarkerEvent::Cue(CueSpec {
+                    cue: CueId("terminal".into()),
+                    haptic: HapticKind::Light,
+                    param: None,
+                }),
+            },
+        );
+        tree.set_animation_for_seat(
+            id,
+            Some(Animation {
+                markers,
+                ..Animation::default()
+            }),
+            ChangeSource::Gamepad,
+            seat,
+        );
+        let delivered = |tree: &mut UiTree| {
+            tree.drain_actions()
+                .map(|event| match event {
+                    UiAction::Trigger {
+                        source,
+                        action,
+                        payload: None,
+                        source_kind: ChangeSource::Gamepad,
+                        seat: origin,
+                        ..
+                    } if source == id && origin == seat => action,
+                    _ => panic!("unexpected action {event:?}"),
+                })
+                .collect::<Vec<_>>()
+        };
+
+        assert!(tree.tick_animations(1.0));
+        assert_eq!(delivered(&mut tree), expected[..MARKER_BUDGET]);
+
+        tree.set_reduced_motion(true);
+        let delivered_before_resume = 2 * MARKER_BUDGET - 1;
+        assert_eq!(
+            delivered(&mut tree),
+            expected[MARKER_BUDGET..delivered_before_resume]
+        );
+        assert!(tree.has_active_animations());
+
+        tree.set_reduced_motion(false);
+        assert!(
+            delivered(&mut tree)
+                .into_iter()
+                .eq(expected[delivered_before_resume..]
+                    .iter()
+                    .copied()
+                    .chain([end]))
+        );
+        assert!(tree.drain_cues().next().is_none());
+        assert!(!tree.animation_running(id));
+    }
+
+    #[test]
+    fn retiring_an_occupant_discards_queued_and_pending_snap_emits() {
+        let mut tree = UiTree::new();
+        let id = tree.spawn(crate::NodeKind::Box, Default::default());
+        tree.set_reduced_motion(true);
+        tree.set_animation(
+            id,
+            Some(Animation {
+                markers: vec![
+                    AnimationMarker {
+                        offset: 1.0,
+                        event: MarkerEvent::Emit(ActionId(1)),
+                    };
+                    MARKER_BUDGET + 1
+                ],
+                ..Animation::default()
+            }),
+        );
+        assert_eq!(tree.pending_actions().len(), MARKER_BUDGET);
+        assert!(tree.animation_running(id));
+
+        assert!(tree.retire_occupant(id).is_some());
+        let _ = tree.tick_animations(0.0);
+        assert!(tree.pending_actions().is_empty());
+        assert!(!tree.animation_running(id));
+    }
 
     #[test]
     fn large_steps_through_short_infinite_timelines_keep_marker_work_bounded() {
