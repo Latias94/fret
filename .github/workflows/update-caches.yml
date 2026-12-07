@@ -150,6 +150,10 @@ jobs:
           components: ${{ matrix.components }}
           target: ${{ matrix.rust_target }}
 
+      - name: Install Linux system dependencies
+        if: steps.exact.outputs.cache-hit != 'true' && matrix.mode != 'wasm32'
+        uses: ./.github/actions/install-linux-deps
+
       - name: Warm Ubuntu native dependencies & workspace rlibs (check + clippy + test + fuzz)
         if: steps.exact.outputs.cache-hit != 'true' && matrix.mode == 'ubuntu-native'
         shell: bash

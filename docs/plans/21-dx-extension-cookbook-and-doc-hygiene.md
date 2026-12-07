@@ -2,7 +2,7 @@
 
 - **Priority**: P2 (bounded parallel tracks alongside Plans 15–20; ongoing App/Studio/Game visual & UX audits continue in the standing [Component Craft Standards](../component-craft-standards.md) ledger rather than an open-ended plan)
 - **Status**: Planned ([execution index](README.md#plan-index-by-priority))
-- **Owning ADRs**: [ADR-0002](../adr/0002-capability-placement.md), [ADR-0012](../adr/0012-skin-agnostic-controls.md), [ADR-0024](../adr/0024-validated-tooling.md), [ADR-0025](../adr/0025-open-registry-delivery.md)
+- **Owning ADRs**: [ADR-0002](../adr/0002-capability-placement.md), [ADR-0012](../adr/0012-skin-agnostic-controls.md), [ADR-0024](../adr/0024-validated-tooling.md), [ADR-0025](../adr/0025-source-registries.md)
 - **Crates & Paths**: `docs/custom-controls-cookbook.md`, `docs/component-craft-standards.md`, `crates/fret-devtools`, `kits/fret-cli`, `kits/fret-lsp`, `tools/`, `.github/workflows/`
 
 ---

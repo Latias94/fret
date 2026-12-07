@@ -1,0 +1,14 @@
+name: Install Linux System Dependencies
+description: Install minimal native Linux development headers required by Fret (fontconfig for system-fonts).
+
+runs:
+  using: composite
+  steps:
+    - name: Install Linux packages (fontconfig)
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo apt-get update -qq
+        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+          pkg-config \
+          libfontconfig1-dev
