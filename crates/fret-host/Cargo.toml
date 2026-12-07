@@ -45,6 +45,10 @@ required-features = ["backend-wgpu", "hot-reload"]
 name = "phantom_hud"
 required-features = ["backend-wgpu"]
 
+[[example]]
+name = "three_kingdoms_menu"
+required-features = ["backend-wgpu"]
+
 [[test]]
 name = "phantom_hud"
 required-features = ["backend-wgpu"]

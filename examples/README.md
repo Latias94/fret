@@ -17,6 +17,18 @@ cargo run --release -p fret-host --example phantom_hud
 cargo test --release -p fret-host --test phantom_hud warmed_frame_has_no_heap_allocations -- --nocapture
 ```
 
+## Three Kingdoms Tactical Menu
+
+The Persona-inspired RPG menu showcase interleaves an animated WGSL stage shader with `@fret(1)`
+staggered spring menus, character portraits, equipment/skill/item/status sub-menus, and gamepad/keyboard
+navigation.
+[Example source](../crates/fret-host/examples/three_kingdoms_menu.rs) · [Menu asset](three_kingdoms_menu.fret)
+
+```bash
+cargo run --release -p fret-host --example three_kingdoms_menu
+cargo run --release -p fret-host --example three_kingdoms_menu -- --capture /tmp/tk-shots
+```
+
 ## Game HUD and diegetic 3D UI
 
 ```bash
