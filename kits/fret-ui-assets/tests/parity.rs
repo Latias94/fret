@@ -449,22 +449,26 @@ fn story_palettes_follow_the_host_environment_without_remounting() {
 
     let mut assets = overlay();
     let tags = tags();
-    for (uri, page) in [
-        ("@fret-ui/stories/app/collections.fret", "collections_page"),
-        ("@fret-ui/stories/app/craft.fret", "craft_page"),
-        ("@fret-ui/stories/app/workspace.fret", "workspace_page"),
-        ("@fret-ui/stories/studio/workspace.fret", "studio_gallery"),
+    for (package, story, page) in [
+        ("app", "collections", "collections_page"),
+        ("app", "craft", "craft_page"),
+        ("app", "workspace", "workspace_page"),
+        ("studio", "workspace", "studio_gallery"),
     ] {
+        let uri = format!("@fret-ui/stories/{package}/{story}.fret");
         let shell = format!(
             r#"
             @fret(1)
 
             import "{uri}"
             theme light @theme(palette: "light") {{
+                import "@fret-ui/{package}/themes/light.fret"
             }}
             theme dark @theme(palette: "dark") {{
+                import "@fret-ui/{package}/themes/dark.fret"
             }}
             theme high_contrast @theme(contrast: true) {{
+                import "@fret-ui/{package}/themes/high-contrast.fret"
             }}
             template Shell {{
                 box &shell {{

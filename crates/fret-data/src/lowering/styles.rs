@@ -333,7 +333,8 @@ impl Lower {
                 self.at(&frame),
                 "missing keyframe offset",
             )?;
-            let value = match value.text() {
+            let spelling = value.text();
+            let value = match spelling {
                 "from" => 0.,
                 "to" => 1.,
                 text => text
@@ -347,6 +348,12 @@ impl Lower {
             };
             self.at(&frame)
                 .ensure(offsets.insert(value.to_bits()), "duplicate keyframe offset")?;
+            if spelling != "to"
+                && (value != 1.0 || !exact_terminal_percent(spelling))
+                && let Some(emit) = child(&frame, K::EmitOp)
+            {
+                return Err(self.error(&emit, "keyframes emit is allowed only at to or 100%"));
+            }
             frames.push(self.node(
                 &frame,
                 "at",
@@ -407,4 +414,25 @@ impl Lower {
             .collect();
         Ok(self.node(node, "keymap", entries, bindings))
     }
+}
+
+fn exact_terminal_percent(spelling: &str) -> bool {
+    let Some(number) = spelling.strip_suffix('%') else {
+        return false;
+    };
+    let (mantissa, exponent) = number
+        .split_once(['e', 'E'])
+        .map_or((number, Some(0)), |(m, e)| (m, e.parse::<i64>().ok()));
+    let significant = mantissa.trim_start_matches(['0', '.']);
+    let Some(trailing) = significant.strip_prefix('1') else {
+        return false;
+    };
+    // The first significant digit must be the hundreds digit after applying the exponent.
+    let integer_digits = mantissa.split('.').next().unwrap_or_default().len() as i64;
+    let leading_zeros = mantissa[..mantissa.len() - significant.len()]
+        .bytes()
+        .filter(|&byte| byte == b'0')
+        .count() as i64;
+    exponent == Some(3 - integer_digits + leading_zeros)
+        && trailing.bytes().all(|byte| matches!(byte, b'0' | b'.'))
 }

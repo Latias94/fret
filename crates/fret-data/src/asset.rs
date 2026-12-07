@@ -12,7 +12,7 @@ pub use package::{PackageRootError, PackageRoots};
 pub use provider::{CompositeAssetProvider, MemoryAssetProvider};
 pub use resource::{ResourceStatus, TextureResolution};
 pub(crate) use resource::{binding_path, binding_uri, texture_id, texture_resolution};
-pub(crate) use visibility::visibility;
+pub(crate) use visibility::{ModuleNames, visibility};
 
 use crate::SandboxPolicy;
 use crate::blueprint::{

@@ -1,7 +1,7 @@
 use super::{
     ArgNames, CompiledExpr, EvalError, ExprCode, ExprError, LocalizeArgs, Ops, Parsed, PathAccess,
     PathAccessError, PathId, Program, SelfMetric, UiValue, ValueKind,
-    ops::{BINARY, ExprOp, ExprOp::*, LengthUnit},
+    ops::{BINARY, ExprOp, ExprOp::*, LengthUnit, index_key_error},
 };
 use UiValue::{Bool, F64, I64, Null, Str, U64};
 use fret_core::layout::Length;
@@ -661,9 +661,12 @@ where
 
     fn resolve_read(&mut self, path: &str) -> Result<CompiledExpr, PathAccessError> {
         let access = (self.resolve)(path)?;
-        if access.channel.is_none()
-            && let Some(ty) = (self.declared_type)(path)
-        {
+        let type_path = if access.channel.is_some() {
+            path.rsplit_once('[').map(|(base, _)| base)
+        } else {
+            Some(path)
+        };
+        if let Some(ty) = type_path.and_then(&mut self.declared_type) {
             self.types.insert(access.base, ty);
         }
         Ok(CompiledExpr::from_path_access(access))
@@ -675,6 +678,7 @@ where
 
     fn postfix(&mut self, node: &SyntaxNode, depth: usize) -> Parsed<CompiledExpr> {
         let base = expression(node)?;
+        let indexed = node.kind() == K::PostfixIndex;
         let path = static_path(node);
         if let Some(path) = path.as_ref()
             && !self.binders.iter().any(|(binder, _)| {
@@ -685,22 +689,45 @@ where
             })
         {
             match self.resolve_read(path) {
-                Ok(expr) => return Ok(expr),
-                Err(PathAccessError::InvalidPath | PathAccessError::NotVector) => {}
+                Ok(expr)
+                    if !indexed
+                        || expr
+                            .path_access()
+                            .is_some_and(|access| access.channel.is_some()) =>
+                {
+                    return Ok(expr);
+                }
+                // A bracket read can miss even when the resolver recognizes a vector path.
+                Err(PathAccessError::ChannelOutOfRange) if indexed => {}
+                Ok(_) | Err(PathAccessError::InvalidPath | PathAccessError::NotVector) => {}
                 Err(issue) => return Err(error(node, issue.message())),
             }
         }
-        let base = self.lower(&base, depth)?.into_operand();
-        let ops = if node.kind() == K::PostfixField {
-            smallvec![base, Field(ident(node)?.text().into())]
-        } else {
-            let index = node
-                .children()
-                .nth(1)
-                .ok_or_else(|| error(node, MALFORMED))?;
-            smallvec![base, self.lower(&index, depth)?.into_operand(), Index]
-        };
-        Ok(CompiledExpr::stack(ops))
+        let base = self.lower(&base, depth)?;
+        if !indexed {
+            return Ok(CompiledExpr::stack(smallvec![
+                base.into_operand(),
+                Field(ident(node)?.text().into())
+            ]));
+        }
+        let index = node
+            .children()
+            .nth(1)
+            .ok_or_else(|| error(node, MALFORMED))?;
+        let key = self.lower(&index, depth)?;
+        if let Some(base) = self.result_type(&base)
+            && let Some(key) = self.result_type(&key)
+            // The storage kind of an unrefined dynamic input can also be Null.
+            && key.kind != ValueKind::Null
+            && let Some(message) = index_key_error(base.kind, key.kind)
+        {
+            return Err(error(&index, message));
+        }
+        Ok(CompiledExpr::stack(smallvec![
+            base.into_operand(),
+            key.into_operand(),
+            Index
+        ]))
     }
 
     fn binary(&mut self, node: &SyntaxNode, depth: usize) -> Parsed<CompiledExpr> {
@@ -1284,6 +1311,9 @@ fn static_path(node: &SyntaxNode) -> Option<String> {
         K::Ref => Some(format!("&{}", ident(node).ok()?.text())),
         K::PostfixField => {
             let mut path = static_path(&expression(node).ok()?)?;
+            if path.contains('[') {
+                return None;
+            }
             path.push('.');
             path.push_str(ident(node).ok()?.text());
             Some(path)

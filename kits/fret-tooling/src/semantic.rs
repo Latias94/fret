@@ -90,6 +90,8 @@ pub enum ReferenceKind {
     Handle,
     Token,
     Type,
+    Theme,
+    Keyframes,
     Param,
     PublicPart,
     PartExport,
@@ -110,6 +112,7 @@ pub struct Import {
     pub span: Span,
     pub alias: Option<String>,
     pub scope: ByteSpan,
+    pub exported: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

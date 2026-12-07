@@ -30,6 +30,7 @@ pub use compiler::{
     PatternCase, PatternSelection, TypedPattern,
 };
 pub(crate) use compiler::{decode_string, leaf_literal, query_path, validate_expression_fragment};
+pub(crate) use ops::index_key_error;
 pub use path::{PathAccess, PathAccessError, VectorChannel, resolve_path_access};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -651,10 +652,11 @@ impl CompiledExpr {
                             ExprType::new(
                                 kind,
                                 strict
-                                    && matches!(op, Channel(_) | Coerce(_))
-                                    && operands[0].is_some_and(|ty| {
-                                        ty.nullable || ty.kind == ValueKind::Null
-                                    }),
+                                    && (matches!(op, Index)
+                                        || matches!(op, Channel(_) | Coerce(_))
+                                            && operands[0].is_some_and(|ty| {
+                                                ty.nullable || ty.kind == ValueKind::Null
+                                            })),
                             )
                         })
                     };
@@ -688,11 +690,43 @@ impl CompiledExpr {
         ])
     }
 
+    /// Bounds literal results of a conditional independently of its condition.
+    pub(crate) fn max_literal_result(
+        &self,
+        measure: &impl Fn(&UiValue) -> Option<f32>,
+    ) -> Option<f32> {
+        let StackOps(code) = self else { return None };
+        let bound = |operand: &ExprOp| match operand {
+            Literal(value) => measure(value),
+            Nested(expression) => expression.max_literal_result(measure),
+            _ => None,
+        };
+        match code.0.ops.as_slice() {
+            [operand] => bound(operand),
+            [_, JumpIfFalse(4), yes, Jump(5), no] => Some(bound(yes)?.max(bound(no)?)),
+            _ => None,
+        }
+    }
+
     pub(crate) fn is_present(&self) -> Self {
         Self::stack(smallvec![self.clone().into_operand(), Literal(Null), Ne])
     }
 
-    pub(crate) fn coalesce_parts(&self) -> Option<(Self, Self)> {
+    pub(crate) fn coalesce_spine(&self) -> impl Iterator<Item = (Self, Option<Self>)> {
+        let mut next = Some(self.clone());
+        std::iter::from_fn(move || {
+            let expression = next.take()?;
+            if let Some((head, tail)) = expression.coalesce_parts() {
+                next = Some(tail);
+                // The whole suffix is still the read expression if this head is supplied.
+                Some((head, Some(expression)))
+            } else {
+                Some((expression, None))
+            }
+        })
+    }
+
+    fn coalesce_parts(&self) -> Option<(Self, Self)> {
         let StackOps(code) = self else { return None };
         let [primary, JumpIfNotNull(3), fallback] = code.0.ops.as_slice() else {
             return None;

@@ -8,6 +8,32 @@ use fret_tooling::{Position, Source, TextEdit};
 const SPEC: &str = include_str!("../../../docs/fret-language-spec.md");
 
 #[test]
+fn formats_multiline_node_match_patterns() {
+    let fixture =
+        include_str!("../../../crates/fret-syntax/tests/fixtures/multiline_match_node.fret");
+    for input in [fixture.to_owned(), fixture.replace('\n', "\r\n")] {
+        for line_width in [35, 100] {
+            let options = FormatOptions {
+                line_width,
+                ..Default::default()
+            };
+            let formatted = format_source_with_options(&input, options).unwrap();
+            assert!(parse(&formatted).is_ok());
+            assert_valid_edits(
+                &Source::new("match.fret", &input),
+                &format_edits_with_options(&input, options).unwrap(),
+                &formatted,
+            );
+            assert!(
+                format_edits_with_options(&formatted, options)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+}
+
+#[test]
 fn wraps_known_directives_and_preserves_opaque_directives() {
     let source = concat!(
         "@fret(1)\ntemplate Main {\n",

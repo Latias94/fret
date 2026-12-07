@@ -1410,39 +1410,41 @@ impl<'a> SourceValidation<'a> {
             .as_deref()
             .is_some_and(|annotation| annotation.starts_with("@forward:"))
         {
-            let coalesce = expr.coalesce_parts();
-            let first = coalesce
-                .as_ref()
-                .and_then(|(first, _)| first.path_access())
-                .or(direct)
-                .filter(|access| access.channel.is_none());
-            if let Some((access, (_, declaration))) =
-                first.and_then(|access| Some((access, parameter(access)?)))
-            {
-                if declaration.flag("inout") {
-                    targets.push(access);
-                }
-                if !declaration.flag("required")
-                    && let Some(alternate) =
-                        coalesce.and_then(|(_, alternate)| alternate.path_access())
-                    && let Some(name) = self.module.symbols.resolve(alternate.base)
-                {
-                    let head = path_head(name);
-                    let local_state = match locals.iter().rposition(|(local, _)| *local == head) {
-                        Some(index) => self.local_states.get(head) == Some(&index),
-                        None => self
-                            .source
-                            .local_name(entry.span.file_id, name, |name| {
-                                self.states.contains_key(name)
-                            })
-                            .is_some(),
-                    };
-                    if local_state
-                        || parameter(alternate)
-                            .is_some_and(|(_, declaration)| declaration.flag("inout"))
-                    {
-                        targets.push(alternate);
+            for (index, (head, suffix)) in expr.coalesce_spine().enumerate() {
+                let terminal_alternate = index != 0 && suffix.is_none();
+                let Some(access) = head
+                    .path_access()
+                    .filter(|access| access.channel.is_none() || terminal_alternate)
+                else {
+                    break;
+                };
+                if let Some((_, declaration)) = parameter(access) {
+                    if declaration.flag("inout") {
+                        targets.push(access);
                     }
+                    if declaration.flag("required") {
+                        break;
+                    }
+                } else {
+                    if terminal_alternate
+                        && let Some(name) = self.module.symbols.resolve(access.base)
+                    {
+                        let head = path_head(name);
+                        let local_state = match locals.iter().rposition(|(local, _)| *local == head)
+                        {
+                            Some(index) => self.local_states.get(head) == Some(&index),
+                            None => self
+                                .source
+                                .local_name(entry.span.file_id, name, |name| {
+                                    self.states.contains_key(name)
+                                })
+                                .is_some(),
+                        };
+                        if local_state {
+                            targets.push(access);
+                        }
+                    }
+                    break;
                 }
             }
         } else if forwards_rest(node)
@@ -2424,91 +2426,166 @@ pub(super) fn validate_effect_ownership(
     module: &CompiledModule,
     store: &crate::DataStore,
     roots: &[Desired],
+    themes: &[SmolStr],
 ) -> Parsed<()> {
-    use super::PropertyValue;
+    use super::{PropertyValue, admission::PrivateTextGeometry};
     use crate::motion::Effect;
 
-    fn visit(
+    #[derive(Default)]
+    struct Ownership {
+        effects: bool,
+        geometry: Option<Span>,
+        private: Option<Span>,
+        contained: Option<Span>,
+    }
+
+    impl Ownership {
+        fn reject_public_effect(&self) -> Parsed<()> {
+            if self.effects
+                && let Some(span) = self.private.or(self.geometry)
+            {
+                return fail(span, PRIVATE_GEOMETRY);
+            }
+            Ok(())
+        }
+    }
+
+    fn visit<'a>(
         module: &CompiledModule,
         store: &crate::DataStore,
-        roots: &[Desired],
-    ) -> Parsed<(bool, Option<Span>)> {
-        let mut effects = false;
-        let mut private = None;
+        roots: &'a [Desired],
+        themes: &[SmolStr],
+        ancestors: &mut SmallVec<[&'a Desired; 16]>,
+    ) -> Parsed<Ownership> {
+        let mut scope = Ownership::default();
         for item in roots {
             let node = &item.node;
             let properties = || node.props.iter().chain(&node.rules.props);
-            let (descendant_effects, descendant_private) = visit(module, store, &item.children)?;
-            let local_effects = item.handlers.is_some()
+            ancestors.push(item);
+            let mut branch = visit(module, store, &item.children, themes, ancestors)?;
+            ancestors.pop();
+            let local_effect = item.handlers.is_some()
                 || properties().any(|property| {
                     matches!(
                         property.1,
                         PropertyValue::Declaration(_, Effect::Cue(_, Some(_)))
                     )
                 });
-            if private.is_none() {
-                private = descendant_private
-                    .or_else(|| private_geometry(module, store, node, properties()));
+            if local_effect && let Some(span) = branch.contained {
+                // An ancestor's own route can still receive events from inside the box.
+                return fail(span, PRIVATE_GEOMETRY);
             }
-            effects |= descendant_effects || local_effects;
+            branch.effects |= local_effect;
+            let mut local_text = None;
+            for property in properties() {
+                if let Some(span) = private_geometry_input(module, store, node, property) {
+                    if property.0 == "value"
+                        && !module.selector_attrs.contains("value")
+                        && crate::schema::is_text_tag(&node.tag)
+                        && !matches!(node.tag.as_str(), "button" | "rich_text")
+                        && item.children.is_empty()
+                    {
+                        local_text.get_or_insert(span);
+                    } else {
+                        branch.private.get_or_insert(span);
+                    }
+                }
+            }
+            branch.geometry = branch.geometry.or(local_text);
+            branch.reject_public_effect()?;
+            if let Some(span) = branch.geometry {
+                match super::admission::private_text_geometry(
+                    module,
+                    item,
+                    ancestors,
+                    themes,
+                    local_text.is_some(),
+                ) {
+                    PrivateTextGeometry::Inline => {}
+                    PrivateTextGeometry::Contained => {
+                        branch.contained.get_or_insert(span);
+                        branch.geometry = None;
+                    }
+                    PrivateTextGeometry::Unproved => {
+                        branch.private.get_or_insert(span);
+                        branch.geometry = None;
+                    }
+                }
+            }
+            scope.effects |= branch.effects;
+            scope.geometry = scope.geometry.or(branch.geometry);
+            scope.private = scope.private.or(branch.private);
+            scope.contained = scope.contained.or(branch.contained);
         }
-        if effects && let Some(span) = private {
-            return fail(
-                span,
-                "secret expression controls observable layout, picking or selector state",
-            );
-        }
-        Ok((effects, private))
+        scope.reject_public_effect()?;
+        Ok(scope)
     }
 
-    visit(module, store, roots).map(|_| ())
+    visit(module, store, roots, themes, &mut SmallVec::new()).map(|_| ())
+}
+
+const PRIVATE_GEOMETRY: &str =
+    "secret expression controls observable layout, picking or selector state";
+
+pub(super) fn has_private_geometry(
+    module: &CompiledModule,
+    store: &crate::DataStore,
+    node: &MountedNode,
+) -> bool {
+    node.props
+        .iter()
+        .chain(&node.rules.props)
+        .any(|property| private_geometry_input(module, store, node, property).is_some())
 }
 
 pub(super) fn validate_private_geometry<'a>(
     module: &CompiledModule,
     store: &crate::DataStore,
     node: &MountedNode,
-    properties: impl Iterator<Item = &'a super::Property>,
+    mut properties: impl Iterator<Item = &'a super::Property>,
 ) -> Parsed<()> {
-    if let Some(span) = private_geometry(module, store, node, properties) {
-        return fail(
-            span,
-            "secret expression controls observable layout, picking or selector state",
-        );
+    if let Some(span) =
+        properties.find_map(|prop| private_geometry_input(module, store, node, prop))
+    {
+        return fail(span, PRIVATE_GEOMETRY);
     }
     Ok(())
 }
 
-fn private_geometry<'a>(
+fn private_geometry_input(
     module: &CompiledModule,
     store: &crate::DataStore,
     node: &MountedNode,
-    properties: impl Iterator<Item = &'a super::Property>,
+    super::Property(name, value, span): &super::Property,
 ) -> Option<Span> {
+    let super::PropertyValue::Bound(binding) = value else {
+        return None;
+    };
+    (binding
+        .dependencies()
+        .any(|path| store.is_diagnostic_redacted(path))
+        && private_geometry_property(module, &node.tag, name))
+    .then(|| span.unwrap_or(node.span))
+}
+
+pub(super) fn private_geometry_property(module: &CompiledModule, tag: &str, name: &str) -> bool {
     use crate::schema::PropertyEffect;
 
-    for super::Property(name, value, span) in properties {
-        let super::PropertyValue::Bound(binding) = value else {
-            continue;
-        };
-        if binding
-            .dependencies()
-            .any(|path| store.is_diagnostic_redacted(path))
-            && crate::schema::resolve_property_effects(&node.tag, name, module.custom_tags())
-                .is_some_and(|effects| {
-                    [
-                        PropertyEffect::Hit,
-                        PropertyEffect::Layout,
-                        PropertyEffect::Match,
-                    ]
-                    .iter()
-                    .any(|effect| effects.contains(effect))
-                })
-        {
-            return Some(span.unwrap_or(node.span));
-        }
-    }
-    None
+    module.selector_attrs.contains(name)
+        || name.starts_with("class:")
+        || name.starts_with("@fact:")
+        || matches!(name, "@caller-class" | "part" | "secret" | "placeholder")
+        || crate::schema::resolve_property_effects(tag, name, module.custom_tags()).is_some_and(
+            |effects| {
+                [
+                    PropertyEffect::Hit,
+                    PropertyEffect::Layout,
+                    PropertyEffect::Match,
+                ]
+                .iter()
+                .any(|effect| effects.contains(effect))
+            },
+        )
 }
 
 pub(super) fn validate_candidate_parts(module: &CompiledModule, roots: &[Desired]) -> Parsed<()> {

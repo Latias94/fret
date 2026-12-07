@@ -326,7 +326,7 @@ fn distinct_channel_writes_keep_the_callers_canonical_base_path() {
                 value <=> target.y
             }
             text {
-                value: target[2] + 1
+                value: (target[2] ?? 0.0) + 1
             }
         }
         template Main {

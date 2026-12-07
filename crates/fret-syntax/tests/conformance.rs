@@ -144,6 +144,12 @@ fn positive() {
         true,
     );
     check(
+        "signed minimum expression and case",
+        "match (-9223372036854775808) { -9223372036854775808 => true, _ => false }",
+        parse_expr,
+        true,
+    );
+    check(
         "selector",
         "app::Dialog::part(primary):hover:not(.disabled)",
         parse_selector,
@@ -368,6 +374,42 @@ fn expression_shapes() {
 }
 
 #[test]
+fn match_node_patterns_are_soft_through_the_arrow() {
+    use ast::{AstNode, MatchNode};
+
+    let source = include_str!("fixtures/multiline_match_node.fret");
+    for source in [source.to_owned(), source.replace('\n', "\r\n")] {
+        let parsed = parse(&source);
+        assert_leaves(&parsed, &source);
+        assert!(parsed.is_ok(), "{:?}", parsed.diagnostics());
+        let matched = parsed
+            .root()
+            .descendants()
+            .find_map(MatchNode::cast)
+            .unwrap();
+        let arms: Vec<_> = matched.arms().collect();
+        assert_eq!(arms.len(), 2);
+        assert_eq!(arms[0].items().count(), 2);
+        let pattern = arms[0].pattern().unwrap();
+        assert_eq!(
+            pattern
+                .cases()
+                .map(|case| case.syntax().text().to_owned())
+                .collect::<Vec<_>>(),
+            ["Status::Pending", "Status::Running"]
+        );
+    }
+
+    for source in [
+        "match (status) { Status::Pending || Status::Running => {} }",
+        "match (status) { _ =>\n{} }",
+        "match (status) { _ => { width: 1px +\n2px } }",
+    ] {
+        check("node arm hard boundary", source, parse_body_item, false);
+    }
+}
+
+#[test]
 fn revision_envelope_and_token_tree() {
     use SyntaxKind as K;
     for source in [
@@ -559,6 +601,165 @@ fn candidate_partition_and_operators() {
             K::NumCandidate
         ]
     );
+}
+
+#[test]
+fn key_sliced_numeric_candidates_keep_frozen_checkpoints_across_edits() {
+    use SyntaxKind as K;
+
+    fn check_candidate(parsed: &Parse, raw: &str, parts: &[(K, &str)]) {
+        let source = parsed.source();
+        let start = source.find(raw).unwrap() as u32;
+        let span = TextRange::new(start, start + raw.len() as u32);
+        let frozen = index_token_tree(source);
+        assert!(frozen.is_ok(), "{:?}", frozen.diagnostics());
+        let frozen_leaves = assert_leaves(&frozen, source);
+        let index = frozen_leaves
+            .iter()
+            .position(|leaf| leaf.range() == span)
+            .unwrap();
+        assert_eq!(frozen_leaves[index].kind(), K::NumCandidate);
+        assert_eq!(parsed.checkpoints(), frozen.checkpoints());
+        let points = parsed.checkpoints();
+        let boundary = points
+            .iter()
+            .position(|point| point.offset == start)
+            .unwrap();
+        assert_eq!(points[boundary].token_index, index);
+        assert_eq!(points[boundary + 1].offset, span.end);
+        assert_eq!(points[boundary + 1].token_index, index + 1);
+
+        assert!(parsed.is_ok(), "{:?}", parsed.diagnostics());
+        let leaves = assert_leaves(parsed, source);
+        assert_eq!(
+            leaves
+                .iter()
+                .filter(|leaf| (span.start..span.end).contains(&leaf.range().start))
+                .map(|leaf| (leaf.kind(), leaf.text()))
+                .collect::<Vec<_>>(),
+            parts
+        );
+    }
+
+    fn height(parsed: &Parse) -> SyntaxNode {
+        parsed
+            .root()
+            .descendants()
+            .find(|node| node.kind() == K::Property && node.text().starts_with("height:"))
+            .unwrap()
+    }
+
+    let source = "@fret(1)\ntemplate Main {\n    box {\n        width: $(k-2.foo)\n        height: 16px\n    }\n}\n";
+    let mut parsed = parse(source);
+    check_candidate(
+        &parsed,
+        "2.foo",
+        &[(K::NumCandidate, "2"), (K::Dot, "."), (K::Ident, "foo")],
+    );
+    for (old, replacement, raw, parts) in [
+        (
+            "foo",
+            "panel",
+            "2.panel",
+            [(K::NumCandidate, "2"), (K::Dot, "."), (K::Ident, "panel")],
+        ),
+        (
+            "2.panel",
+            "1e-2",
+            "1e-2",
+            [
+                (K::NumCandidate, "1e"),
+                (K::Minus, "-"),
+                (K::NumCandidate, "2"),
+            ],
+        ),
+        (
+            "e-2",
+            "e-37",
+            "1e-37",
+            [
+                (K::NumCandidate, "1e"),
+                (K::Minus, "-"),
+                (K::NumCandidate, "37"),
+            ],
+        ),
+    ] {
+        let start = parsed.source().find(old).unwrap();
+        let end = start + old.len();
+        let mut expected = parsed.source().to_owned();
+        expected.replace_range(start..end, replacement);
+        let incremental = reparse_incremental(
+            &parsed,
+            TextEdit {
+                range: TextRange::new(start as u32, end as u32),
+                replacement: replacement.into(),
+            },
+        );
+        let cold = parse(&expected);
+        assert_eq!(incremental.root().green(), cold.root().green());
+        assert_eq!(incremental.diagnostics(), cold.diagnostics());
+        assert_eq!(incremental.checkpoints(), cold.checkpoints());
+        check_candidate(&incremental, raw, &parts);
+        assert!(std::sync::Arc::ptr_eq(
+            height(&parsed).green(),
+            height(&incremental).green()
+        ));
+        parsed = incremental;
+    }
+}
+
+#[test]
+fn motion_track_distinguishes_quoted_subjects_and_bare_phases() {
+    let parse_track = |track: &str| {
+        let source = format!(
+            "template Main {{ let enter = \"exit\"; choreography flow(status) {{ from Hidden -> Open {{ &panel {{ {track} }} }} }} }}"
+        );
+        let parsed = parse_top_item(&source);
+        assert_leaves(&parsed, &source);
+        parsed
+    };
+    for track in [
+        r#"play "fade" duration: 120ms curve: "linear" phase: enter"#,
+        r#"play "fx::fade" phase: exit curve: "linear" duration: 120ms at 2ms"#,
+        r##"play r#"fx::fade"# duration: 120ms curve: "linear""##,
+        r#"transition opacity duration: 120ms curve: "linear" phase: enter"#,
+    ] {
+        let parsed = parse_track(track);
+        assert!(parsed.is_ok(), "{track}: {:?}", parsed.diagnostics());
+        assert_eq!(
+            parsed
+                .root()
+                .descendants()
+                .filter(|node| node.kind() == SyntaxKind::Track)
+                .count(),
+            1
+        );
+    }
+    for subject in ["fade", "fx::fade"] {
+        let track = format!(r#"play {subject} duration: 120ms curve: "linear""#);
+        assert_eq!(
+            parse_track(&track).diagnostics()[0].message,
+            "expected string"
+        );
+    }
+    for phase in [
+        r#""enter""#,
+        "(enter)",
+        "enter ?? exit",
+        "fx::enter",
+        "Enter",
+    ] {
+        let track = format!(r#"play "fade" duration: 120ms curve: "linear" phase: {phase}"#);
+        let parsed = parse_track(&track);
+        let [diagnostic] = parsed.diagnostics() else {
+            panic!("{track}: {:?}", parsed.diagnostics());
+        };
+        assert_eq!(diagnostic.message, "expected enter or exit phase");
+        assert_eq!(
+            &parsed.source()[diagnostic.range.start as usize..diagnostic.range.end as usize],
+            phase
+        );
+    }
 }
 
 #[test]

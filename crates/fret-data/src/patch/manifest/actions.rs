@@ -832,31 +832,35 @@ impl<'a, 'graph> Trace<'a, 'graph> {
         context: Context,
         value: &'a ValueSite,
     ) -> Option<(bool, Option<&'a PathSite>)> {
-        let forward = value.forward?;
+        let forward = value.forward.as_ref()?;
         let body = &self.program.manifest.bodies[context.body];
-        let primary = value.path(forward.primary)?;
-        let name = self.program.symbol(primary.symbol);
-        if primary.entry.channel.is_some()
-            || primary.scope.after != 0
-            || body.parameter(name).is_none()
-        {
-            return None;
+        for (index, access) in forward.iter().enumerate() {
+            let terminal = index + 1 == forward.len();
+            let Some(path) = access.and_then(|access| value.path(access)) else {
+                break;
+            };
+            if path.scope.after != 0 {
+                break;
+            }
+            let name = self.program.symbol(path.symbol);
+            if body.parameter(name).is_some() {
+                if let Some(argument) = self.argument(context, name) {
+                    return Some((true, argument.binding.then_some(path)));
+                }
+                if terminal {
+                    return Some((false, None));
+                }
+            } else {
+                if terminal
+                    && index != 0
+                    && body.state.get(name).is_some_and(|&(_, writable)| writable)
+                {
+                    return Some((true, Some(path)));
+                }
+                break;
+            }
         }
-        if let Some(argument) = self.argument(context, name) {
-            return Some((true, argument.binding.then_some(primary)));
-        }
-        let alternate = forward
-            .alternate
-            .and_then(|access| value.path(access))
-            .filter(|path| {
-                let name = self.program.symbol(path.symbol);
-                path.scope.after == 0
-                    && (body.state.contains_key(path_head(name))
-                        || self
-                            .argument(context, name)
-                            .is_some_and(|argument| argument.binding))
-            });
-        Some((forward.coalesces, alternate))
+        Some((true, None))
     }
 
     fn write_path(&self, context: Context, value: &'a ValueSite) -> Option<&'a PathSite> {
@@ -1016,7 +1020,7 @@ impl<'a, 'graph> Trace<'a, 'graph> {
             return (None, aliases);
         }
         if context.before.is_none()
-            && let Some(&span) = body.state.get(name)
+            && let Some(&(span, _)) = body.state.get(name)
         {
             return (Some(Origin::Instance(span)), aliases);
         }

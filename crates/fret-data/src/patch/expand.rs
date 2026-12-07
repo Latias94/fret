@@ -21,7 +21,7 @@ use super::{
     CompiledModule, CustomTagSpec, Desired, ExprMode, Identity, MountedNode, NodeStyleState,
     Property, PropertyValue, Template, WriteBindings, canonical_property, is_flow,
 };
-use crate::asset::binding_path;
+use crate::asset::{ModuleNames, binding_path};
 use crate::blueprint::{
     BlueprintEntry as Entry, BlueprintManifest, BlueprintNode as Node, Parsed as Result, PropExpr,
     SourceSpan as Span, SpanCheck, UiBlueprint, commit_policy, fail, invalid, parameter_name,
@@ -113,7 +113,7 @@ impl Node {
 
 impl CompiledModule {
     fn index_declarations(&mut self, source: &UiBlueprint, validate: bool) -> Result<()> {
-        self.visible = crate::asset::visibility(source);
+        self.visible = crate::asset::visibility(source).into();
         self.manifest
             .bodies
             .reserve_exact(source.declarations.len());
@@ -252,7 +252,6 @@ impl CompiledModule {
         sandbox: Option<Sandbox>,
         seed: Self,
     ) -> Checked<Self> {
-        let keyframes = motion::keyframes(&source, sandbox.as_ref())?;
         let layers = layer_order(&source)?;
         let mut program = Self {
             source: source.clone(),
@@ -262,6 +261,13 @@ impl CompiledModule {
             ..seed
         };
         program.index_declarations(&source, true)?;
+        let keyframes = motion::keyframes(
+            &source,
+            program.sandbox.as_ref(),
+            Arc::clone(&program.visible),
+        )?;
+        let theme_names = ModuleNames::index(&source, "theme")?;
+        program.link_theme_references(&source, &theme_names)?;
         {
             if let Some(sandbox) = &program.sandbox {
                 sandbox.validate_source(
@@ -298,7 +304,8 @@ impl CompiledModule {
                         .add(&source, node, &keyframes, custom_tags, &layers)?
                 }
                 "theme" => {
-                    let name = qualify()?;
+                    let name = theme_names.declaration(&source, node)?;
+                    program.theme_declarations.insert(node.span, name.clone());
                     program.register_system_theme(&name, node)?;
                     let target = program.themes.entry(name).or_default();
                     for child in node.children.iter().filter(|child| child.tag != "import") {
@@ -1220,6 +1227,41 @@ impl CompiledModule {
             .insert(name.into(), Template::Compiled(index));
         Ok(())
     }
+
+    fn link_theme_references(&mut self, source: &UiBlueprint, names: &ModuleNames) -> Result<()> {
+        let mut pending: Vec<_> = source.declarations("template").collect();
+        while let Some(node) = pending.pop() {
+            pending.extend(&node.children);
+            let Some(entry) = node.prop("theme") else {
+                continue;
+            };
+            let PropExpr::Literal(value) = &entry.value else {
+                return fail(
+                    entry.span,
+                    "expected a quoted theme name or list of quoted names",
+                );
+            };
+            let references = value
+                .as_list()
+                .unwrap_or_else(|| std::slice::from_ref(value));
+            let keys = references
+                .iter()
+                .map(|value| {
+                    let name = entry.need(value.as_str(), "expected a quoted theme name")?;
+                    names
+                        .resolve(source, &self.visible, name, entry.span)
+                        .cloned()
+                })
+                .collect::<Result<Arc<[_]>>>()?;
+            self.theme_references.insert(entry.span, keys);
+        }
+        Ok(())
+    }
+
+    pub(super) fn linked_themes(&self, node: &Node) -> Option<&Arc<[SmolStr]>> {
+        self.theme_references.get(&node.prop("theme")?.span)
+    }
+
     fn validate_element(&self, node: &Node) -> Checked<()> {
         node.validate_host_slot()?;
         node.text_selectable()?;
@@ -1255,12 +1297,7 @@ impl CompiledModule {
                 validate_authored_property(canonical_property(&node.tag, name), span, custom_tag)?;
             }
             match entry.field() {
-                "theme" => {
-                    let name = self
-                        .source
-                        .canonical_name(span.file_id, entry.as_str().unwrap_or_default());
-                    self.theme(&name, span)?;
-                }
+                "theme" => {}
                 field if field.starts_with("bind:") => {
                     entry.need(
                         self.expression(entry).and_then(Expr::path_access),
@@ -1477,23 +1514,29 @@ impl<'a> Scope<'a> {
         scope
     }
 
-    fn parameter_supply(&self, name: &str) -> Option<ParameterSupply> {
-        std::iter::successors(Some(self), |scope| scope.outer).find_map(|scope| {
-            scope
-                .parameters
-                .iter()
-                .find_map(|(key, supply)| (*key == name).then_some(*supply))
-        })
-    }
-
-    fn parameter_route(&self, name: &str) -> Option<ParameterRoute<'_>> {
-        let owner = std::iter::successors(Some(self), |scope| scope.outer)
-            .find(|scope| scope.parameters.iter().any(|(key, _)| *key == name))?;
-        owner
+    fn parameter_slot(&self, name: &str) -> Option<(ParameterSupply, Option<ParameterRoute<'_>>)> {
+        let owner = std::iter::successors(Some(self), |scope| scope.outer).find(|scope| {
+            scope.locals.iter().any(|(key, _)| *key == name)
+                || scope.row.is_some_and(|row| row.item == name)
+        })?;
+        let supply = owner
+            .parameters
+            .iter()
+            .find_map(|(key, supply)| (*key == name).then_some(*supply))?;
+        let route = owner
             .routes
             .iter()
             .find(|route| route.name == name)
-            .copied()
+            .copied();
+        Some((supply, route))
+    }
+
+    fn parameter_supply(&self, name: &str) -> Option<ParameterSupply> {
+        self.parameter_slot(name).map(|(supply, _)| supply)
+    }
+
+    fn parameter_route(&self, name: &str) -> Option<ParameterRoute<'_>> {
+        self.parameter_slot(name).and_then(|(_, route)| route)
     }
 
     fn passes_binding(&self, program: &CompiledModule, name: &str, entry: &Entry) -> bool {
@@ -2101,76 +2144,69 @@ impl<'program> Expansion<'program> {
     }
     fn forward_value(&mut self, scope: &Scope<'_>, entry: &Entry) -> Checked<ForwardedValue> {
         let (materialize, explicit) = forward_mode(entry).expect("forward binding");
-        let expression = self.program.expression(entry);
-        let coalesce = expression.and_then(Expr::coalesce_parts);
-        let primary = coalesce.as_ref().map(|(primary, _)| primary).or(expression);
-        let name = |expr: &Expr| {
-            expr.source_path()
-                .and_then(|path| self.program.symbols.resolve(path))
-        };
-        let parameter = primary
-            .and_then(name)
-            .filter(|name| scope.parameter_supply(name).is_some());
-        let omitted = parameter
-            .is_some_and(|name| scope.parameter_supply(name) == Some(ParameterSupply::Omitted));
-        let alternate = if omitted {
-            coalesce.as_ref().map(|(_, fallback)| fallback)
-        } else {
-            None
-        };
-        let alternate_access = alternate.and_then(Expr::path_access);
-        let alternate_name = alternate_access
-            .and_then(|access| self.program.symbols.resolve(access.base))
-            .or_else(|| alternate.and_then(name));
-        let selected = alternate.or(expression);
-        if (omitted && alternate.is_none()
-            || alternate_name
-                .is_some_and(|name| scope.parameter_supply(name) == Some(ParameterSupply::Omitted)))
-            && !materialize
-        {
-            return Ok(ForwardedValue {
-                value: Expr::literal(Null),
-                writer: None,
-                policy: explicit,
-                present: false,
+        let mut selected = None;
+        let mut writer = None;
+        let mut inherited = None;
+        let mut local_alternate = false;
+        if let Some(expression) = self.program.expression(entry) {
+            for (index, (head, suffix)) in expression.coalesce_spine().enumerate() {
+                let terminal_alternate = index != 0 && suffix.is_none();
+                let access = head
+                    .source_path()
+                    .map(PathAccess::whole)
+                    .or_else(|| terminal_alternate.then(|| head.path_access()).flatten());
+                let parameter = access.and_then(|access| {
+                    let name = self.program.symbols.resolve(access.base)?;
+                    let (supply, route) = scope.parameter_slot(name)?;
+                    Some((name, supply, route, access.channel))
+                });
+                if let Some((name, supply, route, channel)) = parameter {
+                    if supply == ParameterSupply::Omitted {
+                        if suffix.is_some() {
+                            continue;
+                        }
+                        if !materialize {
+                            return Ok(ForwardedValue {
+                                value: Expr::literal(Null),
+                                writer: None,
+                                policy: explicit,
+                                present: false,
+                            });
+                        }
+                    }
+                    if let Some(route) = route {
+                        writer = Some(PathAccess {
+                            base: route.path.base,
+                            channel: channel.or(route.path.channel),
+                        });
+                        inherited = route.policy;
+                    }
+                    let known_supplied = matches!(scope.lookup(name),
+                        Some((Local::Expr(value), "")) if value.constant().is_some_and(|value| value != &Null));
+                    let known_route = route.is_some_and(|route| {
+                        self.store
+                            .resolve_path(route.path.base)
+                            .and_then(|path| self.program.externs.get(path))
+                            .is_some_and(|(contract, _)| !contract.nullable)
+                    });
+                    selected = if known_supplied || known_route {
+                        Some(head)
+                    } else {
+                        suffix.or(Some(head))
+                    };
+                } else {
+                    local_alternate = terminal_alternate && access.is_some();
+                    selected = suffix.or(Some(head));
+                }
+                break;
+            }
+        }
+        let value = self.bind_compiled(scope, entry, selected.as_ref())?;
+        if local_alternate {
+            writer = value.path_access().filter(|path| {
+                self.store.is_local_state(path.base) && self.store.is_writable(path.base)
             });
         }
-        let route = if omitted { alternate_name } else { parameter }
-            .and_then(|name| scope.parameter_route(name));
-        let known_supplied = parameter.is_some_and(|name| {
-            matches!(scope.lookup(name), Some((Local::Expr(value), "")) if value.constant().is_some_and(|value| value != &Null))
-        });
-        let known_route = route.is_some_and(|route| {
-            self.store
-                .resolve_path(route.path.base)
-                .and_then(|path| self.program.externs.get(path))
-                .is_some_and(|(contract, _)| !contract.nullable)
-        });
-        let selected = if let Some((primary, _)) = &coalesce
-            && parameter
-                .is_some_and(|name| scope.parameter_supply(name) != Some(ParameterSupply::Omitted))
-            && (known_supplied || known_route)
-        {
-            Some(primary)
-        } else {
-            selected
-        };
-        let value = self.bind_compiled(scope, entry, selected)?;
-        let writer = route
-            .map(|route| PathAccess {
-                base: route.path.base,
-                channel: alternate_access
-                    .and_then(|access| access.channel)
-                    .or(route.path.channel),
-            })
-            .or_else(|| {
-                alternate_name.filter(|name| scope.parameter_supply(name).is_none())?;
-                value.path_access().filter(|path| {
-                    self.store.origin(path.base) == Some(PathOrigin::Local)
-                        && self.check_write(path.base, entry.span).is_ok()
-                })
-            });
-        let inherited = route.and_then(|route| route.policy);
         entry.span.ensure(
             explicit.zip(inherited).is_none_or(|(a, b)| a == b),
             "conflicting commit policies",

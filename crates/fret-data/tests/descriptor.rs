@@ -383,6 +383,25 @@ fn lexical_numbers_and_unsigned_tags_have_canonical_defaults() {
         assert!(load(&with_default("u64", invalid)).is_err(), "{invalid}");
     }
     assert!(load(&with_default("Any", r#"[{"nested":{"$u64":"+2"}}]"#)).is_err());
+    for (kind, value) in [
+        ("Map<String>", r#"{"$u64":"account","name":"owner"}"#),
+        ("Map<Int>", r#"{"$u64":7}"#),
+        (
+            "List<Map<u64>>",
+            r#"[{"$u64":{"$u64":"18446744073709551615"}}]"#,
+        ),
+    ] {
+        let descriptor = load(&with_default(kind, value)).unwrap();
+        assert_eq!(load(&descriptor.canonical_json()).unwrap(), descriptor);
+    }
+    assert!(load(&with_default("Map<Int>", r#"{"$u64":"account"}"#)).is_err());
+    assert!(
+        load(&with_default(
+            "Map<Value>",
+            r#"{"$u64":{"$u64":"account"}}"#
+        ))
+        .is_err()
+    );
     assert!(load(&with_default("Bool", "null")).is_err());
     assert!(load(&with_default("Invented", "true")).is_err());
 }

@@ -8,16 +8,15 @@ use smol_str::SmolStr;
 use super::{
     CompiledModule, ContainerAxisProof, Desired, Entry, Property, PropertyValue, canonical_property,
 };
-use crate::DataStore;
-use crate::SourceSpan;
 use crate::blueprint::{BlueprintNode, PropExpr, UiBlueprint, invalid};
-use crate::expr::{EvalFault, SelfMetric};
+use crate::expr::{CompiledExpr, EvalFault, SelfMetric};
 use crate::motion::Effect;
 use crate::sandbox::{
     Checked, GpuAdmissionLimits, GpuAdmissionResource as Resource, GpuSurfaceBounds, SandboxLimit,
     ValidationIssue, ValidationKind, issue,
 };
-use crate::value::UiValue;
+use crate::store::BindingExpr;
+use crate::{DataStore, SourceSpan, UiValue};
 
 const INLINE_METRIC: u8 = 1 << SelfMetric::Width as u8;
 const BLOCK_METRIC: u8 = 1 << SelfMetric::Height as u8;
@@ -181,6 +180,53 @@ pub(super) fn verify_expanded_container_axes(
 }
 
 #[derive(Clone, Copy)]
+pub(super) enum PrivateTextGeometry {
+    Inline,
+    Contained,
+    Unproved,
+}
+
+/// Proves that an inline box clips masked text and exports only a content-independent extent.
+pub(super) fn private_text_geometry(
+    program: &CompiledModule,
+    item: &Desired,
+    ancestors: &[&Desired],
+    themes: &[SmolStr],
+    local_text: bool,
+) -> PrivateTextGeometry {
+    let props = ContainerProperties::expanded(program, &item.node, themes);
+    if !props.keeps_geometry_inline(program, item)
+        || local_text
+            && !props.fixed("secret", |value| {
+                value.constant == Some(&UiValue::Bool(true))
+            })
+    {
+        return PrivateTextGeometry::Unproved;
+    }
+    if !props.clips_both_axes()
+        || ["reveal-width", "reveal-height"]
+            .into_iter()
+            .any(|name| !props.all(name, |value| value.constant == Some(&UiValue::Null)))
+    {
+        return PrivateTextGeometry::Inline;
+    }
+
+    let mut parent = ParentAllocation::SURFACE;
+    for ancestor in ancestors {
+        let props = ContainerProperties::expanded(program, &ancestor.node, themes);
+        if !props.keeps_geometry_inline(program, ancestor) {
+            return PrivateTextGeometry::Unproved;
+        }
+        parent = props.child_allocation(parent);
+    }
+    if parent.gutters | props.auto_gutters() == 0 && props.allocated_axes(parent) == BOTH_METRICS {
+        PrivateTextGeometry::Contained
+    } else {
+        PrivateTextGeometry::Inline
+    }
+}
+
+#[derive(Clone, Copy)]
 struct ParentAllocation {
     sizes: u8,
     flex_main: u8,
@@ -201,6 +247,7 @@ struct ContainerValue<'a> {
     constant: Option<&'a UiValue>,
     reads: u8,
     copies_metric: bool,
+    unresolved_reads: bool,
     span: SourceSpan,
 }
 
@@ -211,7 +258,11 @@ impl<'a> ContainerValue<'a> {
             PropExpr::Literal(value) => Some(value),
             _ => expr.and_then(crate::expr::CompiledExpr::constant),
         };
-        Self::new(constant, expr, entry.span, false)
+        Self {
+            unresolved_reads: constant.is_none()
+                && expr.is_none_or(|expr| expr.dependencies().next().is_some()),
+            ..Self::new(constant, expr, entry.span, false)
+        }
     }
 
     fn property(value: &'a PropertyValue, span: SourceSpan) -> Self {
@@ -246,6 +297,7 @@ impl<'a> ContainerValue<'a> {
             constant,
             reads,
             copies_metric,
+            unresolved_reads: false,
             span,
         }
     }
@@ -450,6 +502,49 @@ impl<'a> ContainerProperties<'a> {
 
     fn fixed(&self, property: &str, check: impl Fn(ContainerValue<'a>) -> bool) -> bool {
         self.baseline(property).is_some() && self.all(property, check)
+    }
+
+    fn clips_both_axes(&self) -> bool {
+        if self.fixed("clip-children", |value| {
+            value.constant == Some(&UiValue::Bool(true))
+        }) {
+            return true;
+        }
+        self.fixed("scroll-axis", |value| value.text() == Some("both"))
+    }
+
+    fn keeps_geometry_inline(&self, program: &CompiledModule, item: &Desired) -> bool {
+        const CONTENT_METRICS: u8 =
+            (1 << SelfMetric::ContentWidth as u8) | (1 << SelfMetric::ContentHeight as u8);
+        program.custom_tag(&item.node.tag).is_none()
+            && !item.node.host_container
+            && item.virtual_viewport.is_none()
+            && item.virtual_row.is_none()
+            && !item
+                .attachment_endpoint
+                .as_deref()
+                .is_some_and(|endpoint| endpoint.attachment.is_some())
+            && !item
+                .portal_endpoint
+                .as_deref()
+                .is_some_and(super::portal::Endpoint::is_portal)
+            && self.all("position", |value| {
+                value.constant == Some(&UiValue::Null) || value.text() == Some("relative")
+            })
+            && ["layer", "anchor", "drag-preview"]
+                .into_iter()
+                .all(|name| self.all(name, |value| value.constant == Some(&UiValue::Null)))
+            && self.entries().all(|(name, value)| {
+                // A rule reached through a future class or selector may have unbound
+                // source reads. Admission has to know their privacy before containment.
+                value.reads & CONTENT_METRICS == 0
+                    && !(value.unresolved_reads
+                        && super::validation::private_geometry_property(
+                            program,
+                            &item.node.tag,
+                            name,
+                        ))
+            })
     }
 
     fn auto_gutters(&self) -> u8 {
@@ -1133,6 +1228,7 @@ pub(super) fn preflight_gpu(
                     visual.consider_value(
                         canonical_property(&node.tag, &decl.tag),
                         value,
+                        program.expression(entry),
                         decl.span,
                     )?;
                 }
@@ -1234,15 +1330,18 @@ impl VisualDemand {
         Property(name, property, source): &Property,
         fallback: SourceSpan,
     ) -> Checked<()> {
-        let value = match property {
-            PropertyValue::Literal(value) => Some(value),
-            PropertyValue::Bound(_) => None,
+        let (value, expression) = match property {
+            PropertyValue::Literal(value) => (Some(value), None),
+            PropertyValue::Bound(BindingExpr::Direct(_)) => (None, None),
+            PropertyValue::Bound(BindingExpr::Expr(expression)) => {
+                (None, Some(expression.as_ref()))
+            }
             PropertyValue::Declaration(_, effect) => {
                 self.consider_effect(effect);
                 return Ok(());
             }
         };
-        self.consider_value(name, value, source.unwrap_or(fallback))
+        self.consider_value(name, value, expression, source.unwrap_or(fallback))
     }
 
     fn consider_effect(&mut self, effect: &Effect) {
@@ -1259,6 +1358,7 @@ impl VisualDemand {
         &mut self,
         name: &str,
         value: Option<&UiValue>,
+        expression: Option<&CompiledExpr>,
         span: SourceSpan,
     ) -> Checked<()> {
         match name {
@@ -1294,10 +1394,16 @@ impl VisualDemand {
                 });
             }
             "drag-preview" => self.drag_preview |= might_enable(value, "none"),
-            "backdrop-blur" if value != Some(&UiValue::Null) => {
-                let radius = value
-                    .and_then(scalar)
-                    .ok_or_else(|| unproved(span, "finite maximum backdrop blur radius"))?;
+            "backdrop-blur" => {
+                let measure = |value: &UiValue| match value {
+                    UiValue::Null => Some(0.0),
+                    _ => scalar(value),
+                };
+                let radius = match value {
+                    Some(value) => measure(value),
+                    None => expression.and_then(|expr| expr.max_literal_result(&measure)),
+                }
+                .ok_or_else(|| unproved(span, "finite maximum backdrop blur radius"))?;
                 self.blur = self.blur.max(radius);
             }
             _ => {}
@@ -1311,7 +1417,7 @@ impl VisualDemand {
 pub(super) fn override_fits(property: &str, value: &UiValue) -> bool {
     let mut visual = VisualDemand::default();
     visual
-        .consider_value(property, Some(value), SourceSpan::default())
+        .consider_value(property, Some(value), None, SourceSpan::default())
         .is_ok()
         && !(visual.faded
             || visual.isolation

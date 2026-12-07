@@ -106,12 +106,19 @@ impl WireValue {
     pub(super) fn valid_tags(&self) -> bool {
         match self {
             Self::Array(values) => values.iter().all(Self::valid_tags),
-            Self::Object(fields) => match fields.get("$u64") {
-                Some(Self::String(value)) => fields.len() == 1 && canonical_u64(value).is_some(),
-                Some(_) => false,
-                None => fields.values().all(Self::valid_tags),
-            },
+            Self::Object(fields) if fields.contains_key("$u64") => self.unsigned().is_some(),
+            Self::Object(fields) => fields.values().all(Self::valid_tags),
             _ => true,
+        }
+    }
+
+    pub(super) fn unsigned(&self) -> Option<u64> {
+        match self {
+            Self::Object(fields) if fields.len() == 1 => match fields.get("$u64")? {
+                Self::String(value) => canonical_u64(value),
+                _ => None,
+            },
+            _ => None,
         }
     }
 }
@@ -167,11 +174,7 @@ impl<'de> Deserialize<'de> for WireValue {
                         return Err(de::Error::custom("duplicate wire object member"));
                     }
                 }
-                let value = WireValue::Object(fields);
-                if !value.valid_tags() {
-                    return Err(de::Error::custom("invalid canonical $u64 value"));
-                }
-                Ok(value)
+                Ok(WireValue::Object(fields))
             }
         }
         deserializer.deserialize_any(Visitor)

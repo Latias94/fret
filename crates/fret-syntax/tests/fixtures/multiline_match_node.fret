@@ -1,0 +1,14 @@
+@fret(1)
+enum Status { Pending, Running, Finished }
+extern status: Status
+template Main {
+    match (status) {
+        Status::Pending | // Both states share the active view.
+        Status::Running
+        => {
+            text("Active") { key: "active" }
+            text("Working")
+        }
+        _ => { text("Idle") { key: "idle" } }
+    }
+}

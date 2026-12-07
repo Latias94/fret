@@ -16,10 +16,6 @@ use fret_tooling::{
 
 use crate::syntax::{ancestors, context};
 
-// Apply the asset loader's projection and depth bounds to recovering documents.
-const MAX_IMPORT_DEPTH: usize = 32;
-const MAX_IMPORT_PROJECTIONS: usize = 512;
-
 #[derive(Debug)]
 struct Document {
     source: Source,
@@ -172,61 +168,18 @@ impl Index {
             })
     }
 
-    pub(crate) fn visible_imports<'a>(
-        &'a self,
+    pub(crate) fn visible_imports(
+        &self,
         uri: &AssetUri,
         byte: usize,
-    ) -> Vec<(Option<String>, &'a DocumentIndex)> {
+    ) -> Vec<(Option<String>, &DocumentIndex)> {
         let Some(root) = self.semantic(uri) else {
             return Vec::new();
         };
-        let mut pending: Vec<_> = root
-            .imports()
-            .iter()
-            .rev()
-            .filter(|import| hits(import.scope, byte))
-            .filter_map(|import| {
-                Some((
-                    self.resolve(uri, &import.path)?,
-                    import.alias.clone(),
-                    vec![uri.clone()],
-                ))
-            })
-            .collect();
-        let mut seen = BTreeSet::new();
-        let mut visible = Vec::new();
-        while let Some((uri, prefix, mut path)) = pending.pop() {
-            if visible.len() == MAX_IMPORT_PROJECTIONS {
-                break;
-            }
-            if path.len() == MAX_IMPORT_DEPTH
-                || path.contains(&uri)
-                || !seen.insert((uri.clone(), prefix.clone()))
-            {
-                continue;
-            }
-            let Some(index) = self.semantic(&uri) else {
-                continue;
-            };
-            path.push(uri.clone());
-            visible.push((prefix.clone(), index));
-            pending.extend(index.imports().iter().rev().filter_map(|import| {
-                let head = context(index, import.span.bytes.start);
-                let declaration = ancestors(&head).find(|node| node.kind() == K::Import)?;
-                crate::syntax::has_export(declaration).then_some(())?;
-                let target = self.resolve(&uri, &import.path)?;
-                let alias = crate::syntax::identifiers(declaration)
-                    .skip_while(|token| token.text() != "as")
-                    .nth(1)
-                    .map(|token| token.text().to_owned());
-                let prefix = match (&prefix, &alias) {
-                    (Some(parent), Some(alias)) => Some(format!("{parent}::{alias}")),
-                    (None, alias) | (alias, None) => alias.clone(),
-                };
-                Some((target, prefix, path.clone()))
-            }));
-        }
-        visible
+        root.visible_imports(byte, |from, path| {
+            let from = self.roots.resolve(from.uri()).ok()?;
+            self.semantic(&self.resolve(&from, path)?)
+        })
     }
 
     pub(crate) fn projection(&self, uri: &AssetUri) -> Option<Projection<'_>> {
@@ -465,6 +418,8 @@ fn matches_role(reference: Ref, symbol: Symbol) -> bool {
         Ref::Handle => symbol == Symbol::Handle,
         Ref::Token => symbol == Symbol::Token,
         Ref::Type => matches!(symbol, Symbol::Enum | Symbol::Record),
+        Ref::Theme => symbol == Symbol::Theme,
+        Ref::Keyframes => symbol == Symbol::Keyframes,
         Ref::Param | Ref::PublicPart | Ref::PartExport => false,
     }
 }

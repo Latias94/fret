@@ -392,7 +392,32 @@ impl Lower {
                 entries.push(self.value(&expr, Some("anchor"))?);
             }
             "theme" => {
-                entries.push(self.field_entry(&self.get(&payload, K::DirectiveField)?, "theme")?)
+                let field = self.get(&payload, K::DirectiveField)?;
+                let value = need(
+                    expressions(&field).next(),
+                    self.at(&field),
+                    "missing theme name",
+                )?;
+                let read_name = |node: &SyntaxNode| {
+                    let token = need(
+                        strings(node)
+                            .next()
+                            .filter(|_| node.kind() == K::LiteralExpr),
+                        self.at(node),
+                        "expected a quoted theme name",
+                    )?;
+                    self.string(&token).map(UiValue::from)
+                };
+                let names = if value.kind() == K::ListExpr {
+                    UiValue::List(
+                        expressions(&value)
+                            .map(|item| read_name(&item))
+                            .collect::<Parsed<_>>()?,
+                    )
+                } else {
+                    read_name(&value)?
+                };
+                entries.push(self.literal(&value, Some("theme"), names));
             }
             "container" => {
                 let field = self.get(&payload, K::DirectiveField)?;

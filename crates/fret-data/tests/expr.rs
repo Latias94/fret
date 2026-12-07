@@ -420,7 +420,7 @@ fn indexes_and_projects_before_prefix_operators() {
     for (source, expected) in [
         ("-items[0]", I64(-7)),
         ("-items[a].w", F64(-4.0)),
-        ("(items)[4 / 2][0]", I64(9)),
+        ("(items)[4 - 2][0]", I64(9)),
         ("items[-1]", Null),
         ("items[0.5]", Null),
         ("items[3]", Null),
@@ -550,8 +550,10 @@ fn declared_flat_key_wins_and_bracket_selects_the_vector_channel() {
             PathAccess::resolve(source, kind),
             Err(PathAccessError::ChannelOutOfRange)
         );
-        assert!(CompiledExpr::compile_expr_with_access(source, resolve).is_err());
     }
+    assert!(CompiledExpr::compile_expr_with_access("transform.pos.w", resolve).is_err());
+    let beyond = CompiledExpr::compile_expr_with_access("transform.pos[3]", resolve).unwrap();
+    assert_eq!(evaluate(&beyond, &values), Null);
     assert_eq!(
         PathAccess::resolve("transform.pos[-1]", kind),
         Err(PathAccessError::ChannelOutOfRange)

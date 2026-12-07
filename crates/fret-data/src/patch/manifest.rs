@@ -28,7 +28,7 @@ pub(super) struct ManifestBody {
     calls: Vec<Call>,
     row_templates: Vec<(u32, SmolStr)>,
     parameters: SmallVec<[Parameter; 4]>,
-    state: FxHashMap<SmolStr, Span>,
+    state: FxHashMap<SmolStr, (Span, bool)>,
     forwards_rest: bool,
     rest_nodes: SmallVec<[usize; 4]>,
     action_scopes: actions::Scopes,
@@ -101,16 +101,9 @@ struct Property {
 struct ValueSite {
     paths: SmallVec<[PathSite; 1]>,
     direct: bool,
-    forward: Option<ForwardedPaths>,
+    forward: Option<SmallVec<[Option<PathAccess<PathId>>; 2]>>,
     action: Option<actions::Value>,
     asset: Option<ManifestEntry>,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct ForwardedPaths {
-    primary: PathAccess<PathId>,
-    alternate: Option<PathAccess<PathId>>,
-    coalesces: bool,
 }
 
 impl ValueSite {
@@ -249,7 +242,8 @@ impl ManifestBody {
             .iter()
             .filter(|node| matches!(node.tag.as_str(), "state" | "computed" | "out"))
         {
-            self.state.insert(node.name()?.into(), node.span);
+            self.state
+                .insert(node.name()?.into(), (node.span, node.tag == "state"));
         }
         self.forwards_rest = forwards_rest;
         if forwards_rest {
@@ -396,20 +390,16 @@ impl ManifestBody {
                     .as_deref()
                     .is_some_and(|value| value.starts_with("@forward:"))
             })
-            .and_then(|expression| {
-                if let Some((primary, alternate)) = expression.coalesce_parts() {
-                    Some(ForwardedPaths {
-                        primary: primary.path_access()?,
-                        alternate: alternate.path_access(),
-                        coalesces: true,
+            .map(|expression| {
+                expression
+                    .coalesce_spine()
+                    .enumerate()
+                    .map(|(index, (head, suffix))| {
+                        head.path_access().filter(|access| {
+                            access.channel.is_none() || index != 0 && suffix.is_none()
+                        })
                     })
-                } else {
-                    Some(ForwardedPaths {
-                        primary: expression.path_access()?,
-                        alternate: None,
-                        coalesces: false,
-                    })
-                }
+                    .collect()
             });
         let direct = if let PropExpr::Token(name) = &entry.value {
             program.symbols.id(name).map(PathAccess::whole)

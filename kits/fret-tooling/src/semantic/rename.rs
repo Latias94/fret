@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use fret_data::schema::DescriptorCatalog;
 
-use super::index::is_surface_key;
+use super::index::{is_surface_key, value_name};
 use super::*;
 use crate::catalog::{TagScope, standard_catalog};
 use crate::source::Source;
@@ -59,13 +59,15 @@ fn matches_kind(reference: ReferenceKind, symbol: SymbolKind) -> bool {
     match reference {
         R::ImportAlias => symbol == S::ImportAlias,
         R::Node | R::Selector => symbol == S::Template,
-        R::Value => value_kind(symbol) || symbol == S::Theme,
+        R::Value => value_kind(symbol),
         R::Write => value_kind(symbol),
         R::Call => symbol == S::Action || value_kind(symbol),
         R::Action => symbol == S::Action || symbol == S::Param,
         R::Handle => symbol == S::Handle,
         R::Token => symbol == S::Token,
         R::Type => false,
+        R::Theme => symbol == S::Theme,
+        R::Keyframes => symbol == S::Keyframes,
         R::Param => symbol == S::Param,
         R::PublicPart => symbol == S::PublicPart,
         R::PartExport => matches!(symbol, S::PrivatePart | S::PublicPart),
@@ -168,8 +170,41 @@ impl Resolver<'_> {
                 return Ok(Some((document, *id)));
             }
         }
-        // Local values and handles do not escape the physical module; exported
-        // template/theme/token declarations can enter its import scope.
+        if matches!(
+            kind,
+            ReferenceKind::Theme | ReferenceKind::Keyframes | ReferenceKind::ImportAlias
+        ) {
+            let mut candidates = BTreeSet::new();
+            let imports = index.visible_imports(offset, |from, path| {
+                let uri = self
+                    .projections
+                    .iter()
+                    .find(|doc| doc.index.uri() == from.uri())?
+                    .imports
+                    .get(path)?;
+                self.projections
+                    .iter()
+                    .find(|doc| doc.index.uri() == uri)
+                    .map(|doc| doc.index)
+            });
+            for (prefix, imported) in imports {
+                if prefix.as_deref() != qualifier {
+                    continue;
+                }
+                let target = self
+                    .projections
+                    .iter()
+                    .position(|doc| doc.index.uri() == imported.uri())
+                    .expect("resolved import projection");
+                candidates.extend(imported.symbols().iter().enumerate().filter_map(
+                    |(id, symbol)| {
+                        (symbol.exported && symbol.name == name && matches_kind(kind, symbol.kind))
+                            .then_some((target, id))
+                    },
+                ));
+            }
+            return self.unique(candidates);
+        }
         let mut candidates = BTreeSet::new();
         for import in index
             .imports
@@ -294,15 +329,7 @@ impl Resolver<'_> {
 }
 
 fn valid_name(kind: SymbolKind, name: &str) -> bool {
-    let value = || {
-        name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
-            && name.split('_').all(|segment| {
-                !segment.is_empty()
-                    && segment
-                        .bytes()
-                        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
-            })
-    };
+    let value = || value_name(name);
     let type_name = || {
         name.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
             && name.bytes().all(|byte| byte.is_ascii_alphanumeric())
@@ -447,7 +474,7 @@ pub fn plan_rename_with_catalog(
     }
     if matches!(
         declaration.kind,
-        S::Anchor | S::Layer | S::Slot | S::SlotBinding | S::Keymap | S::Keyframes
+        S::Anchor | S::Layer | S::Slot | S::SlotBinding | S::Keymap
     ) || declaration.name.contains("::")
         || (declaration.kind == S::Token && !is_surface_key(&declaration.name))
     {
@@ -514,7 +541,13 @@ pub fn plan_rename_with_catalog(
             {
                 let original =
                     &index.source()[reference.span.bytes.start..reference.span.bytes.end];
-                if original != declaration.name {
+                let escaped_reference = matches!(
+                    reference.kind,
+                    ReferenceKind::Theme | ReferenceKind::Keyframes | ReferenceKind::ImportAlias
+                ) && fret_syntax::decode_cooked_string_body(original)
+                    .as_deref()
+                    == Some(declaration.name.as_str());
+                if original != declaration.name && !escaped_reference {
                     return Err(RenameError::Unsupported(declaration.kind));
                 }
                 if reference.kind == ReferenceKind::PartExport

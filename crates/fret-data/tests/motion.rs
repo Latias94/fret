@@ -973,7 +973,7 @@ style (box) { @cue(navigate, "audio/nav.ogg", param: 100000000000000003037860284
             "finite cue parameter",
         ),
         (
-            "@fret(1)\nkeyframes marker { 35% { emit (action)() } }",
+            "@fret(1)\nkeyframes marker { to { emit (action)() } }",
             "literal action name",
         ),
         (
@@ -982,12 +982,20 @@ style (box) { @cue(navigate, "audio/nav.ogg", param: 100000000000000003037860284
 
 action allowed() = "allowed"
 keyframes marker {
-    35% {
+    to {
         emit ("undeclared")()
     }
 }
 "#,
             "action is not declared",
+        ),
+        (
+            "@fret(1)\naction allowed()\nkeyframes marker { 50% { emit allowed() } }",
+            "emit is allowed only at to or 100%",
+        ),
+        (
+            "@fret(1)\naction allowed()\nkeyframes marker { 99.99999999999999999% { emit allowed() } }",
+            "emit is allowed only at to or 100%",
         ),
         (
             r#"@fret(1)
@@ -2040,25 +2048,20 @@ fn timeline_markers_follow_crossings_and_preserve_source_order_on_reverse_passes
 
         action ended() = "ended"
         action far_edge() = "far-edge"
-        action impact() = "impact"
-        action late() = "late"
-        action near_edge() = "near-edge"
-        action release() = "release"
         action started() = "started"
         keyframes timeline {
             to {
                 emit far_edge()
             }
             75% {
-                emit late()
+                @cue(marker, "sounds/late.ogg")
             }
             from {
-                emit near_edge()
+                @cue(marker, "sounds/near-edge.ogg")
             }
             35% {
                 @cue(marker, "sounds/impact.ogg", haptic: "light", param: 0.4)
-                emit impact()
-                emit release()
+                @cue(marker, "sounds/release.ogg")
             }
         }
         style (.pulse) {
@@ -2096,31 +2099,127 @@ fn timeline_markers_follow_crossings_and_preserve_source_order_on_reverse_passes
             })
             .collect::<Vec<_>>()
     };
+    let check_cues = |tree: &mut UiTree, expected: &[&str]| {
+        let cues = tree.drain_cues();
+        assert_eq!(cues.len(), expected.len());
+        for (cue, &name) in cues.zip(expected) {
+            assert_eq!(
+                (cue.source, cue.trigger, cue.seat),
+                (id, CueTrigger::AnimationMarker, SeatId::PRIMARY)
+            );
+            assert_eq!(cue.cue.0, name);
+            if name == "sounds/impact.ogg" {
+                assert_eq!((cue.haptic, cue.param), (HapticKind::Light, Some(0.4)));
+            }
+        }
+    };
     assert!(names(&mut tree, &mut store).is_empty());
+    check_cues(&mut tree, &[]);
     let _ = tree.tick_animations(0.125);
-    assert_eq!(names(&mut tree, &mut store), ["started", "near-edge"]);
+    assert_eq!(names(&mut tree, &mut store), ["started"]);
+    check_cues(&mut tree, &["sounds/near-edge.ogg"]);
     let _ = tree.tick_animations(1.75);
-    assert_eq!(
-        names(&mut tree, &mut store),
-        [
-            "impact", "release", "late", "far-edge", "late", "impact", "release"
-        ]
+    assert_eq!(names(&mut tree, &mut store), ["far-edge"]);
+    check_cues(
+        &mut tree,
+        &[
+            "sounds/impact.ogg",
+            "sounds/release.ogg",
+            "sounds/late.ogg",
+            "sounds/late.ogg",
+            "sounds/impact.ogg",
+            "sounds/release.ogg",
+        ],
     );
-    let cues = tree.drain_cues().collect::<Vec<_>>();
-    assert_eq!(cues.len(), 2);
-    for cue in cues {
-        assert_eq!(
-            (cue.source, cue.trigger, cue.seat),
-            (id, CueTrigger::AnimationMarker, SeatId::PRIMARY)
-        );
-        assert_eq!(cue.cue.0, "sounds/impact.ogg");
-        assert_eq!((cue.haptic, cue.param), (HapticKind::Light, Some(0.4)));
-    }
     let _ = tree.tick_animations(0.25);
-    assert_eq!(names(&mut tree, &mut store), ["near-edge", "ended"]);
+    assert_eq!(names(&mut tree, &mut store), ["ended"]);
+    check_cues(&mut tree, &["sounds/near-edge.ogg"]);
     let _ = tree.tick_animations(0.25);
     assert!(names(&mut tree, &mut store).is_empty());
+    check_cues(&mut tree, &[]);
     assert!(!tree.animation_running(id));
+}
+
+#[test]
+fn reduced_motion_snaps_a_delayed_animation_and_publishes_its_terminal_emits() {
+    use fret_core::{ChangeSource, SeatId, UiAction};
+
+    let mut tree = UiTree::new();
+    tree.set_cue_capacity(16);
+    let mut store = DataStore::new();
+    let mounted = mount(
+        r#"
+        @fret(1)
+
+        action started()
+        action settled()
+        action ready()
+        action ended()
+        keyframes entrance {
+            from { opacity: 0.25 }
+            50% { @cue(marker, "sounds/middle.ogg") }
+            1e2% {
+                opacity: 0.75
+                emit settled()
+                @cue(marker, "sounds/terminal.ogg")
+                emit ready()
+            }
+        }
+        style (&panel) {
+            @animation(track: "entrance", frames: "entrance", duration: 1000ms, delay: 250ms, iterations: 3, fill: "forwards", curve: "linear")
+            @cue(animation-start, "sounds/start.ogg")
+        }
+        template Main {
+            box &panel {
+                on animation-start => emit started()
+                on animation-end => emit ended()
+            }
+        }
+    "#,
+        &mut tree,
+        &mut store,
+    );
+    let id = tree.children(mounted.root())[0];
+    assert!(
+        store
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
+    assert_eq!(tree.style(id).unwrap().opacity, 1.0);
+
+    tree.set_reduced_motion(true);
+    assert_eq!(tree.style(id).unwrap().opacity, 0.75);
+    assert!(!tree.animation_running(id));
+    assert!(tree.drain_cues().next().is_none());
+    let batch = store.publish_frame(&mut tree, []).unwrap();
+    assert!(
+        batch
+            .into_actions()
+            .map(|event| match event {
+                UiAction::Trigger {
+                    source,
+                    action,
+                    payload: None,
+                    source_kind: ChangeSource::Programmatic,
+                    seat: SeatId::PRIMARY,
+                    ..
+                } if source == id => store.action_interner().resolve(action).unwrap(),
+                _ => panic!("unexpected action {event:?}"),
+            })
+            .eq(["started", "settled", "ready", "ended"])
+    );
+
+    let _ = tree.tick_animations(3.0);
+    assert!(
+        store
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
+    assert!(tree.drain_cues().next().is_none());
 }
 
 #[test]
@@ -2138,11 +2237,10 @@ fn focus_animation_lifecycle_and_markers_retain_the_gamepad_seat() {
         @fret(1)
 
         action cancelled() = "cancelled"
-        action crossed() = "crossed"
         action started() = "started"
         keyframes timeline {
             12.5% {
-                emit crossed()
+                @cue(marker, "sounds/crossed.ogg", param: 0.5)
             }
         }
         style (.pulse:focus) {
@@ -2212,15 +2310,22 @@ fn focus_animation_lifecycle_and_markers_retain_the_gamepad_seat() {
             _ => panic!("unexpected action {action:?}"),
         })
         .collect();
-    assert_eq!(names, ["started", "crossed", "cancelled"]);
+    assert_eq!(names, ["started", "cancelled"]);
     let cues: Vec<_> = tree
         .drain_cues()
-        .map(|cue| (cue.trigger, cue.param, cue.seat))
+        .map(|cue| {
+            assert_eq!(
+                (cue.source, cue.source_kind),
+                (second, ChangeSource::Gamepad)
+            );
+            (cue.trigger, cue.param, cue.seat)
+        })
         .collect();
     assert_eq!(
         cues,
         [
             (CueTrigger::AnimationStart, Some(0.25), seat),
+            (CueTrigger::AnimationMarker, Some(0.5), seat),
             (CueTrigger::AnimationCancel, Some(0.75), seat)
         ]
     );
@@ -2231,23 +2336,22 @@ fn two_seats_change_the_same_buttons_animation_before_a_single_flush() {
     use fret_core::{ChangeSource, SeatId, UiAction};
 
     let mut tree = UiTree::new();
+    tree.set_cue_capacity(16);
     let mut store = DataStore::new();
     let mut mounted = mount(
         r#"
         @fret(1)
 
         action cancelled() = "cancelled"
-        action engaged() = "engaged"
-        action focused() = "focused"
         action play() = "play"
         keyframes focus {
             from {
-                emit focused()
+                @cue(marker, "sounds/focused.ogg")
             }
         }
         keyframes engaged {
             from {
-                emit engaged()
+                @cue(marker, "sounds/engaged.ogg")
             }
         }
         style (button:focus) {
@@ -2309,12 +2413,23 @@ fn two_seats_change_the_same_buttons_animation_before_a_single_flush() {
             _ => panic!("unexpected {action:?}"),
         })
         .collect::<Vec<_>>();
+    assert_eq!(observed, [("cancelled", ChangeSource::Programmatic, one)]);
+    let cues = tree.drain_cues().collect::<Vec<_>>();
+    let observed = cues
+        .iter()
+        .map(|cue| {
+            assert_eq!(
+                (cue.source, cue.trigger),
+                (button, CueTrigger::AnimationMarker)
+            );
+            (cue.cue.0.as_str(), cue.source_kind, cue.seat)
+        })
+        .collect::<Vec<_>>();
     assert_eq!(
         observed,
         [
-            ("focused", ChangeSource::Programmatic, one),
-            ("cancelled", ChangeSource::Programmatic, one),
-            ("engaged", ChangeSource::Gamepad, two),
+            ("sounds/focused.ogg", ChangeSource::Programmatic, one),
+            ("sounds/engaged.ogg", ChangeSource::Gamepad, two),
         ]
     );
 }
@@ -2338,7 +2453,7 @@ action old() = "old"; template Main { box &live { width: 32px } }"#,
         action old() = "old"
         action ready() = "ready"
         keyframes timeline {
-            25% {
+            to {
                 emit ready()
             }
         }
@@ -2374,7 +2489,7 @@ action old() = "old"; template Main { box &live { width: 32px } }"#,
         tree.style(id).unwrap().width,
         fret_core::layout::Length::Px(48.0)
     );
-    let _ = tree.tick_animations(0.25);
+    let _ = tree.tick_animations(1.0);
     let actions = store
         .publish_frame(&mut tree, [])
         .unwrap()
@@ -2394,17 +2509,17 @@ fn placed_layer_starts_its_timeline_and_zero_offset_marker_after_layout() {
     };
 
     let mut tree = UiTree::new();
+    tree.set_cue_capacity(16);
     let mut store = DataStore::new();
     let mounted = mount(
         r#"
         @fret(1)
 
-        action placed() = "placed"
         action started() = "started"
         keyframes entrance {
             from {
                 opacity: 0
-                emit placed()
+                @cue(marker, "sounds/placed.ogg")
             }
             to {
                 opacity: 1
@@ -2437,6 +2552,7 @@ fn placed_layer_starts_its_timeline_and_zero_offset_marker_after_layout() {
             .is_empty()
     );
     assert_eq!(tree.style(id).unwrap().opacity, 1.0);
+    assert!(tree.drain_cues().next().is_none());
     let viewport = ViewportMetrics::new([240.0, 100.0]);
     tree.layout(LayoutPass::new(viewport));
     assert!(tree.layer_placement(id).is_some());
@@ -2453,7 +2569,10 @@ fn placed_layer_starts_its_timeline_and_zero_offset_marker_after_layout() {
             _ => panic!("unexpected action {action:?}"),
         })
         .collect();
-    assert_eq!(names, ["started", "placed"]);
+    assert_eq!(names, ["started"]);
+    let [cue] = tree.drain_cues().collect::<Vec<_>>().try_into().unwrap();
+    assert_eq!((cue.source, cue.trigger), (id, CueTrigger::AnimationMarker));
+    assert_eq!(cue.cue.0, "sounds/placed.ogg");
     tree.layout(LayoutPass::new(viewport));
     assert!(
         store
@@ -2462,6 +2581,7 @@ fn placed_layer_starts_its_timeline_and_zero_offset_marker_after_layout() {
             .actions
             .is_empty()
     );
+    assert!(tree.drain_cues().next().is_none());
 }
 
 #[test]
@@ -2480,9 +2600,8 @@ fn popup_part_waits_for_placement_and_uses_the_opening_seat() {
 
 action opened() = "opened"
 keyframes entrance {
-    from {
-        emit opened()
-    }
+    from { opacity: 0.5 }
+    to { opacity: 1 }
 }
 style (.popup) {
     @animation(track: "entrance", frames: "entrance", duration: 1000.0ms, curve: "linear")
@@ -2492,6 +2611,7 @@ template Main {
         class: "popup"
         width: 80px
         height: 40px
+        on animation-start => emit opened()
     }
 }
     "#,
@@ -2544,8 +2664,10 @@ fn sandbox_timeline_emits_only_granted_namespaced_actions_and_cues() {
         action strike() = "strike"
         keyframes timeline {
             35% {
+                @cue(marker, "sounds/strike.ogg")
+            }
+            to {
                 emit strike()
-                cue: "sounds/strike.ogg"
             }
         }
         style (.anim) {
@@ -2618,11 +2740,13 @@ fn sandbox_timeline_emits_only_granted_namespaced_actions_and_cues() {
     let id = tree.children(mounted.root())[0];
     let _ = tree.tick_animations(0.5);
     assert!(
-        matches!(store.publish_frame(&mut tree, []).unwrap().into_actions().collect::<Vec<_>>().as_slice(), [UiAction::Trigger { source, action, .. }]
-        if *source == id && store.action_interner().resolve(*action) == Some("mod.hud.strike")
-            && mounted.action_confirmation(&store, *action) == Some("Confirm strike"))
+        store
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
     );
-    let cue = tree.drain_cues().next().unwrap();
+    let [cue] = tree.drain_cues().collect::<Vec<_>>().try_into().unwrap();
     assert_eq!(cue.cue.0, "sounds/strike.ogg");
 
     let style = parse_blueprint(r#"@fret(1)
@@ -2644,11 +2768,9 @@ style (.anim) { @animation(track: "timeline", frames: "timeline", duration: 2000
     let _ = tree.tick_animations(0.5);
     assert!(!tree.animation_running(id));
     assert!(
-        store
-            .publish_frame(&mut tree, [])
-            .unwrap()
-            .actions
-            .is_empty()
+        matches!(store.publish_frame(&mut tree, []).unwrap().into_actions().collect::<Vec<_>>().as_slice(), [UiAction::Trigger { source, action, .. }]
+        if *source == id && store.action_interner().resolve(*action) == Some("mod.hud.strike")
+            && mounted.action_confirmation(&store, *action) == Some("Confirm strike"))
     );
     assert!(tree.drain_cues().next().is_none());
 }

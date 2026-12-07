@@ -375,8 +375,7 @@ fn valid_capabilities(capabilities: &BTreeSet<String>) -> bool {
 }
 
 fn valid_default(p: &PropertyDescriptor, value: &WireValue, d: &TagDescriptor) -> bool {
-    value.valid_tags()
-        && value.is_jcs_exact()
+    value.is_jcs_exact()
         && valid_wire(&p.kind, p.nullable, value, d)
         && (matches!(value, WireValue::Null)
             || p.codec
@@ -411,15 +410,15 @@ fn valid_wire(kind: &str, nullable: bool, value: &WireValue, d: &TagDescriptor) 
         _ => None,
     };
     match kind {
-        "Any" | "Value" => true,
+        "Any" | "Value" => value.valid_tags(),
         "Bool" => matches!(value, Bool(_)),
         "NodeRef" => false,
         "String" | "Asset" | "Filter" | "Action" | "Role" | "PartName" | "RichText" => {
             matches!(value, String(_))
         }
         "Int" | "I64" => signed.is_some(),
-        "u64" | "U64" => tagged,
-        "RowKey" => tagged || signed.is_some() || matches!(value, String(_)),
+        "u64" | "U64" => value.unsigned().is_some(),
+        "RowKey" => value.unsigned().is_some() || signed.is_some() || matches!(value, String(_)),
         "Number" | "F64" => matches!(value, Number(_)),
         "Scalar" => matches!(value, Number(_)),
         "Length" => match value {
@@ -444,16 +443,15 @@ fn valid_wire(kind: &str, nullable: bool, value: &WireValue, d: &TagDescriptor) 
         },
         "Material" | "Texture" => signed.is_some_and(|number| u32::try_from(number).is_ok()),
         "Vec2" | "Vec3" | "Vec4" => finite_vector(value, usize::from(kind.as_bytes()[3] - b'0')),
-        "List" => matches!(value, Array(_)),
-        "Object" => !tagged && matches!(value, Object(_)),
+        "List" => matches!(value, Array(_)) && value.valid_tags(),
+        "Object" => !tagged && matches!(value, Object(_)) && value.valid_tags(),
         _ if kind.starts_with("List<") && kind.ends_with('>') => {
             let element = &kind[5..kind.len() - 1];
             matches!(value, Array(values) if values.iter().all(|value| valid_wire(element, false, value, d)))
         }
         _ if kind.starts_with("Map<") && kind.ends_with('>') => {
             let element = &kind[4..kind.len() - 1];
-            !tagged
-                && matches!(value, Object(fields) if fields.values().all(|value| valid_wire(element, false, value, d)))
+            matches!(value, Object(fields) if fields.values().all(|value| valid_wire(element, false, value, d)))
         }
         _ if kind.starts_with("Consensus<") && kind.ends_with('>') => match value {
             String(case) => matches!(case.as_str(), "SameNull" | "Mixed"),

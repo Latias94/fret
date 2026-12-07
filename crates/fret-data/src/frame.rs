@@ -426,7 +426,8 @@ impl SurfaceFrame<'_> {
         }
     }
 
-    /// Catches proved layout dependencies up to the current layout before reading geometry.
+    /// Settles proved layout dependencies against the current layout. Frame presentation
+    /// runs this bounded correction before hover reconciliation and draw extraction.
     pub fn settle_container_metrics(
         &mut self,
         input: SurfaceFrameInput,
@@ -447,6 +448,7 @@ fn settle_container_metrics(
         return;
     }
     // Each binding consumes an individual metric at most once per independent layout revision.
+    // Restricted mounts have already reserved the paint demand of every possible declaration.
     for _ in 0..store.layout_feedback_bound(tree) {
         store.flush(tree);
         layout(input, tree, text);

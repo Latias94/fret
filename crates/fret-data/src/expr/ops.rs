@@ -287,16 +287,24 @@ fn index(value: &UiValue, key: &UiValue) -> Option<UiValue> {
     let index = match key {
         I64(integer) => usize::try_from(*integer).ok()?,
         U64(integer) => usize::try_from(*integer).ok()?,
-        F64(_) => match ValueKey::try_from(key).ok()? {
-            ValueKey::I64(integer) => usize::try_from(integer).ok()?,
-            _ => return None,
-        },
         _ => return None,
     };
     if let Some(list) = value.as_list() {
         return list.get(index).cloned();
     }
     VectorChannel::from_index(index)?.project(value)
+}
+
+pub(crate) fn index_key_error(container: ValueKind, key: ValueKind) -> Option<&'static str> {
+    match container {
+        ValueKind::Object if key != ValueKind::Str => Some("map index requires a String key"),
+        ValueKind::List | ValueKind::Vec2 | ValueKind::Vec3 | ValueKind::Vec4
+            if !matches!(key, ValueKind::I64 | ValueKind::U64) =>
+        {
+            Some("list and vector indices require Int or u64")
+        }
+        _ => None,
+    }
 }
 
 fn len(value: &UiValue) -> Option<usize> {
