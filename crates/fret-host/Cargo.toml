@@ -11,7 +11,7 @@ documentation = "https://docs.rs/fret-host"
 keywords = ["ui", "winit", "accessibility", "dockspace"]
 categories = ["gui", "game-development"]
 description = "Optional standalone multi-window winit host, native accessibility, hot reload, and dockspace integration for Fret."
-exclude = ["/tests/", "/examples/", "/src/**/tests.rs"]
+exclude = ["/tests/", "/examples/"]
 
 [lints]
 workspace = true

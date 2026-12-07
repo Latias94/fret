@@ -1,7 +1,7 @@
 mod cascade;
 mod keyed;
 #[cfg(test)]
-mod tests;
+mod lint_tests;
 
 use std::collections::HashSet;
 

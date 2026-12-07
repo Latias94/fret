@@ -142,7 +142,7 @@ fn relations_drop_missing_and_removed_targets_in_incremental_updates() {
 fn inline_boxes_never_publish_replacement_characters() {
     use std::sync::Arc;
 
-    use fret_core::text::{InlineBox, InlineBoxKind, RichText};
+    use fret_core::text::{InlineBox, RichText};
 
     let mut tree = UiTree::new();
     let root = tree.spawn(NodeKind::Box, NodeStyle::default());
@@ -151,7 +151,6 @@ fn inline_boxes_never_publish_replacement_characters() {
         inline_boxes: vec![InlineBox {
             id: 1,
             index: 5,
-            kind: InlineBoxKind::InFlow,
             width: 12.0,
             height: 12.0,
             baseline: None,

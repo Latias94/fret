@@ -215,7 +215,7 @@ fn vscode_manifest_and_activation_launch_the_binary_over_stdio() {
 #[test]
 fn zed_manifest_and_extension_agree_on_the_stdio_launch_contract() {
     let zed_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../editors/zed");
-    let zed: toml::Value = fs::read_to_string(zed_dir.join("extension.toml"))
+    let zed: toml::Table = fs::read_to_string(zed_dir.join("extension.toml"))
         .unwrap()
         .parse()
         .unwrap();
@@ -228,7 +228,7 @@ fn zed_manifest_and_extension_agree_on_the_stdio_launch_contract() {
     );
     assert_eq!(server["language_ids"]["Fret"].as_str(), Some("fret"));
     assert!(zed.get("grammars").is_none());
-    let language: toml::Value = fs::read_to_string(zed_dir.join("languages/fret/config.toml"))
+    let language: toml::Table = fs::read_to_string(zed_dir.join("languages/fret/config.toml"))
         .unwrap()
         .parse()
         .unwrap();

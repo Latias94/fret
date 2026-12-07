@@ -31,6 +31,7 @@ extern readonly settings_open: Bool? = "settings_open"
 extern readonly row_height: Int? = "row_height"
 extern readonly tile_width: Int? = "tile_width"
 action settings_open_action() = "settings.open"
+action settings_close_action() = "settings.close"
 template Root {
     col @theme(apply: "dark") {
         width: 960
@@ -43,6 +44,7 @@ template Root {
             slot default {
                 app::Dialog(open: settings_open ?? false, title: "Settings", request_open: true) {
                     on open => emit settings_open_action()
+                    on close => emit settings_close_action()
                     slot body { text("Settings body") }
                 }
             }
@@ -165,10 +167,10 @@ fn main() {
     let controller = &mut tables.get_mut(table).unwrap().table;
     assert_eq!(controller.row_height(), 24.);
     controller
-        .set_columns(vec![ColumnDef::new(RowKey::from("name"), 160.)])
+        .set_columns(vec![ColumnDef::new("name", 160.)])
         .unwrap();
     controller
-        .set_rows(vec![Row::new(RowKey::from("settings"))])
+        .set_rows(vec![Row::new("settings")])
         .unwrap();
     let tiles = grids.get_mut(grid).unwrap();
     tiles

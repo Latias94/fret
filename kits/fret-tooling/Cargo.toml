@@ -7,7 +7,7 @@ license.workspace = true
 repository = "https://github.com/Latias94/fret"
 description = "Hostless source editing, diagnostics, formatting, and schema for Fret."
 readme = "README.md"
-exclude = ["/tests/", "/src/**/tests.rs"]
+exclude = ["/tests/"]
 
 [dependencies]
 fret-base.workspace = true
@@ -22,7 +22,7 @@ fret-syntax.workspace = true
 fret-table.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha2 = "0.10"
+sha2 = "0.11"
 thiserror.workspace = true
 
 [lints]

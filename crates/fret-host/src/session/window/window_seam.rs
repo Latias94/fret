@@ -18,6 +18,7 @@ use super::pointer::PlatformPointer;
 use crate::records;
 
 #[cfg(test)]
+#[path = "../../../tests/support/window_seam.rs"]
 pub(super) mod tests;
 
 // Winit's constructor accepts lengths strictly below its advertised limit.

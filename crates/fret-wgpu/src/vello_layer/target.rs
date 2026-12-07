@@ -316,7 +316,10 @@ mod tests {
     #[test]
     fn conversion_reuses_dirty_layer_buckets_until_reset() {
         let instance = wgpu::Instance::default();
-        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+            eprintln!("Skipping fret-wgpu vello layer test: no GPU adapter");
+            return;
+        };
         let (device, queue) =
             pollster::block_on(adapter.request_device(&Default::default())).unwrap();
         let mut layers = VelloLayerRenderer::new(&device, &queue);

@@ -6,9 +6,9 @@ mod lifecycle;
 mod patch_apply;
 pub(super) mod pool;
 mod publication;
-mod refresh;
 #[cfg(test)]
-mod tests;
+mod reconcile_tests;
+mod refresh;
 
 use super::admission::{self, GpuAdmissionBudget};
 pub use cascade::{CascadeDeclarationTrace, CascadePropertyTrace};

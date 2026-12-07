@@ -11,7 +11,7 @@ documentation = "https://docs.rs/fret-data"
 keywords = ["ui", "declarative", "data-binding"]
 categories = ["gui", "game-development"]
 description = "Declarative .fret asset compiler, PathId reactive DataStore, CompiledExpr, and UiSchema reflection bridge."
-exclude = ["/tests/", "/src/**/tests.rs"]
+exclude = ["/tests/"]
 
 [lints]
 workspace = true

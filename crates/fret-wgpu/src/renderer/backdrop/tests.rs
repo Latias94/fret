@@ -13,11 +13,14 @@ const GRAY: wgpu::Color = wgpu::Color {
     a: 1.0,
 };
 
-fn headless_renderer() -> (WgpuUiRenderer, wgpu::Queue) {
+fn headless_renderer() -> Option<(WgpuUiRenderer, wgpu::Queue)> {
     let instance = wgpu::Instance::default();
-    let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+    let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+        eprintln!("Skipping fret-wgpu backdrop test: no GPU adapter");
+        return None;
+    };
     let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
-    (WgpuUiRenderer::new(&device, &adapter).unwrap(), queue)
+    Some((WgpuUiRenderer::new(&device, &adapter).unwrap(), queue))
 }
 
 fn prepare(
@@ -152,7 +155,9 @@ fn push_layer(list: &mut DrawList, bounds: Rect) {
 #[test]
 fn only_root_scene_readers_allocate_a_full_attachment() {
     const SIZE: [u32; 2] = [64, 48];
-    let (mut renderer, queue) = headless_renderer();
+    let Some((mut renderer, queue)) = headless_renderer() else {
+        return;
+    };
     let mut state = renderer.create_pass_state();
     let bounds = Rect::new(16.0, 12.0, 32.0, 24.0);
     let mut list = DrawList::new();
@@ -238,7 +243,9 @@ fn only_root_scene_readers_allocate_a_full_attachment() {
 
 #[test]
 fn unsupported_root_prefix_releases_the_backdrop_state() {
-    let (mut renderer, queue) = headless_renderer();
+    let Some((mut renderer, queue)) = headless_renderer() else {
+        return;
+    };
     let mut state = renderer.create_pass_state();
     let bounds = Rect::new(0.0, 0.0, 32.0, 32.0);
     let mut list = DrawList::new();
@@ -280,7 +287,9 @@ fn unsupported_root_prefix_releases_the_backdrop_state() {
 fn distinct_backdrop_prepares_preserve_pixels_in_one_submission() {
     const SIZE: [u32; 2] = [96, 128];
     const SAMPLES: [[u32; 2]; 4] = [[48, 16], [48, 56], [48, 100], [12, 16]];
-    let (mut renderer, queue) = headless_renderer();
+    let Some((mut renderer, queue)) = headless_renderer() else {
+        return;
+    };
     let mut state = renderer.create_pass_state();
     let mut list = DrawList::new();
     let mut transform = IDENTITY;
@@ -347,7 +356,9 @@ fn distinct_backdrop_prepares_preserve_pixels_in_one_submission() {
 #[test]
 fn capture_releases_seed_for_a_layer_that_stops_using_the_scene() {
     const SIZE: [u32; 2] = [96, 64];
-    let (mut renderer, queue) = headless_renderer();
+    let Some((mut renderer, queue)) = headless_renderer() else {
+        return;
+    };
     let mut state = renderer.create_pass_state();
     let mut list = DrawList::new();
     let first = Rect::new(12.0, 24.0, 16.0, 16.0);
@@ -399,7 +410,9 @@ fn capture_releases_seed_for_a_layer_that_stops_using_the_scene() {
 #[test]
 fn moving_glass_reuses_all_capture_textures_and_seed_bindings() {
     const SIZE: [u32; 2] = [160, 96];
-    let (mut renderer, queue) = headless_renderer();
+    let Some((mut renderer, queue)) = headless_renderer() else {
+        return;
+    };
     let mut state = renderer.create_pass_state();
     let mut list = DrawList::new();
     let mut snapshot = None;

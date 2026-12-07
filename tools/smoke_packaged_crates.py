@@ -238,7 +238,10 @@ def verify_mcp(stdout: str) -> None:
     init, listing, check, docs, patch, preview, add, outside = [response.get("result", {}) for response in responses]
     if init.get("protocolVersion") != "2025-06-18" or init.get("serverInfo", {}).get("name") != "fret":
         raise ValueError(f"packaged MCP failed to initialize: {init}")
-    if {tool["name"] for tool in listing.get("tools", [])} != {"check", "docs", "patch_sandbox", "preview_check", "add"}:
+    if {tool["name"] for tool in listing.get("tools", [])} != {
+        "check", "docs", "patch_sandbox", "preview_check", "add",
+        "fret_context_pack", "fret_apply_and_verify", "fret_fixes", "fret_stress",
+    }:
         raise ValueError(f"packaged MCP returned the wrong tools: {listing}")
 
     def content(result: dict) -> dict:

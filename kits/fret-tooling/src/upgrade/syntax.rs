@@ -46,9 +46,15 @@ pub(super) fn digest(root: &SyntaxNode) -> String {
         hash.update(u16::MAX.to_be_bytes());
     }
 
+    use std::fmt::Write as _;
     let mut hash = Sha256::new();
     visit(root.green(), root.text(), false, &mut hash);
-    format!("{:x}", hash.finalize())
+    let digest = hash.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
 }
 
 fn hash_token(hash: &mut Sha256, kind: K, text: &str) {
