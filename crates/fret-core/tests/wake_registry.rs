@@ -1,6 +1,35 @@
 use fret_core::{NodeKind, NodeStyle, UiTree, WakeDemand, WakeReason};
 
 #[test]
+fn a_frame_request_wakes_only_its_presenting_surface_immediately() {
+    let mut tree = UiTree::new();
+    let surface = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let other = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let child = tree
+        .spawn_child(surface, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    tree.clear_dirty();
+    tree.request_anim_frame(child);
+    assert!(!tree.has_dirty_visuals());
+    assert_eq!(
+        tree.surface_wake_demand(other, 42).demand,
+        WakeDemand::Parked
+    );
+    assert_eq!(
+        tree.surface_wake_demand(surface, 42).demand,
+        WakeDemand::OneShotDeadline { deadline_ns: 42 },
+    );
+    assert!(!tree.admit_anim_frame_requests(other));
+    assert!(tree.admit_anim_frame_requests(surface));
+    assert!(tree.has_dirty_surface_visuals(surface));
+    assert!(!tree.has_anim_frame_request());
+    assert_eq!(
+        tree.surface_wake_demand(surface, 42).demand,
+        WakeDemand::Parked
+    );
+}
+
+#[test]
 fn wake_leases_merge_by_surface_and_retire_with_their_occupant() {
     use WakeDemand::{ContinuousFrame, OneShotDeadline, Parked};
 

@@ -17,7 +17,7 @@ mod whitespace;
 pub use cache::{CjkLocale, GlyphFont, TextLayoutCache};
 pub use effect::TextEffect;
 pub use geometry::Caret;
-pub use ime::{ImePurpose, ImeQuery, Utf16Range};
+pub use ime::{ImeCommitStamp, ImePurpose, ImeQuery, Utf16Range};
 pub use reveal::VisibleCharsMode;
 pub use semantics::SemanticTextRun;
 pub use style::{
@@ -357,7 +357,7 @@ records! {
     /// An editor document transaction. Revisions increase and are unique across incarnations.
     pub struct DocRevision(pub u64);
 
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, PartialEq, Eq)]
     struct RevisionRange { editor_incarnation: u64, doc_revision: DocRevision, start: usize, end: usize }
     #[derive()]
     struct Composition { owned: ime::ImeRange, replaced: SmolStr, selection: history::EditSelection }

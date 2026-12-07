@@ -416,11 +416,23 @@ fn menu_space_search_suppresses_click_and_selection_until_timeout() {
     scene.commit("ine");
     assert!(scene.key(KeyCode::Space).consumed);
     assert_eq!(scene.tree.focused(), Some(scene.node("grove")));
-    assert!(scene.store.drain_actions(&mut scene.tree).is_empty());
+    assert!(
+        scene
+            .store
+            .publish_frame(&mut scene.tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
     let _ = scene.tree.tick_caret(0.701);
     assert!(scene.key(KeyCode::Space).consumed);
     assert_eq!(scene.tree.focused(), Some(scene.node("trigger")));
-    let actions = scene.store.drain_actions(&mut scene.tree);
+    let actions = scene
+        .store
+        .publish_frame(&mut scene.tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     let mut names: Vec<_> = actions
         .iter()
         .map(|action| match action {

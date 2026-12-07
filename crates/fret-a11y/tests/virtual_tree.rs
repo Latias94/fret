@@ -1,5 +1,5 @@
 use accesskit_consumer::{NodeRef, Tree, TreeChangeHandler};
-use fret_a11y::accesskit::{Action, ActionRequest, NodeId as AccessId, Role, TreeId};
+use fret_a11y::accesskit::{Action, ActionRequest, Role, TreeId};
 use fret_a11y::{Accessibility, ActionResult, GraftTarget};
 use fret_base::{BaseRuntime, CONTROL_TAGS, ControlId, TreeRow, TreeView, TreeViewSkin};
 use fret_core::{
@@ -185,7 +185,6 @@ fn validated_expand_cannot_reach_a_different_row_in_the_same_slot() {
     ui.layout();
     let slot = ui.view().row_node("folder-a").unwrap();
     assert!(ui.view().row_node("folder-b").is_none());
-    let origin = ui.tree.semantics_id(slot);
     let mut projection = Accessibility::default();
     projection.set_active(true);
     let graft = GraftTarget {
@@ -193,6 +192,7 @@ fn validated_expand_cannot_reach_a_different_row_in_the_same_slot() {
         scale: 1.0,
     };
     let _ = projection.update(&ui.tree, ui.root, &mut ui.text, graft);
+    let origin = projection.published_id(slot).unwrap();
     let expand = |tree: &mut UiTree, id| {
         projection.action(
             tree,
@@ -200,7 +200,7 @@ fn validated_expand_cannot_reach_a_different_row_in_the_same_slot() {
                 action: Action::Expand,
                 data: None,
                 target_tree: TreeId::ROOT,
-                target_node: AccessId(id),
+                target_node: id,
             },
         )
     };
@@ -211,19 +211,19 @@ fn validated_expand_cannot_reach_a_different_row_in_the_same_slot() {
     assert!(ui.tree.set_scroll_offset(ui.viewport, [0.0, 20.0]));
     ui.layout();
     assert_eq!(ui.view().row_node("folder-b"), Some(slot));
-    let current = ui.tree.semantics_id(slot);
-    assert_ne!(current, origin);
     assert!(!ui.run_semantic(stale));
     assert!(!ui.view().row_info("folder-b").unwrap().expanded);
 
     let _ = projection.update(&ui.tree, ui.root, &mut ui.text, graft);
+    let current = projection.published_id(slot).unwrap();
+    assert_ne!(current, origin);
     let ActionResult::Widget(valid) = projection.action(
         &mut ui.tree,
         ActionRequest {
             action: Action::Expand,
             data: None,
             target_tree: TreeId::ROOT,
-            target_node: AccessId(current),
+            target_node: current,
         },
     ) else {
         panic!("the recycled folder advertises its own Expand");
@@ -261,7 +261,6 @@ fn ten_thousand_model_rows_keep_selection_and_accesskit_hierarchy_after_recyclin
     ui.layout();
     let first = ui.view().row_node("root").unwrap();
     let parent = ui.view().row_node("parent").unwrap();
-    let old_parent = AccessId(ui.tree.semantics_id(parent));
     let mut projection = Accessibility::default();
     projection.set_active(true);
     let target = GraftTarget {
@@ -273,6 +272,7 @@ fn ten_thousand_model_rows_keep_selection_and_accesskit_hierarchy_after_recyclin
         .try_into()
         .unwrap();
     let mut consumer = Tree::new(initial, true);
+    let old_parent = projection.published_id(parent).unwrap();
     let parent_data = consumer
         .state()
         .node_by_tree_local_id(old_parent, TreeId::ROOT)
@@ -343,7 +343,7 @@ fn ten_thousand_model_rows_keep_selection_and_accesskit_hierarchy_after_recyclin
     }
     let leaf = consumer
         .state()
-        .node_by_tree_local_id(AccessId(ui.tree.semantics_id(leaf)), TreeId::ROOT)
+        .node_by_tree_local_id(projection.published_id(leaf).unwrap(), TreeId::ROOT)
         .unwrap();
     assert_eq!(leaf.role(), Role::TreeItem);
     assert_eq!(leaf.data().level(), Some(3));

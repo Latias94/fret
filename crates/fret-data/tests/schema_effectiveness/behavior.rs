@@ -299,12 +299,24 @@ template Main { text_input { value <=> draft using enter } }"#,
     scene.set("draft", "First");
     assert!(scene.tree.set_focus_in(scene.root(), scene.node()));
     let _ = scene.dispatch(InputEvent::TextCommit("!".into()));
-    assert!(scene.store.drain_actions(&mut scene.tree).is_empty());
+    assert!(
+        scene
+            .store
+            .publish_frame(&mut scene.tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
     let _ = scene.dispatch(InputEvent::KeyDown {
         stroke: KeyStroke::logical(KeyCode::Enter, Default::default()),
         repeat: false,
     });
-    let actions = scene.store.drain_actions(&mut scene.tree);
+    let actions = scene
+        .store
+        .publish_frame(&mut scene.tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     let path = scene.store.find_path("draft").unwrap();
     assert!(
         matches!(actions.as_slice(), [UiAction::SetPath { path: target, .. }] if *target == path),
@@ -416,7 +428,12 @@ fn commands_and_cues(coverage: &mut Coverage) {
 }
 
 fn assert_trigger(scene: &mut Fixture, name: &str, argument: Option<&str>) {
-    let actions = scene.store.drain_actions(&mut scene.tree);
+    let actions = scene
+        .store
+        .publish_frame(&mut scene.tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     assert!(
         matches!(actions.as_slice(), [UiAction::Trigger { action, payload, .. }]
         if scene.store.action_interner().resolve(*action) == Some(name)

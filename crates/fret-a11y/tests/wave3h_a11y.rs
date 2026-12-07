@@ -90,7 +90,7 @@ impl Editor {
     }
 
     fn node<'a>(&self, consumer: &'a Tree) -> NodeRef<'a> {
-        lookup(consumer, AccessId(self.tree.semantics_id(self.id))).unwrap()
+        lookup(consumer, self.bridge.published_id(self.id).unwrap()).unwrap()
     }
 
     fn act(&mut self, request: ActionRequest) -> ActionResult {
@@ -154,8 +154,10 @@ fn selection_rejects_old_run_positions_before_and_after_cursor_republication() {
     editor.layout();
     let mut consumer = Tree::new(editor.publish(), true);
     let node = editor.node(&consumer);
+    let shell = node.locate().0;
     let runs = node.data().children().to_vec();
     let old = select_all(node);
+    let old_replace = text_request(node, Action::ReplaceSelectedText, "stale");
     let edit = editor.tree.text_edit(editor.id).unwrap();
     let epoch = edit.text_run_epoch();
     let revision = edit.doc_revision();
@@ -165,9 +167,12 @@ fn selection_rejects_old_run_positions_before_and_after_cursor_republication() {
     assert_ne!(edit.doc_revision(), revision);
     assert_eq!(edit.text_run_epoch(), epoch);
     editor.reject(old.clone());
+    editor.reject(old_replace.clone());
 
     editor.update(&mut consumer);
     editor.reject(old);
+    editor.reject(old_replace);
+    assert!(lookup(&consumer, shell).is_none());
     let node = editor.node(&consumer);
     assert!(runs.iter().all(|&id| lookup(&consumer, id).is_none()));
     assert_eq!(editor.act(select_all(node)), ActionResult::Handled);
@@ -222,10 +227,12 @@ fn reflow_retires_run_positions_without_changing_document_revision() {
     editor.layout();
     let mut consumer = Tree::new(editor.publish(), true);
     let node = editor.node(&consumer);
+    let old_shell = node.locate().0;
     let &[old_run] = node.data().children() else {
         panic!("expected one wide line")
     };
     let stale = select_all(node);
+    let stale_set = text_request(node, Action::SetValue, "stale");
     let edit = editor.tree.text_edit(editor.id).unwrap();
     let before = (edit.doc_revision(), edit.text_run_epoch());
 
@@ -240,25 +247,30 @@ fn reflow_retires_run_positions_without_changing_document_revision() {
     assert_eq!(edit.doc_revision(), before.0);
     assert_ne!(edit.text_run_epoch(), before.1);
     editor.reject(stale.clone());
+    editor.reject(stale_set.clone());
 
     editor.update(&mut consumer);
     assert!(lookup(&consumer, old_run).is_none());
+    assert!(lookup(&consumer, old_shell).is_none());
     let node = editor.node(&consumer);
     assert!(node.data().children().len() > 1);
     editor.reject(stale);
+    editor.reject(stale_set);
     assert_eq!(editor.act(select_all(node)), ActionResult::Handled);
 }
 
 #[test]
-fn reflow_in_a_caller_managed_layout_retires_a_changed_mapping_on_publication() {
+fn caller_managed_reflow_revokes_old_text_actions_before_publication() {
     let mut editor = Editor::new("wrap around a narrow field", true);
     editor.layout();
     let mut consumer = Tree::new(editor.publish(), true);
     let node = editor.node(&consumer);
+    let old_shell = node.locate().0;
     let &[old_run] = node.data().children() else {
         panic!("expected one wide line");
     };
     let stale = select_all(node);
+    let stale_set = text_request(node, Action::SetValue, "stale");
     let epoch = editor.tree.text_edit(editor.id).unwrap().text_run_epoch();
     editor
         .tree
@@ -270,12 +282,16 @@ fn reflow_in_a_caller_managed_layout_retires_a_changed_mapping_on_publication() 
         editor.tree.text_edit(editor.id).unwrap().text_run_epoch(),
         epoch
     );
+    editor.reject(stale.clone());
+    editor.reject(stale_set.clone());
 
     editor.update(&mut consumer);
     assert!(lookup(&consumer, old_run).is_none());
+    assert!(lookup(&consumer, old_shell).is_none());
     let node = editor.node(&consumer);
     assert!(node.data().children().len() > 1);
     editor.reject(stale);
+    editor.reject(stale_set);
     assert_eq!(editor.act(select_all(node)), ActionResult::Handled);
 }
 
@@ -297,8 +313,11 @@ fn installed_geometry_refresh_journals_only_the_affected_editor() {
         })
         .collect();
     let mut consumer = Tree::new(editor.publish(), true);
-    for id in siblings {
-        let id = AccessId(editor.tree.semantics_id(id));
+    let siblings: Vec<_> = siblings
+        .into_iter()
+        .map(|id| editor.bridge.published_id(id).unwrap())
+        .collect();
+    for &id in &siblings {
         assert!(lookup(&consumer, id).unwrap().supports_text_ranges());
     }
     let node = editor.node(&consumer);
@@ -324,15 +343,16 @@ fn installed_geometry_refresh_journals_only_the_affected_editor() {
     );
     let delta = editor.publish();
     assert!(delta.tree.is_none());
-    let current = AccessId(editor.tree.semantics_id(editor.id));
-    assert_eq!(delta.nodes.len(), 2);
-    assert!(
-        delta
-            .nodes
-            .iter()
-            .all(|(id, node)| *id == current || node.role() == Role::TextRun)
-    );
+    let current = editor.bridge.published_id(editor.id).unwrap();
+    let parent = editor.bridge.published_id(editor.root).unwrap();
+    let contents = lookup(&consumer, parent).unwrap().data().children()[0];
+    assert_eq!(delta.nodes.len(), 4);
+    assert!(delta.nodes.iter().any(|(id, _)| *id == current));
+    assert!(delta.nodes.iter().all(|(id, node)| {
+        [current, parent, contents].contains(id) || node.role() == Role::TextRun
+    }));
     consumer.update_and_process_changes(delta, &mut IgnoreChanges);
+    assert!(siblings.iter().all(|&id| lookup(&consumer, id).is_some()));
     assert!(runs.iter().all(|&id| lookup(&consumer, id).is_none()));
     editor.reject(stale);
     editor
@@ -458,12 +478,13 @@ fn native_set_value_validates_the_logarithmic_number_domain() {
         .update(&tree, root, &mut text, TARGET)
         .try_into()
         .unwrap();
-    let consumer = Tree::new(update, true);
-    let node = lookup(&consumer, AccessId(tree.semantics_id(editor))).unwrap();
+    let mut consumer = Tree::new(update, true);
+    let node = lookup(&consumer, bridge.published_id(editor).unwrap()).unwrap();
     assert_eq!(node.role(), Role::SpinButton);
     assert!(node.data().supports_action(Action::SetValue));
 
-    let mut set_value = |data| {
+    let mut set_value = |consumer: &mut Tree, data| {
+        let node = lookup(consumer, bridge.published_id(editor).unwrap()).unwrap();
         let handled = match bridge.action(&mut tree, request(node, Action::SetValue, Some(data))) {
             ActionResult::Widget(request) => base
                 .dispatch_semantic(&mut tree, &mut store, root, SeatId::PRIMARY, request)
@@ -485,6 +506,9 @@ fn native_set_value_validates_the_logarithmic_number_domain() {
             ActionResult::Ignored => false,
             result => panic!("unexpected native action result: {result:?}"),
         };
+        for update in bridge.update(&tree, root, &mut text, TARGET) {
+            consumer.update_and_process_changes(update, &mut IgnoreChanges);
+        }
         (
             handled,
             base.state(control).unwrap().accepted_value().clone(),
@@ -493,22 +517,22 @@ fn native_set_value_validates_the_logarithmic_number_domain() {
 
     for value in [0.0, -5.0, 0.5, 101.0, f64::NAN] {
         assert_eq!(
-            set_value(ActionData::NumericValue(value)),
+            set_value(&mut consumer, ActionData::NumericValue(value)),
             (false, UiValue::F64(20.0))
         );
     }
     for value in ["0", "-5", "0.5", "101"] {
         assert_eq!(
-            set_value(ActionData::Value(value.into())),
+            set_value(&mut consumer, ActionData::Value(value.into())),
             (false, UiValue::F64(20.0))
         );
     }
     assert_eq!(
-        set_value(ActionData::NumericValue(50.0)),
+        set_value(&mut consumer, ActionData::NumericValue(50.0)),
         (true, UiValue::F64(50.0))
     );
     assert_eq!(
-        set_value(ActionData::Value("100".into())),
+        set_value(&mut consumer, ActionData::Value("100".into())),
         (true, UiValue::F64(100.0))
     );
 }
@@ -535,9 +559,8 @@ fn password_projection_is_identical_across_secret_values_and_rejects_edits() {
         .unwrap();
     editor.reject(stale.clone());
 
-    let mut snapshot_bridge = Accessibility::default();
-    snapshot_bridge.set_active(true);
     let mut baseline = None;
+    let mut masked_id = None;
     for value in ["", "a", "super-secret-password-12345", "e\u{301}👩‍🚀"] {
         editor
             .tree
@@ -548,6 +571,7 @@ fn password_projection_is_identical_across_secret_values_and_rejects_edits() {
         editor.layout();
         editor.update(&mut consumer);
         let node = editor.node(&consumer);
+        assert_eq!(*masked_id.get_or_insert(node.locate().0), node.locate().0);
         assert_eq!(node.role(), Role::PasswordInput);
         assert_eq!(node.raw_value(), None);
         assert_eq!(node.data().numeric_value(), None);
@@ -564,11 +588,9 @@ fn password_projection_is_identical_across_secret_values_and_rejects_edits() {
         }
         assert_eq!(editor.tree.text_edit(editor.id).unwrap().draft(), value);
 
-        snapshot_bridge.reset();
-        let snapshot = snapshot_bridge.update(&editor.tree, editor.root, &mut editor.text, TARGET);
-        let expected = baseline.get_or_insert_with(|| snapshot.clone());
-        assert_eq!(&snapshot, expected);
-        assert_eq!(format!("{snapshot:?}"), format!("{expected:?}"));
+        let expected = baseline.get_or_insert_with(|| node.data().clone());
+        assert_eq!(node.data(), expected);
+        assert_eq!(format!("{:?}", node.data()), format!("{expected:?}"));
     }
 }
 
@@ -632,7 +654,7 @@ fn native_set_value_commits_an_equal_session_draft_and_leaves_an_idle_value_alon
             },
         )],
     );
-    let consumer = Tree::new(editor.publish(), true);
+    let mut consumer = Tree::new(editor.publish(), true);
     let revision = editor.tree.text_edit(editor.id).unwrap().doc_revision();
     let idle = text_request(editor.node(&consumer), Action::SetValue, "before");
     assert_eq!(editor.act(idle), ActionResult::Handled);
@@ -653,6 +675,7 @@ fn native_set_value_commits_an_equal_session_draft_and_leaves_an_idle_value_alon
             )
             .consumed
     );
+    editor.update(&mut consumer);
     let unchanged_draft = text_request(editor.node(&consumer), Action::SetValue, "before draft");
     assert_eq!(
         editor.act(unchanged_draft),

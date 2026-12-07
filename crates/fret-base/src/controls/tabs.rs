@@ -134,7 +134,6 @@ pub(crate) struct Tabs {
     pub fallback_request: Option<FallbackRequest>,
     pub queued_activations: SmallVec<[QueuedActivation; 2]>,
     pub keys: FxHashMap<NodeId, RowKey>,
-    pub press_keys: FxHashMap<PointerId, (NodeId, NodeId, RowKey)>,
     duplicate_parts: SmallVec<[PartBinding; 2]>,
     pub orientation: Orientation,
     pub automatic: bool,
@@ -265,7 +264,6 @@ impl Default for Tabs {
             fallback_request: None,
             queued_activations: SmallVec::new(),
             keys: FxHashMap::default(),
-            press_keys: FxHashMap::default(),
             duplicate_parts: SmallVec::new(),
             orientation: Orientation::Horizontal,
             automatic: true,
@@ -541,11 +539,6 @@ impl Tabs {
         );
         self.tabs
             .sort_by_cached_key(|tab| crate::runtime::authored_order(tree, root, tab.header));
-        self.press_keys.retain(|_, (_, header, key)| {
-            self.tabs
-                .iter()
-                .any(|tab| tab.header == *header && tab.row_key == *key && tab.closable)
-        });
     }
 
     fn control_keys(&self) -> ControlKeys {
@@ -983,12 +976,20 @@ pub(crate) fn sync_panel_focus(tree: &mut UiTree, panel: NodeId) {
 #[derive(Debug, Default)]
 pub(crate) struct Indicator {
     edges: Option<[SpringState; 2]>,
+    anchor: Option<IndicatorAnchor>,
     elapsed: Duration,
     duration: Duration,
     transformed: bool,
     axis: usize,
     forward: bool,
     applied: Option<IndicatorStyle>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct IndicatorAnchor {
+    header: OccupantId,
+    layout: [f32; 2],
+    projected: [f32; 2],
 }
 
 #[derive(Debug)]
@@ -1063,6 +1064,7 @@ impl Indicator {
             tree.set_paint_transform(style.owner.node, None);
         }
         self.edges = None;
+        self.anchor = None;
     }
 
     pub fn sync_target(
@@ -1082,7 +1084,20 @@ impl Indicator {
             self.applied = None;
         }
         let axis = usize::from(orientation == Orientation::Vertical);
-        let target = self.target_edges(tree, node, header, axis)?;
+        let header_id = tree.occupant_id(header)?;
+        let (layout, target) = self.target_edges(tree, node, header, axis)?;
+        let anchor_changed = self.axis != axis
+            || self
+                .anchor
+                .is_none_or(|anchor| anchor.header != header_id || anchor.layout != layout);
+        if anchor_changed {
+            self.anchor = Some(IndicatorAnchor {
+                header: header_id,
+                layout,
+                projected: target,
+            });
+        }
+        let moving = self.moving();
         if let Some(edges) = &mut self.edges
             && self.axis == axis
         {
@@ -1091,11 +1106,18 @@ impl Indicator {
                 .zip(target)
                 .any(|(edge, to)| (edge.target - to).abs() > 0.0001)
             {
-                self.forward = target[0].midpoint(target[1]) >= edges[0].pos.midpoint(edges[1].pos);
-                for (edge, to) in edges.iter_mut().zip(target) {
-                    edge.target = to;
+                if anchor_changed {
+                    self.forward =
+                        target[0].midpoint(target[1]) >= edges[0].pos.midpoint(edges[1].pos);
+                    self.elapsed = Duration::ZERO;
                 }
-                self.elapsed = Duration::ZERO;
+                for (edge, to) in edges.iter_mut().zip(target) {
+                    if anchor_changed || moving {
+                        edge.target = to;
+                    } else {
+                        *edge = SpringState::new(to, to);
+                    }
+                }
             }
         } else {
             self.edges = Some(target.map(|to| SpringState::new(to, to)));
@@ -1104,7 +1126,7 @@ impl Indicator {
         if self.duration.is_zero() || tree.reduced_motion() {
             self.settle();
         }
-        self.apply_layout(tree, owner, self.edges?.map(|edge| edge.target));
+        self.apply_layout(tree, owner, self.anchor?.projected);
         Some(())
     }
 
@@ -1114,7 +1136,7 @@ impl Indicator {
         node: NodeId,
         header: NodeId,
         axis: usize,
-    ) -> Option<[f32; 2]> {
+    ) -> Option<([f32; 2], [f32; 2])> {
         let parent = tree.parent(node)?;
         if !tree.is_painted(parent) || !tree.is_painted(header) {
             return None;
@@ -1124,12 +1146,15 @@ impl Indicator {
         if rect.width <= 0.0 || rect.height <= 0.0 {
             return None;
         }
-        let padding_start = [model.padding.x, model.padding.y][axis];
+        let padding_start = [
+            model.padding.x - model.border.x,
+            model.padding.y - model.border.y,
+        ][axis];
+        let layout_start = [rect.x - model.border.x, rect.y - model.border.y][axis];
+        let layout = [layout_start, layout_start + [rect.width, rect.height][axis]];
         let [start, end] = if self.transformed {
             let header_space = tree.world_homography(header)?;
-            let parent_space = tree.world_homography(parent)?;
-            let parent_origin = [model.border.x, model.border.y][axis];
-            let scroll = tree.scroll_offset(parent)[axis];
+            let child_space = tree.child_homography(parent)?;
             let mut edges = [f32::INFINITY, f32::NEG_INFINITY];
             for corner in [
                 [0.0, 0.0],
@@ -1137,18 +1162,17 @@ impl Indicator {
                 [0.0, rect.height],
                 [rect.width, rect.height],
             ] {
-                let px = parent_space.unproject(header_space.point(corner)?)?[axis]
-                    + parent_origin
-                    + scroll;
+                let px = child_space.unproject(header_space.point(corner)?)?[axis];
                 edges = [edges[0].min(px), edges[1].max(px)];
             }
             edges
         } else {
-            let start = [rect.x, rect.y][axis];
-            [start, start + [rect.width, rect.height][axis]]
+            layout
         };
-        (end > start && [start, end].into_iter().all(f32::is_finite))
-            .then_some([start - padding_start, end - padding_start])
+        (end > start && [start, end].into_iter().all(f32::is_finite)).then_some((
+            layout.map(|edge| edge - padding_start),
+            [start - padding_start, end - padding_start],
+        ))
     }
 
     fn apply_layout(&mut self, tree: &mut UiTree, owner: OccupantId, [start, end]: [f32; 2]) {
@@ -1235,11 +1259,12 @@ impl Indicator {
     }
 
     pub fn apply_paint(&self, tree: &mut UiTree, node: NodeId) {
-        let transform = self.edges.filter(|_| self.moving()).map(|[start, end]| {
+        let transform = self.edges.zip(self.anchor).map(|([start, end], anchor)| {
             let mut translate = [0.0; 2];
             let mut scale = [1.0; 2];
-            translate[self.axis] = start.pos - start.target;
-            scale[self.axis] = (end.pos - start.pos).max(0.0) / (end.target - start.target);
+            let [left, right] = anchor.projected;
+            translate[self.axis] = start.pos - left;
+            scale[self.axis] = (end.pos - start.pos).max(0.0) / (right - left);
             Affine2d::from_cols([scale[0], 0.0], [0.0, scale[1]], translate)
         });
         tree.set_paint_transform(node, transform);

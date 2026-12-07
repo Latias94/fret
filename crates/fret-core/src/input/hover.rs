@@ -1,4 +1,7 @@
-use super::{CueTrigger, CursorIcon, HitFilter, InputPath, PointerId, PointerPosition, take_by};
+use super::{
+    CueTrigger, CursorIcon, HitFilter, HoverKey, InputDeviceId, InputPath, PointerId,
+    PointerPosition, take_by,
+};
 use crate::EventKind;
 use crate::{NodeId, PseudoState, SeatId, UiTree, behaviors::Interaction};
 
@@ -58,6 +61,16 @@ cursor_names! {
     "zoom-out" => ZoomOut,
 }
 
+impl PointerPosition {
+    pub(super) fn key(self) -> HoverKey {
+        HoverKey {
+            root: self.root,
+            device: self.device,
+            id: self.id,
+        }
+    }
+}
+
 impl UiTree {
     pub(crate) fn set_cursor(&mut self, id: NodeId, cursor: Option<CursorIcon>) {
         if self.kind(id).is_some() && self.styles.set_interaction_cursor(id, cursor) {
@@ -78,8 +91,19 @@ impl UiTree {
         id: PointerId,
         resolver: Option<&CursorResolver<'_>>,
     ) -> CursorIcon {
-        let position = self.input.pointer_positions.iter().find(|p| p.id == id);
-        self.pointer_cursor(id, position, resolver)
+        let position = self.input.pointer_positions.iter().rfind(|p| p.id == id);
+        let device = position.map_or(InputDeviceId::DEFAULT, |position| position.device);
+        self.pointer_cursor(device, id, position, resolver)
+    }
+
+    /// Resolves the cursor using only the indicated physical pointer's position and capture.
+    pub fn cursor_icon_for_device(&self, device: InputDeviceId, id: PointerId) -> CursorIcon {
+        let position = self
+            .input
+            .pointer_positions
+            .iter()
+            .find(|p| p.id == id && p.device == device);
+        self.pointer_cursor(device, id, position, None)
     }
 
     pub(crate) fn invalidate_pointer_geometry(&mut self) {
@@ -93,9 +117,14 @@ impl UiTree {
             .map(|pointer| pointer.root)
     }
 
+    /// Whether geometry changes need to be reflected in the stored pointer hits.
+    pub fn has_pending_pointer_hover(&self) -> bool {
+        self.input.hover_dirty
+    }
+
     /// Publishes pending hover, cursor, and capture changes at a frame boundary.
     pub fn reconcile_active_pointer_hover(&mut self) {
-        if !self.input.hover_dirty {
+        if !self.has_pending_pointer_hover() {
             return;
         }
         let mut roots = smallvec::SmallVec::<[NodeId; 4]>::new();
@@ -146,12 +175,24 @@ impl UiTree {
     }
 
     fn reconcile_hover_in(&mut self, root: NodeId, filter: Option<&HitFilter<'_>>) {
-        let positions = self.input.pointer_positions.clone();
         self.reconcile_file_hover(root, filter);
-        for position in positions.into_iter().filter(|p| p.root == root) {
-            let PointerPosition { id, point, .. } = position;
-            let capture = self.capture(id);
-            if self.pointer_drag(id).is_some() || capture.is_some_and(|c| c.press.is_none()) {
+        for index in 0..self.input.pointer_positions.len() {
+            let position = self.input.pointer_positions[index];
+            if position.root != root {
+                continue;
+            }
+            let PointerPosition {
+                device, id, point, ..
+            } = position;
+            let key = position.key();
+            let capture = self
+                .capture_for(device, id)
+                .filter(|capture| capture.surface == root);
+            if self
+                .legacy_transfer_for(device, id)
+                .is_some_and(|(_, transfer)| transfer.root == root)
+                || capture.is_some_and(|c| c.press.is_none())
+            {
                 continue;
             }
             if position.filtered && filter.is_none() {
@@ -159,10 +200,10 @@ impl UiTree {
                     continue;
                 }
                 let hit = position.hit.filter(|&hit| {
-                    self.is_corridor_menu_anchor(root, id, hit)
+                    self.is_corridor_menu_anchor(key, hit)
                         || self.filtered_hit_still_visible(hit, point)
                 });
-                self.hover_at(root, id, point, hit);
+                self.hover_at_for(key, point, hit);
                 continue;
             }
             let hit = self.layer_hit::<false>(root, point, filter).0;
@@ -171,22 +212,21 @@ impl UiTree {
                     .input
                     .hovers
                     .iter()
-                    .any(|(pointer, path)| *pointer == id && path.contains(&capture.target))
+                    .any(|(pointer, path)| *pointer == key && path.contains(&capture.target))
                 && hit.is_some_and(|hit| !self.is_within(hit, capture.target))
                 && self
                     .layout_point(capture.target, point)
                     .zip(self.bounds(capture.target))
                     .is_some_and(|([x, y], bounds)| bounds.contains(x, y))
             {
-                self.cancel_pointer_for(
-                    super::InputDeviceId::DEFAULT,
-                    id,
-                    super::ChangeReason::CaptureLost,
-                );
+                self.cancel_pointer_for(device, id, super::ChangeReason::CaptureLost);
             }
-            if self.pointer_capture(id).is_none() {
+            if self
+                .capture_for(device, id)
+                .is_none_or(|capture| capture.surface != root)
+            {
                 let hit = self.reconcile_safe_corridor(position, hit);
-                self.hover_at(root, id, point, hit);
+                self.hover_at_for(key, point, hit);
             }
         }
     }
@@ -207,47 +247,47 @@ impl UiTree {
             })
     }
 
-    pub(super) fn remember_pointer(
-        &mut self,
-        root: NodeId,
-        id: PointerId,
-        point: [f32; 2],
-        filtered: bool,
-    ) {
+    pub(super) fn remember_pointer(&mut self, key: HoverKey, point: [f32; 2], filtered: bool) {
+        let HoverKey { root, device, id } = key;
         if matches!(id, PointerId::Touch(_)) || !point.into_iter().all(f32::is_finite) {
             return;
         }
         let value = PointerPosition {
             root,
             id,
+            device,
             point,
             filtered,
             hit: None,
             corridor: None,
         };
-        let value =
-            if let Some(index) = self.input.pointer_positions.iter().position(|p| p.id == id) {
-                let previous = self.input.pointer_positions.remove(index);
-                let same_surface = previous.root == root;
-                let corridor = if same_surface {
-                    previous.corridor
-                } else {
-                    None
-                };
-                let hit = previous.hit.filter(|_| {
-                    same_surface && previous.point == point && previous.filtered == filtered
-                });
-                if !same_surface {
-                    self.tooltip_hover_changed();
-                }
-                PointerPosition {
-                    hit,
-                    corridor,
-                    ..value
-                }
+        let value = if let Some(index) = self
+            .input
+            .pointer_positions
+            .iter()
+            .position(|p| p.device == device && p.id == id)
+        {
+            let previous = self.input.pointer_positions.remove(index);
+            let same_surface = previous.root == root;
+            let corridor = if same_surface {
+                previous.corridor
             } else {
-                value
+                None
             };
+            let hit = previous.hit.filter(|_| {
+                same_surface && previous.point == point && previous.filtered == filtered
+            });
+            if !same_surface {
+                self.update_hover(previous.key(), InputPath::new(), [0.0; 2]);
+            }
+            PointerPosition {
+                hit,
+                corridor,
+                ..value
+            }
+        } else {
+            value
+        };
         self.input.pointer_positions.push(value);
     }
 
@@ -277,30 +317,29 @@ impl UiTree {
         }
         self.hit_test_with(root, pointer.point, filter)
             .filter(|&target| {
-                self.can_interact_for_seat(root, seat, target, Interaction::Pointer)
+                self.input_route_policy(root, target).allows_ui()
+                    && self.can_interact_for_seat(root, seat, target, Interaction::Pointer)
                     && self.can_interact_for_seat(root, seat, target, Interaction::Restore)
             })
     }
 
-    pub(super) fn forget_pointer(&mut self, id: PointerId) {
+    pub(super) fn forget_pointer_in_for_device(
+        &mut self,
+        root: NodeId,
+        device: InputDeviceId,
+        id: PointerId,
+    ) {
+        let key = HoverKey { root, device, id };
         let positions = self.input.pointer_positions.len();
-        self.input.pointer_positions.retain(|p| p.id != id);
+        self.input.pointer_positions.retain(|p| p.key() != key);
         if self.input.pointer_positions.len() != positions {
             self.tooltip_hover_changed();
         }
-        self.update_hover(id, InputPath::new(), [0.0; 2]);
+        self.update_hover(key, InputPath::new(), [0.0; 2]);
     }
 
     pub(super) fn forget_pointer_in(&mut self, root: NodeId, id: PointerId) {
-        if !self
-            .input
-            .pointer_positions
-            .iter()
-            .any(|p| p.id == id && p.root != root)
-            && !self.pointer_owned_elsewhere_for(root, super::InputDeviceId::DEFAULT, id)
-        {
-            self.forget_pointer(id);
-        }
+        self.forget_pointer_in_for_device(root, InputDeviceId::DEFAULT, id);
     }
 
     pub(super) fn hover_at(
@@ -310,19 +349,32 @@ impl UiTree {
         point: [f32; 2],
         hit: Option<NodeId>,
     ) {
+        self.hover_at_for(
+            HoverKey {
+                root,
+                device: InputDeviceId::DEFAULT,
+                id,
+            },
+            point,
+            hit,
+        );
+    }
+
+    pub(super) fn hover_at_for(&mut self, key: HoverKey, point: [f32; 2], hit: Option<NodeId>) {
+        let HoverKey { root, id, .. } = key;
+        let hit = hit.filter(|&hit| self.input_route_policy(root, hit).allows_ui());
         if let Some(position) = self
             .input
             .pointer_positions
             .iter_mut()
-            .find(|p| p.id == id && p.root == root)
+            .find(|p| p.key() == key)
         {
             position.hit = hit;
         }
         let target = hit.filter(|&hit| {
             self.pointer_hover_eligible(id)
-                && self.input_route_policy(root, hit) != crate::InputRoutePolicy::EngineOnly
                 && (self.can_interact_in(root, hit, Interaction::Pointer)
-                    || self.is_corridor_menu_anchor(root, id, hit))
+                    || self.is_corridor_menu_anchor(key, hit))
         });
         let mut path = std::mem::take(&mut self.input.hover_path);
         path.clear();
@@ -330,7 +382,7 @@ impl UiTree {
             self.route(root, target, &mut path);
             self.stop_pointer_bubble(&mut path);
         }
-        self.update_hover(id, path, point);
+        self.update_hover(key, path, point);
     }
 
     /// Returns whether this device may currently drive pointer hover and hover-driven controls.
@@ -344,7 +396,20 @@ impl UiTree {
                 .input
                 .hovers
                 .iter()
-                .any(|(pointer, path)| *pointer == id && path.contains(&target))
+                .any(|(pointer, path)| pointer.id == id && path.contains(&target))
+    }
+
+    /// Whether this physical pointer is hovering the target.
+    pub fn pointer_hovers_for_device(
+        &self,
+        device: InputDeviceId,
+        id: PointerId,
+        target: NodeId,
+    ) -> bool {
+        self.pointer_hover_eligible(id)
+            && self.input.hovers.iter().any(|(pointer, path)| {
+                pointer.device == device && pointer.id == id && path.contains(&target)
+            })
     }
 
     /// Returns the latest accepted hover hit, including disabled targets and corridor anchors.
@@ -353,7 +418,22 @@ impl UiTree {
         self.input
             .pointer_positions
             .iter()
-            .find(|position| position.root == root && position.id == id)?
+            .rfind(|position| position.root == root && position.id == id)?
+            .hit
+    }
+
+    /// Returns the accepted hover hit for one physical pointer on this surface.
+    pub fn pointer_hit_in_for_device(
+        &self,
+        root: NodeId,
+        device: InputDeviceId,
+        id: PointerId,
+    ) -> Option<NodeId> {
+        let key = HoverKey { root, device, id };
+        self.input
+            .pointer_positions
+            .iter()
+            .find(|position| position.key() == key)?
             .hit
     }
 
@@ -372,7 +452,7 @@ impl UiTree {
                     .input
                     .hovers
                     .iter()
-                    .find(|(pointer, _)| *pointer == p.id)?;
+                    .find(|(pointer, _)| *pointer == p.key())?;
                 let id = path.iter().copied().find(|&id| accepts(id))?;
                 Some((p.id, id, p.point))
             })
@@ -385,18 +465,22 @@ impl UiTree {
     }
     fn pointer_cursor(
         &self,
+        device: InputDeviceId,
         id: PointerId,
         position: Option<&PointerPosition>,
         resolver: Option<&CursorResolver<'_>>,
     ) -> CursorIcon {
         use CursorIcon::{Crosshair, Default, Grabbing, Pointer, Text};
-        if self.pointer_drag(id).is_some() {
+        if self.legacy_transfer_for(device, id).is_some() {
             return Grabbing;
         }
         let resolve = |node, point| {
             resolver.and_then(|resolver| resolver(node, self.world_space(node)?.unproject(point)?))
         };
-        if let Some(capture) = self.capture(id).filter(|capture| capture.spec.pointer_lock) {
+        if let Some(capture) = self
+            .capture_for(device, id)
+            .filter(|capture| capture.spec.pointer_lock)
+        {
             let target = capture.spec.target;
             if !self.can_interact_in(capture.surface, target, Interaction::Pointer) {
                 return Grabbing;
@@ -453,15 +537,26 @@ impl UiTree {
             .input
             .hovers
             .iter()
-            .find(|(_, path)| root.is_none_or(|root| path.contains(&root)))
+            .find(|(key, path)| root.is_none_or(|root| key.root == root || path.contains(&root)))
             .map(|(id, _)| *id)
         {
             self.update_hover(id, InputPath::new(), [0.0; 2]);
         }
     }
 
-    fn update_hover(&mut self, id: PointerId, path: InputPath, point: [f32; 2]) {
-        let old = take_by(&mut self.input.hovers, |(pointer, _)| *pointer == id)
+    pub(super) fn clear_engine_only_hovers(&mut self) {
+        while let Some(key) = self.input.hovers.iter().find_map(|(key, path)| {
+            let target = *path.first()?;
+            (!self.input_route_policy(key.root, target).allows_ui()).then_some(*key)
+        }) {
+            let point = self.pointer_point_for(key).unwrap_or_default();
+            self.hover_at_for(key, point, None);
+        }
+    }
+
+    fn update_hover(&mut self, key: HoverKey, path: InputPath, point: [f32; 2]) {
+        let source = key.id.source();
+        let old = take_by(&mut self.input.hovers, |(pointer, _)| *pointer == key)
             .map_or_else(InputPath::new, |(_, path)| path);
         if old != path {
             self.move_layer_activity(old.first().copied(), path.first().copied());
@@ -475,20 +570,19 @@ impl UiTree {
                         .any(|(_, other)| other.contains(&node))
                 {
                     self.set_pseudo_state(node, PseudoState::HOVERED, false);
-                    let _ = self.trigger(node, &EventKind::PointerLeave, id.source());
+                    let _ = self.trigger(node, &EventKind::PointerLeave, source);
                 }
             }
             for &node in &path {
                 if !self.pseudo_state(node).contains(PseudoState::HOVERED) {
                     self.set_pseudo_state(node, PseudoState::HOVERED, true);
-                    let _ = self.trigger(node, &EventKind::PointerEnter, id.source());
-                    let _ =
-                        self.emit_cue(node, CueTrigger::Hover, id.source(), SeatId::PRIMARY, point);
+                    let _ = self.trigger(node, &EventKind::PointerEnter, source);
+                    let _ = self.emit_cue(node, CueTrigger::Hover, source, SeatId::PRIMARY, point);
                 }
             }
         }
         if !path.is_empty() {
-            self.input.hovers.push((id, path));
+            self.input.hovers.push((key, path));
         }
         self.input.hover_path = old;
     }

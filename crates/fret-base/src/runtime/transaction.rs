@@ -131,6 +131,21 @@ impl PortValueState {
             .filter(|&revision| revision > self.revision)?;
         Some((self.observed.clone(), revision))
     }
+
+    fn conflict_update(&self, current: UiValue, revision: u64) -> Option<(UiValue, u64)> {
+        if self.newer_than(revision) {
+            self.superseding_observation()
+        } else {
+            Some((current, revision))
+        }
+    }
+
+    fn conflict_issue(&self) -> WriteIssue {
+        WriteIssue::Conflict {
+            current: self.accepted.clone(),
+            revision: self.revision,
+        }
+    }
 }
 
 impl std::ops::Deref for PortValueState {
@@ -252,68 +267,86 @@ impl PortTransaction<'_> {
         Some(key)
     }
 
-    fn emit_begin(&mut self, tree: &mut UiTree, store: &DataStore, path: PathId, relative: bool) {
-        let Some(draft) = self.control.draft.as_mut() else {
-            return;
-        };
-        if draft.host_target.is_some() || draft.phase != DraftPhase::Editing {
-            return;
-        }
-        let target = store
-            .vector_projection(path)
-            .map_or((path, None), |(path, channel)| (path, Some(channel)));
-        let mode = if relative {
-            EditMode::RelativeDelta(0.0)
-        } else {
-            EditMode::Absolute(draft.session.baseline().cloned().unwrap_or_default())
-        };
-        if queue_path_edit(tree, target, draft, mode, EditPhase::Begin) {
-            draft.host_target = Some(target);
-        }
-    }
-
-    fn emit_request_phase(
+    fn start_writer(
         &mut self,
         tree: &mut UiTree,
+        store: &DataStore,
         route: WriteRoute,
-        phase: EditPhase,
         relative: bool,
     ) -> bool {
-        let Some(draft) = &mut self.control.draft else {
+        let Some(draft) = self.control.draft.as_mut() else {
             return false;
         };
-        let Some(value) = &self.control.value.draft else {
+        if draft.phase != DraftPhase::Editing {
             return false;
-        };
-        let mode = match (phase, relative) {
-            (EditPhase::Begin | EditPhase::Cancel, true) => EditMode::RelativeDelta(0.0),
-            (EditPhase::Begin, false) => {
-                EditMode::Absolute(draft.session.baseline().cloned().unwrap_or_default())
-            }
-            _ => draft.edit_mode(value),
-        };
-        let sent = dispatch_request_phase(tree, self.root, route, draft, value, phase, mode);
-        if phase == EditPhase::Begin && sent {
-            draft.authored_begin = true;
         }
-        sent
+        match route {
+            WriteRoute::Local => true,
+            WriteRoute::LocalPath(path) | WriteRoute::HostPath(path) => {
+                if draft.host_target.is_some() {
+                    return true;
+                }
+                let target = store
+                    .vector_projection(path)
+                    .map_or((path, None), |(path, channel)| (path, Some(channel)));
+                let sent = queue_path_edit(
+                    tree,
+                    target,
+                    draft,
+                    draft.begin_mode(relative),
+                    EditPhase::Begin,
+                );
+                draft.host_target = sent.then_some(target);
+                sent
+            }
+            WriteRoute::AuthoredRequest { .. } => {
+                if draft.authored_begin {
+                    return true;
+                }
+                let Some(value) = &self.control.value.draft else {
+                    return false;
+                };
+                draft.authored_begin = dispatch_request_phase(
+                    tree,
+                    route,
+                    draft,
+                    value,
+                    EditPhase::Begin,
+                    draft.begin_mode(relative),
+                );
+                draft.authored_begin
+            }
+        }
     }
 
-    fn pin_address(&mut self, store: &DataStore, writer: WriterAuthority) -> Option<()> {
+    fn pin_writer(&mut self, tree: &UiTree, store: &DataStore) -> Option<WriteRoute> {
+        if !self.control.initialized
+            || !self.control.writable()
+            || self.control.port.is_secret(store)
+        {
+            return None;
+        }
         let draft = self.control.draft.as_mut()?;
+        if !draft.matches_nodes(tree, self.root) {
+            return None;
+        }
+        let writer = draft
+            .writer
+            .unwrap_or_else(|| self.control.port.writer_authority(store));
+        let route = self.control.port.route_for(writer)?;
         if draft.writer.is_none() {
             draft.writer = Some(writer);
             if let WriterAuthority::MountedLocalPath(path) = writer {
                 draft.address_revision = store.revision(path);
             }
         }
-        Some(())
+        Some(route)
     }
 
     fn submit(
         &mut self,
         tree: &mut UiTree,
-        store: &mut DataStore,
+        store: &DataStore,
         route: WriteRoute,
         frame: u64,
     ) -> Option<(EditKey, Submission)> {
@@ -327,29 +360,19 @@ impl PortTransaction<'_> {
         }
         let key = draft.key;
         let value = self.control.logical_draft()?.clone();
-        let submitted = match route {
-            WriteRoute::Local => {
-                self.control.local_edited = true;
-                let revision = self.control.revision.wrapping_add(1);
-                return Some((key, Submission::Accepted { value, revision }));
-            }
-            WriteRoute::LocalPath(path) | WriteRoute::HostPath(path) => {
-                let relative = draft.relative_delta.is_some();
-                self.emit_begin(tree, store, path, relative);
-                let draft = self.control.draft.as_ref()?;
-                queue_path_edit(
-                    tree,
-                    draft.host_target?,
-                    draft,
-                    draft.edit_mode(&value),
-                    EditPhase::Commit,
-                )
-            }
-            WriteRoute::Request(_) | WriteRoute::AuthoredRequest { .. } => {
-                self.emit_request_phase(tree, route, EditPhase::Commit, false)
-            }
-        };
-        if !submitted {
+        if matches!(route, WriteRoute::Local) {
+            self.control.local_edited = true;
+            let revision = self.control.revision.wrapping_add(1);
+            return Some((key, Submission::Accepted { value, revision }));
+        }
+        let relative = draft.relative_delta.is_some();
+        let needs_begin =
+            relative || matches!(route, WriteRoute::LocalPath(_) | WriteRoute::HostPath(_));
+        if needs_begin && !self.start_writer(tree, store, route, relative) {
+            return None;
+        }
+        let draft = self.control.draft.as_ref()?;
+        if !dispatch_write_phase(tree, route, draft, &value, EditPhase::Commit) {
             return None;
         }
         self.control.mark_submitted(frame)?;
@@ -488,7 +511,6 @@ impl PortTransaction<'_> {
         invalidate: bool,
         reason: ChangeReason,
     ) -> Option<Draft> {
-        let route = self.control.port.request_route();
         let value = self.control.value.draft.clone();
         let mut draft = self.cancel(invalidate)?;
         draft.reason = reason;
@@ -529,28 +551,24 @@ impl PortTransaction<'_> {
             queue_path_edit(tree, target, &draft, mode, EditPhase::Cancel);
         }
         if draft.authored_begin
-            && let (Some(route), Some(value)) = (route, value)
+            && let (Some(route), Some(value)) = (
+                draft
+                    .writer
+                    .and_then(|writer| self.control.port.route_for(writer)),
+                value,
+            )
         {
             let mode = if draft.relative_delta.is_some() {
                 EditMode::RelativeDelta(0.0)
             } else {
                 EditMode::Absolute(value.clone())
             };
-            dispatch_request_phase(
-                tree,
-                self.root,
-                route,
-                &draft,
-                &value,
-                EditPhase::Cancel,
-                mode,
-            );
+            dispatch_request_phase(tree, route, &draft, &value, EditPhase::Cancel, mode);
         }
         Some(draft)
     }
 
     fn preview(&mut self, tree: &mut UiTree, proposal: EditProposal) -> Option<EditKey> {
-        let route = self.control.port.request_route();
         let draft = self.control.draft.as_mut()?;
         if draft.phase != DraftPhase::Editing || !draft.matches_nodes(tree, self.root) {
             return None;
@@ -563,26 +581,12 @@ impl PortTransaction<'_> {
         draft.text = None;
         if proposal.phase == EditPhase::Live {
             draft.session.update_live(TransactionId(draft.key.tx), ());
-            if let Some(target) = draft.host_target {
-                queue_path_edit(
-                    tree,
-                    target,
-                    draft,
-                    draft.edit_mode(&proposal.value),
-                    EditPhase::Live,
-                );
-            } else if draft.authored_begin
-                && let Some(route) = route
+            if (draft.host_target.is_some() || draft.authored_begin)
+                && let Some(route) = draft
+                    .writer
+                    .and_then(|writer| self.control.port.route_for(writer))
             {
-                dispatch_request_phase(
-                    tree,
-                    self.root,
-                    route,
-                    draft,
-                    &proposal.value,
-                    EditPhase::Live,
-                    draft.edit_mode(&proposal.value),
-                );
+                dispatch_write_phase(tree, route, draft, &proposal.value, EditPhase::Live);
             }
         }
         let key = draft.key;
@@ -776,16 +780,39 @@ impl ControlledPort {
         origin: EditOrigin,
         proposal: EditProposal,
     ) -> Option<EditKey> {
+        if proposal.phase != EditPhase::Begin {
+            return None;
+        }
+        let key = self.prepare_edit(tree, store, parts, origin, &proposal)?;
+        let relative = matches!(proposal.mode, EditMode::RelativeDelta(_));
+        let mut transaction = self.transaction();
+        if transaction.preview(tree, proposal).is_some()
+            && let Some(route) = transaction.pin_writer(tree, store)
+            && transaction.start_writer(tree, store, route, relative)
+        {
+            return Some(key);
+        }
+        self.cancel(tree, ChangeReason::Programmatic, false);
+        None
+    }
+
+    fn prepare_edit(
+        &mut self,
+        tree: &mut UiTree,
+        store: &DataStore,
+        parts: &MountedParts,
+        origin: EditOrigin,
+        proposal: &EditProposal,
+    ) -> Option<EditKey> {
         if self.owner != Some((tree.id(), store.id())) {
             return None;
         }
         self.cancel_lost_capture(tree);
-        if proposal.phase != EditPhase::Begin
-            || self.state.draft.is_some()
+        if self.state.draft.is_some()
             || parts.root() != self.root
             || parts.binding_generation() != self.parts_generation
             || !parts.owns(tree, origin.target)
-            || !self.accepts_proposal(&proposal)
+            || !self.accepts_proposal(proposal)
             || !self.view().writable
             || !tree.can_interact_for_seat(
                 origin.surface,
@@ -797,17 +824,8 @@ impl ControlledPort {
         {
             return None;
         }
-        let authority = self.state.port.writer_authority(store);
-        let route = self.state.port.route_for(authority)?;
-        let mut transaction = self.transaction();
-        let key = transaction.begin(tree, origin, proposal.reason, None)?;
-        transaction.pin_address(store, authority)?;
-        let relative = matches!(proposal.mode, EditMode::RelativeDelta(_));
-        if let WriteRoute::HostPath(path) | WriteRoute::LocalPath(path) = route {
-            transaction.emit_begin(tree, store, path, relative);
-        }
-        transaction.preview(tree, proposal)?;
-        Some(key)
+        self.transaction()
+            .begin(tree, origin, proposal.reason, None)
     }
 
     /// Acquire a controller-owned capture for this edit and return its unique token.
@@ -867,24 +885,15 @@ impl ControlledPort {
         {
             return None;
         }
-        let route = self
-            .state
-            .port
-            .route_for(self.state.draft.as_ref()?.writer?)?;
         let frame = self.frame;
         let mut transaction = self.transaction();
+        let route = transaction.pin_writer(tree, store)?;
         transaction.preview(tree, proposal)?;
         let (key, submission) = transaction.submit(tree, store, route, frame)?;
         self.release_capture(tree);
         match submission {
             Submission::Accepted { value, revision } => {
-                self.accept(
-                    tree,
-                    key,
-                    value,
-                    revision,
-                    matches!(route, WriteRoute::LocalPath(_)),
-                );
+                self.accept(tree, key, value, revision, false);
             }
             Submission::Pending => {}
         }
@@ -899,14 +908,12 @@ impl ControlledPort {
         store: &mut DataStore,
         parts: &MountedParts,
         origin: EditOrigin,
-        mut proposal: EditProposal,
+        proposal: EditProposal,
     ) -> Option<EditKey> {
         if proposal.phase != EditPhase::Commit {
             return None;
         }
-        proposal.phase = EditPhase::Begin;
-        let key = self.begin(tree, store, parts, origin, proposal.clone())?;
-        proposal.phase = EditPhase::Commit;
+        let key = self.prepare_edit(tree, store, parts, origin, &proposal)?;
         let submitted = self.commit(tree, store, key, proposal);
         if submitted.is_none() {
             self.cancel(tree, ChangeReason::Programmatic, false);
@@ -1033,19 +1040,16 @@ impl ControlledPort {
                 .transaction()
                 .reject(key, WriteIssue::Rejected(rejection)),
             WriteOutcome::Conflict { current, revision } if self.accepts_value(&current) => {
-                let (current, revision) = if self.state.newer_than(revision) {
-                    (self.state.accepted.clone(), self.state.revision)
-                } else {
+                if let Some((current, revision)) = self.state.conflict_update(current, revision) {
                     self.state.publish(
-                        current.clone(),
+                        current,
                         revision,
                         ChangeSource::Programmatic,
                         ChangeReason::External,
                     );
-                    (current, revision)
-                };
-                self.transaction()
-                    .reject(key, WriteIssue::Conflict { current, revision });
+                }
+                let issue = self.state.conflict_issue();
+                self.transaction().reject(key, issue);
             }
             _ => return false,
         }
@@ -1404,22 +1408,7 @@ impl BaseRuntime {
         if let Some(route) = self.pin_writer(tree, store, id)
             && let Some(mut port) = self.controlled_port(id)
         {
-            match route {
-                WriteRoute::HostPath(path) | WriteRoute::LocalPath(path) => {
-                    port.emit_begin(tree, store, path, relative)
-                }
-                WriteRoute::Request(_) | WriteRoute::AuthoredRequest { .. } => {
-                    if port
-                        .control
-                        .draft
-                        .as_ref()
-                        .is_some_and(|draft| !draft.authored_begin)
-                    {
-                        port.emit_request_phase(tree, route, EditPhase::Begin, relative);
-                    }
-                }
-                WriteRoute::Local => {}
-            }
+            port.start_writer(tree, store, route, relative);
         }
     }
 
@@ -1430,33 +1419,22 @@ impl BaseRuntime {
         winner: EditKey,
         loser: EditKey,
     ) -> Option<EditKey> {
-        let [loser_route, winner_route] = [
+        let routes = [
             self.pin_writer(tree, store, loser.control)?,
             self.pin_writer(tree, store, winner.control)?,
         ];
-        let path = |route| match route {
-            WriteRoute::LocalPath(path) | WriteRoute::HostPath(path) => Some(path),
-            _ => None,
+        // Local slots stay staged until their peer settles. Bound paths can share the
+        // publication transaction or the host transaction. Authored handlers settle
+        // their effects independently, so a group can use at most one with a local slot.
+        let compatible = match routes {
+            [WriteRoute::Local, _] | [_, WriteRoute::Local] => true,
+            [WriteRoute::LocalPath(a), WriteRoute::LocalPath(b)]
+            | [WriteRoute::HostPath(a), WriteRoute::HostPath(b)] => a != b,
+            _ => false,
         };
-        if path(loser_route).is_some_and(|path_id| path(winner_route) == Some(path_id)) {
+        if !compatible {
             return None;
         }
-        let loser_draft = self.controls[loser.control].draft.as_mut()?;
-        let baseline = loser_draft.session.baseline()?.clone();
-        let loser = EditKey {
-            tx: winner.tx,
-            ..loser
-        };
-        loser_draft.key = loser;
-        loser_draft.session = EditSession::Idle;
-        loser_draft
-            .session
-            .begin(TransactionId(loser.tx), baseline, ());
-
-        let routes = [loser_route, winner_route];
-        let host = routes
-            .iter()
-            .any(|route| !matches!(route, WriteRoute::Local | WriteRoute::LocalPath(_)));
         let mut group = RadioGroupEdit {
             members: [loser, winner].map(|key| RadioEdit {
                 key,
@@ -1464,10 +1442,6 @@ impl BaseRuntime {
             }),
         };
         for (member, route) in group.members.iter_mut().zip(routes) {
-            if host && matches!(route, WriteRoute::LocalPath(_)) {
-                member.state = RadioEditState::Deferred(route);
-                continue;
-            }
             let Some(state) = self.submit_menu_radio_member(tree, store, member.key, route) else {
                 self.cancel_radio_group_edit(tree, group);
                 return None;
@@ -1609,7 +1583,7 @@ impl BaseRuntime {
         &mut self,
         tree: &mut UiTree,
         store: &mut DataStore,
-        mut group: RadioGroupEdit,
+        group: RadioGroupEdit,
     ) -> bool {
         let [loser, winner] = group.members.map(|member| member.key);
         for RadioEdit { key, state } in group.members {
@@ -1620,32 +1594,12 @@ impl BaseRuntime {
                     RadioEditState::Applied { revision, .. } => {
                         !control.value_state.newer_than(revision)
                     }
-                    RadioEditState::Deferred(WriteRoute::LocalPath(path)) => control
-                        .draft
-                        .as_ref()
-                        .is_some_and(|draft| draft.address_revision == store.revision(path)),
-                    _ => true,
+                    RadioEditState::Pending => true,
                 }
             });
             if !current {
                 self.cancel_radio_group_edit(tree, group);
                 return false;
-            }
-        }
-        if !group
-            .members
-            .iter()
-            .any(|member| matches!(member.state, RadioEditState::Pending))
-        {
-            for member in &mut group.members {
-                if let RadioEditState::Deferred(route) = member.state {
-                    let Some(state) = self.submit_menu_radio_member(tree, store, member.key, route)
-                    else {
-                        self.cancel_radio_group_edit(tree, group);
-                        return false;
-                    };
-                    member.state = state;
-                }
             }
         }
         if group
@@ -1686,11 +1640,10 @@ impl BaseRuntime {
         store: &DataStore,
         id: ControlId,
     ) -> Option<WriteRoute> {
-        let draft = self.controls.get(id)?.draft.as_ref()?;
-        let authority = self.resolve_writer_authority(tree, store, draft.control_occupant);
-        let route = self.controls[id].port.route_for(authority)?;
-        self.controlled_port(id)?.pin_address(store, authority)?;
-        Some(route)
+        if !self.owns(tree, store) {
+            return None;
+        }
+        self.controlled_port(id)?.pin_writer(tree, store)
     }
 
     pub(super) fn preview_edit(
@@ -1732,14 +1685,7 @@ impl BaseRuntime {
             .submit(tree, store, route, frame)?;
         match submission {
             Submission::Accepted { value, revision } => {
-                self.accept(
-                    tree,
-                    store,
-                    key,
-                    value,
-                    revision,
-                    matches!(route, WriteRoute::LocalPath(_)),
-                );
+                self.accept(tree, store, key, value, revision, false);
             }
             Submission::Pending => {}
         }
@@ -1784,11 +1730,7 @@ impl BaseRuntime {
         let host = group.members.iter().any(|member| {
             matches!(
                 member.state,
-                Deferred(
-                    WriteRoute::HostPath(_)
-                        | WriteRoute::Request(_)
-                        | WriteRoute::AuthoredRequest { .. }
-                )
+                Deferred(WriteRoute::HostPath(_) | WriteRoute::AuthoredRequest { .. })
             )
         });
         if !group.members.iter().all(|member| {
@@ -2094,22 +2036,10 @@ impl BaseRuntime {
             WriteOutcome::Conflict { current, revision }
                 if self.controls[key.control].accepts_value(&current) =>
             {
-                let fresh = !self.controls[key.control].value_state.newer_than(revision);
-                let control = &self.controls[key.control];
-                let (current, revision) = if fresh {
-                    (current, revision)
-                } else {
-                    (control.accepted.clone(), control.revision)
-                };
-                self.reject(
-                    tree,
-                    key,
-                    WriteIssue::Conflict {
-                        current: current.clone(),
-                        revision,
-                    },
-                );
-                if fresh {
+                if let Some((current, revision)) = self.controls[key.control]
+                    .value_state
+                    .conflict_update(current, revision)
+                {
                     self.publish_value_with_reason(
                         key.control,
                         current,
@@ -2118,6 +2048,8 @@ impl BaseRuntime {
                         ChangeReason::External,
                     );
                 }
+                let issue = self.controls[key.control].value_state.conflict_issue();
+                self.reject(tree, key, issue);
                 Some(SettlementOutcome::Superseded)
             }
             _ => return false,
@@ -2466,9 +2398,27 @@ fn queue_path_edit(
     )
 }
 
+fn dispatch_write_phase(
+    tree: &mut UiTree,
+    route: WriteRoute,
+    draft: &Draft,
+    value: &UiValue,
+    phase: EditPhase,
+) -> bool {
+    let mode = draft.edit_mode(value);
+    match route {
+        WriteRoute::HostPath(_) | WriteRoute::LocalPath(_) => draft
+            .host_target
+            .is_some_and(|target| queue_path_edit(tree, target, draft, mode, phase)),
+        WriteRoute::AuthoredRequest { .. } => {
+            dispatch_request_phase(tree, route, draft, value, phase, mode)
+        }
+        WriteRoute::Local => false,
+    }
+}
+
 fn dispatch_request_phase(
     tree: &mut UiTree,
-    root: NodeId,
     route: WriteRoute,
     draft: &Draft,
     value: &UiValue,
@@ -2477,7 +2427,7 @@ fn dispatch_request_phase(
 ) -> bool {
     route.dispatch_proposal(
         tree,
-        root,
+        draft.control_occupant.node,
         fret_core::input::AuthoredEventInput {
             payload: Some(value.clone()),
             source_kind: draft.source,

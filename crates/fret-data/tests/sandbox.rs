@@ -61,6 +61,23 @@ fn mount_tracking_changes(
         .unwrap()
 }
 
+fn confirm_pending_action(
+    tree: &mut UiTree,
+    store: &mut DataStore,
+    mounted: &mut MountedBlueprint,
+    prompt: &str,
+    approved: bool,
+) {
+    let batch = store.publish_frame(tree, [mounted]).unwrap();
+    assert!(batch.actions.is_empty());
+    let [request] = batch.confirmations.try_into().unwrap();
+    let [(_, message)] = request.actions() else {
+        panic!("expected one prompt");
+    };
+    assert_eq!(message.as_str(), prompt);
+    assert!(store.resolve_confirmation(tree, request, approved));
+}
+
 fn key(value: &str) -> NodeAddress {
     NodeAddress::Key(value.into())
 }
@@ -266,15 +283,13 @@ template Main { box }"#,
         &fret_core::EventKind::Click,
         ChangeSource::Programmatic
     ));
-    let mut confirmed = false;
-    store.resolve_authored_events(&mut tree, |_, _, prompt| {
-        assert_eq!(prompt, "Save changes?");
-        confirmed = true;
-        true
-    });
-    assert!(confirmed);
-    let [UiAction::Trigger { action, .. }] = store.drain_actions(&mut tree)[..] else {
+    confirm_pending_action(&mut tree, &mut store, &mut mounted, "Save changes?", true);
+    let batch = store.publish_frame(&mut tree, [&mut mounted]).unwrap();
+    let [action] = batch.actions.as_slice() else {
         panic!("expected one action");
+    };
+    let UiAction::Trigger { action, .. } = action.action else {
+        panic!("expected a trigger");
     };
     assert_eq!(
         mounted.action_confirmation(&store, action),
@@ -718,14 +733,12 @@ template Main {
         &fret_core::EventKind::Click,
         ChangeSource::Programmatic
     ));
-    let mut confirmed = false;
-    store.resolve_authored_events(&mut tree, |_, _, prompt| {
-        assert_eq!(prompt, "Apply changes?");
-        confirmed = true;
-        true
-    });
-    assert!(confirmed);
-    let [UiAction::Trigger { action, .. }] = store.drain_actions(&mut tree)[..] else {
+    confirm_pending_action(&mut tree, &mut store, &mut mounted, "Apply changes?", true);
+    let batch = store.publish_frame(&mut tree, [&mut mounted]).unwrap();
+    let [action] = batch.actions.as_slice() else {
+        panic!("expected one action");
+    };
+    let UiAction::Trigger { action, .. } = action.action else {
         panic!("expected one trigger");
     };
     assert_eq!(
@@ -1848,7 +1861,7 @@ template Main {
             confirmation: Some("Apply changes?".into()),
         },
     );
-    let mounted = draft
+    let mut mounted = draft
         .mount(&mut tree, &mut store, "Main", Some(namespace()), &policy)
         .unwrap();
     let button = tree.children(mounted.root())[0];
@@ -1857,27 +1870,27 @@ template Main {
         &fret_core::EventKind::Click,
         ChangeSource::Programmatic
     ));
-    let mut prompted = false;
-    store.resolve_authored_events(&mut tree, |_, _, prompt| {
-        assert_eq!(prompt, "Apply changes?");
-        prompted = true;
-        false
-    });
-    assert!(prompted);
-    assert!(store.drain_actions(&mut tree).is_empty());
+    confirm_pending_action(&mut tree, &mut store, &mut mounted, "Apply changes?", false);
+    assert!(
+        store
+            .publish_frame(&mut tree, [&mut mounted])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
     assert!(tree.trigger(
         button,
         &fret_core::EventKind::Click,
         ChangeSource::Programmatic
     ));
-    store.resolve_authored_events(&mut tree, |_, _, prompt| {
-        assert_eq!(prompt, "Apply changes?");
-        true
-    });
-    let actions = store.drain_actions(&mut tree);
+    confirm_pending_action(&mut tree, &mut store, &mut mounted, "Apply changes?", true);
+    let batch = store.publish_frame(&mut tree, [&mut mounted]).unwrap();
+    let [action] = batch.actions.as_slice() else {
+        panic!("expected one trigger");
+    };
     assert!(
-        matches!(actions.as_slice(), [UiAction::Trigger { source, action, payload: Some(payload), .. }]
-            if *source == button && store.action_interner().resolve(*action) == Some("mod.editor.accept")
+        matches!(action.action, UiAction::Trigger { source, action, payload: Some(ref payload), .. }
+            if source == button && store.action_interner().resolve(action) == Some("mod.editor.accept")
             && payload.as_str() == Some("ready"))
     );
 }
@@ -1912,7 +1925,15 @@ template Main { text_input { value <=> host.label } }"#,
             phase: EditPhase::Commit,
             source_kind: ChangeSource::Programmatic,
         };
-        assert_eq!(store.route_action(tree.id(), action).is_some(), allowed);
+        tree.emit_action(action);
+        assert_eq!(
+            !store
+                .publish_frame(&mut tree, [])
+                .unwrap()
+                .actions
+                .is_empty(),
+            allowed
+        );
     }
 }
 
@@ -1961,7 +1982,13 @@ fn a_literal_winner_revokes_the_sandbox_write_target() {
             SemanticsActions::SET_VALUE,
             "change".into()
         ));
-        assert!(store.drain_actions(&mut tree).is_empty());
+        assert!(
+            store
+                .publish_frame(&mut tree, [])
+                .unwrap()
+                .actions
+                .is_empty()
+        );
         assert_eq!(
             store.get(path).and_then(UiValue::as_str),
             (!host).then_some("original")
@@ -2148,11 +2175,10 @@ template Main { box &sender }"#,
             phase: EditPhase::Commit,
             source_kind: ChangeSource::Programmatic,
         };
+        assert_eq!(tree.try_emit_action(action), bytes == 32);
         assert_eq!(
-            store.route_action(tree.id(), action.clone()).is_some(),
-            bytes == 32
+            store.publish_frame(&mut tree, []).unwrap().actions.len(),
+            usize::from(bytes == 32)
         );
-        tree.emit_action(action);
-        assert_eq!(tree.drain_actions().count(), usize::from(bytes == 32));
     }
 }

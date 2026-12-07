@@ -470,10 +470,20 @@ fn action_drain_applies_qualified_local_state_and_preserves_host_events() {
         tree.emit_action(action);
     }
     assert_eq!(
-        store.drain_actions(&mut tree),
+        store
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .into_actions()
+            .collect::<Vec<_>>(),
         [host_cancel, host_edit, trigger]
     );
-    assert!(store.drain_actions(&mut tree).is_empty());
+    assert!(
+        store
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
     store.set_default(local, UiValue::I64(9));
     assert_eq!(store.get(local), Some(&UiValue::I64(8)));
     assert_eq!(store.revision(local), Some(3));
@@ -510,7 +520,7 @@ fn relative_local_edits_use_one_baseline_and_respect_an_external_write() {
                 source_kind: ChangeSource::Mouse,
             }
         ));
-        assert!(store.drain_actions(tree).is_empty());
+        assert!(store.publish_frame(tree, []).unwrap().actions.is_empty());
         assert_eq!(store.get(path), Some(&UiValue::I64(expected)));
     };
     edit(&mut tree, &mut store, EditPhase::Begin, 0.0, start);
@@ -571,7 +581,13 @@ fn retiring_a_local_channel_cancels_only_its_saved_edit() {
             ChangeSource::Gamepad,
         );
     });
-    assert!(store.drain_actions(&mut tree).is_empty());
+    assert!(
+        store
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
     let other = tree.spawn(NodeKind::Box, NodeStyle::default());
     tree.with_input_origin(other, SeatId(5), |tree| {
         tree.emit_path_edit(
@@ -582,7 +598,13 @@ fn retiring_a_local_channel_cancels_only_its_saved_edit() {
             ChangeSource::Gamepad,
         );
     });
-    assert!(store.drain_actions(&mut tree).is_empty());
+    assert!(
+        store
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
     assert_eq!(store.get(position), Some(&UiValue::Vec3([1.0, 2.0, 3.0])));
     tree.with_input_origin(root, SeatId(3), |tree| {
         tree.emit_path_edit(
@@ -593,7 +615,13 @@ fn retiring_a_local_channel_cancels_only_its_saved_edit() {
             ChangeSource::Gamepad,
         );
     });
-    assert!(store.drain_actions(&mut tree).is_empty());
+    assert!(
+        store
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
     assert_eq!(store.get(position), Some(&UiValue::Vec3([1.0, 7.0, 3.0])));
 
     assert!(tree.capture_pointer(PointerCapture {
@@ -616,9 +644,21 @@ fn retiring_a_local_channel_cancels_only_its_saved_edit() {
             ..
         }]
     ));
-    assert!(store.drain_actions(&mut tree).is_empty());
+    assert!(
+        store
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
     assert_eq!(store.get(position), Some(&UiValue::Vec3([42.0, 2.0, 3.0])));
-    assert!(store.drain_actions(&mut tree).is_empty());
+    assert!(
+        store
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
     assert_eq!(store.revision(path), None);
 }
 
@@ -650,7 +690,7 @@ fn session_cancels_to_the_store_snapshot_without_overwriting_an_external_edit() 
                 source_kind: ChangeSource::Keyboard,
             },
         ));
-        assert!(store.drain_actions(tree).is_empty());
+        assert!(store.publish_frame(tree, []).unwrap().actions.is_empty());
         assert_eq!(store.get(path).and_then(UiValue::as_str), Some(expected));
     };
     edit(
@@ -761,7 +801,13 @@ fn keyed_projection_writes_only_its_matched_row_after_reorder() {
         source_kind: ChangeSource::Keyboard,
     };
     tree.emit_action(action);
-    assert!(store.drain_actions(&mut tree).is_empty());
+    assert!(
+        store
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
     let Some(UiValue::List(rows)) = store.get(list) else {
         panic!("expected list")
     };
@@ -771,8 +817,8 @@ fn keyed_projection_writes_only_its_matched_row_after_reorder() {
     assert!(Arc::ptr_eq(actual, &original));
     assert_eq!(rows[1], row(1, "edited"));
     assert_eq!(store.revision(sibling), revision);
-    assert_eq!(store.flush(&mut tree).bindings_evaluated, 1);
     assert_eq!(tree.kind(name), Some(&NodeKind::Text("edited".into())));
+    assert_eq!(tree.kind(other), Some(&NodeKind::Text("second".into())));
     assert!(store.set(list, UiValue::List([row(2, "second")].into())));
     assert!(!store.set(projected, "not a replacement row".into()));
     assert!(store.set_privacy(list, PathPrivacy::Secret));
@@ -1018,10 +1064,12 @@ fn non_finite_writes_are_rejected_at_every_numeric_leaf() {
     assert_eq!(store.revision(path), Some(0));
     store.set_default(path, 2_f64.into());
     assert_eq!(store.get(path), Some(&UiValue::F64(2.0)));
-    let node = UiTree::new();
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, Default::default());
+    let revision = store.revision(path);
     let action = UiAction::SetPath {
-        source: Default::default(),
-        surface: node.surface_origin(Default::default()),
+        source: root,
+        surface: tree.surface_origin(root),
         seat: fret_core::SeatId::PRIMARY,
         tx: fret_core::TransactionId(1),
         channel: None,
@@ -1031,7 +1079,16 @@ fn non_finite_writes_are_rejected_at_every_numeric_leaf() {
         phase: EditPhase::Commit,
         source_kind: ChangeSource::Keyboard,
     };
-    assert_eq!(store.route_action(node.id(), action), None);
+    assert!(tree.try_emit_action(action));
+    let batch = store.publish_frame(&mut tree, []).unwrap();
+    assert!(batch.actions.is_empty());
+    assert_eq!(batch.settlements.len(), 1);
+    assert_eq!(
+        batch.settlements[0].outcome,
+        fret_data::frame::SettlementOutcome::Rejected
+    );
+    assert_eq!(store.revision(path), revision);
+    assert_eq!(store.get(path), Some(&UiValue::F64(2.0)));
 }
 
 #[test]
@@ -1280,14 +1337,15 @@ fn inspection_redacts_vector_aliases_and_transitive_computed_paths_before_flush(
 #[test]
 fn asset_paths_have_their_own_origin_and_never_route_ui_writes() {
     let mut store = DataStore::new();
-    let tree = UiTree::new();
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, Default::default());
     let asset = store.path_with_origin("$asset::icon", PathOrigin::Token);
     assert_eq!(store.origin(asset), Some(PathOrigin::Asset));
     assert_eq!(store.path("$asset::icon"), asset);
     assert!(store.set(asset, "ready".into()));
     let action = UiAction::SetPath {
-        source: Default::default(),
-        surface: tree.surface_origin(Default::default()),
+        source: root,
+        surface: tree.surface_origin(root),
         seat: fret_core::SeatId::PRIMARY,
         tx: fret_core::TransactionId(1),
         channel: None,
@@ -1297,7 +1355,14 @@ fn asset_paths_have_their_own_origin_and_never_route_ui_writes() {
         phase: EditPhase::Commit,
         source_kind: ChangeSource::Programmatic,
     };
-    assert_eq!(store.route_action(tree.id(), action), None);
+    tree.emit_action(action);
+    assert!(
+        store
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
     assert_eq!(store.get(asset).and_then(UiValue::as_str), Some("ready"));
 }
 

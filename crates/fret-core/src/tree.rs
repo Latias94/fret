@@ -477,7 +477,7 @@ tree_columns! {
         pub(crate) color_matrices: SparseSecondaryMap<NodeId, ColorMatrix> => color_matrix -> Option<&ColorMatrix>,
         backdrop_saturations: SparseSecondaryMap<NodeId, f32>,
         pub(crate) texture_resources: SparseSecondaryMap<NodeId, crate::TextureResource>,
-        pub(crate) atlas_regions: SparseSecondaryMap<NodeId, crate::resource::AtlasRegion>,
+        pub(crate) atlas_regions: SparseSecondaryMap<NodeId, crate::resource::SpriteAtlasBinding>,
         pub(crate) semantics: SparseSecondaryMap<NodeId, SemanticsNode>,
         pub(crate) inline_text_alt: SparseSecondaryMap<NodeId, SmolStr>,
         pub(crate) control_semantics: SparseSecondaryMap<NodeId, crate::semantics::ControlSemantics>,
@@ -503,6 +503,7 @@ tree_columns! {
         pub(crate) input: InputState,
         pub(crate) motion: MotionState,
         pub(crate) wake_registry: crate::WakeRegistry,
+        pub(crate) frame_monotonic_ns: Option<u64>,
         pub(crate) scroll_motion: crate::layout::scroll::ScrollMotion,
         pub(crate) tooltips: crate::behaviors::tooltip::TooltipState,
         pub(crate) observation: Option<Observation>,
@@ -571,20 +572,44 @@ impl UiTree {
         !self.anim_frame_requests.is_empty()
     }
 
+    pub(crate) fn anim_frame_requests_on(&self, root: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+        self.anim_frame_requests
+            .iter()
+            .copied()
+            .filter(move |&node| self.is_presented_on(root, node))
+    }
+
+    /// Consumes this surface's pending redraw requests at frame admission.
+    /// Requests produced later in the frame remain queued for the next admission.
+    pub fn admit_anim_frame_requests(&mut self, surface_root: NodeId) -> bool {
+        self.consume_anim_frame_requests(|tree, node| tree.is_presented_on(surface_root, node))
+    }
+
     /// Consumes pending requests and dirties their nodes for the next extraction.
     /// Call after presenting the current frame, and schedule one redraw if this returns `true`.
     /// Continuous external animation must request again each frame.
     #[must_use]
     pub fn take_anim_frame_request(&mut self) -> bool {
+        self.consume_anim_frame_requests(|_, _| true)
+    }
+
+    fn consume_anim_frame_requests(&mut self, matches: impl Fn(&Self, NodeId) -> bool) -> bool {
         if !self.has_anim_frame_request() {
             return false;
         }
         let mut requests = std::mem::take(&mut self.anim_frame_requests);
-        for id in requests.drain() {
-            self.mark_dirty(id, DirtyFlags::PAINT);
-        }
+        let old_len = requests.len();
+        requests.retain(|&node| {
+            if matches(self, node) {
+                self.mark_dirty(node, DirtyFlags::PAINT);
+                false
+            } else {
+                true
+            }
+        });
+        let consumed = requests.len() != old_len;
         self.anim_frame_requests = requests;
-        true
+        consumed
     }
 
     accessors! {
@@ -919,7 +944,6 @@ impl UiTree {
             self.a11y_changes.remove_node(curr);
             self.wake_registry.retire_owner(curr);
             self.wake_registry.retire_surface(curr);
-            self.occupants.remove(curr);
             self.remove_input_node(curr);
             self.remove_focus_node(curr);
             self.motion.remove(curr);
@@ -928,6 +952,12 @@ impl UiTree {
             self.layout.remove(curr);
             self.spatial.remove(curr);
             stack.extend(self.child_lists.remove(curr).into_iter().flatten());
+            if self.observer().is_some()
+                && let Some(owner) = self.occupant_id(curr)
+            {
+                self.observe_occupant_retired(owner);
+            }
+            self.occupants.remove(curr);
             self.clear_columns(curr);
             if record_removals {
                 self.removals.push(curr);

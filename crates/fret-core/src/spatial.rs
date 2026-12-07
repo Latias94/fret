@@ -272,6 +272,11 @@ impl UiTree {
         }
     }
 
+    /// Projects a node's child coordinates to the surface, including visual scroll overshoot.
+    pub fn child_homography(&self, id: NodeId) -> Option<Homography2d> {
+        Some(self.child_space(id, self.world_space(id)?).homography())
+    }
+
     /// Projects node-local points to the surface when all inherited transforms are affine.
     /// Use [`Self::world_homography`] when the tree uses depth or perspective.
     pub fn world_affine(&self, id: NodeId) -> Option<Affine2d> {
@@ -362,18 +367,20 @@ impl UiTree {
         let offset = [offset[0] + sticky[0], offset[1] + sticky[1]];
         let placement =
             (offset != [0.0; 2]).then(|| TransformSpace::Affine(Affine2d::translation(offset)));
+        let flip = self.motion.flips.projection(id, bounds);
+        let displayed = flip.map_or(bounds, |(rect, _)| rect);
         let local = self
             .presentation_transform(id, projection)
             .map(|transform| {
                 if transform.is_affine() {
-                    TransformSpace::Affine(transform.affine(bounds))
+                    TransformSpace::Affine(transform.affine(displayed))
                 } else {
-                    TransformSpace::Projective(transform.matrix4(bounds))
+                    TransformSpace::Projective(transform.matrix4(displayed))
                 }
             });
-        let local = self.motion.flips.affine(id, bounds).map_or(local, |flip| {
-            let flip = TransformSpace::Affine(flip);
-            Some(local.map_or(flip, |local| flip.compose(local)))
+        let local = flip.map_or(local, |(_, resize)| {
+            let resize = TransformSpace::Affine(resize);
+            Some(local.map_or(resize, |local| local.compose(resize)))
         });
         match (placement, local) {
             (Some(placement), Some(local)) => Some(placement.compose(local)),

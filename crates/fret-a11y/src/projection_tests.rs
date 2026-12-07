@@ -10,7 +10,7 @@ use fret_core::{
     text::TextLayoutCache,
 };
 
-use super::{Accessibility, GraftTarget, ROOT, SYNTHETIC_BIT, access_id};
+use super::{Accessibility, GraftTarget, ROOT, SYNTHETIC_BIT};
 
 const WINDOW: GraftTarget = GraftTarget {
     tree_id: TreeId::ROOT,
@@ -87,17 +87,21 @@ fn ordered_relations_export_authored_and_controller_targets() {
         }),
     );
     tree.set_control_description_anchor(tooltip, Some(field));
-    let update = window_update(&mut active_bridge(), &tree, root);
-    let field = node(&update, access_id(&tree, field));
+    let mut bridge = active_bridge();
+    let update = window_update(&mut bridge, &tree, root);
+    let field = node(&update, bridge.published_id(field).unwrap());
     assert_eq!(
         field.labelled_by(),
-        [second, first].map(|id| access_id(&tree, id))
+        [second, first].map(|id| bridge.published_id(id).unwrap())
     );
     assert_eq!(
         field.described_by(),
-        [description, error, tooltip].map(|id| access_id(&tree, id))
+        [description, error, tooltip].map(|id| bridge.published_id(id).unwrap())
     );
-    assert_eq!(field.error_message(), Some(access_id(&tree, error)));
+    assert_eq!(
+        field.error_message(),
+        Some(bridge.published_id(error).unwrap())
+    );
 }
 
 #[test]
@@ -116,9 +120,9 @@ fn relations_drop_missing_and_removed_targets_in_incremental_updates() {
     );
     let mut bridge = active_bridge();
     let initial = window_update(&mut bridge, &tree, root);
-    let field_id = access_id(&tree, field);
-    let kept_id = access_id(&tree, kept);
-    let removed_id = access_id(&tree, removed);
+    let field_id = bridge.published_id(field).unwrap();
+    let kept_id = bridge.published_id(kept).unwrap();
+    let removed_id = bridge.published_id(removed).unwrap();
     assert_eq!(
         node(&initial, field_id).labelled_by(),
         [kept_id, removed_id]
@@ -170,16 +174,17 @@ fn inline_boxes_never_publish_replacement_characters() {
     let mut text = TextLayoutCache::new();
     assert_eq!(text.register_font_bytes(ttf_noto_sans::REGULAR), 1);
     tree.layout(LayoutPass::new(ViewportMetrics::new([200.0, 100.0])).with_text(&mut text, 1.0));
-    let [update]: [_; 1] = active_bridge()
+    let mut bridge = active_bridge();
+    let [update]: [_; 1] = bridge
         .update(&tree, root, &mut text, WINDOW)
         .try_into()
         .unwrap();
     assert_eq!(
-        node(&update, access_id(&tree, label)).value(),
+        node(&update, bridge.published_id(label).unwrap()).value(),
         Some("Open settings")
     );
     assert_eq!(
-        node(&update, access_id(&tree, button)).label(),
+        node(&update, bridge.published_id(button).unwrap()).label(),
         Some("Open settings")
     );
     assert!(
@@ -222,11 +227,15 @@ fn authored_roles_project_to_their_accesskit_roles() {
             id,
             SemanticsNode::new(SemanticsRole::from_name(name).unwrap()),
         );
-        (access_id(&tree, id), role)
+        (id, role)
     });
-    let initial = window_update(&mut active_bridge(), &tree, root);
+    let mut bridge = active_bridge();
+    let initial = window_update(&mut bridge, &tree, root);
     for (id, role) in expected {
-        assert_eq!(node(&initial, id).role(), role);
+        assert_eq!(
+            node(&initial, bridge.published_id(id).unwrap()).role(),
+            role
+        );
     }
 }
 
@@ -294,20 +303,23 @@ fn properties_project_and_controller_overrides_preserve_editable_text() {
 
     let mut bridge = active_bridge();
     let initial = window_update(&mut bridge, &tree, root);
-    let range = node(&initial, access_id(&tree, meter));
+    let range = node(&initial, bridge.published_id(meter).unwrap());
     assert_eq!(range.value(), Some("3 out of 5"));
     assert_eq!(range.numeric_value(), Some(numeric.value));
     assert!(range.is_busy());
-    let editor = node(&initial, access_id(&tree, input));
+    let editor = node(&initial, bridge.published_id(input).unwrap());
     assert_eq!(editor.value(), Some("Editable"));
     assert_eq!(editor.invalid(), Some(accesskit::Invalid::True));
-    assert_eq!(editor.error_message(), Some(access_id(&tree, error)));
+    assert_eq!(
+        editor.error_message(),
+        Some(bridge.published_id(error).unwrap())
+    );
     assert!(editor.is_required());
     assert_eq!(
-        node(&initial, access_id(&tree, column)).sort_direction(),
+        node(&initial, bridge.published_id(column).unwrap()).sort_direction(),
         Some(accesskit::SortDirection::Descending)
     );
-    let link_node = node(&initial, access_id(&tree, link));
+    let link_node = node(&initial, bridge.published_id(link).unwrap());
     assert_eq!(link_node.keyboard_shortcut(), Some("Control+G"));
     assert_eq!(link_node.aria_current(), Some(accesskit::AriaCurrent::Page));
 
@@ -321,7 +333,7 @@ fn properties_project_and_controller_overrides_preserve_editable_text() {
     tree.set_control_semantics(meter, Some(managed));
     let delta = window_update(&mut bridge, &tree, root);
     assert_eq!(delta.nodes.len(), 1);
-    let range = node(&delta, access_id(&tree, meter));
+    let range = node(&delta, bridge.published_id(meter).unwrap());
     assert_eq!(range.value(), Some("60 of 100"));
     assert!(!range.is_busy());
 }
@@ -344,33 +356,37 @@ fn error_message_links_follow_surface_privacy_identity_and_removal() {
             properties.keyshortcuts = Some("Control+F".into());
         }),
     );
-    let check = |bridge: &mut Accessibility, tree: &UiTree, expected| {
+    let check = |bridge: &mut Accessibility, tree: &UiTree, linked: bool| {
         let delta = window_update(bridge, tree, root);
         assert_eq!(
-            node(&delta, access_id(tree, control)).error_message(),
-            expected
+            node(&delta, bridge.published_id(control).unwrap()).error_message(),
+            linked.then(|| bridge.published_id(error).unwrap())
         );
     };
-    let previous = access_id(&tree, error);
-    check(&mut bridge, &tree, Some(previous));
+    check(&mut bridge, &tree, true);
+    let previous = bridge.published_id(error).unwrap();
 
     set_semantics(
         &mut tree,
         error,
         SemanticsNode::default().with(|semantics| semantics.flags = F::SECRET),
     );
-    check(&mut bridge, &tree, None);
+    check(&mut bridge, &tree, false);
     tree.node_mut(error).unwrap().set_semantics(None).unwrap();
-    check(&mut bridge, &tree, Some(previous));
+    check(&mut bridge, &tree, true);
+    assert_eq!(bridge.published_id(error), Some(previous));
 
     tree.append_child(other, error).unwrap();
-    check(&mut bridge, &tree, None);
+    check(&mut bridge, &tree, false);
+    assert!(bridge.published_id(error).is_none());
     tree.append_child(root, error).unwrap();
-    check(&mut bridge, &tree, Some(previous));
+    check(&mut bridge, &tree, true);
+    let reopened = bridge.published_id(error).unwrap();
+    assert_ne!(reopened, previous);
     tree.rotate_semantic_ids(error);
-    let rotated = access_id(&tree, error);
-    assert_ne!(rotated, previous);
-    check(&mut bridge, &tree, Some(rotated));
+    check(&mut bridge, &tree, true);
+    let rotated = bridge.published_id(error).unwrap();
+    assert_ne!(rotated, reopened);
 
     set_semantics(
         &mut tree,
@@ -378,13 +394,14 @@ fn error_message_links_follow_surface_privacy_identity_and_removal() {
         SemanticsNode::default().with(|semantics| semantics.flags = F::SECRET),
     );
     let delta = window_update(&mut bridge, &tree, root);
-    let private = node(&delta, access_id(&tree, control));
+    let private = node(&delta, bridge.published_id(control).unwrap());
     assert_eq!(private.role(), Role::PasswordInput);
     assert!(private.error_message().is_none() && private.keyboard_shortcut().is_none());
     tree.node_mut(root).unwrap().set_semantics(None).unwrap();
-    check(&mut bridge, &tree, Some(rotated));
+    check(&mut bridge, &tree, true);
+    assert_eq!(bridge.published_id(error), Some(rotated));
     assert!(tree.remove_subtree(error));
-    check(&mut bridge, &tree, None);
+    check(&mut bridge, &tree, false);
 }
 
 #[derive(Default)]
@@ -413,7 +430,10 @@ fn announcements_are_incremental_repeated_and_independent_per_surface_and_consum
     let mut right_reader = active_bridge();
     tree.announce(left, "Before subscription", LiveRegion::Polite);
     let initial = window_update(&mut bridge, &tree, left);
-    assert_eq!(node(&initial, ROOT).children(), &[access_id(&tree, left)]);
+    assert_eq!(
+        node(&initial, ROOT).children(),
+        &[bridge.published_id(left).unwrap()]
+    );
     let mut consumer = Tree::new(initial, true);
     let _ = window_update(&mut second_reader, &tree, left);
     let _ = window_update(&mut right_reader, &tree, right);
@@ -428,8 +448,12 @@ fn announcements_are_incremental_repeated_and_independent_per_surface_and_consum
             .update(&tree, right, &mut text, WINDOW)
             .is_empty()
     );
-    let late = window_update(&mut active_bridge(), &tree, left);
-    assert_eq!(node(&late, ROOT).children(), &[access_id(&tree, left)]);
+    let mut late_reader = active_bridge();
+    let late = window_update(&mut late_reader, &tree, left);
+    assert_eq!(
+        node(&late, ROOT).children(),
+        &[late_reader.published_id(left).unwrap()]
+    );
 
     let delta = window_update(&mut bridge, &tree, left);
     assert_eq!(delta.nodes.len(), 4);
@@ -437,7 +461,7 @@ fn announcements_are_incremental_repeated_and_independent_per_surface_and_consum
     let &[surface, first, repeat, last] = node(&delta, ROOT).children() else {
         panic!("expected the surface and three announcement nodes");
     };
-    assert_eq!(surface, access_id(&tree, left));
+    assert_eq!(surface, bridge.published_id(left).unwrap());
     assert_ne!(first, repeat);
     for (id, role, label, priority) in [
         (first, Role::Status, "Saved", Live::Polite),
@@ -495,7 +519,7 @@ fn announcements_survive_structural_lag_and_expire_on_reset_or_surface_removal()
         rebuilt
             .nodes
             .iter()
-            .any(|(id, _)| *id == access_id(&tree, child))
+            .any(|(id, _)| *id == bridge.published_id(child).unwrap())
     );
     assert!(
         rebuilt
@@ -507,16 +531,22 @@ fn announcements_survive_structural_lag_and_expire_on_reset_or_surface_removal()
     tree.announce(root, "Before reset", LiveRegion::Polite);
     bridge.reset();
     let restarted = window_update(&mut bridge, &tree, root);
-    assert_eq!(node(&restarted, ROOT).children(), &[access_id(&tree, root)]);
+    assert_eq!(
+        node(&restarted, ROOT).children(),
+        &[bridge.published_id(root).unwrap()]
+    );
 
     let other = tree.spawn(NodeKind::Box, NodeStyle::default());
     tree.announce(root, "Before switching", LiveRegion::Polite);
     let switched = window_update(&mut bridge, &tree, other);
-    assert_eq!(node(&switched, ROOT).children(), &[access_id(&tree, other)]);
+    assert_eq!(
+        node(&switched, ROOT).children(),
+        &[bridge.published_id(other).unwrap()]
+    );
     let switched_back = window_update(&mut bridge, &tree, root);
     assert_eq!(
         node(&switched_back, ROOT).children(),
-        &[access_id(&tree, root)]
+        &[bridge.published_id(root).unwrap()]
     );
     tree.announce(root, "Before removal", LiveRegion::Polite);
     assert!(tree.remove_subtree(root));
@@ -606,10 +636,10 @@ fn projects_reveal_clips_and_scroll_from_retained_style_flags() {
 
     let mut bridge = active_bridge();
     let initial = window_update(&mut bridge, &tree, root);
-    assert!(!node(&initial, access_id(&tree, root)).clips_children());
-    let reveal = node(&initial, access_id(&tree, reveal));
+    assert!(!node(&initial, bridge.published_id(root).unwrap()).clips_children());
+    let reveal = node(&initial, bridge.published_id(reveal).unwrap());
     assert!(reveal.clips_children() && reveal.scroll_y().is_none());
-    let viewport_id = access_id(&tree, viewport);
+    let viewport_id = bridge.published_id(viewport).unwrap();
     let scroll = node(&initial, viewport_id);
     assert!(scroll.clips_children() && scroll.supports_action(Action::ScrollDown));
     assert_eq!(scroll.scroll_y_max(), Some(50.0));
@@ -620,7 +650,7 @@ fn projects_reveal_clips_and_scroll_from_retained_style_flags() {
         !delta
             .nodes
             .iter()
-            .any(|(id, _)| *id == access_id(&tree, content))
+            .any(|(id, _)| *id == bridge.published_id(content).unwrap())
     );
 
     tree.node_mut(viewport)

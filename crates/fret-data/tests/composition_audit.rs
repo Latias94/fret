@@ -239,7 +239,7 @@ template Main { Receiver { slot trigger { button &face { key: "face"; on click =
     assert!(!tree.trigger(anchor, &EventKind::Click, ChangeSource::Programmatic));
     assert!(tree.trigger(face, &EventKind::Click, ChangeSource::Programmatic));
     assert!(
-        matches!(store.drain_actions(&mut tree).as_slice(), [fret_data::UiAction::Trigger { action, .. }] if store.action_interner().resolve(*action) == Some("activate"))
+        matches!(store.publish_frame(&mut tree, []).unwrap().into_actions().collect::<Vec<_>>().as_slice(), [fret_data::UiAction::Trigger { action, .. }] if store.action_interner().resolve(*action) == Some("activate"))
     );
     let denied = source.replace("trigger-wrapper: true", "trigger-wrapper: false");
     let error = parse_blueprint(&denied)

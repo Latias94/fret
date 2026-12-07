@@ -1185,7 +1185,12 @@ template Main {
         let button = tree.find_by_key(mount.root(), "apply").unwrap();
         assert!(tree.trigger(button, &EventKind::Click, ChangeSource::Programmatic));
         assert!(matches!(
-            store.drain_actions(&mut tree).as_slice(),
+            store
+                .publish_frame(&mut tree, [])
+                .unwrap()
+                .into_actions()
+                .collect::<Vec<_>>()
+                .as_slice(),
             [fret_core::UiAction::Trigger {
                 payload: Some(UiValue::I64(10)),
                 ..
@@ -1304,7 +1309,13 @@ template Main {
             .unwrap();
         let step = tree.find_by_key(mount.root(), "step").unwrap();
         assert!(tree.trigger(step, &EventKind::Click, ChangeSource::Programmatic));
-        assert!(store.drain_actions(&mut tree).is_empty());
+        assert!(
+            store
+                .publish_frame(&mut tree, [])
+                .unwrap()
+                .actions
+                .is_empty()
+        );
         assert_eq!(
             store.get(store.find_path(&namespace.qualify("count")).unwrap()),
             Some(&UiValue::I64(1))

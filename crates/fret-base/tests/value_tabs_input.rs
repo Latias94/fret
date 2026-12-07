@@ -1,8 +1,8 @@
 use fret_base::BaseRuntime;
 use fret_core::{
-    InputEvent, InputRoutePolicy, InputRoutingVerdict, KeyCode, KeyStroke, NavDirection,
-    PointerButton, PointerId, UiAction, UiTree,
-    input::{DispatchOptions, PointerPhase, ShortcutPlatform},
+    InputDeviceId, InputEvent, InputRoutePolicy, InputRoutingVerdict, KeyCode, KeyStroke,
+    NavDirection, PointerButton, PointerId, UiAction, UiTree,
+    input::{DispatchOptions, InputOrigin, PointerDispatchOptions, PointerPhase, ShortcutPlatform},
     layout::{LayoutPass, ViewportMetrics},
 };
 use fret_data::{DataStore, parse_blueprint};
@@ -35,6 +35,79 @@ template Main {
     }
 }
 "#;
+
+#[test]
+fn split_dispatch_keeps_middle_tab_presses_for_each_physical_mouse() {
+    let mut base = BaseRuntime::default();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mount = base
+        .mount(
+            &mut tree,
+            &mut store,
+            parse_blueprint(TABS).unwrap(),
+            "Main",
+            Default::default(),
+        )
+        .unwrap();
+    let surface = mount.root();
+    tree.layout(LayoutPass::new(ViewportMetrics::new([320.0, 120.0])));
+    let [first, second] = ["first", "second"].map(|key| {
+        let node = tree.find_by_key(surface, key).unwrap();
+        let rect = tree.visual_bounds(node).unwrap();
+        [rect.x + rect.width / 2.0, rect.y + rect.height / 2.0]
+    });
+    let pointer = PointerId::Mouse;
+    let press = PointerPhase::Down(PointerButton::Middle);
+    let release = PointerPhase::Up(PointerButton::Middle);
+    let first_device = InputDeviceId(17);
+    let second_device = InputDeviceId(23);
+    for (device, event) in [
+        (first_device, press.at(pointer, first)),
+        (second_device, press.at(pointer, second)),
+        (first_device, release.at(pointer, first)),
+        (second_device, release.at(pointer, second)),
+        (first_device, press.at(pointer, first)),
+        (second_device, press.at(pointer, second)),
+        (second_device, InputEvent::PointerCancel { id: pointer }),
+        (first_device, release.at(pointer, first)),
+    ] {
+        let before = base.capture_input_for_device(&tree, &event, InputOrigin::Real, device);
+        let mut response = tree.dispatch_with_pointer_options(
+            surface,
+            event.clone(),
+            Default::default(),
+            PointerDispatchOptions {
+                device: Some(device),
+                ..Default::default()
+            },
+        );
+        base.route_host_input(
+            &mut tree,
+            &mut store,
+            surface,
+            &event,
+            before,
+            &mut response,
+        );
+    }
+    let closed: Vec<_> = store
+        .publish_frame(&mut tree, [])
+        .unwrap()
+        .into_actions()
+        .filter_map(|action| match action {
+            UiAction::Trigger { payload, .. } => payload,
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        closed
+            .iter()
+            .map(|value| value.as_str())
+            .collect::<Vec<_>>(),
+        [Some("first"), Some("second"), Some("first")]
+    );
+}
 
 #[test]
 fn tabs_navigation_does_not_retry_with_programmatic_focus() {
@@ -107,7 +180,13 @@ fn tabs_middle_close_requires_accepted_hits_and_stays_within_slop() {
                 },
             );
         }
-        assert!(store.drain_actions(&mut tree).is_empty());
+        assert!(
+            store
+                .publish_frame(&mut tree, [])
+                .unwrap()
+                .actions
+                .is_empty()
+        );
     }
     for event in [
         down.clone(),
@@ -119,7 +198,13 @@ fn tabs_middle_close_requires_accepted_hits_and_stays_within_slop() {
     ] {
         base.dispatch(&mut tree, &mut store, surface, event, Default::default());
     }
-    assert!(store.drain_actions(&mut tree).is_empty());
+    assert!(
+        store
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
 
     assert!(tree.set_focus_in(surface, header));
     let primary_w = InputEvent::KeyDown {
@@ -156,7 +241,13 @@ fn tabs_middle_close_requires_accepted_hits_and_stays_within_slop() {
         Default::default(),
     );
     assert!(!release.consumed);
-    assert!(store.drain_actions(&mut tree).is_empty());
+    assert!(
+        store
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
 
     assert!(
         base.dispatch(
@@ -169,14 +260,14 @@ fn tabs_middle_close_requires_accepted_hits_and_stays_within_slop() {
         .consumed
     );
     assert!(matches!(
-        store.drain_actions(&mut tree).as_slice(),
+        store.publish_frame(&mut tree, []).unwrap().into_actions().collect::<Vec<_>>().as_slice(),
         [UiAction::Trigger { payload: Some(value), .. }] if value.as_str() == Some("first")
     ));
     for event in [down, up] {
         base.dispatch(&mut tree, &mut store, surface, event, Default::default());
     }
     assert!(matches!(
-        store.drain_actions(&mut tree).as_slice(),
+        store.publish_frame(&mut tree, []).unwrap().into_actions().collect::<Vec<_>>().as_slice(),
         [UiAction::Trigger { payload: Some(value), .. }] if value.as_str() == Some("first")
     ));
 }

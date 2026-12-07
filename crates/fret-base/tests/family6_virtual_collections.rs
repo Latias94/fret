@@ -54,6 +54,46 @@ fn same_key_refresh_preserves_lease_and_semantics_but_recycling_retires_both() {
 }
 
 #[test]
+fn nested_pool_rebinds_retired_slots_at_the_same_content_revision() {
+    let mut tree = UiTree::new();
+    let mut outer = NodePool::default();
+    outer.reconcile(&mut tree, ["page-a"], |_, _| {});
+    let parent = outer.get(&"page-a").unwrap();
+    let mut cells = NodePool::default();
+    cells.reconcile_revision(&mut tree, ["cell"], 7, |_, _| {});
+    let cell = cells.get(&"cell").unwrap();
+    tree.append_child(parent, cell).unwrap();
+    let original = cells.slot_token(&"cell").unwrap();
+    assert_eq!(cells.resolve_slot(&tree, &"cell", original), Some(cell));
+
+    outer.reconcile(&mut tree, ["page-b"], |_, _| {});
+    assert_eq!(outer.get(&"page-b"), Some(parent));
+    assert_eq!(cells.resolve_slot(&tree, &"cell", original), None);
+    let semantic_id = tree.semantics_id(cell);
+
+    let mut binds = 0;
+    let allocations = allocation_counter::measure(|| {
+        cells.reconcile_revision(&mut tree, ["cell"], 7, |_, event| {
+            assert!(matches!(event, PoolChange::Bind { key: &"cell", node, previous: Some(&"cell") } if node == cell));
+            binds += 1;
+        });
+    });
+    assert_eq!(binds, 1);
+    assert_eq!(allocations.count_total, 0);
+    let current = cells.slot_token(&"cell").unwrap();
+    assert_ne!(current, original);
+    assert_eq!(cells.resolve_slot(&tree, &"cell", original), None);
+    assert_eq!(cells.resolve_slot(&tree, &"cell", current), Some(cell));
+    assert_eq!(tree.semantics_id(cell), semantic_id);
+
+    let allocations = allocation_counter::measure(|| {
+        cells.reconcile_revision(&mut tree, ["cell"], 7, |_, _| binds += 1);
+    });
+    assert_eq!(binds, 1);
+    assert_eq!(allocations.count_total, 0);
+}
+
+#[test]
 fn two_phase_focus_is_per_seat_and_rejects_stale_slot_and_owner() {
     let mut tree = UiTree::new();
     let surface = tree.spawn(NodeKind::Box, NodeStyle::default());

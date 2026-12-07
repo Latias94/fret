@@ -412,7 +412,7 @@ template Main {
     ));
     let path = store.find_path("player.name").unwrap();
     assert!(matches!(
-        store.drain_actions(&mut tree).as_slice(),
+        store.publish_frame(&mut tree, []).unwrap().into_actions().collect::<Vec<_>>().as_slice(),
         [UiAction::SetPath { path: bound, .. }] if *bound == path
     ));
 }

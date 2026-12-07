@@ -1021,7 +1021,7 @@ fn world_surface_removal_cancels_both_scroll_kinds_only_on_that_surface() {
 }
 
 #[test]
-fn unprojectable_keyed_scroll_cancels_other_sources_without_relabeling_legacy() {
+fn unprojectable_keyed_scroll_preserves_other_sources_and_the_panel_press() {
     use fret_core::ScrollPhase;
 
     let mut scene = Scene::new();
@@ -1033,7 +1033,8 @@ fn unprojectable_keyed_scroll_cancels_other_sources_without_relabeling_legacy() 
     let _ = scene.route(&mut router, legacy, ray(0.0), None);
     let other = keyed_scroll_started(3, 10);
     let current = keyed_scroll_started(9, 20);
-    for sample in [other, current] {
+    let [_, current_point] = [other, current].map(|sample| {
+        let mut point = None;
         assert_eq!(
             router.route_scroll_sample(
                 sample,
@@ -1041,11 +1042,15 @@ fn unprojectable_keyed_scroll_cancels_other_sources_without_relabeling_legacy() 
                 ray(0.0),
                 None,
                 &panels,
-                |_, _, _| true
+                |_, _, sample| {
+                    point = sample.map(|sample| sample.point);
+                    true
+                }
             ),
             Some(panel)
         );
-    }
+        point.unwrap()
+    });
 
     let mut reports = Vec::new();
     assert_eq!(
@@ -1072,19 +1077,48 @@ fn unprojectable_keyed_scroll_cancels_other_sources_without_relabeling_legacy() 
     );
     assert!(matches!(
         reports.as_slice(),
-        [
-            (InputEvent::TrackpadScroll { phase: ScrollPhase::Cancelled, .. }, None),
-            (InputEvent::KeyedScrollCancel { id: RAY, sample: keyed }, Some(other_report)),
-            (InputEvent::PointerCancel { id: RAY }, None),
-            (InputEvent::TrackpadScroll { phase: ScrollPhase::Cancelled, .. }, Some(current_report)),
-        ] if keyed == other_report
-            && other_report.source == other.source
-            && other_report.phase == ScrollPhase::Cancelled
-            && other_report.time_ns == other.time_ns
+        [(InputEvent::KeyedScrollCancel { id: RAY, sample: keyed }, Some(current_report))]
+        if keyed == current_report
             && current_report.source == current.source
             && current_report.phase == ScrollPhase::Cancelled
+            && current_report.point == current_point
             && current_report.time_ns == 30
     ));
+    assert_eq!(router.owner(), Some(panel));
+    let moved = ScrollSample {
+        phase: ScrollPhase::Moved,
+        time_ns: 40,
+        ..other
+    };
+    assert_eq!(
+        router.route_scroll_sample(
+            moved,
+            Default::default(),
+            ray(0.0),
+            None,
+            &panels,
+            |target, _, sample| {
+                assert_eq!(target, panel);
+                assert_eq!(sample.unwrap().source, other.source);
+                true
+            }
+        ),
+        Some(panel)
+    );
+    assert_eq!(scene.route(&mut router, UP, ray(0.0), None), Some(panel));
+    let mut cancellations = Vec::new();
+    router.cancel(|_, event| {
+        cancellations.push(event);
+        true
+    });
+    assert!(
+        matches!(cancellations.as_slice(), [
+        InputEvent::TrackpadScroll { phase: ScrollPhase::Cancelled, .. },
+        InputEvent::KeyedScrollCancel { id: RAY, sample },
+        InputEvent::PointerLeave { id: RAY },
+    ] if sample.source == other.source),
+        "{cancellations:?}"
+    );
 }
 
 #[test]

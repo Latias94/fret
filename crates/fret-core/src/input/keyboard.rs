@@ -373,10 +373,27 @@ impl UiTree {
         if let Some(device) = device.filter(|_| available && window_focused) {
             self.switch_device(seat, device);
         }
-        let source = self.active_input_device_for_seat(seat).source();
         let scope = self.focus_trap(root, seat);
         let allowed = |id| self.can_interact_for_seat(root, seat, id, Interaction::Focus);
         let target = self.focused_for_seat(seat).filter(|&id| allowed(id));
+        let route_policy = self.input_route_policy(root, target.or(scope).unwrap_or(root));
+        if !route_policy.allows_ui()
+            && scope.is_none()
+            && matches!(
+                event,
+                KeyDown { .. } | KeyUp { .. } | Navigate { .. } | Confirm { .. } | Cancel { .. }
+            )
+            && available
+            && window_focused
+        {
+            self.cancel_key_chord_for_mount(root, seat, None);
+            return if released_space.is_some() {
+                (CleanupOnly, InputResponse::routed(target, true))
+            } else {
+                (PassToEngine, InputResponse::default())
+            };
+        }
+        let source = self.active_input_device_for_seat(seat).source();
         if let Some(id) = target.or(scope).or(Some(root)).filter(|&id| allowed(id)) {
             self.route(root, id, path);
         }
@@ -392,7 +409,8 @@ impl UiTree {
         let composing = editor.is_some_and(|edit| edit.composing());
         let selectable = target.filter(|_| editor.is_some());
         let editing = selectable.filter(|&id| self.is_text_editing(id));
-        if !composing
+        if route_policy.allows_ui()
+            && !composing
             && matches!(event, KeyDown { .. } | KeyUp { .. })
             && let Some(intercepted) = self.capture_route(path, CaptureIntercept::KEY, source)
         {
@@ -403,23 +421,6 @@ impl UiTree {
                 self.cancel_key_chord_for_mount(root, seat, None);
             }
             return (Capture, InputResponse::routed(Some(intercepted), true));
-        }
-        let route_policy = self.input_route_policy(root, target.or(scope).unwrap_or(root));
-        if route_policy == InputRoutePolicy::EngineOnly
-            && scope.is_none()
-            && matches!(
-                event,
-                KeyDown { .. } | KeyUp { .. } | Navigate { .. } | Confirm { .. } | Cancel { .. }
-            )
-            && available
-            && window_focused
-        {
-            self.cancel_key_chord_for_mount(root, seat, None);
-            return if released_space.is_some() {
-                (CleanupOnly, InputResponse::routed(target, true))
-            } else {
-                (PassToEngine, InputResponse::default())
-            };
         }
         let cancel = matches!(event, Cancel { .. })
             || matches!(&event,

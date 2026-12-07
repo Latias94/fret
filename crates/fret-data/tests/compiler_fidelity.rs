@@ -486,7 +486,11 @@ fn resolves_declared_arguments_and_slot_exports_in_caller_scope() {
         &EventKind::Click,
         fret_core::ChangeSource::Programmatic
     ));
-    let actions = store.drain_actions(&mut tree);
+    let actions = store
+        .publish_frame(&mut tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     let [fret_core::UiAction::Trigger { action, .. }] = actions.as_slice() else {
         panic!("expected one Save action, got {actions:?}");
     };

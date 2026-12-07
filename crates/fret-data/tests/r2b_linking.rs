@@ -163,8 +163,10 @@ template Main { Button { on close(request) => emit report(request.key); } }
         &fret_core::EventKind::Click,
         ChangeSource::Programmatic
     ));
-    assert!(matches!(store.drain_actions(&mut tree).as_slice(),
-        [fret_core::UiAction::Trigger { source, payload: Some(UiValue::U64(42)), .. }] if *source == button));
+    assert!(
+        matches!(store.publish_frame(&mut tree, []).unwrap().into_actions().collect::<Vec<_>>().as_slice(),
+        [fret_core::UiAction::Trigger { source, payload: Some(UiValue::U64(42)), .. }] if *source == button)
+    );
 
     let wrong = source.replace("action report(RowKey)", "action report(Bool)");
     let error = parse_blueprint(&wrong).unwrap().compile(&[]).unwrap_err();
@@ -199,7 +201,13 @@ template Main { button { key: "run"; on click => emit report("before"); } }
     assert!(tree.trigger(button, &event, ChangeSource::Programmatic));
     let replacement = parse_blueprint(&source.replace("before", "after")).unwrap();
     fret_data::patch::patch_blueprint(&mut tree, &mut store, &mut mount, replacement).unwrap();
-    assert!(store.drain_actions(&mut tree).is_empty());
+    assert!(
+        store
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
     assert_eq!(tree.find_by_key(mount.root(), "run"), Some(button));
     let current = mount.event_route(&tree, button, &event).unwrap();
     assert_ne!(old, current);
@@ -214,6 +222,8 @@ template Main { button { key: "run"; on click => emit report("before"); } }
     };
     assert!(!old.dispatch(&mut tree, button, button, &event, input));
     assert!(tree.trigger(button, &event, ChangeSource::Programmatic));
-    assert!(matches!(store.drain_actions(&mut tree).as_slice(),
-        [fret_core::UiAction::Trigger { payload: Some(value), .. }] if value.as_str() == Some("after")));
+    assert!(
+        matches!(store.publish_frame(&mut tree, []).unwrap().into_actions().collect::<Vec<_>>().as_slice(),
+        [fret_core::UiAction::Trigger { payload: Some(value), .. }] if value.as_str() == Some("after"))
+    );
 }

@@ -19,8 +19,8 @@ use std::{
 use fret_base::{BaseRuntime, ControlInputSnapshot};
 use fret_canvas::{Painter2D, Stroke};
 use fret_core::{
-    InputEvent, InputResponse, KeyCode, NodeId, PathId, PointerButton, PointerId, PseudoState,
-    SurfaceOrigin, TreeError, TreeId, UiAction, UiTree,
+    InputEvent, InputResponse, KeyCode, NodeId, OccupantId, PathId, PointerButton, PointerId,
+    PseudoState, SurfaceOrigin, TreeError, TreeId, UiAction, UiTree,
 };
 use fret_data::{
     BlueprintError, DataStore, GuardedRowAction, UiValue, VirtualRowPoolError,
@@ -228,9 +228,7 @@ impl DevTools {
             perf: PerfHistory::new(self.timing_capacity),
             store_view: StoreView::default(),
             view: DevToolsView::Elements,
-            selected: None,
             picking: false,
-            forced: None,
         });
         Ok(())
     }
@@ -436,7 +434,7 @@ impl DevTools {
     }
 
     pub fn selected(&self) -> Option<NodeId> {
-        self.session.as_ref()?.selected
+        Some(self.session.as_ref()?.observed()?.selected?.node)
     }
 
     pub fn elements(&self) -> &[ElementRow] {
@@ -645,8 +643,10 @@ impl DevTools {
             store,
             &session.panel,
             session.surface,
-            session.selected,
-            invalidations.into_iter(),
+            session.selected_subject(tree),
+            invalidations
+                .into_iter()
+                .filter(|event| event.occupant.is_live_in(tree)),
         )
     }
 
@@ -709,10 +709,7 @@ impl DevTools {
             return Ok(());
         }
         session.redact_store_draft(tree, store);
-        if session
-            .selected
-            .is_some_and(|id| !is_subject(tree, session.surface, id))
-        {
+        if session.selected_occupant().is_some() && session.selected_subject(tree).is_none() {
             session.select(tree, store, mounts, None)?;
         }
         session.refresh_preview(tree, store, mounts)?;
@@ -821,13 +818,16 @@ impl DevTools {
                 }
             }
             Some(actions::SELECT_ELEMENT) if session.view == DevToolsView::Elements => {
-                if let Some(node) = row {
-                    session.select(tree, store, mounts, Some(node))?;
+                if let Some(owner) = row.filter(|owner| owner.is_live_in(tree)) {
+                    session.select(tree, store, mounts, Some(owner.node))?;
                 }
             }
             Some(actions::TOGGLE_BRANCH) if session.view == DevToolsView::Elements => {
-                if let Some(node) = row {
-                    session.elements.toggle(node);
+                if let Some(owner) = row.filter(|owner| owner.is_live_in(tree))
+                    && let Some(sample) = &session.sample
+                {
+                    let mut observed = sample.lock().unwrap_or_else(PoisonError::into_inner);
+                    session.elements.toggle(owner, &mut observed.collapsed);
                 }
             }
             Some(actions::TOGGLE_PSEUDO) => {
@@ -838,10 +838,8 @@ impl DevTools {
                     "disabled" => PseudoState::DISABLED,
                     _ => PseudoState::empty(),
                 };
-                if !mask.is_empty() && session.selected.is_some() {
-                    let old = session
-                        .forced
-                        .map_or(PseudoState::empty(), |preview| preview.mask);
+                if !mask.is_empty() && session.selected_subject(tree).is_some() {
+                    let old = session.preview_mask(tree);
                     session.force_pseudo(tree, store, mounts, old ^ mask)?;
                 }
             }
@@ -901,14 +899,12 @@ struct Session {
     perf: PerfHistory,
     store_view: StoreView,
     view: DevToolsView,
-    selected: Option<NodeId>,
     picking: bool,
-    forced: Option<Preview>,
 }
 
 #[derive(Clone, Copy)]
 struct Preview {
-    node: NodeId,
+    owner: OccupantId,
     mount: NodeId,
     mask: PseudoState,
     applied: PseudoState,
@@ -934,8 +930,13 @@ impl Session {
     }
 
     fn selected_subject(&self, tree: &UiTree) -> Option<NodeId> {
-        self.selected
-            .filter(|&node| self.tree == tree.id() && is_subject(tree, self.surface, node))
+        self.selected_occupant()
+            .filter(|owner| owner.is_live_in(tree) && is_subject(tree, self.surface, owner.node))
+            .map(|owner| owner.node)
+    }
+
+    fn selected_occupant(&self) -> Option<OccupantId> {
+        self.observed()?.selected
     }
 
     fn container_diagnostics<'a>(
@@ -989,9 +990,7 @@ impl Session {
     }
 
     fn selected_mount(&self, tree: &UiTree, mounts: &[&mut MountedBlueprint]) -> Option<NodeId> {
-        let node = self
-            .selected
-            .filter(|&node| is_subject(tree, self.surface, node))?;
+        let node = self.selected_subject(tree)?;
         mounts.iter().find_map(|mount| {
             ((mount.root() == node || mount.is_live_node(node))
                 && self.is_subject_mount(tree, mount))
@@ -1009,12 +1008,16 @@ impl Session {
         if node.is_some_and(|id| !is_subject(tree, self.surface, id)) {
             return Err(DevToolsError::ForeignElement);
         }
-        if self.selected != node {
+        let occupant = node.and_then(|node| tree.occupant_id(node));
+        let previous = self.selected_occupant();
+        if previous != occupant {
             self.clear_preview(tree, store, mounts)?;
             if !self.picking {
-                self.elements.select(self.selected, node);
+                self.elements.select(previous, occupant);
             }
-            self.selected = node;
+            if let Some(mut observed) = self.observed() {
+                observed.selected = occupant;
+            }
         }
         Ok(())
     }
@@ -1081,10 +1084,11 @@ impl Session {
         if mask.is_empty() {
             return self.clear_preview(tree, store, mounts);
         }
-        let node = self
-            .selected
-            .filter(|&id| is_subject(tree, self.surface, id))
+        let owner = self
+            .selected_subject(tree)
+            .and_then(|id| tree.occupant_id(id))
             .ok_or(DevToolsError::ForeignElement)?;
+        let node = owner.node;
         let mount = mounts
             .iter_mut()
             .find(|mount| mount.tree_id() == self.tree && mount.is_live_node(node))
@@ -1093,13 +1097,25 @@ impl Session {
         if !mount.force_pseudo(tree, store, node, Some(applied)) {
             return Err(DevToolsError::MissingSubjectMount);
         }
-        self.forced = Some(Preview {
-            node,
-            mount: mount.root(),
-            mask,
-            applied,
-        });
+        if let Some(mut observed) = self.observed() {
+            observed.preview = Some(Preview {
+                owner,
+                mount: mount.root(),
+                mask,
+                applied,
+            });
+        }
         Ok(())
+    }
+
+    fn preview(&self) -> Option<Preview> {
+        self.observed()?.preview
+    }
+
+    fn preview_mask(&self, tree: &UiTree) -> PseudoState {
+        self.preview()
+            .filter(|preview| preview.owner.is_live_in(tree))
+            .map_or(PseudoState::empty(), |preview| preview.mask)
     }
 
     fn refresh_preview(
@@ -1108,10 +1124,12 @@ impl Session {
         store: &mut DataStore,
         mounts: &mut [&mut MountedBlueprint],
     ) -> Result<(), DevToolsError> {
-        if let Some(preview) = self.forced
-            && tree.pseudo_state(preview.node) | preview.mask != preview.applied
-        {
-            self.force_pseudo(tree, store, mounts, preview.mask)?;
+        if let Some(preview) = self.preview() {
+            if !preview.owner.is_live_in(tree) {
+                self.clear_preview(tree, store, mounts)?;
+            } else if tree.pseudo_state(preview.owner.node) | preview.mask != preview.applied {
+                self.force_pseudo(tree, store, mounts, preview.mask)?;
+            }
         }
         Ok(())
     }
@@ -1122,18 +1140,20 @@ impl Session {
         store: &mut DataStore,
         mounts: &mut [&mut MountedBlueprint],
     ) -> Result<(), DevToolsError> {
-        if let Some(preview) = self.forced
-            && tree.kind(preview.node).is_some()
+        if let Some(preview) = self.preview()
+            && preview.owner.is_live_in(tree)
         {
             let mount = mounts
                 .iter_mut()
                 .find(|mount| mount.tree_id() == self.tree && mount.root() == preview.mount)
                 .ok_or(DevToolsError::MissingSubjectMount)?;
-            if !mount.force_pseudo(tree, store, preview.node, None) {
+            if !mount.force_pseudo(tree, store, preview.owner.node, None) {
                 return Err(DevToolsError::MissingSubjectMount);
             }
         }
-        self.forced = None;
+        if let Some(mut observed) = self.observed() {
+            observed.preview = None;
+        }
         Ok(())
     }
 
@@ -1146,13 +1166,23 @@ impl Session {
             .copied()
     }
 
+    fn live_invalidation(&self, tree: &UiTree, node: NodeId) -> Option<Invalidation> {
+        self.last_invalidation(node)
+            .filter(|event| event.occupant.is_live_in(tree))
+    }
+
     fn project_elements(
         &mut self,
         tree: &mut UiTree,
         store: &mut DataStore,
         mounts: &[&mut MountedBlueprint],
     ) -> Result<UiValue, DevToolsError> {
-        let revision = self.observed().map_or(0, |mut observed| {
+        let query = store
+            .public_value(self.panel.ports.element_query)
+            .and_then(UiValue::as_str)
+            .unwrap_or_default();
+        let reset_scroll = if let Some(sample) = &self.sample {
+            let mut observed = sample.lock().unwrap_or_else(PoisonError::into_inner);
             let candidates = std::mem::take(&mut observed.hierarchy_candidates);
             if candidates
                 .into_iter()
@@ -1160,15 +1190,18 @@ impl Session {
             {
                 observed.hierarchy_revision = observed.hierarchy_revision.wrapping_add(1);
             }
-            observed.hierarchy_revision
-        });
-        let query = store
-            .public_value(self.panel.ports.element_query)
-            .and_then(UiValue::as_str)
-            .unwrap_or_default();
-        let reset_scroll = self
-            .elements
-            .sync(tree, self.surface, self.selected, revision, query);
+            let selected = observed.selected.filter(|owner| owner.is_live_in(tree));
+            self.elements.sync(
+                tree,
+                self.surface,
+                selected,
+                observed.hierarchy_revision,
+                query,
+                &observed.collapsed,
+            )
+        } else {
+            false
+        };
         self.rows
             .sync(tree, store, self.elements.rows(), reset_scroll)?;
         Ok(views::elements(

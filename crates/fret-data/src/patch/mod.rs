@@ -40,8 +40,9 @@ pub use portable::{CompiledIr, DebugMap, FretbError};
 pub use reconcile::pool::{RowTemplateCandidate, RowTemplatePart};
 pub use reconcile::{
     CascadeDeclarationTrace, CascadePropertyTrace, ControllerAnchor, ControllerCandidate,
-    ControllerProjections, MountPublication, MountedBlueprint, ResidentMountCandidate,
-    SubtreeBindings, mount_blueprint, mount_blueprint_with_tags, patch_blueprint,
+    ControllerProjections, MountAdmission, MountPublication, MountedBlueprint,
+    ResidentMountCandidate, SubtreeBindings, mount_blueprint, mount_blueprint_with_tags,
+    patch_blueprint,
 };
 pub(crate) use reconcile::{MountChanges, mount_internal, patch_draft};
 pub use row_pool::{
@@ -304,7 +305,8 @@ data_records! {
     }
     [] struct MountedNode {
         identity: Identity, owner: Option<InstanceId>, tag: SmolStr, span: Span, props: Vec<Property>, rules: StyleRules,
-        style: NodeStyleState, forced: Option<PseudoState>, active: Vec<Property>, effects: Option<Box<Effects>>,
+        style: NodeStyleState, forced: Option<Box<(fret_core::OccupantId, PseudoState)>>,
+        active: Vec<Property>, effects: Option<Box<Effects>>,
         text_edit: Option<TextEditConfig>, text_selectable: bool, max_string_bytes: Option<usize>, writes: WriteBindings, host_container: bool,
         button_container: bool, presence: Option<PresenceProperties>,
         controller_outputs: Box<[(SmolStr, PathId)]>,

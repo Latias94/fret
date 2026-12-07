@@ -293,6 +293,138 @@ fn transfer_handoff_keeps_the_button_and_seat_and_checks_the_drop_rule_before_pu
 }
 
 #[test]
+fn revoked_transfer_reconciles_without_receiver_input() {
+    use fret_core::{WakeDemand, WakeReason};
+
+    let (mut origin, root, source, _) = fixture();
+    let (mut receiver, surface, _, target) = fixture();
+    let other_surface = receiver.spawn(NodeKind::Box, NodeStyle::default());
+    let key = PointerSequenceKey {
+        device: InputDeviceId(1),
+        pointer: PointerId::Mouse,
+        button: PointerButton::Primary,
+        sequence: PhysicalSequenceId(1),
+    };
+    let point = [76.0, 5.0];
+    start_keyed_drag(&mut origin, root, source, key, SeatId(2));
+    let (handoff, session) = origin.take_transfer_drag(key).unwrap();
+    receiver
+        .resume_transfer_drag(surface, handoff, session, point)
+        .unwrap();
+    receiver.reconcile_transfer_drag_over(surface, key, point, Default::default());
+    assert!(
+        receiver
+            .pseudo_state(target)
+            .contains(PseudoState::DRAG_OVER)
+    );
+    assert_eq!(receiver.layers().paint_order().count(), 1);
+    assert!(!receiver.has_revoked_transfer_drags());
+
+    origin.set_drag_source(source, Some(DragPayload::new(KIND, 99)));
+    assert_eq!(receiver.active_transfer_drags().count(), 0);
+    assert!(receiver.has_revoked_transfer_drags());
+    let now = 1000;
+    assert_eq!(
+        receiver.surface_wake_demand(surface, now).demand,
+        WakeDemand::OneShotDeadline { deadline_ns: now }
+    );
+    assert_eq!(
+        receiver.surface_wake_demand(other_surface, now).demand,
+        WakeDemand::Parked
+    );
+    assert!(
+        receiver
+            .surface_wake_snapshot(surface, now)
+            .unwrap()
+            .sources
+            .iter()
+            .any(|source| { source.reason == WakeReason::TransferRevocation })
+    );
+    assert!(!origin.has_pending_drag_events());
+    assert!(receiver.reconcile_revoked_transfer_drags());
+    assert!(!receiver.has_revoked_transfer_drags());
+    assert_eq!(
+        receiver.surface_wake_demand(surface, now).demand,
+        WakeDemand::Parked
+    );
+    assert!(!receiver.reconcile_revoked_transfer_drags());
+    assert!(receiver.gesture_arena().active_id(key).is_none());
+    assert!(receiver.transfer_drag(key).is_none());
+    assert_eq!(receiver.layers().paint_order().count(), 0);
+    assert!(
+        !receiver
+            .pseudo_state(target)
+            .contains(PseudoState::DRAG_OVER)
+    );
+    assert!(receiver.pending_actions().is_empty());
+    let mut actions = origin.drain_actions();
+    let action = actions.next().unwrap();
+    assert!(matches!(action, UiAction::DragCancel { .. }));
+    assert_eq!(action.transfer_identity(), Some(handoff.identity()));
+    assert!(actions.next().is_none());
+}
+
+#[test]
+fn identical_payloads_keep_each_devices_terminal_identity() {
+    let (mut origin, root, source, _) = fixture();
+    let (mut receiver, surface, _, target) = fixture();
+    let key = |device| PointerSequenceKey {
+        device: InputDeviceId(device),
+        pointer: PointerId::Mouse,
+        button: PointerButton::Primary,
+        sequence: PhysicalSequenceId(1),
+    };
+    let (first, second) = (key(1), key(2));
+    let point = [76.0, 5.0];
+    let [first_identity, second_identity] = [first, second].map(|key| {
+        start_keyed_drag(&mut origin, root, source, key, SeatId(7));
+        let (handoff, session) = origin.take_transfer_drag(key).unwrap();
+        assert_eq!(handoff.identity(), session.identity());
+        assert_eq!(session.payload(), &payload());
+        receiver
+            .resume_transfer_drag(surface, handoff, session, point)
+            .unwrap();
+        handoff.identity()
+    });
+    assert_ne!(first_identity, second_identity);
+
+    assert!(
+        receiver
+            .dispatch_transfer_drag(
+                surface,
+                second,
+                PointerPhase::Up(second.button),
+                point,
+                Default::default(),
+            )
+            .consumed
+    );
+    let (handoff, session) = receiver.take_transfer_drag(first).unwrap();
+    assert_eq!(handoff.identity(), first_identity);
+    let receipt = receiver
+        .capture_transfer_drop_destination(surface, target, DropZone::Inside, second_identity)
+        .unwrap();
+    assert_eq!(receipt.transfer_identity(), Some(second_identity));
+    session.complete(receipt);
+
+    let [drop] = receiver.pending_actions() else {
+        panic!("one delivered drop expected")
+    };
+    assert!(matches!(drop, UiAction::DragDrop { source: None, .. }));
+    assert_eq!(drop.transfer_identity(), Some(second_identity));
+    let mut terminal = origin.drain_actions();
+    let end = terminal.next().unwrap();
+    let cancel = terminal.next().unwrap();
+    assert!(matches!(&end, UiAction::DragEnd { payload: received, .. } if *received == payload()));
+    assert!(
+        matches!(&cancel, UiAction::DragCancel { payload: received, .. } if *received == payload())
+    );
+    assert_eq!(end.transfer_identity(), Some(second_identity));
+    assert_eq!(cancel.transfer_identity(), Some(first_identity));
+    assert!(terminal.next().is_none());
+}
+
+#[test]
 fn custom_drag_preview_transfers_with_session_and_keeps_drop_target_hittable() {
     let (mut owner, root, source, _) = fixture();
     assert!(

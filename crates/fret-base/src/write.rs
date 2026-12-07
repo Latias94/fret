@@ -113,6 +113,14 @@ impl Draft {
         )
     }
 
+    pub(crate) fn begin_mode(&self, relative: bool) -> EditMode {
+        if relative {
+            EditMode::RelativeDelta(0.0)
+        } else {
+            EditMode::Absolute(self.session.baseline().cloned().unwrap_or_default())
+        }
+    }
+
     pub(crate) fn preview(&self) -> Option<&Self> {
         (self.phase != DraftPhase::AwaitingReceipt).then_some(self)
     }

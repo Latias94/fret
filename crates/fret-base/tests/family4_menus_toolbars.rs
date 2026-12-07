@@ -5,6 +5,7 @@ use fret_core::{
     ChangeReason, ChangeSource, EditMode, EditPhase, InputEvent, KeyCode, KeyStroke, Modifiers,
     NavDirection, NodeId, PointerButton, PointerId, PseudoState, SeatId, UiAction, UiTree,
     behaviors::{DismissReason, FocusScope, Interaction, LayerKind, PlacementTarget},
+    input::InputDeviceId,
     layout::{LayoutPass, ViewportMetrics},
     semantics::{HasPopup, SemanticActionRequest, SemanticsActions, SemanticsFlags, SemanticsRole},
     text::TextLayoutCache,
@@ -398,7 +399,10 @@ impl Ui {
     fn take_receipt(&mut self, menu: &str, open: bool) -> Option<EditKey> {
         let root = self.node(menu);
         self.store
-            .drain_actions(&mut self.tree)
+            .publish_frame(&mut self.tree, [])
+            .unwrap()
+            .into_actions()
+            .collect::<Vec<_>>()
             .iter()
             .find_map(|action| match action {
                 UiAction::Trigger {
@@ -529,7 +533,12 @@ fn standalone_menu_trigger_requests_one_trigger_toggle_close() {
         PointerButton::Primary,
     );
     let path = ui.store.path("first_open");
-    let actions = ui.store.drain_actions(&mut ui.tree);
+    let actions = ui
+        .store
+        .publish_frame(&mut ui.tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     let commits: Vec<_> = actions
         .iter()
         .filter(|action| {
@@ -559,7 +568,13 @@ fn standalone_menu_trigger_requests_one_trigger_toggle_close() {
     ui.set("first_open", false);
     assert!(ui.acknowledge(close, false, ui.store.revision(path).unwrap()));
     assert!(!ui.open("first_panel"));
-    assert!(ui.store.drain_actions(&mut ui.tree).is_empty());
+    assert!(
+        ui.store
+            .publish_frame(&mut ui.tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
 }
 
 #[test]
@@ -674,7 +689,12 @@ fn radio_enter_on_selected_item_closes_and_group_writes_back_the_loser() {
     ui.key(KeyCode::Space);
     let one = ui.store.path("one");
     let two = ui.store.path("two");
-    let actions = ui.store.drain_actions(&mut ui.tree);
+    let actions = ui
+        .store
+        .publish_frame(&mut ui.tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     let receipt = |target, checked| {
         actions
             .iter()
@@ -807,7 +827,12 @@ fn anchor_only_context_menu_dismisses_without_activating_the_occluded_anchor() {
         PointerId::Mouse,
         PointerButton::Primary,
     );
-    let actions = ui.store.drain_actions(&mut ui.tree);
+    let actions = ui
+        .store
+        .publish_frame(&mut ui.tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     let [
         UiAction::SetPath {
             phase: EditPhase::Begin,
@@ -828,7 +853,13 @@ fn anchor_only_context_menu_dismisses_without_activating_the_occluded_anchor() {
     ui.set("first_open", false);
     assert!(ui.acknowledge(close, false, ui.store.revision(path).unwrap()));
     assert!(!ui.open("context_panel"));
-    assert!(ui.store.drain_actions(&mut ui.tree).is_empty());
+    assert!(
+        ui.store
+            .publish_frame(&mut ui.tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
 }
 
 #[test]
@@ -861,7 +892,12 @@ fn read_only_context_menu_delegates_tab_and_shift_tab() {
         });
         assert!(ui.open("context_panel"));
         assert_eq!(ui.tree.focused(), focused);
-        let actions = ui.store.drain_actions(&mut ui.tree);
+        let actions = ui
+            .store
+            .publish_frame(&mut ui.tree, [])
+            .unwrap()
+            .into_actions()
+            .collect::<Vec<_>>();
         assert!(
             matches!(actions.as_slice(), [UiAction::Trigger { source, .. }] if *source == ui.node("context_panel"))
         );
@@ -928,7 +964,12 @@ fn a_submenu_outside_press_delegates_to_the_top_level_context_panel() {
         ui.base
             .dismiss_attempt(&mut ui.tree, &mut ui.store, *attempt)
     );
-    let actions = ui.store.drain_actions(&mut ui.tree);
+    let actions = ui
+        .store
+        .publish_frame(&mut ui.tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     assert!(matches!(actions.as_slice(), [UiAction::Trigger { source, .. }] if *source == panel));
     ui.pump(0);
     assert!(ui.open("context_panel") && ui.open("child_panel"));
@@ -988,7 +1029,12 @@ fn delegated_tab_resumes_from_the_invoker_only_if_focus_is_unchanged() {
         });
         assert_eq!(ui.tree.focused(), Some(inside));
         assert!(ui.open("panel"));
-        let actions = ui.store.drain_actions(&mut ui.tree);
+        let actions = ui
+            .store
+            .publish_frame(&mut ui.tree, [])
+            .unwrap()
+            .into_actions()
+            .collect::<Vec<_>>();
         assert!(
             matches!(actions.as_slice(), [UiAction::Trigger { source, .. }] if *source == ui.node("panel"))
         );
@@ -1065,14 +1111,21 @@ fn accepting_submenu_only_dismissal_closes_the_writable_menu_and_continues_tab()
         });
         assert!(ui.open("panel") && ui.open("submenu"));
         assert_eq!(ui.tree.focused(), Some(inside));
-        assert!(matches!(ui.store.drain_actions(&mut ui.tree).as_slice(),
-            [UiAction::Trigger { source, .. }] if *source == ui.node("submenu")));
+        assert!(
+            matches!(ui.store.publish_frame(&mut ui.tree, []).unwrap().into_actions().collect::<Vec<_>>().as_slice(),
+            [UiAction::Trigger { source, .. }] if *source == ui.node("submenu"))
+        );
 
         ui.set("first_open", false);
         ui.pump(0);
         assert!(ui.open("panel") && !ui.open("submenu"));
         let path = ui.store.path("second_open");
-        let actions = ui.store.drain_actions(&mut ui.tree);
+        let actions = ui
+            .store
+            .publish_frame(&mut ui.tree, [])
+            .unwrap()
+            .into_actions()
+            .collect::<Vec<_>>();
         let close = actions
             .iter()
             .find(|action| {
@@ -1135,8 +1188,10 @@ fn request_delegated_submenu_tab(submenu_first: bool, shift: bool) -> Ui {
     });
     assert!(ui.open("panel") && ui.open("submenu"));
     assert_eq!(ui.tree.focused(), Some(inside));
-    assert!(matches!(ui.store.drain_actions(&mut ui.tree).as_slice(),
-        [UiAction::Trigger { source, .. }] if *source == ui.node("submenu")));
+    assert!(
+        matches!(ui.store.publish_frame(&mut ui.tree, []).unwrap().into_actions().collect::<Vec<_>>().as_slice(),
+        [UiAction::Trigger { source, .. }] if *source == ui.node("submenu"))
+    );
     ui
 }
 
@@ -1146,7 +1201,13 @@ fn host_closes_delegated_submenu_and_parent_before_tab_continues(submenu_first: 
     ui.set("second_open", false);
     ui.pump(0);
     assert!(!ui.open("panel") && !ui.open("submenu"));
-    assert!(ui.store.drain_actions(&mut ui.tree).is_empty());
+    assert!(
+        ui.store
+            .publish_frame(&mut ui.tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
     assert_eq!(
         ui.tree.focused(),
         Some(ui.node(if shift { "before" } else { "after" }))
@@ -1182,7 +1243,13 @@ fn delegated_submenu_tab_respects_explicit_focus_when_host_closes_both() {
         ui.set("second_open", false);
         ui.pump(0);
         assert!(!ui.open("panel") && !ui.open("submenu"));
-        assert!(ui.store.drain_actions(&mut ui.tree).is_empty());
+        assert!(
+            ui.store
+                .publish_frame(&mut ui.tree, [])
+                .unwrap()
+                .actions
+                .is_empty()
+        );
         assert_eq!(ui.tree.focused(), Some(ui.node("before")));
     }
 }
@@ -1193,7 +1260,13 @@ fn delegated_submenu_tab_requires_authored_submenu_acceptance() {
     ui.set("second_open", false);
     ui.pump(0);
     assert!(!ui.open("panel") && !ui.open("submenu"));
-    assert!(ui.store.drain_actions(&mut ui.tree).is_empty());
+    assert!(
+        ui.store
+            .publish_frame(&mut ui.tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
     assert_eq!(ui.tree.focused(), Some(ui.node("before")));
 }
 
@@ -1204,7 +1277,12 @@ fn delegated_submenu_tab_is_stale_if_the_submenu_reopens_before_the_parent_recei
     ui.pump(0);
     assert!(ui.open("panel") && !ui.open("submenu"));
     let path = ui.store.path("second_open");
-    let actions = ui.store.drain_actions(&mut ui.tree);
+    let actions = ui
+        .store
+        .publish_frame(&mut ui.tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     assert!(matches!(actions.as_slice(), [
         UiAction::SetPath { phase: EditPhase::Begin, .. },
         UiAction::SetPath { path: target, phase: EditPhase::Commit,
@@ -1220,7 +1298,13 @@ fn delegated_submenu_tab_is_stale_if_the_submenu_reopens_before_the_parent_recei
     ui.set("second_open", false);
     assert!(ui.acknowledge(receipt, false, ui.store.revision(path).unwrap()));
     assert!(!ui.open("panel") && !ui.open("submenu"));
-    assert!(ui.store.drain_actions(&mut ui.tree).is_empty());
+    assert!(
+        ui.store
+            .publish_frame(&mut ui.tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
     assert_eq!(ui.tree.focused(), Some(ui.node("before")));
 }
 
@@ -1269,6 +1353,58 @@ fn menubar_press_drag_switch_waits_for_slop_and_selects_in_the_new_panel() {
     });
     assert_eq!(ui.value("two"), &UiValue::Bool(true));
     assert!(ui.open("edit_panel"));
+}
+
+#[test]
+fn menubar_transfers_capture_to_the_panel_for_the_mouse_that_pressed() {
+    let source = SOURCE
+        .replace(
+            "menu_item_radio &two @part(entry)",
+            "menu_item_checkbox &two @part(entry)",
+        )
+        .replace("value: two", "default-value: false");
+    let mut ui = Ui::new(&source);
+    let root = ui.root();
+    let owner = InputDeviceId(1);
+    let other = InputDeviceId(2);
+    let id = PointerId::Mouse;
+    let button = PointerButton::Primary;
+    let dispatch = |ui: &mut Ui, device, event| {
+        ui.base.dispatch_for_pointer(
+            &mut ui.tree,
+            &mut ui.store,
+            root,
+            event,
+            Default::default(),
+            (Some(device), None),
+        );
+    };
+    let trigger = ui.center("edit_trigger");
+    dispatch(
+        &mut ui,
+        owner,
+        InputEvent::PointerDown {
+            id,
+            button,
+            point: trigger,
+        },
+    );
+    ui.pump(0);
+    let panel = ui.node("edit_panel");
+    assert_eq!(
+        ui.tree
+            .pointer_capture_for_device(owner, id)
+            .unwrap()
+            .target,
+        panel
+    );
+    let point = ui.center("two");
+    dispatch(&mut ui, other, InputEvent::PointerCancel { id });
+    dispatch(&mut ui, other, InputEvent::PointerUp { id, button, point });
+    assert_eq!(ui.value("two"), &UiValue::Bool(false));
+    assert!(ui.tree.pointer_capture_for_device(owner, id).is_some());
+    dispatch(&mut ui, owner, InputEvent::PointerUp { id, button, point });
+    assert_eq!(ui.value("two"), &UiValue::Bool(true));
 }
 
 #[test]
@@ -1684,7 +1820,7 @@ fn hovering_parent_siblings_closes_export_without_activating_them() {
                 .layers()
                 .active_descendant_lock(ui.node("first_panel"))
         );
-        ui.store.drain_actions(&mut ui.tree);
+        drop(ui.store.publish_frame(&mut ui.tree, []).unwrap());
         ui.hover(target);
         ui.pump(200);
         assert!(ui.open("first_panel"));
@@ -1693,7 +1829,13 @@ fn hovering_parent_siblings_closes_export_without_activating_them() {
         assert_eq!(ui.tree.focused(), Some(ui.node(target)), "{target}");
         assert_eq!(ui.value("check"), &UiValue::Bool(false));
         assert_eq!(ui.value("radio_sibling"), &UiValue::Bool(false));
-        assert!(ui.store.drain_actions(&mut ui.tree).is_empty());
+        assert!(
+            ui.store
+                .publish_frame(&mut ui.tree, [])
+                .unwrap()
+                .actions
+                .is_empty()
+        );
         if target == "check" {
             ui.key(KeyCode::Space);
             assert_eq!(ui.value("check"), &UiValue::Bool(true));
@@ -1800,7 +1942,12 @@ fn controlled_close_waits_for_all_three_receipts_and_rejects_a_stale_one() {
         ui.pump(0);
     }
     ui.activate("leaf", SeatId::PRIMARY).unwrap();
-    let actions = ui.store.drain_actions(&mut ui.tree);
+    let actions = ui
+        .store
+        .publish_frame(&mut ui.tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     assert_eq!(actions.iter().filter(|action| matches!(action, UiAction::Trigger { source, .. } if *source == ui.node("leaf"))).count(), 1);
     let closing = actions
         .iter()
@@ -2099,7 +2246,13 @@ fn pointer_only_capture_loss_on_up_clears_radial_without_committing() {
     assert!(ui.tree.pointer_capture(id).is_none());
     assert!(!ui.tree.pseudo_state(east).contains(PseudoState::SELECTED));
     assert_ne!(ui.value("dial").as_str(), Some("east"));
-    assert!(ui.store.drain_actions(&mut ui.tree).is_empty());
+    assert!(
+        ui.store
+            .publish_frame(&mut ui.tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
 }
 
 #[test]
@@ -2137,10 +2290,9 @@ fn radial_cancel_uses_explicit_seat_and_window_blur_clears_the_surface() {
 
 #[test]
 fn radio_publishes_loser_first_and_delayed_receipt_echo_cannot_reclaim_group() {
-    let source = SOURCE.replace(
-        "group: \"mode\"",
-        "group: \"mode\"; on change(checked) => emit radio_changed(checked)",
-    );
+    let source = SOURCE
+        .replace("value: one", "value <=> one")
+        .replace("value: two", "value <=> two");
     for remove_winner in [false, true] {
         let mut ui = Ui::new(&source);
         ui.set("one", false);
@@ -2149,21 +2301,36 @@ fn radio_publishes_loser_first_and_delayed_receipt_echo_cannot_reclaim_group() {
         ui.activate("edit_trigger", SeatId::PRIMARY).unwrap();
         ui.pump(0);
         ui.activate("one", SeatId::PRIMARY).unwrap();
-        let first = ui.receipt("one", true);
+        assert_eq!(ui.value("one"), &UiValue::Bool(false));
+        let batch = ui
+            .store
+            .publish_frame(&mut ui.tree, [&mut ui.mount])
+            .unwrap();
+        let first = batch
+            .actions
+            .iter()
+            .find(|action| action.edit_phase() == Some(EditPhase::Commit))
+            .and_then(|action| ui.base.edit_key_for_action(&action.action))
+            .unwrap();
         let earlier_revision = u64::MAX - 2;
         assert!(ui.acknowledge(first, true, earlier_revision));
         ui.base.take_delta();
         let winner = ui.activate("two", SeatId::PRIMARY).unwrap();
         let old_node = ui.node("one");
-        let actions = ui.store.drain_actions(&mut ui.tree);
-        let loser = actions
+        let batch = ui
+            .store
+            .publish_frame(&mut ui.tree, [&mut ui.mount])
+            .unwrap();
+        let loser = batch
+            .actions
             .iter()
-            .find_map(|action| match action {
-                UiAction::Trigger {
+            .find_map(|item| match &item.action {
+                UiAction::SetPath {
                     source,
-                    payload: Some(UiValue::Bool(false)),
+                    phase: EditPhase::Commit,
+                    mode: EditMode::Absolute(UiValue::Bool(false)),
                     ..
-                } if *source == old_node => ui.base.edit_key_for_action(action),
+                } if *source == old_node => ui.base.edit_key_for_action(&item.action),
                 _ => None,
             })
             .unwrap();
@@ -2200,6 +2367,28 @@ fn radio_publishes_loser_first_and_delayed_receipt_echo_cannot_reclaim_group() {
         assert!(!ui.base.take_delta().ports.iter().any(|delta| matches!(delta,
             PortDelta::ValueChanged { control, current: UiValue::Bool(true), .. } if *control == one)));
     }
+}
+
+#[test]
+fn radio_group_with_independent_authored_handlers_is_rejected_before_publication() {
+    let source = SOURCE.replace(
+        "group: \"mode\"",
+        "group: \"mode\"; on change(checked) => emit radio_changed(checked)",
+    );
+    let mut ui = Ui::new(&source);
+    ui.set("one", true);
+    ui.set("two", false);
+    ui.pump(0);
+    ui.activate("edit_trigger", SeatId::PRIMARY).unwrap();
+    ui.pump(0);
+    assert!(ui.activate("two", SeatId::PRIMARY).is_none());
+    let batch = ui
+        .store
+        .publish_frame(&mut ui.tree, [&mut ui.mount])
+        .unwrap();
+    assert!(batch.actions.is_empty() && batch.settlements.is_empty());
+    assert_eq!(ui.value("one"), &UiValue::Bool(true));
+    assert_eq!(ui.value("two"), &UiValue::Bool(false));
 }
 
 #[test]

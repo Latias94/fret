@@ -295,7 +295,11 @@ fn authored_context_menu_inherits_the_hit_row_over_the_event_anchor() {
         )
         .consumed
     );
-    let actions = store.drain_actions(&mut tree);
+    let actions = store
+        .publish_frame(&mut tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     assert!(actions.iter().any(|action| matches!(action,
         UiAction::Trigger { source, action, command_context: Some(context), .. }
         if *source == pane && context.target() == row

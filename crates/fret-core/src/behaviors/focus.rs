@@ -75,6 +75,7 @@ struct SpacePress {
     target: NodeId,
     occupant: OccupantId,
     stroke: KeyStroke,
+    cancelled: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -198,6 +199,7 @@ impl UiTree {
             || self.focused() != Some(target)
             || self.focus.space_press.is_some()
             || !self.window_has_focus(surface)
+            || !self.input_route_policy(surface, target).allows_ui()
             || !self.can_interact_in(surface, target, Interaction::Edit)
         {
             return false;
@@ -210,6 +212,7 @@ impl UiTree {
             target,
             occupant,
             stroke: stroke.clone(),
+            cancelled: false,
         });
         self.refresh_pressed_pseudo(target);
         true
@@ -244,7 +247,30 @@ impl UiTree {
     }
 
     pub(crate) fn space_press_target(&self) -> Option<NodeId> {
-        self.focus.space_press.as_ref().map(|press| press.target)
+        self.focus
+            .space_press
+            .as_ref()
+            .filter(|press| !press.cancelled)
+            .map(|press| press.target)
+    }
+
+    pub(crate) fn cancel_engine_only_space_press(&mut self) {
+        let Some(press) = self
+            .focus
+            .space_press
+            .as_ref()
+            .filter(|press| !press.cancelled)
+        else {
+            return;
+        };
+        let target = press.target;
+        if !self.input_route_policy(press.surface, target).allows_ui() {
+            // Keep the key credential until its matching release.
+            if let Some(press) = &mut self.focus.space_press {
+                press.cancelled = true;
+            }
+            self.refresh_pressed_pseudo(target);
+        }
     }
 
     pub(crate) fn release_control_space(
@@ -264,8 +290,10 @@ impl UiTree {
         let press = self.focus.space_press.take()?;
         self.refresh_pressed_pseudo(press.target);
         Some(
-            (self.focused() == Some(press.target)
+            (!press.cancelled
+                && self.focused() == Some(press.target)
                 && press.occupant.is_live_in(self)
+                && self.input_route_policy(root, press.target).allows_ui()
                 && self.can_interact_in(root, press.target, Interaction::Edit))
             .then_some(press.target),
         )
@@ -798,7 +826,13 @@ impl UiTree {
             Interaction::Focus
         };
         let id = if let Some(id) = id {
-            let eligible = |target| self.can_interact_for_seat(root, seat, target, intent);
+            let eligible = |target| {
+                if cause == FocusCause::Navigated {
+                    self.can_navigate_input_to(root, seat, target)
+                } else {
+                    self.can_interact_for_seat(root, seat, target, intent)
+                }
+            };
             if !eligible(id) {
                 return false;
             }
@@ -1010,9 +1044,9 @@ impl UiTree {
                 _ => self.focus_trap_in(root, self.keyboard_layer_after_close(root, Some(id), &[]), self.focused_for_seat(seat), Some(id)),
             };
             if intent == Interaction::Pointer && !self.pointer_layer_allows(root, id) { return false; }
-            let anchor = intent == Interaction::Activate && self.top_interactive_overlay_for(root, Some(id))
-                .is_some_and(|l| l.kind == LayerKind::Menu && self.layers.is_menu_anchor(l.root, id));
-            self.can_interact_in_scope(root, id, intent, scope.filter(|_| !anchor))
+            let opener = intent == Interaction::Activate && self.top_interactive_overlay_for(root, Some(id))
+                .is_some_and(|layer| self.is_menu_activation_opener(layer.root, id));
+            self.can_interact_in_scope(root, id, intent, scope.filter(|_| !opener))
         };
         fn can_interact_in_scope(&self, root: NodeId, id: NodeId, intent: Interaction, scope: Option<NodeId>) -> bool = {
             let mut reachable = false;
@@ -1090,7 +1124,7 @@ impl UiTree {
     /// Advances one seat's sequential focus within its live tab boundary.
     pub fn tab_focus_for_seat(&mut self, root: NodeId, seat: SeatId, backwards: bool) -> bool {
         let focused = self.focused_for_seat(seat);
-        let eligible = |id| self.can_interact_for_seat(root, seat, id, Interaction::Focus);
+        let eligible = |id| self.can_navigate_input_to(root, seat, id);
         let anchored = focused.filter(|_| !backwards).and_then(|opener| {
             self.interactive_layers(root).rfind(|layer| {
                 layer.kind == LayerKind::Popover
@@ -1148,7 +1182,7 @@ impl UiTree {
         if !self.is_within(anchor, scope) {
             return self.tab_focus(root, backwards);
         }
-        let eligible = |id| self.can_interact_in(root, id, Interaction::Focus);
+        let eligible = |id| self.can_navigate_input_to(root, seat, id);
         let next = self.tab_candidate(scope, Some(anchor), backwards, trap, seat, &eligible);
         self.navigate_to(root, seat, next) || trap
     }
@@ -1546,6 +1580,11 @@ impl UiTree {
     }
     fn navigate_to(&mut self, root: NodeId, seat: SeatId, next: Option<NodeId>) -> bool {
         next.is_some_and(|id| self.navigate_focus_for_seat(root, seat, id))
+    }
+
+    pub(super) fn can_navigate_input_to(&self, root: NodeId, seat: SeatId, id: NodeId) -> bool {
+        self.input_route_policy(root, id).allows_ui()
+            && self.can_interact_for_seat(root, seat, id, Interaction::Focus)
     }
 
     /// Reveals a rectangle in the same untransformed layout coordinates as [`Self::bounds`].

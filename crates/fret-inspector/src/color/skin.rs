@@ -389,6 +389,7 @@ pub struct ColorPickerController {
     gesture: Option<Gesture>,
     invalid: Option<TextPort>,
     pending_text_commits: Vec<PendingTextCommit>,
+    pending_commit: Option<(TransactionId, OccupantId)>,
     events: Vec<ColorPickerEvent>,
 }
 
@@ -421,6 +422,7 @@ impl ColorPickerController {
             gesture: None,
             invalid: None,
             pending_text_commits: Vec::new(),
+            pending_commit: None,
             events: Vec::new(),
         };
         controller.publish(tree, store)?;
@@ -523,7 +525,8 @@ impl ColorPickerController {
         Ok(())
     }
 
-    /// Changes the bound color, for example on reselection or an external Undo.
+    /// Imports an authoritative color after a rejection, reselection, or external Undo.
+    /// Retires any pending color commit.
     pub fn replace_color(
         &mut self,
         tree: &mut UiTree,
@@ -535,6 +538,34 @@ impl ColorPickerController {
         self.retire_input(tree);
         self.picker.replace_color(color)?;
         self.publish(tree, store)
+    }
+
+    /// Finalizes the latest pending Commit with the color accepted by the document sink.
+    /// Pass the authoritative readback for a no-op or a sink that canonicalizes its output.
+    /// Duplicate, superseded, and retired transactions return `false`.
+    pub fn accept_edit(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        tx: TransactionId,
+        canonical: Color,
+    ) -> Result<bool, ColorSkinError> {
+        if !self.parts.live(tree, store)
+            || !self
+                .pending_commit
+                .is_some_and(|(pending, occupant)| tx == pending && occupant.is_live_in(tree))
+        {
+            return Ok(false);
+        }
+        validate_color(canonical)?;
+        if self.gesture.is_none() && self.picker.linear() != canonical {
+            self.picker.replace_color(canonical)?;
+            self.publish(tree, store)?;
+        }
+        self.picker.remember(canonical);
+        self.publish_swatches(store)?;
+        self.pending_commit = None;
+        Ok(true)
     }
 
     /// Replaces the caller's palette while the skin is mounted.
@@ -599,7 +630,7 @@ impl ColorPickerController {
                 ..color
             })?;
             self.sample = None;
-            self.commit(store, ColorEditKind::Eyedropper, request.id, before)?;
+            self.commit(tree, ColorEditKind::Eyedropper, request.id, before);
         } else {
             self.cancel_sample();
         }
@@ -828,7 +859,7 @@ impl ColorPickerController {
                 continue;
             };
             if let Some(before) = self.apply_text_value(tree, port, commit.seat, text) {
-                self.commit(store, ColorEditKind::OneShot, commit.tx, before)?;
+                self.commit(tree, ColorEditKind::OneShot, commit.tx, before);
             }
             handled = true;
         }
@@ -866,10 +897,9 @@ impl ColorPickerController {
         (self.picker.linear() != before).then_some(before)
     }
 
-    /// Routes part actions before `DataStore::route_action`. Returns whether this picker owns
-    /// the action. Resolve authored handlers with [`DataStore::resolve_authored_events`] before
-    /// draining the tree's actions. Frame publishers use [`Self::capture_text_commits`] and
-    /// [`Self::settle_text_commits`] for native text commits.
+    /// Routes part actions delivered by [`DataStore::publish_frame`]. Returns whether this
+    /// picker owns the action. Call [`Self::capture_text_commits`] before publication and
+    /// [`Self::settle_text_commits`] afterwards for native text commits.
     pub fn handle_action(
         &mut self,
         tree: &mut UiTree,
@@ -914,7 +944,7 @@ impl ColorPickerController {
                         && let Some(text) = value.as_str()
                     {
                         if let Some(before) = self.apply_text_value(tree, port, *seat, text) {
-                            self.commit(store, ColorEditKind::OneShot, *tx, before)?;
+                            self.commit(tree, ColorEditKind::OneShot, *tx, before);
                         }
                         self.publish(tree, store)?;
                     }
@@ -1001,11 +1031,11 @@ impl ColorPickerController {
                     );
                 } else {
                     self.commit(
-                        store,
+                        tree,
                         ColorEditKind::Session,
                         gesture.tx,
                         gesture.before.linear,
-                    )?;
+                    );
                 }
                 response.consumed = true;
                 return self.publish(tree, store);
@@ -1108,11 +1138,11 @@ impl ColorPickerController {
         self.cancel_sample();
         if self.picker.linear() != before {
             self.commit(
-                store,
+                tree,
                 ColorEditKind::OneShot,
                 TransactionId::allocate(),
                 before,
-            )?;
+            );
         }
         self.publish(tree, store)
     }
@@ -1155,7 +1185,7 @@ impl ColorPickerController {
                     self.cancel_sample();
                     let before = self.picker.linear();
                     self.picker.replace_color(color)?;
-                    self.commit(store, ColorEditKind::OneShot, tx, before)?;
+                    self.commit(tree, ColorEditKind::OneShot, tx, before);
                 }
             }
             Command::Sample => {
@@ -1211,16 +1241,11 @@ impl ColorPickerController {
         }));
     }
 
-    fn commit(
-        &mut self,
-        store: &mut DataStore,
-        kind: ColorEditKind,
-        tx: TransactionId,
-        before: Color,
-    ) -> Result<(), ColorSkinError> {
+    fn commit(&mut self, tree: &UiTree, kind: ColorEditKind, tx: TransactionId, before: Color) {
+        self.pending_commit = tree
+            .occupant_id(self.parts.root)
+            .map(|occupant| (tx, occupant));
         self.edit(kind, EditPhase::Commit, tx, before);
-        self.picker.remember_current();
-        self.publish_swatches(store)
     }
 
     fn cancel_gesture(&mut self, tree: &mut UiTree) {
@@ -1255,6 +1280,7 @@ impl ColorPickerController {
         self.cancel_sample();
         self.cancel_text(tree);
         self.pending_text_commits.clear();
+        self.pending_commit = None;
         self.action_floor = TransactionId::allocate().0;
     }
 

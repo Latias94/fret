@@ -218,7 +218,7 @@ fn listbox_shift_range_keeps_its_anchor_when_a_new_selection_is_rejected() {
     let path = scene.store.path("selection");
     let accepted = UiValue::List([UiValue::from("a")].into());
     let first = scene.activate("a", SeatId::PRIMARY, false);
-    scene.store.drain_actions(&mut scene.tree);
+    drop(scene.store.publish_frame(&mut scene.tree, []).unwrap());
     assert!(scene.store.set(path, accepted.clone()));
     let revision = scene.store.revision(path).unwrap();
     assert!(scene.runtime.acknowledge_write(
@@ -232,7 +232,7 @@ fn listbox_shift_range_keeps_its_anchor_when_a_new_selection_is_rejected() {
     ));
 
     let rejected = scene.activate("c", SeatId::PRIMARY, false);
-    scene.store.drain_actions(&mut scene.tree);
+    drop(scene.store.publish_frame(&mut scene.tree, []).unwrap());
     assert!(scene.runtime.acknowledge_write(
         &mut scene.tree,
         &mut scene.store,
@@ -245,7 +245,12 @@ fn listbox_shift_range_keeps_its_anchor_when_a_new_selection_is_rejected() {
     scene.selection(&["a"]);
 
     let range = scene.activate("b", SeatId::PRIMARY, true);
-    let actions = scene.store.drain_actions(&mut scene.tree);
+    let actions = scene
+        .store
+        .publish_frame(&mut scene.tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     assert!(actions.iter().any(|action| matches!(action,
         UiAction::SetPath { phase: EditPhase::Commit, mode: EditMode::Absolute(UiValue::List(values)), .. }
             if scene.runtime.edit_key_for_action(action) == Some(range)
@@ -427,7 +432,12 @@ fn concurrent_tree_drags_keep_their_own_targets_and_cycle_policy() {
         scene.tree.state_attr(target, "data-drop-zone"),
         Some("inside")
     );
-    let actions = scene.store.drain_actions(&mut scene.tree);
+    let actions = scene
+        .store
+        .publish_frame(&mut scene.tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     assert!(
         matches!(actions.as_slice(), [UiAction::DragCancel { source, .. }] if *source == branch)
     );
@@ -439,7 +449,12 @@ fn concurrent_tree_drags_keep_their_own_targets_and_cycle_policy() {
     });
     assert!(!scene.tree.drag_source_active(peer));
     assert_eq!(scene.tree.state_attr(target, "data-drop-zone"), None);
-    let actions = scene.store.drain_actions(&mut scene.tree);
+    let actions = scene
+        .store
+        .publish_frame(&mut scene.tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     assert!(actions.iter().any(|action| matches!(action,
         UiAction::DragDrop { source: Some(source), target: node, zone: DropZone::Inside, .. }
             if *source == peer && *node == target

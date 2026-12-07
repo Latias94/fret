@@ -8,8 +8,9 @@ use fret_core::{
     layout::{LayoutPass, ViewportMetrics},
 };
 use fret_data::{
-    DataStore, FieldKind, FieldRejection, UiReflect, UiSchema, UiValue, ValueKey, fret_schema,
-    parse_blueprint,
+    DataStore, FieldKind, FieldRejection, UiReflect, UiSchema, UiValue, ValueKey,
+    frame::SettlementOutcome,
+    fret_schema, parse_blueprint,
     patch::MountedBlueprint,
     reflect::{KeyframeAddress, map_entry_path},
 };
@@ -552,6 +553,7 @@ impl Harness {
             .find(|&node| tree.key(node) == Some("ledger"))
             .unwrap();
         let parts = InspectorParts::attach(&tree, &store, &mount, root).unwrap();
+        assert!(store.register_transactional_row_source(&mount, parts.rows));
         let mut harness = Self {
             inspector: InspectorController::default(),
             tree,
@@ -673,26 +675,31 @@ impl Harness {
 
     fn deliver_all(&mut self) -> Vec<InspectorAction> {
         let mut outcomes = Vec::new();
-        let forwarded = self.store.drain_actions_intercepting(
-            &mut self.tree,
-            |_, _, _| false,
-            |tree, store, action| {
-                let result = self.parts.handle_action(
-                    &mut self.inspector,
-                    tree,
-                    store,
-                    &self.mount,
-                    &action.action,
-                    &mut ReflectedSink(&mut self.entries),
-                );
-                if result == InspectorAction::Forward {
-                    return false;
-                }
-                outcomes.push(result);
-                true
-            },
-        );
-        assert!(forwarded.is_empty());
+        let batch = self
+            .store
+            .publish_frame(&mut self.tree, [&mut self.mount])
+            .unwrap();
+        assert!(batch.confirmations.is_empty());
+        if batch.settlements.iter().any(|receipt| {
+            receipt.occupant.node == self.parts.filter
+                && matches!(receipt.outcome, SettlementOutcome::Applied { .. })
+        }) {
+            let query = self.store.public_value(self.parts.query).unwrap();
+            self.inspector.set_filter(query.as_str().unwrap());
+            outcomes.push(InspectorAction::Handled);
+        }
+        for action in batch.actions {
+            let result = self.parts.handle_published_action(
+                &mut self.inspector,
+                &self.tree,
+                &self.store,
+                &self.mount,
+                &action,
+                &mut ReflectedSink(&mut self.entries),
+            );
+            assert_ne!(result, InspectorAction::Forward);
+            outcomes.push(result);
+        }
         self.refresh();
         outcomes
     }
@@ -739,6 +746,10 @@ fn authored_skin_filters_and_remounts_with_its_own_layout_and_accessible_editors
         .find(|&id| ui.tree.key(id) == Some("cabinet"))
         .unwrap();
     ui.parts = InspectorParts::attach(&ui.tree, &ui.store, &ui.mount, root).unwrap();
+    assert!(
+        ui.store
+            .register_transactional_row_source(&ui.mount, ui.parts.rows)
+    );
     ui.refresh();
     assert_eq!(ui.row("section", "Data")["expanded"], false.into());
     let editor = ui.editor("field", "Fabric");

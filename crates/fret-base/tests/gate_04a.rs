@@ -445,7 +445,13 @@ fn null_bindings_keep_the_authored_mode_and_local_targets_commit_atomically() {
             Some(&value)
         );
     }
-    assert!(ui.store.drain_actions(&mut ui.tree).is_empty());
+    assert!(
+        ui.store
+            .publish_frame(&mut ui.tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
     ui.flush();
     for root in ROOTS {
         assert_eq!(ui.state(root).change_source(), ChangeSource::Keyboard);
@@ -495,7 +501,12 @@ fn rejection_keeps_each_draft_focus_and_accepted_side_effects() {
         } else {
             ui.commit(target, values[index].clone())
         };
-        let actions = ui.store.drain_actions(&mut ui.tree);
+        let actions = ui
+            .store
+            .publish_frame(&mut ui.tree, [])
+            .unwrap()
+            .into_actions()
+            .collect::<Vec<_>>();
         assert!(actions.iter().any(|action| matches!(
             action,
             UiAction::SetPath {
@@ -583,7 +594,13 @@ fn controlled_proposals_survive_submission_and_attribute_flush_echoes() {
                 ControlEvent::Commit(value.clone()),
             )
             .unwrap();
-        let action = ui.store.drain_actions(&mut ui.tree).pop().unwrap();
+        let action = ui
+            .store
+            .publish_frame(&mut ui.tree, [])
+            .unwrap()
+            .into_actions()
+            .last()
+            .unwrap();
         assert!(
             matches!(&action, UiAction::Trigger { payload: Some(payload), source_kind: ChangeSource::Agent, seat: SeatId(3), .. } if payload == &value)
         );
@@ -721,6 +738,77 @@ fn late_receipt_retires_the_draft_without_overwriting_a_newer_readback() {
     ui.set("remote_caliper", UiValue::F64(11.0));
     ui.flush();
     assert_eq!(ui.state("caliper").accepted_value(), &UiValue::F64(11.0));
+}
+
+#[test]
+fn conflict_retry_begins_at_the_latest_authoritative_number() {
+    for newer_readback in [false, true] {
+        let mut ui = Harness::new(&skin(TWO_WAY), defaults());
+        let proposed = UiValue::F64(30.0);
+        let edit = ui.commit("etch", proposed.clone());
+        let path = ui.state("caliper").port().read_path().unwrap();
+        ui.store
+            .publish_frame(&mut ui.tree, [&mut ui.mount])
+            .unwrap();
+        let current = UiValue::F64(20.0);
+        let conflict_revision = ui.store.revision(path).unwrap() + u64::from(!newer_readback);
+        let (accepted, revision) = if newer_readback {
+            // A matching two-way readback has been observed but still awaits the receipt.
+            assert!(ui.store.set(path, proposed.clone()));
+            ui.flush();
+            assert_eq!(ui.state("caliper").accepted_value(), &UiValue::F64(10.0));
+            (proposed.clone(), ui.store.revision(path).unwrap())
+        } else {
+            (current.clone(), conflict_revision)
+        };
+        let conflict = WriteOutcome::Conflict {
+            current,
+            revision: conflict_revision,
+        };
+        assert!(ui.acknowledge(edit, conflict.clone()));
+        assert!(!ui.acknowledge(edit, conflict));
+        let state = ui.state("caliper");
+        let retry = state.edit_key().unwrap();
+        assert_ne!(retry.tx, edit.tx);
+        assert_eq!(state.draft_phase(), Some(DraftPhase::Editing));
+        assert_eq!(state.accepted_value(), &accepted);
+        assert_eq!(state.draft_value(), Some(&proposed));
+        assert_eq!(
+            state.issue(),
+            Some(&WriteIssue::Conflict {
+                current: accepted.clone(),
+                revision,
+            })
+        );
+
+        assert_eq!(ui.commit("etch", proposed.clone()), retry);
+        let actions: Vec<_> = ui
+            .store
+            .publish_frame(&mut ui.tree, [&mut ui.mount])
+            .unwrap()
+            .into_actions()
+            .collect();
+        let [
+            UiAction::SetPath {
+                phase: EditPhase::Begin,
+                mode: EditMode::Absolute(baseline),
+                tx: begin,
+                ..
+            },
+            UiAction::SetPath {
+                phase: EditPhase::Commit,
+                mode: EditMode::Absolute(value),
+                tx: commit,
+                ..
+            },
+        ] = actions.as_slice()
+        else {
+            panic!("expected retry Begin and Commit, got {actions:?}");
+        };
+        assert_eq!((begin.0, commit.0), (retry.tx, retry.tx));
+        assert_eq!(baseline, &accepted);
+        assert_eq!(value, &proposed);
+    }
 }
 
 #[test]
@@ -869,7 +957,12 @@ fn rebind_and_unmount_drop_undrained_host_commits() {
             ui.reload(&skin(TWO_WAY).replace("<=> remote_caliper", "<=> alternate"))
                 .unwrap();
         }
-        let actions = ui.store.drain_actions(&mut ui.tree);
+        let actions = ui
+            .store
+            .publish_frame(&mut ui.tree, [])
+            .unwrap()
+            .into_actions()
+            .collect::<Vec<_>>();
         assert!(
             matches!(actions.as_slice(), [UiAction::SetPath { tx, phase: EditPhase::Cancel, reason: ChangeReason::Programmatic, .. }] if tx.0 == edit.tx)
         );
@@ -1189,7 +1282,14 @@ fn cancelling_a_mount_retires_its_queued_request_and_receipt_only() {
         Some(retained)
     );
     assert_eq!(ui.runtime.take_delta().cancelled, [abandoned]);
-    let [request] = ui.store.drain_actions(&mut ui.tree).try_into().unwrap();
+    let [request] = ui
+        .store
+        .publish_frame(&mut ui.tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
     assert_eq!(ui.runtime.edit_key_for_action(&request), Some(retained));
     let receipt = WriteOutcome::Accepted {
         canonical: UiValue::Bool(true),
@@ -1217,7 +1317,13 @@ fn hard_reset_restores_implicit_control_defaults_from_the_current_mount() {
     ui.flush();
     assert_eq!(ui.state("relay").accepted_value(), &false.into());
     assert_eq!(ui.text(), "42");
-    assert!(ui.store.drain_actions(&mut ui.tree).is_empty());
+    assert!(
+        ui.store
+            .publish_frame(&mut ui.tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
 }
 
 #[test]
@@ -1276,7 +1382,12 @@ fn drag_number_protects_ime_preedit_and_submits_a_relative_scrub() {
         point,
         button: PointerButton::Primary,
     };
-    let _ = ui.store.drain_actions(&mut ui.tree);
+    let _ = ui
+        .store
+        .publish_frame(&mut ui.tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     assert!(
         ui.dispatch(InputEvent::ImePreedit {
             text: "９".into(),
@@ -1288,7 +1399,13 @@ fn drag_number_protects_ime_preedit_and_submits_a_relative_scrub() {
     assert!(ui.dispatch(key(KeyCode::Enter)).consumed);
     assert!(ui.dispatch(press.clone()).consumed);
     assert!(ui.tree.marked_range_utf16(editor).is_some());
-    assert!(ui.store.drain_actions(&mut ui.tree).is_empty());
+    assert!(
+        ui.store
+            .publish_frame(&mut ui.tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
     assert_eq!(ui.state("caliper").edit_key(), Some(edit));
     assert!(
         ui.dispatch(InputEvent::ImePreedit {
@@ -1317,7 +1434,12 @@ fn drag_number_protects_ime_preedit_and_submits_a_relative_scrub() {
             revision: 1
         }
     ));
-    let _ = ui.store.drain_actions(&mut ui.tree);
+    let _ = ui
+        .store
+        .publish_frame(&mut ui.tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     assert!(ui.dispatch(press).consumed);
     assert!(
         ui.dispatch(InputEvent::PointerMove {
@@ -1338,7 +1460,12 @@ fn drag_number_protects_ime_preedit_and_submits_a_relative_scrub() {
         .consumed
     );
     let scrub = ui.state("caliper").edit_key().unwrap();
-    let actions = ui.store.drain_actions(&mut ui.tree);
+    let actions = ui
+        .store
+        .publish_frame(&mut ui.tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     let phases: Vec<_> = actions
         .iter()
         .filter_map(|action| match action {
@@ -1381,7 +1508,12 @@ fn compatible_reload_preserves_values_and_only_swapped_port_is_cancelled() {
     let number = ui.state("caliper").edit_key().unwrap();
     let editor = ui.node("etch");
     let _ = ui.runtime.take_delta();
-    let _ = ui.store.drain_actions(&mut ui.tree);
+    let _ = ui
+        .store
+        .publish_frame(&mut ui.tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     let compatible = source
         .replace("default-value: false", "default-value: true")
         .replace("class: \"etched\"", "class: \"etched-revised\"");
@@ -1396,7 +1528,12 @@ fn compatible_reload_preserves_values_and_only_swapped_port_is_cancelled() {
     let delta = ui.runtime.take_delta();
     assert_eq!(delta.cancelled, [number]);
     assert!(delta.ports.iter().any(|delta| matches!(delta, PortDelta::PathChanged { control, .. } if *control == number.control)));
-    let actions = ui.store.drain_actions(&mut ui.tree);
+    let actions = ui
+        .store
+        .publish_frame(&mut ui.tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     assert!(
         matches!(actions.as_slice(), [UiAction::SetPath { path, tx, phase: EditPhase::Cancel, .. }] if ui.store.resolve_path(*path) == Some("remote_caliper") && tx.0 == number.tx)
     );
@@ -1412,7 +1549,13 @@ fn compatible_reload_preserves_values_and_only_swapped_port_is_cancelled() {
     ));
     ui.flush();
     assert!(ui.runtime.take_delta().cancelled.is_empty());
-    assert!(ui.store.drain_actions(&mut ui.tree).is_empty());
+    assert!(
+        ui.store
+            .publish_frame(&mut ui.tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
 }
 
 #[test]
@@ -1653,8 +1796,9 @@ fn detaching_the_number_handle_cancels_the_scrub_before_pointer_up() {
         assert_eq!(ui.text(), "10");
         let phases: Vec<_> = ui
             .store
-            .drain_actions(&mut ui.tree)
-            .into_iter()
+            .publish_frame(&mut ui.tree, [])
+            .unwrap()
+            .into_actions()
             .filter_map(|action| match action {
                 UiAction::SetPath { phase, tx, .. } if tx.0 == edit.tx => Some(phase),
                 _ => None,

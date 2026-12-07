@@ -353,7 +353,11 @@ template Main {
         },
         Default::default(),
     );
-    let actions = store.drain_actions(&mut tree);
+    let actions = store
+        .publish_frame(&mut tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     assert_eq!(actions.len(), 1);
     assert!(matches!(
         actions[0],

@@ -13,7 +13,7 @@ use smol_str::SmolStr;
 
 use crate::{
     ChangeSource, DirtyFlags, NodeId, RoutingVerdict, ScrollDecision, ScrollSourceId, SeatId,
-    TreeId, UiTree,
+    TreeId, UiTree, WakeLeaseSnapshot, WakeReason,
     input::{ArenaCandidateId, GestureId, PointerSequenceKey},
     lifecycle::Transition,
     observe::InvalidationCause,
@@ -206,6 +206,23 @@ pub struct SurfaceWakeDemand {
     pub demand: WakeDemand,
 }
 
+/// The effective work contributed by one retained scheduler producer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EffectiveWakeSource {
+    pub owner: Option<OccupantId>,
+    pub reason: WakeReason,
+    pub demand: WakeDemand,
+}
+
+/// The leases and built-in producers used to decide a surface's wake demand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SurfaceWakeSnapshot {
+    pub monotonic_ns: u64,
+    pub wake: SurfaceWakeDemand,
+    pub sources: Vec<EffectiveWakeSource>,
+    pub leases: Vec<WakeLeaseSnapshot>,
+}
+
 /// Fixed-size decision records for stage-boundary observers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameDiagnosticRecord {
@@ -344,40 +361,128 @@ impl fmt::Debug for DiagnosticBuffer {
 }
 
 impl UiTree {
+    /// Samples the host clock for frame diagnostics and absolute shortcut deadlines.
+    /// The frame driver resolves due shortcuts at publication.
+    pub fn sample_frame_time(&mut self, monotonic_ns: u64) {
+        let now = self
+            .frame_monotonic_ns
+            .map_or(monotonic_ns, |old| old.max(monotonic_ns));
+        self.frame_monotonic_ns = Some(now);
+        self.sample_keymap_time(now);
+    }
+
+    /// The latest injected host clock sample, or the caller-driven motion time for elapsed presenters.
+    pub fn frame_monotonic_ns(&self) -> u64 {
+        self.frame_monotonic_ns
+            .unwrap_or_else(|| u64::try_from(self.motion_time().as_nanos()).unwrap_or(u64::MAX))
+    }
+
+    fn visit_builtin_wake(
+        &self,
+        root: NodeId,
+        now: u64,
+        mut visit: impl FnMut(WakeReason, Option<NodeId>, WakeDemand) -> bool,
+    ) {
+        use WakeDemand::{ContinuousFrame, OneShotDeadline};
+
+        if self.any_surface_motion(root, |reason, node| visit(reason, node, ContinuousFrame)) {
+            return;
+        }
+        for node in self.anim_frame_requests_on(root) {
+            visit(
+                WakeReason::ExternalFrameRequest,
+                Some(node),
+                OneShotDeadline { deadline_ns: now },
+            );
+        }
+        if self.has_revoked_transfer_drags_on(root) {
+            visit(
+                WakeReason::TransferRevocation,
+                None,
+                OneShotDeadline { deadline_ns: now },
+            );
+        }
+        for (reason, timer) in [
+            (
+                WakeReason::Caret,
+                self.caret_redraw_after(root)
+                    .map(|after| (self.focused(), after)),
+            ),
+            (WakeReason::Tooltip, self.tooltip_wake(root)),
+        ] {
+            if let Some((node, seconds)) = timer {
+                visit(
+                    reason,
+                    node,
+                    OneShotDeadline {
+                        deadline_ns: now.saturating_add((f64::from(seconds) * 1e9).ceil() as u64),
+                    },
+                );
+            }
+        }
+        if let Some(deadline_ns) = self.shortcut_wake_deadline(root, now) {
+            visit(
+                WakeReason::ShortcutChord,
+                Some(root),
+                OneShotDeadline { deadline_ns },
+            );
+        }
+    }
+
     /// Samples the remaining work for a presenting root using the caller's clock.
     pub fn surface_wake_demand(
         &self,
         surface_root: NodeId,
         monotonic_ns: u64,
     ) -> SurfaceWakeDemand {
-        let demand = if self.kind(surface_root).is_none() {
-            WakeDemand::Parked
-        } else if self.has_surface_motion(surface_root) {
-            WakeDemand::ContinuousFrame
-        } else {
-            let timers = [
-                self.caret_redraw_after(surface_root),
-                self.tooltip_wake_after(surface_root),
-            ]
-            .into_iter()
-            .flatten()
-            .reduce(f32::min)
-            .map_or(WakeDemand::Parked, |seconds| WakeDemand::OneShotDeadline {
-                deadline_ns: monotonic_ns.saturating_add((f64::from(seconds) * 1e9).ceil() as u64),
+        let mut demand = WakeDemand::Parked;
+        if self.kind(surface_root).is_some() {
+            self.visit_builtin_wake(surface_root, monotonic_ns, |_, _, next| {
+                demand = demand.combine(next);
+                demand == WakeDemand::ContinuousFrame
             });
-            let chord = self
-                .shortcut_wake_deadline(surface_root, monotonic_ns)
-                .map_or(WakeDemand::Parked, |deadline_ns| {
-                    WakeDemand::OneShotDeadline { deadline_ns }
-                });
-            timers
-                .combine(chord)
-                .combine(self.registered_wake_demand(surface_root, monotonic_ns))
-        };
+            if demand != WakeDemand::ContinuousFrame {
+                demand = demand.combine(self.registered_wake_demand(surface_root, monotonic_ns));
+            }
+        }
         SurfaceWakeDemand {
             surface_root,
             demand,
         }
+    }
+
+    /// Inspects the same effective producers used by [`Self::surface_wake_demand`].
+    pub fn surface_wake_snapshot(
+        &self,
+        surface_root: NodeId,
+        monotonic_ns: u64,
+    ) -> Option<SurfaceWakeSnapshot> {
+        self.kind(surface_root)?;
+        let mut sources = Vec::new();
+        let mut demand = WakeDemand::Parked;
+        self.visit_builtin_wake(surface_root, monotonic_ns, |reason, node, next| {
+            sources.push(EffectiveWakeSource {
+                owner: node.and_then(|node| self.occupant_id(node)),
+                reason,
+                demand: next,
+            });
+            demand = demand.combine(next);
+            false
+        });
+        sources.sort_by_key(|source| (source.owner.map(|owner| owner.node), source.reason));
+        let leases: Vec<_> = self.wake_leases_at(surface_root, monotonic_ns).collect();
+        for lease in &leases {
+            demand = demand.combine(lease.lease.demand);
+        }
+        Some(SurfaceWakeSnapshot {
+            monotonic_ns,
+            wake: SurfaceWakeDemand {
+                surface_root,
+                demand,
+            },
+            sources,
+            leases,
+        })
     }
 
     pub fn record_surface_wake(

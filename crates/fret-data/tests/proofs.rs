@@ -521,7 +521,12 @@ impl Scene {
 
     fn emit(&mut self, node: NodeId, event: EventKind, expected: &str, payload: Option<UiValue>) {
         assert!(self.tree.trigger(node, &event, ChangeSource::Programmatic));
-        let actions = self.store.drain_actions(&mut self.tree);
+        let actions = self
+            .store
+            .publish_frame(&mut self.tree, [])
+            .unwrap()
+            .into_actions()
+            .collect::<Vec<_>>();
         let [
             UiAction::Trigger {
                 action,
@@ -711,7 +716,14 @@ fn confirm_dialog_local_cancellation_and_fallback_description() {
             .tree
             .trigger(cancel, &EventKind::Click, ChangeSource::Programmatic)
     );
-    assert!(scene.store.drain_actions(&mut scene.tree).is_empty());
+    assert!(
+        scene
+            .store
+            .publish_frame(&mut scene.tree, [&mut scene.mounted])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
     assert_eq!(
         scene
             .mounted
@@ -1083,14 +1095,28 @@ fn inspector_enter_edit_keeps_the_keyed_route_across_consensus_changes() {
             .tree
             .edit_bound_value(editor, "value", edit(CommitPolicy::Change))
     );
-    assert!(scene.store.drain_actions(&mut scene.tree).is_empty());
+    assert!(
+        scene
+            .store
+            .publish_frame(&mut scene.tree, [&mut scene.mounted])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
     assert_eq!(scene.store.get(binding.path), Some(&"".into()));
     assert!(
         scene
             .tree
             .edit_bound_value(editor, "value", edit(CommitPolicy::Enter))
     );
-    assert!(scene.store.drain_actions(&mut scene.tree).is_empty());
+    assert!(
+        scene
+            .store
+            .publish_frame(&mut scene.tree, [&mut scene.mounted])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
     assert_eq!(
         scene.store.get(rows),
         Some(&UiValue::List(Arc::from([
@@ -1316,7 +1342,12 @@ fn dock_tabs_keep_keyed_close_and_dirty_parts() {
             }
         )
     );
-    let actions = scene.store.drain_actions(&mut scene.tree);
+    let actions = scene
+        .store
+        .publish_frame(&mut scene.tree, [])
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
     assert!(
         matches!(actions.as_slice(), [UiAction::Trigger { source, action, payload: Some(payload), .. }]
         if *source == close && payload.as_str() == Some("logs")

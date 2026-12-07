@@ -238,8 +238,9 @@ fn explicit_seat_focus_reaches_timeline_markers_without_an_intermediate_animatio
     let _ = tree.tick_animations(0.25);
 
     let mut sources: Vec<_> = store
-        .drain_actions(&mut tree)
-        .into_iter()
+        .publish_frame(&mut tree, [])
+        .unwrap()
+        .into_actions()
         .map(|action| match action {
             UiAction::Trigger {
                 source,

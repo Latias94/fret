@@ -2,10 +2,10 @@ use crate::EventKind;
 
 use super::{
     ButtonPress, ButtonState, Capture, CaptureIntercept, CaptureMode, ChangeReason, CueTrigger,
-    GestureSlop, HoverTracking, InputDeviceId, InputEvent, InputFilters, InputOrigin, InputPath,
-    InputResponse, PhysicalSequenceId, PointerButton, PointerCapture, PointerId, PointerInput,
-    PointerLockCursor, PointerPhase, PointerSequenceKey, Press, RoutingReason, ScrollDecision,
-    ScrollPhase,
+    GestureSlop, HoverKey, HoverTracking, InputDeviceId, InputEvent, InputFilters, InputOrigin,
+    InputPath, InputResponse, PhysicalSequenceId, PointerButton, PointerCapture, PointerId,
+    PointerInput, PointerLockCursor, PointerPhase, PointerSequenceKey, Press, RoutingReason,
+    ScrollDecision, ScrollPhase,
     arena::{
         ArenaCandidateId, CandidateState, GestureDelivery, GestureEvents, GestureId, GestureSpec,
         SequencePhase,
@@ -107,6 +107,27 @@ pub enum FocusOnPointer {
 }
 
 impl UiTree {
+    fn pointer_route_policy_at(
+        &self,
+        root: NodeId,
+        target: Option<NodeId>,
+        point: [f32; 2],
+    ) -> InputRoutePolicy {
+        if let Some(target) = target {
+            return self.input_route_policy(root, target);
+        }
+        if point.into_iter().all(f32::is_finite)
+            && self.is_available(root)
+            && self.surface_mapping(root).is_none_or(|mapping| {
+                !mapping.has_letterbox() || mapping.contains_logical_point(point)
+            })
+        {
+            self.input_route_policy(root, root)
+        } else {
+            InputRoutePolicy::UiThenEngine
+        }
+    }
+
     pub(crate) fn wheel_hits_engine_only(
         &self,
         root: NodeId,
@@ -169,8 +190,12 @@ impl UiTree {
         if self.wheel_hits_modal_scrim(hit, shield)
             || hit.is_none()
                 && shield.is_some_and(|menu| {
-                    self.menu_corridor_gap_at(root, pointer, point, menu)
-                        .is_some()
+                    let key = HoverKey {
+                        root,
+                        device: self.scroll_sample_device(),
+                        id: pointer,
+                    };
+                    self.menu_corridor_gap_at(key, point, menu).is_some()
                 })
         {
             return false;
@@ -197,7 +222,17 @@ impl UiTree {
 
     /// Takes the accepted start of a middle click after Core routes its release.
     pub fn take_middle_click(&mut self, surface: NodeId, pointer: PointerId) -> Option<NodeId> {
-        let press = self.take_middle_press(surface, InputDeviceId::DEFAULT, pointer)?;
+        self.take_middle_click_for_device(surface, InputDeviceId::DEFAULT, pointer)
+    }
+
+    /// Takes the accepted middle click for this physical device after its release.
+    pub fn take_middle_click_for_device(
+        &mut self,
+        surface: NodeId,
+        device: InputDeviceId,
+        pointer: PointerId,
+    ) -> Option<NodeId> {
+        let press = self.take_middle_press(surface, device, pointer)?;
         match press.kind {
             PointerPressKind::Middle {
                 target,
@@ -402,7 +437,22 @@ impl UiTree {
     /// Claims the pointer for a gesture without inheriting an implicit click or drag.
     #[must_use]
     pub fn capture_pointer(&mut self, spec: PointerCapture) -> bool {
-        self.capture_pointer_with_intent(spec, CaptureMode::Pointer, PointerLockCursor::Hidden)
+        self.capture_pointer_for_device(InputDeviceId::DEFAULT, spec)
+    }
+
+    /// Claims the specific physical pointer for a controller gesture.
+    #[must_use]
+    pub fn capture_pointer_for_device(
+        &mut self,
+        device: InputDeviceId,
+        spec: PointerCapture,
+    ) -> bool {
+        self.capture_pointer_for(
+            device,
+            spec,
+            CaptureMode::Pointer,
+            PointerLockCursor::Hidden,
+        )
     }
 
     /// Claims the pointer for an edit gesture that ends when the target becomes read-only.
@@ -424,7 +474,18 @@ impl UiTree {
         spec: PointerCapture,
         lock_cursor: PointerLockCursor,
     ) -> bool {
-        self.capture_pointer_with_intent(spec, CaptureMode::ControllerEdit, lock_cursor)
+        self.capture_controller_edit_pointer_for_device(InputDeviceId::DEFAULT, spec, lock_cursor)
+    }
+
+    /// Claims an edit with terminal delivery owned by the physical pointer's controller.
+    #[must_use]
+    pub fn capture_controller_edit_pointer_for_device(
+        &mut self,
+        device: InputDeviceId,
+        spec: PointerCapture,
+        lock_cursor: PointerLockCursor,
+    ) -> bool {
+        self.capture_pointer_for(device, spec, CaptureMode::ControllerEdit, lock_cursor)
     }
 
     /// Captures a winning edit drag. A non-touch drag can reserve an unlocked
@@ -538,7 +599,11 @@ impl UiTree {
                 touch_scroll: None,
                 mode,
                 lock_cursor,
-                point: self.pointer_point_in(surface, spec.id),
+                point: self.pointer_point_for(HoverKey {
+                    root: surface,
+                    device,
+                    id: spec.id,
+                }),
                 token: matches!(
                     mode,
                     CaptureMode::ControllerEdit | CaptureMode::GestureEdit(..)
@@ -597,16 +662,21 @@ impl UiTree {
                 let _ = self.cancel_gesture(gesture);
             }
             self.break_pointer_clicks(old.surface, old.device, pointer, Some(old.spec.button));
+            let key = HoverKey {
+                root: old.surface,
+                device,
+                id: pointer,
+            };
             if let Some(position) = self
                 .input
                 .pointer_positions
                 .iter_mut()
-                .find(|position| position.root == old.surface && position.id == pointer)
+                .find(|position| position.key() == key)
             {
                 position.corridor = None;
             }
             if let Some(point) = next.point {
-                self.hover_at(next.surface, pointer, point, Some(new_target));
+                self.hover_at_for(key, point, Some(new_target));
             }
             self.invalidate_pointer_geometry();
         }
@@ -649,26 +719,6 @@ impl UiTree {
         true
     }
 
-    /// Hands an implicit touch press back to normal scroll arbitration.
-    pub fn yield_touch_press_to_scroll(
-        &mut self,
-        surface: NodeId,
-        pointer: PointerId,
-        owner: NodeId,
-    ) {
-        let Some(mut capture) = self.capture(pointer).filter(|capture| {
-            matches!(pointer, PointerId::Touch(_))
-                && capture.surface == surface
-                && self.is_within(capture.spec.target, owner)
-        }) else {
-            return;
-        };
-        let Some(press) = capture.press.take() else {
-            return;
-        };
-        capture.touch_scroll = Some(TouchScroll::Pending);
-        self.install_pointer_gestures(capture, press.point, None);
-    }
     pub(super) fn set_capture_for(
         &mut self,
         device: InputDeviceId,
@@ -824,7 +874,6 @@ impl UiTree {
     ) {
         if matches!(id, PointerId::Touch(_)) {
             self.release_buttons_for(device, id);
-            self.forget_pointer(id);
         } else {
             self.suppress_for(device, id, button);
         }
@@ -855,13 +904,13 @@ impl UiTree {
                 && press.sequence == Some(key.sequence)
         });
         if key.button == PointerButton::Primary
-            && !self
-                .input
-                .captures
-                .iter()
-                .any(|capture| capture.surface == root && capture.spec.id == key.pointer)
+            && !self.input.captures.iter().any(|capture| {
+                capture.surface == root
+                    && capture.device == key.device
+                    && capture.spec.id == key.pointer
+            })
         {
-            self.forget_pointer_in(root, key.pointer);
+            self.forget_pointer_in_for_device(root, key.device, key.pointer);
         }
         response
     }
@@ -965,13 +1014,6 @@ impl UiTree {
         self.input
             .outside_presses
             .retain(|press| press.surface != root);
-        let captures: smallvec::SmallVec<[_; 4]> = self
-            .input
-            .captures
-            .iter()
-            .filter(|capture| capture.surface == root)
-            .map(|capture| (capture.device, capture.spec.id))
-            .collect();
         let reason = if escape {
             ChangeReason::Escape
         } else {
@@ -981,22 +1023,23 @@ impl UiTree {
             | self.cancel_transfers_where(|_, transfer| transfer.root == root);
         released |= self.cancel_sequences_where(|_, _, sequence| sequence.surface == root) != 0;
         if !escape {
-            for (device, id) in captures {
-                self.release_buttons_for(device, id);
-            }
-            while let Some(id) = self
+            while let Some(position) = self
                 .input
                 .pointer_positions
                 .iter()
                 .find(|p| p.root == root)
-                .map(|p| p.id)
+                .copied()
             {
-                self.forget_pointer(id);
-                self.release_buttons_for(InputDeviceId::DEFAULT, id);
+                self.forget_pointer_in_for_device(root, position.device, position.id);
             }
             self.clear_hovers(Some(root));
-            self.input.buttons.retain(|press| {
-                press.surface != Some(root) || !matches!(press.key.0, PointerId::Touch(_))
+            self.input.buttons.retain_mut(|press| {
+                if press.surface != Some(root) {
+                    return true;
+                }
+                let suppressed = press.state != ButtonState::Held;
+                press.state = ButtonState::AwaitRelease;
+                suppressed && !matches!(press.key.0, PointerId::Touch(_))
             });
         }
         released
@@ -1025,6 +1068,45 @@ impl UiTree {
         }
         self.cancel_target_input(root, true);
     }
+
+    pub(crate) fn reconcile_input_route_policy(&mut self) {
+        let blocked =
+            |tree: &Self, surface, target| !tree.input_route_policy(surface, target).allows_ui();
+        while let Some(capture) = self
+            .input
+            .captures
+            .iter()
+            .copied()
+            .find(|capture| blocked(self, capture.surface, capture.spec.target))
+        {
+            self.cancel_pointer_routes(
+                capture.device,
+                capture.spec.id,
+                Some(capture.spec.button),
+                ChangeReason::CaptureLost,
+            );
+        }
+        self.cancel_transfers_where(|tree, transfer| {
+            let target = if transfer.session.origin().tree == tree.id() {
+                transfer.session.source()
+            } else {
+                transfer.over.map_or(transfer.root, |(target, _)| target)
+            };
+            blocked(tree, transfer.root, target)
+        });
+        self.retire_engine_only_drag_sources();
+        self.revoke_gestures_where(|tree, sequence, owner, foreign| {
+            !foreign && blocked(tree, sequence.surface, owner.node)
+        });
+        self.retire_unavailable_wheel_targets();
+        self.retire_engine_only_scroll_tracks();
+        self.retire_engine_only_gamepad_axes();
+        self.cancel_engine_only_space_press();
+        self.prune_key_chord();
+        self.clear_engine_only_hovers();
+        self.invalidate_pointer_geometry();
+    }
+
     accessors! {
         pub(crate) fn cancel_unavailable_input(&mut self) -> () = {
             self.cancel_transfers_where(|tree, transfer| !tree.is_available(transfer.root)
@@ -1105,6 +1187,7 @@ impl UiTree {
     ) -> InputResponse {
         let PointerInput { id, point, phase } = event;
         let device = filters.pointer.device.unwrap_or_default();
+        let key = HoverKey { root, device, id };
         let PointerPhase::TrackpadScroll(_, _, scroll_phase) = phase else {
             if matches!(phase, PointerPhase::Wheel(..)) && self.wheel_tombstone(root, id).is_none()
             {
@@ -1139,15 +1222,13 @@ impl UiTree {
             self.route_pointer::<TRACE>(root, event, path, filters)
         } else {
             let (hit, shield) = self.dispatch_hit::<TRACE>(root, point, filters.hit);
-            if (hit.is_some() || shield.is_none())
-                && self.input_route_policy(root, hit.unwrap_or(root))
-                    == InputRoutePolicy::EngineOnly
-            {
+            let policy = self.pointer_route_policy_at(root, hit.or(shield), point);
+            if (hit.is_some() || shield.is_none()) && !policy.allows_ui() {
                 self.pass_engine_pointer(root, device, event)
             } else {
                 let gap = shield
                     .filter(|_| hit.is_none())
-                    .and_then(|menu| self.menu_corridor_gap_at(root, id, point, menu));
+                    .and_then(|menu| self.menu_corridor_gap_at(key, point, menu));
                 let boundary = gap
                     .map(|(_, layer)| layer)
                     .or_else(|| self.overlay_wheel_boundary(hit, shield));
@@ -1169,6 +1250,7 @@ impl UiTree {
                     self.set_wheel_origin(root, id, hit, boundary);
                 }
                 InputResponse::routed(None, shield.is_some() || boundary.is_some())
+                    .with_route_policy(policy)
             }
         };
         if response.consumed
@@ -1205,6 +1287,7 @@ impl UiTree {
         use PointerPhase::*;
         let PointerInput { id, point, phase } = event;
         let device = filters.pointer.device.unwrap_or_default();
+        let key = HoverKey { root, device, id };
         let keyed_scroll =
             matches!(phase, Wheel(..) | TrackpadScroll(..)) && self.routing_scroll_sample();
         if !keyed_scroll && self.pointer_owned_elsewhere_for(root, device, id) {
@@ -1214,7 +1297,7 @@ impl UiTree {
             .input
             .pointer_positions
             .iter()
-            .find(|p| p.id == id && p.root == root)
+            .find(|p| p.key() == key)
             .copied();
         let from = previous.map(|p| p.point);
         let track_position = !keyed_scroll
@@ -1227,7 +1310,7 @@ impl UiTree {
                 HoverTracking::Preserve => false,
             };
         if track_position {
-            self.remember_pointer(root, id, point, filters.hit.is_some());
+            self.remember_pointer(key, point, filters.hit.is_some());
         }
         if !keyed_scroll
             && let Some((gesture, transfer)) = self.legacy_transfer_for(device, id)
@@ -1334,7 +1417,7 @@ impl UiTree {
             .filter(|_| capture.is_none() && previous.is_some_and(|p| p.corridor.is_some()))
             .map(|_| self.dispatch_hit::<TRACE>(root, point, filters.hit));
         if let Some((None, Some(menu))) = corridor_hit
-            && let Some((anchor, layer)) = self.menu_corridor_gap_at(root, id, point, menu)
+            && let Some((anchor, layer)) = self.menu_corridor_gap_at(key, point, menu)
         {
             if smooth {
                 let _ = self.take_wheel_origin(root, id);
@@ -1342,9 +1425,9 @@ impl UiTree {
             }
             if filters.hover != HoverTracking::Preserve {
                 if !track_position {
-                    self.remember_pointer(root, id, point, filters.hit.is_some());
+                    self.remember_pointer(key, point, filters.hit.is_some());
                 }
-                self.hover_at(root, id, point, Some(anchor));
+                self.hover_at_for(key, point, Some(anchor));
             }
             if TRACE {
                 self.trace_decision(RoutingReason::OverlayBoundary, Some(layer), None);
@@ -1356,13 +1439,16 @@ impl UiTree {
             && let Some(route) = self.smooth_wheel_route(root, id, delta)
         {
             if filters.hover == HoverTracking::Candidate && !track_position {
-                self.remember_pointer(root, id, point, filters.hit.is_some());
+                self.remember_pointer(key, point, filters.hit.is_some());
             }
             if filters.hover != HoverTracking::Preserve && from != Some(point) {
                 self.invalidate_pointer_geometry();
             }
-            let (WheelRoute::Locked(target) | WheelRoute::Exhausted(target)) = route;
-            if self.input_route_policy(root, target) == InputRoutePolicy::EngineOnly {
+            let (WheelRoute::Locked(target)
+            | WheelRoute::Exhausted(target)
+            | WheelRoute::Number(target)) = route;
+            let policy = self.input_route_policy(root, target);
+            if !policy.allows_ui() {
                 return self.pass_engine_pointer(root, device, event);
             }
             if TRACE {
@@ -1387,6 +1473,15 @@ impl UiTree {
                     .with_verdict(RoutingVerdict::Capture);
             }
             let consumed = match route {
+                WheelRoute::Number(_) => {
+                    if matches!(
+                        phase,
+                        TrackpadScroll(_, _, ScrollPhase::Started | ScrollPhase::Moved)
+                    ) {
+                        self.deliver_number_wheel(root, id, target);
+                    }
+                    true
+                }
                 WheelRoute::Locked(_) => {
                     self.chain_smooth_wheel::<TRACE>(root, id, target, delta, true);
                     true
@@ -1407,7 +1502,7 @@ impl UiTree {
                         || self.overlay_wheel_boundary(Some(target), None).is_some()
                 }
             };
-            return InputResponse::routed(Some(target), consumed);
+            return InputResponse::routed(Some(target), consumed).with_route_policy(policy);
         }
         let source = id.source();
         let (mut hit, mut shield) =
@@ -1470,12 +1565,17 @@ impl UiTree {
         }
         let routed = capture.map(|capture| capture.target).or(hit);
         if (routed.is_some() || shield.is_none())
-            && self.input_route_policy(root, routed.unwrap_or(root)) == InputRoutePolicy::EngineOnly
+            && !self
+                .pointer_route_policy_at(root, routed, point)
+                .allows_ui()
         {
+            if track_position {
+                self.hover_at_for(key, point, None);
+            }
             return self.pass_engine_pointer(root, device, event);
         }
         let safe_hover = if matches!(phase, Move(_)) && capture.is_none() {
-            self.safe_corridor_hover(root, id, from, point, hit, filters.hit)
+            self.safe_corridor_hover(key, from, point, hit, filters.hit)
         } else {
             None
         };
@@ -1493,6 +1593,7 @@ impl UiTree {
         };
         let dismissal_hit = hit.or(underlay);
         let mut through_press = None;
+        let mut wheel_requested_dismissal = false;
         if let Up(_) = phase
             && let Some(PointerPress {
                 surface,
@@ -1605,7 +1706,8 @@ impl UiTree {
             && !self.wheel_hits_modal_scrim(hit, shield)
             && let Some(layer) = self.outside_dismissal_layer(root, dismissal_hit, point, true)
         {
-            self.dismiss_layer(layer, DismissReason::Wheel, source, SeatId::PRIMARY);
+            wheel_requested_dismissal =
+                self.dismiss_layer(layer, DismissReason::Wheel, source, SeatId::PRIMARY);
             (hit, shield) = self.dispatch_hit::<TRACE>(root, point, filters.hit);
         }
         let menu_opener_toggle = matches!(
@@ -1651,17 +1753,19 @@ impl UiTree {
             }
             if matches!(phase, Move(_)) && filters.hover != HoverTracking::Preserve {
                 if !track_position {
-                    self.remember_pointer(root, id, point, filters.hit.is_some());
+                    self.remember_pointer(key, point, filters.hit.is_some());
                 }
-                self.hover_at(root, id, point, None);
+                self.hover_at_for(key, point, None);
             }
             return InputResponse::routed(None, true);
         }
         let shield = shield.is_some();
         let target = capture.map(|c| c.target).or(hit);
-        if let Some(target) = target
-            && self.input_route_policy(root, target) == InputRoutePolicy::EngineOnly
-        {
+        let policy = self.pointer_route_policy_at(root, target, point);
+        if !policy.allows_ui() {
+            if track_position {
+                self.hover_at_for(key, point, None);
+            }
             return self.pass_engine_pointer(root, device, event);
         }
         if matches!(phase, Down(PointerButton::Primary))
@@ -1679,6 +1783,7 @@ impl UiTree {
                 self.trace_decision(RoutingReason::OverlayBoundary, wheel_boundary, None);
             }
         }
+        response = response.with_route_policy(policy);
         let press = releases
             .then(|| {
                 self.set_capture_for(device, id, None)
@@ -1689,7 +1794,7 @@ impl UiTree {
         let touch = matches!(id, PointerId::Touch(_));
         let accepted_candidate = filters.hover == HoverTracking::Candidate && response.consumed;
         if accepted_candidate && !track_position {
-            self.remember_pointer(root, id, point, filters.hit.is_some());
+            self.remember_pointer(key, point, filters.hit.is_some());
         }
         if (track_position || accepted_candidate)
             && (!touch || matches!(phase, Move(_)) || releases)
@@ -1699,7 +1804,7 @@ impl UiTree {
             } else {
                 target
             };
-            self.hover_at(root, id, point, hover);
+            self.hover_at_for(key, point, hover);
         }
         let Some(target) = target else {
             if !shield && matches!(phase, Down(PointerButton::Primary)) {
@@ -1763,7 +1868,7 @@ impl UiTree {
                     })
                 {
                     self.stop_inertial_scroll_at(scroll);
-                    self.hover_at(root, id, point, None);
+                    self.hover_at_for(key, point, None);
                     let capture = Capture {
                         spec: PointerCapture {
                             id,
@@ -1791,7 +1896,7 @@ impl UiTree {
             if TRACE {
                 self.trace_decision(RoutingReason::Ineligible, Some(target), None);
             }
-            return InputResponse::routed(safe_hover, shield);
+            return InputResponse::routed(safe_hover, shield).with_route_policy(policy);
         }
         if hover_wheel
             || !stored.is_some_and(|capture| {
@@ -1819,6 +1924,16 @@ impl UiTree {
                 return InputResponse::routed(Some(intercepted), true)
                     .with_verdict(RoutingVerdict::Capture);
             }
+        }
+        if capture.is_none()
+            && !wheel_requested_dismissal
+            && matches!(
+                phase,
+                Wheel(..) | TrackpadScroll(_, _, ScrollPhase::Started | ScrollPhase::Moved)
+            )
+            && let Some(number) = self.claim_number_wheel(root, id, smooth, path)
+        {
+            return InputResponse::routed(Some(number), true);
         }
         if let Some(capture) = stored {
             let events = self.advance_legacy_gesture(root, event, capture);
@@ -2259,7 +2374,6 @@ impl UiTree {
                             .capture_for(device, id)
                             .is_none_or(|capture| capture.spec.button != button)
                     {
-                        self.forget_pointer(id);
                         return true;
                     }
                     return old.is_some_and(|p| p.state != ButtonState::Held);

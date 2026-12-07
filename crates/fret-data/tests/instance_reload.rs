@@ -625,7 +625,13 @@ fn hard_reset_reinitializes_only_the_selected_mount_and_cancels_its_edit() {
     let host_revision = store.revision(seed.id());
 
     selected.hard_reset_state(&mut tree, &mut store).unwrap();
-    assert!(store.drain_actions(&mut tree).is_empty());
+    assert!(
+        store
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
     assert_eq!(tree.children(root), [editor]);
     assert_eq!(tree.marked_range_utf16(editor), None);
     assert_eq!(tree.text_edit(editor).unwrap().draft(), "7 note");

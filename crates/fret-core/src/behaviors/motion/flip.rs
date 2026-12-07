@@ -2,7 +2,7 @@ use fret_render::{Affine2d, Rect};
 use rustc_hash::FxHashMap;
 
 use super::{Curve, SpringState, TransitionSpec, valid_duration};
-use crate::{ChangeSource, DirtyFlags, EventKind, NodeId, OccupantEpoch, UiTree};
+use crate::{ChangeSource, DirtyFlags, EventKind, NodeId, OccupantEpoch, UiTree, WakeReason};
 
 #[derive(Debug, Default)]
 pub(crate) struct LayoutTransitions {
@@ -145,16 +145,30 @@ impl LayoutTransitions {
     }
 
     pub(crate) fn affine(&self, id: NodeId, bounds: Rect) -> Option<Affine2d> {
-        let [x, y, dw, dh] = self.tracks.get(&id)?.track.sample().offset;
+        self.projection(id, bounds).map(|(_, resize)| resize)
+    }
+
+    pub(crate) fn projection(&self, id: NodeId, bounds: Rect) -> Option<(Rect, Affine2d)> {
         if bounds.width <= 0.0 || bounds.height <= 0.0 {
             return None;
         }
-        let (width, height) = (1.0 + dw / bounds.width, 1.0 + dh / bounds.height);
-        Some(Affine2d::from_cols(
+        let [x, y, dw, dh] = self.tracks.get(&id)?.track.sample().offset;
+        let displayed = Rect::new(
+            bounds.x + x,
+            bounds.y + y,
+            bounds.width + dw,
+            bounds.height + dh,
+        );
+        let (width, height) = (
+            displayed.width / bounds.width,
+            displayed.height / bounds.height,
+        );
+        let resize = Affine2d::from_cols(
             [width, 0.0],
             [0.0, height],
             [x + bounds.x * (1.0 - width), y + bounds.y * (1.0 - height)],
-        ))
+        );
+        Some((displayed, resize))
     }
 }
 
@@ -183,34 +197,43 @@ impl UiTree {
         self.motion.frame_epoch
     }
 
-    pub(crate) fn has_surface_motion(&self, root: NodeId) -> bool {
+    pub(crate) fn any_surface_motion(
+        &self,
+        root: NodeId,
+        mut accepts: impl FnMut(WakeReason, Option<NodeId>) -> bool,
+    ) -> bool {
         let on_surface = |id| self.is_presented_on(root, id);
-        self.motion.starting.iter().copied().any(on_surface)
-            || self
-                .motion
-                .flips
-                .tracks
-                .iter()
-                .any(|(&id, flip)| self.occupant_epoch(id) == Some(flip.occupant) && on_surface(id))
+        self.motion
+            .starting
+            .iter()
+            .copied()
+            .any(|id| on_surface(id) && accepts(WakeReason::Entrance, Some(id)))
+            || self.motion.flips.tracks.iter().any(|(&id, flip)| {
+                self.occupant_epoch(id) == Some(flip.occupant)
+                    && on_surface(id)
+                    && accepts(WakeReason::Flip, Some(id))
+            })
             || self.motion.active.iter().copied().any(|id| {
                 let node = &self.motion.nodes[&id];
                 on_surface(id)
                     && !node.frozen
-                    && (node.exit_phase.is_some()
+                    && (node.exit_phase.is_some() && accepts(WakeReason::Exit, Some(id))
                         || node.transitions_need_tick()
+                            && accepts(WakeReason::Transition, Some(id))
                         || node.player.as_ref().is_some_and(|player| {
                             player.waking_timelines(self, id).next().is_some()
-                        }))
+                        }) && accepts(WakeReason::Animation, Some(id)))
             })
             || self.text_selection_scroll_active(root)
-            || self.scroll_motion.running_on(root, on_surface)
-            || self.has_surface_pointer_work(root)
+                && accepts(WakeReason::TextSelectionScroll, self.focused())
+            || self.scroll_motion.running_on(root, on_surface) && accepts(WakeReason::Scroll, None)
+            || self.has_surface_pointer_work(root) && accepts(WakeReason::PointerWork, None)
             || !self.reduced_motion()
-                && self
-                    .text_effect_nodes
-                    .iter()
-                    .copied()
-                    .any(|id| on_surface(id) && self.text_effect_visible(id, true))
+                && self.text_effect_nodes.iter().copied().any(|id| {
+                    on_surface(id)
+                        && self.text_effect_visible(id, true)
+                        && accepts(WakeReason::TextEffect, Some(id))
+                })
     }
 
     /// Animates subsequent layout changes with an independent paint-space transform.
@@ -277,8 +300,8 @@ impl UiTree {
             previous.width - bounds.width,
             previous.height - bounds.height,
         ];
-        // Both rectangles and the live tangent share a parent basis. The inherited
-        // transform projects the rebased rectangle and tangent together at paint time.
+        // The track carries a displayed rectangle and its tangent in parent coordinates.
+        // The pivot and resize both follow that rectangle when the node's mapping is composed.
         let offset = prior.map_or(delta, |sample| {
             std::array::from_fn(|i| delta[i] + sample.offset[i])
         });

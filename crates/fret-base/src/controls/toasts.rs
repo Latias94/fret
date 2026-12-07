@@ -4,8 +4,7 @@ use std::{
 
 use fret_core::{
     ActionId, ChangeSource, EditPhase, FocusMode, InputEvent, NodeId, NodeKind, NodeStyle,
-    OccupantId, PointerButton, PointerId, PseudoState as P, SeatId, TransactionId, UiAction,
-    UiTree,
+    OccupantId, PointerButton, PseudoState as P, SeatId, TransactionId, UiAction, UiTree,
     behaviors::{Interaction, MountTimer},
     input::ControlKeys,
     layout::Position,
@@ -29,6 +28,7 @@ use crate::{
     controls::{Behavior, drag_number::scalar},
     projector::{Projection, activatable, activation},
     registry::{ITEM, TRIGGER, project, schema_parts, value_ports},
+    runtime::PointerContact,
 };
 
 const MESSAGE: PartId = PartId("message");
@@ -230,7 +230,7 @@ enum ToastDeadline {
 struct ViewportHover {
     surface: OccupantId,
     root: OccupantId,
-    pointer: PointerId,
+    contact: PointerContact,
     point: [f32; 2],
 }
 
@@ -240,7 +240,7 @@ impl ViewportHover {
             && self.root.is_live_in(tree)
             && tree.interaction_root(self.root.node) == self.surface.node
             && tree.window_has_focus(self.surface.node)
-            && tree.pointer_hover_eligible(self.pointer)
+            && tree.pointer_hover_eligible(self.contact.1)
             && tree.can_interact_in(self.surface.node, self.root.node, Interaction::Pointer)
             && tree
                 .overlay_anchor_bounds(self.surface.node, self.root.node)
@@ -252,7 +252,7 @@ impl ViewportHover {
 struct RetainedSlot {
     owner: OccupantId,
     exiting: bool,
-    deferred_by: Option<PointerId>,
+    deferred_by: Option<PointerContact>,
     authored_opacity: Option<f32>,
 }
 
@@ -290,9 +290,9 @@ impl RetainedSlot {
         tree.set_transitions_suspended(node, false);
     }
 
-    fn sync(&mut self, tree: &mut UiTree, pointer: Option<PointerId>) -> bool {
+    fn sync(&mut self, tree: &mut UiTree, contact: Option<PointerContact>) -> bool {
         let node = self.owner.node;
-        if self.deferred_by != pointer {
+        if self.deferred_by != contact {
             self.deferred_by = None;
         }
         if self.exiting && !tree.animation_running(node) {
@@ -467,26 +467,31 @@ impl Deck {
     }
 
     fn update_hover(&mut self, input: &RoutedInput<'_>, root: NodeId) -> bool {
-        let previous = self.hover.map(|hover| hover.pointer);
+        let previous = self.hover.map(|hover| hover.contact);
         match *input.event {
             InputEvent::PointerMove { id, point, .. }
             | InputEvent::PointerDown { id, point, .. }
             | InputEvent::PointerUp { id, point, .. }
                 if input.physical_pointer && input.tree.pointer_hover_eligible(id) =>
             {
-                self.hover = input
+                let contact = (input.pointer_device, id);
+                let current = input
                     .tree
                     .occupant_id(root)
                     .zip(input.tree.occupant_id(input.surface))
                     .map(|(root, surface)| ViewportHover {
                         root,
                         surface,
-                        pointer: id,
+                        contact,
                         point,
-                    });
+                    })
+                    .filter(|hover| hover.contains(input.tree));
+                if current.is_some() || previous == Some(contact) {
+                    self.hover = current;
+                }
             }
             InputEvent::PointerLeave { id } | InputEvent::PointerCancel { id }
-                if previous == Some(id) =>
+                if previous == Some((input.pointer_device, id)) =>
             {
                 self.hover = None;
             }
@@ -494,7 +499,7 @@ impl Deck {
             _ => {}
         }
         self.hover = self.hover.filter(|hover| hover.contains(input.tree));
-        previous != self.hover.map(|hover| hover.pointer)
+        previous != self.hover.map(|hover| hover.contact)
     }
 
     fn needs_geometry_sync(&self, tree: &UiTree, root: NodeId) -> bool {
@@ -538,7 +543,7 @@ impl Deck {
         let pointer = self
             .hover
             .filter(|_| !reset_reflow)
-            .map(|hover| hover.pointer);
+            .map(|hover| hover.contact);
         self.retained.retain_mut(|slot| {
             if !slot.owner.is_live_in(tree) {
                 return false;
@@ -1556,7 +1561,9 @@ impl BaseRuntime {
                 Interaction::Activate,
             )
             && let Some(deck) = self.toast_deck_mut(owner.control)
-            && deck.hover.is_some_and(|hover| hover.pointer == pointer)
+            && deck
+                .hover
+                .is_some_and(|hover| hover.contact == (input.pointer_device, pointer))
             && let Some(card) = deck
                 .card(input.tree, target)
                 .filter(|card| card.interactive)
