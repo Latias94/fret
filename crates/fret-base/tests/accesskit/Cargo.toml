@@ -1,0 +1,27 @@
+[package]
+name = "fret-base-accesskit-tests"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.92"
+publish = false
+
+# Run the native consumer against Base without changing the root workspace lockfile.
+[workspace]
+
+[[test]]
+name = "live_controls"
+path = "live_controls.rs"
+
+[dev-dependencies]
+accesskit_consumer = "0.39.2"
+fret-a11y = { path = "../../../fret-a11y" }
+fret-base = { path = "../.." }
+fret-core = { path = "../../../fret-core" }
+fret-data = { path = "../../../fret-data" }
+ttf-noto-sans = "0.1"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.dev.package.taffy]
+opt-level = 3

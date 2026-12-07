@@ -97,6 +97,7 @@ pub enum ControlKind {
     ToastViewport,
     Meter,
     TreeView,
+    PinInput,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -186,6 +187,8 @@ impl ControlSpec {
             .with_control_behavior(self.control_metadata())
             .with_projected_contract("fret-base", 1);
         match self.kind {
+            ControlKind::Combobox => tag.with_value_events(&[("create", "String")]),
+            ControlKind::PinInput => tag.with_value_events(&[("complete", "String")]),
             ControlKind::Tabs => tag
                 .with_value_events(&[("close", "TabCloseRequest")])
                 .with_record_types(tab_event_types),
@@ -198,6 +201,7 @@ impl ControlSpec {
                 ("select", "Value"),
                 ("activate", "RowKey"),
                 ("expand", "Object"),
+                ("toggle", "Object"),
                 ("delete", "List<RowKey>"),
                 ("drop", "Object"),
             ]),

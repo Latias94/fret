@@ -47,6 +47,7 @@ catalog![
     form::FIELD,
     form::FIELDSET,
     form::FORM,
+    form::PIN_INPUT,
     drag_number::SPEC,
     range::SLIDER,
     range::SPLIT_PANE,
@@ -79,7 +80,7 @@ catalog![
     tree_view::TREE_VIEW,
 ];
 
-const _: () = assert!(CONTROL_TAGS.len() == 42);
+const _: () = assert!(CONTROL_TAGS.len() == 43);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PartOwner {

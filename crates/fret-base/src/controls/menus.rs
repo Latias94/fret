@@ -8,7 +8,8 @@ use fret_core::{
         PlacementTarget,
     },
     input::{
-        ControlKeys, EventKind, HitFilter, KeyCode, NavDirection, PointerButton, PointerCapture,
+        ControlKeys, EventKind, GestureSpec, HitFilter, KeyCode, NavDirection, PointerButton,
+        PointerCapture, PointerLockCursor,
     },
     layout::LayoutDirection,
     semantics::{
@@ -208,6 +209,8 @@ pub(crate) const RADIAL_MENU: ControlSpec = ControlSpec {
         RADIAL_VALUE.value_properties()[0],
         RADIAL_VALUE.value_properties()[1],
         PropSpec::new("deadzone", PropType::Scalar),
+        PropSpec::new("drag-through", PropType::Bool),
+        PropSpec::new("confirm-radius", PropType::Scalar),
         PropSpec::new("start-angle", PropType::Scalar),
     ],
     projections: &[
@@ -294,6 +297,7 @@ pub(crate) struct Menus {
     radio_checked: bool,
     radio_selected: bool,
     deadzone: f32,
+    confirm_radius: Option<f32>,
     start_angle: f32,
     aims: SmallVec<[RadialAim; 1]>,
     pointer: Option<(PointerId, NodeId)>,
@@ -335,6 +339,7 @@ impl Menus {
             radio_checked: false,
             radio_selected: false,
             deadzone: 12.0,
+            confirm_radius: None,
             start_angle: 0.0,
             aims: SmallVec::new(),
             pointer: None,
@@ -356,6 +361,13 @@ impl Menus {
         self.deadzone = scalar(&prop("deadzone"))
             .unwrap_or(12.0)
             .clamp(0.0, f64::from(f32::MAX)) as f32;
+        if self.kind == ControlKind::RadialMenu {
+            self.confirm_radius = prop("drag-through").as_bool().unwrap_or_default().then(|| {
+                scalar(&prop("confirm-radius"))
+                    .unwrap_or(48.0)
+                    .clamp(f64::from(self.deadzone), f64::from(f32::MAX)) as f32
+            });
+        }
         self.start_angle = scalar(&prop("start-angle"))
             .unwrap_or(0.0)
             .rem_euclid(360.0)
@@ -4240,20 +4252,13 @@ impl BaseRuntime {
             let (id, _) = self.target(input.tree, input.target?)?;
             (self.controls.get(id)?.spec.kind == ControlKind::RadialMenu).then_some(id)
         })?;
-        let Some(control) = self.controls.get_mut(id) else {
-            self.radials.remove(&pointer);
-            return None;
-        };
-        let Behavior::Menus(menu) = &mut control.behavior else {
+        let control = self.controls.get(id)?;
+        let Behavior::Menus(menu) = &control.behavior else {
             return None;
         };
         let root = control.root;
         let surface = input.surface;
         let seat = input.event.seat();
-        let capture = input
-            .tree
-            .pointer_capture(pointer)
-            .filter(|capture| capture.target == root);
         let release = matches!(
             input.event,
             InputEvent::PointerUp {
@@ -4261,19 +4266,11 @@ impl BaseRuntime {
                 ..
             }
         );
-        if let Some((owner, owner_surface)) = menu.pointer {
-            if owner_surface != surface {
-                return None;
-            }
-            if owner == pointer
-                && capture.is_none()
-                && !released.is_some_and(|capture| capture.target == root)
-            {
-                menu.pointer = None;
-                self.radials.remove(&pointer);
-                self.clear_radial_aim(input.tree, id, surface, seat);
-                return Some(true);
-            }
+        if menu
+            .pointer
+            .is_some_and(|(_, owner_surface)| owner_surface != surface)
+        {
+            return None;
         }
         let session = Some((pointer, surface));
         let point = match input.event {
@@ -4282,16 +4279,42 @@ impl BaseRuntime {
                 point,
                 ..
             } if menu.pointer.is_none() => {
-                if !input.tree.capture_controller_edit_pointer(PointerCapture {
+                let capture = PointerCapture {
                     id: pointer,
                     target: root,
                     button: PointerButton::Primary,
                     pointer_lock: false,
                     cancel_on_escape: true,
-                }) {
+                };
+                if menu.confirm_radius.is_some() {
+                    let gesture = input
+                        .tree
+                        .pointer_gesture(surface, pointer, capture.button)?;
+                    let candidate = self
+                        .register_control_gesture(
+                            input.tree,
+                            gesture,
+                            id,
+                            root,
+                            GestureSpec::FreeDrag { slop: 0.0 },
+                            true,
+                        )
+                        .ok()?;
+                    if !input.tree.capture_gesture_edit_pointer(
+                        gesture,
+                        candidate,
+                        capture,
+                        PointerLockCursor::Visible,
+                    ) {
+                        input.tree.cancel_gesture_candidate(gesture, candidate);
+                        return None;
+                    }
+                } else if !input.tree.capture_controller_edit_pointer(capture) {
                     return None;
                 }
-                menu.pointer = session;
+                if let Behavior::Menus(menu) = &mut self.controls[id].behavior {
+                    menu.pointer = session;
+                }
                 self.radials.insert(pointer, id);
                 Some(*point)
             }
@@ -4308,9 +4331,18 @@ impl BaseRuntime {
             }
             _ => return None,
         };
+        let control = &self.controls[id];
         let Behavior::Menus(menu) = &control.behavior else {
             return None;
         };
+        let vector = point.and_then(|point| {
+            let bounds = input.tree.bounds(root)?;
+            let point = input.tree.layout_point(root, point).unwrap_or(point);
+            Some([
+                point[0] - (bounds.x + bounds.width * 0.5),
+                point[1] - (bounds.y + bounds.height * 0.5),
+            ])
+        });
         let sector_at = |filter: Option<&HitFilter<'_>>| {
             std::iter::successors(input.tree.hit_test_with(surface, point?, filter), |&node| {
                 input.tree.parent(node)
@@ -4328,13 +4360,7 @@ impl BaseRuntime {
                 if filtered_sector {
                     return None;
                 }
-                point.and_then(|point| {
-                    let bounds = input.tree.bounds(root)?;
-                    let point = input.tree.layout_point(root, point).unwrap_or(point);
-                    let vector = [
-                        point[0] - (bounds.x + bounds.width * 0.5),
-                        point[1] - (bounds.y + bounds.height * 0.5),
-                    ];
+                vector.and_then(|vector| {
                     menu.aim_sector(input.tree, control, surface, seat, vector, menu.deadzone)
                 })
             })
@@ -4350,23 +4376,39 @@ impl BaseRuntime {
                         Interaction::Activate,
                     )
             });
-        let active =
-            chosen.and_then(|node| radial_aim(input.tree, &control.keys, surface, seat, node));
-        if (release || point.is_none())
-            && let Behavior::Menus(menu) = &mut control.behavior
+        let confirmed = input.physical_pointer
+            && matches!(input.event, InputEvent::PointerMove { .. })
+            && menu
+                .confirm_radius
+                .zip(vector)
+                .is_some_and(|(radius, [x, y])| x.hypot(y) > radius)
+            && input
+                .tree
+                .pointer_gesture(surface, pointer, PointerButton::Primary)
+                .and_then(|gesture| input.tree.gesture_arena().sequence(gesture))
+                .is_some_and(|sequence| sequence.max_excursion > 0.0)
+            && chosen.is_some_and(|target| {
+                point.is_some_and(|point| {
+                    release_allows_target(input.tree, point, target, input.hit_filter)
+                }) && input
+                    .tree
+                    .can_interact_for_seat(surface, seat, target, Interaction::Edit)
+            })
+            && control.writable()
+            && !control.port.is_secret(input.store);
+        let terminal = release || confirmed;
+        let active = chosen
+            .filter(|_| !terminal)
+            .and_then(|node| radial_aim(input.tree, &control.keys, surface, seat, node));
+        if (terminal || point.is_none())
+            && let Behavior::Menus(menu) = &mut self.controls[id].behavior
         {
             menu.pointer = None;
             self.radials.remove(&pointer);
             let _ = input.tree.release_pointer_capture(pointer, root);
         }
-        self.set_radial_aim(
-            input.tree,
-            id,
-            surface,
-            seat,
-            if release { None } else { active },
-        );
-        if release && let Some(target) = chosen {
+        self.set_radial_aim(input.tree, id, surface, seat, active);
+        if terminal && let Some(target) = chosen {
             let _ = self.activate_menus(
                 input.tree,
                 input.store,

@@ -1,8 +1,8 @@
 use std::time::Duration;
 
 use fret_core::{
-    ChangeReason, CollectionTopology, EditPhase, FocusMode, ItemEligibility, NodeId, OccupantId,
-    PointerFilter, PointerId, PseudoState, SelectionCore, SelectionDelta, UiTree,
+    ChangeReason, CollectionTopology, EditPhase, FocusMode, ItemEligibility, NodeId, NodeStyle,
+    OccupantId, PointerFilter, PointerId, PseudoState, SelectionCore, SelectionDelta, UiTree,
     behaviors::{FocusScope, KeepLifecycle, LogicalFocusRow, SelectionMode, SpringState},
     input::ControlKeys,
     layout::{Display, Length, Position},
@@ -14,7 +14,7 @@ use fret_data::{
     patch::MountedBlueprint,
     schema::{PropSpec, PropType},
 };
-use fret_render::Affine2d;
+use fret_render::{Affine2d, Rect};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
@@ -107,6 +107,7 @@ pub(crate) const SPEC: ControlSpec = ControlSpec {
             PropType::Enum(&["adjacent", "recent"]),
         ),
         PropSpec::new("dirty", PropType::Bool),
+        PropSpec::new("lock-close-width", PropType::Bool),
         PropSpec::new(
             "keep-lifecycle",
             PropType::Enum(&["keep", "release", "destroy"]),
@@ -145,6 +146,8 @@ pub(crate) struct Tabs {
     pub recent: SmallVec<[RowKey; 4]>,
     pub lifecycle: KeepLifecycle,
     pub indicator: Indicator,
+    pub lock_close_width: bool,
+    pub close_widths: Option<Box<TabCloseWidths>>,
 }
 
 #[derive(Debug)]
@@ -163,6 +166,77 @@ pub(crate) struct QueuedActivation {
     pub surface: OccupantId,
     pub focus_revision: u64,
     pub seat_generation: u64,
+}
+
+#[derive(Debug)]
+pub(crate) struct TabCloseWidths {
+    strip: OccupantId,
+    pub surface: OccupantId,
+    viewport: Rect,
+    pub pointer: PointerId,
+    pub point: [f32; 2],
+    orientation: Orientation,
+    headers: SmallVec<[LockedTabWidth; 4]>,
+}
+
+impl TabCloseWidths {
+    fn is_current(&self, tree: &UiTree) -> bool {
+        self.strip.is_live_in(tree)
+            && self.surface.is_live_in(tree)
+            && tree.interaction_root(self.strip.node) == self.surface.node
+            && tree.placement_viewport(self.surface.node) == Some(self.viewport)
+            && tree.window_has_focus(self.surface.node)
+            && tree.is_available(self.strip.node)
+    }
+
+    pub fn contains(&self, tree: &UiTree, [x, y]: [f32; 2]) -> bool {
+        self.is_current(tree)
+            && tree
+                .overlay_anchor_bounds(self.surface.node, self.strip.node)
+                .is_some_and(|bounds| bounds.contains(x, y))
+    }
+}
+
+#[derive(Debug)]
+struct LockedTabWidth {
+    owner: OccupantId,
+    key: RowKey,
+    written: [Length; 2],
+    authored: [Length; 2],
+}
+
+impl LockedTabWidth {
+    fn apply(&mut self, tree: &mut UiTree, orientation: Orientation, locked: bool) {
+        let node = self.owner.node;
+        if !self.owner.is_live_in(tree) {
+            return;
+        }
+        let Some(style) = tree.style(node) else {
+            return;
+        };
+        let current = width_limits(&style, orientation);
+        for (index, value) in current.into_iter().enumerate() {
+            if value != self.written[index] {
+                self.authored[index] = value;
+            }
+        }
+        let next = if locked { self.written } else { self.authored };
+        if current != next
+            && let Ok(mut header) = tree.node_mut(node)
+        {
+            let _ = header.edit_style(|style| match orientation {
+                Orientation::Horizontal => [style.min_width, style.max_width] = next,
+                Orientation::Vertical => [style.min_height, style.max_height] = next,
+            });
+        }
+    }
+}
+
+fn width_limits(style: &NodeStyle, orientation: Orientation) -> [Length; 2] {
+    match orientation {
+        Orientation::Horizontal => [style.min_width, style.max_width],
+        Orientation::Vertical => [style.min_height, style.max_height],
+    }
 }
 
 /// A two-way route captured during mount reconciliation for storeless projection requests.
@@ -203,6 +277,8 @@ impl Default for Tabs {
             recent: SmallVec::new(),
             lifecycle: KeepLifecycle::Keep,
             indicator: Indicator::default(),
+            lock_close_width: false,
+            close_widths: None,
         }
     }
 }
@@ -270,6 +346,7 @@ impl Tabs {
         };
         self.automatic = prop("activation").as_str() != Some("manual");
         self.recent_fallback = prop("selection-fallback").as_str() == Some("recent");
+        self.lock_close_width = prop("lock-close-width").as_bool() == Some(true);
         self.lifecycle = match prop("keep-lifecycle").as_str() {
             Some("release") => KeepLifecycle::Release,
             Some("destroy") => KeepLifecycle::Destroy,
@@ -277,6 +354,108 @@ impl Tabs {
         };
         self.indicator.transformed = prop("indicator-space").as_str() == Some("transformed");
         self.indicator.duration = crate::runtime::duration_prop(&prop("indicator-duration"), 160);
+    }
+
+    pub fn lock_remaining_widths(
+        &mut self,
+        tree: &mut UiTree,
+        strip: NodeId,
+        close: NodeId,
+        pointer: PointerId,
+        point: [f32; 2],
+    ) {
+        if self.close_widths.is_some() {
+            return;
+        }
+        let surface = tree.interaction_root(strip);
+        let (Some(strip), Some(surface), Some(viewport)) = (
+            tree.occupant_id(strip),
+            tree.occupant_id(surface),
+            tree.placement_viewport(surface),
+        ) else {
+            return;
+        };
+        let orientation = self.orientation;
+        let mut widths = TabCloseWidths {
+            strip,
+            surface,
+            viewport,
+            pointer,
+            point,
+            orientation,
+            headers: SmallVec::new(),
+        };
+        if !widths.contains(tree, point) {
+            return;
+        }
+        for tab in &self.tabs {
+            let node = tab.header;
+            if tab.close == Some(close) || !tree.is_painted(node) {
+                continue;
+            }
+            let Some((owner, rect)) = tree.occupant_id(node).zip(tree.local_bounds(node)) else {
+                continue;
+            };
+            let size = match orientation {
+                Orientation::Horizontal => rect.width,
+                Orientation::Vertical => rect.height,
+            };
+            if size > 0.0
+                && size.is_finite()
+                && let Some(style) = tree.style(node)
+            {
+                let mut header = LockedTabWidth {
+                    owner,
+                    key: tab.row_key.clone(),
+                    written: [Length::Px(size); 2],
+                    authored: width_limits(&style, orientation),
+                };
+                header.apply(tree, orientation, true);
+                widths.headers.push(header);
+            }
+        }
+        if !widths.headers.is_empty() {
+            self.close_widths = Some(Box::new(widths));
+        }
+    }
+
+    pub fn sync_close_widths(
+        &mut self,
+        tree: &mut UiTree,
+        strip: NodeId,
+        is_header: impl Fn(NodeId) -> bool,
+    ) {
+        let Some(widths) = &mut self.close_widths else {
+            return;
+        };
+        if !self.lock_close_width
+            || widths.orientation != self.orientation
+            || widths.strip.node != strip
+            || !widths.is_current(tree)
+        {
+            self.release_close_widths(tree);
+            return;
+        }
+        widths.headers.retain_mut(|header| {
+            let node = header.owner.node;
+            let keep = header.owner.is_live_in(tree)
+                && is_header(node)
+                && self.keys.get(&node) == Some(&header.key)
+                && tree.is_painted(node);
+            header.apply(tree, widths.orientation, keep);
+            keep
+        });
+        if widths.headers.is_empty() {
+            self.close_widths = None;
+        }
+    }
+
+    pub fn release_close_widths(&mut self, tree: &mut UiTree) {
+        if let Some(mut widths) = self.close_widths.take() {
+            for header in &mut widths.headers {
+                header.apply(tree, widths.orientation, false);
+            }
+        }
     }
 
     pub fn sync_parts(

@@ -68,6 +68,7 @@ pub(crate) const SPEC: ControlSpec = ControlSpec {
         PropSpec::new("hide-scrub-cursor", PropType::Bool),
         PropSpec::new("allow-empty", PropType::Bool),
         PropSpec::new("scrub-input", PropType::Bool),
+        PropSpec::new("scrub-group", PropType::Text),
         PropSpec::new("wheel-adjust", PropType::Bool),
         PropSpec::new("precision", PropType::Value(ValueKind::I64)),
         PropSpec::new("unit", PropType::Text),
@@ -100,6 +101,7 @@ pub(crate) struct DragNumber {
     relative: bool,
     pub hide_scrub_cursor: bool,
     pub scrub_input: bool,
+    pub scrub_group: SmolStr,
     pub wheel_adjust: bool,
     allow_empty: bool,
     pub pressed: Option<Pressed>,
@@ -122,6 +124,14 @@ pub(crate) struct Scrub {
     anchor: f64,
     travel: f64,
     snapped: bool,
+}
+
+impl Scrub {
+    pub fn inherit_travel(&mut self, leader: Self, modifiers: Modifiers) {
+        if !leader.snapped || modifiers.ctrl {
+            self.travel = leader.travel;
+        }
+    }
 }
 
 pub(crate) enum Event<'a> {
@@ -271,6 +281,7 @@ impl Default for DragNumber {
             relative: true,
             hide_scrub_cursor: false,
             scrub_input: false,
+            scrub_group: SmolStr::default(),
             wheel_adjust: false,
             allow_empty: false,
             pressed: None,
@@ -323,6 +334,7 @@ impl DragNumber {
             relative: prop("relative") != UiValue::Bool(false),
             hide_scrub_cursor: prop("hide-scrub-cursor") == UiValue::Bool(true),
             scrub_input: prop("scrub-input") == UiValue::Bool(true),
+            scrub_group: prop("scrub-group").as_str().unwrap_or_default().into(),
             wheel_adjust: prop("wheel-adjust") == UiValue::Bool(true),
             allow_empty: prop("allow-empty") == UiValue::Bool(true),
             pressed: None,

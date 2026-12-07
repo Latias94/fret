@@ -5,14 +5,17 @@ use fret_core::{
     input::{
         ArenaCandidateId, CandidateState, DispatchOptions, DragAxis, GestureAdmissionError,
         GestureEvents, GestureId, GestureSpec, HitFilter, InputOrigin, InputResponse,
-        InputRoutingVerdict, InputSample, KeyCode, OwnerStamp, PointerButton, PointerCapture,
-        PointerDispatchOptions, PointerLockCursor, PointerSequenceKey,
+        InputRoutingVerdict, InputSample, KeyCode, Modifiers, OwnerStamp, PointerButton,
+        PointerCapture, PointerDispatchOptions, PointerLockCursor, PointerSequenceKey,
     },
     semantics::{SemanticActionRequest, SemanticsActions, SemanticsFlags},
 };
-use fret_data::{DataStore, UiValue};
+use fret_data::{DataStore, UiValue, WriterAuthority};
+use fret_render::Rect;
+use smallvec::{SmallVec, smallvec};
+use smol_str::SmolStr;
 
-use super::BaseRuntime;
+use super::{BaseRuntime, form::PinPasteSnapshot};
 use crate::{
     ControlId, ControlKind, DraftPhase, EditKey, EditOrigin, EditProposal, EffectOp, ValuePort,
     WriteIssue, WriteRejection,
@@ -55,6 +58,14 @@ struct MiddleTabPress {
     key: crate::RowKey,
 }
 
+#[derive(Debug)]
+pub(super) struct ScrubGroup {
+    name: SmolStr,
+    parent: NodeId,
+    last: [f32; 2],
+    members: SmallVec<[ControlId; 4]>,
+}
+
 impl SemanticDispatch {
     fn from_edit(edit_key: Option<EditKey>) -> Self {
         Self {
@@ -77,6 +88,7 @@ pub(crate) enum NumberTextOutcome {
 #[derive(Debug, Clone, Copy)]
 pub struct ControlInputSnapshot {
     focus: Option<NodeId>,
+    pin_paste: Option<PinPasteSnapshot>,
     composing: bool,
     ime_commit: bool,
     capture: Option<PointerCapture>,
@@ -205,6 +217,7 @@ impl BaseRuntime {
         };
         ControlInputSnapshot {
             focus,
+            pin_paste: self.capture_pin_paste(tree, event, focus),
             action_start: tree.pending_actions().len(),
             physical_pointer: origin == InputOrigin::Real,
             composing: focus.is_some_and(|node| tree.marked_range_utf16(node).is_some()),
@@ -353,6 +366,7 @@ impl BaseRuntime {
         control.spec.value_port()?;
         if !control.writable()
             || control.port.is_secret(store)
+            || control.spec.kind == ControlKind::PinInput && self.pin_input_has_private_editor(id)
             || control.spec.kind == ControlKind::Field
                 && (self.text_field_at(tree, target) != Some(id)
                     || tree.semantic_flags(target).contains(SemanticsFlags::SECRET))
@@ -472,9 +486,15 @@ impl BaseRuntime {
         tree: &mut UiTree,
         store: &DataStore,
         surface: NodeId,
-        sample: InputSample,
+        mut sample: InputSample,
         options: DispatchOptions<'_>,
     ) -> InputResponse {
+        if matches!(sample.event, InputEvent::TextCommit(_))
+            && self.owns(tree, store)
+            && let Some(response) = self.filter_pin_input_sample(tree, surface, &mut sample)
+        {
+            return response;
+        }
         if !matches!(
             sample.event,
             InputEvent::PointerDown {
@@ -614,6 +634,7 @@ impl BaseRuntime {
             return;
         }
         if response.ime_owned {
+            self.project_focused_pin_slots(tree, event.seat(), snapshot.focus);
             if matches!(event, InputEvent::KeyDown { stroke, .. } if stroke.key == KeyCode::Escape)
                 && let Some(node) = snapshot.focus
                 && tree.marked_range_utf16(node).is_none()
@@ -651,6 +672,7 @@ impl BaseRuntime {
         let seat = event.seat();
         let ControlInputSnapshot {
             focus: before,
+            pin_paste,
             composing,
             ime_commit,
             capture: capture_before,
@@ -738,7 +760,8 @@ impl BaseRuntime {
             response.consumed |=
                 self.finish_scrub(tree, store, id, submit, ChangeReason::CaptureLost);
         } else {
-            response.consumed |= self.route_pointer(tree, store, surface, event, response.target);
+            response.consumed |=
+                self.route_pointer(tree, store, surface, event, response.target, filter);
         }
         let mut input = RoutedInput {
             tree,
@@ -758,7 +781,7 @@ impl BaseRuntime {
             physical_pointer,
             cleanup_only: false,
         };
-        let text_edit = self.route_text_field(&mut input);
+        let text_edit = self.route_text_field(&mut input, pin_paste);
         input.confirmed_field_edit |= text_edit;
         let collection_first = self.collection_enter_precedes_form(&input);
         let collection_commit = collection_first && self.route_collection(&mut input);
@@ -885,6 +908,12 @@ impl BaseRuntime {
         self.cleanup_tab_presses(&mut input);
         if matches!(
             event,
+            InputEvent::PointerMove { .. } | InputEvent::PointerDown { .. }
+        ) {
+            self.cleanup_toast_hover(&mut input);
+        }
+        if matches!(
+            event,
             InputEvent::WindowFocus(_)
                 | InputEvent::PointerCancel { .. }
                 | InputEvent::PointerLeave { .. }
@@ -929,6 +958,7 @@ impl BaseRuntime {
             );
         }
         self.settle_logical_focus(input.tree);
+        self.project_focused_pin_slots(input.tree, event.seat(), snapshot.focus);
         consumed
     }
 
@@ -1364,6 +1394,7 @@ impl BaseRuntime {
         surface: NodeId,
         event: &InputEvent,
         target: Option<NodeId>,
+        filter: Option<&HitFilter<'_>>,
     ) -> bool {
         match *event {
             InputEvent::PointerDown {
@@ -1394,6 +1425,8 @@ impl BaseRuntime {
                         && !self.can_replace_rejected_draft(id, SeatId::PRIMARY)
                     || !control.writable()
                     || control.port.is_secret(store)
+                    || !number.scrub_group.is_empty()
+                        && control.writer_authority(store) == WriterAuthority::ReadOnly
                     || !tree.can_interact_for_seat(
                         surface,
                         SeatId::PRIMARY,
@@ -1422,7 +1455,11 @@ impl BaseRuntime {
                     id,
                     target,
                     GestureSpec::AxisDrag {
-                        axis: DragAxis::Horizontal,
+                        axis: if number.scrub_group.is_empty() {
+                            DragAxis::Horizontal
+                        } else {
+                            DragAxis::Both
+                        },
                         slop: tree.gesture_slop(pointer),
                     },
                     false,
@@ -1491,7 +1528,8 @@ impl BaseRuntime {
                 else {
                     return false;
                 };
-                if press.is_some() && !self.start_scrub(tree, store, surface, id, active) {
+                let sequence = arena.sequence(active.gesture).copied();
+                if press.is_some() && !self.start_scrub(tree, store, surface, id, active, None) {
                     return self.finish_scrub(
                         tree,
                         store,
@@ -1500,29 +1538,35 @@ impl BaseRuntime {
                         ChangeReason::CaptureLost,
                     );
                 }
-                let control = &self.controls[id];
-                let Behavior::DragNumber(number) = &control.behavior else {
-                    return false;
-                };
-                let Some(scrub) = control.draft.as_ref().and_then(|draft| draft.scrub) else {
-                    return false;
-                };
-                let step = drag_number::step(
-                    number,
-                    drag_number::Event::Move {
-                        scrub,
-                        delta: f64::from(delta),
-                        modifiers: tree.input_modifiers(),
-                    },
-                    control.read_view(),
-                );
-                if let Some(proposal) = step.proposal
-                    && self.preview_edit(tree, id, proposal).is_some()
-                    && let Some(draft) = self.controls[id].draft.as_mut()
-                {
-                    draft.scrub = step.changes;
-                    self.project(tree, id);
+                if let Some(sequence) = sequence {
+                    if press.is_some()
+                        && let Behavior::DragNumber(number) = &self.controls[id].behavior
+                        && !number.scrub_group.is_empty()
+                        && let Some(parent) = tree.parent(self.controls[id].root)
+                    {
+                        self.scrub_groups.insert(
+                            pointer,
+                            ScrubGroup {
+                                name: number.scrub_group.clone(),
+                                parent,
+                                last: sequence.down,
+                                members: smallvec![id],
+                            },
+                        );
+                    }
+                    if self.scrub_groups.contains_key(&pointer) {
+                        return self.move_scrub_group(
+                            tree,
+                            store,
+                            surface,
+                            active,
+                            sequence.last,
+                            delta,
+                            filter,
+                        );
+                    }
                 }
+                self.move_number_scrub(tree, id, delta, tree.input_modifiers());
                 true
             }
             InputEvent::PointerCancel { id } => {
@@ -1533,6 +1577,147 @@ impl BaseRuntime {
                 false
             }
         }
+    }
+
+    fn move_number_scrub(
+        &mut self,
+        tree: &mut UiTree,
+        id: ControlId,
+        delta: f32,
+        modifiers: Modifiers,
+    ) {
+        let control = &self.controls[id];
+        let Behavior::DragNumber(number) = &control.behavior else {
+            return;
+        };
+        let Some(scrub) = control.draft.as_ref().and_then(|draft| draft.scrub) else {
+            return;
+        };
+        let step = drag_number::step(
+            number,
+            drag_number::Event::Move {
+                scrub,
+                delta: f64::from(delta),
+                modifiers,
+            },
+            control.read_view(),
+        );
+        if let Some(proposal) = step.proposal
+            && self.preview_edit(tree, id, proposal).is_some()
+            && let Some(draft) = self.controls[id].draft.as_mut()
+        {
+            draft.scrub = step.changes;
+            self.project(tree, id);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn move_scrub_group(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        surface: NodeId,
+        press: drag_number::Pressed,
+        point: [f32; 2],
+        delta: f32,
+        filter: Option<&HitFilter<'_>>,
+    ) -> bool {
+        let pointer = press.pointer;
+        let group = &self.scrub_groups[&pointer];
+        if !self.valid_scrub_group(tree, surface, group) {
+            return self.finish_scrub(tree, store, pointer, false, ChangeReason::CaptureLost);
+        }
+        let Some(draft) = self.controls[group.members[0]].draft.as_ref() else {
+            return false;
+        };
+        let Some(leader) = draft.scrub else {
+            return false;
+        };
+        let tx = TransactionId(draft.key.tx);
+        let modifiers = tree.input_modifiers();
+        let mut crossed = SmallVec::<[_; 4]>::new();
+        if point[1] != group.last[1] {
+            for &root in tree.children(group.parent) {
+                let Some(id) = self.control(root).filter(|id| !group.members.contains(id)) else {
+                    continue;
+                };
+                let control = &self.controls[id];
+                let Behavior::DragNumber(number) = &control.behavior else {
+                    continue;
+                };
+                if number.scrub_group != group.name || tree.interaction_root(root) != surface {
+                    continue;
+                }
+                let Some(target) = control.part(HANDLE).or_else(|| control.part(INPUT)) else {
+                    continue;
+                };
+                if number.pressed.is_some()
+                    || control.draft.is_some()
+                        && !self.can_replace_rejected_draft(id, SeatId::PRIMARY)
+                    || control.writer_authority(store) == WriterAuthority::ReadOnly
+                    || !tree.can_interact_for_seat(
+                        surface,
+                        SeatId::PRIMARY,
+                        target,
+                        Interaction::Edit,
+                    )
+                    || control
+                        .part(INPUT)
+                        .is_some_and(|input| tree.marked_range_utf16(input).is_some())
+                {
+                    continue;
+                }
+                if let Some(bounds) = tree.visual_bounds(root)
+                    && let Some((entry, inside)) =
+                        pointer_segment_crossing(bounds, group.last, point)
+                    && tree
+                        .hit_test_with(surface, inside, filter)
+                        .and_then(|hit| self.target(tree, hit))
+                        .is_some_and(|(owner, _)| owner == id)
+                {
+                    crossed.push((entry, id, target));
+                }
+            }
+        }
+        crossed.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        for (_, id, target) in crossed {
+            let member = drag_number::Pressed { target, ..press };
+            if self.start_scrub(tree, store, surface, id, member, Some((tx, leader))) {
+                self.scrub_groups
+                    .get_mut(&pointer)
+                    .expect("active scrub group")
+                    .members
+                    .push(id);
+            }
+        }
+        // Copy IDs one by one so projecting a member can retire the gesture in place.
+        self.scrub_groups
+            .get_mut(&pointer)
+            .expect("active scrub group")
+            .last = point;
+        let mut index = 0;
+        while let Some(&id) = self
+            .scrub_groups
+            .get(&pointer)
+            .and_then(|group| group.members.get(index))
+        {
+            self.move_number_scrub(tree, id, delta, modifiers);
+            index += 1;
+        }
+        true
+    }
+
+    fn valid_scrub_group(&self, tree: &UiTree, surface: NodeId, group: &ScrubGroup) -> bool {
+        group.members.iter().all(|&id| self.controls.get(id).is_some_and(|control| {
+            matches!(&control.behavior, Behavior::DragNumber(number) if number.scrub_group == group.name)
+                && tree.parent(control.root) == Some(group.parent)
+                && tree.interaction_root(control.root) == surface
+                && control.writable()
+                && control.draft.as_ref().is_some_and(|draft| {
+                    draft.matches_nodes(tree, control.root)
+                        && tree.can_interact_for_seat(surface, draft.key.seat, draft.target, Interaction::Edit)
+                })
+        }))
     }
 
     fn cancel_lost_scrubs(&mut self, tree: &mut UiTree, store: &mut DataStore, event: &InputEvent) {
@@ -1594,6 +1779,7 @@ impl BaseRuntime {
         surface: NodeId,
         id: ControlId,
         press: drag_number::Pressed,
+        join: Option<(TransactionId, drag_number::Scrub)>,
     ) -> bool {
         let control = &self.controls[id];
         let Behavior::DragNumber(number) = &control.behavior else {
@@ -1604,7 +1790,7 @@ impl BaseRuntime {
             drag_number::Event::Press(press),
             control.read_view(),
         );
-        let (Some(scrub), Some(proposal), [EffectOp::Capture(capture)]) =
+        let (Some(mut scrub), Some(proposal), [EffectOp::Capture(capture)]) =
             (step.changes, step.proposal, step.effects.as_slice())
         else {
             return false;
@@ -1614,14 +1800,16 @@ impl BaseRuntime {
         } else {
             PointerLockCursor::Visible
         };
-        if !tree.capture_gesture_edit_pointer(press.gesture, press.candidate, *capture, cursor) {
+        if join.is_none()
+            && !tree.capture_gesture_edit_pointer(press.gesture, press.candidate, *capture, cursor)
+        {
             return false;
         }
         if self.can_replace_rejected_draft(id, SeatId::PRIMARY) {
             self.cancel_edit(tree, id, false, ChangeReason::Drag);
         }
         if self
-            .begin_edit(
+            .begin_edit_in(
                 tree,
                 id,
                 EditOrigin {
@@ -1631,11 +1819,17 @@ impl BaseRuntime {
                     source: press.pointer.source(),
                 },
                 proposal.reason,
+                join.map(|(tx, _)| tx),
             )
             .is_none()
         {
-            let _ = tree.release_pointer_capture(press.pointer, press.target);
+            if join.is_none() {
+                let _ = tree.release_pointer_capture(press.pointer, press.target);
+            }
             return false;
+        }
+        if let Some((_, leader)) = join {
+            scrub.inherit_travel(leader, tree.input_modifiers());
         }
         let relative = matches!(proposal.mode, EditMode::RelativeDelta(_));
         self.preview_edit(tree, id, proposal);
@@ -1828,6 +2022,22 @@ impl BaseRuntime {
         let Some(id) = self.scrubs.remove(&pointer) else {
             return false;
         };
+        if let Some(group) = self.scrub_groups.remove(&pointer) {
+            let submit = submit
+                && self.controls.get(id).is_some_and(|control| {
+                    self.valid_scrub_group(tree, tree.interaction_root(control.root), &group)
+                });
+            self.release_scrub_group(tree, &group);
+            if !submit || !self.submit_scrub_group(tree, store, &group.members) {
+                for id in group.members {
+                    if self.controls.contains_key(id) {
+                        self.cancel_edit(tree, id, false, reason);
+                        self.project(tree, id);
+                    }
+                }
+            }
+            return true;
+        }
         if !self.controls.contains_key(id) {
             return false;
         }
@@ -1869,6 +2079,49 @@ impl BaseRuntime {
             self.project(tree, id);
         }
         true
+    }
+
+    fn release_scrub_group(&mut self, tree: &mut UiTree, group: &ScrubGroup) {
+        for &id in &group.members {
+            if let Some(draft) = self
+                .controls
+                .get_mut(id)
+                .and_then(|state| state.draft.as_mut())
+            {
+                if id == group.members[0]
+                    && let Some(scrub) = draft.scrub
+                {
+                    tree.cancel_gesture_candidate(scrub.press.gesture, scrub.press.candidate);
+                }
+                draft.scrub = None;
+            }
+        }
+    }
+
+    pub(super) fn cancel_scrub_group_for(
+        &mut self,
+        tree: &mut UiTree,
+        id: ControlId,
+        reason: ChangeReason,
+    ) {
+        let pointer = self
+            .controls
+            .get(id)
+            .and_then(|control| Some(control.draft.as_ref()?.scrub?.press.pointer));
+        let Some(pointer) = pointer else {
+            return;
+        };
+        let Some(group) = self.scrub_groups.remove(&pointer) else {
+            return;
+        };
+        self.scrubs.remove(&pointer);
+        self.release_scrub_group(tree, &group);
+        for peer in group.members.into_iter().filter(|&peer| peer != id) {
+            if self.controls.contains_key(peer) {
+                self.cancel_edit(tree, peer, false, reason);
+                self.project(tree, peer);
+            }
+        }
     }
 
     fn number_text_pending(&self, id: ControlId, seat: SeatId) -> bool {
@@ -1961,4 +2214,38 @@ impl BaseRuntime {
             self.project(tree, id);
         }
     }
+}
+
+// Intersect a coalesced motion segment with a control's border box. Sampling
+// inside the intersection lets the normal hit test check clips and overlays.
+pub(super) fn pointer_segment_crossing(
+    bounds: Rect,
+    from: [f32; 2],
+    to: [f32; 2],
+) -> Option<(f32, [f32; 2])> {
+    let mut enter = 0.0_f32;
+    let mut exit = 1.0_f32;
+    let delta = [to[0] - from[0], to[1] - from[1]];
+    for (axis, start, end) in [
+        (0, bounds.x, bounds.x + bounds.width),
+        (1, bounds.y, bounds.y + bounds.height),
+    ] {
+        if delta[axis] == 0.0 {
+            if !(start..=end).contains(&from[axis]) {
+                return None;
+            }
+        } else {
+            let a = (start - from[axis]) / delta[axis];
+            let b = (end - from[axis]) / delta[axis];
+            enter = enter.max(a.min(b));
+            exit = exit.min(a.max(b));
+        }
+    }
+    let fraction = (enter + exit) * 0.5;
+    (enter < exit).then(|| {
+        (
+            enter,
+            std::array::from_fn(|axis| from[axis] + fraction * delta[axis]),
+        )
+    })
 }

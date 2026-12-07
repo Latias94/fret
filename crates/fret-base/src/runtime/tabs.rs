@@ -2,11 +2,12 @@ use std::{iter::successors, time::Duration};
 
 use fret_core::{
     ChangeReason, ChangeSource, CollectionTopology, EditMode, EditPhase, InputEvent,
-    ItemEligibility, KeyCode, NavDirection, NodeId, PointerId, PseudoState, SeatId, UiTree,
-    WakeReason,
+    ItemEligibility, KeyCode, NavDirection, NodeId, PointerButton, PointerId, PseudoState, SeatId,
+    UiTree, WakeReason,
     behaviors::{Interaction, KeepLifecycle, selection::LinearNavDelegate},
     input::TransactionId,
     semantics::Orientation,
+    text::TextLayoutCache,
 };
 use fret_data::{
     DataStore, PathId, PathOrigin, UiValue, WriterAuthority,
@@ -29,7 +30,7 @@ use crate::{
         },
     },
     port::WriteRoute,
-    registry::{CLOSE, INDICATOR, PANEL, TAB, TRIGGER},
+    registry::{CLOSE, INDICATOR, PANEL, STRIP, TAB, TRIGGER},
 };
 
 struct HeaderTopology<'nodes, I> {
@@ -118,7 +119,44 @@ impl Tabs {
 
 impl BaseRuntime {
     pub(super) fn route_tabs_close(&mut self, input: &mut RoutedInput<'_>) -> bool {
+        self.update_tab_close_widths(input);
         let seat = input.event.seat();
+        if let InputEvent::PointerUp {
+            id: pointer,
+            point,
+            button: PointerButton::Primary,
+        } = *input.event
+            && input.physical_pointer
+            && !input.composing
+            && !input.confirmed_field_edit
+            && input.tree.pointer_hover_eligible(pointer)
+            && let Some(target) = input.tree.input_activation()
+            && let Some(owner) = self.part_owner(target).filter(|owner| owner.part == CLOSE)
+            && matches!(&self.controls[owner.control].behavior, Behavior::Tabs(tabs) if tabs.lock_close_width)
+        {
+            let source = input.source();
+            if self
+                .request_tab_close(
+                    input.tree,
+                    input.surface,
+                    owner.control,
+                    target,
+                    seat,
+                    source,
+                )
+                .is_some()
+            {
+                let control = &mut self.controls[owner.control];
+                let strip = control.part(STRIP).unwrap_or(control.root);
+                if let Behavior::Tabs(tabs) = &mut control.behavior {
+                    tabs.lock_remaining_widths(input.tree, strip, target, pointer, point);
+                    if tabs.close_widths.is_some() {
+                        self.tab_close_width_locks.insert(owner.control);
+                    }
+                }
+                return true;
+            }
+        }
         if let InputEvent::KeyDown {
             stroke,
             repeat: false,
@@ -203,6 +241,7 @@ impl BaseRuntime {
     }
 
     pub(super) fn cleanup_tab_presses(&mut self, input: &mut RoutedInput<'_>) {
+        self.update_tab_close_widths(input);
         match *input.event {
             InputEvent::PointerCancel { id }
             | InputEvent::PointerLeave { id }
@@ -230,6 +269,85 @@ impl BaseRuntime {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn update_tab_close_widths(&mut self, input: &mut RoutedInput<'_>) {
+        self.tab_close_width_locks.retain(|&id| {
+            let Some(control) = self.controls.get_mut(id) else {
+                return false;
+            };
+            let Behavior::Tabs(tabs) = &mut control.behavior else {
+                return false;
+            };
+            let Some(widths) = &mut tabs.close_widths else {
+                return false;
+            };
+            if widths.surface.node != input.surface {
+                return true;
+            }
+            let keep = match *input.event {
+                InputEvent::WindowFocus(false) => false,
+                InputEvent::PointerLeave { id } | InputEvent::PointerCancel { id } => {
+                    id != widths.pointer
+                }
+                InputEvent::PointerMove { id, point, .. }
+                | InputEvent::PointerDown { id, point, .. }
+                | InputEvent::PointerUp { id, point, .. }
+                    if id == widths.pointer && input.physical_pointer =>
+                {
+                    widths.point = point;
+                    widths.contains(input.tree, point)
+                }
+                _ => true,
+            };
+            if !keep {
+                tabs.release_close_widths(input.tree);
+            }
+            keep
+        });
+    }
+
+    pub(super) fn release_tab_close_widths(&mut self, tree: &mut UiTree, id: ControlId) {
+        self.tab_close_width_locks.remove(&id);
+        if let Some(control) = self.controls.get_mut(id)
+            && let Behavior::Tabs(tabs) = &mut control.behavior
+        {
+            tabs.release_close_widths(tree);
+        }
+    }
+
+    pub(super) fn release_mount_tab_close_widths(
+        &mut self,
+        tree: &mut UiTree,
+        mount: &MountedBlueprint,
+    ) {
+        let Some(controls) = self.mount_controls.get(&mount.root_instance()) else {
+            return;
+        };
+        let locked: SmallVec<[_; 4]> = self
+            .tab_close_width_locks
+            .intersection(&controls.ids)
+            .copied()
+            .collect();
+        for id in locked {
+            self.release_tab_close_widths(tree, id);
+        }
+    }
+
+    fn reconcile_tab_close_widths(&mut self, tree: &mut UiTree, id: ControlId) {
+        let control = &mut self.controls[id];
+        let strip = control.part(STRIP).unwrap_or(control.root);
+        let Behavior::Tabs(tabs) = &mut control.behavior else {
+            return;
+        };
+        tabs.sync_close_widths(tree, strip, |node| {
+            self.owners
+                .get(&node)
+                .is_some_and(|owner| owner.control == id && owner.part == TAB)
+        });
+        if tabs.close_widths.is_none() {
+            self.tab_close_width_locks.remove(&id);
         }
     }
 
@@ -451,6 +569,9 @@ impl BaseRuntime {
     }
 
     pub(super) fn sync_tabs(&mut self, tree: &mut UiTree, id: ControlId) {
+        if self.tab_close_width_locks.contains(&id) {
+            self.reconcile_tab_close_widths(tree, id);
+        }
         let control = &mut self.controls[id];
         let Behavior::Tabs(tabs) = &mut control.behavior else {
             return;
@@ -940,15 +1061,36 @@ impl BaseRuntime {
 
     /// Reconciles controller geometry after the caller completes layout.
     pub fn sync_layout(&mut self, tree: &mut UiTree) {
+        self.sync_control_layout(tree, None);
+    }
+
+    /// Reconciles controller geometry with the text cache used for layout.
+    /// Use this after text layout to include elided text in tooltip overflow checks.
+    pub fn sync_layout_with_text(&mut self, tree: &mut UiTree, text: &mut TextLayoutCache) {
+        self.sync_control_layout(tree, Some(text));
+    }
+
+    fn sync_control_layout(&mut self, tree: &mut UiTree, text: Option<&mut TextLayoutCache>) {
         if self.owner.is_none_or(|owner| owner.0 != tree.id()) {
             return;
         }
         self.sync_range_layout(tree);
         self.sync_choice_credentials(tree);
         self.sync_accessibility_tab_focus(tree);
+        self.sync_tooltip_truncation(tree, text);
         self.sync_overlay_anchors(tree, None);
         self.reconcile_menu_pointer_focus(tree);
         self.sync_paused_toasts(tree);
+        let locked: SmallVec<[_; 4]> = self.tab_close_width_locks.iter().copied().collect();
+        for id in locked {
+            if matches!(&self.controls[id].behavior, Behavior::Tabs(tabs)
+                if tabs.close_widths.as_ref().is_some_and(|widths| widths.contains(tree, widths.point)))
+            {
+                self.reconcile_tab_close_widths(tree, id);
+            } else {
+                self.release_tab_close_widths(tree, id);
+            }
+        }
         let indicators: smallvec::SmallVec<[_; 4]> = self.indicators.iter().copied().collect();
         for id in indicators {
             self.sync_indicator(tree, id);
