@@ -3,12 +3,20 @@ use fret_fuzz::{MAX_INPUT_BYTES, asset_uri, blueprint, expression, patch_batch, 
 
 #[test]
 fn blueprint_corpus() {
-    let panel = include_bytes!("../corpus/parse_blueprint/panel.fret");
-    let parsed = blueprint(panel).unwrap().unwrap();
-    assert_eq!(parsed.declarations("template").count(), 1);
+    for seed in [
+        include_bytes!("../corpus/parse_blueprint/panel.fret").as_slice(),
+        include_bytes!("../corpus/parse_blueprint/trailing_operators.fret").as_slice(),
+    ] {
+        let parsed = blueprint(seed).unwrap().unwrap();
+        assert_eq!(parsed.declarations("template").count(), 1);
+    }
 
     let truncated = include_bytes!("../corpus/parse_blueprint/truncated.fret");
     assert!(matches!(blueprint(truncated), Some(Err(_))));
+
+    let late_modifier = include_bytes!("../corpus/parse_blueprint/late_self_modifier.fret");
+    let error = blueprint(late_modifier).unwrap().unwrap_err();
+    assert!(error.to_string().contains("must appear before child nodes"));
 }
 
 #[test]

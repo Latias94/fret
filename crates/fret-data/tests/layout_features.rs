@@ -59,7 +59,7 @@ fn authored_grid_supports_placement_and_implicit_tracks() {
                     width: 10px
                     height: 8px
                 }
-                box &auto {
+                box &auto_cell {
                     key: "auto";
                     grid-column: "span 2"
                     grid-row: "auto"

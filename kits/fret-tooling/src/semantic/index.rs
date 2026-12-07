@@ -1,4 +1,7 @@
-use fret_syntax::{SyntaxElement, SyntaxKind as K, SyntaxNode, SyntaxToken, TextRange};
+use fret_syntax::{
+    SyntaxElement, SyntaxKind as K, SyntaxNode, SyntaxToken, TextRange,
+    ast::{AstNode, On},
+};
 
 use super::*;
 
@@ -217,7 +220,12 @@ impl DocumentIndex {
                 self.collect_slot_bindings(node);
             }
             K::ForNode | K::On | K::Consume => {
-                if let Some(token) = identifier(node, 1) {
+                let binder = if node.kind() == K::On {
+                    On::cast(node.clone()).and_then(|on| on.payload_binder())
+                } else {
+                    identifier(node, 1)
+                };
+                if let Some(token) = binder {
                     if node.kind() == K::Consume {
                         if token.text() == "as"
                             && let Some(alias) = identifier(node, 2)
