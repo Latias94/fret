@@ -67,6 +67,14 @@ impl DateFormatSpec {
         Ok(Self { order, separator })
     }
 
+    pub fn order(self) -> DateOrder {
+        self.order
+    }
+
+    pub fn separator(self) -> char {
+        self.separator
+    }
+
     pub fn format(self, date: Date) -> SmolStr {
         let (year, month, day, sep) = (date.year(), date.month(), date.day(), self.separator);
         let year = format_year(year);
@@ -305,7 +313,7 @@ pub(crate) fn to_24_hour(hour: i8, pm: bool) -> i8 {
     hour % 12 + if pm { 12 } else { 0 }
 }
 
-fn format_year(year: i16) -> SmolStr {
+pub(crate) fn format_year(year: i16) -> SmolStr {
     if year < 0 {
         format_smolstr!("-{:04}", year.unsigned_abs())
     } else {

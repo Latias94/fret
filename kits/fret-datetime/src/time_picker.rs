@@ -12,7 +12,8 @@ use thiserror::Error;
 
 use crate::{
     CalendarLocaleLabels, HourCycle, PickerEditKey, PickerUpdate, Time, TimeFormatSpec,
-    edit::PickerSession, format::to_24_hour,
+    edit::{PickerSession, key_digit},
+    format::to_24_hour,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,6 +127,10 @@ impl TimePickerState {
             first_digit: None,
             edit: PickerSession::new(value.clamp(min, max)),
         })
+    }
+
+    pub(crate) fn embed(&mut self) {
+        self.edit.embed();
     }
 
     pub fn options(&self) -> &TimePickerOptions {
@@ -448,7 +453,7 @@ impl TimePickerState {
         )
     }
 
-    fn slot_allowed(&self, time: Time) -> bool {
+    pub(crate) fn slot_allowed(&self, time: Time) -> bool {
         let (min, max) = self.bounds();
         (min..=max).contains(&time)
     }
@@ -499,26 +504,5 @@ impl TimePickerState {
             self.edit.live(time, &mut update);
         }
         update
-    }
-}
-
-fn key_digit(key: &KeyCode) -> Option<u8> {
-    use KeyCode::*;
-    match key {
-        Character(text) => match text.as_bytes() {
-            [digit @ b'0'..=b'9'] => Some(digit - b'0'),
-            _ => None,
-        },
-        Numpad0 => Some(0),
-        Numpad1 => Some(1),
-        Numpad2 => Some(2),
-        Numpad3 => Some(3),
-        Numpad4 => Some(4),
-        Numpad5 => Some(5),
-        Numpad6 => Some(6),
-        Numpad7 => Some(7),
-        Numpad8 => Some(8),
-        Numpad9 => Some(9),
-        _ => None,
     }
 }
