@@ -1,0 +1,318 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Fret — Hostless Retained UI Engine in Pure Rust</title>
+  <meta name="description" content="Pure-Rust, hostless, data-driven retained UI engine for desktop apps, 3D studio workbenches, and in-game HUDs. Embed directly into your wgpu::RenderPass or run on Canvas2D/CPU.">
+  <link rel="icon" href="./assets/fret-icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="./assets/style.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="wrap nav-bar">
+      <a class="brand" href="./">
+        <img src="./assets/fret-icon.svg" alt="Fret logo">
+        <span>Fret</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a class="active" href="./">Overview</a>
+        <a class="hide-sm" href="#why">Why Fret</a>
+        <a class="hide-sm" href="#quick-taste">Quick Taste</a>
+        <a class="hide-sm" href="#architecture">Architecture</a>
+        <a href="./demos/">Demos</a>
+        <a class="btn btn-primary btn-sm" href="./demos/">Launch Live WASM →</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <div class="wrap hero">
+      <div class="hero-grid">
+        <div>
+          <span class="badge badge-cyan">Pure Rust · unsafe_code = "forbid" · Hostless</span>
+          <h1>Retained UI built to live inside your engine and render graph.</h1>
+          <p class="hero-lead">
+            A data-driven retained UI kernel for <strong>desktop tools</strong>, <strong>3D studio workbenches</strong>, and <strong>in-game HUDs</strong>.
+            Record directly into your existing <code>wgpu::RenderPass</code>, rasterize dirty rectangles with <code>fret-cpu</code>, or opt into <code>fret-host</code>.
+          </p>
+          <blockquote class="anchor-quote">
+            Think <strong>NoesisGUI / Unity UI Toolkit / Unreal Slate</strong> in pure Rust — not a window-first app framework like GPUI or Iced, and not an immediate-mode debug UI like <code>egui</code>.
+          </blockquote>
+          <div class="hero-actions">
+            <a class="btn btn-primary" href="./demos/">Explore Live WASM Demos →</a>
+            <a class="btn" href="https://github.com/Latias94/fret">GitHub Repository</a>
+            <a class="btn" href="https://github.com/Latias94/fret/blob/main/docs/fret-language-spec.md">@fret(1) Spec</a>
+          </div>
+        </div>
+
+        <div class="media-frame">
+          <img src="./media/three_kingdoms_showcase.gif" alt="Three Kingdoms stylized RPG menu rendered by Fret in a single GPU pass">
+          <div class="media-caption">
+            <span>Stylized RPG Menu · Single GPU Pass · <code>.fret</code> Declarative UI</span>
+            <a href="./demos/">All Demos →</a>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <section id="budgets">
+      <div class="wrap">
+        <div class="section-head">
+          <div>
+            <h2>Enforced Runtime Budgets</h2>
+            <p class="section-sub">Measured and enforced by CI contract gates — not marketing adjectives.</p>
+          </div>
+          <a class="badge badge-blue" href="https://github.com/Latias94/fret/blob/main/docs/contracts.md">docs/contracts.md →</a>
+        </div>
+        <div class="kpi-grid">
+          <div class="kpi">
+            <div class="kpi-val">&le; 8.60 MB</div>
+            <div class="kpi-label">10,000 Laid-Out Nodes (64-bit)</div>
+            <p class="kpi-note">Compact SoA <code>UiTree</code>: 8.32 MB pre-layout, 8.49 MB post-layout measured.</p>
+          </div>
+          <div class="kpi">
+            <div class="kpi-val">0 B / frame</div>
+            <div class="kpi-label">Warmed Hot Path</div>
+            <p class="kpi-note">Zero Rust heap allocations and zero GPU instance/atlas uploads on settled frames.</p>
+          </div>
+          <div class="kpi">
+            <div class="kpi-val">&le; 64 B ABI</div>
+            <div class="kpi-label">Shared GPU &amp; CPU DrawList</div>
+            <p class="kpi-note"><code>DrawCmd &le; 64 B</code>, <code>QuadInstance &le; 64 B</code>, <code>GlyphInstance &le; 48 B</code>, 5-WGSL cap.</p>
+          </div>
+          <div class="kpi">
+            <div class="kpi-val">O(1) / O(W)</div>
+            <div class="kpi-label">Bounded Cascade &amp; Lists</div>
+            <p class="kpi-note">Single-node style matching (no <code>:has()</code>) and 1D/2D windowed virtualization.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="why">
+      <div class="wrap">
+        <div class="section-head">
+          <div>
+            <h2>Why Fret?</h2>
+            <p class="section-sub">Four engineering guarantees built for engines, workbenches, and interactive tools.</p>
+          </div>
+        </div>
+        <div class="grid-2">
+          <article class="card">
+            <h3>1. You Own the Loop, Clock &amp; Render Graph</h3>
+            <p>
+              No <code>App::new().run()</code> hijacking your main loop. Inject monotonic time, inputs, assets, and locales.
+              Render into your own <code>wgpu::RenderPass</code> across <code>ScreenOverlay</code>, <code>Offscreen</code> textures,
+              and depth-tested, ray-picked <code>WorldSpace3D</code> panels — or rasterize dirty rects with <code>fret-cpu</code>.
+            </p>
+          </article>
+          <article class="card">
+            <h3>2. Predictable by Construction</h3>
+            <p>
+              Explicit reactive dependency graphs and single-node cascade matching mean updating a health bar, scrubbing a slider,
+              or scrolling a 100k-row console never triggers full-tree layout passes or CSS selector storms.
+            </p>
+          </article>
+          <article class="card">
+            <h3>3. Undo-Ready Host Transactions &amp; Multi-Selection</h3>
+            <p>
+              Progressive complexity: local UI state stays a one-liner (<code>open &lt;=&gt; options_open</code>). When edits cross into
+              your authoritative model or a multi-select inspector (3D editor, CAD, DAW, workbench), native
+              <code>Begin / Live / Commit / Cancel</code> leases and 4-state <code>Consensus&lt;T&gt;</code> keep your Undo stack authoritative.
+            </p>
+          </article>
+          <article class="card">
+            <h3>4. Safe Stateful Hot-Reload &amp; Zero-Trust <code>.fretb</code></h3>
+            <p>
+              Declarative <code>@fret(1)</code> assets reconcile in place with an auditable <strong>Survivor Map</strong>
+              (<code>PatchImpactReport</code>), preserving focus, scroll anchors, drafts, and active IME preedit.
+              Production builds can mount span-free <code>.fretb</code> binaries with zero <code>fret-syntax</code> dependency while
+              enforcing <code>GpuAdmissionLimits</code> and <code>Secret</code> taint boundaries.
+            </p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="quick-taste">
+      <div class="wrap">
+        <div class="section-head">
+          <div>
+            <h2>Quick Taste: <code>.fret</code> + Rust Host</h2>
+            <p class="section-sub">Statically linked bindings via <code>fret-bindgen</code> — zero stringly-typed paths, zero script VM.</p>
+          </div>
+          <a class="btn btn-sm" href="./demos/playground/">Try Live in Playground →</a>
+        </div>
+        <div class="code-grid">
+          <div class="code-panel">
+            <div class="code-bar">
+              <span>hud.fret · @fret(1)</span>
+              <button class="copy-btn" data-copy="fret-snippet" type="button">Copy</button>
+            </div>
+            <pre id="fret-snippet">@fret(1)
+extern mana: Int = "player.mana"
+action cast(u64) = "hud.cast"
+
+style (.cast-btn) {
+    padding-inline: 14px
+    bg: oklch(0.55, 0.18, 250deg)
+    :hover:not(:disabled) { bg: oklch(0.65, 0.20, 250deg) }
+}
+
+export template SkillBar {
+    base_button &amp;trigger {
+        class: "cast-btn"
+        disabled: mana &lt; 25
+        on press =&gt; emit cast(1u64)
+        text(f"Cast Rift ({mana} MP)")
+    }
+}</pre>
+          </div>
+          <div class="code-panel">
+            <div class="code-bar">
+              <span>engine_frame.rs · fret-bindgen + fret-wgpu</span>
+              <button class="copy-btn" data-copy="rust-snippet" type="button">Copy</button>
+            </div>
+            <pre id="rust-snippet">use fret_base::UiSurfaceRuntime;
+use fret_data::frame::SurfaceFrame;
+use fret_wgpu::UiRenderPass;
+use hud_ui::{Action, Bindings};
+
+// 1. Project host state through strongly-typed handles
+let _ = bindings.paths.writer(&amp;mut store).set_player_mana(player.mana);
+
+// 2. Drain &amp; settle UI intents against your domain model / Undo stack
+for raw in store.drain_actions(&amp;mut tree) {
+    if let Some(Action::Cast(slot_id)) = bindings.decode_action(&amp;raw) {
+        game_world.try_cast(slot_id);
+    }
+}
+
+// 3. Flush reactive bindings, lay out, extract DrawList &amp; record in your pass
+UiSurfaceRuntime::new(
+    SurfaceFrame { tree: &amp;mut tree, store: &amp;mut store, text: &amp;mut text,
+                   paint_cache: &amp;mut paint, draw_list: &amp;mut draw_list },
+    &amp;mut base,
+).step(frame_input, [&amp;mut mount])?;
+
+renderer.prepare_with_resolver(&amp;mut pass_state, &amp;queue, &amp;draw_list, target, surface, &amp;text)?;
+let mut ui_pass = UiRenderPass::new(&amp;mut caller_wgpu_rpass, attachment_size);
+renderer.render_screen(&amp;pass_state, &amp;mut ui_pass)?;</pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="non-goals">
+      <div class="wrap">
+        <div class="section-head">
+          <div>
+            <h2>When NOT to Use Fret</h2>
+            <p class="section-sub">Explicit boundaries so you can decide in 30 seconds.</p>
+          </div>
+        </div>
+        <div class="grid-2">
+          <div class="card">
+            <h3>10-Line Debug Overlays → Use <code>egui</code></h3>
+            <p>If you want immediate-mode Rust directly reading and mutating <code>&amp;mut state</code> with zero data-projection seam, <code>egui</code> is faster to write.</p>
+          </div>
+          <div class="card">
+            <h3>Window-First Rust Desktop Apps → Look at GPUI or Iced</h3>
+            <p>Fret is designed to live inside an engine or tool host first; its standalone <code>fret-host</code> shell is optional.</p>
+          </div>
+          <div class="card">
+            <h3>Consumer Mobile Native Chrome → Use Platform Native UI</h3>
+            <p>Fret does not mimic iOS Liquid Glass or mobile OS scroll physics. Pair SwiftUI/UIKit or Jetpack Compose with a shared Rust core.</p>
+          </div>
+          <div class="card">
+            <h3>Arbitrary HTML/CSS or JS Web Apps → Use Blitz or WebView</h3>
+            <p>Fret omits tree combinators, <code>:has()</code>, and embedded script VMs by design to guarantee <code>O(1)</code> styling and safe untrusted <code>.fretb</code> mounting.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="architecture">
+      <div class="wrap">
+        <div class="section-head">
+          <div>
+            <h2>Crate Topology &amp; Verification</h2>
+            <p class="section-sub">Zero <code>unsafe</code>, zero <code>chrono</code>, zero <code>fret-syntax</code> when mounting <code>.fretb</code>, enforced by <code>tools/check_boundaries.py</code>.</p>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Layer</th>
+                <th>Crates / Packages</th>
+                <th>Role</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Hostless Kernel</strong></td>
+                <td><code>fret-core</code>, <code>fret-data</code>, <code>fret-render</code></td>
+                <td>Compact SoA <code>UiTree</code>, incremental <code>taffy</code> layout &amp; <code>parley</code> text, 2PC <code>DataStore</code>, <code>.fretb</code> verifier, shared <code>DrawList</code> &amp; <code>DamageRegion</code>.</td>
+              </tr>
+              <tr>
+                <td><strong>Controls &amp; Workbench</strong></td>
+                <td><code>fret-base</code>, <code>fret-inspector</code>, <code>fret-canvas</code>, <code>fret-devtools</code>, <code>fret-dockspace</code></td>
+                <td>Skin-agnostic headless controls, <code>Consensus&lt;T&gt;</code> reflected property editors, 2D vector canvas, on-demand inspector, hostless <code>dockspace</code> adapter.</td>
+              </tr>
+              <tr>
+                <td><strong>Backends &amp; A11y</strong></td>
+                <td><code>fret-wgpu</code>, <code>fret-cpu</code>, <code>fret-a11y</code></td>
+                <td>Caller-owned <code>wgpu</code> pass integration (optional <code>vello</code>), pure-Rust dirty-rect software rasterizer, incremental <code>AccessKit</code> projection.</td>
+              </tr>
+              <tr>
+                <td><strong>Optional Shell</strong></td>
+                <td><code>fret-host</code></td>
+                <td>Standalone <code>winit</code> desktop shell, native accessibility, multi-MIME clipboard, Airspace Firewall, and live hot-reload watcher.</td>
+              </tr>
+              <tr>
+                <td><strong>Tooling &amp; Kits</strong></td>
+                <td><code>fret-syntax</code>, <code>fret-lsp</code>, <code>fret-bindgen</code>, <code>fret-cli</code>, <code>fret-test</code></td>
+                <td>Lossless CST parser, language server, static Rust codegen, formatter, CLI conformance runner, and L1/L2/L3 verification harness.</td>
+              </tr>
+              <tr>
+                <td><strong>Open Registries</strong></td>
+                <td><code>@fret-ui/app</code>, <code>@fret-ui/studio</code>, <code>@fret-ui/icons</code></td>
+                <td>Production <code>.fret</code> skin packages for desktop companion apps and dense 3D studio workbenches.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap footer-row">
+      <span>Fret · Dual-licensed under MIT or Apache-2.0</span>
+      <span>
+        <a href="./demos/">Live WASM Demos</a> ·
+        <a href="https://github.com/Latias94/fret/blob/main/docs/architecture.md">Architecture</a> ·
+        <a href="https://github.com/Latias94/fret/blob/main/docs/engine-integration.md">Engine Integration</a> ·
+        <a href="https://github.com/Latias94/fret">GitHub</a>
+      </span>
+    </div>
+  </footer>
+
+  <script>
+    for (const btn of document.querySelectorAll('[data-copy]')) {
+      btn.addEventListener('click', async () => {
+        const el = document.getElementById(btn.dataset.copy);
+        if (!el) return;
+        try {
+          await navigator.clipboard.writeText(el.textContent);
+          const orig = btn.textContent;
+          btn.textContent = 'Copied';
+          setTimeout(() => { btn.textContent = orig; }, 1400);
+        } catch {}
+      });
+    }
+  </script>
+</body>
+</html>

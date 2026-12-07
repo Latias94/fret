@@ -1,0 +1,239 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Fret Live WASM Demos</title>
+  <meta name="description" content="Interactive WebGPU and Canvas2D WASM showcases powered by Fret's pure-Rust retained UI kernel.">
+  <link rel="icon" href="../assets/fret-icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="wrap nav-bar">
+      <a class="brand" href="../">
+        <img src="../assets/fret-icon.svg" alt="Fret logo">
+        <span>Fret</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="../">Overview</a>
+        <a class="active" href="./">Demos</a>
+        <a class="hide-sm" href="https://github.com/Latias94/fret/blob/main/docs/fret-language-spec.md">@fret(1) Spec</a>
+        <a class="btn btn-sm" href="https://github.com/Latias94/fret">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="wrap" style="padding: 44px 24px 64px;">
+    <div class="section-head" style="margin-bottom: 18px;">
+      <div>
+        <span class="badge badge-cyan">Interactive Browser Showcases</span>
+        <h1 style="margin: 10px 0 6px; font-size: clamp(1.7rem, 3vw, 2.35rem); letter-spacing: -0.025em;">
+          Try Fret in Your Browser
+        </h1>
+        <p class="section-sub">
+          Each demo compiles directly from the Rust workspace to <code>wasm32-unknown-unknown</code> and lazy-loads only when opened.
+          2D demos run everywhere via <code>fret-cpu</code> (Canvas2D); 3D demos run directly on WebGPU.
+        </p>
+      </div>
+      <div id="gpu-cap" class="badge">Probing browser capabilities…</div>
+    </div>
+
+    <div class="filter-bar">
+      <div class="filter-pills" role="tablist" aria-label="Filter demos by backend">
+        <button class="pill active" data-filter="all" type="button">All Demos</button>
+        <button class="pill" data-filter="webgpu" type="button">WebGPU · 3D Pipeline</button>
+        <button class="pill" data-filter="canvas2d" type="button">Canvas2D · Universal</button>
+      </div>
+      <span style="font-size: 0.84rem; color: var(--text-dim);">Zero <code>.wasm</code> committed to Git — built fresh on GitHub Actions</span>
+    </div>
+
+    <div class="grid-3" id="demo-grid">
+      <article class="demo-card" data-backend="webgpu">
+        <div class="demo-thumb">
+          <div class="demo-thumb-placeholder">
+            <div class="demo-meta">
+              <span class="badge badge-green">Live Now</span>
+              <span class="badge badge-cyan">WebGPU · 3D</span>
+            </div>
+            <div>
+              <div style="font-family: var(--font-mono); font-size: 0.78rem; color: var(--cyan); margin-bottom: 4px;">
+                WorldSpace3D + Reverse-Z + WGSL
+              </div>
+              <div style="font-size: 1.05rem; font-weight: 700;">Embedded 3D HUD &amp; Diegetic Panel</div>
+            </div>
+          </div>
+        </div>
+        <div class="demo-body">
+          <h3>3D Embedded Sandbox</h3>
+          <p>
+            Live Reverse-Z 3D cube occluding a ray-picked <code>WorldSpace3D</code> UI panel, custom WGSL glow &amp; particle materials,
+            Hebrew RTL switch, theme palettes, and standard browser Gamepad routing.
+          </p>
+          <div class="demo-foot">
+            <a class="btn btn-primary btn-sm" href="./sandbox/">Open Live Demo →</a>
+            <a style="font-size: 0.82rem;" href="https://github.com/Latias94/fret/blob/main/crates/fret-wgpu/examples/embedded_3d_sandbox.rs">Source</a>
+          </div>
+        </div>
+      </article>
+
+      <article class="demo-card" data-backend="canvas2d">
+        <div class="demo-thumb">
+          <div class="demo-thumb-placeholder">
+            <div class="demo-meta">
+              <span class="badge badge-blue">Phase 1 · Canvas2D</span>
+              <span class="badge badge-green">All Browsers</span>
+            </div>
+            <div>
+              <div style="font-family: var(--font-mono); font-size: 0.78rem; color: var(--green); margin-bottom: 4px;">
+                @fret(1) → PatchImpactReport → fret-cpu
+              </div>
+              <div style="font-size: 1.05rem; font-weight: 700;">Live Hot-Reload Playground</div>
+            </div>
+          </div>
+        </div>
+        <div class="demo-body">
+          <h3>Live <code>.fret</code> Hot-Reload Playground</h3>
+          <p>
+            Edit <code>.fret</code> syntax on the left and watch Fret reconcile the retained tree in place on the right —
+            preserving focus and edit drafts while inspecting the live Survivor Map.
+          </p>
+          <div class="demo-foot">
+            <a class="btn btn-sm" href="./playground/">Open Playground →</a>
+            <a style="font-size: 0.82rem;" href="https://github.com/Latias94/fret/blob/main/docs/fret-language-spec.md">Spec</a>
+          </div>
+        </div>
+      </article>
+
+      <article class="demo-card" data-backend="canvas2d">
+        <div class="demo-thumb">
+          <img src="../media/dual-dark.png" alt="App and Studio dual-registry component gallery preview">
+        </div>
+        <div class="demo-body">
+          <div class="demo-meta">
+            <span class="badge badge-blue">Phase 1 · Canvas2D</span>
+            <span class="badge badge-green">All Browsers</span>
+          </div>
+          <h3>App &amp; Studio Component Gallery</h3>
+          <p>
+            Browse official <code>@fret-ui/app</code> and <code>@fret-ui/studio</code> skins side by side with live
+            Dark, Light, High-Contrast, and RTL direction switching over <code>fret-cpu</code>.
+          </p>
+          <div class="demo-foot">
+            <a class="btn btn-sm" href="./gallery/">Open Gallery →</a>
+            <a style="font-size: 0.82rem;" href="https://github.com/Latias94/fret/tree/main/registries">Registries</a>
+          </div>
+        </div>
+      </article>
+
+      <article class="demo-card" data-backend="canvas2d">
+        <div class="demo-thumb">
+          <img src="../media/three_kingdoms_showcase.gif" alt="Three Kingdoms stylized RPG menu preview">
+        </div>
+        <div class="demo-body">
+          <div class="demo-meta">
+            <span class="badge badge-amber">Phase 2 · Planned WASM</span>
+            <span class="badge">Native Metal/DX12 Ready</span>
+          </div>
+          <h3>Three Kingdoms Stylized RPG Menu</h3>
+          <p>
+            Diagonal polygon masks, opening glass-shatter choreography, tinted swallowtail ribbon sprites,
+            multi-hero carousel, and CJK complex-script layout.
+          </p>
+          <div class="demo-foot">
+            <a class="btn btn-sm" href="https://github.com/Latias94/fret#stylized-rpg-menu--three-kingdoms-three_kingdoms_menu">Details →</a>
+            <span style="font-size: 0.8rem; color: var(--text-dim);">Desktop Ready</span>
+          </div>
+        </div>
+      </article>
+
+      <article class="demo-card" data-backend="webgpu">
+        <div class="demo-thumb">
+          <div class="demo-thumb-placeholder">
+            <div class="demo-meta">
+              <span class="badge badge-amber">Phase 2 · Planned WASM</span>
+              <span class="badge badge-cyan">WebGPU · RenderSlot</span>
+            </div>
+            <div>
+              <div style="font-family: var(--font-mono); font-size: 0.78rem; color: var(--amber); margin-bottom: 4px;">
+                BackdropBlur + DstIn + RadialMenu
+              </div>
+              <div style="font-size: 1.05rem; font-weight: 700;">Phantom // Rift 3D Game HUD</div>
+            </div>
+          </div>
+        </div>
+        <div class="demo-body">
+          <h3>Phantom // Rift — 3D Game HUD</h3>
+          <p>
+            Reverse-Z 3D arena interleaved in one <code>wgpu::RenderPass</code>, frosted <code>BackdropBlur</code> cut-ins,
+            radial cooldown sweeps, <code>AlphaHitMask</code> picking, and gamepad radial wheel.
+          </p>
+          <div class="demo-foot">
+            <a class="btn btn-sm" href="https://github.com/Latias94/fret/blob/main/examples/phantom_hud.fret">HUD Source →</a>
+            <span style="font-size: 0.8rem; color: var(--text-dim);">Desktop Ready</span>
+          </div>
+        </div>
+      </article>
+
+      <article class="demo-card" data-backend="webgpu">
+        <div class="demo-thumb">
+          <div class="demo-thumb-placeholder">
+            <div class="demo-meta">
+              <span class="badge badge-amber">Phase 2 · Planned WASM</span>
+              <span class="badge badge-cyan">WebGPU · Studio</span>
+            </div>
+            <div>
+              <div style="font-family: var(--font-mono); font-size: 0.78rem; color: #8bc1ff; margin-bottom: 4px;">
+                dockspace + 100k Console + Consensus&lt;T&gt;
+              </div>
+              <div style="font-size: 1.05rem; font-weight: 700;">Studio 3D Workbench</div>
+            </div>
+          </div>
+        </div>
+        <div class="demo-body">
+          <h3>Studio 3D / GPU Workbench</h3>
+          <p>
+            Dense <code>@fret-ui/studio</code> editor wrapping a live 3D viewport: split/tab/floating panes,
+            virtualized outliner &amp; 100k log console, multi-select Undo inspector, and curve/gradient editors.
+          </p>
+          <div class="demo-foot">
+            <a class="btn btn-sm" href="https://github.com/Latias94/fret/tree/main/crates/fret-host/examples/editor">Editor Source →</a>
+            <span style="font-size: 0.8rem; color: var(--text-dim);">Desktop Ready</span>
+          </div>
+        </div>
+      </article>
+    </div>
+  </main>
+
+  <footer>
+    <div class="wrap footer-row">
+      <span>Fret Interactive Showcases · <a href="../">Back to Overview</a></span>
+      <span><a href="https://github.com/Latias94/fret/blob/main/docs/plans/20-official-site-and-live-wasm-showcase.md">Plan 20 Roadmap</a></span>
+    </div>
+  </footer>
+
+  <script>
+    const cap = document.getElementById('gpu-cap');
+    if (navigator.gpu) {
+      cap.textContent = 'WebGPU + Canvas2D Ready';
+      cap.className = 'badge badge-green';
+    } else {
+      cap.textContent = 'Canvas2D Mode (WebGPU unavailable in this browser)';
+      cap.className = 'badge badge-amber';
+    }
+
+    const pills = document.querySelectorAll('[data-filter]');
+    const cards = document.querySelectorAll('#demo-grid .demo-card');
+    for (const pill of pills) {
+      pill.addEventListener('click', () => {
+        for (const p of pills) p.classList.remove('active');
+        pill.classList.add('active');
+        const mode = pill.dataset.filter;
+        for (const card of cards) {
+          card.style.display = (mode === 'all' || card.dataset.backend === mode) ? '' : 'none';
+        }
+      });
+    }
+  </script>
+</body>
+</html>

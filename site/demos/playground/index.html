@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Fret · Live .fret Hot-Reload Playground (Canvas2D)</title>
+  <link rel="icon" href="../../assets/fret-icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../../assets/style.css">
+  <style>
+    .play-split {
+      display: grid;
+      grid-template-columns: minmax(320px, 0.92fr) 1.08fr;
+      height: 100%;
+      min-height: 0;
+    }
+    .play-pane {
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      padding: 0;
+      border-top: none;
+      border-right: 1px solid var(--border);
+    }
+    .play-pane .fallback-box { margin: auto 24px; }
+    .play-pane:last-child { border-right: none; }
+    .play-editor {
+      flex: 1;
+      width: 100%;
+      border: 0;
+      resize: none;
+      padding: 16px;
+      background: var(--bg-code);
+      color: #dbe6fb;
+      font-family: var(--font-mono);
+      font-size: 0.88rem;
+      line-height: 1.55;
+      outline: none;
+    }
+    .play-report {
+      border-top: 1px solid var(--border);
+      background: var(--bg-elevated);
+      padding: 10px 14px;
+      font-family: var(--font-mono);
+      font-size: 0.78rem;
+      color: var(--text-muted);
+      max-height: 140px;
+      overflow: auto;
+      white-space: pre-wrap;
+    }
+    @media (max-width: 860px) {
+      .play-split { grid-template-columns: 1fr; grid-template-rows: 1fr 1fr; }
+      .play-pane { border-right: none; border-bottom: 1px solid var(--border); }
+    }
+  </style>
+</head>
+<body class="demo-shell">
+  <header class="demo-topbar">
+    <div class="demo-topbar-left">
+      <a class="btn btn-sm" href="../">← All Demos</a>
+      <strong style="font-size: 0.95rem;">Live <code>.fret</code> Hot-Reload Playground</strong>
+      <span class="badge badge-green">Canvas2D · fret-cpu</span>
+    </div>
+    <div class="demo-topbar-left">
+      <button id="btn-reload" class="btn btn-primary btn-sm" type="button">Hot-Reload In Place</button>
+      <a class="btn btn-sm" href="https://github.com/Latias94/fret/blob/main/docs/plans/20-official-site-and-live-wasm-showcase.md">Plan 20</a>
+    </div>
+  </header>
+
+  <main class="demo-stage">
+    <div class="play-split">
+      <section class="play-pane" aria-label="Fret source editor">
+        <textarea id="source" class="play-editor" spellcheck="false">@fret(1)
+extern mana: Int = "player.mana"
+action cast(u64) = "hud.cast"
+
+style (.panel) {
+    padding: 20px
+    gap: 12px
+    bg: #161b29
+    border-width: 1
+    border-color: #3a4460
+    radius: 10px
+}
+
+style (.cast-btn) {
+    padding-inline: 16px
+    padding-block: 10px
+    bg: oklch(0.55, 0.18, 250deg)
+    color: #ffffff
+    radius: 6px
+    :hover:not(:disabled) { bg: oklch(0.65, 0.20, 250deg) }
+}
+
+export template Playground {
+    col &amp;root {
+        class: "panel"
+        text("Edit styles or layout — focus &amp; drafts survive reload.")
+        base_button &amp;trigger {
+            class: "cast-btn"
+            disabled: mana &lt; 25
+            on press =&gt; emit cast(1u64)
+            text(f"Cast Rift ({mana} MP)")
+        }
+    }
+}</textarea>
+        <div id="report" class="play-report">PatchImpactReport / diagnostics will appear here once the Phase 1 WASM runtime module (site/wasm-demos) is wired.</div>
+      </section>
+
+      <section class="play-pane" aria-label="Live retained Fret canvas">
+        <canvas id="canvas" tabindex="0" aria-label="Live Fret Canvas2D playground output"></canvas>
+        <div id="placeholder" class="fallback-box" hidden>
+          <span class="badge badge-blue" style="margin-bottom: 10px;">Phase 1 WASM Module Pending Build</span>
+          <h2 style="margin: 6px 0 8px;">Interactive <code>fret-cpu</code> Playground Shell Ready</h2>
+          <p style="color: var(--text-muted); margin: 0 0 16px;">
+            This route hosts the live <code>fret-core</code> + <code>fret-data</code> + <code>fret-base</code> + <code>fret-cpu</code> Canvas2D runtime.
+            Meanwhile, try the live WebGPU 3D Embedded Sandbox right now.
+          </p>
+          <a class="btn btn-primary btn-sm" href="../sandbox/">Launch 3D Embedded Sandbox →</a>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <footer class="demo-statusbar">
+    <span id="status" role="status">Loading playground WASM…</span>
+    <span>Canvas2D dirty-rect software backend · Works in every browser</span>
+  </footer>
+
+  <script type="module">
+    const canvas = document.getElementById('canvas');
+    const placeholder = document.getElementById('placeholder');
+    const status = document.getElementById('status');
+    const report = document.getElementById('report');
+    const source = document.getElementById('source');
+    const reloadBtn = document.getElementById('btn-reload');
+
+    try {
+      const mod = await import('./pkg/fret_web_demos.js');
+      await mod.default();
+      const runner = mod.PlaygroundApp.create(canvas, source.value);
+      status.textContent = 'Live · Edit .fret on the left for sub-millisecond in-place reconciliation.';
+      reloadBtn.addEventListener('click', () => {
+        report.textContent = runner.reload(source.value);
+      });
+    } catch {
+      canvas.hidden = true;
+      placeholder.hidden = false;
+      status.textContent = 'Static shell ready · Wire site/wasm-demos (Plan 20 Phase 1) to enable live Canvas2D execution.';
+    }
+  </script>
+</body>
+</html>

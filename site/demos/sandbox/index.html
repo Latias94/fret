@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Fret · 3D Embedded Sandbox (WebGPU)</title>
+  <link rel="icon" href="../../assets/fret-icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../../assets/style.css">
+</head>
+<body class="demo-shell">
+  <header class="demo-topbar">
+    <div class="demo-topbar-left">
+      <a class="btn btn-sm" href="../">← All Demos</a>
+      <strong style="font-size: 0.95rem;">3D Embedded Sandbox</strong>
+      <span class="badge badge-cyan">WebGPU · WorldSpace3D + Reverse-Z</span>
+    </div>
+    <div class="demo-topbar-left">
+      <span class="badge">Drag: Orbit Cube</span>
+      <span class="badge">Arrows + Enter / Gamepad: HUD</span>
+      <a class="btn btn-sm" href="https://github.com/Latias94/fret/blob/main/crates/fret-wgpu/examples/embedded_3d_sandbox.rs">Source</a>
+    </div>
+  </header>
+
+  <main class="demo-stage">
+    <canvas id="canvas" tabindex="0" aria-label="Fret 3D game HUD and world-space panel"></canvas>
+    <div id="fallback" class="fallback-box" hidden>
+      <span class="badge badge-amber" style="margin-bottom: 10px;">WebGPU Required for 3D Pass Demo</span>
+      <h2 style="margin: 6px 0 8px;">WebGPU is not active in this browser</h2>
+      <p id="fallback-reason" style="color: var(--text-muted); margin: 0 0 16px;">
+        This demo embeds Fret directly into a caller-owned WebGPU Reverse-Z 3D pass. Try Chromium / Chrome / Edge / Safari 26+ with WebGPU enabled,
+        or run locally with <code>cargo run -p fret-wgpu --example embedded_3d_sandbox</code>.
+      </p>
+      <div style="display: flex; gap: 10px; flex-wrap: wrap;">
+        <a class="btn btn-primary btn-sm" href="../">Back to Demos</a>
+        <a class="btn btn-sm" href="../playground/">Try Canvas2D Playground →</a>
+      </div>
+    </div>
+  </main>
+
+  <footer class="demo-statusbar">
+    <span id="status" role="status">Initializing WebGPU…</span>
+    <span>Fret · Caller-owned <code>wgpu::RenderPass</code></span>
+  </footer>
+
+  <script type="module">
+    const canvas = document.getElementById('canvas');
+    const status = document.getElementById('status');
+    const fallback = document.getElementById('fallback');
+    const fallbackReason = document.getElementById('fallback-reason');
+
+    function showFallback(message) {
+      canvas.hidden = true;
+      fallback.hidden = false;
+      fallbackReason.textContent = message;
+      status.textContent = message;
+    }
+
+    if (!navigator.gpu) {
+      showFallback('navigator.gpu is unavailable in this browser. Open in a WebGPU-enabled browser or try a Canvas2D demo.');
+    } else {
+      try {
+        const [{GamepadAdapter, routeKeyboardEvent}, wasmMod] = await Promise.all([
+          import('./embedded_3d_sandbox_gamepad.mjs'),
+          import('./pkg/embedded_3d_sandbox.js'),
+        ]);
+        const {default: init, BrowserSandbox} = wasmMod;
+        const read = async (path, type) => {
+          const response = await fetch(path);
+          if (!response.ok) throw new Error(`Could not load ${path} (${response.status})`);
+          return response[type]();
+        };
+        const [, hud, glow, particles, font] = await Promise.all([
+          init(),
+          read('./sandbox_hud.fret', 'text'),
+          read('./hud_glow.wgsl', 'text'),
+          read('./hud_particles.wgsl', 'text'),
+          read('./NotoSansHebrew.ttf', 'arrayBuffer'),
+        ]);
+        const demo = await BrowserSandbox.create(canvas, hud, glow, particles, new Uint8Array(font), false);
+        demo.set_shortcut_platform(navigator.userAgentData?.platform || navigator.platform || '');
+        const gamepads = new GamepadAdapter(demo, (detail) => {
+          canvas.dispatchEvent(new CustomEvent('fret-cue', {detail}));
+        });
+        status.textContent = 'Live · Drag to orbit cube, click the 3D panel, or press Theme / Language (RTL) / Pulse.';
+
+        const captured = new Map();
+        const buttonMasks = [1, 4, 2, 8, 16, 32];
+        const point = (event) => {
+          const rect = canvas.getBoundingClientRect();
+          if (rect.width === 0 || rect.height === 0) return null;
+          return [
+            (event.clientX - rect.left) * canvas.width / rect.width,
+            (event.clientY - rect.top) * canvas.height / rect.height,
+          ];
+        };
+        const release = (id) => {
+          captured.delete(id);
+          if (canvas.hasPointerCapture(id)) canvas.releasePointerCapture(id);
+        };
+        for (const phase of ['pointerdown', 'pointermove', 'pointerup']) {
+          canvas.addEventListener(phase, (event) => {
+            const xy = point(event);
+            if (!xy) {
+              if (captured.has(event.pointerId)) {
+                demo.pointer_exit(event.pointerType, event.pointerId, true);
+                release(event.pointerId);
+              }
+              return;
+            }
+            if (phase === 'pointerdown') canvas.focus({preventScroll: true});
+            const route = (type, button) => demo.pointer(event.pointerType, event.pointerId, type, button, ...xy);
+            let consumed = false;
+            if (phase === 'pointermove' && captured.has(event.pointerId)) {
+              const previous = captured.get(event.pointerId);
+              for (const [type, changed] of [['pointerup', previous & ~event.buttons], ['pointerdown', event.buttons & ~previous]]) {
+                for (const [button, mask] of buttonMasks.entries()) {
+                  if (changed & mask) consumed = route(type, button) || consumed;
+                }
+              }
+              captured.set(event.pointerId, event.buttons);
+            }
+            consumed = route(phase, event.button) || consumed;
+            if (phase === 'pointerdown') {
+              try {
+                canvas.setPointerCapture(event.pointerId);
+                captured.set(event.pointerId, event.buttons);
+              } catch {
+                demo.pointer_exit(event.pointerType, event.pointerId, true);
+              }
+            } else if (phase === 'pointerup') {
+              release(event.pointerId);
+            }
+            if (consumed) event.preventDefault();
+          });
+        }
+        canvas.addEventListener('pointercancel', (event) => {
+          demo.pointer_exit(event.pointerType, event.pointerId, true);
+          release(event.pointerId);
+        });
+        document.addEventListener('lostpointercapture', (event) => {
+          if (captured.delete(event.pointerId)) demo.pointer_exit(event.pointerType, event.pointerId, true);
+        });
+        canvas.addEventListener('pointerleave', (event) => demo.pointer_exit(event.pointerType, event.pointerId, false));
+        canvas.addEventListener('wheel', (event) => {
+          const xy = point(event);
+          if (!xy) return;
+          const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? canvas.clientHeight : 1;
+          if (demo.wheel(...xy, event.deltaX * unit, event.deltaY * unit)) event.preventDefault();
+        }, {passive: false});
+        function blur() {
+          demo.window_focus(false);
+          gamepads.stopRumble();
+          for (const id of captured.keys()) release(id);
+        }
+        window.addEventListener('blur', blur);
+        window.addEventListener('focus', () => demo.window_focus(true));
+        window.addEventListener('pagehide', blur);
+        document.addEventListener('visibilitychange', () => {
+          if (document.hidden) blur();
+          else if (document.hasFocus()) demo.window_focus(true);
+        });
+        window.addEventListener('gamepaddisconnected', (event) => gamepads.disconnect(event.gamepad.index));
+        for (const type of ['keydown', 'keyup']) {
+          canvas.addEventListener(type, (event) => routeKeyboardEvent(demo, event));
+        }
+
+        let then = performance.now();
+        let reqW = 0, reqH = 0, reqDpr = 0;
+        function resize() {
+          const dpr = devicePixelRatio || 1;
+          const width = Math.max(1, Math.round(canvas.clientWidth * dpr));
+          const height = Math.max(1, Math.round(canvas.clientHeight * dpr));
+          if (width !== reqW || height !== reqH || dpr !== reqDpr) {
+            demo.resize(width, height, dpr);
+            reqW = width; reqH = height; reqDpr = dpr;
+          }
+        }
+        function render(now) {
+          if (!canvas.isConnected) return;
+          try {
+            resize();
+            gamepads.poll(navigator.getGamepads?.() ?? [], !document.hidden && document.hasFocus());
+            demo.frame((now - then) / 1000);
+            gamepads.deliverCues(now);
+            then = now;
+            requestAnimationFrame(render);
+          } catch (error) {
+            status.textContent = String(error?.message || error);
+          }
+        }
+        requestAnimationFrame(render);
+      } catch (error) {
+        showFallback(`Unable to start WebGPU sandbox (${error?.message || error}). If previewing locally, build with: python3 site/build_site.py --out /tmp/fret-site --with-wasm`);
+      }
+    }
+  </script>
+</body>
+</html>

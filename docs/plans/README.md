@@ -33,6 +33,7 @@ flowchart TD
   P16 --> P18
   P17 --> P18
   P18 --> P19["19 Public API Hardening, Typed Action Schemas & Downstream Bridges<br/>(Parallel 19a | 19b -> 19c)"]
+  P14 --> P20["20 Official Website & Live WASM Showcase (GitHub Pages)<br/>(Parallel alongside 15-17; zero kernel coupling)"]
 ```
 
 ## Plan Index (By Priority)
@@ -58,6 +59,7 @@ flowchart TD
 | **17** | [17-fret-host-modularity-native-multiview-and-mobile-ergonomics.md](./17-fret-host-modularity-native-multiview-and-mobile-ergonomics.md) | P2 | `17a` (Done) → (`17b` \| `17c`) | In Progress (`17b`/`17c` Planned) | ADR-0001, ADR-0002, ADR-0018, ADR-0021 |
 | **18** | [18-adversarial-cross-audit-blind-spots-and-fearless-refactor.md](./18-adversarial-cross-audit-blind-spots-and-fearless-refactor.md) | P0 Gate | Parallel (`18a` \| `18b`) → `18c` | Planned | All ADRs |
 | **19** | [19-api-hardening-typed-actions-and-downstream-ecosystem-bridges.md](./19-api-hardening-typed-actions-and-downstream-ecosystem-bridges.md) | P1 | Parallel (`19a` \| `19b`) → `19c` | Planned | ADR-0001, ADR-0002, ADR-0003, ADR-0006, ADR-0011, ADR-0021, ADR-0024 |
+| **20** | [20-official-site-and-live-wasm-showcase.md](./20-official-site-and-live-wasm-showcase.md) | P2 | Parallel (`site/` + `.github/workflows/pages.yml` + `wasm-demos`) | In Progress | ADR-0001, ADR-0021, ADR-0022 |
 
 ### Active sub-tracks
 

@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Fret · App &amp; Studio Component Gallery (Canvas2D)</title>
+  <link rel="icon" href="../../assets/fret-icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../../assets/style.css">
+</head>
+<body class="demo-shell">
+  <header class="demo-topbar">
+    <div class="demo-topbar-left">
+      <a class="btn btn-sm" href="../">← All Demos</a>
+      <strong style="font-size: 0.95rem;">App &amp; Studio Component Gallery</strong>
+      <span class="badge badge-green">Canvas2D · @fret-ui/app + @fret-ui/studio</span>
+    </div>
+    <div class="demo-topbar-left">
+      <button class="btn btn-sm" data-theme="dark" type="button">Dark</button>
+      <button class="btn btn-sm" data-theme="light" type="button">Light</button>
+      <button class="btn btn-sm" data-theme="hc" type="button">High Contrast</button>
+      <a class="btn btn-sm" href="https://github.com/Latias94/fret/tree/main/registries">Registries</a>
+    </div>
+  </header>
+
+  <main class="demo-stage" style="overflow: auto;">
+    <canvas id="canvas" tabindex="0" aria-label="App and Studio component gallery"></canvas>
+    <div id="placeholder" class="fallback-box" hidden>
+      <span class="badge badge-blue" style="margin-bottom: 10px;">Phase 1 WASM Module Pending Build</span>
+      <h2 style="margin: 6px 0 10px;">Official App &amp; Studio Dual-Registry Preview</h2>
+      <p style="color: var(--text-muted); margin: 0 0 16px;">
+        Interactive Canvas2D WASM bundle (<code>site/wasm-demos</code>) wires here in Plan 20 Phase 1. Below is the verified dual-registry render
+        (<code>@fret-ui/app</code> Project Settings dialog over the <code>@fret-ui/studio</code> workspace):
+      </p>
+      <div class="media-frame" style="margin-bottom: 16px;">
+        <img src="../../media/dual-dark.png" alt="Dual-registry App and Studio preview">
+      </div>
+      <a class="btn btn-primary btn-sm" href="../sandbox/">Launch Live 3D WebGPU Sandbox →</a>
+    </div>
+  </main>
+
+  <footer class="demo-statusbar">
+    <span id="status" role="status">Loading gallery WASM…</span>
+    <span><code>cargo run --release -p fret-host --example gallery</code></span>
+  </footer>
+
+  <script type="module">
+    const canvas = document.getElementById('canvas');
+    const placeholder = document.getElementById('placeholder');
+    const status = document.getElementById('status');
+
+    try {
+      const mod = await import('./pkg/fret_web_demos.js');
+      await mod.default();
+      const app = mod.GalleryApp.create(canvas);
+      status.textContent = 'Live · Toggle Dark / Light / High Contrast in the top bar.';
+      for (const btn of document.querySelectorAll('[data-theme]')) {
+        btn.addEventListener('click', () => app.set_theme(btn.dataset.theme));
+      }
+    } catch {
+      canvas.hidden = true;
+      placeholder.hidden = false;
+      status.textContent = 'Showing verified static dual-registry capture · Wire site/wasm-demos (Plan 20 Phase 1) for interactive Canvas2D.';
+    }
+  </script>
+</body>
+</html>

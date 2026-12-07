@@ -1,81 +1,181 @@
 # Fret
 
-**A pure-Rust, hostless, data-driven retained UI engine for game HUDs and 3D/GPU studio tools.**
-Embed Fret in your own `wgpu::RenderPass`, or use the same retained runtime with the optional
-`fret-cpu` software backend for 2D UI. Your engine owns the window, event loop and render graph.
+**Pure-Rust, hostless, data-driven retained UI engine for desktop apps, 3D studio workbenches, and in-game HUDs.**
+
+> Think **NoesisGUI / Unity UI Toolkit / Unreal Slate** in pure Rust — not a window-first desktop app framework like GPUI or Iced, and not an immediate-mode debug UI like `egui`.
+
+Fret separates **headless interaction** (`fret-base`), **statically verified reactive data & styling** (`.fret` / `fret-data`), and **incremental retained execution** (`fret-core`). There is no `App::new().run()` hijacking your loop: embed `fret-wgpu` directly into your existing `wgpu::RenderPass`, rasterize into caller-owned pixel buffers with `fret-cpu`, or opt into the standalone `fret-host` (`winit`) shell.
+
+---
 
 ## Showcases
 
-### Phantom // Rift, a stylized 3D game HUD
+### Stylized RPG Menu — Three Kingdoms (`three_kingdoms_menu`)
 
-`RenderSlot` places a live Reverse-Z arena between the background HUD and foreground overlays
-in one caller-owned pass. The HUD layers tilted panels, `DstIn` alpha cut-ins over `BackdropBlur`,
-and radial cooldown fills. Transparent icon corners pass input through, and eight-way gamepad
-navigation drives a `RadialMenu` and `HoldButton`.
-[HUD source](examples/phantom_hud.fret) | [Frame measurements](docs/why-fret.md#phantom--rift)
+Declarative diagonal masks, opening glass-shatter choreography, sprite-masked swallowtail banners, multi-character state switching, and CJK typography — authored in `.fret` and rendered in one GPU pass.
 
-### Studio, a 3D/GPU workbench
+![Three Kingdoms stylized RPG menu showcase](docs/media/three_kingdoms_showcase.gif)
 
-The `editor` example uses `@fret-ui/studio` around a live 3D viewport. The main window supports
-split panes, tabs and floating panels. The workbench includes a virtualized outliner and log
-console, multi-selection editing with Undo, interactive curves and gradient ramps, and on-demand
-DevTools.
-[Editor source](crates/fret-host/examples/editor) | [Studio registry](registries/fret-ui-studio) |
-[Frame measurements](docs/why-fret.md#3d-and-gpu-studio-workbench)
+### Phantom // Rift — Stylized 3D Game HUD
 
-## Try it
+`RenderSlot` interleaves a live Reverse-Z 3D arena between background HUD paint and foreground overlays inside a single caller-owned `wgpu::RenderPass`. Combines tilted 2.5D panels, `DstIn` alpha cut-ins over `BackdropBlur`, radial cooldown fills, pixel-accurate `AlphaHitMask` hit-testing, and eight-way gamepad navigation (`SpatialNav`, `RadialMenu`, `HoldButton`).
 
-Run from a checkout with Rust 1.95 or newer and a native `wgpu` adapter.
+[HUD source](examples/phantom_hud.fret) | [Pass integration](crates/fret-host/examples/phantom_hud/gpu.rs) | [Frame measurements](docs/why-fret.md#phantom--rift)
 
-| Example | Command |
-| --- | --- |
-| Phantom // Rift HUD | `cargo run --release -p fret-host --example phantom_hud` |
-| Studio workbench | `cargo run --release -p fret-host --example editor` |
-| App and Studio component gallery | `cargo run --release -p fret-host --example gallery` |
+### Studio — 3D / GPU Workbench
 
-Layouts, themes and bindings live in `.fret` assets and can reload while the app runs.
-[Engine integration guide](docs/engine-integration.md) |
-[Native and WebGPU embedding example](examples/README.md#game-hud-and-diegetic-3d-ui) |
-[`.fret` language reference](docs/fret-language-spec.md)
+The `editor` example pairs `@fret-ui/studio` with a live 3D viewport. Provides split panes, tabs, and floating panels via `dockspace`, a virtualized outliner and 100,000-row log console, reflected multi-selection editing with transactional Undo, interactive 1D curve and gradient ramp editors, and on-demand DevTools.
 
-## Native desktop with the same engine
+[Editor source](crates/fret-host/examples/editor) | [Studio registry](registries/fret-ui-studio) | [Frame measurements](docs/why-fret.md#3d-and-gpu-studio-workbench)
 
-Use `@fret-ui/app` with `fret-host` for launchers, settings and account dialogs, crash reporters,
-and lightweight companion utilities. These windows share the `.fret` authoring model, bindings
-and controls used by the HUD and editor. Enable `fret-host`'s `backend-cpu` feature for software
-presentation through `softbuffer` on native desktop or Canvas2D in the browser. In the browser,
-`HostBackend::Auto` selects Canvas2D if WebGPU initialization fails.
-[App and Studio registries](registries/README.md) | [Software backend](crates/fret-cpu/README.md) |
-[CPU host setup](crates/fret-host/README.md#software-rendering)
+---
+
+## Why Fret?
+
+- **You own the loop, clock & render graph (Hostless by default):** Inject frame time, inputs, assets, and locales from your host. Record one shared `DrawList` ABI into your existing `wgpu::RenderPass` across `ScreenOverlay`, `Offscreen` render textures, or depth-tested, ray-picked `WorldSpace3D` panels (`RenderSlot` / `ExternalTexture`), or rasterize dirty rectangles with `fret-cpu`.
+- **Enforced runtime budgets, not hype:**
+  - **Retained memory:** `<= 8.35 MB` pre-layout (`8.32 MB` measured) and `<= 8.60 MB` post-layout (`8.49 MB` measured) for 10,000 authored nodes on 64-bit in a compact SoA `UiTree`.
+  - **Warmed hot path:** `0 B` heap allocations and `0 B` GPU instance/atlas uploads on settled or no-op frames after warmup.
+  - **Compact shared ABI:** `DrawCmd <= 64 B`, `QuadInstance <= 64 B`, `GlyphInstance <= 48 B`, `GpuClip == 112 B`; `fret-wgpu` stays capped at 5 built-in WGSL files.
+  - **Bounded complexity:** `O(1)` single-node style cascade matching (no ancestor/sibling combinators or `:has()` invalidation storms) and `O(W)` 1D/2D windowed virtualization with frozen headers.
+- **Undo-ready host transactions & multi-selection (progressive complexity):** Local UI state stays a one-liner (`open <=> options_open`). When edits cross into your authoritative host model or a multi-select inspector — whether in a 3D editor, CAD/design tool, DAW, or workbench — native `Begin / Live / Commit / Cancel` edit leases and 4-state `Consensus<T>` (`Same`, `SameNull`, `Mixed`, `Unavailable`) keep your Undo stack as the single source of truth. Pairs with linear HDR & OKLCH colors, multi-seat gamepad/KBM routing (`@input-seat`), and translator-ordered inline controller glyphs (`rich_text` + `input_prompt` via Parley `InlineBox`).
+- **Safe, stateful hot-reload & zero-trust `.fretb` mounting:** Declarative `@fret(1)` assets link statically without a script VM or closures, computing an auditable **Survivor Map** (`PatchImpactReport`) that preserves focus, scroll anchors, edit drafts, and active IME preedit across structural edits (with atomic rollback on failure). Production builds can mount span-free `.fretb` binaries with **zero source parsing and zero `fret-syntax` dependency**, re-verifying types, write routes, `Secret` data/geometry taint, and physical `GpuAdmissionLimits` (offscreen megapixels, backdrop blurs, isolated layers) under active host grants before publishing a frame.
+
+---
+
+## Quick Taste: `.fret` + Rust Host
+
+**1. Author structure, typed contracts, and single-node styling in `hud.fret`:**
+
+```fret
+@fret(1)
+extern mana: Int = "player.mana"
+action cast(u64) = "hud.cast"
+
+style (.cast-btn) {
+    padding-inline: 14px
+    bg: oklch(0.55, 0.18, 250deg)
+    :hover:not(:disabled) { bg: oklch(0.65, 0.20, 250deg) }
+}
+
+export template SkillBar {
+    base_button &trigger {
+        class: "cast-btn"
+        disabled: mana < 25
+        on press => emit cast(1u64)
+        text(f"Cast Rift ({mana} MP)")
+    }
+}
+```
+
+**2. Step state, settle typed intents, and record into your `wgpu::RenderPass` (`fret-bindgen` + `fret-wgpu`):**
+
+```rust
+use fret_base::UiSurfaceRuntime;
+use fret_data::frame::SurfaceFrame;
+use fret_wgpu::UiRenderPass;
+use hud_ui::{Action, Bindings}; // generated by `fret-bindgen` — zero stringly-typed glue
+
+// 1. Project host state through strongly-typed handles
+let _ = bindings.paths.writer(&mut store).set_player_mana(player.mana);
+
+// 2. Drain & settle UI intents against your own gameplay loop or Undo stack
+for raw in store.drain_actions(&mut tree) {
+    if let Some(Action::Cast(slot_id)) = bindings.decode_action(&raw) {
+        game_world.try_cast(slot_id);
+    }
+}
+
+// 3. Flush reactive bindings, lay out, extract DrawList, and record into your wgpu pass
+UiSurfaceRuntime::new(
+    SurfaceFrame { tree: &mut tree, store: &mut store, text: &mut text, paint_cache: &mut paint, draw_list: &mut draw_list },
+    &mut base,
+).step(frame_input, [&mut mount])?;
+
+renderer.prepare_with_resolver(&mut pass_state, &queue, &draw_list, target, surface, &text)?;
+let mut ui_pass = UiRenderPass::new(&mut caller_wgpu_rpass, attachment_size);
+renderer.render_screen(&pass_state, &mut ui_pass)?;
+```
+
+---
+
+## When NOT to Use Fret (Non-Goals)
+
+Architecture has no free lunch — choose the right tool for your constraints:
+
+- **10-line debug overlays or throwaway engine utilities:** If you want immediate-mode Rust directly reading and mutating `&mut state` with zero data-projection boundary, [`egui`](https://github.com/emilk/egui) is faster to write.
+- **Window-first Rust desktop app frameworks:** If you want a batteries-included framework that owns native windows and application dispatch out of the box, look at [`GPUI`](https://www.gpui.rs/) or [`Iced`](https://iced.rs/).
+- **Consumer mobile apps chasing platform-native chrome:** Fret does not attempt to mimic iOS Liquid Glass or Android system scroll physics. Use SwiftUI/UIKit or Jetpack Compose with a shared Rust core.
+- **Arbitrary HTML/CSS web documents or Turing-complete frontend scripts:** Fret intentionally omits tree combinators, `:has()`, and embedded JS/Lua VMs to guarantee `O(1)` styling, bounded frame costs, and safe untrusted `.fretb` mounting. Use Blitz or a WebView when you need full web semantics.
+
+---
+
+## FAQ
+
+**Why invent `.fret` instead of writing UI in Rust closures or embedding Lua?**
+Three concrete requirements that Rust closures and dynamic scripts cannot satisfy together:
+1. **Millisecond in-place hot-reload without `rustc` waits** — writable by artists, designers, and Coding Agents while preserving live focus, scroll, and IME state.
+2. **Pre-mount static verification & sandboxing** — types, write routes, `Secret` taint, and physical GPU/layout admission budgets are checked *before* a frame runs (and `.fretb` ships with zero parser dependency).
+3. **Statically analyzable reactivity** — explicit dependency paths and single-node styling prevent accidental whole-tree relayouts and cascade storms.
+
+**Do I have to use `fret-host` (`winit`)?**
+No. `fret-host` is an optional shell. Engines embed `fret-core` + `fret-data` + `fret-wgpu` (or `fret-cpu`) directly inside an existing window, event loop, and render pass.
+
+---
+
+## Native Desktop & Software Rendering
+
+Use `@fret-ui/app` with `fret-host` for launchers, settings and account dialogs, crash reporters, and companion utilities — sharing the exact same `.fret` authoring model, bindings, and headless controls as the HUD and Studio workbench. Enable `fret-host`'s `backend-cpu` feature to rasterize through `softbuffer` on native desktop or Canvas2D on the web (`HostBackend::Auto` falls back to Canvas2D if WebGPU is unavailable).
+
+[App and Studio registries](registries/README.md) | [Software backend](crates/fret-cpu/README.md) | [CPU host setup](crates/fret-host/README.md#software-rendering)
 
 ![App Project Settings dialog over the Studio workspace in the dual-registry fixture](kits/fret-test/tests/goldens/dual-dark.png)
 
-## Architecture at a glance
+---
 
-| Layer | Crates and assets |
+## Architecture & Crate Topology
+
+The entire workspace enforces `unsafe_code = "forbid"`, zero `chrono` across all workspaces, zero `fret-syntax` dependency when mounting `.fretb` binaries, and automated layering checks via `tools/check_boundaries.py`:
+
+| Layer | Crates / Packages | Role |
+| --- | --- | --- |
+| **Hostless Kernel** | `fret-core`, `fret-data`, `fret-render` | Compact SoA `UiTree`, incremental `taffy` layout & `parley` text, 2PC `DataStore`, `.fretb` verifier, backend-neutral `DrawList` & `DamageRegion`. |
+| **Controls & Workbench** | `fret-base`, `fret-inspector`, `fret-canvas`, `fret-devtools`, `fret-dockspace` | Skin-agnostic headless controls, `Consensus<T>` reflected property editors, 2D vector canvas, on-demand cascade/frame inspector, hostless `dockspace` adapter. |
+| **Backends & A11y** | `fret-wgpu`, `fret-cpu`, `fret-a11y` | Caller-owned `wgpu` pass integration (optional `vello`), pure-Rust dirty-rect software rasterizer, incremental `AccessKit` projection. |
+| **Optional Shell** | `fret-host` | Standalone `winit` desktop windowing, native accessibility, multi-MIME clipboard, Airspace Firewall, and live hot-reload watcher. |
+| **Tooling & Kits** | `fret-syntax`, `fret-lsp`, `fret-bindgen`, `fret-cli`, `fret-test` | Lossless CST parser, IDE language server, static Rust codegen, formatter, conformance CLI, and stateful/golden harness. |
+| **Open Registries** | `@fret-ui/app`, `@fret-ui/studio`, `@fret-ui/icons` | Production `.fret` skin packages for desktop apps and high-density 3D studio workbenches. |
+
+---
+
+## Try It
+
+Run from a checkout with Rust 1.95+ (`fret-host`; hostless core crates target Rust 1.92+) and a native `wgpu` adapter:
+
+| Example | Command |
 | --- | --- |
-| Retained runtime | `fret-core` owns the structure-of-arrays `UiTree`, layout, text, input and semantics. `fret-data` compiles `@fret(1)` documents, bindings and themes. |
-| Controls and workbench subsystems | `fret-base` provides headless controls and virtualization. `fret-canvas`, `fret-inspector` and `fret-devtools` handle specialized workflows. The optional hostless `fret-dockspace` kit adapts `dockspace` to Fret panes. |
-| Rendering | `fret-render` defines the shared `DrawList`. `fret-wgpu` records into caller-owned passes with a cap of five built-in WGSL files. `fret-cpu` rasterizes into caller-owned pixel buffers. |
-| Optional integrations | `fret-a11y` projects semantics to AccessKit. `fret-host` supplies a native `winit` shell. [Companion kits](kits/README.md) provide assets, testing, binding generation and more. |
+| Phantom // Rift 3D HUD | `cargo run --release -p fret-host --example phantom_hud` |
+| Studio 3D workbench | `cargo run --release -p fret-host --example editor` |
+| App & Studio component gallery | `cargo run --release -p fret-host --example gallery` |
 
-The workspace enforces `unsafe_code = "forbid"`. The retained core reuses layout, text and
-paint storage, and the warmed HUD path verifies allocation-free extraction.
-[Architecture and documentation map](docs/architecture.md) |
-[Why Fret and how it compares with Rust peers](docs/why-fret.md)
+Layouts, themes, and bindings live in `.fret` assets and reload in place while the application runs.
 
-## Verify locally
+---
+
+## Verification & Documentation
+
+Every control family is tested across three orthogonal layers: **L1** dual-skin headless interaction tests (proving controls are skin-agnostic), **L2** live `accesskit_consumer::Tree` incremental accessibility & focus audits, and **L3** `ddmin`-shrunk stateful property fuzzing (comparing retained layout against clean-cache Taffy passes on every step), backed by exact CPU pixel baselines and real-adapter GPU goldens.
 
 ```bash
 cargo fmt --all -- --check
 cargo test --workspace
+cargo test --manifest-path kits/Cargo.toml --workspace
+cargo test --manifest-path fuzz/Cargo.toml --locked --test corpus
 cargo clippy --workspace --all-targets -- -D warnings
 python3 tools/check_boundaries.py
 ```
 
-[Showcase checks](docs/why-fret.md#reproduce-the-showcases) |
-[Benchmark results and measured phases](benches/fret-bench/RESULTS.md) |
-[Implementation plans](docs/plans/README.md) | [Changelog](CHANGELOG.md)
+[Architecture Overview](docs/architecture.md) | [Core Runtime Contracts & Budgets](docs/contracts.md) | [The `.fret` Language Specification](docs/fret-language-spec.md) | [Engine Integration Guide](docs/engine-integration.md) | [Why Fret & Peer Comparison](docs/why-fret.md) | [Benchmark Results](benches/fret-bench/RESULTS.md) | [Implementation Plans](docs/plans/README.md) | [Changelog](CHANGELOG.md)
 
 ## License
 
