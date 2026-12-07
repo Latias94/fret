@@ -1339,6 +1339,7 @@ dependencies = [
  "fret-core",
  "fret-cpu",
  "fret-data",
+ "fret-datetime",
  "fret-devtools",
  "fret-dockspace",
  "fret-grid",

@@ -658,7 +658,7 @@ impl Preview {
         catalog: &AssetCatalog,
         document: &Document,
         text: &mut TextLayoutCache,
-    ) -> Result<(Self, HostedSurface)> {
+    ) -> Result<(Self, Box<HostedSurface>)> {
         let mut store = DataStore::new();
         super::docking::DockChrome::seed(&mut store, super::PREVIEW);
         let (mut ui, mount) = mount_surface(blueprint, "EditorPreview", store, text)?;

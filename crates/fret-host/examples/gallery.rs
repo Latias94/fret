@@ -442,6 +442,7 @@ fn seed_gallery_store() -> DataStore {
 fn custom_tags() -> Vec<CustomTagSpec> {
     [
         CONTROL_TAGS,
+        fret_datetime::mount::DATETIME_TAGS,
         &[
             DATA_TABLE_TAG,
             DATA_GRID_TAG,

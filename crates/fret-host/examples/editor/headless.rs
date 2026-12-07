@@ -23,15 +23,15 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 const NARROW_SIZE: [u32; 2] = [880, 760];
 
 struct HeadlessEditor {
-    app: Editor,
+    app: Box<Editor>,
     text: TextLayoutCache,
 }
 
 impl HeadlessEditor {
-    fn new() -> Result<(Self, HostedSurface, HostedSurface, HostedSurface)> {
+    fn new() -> Result<super::EditorBundle<Self>> {
         let mut text = super::editor_fonts(false);
         let (app, scene, console, preview) = Editor::new(&mut text)?;
-        Ok((Self { app, text }, scene, console, preview))
+        Ok((Box::new(Self { app, text }), scene, console, preview))
     }
 
     fn frame(
@@ -52,7 +52,7 @@ impl HeadlessEditor {
         let commands = if ui.store.has_pending_publication(&ui.tree) {
             let mut response = InputResponse::default();
             let commands = ui.settle_input_with_app(
-                &mut self.app,
+                self.app.as_mut(),
                 &mut Default::default(),
                 (HostWindowId::PRIMARY, id),
                 None,
@@ -66,7 +66,7 @@ impl HeadlessEditor {
         } else {
             Vec::new()
         };
-        ui.step_with_app(id, input, &mut self.text, &mut self.app)?;
+        ui.step_with_app(id, input, &mut self.text, self.app.as_mut())?;
         Ok(commands)
     }
 
@@ -93,7 +93,7 @@ impl HeadlessEditor {
         input: SurfaceFrameInput,
         event: InputEvent,
     ) -> Result<(InputResponse, Vec<HostCommand>)> {
-        ui.prepare_input_layout(id, &event, input, &mut self.text, &mut self.app)?;
+        ui.prepare_input_layout(id, &event, input, &mut self.text, self.app.as_mut())?;
         if self.app.intercept_input(id, ui, &event) {
             return Ok((
                 InputResponse {
@@ -111,7 +111,7 @@ impl HeadlessEditor {
             Default::default(),
         );
         let commands = ui.settle_input_with_app(
-            &mut self.app,
+            self.app.as_mut(),
             &mut Default::default(),
             (HostWindowId::PRIMARY, id),
             Some(&event),
@@ -238,21 +238,21 @@ struct Gpu {
 }
 
 impl Gpu {
-    fn new(adapter: &wgpu::Adapter) -> Result<Self> {
+    fn new(adapter: &wgpu::Adapter) -> Result<Box<Self>> {
         let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
         let renderer = WgpuUiRenderer::new(&device, adapter)?;
         let mut pass = renderer.create_pass_state();
         pass.set_glyph_display_transfer(fret_render::ColorTransfer::Srgb);
         let output = Self::output_texture(&device, SIZE);
         let view = output.create_view(&Default::default());
-        Ok(Self {
+        Ok(Box::new(Self {
             device,
             queue,
             renderer,
             pass,
             output,
             view,
-        })
+        }))
     }
 
     fn output_texture(device: &wgpu::Device, size: [u32; 2]) -> wgpu::Texture {
@@ -300,7 +300,7 @@ impl Gpu {
             PREVIEW => app.prepare_preview(ui)?,
             _ => {}
         }
-        ui.step_with_app(id, input, text, app)?;
+        ui.step_with_app(id, input, text, app.as_mut())?;
         let renderer = &mut self.renderer;
         let stats = renderer.prepare_with_resolver(
             &mut self.pass,
@@ -1080,7 +1080,7 @@ mod tests {
                 assert!(
                     scene.accessibility_action(
                         SCENE,
-                        &mut editor.app,
+                        editor.app.as_mut(),
                         &bridge,
                         ActionRequest {
                             action,
@@ -1092,7 +1092,7 @@ mod tests {
                     "{action:?}"
                 );
                 scene.settle_input_with_app(
-                    &mut editor.app,
+                    editor.app.as_mut(),
                     &mut Default::default(),
                     (HostWindowId::PRIMARY, SCENE),
                     None,
@@ -2278,7 +2278,7 @@ mod tests {
             .ok_or("Outliner row is missing")?;
         assert!(scene.accessibility_action(
             SCENE,
-            &mut editor.app,
+            editor.app.as_mut(),
             &bridge,
             accesskit::ActionRequest {
                 action: accesskit::Action::Click,

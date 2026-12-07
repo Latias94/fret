@@ -129,6 +129,9 @@ export template AssetGrid {
             text &title @part(title) {
                 key: "title"
                 class: "studio-panel-title"
+                width: has_slot("tools") ? "auto" : 0px
+                flex-grow: has_slot("tools") ? 0 : 1
+                flex-shrink: has_slot("tools") ? 0 : 1
                 value: label
             }
             slot tools

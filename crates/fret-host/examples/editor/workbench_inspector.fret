@@ -4,7 +4,6 @@ import "@fret-ui/studio/components/property_row.fret"
 import "@fret-ui/studio/components/workbench_color_picker.fret"
 import "@fret-ui/app/components/select.fret" as app
 import "@fret-ui/icons/index.fret" as icons
-import "@fret-ui/app/themes/dark.fret"
 
 extern readonly sv_material: Material? = "editor.sv_material" @codec("registered-material-id")
 action inspector_pin() = "editor.inspector_pin"
@@ -182,8 +181,10 @@ layer components {
         bg: $(scrub.fill)
     }
     style (.workbench-handle) {
-        width: 16px
+        width: 18px
         flex-shrink: 0
+        align-items: "center"
+        justify-content: "center"
         bg: $(surface.control)
         border-start-width: 2
         border-color: $(border.control)
@@ -284,10 +285,25 @@ template InspectorNumber {
         step: step
         integer: integer
         precision: 2
-        text &handle @part(handle) {
-            key: "handle"
-            class: f"workbench-handle {lower(handle)}"
-            value: handle
+        if (handle == "↔") {
+            box &handle @part(handle) {
+                key: "handle"
+                class: "workbench-handle"
+                icon {
+                    path: "M4 12h16M8 8l-4 4 4 4M16 8l4 4-4 4"
+                    width: 12px
+                    height: 12px
+                    stroke-width: 2
+                    color: $(text.secondary)
+                    pointer-filter: "ignore-tree"
+                }
+            }
+        } else {
+            text &handle @part(handle) {
+                key: "handle"
+                class: f"workbench-handle {lower(handle)}"
+                value: handle
+            }
         }
         text_input &input @part(input) @class(mixed, mixed) {
             key: "input"

@@ -114,6 +114,11 @@ pub(super) fn line_advance(line: Line<'_, Brush>) -> f32 {
     metrics.advance - metrics.hanging_advance
 }
 
+/// Small tolerance in layout pixels so floating-point scale round-trips
+/// (e.g. `(w / 1.5) * 1.5` or Taffy border/padding arithmetic at fractional DPI)
+/// never trigger spurious ellipsis on an intrinsic-width label.
+const ELLIPSIS_FLOAT_TOLERANCE: f32 = 0.05;
+
 pub(super) fn needs_ellipsis(
     layout: &TextLayout,
     line: Line<'_, Brush>,
@@ -121,7 +126,7 @@ pub(super) fn needs_ellipsis(
     count: usize,
     width: Option<f32>,
 ) -> bool {
-    width.is_some_and(|width| line_advance(line) > width)
+    width.is_some_and(|width| line_advance(line) > width + ELLIPSIS_FLOAT_TOLERANCE)
         || (index + 1 == count && count < layout.len() && line.text_range().end < layout.text_len())
 }
 

@@ -96,6 +96,7 @@ allocation-counter = "0.8"
 bytemuck = { workspace = true }
 fret-canvas = { workspace = true }
 fret-cpu = { workspace = true }
+fret-datetime = { path = "../../kits/fret-datetime" }
 fret-devtools = { workspace = true }
 fret-grid = { path = "../../kits/fret-grid" }
 fret-inspector = { workspace = true }

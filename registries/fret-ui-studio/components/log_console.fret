@@ -218,6 +218,7 @@ template LogSeverityFilter {
     param label: String
     param inout checked: Bool
     param counts: LogSeverityCount? = null
+    param collapse: Bool = false
     forward root: Props<Layout, Paint, A11y>
     toggle &severity_control ...root {
         value <=>? checked
@@ -235,7 +236,7 @@ template LogSeverityFilter {
                 key: "totals"
                 class: "studio-console-meta"
                 display: counts != null ? "flex" : "none"
-                value: f"{counts.raw ?? 0}/{counts.groups ?? 0}"
+                value: (collapse && (counts.groups ?? 0) != (counts.raw ?? 0)) ? f"{counts.groups ?? 0}/{counts.raw ?? 0}" : f"{counts.raw ?? 0}"
                 aria-label: f"{counts.raw ?? 0} entries in {counts.groups ?? 0} groups"
                 pointer-filter: "ignore-tree"
             }
@@ -367,21 +368,29 @@ export template LogConsole {
                     placeholder: "Search logs"
                     value <=> search using change
                 }
-                LogSeverityFilter &info(label: "Info", checked <=> info, counts: severity_counts.info)
+                LogSeverityFilter &info(
+                    label: "Info",
+                    checked <=> info,
+                    counts: severity_counts.info,
+                    collapse: collapse,
+                )
                 LogSeverityFilter &warning(
                     label: "Warnings",
                     checked <=> warning,
                     counts: severity_counts.warning,
+                    collapse: collapse,
                 )
                 LogSeverityFilter &error(
                     label: "Errors",
                     checked <=> error,
                     counts: severity_counts.error,
+                    collapse: collapse,
                 )
                 LogSeverityFilter &success(
                     label: "Success",
                     checked <=> success,
                     counts: severity_counts.success,
+                    collapse: collapse,
                 )
                 if (collapsible) {
                     toggle &collapse_control {

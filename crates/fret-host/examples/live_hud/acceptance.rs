@@ -707,8 +707,16 @@ fn replace_text(hud: &mut Hud, input: NodeId, text: &str, now: Instant) -> Resul
             now,
         )?;
     }
-    if hud.tree.text_edit(input).map(|edit| edit.draft()) != Some(text) {
-        return Err(format!("native typing did not produce {text:?} in {input:?}").into());
+    let actual = hud
+        .tree
+        .text_edit(input)
+        .map(|edit| edit.draft().to_owned());
+    if actual.as_deref() != Some(text) {
+        return Err(format!(
+            "native typing did not produce {text:?} in {input:?} (got {actual:?}, focused={:?})",
+            hud.tree.focused(),
+        )
+        .into());
     }
     Ok(())
 }

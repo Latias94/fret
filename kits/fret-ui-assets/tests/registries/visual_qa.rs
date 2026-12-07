@@ -188,7 +188,9 @@ fn text_glyphs_with_clip(
                     return None;
                 }
                 DrawCmd::GlyphRun {
-                    source: GlyphRunSource::Text { start, count },
+                    source:
+                        GlyphRunSource::Text { start, count }
+                        | GlyphRunSource::PrivateText { start, count },
                     color,
                     ..
                 } => (*start as usize, *count as usize, *color),
@@ -1758,7 +1760,7 @@ fn gpu_app_modal_scrim_composites_in_linear_light() {
                 height: 128px
                 bg: #A0A0A0
             }
-            Dialog(open: open, title: "Export settings")
+            Dialog(open <=> overlay_open, title: "Export settings")
             "#,
             store,
         );

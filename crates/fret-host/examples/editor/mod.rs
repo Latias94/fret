@@ -618,10 +618,15 @@ struct Editor {
     frames: u64,
 }
 
+type EditorBundle<T> = (
+    Box<T>,
+    Box<HostedSurface>,
+    Box<HostedSurface>,
+    Box<HostedSurface>,
+);
+
 impl Editor {
-    fn new(
-        text: &mut TextLayoutCache,
-    ) -> Result<(Self, HostedSurface, HostedSurface, HostedSurface)> {
+    fn new(text: &mut TextLayoutCache) -> Result<EditorBundle<Self>> {
         let (blueprint, outliner, inspector_skin) = load_editor_sources()?;
         let document = Document::default();
         let selected = vec![TargetId(0)];
@@ -714,7 +719,7 @@ impl Editor {
             "Float Pane",
         );
 
-        let mut editor = Self {
+        let mut editor = Box::new(Self {
             workspace,
             console,
             console_mount,
@@ -730,13 +735,13 @@ impl Editor {
             popup_in_owner: false,
             frame_started: None,
             frames: 0,
-        };
+        });
         let input = frame_input(primary.root, SIZE);
         editor.prepare_scene(&mut primary, input, text)?;
-        primary.step_with_app(SCENE, input, text, &mut editor)?;
+        primary.step_with_app(SCENE, input, text, editor.as_mut())?;
         editor.prepare_console(&mut console_ui)?;
         let input = frame_input(console_ui.root, SIZE);
-        console_ui.step_with_app(CONSOLE, input, text, &mut editor)?;
+        console_ui.step_with_app(CONSOLE, input, text, editor.as_mut())?;
         Ok((editor, primary, console_ui, preview_ui))
     }
 
@@ -1494,7 +1499,7 @@ fn mount_surface(
     template: &str,
     mut store: DataStore,
     text: &mut TextLayoutCache,
-) -> Result<(HostedSurface, MountedBlueprint)> {
+) -> Result<(Box<HostedSurface>, MountedBlueprint)> {
     let mut tree = UiTree::new();
     let tags = [CONTROL_TAGS, &[fret_grid::DATA_GRID_TAG]].concat();
     let mut mount = blueprint.compile(&tags)?.mount(
@@ -1506,7 +1511,12 @@ fn mount_surface(
             ..Default::default()
         },
     )?;
-    let mut ui = HostedSurface::new(tree, store, Default::default(), mount.root());
+    let mut ui = Box::new(HostedSurface::new(
+        tree,
+        store,
+        Default::default(),
+        mount.root(),
+    ));
     ui.controls.attach(&mut ui.tree, &mut ui.store, &mount)?;
     ui.flush_with_mount_deltas(text, [&mut mount], |_, _, _, _| {})?;
     Ok((ui, mount))
@@ -1627,19 +1637,19 @@ pub(super) fn run() -> Result<()> {
     let popup_fallback =
         (mode == Some(SmokeMode::Commands)).then(|| smoke_popup_content(&mut console.tree));
     let console_root = console.root;
-    let mut host = HostSession::new(config("Fret Editor", SIZE), primary);
+    let mut host = HostSession::new(config("Fret Editor", SIZE), *primary);
     *host.text_cache_mut() = text;
-    if !host.add_tab(CONSOLE, console, KeepLifecycle::Keep) {
+    if !host.add_tab(CONSOLE, *console, KeepLifecycle::Keep) {
         return Err("could not register the Console tab".into());
     }
-    if !host.add_tab(PREVIEW, preview, KeepLifecycle::Keep) {
+    if !host.add_tab(PREVIEW, *preview, KeepLifecycle::Keep) {
         return Err("could not register the Preview tab".into());
     }
     let snapshot = workspace.map(std::fs::read).transpose()?;
     editor.dock_items = Some(docking::install_workspace(&mut host, snapshot.as_deref())?);
     let smoke = mode.map(|mode| SmokeRun::new(mode, console_root, popup_fallback));
     editor.smoke = smoke.clone();
-    host.run(editor)?;
+    host.run(*editor)?;
     if let Some(smoke) = smoke {
         let step = smoke.step.get();
         if step != Smoke::Complete {

@@ -1023,6 +1023,11 @@ impl TextShaper {
         let width = if min_content { widths.min } else { widths.max };
         let key = entry.width_key(min_content.then_some(width), 1.0);
         let (layout, trim) = self.probe(entry, key);
+        let width = if min_content {
+            width
+        } else {
+            width.max(layout.width())
+        };
         let size = MeasuredText::new(layout, width, line_count(layout, limit), trim, editor_line);
         entry.intrinsic_sizes[index] = Some(size);
         size
@@ -2988,5 +2993,44 @@ mod tests {
         let first = entry.glyphs.first().unwrap();
         assert!(first.x < -20.0);
         assert!((entry.text_x[0] - first.x).abs() < 0.01);
+    }
+
+    #[test]
+    fn intrinsic_ellipsis_labels_do_not_spuriously_elide_at_fractional_dpi() {
+        let mut tree = UiTree::new();
+        let mut cache = TextLayoutCache::new();
+        assert_eq!(cache.register_font_bytes(font_test_data::AHEM), 1);
+        let style = TextStyle::default().with(|style| {
+            style.wrap = false;
+            style.text_overflow = TextOverflow::Ellipsis;
+        });
+        for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+            for label in ["File", "Edit", "View", "Help", "Assets"] {
+                let id = tree.spawn(NodeKind::Text(label.into()), NodeStyle::default());
+                let resolved = style.resolved(12.0);
+                let (width, _) = cache.measure_intrinsic(
+                    (tree.id(), id),
+                    label,
+                    resolved,
+                    AvailableSpace::MaxContent,
+                    scale,
+                );
+                // Simulate Taffy border/padding arithmetic rounding down by a few ULPs.
+                let rounded_width = (width + 18.0) - 18.0;
+                let entry = cache.shape(
+                    (tree.id(), id),
+                    TextContent::Plain(label),
+                    resolved,
+                    (Some(rounded_width), scale),
+                    TextPresentation::default(),
+                    (ShapePurpose::Display, false),
+                );
+                assert_eq!(
+                    entry.glyphs.len(),
+                    label.len(),
+                    "label `{label}` at scale {scale} spuriously elided at intrinsic width {rounded_width}"
+                );
+            }
+        }
     }
 }

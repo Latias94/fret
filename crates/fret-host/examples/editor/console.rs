@@ -760,7 +760,7 @@ mod tests {
             }
             let mut fixture = Self {
                 console,
-                ui,
+                ui: *ui,
                 mount,
                 text,
             };

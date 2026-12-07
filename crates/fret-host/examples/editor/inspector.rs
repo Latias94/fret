@@ -937,7 +937,7 @@ mod tests {
             "swatch bounds: {:?}",
             ui.tree.visual_bounds(trigger)
         );
-        (ui, inspector, document)
+        (*ui, inspector, document)
     }
 
     fn pointer(ui: &mut HostedSurface, inspector: &mut WorkbenchInspector, event: InputEvent) {

@@ -1,20 +1,120 @@
 use dockspace::geometry::LogicalRect;
-use dockspace::host::{OwnedRootKind, SurfaceDisplayStep, SurfaceMetrics};
+use dockspace::host::{
+    OwnedDropAffordanceTarget, OwnedRootKind, SurfaceDisplayStep, SurfaceMetrics,
+};
 use dockspace::model::{SurfaceId, TabLabel};
+use dockspace::runtime::paint::{DockspaceDropDirection, DockspaceDropEligibility};
 use fret_core::text::TextLayoutCache;
 use fret_dockspace::{DockPainter, FretSurfaceMeasurer, PanePlacement, TabTextNodes};
 use fret_render::{
-    ClipShape, Color, DrawCmd, DrawList, GlyphRunSource, Gradient, GradientView, QuadDecoration,
-    QuadPaint, Rect, SurfaceMapping,
+    BorderWidths, BoxShadow, ClipShape, Color, Corners, DrawCmd, DrawList, GlyphRunSource,
+    Gradient, GradientView, QuadDecoration, QuadPaint, Rect, SurfaceMapping,
 };
+use winit::window::Theme;
 
 use super::super::{HostError, docking::chrome_text_style};
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct DockPalette {
+    pub(super) chrome: Color,
+    pub(super) selected: Color,
+    pub(super) ink: Color,
+    pub(super) preview: Color,
+    pub(super) preview_border: Color,
+    pub(super) guide_fill: Color,
+    pub(super) guide_border: Color,
+    pub(super) guide_active_fill: Color,
+    pub(super) guide_active_border: Color,
+    pub(super) guide_cue: Color,
+    pub(super) guide_active_cue: Color,
+    pub(super) guide_shadow: Color,
+}
+
+impl DockPalette {
+    pub(super) fn from_environment(theme: Option<Theme>, high_contrast: bool) -> Self {
+        match (theme, high_contrast) {
+            (Some(Theme::Light), false) => Self::light(),
+            (Some(Theme::Light), true) => Self::high_contrast_light(),
+            (_, true) => Self::high_contrast_dark(),
+            (_, false) => Self::dark(),
+        }
+    }
+
+    fn dark() -> Self {
+        Self {
+            chrome: Color::from_linear(0.035, 0.043, 0.053, 1.0),
+            selected: Color::from_linear(0.069, 0.091, 0.116, 1.0),
+            ink: Color::from_linear(0.88, 0.91, 0.94, 1.0),
+            preview: Color::from_linear(0.065, 0.28, 0.66, 0.35),
+            preview_border: Color::from_srgb8(96, 165, 250, 220),
+            guide_fill: Color::from_srgb8(34, 38, 46, 236),
+            guide_border: Color::from_srgb8(130, 146, 170, 225),
+            guide_active_fill: Color::from_srgb8(44, 114, 214, 245),
+            guide_active_border: Color::from_srgb8(191, 219, 254, 255),
+            guide_cue: Color::from_srgb8(216, 226, 240, 240),
+            guide_active_cue: Color::from_srgb8(255, 255, 255, 255),
+            guide_shadow: Color::from_srgb8(0, 0, 0, 72),
+        }
+    }
+
+    fn light() -> Self {
+        Self {
+            chrome: Color::from_srgb8(223, 223, 227, 255),
+            selected: Color::from_srgb8(244, 244, 246, 255),
+            ink: Color::from_srgb8(27, 27, 30, 255),
+            preview: Color::from_srgb8(37, 99, 209, 64),
+            preview_border: Color::from_srgb8(37, 99, 209, 220),
+            guide_fill: Color::from_srgb8(248, 249, 252, 242),
+            guide_border: Color::from_srgb8(120, 128, 142, 230),
+            guide_active_fill: Color::from_srgb8(37, 99, 209, 242),
+            guide_active_border: Color::from_srgb8(25, 74, 167, 255),
+            guide_cue: Color::from_srgb8(54, 62, 74, 240),
+            guide_active_cue: Color::from_srgb8(255, 255, 255, 255),
+            guide_shadow: Color::from_srgb8(9, 9, 11, 56),
+        }
+    }
+
+    fn high_contrast_dark() -> Self {
+        Self {
+            chrome: Color::from_srgb8(0, 0, 0, 255),
+            selected: Color::from_srgb8(24, 24, 30, 255),
+            ink: Color::from_srgb8(255, 255, 255, 255),
+            preview: Color::from_srgb8(56, 189, 248, 96),
+            preview_border: Color::from_srgb8(255, 255, 255, 255),
+            guide_fill: Color::from_srgb8(12, 12, 16, 250),
+            guide_border: Color::from_srgb8(255, 255, 255, 255),
+            guide_active_fill: Color::from_srgb8(0, 122, 255, 255),
+            guide_active_border: Color::from_srgb8(255, 255, 255, 255),
+            guide_cue: Color::from_srgb8(255, 255, 255, 255),
+            guide_active_cue: Color::from_srgb8(255, 255, 255, 255),
+            guide_shadow: Color::from_srgb8(0, 0, 0, 120),
+        }
+    }
+
+    fn high_contrast_light() -> Self {
+        Self {
+            chrome: Color::from_srgb8(255, 255, 255, 255),
+            selected: Color::from_srgb8(232, 236, 242, 255),
+            ink: Color::from_srgb8(0, 0, 0, 255),
+            preview: Color::from_srgb8(0, 59, 153, 72),
+            preview_border: Color::from_srgb8(0, 0, 0, 255),
+            guide_fill: Color::from_srgb8(255, 255, 255, 250),
+            guide_border: Color::from_srgb8(0, 0, 0, 255),
+            guide_active_fill: Color::from_srgb8(0, 59, 153, 255),
+            guide_active_border: Color::from_srgb8(0, 0, 0, 255),
+            guide_cue: Color::from_srgb8(0, 0, 0, 255),
+            guide_active_cue: Color::from_srgb8(255, 255, 255, 255),
+            guide_shadow: Color::from_srgb8(0, 0, 0, 72),
+        }
+    }
+}
 
 pub(super) struct Painter<'a, F> {
     pub(super) list: &'a mut DrawList,
     pub(super) text: &'a mut TextLayoutCache,
     pub(super) titles: &'a mut TabTextNodes,
     pub(super) scale: f32,
+    pub(super) palette: DockPalette,
     pub(super) pane: F,
 }
 
@@ -27,10 +127,64 @@ fn rect(bounds: LogicalRect) -> Rect {
     )
 }
 
-const CHROME: Color = Color::from_linear(0.035, 0.043, 0.053, 1.0);
-const SELECTED: Color = Color::from_linear(0.069, 0.091, 0.116, 1.0);
-const INK: Color = Color::from_linear(0.88, 0.91, 0.94, 1.0);
-const PREVIEW: Color = Color::from_linear(0.065, 0.28, 0.66, 0.35);
+fn shrink_rect(rect: Rect, inset: f32) -> Rect {
+    let inset = inset.max(0.0).min(rect.width * 0.5).min(rect.height * 0.5);
+    Rect::new(
+        rect.x + inset,
+        rect.y + inset,
+        (rect.width - inset * 2.0).max(0.0),
+        (rect.height - inset * 2.0).max(0.0),
+    )
+}
+
+fn scale_alpha(color: Color, factor: f32) -> Color {
+    Color::from_linear(
+        color.r,
+        color.g,
+        color.b,
+        (color.a * factor).clamp(0.0, 1.0),
+    )
+}
+
+const GUIDE_CUE_INSET: f32 = 5.0;
+const GUIDE_CUE_EDGE_FRACTION: f32 = 0.38;
+const GUIDE_DISABLED_FILL_OPACITY: f32 = 0.35;
+const GUIDE_DISABLED_CUE_OPACITY: f32 = 0.5;
+
+fn describe_guide_cue(direction: DockspaceDropDirection, button: Rect) -> (Rect, Rect) {
+    let pane = shrink_rect(button, GUIDE_CUE_INSET);
+    let inner = shrink_rect(pane, 2.0);
+    let width = (inner.width * GUIDE_CUE_EDGE_FRACTION)
+        .max(1.0)
+        .min(inner.width);
+    let height = (inner.height * GUIDE_CUE_EDGE_FRACTION)
+        .max(1.0)
+        .min(inner.height);
+    let emphasis = match direction {
+        DockspaceDropDirection::Center => {
+            let cw = inner.width * 0.62;
+            let ch = inner.height * 0.62;
+            Rect::new(
+                inner.x + (inner.width - cw) * 0.5,
+                inner.y + (inner.height - ch) * 0.5,
+                cw,
+                ch,
+            )
+        }
+        DockspaceDropDirection::Left => Rect::new(inner.x, inner.y, width, inner.height),
+        DockspaceDropDirection::Right => {
+            Rect::new(inner.x + inner.width - width, inner.y, width, inner.height)
+        }
+        DockspaceDropDirection::Top => Rect::new(inner.x, inner.y, inner.width, height),
+        DockspaceDropDirection::Bottom => Rect::new(
+            inner.x,
+            inner.y + inner.height - height,
+            inner.width,
+            height,
+        ),
+    };
+    (pane, emphasis)
+}
 
 use std::sync::LazyLock;
 static CLOSE: LazyLock<fret_render::Icon> =
@@ -47,6 +201,119 @@ impl<F> Painter<'_, F> {
             Default::default(),
             1.0,
             QuadPaint::default(),
+        );
+    }
+
+    fn fill_preview(&mut self, bounds: LogicalRect) {
+        self.list.push_quad(
+            rect(bounds),
+            self.palette.preview,
+            BorderWidths::all(1.5),
+            1.0,
+            QuadPaint {
+                border_color: self.palette.preview_border,
+                corners: Corners::all(4.0),
+                decoration: None,
+            },
+        );
+    }
+
+    fn drop_guide_target(&mut self, target: &OwnedDropAffordanceTarget) {
+        self.paint_drop_guide_button(
+            target.direction,
+            target.draw_bounds,
+            target.is_active,
+            target.eligibility,
+        );
+    }
+
+    fn paint_drop_guide_button(
+        &mut self,
+        direction: DockspaceDropDirection,
+        draw_bounds: LogicalRect,
+        active: bool,
+        eligibility: DockspaceDropEligibility,
+    ) {
+        let button = rect(draw_bounds);
+        let eligible = eligibility == DockspaceDropEligibility::Eligible;
+        let base_fill = if active {
+            self.palette.guide_active_fill
+        } else {
+            self.palette.guide_fill
+        };
+        let base_border = if active {
+            self.palette.guide_active_border
+        } else {
+            self.palette.guide_border
+        };
+        let base_cue = if active {
+            self.palette.guide_active_cue
+        } else {
+            self.palette.guide_cue
+        };
+        let fill = if eligible {
+            base_fill
+        } else {
+            scale_alpha(base_fill, GUIDE_DISABLED_FILL_OPACITY)
+        };
+        // Keep active border legible even when hovering a rejected target.
+        let border_color = if eligible || active {
+            base_border
+        } else {
+            scale_alpha(base_border, GUIDE_DISABLED_CUE_OPACITY)
+        };
+        let cue_color = if eligible {
+            base_cue
+        } else {
+            scale_alpha(base_cue, GUIDE_DISABLED_CUE_OPACITY)
+        };
+
+        let face = shrink_rect(button, 1.5_f32.min(button.width.min(button.height) * 0.25));
+        let shadow = self.list.push_decoration(&QuadDecoration {
+            shadows: std::iter::once(BoxShadow {
+                offset: [0.0, 1.0],
+                blur: 4.0,
+                spread: 0.0,
+                color: self.palette.guide_shadow,
+                inset: false,
+            })
+            .collect(),
+            ..Default::default()
+        });
+        self.list.push_quad(
+            face,
+            fill,
+            BorderWidths::all(if active { 1.75 } else { 1.0 }),
+            1.0,
+            QuadPaint {
+                border_color,
+                corners: Corners::all(6.0),
+                decoration: Some(shadow),
+            },
+        );
+
+        let (cue_rect, emphasis_rect) = describe_guide_cue(direction, button);
+        self.list.push_quad(
+            cue_rect,
+            Color::TRANSPARENT,
+            BorderWidths::all(1.0),
+            1.0,
+            QuadPaint {
+                border_color: cue_color,
+                corners: Corners::all(2.0),
+                decoration: None,
+            },
+        );
+        self.list.push_quad(
+            emphasis_rect,
+            cue_color,
+            BorderWidths::default(),
+            1.0,
+            QuadPaint {
+                border_color: Color::TRANSPARENT,
+                corners: Corners::all(1.0),
+                decoration: None,
+            },
         );
     }
 
@@ -70,7 +337,7 @@ impl<F> Painter<'_, F> {
             .push(DrawCmd::PushClip(ClipShape::rect(rect(clip))));
         self.list.push_glyph_run_at(
             glyphs,
-            INK,
+            self.palette.ink,
             (bounds.x, bounds.y + (bounds.height - 16.0).max(0.0) * 0.5),
         );
         self.list.push(DrawCmd::PopClip);
@@ -85,7 +352,7 @@ impl<F> Painter<'_, F> {
             size,
             size,
         );
-        self.list.push_icon(icon, bounds, INK);
+        self.list.push_icon(icon, bounds, self.palette.ink);
     }
 }
 
@@ -102,12 +369,13 @@ where
     ) -> Result<(), HostError> {
         use SurfaceDisplayStep::*;
         use dockspace::runtime::paint::TabStripControlKind;
+        let palette = self.palette;
         match step {
-            Tabs(tabs) => self.fill(tabs.clip, CHROME),
-            TabBar(bar) => self.fill(bar.bounds, CHROME),
+            Tabs(tabs) => self.fill(tabs.clip, palette.chrome),
+            TabBar(bar) => self.fill(bar.bounds, palette.chrome),
             Tab(tab) => {
                 if tab.selected {
-                    self.fill(tab.visible_bounds, SELECTED);
+                    self.fill(tab.visible_bounds, palette.selected);
                 }
                 self.label(
                     tab.key,
@@ -119,11 +387,15 @@ where
                     self.control(close, &CLOSE);
                 }
             }
-            Splitter(split) => self.fill(split.draw_bounds, CHROME),
+            Splitter(split) => self.fill(split.draw_bounds, palette.chrome),
             TabStripControl(control) => {
                 self.fill(
                     control.bounds,
-                    if control.menu_open { SELECTED } else { CHROME },
+                    if control.menu_open {
+                        palette.selected
+                    } else {
+                        palette.chrome
+                    },
                 );
                 let icon = match control.kind {
                     TabStripControlKind::ScrollBackward => &LEFT,
@@ -135,7 +407,11 @@ where
             ContainedControls { frame, .. } => {
                 self.fill(
                     frame.title_bounds,
-                    if frame.is_frontmost { SELECTED } else { CHROME },
+                    if frame.is_frontmost {
+                        palette.selected
+                    } else {
+                        palette.chrome
+                    },
                 );
                 if let Some(close) = frame.close_bounds {
                     self.control(close, &CLOSE);
@@ -143,16 +419,16 @@ where
             }
             RootBegin { root, paint } if !paint.is_source_gap() => {
                 if let OwnedRootKind::Contained(frame) = &root.kind {
-                    self.fill(frame.outer_bounds, CHROME);
+                    self.fill(frame.outer_bounds, palette.chrome);
                 }
             }
             PresentationMenuAnchor(anchor) => self.control(anchor.bounds, &MENU),
             PopupMenu(menu) => {
-                self.fill(menu.bounds, CHROME);
+                self.fill(menu.bounds, palette.chrome);
                 for row in &menu.rows {
                     if let Some(clip) = row.interaction_bounds {
                         if row.selected || row.focused {
-                            self.fill(clip, SELECTED);
+                            self.fill(clip, palette.selected);
                         }
                         self.label(row.key, row.label.as_borrowed(), row.bounds, clip);
                     }
@@ -162,18 +438,15 @@ where
                 if let Some((owner, bounds)) = preview.logical_rect()
                     && owner == surface
                 {
-                    self.fill(bounds, PREVIEW);
+                    self.fill_preview(bounds);
                 }
             }
             ContainedTransformPreview(preview) if !preview.is_layout_projected => {
-                self.fill(preview.rect, PREVIEW)
+                self.fill_preview(preview.rect)
             }
             DropGuide(guide) => {
                 for target in guide.active_targets() {
-                    self.fill(
-                        target.draw_bounds,
-                        if target.is_active { INK } else { SELECTED },
-                    );
+                    self.drop_guide_target(target);
                 }
             }
             _ => {}
@@ -516,7 +789,7 @@ fn dock_composition_uses_the_content_origin_and_clip_at_native_scale() {
         // An oversized background exercises the surface clip independently of pane clipping.
         list.push_quad(
             Rect::new(-40.0, -40.0, 400.0, 260.0),
-            CHROME,
+            DockPalette::dark().chrome,
             Default::default(),
             1.0,
             QuadPaint::default(),
@@ -528,6 +801,7 @@ fn dock_composition_uses_the_content_origin_and_clip_at_native_scale() {
                 text: &mut text,
                 titles: &mut titles,
                 scale: mapping.scale(),
+                palette: DockPalette::dark(),
                 pane: |pane: PanePlacement, list: &mut DrawList, _: &mut TextLayoutCache| {
                     let [red, green, blue] = pane_ink(pane.item);
                     let mut source = DrawList::new();
@@ -591,5 +865,157 @@ fn dock_composition_uses_the_content_origin_and_clip_at_native_scale() {
     }
     if let Some(path) = std::env::var_os("FRET_DOCK_CAPTURE_RGBA") {
         std::fs::write(path, pixels).unwrap();
+    }
+}
+
+#[cfg(all(test, feature = "backend-cpu"))]
+#[test]
+fn drop_guide_renders_five_way_directional_cues_in_dark_and_light() {
+    use fret_cpu::{CpuTarget, CpuUiRenderer};
+    use fret_render::DamageRegion;
+
+    let size = [320_u32, 160_u32];
+    let stride = size[0] as usize * 4;
+    let mut pixels = vec![0_u8; stride * size[1] as usize];
+    let mut list = DrawList::new();
+    let mut text = TextLayoutCache::new();
+    let mut titles = TabTextNodes::new();
+
+    // Left half: Dark theme backdrop + 5-way compass (Center active).
+    // Right half: Light theme backdrop + 5-way compass (Right active, Bottom rejected).
+    list.push_quad(
+        Rect::new(0.0, 0.0, 160.0, 160.0),
+        DockPalette::dark().chrome,
+        Default::default(),
+        1.0,
+        QuadPaint::default(),
+    );
+    list.push_quad(
+        Rect::new(160.0, 0.0, 160.0, 160.0),
+        DockPalette::light().chrome,
+        Default::default(),
+        1.0,
+        QuadPaint::default(),
+    );
+
+    let compass = |ox: f64, oy: f64| {
+        [
+            (
+                DockspaceDropDirection::Top,
+                LogicalRect::new(ox + 40.0, oy, 32.0, 32.0).unwrap(),
+            ),
+            (
+                DockspaceDropDirection::Left,
+                LogicalRect::new(ox, oy + 40.0, 32.0, 32.0).unwrap(),
+            ),
+            (
+                DockspaceDropDirection::Center,
+                LogicalRect::new(ox + 40.0, oy + 40.0, 32.0, 32.0).unwrap(),
+            ),
+            (
+                DockspaceDropDirection::Right,
+                LogicalRect::new(ox + 80.0, oy + 40.0, 32.0, 32.0).unwrap(),
+            ),
+            (
+                DockspaceDropDirection::Bottom,
+                LogicalRect::new(ox + 40.0, oy + 80.0, 32.0, 32.0).unwrap(),
+            ),
+        ]
+    };
+
+    for (palette, ox, active_dir, rejected_dir) in [
+        (
+            DockPalette::dark(),
+            24.0,
+            DockspaceDropDirection::Center,
+            None,
+        ),
+        (
+            DockPalette::light(),
+            184.0,
+            DockspaceDropDirection::Right,
+            Some(DockspaceDropDirection::Bottom),
+        ),
+    ] {
+        let mut painter = Painter {
+            list: &mut list,
+            text: &mut text,
+            titles: &mut titles,
+            scale: 1.0,
+            palette,
+            pane: |_: PanePlacement, _: &mut DrawList, _: &mut TextLayoutCache| {
+                Ok::<(), HostError>(())
+            },
+        };
+        for (direction, draw_bounds) in compass(ox, 24.0) {
+            painter.paint_drop_guide_button(
+                direction,
+                draw_bounds,
+                direction == active_dir,
+                if Some(direction) == rejected_dir {
+                    DockspaceDropEligibility::Rejected
+                } else {
+                    DockspaceDropEligibility::Eligible
+                },
+            );
+        }
+    }
+
+    let mut renderer = CpuUiRenderer::new();
+    renderer
+        .render(
+            &list,
+            CpuTarget {
+                pixels: &mut pixels,
+                width: size[0],
+                height: size[1],
+                stride,
+                format: Default::default(),
+                scale_factor: 1.0,
+            },
+            DamageRegion::FULL,
+            &text,
+        )
+        .unwrap();
+
+    // Sample interior left vs right pixels of Left vs Right buttons to prove directional cues render.
+    let pixel = |x: u32, y: u32| -> [u8; 4] {
+        let i = y as usize * stride + x as usize * 4;
+        pixels[i..i + 4].try_into().unwrap()
+    };
+    // Dark Left button at (24, 64, 32, 32): left strip (x=33, y=80) is cue ink, right interior (x=47, y=80) is card fill.
+    assert_ne!(
+        pixel(33, 80),
+        pixel(47, 80),
+        "Left compass button must paint left directional cue"
+    );
+    // Dark Right button at (104, 64, 32, 32): right strip (x=127, y=80) is cue ink, left interior (x=113, y=80) is card fill.
+    assert_ne!(
+        pixel(127, 80),
+        pixel(113, 80),
+        "Right compass button must paint right directional cue"
+    );
+    // Dark Top button at (64, 24, 32, 32): top strip (x=80, y=33) is cue ink, bottom interior (x=80, y=47) is card fill.
+    assert_ne!(
+        pixel(80, 33),
+        pixel(80, 47),
+        "Top compass button must paint top directional cue"
+    );
+    // Dark Bottom button at (64, 104, 32, 32): bottom strip (x=80, y=127) is cue ink, top interior (x=80, y=113) is card fill.
+    assert_ne!(
+        pixel(80, 127),
+        pixel(80, 113),
+        "Bottom compass button must paint bottom directional cue"
+    );
+    // Light theme chrome must be noticeably lighter than dark theme chrome.
+    assert!(pixel(165, 5)[0] > 200 && pixel(5, 5)[0] < 80);
+
+    if let Some(path) = std::env::var_os("FRET_COMPASS_PNG") {
+        let file = std::fs::File::create(path).unwrap();
+        let mut encoder = png::Encoder::new(file, size[0], size[1]);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&pixels).unwrap();
     }
 }

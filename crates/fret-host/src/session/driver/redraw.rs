@@ -22,7 +22,7 @@ use super::super::{
     ClipboardService, DeviceErrorState, FrameRequests, HostApp, HostCommand, HostError,
     HostedSurface, RedrawPolicy, SurfacePaintIdentity, Surfaces,
 };
-use super::dock_paint::{Painter, compose_pane, compose_surface};
+use super::dock_paint::{DockPalette, Painter, compose_pane, compose_surface};
 use super::drag::MOUSE_CANCEL;
 use super::input::{apply_input_lock, redraw_after_input};
 use super::{Driver, deliver_host_effects, publish_host_effects};
@@ -113,6 +113,8 @@ fn compose_dock<A: HostApp>(
     list.set_font_scope(text.font_scope());
     let mapping = window.coordinates.mapping();
     let mut siblings = Vec::new();
+    let palette =
+        DockPalette::from_environment(window.environment.theme, window.environment.high_contrast);
     let result = compose_surface(&mut list, mapping, |list| {
         fret_dockspace::paint_display_list(
             display,
@@ -121,6 +123,7 @@ fn compose_dock<A: HostApp>(
                 text,
                 titles: &mut titles,
                 scale: mapping.scale(),
+                palette,
                 pane: |pane: fret_dockspace::PanePlacement,
                        list: &mut DrawList,
                        text: &mut TextLayoutCache| {
