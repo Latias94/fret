@@ -177,7 +177,7 @@ fn corpus_bytes(program: &[DecodedOp<'_>]) -> Vec<u8> {
 
 #[test]
 fn shrink_preserves_the_assertion_when_prefix_operations_change_its_values() {
-    let program: Vec<_> = decoded_ops(&[0, 11, 1, 46, 2, 11]).collect();
+    let program: Vec<_> = decoded_ops(&[0, 11, 1, 55, 2, 11]).collect();
     let replay = |program: &[DecodedOp<'_>]| {
         failure(|checking| {
             let mut x = 0;
@@ -201,7 +201,7 @@ fn shrink_preserves_the_assertion_when_prefix_operations_change_its_values() {
     let shrunk = replay(&minimized).unwrap();
     assert_eq!(shrunk.tag, original.tag);
     assert_ne!(shrunk.message, original.message);
-    assert_eq!(corpus_bytes(&minimized), [46, 2]);
+    assert_eq!(corpus_bytes(&minimized), [55, 2]);
     assert_eq!(
         decode_ops(&corpus_bytes(&minimized)),
         [UiOp::LayoutStyle(2)]

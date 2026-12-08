@@ -1,6 +1,7 @@
 use arbitrary::{Arbitrary, Result, Unstructured};
 
 const MAX_OPS: usize = 64;
+const OP_COUNT: u8 = 44;
 
 /// Operations use small integer domains so arbitrary byte streams stay fast to replay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,20 +78,7 @@ impl<'a> Arbitrary<'a> for UiOp {
         let byte = |input: &mut Unstructured<'_>| Ok(input.bytes(1)?[0]);
         let flag = |input: &mut Unstructured<'_>| Ok(byte(input)? & 1 != 0);
         let opcode = byte(input)?;
-        // Preserve the original byte aliases for the pinned corpus.
-        match opcode {
-            35 => return Ok(OpenMatchedLayer),
-            36 => return Ok(ResizeAnchor(byte(input)?)),
-            37 => return Ok(GestureStorm(byte(input)?)),
-            38 => return Ok(SeatStorm(byte(input)?)),
-            39 => return Ok(DragReloadEscape(byte(input)?)),
-            40 => return Ok(VirtualFilterCycle(byte(input)?)),
-            41 => return Ok(TogglePreferences(byte(input)?)),
-            42 => return Ok(ImeExternalReplace(byte(input)?)),
-            43 => return Ok(AccessKitAction(byte(input)?)),
-            _ => {}
-        }
-        Ok(match opcode % 35 {
+        Ok(match opcode % OP_COUNT {
             0 => Frame,
             1 => WriteNumber(byte(input)?),
             2 => TypeNumber(byte(input)?),
@@ -145,7 +133,16 @@ impl<'a> Arbitrary<'a> for UiOp {
             31 => DeleteAnchor,
             32 => RemovalStorm(byte(input)?),
             33 => WriteCaption(byte(input)?),
-            _ => CancelNumber,
+            34 => CancelNumber,
+            35 => OpenMatchedLayer,
+            36 => ResizeAnchor(byte(input)?),
+            37 => GestureStorm(byte(input)?),
+            38 => SeatStorm(byte(input)?),
+            39 => DragReloadEscape(byte(input)?),
+            40 => VirtualFilterCycle(byte(input)?),
+            41 => TogglePreferences(byte(input)?),
+            42 => ImeExternalReplace(byte(input)?),
+            _ => AccessKitAction(byte(input)?),
         })
     }
 }
