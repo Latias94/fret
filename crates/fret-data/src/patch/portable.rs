@@ -1205,6 +1205,7 @@ impl Verifier<'_> {
             ..
         } = *dataflow;
         let mut scoped_types = types.clone();
+        let mut scoped_private = private.clone();
         let mut scoped_mutation = mutation.clone();
         let block = locals.len();
         for node in nodes.clone().filter(|node| {
@@ -1220,6 +1221,7 @@ impl Verifier<'_> {
                 .get(node.span)
                 .ok_or_else(|| invalid("unlinked IR local declaration"))?;
             scoped_types.insert(name, ty);
+            scoped_private.remove(name);
             scoped_mutation.remove(name);
             match node.tag.as_str() {
                 "state" => {
@@ -1234,6 +1236,7 @@ impl Verifier<'_> {
         }
         for node in nodes {
             let types = &scoped_types;
+            let private = &scoped_private;
             let mutation = &scoped_mutation;
             for entry in &*node.entries {
                 if node.tag == "emit"
@@ -1243,7 +1246,9 @@ impl Verifier<'_> {
                     continue;
                 }
                 let reads = self.reads(entry)?;
-                if reads.iter().any(|read| private.contains(read)) {
+                if reads.iter().any(|read| {
+                    private.contains(*read) || private.contains(crate::blueprint::path_head(read))
+                }) {
                     return Err(invalid("secret read controls an observable IR site"));
                 }
                 if reads.iter().any(|read| {
@@ -1363,7 +1368,8 @@ impl Verifier<'_> {
                         .symbols
                         .resolve(access.base)
                         .ok_or_else(|| invalid("invalid IR target symbol"))?;
-                    if private.contains(name) {
+                    if private.contains(name) || private.contains(crate::blueprint::path_head(name))
+                    {
                         return Err(invalid("IR write route is private"));
                     }
                     if !mutation
@@ -1398,6 +1404,7 @@ impl Verifier<'_> {
                 node,
                 &Dataflow {
                     types,
+                    private,
                     mutation,
                     ..*dataflow
                 },
@@ -1417,6 +1424,7 @@ impl Verifier<'_> {
                         return Err(invalid("IR let initializer type mismatch"));
                     }
                     locals.push(name);
+                    scoped_private.remove(name);
                     scoped_mutation.remove(name);
                     if let Some(ty) = declared.or(inferred) {
                         scoped_types.insert(name, ty);
@@ -1494,8 +1502,10 @@ impl Verifier<'_> {
         };
         let enclosing = locals.len();
         let mut types = flow.types.clone();
+        let mut private = flow.private.clone();
         let mut mutation = flow.mutation.clone();
         let mut bind = |name: &'a str, ty: Option<LinkedType>| {
+            private.remove(name);
             mutation.remove(name);
             types.remove(name);
             if let Some(ty) = ty {
@@ -1625,6 +1635,7 @@ impl Verifier<'_> {
                     .filter(|child| node.tag != "use" || !instance_child(child)),
                 &Dataflow {
                     types: &types,
+                    private: &private,
                     mutation: &mutation,
                     callee: None,
                     ..*flow

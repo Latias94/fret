@@ -190,8 +190,10 @@ impl Ui {
         let mut base = BaseRuntime::default();
         let mut tree = UiTree::new();
         let mount = if std::ptr::eq(source, FORM) {
-            let mut options = MountOptions::default();
-            options.track_changes = true;
+            let options = MountOptions {
+                track_changes: true,
+                ..Default::default()
+            };
             let mut mount = compiled_form()
                 .mount(&mut tree, &mut store, "Main", options)
                 .unwrap();

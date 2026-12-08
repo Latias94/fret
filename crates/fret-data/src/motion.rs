@@ -184,6 +184,10 @@ impl Timeline {
         self.style_writes.iter().map(SmolStr::as_str)
     }
 
+    pub(crate) fn has_markers(&self) -> bool {
+        !self.markers.is_empty()
+    }
+
     pub(crate) fn affects_opacity(&self) -> bool {
         self.animation
             .tracks
