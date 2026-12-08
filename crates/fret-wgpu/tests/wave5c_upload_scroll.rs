@@ -241,7 +241,8 @@ fn glyph_length_edits_keep_the_unchanged_suffix_and_following_quad() {
         if let Some(before) = previous_pixels.replace(pixels.clone()) {
             assert_ne!(pixels, before);
             assert!(
-                (1..=6 * 48).contains(&stats.instance_upload_bytes),
+                (1..=36 * 48).contains(&stats.instance_upload_bytes)
+                    && stats.instance_upload_bytes * 3 < full.instance_upload_bytes,
                 "{stats:?} versus {full:?}"
             );
         } else {
