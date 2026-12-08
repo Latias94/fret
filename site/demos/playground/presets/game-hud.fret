@@ -1,0 +1,111 @@
+@fret(1)
+
+extern readonly shield_max: Int = "demo.shield_max"
+state callsign: String = "Rook"
+state pulses: Int = 0
+
+computed shield_sample: Int = shield_max == 0 ? 0 : 68
+computed shield_label: String = ((shield_sample / shield_max) recover -1) < 0 ? "FAULT · FALLBACK" : "68 / 100"
+
+style (.hud) {
+    height: 100%
+    width: 100%
+    padding: 20px
+    gap: 14px
+    bg: $(env.high-contrast) ? #000 : ($(env.color-scheme) == "light" ? #dce7ea : #0c1820)
+}
+style (.readout) {
+    gap: 6px
+    padding: 10px
+    flex-grow: 1
+    width: 0px
+    min-width: 0px
+    bg: #142630
+    border-width: 1
+    border-color: #35535c
+    radius: 5px
+}
+style (.label) {
+    font-family: "JetBrains Mono"
+    font-size: 11px
+    color: #9ac1c6
+}
+style (.edit, .pulse) {
+    height: 39px
+    padding-inline: 12px
+    vertical-align: "center"
+    align-items: "center"
+    bg: #142630
+    color: #e0f6f2
+    border-width: 1
+    border-color: #35535c
+    radius: 5px
+    :focus-visible { ring-width: 2; ring-offset: -2px; ring-color: #f4c887 }
+    :hover { border-color: #76d8c8 }
+}
+
+// The scoped meter handles keep their identities when reordered.
+template Meter {
+    param label: String
+    param reading: String
+    param tint: Color
+    param fill: Size
+    col {
+        class: "readout"
+        text(label) { class: "label" }
+        text(reading) { color: #e0f6f2; font-size: 13px }
+        box {
+            height: 5px
+            bg: #2f4651
+            radius: 2px
+            box { width: fill; height: 100%; bg: tint; radius: 2px }
+        }
+    }
+}
+
+export template Demo {
+    col &hud {
+        key: "game-hud"
+        class: "hud"
+        row &header {
+            align-items: "center"
+            gap: 9px
+            box { width: 8px; height: 8px; radius: 4px; bg: #57d4b7 }
+            text("FLIGHT TELEMETRY") { font-family: "JetBrains Mono"; color: #42a994; font-size: 11px }
+        }
+        text("Orbital Relay") {
+            color: $(env.color-scheme) == "light" ? #1a303b : #edf9ef
+            font-weight: 700
+            font-size: 26px
+        }
+        row &meters {
+            gap: 8px
+            // Meter order begins.
+            Meter &shield(label: "SHIELD", reading: shield_label, tint: #57d4b7, fill: 68%)
+            Meter &reactor(label: "REACTOR", reading: "84 / 100", tint: #f4c887, fill: 84%)
+            // Meter order ends.
+        }
+        // This raw sample keeps its last good opacity on a Fault.
+        box &signal {
+            width: 100%
+            height: 2px
+            bg: #57d4b7
+            opacity: shield_sample / shield_max
+        }
+        text("SQUAD CALLSIGN · ENTER TO COMMIT") { class: "label" }
+        text_input &callsign {
+            key: "callsign"
+            class: "edit"
+            width: 100%
+            aria-label: "Squad callsign"
+            value <=> callsign using enter
+        }
+        base_button &ping {
+            class: "pulse"
+            aria-label: "Send pulse"
+            on press => set pulses = pulses + 1
+            text(f"Send pulse  /  {pulses}") { color: #e0f6f2; font-size: 13px }
+        }
+        // Guard test anchor.
+    }
+}

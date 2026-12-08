@@ -16,11 +16,12 @@
         } },
         { "match": "@[a-z][a-z0-9]*(?:-[a-z0-9]+)*", "name": "storage.modifier.directive.fret" },
         { "include": "#query" },
-        { "match": "\\b(?:export[ \\t]+(?:enum|struct|import|template|theme|style|keyframes)|forward[ \\t]+root|root(?=[ \\t]*\\{)|import|export|enum|struct|template|param|event|out|let|state|computed|extern|action|theme|layer|style|keyframes|choreography|slot|provide|consume|keymap|command-context)\\b(?![\\w-]|::)", "name": "keyword.declaration.fret" },
-        { "match": "\\b(?:if|else|match|for|on|set|emit|mask|as|in|key|using|from|to|at|handoff|cue|play|transition)\\b(?![\\w-]|::)", "name": "keyword.control.fret" },
+        { "match": "\\b(?:export(?:\\([ \\t]*package[ \\t]*\\))?[ \\t]+(?:enum|struct|import|type|const|context|fn|template|theme|style|keyframes)|forward[ \\t]+root|root(?=[ \\t]*\\{))\\b(?![\\w-]|::)", "name": "keyword.declaration.fret" },
+        { "match": "\\b(?:import|export|enum|struct|type|const|context|fn|template|param|event|out|let|state|computed|extern|action|theme|layer|style|keyframes|choreography|slot|provide|consume|keymap|command-context)\\b(?![\\w-]|::|[ \\t]*(?::|<=>))", "name": "keyword.declaration.fret" },
+        { "match": "\\bhandoff(?=[ \\t]*:)|\\b(?:if|else|match|for|on|set|emit|mask|as|in|key|using|from|to|at|cue|play|transition)\\b(?![\\w-]|::|[ \\t]*(?::|<=>))", "name": "keyword.control.fret" },
         { "match": "\\binout\\b!?|\\b(?:readonly|secret)\\b", "name": "storage.modifier.fret" },
         { "match": "\\brecover\\b", "name": "keyword.operator.fret" },
-        { "match": "\\.\\.\\.(?=root\\b)", "name": "keyword.operator.spread.fret" },
+        { "match": "\\.\\.\\.", "name": "keyword.operator.spread.fret" },
         { "match": "(?:&[a-z][a-z0-9]*(?:_[a-z0-9]+)*)?::part\\(([a-z][a-z0-9]*(?:-[a-z0-9]+)*)\\)", "name": "meta.selector.part.fret", "captures": {
           "1": { "name": "entity.name.section.part.fret" }
         } },
@@ -29,7 +30,7 @@
         { "match": "\\b[A-Z][A-Za-z0-9]*\\b", "name": "entity.name.type.fret" },
         { "match": "\\b(?:box|row|col|grid|spacer|text|button|text_input|text_area|checkbox|toggle|tabs|slider|scroll_view|data_grid|data_table|tree_view|host_slot|dialog|popover|tooltip|icon|sprite)\\b", "name": "support.class.fret" },
         { "include": "#literals" },
-        { "match": "<=>\\?|<=>|=>|->|::|\\?\\?|\\|\\||&&|[!=<>]=|[-+*/%!?=:<>]", "name": "keyword.operator.fret" },
+        { "match": "<=>\\?|<=>|=>|->|::|\\?\\?|\\|\\||&&|[!=<>]=|[-+*/%!?=:<>|]", "name": "keyword.operator.fret" },
         { "match": "[{}()\\[\\]]", "name": "punctuation.section.fret" },
         { "match": "[.,;]", "name": "punctuation.separator.fret" }
       ]
@@ -54,7 +55,9 @@
           { "include": "#escape" },
           { "match": "\\{\\{|\\}\\}", "name": "constant.character.escape.brace.fret" },
           { "begin": "\\{", "end": "\\}", "name": "meta.interpolation.fret", "patterns": [
-            { "match": ":\\s*\\.[0-9]{1,2}(?=\\s*\\})", "name": "constant.numeric.precision.fret" },
+            { "match": ":[ \\t]*(\\.(?:0?[0-9]|1[0-8]))(?![0-9])(?=[ \\t]*(?:\\}|/\\*|//|$))", "captures": {
+              "1": { "name": "constant.numeric.precision.fret" }
+            } },
             { "include": "#interpolation-block" },
             { "include": "#code" }
           ] }
@@ -87,9 +90,9 @@
     },
     "literals": {
       "patterns": [
-        { "match": "\\b(?:true|false|null)\\b", "name": "constant.language.fret" },
+        { "match": "\\b(?:true|false|null|auto)\\b", "name": "constant.language.fret" },
         { "match": "#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})(?![A-Za-z0-9_])", "name": "constant.other.color.fret" },
-        { "match": "(?<![\\w.])([0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)(px|rem|vw|vh|vmin|vmax|%|fr|ms|s|deg|rad|turn|x|u64)?(?![\\w.%])", "name": "constant.numeric.fret", "captures": {
+        { "match": "(?<![\\w.])([0-9](?:_?[0-9])*(?:\\.[0-9](?:_?[0-9])*)?(?:[eE][+-]?[0-9](?:_?[0-9])*)?)(px|rem|vw|vh|vmin|vmax|%|fr|ms|s|deg|rad|turn|x|u64)?(?![\\w.%])", "name": "constant.numeric.fret", "captures": {
           "2": { "name": "keyword.other.unit.fret" }
         } }
       ]

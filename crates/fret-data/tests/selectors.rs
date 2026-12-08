@@ -140,7 +140,7 @@ template Main {
     let error = parse_blueprint(&wrong_type)
         .and_then(|blueprint| blueprint.compile(&[]))
         .unwrap_err();
-    assert!(error.message.contains("fact"), "{error}");
+    assert!(error.message.contains("domain of `probe-dirty`"), "{error}");
     let blueprint = parse_blueprint(source).unwrap();
     let mut tree = UiTree::new();
     let mut store = DataStore::new();

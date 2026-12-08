@@ -470,26 +470,28 @@ mod tests {
 
     #[test]
     fn large_steps_through_short_infinite_timelines_keep_marker_work_bounded() {
-        let mut tree = UiTree::new();
-        let id = tree.spawn(crate::NodeKind::Box, Default::default());
-        tree.set_animation(
-            id,
-            Some(Animation {
-                duration: 0.000001,
-                iterations: AnimationIterations::Infinite,
-                direction: AnimationDirection::Alternate,
-                markers: vec![AnimationMarker {
-                    offset: 0.0,
-                    event: MarkerEvent::Emit(ActionId(7)),
-                }],
-                ..Animation::default()
-            }),
-        );
-        assert_eq!(tree.drain_actions().len(), 1);
-        assert!(tree.tick_animations(60.0));
-        assert_eq!(tree.drain_actions().len(), MARKER_BUDGET);
-        assert!(tree.tick_animations(0.0));
-        assert_eq!(tree.drain_actions().len(), MARKER_BUDGET);
+        for dt in [5.0, 60.0] {
+            let mut tree = UiTree::new();
+            let id = tree.spawn(crate::NodeKind::Box, Default::default());
+            tree.set_animation(
+                id,
+                Some(Animation {
+                    duration: 0.000001,
+                    iterations: AnimationIterations::Infinite,
+                    direction: AnimationDirection::Alternate,
+                    markers: vec![AnimationMarker {
+                        offset: 0.0,
+                        event: MarkerEvent::Emit(ActionId(7)),
+                    }],
+                    ..Animation::default()
+                }),
+            );
+            assert_eq!(tree.drain_actions().len(), 1);
+            assert!(tree.tick_animations(dt));
+            assert_eq!(tree.drain_actions().len(), MARKER_BUDGET);
+            assert!(tree.tick_animations(0.0));
+            assert_eq!(tree.drain_actions().len(), MARKER_BUDGET);
+        }
     }
 
     #[test]

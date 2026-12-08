@@ -10,7 +10,7 @@ use fret_data::{
     schema::{DescriptorCatalog, EngineSchemaManifest},
 };
 use fret_tooling::{
-    ByteSpan, Diagnostic as Issue, Severity, Source, TextEdit, apply_fixes,
+    ByteSpan, Diagnostic as Issue, Severity, Source, TextEdit,
     catalog::standard_descriptor_catalog,
     diagnostics::DiagnosticTag as IssueTag,
     semantic::{RenameDocument, RenameError, plan_rename_with_catalog},
@@ -426,7 +426,7 @@ impl Workspace {
                 if !matches
                     || selected.start > issue.span.end
                     || issue.span.start > selected.end
-                    || apply_fixes(&source, std::slice::from_ref(issue)).ok()? == source
+                    || source.apply(issue.version.as_deref()?, &issue.edits).ok()? == source
                 {
                     return None;
                 }
@@ -445,7 +445,10 @@ impl Workspace {
                             document_changes: Some(DocumentChanges::Edits(vec![edit])),
                             ..WorkspaceEdit::default()
                         }),
-                        is_preferred: Some(true),
+                        is_preferred: Some(matches!(
+                            issue.applicability,
+                            None | Some(fret_tooling::Applicability::MachineApplicable)
+                        )),
                         ..CodeAction::default()
                     }
                     .into(),

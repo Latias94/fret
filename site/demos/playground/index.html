@@ -3,165 +3,115 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Fret · Live .fret Hot-Reload Playground (WebGPU + Canvas2D)</title>
+  <meta name="description" content="Edit Fret source, retain live state across patches, and switch renderers on the same UI tree.">
+  <title>Live Playground · Fret</title>
   <link rel="icon" href="../../assets/fret-icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="../../assets/style.css">
-  <style>
-    .play-split {
-      display: grid;
-      grid-template-columns: minmax(320px, 0.92fr) 1.08fr;
-      height: 100%;
-      min-height: 0;
-    }
-    .play-pane {
-      display: flex;
-      flex-direction: column;
-      min-height: 0;
-      padding: 0;
-      border-top: none;
-      border-right: 1px solid var(--border);
-    }
-    .play-pane .fallback-box { margin: auto 24px; }
-    .play-pane:last-child { border-right: none; }
-    .play-editor {
-      flex: 1;
-      width: 100%;
-      border: 0;
-      resize: none;
-      padding: 16px;
-      background: var(--bg-code);
-      color: #dbe6fb;
-      font-family: var(--font-mono);
-      font-size: 0.88rem;
-      line-height: 1.55;
-      outline: none;
-    }
-    .play-report {
-      border-top: 1px solid var(--border);
-      background: var(--bg-elevated);
-      padding: 10px 14px;
-      font-family: var(--font-mono);
-      font-size: 0.78rem;
-      color: var(--text-muted);
-      max-height: 140px;
-      overflow: auto;
-      white-space: pre-wrap;
-    }
-    @media (max-width: 860px) {
-      .play-split { grid-template-columns: 1fr; grid-template-rows: 1fr 1fr; }
-      .play-pane { border-right: none; border-bottom: 1px solid var(--border); }
-    }
-  </style>
+  <link rel="stylesheet" href="../../assets/player.css">
+  <script type="module" src="./playground.js"></script>
 </head>
-<body class="demo-shell">
-  <header class="demo-topbar">
-    <div class="demo-topbar-left">
-      <a class="btn btn-sm" href="../">← All Demos</a>
-      <strong style="font-size: 0.95rem;">Live <code>.fret</code> Hot-Reload Playground</strong>
-      <span id="backend-badge" class="badge badge-cyan">Auto · WebGPU + Canvas2D</span>
-    </div>
-    <div class="demo-topbar-left">
-      <button id="btn-backend" class="btn btn-sm" type="button" title="Toggle shared DrawList between WebGPU (fret-wgpu) and Canvas2D (fret-cpu)">Backend: Auto</button>
-      <button id="btn-reload" class="btn btn-primary btn-sm" type="button">Hot-Reload In Place</button>
-      <a class="btn btn-sm" href="https://github.com/Latias94/fret/blob/main/docs/plans/20-official-site-and-live-wasm-showcase.md">Plan 20</a>
+<body>
+  <header class="site-header">
+    <div class="wrap nav-bar">
+      <a class="brand" href="../../"><img src="../../assets/fret-icon.svg" alt=""><span>Fret</span></a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="../">Demos</a>
+        <a aria-current="page" href="./">Playground</a>
+        <a class="hide-sm" href="../../docs/fret-language-spec.md">@fret(1) spec</a>
+      </nav>
     </div>
   </header>
 
-  <main class="demo-stage">
-    <div class="play-split">
-      <section class="play-pane" aria-label="Fret source editor">
-        <textarea id="source" class="play-editor" spellcheck="false">@fret(1)
-extern mana: Int = "player.mana"
-action cast(u64) = "hud.cast"
+  <main class="wrap workbench">
+    <div class="workbench-intro">
+      <h1>Live Playground</h1>
+      <p>Edit <code>.fret</code> and watch the retained UI update. Try a callsign draft, then reskin the HUD or switch renderers.</p>
+    </div>
+    <div class="player-toolbar">
+      <label for="preset">Preset</label>
+      <select class="btn btn-sm" id="preset">
+        <option value="game-hud">Game UI Mod Showcase</option>
+        <option value="focus-draft">Focus &amp; Draft Hot-Reload</option>
+        <option value="backdrop-blur">OKLCH &amp; BackdropBlur</option>
+        <option value="dual-skin">App/Studio Dual-Skin</option>
+        <option value="virtual-list">Virtual List</option>
+      </select>
+      <button class="btn btn-sm" id="apply" type="button" disabled>Apply patch</button>
+      <button class="btn btn-sm" id="share" type="button">Share link</button>
+      <span id="source-status" class="inline-status" role="status"></span>
+    </div>
 
-style (.panel) {
-    padding: 20px
-    gap: 12px
-    bg: #161b29
-    border-width: 1
-    border-color: #3a4460
-    radius: 10px
-}
-
-style (.cast-btn) {
-    padding-inline: 16px
-    padding-block: 10px
-    bg: oklch(0.55, 0.18, 250deg)
-    color: #ffffff
-    radius: 6px
-    :hover:not(:disabled) { bg: oklch(0.65, 0.20, 250deg) }
-}
-
-export template Playground {
-    col &amp;root {
-        class: "panel"
-        text("Edit styles or layout — focus &amp; drafts survive reload.")
-        base_button &amp;trigger {
-            class: "cast-btn"
-            disabled: mana &lt; 25
-            on press =&gt; emit cast(1u64)
-            text(f"Cast Rift ({mana} MP)")
-        }
-    }
-}</textarea>
-        <div id="report" class="play-report">PatchImpactReport / diagnostics will appear here once the Phase 1 WASM runtime module (site/wasm-demos) is wired.</div>
-      </section>
-
-      <section class="play-pane" aria-label="Live retained Fret canvas">
-        <canvas id="canvas" tabindex="0" aria-label="Live Fret Canvas2D playground output"></canvas>
-        <div id="placeholder" class="fallback-box" hidden>
-          <span class="badge badge-blue" style="margin-bottom: 10px;">Phase 1 WASM Module Pending Build</span>
-          <h2 style="margin: 6px 0 8px;">Interactive <code>fret-wgpu</code> / <code>fret-cpu</code> Playground Shell Ready</h2>
-          <p style="color: var(--text-muted); margin: 0 0 16px;">
-            This route hosts the live <code>fret-core</code> + <code>fret-data</code> + <code>fret-base</code> runtime — defaulting to
-            <code>fret-wgpu</code> (WebGPU) with automatic <code>fret-cpu</code> (Canvas2D) fallback and live backend switching.
-            Meanwhile, try the live WebGPU 3D Embedded Sandbox right now.
-          </p>
-          <a class="btn btn-primary btn-sm" href="../sandbox/">Launch 3D Embedded Sandbox →</a>
+    <div class="workbench-grid">
+      <div class="workbench-panel">
+        <div class="pane-toolbar">
+          <h2><label for="source">demo.fret</label></h2>
+          <span class="pane-meta">@fret(1)</span>
         </div>
-      </section>
+        <div class="source-wrap">
+          <pre id="syntax-color" class="source-text source-color" aria-hidden="true"></pre>
+          <textarea id="source" class="source-text source-editor" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off"></textarea>
+        </div>
+        <div class="diagnostics-pane">
+          <h3>Diagnostics</h3>
+          <div id="diagnostics" aria-live="polite">Loading source…</div>
+        </div>
+      </div>
+
+      <div class="workbench-panel preview-panel">
+        <div class="pane-toolbar">
+          <h2>Live preview</h2>
+          <div class="pane-actions">
+            <button class="btn btn-sm" type="button" id="viewport" aria-pressed="false">Mobile viewport</button>
+            <button class="btn btn-sm" type="button" id="backend-toggle" disabled>WebGPU ⇄ Canvas2D</button>
+          </div>
+        </div>
+        <div id="preview-area" class="preview-area">
+          <div id="surface" class="player-surface" tabindex="0" aria-label="Interactive Fret preview" aria-describedby="canvas-keys">
+            <textarea id="ime-input" class="ime-input" tabindex="-1" aria-label="Fret canvas text input" autocomplete="off" autocapitalize="off" spellcheck="false" rows="1"></textarea>
+            <div id="player-placeholder" class="player-placeholder">
+              <p>Loading the Fret player…</p>
+            </div>
+          </div>
+        </div>
+        <div class="preview-status">
+          <span id="backend-name" class="backend-label">Auto</span>
+          <span id="player-status" role="status">Starting the browser runtime…</span>
+          <span id="canvas-keys" class="visually-hidden">Use Tab to move between Fret controls and Shift plus Escape to return to the toolbar.</span>
+        </div>
+        <dl class="telemetry" aria-label="Live hardware telemetry">
+          <div><dt>Tick CPU</dt><dd id="tick-cpu">—</dd></div>
+          <div><dt title="Bytes allocated by Rust during a settled session.tick()">Steady-State Rust Heap Alloc</dt><dd id="alloc-bytes">—</dd></div>
+          <div><dt title="Fret draw batches on WebGPU or commands replayed on Canvas2D, from the last presented frame">DrawCalls</dt><dd id="draw-calls">—</dd></div>
+          <div><dt title="Pipeline-kind changes reported by Fret's WebGPU batcher">PSO Switches</dt><dd id="pso-switches">—</dd></div>
+        </dl>
+      </div>
+    </div>
+
+    <div class="patch-grid">
+      <div class="workbench-panel patch-panel">
+        <div class="pane-toolbar"><h2>Survivor Map</h2><code>PatchImpactReport</code></div>
+        <div class="patch-content">
+          <strong id="last-patch" role="status">Waiting for the first patch</strong>
+          <p id="patch-resources" class="patch-resources"></p>
+          <details id="survivors" hidden>
+            <summary>Named survivors</summary>
+            <ul id="survivor-list"></ul>
+          </details>
+        </div>
+      </div>
+      <div class="workbench-panel patch-panel" id="game-checks">
+        <div class="pane-toolbar"><h2>Verify the game HUD</h2></div>
+        <div class="patch-content">
+          <div class="guard-buttons" aria-label="HUD verification controls">
+            <button class="btn btn-sm" data-guard="reskin" type="button" disabled>Live-Reskin Under Active Focus</button>
+            <button class="btn btn-sm" data-guard="gpu" type="button" disabled>GPU Admission Limit Guard</button>
+            <button class="btn btn-sm" data-guard="privacy" type="button" disabled>Private-Field Isolation Guard</button>
+            <button class="btn btn-sm" data-guard="fault" type="button" disabled>0 / 0 Telemetry Resilience</button>
+          </div>
+          <p id="guard-status" class="patch-resources" role="status">Select a check to exercise the running HUD.</p>
+        </div>
+      </div>
     </div>
   </main>
-
-  <footer class="demo-statusbar">
-    <span id="status" role="status">Loading playground WASM…</span>
-    <span>Shared <code>DrawList</code> ABI · WebGPU (<code>fret-wgpu</code>) + Canvas2D (<code>fret-cpu</code>) fallback</span>
-  </footer>
-
-  <script type="module">
-    const canvas = document.getElementById('canvas');
-    const placeholder = document.getElementById('placeholder');
-    const status = document.getElementById('status');
-    const report = document.getElementById('report');
-    const source = document.getElementById('source');
-    const reloadBtn = document.getElementById('btn-reload');
-    const backendBtn = document.getElementById('btn-backend');
-    const backendBadge = document.getElementById('backend-badge');
-
-    try {
-      const mod = await import('./pkg/fret_web_demos.js');
-      await mod.default();
-      const runner = await mod.PlaygroundApp.create(canvas, source.value);
-      const syncBackendUi = () => {
-        const active = runner.backend();
-        backendBtn.textContent = `Backend: ${active}`;
-        backendBadge.textContent = active === 'WebGPU' ? 'WebGPU · fret-wgpu' : 'Canvas2D · fret-cpu';
-      };
-      syncBackendUi();
-      status.textContent = 'Live · Edit .fret on the left for sub-millisecond in-place reconciliation.';
-      reloadBtn.addEventListener('click', () => {
-        report.textContent = runner.reload(source.value);
-      });
-      backendBtn.addEventListener('click', async () => {
-        await runner.toggle_backend();
-        syncBackendUi();
-      });
-    } catch {
-      canvas.hidden = true;
-      placeholder.hidden = false;
-      backendBtn.disabled = true;
-      status.textContent = 'Static shell ready · Wire site/wasm-demos (Plan 20 Phase 1) to enable live WebGPU + Canvas2D execution.';
-    }
-  </script>
 </body>
 </html>

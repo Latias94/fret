@@ -1098,7 +1098,7 @@ impl<'a> CascadeLink<'a> {
         self.work.check(entry.span)?;
         entry.span.ensure(
             domain.is_some_and(|values| values.iter().all(|value| value.value.as_str().is_some())),
-            "`class:` requires a finite set of string literals at link time. Use `@class(key, bool_expr)` for dynamic classes",
+            "`class:` requires a finite set of string literals at link time\nhelp: project a typed `@style-facts` value and match `[fact=Variant]`, or use `@class(name, cond)` for conditional membership",
         )
     }
 

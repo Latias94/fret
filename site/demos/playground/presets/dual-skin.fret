@@ -1,0 +1,24 @@
+@fret(1)
+
+import { Input, NumberField } from "@fret-ui/app/components/field.fret"
+import { StatusBar } from "@fret-ui/studio/components/status_bar.fret"
+
+import "@fret-ui/app/themes/dark.fret" as app
+import "@fret-ui/studio/themes/dark.fret" as studio
+
+state project: String = "Atlas"
+state samples: Number = 8.0
+
+export template Demo {
+    col &workspace {
+        key: "workspace"
+        height: 100%
+        padding: $(studio::space.xl)
+        gap: $(studio::space.md)
+        bg: $(studio::surface.base)
+        text("Two registries, one surface") { font-size: 22px; color: $(studio::text.primary) }
+        StatusBar(label: project, metric: f"{samples} samples")
+        Input(label: "Project name", value <=> project)
+        NumberField(label: "Samples", value <=> samples, min: 1, max: 64)
+    }
+}

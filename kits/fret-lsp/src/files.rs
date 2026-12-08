@@ -11,7 +11,7 @@ use fret_tooling::{
     registry_lock::{FRET_LOCK_FILE, read_package_mappings},
     sha256,
 };
-use fret_ui_assets::BuiltinAssetProvider;
+use fret_ui_assets::{AssetKind, BuiltinAssetProvider};
 use tempfile::TempDir;
 use tower_lsp_server::ls_types::Uri;
 
@@ -220,11 +220,51 @@ impl Files {
         let base = self.base(uri).ok_or(io::ErrorKind::NotFound)?;
         read(base, &base.join(uri.rel_path()), MAX_SOURCE_BYTES)
     }
+
+    fn disk_palette_candidates(&self, package: &str) -> Option<Vec<AssetUri>> {
+        let directory = self.packages.get(package)?.join("themes");
+        if dunce::canonicalize(&directory).ok()? != directory {
+            return None;
+        }
+        Some(
+            fs::read_dir(&directory)
+                .ok()?
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+                .filter_map(|entry| {
+                    let name = entry.file_name();
+                    self.roots
+                        .resolve(&format!("{package}/themes/{}", name.to_str()?))
+                        .ok()
+                })
+                .filter(|uri| uri.companion_palette_directory_scope() == Some(package))
+                .collect(),
+        )
+    }
 }
 
 impl AssetProvider for Files {
     fn package_roots(&self) -> &PackageRoots {
         &self.roots
+    }
+
+    fn companion_palette_candidates(&self, package: &str) -> Vec<AssetUri> {
+        let mut candidates = self.disk_palette_candidates(package).unwrap_or_default();
+        let assets = self
+            .builtin
+            .manifest()
+            .packages
+            .iter()
+            .find(|entry| entry.package_id == package)
+            .into_iter()
+            .flat_map(|entry| &entry.assets);
+        candidates.extend(
+            assets
+                .filter(|asset| asset.kind == AssetKind::Blueprint)
+                .filter_map(|asset| self.roots.resolve(&asset.uri).ok())
+                .filter(|uri| uri.companion_palette_directory_scope() == Some(package)),
+        );
+        candidates
     }
 
     fn fetch(&mut self, uri: &str) -> AssetStatus {

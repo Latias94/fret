@@ -48,6 +48,17 @@ impl AssetProvider for MemoryAssetProvider {
         true
     }
 
+    fn companion_palette_candidates(&self, package: &str) -> Vec<AssetUri> {
+        self.assets
+            .keys()
+            .filter(|uri| {
+                uri.package_id() == Some(package)
+                    && uri.companion_palette_directory_scope() == Some(package)
+            })
+            .cloned()
+            .collect()
+    }
+
     fn fetch(&mut self, uri: &str) -> AssetStatus {
         match self.roots.resolve(uri) {
             Ok(uri) => match self.assets.get(&uri) {
@@ -231,6 +242,12 @@ impl<A: AssetProvider, B: AssetProvider> AssetProvider for CompositeAssetProvide
 
     fn supports_scheme(&self, scheme: &str) -> bool {
         self.primary.supports_scheme(scheme) || self.fallback.supports_scheme(scheme)
+    }
+
+    fn companion_palette_candidates(&self, package: &str) -> Vec<AssetUri> {
+        let mut candidates = self.primary.companion_palette_candidates(package);
+        candidates.extend(self.fallback.companion_palette_candidates(package));
+        candidates
     }
 
     fn fetch(&mut self, uri: &str) -> AssetStatus {

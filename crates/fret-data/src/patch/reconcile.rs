@@ -1586,12 +1586,13 @@ accessors! {
 
 accessors! {
     pub(crate) fn mount_internal(tree: &mut UiTree, store: &mut DataStore, source: Arc<UiBlueprint>,
-        template: &str, options: MountOptions, custom_tags: &[CustomTagSpec], sandbox: Option<Sandbox>) -> Checked<MountedBlueprint> = {
+        template: &str, mut options: MountOptions, custom_tags: &[CustomTagSpec], sandbox: Option<Sandbox>) -> Checked<MountedBlueprint> = {
         if let Some(sandbox) = &sandbox { sandbox.validate_source(&source, custom_tags, None)?; }
         let program = Arc::new(CompiledModule::lower(source, custom_tags, sandbox)?);
         admission::verify_container_axes(&program, &program.source)?;
         if let Some(sandbox) = &program.sandbox { sandbox.validate_module(&program, store, template)?; }
-        mount_compiled(tree, store, program, template, options, VirtualAdapters::default())
+        let virtual_adapters = options.virtual_adapters.take().unwrap_or_default();
+        mount_compiled(tree, store, program, template, options, virtual_adapters)
     };
     fn mount_compiled(tree: &mut UiTree, store: &mut DataStore, program: Arc<CompiledModule>,
         template: &str, options: MountOptions, virtual_adapters: VirtualAdapters) -> Checked<MountedBlueprint> = {
@@ -1874,9 +1875,10 @@ impl CompiledModule {
         tree: &mut UiTree,
         store: &mut DataStore,
         template: &str,
-        options: MountOptions,
+        mut options: MountOptions,
     ) -> Result<MountedBlueprint> {
-        self.mount_with_virtual_adapters(tree, store, template, options, VirtualAdapters::default())
+        let adapters = options.virtual_adapters.take().unwrap_or_default();
+        self.mount_with_virtual_adapters(tree, store, template, options, adapters)
     }
 
     /// Mounts with the host snapshots needed by active virtual owners.

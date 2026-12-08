@@ -469,7 +469,7 @@ fn static_class_sets_preserve_exclusive_choices() {
         .unwrap()
         .compile(&[])
         .unwrap_err();
-    assert!(error.message.contains("@class(key, bool_expr)"));
+    assert!(error.message.contains("@class(name, cond)"));
     assert_eq!(
         &source[error.span.start..error.span.start + error.span.len],
         "classes"

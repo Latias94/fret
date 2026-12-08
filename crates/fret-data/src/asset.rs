@@ -17,8 +17,8 @@ pub use visibility::{ImportItem, SymbolKind, Visibility, VisibleBinding};
 
 use crate::SandboxPolicy;
 use crate::blueprint::{
-    BlueprintError, BlueprintNode, SourceSnapshot, SourceSpan, SourceStore, UiBlueprint, invalid,
-    source_span,
+    BlueprintError, BlueprintNode, Diagnostic, SourceSnapshot, SourceSpan, SourceStore,
+    UiBlueprint, invalid, source_span,
 };
 use crate::macros::{accessors, data_records};
 use package::EMPTY_PACKAGE_ROOTS;
@@ -346,6 +346,12 @@ pub trait AssetProvider {
         false
     }
 
+    /// Lists canonical candidate palettes for a package's standalone static checks.
+    /// The compiler links palettes through authored imports.
+    fn companion_palette_candidates(&self, _package: &str) -> Vec<AssetUri> {
+        Vec::new()
+    }
+
     /// A canonical URI and ready revision identify immutable bytes for this provider's lifetime,
     /// including across [`Self::release`] and reuse of the URI.
     fn fetch(&mut self, uri: &str) -> AssetStatus;
@@ -425,22 +431,15 @@ fn load(
         config,
         ..Load::default()
     };
-    load.visit(
-        provider,
-        sources,
-        &uri,
-        SmolStr::default(),
-        None,
-        SourceSpan::default(),
-    )
-    .map_err(|error| {
-        if error.diagnostics.is_empty()
-            && let Some(source) = load.source_snapshots.get(error.span.file_id as usize)
-        {
-            return error.with_source(Arc::clone(source));
-        }
-        error
-    })?;
+    load.visit(provider, sources, &uri, SmolStr::default(), None, None)
+        .map_err(|error| {
+            if error.diagnostics.is_empty()
+                && let Some(source) = load.source_snapshots.get(error.span.file_id as usize)
+            {
+                return error.with_source(Arc::clone(source));
+            }
+            error
+        })?;
     if load.pending.is_empty() {
         let blueprint = load.finish(provider.package_roots())?;
         loader::validate_scopes(&blueprint, config.custom_tags)?;
@@ -481,12 +480,20 @@ struct Document {
 }
 
 struct Import {
-    target: Result<AssetUri, String>,
+    target: Result<AssetUri, InvalidAssetUri>,
     alias: Option<SmolStr>,
     visibility: Visibility,
     selection: Option<Arc<[ImportItem]>>,
     span: SourceSpan,
+    path_span: SourceSpan,
     theme: Option<SourceSpan>,
+}
+
+struct ImportSite<'a> {
+    base: &'a AssetUri,
+    source: &'a Arc<SourceSnapshot>,
+    directive: SourceSpan,
+    path: SourceSpan,
 }
 
 #[derive(Clone, Copy)]
@@ -496,20 +503,15 @@ struct ThemeImport {
 }
 
 impl Document {
-    fn fetch(
-        provider: &mut dyn AssetProvider,
+    fn parse(
+        package_roots: &PackageRoots,
         sources: &mut SourceStore,
         uri: &AssetUri,
         file_id: u32,
-        span: SourceSpan,
+        bytes: AssetBytes,
+        rev: u64,
         limits: fret_syntax::ParseLimits,
-    ) -> Result<Option<Self>, BlueprintError> {
-        let (bytes, rev) = match poll_asset(provider, uri) {
-            AssetStatus::Ready { bytes, rev } => (bytes, rev),
-            AssetStatus::Pending => return Ok(None),
-            AssetStatus::NotFound => return Err(invalid(span, format!("asset `{uri}` not found"))),
-            AssetStatus::Error(message) => return Err(invalid(span, format!("{uri}: {message}"))),
-        };
+    ) -> Result<Self, BlueprintError> {
         let source = sources.retain_revision(uri, rev, bytes);
         let text = std::str::from_utf8(source.bytes()).map_err(|error| {
             let start = error.valid_up_to();
@@ -534,12 +536,8 @@ impl Document {
             })
             .map(|(import, theme)| {
                 let reference = import.import_uri()?;
-                let target = provider
-                    .package_roots()
-                    .resolve_ref(uri, reference)
-                    .map_err(|error| format!("{uri}: import `{}`: {error}", reference.as_str()));
                 Ok(Import {
-                    target,
+                    target: package_roots.resolve_ref(uri, reference),
                     alias: import.text("as").map(SmolStr::new),
                     visibility: import.visibility(),
                     selection: import
@@ -547,18 +545,95 @@ impl Document {
                         .then(|| import.children.iter().map(ImportItem::lowered).collect())
                         .transpose()?,
                     span: import.span,
+                    path_span: import.require_arg(0)?.span,
                     theme,
                 })
             })
             .collect::<Result<Rc<[_]>, BlueprintError>>()
             .map_err(|error| error.with_source(Arc::clone(&source)))?;
-        Ok(Some(Self {
+        Ok(Self {
             declarations: parsed.declarations,
             imports,
             source,
             rev,
             file_id,
-        }))
+        })
+    }
+}
+
+impl ImportSite<'_> {
+    fn resolution_error(
+        &self,
+        provider: &mut dyn AssetProvider,
+        policy: Option<&SandboxPolicy>,
+        describe: impl FnOnce(&str) -> String,
+    ) -> BlueprintError {
+        let authored = self
+            .source
+            .bytes()
+            .get(self.path.start..self.path.start + self.path.len)
+            .and_then(|literal| std::str::from_utf8(literal).ok())
+            .and_then(fret_syntax::decode_string_literal);
+        let message = describe(authored.as_deref().unwrap_or("<import>"));
+        let suggestion = authored.and_then(|path| self.suggestion(provider, policy, &path));
+        let summary = suggestion.as_ref().map_or_else(
+            || message.clone(),
+            |path| format!("{message}. Did you mean {path}?"),
+        );
+        let mut error = invalid(self.path, summary);
+        error.diagnostics.push(Diagnostic::new(
+            Arc::clone(self.source),
+            self.path,
+            message,
+            suggestion,
+        ));
+        error
+    }
+
+    fn suggestion(
+        &self,
+        provider: &mut dyn AssetProvider,
+        policy: Option<&SandboxPolicy>,
+        authored: &str,
+    ) -> Option<SmolStr> {
+        let filename = authored.rfind('/').map_or(0, |slash| slash + 1)..authored.len();
+        let package = authored.strip_prefix('@').and_then(|_| {
+            let start = authored.find('/')? + 1;
+            let end = start + authored[start..].find('/')?;
+            Some(start..end)
+        });
+        let mut suggestion = None;
+        for part in [Some(filename), package].into_iter().flatten() {
+            let name = &authored[part.clone()];
+            for (from, to) in [('-', "_"), ('_', "-")] {
+                if !name.contains(from) {
+                    continue;
+                }
+                let path = format_smolstr!(
+                    "{}{}{}",
+                    &authored[..part.start],
+                    name.replace(from, to),
+                    &authored[part.end..]
+                );
+                let Ok(candidate) = AssetRef::new(&path).and_then(|reference| {
+                    provider.package_roots().resolve_ref(self.base, &reference)
+                }) else {
+                    continue;
+                };
+                // Treat a suggestion as a separate, authorized probe. Only the
+                // authored import can add a dependency or leave the load pending.
+                if policy.is_some_and(|policy| {
+                    policy.check_asset(candidate.as_str(), self.path).is_err()
+                }) || !matches!(poll_asset(provider, &candidate), AssetStatus::Ready { .. })
+                {
+                    continue;
+                }
+                if suggestion.replace(path).is_some() {
+                    return None;
+                }
+            }
+        }
+        suggestion
     }
 }
 
@@ -570,8 +645,11 @@ impl Load<'_> {
         uri: &AssetUri,
         namespace: SmolStr,
         theme: Option<ThemeImport>,
-        span: SourceSpan,
+        site: Option<ImportSite<'_>>,
     ) -> Result<(usize, Option<u32>), BlueprintError> {
+        let span = site
+            .as_ref()
+            .map_or(SourceSpan::default(), |site| site.directive);
         if self.visiting.contains(uri) {
             let cycle = self.visiting.iter().chain([uri]).map(AssetUri::as_str);
             let cycle = cycle.collect::<Vec<_>>().join(" -> ");
@@ -611,8 +689,29 @@ impl Load<'_> {
                 if let Some(policy) = self.policy {
                     policy.check_asset(uri.as_str(), span)?;
                 }
-                let document =
-                    Document::fetch(provider, sources, uri, file_id, span, self.config.limits)?;
+                let document = match poll_asset(provider, uri) {
+                    AssetStatus::Ready { bytes, rev } => Some(Document::parse(
+                        provider.package_roots(),
+                        sources,
+                        uri,
+                        file_id,
+                        bytes,
+                        rev,
+                        self.config.limits,
+                    )?),
+                    AssetStatus::Pending => None,
+                    AssetStatus::NotFound => {
+                        return Err(match site {
+                            Some(site) => site.resolution_error(provider, self.policy, |path| {
+                                format!("asset `{path}` not found")
+                            }),
+                            None => invalid(span, format!("asset `{uri}` not found")),
+                        });
+                    }
+                    AssetStatus::Error(message) => {
+                        return Err(invalid(span, format!("{uri}: {message}")));
+                    }
+                };
                 if document.is_none() {
                     self.pending.push(uri.clone());
                 }
@@ -631,7 +730,8 @@ impl Load<'_> {
             return Ok((1, None));
         };
         let imports = Rc::clone(&document.imports);
-        self.source_snapshots.push(Arc::clone(&document.source));
+        let source = Arc::clone(&document.source);
+        self.source_snapshots.push(Arc::clone(&source));
         self.dependencies.push(AssetDependency {
             uri: uri.clone(),
             rev: document.rev,
@@ -654,10 +754,20 @@ impl Load<'_> {
                 file_id,
                 ..import.span
             };
-            let target = import
-                .target
-                .as_ref()
-                .map_err(|message| invalid(span, message.as_str()))?;
+            let site = ImportSite {
+                base: uri,
+                source: &source,
+                directive: span,
+                path: SourceSpan {
+                    file_id,
+                    ..import.path_span
+                },
+            };
+            let target = import.target.as_ref().map_err(|error| {
+                site.resolution_error(provider, self.policy, |path| {
+                    format!("{uri}: import `{path}`: {error}")
+                })
+            })?;
             let theme = import
                 .theme
                 .map(|block| ThemeImport {
@@ -666,7 +776,7 @@ impl Load<'_> {
                 })
                 .or(theme);
             let (child_height, target) =
-                self.visit(provider, sources, target, scope, theme, span)?;
+                self.visit(provider, sources, target, scope, theme, Some(site))?;
             height = height.max(1 + child_height);
             if let Some(target) = target {
                 self.dependencies[file_id as usize]
@@ -774,6 +884,7 @@ impl Load<'_> {
         source.declarations = declarations;
         source.token_links =
             Arc::new(TokenLinks::link(&source).map_err(|error| source.attach_error_source(error))?);
+        source.validate_companion_palettes()?;
         Ok(source)
     }
 }

@@ -510,6 +510,20 @@ impl<'a> StyleIndex<'a> {
         self.nodes.iter().copied()
     }
 
+    pub(super) fn private_class_heads(&self) -> impl Iterator<Item = (u32, &str)> {
+        self.shared
+            .iter()
+            .filter(|rule| !rule.node.exported)
+            .flat_map(|rule| {
+                rule.selectors.iter().flat_map(move |selector| {
+                    selector.positive.iter().filter_map(move |atom| match atom {
+                        Atom::Class(name) => Some((rule.node.span.file_id, name.as_str())),
+                        _ => None,
+                    })
+                })
+            })
+    }
+
     pub(super) fn for_node(&self, node: &'a BlueprintNode) -> NodeStyles<'a, '_> {
         NodeStyles {
             index: self,
@@ -530,6 +544,20 @@ type Rank = (u8, u8, bool, usize);
 impl<'a> NodeStyles<'a, '_> {
     pub(super) fn collisions(&self) -> Vec<Collision<'a>> {
         collisions(&self.local, Some(self.node), &[])
+    }
+
+    pub(super) fn dead_local_selectors(&self) -> impl Iterator<Item = &'a BlueprintEntry> + '_ {
+        self.local.iter().filter_map(|rule| {
+            if rule.node.exported
+                || rule.selectors.is_empty()
+                || rule.selectors.iter().any(|selector| {
+                    selector.endpoint.is_some() || selector.could_match_on(self.node)
+                })
+            {
+                return None;
+            }
+            rule.node.prop("@predicates").or_else(|| rule.node.arg(0))
+        })
     }
 
     fn matching<'view, T: Copy + 'view>(

@@ -12,6 +12,7 @@ use crate::session::input::{NativeInput, TouchPositions, surface_input};
 
 #[derive(Default)]
 pub(in crate::session::window) struct FakeWindow {
+    geometry: Option<([u32; 2], f64)>,
     redraws: Cell<usize>,
     focused: Cell<bool>,
     visible_cursor: Cell<bool>,
@@ -19,12 +20,22 @@ pub(in crate::session::window) struct FakeWindow {
     pub ime: RefCell<Vec<ImeUpdate>>,
 }
 
+impl FakeWindow {
+    pub(in crate::session::window) fn with_geometry(pixels: [u32; 2], dpi: f64) -> Self {
+        Self {
+            geometry: Some((pixels, dpi)),
+            ..Self::default()
+        }
+    }
+}
+
 impl PlatformWindowSeam for FakeWindow {
     type Event = WindowEvent;
     type EventLoop = ();
 
     fn coordinates(&self, zoom: f64) -> SurfaceCoordinates {
-        SurfaceCoordinates::new([240, 80], 2.0, zoom)
+        let (pixels, dpi) = self.geometry.unwrap_or(([240, 80], 2.0));
+        SurfaceCoordinates::new(pixels, dpi, zoom)
     }
 
     fn pointer_event(&self, event: &WindowEvent) -> Option<PlatformPointer> {

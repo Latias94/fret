@@ -12,8 +12,10 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import tomllib
 from bisect import bisect_right
 from collections.abc import Iterator
@@ -79,7 +81,7 @@ PROC_MACRO_DEPS = {"syn", "quote", "proc-macro2"}
 HOST_DEPS = {
     "winit", "wgpu", "accesskit", "accesskit_winit", "accesskit_xplat", "notify", "arboard", "zbus",
     "x11rb", "objc2", "objc2-app-kit", "windows", "windows-sys", "windows-registry",
-    "wl-clipboard-rs", "clipboard-win", "wasm-bindgen", "web-sys", "softbuffer",
+    "wl-clipboard-rs", "clipboard-win", "wasm-bindgen", "web-sys", "softbuffer", "fonttide",
 }
 
 HOSTLESS_RUNTIME = {
@@ -134,7 +136,7 @@ LSP_FORBIDDEN_FAMILIES = {"wgpu", "accesskit"}
 MINIMAL_FORBIDDEN = {
     "fret-host", "fret-wgpu", "fret-a11y", "softbuffer", "raw-window-handle",
     "naga", "ash", "metal", "objc2-app-kit", "objc2-ui-kit", "objc2-metal", "glow",
-    "arboard", "clipboard-win", "wl-clipboard-rs", "notify", "zbus",
+    "arboard", "clipboard-win", "wl-clipboard-rs", "notify", "zbus", "fonttide",
 }
 MINIMAL_FORBIDDEN_FAMILIES = ENGINE_FAMILIES | LSP_FORBIDDEN_FAMILIES | {
     "winit", "vello", "glutin", "sdl2", "sdl3", "x11", "x11rb", "wayland", "smithay-client-toolkit",
@@ -543,23 +545,74 @@ def resolved_dependency_chain(meta: dict, root: str, forbidden: set[str], famili
     return None
 
 
+def check_host_sources(sources: dict[Path, str], errors: list[str]) -> None:
+    host = ROOT / "crates" / "fret-host"
+    for path, source in sorted(sources.items()):
+        relative = path.relative_to(host)
+        layer = relative.parts[1] if relative.parts[0] == "src" else ""
+        inner_layer = layer in {"driver_core", "surface"}
+        tokens = list(rust_tokens(source))
+        for index, (token, offset) in enumerate(tokens):
+            previous = tokens[index - 1][0] if index else ""
+            following = [member for member, _ in tokens[index + 1:index + 3]]
+            violation = None
+            if inner_layer and in_families(token, {"winit"}):
+                violation = "native window types belong in the shell"
+            elif inner_layer and token in {"shell", "session", "app_host"} and (
+                previous in {"::", "{", ","} or following[:1] == ["::"]
+            ):
+                violation = "inner layers must not import the shell"
+            elif token == "__private" and previous in {"::", "{", ","}:
+                violation = "use the public hostless crate ABI"
+            elif token == "include" and following[:1] == ["!"]:
+                violation = "use public crates instead of including Rust source"
+            elif token == "path" and previous == "[" and len(following) == 2 and following[0] == "=":
+                candidate = following[1].strip('"')
+                root = host / "src" / layer if inner_layer else host
+                if not (path.parent / candidate).resolve().is_relative_to(root):
+                    violation = "Rust module source must stay inside its host layer"
+            if violation:
+                line = source.count("\n", 0, offset) + 1
+                errors.append(f"fret-host/{relative}:{line}: {token}: {violation}")
+
+
+def check_cpu_resolution(label: str, manifest: str, root: str, lock_flags: list[str], errors: list[str]) -> None:
+    for target in CI_TARGETS:
+        try:
+            meta = json.loads(subprocess.check_output([
+                "cargo", "metadata", *lock_flags, "--format-version", "1",
+                "--no-default-features", "--features", "backend-cpu",
+                "--filter-platform", target, "--manifest-path", manifest,
+            ], cwd=ROOT, text=True))
+            chain = resolved_dependency_chain(meta, root, {"fret-wgpu"}, {"wgpu", "naga"})
+            if chain:
+                errors.append(f"{label}: forbidden CPU-only dependency for {target}: {chain}")
+        except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
+            errors.append(f"{label}: could not check CPU-only dependency closure for {target}: {error}")
+
+
 def check_cpu_host(errors: list[str]) -> None:
-    for manifest, root in (
-        ("crates/fret-host/Cargo.toml", "fret-host"),
-        ("examples/settings-starter/Cargo.toml", "fret-settings-starter"),
-    ):
-        for target in CI_TARGETS:
-            try:
-                meta = json.loads(subprocess.check_output([
-                    "cargo", "metadata", "--locked", "--format-version", "1",
-                    "--no-default-features", "--features", "backend-cpu",
-                    "--filter-platform", target, "--manifest-path", manifest,
-                ], cwd=ROOT, text=True))
-                chain = resolved_dependency_chain(meta, root, {"fret-wgpu"}, {"wgpu", "naga"})
-                if chain:
-                    errors.append(f"{manifest}: forbidden CPU-only dependency for {target}: {chain}")
-            except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
-                errors.append(f"{manifest}: could not check CPU-only dependency closure for {target}: {error}")
+    host = "crates/fret-host/Cargo.toml"
+    check_cpu_resolution(host, host, "fret-host", ["--locked"], errors)
+
+    starter = "examples/settings-starter/Cargo.toml"
+    source = ROOT / starter
+    # A standalone example has its own lockfile. Resolve local manifest edits
+    # against a copy so the dependency gate can run on a read-only checkout.
+    try:
+        with tempfile.TemporaryDirectory(prefix="fret-cpu-boundary-") as temporary:
+            scratch = Path(temporary)
+            manifest = scratch / "Cargo.toml"
+            manifest.write_text(re.sub(
+                r'\bpath\s*=\s*"(\.\./[^"]+)"',
+                lambda match: "path = " + json.dumps(str((source.parent / match[1]).resolve())),
+                source.read_text(encoding="utf-8"),
+            ), encoding="utf-8")
+            shutil.copyfile(source.with_name("Cargo.lock"), scratch / "Cargo.lock")
+            shutil.copytree(source.parent / "src", scratch / "src")
+            check_cpu_resolution(starter, str(manifest), "fret-settings-starter", [], errors)
+    except OSError as error:
+        errors.append(f"{starter}: could not prepare CPU-only dependency check: {error}")
 
 
 def self_test() -> int:
@@ -619,6 +672,8 @@ def main() -> int:
             errors.append(f"{manifest}: could not check workspace dependencies: {error}")
 
     check_cpu_host(errors)
+    host = ROOT / "crates" / "fret-host" / "src"
+    check_host_sources({path: path.read_text(encoding="utf-8") for path in host.rglob("*.rs")}, errors)
 
     # Enforce explicit allowlisted built-in WGSL manifest in fret-wgpu (ADR-0002 / ADR-0022)
     wgpu_root = ROOT / "crates" / "fret-wgpu"

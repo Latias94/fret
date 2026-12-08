@@ -16,6 +16,8 @@ fret preview ui/settings.fret --check --builtin --data mock.json --out preview.p
 `check` validates a single entry and its imports or walks a directory. It reports errors and
 warnings in human, compact, or JSON format. `--fix` stages versioned, mechanical edits and
 publishes them after the candidate passes the check. `--deny-warnings` makes warnings fail the check.
+`--sandbox` preflights authored tags, style rules, and backdrop blur requests against the default
+sandbox limits. Override the node and blur ceilings with `--max-nodes` and `--max-backdrop-blurs`.
 `--schema-json` writes the live compiler and project schema to stdout or to a supplied file.
 `docs` reads that same schema for controls, props, expressions, tokens, and entry contracts.
 With `--entry`, it also looks up exported enums, structs, themes, and keyframes by name,
@@ -38,6 +40,10 @@ The numbered boxes match the `overlay` array, whose `finding` indexes `oracle.fi
 Box positions are in physical image pixels and `overflow_px` gives left, top, right, and bottom
 overrun in logical pixels. Use `--check` to exit nonzero on enforced failures and still write the PNG.
 Exported PNGs omit secret input text, masks, selections, and carets.
+`preview --check` and `skin check` report glyph descender clipping, resting quad eligibility for the
+simple shader, and per-step work. The GPU backend measures uploads on a repeated settled frame.
+`warmed_frame_allocs` reports `null` with status `unsupported` until allocator instrumentation is
+available. `preview --trace` and `stress --trace` include frame-level work in the report.
 
 Source commands resolve relative input paths under `--root`, or use the input file's directory by
 default. The nearest `fret-lock.json` supplies installed package directories. Imports resolve

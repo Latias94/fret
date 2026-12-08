@@ -998,168 +998,13 @@ template Main { box { when: row_focus } }"#,
 }
 
 #[test]
-fn w130_descender_self_clip_flags_trimmed_clipped_full_height_text() {
-    // Inline SearchInput-style trap -> W130
-    count(
-        r#"template Main {
-    row {
-        height: 28px
-        text_input {
-            text-box-trim: "cap-alphabetic"
-            clip-children: true
-            height: 100%
-        }
-    }
-}"#,
-        "W130",
-        1,
-    );
-    // Styled rule variant -> W130
-    count(
-        r#"style (.trimmed) {
-    text-box-trim: "cap-alphabetic"
-    clip-children: true
-    height: 100%
-}
-template Main { text("png") { class: "trimmed" } }"#,
-        "W130",
-        1,
-    );
-    // Safe fix using align-self: "stretch" -> W130 = 0
-    count(
-        r#"template Main {
-    row {
-        height: 28px
-        text_input {
-            text-box-trim: "cap-alphabetic"
-            clip-children: true
-            align-self: "stretch"
-        }
-    }
-}"#,
-        "W130",
-        0,
-    );
-    // Without clip-children: true -> W130 = 0
-    count(
-        r#"template Main {
-    row {
-        height: 28px
-        text("png") {
-            text-box-trim: "cap-alphabetic"
-            height: 100%
-        }
-    }
-}"#,
-        "W130",
-        0,
-    );
-}
-
-#[test]
-fn w131_taffy_layout_traps_flag_vertical_scroll_percent_height_and_row_ellipsis() {
-    // Direct child of vertical scroll_view with height: 100% -> W131
-    count(
-        r#"template Main {
-    scroll_view {
-        height: 200px
-        col {
-            height: 100%
-            text("Item")
-        }
-    }
-}"#,
-        "W131",
-        1,
-    );
-    // Safe min-height: 100% inside vertical scroll_view -> W131 = 0
-    count(
-        r#"template Main {
-    scroll_view {
-        height: 200px
-        col {
-            min-height: 100%
-            text("Item")
-        }
-    }
-}"#,
-        "W131",
-        0,
-    );
-    // Horizontal scroll_view allows height: 100% -> W131 = 0
-    count(
-        r#"template Main {
-    scroll_view {
-        scroll-axis: "horizontal"
-        width: 200px
-        height: 40px
-        row {
-            height: 100%
-            text("Tab")
-        }
-    }
-}"#,
-        "W131",
-        0,
-    );
-    // Flexible ellipsis text inside horizontal row without min-width -> W131
-    count(
-        r#"template Main {
-    row {
-        width: 200px
-        text("Very long title") {
-            flex-grow: 1
-            text-overflow: "ellipsis"
-        }
-    }
-}"#,
-        "W131",
-        1,
-    );
-    // Flexible ellipsis text with min-width: 0px -> W131 = 0
-    count(
-        r#"template Main {
-    row {
-        width: 200px
-        text("Very long title") {
-            flex-grow: 1
-            min-width: 0px
-            text-overflow: "ellipsis"
-        }
-    }
-}"#,
-        "W131",
-        0,
-    );
-}
-
-#[test]
-fn w132_enum_selector_variant_flags_unknown_and_wrong_case_data_and_style_facts() {
-    // 1. @style-facts wrong case on PascalCase enum fails compilation WITH a "did you mean" hint!
-    let fact_source = "@fret(1)\nexport enum ButtonVariant { Solid, Outline, Ghost }\n@style-facts { variant: ButtonVariant }\nstyle (.btn[variant=solid]) { bg: #111111 }\ntemplate Main { box { class: \"btn\" } }";
-    let blueprint = parse_blueprint(fact_source).expect("parses");
-    let (compiled, errors) = check_blueprint(
-        &blueprint,
-        &mut MemoryAssetProvider::default(),
-        &standard_tags(),
-    );
-    assert!(compiled.is_none());
-    assert!(
-        errors.iter().any(|d| {
-            d.severity == Severity::Error
-                && d.message
-                    .contains("selector value does not match style fact `variant`")
-                && d.message.contains("did you mean `[variant=Solid]`?")
-        }),
-        "expected compiler suggestion for wrong-case style-fact variant: {errors:?}"
-    );
-
-    // 2. Runtime closed-domain data-* attributes compile silently -> W132 catches wrong case / typos!
+fn w136_runtime_data_selector_variant_flags_unknown_and_wrong_case_data_attrs() {
+    // 1. Runtime closed-domain data-* attributes compile silently -> W136 catches wrong case / typos!
     let diags = warnings(
         r#"style (.panel[data-orientation="Vertical"]) { bg: #111111 }
 style (.panel[data-orientation="horizontal"]) { bg: #222222 }
 template Main { box { class: "panel" } }"#,
-        "W132",
+        "W136",
     );
     assert_eq!(diags.len(), 1, "{diags:?}");
     assert!(
@@ -1170,22 +1015,22 @@ template Main { box { class: "panel" } }"#,
         "expected case-insensitive suggestion: {diags:?}"
     );
 
-    // 3. Unknown data-side / data-drop-zone inside :is(...) -> W132
+    // 2. Unknown data-side / data-drop-zone inside :is(...) -> W136
     count(
         r#"style (.tip:is([data-side="above"], [data-side="top"])) { bg: #333333 }
 style (.row[data-drop-zone="inside"]) { bg: #444444 }
 style (.row[data-drop-zone="over"]) { bg: #555555 }
 template Main { box { class: "tip" }; box { class: "row" } }"#,
-        "W132",
+        "W136",
         2,
     );
 
-    // 4. Valid runtime boolean & placement values -> W132 = 0
+    // 3. Valid runtime boolean & placement values -> W136 = 0
     count(
         r#"style (.item[data-active="true"][data-side="bottom"][data-align="start"]) { bg: #111111 }
 style (.item[data-disabled="false"][data-instant="group"]) { bg: #222222 }
 template Main { box { class: "item" } }"#,
-        "W132",
+        "W136",
         0,
     );
 }
@@ -1219,8 +1064,8 @@ template Main {
 }
 
 #[test]
-fn w133_virtual_collection_adapter_contract() {
-    // 1. Conditional @virtual(..., when: ...) viewport with unguarded `for ... @virtual` -> W133
+fn w137_virtual_collection_adapter_contract() {
+    // 1. Conditional @virtual(..., when: ...) viewport with unguarded `for ... @virtual` -> W137
     count(
         r#"template Main {
     param virtualized: Bool = false
@@ -1233,11 +1078,11 @@ fn w133_virtual_collection_adapter_contract() {
         }
     }
 }"#,
-        "W133",
+        "W137",
         1,
     );
 
-    // 2. Conditional @virtual(..., when: ...) viewport with guarded `if (virtualized) { for ... @virtual }` -> W133 = 0
+    // 2. Conditional @virtual(..., when: ...) viewport with guarded `if (virtualized) { for ... @virtual }` -> W137 = 0
     count(
         r#"template Main {
     param virtualized: Bool = false
@@ -1252,11 +1097,11 @@ fn w133_virtual_collection_adapter_contract() {
         }
     }
 }"#,
-        "W133",
+        "W137",
         0,
     );
 
-    // 3. Virtual command_palette omitting authored-results -> W133
+    // 3. Virtual command_palette omitting authored-results -> W137
     count(
         r#"template Main {
     command_palette @virtual(adapter: "command-palette.options") {
@@ -1268,11 +1113,11 @@ fn w133_virtual_collection_adapter_contract() {
         }
     }
 }"#,
-        "W133",
+        "W137",
         1,
     );
 
-    // 4. Virtual command_palette with authored-results enabled (literal or expression) -> W133 = 0
+    // 4. Virtual command_palette with authored-results enabled (literal or expression) -> W137 = 0
     count(
         r#"template Main {
     param virtualized: Bool = false
@@ -1288,11 +1133,11 @@ fn w133_virtual_collection_adapter_contract() {
         }
     }
 }"#,
-        "W133",
+        "W137",
         0,
     );
 
-    // 5. Virtual command_palette with literal authored-results: false -> W133 = 1
+    // 5. Virtual command_palette with literal authored-results: false -> W137 = 1
     count(
         r#"template Main {
     command_palette @virtual(adapter: "command-palette.options") {
@@ -1305,14 +1150,14 @@ fn w133_virtual_collection_adapter_contract() {
         }
     }
 }"#,
-        "W133",
+        "W137",
         1,
     );
 }
 
 #[test]
-fn w134_unqualified_enum_case_in_expr_flags_silent_datastore_reads() {
-    // 1. Unqualified enum variant in `==`, reversed `!=`, and non-nullable `??` -> W134
+fn w138_unqualified_enum_case_in_expr_flags_silent_datastore_reads() {
+    // 1. Unqualified enum variant in `==`, reversed `!=`, and non-nullable `??` -> W138
     let diags = warnings(
         r#"enum Polarity { Buff, Debuff }
 template Main {
@@ -1322,14 +1167,14 @@ template Main {
     let c = kind ?? Buff
     text(a || b ? "x" : "y") { key: "out" }
 }"#,
-        "W134",
+        "W138",
     );
     assert_eq!(diags.len(), 3, "{diags:?}");
     assert!(diags[0].message.contains("Polarity::Debuff"), "{diags:?}");
     assert!(diags[1].message.contains("Polarity::Buff"), "{diags:?}");
     assert!(diags[2].message.contains("Polarity::Buff"), "{diags:?}");
 
-    // 2. Qualified enum cases, nullable `??`, and lowercase locals -> W134 = 0
+    // 2. Qualified enum cases, nullable `??`, and lowercase locals -> W138 = 0
     count(
         r#"enum Polarity { Buff, Debuff }
 template Main {
@@ -1341,7 +1186,7 @@ template Main {
     let c = maybe ?? Buff
     text(a || b ? "x" : "y") { key: "out" }
 }"#,
-        "W134",
+        "W138",
         0,
     );
 }

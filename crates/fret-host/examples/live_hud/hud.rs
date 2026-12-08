@@ -20,7 +20,7 @@ use fret_devtools::{BatchTrace, DevTools, DevToolsAction, FrameTiming, StageTimi
 use fret_host::session::NativeKey;
 use fret_render::{DrawList, MaterialId, NineSliceInsets, Rect, TextureId, UiSurface, UvRect};
 
-#[path = "../../src/session/devtools_skin.rs"]
+#[path = "../../src/shell/devtools_skin.rs"]
 mod devtools_skin;
 
 use super::Result;

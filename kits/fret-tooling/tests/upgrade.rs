@@ -525,6 +525,41 @@ fn compiler_overlay_does_not_resurrect_removed_modules() {
 }
 
 #[test]
+fn upgraded_library_checks_use_palettes_in_the_staged_package() {
+    use fret_data::asset::{AssetBytes, MemoryAssetProvider, PackageRoots};
+    use fret_tooling::upgrade::apply_checked;
+
+    let panel = "@fret(1)\nexport template Panel { box { opacity: $(ink.opacity) } }\n";
+    let palette = "@fret(1)\n@tokens { export ink.opacity: Number = 0.6 }\n";
+    let mut files = tree(panel);
+    files.insert("themes/nord_dark.fret".into(), palette.as_bytes().to_vec());
+    let before = UpgradeState::capture(LOCK, source("1"), &files, &files).unwrap();
+    let mut roots = PackageRoots::new();
+    roots.insert(PACKAGE).unwrap();
+    let mut fallback = MemoryAssetProvider::new(roots);
+    fallback
+        .insert(
+            "@vendor/ui/themes/nord_dark.fret",
+            AssetBytes::Static(palette.as_bytes()),
+        )
+        .unwrap();
+
+    let mut fs = MemoryFs::new(before.clone());
+    let without_palette = plan(&before, &source("2"), &tree(panel)).unwrap();
+    assert!(matches!(
+        apply_checked(&mut fs, &without_palette, Some(&mut fallback), &[]),
+        Err(UpgradeError::Validation { message, .. }) if message.contains("undefined token `$ink.opacity`")
+    ));
+    assert_eq!(fs.current, before);
+
+    files.insert("panel.fret".into(), format!("{panel}\n").into_bytes());
+    let update = plan(&before, &source("2"), &files).unwrap();
+    apply_checked(&mut fs, &update, Some(&mut fallback), &[])
+        .unwrap()
+        .unwrap();
+}
+
+#[test]
 fn file_additions_removals_and_local_only_assets_show_correct_provenance() {
     let mut base = tree(BASE);
     base.insert(

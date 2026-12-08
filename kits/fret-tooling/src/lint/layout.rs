@@ -1,0 +1,284 @@
+use fret_core::layout::Length;
+use fret_data::{BlueprintEntry, BlueprintNode, PropExpr, UiValue};
+
+use super::{
+    SkinLint,
+    cascade::{NodeStyles, StyleIndex},
+    has_part, literal_bool,
+    overlays::{full_height, scroll_view},
+    text,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FlexAxis {
+    Horizontal,
+    Vertical,
+}
+
+#[derive(Clone, Copy, Default)]
+struct LayoutParent {
+    flex_axis: Option<FlexAxis>,
+    vertical_scroll: bool,
+}
+
+impl LayoutParent {
+    fn new(node: &BlueprintNode, styles: &NodeStyles<'_, '_>, display: &str) -> Self {
+        let flex_axis = if display == "flex" {
+            match text(styles.definite_property("flex-direction")) {
+                Some("row" | "row-reverse") => Some(FlexAxis::Horizontal),
+                Some("column" | "column-reverse") => Some(FlexAxis::Vertical),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let vertical_scroll = scroll_view(node)
+            && matches!(
+                keyword(styles, "scroll-axis", "vertical"),
+                Some("vertical" | "both")
+            )
+            && matches!(
+                keyword(styles, "scroll-mode", "auto"),
+                Some("auto" | "always" | "reserve")
+            );
+        Self {
+            flex_axis,
+            vertical_scroll,
+        }
+    }
+}
+
+impl<'a> SkinLint<'a> {
+    pub(super) fn craft_layout(&mut self, index: &StyleIndex<'a>) {
+        for template in self.blueprint.declarations("template") {
+            self.walk_layout(&template.children, index, LayoutParent::default());
+        }
+    }
+
+    fn dead_local_styles(&mut self, styles: &NodeStyles<'_, '_>) {
+        for selector in styles.dead_local_selectors() {
+            if let Some(name) = selector.as_str() {
+                self.warn_once(self.warning(
+                    selector.span,
+                    "W135_DEAD_PRIVATE_STYLE",
+                    format!("private style `{name}` cannot match its owning node"),
+                    "remove the rule or target a class or state the node can supply",
+                ));
+            }
+        }
+    }
+
+    fn walk_layout(
+        &mut self,
+        nodes: &'a [BlueprintNode],
+        index: &StyleIndex<'a>,
+        parent: LayoutParent,
+    ) {
+        for node in nodes {
+            if literal_bool(node.prop("when"), false) {
+                continue;
+            }
+            match node.tag.as_str() {
+                "if" | "else-if" if literal_bool(node.arg(0), false) => continue,
+                "if" | "else-if" | "else" | "for" | "match" | "match-arm" => {
+                    self.walk_layout(&node.children, index, parent);
+                    continue;
+                }
+                "slot" if !literal_bool(node.prop("@slot-anchor"), true) => {
+                    self.walk_layout(&node.children, index, parent);
+                    continue;
+                }
+                "slot" | "virtual-for" | "use" => {
+                    self.walk_layout(&node.children, index, LayoutParent::default());
+                    continue;
+                }
+                "param" | "state" | "computed" | "out" | "let" | "event" | "provide"
+                | "consume" | "on" | "tokens" | "style" => continue,
+                tag if tag.starts_with('@')
+                    || tag.contains("::")
+                    || tag.starts_with(|c: char| c.is_ascii_uppercase()) =>
+                {
+                    self.walk_layout(&node.children, index, LayoutParent::default());
+                    continue;
+                }
+                _ => {}
+            }
+
+            let styles = index.for_node(node);
+            self.dead_local_styles(&styles);
+            match keyword(&styles, "display", "flex") {
+                Some("none") => {}
+                Some("contents") => self.walk_layout(&node.children, index, parent),
+                Some(display @ ("flex" | "grid")) => {
+                    self.check_layout(node, &styles, parent);
+                    if !node.children.is_empty() {
+                        let child_parent = LayoutParent::new(node, &styles, display);
+                        self.walk_layout(&node.children, index, child_parent);
+                    }
+                }
+                _ => self.walk_layout(&node.children, index, LayoutParent::default()),
+            }
+        }
+    }
+
+    fn check_layout(
+        &mut self,
+        node: &BlueprintNode,
+        styles: &NodeStyles<'_, '_>,
+        parent: LayoutParent,
+    ) {
+        let is_text = matches!(node.tag.as_str(), "text" | "text_input" | "text-input");
+        let height =
+            if is_text || parent.vertical_scroll || parent.flex_axis == Some(FlexAxis::Vertical) {
+                styles.definite_property("height")
+            } else {
+                None
+            };
+        let fill = height.filter(|entry| full_height(&entry.value));
+        if let Some(entry) = fill
+            && is_text
+            && text(styles.definite_property("text-box-trim")) == Some("cap-alphabetic")
+            && literal_bool(styles.definite_property("clip-children"), true)
+        {
+            self.warn(
+                entry.span,
+                "W130_DESCENDER_SELF_CLIP",
+                format!("`{}` can clip its glyph descenders with `cap-alphabetic`, `clip-children: true` and `height: 100%`", node.tag),
+                "remove `height: 100%` and use `align-self: \"stretch\"` for cross-axis fill in a row",
+            );
+        }
+        if (parent.flex_axis.is_none() && !parent.vertical_scroll)
+            || !matches!(
+                keyword(styles, "position", "relative"),
+                Some("relative" | "sticky")
+            )
+        {
+            return;
+        }
+        if let Some(entry) = fill.filter(|_| parent.vertical_scroll) {
+            self.warn(
+                entry.span,
+                "W132_VERTICAL_SCROLL_CHILD_HEIGHT",
+                "`height: 100%` on a direct child of a vertical `scroll_view` sizes it to the viewport",
+                "remove `height: 100%` so the scroll content can size to its contents",
+            );
+        }
+        match parent.flex_axis {
+            Some(FlexAxis::Horizontal) if matches!(node.tag.as_str(), "text" | "rich_text") => {
+                self.row_text(node, styles);
+            }
+            Some(FlexAxis::Vertical) => self.fixed_chrome(node, styles, height),
+            _ => {}
+        }
+    }
+
+    fn row_text(&mut self, node: &BlueprintNode, styles: &NodeStyles<'_, '_>) {
+        let ellipsis = matches!(
+            text(styles.definite_property("text-overflow")),
+            Some("ellipsis" | "middle-ellipsis")
+        );
+        if (ellipsis || explicitly_wraps(styles))
+            && can_shrink(styles)
+            && !styles.could_supply("min-width", |entry| length(entry) != Some(Length::Auto))
+            && !styles.could_supply("width", |entry| length(entry) == Some(Length::Px(0.0)))
+        {
+            self.warn(
+                node.span,
+                "W131_ROW_TEXT_MIN_WIDTH",
+                "flexible text that wraps or uses ellipsis can overflow a horizontal row with an automatic `min-width`",
+                "set `min-width: 0px` on the text so it can shrink within the row",
+            );
+        }
+    }
+
+    fn fixed_chrome(
+        &mut self,
+        node: &BlueprintNode,
+        styles: &NodeStyles<'_, '_>,
+        height: Option<&BlueprintEntry>,
+    ) {
+        let size = match styles.definite_property("flex-basis") {
+            Some(entry) if length(entry) == Some(Length::Auto) => height,
+            Some(entry) => Some(entry),
+            None if !styles.could_supply("flex-basis", |_| true) => height,
+            None => None,
+        };
+        let Some(size) = size.filter(|entry| fixed_length(entry)) else {
+            return;
+        };
+        if is_chrome(node, styles)
+            && can_shrink(styles)
+            && !styles.could_supply("min-height", |entry| match (length(entry), length(size)) {
+                (Some(Length::Px(min)), Some(Length::Px(size))) => min >= size,
+                (min, size) => min == size,
+            })
+        {
+            self.warn(
+                size.span,
+                "W133_FIXED_CHROME_FLEX_SHRINK",
+                "this fixed-height header or toolbar can shrink inside a vertical flex container",
+                "set `flex-shrink: 0` to preserve the header or toolbar height",
+            );
+        }
+    }
+}
+
+fn keyword<'a>(styles: &NodeStyles<'a, '_>, name: &str, default: &'a str) -> Option<&'a str> {
+    match styles.definite_property(name) {
+        Some(entry) if entry.value == PropExpr::Literal(UiValue::Null) => Some(default),
+        Some(entry) => entry.as_str(),
+        None if !styles.could_supply(name, |_| true) => Some(default),
+        _ => None,
+    }
+}
+
+fn length(entry: &BlueprintEntry) -> Option<Length> {
+    match &entry.value {
+        PropExpr::Literal(value) => value.length(),
+        _ => None,
+    }
+}
+
+fn fixed_length(entry: &BlueprintEntry) -> bool {
+    matches!(length(entry), Some(Length::Px(n) | Length::Rem(n) | Length::Vw(n) | Length::Vh(n) | Length::Vmin(n) | Length::Vmax(n)) if n > 0.0)
+}
+
+fn can_shrink(styles: &NodeStyles<'_, '_>) -> bool {
+    !styles.could_supply(
+        "flex-shrink",
+        |entry| !matches!(length(entry), Some(Length::Px(value)) if value > 0.0),
+    )
+}
+
+fn explicitly_wraps(styles: &NodeStyles<'_, '_>) -> bool {
+    let white_space =
+        |entry: &BlueprintEntry| matches!(entry.as_str(), Some("normal" | "pre-wrap" | "pre-line"));
+    let wrap = |entry: &BlueprintEntry| literal_bool(Some(entry), true);
+    !styles.could_supply("wrap", |entry| !wrap(entry))
+        && !styles.could_supply("white-space", |entry| !white_space(entry))
+        && (literal_bool(styles.definite_property("wrap"), true)
+            || styles
+                .definite_property("white-space")
+                .is_some_and(white_space)
+            || matches!(
+                text(styles.definite_property("overflow-wrap")),
+                Some("anywhere" | "break-word")
+            ))
+}
+
+fn is_chrome(node: &BlueprintNode, styles: &NodeStyles<'_, '_>) -> bool {
+    matches!(
+        text(styles.definite_property("role")),
+        Some("toolbar" | "menubar" | "columnheader")
+    ) || ["header", "toolbar"]
+        .into_iter()
+        .any(|name| has_part(node, name))
+        || text(node.prop("@handle"))
+            .into_iter()
+            .chain(
+                text(styles.definite_property("class"))
+                    .into_iter()
+                    .flat_map(str::split_whitespace),
+            )
+            .any(|name| matches!(name.rsplit(['-', '_']).next(), Some("header" | "toolbar")))
+}

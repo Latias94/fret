@@ -4,13 +4,13 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-repository = "https://github.com/Latias94/fret"
+repository = "https://github.com/fret-ui/fret"
 description = "Hostless dockspace measurement, composition, and input for Fret"
 readme = "README.md"
 exclude = ["/tests/"]
 
 [dependencies]
-dockspace = { version = "0.3.0", git = "https://github.com/Latias94/dockspace.git", branch = "main", default-features = false }
+dockspace = { version = "0.3.0", git = "https://github.com/Latias94/dockspace.git", branch = "main", default-features = false, features = ["multiview"] }
 dockspace_chrome = { version = "0.3.0", git = "https://github.com/Latias94/dockspace.git", branch = "main", default-features = false }
 fret-base.workspace = true
 fret-core.workspace = true

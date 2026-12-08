@@ -595,6 +595,8 @@ impl TypeGraph {
                                 .iter()
                                 .map(|binding| binding.name.clone()),
                         );
+                    } else {
+                        locals.extend(super::aliases::arm_bindings(&arm));
                     }
                     for value in expressions(&arm) {
                         self.visit_references(span, &value, locals, visit);
@@ -1069,6 +1071,7 @@ struct Linker {
     pure_nodes: Vec<Node>,
     active_pure: FxHashSet<SourceSpan>,
     pure_depths: FxHashMap<usize, usize>,
+    style_alias_sites: FxHashSet<SourceSpan>,
     constant_sites: FxHashMap<SourceSpan, Entry>,
     pattern_references: FxHashMap<SourceSpan, Vec<PatternReference>>,
     module_scopes: Arc<[crate::asset::ModuleScope]>,
@@ -1161,7 +1164,7 @@ struct PatternReference {
 struct PureSignature {
     index: usize,
     params: Vec<(SmolStr, TypeId)>,
-    result: TypeId,
+    result: Option<TypeId>,
     function: bool,
 }
 
@@ -3082,7 +3085,7 @@ impl Linker {
         let mut indexes = FxHashMap::default();
         let original = std::mem::take(&mut source.declarations);
         for (index, node) in original.into_iter().enumerate() {
-            if node.prop("@type-params").is_none() {
+            if node.tag != super::aliases::STYLE_LET && node.prop("@type-params").is_none() {
                 indexes.insert(index, source.declarations.len());
                 source.declarations.push(node);
             }
@@ -3100,6 +3103,25 @@ impl Linker {
             }
         }
         source.declarations.append(&mut self.specialized_types);
+        if !self.style_alias_sites.is_empty() {
+            fn erase(nodes: &mut Vec<Node>) {
+                nodes.retain(|node| node.tag != super::aliases::STYLE_LET);
+                for node in nodes {
+                    erase(&mut node.children);
+                }
+            }
+            erase(&mut source.declarations);
+            let sites = &self.style_alias_sites;
+            let keep = |span: &SourceSpan| !sites.contains(span);
+            self.graph.expr_types.retain(|(span, _), _| keep(span));
+            self.graph.value_patterns.retain(|(span, _), _| keep(span));
+            self.graph.constructors.retain(|(span, _), _| keep(span));
+            self.graph.action_values.retain(|(span, _), _| keep(span));
+            self.graph.generic_calls.retain(|(span, _), _| keep(span));
+            self.graph
+                .generic_defaults
+                .retain(|(span, _), _| keep(span));
+        }
         self.templates.retain(|_, index| {
             if let Some(&mapped) = indexes.get(index) {
                 *index = mapped;
@@ -4681,6 +4703,64 @@ impl Linker {
         Ok(compiled)
     }
 
+    fn check_style_alias(&mut self, entry: &Entry) -> Parsed<()> {
+        let (body, prefix) = entry_body(entry)?;
+        let expected = entry
+            .annotation
+            .as_deref()
+            .map(|ty| self.read(entry.span, ty))
+            .transpose()?;
+        let span = entry.span;
+        let forbidden = body.descendants().any(|node| {
+            node.kind() == K::Ref
+                || node.kind() == K::CallExpr
+                    && child(&node, K::Name).is_some_and(|name| {
+                        matches!(
+                            compact(&name).as_str(),
+                            "t" | "input_prompt"
+                                | "provided"
+                                | "connected"
+                                | "local_route"
+                                | "has_slot"
+                                | "slot_has_output"
+                        )
+                    })
+        });
+        span.ensure(
+            !forbidden,
+            "style let cannot read node references or ambient capabilities",
+        )?;
+        self.check_expr(span, &body, expected, &Locals::default())?;
+        let mut paths = crate::value::PathInterner::default();
+        let expression = CompiledExpr::compile_linked(
+            &body,
+            prefix,
+            LinkContext {
+                graph: &self.graph,
+                span,
+                pure: false,
+                locals: &[],
+            },
+            |name| {
+                if name.starts_with('$') {
+                    Ok(PathAccess::whole(paths.intern(name)))
+                } else {
+                    Err(PathAccessError::InvalidPath)
+                }
+            },
+            |_| None,
+            ExprOptions::default(),
+            Vec::new(),
+        )
+        .map_err(|error| invalid(span, format!("invalid pure style let: {error}")))?;
+        span.ensure(
+            expression.check_expanded_budget(MAX_PURE_EXPRESSION_OPS),
+            "style let exceeds the expression-step limit",
+        )?;
+        self.style_alias_sites.insert(span);
+        Ok(())
+    }
+
     fn field_default(&mut self, owner: TypeId, field: &FieldDefault) -> Parsed<Option<UiValue>> {
         let key = (owner, field.name.clone());
         if let Some(value) = self.checked_field_defaults.get(&key) {
@@ -4785,9 +4865,9 @@ impl Linker {
                 ))
             })
             .collect::<Parsed<_>>()?;
-        let result = need(
-            self.graph.declaration_type(node.span),
-            node.span,
+        let result = self.graph.declaration_type(node.span);
+        node.span.ensure(
+            node.tag == "@const" || result.is_some(),
             "missing pure declaration type",
         )?;
         Ok(PureSignature {
@@ -4836,16 +4916,24 @@ impl Linker {
         let result = self.compile_pure_body(&node, &signature);
         self.type_arguments = outer;
         self.active_pure.remove(&node.span);
-        let (expr, depth) = result?;
+        let (expr, depth, ty) = result?;
         if signature.function {
             let function = self.function_scope(expr, &signature);
             self.graph.functions.insert(key, (function, node.exported));
         } else {
             let value = evaluate_constant(node.require_arg(1)?.span, &expr)?;
             node.span.ensure(
-                self.graph.accepts(signature.result, &value, 0),
+                self.graph.accepts(ty, &value, 0),
                 "constant does not match its declared type",
             )?;
+            if signature.result.is_none() {
+                self.graph.declarations.insert(node.span, ty);
+                self.pure_names
+                    .get_mut(&key)
+                    .expect("registered pure value")
+                    .0
+                    .result = Some(ty);
+            }
             self.graph.constants.insert(key, (value, node.exported));
         }
         self.pure_depths.insert(index, depth);
@@ -4864,7 +4952,7 @@ impl Linker {
                 .iter()
                 .map(|(name, _)| name != "_")
                 .collect(),
-            self.graph.expr_type(signature.result),
+            signature.result.and_then(|ty| self.graph.expr_type(ty)),
         )
     }
 
@@ -4895,22 +4983,22 @@ impl Linker {
         &mut self,
         node: &Node,
         signature: &PureSignature,
-    ) -> Parsed<(CompiledExpr, usize)> {
+    ) -> Parsed<(CompiledExpr, usize, TypeId)> {
         let entry = node.require_arg(1)?;
         let (body, prefix) = entry_body(entry)?;
-        let locals: Locals = signature
-            .params
-            .iter()
-            .filter(|(name, _)| name != "_")
-            .cloned()
-            .collect();
-        let result = self.check_expr(entry.span, &body, Some(signature.result), &locals)?;
         let mut locals = signature
             .params
             .iter()
             .filter_map(|(name, _)| (name != "_").then_some(name.clone()))
             .collect();
         let depth = self.compile_pure_dependencies(entry.span, &body, &mut locals)?;
+        let locals = signature
+            .params
+            .iter()
+            .filter(|(name, _)| name != "_")
+            .cloned()
+            .collect();
+        let inferred = self.check_expr(entry.span, &body, signature.result, &locals)?;
         node.span
             .ensure(depth <= MAX_WIRE_DEPTH, "pure call depth exceeded")?;
         let expr = CompiledExpr::compile_linked(
@@ -4940,15 +5028,20 @@ impl Linker {
                 .collect(),
         )
         .map_err(|error| invalid(expression_span(entry.span, error.offset), error.to_string()))?;
-        entry.span.ensure(
-            result.is_some(),
-            "expression type does not match its declaration",
+        let ty = need(
+            inferred,
+            entry.span,
+            if signature.result.is_some() {
+                "expression type does not match its declaration"
+            } else {
+                "cannot infer pure declaration type; add a type annotation"
+            },
         )?;
         entry.span.ensure(
             expr.check_expanded_budget(MAX_PURE_EXPRESSION_OPS),
             "pure expression exceeds the expression-step limit",
         )?;
-        Ok((expr, depth))
+        Ok((expr, depth, signature.result.unwrap_or(ty)))
     }
 
     fn instance_function(
@@ -4965,7 +5058,7 @@ impl Linker {
             let mut node = linker.instance_node(&definition, definition.name()?);
             linker.link_declarations(&mut node)?;
             let signature = linker.pure_signature(&node, usize::MAX)?;
-            let (expr, _) = linker.compile_pure_body(&node, &signature)?;
+            let (expr, _, _) = linker.compile_pure_body(&node, &signature)?;
             Ok(linker.function_scope(expr, &signature))
         });
         self.active_instances.pop();
@@ -5232,11 +5325,19 @@ impl Linker {
         scope: &mut Locals,
         control: Option<&str>,
     ) -> Parsed<()> {
+        if node.tag == super::aliases::STYLE_LET {
+            return self.check_style_alias(node.require_arg(0)?);
+        }
         self.link_context_use(node, scope)?;
         if matches!(node.tag.as_str(), "set" | "write-intent")
             && let Some(target) = node.name().ok().map(crate::blueprint::path_head)
             && !scope.contains_key(target)
         {
+            node.require_arg(0)?.span.ensure(
+                self.pure(node.span.file_id, target)
+                    .is_none_or(|value| value.function),
+                "compile-time value is read-only",
+            )?;
             self.check_context_reference(node.span, target)?;
         }
         if node.tag == "use" {
@@ -5598,6 +5699,10 @@ impl Linker {
             if let PropExpr::WriteTarget(target) = &entry.value {
                 let head = crate::blueprint::path_head(target);
                 if !scope.contains_key(head) {
+                    entry.span.ensure(
+                        self.pure(file, head).is_none_or(|value| value.function),
+                        "compile-time value is read-only",
+                    )?;
                     self.check_context_reference(entry.span, head)?;
                 }
                 if let Some(expected) = expected
@@ -6047,7 +6152,7 @@ impl Linker {
                     .pure(span.file_id, &name)
                     .filter(|sig| sig.function == call)
                 {
-                    return Some(signature.result);
+                    return signature.result;
                 }
                 if call {
                     return self.infer_intrinsic(span, expr, &name, scope);
@@ -6926,7 +7031,7 @@ impl Linker {
                     "cannot determine pure function argument type",
                 )?;
             }
-            return Ok(Some(signature.result));
+            return Ok(signature.result);
         }
         span.ensure(
             !call || name != "variant",
@@ -7333,7 +7438,7 @@ impl Linker {
                 let actual = scope.get(&name).copied().or_else(|| {
                     self.pure(span.file_id, &name)
                         .filter(|sig| !sig.function)
-                        .map(|sig| sig.result)
+                        .and_then(|sig| sig.result)
                 });
                 if actual.is_none() {
                     self.check_context_reference(span, &name)?;

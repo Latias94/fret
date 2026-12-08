@@ -367,7 +367,7 @@ fn containing_editor(node: &BlueprintNode) -> bool {
         && text(node.prop("overscroll-behavior")) == Some("contain")
 }
 
-fn scroll_view(node: &BlueprintNode) -> bool {
+pub(super) fn scroll_view(node: &BlueprintNode) -> bool {
     matches!(node.tag.as_str(), "scroll_view" | "scroll-view")
 }
 
@@ -380,7 +380,7 @@ fn literal_number(value: &PropExpr) -> bool {
     )
 }
 
-fn full_height(value: &PropExpr) -> bool {
+pub(super) fn full_height(value: &PropExpr) -> bool {
     matches!(
         value,
         PropExpr::Literal(UiValue::Length(Length::Percent(100.0)))

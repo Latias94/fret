@@ -4,8 +4,11 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smol_str::{SmolStr, format_smolstr};
 
 use super::{SymbolKind, Visibility};
-use crate::asset::{AssetUri, loader};
-use crate::blueprint::{BlueprintNode, Parsed, SourceSpan, UiBlueprint, invalid};
+use crate::asset::{AssetUri, ImportEdge, loader};
+use crate::blueprint::{
+    BlueprintError, BlueprintNode, Parsed, PropExpr, SourceSpan, UiBlueprint, invalid,
+};
+use crate::expr::{parse_body, query_path};
 use crate::value::is_system_token;
 
 /// The data-store addresses of resolved declarations, indexed by projected source identity.
@@ -32,7 +35,13 @@ struct CompanionPalettes {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PaletteChoice {
     priority: PalettePriority,
-    path: Option<SmolStr>,
+    binding: PaletteBinding,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PaletteBinding {
+    Resolved { path: SmolStr, file: u32 },
+    Ambiguous([u32; 2]),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -43,6 +52,12 @@ enum PalettePriority {
 }
 
 #[derive(Clone, Copy)]
+struct CompanionImport<'a> {
+    root: &'a str,
+    priority: PalettePriority,
+}
+
+#[derive(Clone, Copy)]
 struct Token<'a> {
     node: &'a BlueprintNode,
     theme: Option<&'a BlueprintNode>,
@@ -50,23 +65,7 @@ struct Token<'a> {
 
 impl TokenLinks {
     pub(crate) fn link(source: &UiBlueprint) -> Parsed<Self> {
-        let tokens = source
-            .declarations
-            .iter()
-            .flat_map(|node| {
-                let (blocks, theme) = if node.tag == "theme" {
-                    (node.children.as_slice(), Some(node))
-                } else {
-                    (std::slice::from_ref(node), None)
-                };
-                blocks
-                    .iter()
-                    .filter(|node| node.tag == "tokens")
-                    .flat_map(move |block| {
-                        block.children.iter().map(move |node| Token { node, theme })
-                    })
-            })
-            .collect::<Vec<_>>();
+        let tokens = tokens(source).collect::<Vec<_>>();
 
         let mut links = Self::default();
         let entry_tokens: FxHashSet<_> = source
@@ -90,7 +89,8 @@ impl TokenLinks {
         }
         let mut base_by_package: FxHashMap<(SmolStr, SmolStr), PaletteChoice> =
             FxHashMap::default();
-        let companion_imports = companion_imports(source);
+        let companion_sources = companion_sources(source, tokens.iter().copied());
+        let companion_imports = companion_imports(source, &companion_sources);
         for token in tokens.iter().filter(|token| token.is_module_definition()) {
             let node = token.node;
             let file = node.span.file_id;
@@ -112,27 +112,23 @@ impl TokenLinks {
                     let priority = if is_entry
                         || companion_imports
                             .get(&file)
-                            .is_some_and(|&(_, selected)| selected)
+                            .is_some_and(|import| import.priority == PalettePriority::Entry)
                     {
                         PalettePriority::Entry
                     } else {
                         PalettePriority::Module
                     };
-                    PaletteChoice {
-                        priority,
-                        path: Some(path.clone()),
-                    }
-                    .insert(
+                    PaletteChoice::new(priority, path.clone(), file).insert(
                         &mut base_by_package,
                         palette_key(source, file, canonical.clone()),
                     );
                 }
                 if node.visibility() == Visibility::Public
-                    && let Some(&(root, selected_by_entry)) = companion_imports.get(&file)
+                    && let Some(&import) = companion_imports.get(&file)
                 {
                     links
                         .companions
-                        .bind(root, canonical, &node.tag, path, selected_by_entry);
+                        .bind(import, file, canonical, &node.tag, path);
                 }
             }
         }
@@ -146,13 +142,14 @@ impl TokenLinks {
             let node = token.node;
             let file = node.span.file_id;
             if node.visibility() == Visibility::Public
-                && let Some(&(root, true)) = companion_imports.get(&file)
+                && let Some(import) = companion_imports.get(&file)
+                && import.priority == PalettePriority::Entry
                 && let Some(path) = links.paths.get(&node.span)
             {
                 let canonical = SmolStr::from(source.qualified_token(file, &node.tag));
                 insert_unique(
                     &mut entry_companions,
-                    (root.into(), canonical),
+                    (import.root.into(), canonical),
                     path.clone(),
                 );
             }
@@ -164,9 +161,11 @@ impl TokenLinks {
             let node = token.node;
             let file = node.span.file_id;
             if node.visibility() == Visibility::Public
-                && let Some(&(root, false)) = companion_imports.get(&file)
+                && let Some(import) = companion_imports.get(&file)
+                && import.priority == PalettePriority::Module
             {
                 let canonical = SmolStr::from(source.qualified_token(file, &node.tag));
+                let root = import.root;
                 let winner = entry_companions
                     .get(&(root.into(), canonical.clone()))
                     .or_else(|| {
@@ -179,11 +178,8 @@ impl TokenLinks {
                     links.paths.insert(node.span, winner.clone());
                     links.shadowed.insert(node.span);
                     let key = palette_key(source, file, canonical);
-                    PaletteChoice {
-                        priority: PalettePriority::Entry,
-                        path: Some(winner.clone()),
-                    }
-                    .insert(&mut base_by_package, key);
+                    PaletteChoice::new(PalettePriority::Entry, winner.clone(), file)
+                        .insert(&mut base_by_package, key);
                 }
             }
         }
@@ -227,7 +223,7 @@ impl TokenLinks {
             let dependency = &source.dependencies[file as usize];
             if file != theme.span.file_id
                 && token.node.visibility() == Visibility::Public
-                && let Some(root) = companion_root(&dependency.uri)
+                && let Some(&root) = companion_sources.get(&dependency.uri)
                 && source.theme_token_visible(theme.span, token.node.span)
             {
                 insert_unique(
@@ -267,11 +263,7 @@ impl TokenLinks {
                 base.or_else(|| {
                     theme
                         .exported
-                        .then(|| {
-                            base_by_package
-                                .get(&key)
-                                .and_then(|choice| choice.path.as_ref())
-                        })
+                        .then(|| base_by_package.get(&key).and_then(PaletteChoice::path))
                         .flatten()
                 })
                 .cloned()
@@ -286,10 +278,10 @@ impl TokenLinks {
             } else if approved {
                 base_by_package
                     .get(&key)
-                    .and_then(|choice| choice.path.as_ref())
+                    .and_then(PaletteChoice::path)
                     .cloned()
                     .or_else(|| {
-                        let root = companion_root(&dependency.uri)?;
+                        let &root = companion_sources.get(&dependency.uri)?;
                         (!canonical_count.contains_key(&canonical)
                             && projected_companions.get(&canonical)?.as_deref() == Some(root))
                         .then_some(canonical)
@@ -308,25 +300,18 @@ impl TokenLinks {
                 // A story can select a private theme in its own projection. Its
                 // companion components use the public roles of that projected palette.
                 let companion = node.visibility() == Visibility::Public
-                    && companion_root(&dependency.uri).is_some()
+                    && companion_sources.contains_key(&dependency.uri)
                     && source.dependencies[owner as usize]
                         .projection
                         .imports
                         .iter()
-                        .any(|edge| {
-                            edge.target == file
-                                && edge.selection.is_none()
-                                && edge.visibility != Visibility::Package
-                        });
+                        .any(|edge| edge.target == file && allows_companion(edge));
                 let entry_theme = entry_themes.contains(&theme.span);
                 if file != owner && (companion || entry_theme) {
                     // Projected entry themes supply companion stories in the same
                     // projection, and unprojected themes also supply aliased components.
                     if companion && entry_theme {
-                        let choice = PaletteChoice {
-                            priority: PalettePriority::Theme,
-                            path: Some(path.clone()),
-                        };
+                        let choice = PaletteChoice::new(PalettePriority::Theme, path.clone(), file);
                         choice.insert(&mut links.companions.projections, key.clone());
                         if dependency.namespace.is_empty() {
                             choice.insert(&mut links.companions.roles, key.clone());
@@ -409,81 +394,142 @@ impl TokenLinks {
     }
 }
 
-fn companion_imports(source: &UiBlueprint) -> FxHashMap<u32, (&str, bool)> {
-    let mut imports = FxHashMap::<u32, (&str, bool)>::default();
+fn tokens(source: &UiBlueprint) -> impl Iterator<Item = Token<'_>> {
+    source.declarations.iter().flat_map(|node| {
+        let (blocks, theme) = if node.tag == "theme" {
+            (node.children.as_slice(), Some(node))
+        } else {
+            (std::slice::from_ref(node), None)
+        };
+        blocks
+            .iter()
+            .filter(|node| node.tag == "tokens")
+            .flat_map(move |block| block.children.iter().map(move |node| Token { node, theme }))
+    })
+}
+
+fn companion_sources<'a>(
+    source: &'a UiBlueprint,
+    tokens: impl Iterator<Item = Token<'a>>,
+) -> FxHashMap<&'a AssetUri, &'a str> {
+    // A file-form import in a theme declares a palette. The themes directory
+    // also admits standalone token palettes used as package defaults.
+    let mut declared = FxHashSet::default();
+    for origin in &source.dependencies {
+        if origin.projection.activation.is_some() {
+            continue;
+        }
+        for edge in &origin.projection.imports {
+            let dependency = &source.dependencies[edge.target as usize];
+            if allows_companion(edge) && dependency.projection.activation.is_some() {
+                declared.insert(&dependency.uri);
+            }
+        }
+    }
+    tokens
+        .filter_map(|token| {
+            let file = token.node.span.file_id;
+            if token.node.visibility() != Visibility::Public
+                || token.theme.is_some_and(|theme| theme.span.file_id == file)
+            {
+                return None;
+            }
+            let uri = &source.dependencies.get(file as usize)?.uri;
+            let root = uri
+                .companion_palette_directory_scope()
+                .or_else(|| declared.contains(uri).then(|| uri.package_scope()))?;
+            Some((uri, root))
+        })
+        .collect()
+}
+
+fn companion_imports<'a>(
+    source: &UiBlueprint,
+    palettes: &FxHashMap<&AssetUri, &'a str>,
+) -> FxHashMap<u32, CompanionImport<'a>> {
+    let mut imports = FxHashMap::<u32, CompanionImport<'_>>::default();
     for origin in &source.dependencies {
         for edge in &origin.projection.imports {
             let dependency = &source.dependencies[edge.target as usize];
             if dependency.projection.activation.is_none()
-                && edge.selection.is_none()
-                && edge.visibility != Visibility::Package
-                && let Some(root) = companion_root(&dependency.uri)
+                && allows_companion(edge)
+                && let Some(&root) = palettes.get(&dependency.uri)
             {
-                let selected_by_entry = origin.file_id == 0;
+                let import = CompanionImport {
+                    root,
+                    priority: if origin.file_id == 0 {
+                        PalettePriority::Entry
+                    } else {
+                        PalettePriority::Module
+                    },
+                };
                 imports
                     .entry(edge.target)
-                    .and_modify(|(_, selected)| *selected |= selected_by_entry)
-                    .or_insert((root, selected_by_entry));
+                    .and_modify(|previous| {
+                        if previous.priority < import.priority {
+                            *previous = import;
+                        }
+                    })
+                    .or_insert(import);
             }
         }
     }
     imports
 }
 
-fn companion_root(uri: &AssetUri) -> Option<&str> {
-    let (directory, name) = uri.as_str().rsplit_once('/')?;
-    if !matches!(
-        name,
-        "light.fret" | "dark.fret" | "slate_dark.fret" | "high_contrast.fret"
-    ) {
-        return None;
-    }
-    let root = if directory == "themes" {
-        ""
-    } else {
-        directory.strip_suffix("/themes")?
-    };
-    match uri.package_id() {
-        Some("@fret-ui/app" | "@fret-ui/studio") if uri.package_id() == Some(root) => Some(root),
-        None if uri.scheme().is_none() => Some(root),
-        _ => None,
+fn allows_companion(edge: &ImportEdge) -> bool {
+    edge.selection.is_none() && edge.visibility != Visibility::Package
+}
+
+impl AssetUri {
+    /// Identifies conventional palette paths. A loaded module must also export tokens
+    /// to supply a companion palette.
+    pub fn companion_palette_directory_scope(&self) -> Option<&str> {
+        let (directory, name) = self.as_str().rsplit_once('/')?;
+        if !name.ends_with(".fret") {
+            return None;
+        }
+        let root = if directory == "themes" {
+            ""
+        } else {
+            directory.strip_suffix("/themes")?
+        };
+        let scope = self.package_scope();
+        (root.len() >= scope.len()).then_some(if scope.is_empty() { root } else { scope })
     }
 }
 
 impl CompanionPalettes {
+    fn has_conflicts(&self) -> bool {
+        self.projections
+            .values()
+            .chain(self.roles.values())
+            .chain(self.relative_roles.values())
+            .any(|choice| choice.conflicting_files().is_some())
+    }
+
     fn bind(
         &mut self,
-        root: &str,
+        import: CompanionImport<'_>,
+        file: u32,
         projected: SmolStr,
         role: &SmolStr,
         path: SmolStr,
-        selected_by_entry: bool,
     ) {
-        let choice = PaletteChoice {
-            priority: if selected_by_entry {
-                PalettePriority::Entry
-            } else {
-                PalettePriority::Module
-            },
-            path: Some(path),
-        };
+        let root = import.root;
+        let mut choice = PaletteChoice::new(import.priority, path, file);
         let unaliased = projected == role.as_str();
         choice.insert(&mut self.projections, (root.into(), projected));
         choice.insert(&mut self.roles, (root.into(), role.clone()));
-        if root.starts_with("@fret-ui/") {
-            let relative_choice = if unaliased {
-                choice
-            } else {
-                PaletteChoice {
-                    priority: PalettePriority::Module,
-                    path: choice.path,
-                }
-            };
-            relative_choice.insert(&mut self.relative_roles, role.clone());
+        if root.starts_with('@') {
+            if !unaliased {
+                choice.priority = PalettePriority::Module;
+            }
+            choice.insert(&mut self.relative_roles, role.clone());
         }
     }
 
-    fn resolve(&self, uri: &AssetUri, projected: &str, role: &str) -> Option<&str> {
+    fn resolve(&self, uri: &AssetUri, projected: &str, role: &str) -> Option<&PaletteChoice> {
         if role.contains("::") {
             return None;
         }
@@ -506,8 +552,11 @@ impl CompanionPalettes {
                 (primary, entry) => primary.or(entry),
             }
         };
-        let choice = match companion_package(uri) {
-            Some(package) => pick(package),
+        match uri.package_id() {
+            Some(package) => story_package_root(uri)
+                .as_deref()
+                .and_then(pick)
+                .or_else(|| pick(package)),
             None if uri.scheme().is_none() => copied_package_root(uri.as_str())
                 .as_deref()
                 .and_then(pick)
@@ -518,24 +567,66 @@ impl CompanionPalettes {
                     .find_map(lookup)
                 })
                 .or_else(|| self.relative_roles.get(role)),
-            None => None,
-        }?;
-        choice.path.as_deref()
+            None => lookup(uri.package_scope()),
+        }
     }
 }
 
 impl PaletteChoice {
+    fn new(priority: PalettePriority, path: SmolStr, file: u32) -> Self {
+        Self {
+            priority,
+            binding: PaletteBinding::Resolved { path, file },
+        }
+    }
+
+    fn path(&self) -> Option<&SmolStr> {
+        match &self.binding {
+            PaletteBinding::Resolved { path, .. } => Some(path),
+            PaletteBinding::Ambiguous(_) => None,
+        }
+    }
+
+    fn conflicting_files(&self) -> Option<[u32; 2]> {
+        match self.binding {
+            PaletteBinding::Ambiguous(files) => Some(files),
+            PaletteBinding::Resolved { .. } => None,
+        }
+    }
+
     fn insert<K: Eq + std::hash::Hash>(&self, map: &mut FxHashMap<K, Self>, key: K) {
         map.entry(key)
             .and_modify(|existing| {
                 if self.priority > existing.priority {
                     existing.clone_from(self);
-                } else if self.priority == existing.priority && self.path != existing.path {
-                    existing.path = None;
+                } else if self.priority == existing.priority
+                    && let (
+                        PaletteBinding::Resolved { path, file },
+                        PaletteBinding::Resolved {
+                            path: other_path,
+                            file: other_file,
+                        },
+                    ) = (&existing.binding, &self.binding)
+                    && path != other_path
+                {
+                    existing.binding = PaletteBinding::Ambiguous([*file, *other_file]);
                 }
             })
             .or_insert_with(|| self.clone());
     }
+}
+
+fn companion_import_span(source: &UiBlueprint, file: u32) -> Option<SourceSpan> {
+    // Entry imports take precedence; otherwise use the first edge that projects
+    // the palette. For a theme, use the import authored in its owning block.
+    let activation = source.dependencies[file as usize].projection.activation;
+    source
+        .dependencies
+        .iter()
+        .filter(|origin| activation.is_none_or(|theme| theme.file_id == origin.file_id))
+        .flat_map(|origin| &origin.projection.imports)
+        .find(|edge| edge.target == file && allows_companion(edge))
+        .map(|edge| edge.directive)
 }
 
 impl Token<'_> {
@@ -579,29 +670,23 @@ fn insert_unique<K: Eq + std::hash::Hash>(
         .or_insert(Some(path));
 }
 
-fn companion_package(uri: &AssetUri) -> Option<&str> {
-    match uri.package_id() {
-        Some("@fret-ui/stories") => match uri.rel_path().split('/').next()? {
-            "app" => Some("@fret-ui/app"),
-            "studio" => Some("@fret-ui/studio"),
-            _ => None,
-        },
-        other => other,
-    }
+fn story_package_root(uri: &AssetUri) -> Option<SmolStr> {
+    let organization = uri.package_id()?.strip_suffix("/stories")?;
+    let (package, _) = uri.rel_path().split_once('/')?;
+    Some(format_smolstr!("{organization}/{package}"))
 }
 
 fn copied_package_root(path: &str) -> Option<SmolStr> {
-    if let Some((prefix, _)) = path.split_once("/stories/app/") {
-        Some(format_smolstr!("{prefix}/app"))
-    } else if let Some((prefix, _)) = path.split_once("/stories/studio/") {
-        Some(format_smolstr!("{prefix}/studio"))
-    } else if path.starts_with("stories/app/") {
-        Some(SmolStr::new_static("app"))
-    } else if path.starts_with("stories/studio/") {
-        Some(SmolStr::new_static("studio"))
+    if let Some((prefix, story)) = path
+        .split_once("/stories/")
+        .or_else(|| path.strip_prefix("stories/").map(|story| ("", story)))
+    {
+        Some(match story.split_once('/') {
+            Some((package, _)) if prefix.is_empty() => package.into(),
+            Some((package, _)) => format_smolstr!("{prefix}/{package}"),
+            None => prefix.into(),
+        })
     } else if let Some((prefix, _)) = path.split_once("/components/") {
-        Some(SmolStr::from(prefix))
-    } else if let Some((prefix, _)) = path.split_once("/stories/") {
         Some(SmolStr::from(prefix))
     } else {
         None
@@ -610,12 +695,12 @@ fn copied_package_root(path: &str) -> Option<SmolStr> {
 
 fn palette_key(source: &UiBlueprint, file: u32, name: SmolStr) -> (SmolStr, SmolStr) {
     let uri = &source.dependencies[file as usize].uri;
-    let scope = companion_root(uri)
-        .or_else(|| companion_package(uri))
+    let scope = uri
+        .companion_palette_directory_scope()
         .map(SmolStr::from)
+        .or_else(|| story_package_root(uri))
         .or_else(|| {
-            uri.scheme()
-                .is_none()
+            (uri.package_id().is_none() && uri.scheme().is_none())
                 .then(|| copied_package_root(uri.as_str()))
                 .flatten()
         })
@@ -645,6 +730,98 @@ fn override_target(source: &UiBlueprint, span: SourceSpan, name: &str) -> Parsed
 }
 
 impl UiBlueprint {
+    /// Lists the physical palette modules and their scopes in the linked import graph.
+    pub fn companion_palette_sources(&self) -> Vec<(&AssetUri, &str)> {
+        let mut palettes: Vec<_> = companion_sources(self, tokens(self)).into_iter().collect();
+        palettes.sort_unstable();
+        palettes
+    }
+
+    pub(in crate::asset) fn validate_companion_palettes(&self) -> Parsed<()> {
+        if !self.token_links.companions.has_conflicts() {
+            return Ok(());
+        }
+
+        // Different scopes may use separate palettes. Check for conflicts only
+        // at token reads that need the companion fallback.
+        let links = &self.token_links;
+        let mut themes = FxHashMap::<SourceSpan, FxHashSet<&str>>::default();
+        for Token { node, theme } in tokens(self) {
+            let Some(theme) = theme else { continue };
+            if links.shadowed.contains(&node.span) {
+                continue;
+            }
+            let definition = node
+                .args()
+                .next()
+                .and_then(|entry| links.override_targets.get(&entry.span))
+                .unwrap_or(&node.span);
+            if let Some(path) = links.paths.get(definition) {
+                themes.entry(theme.span).or_default().insert(path.as_str());
+            }
+        }
+        self.declarations
+            .iter()
+            .try_for_each(|node| self.validate_palette_reads(node, &FxHashSet::default(), &themes))
+    }
+
+    fn validate_palette_reads<'a>(
+        &self,
+        node: &'a BlueprintNode,
+        inherited: &FxHashSet<&'a str>,
+        themes: &FxHashMap<SourceSpan, FxHashSet<&'a str>>,
+    ) -> Parsed<()> {
+        let mut lexical = Cow::Borrowed(inherited);
+        if node.tag != "theme" {
+            for block in node.children.iter().filter(|child| child.tag == "tokens") {
+                lexical
+                    .to_mut()
+                    .extend(block.children.iter().map(|token| token.tag.as_str()));
+            }
+        }
+        if let Some(entry) = node.prop("theme")
+            && let PropExpr::Literal(value) = &entry.value
+        {
+            let names = value
+                .as_list()
+                .unwrap_or_else(|| std::slice::from_ref(value));
+            let visible = names.iter().filter_map(|name| {
+                let theme = self.resolve_at(entry.span, SymbolKind::Theme, name.as_str()?)?;
+                themes.get(&theme.span)
+            });
+            for paths in visible {
+                lexical.to_mut().extend(paths);
+            }
+        }
+        for entry in node.entries.iter() {
+            let check = |name: &str| {
+                if !lexical.contains(name)
+                    && let Some(error) = self.companion_palette_conflict(entry.span, name)
+                {
+                    return Err(error);
+                }
+                Ok(())
+            };
+            match &entry.value {
+                PropExpr::Token(name) => check(name)?,
+                PropExpr::Expression(text) if text.contains("$(") => {
+                    let block = entry.annotation.as_deref() == Some("@pure-block");
+                    if let Ok((body, _)) = parse_body(text, block) {
+                        for query in body.descendants() {
+                            if let Ok(Some(name)) = query_path(&query) {
+                                check(&name)?;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        node.children
+            .iter()
+            .try_for_each(|child| self.validate_palette_reads(child, &lexical, themes))
+    }
+
     pub(crate) fn token_reference_at(&self, span: SourceSpan, name: &str) -> Option<&str> {
         let symbol = self.resolve_at(span, SymbolKind::Token, name)?;
         self.token_links
@@ -743,12 +920,41 @@ impl UiBlueprint {
                         .map(SmolStr::as_str)
                 }
             })
-            .or_else(|| self.token_links.companions.resolve(uri, &projected, name))
+            .or_else(|| {
+                self.token_links
+                    .companions
+                    .resolve(uri, &projected, name)
+                    .and_then(PaletteChoice::path)
+                    .map(SmolStr::as_str)
+            })
             .or_else(|| {
                 self.token_links
                     .host_defaults
                     .get(name)
                     .map(SmolStr::as_str)
             })
+    }
+
+    fn companion_palette_conflict(&self, span: SourceSpan, name: &str) -> Option<BlueprintError> {
+        let file = span.file_id;
+        let uri = &self.dependencies.get(file as usize)?.uri;
+        let projected = self.qualified_token(file, name);
+        let [first, second] = self
+            .token_links
+            .companions
+            .resolve(uri, &projected, name)?
+            .conflicting_files()?;
+        if self.token_reference_at(span, name).is_some()
+            || self.host_palette_token(span, name).is_some()
+        {
+            return None;
+        }
+        Some(loader::conflict(
+            self,
+            companion_import_span(self, second)?,
+            format!("ambiguous companion palette for token `{name}`"),
+            companion_import_span(self, first)?,
+            format!("other companion palette import for token `{name}`"),
+        ))
     }
 }

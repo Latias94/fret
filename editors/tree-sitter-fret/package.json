@@ -1,0 +1,16 @@
+{
+  "name": "tree-sitter-fret",
+  "version": "0.1.0",
+  "description": "Tree-sitter grammar for the @fret(1) UI language",
+  "license": "MIT OR Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/fret-ui/fret.git",
+    "directory": "editors/tree-sitter-fret"
+  },
+  "files": ["grammar.js", "tree-sitter.json", "queries", "src", "test/corpus"],
+  "scripts": {
+    "generate": "tree-sitter generate",
+    "test": "tree-sitter test --show-fields"
+  }
+}

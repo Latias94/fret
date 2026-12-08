@@ -28,6 +28,115 @@ fn success(output: &Output) -> &str {
 }
 
 #[test]
+fn check_fix_applies_parser_loader_and_selector_edits_in_one_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("main.fret");
+    let original = r#"@fret(1)
+import "high-contrast.fret" as ui
+import "detail.fret" as ui
+enum Variant { Solid, Ghost }
+@style-facts { variant: Variant }
+style (.panel[variant=solid]) { opacity: 0.7 }
+template Widget {
+    event open_change()
+    box;
+}
+template Main {
+    col {
+        Widget() &widget { on open-change => {} }
+        box { class: "panel"; @fact(variant, Solid) }
+    }
+}
+"#;
+    for file in ["high_contrast.fret", "detail.fret"] {
+        std::fs::write(
+            dir.path().join(file),
+            "@fret(1)\nexport template Detail { box; }\n",
+        )
+        .unwrap();
+    }
+    std::fs::write(&source, original).unwrap();
+    let output = Command::new(FRET)
+        .current_dir(dir.path())
+        .args(["check", "main.fret", "--fix", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let fixed = std::fs::read_to_string(source).unwrap();
+    for fragment in [
+        "\"high_contrast.fret\" as ui",
+        "\"detail.fret\" as detail",
+        "[variant=Solid]",
+        "Widget &widget()",
+        "on open_change",
+    ] {
+        assert!(fixed.contains(fragment), "{fragment}: {fixed}");
+    }
+}
+
+#[test]
+fn check_sandbox_reports_capabilities_and_top_module_contributions() {
+    let dir = tempfile::tempdir().unwrap();
+    for (file, text) in [
+        (
+            "main.fret",
+            r#"@fret(1)
+import "panel.fret"
+template Main { col { Panel; host_slot { id: "foreign" }; box { width: 32px; height: 32px; backdrop-blur: 4px } } }
+"#,
+        ),
+        (
+            "panel.fret",
+            r#"@fret(1)
+export style (.panel) { backdrop-blur: 8px }
+export template Panel { box { class: "panel"; width: 32px; height: 32px } }
+"#,
+        ),
+    ] {
+        std::fs::write(dir.path().join(file), text).unwrap();
+    }
+    let output = Command::new(FRET)
+        .current_dir(dir.path())
+        .args([
+            "check",
+            "main.fret",
+            "--sandbox",
+            "--max-nodes",
+            "1",
+            "--max-backdrop-blurs",
+            "1",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let diagnostics: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+    for code in ["E070_SANDBOX_NODES", "E072_SANDBOX_BLURS"] {
+        let issue = diagnostics
+            .iter()
+            .find(|issue| issue["code"] == code)
+            .unwrap_or_else(|| panic!("{diagnostics:?}"));
+        let message = issue["message"].as_str().unwrap();
+        assert!(
+            message.contains("main.fret") && message.contains("panel.fret"),
+            "{issue}"
+        );
+        assert_eq!(issue["related_spans"].as_array().unwrap().len(), 2);
+    }
+    let tag = diagnostics
+        .iter()
+        .find(|issue| issue["code"] == "E073_SANDBOX_CAPABILITY")
+        .unwrap();
+    assert!(tag["message"].as_str().unwrap().contains("host_slot"));
+}
+
+#[test]
 fn base_control_descriptors_drive_validation_generation_and_schema() {
     let fixture = "base_controls.fret";
     let checked = run(&["check", fixture, "--schema-json"]);
@@ -631,6 +740,100 @@ fn directory_validation_detects_cycles_and_promotes_private_style_warnings() {
             .status
             .success()
     );
+}
+
+#[test]
+fn builtin_library_indexes_use_the_manifest_palette_catalog() {
+    for (package, template) in [("app", "Button"), ("studio", "ToolStrip")] {
+        let input = format!("@fret-ui/{package}/index.fret");
+        success(&run(&["check", &input, "--builtin", "--format", "json"]));
+
+        let entry = run(&["check", &input, "--builtin", "--entry", template]);
+        let errors = String::from_utf8(entry.stderr).unwrap();
+        assert!(
+            !entry.status.success() && errors.contains("undefined token"),
+            "{input}: {errors}"
+        );
+    }
+}
+
+#[test]
+fn standalone_package_checks_catalog_public_roles_and_respect_authored_palettes() {
+    let dir = tempfile::tempdir().unwrap();
+    let package = format!("@sample/widgets={}", dir.path().display());
+    let dependency_dir = dir.path().join("dependency");
+    let dependency = format!("@sample/dependency={}", dependency_dir.display());
+    let index = dir.path().join("index.fret");
+    let templates = "export template Panel { box { opacity: $(ink.opacity) } }\n";
+    let themes = dir.path().join("themes");
+    std::fs::create_dir(&themes).unwrap();
+    std::fs::create_dir(&dependency_dir).unwrap();
+    std::fs::write(
+        dependency_dir.join("index.fret"),
+        format!("@fret(1)\n{templates}"),
+    )
+    .unwrap();
+    std::fs::write(
+        themes.join("nord_dark.fret"),
+        "@fret(1)\n@tokens { export ink.opacity: Number = 0.6; ink.private: 0.5 }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        themes.join("density.fret"),
+        "@fret(1)\n@tokens { export ink.secondary: Number = 0.8 }\n",
+    )
+    .unwrap();
+    let check = || {
+        Command::new(FRET)
+            .current_dir(dir.path())
+            .args([
+                "check",
+                "@sample/widgets/index.fret",
+                "--package",
+                &package,
+                "--package",
+                &dependency,
+            ])
+            .output()
+            .unwrap()
+    };
+    std::fs::write(&index, format!("@fret(1)\n{templates}")).unwrap();
+    success(&check());
+
+    let private = templates.replace("ink.opacity", "ink.private");
+    std::fs::write(&index, format!("@fret(1)\n{private}")).unwrap();
+    let output = check();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("undefined token `$ink.private`"));
+
+    std::fs::write(
+        &index,
+        format!("@fret(1)\nimport \"@sample/dependency/index.fret\" as dep\n{templates}"),
+    )
+    .unwrap();
+    let output = check();
+    let errors = String::from_utf8(output.stderr).unwrap();
+    assert!(!output.status.success());
+    assert!(
+        errors.contains("@sample/dependency/index.fret:")
+            && errors.contains("undefined token `$ink.opacity`"),
+        "{errors}"
+    );
+
+    for (name, expected) in [("nord_dark", true), ("density", false)] {
+        std::fs::write(
+            &index,
+            format!("@fret(1)\nimport \"themes/{name}.fret\"\n{templates}"),
+        )
+        .unwrap();
+        let output = check();
+        assert_eq!(
+            output.status.success(),
+            expected,
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }
 
 #[test]

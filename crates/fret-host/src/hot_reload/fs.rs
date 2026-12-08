@@ -522,22 +522,52 @@ impl FsAssetProvider {
 
     /// Invokes `wake` when a poll is needed. The callback may run on a background thread.
     /// Call [`Self::poll_changes`] to consume the wake and rearm notifications.
+    /// On macOS, failure to start the native event stream uses a polling watcher.
     pub fn with_wakeup(
         root: impl AsRef<Path>,
         wake: impl Fn() + Send + 'static,
     ) -> Result<Self, FsAssetError> {
-        Self::with_watcher::<RecommendedWatcher>(root.as_ref(), wake)
+        let root = root.as_ref();
+        #[cfg(target_os = "macos")]
+        {
+            let wake = Arc::new(Wake::new(wake));
+            match Self::with_watch_config::<RecommendedWatcher>(
+                root,
+                Arc::clone(&wake),
+                Config::default(),
+            ) {
+                Err(FsAssetError::Watch(error))
+                    if matches!(error.kind, notify::ErrorKind::WatchStartFailed) =>
+                {
+                    let config = Config::default()
+                        .with_poll_interval(Duration::from_millis(500))
+                        .with_compare_contents(true);
+                    Self::with_watch_config::<notify::PollWatcher>(root, wake, config)
+                }
+                result => result,
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        Self::with_watcher::<RecommendedWatcher>(root, wake)
     }
 
+    #[cfg(any(not(target_os = "macos"), test))]
     fn with_watcher<W: AssetWatcher + 'static>(
         root: &Path,
         wake: impl Fn() + Send + 'static,
     ) -> Result<Self, FsAssetError> {
+        Self::with_watch_config::<W>(root, Arc::new(Wake::new(wake)), Config::default())
+    }
+
+    fn with_watch_config<W: AssetWatcher + 'static>(
+        root: &Path,
+        wake: Arc<Wake>,
+        config: Config,
+    ) -> Result<Self, FsAssetError> {
         let root = directory(root)?;
-        let wake = Arc::new(Wake::new(wake));
         let watcher_wake = Arc::clone(&wake);
         let (send, events) = mpsc::channel();
-        let config = Config::default()
+        let config = config
             .with_follow_symlinks(false)
             .with_event_kinds(EventKindMask::CORE | EventKindMask::ACCESS_CLOSE);
         let mut watcher = W::new(

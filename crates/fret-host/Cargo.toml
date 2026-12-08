@@ -20,11 +20,11 @@ workspace = true
 default = ["backend-wgpu", "system-fonts", "hot-reload", "devtools"]
 backend-cpu = ["dep:fret-cpu", "dep:softbuffer", "dep:wasm-bindgen", "dep:web-sys"]
 backend-wgpu = ["dep:fret-wgpu", "dep:wgpu", "dep:pollster", "dep:web-sys"]
-bundled-fonts = ["fret-core/bundled-fonts"]
+bundled-fonts = ["fret-core/bundled-fonts", "dep:ttf-noto-sans"]
 complex-scripts = ["fret-core/complex-scripts"]
 devtools = ["dep:fret-devtools"]
 hot-reload = ["dep:notify"]
-system-fonts = ["fret-core/system-fonts"]
+system-fonts = ["fret-core/system-fonts", "dep:fontique", "dep:fonttide"]
 vello = ["backend-wgpu", "fret-wgpu/vello"]
 
 [[example]]
@@ -65,6 +65,8 @@ accesskit = { workspace = true }
 accesskit_xplat = "0.2.2"
 arboard = { version = "3.7", features = ["wayland-data-control"] }
 dockspace = { version = "0.3.0", git = "https://github.com/Latias94/dockspace.git", branch = "main", default-features = false, features = ["serde"] }
+fontique = { version = "0.14", default-features = false, features = ["std"], optional = true }
+fonttide = { version = "0.2.0", default-features = false, features = ["platform-query"], optional = true }
 fret-base = { workspace = true }
 fret-core = { workspace = true }
 fret-devtools = { workspace = true, optional = true }
@@ -72,8 +74,10 @@ fret-dockspace = { version = "0.2.0", path = "../../kits/fret-dockspace" }
 fret-wgpu = { workspace = true, optional = true }
 notify = { version = "9", default-features = false, features = ["macos_fsevent"], optional = true }
 pollster = { workspace = true, optional = true }
+raw-window-handle = "0.6"
 softbuffer = { version = "0.4", default-features = false, optional = true, features = ["wayland", "wayland-dlopen", "x11", "x11-dlopen"] }
 sys-locale = "0.3"
+ttf-noto-sans = { workspace = true, optional = true }
 unicode-segmentation = "1"
 url = "2"
 uuid = { version = "1", features = ["v4"] }

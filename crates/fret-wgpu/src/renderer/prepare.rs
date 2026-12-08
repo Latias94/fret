@@ -221,6 +221,8 @@ impl WgpuUiRenderer {
             state.last_stats.instance_upload_bytes = 0;
             state.last_stats.atlas_rasterizations = 0;
             state.last_stats.atlas_upload_bytes = 0;
+            state.frame_buffers.observe_reuse();
+            state.observe_retained_capacity(&self.device);
             return Ok(state.last_stats);
         }
         let mut pass = PreparedPass {
@@ -364,7 +366,7 @@ impl WgpuUiRenderer {
                 target
             };
             let resources = match batch.key.pipeline {
-                Pipeline::Quad => BatchResources::Quad,
+                Pipeline::SimpleQuad | Pipeline::Quad => BatchResources::Quad,
                 Pipeline::Glyph(page) => BatchResources::Glyph(self.atlas.binding(page).clone()),
                 Pipeline::PrivateGlyph(page) => BatchResources::Glyph(
                     self.private_atlas
@@ -473,6 +475,7 @@ impl WgpuUiRenderer {
             .map(|key| key.map(|key| Arc::clone(self.pipeline_owners.entry(key).or_default())));
         state.prepared = Some(pass);
         state.last_stats = stats;
+        state.observe_retained_capacity(&self.device);
         Ok(stats)
     }
 
@@ -482,16 +485,12 @@ impl WgpuUiRenderer {
         list: &DrawList,
         pass: &mut PreparedPass,
     ) -> Result<Option<FrameStats>, RenderError> {
-        if !list.commands().iter().any(|cmd| match *cmd {
-            fret_render::DrawCmd::PushLayer { .. }
-            | fret_render::DrawCmd::BackdropBlur { .. }
-            | fret_render::DrawCmd::PushClip(_) => true,
-            fret_render::DrawCmd::Sprite { paint, .. }
-            | fret_render::DrawCmd::ExternalTexture { paint, .. } => paint
-                .and_then(|id| list.texture_paint(id))
-                .is_some_and(|paint| paint.corners != Default::default()),
-            _ => false,
-        }) {
+        if !super::admission::needs_compositing_preflight(
+            list,
+            pass,
+            state.layers.as_deref(),
+            state.backdrop.is_some(),
+        ) {
             return Ok(None);
         }
         let mut geometry = std::mem::take(&mut self.admission_geometry);
@@ -557,6 +556,11 @@ impl WgpuUiRenderer {
         for (id, prepared) in &mut revisions.textures {
             if let Some(binding) = &mut prepared.binding {
                 let current = &self.textures[id];
+                let content_revision = current.content_revision();
+                if prepared.content_revision != content_revision {
+                    prepared.content_revision = content_revision;
+                    changed = true;
+                }
                 if !Arc::ptr_eq(current, binding) {
                     *binding = Arc::clone(current);
                     changed = true;
@@ -573,4 +577,67 @@ fn write_instances(target: wgpu::WriteOnly<'_, [u8]>, geometry: &Geometry) {
         &geometry.batcher.batches,
         &geometry.batcher.permutation,
     );
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn clipped_layer_with_an_icon_collects_once_when_admission_fits() {
+    use fret_render::{ClipShape, Color, Corners, Icon, IconPath, IconStyle, Rect};
+
+    let (adapter, device, queue) = super::noop_device();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    let format = wgpu::TextureFormat::Rgba16Float;
+    let target = PassTargetKey::new(format);
+    renderer.capabilities.isolated_layer_format = Some(format);
+    renderer
+        .pipelines
+        .insert(target, renderer.shaders.pipelines(&device, target));
+    let mut state = renderer.create_pass_state();
+    let surface = UiSurface::Offscreen {
+        width: 128.0,
+        height: 128.0,
+        scale_factor: 1.0,
+    };
+    let bounds = Rect::new(8.0, 8.0, 64.0, 64.0);
+    let mut list = DrawList::new();
+    list.push(fret_render::DrawCmd::PushClip(ClipShape::new(
+        bounds,
+        Corners::all(4.0),
+    )));
+    list.push(fret_render::DrawCmd::PushLayer {
+        bounds,
+        opacity: 0.5,
+        blend_mode: BlendMode::SrcOver,
+        color_matrix: None,
+    });
+    list.push_icon(
+        &Icon::new([IconPath::new("M2 2H22V22H2Z", IconStyle::Fill)]),
+        Rect::new(16.0, 16.0, 24.0, 24.0),
+        Color::WHITE,
+    );
+    list.push(fret_render::DrawCmd::PopLayer);
+    list.push(fret_render::DrawCmd::PopClip);
+
+    let stats = renderer
+        .prepare(&mut state, &queue, &list, target, surface)
+        .unwrap();
+    assert_eq!((stats.glyph_instances, state.layer_count()), (1, 1));
+    assert!(renderer.admission_geometry.transforms.is_empty());
+    assert!(renderer.admission_geometry.clip_records.is_empty());
+
+    renderer.set_gpu_admission_limits(super::GpuAdmissionLimits {
+        max_clip_paths: 0,
+        ..Default::default()
+    });
+    assert!(matches!(
+        renderer.prepare(&mut state, &queue, &list, target, surface),
+        Err(RenderError::GpuAdmissionExceeded {
+            resource: super::GpuAdmissionResource::ClipPaths,
+            requested: 1,
+            limit: 0,
+        })
+    ));
+    assert!(state.prepared.is_some());
+    assert_eq!(state.last_stats(), stats);
+    assert_eq!(state.layer_count(), 1);
 }

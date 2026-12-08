@@ -1,4 +1,5 @@
 name = "Fret"
+grammar = "fret"
 path_suffixes = ["fret"]
 line_comments = ["// "]
 block_comment = ["/*", "*/"]

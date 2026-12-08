@@ -5,13 +5,18 @@ on:
     branches: [main]
     paths:
       - 'site/**'
-      - 'docs/media/**'
+      - 'docs/**'
+      - 'skills/fret-authoring/references/ebnf-quickref.md'
+      - 'skills/fret-authoring/references/recipes.md'
       - 'assets/**'
-      - 'examples/embedded_3d_sandbox*'
-      - 'examples/sandbox_hud.fret'
-      - 'examples/hud_glow.wgsl'
-      - 'examples/hud_particles.wgsl'
-      - 'crates/fret-wgpu/examples/embedded_3d_sandbox*'
+      - 'examples/**'
+      - 'crates/**'
+      - 'kits/Cargo.toml'
+      - 'kits/fret-ui-assets/**'
+      - 'kits/fret-test/tests/goldens/dual-dark.png'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'LICENSE-*'
       - '.github/actions/**'
       - '.github/workflows/pages.yml'
   workflow_dispatch:
@@ -36,7 +41,7 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
         with:
@@ -52,29 +57,52 @@ jobs:
         with:
           target: wasm32-unknown-unknown
 
-      - name: Read pinned wasm-bindgen version from Cargo.lock
+      - name: Read pinned wasm-bindgen version from both lockfiles
         id: wbg
         run: |
-          VER=$(python3 -c '
+          version=$(python3 - <<'PY'
           import re
-          text = open("Cargo.lock").read()
-          m = re.search(r"name = \"wasm-bindgen\"\nversion = \"([^\"]+)\"", text)
-          assert m, "wasm-bindgen not found in Cargo.lock"
-          print(m.group(1))
-          ')
-          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          from pathlib import Path
 
-      - name: Install prebuilt wasm-bindgen-cli & wasm-opt (~2s)
+          versions = {}
+          for lockfile in ("Cargo.lock", "site/wasm-demos/Cargo.lock"):
+              match = re.findall(
+                  r'^\[\[package\]\]\nname = "wasm-bindgen"\nversion = "([0-9]+\.[0-9]+\.[0-9]+)"$',
+                  Path(lockfile).read_text(encoding="utf-8"),
+                  re.MULTILINE,
+              )
+              if len(match) != 1:
+                  raise SystemExit(f"Expected one wasm-bindgen version in {lockfile}")
+              versions[lockfile] = match[0]
+          if len(set(versions.values())) != 1:
+              raise SystemExit(f"wasm-bindgen versions differ: {versions}")
+          print(versions["Cargo.lock"])
+          PY
+          )
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Install prebuilt wasm-bindgen-cli and wasm-opt
         uses: taiki-e/install-action@v2
         with:
           tool: wasm-bindgen-cli@${{ steps.wbg.outputs.version }},wasm-opt
 
+      - name: Check for committed WASM artifacts
+        run: |
+          artifacts=$(git ls-files -- '*.wasm' ':(glob)site/**/pkg/**')
+          if [ -n "$artifacts" ]; then
+            printf 'Committed WASM build artifacts:\n%s\n' "$artifacts" >&2
+            exit 1
+          fi
+
       - name: Build static site and WASM demos
-        run: python3 site/build_site.py --out _site --with-wasm
+        run: python3 site/build_site.py --out dist --with-wasm
+
+      - name: Verify the assembled site
+        run: python3 site/verify_site.py --dist dist --require-wasm
 
       - uses: actions/upload-pages-artifact@v5
         with:
-          path: _site
+          path: dist
 
   deploy:
     environment:

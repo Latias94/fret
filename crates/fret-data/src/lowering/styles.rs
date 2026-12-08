@@ -1,3 +1,4 @@
+use super::aliases::{STYLE_LET, StyleAliases};
 use super::*;
 use crate::motion::choreography::syntax::keyframes_reference;
 use rustc_hash::FxHashSet;
@@ -37,7 +38,15 @@ impl Lower {
             entries.push(self.literal(node, Some("layer"), layer));
         }
         let start = out.len();
-        self.style_runs(node, node, &entries, &mut Vec::new(), out)?;
+        let mut checks = Vec::new();
+        self.style_runs(
+            node,
+            node,
+            &entries,
+            (&mut Vec::new(), StyleAliases::default()),
+            out,
+            &mut checks,
+        )?;
         if let Some(first) = out.get_mut(start) {
             first.span = self.at(node);
         }
@@ -54,6 +63,7 @@ impl Lower {
             }
             out[start].entries = entries.into();
         }
+        out.extend(checks);
         Ok(())
     }
 
@@ -62,15 +72,28 @@ impl Lower {
         root: &SyntaxNode,
         node: &SyntaxNode,
         entries: &[Entry],
-        token_blocks: &mut Vec<Node>,
+        (token_blocks, mut aliases): (&mut Vec<Node>, StyleAliases),
         out: &mut Vec<Node>,
+        checks: &mut Vec<Node>,
     ) -> Parsed<()> {
         let depth = token_blocks.len();
-        let (tokens, declarations): (Vec<_>, Vec<_>) = items(node).partition(|item| {
+        let declarations: Vec<_> = items(node).collect();
+        let is_token_block = |item: &SyntaxNode| {
             item.kind() == K::StandaloneBlock && directive_key(item).as_deref() == Some("tokens")
-        });
-        for tokens in tokens {
-            token_blocks.push(self.token_block(&tokens)?);
+        };
+        if let Some(last) = declarations.iter().rposition(is_token_block) {
+            // Tokens scope to the entire block. Their initializers see the aliases above them.
+            let mut visible = aliases.clone();
+            let mut names = FxHashSet::default();
+            for item in &declarations[..=last] {
+                if item.kind() == K::Let {
+                    visible.declare(self, item, &mut names)?;
+                } else if is_token_block(item) {
+                    let mut block = self.token_block(item)?;
+                    visible.inline_node(&mut block)?;
+                    token_blocks.push(block);
+                }
+            }
         }
 
         let mut run = Vec::new();
@@ -80,27 +103,46 @@ impl Lower {
                     blocks: &[Node],
                     out: &mut Vec<Node>| {
             if let Some(span) = first.take() {
-                let mut children = blocks.to_vec();
-                children.append(run);
+                let children = blocks.iter().cloned().chain(run.drain(..)).collect();
                 let mut rule = self.node(root, "style", entries.to_vec(), children);
                 rule.span = span;
                 out.push(rule);
             }
         };
+        let mut names = FxHashSet::default();
         for item in declarations {
-            if item.kind() == K::NestedStyle {
-                emit(&mut run, &mut first, token_blocks, out);
-                let predicates = self.get(&item, K::PredRun)?;
-                let mut nested = entries.to_vec();
-                nested.push(self.literal(
-                    &predicates,
-                    Some("@predicates"),
-                    predicates.text().trim(),
-                ));
-                self.style_runs(root, &item, &nested, token_blocks, out)?;
-            } else {
-                first.get_or_insert(self.at(&item));
-                self.style_item(&item, &mut run)?;
+            match item.kind() {
+                K::StandaloneBlock if is_token_block(&item) => {}
+                K::NestedStyle => {
+                    emit(&mut run, &mut first, token_blocks, out);
+                    let predicates = self.get(&item, K::PredRun)?;
+                    let mut nested = entries.to_vec();
+                    nested.push(self.literal(
+                        &predicates,
+                        Some("@predicates"),
+                        predicates.text().trim(),
+                    ));
+                    self.style_runs(
+                        root,
+                        &item,
+                        &nested,
+                        (token_blocks, aliases.clone()),
+                        out,
+                        checks,
+                    )?;
+                }
+                K::Let => {
+                    let entry = aliases.declare(self, &item, &mut names)?;
+                    checks.push(self.node(&item, STYLE_LET, vec![entry], Vec::new()));
+                }
+                _ => {
+                    first.get_or_insert(self.at(&item));
+                    let start = run.len();
+                    self.style_item(&item, &mut run)?;
+                    for declaration in &mut run[start..] {
+                        aliases.inline_node(declaration)?;
+                    }
+                }
             }
         }
         emit(&mut run, &mut first, token_blocks, out);

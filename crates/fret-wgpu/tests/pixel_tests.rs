@@ -14,6 +14,8 @@ mod glyph_effects;
 mod glyph_weight;
 #[path = "support/layers.rs"]
 mod layers;
+#[path = "support/production_ratchets.rs"]
+mod production_ratchets;
 #[path = "support/projective_clipping.rs"]
 mod projective_clipping;
 #[path = "support/quad_compositing.rs"]
@@ -4696,7 +4698,7 @@ fn trace_attributes_each_emitted_draw_boundary_and_preserves_overlap_order() {
         )
         .unwrap();
     let trace: Vec<_> = trace.collect();
-    assert_eq!(stats.draw_calls, 8);
+    assert_eq!(stats.draw_calls, 7);
     assert_eq!(
         [
             PipelineKind,
@@ -4707,17 +4709,16 @@ fn trace_attributes_each_emitted_draw_boundary_and_preserves_overlap_order() {
             HardwareScissor
         ]
         .map(|reason| stats.batch_breaks.count(reason)),
-        [2, 1, 1, 2, 0, 1],
+        [2, 1, 1, 1, 0, 1],
     );
     assert!(stats.instance_upload_bytes > 0);
     let expected = [
-        PipelineKind,
-        TextureOrAtlasPage,
-        OverlapOrder,
-        TransformChange,
-        TransformChange,
-        PipelineKind,
-        HardwareScissor,
+        (2, PipelineKind),
+        (3, TextureOrAtlasPage),
+        (4, PipelineKind),
+        (5, HardwareScissor),
+        (6, TransformChange),
+        (7, OverlapOrder),
     ];
     assert_eq!(
         trace
@@ -4725,16 +4726,15 @@ fn trace_attributes_each_emitted_draw_boundary_and_preserves_overlap_order() {
             .map(|entry| (entry.instance_start, entry.reason))
             .collect::<Vec<_>>(),
         expected
-            .into_iter()
-            .enumerate()
-            .map(|(index, reason)| (index as u32 + 1, reason))
-            .collect::<Vec<_>>()
     );
-    assert_eq!(trace.last().unwrap().bounds, at_x(100.0));
     assert!(
         trace
             .iter()
-            .any(|entry| entry.bounds == Rect::new(63.5, 2.5, 11.0, 11.0))
+            .any(|entry| entry.reason == HardwareScissor && entry.bounds == at_x(100.0))
+    );
+    assert!(
+        trace.iter().any(|entry| entry.reason == TransformChange
+            && entry.bounds == Rect::new(63.5, 2.5, 11.0, 11.0))
     );
     let reused = renderer
         .prepare(&mut state, &queue, &list, TARGET, SURFACE)

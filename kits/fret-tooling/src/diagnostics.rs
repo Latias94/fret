@@ -238,6 +238,9 @@ pub fn projection_diagnostics(
             .iter()
             .filter_map(|range| index.span(*range).map(|span| Location::new(index, span)))
             .collect();
+        if let Some(fix) = syntax_quick_fix(index, syntax) {
+            diagnostic.fixes.push(fix);
+        }
         Some(diagnostic)
     }));
     if !index.parse().is_ok() {
@@ -314,6 +317,87 @@ pub fn projection_diagnostics(
     }
     diagnostics.sort_by_key(|diagnostic| diagnostic.primary.bytes);
     diagnostics
+}
+
+fn syntax_quick_fix(index: &DocumentIndex, syntax: &fret_syntax::Diagnostic) -> Option<QuickFix> {
+    use fret_syntax::SyntaxKind as K;
+
+    let range = syntax.range;
+    let text = index.parse().source();
+    let start = range.start as usize;
+    let end = range.end as usize;
+    let subject = text.get(start..end)?;
+    let (title, edits) = if syntax.message.starts_with("event names use snake_case") {
+        let replacement = subject.replace('-', "_");
+        if replacement == subject {
+            return None;
+        }
+        (
+            format!("Use `{replacement}`"),
+            vec![TextEdit {
+                start,
+                end,
+                replacement,
+            }],
+        )
+    } else if syntax
+        .message
+        .starts_with("node handle `&name` must appear before")
+        && subject.len() > 1
+    {
+        let node = index.parse().root().descendants().find(|node| {
+            node.kind() == K::Node
+                && node
+                    .children()
+                    .any(|child| child.kind() == K::ErrorNode && child.range() == range)
+        })?;
+        let actuals = node
+            .children()
+            .find(|child| child.kind() == K::Actuals)?
+            .range();
+        let insertion = actuals.start as usize;
+        let after_actuals = actuals.end as usize;
+        let remove = if text
+            .get(after_actuals..start)?
+            .bytes()
+            .all(|byte| matches!(byte, b' ' | b'\t'))
+        {
+            after_actuals
+        } else {
+            start
+        };
+        let space = if text
+            .as_bytes()
+            .get(insertion.checked_sub(1)?)
+            .is_some_and(u8::is_ascii_whitespace)
+        {
+            ""
+        } else {
+            " "
+        };
+        (
+            "Move the node handle before the arguments".into(),
+            vec![
+                TextEdit {
+                    start: insertion,
+                    end: insertion,
+                    replacement: format!("{space}{subject}"),
+                },
+                TextEdit {
+                    start: remove,
+                    end,
+                    replacement: String::new(),
+                },
+            ],
+        )
+    } else {
+        return None;
+    };
+    Some(QuickFix {
+        title,
+        revision: index.revision().to_owned(),
+        edits,
+    })
 }
 
 fn unknown_member<'a>(

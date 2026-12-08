@@ -1,3 +1,5 @@
+use super::super::window_seam::tests::FakeWindow;
+use super::PlatformWindowSeam;
 use super::{CaretClock, HostedSurface, ImeCache, ImeTarget, ImeUpdate, SurfaceCoordinates};
 use crate::SurfaceId;
 use crate::session::{
@@ -44,7 +46,8 @@ fn native_ime_sends_only_changes_to_the_window() {
     };
     let sync = |cache: &mut ImeCache, query, zoom| {
         let mut calls = Vec::new();
-        cache.sync(query, zoom, |call| {
+        let mapping = SurfaceCoordinates::new([240, 80], 1.0, zoom).mapping();
+        cache.sync_for_window(query, mapping, |call| {
             calls.push(call);
             true
         });
@@ -101,6 +104,163 @@ fn native_ime_sends_only_changes_to_the_window() {
         true
     });
     assert_eq!(calls, [CursorArea([28.0, 4.0, 0.5, 6.0])]);
+}
+
+#[test]
+fn native_ime_candidate_area_tracks_nested_scroll_and_transforms_at_each_dpi() {
+    use fret_core::{
+        FocusMode, Transform2d,
+        layout::{FlexDirection, Length, Overflow},
+        text::TextVerticalAlign,
+    };
+    use winit::dpi::{LogicalPosition, LogicalSize};
+
+    // The 8px editor clips its empty caret to a 1px by 8px content rect.
+    // The local transforms produce [52, 60, 4, 24] in surface coordinates.
+    // Scrolling moves it to [44, 44],
+    // and the editor's second translation moves it to [48, 52].
+    for (dpi, pixels, [initial, scrolled, transformed]) in [
+        (
+            1.0,
+            [200, 160],
+            [[52, 60, 4, 24], [44, 44, 4, 24], [48, 52, 4, 24]],
+        ),
+        (
+            1.25,
+            [250, 200],
+            [[65, 75, 5, 30], [55, 55, 5, 30], [60, 65, 5, 30]],
+        ),
+        (
+            1.5,
+            [300, 240],
+            [[78, 90, 6, 36], [66, 66, 6, 36], [72, 78, 6, 36]],
+        ),
+        (
+            2.0,
+            [400, 320],
+            [[104, 120, 8, 48], [88, 88, 8, 48], [96, 104, 8, 48]],
+        ),
+    ] {
+        let platform = FakeWindow::with_geometry(pixels, dpi);
+        let coordinates = platform.coordinates(1.0);
+        let mut tree = UiTree::new();
+        let fixed_box = |width, height| {
+            NodeStyle::default().with(|style| {
+                style.width = Length::Px(width);
+                style.height = Length::Px(height);
+                style.flex_shrink = 0.0;
+            })
+        };
+        let root = tree.spawn(
+            NodeKind::Box,
+            fixed_box(200.0, 160.0).with(|style| {
+                style.flex_direction = FlexDirection::Column;
+                style.overflow_y = Overflow::Scroll;
+                style.padding.left = Some(Length::Px(16.0));
+                style.padding.top = Length::Px(16.0);
+            }),
+        );
+        let inner = tree
+            .spawn_child(
+                root,
+                NodeKind::Box,
+                fixed_box(104.0, 96.0).with(|style| {
+                    style.flex_direction = FlexDirection::Column;
+                    style.overflow_x = Overflow::Scroll;
+                    style.overflow_y = Overflow::Scroll;
+                }),
+            )
+            .unwrap();
+        let editor = tree
+            .spawn_child(
+                inner,
+                NodeKind::Text("".into()),
+                fixed_box(80.0, 8.0).with(|style| {
+                    style.focus_mode = FocusMode::All;
+                    style.margin.left = Some(Length::Px(24.0));
+                    style.margin.top = Length::Px(20.0);
+                }),
+            )
+            .unwrap();
+        tree.spawn_child(root, NodeKind::Box, fixed_box(24.0, 160.0))
+            .unwrap();
+        tree.spawn_child(inner, NodeKind::Box, fixed_box(144.0, 108.0))
+            .unwrap();
+        tree.node_mut(inner)
+            .unwrap()
+            .set_transform(Transform2d {
+                origin: [0.0; 2],
+                translate: [8.0, 4.0],
+                scale: [1.0, 2.0],
+                ..Default::default()
+            })
+            .unwrap();
+        let editor_transform = Transform2d {
+            origin: [0.0; 2],
+            translate: [4.0, 0.0],
+            scale: [4.0, 1.5],
+            ..Default::default()
+        };
+        tree.node_mut(editor)
+            .unwrap()
+            .set_transform(editor_transform)
+            .unwrap();
+        tree.set_text_input(editor, Some(Default::default()));
+        assert!(tree.set_text_vertical_align(editor, Some(TextVerticalAlign::Top)));
+        assert!(tree.set_focus_in(root, editor));
+        let mut ui = HostedSurface::new(tree, Default::default(), Default::default(), root);
+        let mut text = TextLayoutCache::new();
+        ui.layout(coordinates.surface(), &mut text);
+
+        let mut ime = ImeCache::default();
+        let mut settle = |ui: &HostedSurface| {
+            ime.settle_target(
+                Some((SurfaceId::ROOT, ui)),
+                ui.tree.ime_query(root, &mut text),
+                coordinates.mapping(),
+                &platform,
+            );
+            std::mem::take(&mut *platform.ime.borrow_mut())
+        };
+        let physical = |[x, y, width, height]: [f64; 4]| {
+            let position = LogicalPosition::new(x, y).to_physical::<i32>(dpi);
+            let size = LogicalSize::new(width, height).to_physical::<i32>(dpi);
+            [position.x, position.y, size.width, size.height]
+        };
+        let updates = settle(&ui);
+        let [ImeUpdate::Enable(area), ImeUpdate::Surrounding { .. }] = updates.as_slice() else {
+            panic!("DPI {dpi}: expected IME enable and surrounding text, got {updates:?}");
+        };
+        assert_eq!(physical(*area), initial, "DPI {dpi}, initial area");
+        let assert_area = |updates: Vec<ImeUpdate>, expected| {
+            let [ImeUpdate::CursorArea(area)] = updates.as_slice() else {
+                panic!("DPI {dpi}: expected CursorArea {expected:?}, got {updates:?}");
+            };
+            assert_eq!(physical(*area), expected, "DPI {dpi}");
+        };
+
+        assert!(ui.tree.set_scroll_offset(root, [0.0, 8.0]));
+        assert!(ui.tree.set_scroll_offset(inner, [8.0, 4.0]));
+        assert_area(settle(&ui), scrolled);
+        ui.tree
+            .node_mut(editor)
+            .unwrap()
+            .set_transform(Transform2d {
+                translate: [8.0, 4.0],
+                ..editor_transform
+            })
+            .unwrap();
+        assert_area(settle(&ui), transformed);
+
+        let scale = coordinates.mapping().scale();
+        assert!(ui.tree.set_scroll_offset(inner, [8.0 - 0.25 / scale, 4.0]));
+        assert!(settle(&ui).is_empty(), "DPI {dpi}, same physical pixel");
+        assert!(ui.tree.set_scroll_offset(inner, [8.0 - 1.0 / scale, 4.0]));
+        let mut next_pixel = transformed;
+        next_pixel[0] += 1;
+        assert_area(settle(&ui), next_pixel);
+        assert!(settle(&ui).is_empty(), "DPI {dpi}, unchanged area");
+    }
 }
 
 #[test]
@@ -176,7 +336,7 @@ fn native_ime_clamps_empty_cursor_height_and_debounces_subpixel_jitter() {
     };
     let mut sync = |query| {
         let mut updates = Vec::new();
-        cache.sync(Some(query), 0.5, |update| {
+        cache.sync(Some(query), 2.0, |update| {
             updates.push(update);
             true
         });
@@ -428,6 +588,7 @@ impl crate::session::driver::Driver<()> {
             let actual = window
                 .ime
                 .last_sent_ime_area
+                .map(super::ImeArea::window_logical)
                 .expect("native candidate area");
             for (sent, expected) in actual.into_iter().zip(expected) {
                 assert!(
@@ -531,7 +692,10 @@ impl crate::session::driver::Driver<()> {
             Some(before)
         );
         assert_eq!(
-            driver.session.windows[&PRIMARY].ime.last_sent_ime_area,
+            driver.session.windows[&PRIMARY]
+                .ime
+                .last_sent_ime_area
+                .map(super::ImeArea::window_logical),
             Some(old_area)
         );
 
@@ -560,7 +724,10 @@ impl crate::session::driver::Driver<()> {
                 .contains(&DOCUMENT)
         );
         assert_eq!(
-            driver.session.windows[&PRIMARY].ime.last_sent_ime_area,
+            driver.session.windows[&PRIMARY]
+                .ime
+                .last_sent_ime_area
+                .map(super::ImeArea::window_logical),
             Some(floating_area)
         );
         driver.native_test_event(
@@ -577,7 +744,10 @@ impl crate::session::driver::Driver<()> {
             Some(floating)
         );
         assert_eq!(
-            driver.session.windows[&PRIMARY].ime.last_sent_ime_area,
+            driver.session.windows[&PRIMARY]
+                .ime
+                .last_sent_ime_area
+                .map(super::ImeArea::window_logical),
             Some(floating_area)
         );
     }

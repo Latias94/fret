@@ -3,7 +3,9 @@ mod bindings;
 mod cascade;
 mod controls;
 mod icons;
+mod imports;
 mod keyed;
+mod layout;
 mod linked;
 #[cfg(test)]
 mod lint_tests;
@@ -149,6 +151,10 @@ fn skin_contracts<'a>(
         lint.state_override(collision);
     }
     let mut diagnostics = controls::check_controls(&mut lint, index, tags, resize_cursors);
+    if types.is_some() {
+        lint.craft_layout(index);
+        lint.unused_imports(tags, index);
+    }
     for hit in keyed::narrowed_bindings(blueprint, tags, types) {
         lint.keyed_value(hit);
     }

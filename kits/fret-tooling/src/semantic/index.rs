@@ -206,12 +206,17 @@ impl DocumentIndex {
                 }
             }
             K::EnumCase | K::Field | K::Event | K::Out | K::Let | K::FnParam => {
+                let module_alias = node.kind() == K::Let
+                    && node
+                        .parent()
+                        .is_some_and(|parent| parent.kind() == K::Module);
                 let (kind, nth) = match node.kind() {
                     K::EnumCase => (S::EnumCase, 0),
                     K::Field => (S::Field, 0),
                     K::Event => (S::Event, 1),
                     K::Out => (S::Output, 1),
                     K::FnParam => (S::Local, 0),
+                    K::Let if module_alias => (S::Constant, 1),
                     _ => (S::Local, 1),
                 };
                 if let Some(token) = identifier(node, nth).filter(|token| token.text() != "_") {
@@ -224,7 +229,7 @@ impl DocumentIndex {
                             _ => &[K::Template, K::Module],
                         },
                     );
-                    if node.kind() == K::Let {
+                    if node.kind() == K::Let && !module_alias {
                         scope.start = node.range().end as usize;
                     }
                     self.symbol_in_scope(node, kind, token.text(), token.range(), scope);
@@ -906,6 +911,9 @@ fn payload_tokens(node: &SyntaxNode) -> Vec<SyntaxToken> {
 const LEXICAL_SCOPES: &[K] = &[
     K::PureBlock,
     K::FnDecl,
+    K::SharedStyle,
+    K::InlineStyle,
+    K::NestedStyle,
     K::Block,
     K::Node,
     K::IfNode,

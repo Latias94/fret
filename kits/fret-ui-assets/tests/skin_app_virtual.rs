@@ -480,16 +480,11 @@ fn app_virtual_collection_sources_have_no_diagnostics() {
         let index = DocumentIndex::new(uri, source);
         let diagnostics = source_diagnostics(&index, &catalog, &TagScope::default());
         assert!(diagnostics.is_empty(), "{uri}: {diagnostics:#?}");
-
-        let (module, diagnostics) = check_blueprint(&load(uri), &mut provider, CONTROL_TAGS);
-        let diagnostics: Vec<_> = diagnostics
-            .iter()
-            .filter(|issue| issue.uri == uri)
-            .map(|issue| issue.compact())
-            .collect();
-        assert!(
-            module.is_some() && diagnostics.is_empty(),
-            "{uri}: {diagnostics:#?}"
-        );
     }
+    let (module, diagnostics) = check_blueprint(&load(STORY), &mut provider, CONTROL_TAGS);
+    let diagnostics: Vec<_> = diagnostics.iter().map(|issue| issue.compact()).collect();
+    assert!(
+        module.is_some() && diagnostics.is_empty(),
+        "{STORY}: {diagnostics:#?}"
+    );
 }

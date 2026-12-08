@@ -16,6 +16,6 @@ number changes. A template can bind the number with `render_slot { id: slot_numb
 `rotate-x`, and `rotate-y` properties take radians or quoted `deg`/`rad` values.
 `translate-z` and `perspective` use logical pixels.
 
-The optional `atlas` feature parses and validates sprite atlas metadata independently of GPU texture creation. See the [.fret language reference](https://github.com/Latias94/fret/blob/main/docs/fret-language-spec.md) for templates, bindings, and styling.
+The optional `atlas` feature parses and validates sprite atlas metadata independently of GPU texture creation. See the [.fret language reference](https://github.com/fret-ui/fret/blob/main/docs/fret-language-spec.md) for templates, bindings, and styling.
 
 Licensed under either MIT or Apache-2.0, at your option.

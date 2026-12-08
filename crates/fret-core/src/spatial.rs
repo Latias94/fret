@@ -1,10 +1,14 @@
 //! Parent-relative layout geometry and its forward surface projection.
 
 use fret_render::{Affine2d, ClipBox, ClipContour, Homography2d, PixelSnap, Rect};
-use slotmap::{SecondaryMap, SparseSecondaryMap};
+use slotmap::SparseSecondaryMap;
 use smallvec::SmallVec;
 
-use crate::{DirtyFlags, NodeId, UiTree, tree::update_sparse, value::update};
+use crate::{
+    DirtyFlags, NodeId, UiTree,
+    tree::{DenseColumn, release_column, update_sparse},
+    value::update,
+};
 
 pub(crate) type Matrix4 = [[f32; 4]; 4];
 
@@ -104,7 +108,7 @@ impl TransformSpace {
 
 #[derive(Debug, Default)]
 pub(crate) struct SpatialCache {
-    bounds: SecondaryMap<NodeId, Rect>,
+    bounds: DenseColumn<Rect>,
     transformed: SparseSecondaryMap<NodeId, TransformSpace>,
     paint_transforms: SparseSecondaryMap<NodeId, Affine2d>,
     dirty_transforms: bool,
@@ -116,15 +120,21 @@ impl SpatialCache {
     }
 
     pub(crate) fn remove(&mut self, id: NodeId) {
-        self.bounds.remove(id);
         self.transformed.remove(id);
         self.paint_transforms.remove(id);
     }
 
     pub(crate) fn write(&mut self, id: NodeId, local: Rect) -> bool {
-        self.bounds
-            .get_mut(id)
-            .is_some_and(|rect| update(rect, local))
+        update(&mut self.bounds[id], local)
+    }
+
+    pub(crate) fn release_heap_columns(
+        self,
+        record: &mut dyn FnMut(&'static str, &mut dyn FnMut()),
+    ) {
+        release_column(record, "spatial.bounds", self.bounds);
+        release_column(record, "spatial.transformed", self.transformed);
+        release_column(record, "spatial.paint_transforms", self.paint_transforms);
     }
 }
 
@@ -176,7 +186,7 @@ impl UiTree {
 
     /// The untransformed border box relative to its Taffy parent.
     pub fn local_bounds(&self, id: NodeId) -> Option<Rect> {
-        self.spatial.bounds.get(id).copied()
+        self.links.contains_key(id).then(|| self.spatial.bounds[id])
     }
 
     /// The untransformed border box in surface layout coordinates.

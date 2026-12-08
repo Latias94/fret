@@ -2,7 +2,7 @@
 
 `fret-lsp` serves `.fret` documents over standard input and output. Run `cargo install fret-lsp`
 or build it from the Fret checkout with `cargo install --path kits/fret-lsp --locked`.
-See the [editor setup instructions](https://github.com/Latias94/fret/tree/main/editors) for VS Code and Zed.
+See the [editor setup instructions](https://github.com/fret-ui/fret/tree/main/editors) for VS Code and Zed.
 
 The server uses UTF-16 positions and checks open buffers before reading workspace files.
 For `@fret(1)`, it provides linked type hover, context-aware completion, cross-file navigation and

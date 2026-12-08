@@ -1,19 +1,19 @@
-use fret_core::{NodeStyle, layout::Length};
+use fret_core::NodeStyle;
 use fret_data::{
-    BlueprintEntry, BlueprintNode, PropExpr, SourceSpan, UiBlueprint, UiValue, ValueKind,
+    BlueprintEntry, BlueprintNode, PropExpr, SourceSpan, UiBlueprint, ValueKind,
     schema::{Members, Type, TypeGraph},
 };
 use fret_syntax::{SyntaxKind as K, decode_string_literal};
 
 use crate::{
-    compiler_diagnostics::{Palettes, palette_package},
+    compiler_diagnostics::{Palettes, palette_for},
     semantic::index::{key, trimmed},
 };
 
 use super::{
     SkinLint,
-    cascade::{Collision, NodeStyles, StyleIndex},
-    descendants, literal_bool, not_rendered, text,
+    cascade::{Collision, NodeStyles},
+    descendants, literal_bool, text,
 };
 
 const SCROLL_PROPS: &[&str] = &["overscroll-behavior", "scroll-axis"];
@@ -314,128 +314,7 @@ impl<'a> SkinLint<'a> {
         self.diagnostics.push(item);
     }
 
-    /// W130: `text` / `text_input` combining `text-box-trim` + `clip-children: true` + `height: 100%`
-    /// can clip glyph descenders (`g`, `j`, `p`, `q`, `y`) against the node's own clip box.
-    pub(super) fn descender_self_clip(
-        &mut self,
-        node: &'a BlueprintNode,
-        local: &NodeStyles<'a, '_>,
-    ) {
-        if !matches!(node.tag.as_str(), "text" | "text_input" | "text-input") || not_rendered(node)
-        {
-            return;
-        }
-        let trimmed_metrics = matches!(
-            text(local.definite_property("text-box-trim")),
-            Some("cap-alphabetic" | "cap-baseline")
-        );
-        if !trimmed_metrics || !literal_bool(local.definite_property("clip-children"), true) {
-            return;
-        }
-        let Some(height) = local
-            .definite_property("height")
-            .filter(|entry| is_full_percent_height(&entry.value))
-        else {
-            return;
-        };
-        let mut item = self.warning(
-            height.span,
-            "W130_DESCENDER_SELF_CLIP",
-            format!(
-                "`{}` combines `text-box-trim` with `clip-children: true` and `height: 100%`, which can clip glyph descenders",
-                node.tag
-            ),
-            "replace `height: 100%` with `align-self: \"stretch\"` or remove `clip-children: true` so glyph descenders are not clipped",
-        );
-        if height.span != node.span {
-            item.related_spans.push(self.related(
-                node.span,
-                format!("This `{}` node can clip its own descenders", node.tag),
-            ));
-        }
-        self.warn_once(item);
-    }
-
-    /// W131: Static Taffy flex/scroll layout traps:
-    /// 1. Direct layout child of a vertical `scroll_view` setting percentage `height` (`height: 100%`).
-    /// 2. Flexible child (`flex-grow > 0`, no fixed `width`) with `text-overflow: "ellipsis"` inside
-    ///    a horizontal flex container omitting `min-width`.
-    pub(super) fn taffy_layout_traps(
-        &mut self,
-        node: &'a BlueprintNode,
-        local: &NodeStyles<'a, '_>,
-        index: &StyleIndex<'a>,
-    ) {
-        if not_rendered(node) {
-            return;
-        }
-        if matches!(node.tag.as_str(), "scroll_view" | "scroll-view")
-            && text(local.definite_property("scroll-mode")) != Some("never")
-            && text(local.definite_property("scroll-axis")) != Some("horizontal")
-        {
-            for child in &node.children {
-                if !is_layout_child(child) || not_rendered(child) {
-                    continue;
-                }
-                let child_styles = index.for_node(child);
-                if is_out_of_flow(&child_styles) {
-                    continue;
-                }
-                if let Some(height) = child_styles
-                    .definite_property("height")
-                    .filter(|entry| is_percent_length(&entry.value))
-                {
-                    let mut item = self.warning(
-                        height.span,
-                        "W131_TAFFY_LAYOUT_TRAP",
-                        "direct child of vertical `scroll_view` sets percentage `height`, which can collapse or trap scrolling in Taffy",
-                        "remove percentage `height` (use intrinsic sizing or `min-height: 100%`) so scroll content can grow beyond the viewport",
-                    );
-                    item.related_spans.push(self.related(
-                        node.span,
-                        "This vertical `scroll_view` constrains percentage heights to its viewport",
-                    ));
-                    self.warn_once(item);
-                }
-            }
-        }
-        let horizontal_flex = match text(local.definite_property("flex-direction")) {
-            Some("row" | "row-reverse") => true,
-            Some("column" | "column-reverse") => false,
-            _ => node.tag == "row",
-        };
-        if horizontal_flex {
-            for child in &node.children {
-                if !is_layout_child(child) || not_rendered(child) {
-                    continue;
-                }
-                let child_styles = index.for_node(child);
-                if is_out_of_flow(&child_styles) {
-                    continue;
-                }
-                if text(child_styles.definite_property("text-overflow")) == Some("ellipsis")
-                    && has_positive_flex_grow(&child_styles)
-                    && child_styles.definite_property("width").is_none()
-                    && child_styles.definite_property("min-width").is_none()
-                    && !child_styles.could_style("min-width", |_| true)
-                {
-                    let mut item = self.warning(
-                        child.span,
-                        "W131_TAFFY_LAYOUT_TRAP",
-                        "flexible item with `text-overflow: \"ellipsis\"` inside a horizontal flex container omits `min-width: 0px`",
-                        "add `min-width: 0px` so Taffy can shrink the item below its intrinsic text width and render the ellipsis",
-                    );
-                    item.related_spans.push(self.related(
-                        node.span,
-                        "This horizontal flex container defaults flex items to `min-width: auto`",
-                    ));
-                    self.warn_once(item);
-                }
-            }
-        }
-    }
-
-    /// W132: Style selector attribute equality predicates (`[attr=val]` / `[attr="val"]`) targeting
+    /// W136: Style selector attribute equality predicates (`[attr=val]` / `[attr="val"]`) targeting
     /// a closed domain — either a `@style-facts` enum/union/bool or a standard closed-domain
     /// runtime `data-*` attribute (`data-side`, `data-align`, `data-edge`, `data-orientation`,
     /// `data-drop-zone`, boolean `data-*` flags) — must match a valid value (catching typos and
@@ -498,7 +377,7 @@ impl<'a> SkinLint<'a> {
                     };
                     let item = self.warning(
                         entry.span,
-                        "W132_ENUM_SELECTOR_VARIANT",
+                        "W136_RUNTIME_DATA_SELECTOR_VARIANT",
                         format!(
                             "selector predicate `[{attr_name}={expected}]` does not match any valid value of `{type_label}`"
                         ),
@@ -594,47 +473,6 @@ fn closed_type_domain(
         )),
         _ => None,
     }
-}
-
-fn is_layout_child(node: &BlueprintNode) -> bool {
-    !matches!(
-        node.tag.as_str(),
-        "style" | "on" | "if" | "else-if" | "else" | "for" | "slot" | "state" | "param" | "let"
-    )
-}
-
-fn is_out_of_flow(styles: &NodeStyles<'_, '_>) -> bool {
-    matches!(
-        text(styles.definite_property("position")),
-        Some("absolute" | "fixed")
-    )
-}
-
-fn is_percent_length(value: &PropExpr) -> bool {
-    matches!(
-        value,
-        PropExpr::Literal(UiValue::Length(Length::Percent(_)))
-    ) || matches!(value, PropExpr::Literal(UiValue::Str(text)) if text.trim().ends_with('%'))
-}
-
-fn is_full_percent_height(value: &PropExpr) -> bool {
-    matches!(value, PropExpr::Literal(UiValue::Length(Length::Percent(p))) if (*p - 100.0).abs() < f32::EPSILON)
-        || matches!(value, PropExpr::Literal(UiValue::Str(text)) if text.trim() == "100%")
-}
-
-fn has_positive_flex_grow(styles: &NodeStyles<'_, '_>) -> bool {
-    let positive = |entry: Option<&BlueprintEntry>| match entry.map(|entry| &entry.value) {
-        Some(PropExpr::Literal(UiValue::F64(n))) => *n > 0.0,
-        Some(PropExpr::Literal(UiValue::I64(n))) => *n > 0,
-        Some(PropExpr::Literal(UiValue::U64(n))) => *n > 0,
-        Some(PropExpr::Literal(UiValue::Str(text))) => text
-            .split_whitespace()
-            .next()
-            .and_then(|token| token.parse::<f64>().ok())
-            .is_some_and(|n| n > 0.0),
-        _ => false,
-    };
-    positive(styles.definite_property("flex-grow")) || positive(styles.definite_property("flex"))
 }
 
 pub(super) fn style_visible(style: &BlueprintNode, part: &BlueprintNode) -> bool {
@@ -802,7 +640,7 @@ fn inset_offset_axes(
             let Some(variants) = blueprint
                 .dependencies
                 .get(entry.span.file_id as usize)
-                .and_then(|dep| palettes.get(palette_package(&dep.uri)?))
+                .and_then(|dep| palette_for(&dep.uri, |scope| palettes.get(scope)))
             else {
                 return (false, false);
             };

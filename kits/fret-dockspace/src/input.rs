@@ -3,8 +3,8 @@
 use std::time::Duration;
 
 use dockspace::{
-    CloseOutcome, CloseScope, DockEffect, DockError, Dockspace, DragModifiers, DragSource,
-    DragUpdate, FloatingId, ItemId, LayoutMetrics, LogicalPoint, NodeId, TabKey,
+    CloseOutcome, CloseScope, DesktopDragInput, DockEffect, DockError, Dockspace, DragModifiers,
+    DragSource, DragUpdate, FloatingId, ItemId, LayoutMetrics, LogicalPoint, NodeId, TabKey,
 };
 use dockspace_chrome::TabStripHit;
 use fret_core::PointerButton;
@@ -43,6 +43,21 @@ pub struct DockInputOutcome {
     pub close_outcome: Option<CloseOutcome>,
     pub focus_item: Option<ItemId>,
     pub manipulating: bool,
+    /// Native window effects from an operation that also reports requested focus.
+    pub window_effects: Vec<DockEffect>,
+}
+
+impl DockInputOutcome {
+    fn take_effects(&mut self, dock: &mut Dockspace) {
+        for effect in dock.drain_effects() {
+            match effect {
+                DockEffect::FocusItem { surface, item } if surface == dock.primary_surface() => {
+                    self.focus_item = Some(item);
+                }
+                effect => self.window_effects.push(effect),
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -144,7 +159,8 @@ impl DockInputController {
                 }
                 chrome.close_popup();
                 outcome.repaint = true;
-                outcome.focus_item = drain_focus_item(dock).or_else(|| key.item());
+                outcome.take_effects(dock);
+                outcome.focus_item = outcome.focus_item.or_else(|| key.item());
                 let _ = changed;
                 Ok((PointerRoute::Dock, outcome))
             }
@@ -271,7 +287,8 @@ impl DockInputController {
                     });
                     self.active_button = Some(button);
                     outcome.repaint |= changed || scrolled;
-                    outcome.focus_item = drain_focus_item(dock).or_else(|| key.item());
+                    outcome.take_effects(dock);
+                    outcome.focus_item = outcome.focus_item.or_else(|| key.item());
                     outcome.manipulating = true;
                     Ok((PointerRoute::Dock, outcome))
                 }
@@ -363,6 +380,21 @@ impl DockInputController {
         now: Duration,
         metrics: &dyn LayoutMetrics,
     ) -> Result<DockInputOutcome, DockError> {
+        self.pointer_move_on_desktop(dock, surface, point, modifiers, now, metrics, None)
+    }
+
+    /// Advances the same gesture using a desktop observation supplied by a native host.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pointer_move_on_desktop(
+        &mut self,
+        dock: &mut Dockspace,
+        surface: &SolvedSurface,
+        point: LogicalPoint,
+        modifiers: DragModifiers,
+        now: Duration,
+        metrics: &dyn LayoutMetrics,
+        desktop: Option<DesktopDragInput>,
+    ) -> Result<DockInputOutcome, DockError> {
         let mut outcome = DockInputOutcome::default();
         if let Some(pending) = self.pending_drag {
             let origin = pending.origin();
@@ -443,14 +475,21 @@ impl DockInputController {
 
         if dock.is_dragging() {
             let layout = surface.layout();
+            let tab_point = desktop.as_ref().map_or(Some(point), |desktop| {
+                desktop.hovered_local_pos.filter(|_| {
+                    desktop.hovered_surface == Some(surface.surface())
+                        && !desktop.over_foreign_window
+                })
+            });
             let update = DragUpdate {
                 surface: Some(surface.surface()),
                 local_pos: Some(point),
                 surface_bounds: Some(layout.bounds),
                 direction: layout.direction,
-                tab_slot: surface.tab_drop_slot_at(point),
+                tab_slot: tab_point.and_then(|point| surface.tab_drop_slot_at(point)),
                 modifiers,
                 now,
+                desktop,
             };
             let _ = dock.update_drag(&update, metrics)?;
             outcome.repaint = true;
@@ -486,7 +525,7 @@ impl DockInputController {
         if dock.is_dragging() {
             let _ = dock.commit_drag()?;
             outcome.repaint = true;
-            outcome.focus_item = drain_focus_item(dock);
+            outcome.take_effects(dock);
             return Ok(outcome);
         }
         Ok(outcome)
@@ -556,16 +595,6 @@ impl DockInputController {
     pub fn poll_timers(&mut self, dock: &mut Dockspace, now: Duration) -> bool {
         dock.poll_timers(now)
     }
-}
-
-fn drain_focus_item(dock: &mut Dockspace) -> Option<ItemId> {
-    let mut focus = None;
-    for effect in dock.drain_effects() {
-        if let DockEffect::FocusItem { item, .. } = effect {
-            focus = Some(item);
-        }
-    }
-    focus
 }
 
 /// Hostless hover-dwell tracker that spring-loads inactive dock tabs during an external drag.

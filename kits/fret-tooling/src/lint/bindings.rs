@@ -138,7 +138,7 @@ impl<'a> SkinLint<'a> {
         for (span, case_name, enum_name) in warnings {
             self.warn(
                 span,
-                "W134_UNQUALIFIED_ENUM_CASE_IN_EXPR",
+                "W138_UNQUALIFIED_ENUM_CASE_IN_EXPR",
                 format!(
                     "`{case_name}` is read as an untyped DataStore path instead of enum case `{enum_name}::{case_name}`"
                 ),

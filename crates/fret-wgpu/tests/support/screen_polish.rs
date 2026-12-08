@@ -89,7 +89,7 @@ fn fractional_dpi_keeps_shared_panel_edges_and_hairlines_on_the_same_pixels() {
         let stats = renderer
             .prepare(&mut state, &queue, &commands, TARGET, surface)
             .unwrap();
-        assert_eq!(stats.draw_calls, 1);
+        assert_eq!(stats.draw_calls, 2);
         let mut encoder = device.create_command_encoder(&Default::default());
         let pixels = record_pixels(&device, &mut encoder, TARGET, None, |pass| {
             renderer

@@ -105,14 +105,12 @@ impl LayoutEntries {
     }
 
     pub(super) fn retain(&mut self, mut keep: impl FnMut(LayoutKey) -> bool) {
-        let retired: Vec<_> = self
-            .items
-            .keys()
-            .copied()
-            .filter(|&key| !keep(key))
-            .collect();
-        for key in retired {
-            self.remove(key);
+        let mut next = self.oldest;
+        while let Some(key) = next {
+            next = self.items[&key].newer;
+            if !keep(key) {
+                self.remove(key);
+            }
         }
     }
 

@@ -728,6 +728,40 @@ fn rectangular_clip_ancestors_fold_into_the_live_clip_head() {
 }
 
 #[test]
+fn strictly_contained_quad_skips_the_round_clip_upload() {
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    let mut state = renderer.create_pass_state();
+    let clip = ClipShape::new(Rect::new(8.0, 8.0, 72.0, 64.0), Corners::all(8.0));
+    let mut list = DrawList::new();
+    // The safe inner box starts at x=17 (left edge, radius, and one-pixel margin).
+    for (x, expected_bytes) in [(18.0, 64), (17.0, 64 + 112), (4.0, 64 + 112)] {
+        list.clear();
+        list.push(DrawCmd::PushClip(clip));
+        list.push(quad(Rect::new(x, 26.0, 16.0, 12.0), GREEN));
+        list.push(DrawCmd::PopClip);
+        let stats = renderer
+            .prepare(&mut state, &queue, &list, TARGET, SURFACE)
+            .unwrap();
+        assert_eq!(stats.quad_instances, 1);
+        assert_eq!(
+            stats.instance_upload_bytes, expected_bytes,
+            "quad starts at x={x}"
+        );
+        let pixels = render_pixels(
+            &device,
+            &queue,
+            &renderer,
+            &state,
+            [projection()],
+            (TARGET, None),
+        );
+        assert_eq!(at(&pixels, x as u32 + 5, 32), [0, 255, 0, 255]);
+        assert_eq!(at(&pixels, 6, 32), [0; 4]);
+    }
+}
+
+#[test]
 fn rounded_tree_clips_cover_child_quads_glyphs_sprites_and_external_textures() {
     let (adapter, device, queue) = headless_gpu();
     let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();

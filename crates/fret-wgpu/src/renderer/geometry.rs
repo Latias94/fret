@@ -22,6 +22,36 @@ use super::{
 use crate::TextureSamplerDesc;
 use crate::atlas::{GlyphAtlas, GlyphAtlasBudget, GlyphPagePin};
 
+fn quad_pipeline(effects: [f32; 4]) -> Pipeline {
+    // Use the flag from the same packing routine that sets it on plain quads.
+    let simple = quad_style::plain_quad_style(1.0)[1].to_bits();
+    if effects[1].to_bits() & simple != 0 {
+        Pipeline::SimpleQuad
+    } else {
+        Pipeline::Quad
+    }
+}
+
+fn opaque_quad_cover(
+    key: BatchKey,
+    fill: Color,
+    opacity: f32,
+    clip: ClipState,
+    depthless: bool,
+) -> bool {
+    key.pipeline == Pipeline::SimpleQuad
+        && depthless
+        && clip.chain == 0
+        && fill.a == 1.0
+        && opacity == 1.0
+        && [fill.r, fill.g, fill.b].into_iter().all(f32::is_finite)
+}
+
+fn non_planar_transform(matrix: Matrix) -> bool {
+    // A shared camera projection cannot make disjoint regions of the z=0 plane overlap.
+    [matrix[0][2], matrix[1][2], matrix[3][2]] != [0.0; 3]
+}
+
 enum GlyphSource<'a> {
     Text(&'a [PositionedGlyph], bool),
     Icon(&'a Icon, Rect),
@@ -82,6 +112,7 @@ impl WgpuUiRenderer {
         let surface_clip = ClipState::new(Bounds::from_rect(Rect::new(0.0, 0.0, width, height)));
         let mut clip = surface_clip;
         let world_space = pass.signature.world_space;
+        let depthless = pass.signature.target.depth_format().is_none();
         let screen_scale = (!world_space).then_some(scale);
         let mut raster = glyph_raster(scale, IDENTITY, world_space);
         let scope_snap = |matrix| screen_scale.and_then(|scale| screen_snap(scale, matrix));
@@ -117,13 +148,16 @@ impl WgpuUiRenderer {
                         border_width = snap.border(border_width);
                     }
                     let projected = transform != 0 || pass.signature.world_space;
-                    let key = BatchKey::quad(Pipeline::Quad, transform);
                     if !projected && paint.is_none() && border_width == Default::default() {
+                        let effects = quad_style::plain_quad_style(opacity);
+                        let mut key = BatchKey::quad(Pipeline::SimpleQuad, transform);
+                        key.opaque_cover =
+                            opaque_quad_cover(key, fill, effects[2], clip, depthless);
                         stats.quad_instances +=
                             u32::from(geometry.push(key, bounds, clip, |_, clip| QuadInstance {
                                 bounds,
                                 fill: fill.to_array(),
-                                effects: quad_style::plain_quad_style(opacity),
+                                effects,
                                 meta: [clip, 0, 0, 0],
                             }));
                         continue;
@@ -156,6 +190,9 @@ impl WgpuUiRenderer {
                         snap,
                         projected,
                     );
+                    let mut key = BatchKey::quad(quad_pipeline(style.effects), transform);
+                    key.opaque_cover =
+                        opaque_quad_cover(key, fill, style.effects[2], clip, depthless);
                     let cull_clip = if style.has_ring() { surface_clip } else { clip };
                     let matrix = geometry.transforms[transform];
                     let projective_pad = if affine_xy(matrix) { 0.0 } else { 1.5 / scale };
@@ -171,7 +208,23 @@ impl WgpuUiRenderer {
                                 )
                             })
                     {
-                        geometry.push_visible(key, clip, visible, |geometry, clip| {
+                        let ordering = projected.then(|| {
+                            // The camera can widen the AA fringe. Bound the full expansion
+                            // allowed by pad_projected_vertex in sdf_quad.wgsl.
+                            let [pad_x, pad_y] = [bounds.width, bounds.height]
+                                .map(|size| style.effects[3] + (size * 0.25).clamp(1.0, 32.0));
+                            let padded = Bounds {
+                                min: [bounds.x - pad_x, bounds.y - pad_y],
+                                max: [
+                                    bounds.x + bounds.width + pad_x,
+                                    bounds.y + bounds.height + pad_y,
+                                ],
+                            };
+                            geometry
+                                .clipped_bounds(padded, cull_clip, transform)
+                                .unwrap_or(cull_clip.rect)
+                        });
+                        geometry.push_visible(key, clip, visible, ordering, |geometry, clip| {
                             let contour = style
                                 .contour
                                 .as_ref()
@@ -222,7 +275,7 @@ impl WgpuUiRenderer {
                             );
                             geometry.backdrops.push(draw);
                             geometry.layers.include_backdrop(draw.sample_bounds);
-                            geometry.push_visible(key, clip, visible, |_, clip| {
+                            geometry.push_visible(key, clip, visible, None, |_, clip| {
                                 ImageInstance::new(
                                     bounds,
                                     Color::WHITE.modulate_alpha(opacity.min(1.0)),
@@ -344,6 +397,7 @@ impl WgpuUiRenderer {
                                 BatchKey::quad(pipeline, transform),
                                 clip,
                                 clipped,
+                                None,
                                 |_, clip| GlyphInstance {
                                     bounds: tile.bounds,
                                     color,
@@ -466,12 +520,10 @@ impl WgpuUiRenderer {
                     let mut bytes = [0; 64];
                     bytes[..data.len()].copy_from_slice(data);
                     let key = BatchKey {
-                        pipeline: Pipeline::Custom(material.0),
-                        scope: geometry.layers.scope(),
-                        transform,
                         scissor,
                         vertex_count,
                         barrier: vertex_count != 4 || !registered.batchable,
+                        ..BatchKey::quad(Pipeline::Custom(material.0), transform)
                     };
                     stats.custom_materials +=
                         u32::from(
@@ -589,6 +641,7 @@ impl WgpuUiRenderer {
             .ok_or(RenderError::MissingTexture(id))?;
         revisions.textures.entry(id).or_insert(PreparedTexture {
             geometry_revision: slot.geometry_revision,
+            content_revision: slot.content_revision(),
             binding: None,
         });
         Ok(slot.flags)
@@ -734,11 +787,20 @@ impl Geometry {
         {
             return false;
         }
-        let Some(visible) = self.clipped_bounds(Bounds::from_rect(bounds), clip, key.transform)
-        else {
+        let local = Bounds::from_rect(bounds);
+        let Some(visible) = self.clipped_bounds(local, clip, key.transform) else {
             return false;
         };
-        self.push_visible(key, clip, visible, make);
+        let ordering = key.scissor.map(|_| {
+            // A hardware scissor stays in attachment pixels when a caller changes projection.
+            // Use the unscissored geometry for overlap, and the clipped bound for layer sizing.
+            transformed_bounds(local, self.transforms[key.transform])
+                .filter(|bounds| {
+                    !bounds.is_empty() && bounds.as_array().into_iter().all(f32::is_finite)
+                })
+                .unwrap_or(Bounds::UNBOUNDED)
+        });
+        self.push_visible(key, clip, visible, ordering, make);
         true
     }
 
@@ -748,6 +810,7 @@ impl Geometry {
         mut key: BatchKey,
         clip: ClipState,
         visible: Bounds,
+        ordering: Option<Bounds>,
         make: impl FnOnce(&mut Self, u32) -> T,
     ) {
         let scope = self.layers.scope();
@@ -756,8 +819,19 @@ impl Geometry {
             key.scope = scope;
             self.layers.include(visible);
         }
-        self.batcher.push(key, visible);
-        let clip = self.materialize_clip(clip.chain);
+        key.non_planar_transform =
+            key.transform != 0 && non_planar_transform(self.transforms[key.transform]);
+        if let Some(ordering) = ordering {
+            self.batcher
+                .push_with_visible_bounds(key, ordering, visible);
+        } else {
+            self.batcher.push(key, visible);
+        }
+        let clip = if matches!(key.pipeline, Pipeline::Custom(_)) {
+            self.materialize_clip(clip.chain)
+        } else {
+            self.materialize_clip_for_bounds(clip, ordering.unwrap_or(visible))
+        };
         let instance = make(self, clip);
         self.instances.push(&instance);
     }
@@ -766,6 +840,68 @@ impl Geometry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn simple_and_decorated_quads_sort_together_and_keep_overlap_order() {
+        use fret_render::{Corners, QuadPaint, UiSurface};
+
+        let (adapter, device, queue) = super::super::noop_device();
+        let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+        let mut state = renderer.create_pass_state();
+        let target = super::super::PassTargetKey::new(wgpu::TextureFormat::Rgba8Unorm);
+        renderer
+            .pipelines
+            .insert(target, renderer.shaders.pipelines(&device, target));
+        let surface = UiSurface::Offscreen {
+            width: 128.0,
+            height: 128.0,
+            scale_factor: 1.0,
+        };
+        let mut list = DrawList::new();
+        for (x, paint) in [
+            (0.0, QuadPaint::default()),
+            (
+                16.0,
+                QuadPaint {
+                    corners: Corners::all(4.0),
+                    ..Default::default()
+                },
+            ),
+            (20.0, QuadPaint::default()),
+            (
+                40.0,
+                QuadPaint {
+                    border_color: Color::WHITE,
+                    ..Default::default()
+                },
+            ),
+        ] {
+            list.push_quad(
+                Rect::new(x, 0.0, 8.0, 8.0),
+                Color::WHITE,
+                Default::default(),
+                0.5,
+                paint,
+            );
+        }
+        let stats = renderer
+            .prepare(&mut state, &queue, &list, target, surface)
+            .unwrap();
+
+        assert_eq!((stats.quad_instances, stats.draw_calls), (4, 3));
+        assert_eq!(state.geometry.batcher.permutation, [0, 3, 1, 2]);
+        assert_eq!(
+            state
+                .geometry
+                .batcher
+                .batches
+                .iter()
+                .map(|batch| batch.key.pipeline)
+                .collect::<Vec<_>>(),
+            [Pipeline::SimpleQuad, Pipeline::Quad, Pipeline::SimpleQuad]
+        );
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
@@ -857,6 +993,98 @@ mod tests {
     }
     use bytemuck::Zeroable;
     use fret_render::BlendMode;
+
+    #[test]
+    fn scissored_materials_use_unclipped_overlap_and_keep_clipped_trace_bounds() {
+        let mut geometry = Geometry::default();
+        geometry.transforms.push(IDENTITY);
+        let viewport = ClipState::new(Bounds::from_rect(Rect::new(0.0, 0.0, 64.0, 64.0)));
+        let quad = BatchKey::quad(Pipeline::SimpleQuad, 0);
+        let unrelated = Rect::new(48.0, 0.0, 8.0, 8.0);
+        assert!(geometry.push(quad, unrelated, viewport, |_, _| QuadInstance::zeroed()));
+
+        let clips = [
+            Rect::new(32.0, 0.0, 8.0, 8.0),
+            Rect::new(32.0, 0.0, 16.0, 8.0),
+        ];
+        for clip in clips {
+            let clip = ClipState::new(Bounds::from_rect(clip));
+            let key = BatchKey {
+                scissor: material_scissor(clip.rect, 1.0, [64; 2]),
+                ..BatchKey::quad(Pipeline::Custom(0), 0)
+            };
+            let bounds = Rect::new(0.0, 0.0, 48.0, 8.0);
+            assert!(geometry.push(key, bounds, clip, |_, _| MaterialInstance::zeroed()));
+        }
+
+        // A replay translated 32 pixels right exposes both materials behind the final quad.
+        let foreground = Rect::new(0.0, 0.0, 8.0, 8.0);
+        assert!(geometry.push(quad, foreground, viewport, |_, _| QuadInstance::zeroed()));
+        geometry.batcher.finish();
+
+        assert_eq!(geometry.batcher.permutation, [0, 1, 2, 3]);
+        assert_eq!(
+            geometry
+                .batcher
+                .trace()
+                .map(|entry| entry.bounds)
+                .collect::<Vec<_>>(),
+            [clips[0], clips[1], foreground]
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn coplanar_world_quads_batch_across_local_transforms() {
+        use fret_render::UiSurface;
+
+        let (adapter, device, queue) = super::super::noop_device();
+        let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+        let target = super::super::PassTargetKey::new(wgpu::TextureFormat::Rgba8Unorm);
+        renderer
+            .pipelines
+            .insert(target, renderer.shaders.pipelines(&device, target));
+        let mut state = renderer.create_pass_state();
+        let surface = UiSurface::WorldSpace3D {
+            width: 128.0,
+            height: 128.0,
+            pixels_per_unit: 1.0,
+            raster_scale: 1.0,
+            model_matrix: IDENTITY,
+        };
+        let mut shift = IDENTITY;
+        shift[3][0] = 64.0;
+        let commands = |transform| {
+            let mut list = DrawList::new();
+            for y in [8.0, 24.0] {
+                for transform in [IDENTITY, transform] {
+                    list.push_transform(transform);
+                    list.push_quad(
+                        Rect::new(8.0, y, 8.0, 8.0),
+                        Color::WHITE,
+                        Default::default(),
+                        0.5,
+                        Default::default(),
+                    );
+                    list.push(DrawCmd::PopTransform);
+                }
+            }
+            list
+        };
+
+        let stats = renderer
+            .prepare(&mut state, &queue, &commands(shift), target, surface)
+            .unwrap();
+        assert_eq!((stats.quad_instances, stats.draw_calls), (4, 2));
+        assert_eq!(state.geometry.batcher.permutation, [0, 2, 1, 3]);
+
+        shift[3][2] = 1.0;
+        let stats = renderer
+            .prepare(&mut state, &queue, &commands(shift), target, surface)
+            .unwrap();
+        assert_eq!((stats.quad_instances, stats.draw_calls), (4, 4));
+        assert_eq!(state.geometry.batcher.permutation, [0, 1, 2, 3]);
+    }
 
     #[test]
     fn w2a_slot_splits_nonoverlapping_reorder_segments_without_an_instance() {

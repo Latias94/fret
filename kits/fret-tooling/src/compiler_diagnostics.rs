@@ -6,7 +6,7 @@ use std::{
 
 use fret_data::{
     BlueprintError, SourceSnapshot, SourceSpan, UiBlueprint,
-    asset::{AssetProvider, AssetStatus},
+    asset::{AssetProvider, AssetStatus, AssetUri, Visibility},
     parse_blueprint,
     patch::{CompiledModule, CustomTagSpec},
     schema::{BUILTIN_TAGS, GENERAL_PROPS, PropType, property_kind},
@@ -15,6 +15,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::lint::SkinChecks;
 use crate::{ByteSpan, EditError, Source, TextEdit, sha256};
+
+mod craft;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -248,6 +250,7 @@ impl fmt::Display for Diagnostic {
 /// Adapts parser, loader, and compiler diagnostics to one public wire format.
 pub fn check_error(error: &BlueprintError, uri: &str, tags: &[CustomTagSpec]) -> Vec<Diagnostic> {
     let mut diagnostics = adapt(error, uri, tags, Severity::Error);
+    craft::link_related(error, &mut diagnostics);
     diagnostics.extend(crate::lint::rejected_duplicate_parts(error, uri));
     diagnostics
 }
@@ -298,6 +301,14 @@ fn adapt_source(
         .and_then(|text| text.get(result.span.start..result.span.end))
         .unwrap_or_default();
     classify(&mut result, subject, diagnostic.suggestion.as_deref(), tags);
+    if let Ok(source) = std::str::from_utf8(source) {
+        craft::decorate(
+            &mut result,
+            source,
+            subject,
+            diagnostic.suggestion.as_deref(),
+        );
+    }
     result
 }
 
@@ -569,9 +580,19 @@ pub fn check_blueprint(
 #[derive(Debug, Default)]
 pub struct BlueprintChecks<'a> {
     skins: SkinChecks<'a>,
+    library_palettes: bool,
 }
 
 impl<'a> BlueprintChecks<'a> {
+    /// Allows the provider's palette catalog for a standalone package module with
+    /// no linked palette of its own. Use the default for entry point validation.
+    pub fn with_library_palettes() -> Self {
+        Self {
+            library_palettes: true,
+            ..Self::default()
+        }
+    }
+
     /// Checks one entry point and defers diagnostics that depend on its projections.
     pub fn check(
         &mut self,
@@ -579,7 +600,13 @@ impl<'a> BlueprintChecks<'a> {
         provider: &mut dyn AssetProvider,
         tags: &[CustomTagSpec],
     ) -> (Option<Arc<CompiledModule>>, Vec<Diagnostic>) {
-        check_blueprint_diagnostics(blueprint, provider, tags, &mut self.skins)
+        check_blueprint_diagnostics(
+            blueprint,
+            provider,
+            tags,
+            &mut self.skins,
+            self.library_palettes,
+        )
     }
 
     /// Emits deferred diagnostics after all entry points have been checked.
@@ -593,6 +620,7 @@ fn check_blueprint_diagnostics<'a>(
     provider: &mut dyn AssetProvider,
     tags: &[CustomTagSpec],
     skins: &mut SkinChecks<'a>,
+    library_palettes: bool,
 ) -> (Option<Arc<CompiledModule>>, Vec<Diagnostic>) {
     let uri = blueprint
         .source_snapshot(0)
@@ -617,8 +645,29 @@ fn check_blueprint_diagnostics<'a>(
     };
     let mut diagnostics = skin_contracts(&palettes, Some(compiled.type_graph()));
     diagnostics.extend(palette_error);
-    let tokens = palette_tokens(blueprint, &palettes);
-    let analysis = compiled.analyze_with_tokens(tokens.iter().map(String::as_str));
+    let mut analysis = compiled.analyze();
+    if library_palettes
+        && let Some(package) = blueprint
+            .dependencies
+            .first()
+            .and_then(|dep| dep.uri.package_id())
+        && !palettes.contains_key(package)
+    {
+        match library_palette_tokens(provider, package) {
+            Ok(tokens) => analysis.errors.retain(|error| {
+                let role = error
+                    .message
+                    .strip_prefix("undefined token `")
+                    .and_then(|rest| rest.strip_suffix('`'));
+                let same_package = blueprint
+                    .dependencies
+                    .get(error.span.file_id as usize)
+                    .is_some_and(|dep| dep.uri.package_id() == Some(package));
+                !same_package || role.is_none_or(|role| !tokens.contains(role))
+            }),
+            Err(error) => diagnostics.push(*error),
+        }
+    }
     diagnostics.extend(
         analysis
             .errors
@@ -686,72 +735,60 @@ fn pin_related_sources(blueprint: &UiBlueprint, diagnostics: &mut [Diagnostic]) 
     }
 }
 
-pub(crate) type Palettes = BTreeMap<String, [UiBlueprint; 2]>;
+pub(crate) type Palettes = BTreeMap<String, Vec<UiBlueprint>>;
 
 fn load_palettes(
     provider: &mut dyn AssetProvider,
     blueprint: &UiBlueprint,
 ) -> Result<Palettes, Box<Diagnostic>> {
     let mut palettes = Palettes::new();
-    for package in blueprint
-        .dependencies
-        .iter()
-        .filter_map(|dep| palette_package(&dep.uri))
-    {
-        if !palettes.contains_key(package) {
-            let [light, dark] = palette_uris(package);
-            palettes.insert(
-                package.to_owned(),
-                [palette(provider, &light)?, palette(provider, &dark)?],
-            );
-        }
+    for (uri, scope) in blueprint.companion_palette_sources() {
+        palettes
+            .entry(scope.to_owned())
+            .or_default()
+            .push(palette(provider, uri.as_str())?);
     }
     Ok(palettes)
 }
 
-fn palette_tokens(blueprint: &UiBlueprint, palettes: &Palettes) -> BTreeSet<String> {
-    let names = |palette: &UiBlueprint| -> BTreeSet<String> {
-        palette
-            .declarations("tokens")
-            .flat_map(|block| &block.children)
-            .map(|token| token.tag.trim_start_matches('$').to_owned())
-            .collect()
-    };
-    let cache: BTreeMap<_, _> = palettes
+fn library_palette_tokens(
+    provider: &mut dyn AssetProvider,
+    package: &str,
+) -> Result<BTreeSet<String>, Box<Diagnostic>> {
+    let mut candidates = provider.companion_palette_candidates(package);
+    candidates.sort_unstable();
+    candidates.dedup();
+    let mut names = BTreeSet::new();
+    for uri in candidates
         .iter()
-        .map(|(package, [light, dark])| {
-            (
-                package.as_str(),
-                names(light)
-                    .intersection(&names(dark))
-                    .cloned()
-                    .collect::<Vec<_>>(),
-            )
-        })
-        .collect();
-    let mut tokens = BTreeSet::new();
-    for dep in &blueprint.dependencies {
-        let Some(names) = palette_package(&dep.uri).and_then(|package| cache.get(package)) else {
-            continue;
-        };
-        tokens.extend(names.iter().map(|name| {
-            if dep.namespace.is_empty() {
-                format!("${name}")
-            } else {
-                format!("${}::{name}", dep.namespace)
-            }
-        }));
+        .filter(|uri| uri.package_id() == Some(package))
+    {
+        let palette = palette(provider, uri.as_str())?;
+        names.extend(
+            palette
+                .declarations("tokens")
+                .flat_map(|block| &block.children)
+                .filter(|token| token.visibility() == Visibility::Public)
+                .map(|token| token.tag.to_string()),
+        );
     }
-    tokens
+    Ok(names)
 }
 
-pub(crate) fn palette_package(uri: &fret_data::asset::AssetUri) -> Option<&str> {
-    uri.package_id()
-        .filter(|package| matches!(*package, "@fret-ui/app" | "@fret-ui/studio"))
-}
-
-pub(crate) fn palette_uris(package: &str) -> [String; 2] {
-    ["light", "dark"].map(|name| format!("{package}/themes/{name}.fret"))
+pub(crate) fn palette_for<'a, T>(
+    uri: &AssetUri,
+    mut lookup: impl FnMut(&str) -> Option<&'a T>,
+) -> Option<&'a T> {
+    if let Some(package) = uri.package_id() {
+        return lookup(package);
+    }
+    if let Some((scheme, path)) = uri.as_str().split_once("://") {
+        return lookup(&format!("{scheme}://{}", path.split('/').next()?));
+    }
+    std::iter::successors(Some(uri.as_str()), |path| {
+        (!path.is_empty()).then(|| path.rsplit_once('/').map_or("", |(parent, _)| parent))
+    })
+    .find_map(lookup)
 }
 
 fn palette(provider: &mut dyn AssetProvider, uri: &str) -> Result<UiBlueprint, Box<Diagnostic>> {
