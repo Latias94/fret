@@ -24,7 +24,7 @@ layer components {
         padding-end: $(space.xs)
     }
     style (.studio-tool-strip.vertical) {
-        width: "auto"
+        width: auto
         height: 100%
         flex-direction: "column"
     }

@@ -620,27 +620,16 @@ impl Lower {
     }
 
     fn theme_name(&self, node: &SyntaxNode) -> Parsed<UiValue> {
-        if matches!(node.kind(), K::Name | K::NameExpr) {
-            let name = if node.kind() == K::Name {
-                node.clone()
-            } else {
-                self.get(node, K::Name)?
-            };
-            self.at(&name).ensure(
-                child(&name, K::Turbofish).is_none(),
-                "theme names cannot take type arguments",
-            )?;
-            return Ok(UiValue::from(compact(&name)));
-        }
-        // TODO(wave-4-cutover): Require nominal theme names.
-        let token = need(
-            strings(node)
-                .next()
-                .filter(|_| node.kind() == K::LiteralExpr),
-            self.at(node),
-            "expected a theme name",
+        let name = match node.kind() {
+            K::Name => node.clone(),
+            K::NameExpr => self.get(node, K::Name)?,
+            _ => return Err(self.error(node, "expected a theme name")),
+        };
+        self.at(&name).ensure(
+            child(&name, K::Turbofish).is_none(),
+            "theme names cannot take type arguments",
         )?;
-        self.string(&token).map(UiValue::from)
+        Ok(UiValue::from(compact(&name)))
     }
 
     fn append_theme_list(
@@ -1058,24 +1047,8 @@ impl Lower {
     }
 
     fn context(&self, node: &SyntaxNode) -> Parsed<Node> {
-        let nominal = child(node, K::Name);
-        let mut entries = if let Some(name) = &nominal {
-            vec![
-                self.literal(name, None, compact(name)),
-                self.literal(name, Some("@nominal-context"), true),
-            ]
-        } else {
-            // TODO(wave-4-cutover): Remove quoted context keys after migrating the registries.
-            let key = need(strings(node).next(), self.at(node), "missing context key")?;
-            vec![self.literal(node, None, self.string(&key)?)]
-        };
-        let lower_value = |value: &SyntaxNode, field| {
-            if nominal.is_some() {
-                self.value_with_unit(value, field)
-            } else {
-                self.value(value, field)
-            }
-        };
+        let name = self.get(node, K::Name)?;
+        let mut entries = vec![self.literal(&name, None, compact(&name))];
         let tag = if node.kind() == K::Provide {
             if let Some(path) = child(node, K::Writable) {
                 entries.push(self.entry(
@@ -1090,7 +1063,7 @@ impl Lower {
                     self.at(node),
                     "missing provider value",
                 )?;
-                entries.push(lower_value(&value, None)?);
+                entries.push(self.value_with_unit(&value, None)?);
             }
             "provide"
         } else {
@@ -1105,13 +1078,11 @@ impl Lower {
                         .text(),
                 ),
             );
-            if nominal.is_some()
-                && let Some(ty) = child(node, K::TypeExpr)
-            {
+            if let Some(ty) = child(node, K::TypeExpr) {
                 entries.push(self.literal(&ty, Some("@type"), compact(&ty)));
             }
             if let Some(value) = expressions(node).next() {
-                entries.push(lower_value(&value, Some("default"))?);
+                entries.push(self.value_with_unit(&value, Some("default"))?);
             }
             let mut modifiers = tokens(node).skip(1);
             if modifiers

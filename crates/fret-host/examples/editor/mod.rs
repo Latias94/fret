@@ -1427,7 +1427,7 @@ const OUTLINER: &[u8] = br#"
     import "@fret-ui/studio/themes/dark.fret"
     theme dark @theme(palette: "dark") { import "@fret-ui/studio/themes/dark.fret" }
     theme light @theme(palette: "light") { import "@fret-ui/studio/themes/light.fret" }
-    theme high_contrast @theme(contrast: true) { import "@fret-ui/studio/themes/high-contrast.fret" }
+    theme high_contrast @theme(contrast: true) { import "@fret-ui/studio/themes/high_contrast.fret" }
     extern outliner_query: String = "editor.outliner_query"
     action commit_rename(Value) = "editor.outliner_commit"
     template EditorOutliner {
@@ -1454,8 +1454,8 @@ const INSPECTOR: &[u8] = br#"
         import "@fret-ui/app/themes/light.fret" as app
     }
     theme high_contrast @theme(contrast: true) {
-        import "@fret-ui/studio/themes/high-contrast.fret"
-        import "@fret-ui/app/themes/high-contrast.fret" as app
+        import "@fret-ui/studio/themes/high_contrast.fret"
+        import "@fret-ui/app/themes/high_contrast.fret" as app
     }
 "#;
 

@@ -155,7 +155,7 @@ template Main {
         dialog &parent {
             key: "parent"
             open: parent_open
-            on open-change(open) => emit request_parent(open)
+            on open_change(open) => emit request_parent(open)
             button @part(trigger) {
                 value: "Parent"
             }
@@ -532,7 +532,7 @@ template Main {{
         {tag} &edge {{
             key: "edge"
             open: shown
-            on open-change(open) => emit changes(open)
+            on open_change(open) => emit changes(open)
             swipe: true
             side: "bottom"
             box &panel @part(content) {{
@@ -934,7 +934,7 @@ template Main {
                 popover &pop {
                     key: "pop"
                     open: shown
-                    on open-change(open) => emit request_open(open)
+                    on open_change(open) => emit request_open(open)
                     width: 100px
                     height: 30px
                     button &anchor @part(trigger) {
@@ -1411,7 +1411,7 @@ template Main {
         hover_card &hover {
             key: "hover"
             open: shown
-            on open-change(open) => emit request_hover(open)
+            on open_change(open) => emit request_hover(open)
             delay-ms: 0
             side: "right"
             box &trigger @part(trigger) {
@@ -1769,7 +1769,7 @@ fn run_presence(operations: &[UiOp]) -> Result<(), &'static str> {
             }
         }
         style (.panel) {
-            @animation(track: "leave", frames: "leave", duration: 120.0ms, curve: "linear", phase: "exit")
+            @animation(track: "leave", frames: leave, duration: 120.0ms, curve: "linear", phase: "exit")
         }
         template Main {
             dialog &dialog {
@@ -1784,7 +1784,7 @@ fn run_presence(operations: &[UiOp]) -> Result<(), &'static str> {
                         key: "message"
                         value: payload
                     }
-                    on animation-end => {
+                    on animation_end => {
                         emit completed()
                     }
                 }

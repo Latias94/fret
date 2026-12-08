@@ -20,8 +20,8 @@ template Child {
     }
 }
 template Main {
-    Child() @theme(apply: "dark")
-    box @theme(apply: "light") {
+    Child() @theme(apply: dark)
+    box @theme(apply: light) {
         color: $(light-only)
         Child()
     }

@@ -929,7 +929,7 @@ keyframes pulse {
     100% { opacity: 1 }
 }
 template Main {
-    box @animation(track: "pulse", frames: "pulse", duration: 400ms, curve: "linear", iterations: 1) {
+    box @animation(track: "pulse", frames: pulse, duration: 400ms, curve: "linear", iterations: 1) {
         width: 40px
         height: 24px
         bg: #212121

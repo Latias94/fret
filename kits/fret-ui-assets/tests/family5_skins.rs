@@ -44,7 +44,7 @@ extern choices: List<ChoiceItem>
 extern dock_rows: List<dock::DockTab>
 extern enabled: Bool
 template StudioTest {
-    box @theme(apply: "inspector_audit") {
+    box @theme(apply: inspector_audit) {
         width: 320px
         flex-direction: "column"
         gap: 8px

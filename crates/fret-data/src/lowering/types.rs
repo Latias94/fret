@@ -1287,7 +1287,7 @@ impl Linker {
     }
 
     fn link_context_use(&mut self, node: &mut Node, scope: &Locals) -> Parsed<()> {
-        if !node.flag("@nominal-context") {
+        if !matches!(node.tag.as_str(), "provide" | "consume") {
             return Ok(());
         }
         let name = node.name()?;
@@ -1301,12 +1301,7 @@ impl Linker {
             })?;
         let decl = &self.context_decls[id.0 as usize];
         let ty = decl.ty;
-        let mut entries: Vec<_> = node
-            .entries
-            .iter()
-            .filter(|entry| entry.field() != "@nominal-context")
-            .cloned()
-            .collect();
+        let mut entries = node.entries.to_vec();
         if node.tag == "consume" {
             if let Some(annotated) = self.graph.declaration_type(node.span) {
                 node.span.ensure(

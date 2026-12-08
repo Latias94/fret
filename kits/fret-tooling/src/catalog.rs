@@ -230,7 +230,6 @@ pub(super) fn validate_descriptor(descriptor: &TagDescriptor) -> Result<Vec<u32>
                 .chain(property.aliases.iter().map(String::as_str))
         })
         .chain(descriptor.parts.iter().map(|part| part.id.as_str()))
-        .chain(descriptor.events.iter().map(|event| event.key.as_str()))
         .chain(descriptor.outputs.iter().map(|output| output.key.as_str()))
         .chain(descriptor.public_parts.iter().map(|part| part.key.as_str()))
         .chain(

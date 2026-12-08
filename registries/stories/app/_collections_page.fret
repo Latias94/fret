@@ -50,23 +50,23 @@ export template CollectionsPage {
                     Toolbar &export_tools(label: "Export actions") {
                         Button(
                             label: "Export PNG",
-                            size: sm,
-                            variant: outline,
+                            size: Sm,
+                            variant: Outline,
                             part: "item",
                         ) {
                             on activate => emit fret_ui_app_command_export_png()
                         }
                         Button(
                             label: "Export JPEG",
-                            size: sm,
-                            variant: outline,
+                            size: Sm,
+                            variant: Outline,
                             part: "item",
                         ) {
                             on activate => emit fret_ui_app_command_export_jpeg()
                         }
                     }
                     DataTable &exports_table(
-                        variant: card,
+                        variant: Card,
                         row_height: 32,
                         viewport_height: 96,
                         columns: export_columns,

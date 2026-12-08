@@ -500,7 +500,7 @@ fn authored_hud_motion_advances_and_returns_to_idle() -> Result<()> {
             }
         }
         style (.enter) {
-            @animation(track: "appear", frames: "appear", duration: 120.0ms, curve: "linear")
+            @animation(track: "appear", frames: appear, duration: 120.0ms, curve: "linear")
         }
         template PlayerHud {
             box &panel {
@@ -508,7 +508,7 @@ fn authored_hud_motion_advances_and_returns_to_idle() -> Result<()> {
                 class: "enter"
                 width: 80px
                 height: 40px
-                on animation-end => {
+                on animation_end => {
                     set finished = true
                     emit hud_repair()
                 }

@@ -57,8 +57,8 @@ export template Breadcrumb {
             } else if (interactive) {
                 Button &breadcrumb_link(
                     part: "segment",
-                    variant: ghost,
-                    size: xs,
+                    variant: Ghost,
+                    size: Xs,
                     role: "link",
                     label: item.label,
                     disabled: item.disabled == true,

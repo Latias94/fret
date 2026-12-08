@@ -19,7 +19,7 @@ const SKIN: &[u8] =
 const LIGHT: &[u8] = include_bytes!("../../fret-ui-assets/assets/fret-ui-app/themes/light.fret");
 const DARK: &[u8] = include_bytes!("../../fret-ui-assets/assets/fret-ui-app/themes/dark.fret");
 const HIGH_CONTRAST: &[u8] =
-    include_bytes!("../../fret-ui-assets/assets/fret-ui-app/themes/high-contrast.fret");
+    include_bytes!("../../fret-ui-assets/assets/fret-ui-app/themes/high_contrast.fret");
 
 fn mount(theme: &'static [u8], body: &str) -> (FretTester, Tables) {
     let source = format!(

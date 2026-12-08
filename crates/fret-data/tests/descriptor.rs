@@ -26,7 +26,7 @@ const SCRUBBER: &str = r#"{
     {"key":"item-key","type":"RowKey","nullable":false,"effects":["identity"],"modes":["fixed","read"],"forward":false}
   ],
   "ports": [
-    {"id":"visibility","property":"visible","default":"default-visible","request":"visibility-change","phase":"presence","commit":["change"]}
+    {"id":"visibility","property":"visible","default":"default-visible","request":"visibility_change","phase":"presence","commit":["change"]}
   ],
   "parts": [
     {"id":"track","role":"primary","placement":"descendant","min":1,"max":1},
@@ -34,7 +34,7 @@ const SCRUBBER: &str = r#"{
     {"id":"marker-label","role":"primary","placement":"descendant","min":0,"key":"item-key","pair":"marker"}
   ],
   "events": [
-    {"key":"visibility-change","owner":"root","payload":{"kind":"value","type":"Bool","nullable":false}}
+    {"key":"visibility_change","owner":"root","payload":{"kind":"value","type":"Bool","nullable":false}}
   ],
   "outputs": [
     {"key":"scrubbing","source":"track","owner":"controller","type":"Bool","visibility":"public","use":"paint"}
@@ -451,7 +451,7 @@ const RUNTIME_TAG: CustomTagSpec = CustomTagSpec::new("Scrubber", &[])
             kind: PortKind::Bool,
             phase: PortPhase::Presence,
             default_prop: None,
-            request_action: Some("visibility-change"),
+            request_action: Some("visibility_change"),
         }],
         &[],
     )
@@ -540,7 +540,7 @@ fn frozen_scrubber_descriptor_round_trips_and_pins_behavior_digest() {
     assert_eq!(descriptor.ports[0].phase, PortPhase::Presence);
     assert_eq!(
         descriptor.digest(),
-        "404cc5ca511d84d756c0b701568e61e116d5d15ce356e6472b84baf5020d784c"
+        "3765d693ddfe34774091efac5d3953eaf743fbfcedabd669d5f9aa036589fb5f"
     );
     let json = descriptor.canonical_json();
     let restored = load(&json).unwrap();
@@ -564,7 +564,8 @@ fn invalid_descriptor_records_are_rejected_before_canonicalization() {
         SCRUBBER.replace(r#""schema": 1"#, r#""schema": 2"#),
         SCRUBBER.replace(r#""schema": 1"#, r#""schema": 1, "schema": 1"#),
         SCRUBBER.replace(r#""schema": 1"#, r#""schema": 1, "unknown": true"#),
-        SCRUBBER.replace(r#""request":"visibility-change""#, r#""request":"missing""#),
+        SCRUBBER.replace("visibility_change", "visibility-change"),
+        SCRUBBER.replace(r#""request":"visibility_change""#, r#""request":"missing""#),
         SCRUBBER.replace(r#""default":"default-visible""#, r#""default":"missing""#),
         SCRUBBER.replace(r#""pair":"marker-label""#, r#""pair":"missing""#),
         SCRUBBER.replace(r#""commit":["change"]"#, r#""commit":["invalid"]"#),

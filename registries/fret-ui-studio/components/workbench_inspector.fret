@@ -358,7 +358,7 @@ template WorkbenchScalar {
                 aria-label: label
                 described-by: reason_ref
                 read-only: !scalar.editable
-                placeholder: match (scalar.text) { Same(value) => "", SameNull => "Unset", Mixed => "Mixed", Unavailable(reason) => reason }
+                placeholder: match (scalar.text) { Same(_) => "", SameNull => "Unset", Mixed => "Mixed", Unavailable(reason) => reason }
             }
         }
     }
@@ -465,7 +465,7 @@ template WorkbenchInspector {
                             read_only: channel_count > 0 ? !row.channels[0].editable : !row.scalar.editable,
                             overridden: status.overridden ?? false,
                             keyframed: keyframed,
-                            keyframe_state: driven ? KeyframeState::driven : (keyframed ? KeyframeState::keyed : KeyframeState::none),
+                            keyframe_state: driven ? KeyframeState::Driven : (keyframed ? KeyframeState::Keyed : KeyframeState::None),
                             mixed: scalar_mixed || channel_mixed,
                             reason: status.reason ?? row.scalar.read_only_reason ?? first_channel.read_only_reason ?? unavailable_reason,
                         ) {

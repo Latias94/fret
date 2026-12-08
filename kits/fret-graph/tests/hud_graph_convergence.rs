@@ -135,8 +135,8 @@ fn blueprint() -> UiBlueprint {
             include_bytes!("../../../registries/fret-ui-game/tokens.fret"),
         ),
         (
-            "@fret-ui/game/components/_primitives.fret",
-            include_bytes!("../../../registries/fret-ui-game/components/_primitives.fret"),
+            "@fret-ui/game/components/primitives.fret",
+            include_bytes!("../../../registries/fret-ui-game/components/primitives.fret"),
         ),
         (
             "@fret-ui/game/components/pause_menu_shell.fret",

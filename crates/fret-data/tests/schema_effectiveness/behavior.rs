@@ -48,7 +48,7 @@ style (.wide) {
     width: 31px
 }
 template Main {
-    box &identified @part(face) @theme(apply: "accent") {
+    box &identified @part(face) @theme(apply: accent) {
         key: "identified"
         class: "static"
         background: $(ink)
@@ -542,13 +542,13 @@ fn motion(coverage: &mut Coverage) {
             }
         }
         style (.immediate) {
-            @animation(track: "fade", frames: "fade", duration: 1000.0ms, curve: "linear", fill: "both")
+            @animation(track: "fade", frames: fade, duration: 1000.0ms, curve: "linear", fill: "both")
         }
         style (.delayed) {
-            @animation(track: "fade", frames: "fade", duration: 1000.0ms, curve: "linear", delay: 500.0ms, fill: "both")
+            @animation(track: "fade", frames: fade, duration: 1000.0ms, curve: "linear", delay: 500.0ms, fill: "both")
         }
         style (.staggered) {
-            @animation(track: "fade", frames: "fade", duration: 1000.0ms, curve: "linear", fill: "both")
+            @animation(track: "fade", frames: fade, duration: 1000.0ms, curve: "linear", fill: "both")
             animation-delay: 250.0
         }
         template Main {

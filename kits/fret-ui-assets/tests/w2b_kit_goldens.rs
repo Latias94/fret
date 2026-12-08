@@ -105,7 +105,7 @@ import "@fret-ui/app/components/slider.fret" as app_sl
 import "@fret-ui/app/themes/light.fret"
 theme light @theme(palette: "light") { import "@fret-ui/app/themes/light.fret" }
 theme dark @theme(palette: "dark") { import "@fret-ui/app/themes/dark.fret" }
-theme high_contrast @theme(contrast: true) { import "@fret-ui/app/themes/high-contrast.fret" }
+theme high_contrast @theme(contrast: true) { import "@fret-ui/app/themes/high_contrast.fret" }
 state enabled: Bool = true
 state volume: Number = 65
 export template Scene {
@@ -119,8 +119,8 @@ export template Scene {
         row {
             gap: 8px
             align-items: "center"
-            app::Button(label: "Save", variant: solid)
-            app::Button(label: "Cancel", variant: secondary)
+            app::Button(label: "Save", variant: Solid)
+            app::Button(label: "Cancel", variant: Secondary)
         }
         app_sw::Switch(label: "Hardware Acceleration", checked <=> enabled)
         app_sl::Slider(label: "Volume", value <=> volume, min: 0, max: 100)
@@ -199,7 +199,7 @@ import "@fret-ui/studio/components/scrub_number.fret" as scrub
 import "@fret-ui/studio/components/vec3_row.fret" as vec3
 import "@fret-ui/studio/themes/dark.fret"
 theme dark @theme(palette: "dark") { import "@fret-ui/studio/themes/dark.fret" }
-theme high_contrast @theme(contrast: true) { import "@fret-ui/studio/themes/high-contrast.fret" }
+theme high_contrast @theme(contrast: true) { import "@fret-ui/studio/themes/high_contrast.fret" }
 state exposure: Number = 1.25
 state px: Number = 12.5
 state py: Number = -4.0

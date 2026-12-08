@@ -667,7 +667,7 @@ fn virtual_clock_presents_animation_and_checks_idle_budget() {
         r#"
 keyframes fade { from { opacity: 0.25 }; to { opacity: 1 } }
 style (.save) {
-    @animation(track: "fade", frames: "fade", duration: 100ms, curve: "linear")
+    @animation(track: "fade", frames: fade, duration: 100ms, curve: "linear")
 "#,
     );
     let mut ui =
@@ -721,7 +721,7 @@ keyframes entrance {
     }
 }
 style (.popup) {
-    @animation(track: "entrance", frames: "entrance", duration: 100.0ms, curve: "linear")
+    @animation(track: "entrance", frames: entrance, duration: 100.0ms, curve: "linear")
 }
 template Test {
     box {
@@ -730,7 +730,7 @@ template Test {
         placement: "viewport-center"
         width: 40px
         height: 20px
-        on animation-end => emit settled()
+        on animation_end => emit settled()
     }
 }
 "#;

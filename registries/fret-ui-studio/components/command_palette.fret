@@ -37,13 +37,13 @@ layer components {
         shadow-offset-y: 6
         @animation(
             track: "studio-palette-in",
-            frames: "studio_palette_in",
+            frames: studio_palette_in,
             duration: 150.0ms,
             curve: "ease-out"
         )
         @animation(
             track: "studio-palette-out",
-            frames: "studio_palette_out",
+            frames: studio_palette_out,
             duration: 100.0ms,
             curve: "ease-in",
             phase: "exit"

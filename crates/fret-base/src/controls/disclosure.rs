@@ -28,7 +28,7 @@ const OPEN: ControlPortSpec = ControlPortSpec {
     phase: fret_data::schema::PortPhase::Presence,
     name: "open",
     default_prop: Some("default-open"),
-    request_action: Some("open-change"),
+    request_action: Some("open_change"),
     kind: PortKind::Bool,
 };
 const VALUES: ControlPortSpec = ControlPortSpec::value(PortKind::Value);

@@ -68,7 +68,7 @@ fn acronym_warnings_cover_type_declarations_variants_and_parameters() {
     let source = r#"@fret(1)
 template HUDPhase<KV> { box }
 export struct UIButton<T> { item: T }
-enum SRGBColor { RGB, HDRHeadroom, legacy }
+enum SRGBColor { RGB, HDRHeadroom, Legacy }
 type RowID<IO> = Other::ID
 type HTTPServer = String
 struct HTML5Parser {}
@@ -112,11 +112,11 @@ keymap URLParser {}
 }
 
 #[test]
-fn conventional_pascal_case_legacy_cases_and_type_references_are_quiet() {
+fn conventional_pascal_case_declarations_and_type_references_are_quiet() {
     let source = r#"@fret(1)
 template HudPhase<T, U, K, V, E> { box }
 struct HdrHeadroom { color: SrgbColor }
-enum SrgbColor { Button, T, legacy }
+enum SrgbColor { Button, T, Legacy }
 type RowId = old::URL
 struct XAxis {}
 struct TBox {}
@@ -178,7 +178,7 @@ fn snake_case_filenames_and_documents_without_fret_paths_are_quiet() {
 fn filename_warnings_apply_to_package_and_disk_paths() {
     let source = "@fret(1)\n";
     for (path, package) in [
-        ("themes/high-contrast.fret", "@fret-ui/app"),
+        ("themes/low-contrast.fret", "@fret-ui/app"),
         ("app/_craft_page.fret", "@fret-ui/stories"),
     ] {
         let disk = naming(path, source);
@@ -288,7 +288,7 @@ export enum Direction { Self, Other }
 type Detail = Private
 struct Private { type: Int; next: Nested? }
 struct Nested { ref: Int; prev: Private? }
-enum HostInput { Send(try: Int), self }
+enum HostInput { Send(try: Int), Self }
 struct HostOutput { crate: Int }
 struct Unreachable { match: Int }
 action choose(Direction)
@@ -299,7 +299,7 @@ extern readonly value: HostOutput = "host.value"
     let diagnostics = naming("naming.fret", source);
     assert_eq!(
         subjects(source, &diagnostics, "rust_keyword_collision"),
-        ["Self", "type", "ref", "try", "self", "crate"]
+        ["Self", "type", "ref", "try", "Self", "crate"]
     );
     for diagnostic in [&diagnostics[0], &diagnostics[4]] {
         assert!(diagnostic.message.contains("`Self`"));
@@ -316,7 +316,7 @@ template Self {
     out async: Int = gen
 }
 struct Private { type: String }
-enum Choice { Ready(type: String), gen }
+enum Choice { Ready(type: String), Gen }
 type Self = String
 const ref: Int = 0
 context mod: String
@@ -593,17 +593,17 @@ template Main {
 }
 
 #[test]
-fn legacy_lowercase_enum_cases_remain_nominal_in_existing_sources() {
-    let library = DocumentIndex::new("library.fret", "@fret(1)\nexport enum Tone { quiet, loud }");
+fn pascal_case_enum_cases_do_not_shadow_lowercase_bindings() {
+    let library = DocumentIndex::new("library.fret", "@fret(1)\nexport enum Tone { Quiet, Loud }");
     let source = r#"@fret(1)
 import "library.fret"
-enum Local { idle }
+enum Local { Idle }
 fn unrelated(value: Int) -> Int = match (value) { quiet => 0 }
 template Main {
     param tone: Tone
     param phase: Local
-    text(match (tone) { quiet => "quiet", loud => "loud" })
-    match (phase) { idle => { box } }
+    text(match (tone) { Quiet => "quiet", Loud => "loud" })
+    match (phase) { Idle => { box } }
 }
 "#;
     let index = DocumentIndex::new("naming.fret", source);
@@ -624,16 +624,16 @@ template Main {
 }
 
 #[test]
-fn legacy_cases_resolve_against_each_scrutinee_and_local_type() {
+fn lowercase_pattern_binders_are_distinct_from_nominal_cases() {
     let source = r#"@fret(1)
-enum Mode { idle }
-enum T { paused }
+enum Mode { Idle }
+enum T { Paused }
 type Alias = Mode
 type Forward<T> = T
-fn alias(value: Alias) -> Int = match (value) { idle => 0 }
-fn generic(value: Forward<Alias>) -> Int = match (value) { idle => 0 }
+fn alias(value: Alias) -> Int = match (value) { Idle => 0 }
+fn generic(value: Forward<Alias>) -> Int = match (value) { Idle => 0 }
 fn generic_shadow<T>(value: Forward<T>) -> Int = match (value) { paused => 0 }
-fn combined(mode: Mode, count: Int) -> Int = match (mode, count) { (idle, idle) => 1 }
+fn combined(mode: Mode, count: Int) -> Int = match (mode, count) { (Idle, idle) => 1 }
 fn unknown(n: Int) -> Int = match (n + 1) { idle => 0 }
 fn inferred() -> Int {
     let count = 0
@@ -655,17 +655,17 @@ fn inferred() -> Int {
 }
 
 #[test]
-fn legacy_cases_use_the_types_of_record_fields_and_loop_items() {
+fn nominal_cases_in_record_fields_and_loop_items_are_quiet() {
     let source = r#"@fret(1)
-enum Mode { idle }
+enum Mode { Idle }
 type Alias = Mode
 struct Row { id: RowKey; mode: Alias }
 type Rows<T> = List<T>
-fn select(row: Row) -> Int = match (row.mode) { idle => 0 }
+fn select(row: Row) -> Int = match (row.mode) { Idle => 0 }
 template Main {
     param rows: Rows<Row>
     for row in (rows) key (row.id) {
-        match (row.mode) { idle => { box } }
+        match (row.mode) { Idle => { box } }
     }
 }
 "#;

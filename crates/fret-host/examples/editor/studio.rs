@@ -587,7 +587,7 @@ fn project_assets() -> impl Iterator<Item = AssetInfo> {
         ),
         (
             AssetId(1_009),
-            "registries/fret-ui-studio/themes/high-contrast.fret",
+            "registries/fret-ui-studio/themes/high_contrast.fret",
             "Studio High Contrast",
             "Theme",
         ),

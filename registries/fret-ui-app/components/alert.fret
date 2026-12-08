@@ -5,13 +5,13 @@ import "badge.fret"
     tone: StatusTone
 }
 
-style (.app-status-tint[tone=success]) { bg: $(status.success-tint) }
-style (.app-status-tint[tone=warning]) { bg: $(status.warning-tint) }
-style (.app-status-tint[tone=danger]) { bg: $(status.danger-tint) }
-style (.app-status-tint[tone=info]) { bg: $(status.info-tint) }
-style (.app-status-ink[tone=success]) { color: $(status.success-ink) }
-style (.app-status-ink[tone=warning]) { color: $(status.warning-ink) }
-style (.app-status-ink[tone=danger]) { color: $(status.danger-ink) }
+style (.app-status-tint[tone=Success]) { bg: $(status.success-tint) }
+style (.app-status-tint[tone=Warning]) { bg: $(status.warning-tint) }
+style (.app-status-tint[tone=Danger]) { bg: $(status.danger-tint) }
+style (.app-status-tint[tone=Info]) { bg: $(status.info-tint) }
+style (.app-status-ink[tone=Success]) { color: $(status.success-ink) }
+style (.app-status-ink[tone=Warning]) { color: $(status.warning-ink) }
+style (.app-status-ink[tone=Danger]) { color: $(status.danger-ink) }
 
 style (.app-alert) {
     width: 100%
@@ -46,12 +46,12 @@ style (.app-alert-description) {
 export template Alert {
     param title: String = "Notice"
     param description: String = ""
-    param tone: StatusTone = info
+    param tone: StatusTone = Info
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
     box &alert export @part(root) ...root @fact(tone, tone) {
         class: "app-alert app-status-tint"
-        role: match (tone) { danger => "alert", _ => "status" }
-        aria-live: match (tone) { danger => "assertive", _ => "polite" }
+        role: match (tone) { Danger => "alert", _ => "status" }
+        aria-live: match (tone) { Danger => "assertive", _ => "polite" }
         labelled-by: "#alert_title"
         described-by: "#alert_description"
         StatusIcon &alert_icon(tone: tone, margin_top: $(space.xs) / 2) export @part(icon = icon)

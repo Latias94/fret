@@ -31,7 +31,7 @@ theme dark {
     import "@fret-ui/studio/themes/dark.fret"
 }
 theme high_contrast {
-    import "@fret-ui/studio/themes/high-contrast.fret"
+    import "@fret-ui/studio/themes/high_contrast.fret"
 }
 action fret_ui_studio_outliner_rename() = "fret-ui-studio.outliner.rename"
 action fret_ui_studio_dock_close(RowKey) = "fret-ui-studio.dock.close"
@@ -333,7 +333,7 @@ export template Gallery {
                         label: "Exposure",
                         label_width: inspector_label_width,
                         overridden: true,
-                        keyframe_state: keyed,
+                        keyframe_state: Keyed,
                     ) {
                         on reset => emit fret_ui_studio_property_reset("exposure")
                         on keyframe => emit fret_ui_studio_property_keyframe("exposure")
@@ -442,6 +442,6 @@ export template Gallery {
         ) {
             on clear => emit fret_ui_studio_console_clear()
         }
-        StatusBar &scene_status(label: "Scene ready", metric: "120 FPS  /  4.2 ms", tone: success)
+        StatusBar &scene_status(label: "Scene ready", metric: "120 FPS  /  4.2 ms", tone: Success)
     }
 }

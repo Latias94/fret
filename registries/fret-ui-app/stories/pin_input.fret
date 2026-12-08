@@ -10,7 +10,7 @@ export theme dark {
     import "../themes/dark.fret"
 }
 export theme high_contrast {
-    import "../themes/high-contrast.fret"
+    import "../themes/high_contrast.fret"
 }
 
 state sample: String = "28"

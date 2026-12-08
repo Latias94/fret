@@ -434,12 +434,7 @@ fn companion_root(uri: &AssetUri) -> Option<&str> {
     let (directory, name) = uri.as_str().rsplit_once('/')?;
     if !matches!(
         name,
-        "light.fret"
-            | "dark.fret"
-            | "slate-dark.fret"
-            | "slate_dark.fret"
-            | "high-contrast.fret"
-            | "high_contrast.fret"
+        "light.fret" | "dark.fret" | "slate_dark.fret" | "high_contrast.fret"
     ) {
         return None;
     }

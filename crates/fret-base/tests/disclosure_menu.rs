@@ -475,11 +475,11 @@ fn controlled_menus() -> Harness {
         )
         .replace(
             "menu &tools @part(entry) { key: \"tools\";",
-            "menu &tools @part(entry) { key: \"tools\";\n                open: tools_open\n                on open-change(open) => emit menu_open(open)",
+            "menu &tools @part(entry) { key: \"tools\";\n                open: tools_open\n                on open_change(open) => emit menu_open(open)",
         )
         .replace(
             "menu &plants @part(entry) { key: \"plants\";",
-            "menu &plants @part(entry) { key: \"plants\";\n                open: plants_open\n                on open-change(open) => emit menu_open(open)",
+            "menu &plants @part(entry) { key: \"plants\";\n                open: plants_open\n                on open_change(open) => emit menu_open(open)",
         );
     Harness::from_source(&source)
 }
@@ -1377,7 +1377,7 @@ fn controlled_menu_group_uses_the_latest_hover_at_the_close_receipt() {
     let source = SOURCE
         .replace(r#"action file_sample() = "file_sample""#, r#"action file_sample() = "file_sample"; action menu_open(Bool) = "menu_open""#)
         .replace("menu_bar &bench", "box &bench")
-        .replace("menu &tools @part(entry) { key: \"tools\";", "menu &tools { key: \"tools\";\n                menu-group: \"workbench\"\n                open: tools_open\n                on open-change(open) => emit menu_open(open)")
+        .replace("menu &tools @part(entry) { key: \"tools\";", "menu &tools { key: \"tools\";\n                menu-group: \"workbench\"\n                open: tools_open\n                on open_change(open) => emit menu_open(open)")
         .replace("menu &plants @part(entry) { key: \"plants\";", "menu &plants { key: \"plants\";\n                menu-group: \"workbench\"")
         .replace("        }\n        context_menu &context", r#"
             menu &seeds { key: "seeds";

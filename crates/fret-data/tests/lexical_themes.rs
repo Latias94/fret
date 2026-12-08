@@ -213,7 +213,7 @@ fn sibling_overrides_update_only_the_readers_of_their_own_token() {
             background: $(accent)
         }
         template Main {
-            box &left @theme(apply: "controls") {
+            box &left @theme(apply: controls) {
                 @tokens {
                     accent: left_color
                 }
@@ -221,7 +221,7 @@ fn sibling_overrides_update_only_the_readers_of_their_own_token() {
                     class: "swatch"
                 }
             }
-            box &right @theme(apply: "controls") {
+            box &right @theme(apply: controls) {
                 @tokens {
                     accent: right_color
                 }
@@ -310,7 +310,7 @@ fn popup_anchor_and_projected_slots_use_their_logical_theme_scopes() {
             background: $(accent)
         }
         template Frame {
-            box &frame @theme(apply: "inner") {
+            box &frame @theme(apply: inner) {
                 @tokens {
                     accent: #00ff00
                 }
@@ -326,7 +326,7 @@ fn popup_anchor_and_projected_slots_use_their_logical_theme_scopes() {
             }
         }
         template Main {
-            box &caller @theme(apply: "outer") {
+            box &caller @theme(apply: outer) {
                 @tokens {
                     accent: caller_color
                 }
@@ -415,7 +415,7 @@ fn popup_inherits_a_later_opener_across_authored_parents() {
             height: $(control.height)
         }
         template Main {
-            box &popup_parent @theme(apply: "roomy") {
+            box &popup_parent @theme(apply: roomy) {
                 @tokens {
                     accent: #ff0000
                 }
@@ -430,7 +430,7 @@ fn popup_inherits_a_later_opener_across_authored_parents() {
                     class: "swatch"
                 }
             }
-            box &toolbar @theme(apply: "compact") {
+            box &toolbar @theme(apply: compact) {
                 @tokens {
                     accent: toolbar_accent
                 }
@@ -615,7 +615,7 @@ fn palette_and_contrast_follow_the_surface_with_explicit_density() {
                 width: $(env.dpi)
                 height: $(control.height)
             }
-            box &compact @theme(apply: "compact") {
+            box &compact @theme(apply: compact) {
                 bg: $(accent)
                 height: $(control.height)
             }
@@ -816,7 +816,7 @@ fn removing_an_inline_override_rebinds_the_named_token_and_retires_the_path() {
             }
         }
         template Main {
-            box &swatch @theme(apply: "named") {
+            box &swatch @theme(apply: named) {
                 bg: $(accent)
                 @tokens {
                     accent: #000000

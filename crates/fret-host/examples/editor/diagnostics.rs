@@ -36,7 +36,7 @@ const SKIN: &[u8] = br#"
         import "@fret-ui/studio/themes/light.fret"
     }
     theme high_contrast @theme(contrast: true) {
-        import "@fret-ui/studio/themes/high-contrast.fret"
+        import "@fret-ui/studio/themes/high_contrast.fret"
     }
 "#;
 
@@ -500,7 +500,7 @@ mod tests {
         }
 
         for (scheme, high_contrast, panel) in [
-            (ColorScheme::Dark, false, "#232326"),
+            (ColorScheme::Dark, false, "#212121"),
             (ColorScheme::Light, false, "#ECECEF"),
             (ColorScheme::Dark, true, "#111114"),
         ] {

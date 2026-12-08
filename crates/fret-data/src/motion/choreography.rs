@@ -857,7 +857,7 @@ mod tests {
                 handoff: wait-exit
                 &absent { transition opacity duration: 1000ms curve: "linear" phase: exit }
                 &outgoing { transition opacity duration: 100ms curve: "linear" phase: exit at 10ms }
-                &live { play "fade" duration: 100ms curve: "linear" at 20ms }
+                &live { play fade duration: 100ms curve: "linear" at 20ms }
                 cue("audio/edge") at 0ms
             }
         "#,
@@ -1056,7 +1056,7 @@ mod tests {
             from A -> B {
                 handoff: wait-exit
                 &outgoing { transition opacity duration: 500ms curve: "linear" phase: exit }
-                &live { play "fade" duration: 100ms curve: "linear" }
+                &live { play fade duration: 100ms curve: "linear" }
                 cue("audio/edge") at 0ms
             }
         "#,
@@ -1181,7 +1181,7 @@ mod tests {
         let program = linked(
             r#"
             from A -> B {
-                &live { play "fade" duration: (1ms - 1ms) curve: "ease-out" at 5ms }
+                &live { play fade duration: (1ms - 1ms) curve: "ease-out" at 5ms }
                 cue("audio/edge") at 5ms
             }
         "#,

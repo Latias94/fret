@@ -102,7 +102,7 @@ fn external_forms_keep_the_shared_canonical_bytes_and_digest() {
     let digest = descriptor.digest();
     assert_eq!(
         digest,
-        "ec996794957c42398bb082b5f877a0984f68b37f8968c76f3d99b39fdb9be216"
+        "7abb59692ccbc7c8b67f1cd4f0f68fc764149d0a59fc4614168f23d2beddd16b"
     );
     let object = scrubber_json();
     let locked = format!(r#"{{"descriptor":{object},"digest":"{digest}"}}"#);
@@ -283,7 +283,7 @@ fn scrubber_docs_and_skin_are_driven_by_the_descriptor() {
     for item in [
         "timeline::Scrubber",
         "visibility` - Presence",
-        "visibility-change",
+        "visibility_change",
         "scrubbing",
         "marker-label",
         "Owner `track`",

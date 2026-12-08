@@ -10,13 +10,13 @@ import "overlay_motion.fret"
     button-variant: ButtonVariant
 }
 
-style (.app-status-tint[tone=success]) { bg: $(status.success-tint) }
-style (.app-status-tint[tone=warning]) { bg: $(status.warning-tint) }
-style (.app-status-tint[tone=danger]) { bg: $(status.danger-tint) }
-style (.app-status-tint[tone=info]) { bg: $(status.info-tint) }
-style (.app-status-ink[tone=success]) { color: $(status.success-ink) }
-style (.app-status-ink[tone=warning]) { color: $(status.warning-ink) }
-style (.app-status-ink[tone=danger]) { color: $(status.danger-ink) }
+style (.app-status-tint[tone=Success]) { bg: $(status.success-tint) }
+style (.app-status-tint[tone=Warning]) { bg: $(status.warning-tint) }
+style (.app-status-tint[tone=Danger]) { bg: $(status.danger-tint) }
+style (.app-status-tint[tone=Info]) { bg: $(status.info-tint) }
+style (.app-status-ink[tone=Success]) { color: $(status.success-ink) }
+style (.app-status-ink[tone=Warning]) { color: $(status.warning-ink) }
+style (.app-status-ink[tone=Danger]) { color: $(status.danger-ink) }
 
 export style (.app-toast-panel.app-overlay-surface) {
     flex-direction: "row"
@@ -144,13 +144,13 @@ style (.app-toast-card-message[data-tone="warning"]) { color: $(status.warning-i
 style (.app-toast-card-message[data-tone="danger"], .app-toast-card-message[data-urgent="true"]) {
     color: $(status.danger-ink)
 }
-style (.app-toast-dismiss[button-variant=ghost]) {
+style (.app-toast-dismiss[button-variant=Ghost]) {
     width: $(control.height-xs)
     flex-shrink: 0
     padding-start: 0px
     padding-end: 0px
 }
-style (.app-toast-expand[button-variant=outline]) {
+style (.app-toast-expand[button-variant=Outline]) {
     grid-row: 1
     justify-self: "end"
 }
@@ -166,11 +166,11 @@ template ToastCard {
             value: ""
             selectable: true
         }
-        button &toast_action @part(toast-action) @fact(button-variant, outline) {
+        button &toast_action @part(toast-action) @fact(button-variant, Outline) {
             class: "app-button app-button-text app-button-variant-outline app-button-size-xs"
             label: action_label
         }
-        button &toast_dismiss @part(toast-dismiss) @fact(button-variant, ghost) {
+        button &toast_dismiss @part(toast-dismiss) @fact(button-variant, Ghost) {
             key: "toast_dismiss"
             class: "app-button app-button-text app-toast-dismiss app-button-variant-ghost app-button-size-xs"
             aria-label: dismiss_label
@@ -183,7 +183,7 @@ template ToastCard {
     }
 }
 export template ToastViewport {
-    param tone: StatusTone = info
+    param tone: StatusTone = Info
     param dismiss_label: String = "Dismiss notification"
     param action_label: String = "Open"
     param expand_label: String = "Toggle notifications"
@@ -195,7 +195,7 @@ export template ToastViewport {
         visible-count: 3
         peek-size: 6
         swipe-motion: true
-        button &toast_expand @part(trigger) @fact(button-variant, outline) {
+        button &toast_expand @part(trigger) @fact(button-variant, Outline) {
             class: "app-button app-button-text app-toast-expand app-button-variant-outline app-button-size-xs"
             label: expand_label
         }
@@ -215,7 +215,7 @@ export template Toast {
     param placement: String = "above-end"
     param title: String = "Notification"
     param message: String = ""
-    param tone: StatusTone = info
+    param tone: StatusTone = Info
     param dismiss_label: String = "Dismiss notification"
     param show_dismiss: Bool = false
     event dismiss()
@@ -232,8 +232,8 @@ export template Toast {
                 key: "toast_panel"
                 class: "app-overlay-surface app-toast-panel app-status-tint"
                 width: presentation == "floating" ? min(320, $(env.vw) - 2 * $(space.lg)) : "100%"
-                role: match (tone) { danger => "alert", _ => "status" }
-                aria-live: match (tone) { danger => "assertive", _ => "polite" }
+                role: match (tone) { Danger => "alert", _ => "status" }
+                aria-live: match (tone) { Danger => "assertive", _ => "polite" }
                 layer: presentation == "floating" ? "persistent" : null
                 open: open
                 placement: placement
@@ -264,7 +264,7 @@ export template Toast {
                 }
                 slot actions {
                     if (show_dismiss) {
-                        button &toast_dismiss @part(close) @fact(button-variant, ghost) {
+                        button &toast_dismiss @part(close) @fact(button-variant, Ghost) {
                             key: "toast_dismiss"
                             class: "app-button app-button-text app-toast-dismiss app-button-variant-ghost app-button-size-xs"
                             aria-label: dismiss_label

@@ -15,7 +15,7 @@
     {"key":"item-key","type":"RowKey","nullable":false,"modes":["fixed","read"],"forward":false,"effects":["identity"]}
   ],
   "ports": [
-    {"id":"visibility","property":"visible","default":"default-visible","request":"visibility-change","phase":"presence","commit":["change"]}
+    {"id":"visibility","property":"visible","default":"default-visible","request":"visibility_change","phase":"presence","commit":["change"]}
   ],
   "parts": [
     {"id":"track","placement":"descendant","role":"primary","min":1,"max":1},
@@ -23,7 +23,7 @@
     {"id":"marker-label","placement":"descendant","role":"primary","min":0,"key":"item-key","pair":"marker"}
   ],
   "events": [
-    {"key":"visibility-change","owner":"root","payload":{"kind":"value","type":"Bool","nullable":false}}
+    {"key":"visibility_change","owner":"root","payload":{"kind":"value","type":"Bool","nullable":false}}
   ],
   "outputs": [
     {"key":"scrubbing","source":"track","owner":"controller","type":"Bool","visibility":"public","use":"paint"}

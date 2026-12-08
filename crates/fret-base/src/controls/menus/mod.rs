@@ -54,7 +54,7 @@ const OPEN: ControlPortSpec = ControlPortSpec {
     phase: fret_data::schema::PortPhase::Presence,
     name: "open",
     default_prop: Some("default-open"),
-    request_action: Some("open-change"),
+    request_action: Some("open_change"),
     kind: PortKind::Bool,
 };
 const CHECKED: ControlPortSpec = ControlPortSpec::value(PortKind::Bool);
@@ -91,7 +91,7 @@ pub(crate) const MENU: ControlSpec = ControlSpec {
     sandbox_tag: SandboxTags::BOX,
     parts: &POPUP_PARTS,
     schema_parts: &schema_parts(POPUP_PARTS),
-    ports: &[OPEN, action_port("open-change"), action_port("select")],
+    ports: &[OPEN, action_port("open_change"), action_port("select")],
     focus_owner: Some(TRIGGER),
     active_descendant_target: None,
     keyed_parts: &[ITEM],

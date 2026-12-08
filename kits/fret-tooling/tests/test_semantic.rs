@@ -129,7 +129,7 @@ fn external_descriptor_drives_completion_hover_and_diagnostics() {
         package: "timeline".into(),
         ..Default::default()
     };
-    let text = "@fret(1)\ntemplate Demo {\n  Scrubber &scrubber {\n    visible: true\n    box @part(track)\n    box @visual-from(&scrubber, scrubbing)\n    on visibility-change(value) => emit changed(value)\n  }\n}\n";
+    let text = "@fret(1)\ntemplate Demo {\n  Scrubber &scrubber {\n    visible: true\n    box @part(track)\n    box @visual-from(&scrubber, scrubbing)\n    on visibility_change(value) => emit changed(value)\n  }\n}\n";
     let index = DocumentIndex::new("demo.fret", text);
     assert!(index.parse().is_ok(), "{:?}", index.parse().diagnostics());
     let completion = complete(&index, &catalog, &scope, at(&index, "visible:"));
@@ -137,7 +137,7 @@ fn external_descriptor_drives_completion_hover_and_diagnostics() {
         (CompletionKind::Property, "visible"),
         (CompletionKind::Port, "visibility"),
         (CompletionKind::Part, "track"),
-        (CompletionKind::Event, "visibility-change"),
+        (CompletionKind::Event, "visibility_change"),
         (CompletionKind::Output, "scrubbing"),
         (CompletionKind::Directive, "visual-from"),
     ] {
@@ -451,7 +451,7 @@ fn rename_public_part_preserves_private_mapping_and_forwarding_alias() {
 }
 
 #[test]
-fn rename_linked_motion_and_themes_keeps_quotes_and_unrelated_strings() {
+fn rename_nominal_motion_and_theme_references_preserves_unrelated_strings() {
     let definition = DocumentIndex::new(
         "motion.fret",
         "@fret(1)\nexport keyframes pulse { to { opacity: 1 } }\nexport theme dark {}\n",
@@ -460,17 +460,17 @@ fn rename_linked_motion_and_themes_keeps_quotes_and_unrelated_strings() {
         "barrel.fret",
         "@fret(1)\nexport import \"motion.fret\" as skin\n",
     );
-    let text = r##"@fret(1)
+    let text = r#"@fret(1)
 import "barrel.fret" as ui
 enum State { Start, End }
 template Main {
     state phase: State = Start
     choreography flow(phase) {
-        from Start -> End { &panel { play "ui::skin::p\u{75}lse" duration: 100ms curve: "linear" } }
+        from Start -> End { &panel { play ui::skin::pulse duration: 100ms curve: "linear" } }
     }
-    box &panel @animation(track: "pulse", frames: r#"ui::skin::pulse"#, duration: 100ms, curve: "linear") @theme(apply: ["ui::skin::dark"]) { text("ui::skin::dark") }
+    box &panel @animation(track: "pulse", frames: ui::skin::pulse, duration: 100ms, curve: "linear") @theme(apply: [ui::skin::dark]) { text("ui::skin::dark") }
 }
-"##;
+"#;
     let consumer = DocumentIndex::new("app.fret", text);
     let projections = [
         projection(&definition),
@@ -485,10 +485,9 @@ template Main {
     ];
     for (old, new, expected) in [
         (
-            "p\\u{75}lse",
+            "pulse",
             "appear",
-            text.replace("p\\u{75}lse", "appear")
-                .replace("ui::skin::pulse", "ui::skin::appear"),
+            text.replace("ui::skin::pulse", "ui::skin::appear"),
         ),
         (
             "dark",
@@ -557,7 +556,7 @@ import "definitions.fret" as lib
 import { maximum, base } from "definitions.fret"
 template Main {
     param maximum: Int = 1
-    box @theme(apply: [base, ...[...[lib::base, "base"]]]) {
+    box @theme(apply: [base, ...[...[lib::base, base]]]) {
         for row in ([1, 2]) key (row) @bounded(max: maximum) { text(f"{row}") }
         for _ @virtual(adapter: "data-table", capacity: lib::maximum) { text("Row") }
         for _ @virtual(adapter: "audit-cells", rows: maximum, cols: lib::maximum) { text("Cell") }

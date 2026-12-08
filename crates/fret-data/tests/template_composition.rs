@@ -394,8 +394,11 @@ fn manifest_traces_context_aliases_through_projected_slots_and_wrapper_calls() {
         r#"
         @fret(1)
 
+        context shared: Int
+        extern score: Int
+        extern unrelated: Int
         template Edit {
-            consume "shared" as value: Value
+            consume inout! shared as value
             button {
                 value: "Run"
                 on click => {
@@ -407,10 +410,13 @@ fn manifest_traces_context_aliases_through_projected_slots_and_wrapper_calls() {
             Edit()
         }
         template Compound {
-            param inout! target: Value
-            provide "shared" <=> target
+            param inout! target: Int
+            provide shared <=> target
             box {
-                provide "shared" <=> unrelated
+                box {
+                    provide shared <=> unrelated
+                    box
+                }
                 slot actions
             }
         }
@@ -459,13 +465,14 @@ fn compile_checks_context_in_inactive_branches_and_projected_slots() {
             r#"
 @fret(1)
 
+context missing: Bool
 template Reader {{
-    consume "missing" as missing: Value
+    consume inout! missing as missing
     box
 }}
 template Card {{
     box {{
-        provide "missing": true
+        box {{ provide missing: true; box }}
         slot actions
     }}
 }}
@@ -475,11 +482,15 @@ template Main {{
             "#,
         );
         let error = parse_blueprint(&source).unwrap().compile(&[]).unwrap_err();
-        assert!(error.message.contains("no lexical provider for `missing`"));
-        assert!(source[error.span.start..].starts_with("consume \"missing\""));
+        assert!(
+            error
+                .message
+                .contains("no writable lexical provider for `missing`")
+        );
+        assert!(source[error.span.start..].starts_with("consume inout! missing"));
         let valid = source.replace(
             "template Main {",
-            "template Main { provide \"missing\": true;",
+            "template Main { state backing: Bool = true; provide missing <=> backing;",
         );
         parse_blueprint(&valid).unwrap().compile(&[]).unwrap();
     }
@@ -493,9 +504,10 @@ fn writable_context_aliases_keep_vector_component_access() {
     let source = r#"
         @fret(1)
 
+        context shared: Vec2
         extern position: Vec2 = "position"
         template Edit {
-            consume inout "shared" as point: Vec2
+            consume inout! shared as point
             button {
                 value: "Set"
                 on click => {
@@ -507,7 +519,7 @@ fn writable_context_aliases_keep_vector_component_access() {
             }
         }
         template Main {
-            provide "shared" <=> position
+            provide shared <=> position
             Edit()
         }
     "#;
@@ -724,14 +736,15 @@ template Main {
 }
 
 #[test]
-fn nested_compounds_export_only_their_declared_slot_context() {
+fn nested_compounds_use_the_nearest_slot_context_provider() {
     let (mut tree, mut store, mut mount) = mount(
         r#"
         @fret(1)
 
+        context dialog_open: Bool
         template DialogRoot {
             state open: Bool = false
-            provide "dialog.open" <=> open
+            provide dialog_open <=> open
             computed caption: Value = open ? "open" : "closed"
             box {
                 text {
@@ -744,12 +757,11 @@ fn nested_compounds_export_only_their_declared_slot_context() {
         }
         template Card {
             box {
-                provide "dialog.open": true
                 slot default
             }
         }
         template DialogTrigger {
-            consume inout "dialog.open" as dialog_open: Value
+            consume inout! dialog_open as dialog_open
             button {
                 value: "Open"
                 on click => {
@@ -825,7 +837,7 @@ fn malformed_template_calls_report_the_authored_location() {
         ),
         (
             "NeedsContext",
-            "no lexical provider for `missing`",
+            "no writable lexical provider for `missing`",
             "consume",
         ),
     ] {
@@ -833,12 +845,13 @@ fn malformed_template_calls_report_the_authored_location() {
             r#"
 @fret(1)
 
+context missing: Bool
 template Field {{
     param label: Value
     slot default
 }}
 template NeedsContext {{
-    consume "missing" as missing: Value
+    consume inout! missing as missing
     box
 }}
 template Main {{
@@ -863,19 +876,21 @@ template Main {{
 fn read_only_context_cannot_be_reexported_or_bound_for_write() {
     for (body, located) in [
         ("text_input { value <=> value }", "value"),
-        (r#"provide "relay" <=> value; box"#, "value"),
+        ("provide relay <=> value; box", "value"),
     ] {
         let source = format!(
             r#"
 @fret(1)
 
+context shared: String = "fallback"
+context relay: String
 template Reader {{
-    consume "shared" as value: Value
+    consume shared as value
     {body}
 }}
 template Main {{
     state backing: String = "seed"
-    provide "shared": backing
+    provide shared: backing
     Reader()
 }}
 "#

@@ -12,7 +12,7 @@
 // Use variant=card when the surrounding card already supplies the outer border.
 @fret(1)
 
-export enum DataTableVariant { default, card }
+export enum DataTableVariant { Default, Card }
 
 export struct DataTableColumn {
     id: RowKey
@@ -38,7 +38,7 @@ style (.app-data-table) {
     border-color: $(border.subtle)
     radius: $(radius.lg)
 }
-style (.app-data-table[variant=card]) {
+style (.app-data-table[variant=Card]) {
     border-width: 0
     radius: $(radius.md)
 }
@@ -115,7 +115,7 @@ style (.app-data-table-empty) {
 }
 export template DataTable {
     param label: String = "Data table"
-    param variant: DataTableVariant = default
+    param variant: DataTableVariant = Default
     param row_height: Int = 30
     param viewport_height: Int = 96
     param columns: List<DataTableColumn>? = null

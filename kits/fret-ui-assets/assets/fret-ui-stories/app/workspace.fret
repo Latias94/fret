@@ -147,7 +147,7 @@ export template WorkspacePage {
                                 align-self: "start"
                                 Button(
                                     label: t("Publish preview", fallback: "Publish preview"),
-                                    variant: outline,
+                                    variant: Outline,
                                     disabled: true,
                                 )
                             }
@@ -200,14 +200,14 @@ export template WorkspacePage {
                         detail: "PNG · 1920 × 1080",
                         visible: contains("review.png", lower(trim(file_search))),
                         label: "Ready",
-                        tone: success,
+                        tone: Success,
                     )
                     RecentExport(
                         name: "Draft.jpeg",
                         detail: "JPEG / 960 × 540",
                         visible: contains("draft.jpeg", lower(trim(file_search))),
                         label: "Saved",
-                        tone: neutral,
+                        tone: Neutral,
                         last: true,
                     )
                     if (!contains("review.png", lower(trim(file_search))) && !contains(

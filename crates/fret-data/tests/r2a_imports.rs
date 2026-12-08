@@ -34,7 +34,7 @@ theme internal { style (.panel) { opacity: 0.4 } }
 export theme pale { export style (.panel) { opacity: 0.5 } }
 export theme dim { export style (.panel) { opacity: 0.25 } }
 export template Panel {
-    box @theme(apply: "internal") { key: "internal"; class: "panel" }
+    box @theme(apply: internal) { key: "internal"; class: "panel" }
 }
 "#;
 
@@ -55,14 +55,14 @@ template Main {
     state mode: Mode = Ready
     choreography flow(mode) {
         from Ready -> Active {
-            &panel { play "ui::skin::appear" duration: 100ms curve: "linear" }
+            &panel { play ui::skin::appear duration: 100ms curve: "linear" }
         }
     }
-    box &panel @theme(apply: ["ui::skin::pale", r"ui::skin::dim"]) {
+    box &panel @theme(apply: [ui::skin::pale, ui::skin::dim]) {
         class: "panel"
         key: "panel"
     }
-    box @animation(track: "entrance", frames: "ui::skin::appear", duration: 100ms, curve: "linear")
+    box @animation(track: "entrance", frames: ui::skin::appear, duration: 100ms, curve: "linear")
     ui::skin::Panel()
 }
 "#;
@@ -85,22 +85,22 @@ fn motion_and_theme_names_require_visible_exports() {
     for (imports, reference, diagnostic) in [
         (
             "import \"barrel.fret\" as ui",
-            "@theme(apply: \"ui::skin::internal\")",
+            "@theme(apply: ui::skin::internal)",
             "unknown theme",
         ),
         (
             "import \"barrel.fret\" as ui",
-            "@animation(track: \"pulse\", frames: \"ui::skin::internal\", duration: 100ms, curve: \"linear\")",
+            "@animation(track: \"pulse\", frames: ui::skin::internal, duration: 100ms, curve: \"linear\")",
             "unknown keyframes",
         ),
         (
             "import \"private.fret\" as ui",
-            "@theme(apply: \"ui::skin::pale\")",
+            "@theme(apply: ui::skin::pale)",
             "unknown theme",
         ),
         (
             "import \"private.fret\" as ui",
-            "@animation(track: \"pulse\", frames: \"ui::skin::appear\", duration: 100ms, curve: \"linear\")",
+            "@animation(track: \"pulse\", frames: ui::skin::appear, duration: 100ms, curve: \"linear\")",
             "unknown keyframes",
         ),
     ] {
@@ -127,7 +127,7 @@ fn exported_keyframes_preserve_their_declaring_module_and_mount_action_grant() {
 import "motion.fret" as ui
 action arrived() = "mod.editor.arrived"
 style (.pulse) {
-    @animation(track: "enter", frames: "ui::pulse", duration: 0ms, curve: "linear")
+    @animation(track: "enter", frames: ui::pulse, duration: 0ms, curve: "linear")
 }
 template Main { box { class: "pulse" } }
 "#;

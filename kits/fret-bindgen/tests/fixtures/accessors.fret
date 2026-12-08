@@ -77,7 +77,7 @@ export template Main {
         box {
             width: $(env.vw)
         }
-        text &named @theme(apply: "banner") {
+        text &named @theme(apply: banner) {
             key: "named"
             value: $(caption)
         }

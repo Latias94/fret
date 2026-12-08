@@ -23,7 +23,7 @@ keyframes lean {
     }
 }
 style (.projected) {
-    @animation(track: "lean", frames: "lean", duration: 1000.0ms, curve: "linear")
+    @animation(track: "lean", frames: lean, duration: 1000.0ms, curve: "linear")
     blend-mode: "lighten"
     clip-path: "polygon(0% 0%, 100% 0%, 100% 100%, 0% 100%)"
 }

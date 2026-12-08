@@ -676,14 +676,6 @@ impl<'a> Parser<'a> {
             ""
         }
     }
-    fn motion_reference(&mut self, read_legacy: impl FnOnce(&mut Self)) {
-        // TODO(wave-4-cutover): Require Name in play, @animation frames and @theme apply.
-        if matches!(self.kind(), K::String | K::Raw) {
-            read_legacy(self);
-        } else {
-            self.name();
-        }
-    }
     fn numeric(&mut self, mode: Num) -> &'a str {
         if self.kind() != K::NumCandidate {
             self.missing(D::InvalidNumberSuffix, "expected numeric candidate");
@@ -750,7 +742,8 @@ enum Num {
 }
 const BINDINGS: &[K] = &[K::Colon, K::Bind, K::BindForward];
 const LAYERS: &[&str] = &["reset", "base", "components", "overrides"];
-fn value(s: &str) -> bool {
+/// Checks the spelling of a Fret value name, including authored event keys.
+pub fn value(s: &str) -> bool {
     let mut parts = s.split('_');
     parts.next().is_some_and(key_head) && parts.all(segment)
 }

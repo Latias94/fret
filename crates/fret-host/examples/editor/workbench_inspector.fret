@@ -436,9 +436,9 @@ export template PropertyInspector {
                             overridden: row.override == "overridden" || row.override == "mixed",
                             can_reset: true,
                             keyframe_state: (
-                                row.driven == true ? KeyframeState::driven :
-                                row.keyframe == "keyed-at-playhead" ? KeyframeState::keyed :
-                                row.keyframe == "animated-unkeyed" || row.keyframe == "mixed" ? KeyframeState::animated : KeyframeState::none
+                                row.driven == true ? KeyframeState::Driven :
+                                row.keyframe == "keyed-at-playhead" ? KeyframeState::Keyed :
+                                row.keyframe == "animated-unkeyed" || row.keyframe == "mixed" ? KeyframeState::Animated : KeyframeState::None
                             ),
                             can_keyframe: row.keyframe != "unsupported" && row.keyframe != "unavailable",
                         ) {

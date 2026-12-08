@@ -118,8 +118,8 @@ export template WrongKind { box }
 }
 
 #[test]
-fn nominal_play_uses_the_same_module_projection_as_quoted_play() {
-    for name in ["motion::pulse", "\"motion::pulse\"", "local"] {
+fn nominal_play_links_local_and_imported_keyframes() {
+    for name in ["motion::pulse", "local"] {
         let source = format!(
             "@fret(1)\nimport \"motion.fret\" as motion\n\
              keyframes local {{ from {{ @cue(marker, \"motion/nominal\") }} }}\n{}",
@@ -176,7 +176,7 @@ keyframes pulse {
 }
 template Main {
     box &panel {
-        @animation(track: "pulse", frames: "pulse", duration: 100ms, curve: "linear", restart: sequence)
+        @animation(track: "pulse", frames: pulse, duration: 100ms, curve: "linear", restart: sequence)
         opacity: 0.8
     }
 }"#;
@@ -444,7 +444,7 @@ fn impulse_linking_checks_the_declared_type_before_storage_erasure() {
     ] {
         for directive in [
             "@focus { request: sequence }",
-            r#"@animation(track: "pulse", frames: "pulse", duration: 100ms, curve: "linear", restart: sequence)"#,
+            r#"@animation(track: "pulse", frames: pulse, duration: 100ms, curve: "linear", restart: sequence)"#,
         ] {
             let source = format!(
                 r#"@fret(1)
@@ -557,7 +557,7 @@ template Main {
     box &other { focusable: true }
     box &target {
         focusable: true
-        @animation(track: "pulse", frames: "pulse", duration: 100ms, curve: "linear", restart: sequence)
+        @animation(track: "pulse", frames: pulse, duration: 100ms, curve: "linear", restart: sequence)
         @focus { request: sequence }
     }
 }"#;
@@ -610,7 +610,7 @@ keyframes pulse { from { @cue(marker, "motion/start") } }
 template Main {
     for row, idx in (rows) key (row.self) {
         box {
-            @animation(track: "pulse", frames: "pulse", duration: 100ms, curve: "linear", delay: min(idx * spacing / divisor, 300ms), restart: sequence)
+            @animation(track: "pulse", frames: pulse, duration: 100ms, curve: "linear", delay: min(idx * spacing / divisor, 300ms), restart: sequence)
         }
     }
 }"#;

@@ -111,7 +111,7 @@ export template AssetGrid {
     param tile_height: Int = 64
     param view_height: Int = 144
     param sticky_headers: Bool = true
-    param virtual: Bool = false
+    param virtualized: Bool = false
     param content_height: Int = 0
     param multiple: Bool = false
     param inout selection: Value? = null
@@ -122,7 +122,7 @@ export template AssetGrid {
     forward root: Props<Layout, Paint, A11y>
     col &asset_browser @part(asset-browser) ...root {
         class: "studio-asset-grid"
-        on context-menu => emit self::context_menu()
+        on context_menu => emit self::context_menu()
         box &header @part(header) {
             key: "header"
             class: "studio-panel-header"
@@ -136,7 +136,7 @@ export template AssetGrid {
             }
             slot tools
         }
-        if (virtual) {
+        if (virtualized) {
             listbox &assets_listbox @part(grid) {
                 key: "assets-listbox"
                 class: "studio-asset-listbox"

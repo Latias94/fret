@@ -619,7 +619,7 @@ fn flush_admits_the_incoming_branch_and_retained_exit_together() {
 @fret(1)
 extern first: Bool
 keyframes depart { from { opacity: 1 } to { opacity: 0 } }
-style (.retained) { @animation(track: "leave", frames: "depart", duration: 1s, curve: "linear", phase: "exit") }
+style (.retained) { @animation(track: "leave", frames: depart, duration: 1s, curve: "linear", phase: "exit") }
 template Main {
     if (first) { box { key: "first"; class: "retained"; isolate-layer: true } }
     else { box { key: "next"; isolate-layer: true } }

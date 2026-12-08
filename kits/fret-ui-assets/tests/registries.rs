@@ -1299,12 +1299,12 @@ fn catalogs_parse_every_file_and_include_the_canonical_tokens() {
         (
             "app",
             APP_FILES,
-            ["light", "dark", "high-contrast", "comfortable"].as_slice(),
+            ["light", "dark", "high_contrast", "comfortable"].as_slice(),
         ),
         (
             "studio",
             STUDIO_FILES.as_slice(),
-            ["light", "dark", "slate_dark", "high-contrast"].as_slice(),
+            ["light", "dark", "slate_dark", "high_contrast"].as_slice(),
         ),
     ] {
         let mut pack = Pack::read(kind);
@@ -1550,6 +1550,7 @@ fn revision_with_content(
     };
     let theme_alias = if aliased { " as palette" } else { "" };
     let token_namespace = if aliased { "palette::" } else { "" };
+    let theme = theme.replace('-', "_");
     let source = format!(
         r#"
         @fret(1)
@@ -1564,7 +1565,7 @@ fn revision_with_content(
             import "{prefix}themes/dark.fret"{theme_alias}
         }}
         theme high_contrast {{
-            import "{prefix}themes/high-contrast.fret"{theme_alias}
+            import "{prefix}themes/high_contrast.fret"{theme_alias}
         }}
         template Fixture {{
             box &viewport {{
@@ -2145,13 +2146,14 @@ fn registry_palettes_separate_resting_borders_from_contrast_affordances() {
                     r#"
                     @fret(1)
 
-                    import "@fret-ui/{registry}/themes/{theme}.fret"
+                    import "@fret-ui/{registry}/themes/{theme_module}.fret"
                     template Fixture {{
                         box {{
                             bg: $(surface.base)
                         }}
                     }}
-                    "#
+                    "#,
+                    theme_module = theme.replace('-', "_"),
                 ),
                 (160.0, 32.0),
                 DataStore::new(),
@@ -2307,7 +2309,7 @@ fn studio_high_contrast_keeps_number_text_legible_over_full_fills() {
         r#"
         @fret(1)
 
-        import "@fret-ui/studio/themes/high-contrast.fret"
+        import "@fret-ui/studio/themes/high_contrast.fret"
         import "@fret-ui/studio/components/scrub_number.fret"
         import "@fret-ui/studio/components/property_row.fret"
         template Fixture {
@@ -2377,7 +2379,7 @@ fn app_high_contrast_separates_slider_fill_track_and_card() {
         r#"
         @fret(1)
 
-        import "@fret-ui/app/themes/high-contrast.fret"
+        import "@fret-ui/app/themes/high_contrast.fret"
         import "@fret-ui/app/components/card.fret"
         import "@fret-ui/app/components/slider.fret"
         template Fixture {
@@ -3603,7 +3605,7 @@ fn menu_checks_settle_with_host_receipts_and_local_defaults() {
         Finder::Role(role).and(Finder::Label(name))
     }
 
-    let items = |host_check: bool, host_radio: bool, local_default: bool| {
+    let items = |radio_kind: &str, host_check: bool, host_radio: bool, local_default: bool| {
         [
             record([
                 ("id", 10.into()),
@@ -3614,14 +3616,14 @@ fn menu_checks_settle_with_host_receipts_and_local_defaults() {
             record([
                 ("id", 11.into()),
                 ("label", "Host radio A".into()),
-                ("kind", "radio".into()),
+                ("kind", radio_kind.into()),
                 ("group", "host".into()),
                 ("checked", UiValue::Bool(!host_radio)),
             ]),
             record([
                 ("id", 12.into()),
                 ("label", "Host radio B".into()),
-                ("kind", "radio".into()),
+                ("kind", radio_kind.into()),
                 ("group", "host".into()),
                 ("checked", UiValue::Bool(host_radio)),
             ]),
@@ -3633,34 +3635,39 @@ fn menu_checks_settle_with_host_receipts_and_local_defaults() {
             record([
                 ("id", "radio-a".into()),
                 ("label", "Local radio A".into()),
-                ("kind", "radio".into()),
+                ("kind", radio_kind.into()),
                 ("group", "local".into()),
                 ("default_checked", true.into()),
             ]),
             record([
                 ("id", "radio-b".into()),
                 ("label", "Local radio B".into()),
-                ("kind", "radio".into()),
+                ("kind", radio_kind.into()),
                 ("group", "local".into()),
             ]),
         ]
     };
-    for (registry, module, item_type, menu) in [
+    for (registry, module, item_type, radio_kind, menu) in [
         (
             "app",
             "menu",
             "MenuItem",
+            "radio",
             r#"Menu(trigger_label: "Options", items: entries, check_request: check)"#,
         ),
         (
             "studio",
             "context_menu",
             "MenuEntry",
+            "Radio",
             r#"ContextMenu(label: "Options", items: entries, check_request: check) {
                 slot trigger { text("Options") }
             }"#,
         ),
     ] {
+        let items = |host_check, host_radio, local_default| {
+            items(radio_kind, host_check, host_radio, local_default)
+        };
         let mut store = DataStore::new();
         set_list(&mut store, "entries", items(false, false, true));
         let entries = store.path("entries");
@@ -4268,7 +4275,7 @@ fn studio_context_menu_opens_at_the_keyboard_target_and_dispatches_the_command_i
             record([
                 ("id", text("lock")),
                 ("label", text("Lock")),
-                ("kind", text("checkbox")),
+                ("kind", text("Checkbox")),
                 ("checked", true.into()),
                 ("disabled", true.into()),
             ]),
@@ -4381,7 +4388,7 @@ fn studio_menu_bar_switches_to_the_hovered_menu() {
                     record([
                         ("id", text("snap")),
                         ("label", text("Snap")),
-                        ("kind", text("checkbox")),
+                        ("kind", text("Checkbox")),
                         ("default_checked", false.into()),
                     ]),
                 ],
@@ -4638,7 +4645,7 @@ fn studio_high_contrast_theme_matches_the_surface_preference_and_contrast_target
             import "themes/dark.fret"
         }
         theme high_contrast @theme(contrast: true) {
-            import "themes/high-contrast.fret"
+            import "themes/high_contrast.fret"
         }
         template Fixture {
             box &panel {

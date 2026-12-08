@@ -46,7 +46,7 @@ const EXPANDED: ControlPortSpec = ControlPortSpec {
     name: "expanded",
     kind: PortKind::Bool,
     default_prop: Some("default-expanded"),
-    request_action: Some("expanded-change"),
+    request_action: Some("expanded_change"),
 };
 const TOAST_ATTRS: &[&str] = &[
     "data-state",

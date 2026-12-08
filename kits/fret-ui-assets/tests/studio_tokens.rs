@@ -12,7 +12,7 @@ use fret_render::{Color, linear_srgb_to_oklab, oklab_to_linear_srgb};
 use fret_test::FretTester;
 use fret_ui_assets::BuiltinAssetProvider;
 
-const PALETTES: [&str; 4] = ["dark", "slate_dark", "light", "high-contrast"];
+const PALETTES: [&str; 4] = ["dark", "slate_dark", "light", "high_contrast"];
 const SURFACES: [&str; 10] = [
     "viewport", "track", "frame", "input", "panel", "section", "control", "hover", "pressed",
     "overlay",
@@ -207,7 +207,7 @@ fn studio_ink_and_affordances_keep_contrast_on_their_workbench_surfaces() {
     for theme in PALETTES {
         let ui = mount_palette(theme);
         let paint = |name: &str| token(&ui, name).as_color().unwrap();
-        let high_contrast = theme == "high-contrast";
+        let high_contrast = theme == "high_contrast";
         let check = |ink: &str, ground: &str, floor| {
             let ratio = contrast(paint(ink), paint(ground));
             assert!(
@@ -316,7 +316,7 @@ fn studio_ink_and_affordances_keep_contrast_on_their_workbench_surfaces() {
             let ink = format!("axis.{axis}.ink");
             for role in [format!("axis.{axis}.base"), ink.clone()] {
                 let [_, a, b] = oklab(paint(&role));
-                let range = if theme == "high-contrast" && role == ink {
+                let range = if theme == "high_contrast" && role == ink {
                     0.10..=0.17
                 } else {
                     0.14..=0.17

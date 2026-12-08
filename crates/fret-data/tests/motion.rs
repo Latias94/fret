@@ -137,8 +137,8 @@ fn named_tracks_and_stagger_use_the_reactive_row_scope() {
             }
         }
         style (.stagger) {
-            @animation(track: "fade", frames: "fade", duration: 200.0ms, curve: "linear", fill: "both")
-            @animation(track: "slide", frames: "slide", duration: 200.0ms, curve: "linear", fill: "both")
+            @animation(track: "fade", frames: fade, duration: 200.0ms, curve: "linear", fill: "both")
+            @animation(track: "slide", frames: slide, duration: 200.0ms, curve: "linear", fill: "both")
         }
         template Main {
             for row, idx in (rows) key (row.self) {
@@ -212,10 +212,10 @@ fn clearing_one_animation_leaves_other_tracks_at_their_playhead() {
             }
         }
         style (.moving:not(.clear)) {
-            @animation(track: "fade", frames: "fade", duration: 1000ms, curve: "linear", fill: "both")
+            @animation(track: "fade", frames: fade, duration: 1000ms, curve: "linear", fill: "both")
         }
         style (.moving) {
-            @animation(track: "slide", frames: "slide", duration: 1000.0ms, curve: "linear", fill: "both")
+            @animation(track: "slide", frames: slide, duration: 1000.0ms, curve: "linear", fill: "both")
         }
         template Main {
             box @class(clear, clear) {
@@ -890,7 +890,7 @@ fn keyframes_animate_outer_and_inset_shadows_in_the_same_stack() {
             bevel: #ffffff80
         }
         style (.animated) {
-            @animation(track: "shadow-motion", frames: "shadow_motion", duration: 1000ms, curve: "linear")
+            @animation(track: "shadow-motion", frames: shadow_motion, duration: 1000ms, curve: "linear")
         }
         keyframes shadow_motion {
             from {
@@ -942,11 +942,11 @@ fn keyframes_stay_at_their_playhead_through_reload_and_can_be_removed() {
         @fret(1)
 
         style (.pulse) {
-            @animation(track: "pulse", frames: "pulse", duration: 1000.0ms, curve: "linear", iterations: "infinite")
+            @animation(track: "pulse", frames: pulse, duration: 1000.0ms, curve: "linear", iterations: "infinite")
             @transition(opacity, 200.0ms, "linear")
         }
         style (.essential) {
-            @animation(track: "essential", frames: "pulse", duration: 1000ms, curve: "linear", iterations: "infinite")
+            @animation(track: "essential", frames: pulse, duration: 1000ms, curve: "linear", iterations: "infinite")
         }
         keyframes pulse {
             to {
@@ -1020,7 +1020,7 @@ fn keyframes_stay_at_their_playhead_through_reload_and_can_be_removed() {
     assert_eq!(tree.style(essential).unwrap().opacity, 0.75);
 
     let removed = source.replace(
-        r#"@animation(track: "pulse", frames: "pulse", duration: 1000.0ms, curve: "linear", iterations: "infinite")"#,
+        r#"@animation(track: "pulse", frames: pulse, duration: 1000.0ms, curve: "linear", iterations: "infinite")"#,
         "",
     );
     patch_blueprint(&mut tree, &mut store, &mut mounted, document(&removed)).unwrap();
@@ -1053,7 +1053,7 @@ style (box) { @transition(opacity, 180.0ms, "steps") }"#,
         ),
         (
             r#"@fret(1)
-style (box) { @animation(track: "missing", frames: "missing", duration: 1000ms, curve: "linear") }"#,
+style (box) { @animation(track: "missing", frames: missing, duration: 1000ms, curve: "linear") }"#,
             "unknown keyframes",
         ),
         (
@@ -1191,16 +1191,16 @@ fn delayed_keyframes_apply_all_fill_modes_and_yield_to_binding_updates() {
             }
         }
         style (.none) {
-            @animation(track: "pulse", frames: "pulse", duration: 1000.0ms, curve: "linear", delay: 250.0ms, iterations: 2, direction: "alternate")
+            @animation(track: "pulse", frames: pulse, duration: 1000.0ms, curve: "linear", delay: 250.0ms, iterations: 2, direction: "alternate")
         }
         style (.forwards) {
-            @animation(track: "pulse", frames: "pulse", duration: 1000.0ms, curve: "linear", delay: 250.0ms, iterations: 2, direction: "alternate", fill: "forwards")
+            @animation(track: "pulse", frames: pulse, duration: 1000.0ms, curve: "linear", delay: 250.0ms, iterations: 2, direction: "alternate", fill: "forwards")
         }
         style (.backwards) {
-            @animation(track: "pulse", frames: "pulse", duration: 1000.0ms, curve: "linear", delay: 250.0ms, iterations: 2, direction: "alternate", fill: "backwards")
+            @animation(track: "pulse", frames: pulse, duration: 1000.0ms, curve: "linear", delay: 250.0ms, iterations: 2, direction: "alternate", fill: "backwards")
         }
         style (.both) {
-            @animation(track: "pulse", frames: "pulse", duration: 1000.0ms, curve: "linear", delay: 250.0ms, iterations: 2, direction: "alternate", fill: "both")
+            @animation(track: "pulse", frames: pulse, duration: 1000.0ms, curve: "linear", delay: 250.0ms, iterations: 2, direction: "alternate", fill: "both")
         }
         template Main {
             box {
@@ -1270,7 +1270,7 @@ fn authored_exits_keep_if_and_keyed_rows_inert_until_completion_or_reuse() {
             }
         }
         style (.leave) {
-            @animation(track: "leave", frames: "leave", duration: 1000.0ms, curve: "linear", phase: "exit")
+            @animation(track: "leave", frames: leave, duration: 1000.0ms, curve: "linear", phase: "exit")
         }
         template Main {
             if (visible) {
@@ -1278,7 +1278,7 @@ fn authored_exits_keep_if_and_keyed_rows_inert_until_completion_or_reuse() {
                     value: "If"
                     class: "leave"
                     opacity: 0.8
-                    on animation-end => emit ended()
+                    on animation_end => emit ended()
                 }
             }
             for row in (rows) key (row.id) {
@@ -1286,7 +1286,7 @@ fn authored_exits_keep_if_and_keyed_rows_inert_until_completion_or_reuse() {
                     value: "Row"
                     class: "leave"
                     opacity: 0.8
-                    on animation-end => emit ended()
+                    on animation_end => emit ended()
                 }
             }
         }
@@ -1386,7 +1386,7 @@ fn if_exit_freezes_bound_text_when_starting_clears_before_the_same_flush() {
             }
         }
         style (.message) {
-            @animation(track: "leave", frames: "leave", duration: 1000.0ms, curve: "linear", phase: "exit")
+            @animation(track: "leave", frames: leave, duration: 1000.0ms, curve: "linear", phase: "exit")
         }
         style (.message:starting) {
             opacity: 0.8
@@ -1438,7 +1438,7 @@ fn exiting_overlay_keeps_projected_attributes_across_unrelated_structural_update
             }
         }
         style (.overlay) {
-            @animation(track: "leave", frames: "leave", duration: 1000.0ms, curve: "linear", phase: "exit")
+            @animation(track: "leave", frames: leave, duration: 1000.0ms, curve: "linear", phase: "exit")
         }
         style (box[data-visual-selected]) {
             opacity: 0.5
@@ -1494,15 +1494,15 @@ fn synchronous_if_exit_delivers_each_authored_end_after_removal() {
 
     for (duration, reduced) in [("100ms", true), ("0ms", false)] {
         for handler in [
-            "on animation-end => emit ended()",
-            "on animation-end => { emit ended() }",
+            "on animation_end => emit ended()",
+            "on animation_end => { emit ended() }",
         ] {
             let source = format!(
                 r#"
                 @fret(1)
                 action ended()
                 keyframes leave {{ from {{ opacity: 1 }} to {{ opacity: 0 }} }}
-                style (.leave) {{ @animation(track: "leave", frames: "leave", duration: {duration}, curve: "linear", phase: "exit") }}
+                style (.leave) {{ @animation(track: "leave", frames: leave, duration: {duration}, curve: "linear", phase: "exit") }}
                 template Main {{ if (present) {{ box {{ class: "leave"; {handler} }} }} }}
                 "#
             );
@@ -1553,7 +1553,7 @@ fn canceled_layer_exit_reconciles_the_current_open_port() {
                 }
             }
             style (.overlay) {
-                @animation(track: "leave", frames: "leave", duration: 1000.0ms, curve: "linear", phase: "exit")
+                @animation(track: "leave", frames: leave, duration: 1000.0ms, curve: "linear", phase: "exit")
             }
             template Main {
                 box {
@@ -1561,7 +1561,7 @@ fn canceled_layer_exit_reconciles_the_current_open_port() {
                     layer: "modal"
                     class: "overlay"
                     open: open
-                    on animation-end => emit ended()
+                    on animation_end => emit ended()
                 }
             }
             "#,
@@ -1625,7 +1625,7 @@ fn logically_deleted_exits_freeze_subscriptions_and_revoke_queued_descendant_han
             }
         }
         style (.row) {
-            @animation(track: "leave", frames: "leave", duration: 1000.0ms, curve: "linear", phase: "exit")
+            @animation(track: "leave", frames: leave, duration: 1000.0ms, curve: "linear", phase: "exit")
         }
         template Main {
             for row in (rows) key (row.self) {
@@ -1709,7 +1709,7 @@ fn an_exiting_keyed_row_keeps_its_last_label_until_it_is_removed() {
             }
         }
         style (.row) {
-            @animation(track: "leave", frames: "leave", duration: 1000.0ms, curve: "linear", phase: "exit")
+            @animation(track: "leave", frames: leave, duration: 1000.0ms, curve: "linear", phase: "exit")
         }
         template Main {
             for row in (rows) key (row.id) {
@@ -1781,8 +1781,8 @@ fn closing_a_declarative_modal_restores_focus_and_reopening_restores_authored_pa
             }
         }
         style (.modal) {
-            @animation(track: "enter", frames: "enter", duration: 1000.0ms, curve: "linear")
-            @animation(track: "leave", frames: "leave", duration: 1000.0ms, curve: "linear", phase: "exit")
+            @animation(track: "enter", frames: enter, duration: 1000.0ms, curve: "linear")
+            @animation(track: "leave", frames: leave, duration: 1000.0ms, curve: "linear", phase: "exit")
         }
         template Main {
             button &trigger {
@@ -1892,8 +1892,8 @@ fn closing_a_declarative_modal_restores_focus_and_reopening_restores_authored_pa
 #[test]
 fn reopen_invalidates_resolved_and_unresolved_exit_completions() {
     for handler in [
-        "on animation-end => emit completed()",
-        "on animation-end => { emit completed() }",
+        "on animation_end => emit completed()",
+        "on animation_end => { emit completed() }",
     ] {
         for resolve_first in [true, false] {
             let source = format!(
@@ -1911,7 +1911,7 @@ keyframes leave {{
     }}
 }}
 style (.fade) {{
-    @animation(track: "leave", frames: "leave", duration: 100.0ms, curve: "linear", phase: "exit")
+    @animation(track: "leave", frames: leave, duration: 100.0ms, curve: "linear", phase: "exit")
 }}
 template Main {{
     box &overlay {{
@@ -1969,11 +1969,11 @@ fn synchronous_modal_exits_restore_base_paint_and_emit_one_end_action() {
             action ended()
             state open: Bool = true
             keyframes leave {{ from {{ opacity: 0.8 }} to {{ opacity: 0 }} }}
-            style (.modal) {{ @animation(track: "leave", frames: "leave", duration: {duration}, curve: "linear", phase: "exit") }}
+            style (.modal) {{ @animation(track: "leave", frames: leave, duration: {duration}, curve: "linear", phase: "exit") }}
             template Main {{
                 box &dialog {{
                     class: "modal"; layer: "modal"; open <=> open; opacity: 0.8
-                    on animation-end => emit ended()
+                    on animation_end => emit ended()
                 }}
             }}
             "#
@@ -2030,7 +2030,7 @@ fn layout_transition_moves_visual_geometry_without_running_layout_again() {
                     layout-transition: 1000ms
                     width: 20px
                     height: 20px
-                    on transition-end => emit settled()
+                    on transition_end => emit settled()
                 }
             }
         }
@@ -2163,13 +2163,13 @@ fn timeline_markers_follow_crossings_and_preserve_source_order_on_reverse_passes
             }
         }
         style (.pulse) {
-            @animation(track: "timeline", frames: "timeline", duration: 1000.0ms, curve: "ease-in", delay: 125.0ms, iterations: 2, direction: "alternate")
+            @animation(track: "timeline", frames: timeline, duration: 1000.0ms, curve: "ease-in", delay: 125.0ms, iterations: 2, direction: "alternate")
         }
         template Main {
             box {
                 class: "pulse"
-                on animation-start => emit started()
-                on animation-end => emit ended()
+                on animation_start => emit started()
+                on animation_end => emit ended()
             }
         }
     "#,
@@ -2264,13 +2264,13 @@ fn reduced_motion_snaps_a_delayed_animation_and_publishes_its_terminal_emits() {
             }
         }
         style (&panel) {
-            @animation(track: "entrance", frames: "entrance", duration: 1000ms, delay: 250ms, iterations: 3, fill: "forwards", curve: "linear")
+            @animation(track: "entrance", frames: entrance, duration: 1000ms, delay: 250ms, iterations: 3, fill: "forwards", curve: "linear")
             @cue(animation-start, "sounds/start.ogg")
         }
         template Main {
             box &panel {
-                on animation-start => emit started()
-                on animation-end => emit ended()
+                on animation_start => emit started()
+                on animation_end => emit ended()
             }
         }
     "#,
@@ -2342,7 +2342,7 @@ fn focus_animation_lifecycle_and_markers_retain_the_gamepad_seat() {
             }
         }
         style (.pulse:focus) {
-            @animation(track: "timeline", frames: "timeline", duration: 1000.0ms, curve: "linear")
+            @animation(track: "timeline", frames: timeline, duration: 1000.0ms, curve: "linear")
         }
         style (.pulse) {
             @cue(animation-start, "sounds/start.ogg", param: 0.25)
@@ -2359,8 +2359,8 @@ fn focus_animation_lifecycle_and_markers_retain_the_gamepad_seat() {
                     class: "pulse"
                     width: 60px
                     height: 30px
-                    on animation-start => emit started()
-                    on animation-cancel => emit cancelled()
+                    on animation_start => emit started()
+                    on animation_cancel => emit cancelled()
                 }
             }
         }
@@ -2453,16 +2453,16 @@ fn two_seats_change_the_same_buttons_animation_before_a_single_flush() {
             }
         }
         style (button:focus) {
-            @animation(track: "pulse", frames: "focus", duration: 1000ms, curve: "linear")
+            @animation(track: "pulse", frames: focus, duration: 1000ms, curve: "linear")
         }
         style (button:engaged) {
-            @animation(track: "pulse", frames: "engaged", duration: 2000ms, curve: "linear")
+            @animation(track: "pulse", frames: engaged, duration: 2000ms, curve: "linear")
         }
         template Main {
             button &play {
                 value: "Play"
                 on click => emit play()
-                on animation-cancel => emit cancelled()
+                on animation_cancel => emit cancelled()
             }
         }
     "#,
@@ -2556,7 +2556,7 @@ action old() = "old"; template Main { box &live { width: 32px } }"#,
             }
         }
         style (&live) {
-            @animation(track: "timeline", frames: "timeline", duration: 1000.0ms, curve: "linear")
+            @animation(track: "timeline", frames: timeline, duration: 1000.0ms, curve: "linear")
         }
         template Main {
             box &live {
@@ -2624,7 +2624,7 @@ fn placed_layer_starts_its_timeline_and_zero_offset_marker_after_layout() {
             }
         }
         style (.entrance) {
-            @animation(track: "entrance", frames: "entrance", duration: 1000.0ms, curve: "linear")
+            @animation(track: "entrance", frames: entrance, duration: 1000.0ms, curve: "linear")
         }
         template Main {
             box &panel {
@@ -2633,7 +2633,7 @@ fn placed_layer_starts_its_timeline_and_zero_offset_marker_after_layout() {
                 placement: "viewport-center"
                 width: 80px
                 height: 40px
-                on animation-start => emit started()
+                on animation_start => emit started()
             }
         }
     "#,
@@ -2702,14 +2702,14 @@ keyframes entrance {
     to { opacity: 1 }
 }
 style (.popup) {
-    @animation(track: "entrance", frames: "entrance", duration: 1000.0ms, curve: "linear")
+    @animation(track: "entrance", frames: entrance, duration: 1000.0ms, curve: "linear")
 }
 template Main {
     box @part(popup) {
         class: "popup"
         width: 80px
         height: 40px
-        on animation-start => emit opened()
+        on animation_start => emit opened()
     }
 }
     "#,
@@ -2769,7 +2769,7 @@ fn sandbox_timeline_emits_only_granted_namespaced_actions_and_cues() {
             }
         }
         style (.anim) {
-            @animation(track: "timeline", frames: "timeline", duration: 1000.0ms, curve: "linear")
+            @animation(track: "timeline", frames: timeline, duration: 1000.0ms, curve: "linear")
         }
         template Main {
             box {
@@ -2848,7 +2848,7 @@ fn sandbox_timeline_emits_only_granted_namespaced_actions_and_cues() {
     assert_eq!(cue.cue.0, "sounds/strike.ogg");
 
     let style = parse_blueprint(r#"@fret(1)
-style (.anim) { @animation(track: "timeline", frames: "timeline", duration: 2000.0ms, curve: "linear") }"#)
+style (.anim) { @animation(track: "timeline", frames: timeline, duration: 2000.0ms, curve: "linear") }"#)
         .unwrap()
         .declarations
         .remove(0);
@@ -2907,7 +2907,7 @@ fn authored_material_values_drive_transitions_and_restore_keyframe_bases() {
             @transition(material-param-vec4-16, 1000.0ms, "linear")
         }
         style (.sweep) {
-            @animation(track: "sweep", frames: "sweep", duration: 1000.0ms, curve: "linear")
+            @animation(track: "sweep", frames: sweep, duration: 1000.0ms, curve: "linear")
         }
         template Main {
             custom {
@@ -3031,7 +3031,7 @@ fn reactive_box_shadow_without_longhand_overrides_updates_keyframe_base_without_
             }
         }
         style (.card) {
-            @animation(track: "lift", frames: "lift", duration: 1000.0ms, curve: "linear")
+            @animation(track: "lift", frames: lift, duration: 1000.0ms, curve: "linear")
         }
         template Main {
             box {
@@ -3105,7 +3105,7 @@ fn custom_presence_freezes_payload_and_rejects_structurally_invalid_close() {
             }
         }
         style (.overlay) {
-            @animation(track: "leave", frames: "leave", duration: 1000.0ms, curve: "linear", phase: "exit")
+            @animation(track: "leave", frames: leave, duration: 1000.0ms, curve: "linear", phase: "exit")
         }
         template Main {
             overlay {
@@ -3231,7 +3231,7 @@ const EXIT_STYLE: &str = r#"
         }
     }
     style (.overlay) {
-        @animation(track: "leave", frames: "leave", duration: 1000.0ms, curve: "linear", phase: "exit")
+        @animation(track: "leave", frames: leave, duration: 1000.0ms, curve: "linear", phase: "exit")
     }
 "#;
 

@@ -1,9 +1,9 @@
 @fret(1)
 
 import "../tokens.fret"
-import "_primitives.fret"
+import "primitives.fret"
 
-export enum ObjectiveUrgency { normal, urgent, complete }
+export enum ObjectiveUrgency { Normal, Urgent, Complete }
 
 style (.game-objective) {
     width: $(hud.banner-width) * $(view.scale)
@@ -19,24 +19,24 @@ style (.game-objective-header) {
 export template ObjectiveBanner {
     param title: String = "Objective"
     param progress: Number = 0
-    param urgency: ObjectiveUrgency = normal
+    param urgency: ObjectiveUrgency = Normal
     param normal_label: String = "In progress"
     param urgent_label: String = "Urgent"
     param complete_label: String = "Complete"
     forward root: Props<Layout, Paint, A11y>
     let status = match (urgency) {
-        normal => normal_label,
-        urgent => urgent_label,
-        complete => complete_label,
+        Normal => normal_label,
+        Urgent => urgent_label,
+        Complete => complete_label,
     }
     let ink = match (urgency) {
-        normal => $(faction.friendly),
-        urgent => $(signal.warning),
-        complete => $(resource.health),
+        Normal => $(faction.friendly),
+        Urgent => $(signal.warning),
+        Complete => $(resource.health),
     }
     let fraction = match (urgency) {
-        normal | urgent => progress,
-        complete => 1.0,
+        Normal | Urgent => progress,
+        Complete => 1.0,
     }
     col &objective ...root export @part(root) {
         key: "game-objective"

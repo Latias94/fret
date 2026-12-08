@@ -371,7 +371,11 @@ fn mount(source: &'static str, orientation: &str) -> FretTester {
         );
     }
     let mut store = fret_data::DataStore::new();
-    let command = if source == STUDIO { "command" } else { "item" };
+    let (command, checkbox, radio) = if source == STUDIO {
+        ("Command", "Checkbox", "Radio")
+    } else {
+        ("item", "checkbox", "radio")
+    };
     let record = |id: &str, label: &str, kind: &str, checked: bool| {
         UiValue::Object(Arc::new(
             [
@@ -406,9 +410,9 @@ fn mount(source: &'static str, orientation: &str) -> FretTester {
     let items = UiValue::List(
         vec![
             record("copy", "Copy", command, false),
-            record("snap", "Snap", "checkbox", false),
-            record("linear", "Linear", "radio", true),
-            record("log", "Log", "radio", false),
+            record("snap", "Snap", checkbox, false),
+            record("linear", "Linear", radio, true),
+            record("log", "Log", radio, false),
             submenu,
         ]
         .into(),
@@ -1142,7 +1146,7 @@ fn app_and_studio_long_menus_scroll_within_viewport_and_support_65_items_and_nes
         [
             ("id".into(), "h0".into()),
             ("label".into(), "Group".into()),
-            ("kind".into(), "heading".into()),
+            ("kind".into(), "Heading".into()),
         ]
         .into_iter()
         .collect(),
@@ -1151,7 +1155,7 @@ fn app_and_studio_long_menus_scroll_within_viewport_and_support_65_items_and_nes
         [
             ("id".into(), "r0".into()),
             ("label".into(), "Wireframe".into()),
-            ("kind".into(), "radio".into()),
+            ("kind".into(), "Radio".into()),
             ("group".into(), "shade".into()),
             ("checked".into(), true.into()),
         ]
@@ -1276,7 +1280,7 @@ fn app_and_studio_long_menus_scroll_within_viewport_and_support_65_items_and_nes
         "Studio menu must mount 65+ items without a 64-item cap"
     );
     let radio = find(&ui, SemanticsRole::MenuItemRadio, "Wireframe")
-        .expect("Studio kind: radio must create MenuItemRadio");
+        .expect("Studio kind: Radio must create MenuItemRadio");
     let has_filled_radio_dot = ui.mounted().unwrap().live_nodes().any(|node| {
         std::iter::successors(Some(node), |&n| ui.tree.parent(n)).any(|ancestor| ancestor == radio)
             && matches!(

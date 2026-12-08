@@ -256,7 +256,7 @@ template Main { Wrapper; }
     parse_blueprint(source).unwrap().compile(&tags).unwrap();
     for rejected in [
         "width: 24px",
-        "@animation(track: \"fade\", frames: \"fade\", duration: 80ms, curve: \"ease\")",
+        "@animation(track: \"fade\", frames: fade, duration: 80ms, curve: \"ease\")",
     ] {
         let source = source.replace("bg: #112233", rejected);
         let error = parse_blueprint(&source)

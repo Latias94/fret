@@ -934,6 +934,10 @@ pub fn validate_descriptor(descriptor: &TagDescriptor) -> Result<(), DescriptorE
         )?;
     }
     for event in &d.events {
+        require(
+            fret_syntax::is_value_name(&event.key),
+            format!("invalid event key `{}`: expected snake_case", event.key),
+        )?;
         require(part(&event.owner), "dangling event owner")?;
         match &event.payload {
             PayloadDescriptor::None {} => {}

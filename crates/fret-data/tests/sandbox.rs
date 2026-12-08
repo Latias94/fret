@@ -1693,7 +1693,7 @@ fn empty_themes_do_not_multiply_interned_token_paths() {
     for i in 0..1_000 {
         writeln!(source, "theme t{i} {{ }}").unwrap();
     }
-    source.push_str(r#"template Main { text @theme(apply: "t999") { value: $(t998) } }"#);
+    source.push_str(r#"template Main { text @theme(apply: t999) { value: $(t998) } }"#);
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let before = store.path("probe.before");
