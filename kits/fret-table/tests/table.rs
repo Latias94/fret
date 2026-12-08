@@ -33,6 +33,35 @@ fn a_resized_row_above_the_view_preserves_its_start_anchor() {
 }
 
 #[test]
+fn a_same_frame_scroll_uses_new_sizes_and_a_shrunk_anchor_stays_in_its_row() {
+    let mut table = Table::default();
+    table.set_row_height(20.0);
+    table
+        .set_rows(["a", "b", "c", "d", "e"].map(Row::new).into())
+        .unwrap();
+    let request = WindowRequest {
+        viewport: [100.0, 20.0],
+        scroll: [0.0, 35.0],
+        ..Default::default()
+    };
+    let first = table.window(request);
+    assert_eq!(first.rows[0].row.key, TableRowKey::Data("b".into()));
+    assert!(table.resize_row("b", Some(10.0)));
+    let shrunk = table.window(request);
+    assert_eq!(shrunk.scroll[1], 30.0_f64.next_down());
+    assert_eq!(shrunk.rows[0].row.key, first.rows[0].row.key);
+
+    assert!(table.resize_row("a", Some(40.0)));
+    let scrolled = table.window(WindowRequest {
+        scroll: [0.0, 46.0],
+        ..request
+    });
+    assert_eq!(scrolled.scroll[1], 46.0);
+    assert_eq!(scrolled.rows[0].row.key, first.rows[0].row.key);
+    assert_eq!(scrolled.rows[0].y, -6.0);
+}
+
+#[test]
 fn reading_anchor_survives_prepend_sort_and_filtering_a_variable_row() {
     let mut table = Table::default();
     assert!(table.set_row_height(20.0));
@@ -469,6 +498,249 @@ fn sticky_groups_push_off_and_scroll_end_follows_growth_and_resize() {
         ..at_end
     });
     assert_eq!((resized.scroll[1], resized.scroll_delta[1]), (175.5, 114.0));
+}
+
+fn numbered_row(index: usize) -> TableRowKey {
+    TableRowKey::Data(index.to_string().into())
+}
+
+fn prefix(rows: &[(TableRowKey, f64)], end: usize) -> f64 {
+    rows.iter().take(end).map(|(_, height)| height).sum()
+}
+
+fn assert_naive_window(
+    window: &TableWindow,
+    rows: &[(TableRowKey, f64)],
+    target: f64,
+    sticky: Option<(usize, f64)>,
+) {
+    let total = prefix(rows, rows.len());
+    let offset = target.clamp(0.0, (total - window.viewport[1]).max(0.0));
+    assert_eq!(window.row_count(), rows.len());
+    assert_eq!(window.content_size[1], total);
+    assert_eq!(window.scroll[1], offset);
+    assert_eq!(
+        window
+            .rows
+            .iter()
+            .find(|row| row.sticky)
+            .map(|row| (row.index, row.y)),
+        sticky,
+    );
+    for row in &window.rows {
+        let (key, height) = &rows[row.index];
+        assert_eq!((&row.row.key, row.height), (key, *height));
+        if !row.sticky {
+            assert_eq!(row.y, prefix(rows, row.index) - offset);
+        }
+    }
+    let inset = sticky.map_or(0.0, |(index, y)| (y + rows[index].1).max(0.0));
+    let first = rows
+        .iter()
+        .enumerate()
+        .scan(0.0, |start, (index, (_, height))| {
+            let end = *start + height;
+            let intersects = *start < offset + window.viewport[1] && end > offset + inset;
+            *start = end;
+            Some((index, intersects))
+        })
+        .find(|&(index, intersects)| {
+            intersects && sticky.is_none_or(|(sticky, _)| index != sticky)
+        });
+    assert_eq!(
+        window
+            .rows
+            .iter()
+            .find(|row| !row.sticky && row.y + row.height > inset && row.y < window.viewport[1])
+            .map(|row| row.index),
+        first.map(|(index, _)| index),
+    );
+}
+
+#[test]
+fn keyed_row_updates_match_a_naive_prefix_sum_at_10k_and_100k() {
+    for count in [10_000_usize, 100_000] {
+        let anchor = count / 2;
+        let prepended = count + 1;
+        let make_row = |index: usize| {
+            let mut row = record(&index.to_string(), &[("rank", UiValue::U64(index as u64))]);
+            if index == count {
+                row.parent = Some("2".into());
+            }
+            row
+        };
+        let mut table = Table::default();
+        table.set_row_height(20.0);
+        table.set_rows((0..=count).map(make_row).collect()).unwrap();
+        assert!(table.resize_row(&anchor.to_string(), Some(36.5)));
+        assert!(table.resize_row(&(anchor - 1).to_string(), Some(34.0)));
+        assert!(table.resize_row(&count.to_string(), Some(18.25)));
+        let band = |index| {
+            (
+                numbered_row(index),
+                match index {
+                    i if i == anchor => 36.5,
+                    i if i == anchor - 1 => 34.0,
+                    i if i == count => 18.25,
+                    i if i == prepended => 31.5,
+                    _ => 20.0,
+                },
+            )
+        };
+        let mut naive: Vec<_> = (0..count).map(band).collect();
+        let u = 15.25;
+        let initial = prefix(&naive, anchor) + u;
+        let mut request = WindowRequest {
+            viewport: [100.0, 49.0],
+            scroll: [0.0, initial],
+            overscan: [0, 2],
+            ..Default::default()
+        };
+        assert_naive_window(&table.window(request), &naive, initial, None);
+
+        table
+            .set_rows(
+                std::iter::once(prepended)
+                    .chain(0..=count)
+                    .map(make_row)
+                    .collect(),
+            )
+            .unwrap();
+        assert!(table.resize_row(&prepended.to_string(), Some(31.5)));
+        naive.insert(0, band(prepended));
+        let prepended_offset = prefix(&naive, anchor + 1) + u;
+        let window = table.window(request);
+        assert_naive_window(&window, &naive, prepended_offset, None);
+        request.scroll = window.scroll;
+
+        assert!(table.set_expanded(numbered_row(2), true));
+        naive.insert(4, band(count));
+        let expanded = prefix(&naive, anchor + 2) + u;
+        let window = table.window(request);
+        assert_naive_window(&window, &naive, expanded, None);
+        request.scroll = window.scroll;
+
+        table.set_sort(vec![SortColumn {
+            column: "rank".into(),
+            direction: SortDirection::Descending,
+        }]);
+        let _ = table.row_order();
+        naive = std::iter::once(prepended)
+            .chain((2..count).rev())
+            .chain([count, 1, 0])
+            .map(band)
+            .collect();
+        let anchor_index = count - anchor;
+        let sorted = prefix(&naive, anchor_index) + u;
+        let window = table.window(request);
+        assert_naive_window(&window, &naive, sorted, None);
+        request.scroll = window.scroll;
+
+        table.set_filters(vec![Filter::Custom {
+            column: None,
+            predicate: RowPredicate::new(move |row| {
+                row.cell("rank") != Some(&UiValue::U64(anchor as u64))
+            }),
+        }]);
+        naive.remove(anchor_index);
+        let filtered = prefix(&naive, anchor_index) + u;
+        let window = table.window(request);
+        assert_naive_window(&window, &naive, filtered, None);
+        assert_eq!(naive[anchor_index].0, numbered_row(anchor - 1));
+        request.scroll = window.scroll;
+
+        assert!(table.resize_row(&(anchor - 1).to_string(), Some(9.0)));
+        naive[anchor_index].1 = 9.0;
+        let shrunk = prefix(&naive, anchor_index + 1).next_down();
+        let window = table.window(request);
+        assert_naive_window(&window, &naive, shrunk, None);
+        assert_eq!(
+            window.rows.iter().find(|row| row.visible).unwrap().row.key,
+            numbered_row(anchor - 1)
+        );
+        request.scroll = window.scroll;
+
+        assert!(table.resize_row(&prepended.to_string(), Some(88.75)));
+        naive[0].1 = 88.75;
+        let user_offset = request.scroll[1] + 0.03125;
+        request.scroll[1] = user_offset;
+        assert_naive_window(&table.window(request), &naive, user_offset, None);
+        assert!(table.resize_row(&prepended.to_string(), Some(57.25)));
+        naive[0].1 = 57.25;
+        assert_naive_window(&table.window_at(request), &naive, user_offset, None);
+    }
+}
+
+#[test]
+fn sticky_push_off_preserves_the_first_scrollable_band_at_10k_and_100k() {
+    for count in [10_000_usize, 100_000] {
+        let split = count / 2;
+        let mut table = Table::default();
+        table.set_row_height(20.0);
+        table
+            .set_rows(
+                (0..count)
+                    .map(|index| {
+                        record(
+                            &index.to_string(),
+                            &[("group", text(if index < split { "a" } else { "b" }))],
+                        )
+                    })
+                    .collect(),
+            )
+            .unwrap();
+        table.set_group_by(Some("group".into()));
+        let mut naive: Vec<_> = (0..count)
+            .map(|index| (numbered_row(index), 20.0))
+            .collect();
+        naive.insert(0, (group("a"), 20.0));
+        let next_header = split + 1;
+        naive.insert(next_header, (group("b"), 20.0));
+        let inset = 7.25;
+        let initial = prefix(&naive, next_header) - inset;
+        let request = WindowRequest {
+            viewport: [100.0, 64.0],
+            scroll: [0.0, initial],
+            sticky_groups: true,
+            ..Default::default()
+        };
+        assert_naive_window(
+            &table.window(request),
+            &naive,
+            initial,
+            Some((0, inset - 20.0)),
+        );
+        assert!(table.resize_row(&(split - 1).to_string(), Some(36.0)));
+        naive[split].1 = 36.0;
+        let pushed = prefix(&naive, next_header) - inset;
+        assert_naive_window(
+            &table.window(request),
+            &naive,
+            pushed,
+            Some((0, inset - 20.0)),
+        );
+
+        let body_offset = prefix(&naive, next_header + 1) + 2.5;
+        let request = WindowRequest {
+            scroll: [0.0, body_offset],
+            ..request
+        };
+        assert_naive_window(
+            &table.window_at(request),
+            &naive,
+            body_offset,
+            Some((next_header, 0.0)),
+        );
+        assert!(table.resize_row(&split.to_string(), Some(31.5)));
+        naive[next_header + 1].1 = 31.5;
+        let resized = prefix(&naive, next_header + 2) + 2.5 - 20.0;
+        assert_naive_window(
+            &table.window(request),
+            &naive,
+            resized,
+            Some((next_header, 0.0)),
+        );
+    }
 }
 
 #[test]

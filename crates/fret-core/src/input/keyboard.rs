@@ -273,6 +273,9 @@ impl UiTree {
     ) -> InputResponse {
         self.register_surface_scope(root);
         let (verdict, response) = self.route_keyboard::<TRACE>(root, event, path, hit_filter);
+        if TRACE && let Some(control) = self.input.control_key {
+            self.trace_handler(control);
+        }
         response.with_verdict(verdict)
     }
 
@@ -322,15 +325,13 @@ impl UiTree {
         }
         let available = self.is_available(root);
         let window_focused = self.window_has_focus(root);
-        if TRACE {
-            self.trace_hit_path(root, self.focused_for_seat(seat));
-        }
         if matches!(
             event,
             KeyDown { .. } | KeyUp { .. } | Confirm { .. } | Navigate { .. }
         ) && !(available && window_focused)
         {
             if TRACE {
+                self.trace_hit_path(root, self.focused_for_seat(seat));
                 self.trace_decision(RoutingReason::WindowInactive, Some(root), None);
             }
             let mut released = false;
@@ -358,11 +359,15 @@ impl UiTree {
         };
         if let Some(response) = self.route_ime_ownership(root, &event) {
             if TRACE {
+                self.trace_hit_path(root, response.target.or(self.focused_for_seat(seat)));
                 self.trace_decision(RoutingReason::ImePreedit, response.target, response.target);
             }
             return (Ime, response);
         }
         if self.owns_dismiss_key(root, &event) {
+            if TRACE {
+                self.trace_hit_path(root, self.focused_for_seat(seat));
+            }
             return (CleanupOnly, InputResponse::routed(None, true));
         }
         let device = match &event {
@@ -400,6 +405,9 @@ impl UiTree {
             && available
             && window_focused
         {
+            if TRACE {
+                self.trace_hit_path(root, target);
+            }
             self.cancel_key_chord_for_mount(root, seat, None);
             return if released_space.is_some() {
                 (CleanupOnly, InputResponse::routed(target, true))
@@ -411,11 +419,8 @@ impl UiTree {
         if let Some(id) = target.or(scope).or(Some(root)).filter(|&id| allowed(id)) {
             self.route(root, id, path);
         }
-        if TRACE
-            && target.is_none()
-            && let Some(scope) = scope
-        {
-            self.trace_decision(RoutingReason::ModalTrap, Some(scope), path.first().copied());
+        if TRACE {
+            self.trace_path(path);
         }
         let editor = target
             .filter(|_| primary)
@@ -442,10 +447,17 @@ impl UiTree {
         let activate = |tree: &mut Self| {
             target.is_some_and(|id| {
                 let point = tree.center(id);
-                tree.activate(root, path, source, seat, point)
+                let handled = tree.activate(root, path, source, seat, point, None)
                     | path
                         .iter()
-                        .any(|&id| tree.emit_cue(id, CueTrigger::Confirm, source, seat, point))
+                        .any(|&id| tree.emit_cue(id, CueTrigger::Confirm, source, seat, point));
+                if TRACE
+                    && handled
+                    && let Some(owner) = tree.input.activation
+                {
+                    tree.trace_handler(owner);
+                }
+                handled
             })
         };
         let ime_input = matches!(event, ImePreedit { .. })
@@ -558,7 +570,7 @@ impl UiTree {
                     || dismiss.is_some_and(|layer| {
                         self.dismiss_layer(layer, DismissReason::Escape, source, seat)
                     })
-                    || self.bubble(path, &EventKind::Cancel, source)
+                    || self.bubble::<TRACE>(path, &EventKind::Cancel, source, None)
                     || editing.is_some_and(|id| {
                         self.write_binding(id, "value")
                             .is_none_or(|binding| binding.commit != CommitPolicy::Change)
@@ -638,11 +650,11 @@ impl UiTree {
                 }
                 if owns_text_key.is_some_and(|id| self.edit_text_key(root, id, &stroke)) {
                     self.cancel_key_chord_for_mount(root, seat, None);
-                    self.bubble(path, &EventKind::KeyDown, source);
+                    self.bubble::<TRACE>(path, &EventKind::KeyDown, source, None);
                     return (ControlDefault, InputResponse::routed(target, true));
                 }
                 if stroke.opens_context_menu()
-                    && path.iter().any(|&id| {
+                    && let Some(menu) = path.iter().copied().find(|&id| {
                         self.has_node_event(id, &EventKind::ContextMenu)
                             && (repeat
                                 || self
@@ -657,11 +669,14 @@ impl UiTree {
                                     }))
                     })
                 {
+                    if TRACE {
+                        self.trace_handler(menu);
+                    }
                     self.cancel_key_chord_for_mount(root, seat, None);
                     return (ControlDefault, InputResponse::routed(target, true));
                 }
                 if let Some(verdict) = path.first().copied().and_then(|source| {
-                    self.dispatch_keymap(root, target, source, &stroke, repeat, hit_filter)
+                    self.dispatch_keymap::<TRACE>(root, target, source, &stroke, repeat, hit_filter)
                 }) {
                     self.input.keymap_claimed = true;
                     return (verdict, InputResponse::routed(target, true));
@@ -675,7 +690,7 @@ impl UiTree {
                         || matches!(
                             stroke.key,
                             KeyCode::Home | KeyCode::End | KeyCode::PageUp | KeyCode::PageDown
-                        ) && self.scroll_key(path, &stroke))
+                        ) && self.scroll_key::<TRACE>(path, &stroke))
                 {
                     true
                 } else {
@@ -700,17 +715,18 @@ impl UiTree {
                         (Arrow(_), true, None)
                             if target.is_some_and(|id| self.interactive_viewport(id)) =>
                         {
-                            self.bubble(path, &EventKind::KeyDown, source)
+                            self.bubble::<TRACE>(path, &EventKind::KeyDown, source, None)
                         }
                         (Arrow(dir), true, None) => {
                             self.navigate_input(root, seat, *dir, false)
                                 || owns_text_key.is_none()
                                     && selectable
                                         .is_some_and(|id| self.edit_text_key(root, id, &stroke))
-                                || !stroke.modifiers.shift && self.scroll_key(path, &stroke)
+                                || !stroke.modifiers.shift
+                                    && self.scroll_key::<TRACE>(path, &stroke)
                         }
                         (Space, true, None) if !repeat => {
-                            activate(self) || self.scroll_key(path, &stroke)
+                            activate(self) || self.scroll_key::<TRACE>(path, &stroke)
                         }
                         (Enter | KeyCode::NumpadEnter | KeyCode::GamepadSouth, true, None)
                             if !repeat =>
@@ -718,10 +734,12 @@ impl UiTree {
                             activate(self)
                         }
                         _ => {
-                            let handled = self.bubble(path, &EventKind::KeyDown, source)
-                                | (owns_text_key.is_none()
-                                    && selectable
-                                        .is_some_and(|id| self.edit_text_key(root, id, &stroke)));
+                            let handled =
+                                self.bubble::<TRACE>(path, &EventKind::KeyDown, source, None)
+                                    | (owns_text_key.is_none()
+                                        && selectable.is_some_and(|id| {
+                                            self.edit_text_key(root, id, &stroke)
+                                        }));
                             accepts_text =
                                 editing.is_some_and(|id| self.is_text_editing(id)) && !handled;
                             if accepts_text && let Some(id) = editing {
@@ -736,7 +754,7 @@ impl UiTree {
                 self.input.control_key = released_space.flatten();
                 true
             }
-            KeyUp { stroke } => self.bubble(
+            KeyUp { stroke } => self.bubble::<TRACE>(
                 path,
                 &EventKind::KeyUp,
                 if stroke.key.is_gamepad() {
@@ -744,9 +762,16 @@ impl UiTree {
                 } else {
                     ChangeSource::Keyboard
                 },
+                None,
             ),
             _ => false,
         };
+        if TRACE
+            && !consumed
+            && let Some(scope) = scope
+        {
+            self.trace_decision(RoutingReason::ModalTrap, Some(scope), path.first().copied());
+        }
         let consumed = consumed || scope.is_some();
         let verdict = if cleanup || !(available && window_focused) {
             CleanupOnly

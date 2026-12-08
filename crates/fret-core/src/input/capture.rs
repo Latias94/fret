@@ -67,7 +67,7 @@ impl UiTree {
     pub(super) fn route_touch_scroll(
         &mut self,
         root: NodeId,
-        event: PointerInput,
+        event: PointerInput<'_>,
         capture: Capture,
         gestures: &[GestureEvent],
     ) -> Option<InputResponse> {
@@ -75,6 +75,7 @@ impl UiTree {
             id,
             point,
             phase: PointerPhase::Move(_),
+            ..
         } = event
         else {
             return None;
