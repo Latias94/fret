@@ -811,7 +811,7 @@ fn theme_imports_follow_the_active_stack_without_leaking_into_base() {
                 @fret(1)
 
                 @tokens {
-                    tone: #00ff00
+                    export tone: Color = #00ff00
                 }
                 style (.panel) {
                     background: $(tone)
@@ -821,7 +821,7 @@ fn theme_imports_follow_the_active_stack_without_leaking_into_base() {
                         class: "panel"
                     }
                 }
-                theme dark {
+                export theme dark {
                     import "themes/palette.fret"
                 }
                 "#,
@@ -833,7 +833,7 @@ fn theme_imports_follow_the_active_stack_without_leaking_into_base() {
                 r#"
                 @fret(1)
 
-                import "colors.fret"
+                export import "colors.fret"
                 export style (.panel) {
                     opacity: $(fade)
                 }
@@ -861,7 +861,7 @@ fn theme_imports_follow_the_active_stack_without_leaking_into_base() {
     provider.fetched.clear();
     provider.sources[3].1 = Some(
         r#"@fret(1)
-@tokens { tone: #0000ff; fade: 0.5 }"#,
+@tokens { export tone: Color = #0000ff; export fade: Number = 0.5 }"#,
     );
     let source = ready(&mut provider, &root);
     assert_eq!(provider.fetched, fetched);

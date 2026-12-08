@@ -1,5 +1,7 @@
 //! Links authored value declarations before the retained compiler consumes their storage kinds.
 
+use std::collections::BTreeMap;
+
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::*;
@@ -19,6 +21,21 @@ use fret_core::layout::Length;
 const MAX_PURE_EXPRESSION_OPS: usize = 4096;
 const MAX_PATTERN_DOMAIN_WORK: usize = 1024 * 1024;
 const MAX_CONSTANT_STRING_BYTES: usize = 16 * 1024;
+const MAX_MONOMORPHIZED_INSTANCES: usize = 4096;
+const MAX_GENERIC_NESTING_DEPTH: usize = 32;
+const TYPE_PARAMETER: &str = "@type-parameter:";
+const INFER_GENERIC: &str =
+    "unconstrained type parameter; use explicit turbofish (`::<...>`) or a type annotation";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ContextId(pub(crate) u32);
+
+pub(crate) fn context_id(node: &Node) -> Option<ContextId> {
+    let PropExpr::Literal(UiValue::U64(value)) = node.prop("@context-id")?.value else {
+        return None;
+    };
+    Some(ContextId(u32::try_from(value).ok()?))
+}
 
 fn evaluate_constant(span: SourceSpan, expr: &CompiledExpr) -> Parsed<UiValue> {
     let value = expr
@@ -102,6 +119,10 @@ pub struct TypeGraph {
     types: Vec<Type>,
     nominal: Vec<(SmolStr, Members)>,
     nominal_modules: FxHashMap<usize, SmolStr>,
+    nominal_qualified: FxHashMap<usize, SmolStr>,
+    nominal_arguments: FxHashMap<usize, Vec<TypeId>>,
+    generic_qualifiers: FxHashMap<(u32, SmolStr), (usize, bool)>,
+    generic_origins: FxHashMap<TypeId, usize>,
     declarations: FxHashMap<SourceSpan, TypeId>,
     event_codecs: FxHashMap<SourceSpan, crate::action_wire::WireCodec>,
     facts: FxHashMap<(u32, SmolStr), (FactId, TypeId)>,
@@ -110,12 +131,16 @@ pub struct TypeGraph {
     constructors: FxHashMap<(SourceSpan, TextRange), (SmolStr, bool)>,
     action_values: FxHashMap<(SourceSpan, TextRange), SmolStr>,
     patterns: FxHashMap<SourceSpan, TypedPattern>,
+    match_columns: FxHashMap<SourceSpan, Vec<Option<TypeId>>>,
     material_layouts: FxHashMap<SmolStr, crate::asset::material::MaterialLayoutDigest>,
     controller_outputs: FxHashMap<(SourceSpan, SmolStr), TypeId>,
     constants: FxHashMap<(u32, SmolStr), (UiValue, bool)>,
     functions: FxHashMap<(u32, SmolStr), (Arc<ExpressionScope>, bool)>,
-    visible: Vec<FxHashSet<u32>>,
-    namespaces: Vec<SmolStr>,
+    generic_calls: FxHashMap<(SourceSpan, TextRange), Arc<ExpressionScope>>,
+    generic_defaults: FxHashMap<(SourceSpan, TextRange), Vec<(SmolStr, UiValue)>>,
+    authored_spans: BTreeMap<(u32, usize), SourceSpan>,
+    context_defaults: Vec<Option<UiValue>>,
+    module_scopes: Arc<[crate::asset::ModuleScope]>,
     expr_types: FxHashMap<(SourceSpan, TextRange), TypeId>,
     warnings: Vec<Diagnostic>,
 }
@@ -149,6 +174,29 @@ impl LinkedType {
 
     pub(crate) fn accepts_kind(&self, kind: ValueKind) -> bool {
         self.graph.accepts_kind(self.id, kind)
+    }
+
+    pub(crate) fn assignable_to(&self, expected: &Self) -> bool {
+        self == expected
+            || std::ptr::eq(self.graph.as_ref(), expected.graph.as_ref())
+                && self.graph.assignable(self.id, expected.id)
+    }
+
+    pub(crate) fn list_item(&self) -> Option<Self> {
+        let Type::List(id) = *self.graph.get_type(self.id)? else {
+            return None;
+        };
+        Some(Self {
+            graph: Arc::clone(&self.graph),
+            id,
+        })
+    }
+
+    pub(crate) fn member(&self, name: &str) -> Option<Self> {
+        Some(Self {
+            graph: Arc::clone(&self.graph),
+            id: self.graph.member_type(self.id, name)?,
+        })
     }
 
     pub(crate) fn field(&self, name: &str) -> Option<Self> {
@@ -186,6 +234,11 @@ impl LinkedType {
         }
         false
     }
+
+    pub(crate) fn contains_nominal(&self) -> bool {
+        self.graph
+            .type_contains(self.id, |ty| matches!(ty, Type::Nominal(_)))
+    }
 }
 
 impl TypeGraph {
@@ -195,13 +248,64 @@ impl TypeGraph {
     }
 
     pub(crate) fn constant(&self, file: u32, name: &str) -> Option<&UiValue> {
-        visible_symbol(&self.constants, &self.visible, &self.namespaces, file, name)
-            .map(|(value, _)| value)
+        visible_symbol(
+            &self.constants,
+            &self.module_scopes,
+            file,
+            name,
+            crate::asset::SymbolKind::Value,
+        )
+        .map(|(value, _)| value)
     }
 
-    pub(crate) fn function(&self, file: u32, name: &str) -> Option<&Arc<ExpressionScope>> {
-        visible_symbol(&self.functions, &self.visible, &self.namespaces, file, name)
+    pub(crate) fn function(
+        &self,
+        span: SourceSpan,
+        node: &SyntaxNode,
+        name: &str,
+    ) -> Option<&Arc<ExpressionScope>> {
+        self.generic_calls.get(&(span, node.range())).or_else(|| {
+            visible_symbol(
+                &self.functions,
+                &self.module_scopes,
+                span.file_id,
+                name,
+                crate::asset::SymbolKind::Value,
+            )
             .map(|(function, _)| function)
+        })
+    }
+
+    pub(crate) fn record_defaults(
+        &self,
+        span: SourceSpan,
+        expr: &SyntaxNode,
+    ) -> &[(SmolStr, UiValue)] {
+        self.generic_defaults
+            .get(&(span, expr.range()))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    pub(crate) fn authored_span(&self, span: SourceSpan) -> SourceSpan {
+        if let Some((&(file, start), authored)) = self
+            .authored_spans
+            .range(..=(span.file_id, span.start))
+            .next_back()
+            && file == span.file_id
+        {
+            let offset = span.start - start;
+            if offset <= authored.len && span.len <= authored.len - offset {
+                return SourceSpan {
+                    start: authored.start + offset,
+                    ..span
+                };
+            }
+        }
+        span
+    }
+
+    pub(crate) fn context_default(&self, id: ContextId) -> Option<&UiValue> {
+        self.context_defaults.get(id.0 as usize)?.as_ref()
     }
 
     pub(crate) fn expression_type(
@@ -209,7 +313,15 @@ impl TypeGraph {
         span: SourceSpan,
         expression: &SyntaxNode,
     ) -> Option<ExprType> {
-        self.expr_type(*self.expr_types.get(&(span, expression.range()))?)
+        self.expr_type(self.expression_type_id(span, expression)?)
+    }
+
+    pub(crate) fn expression_type_id(
+        &self,
+        span: SourceSpan,
+        expression: &SyntaxNode,
+    ) -> Option<TypeId> {
+        self.expr_types.get(&(span, expression.range())).copied()
     }
 
     pub(crate) fn localization_record(
@@ -330,6 +442,39 @@ impl TypeGraph {
         self.patterns.get(&span)
     }
 
+    pub(crate) fn match_columns(&self, span: SourceSpan) -> &[Option<TypeId>] {
+        self.match_columns.get(&span).map_or(&[], Vec::as_slice)
+    }
+
+    pub(crate) fn stable_type_name(&self, id: TypeId) -> String {
+        let wrap = |name, inner| format!("{name}<{}>", self.stable_type_name(inner));
+        match &self.types[id.0] {
+            Type::Nominal(index) => {
+                let name = self.nominal[*index].0.split('<').next().unwrap_or_default();
+                let module = self.nominal_modules.get(index);
+                let mut name = format!("{module:?}::{name}");
+                if let Some(arguments) = self.nominal_arguments.get(index) {
+                    name.push('<');
+                    name.push_str(
+                        &arguments
+                            .iter()
+                            .map(|&ty| self.stable_type_name(ty))
+                            .collect::<Vec<_>>()
+                            .join(","),
+                    );
+                    name.push('>');
+                }
+                name
+            }
+            Type::List(inner) => wrap("List", *inner),
+            Type::Map(inner) => wrap("Map", *inner),
+            Type::Consensus(inner) => wrap("Consensus", *inner),
+            Type::Action(Some(inner)) => wrap("Action", *inner),
+            Type::Nullable(inner) => format!("{}?", self.stable_type_name(*inner)),
+            _ => self.portable_spelling(id).unwrap_or_default(),
+        }
+    }
+
     pub(crate) fn choreography_domain(&self, span: SourceSpan) -> Option<MatchDomain> {
         let id = *self.declarations.get(&span)?;
         let (name, Members::Enum(cases)) = self.nominal_type(self.nonnull(id))? else {
@@ -362,17 +507,33 @@ impl TypeGraph {
     pub(crate) fn pattern_qualifier(&self, file: u32, id: TypeId, qualifier: &str) -> bool {
         let id = self.nonnull(id);
         matches!(self.types[id.0], Type::Consensus(_)) && qualifier == "Consensus"
+            || self
+                .nominal_type(id)
+                .is_some_and(|(name, _)| name == qualifier)
+            || self.generic_origins.get(&id).is_some_and(|symbol| {
+                visible_symbol(
+                    &self.generic_qualifiers,
+                    &self.module_scopes,
+                    file,
+                    qualifier,
+                    crate::asset::SymbolKind::Type,
+                )
+                .is_some_and(|(other, _)| symbol == other)
+            })
             || visible_symbol(
                 &self.type_names,
-                &self.visible,
-                &self.namespaces,
+                &self.module_scopes,
                 file,
                 qualifier,
+                crate::asset::SymbolKind::Type,
             )
             .is_some_and(|(qualified, _)| *qualified == id)
     }
 
     pub(crate) fn pattern_literal(&self, id: TypeId, node: &SyntaxNode, value: &UiValue) -> bool {
+        if self.opaque(id) {
+            return value == &UiValue::Null && self.nonnull(id) != id;
+        }
         if let Some(unit @ ("Duration" | "Angle")) = literal_unit(node)
             && !matches!(&self.types[self.nonnull(id).0], Type::Scalar(name, _) if name == unit)
         {
@@ -476,6 +637,70 @@ impl TypeGraph {
         }
     }
 
+    fn opaque(&self, id: TypeId) -> bool {
+        matches!(&self.types[self.nonnull(id).0], Type::Scalar(name, _) if name.starts_with(TYPE_PARAMETER))
+    }
+
+    pub(crate) fn member_type(&self, id: TypeId, field: &str) -> Option<TypeId> {
+        match &self.types[id.0] {
+            Type::Nominal(index) => match &self.nominal[*index].1 {
+                Members::Struct(fields) => fields
+                    .iter()
+                    .find_map(|(name, ty, _)| (name == field).then_some(*ty)),
+                _ => None,
+            },
+            Type::Record(fields) | Type::PayloadFields(fields) => fields
+                .iter()
+                .find_map(|(name, ty)| (name == field).then_some(*ty)),
+            _ => None,
+        }
+    }
+
+    fn has_capability(&self, id: TypeId) -> bool {
+        self.type_contains(id, |ty| match ty {
+            Type::NodeRef | Type::Action(_) => true,
+            Type::Scalar(name, _) => matches!(name.as_str(), "Texture" | "Material"),
+            _ => false,
+        })
+    }
+
+    fn type_contains(&self, id: TypeId, predicate: impl Fn(&Type) -> bool) -> bool {
+        let mut pending = vec![id];
+        let mut seen = FxHashSet::default();
+        while let Some(id) = pending.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let ty = &self.types[id.0];
+            if predicate(ty) {
+                return true;
+            }
+            match ty {
+                Type::List(inner)
+                | Type::Map(inner)
+                | Type::Nullable(inner)
+                | Type::Consensus(inner) => {
+                    pending.push(*inner);
+                }
+                Type::Nominal(index) => {
+                    pending.extend(member_types(&self.nominal[*index].1));
+                    pending.extend(
+                        self.nominal_arguments
+                            .get(index)
+                            .into_iter()
+                            .flatten()
+                            .copied(),
+                    );
+                }
+                Type::PayloadFields(fields) | Type::Record(fields) => {
+                    pending.extend(fields.iter().map(|(_, ty)| *ty));
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
     fn assignable(&self, actual: TypeId, expected: TypeId) -> bool {
         let base = self.nonnull(expected);
         if self.types[base.0] == Type::Value {
@@ -487,6 +712,10 @@ impl TypeGraph {
         }
         if expected == base && actual != actual_base {
             return false;
+        }
+        if self.opaque(actual) || self.opaque(expected) {
+            return matches!(&self.types[actual_base.0], Type::Scalar(name, ValueKind::Null) if name == "Null")
+                && expected != base;
         }
         match (&self.types[actual_base.0], &self.types[base.0]) {
             (Type::Scalar(_, ValueKind::Null), _) => expected != base,
@@ -558,6 +787,19 @@ impl TypeGraph {
                 let (right, other_members) = &other.nominal[*b];
                 left == right
                     && self.nominal_modules.get(a) == other.nominal_modules.get(b)
+                    && match (
+                        self.nominal_arguments.get(a),
+                        other.nominal_arguments.get(b),
+                    ) {
+                        (Some(a), Some(b)) => {
+                            a.len() == b.len()
+                                && a.iter()
+                                    .zip(b)
+                                    .all(|(&a, &b)| self.same_inner(a, other, b, visited))
+                        }
+                        (None, None) => true,
+                        _ => false,
+                    }
                     && match (members, other_members) {
                         (Members::Enum(a), Members::Enum(b)) => {
                             a.len() == b.len()
@@ -600,6 +842,7 @@ impl TypeGraph {
     fn storage(&self, id: TypeId) -> (&'static str, bool) {
         let id_ = self.nonnull(id);
         let base = match &self.types[id_.0] {
+            Type::Scalar(name, _) if name.starts_with(TYPE_PARAMETER) => "any",
             Type::Scalar(name, _) if name == "RichText" => "any",
             Type::Scalar(_, kind) => match kind {
                 ValueKind::Null => "null",
@@ -669,6 +912,9 @@ impl TypeGraph {
         let base = self.nonnull(id);
         if kind == ValueKind::Null && base != id {
             return true;
+        }
+        if self.opaque(id) {
+            return false;
         }
         match &self.types[base.0] {
             Type::Value => matches!(
@@ -810,12 +1056,41 @@ struct Linker {
     aliases: FxHashMap<(u32, SmolStr), (Node, bool)>,
     active_aliases: FxHashSet<SourceSpan>,
     pure_names: FxHashMap<(u32, SmolStr), (PureSignature, bool)>,
+    pure_nodes: Vec<Node>,
     active_pure: FxHashSet<SourceSpan>,
     pure_depths: FxHashMap<usize, usize>,
     constant_sites: FxHashMap<SourceSpan, Entry>,
     pattern_references: FxHashMap<SourceSpan, Vec<PatternReference>>,
-    visible: Vec<FxHashSet<u32>>,
-    namespaces: Vec<SmolStr>,
+    module_scopes: Arc<[crate::asset::ModuleScope]>,
+    module_names: Vec<SmolStr>,
+    module_uris: Vec<SmolStr>,
+    generic_symbols: FxHashMap<(u32, SmolStr), (usize, bool)>,
+    physical_generics: FxHashMap<(SmolStr, SmolStr, SmolStr), usize>,
+    generics: Vec<GenericDecl>,
+    type_arguments: Locals,
+    active_instances: Vec<InstanceKey>,
+    instances: FxHashSet<InstanceKey>,
+    type_instances: FxHashMap<InstanceKey, TypeId>,
+    instance_types: FxHashMap<TypeId, InstanceKey>,
+    instance_spellings: FxHashMap<SmolStr, TypeId>,
+    alias_arguments: FxHashMap<InstanceKey, FxHashSet<TypeId>>,
+    type_site_arguments: FxHashMap<SourceSpan, FxHashSet<TypeId>>,
+    applied_alias_arguments: FxHashSet<TypeId>,
+    nominal_defaults: FxHashMap<TypeId, Vec<FieldDefault>>,
+    default_types: Vec<TypeId>,
+    active_field_defaults: FxHashSet<(TypeId, SmolStr)>,
+    checked_field_defaults: FxHashMap<(TypeId, SmolStr), Option<UiValue>>,
+    template_instances: FxHashMap<InstanceKey, usize>,
+    specialized_templates: Vec<(Node, bool)>,
+    specialized_types: Vec<Node>,
+    specialized_functions: FxHashMap<InstanceKey, Arc<ExpressionScope>>,
+    next_instance_span: usize,
+    source_template_count: usize,
+    templates: TemplateNames,
+    signatures: FxHashMap<usize, Locals>,
+    globals: FxHashMap<u32, Locals>,
+    contexts: FxHashMap<(u32, SmolStr), (ContextId, bool)>,
+    context_decls: Vec<ContextDecl>,
     output_signatures: FxHashMap<usize, Locals>,
     slot_signatures: FxHashMap<usize, FxHashMap<SmolStr, Locals>>,
     slot_exports: FxHashMap<SourceSpan, Locals>,
@@ -831,9 +1106,39 @@ struct Linker {
     cells: FxHashMap<TypeId, TypeId>,
     cell_region: Option<TypeId>,
     tag_outputs: FxHashMap<SmolStr, Vec<crate::schema::OutputDescriptor>>,
-    exported_tokens: FxHashMap<(u32, SmolStr), TypeId>,
+    exported_tokens: FxHashMap<SourceSpan, TypeId>,
     pattern_domains: FxHashMap<TypeId, Arc<MatchDomain>>,
     pattern_domain_work: usize,
+}
+
+type TemplateNames = FxHashMap<(u32, SmolStr), usize>;
+
+struct GenericDecl {
+    node: Arc<Node>,
+    parameters: Vec<(SmolStr, TypeId)>,
+    spelling: SmolStr,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct InstanceKey {
+    symbol: usize,
+    arguments: Vec<TypeId>,
+}
+
+struct ContextDecl {
+    ty: TypeId,
+    default: Option<Entry>,
+}
+
+#[derive(Clone)]
+struct FieldDefault {
+    name: SmolStr,
+    ty: TypeId,
+    entry: Entry,
+}
+
+fn formal_instance_variables(decl: &GenericDecl) -> Vec<TypeId> {
+    decl.parameters.iter().map(|&(_, id)| id).collect()
 }
 
 struct PatternReference {
@@ -852,43 +1157,18 @@ struct PureSignature {
 
 fn visible_symbol<'a, T>(
     symbols: &'a FxHashMap<(u32, SmolStr), (T, bool)>,
-    visible: &[FxHashSet<u32>],
-    namespaces: &[SmolStr],
+    scopes: &[crate::asset::ModuleScope],
     file: u32,
     name: &str,
+    kind: crate::asset::SymbolKind,
 ) -> Option<&'a (T, bool)> {
-    if let Some(symbol) = symbols.get(&(file, name.into())) {
-        return Some(symbol);
-    }
-    let scope = namespaces.get(file as usize).map_or("", SmolStr::as_str);
-    let mut matches = visible
-        .get(file as usize)
-        .into_iter()
-        .flatten()
-        .filter_map(|&owner| {
-            let namespace = namespaces.get(owner as usize)?.as_str();
-            let relative = if namespace == scope {
-                ""
-            } else if scope.is_empty() {
-                namespace
-            } else {
-                namespace.strip_prefix(scope)?.strip_prefix("::")?
-            };
-            let key = if relative.is_empty() {
-                name
-            } else {
-                name.strip_prefix(relative)?.strip_prefix("::")?
-            };
-            symbols
-                .get(&(owner, key.into()))
-                .filter(|(_, exported)| *exported)
-        });
-    let found = matches.next();
-    if matches.next().is_some() {
-        None
-    } else {
-        found.or_else(|| symbols.get(&(u32::MAX, name.into())))
-    }
+    symbols
+        .get(&(file, name.into()))
+        .or_else(|| {
+            let symbol = scopes.get(file as usize)?.resolve(kind, name)?;
+            symbols.get(&(symbol.span.file_id, symbol.name.clone()))
+        })
+        .or_else(|| symbols.get(&(u32::MAX, name.into())))
 }
 
 fn expression_span(mut span: SourceSpan, offset: usize) -> SourceSpan {
@@ -899,6 +1179,920 @@ fn expression_span(mut span: SourceSpan, offset: usize) -> SourceSpan {
 }
 
 impl Linker {
+    fn register_contexts(&mut self, nodes: &[Node]) -> Parsed<()> {
+        let mut declarations: Vec<_> = nodes.iter().filter(|node| node.tag == "@context").collect();
+        declarations.sort_by_key(|node| {
+            (
+                self.module_uris.get(node.span.file_id as usize),
+                node.span.start,
+            )
+        });
+        let mut identities = FxHashMap::default();
+        for node in declarations {
+            let name = node.name()?;
+            let ty = need(
+                self.graph.declaration_type(node.span),
+                node.span,
+                "missing context type",
+            )?;
+            node.span.ensure(
+                !self.graph.has_capability(ty),
+                "context requires a wire value type",
+            )?;
+            let file = node.span.file_id;
+            let identity = (
+                self.module_uris.get(file as usize).cloned(),
+                node.span.start,
+            );
+            let id = *identities.entry(identity).or_insert_with(|| {
+                let id = ContextId(self.context_decls.len() as u32);
+                self.context_decls.push(ContextDecl {
+                    ty,
+                    default: node.prop("default").cloned(),
+                });
+                id
+            });
+            node.span.ensure(
+                self.contexts
+                    .insert((file, name.into()), (id, node.exported))
+                    .is_none(),
+                "duplicate context declaration",
+            )?;
+        }
+        Ok(())
+    }
+
+    fn context_symbol(&self, file: u32, name: &str) -> Option<ContextId> {
+        visible_symbol(
+            &self.contexts,
+            &self.module_scopes,
+            file,
+            name,
+            crate::asset::SymbolKind::Context,
+        )
+        .map(|(id, _)| *id)
+    }
+
+    fn check_context_reference(&self, span: SourceSpan, name: &str) -> Parsed<()> {
+        span.ensure(
+            self.context_symbol(span.file_id, name).is_none(),
+            "context names can only be used in provide and consume",
+        )
+    }
+
+    fn fold_context_defaults(&mut self, nodes: &mut [Node]) -> Parsed<()> {
+        for index in 0..self.context_decls.len() {
+            let decl = &self.context_decls[index];
+            if let Some(mut entry) = decl.default.clone() {
+                let ty = decl.ty;
+                self.check_entry(&entry, ty, &Locals::default())?;
+                let value = match &entry.value {
+                    PropExpr::Expression(_) => self.static_value(&entry)?,
+                    PropExpr::Literal(value) => value.clone(),
+                    _ => {
+                        return Err(invalid(
+                            entry.span,
+                            "context default must be compile-time pure",
+                        ));
+                    }
+                };
+                self.check_literal(entry.span, ty, &value)?;
+                entry.value = PropExpr::Literal(value);
+                self.context_decls[index].default = Some(entry);
+            }
+        }
+        self.graph.context_defaults = self
+            .context_decls
+            .iter()
+            .map(|decl| decl.default.as_ref().and_then(Entry::literal))
+            .collect();
+        for node in nodes.iter_mut().filter(|node| node.tag == "@context") {
+            let id = self.contexts[&(node.span.file_id, node.name()?.into())].0;
+            let decl = &self.context_decls[id.0 as usize];
+            let mut entries: Vec<_> = node
+                .entries
+                .iter()
+                .filter(|entry| entry.field() != "default")
+                .cloned()
+                .collect();
+            entries.extend(decl.default.clone());
+            entries.push(literal(
+                node.span,
+                Some("@context-id"),
+                UiValue::U64(u64::from(id.0)),
+            ));
+            node.entries = entries.into();
+        }
+        Ok(())
+    }
+
+    fn link_context_use(&mut self, node: &mut Node, scope: &Locals) -> Parsed<()> {
+        if !node.flag("@nominal-context") {
+            return Ok(());
+        }
+        let name = node.name()?;
+        let id = self
+            .context_symbol(node.span.file_id, name)
+            .ok_or_else(|| {
+                invalid(
+                    node.span,
+                    format!("unknown, private or ambiguous context `{name}`"),
+                )
+            })?;
+        let decl = &self.context_decls[id.0 as usize];
+        let ty = decl.ty;
+        let mut entries: Vec<_> = node
+            .entries
+            .iter()
+            .filter(|entry| entry.field() != "@nominal-context")
+            .cloned()
+            .collect();
+        if node.tag == "consume" {
+            if let Some(annotated) = self.graph.declaration_type(node.span) {
+                node.span.ensure(
+                    annotated == ty,
+                    "consume annotation must equal the context type",
+                )?;
+            }
+            let fallback = node.prop("default");
+            if node.flag("inout-required") {
+                node.span.ensure(
+                    fallback.is_none(),
+                    "required context route cannot have a fallback",
+                )?;
+            } else {
+                node.span.ensure(
+                    fallback.is_some() || decl.default.is_some(),
+                    "context consume requires a local fallback or declaration default",
+                )?;
+            }
+            let (kind, nullable) = self.graph.storage(ty);
+            let kind = if nullable {
+                format!("{kind}?")
+            } else {
+                kind.to_owned()
+            };
+            entries.push(literal(node.span, Some("type"), kind));
+        } else if node.flag("writable") {
+            let entry = node.require_arg(1)?;
+            let actual = self.writable_type(entry, scope);
+            entry.span.ensure(
+                actual == Some(ty),
+                "writable provider must match the declared context type",
+            )?;
+        }
+        let value = if node.tag == "consume" {
+            node.prop("default")
+        } else if !node.flag("writable") {
+            node.arg(1)
+        } else {
+            None
+        };
+        if let Some(entry) = value
+            && let PropExpr::Token(path) = &entry.value
+            && let Some(actual) = self.token_type(entry.span.file_id, path, scope)
+        {
+            entry.span.ensure(
+                self.graph.assignable(actual, ty),
+                "context token type does not match its declaration",
+            )?;
+        }
+        self.graph.declarations.insert(node.span, ty);
+        entries.push(literal(
+            node.span,
+            Some("@context-id"),
+            UiValue::U64(u64::from(id.0)),
+        ));
+        node.entries = entries.into();
+        Ok(())
+    }
+
+    fn token_type(&mut self, file: u32, path: &str, scope: &Locals) -> Option<TypeId> {
+        if let Some(ty) = crate::environment::system_type(path) {
+            let name = match ty.kind {
+                ValueKind::Bool => "Bool",
+                ValueKind::Str => "String",
+                ValueKind::I64 => "Int",
+                ValueKind::F64 => "Number",
+                ValueKind::Vec4 => "Vec4",
+                _ => return None,
+            };
+            let id = self.scalar_type(name)?;
+            return Some(if ty.nullable { self.nullable(id) } else { id });
+        }
+        let _ = path.strip_prefix('$')?;
+        scope.get(path).copied().or_else(|| {
+            self.module_scopes
+                .get(file as usize)
+                .and_then(|scope| scope.resolve(crate::asset::SymbolKind::Token, path))
+                .and_then(|symbol| self.exported_tokens.get(&symbol.span).copied())
+        })
+    }
+
+    fn check_host_type(&self, node: &Node, ty: TypeId) -> Parsed<()> {
+        // Direct host resource declarations have their existing typed capability contracts.
+        // Instantiations and context values travel through the value representation.
+        let monomorphized = self.graph.type_contains(ty, |ty| match ty {
+            Type::Nominal(index) => self.graph.nominal_arguments.contains_key(index),
+            Type::List(_) | Type::Map(_) | Type::Consensus(_) => true,
+            _ => false,
+        });
+        let alias_capability = std::iter::once(node)
+            .chain(&node.children)
+            .filter_map(|node| node.prop("@type"))
+            .filter_map(|entry| self.type_site_arguments.get(&entry.span))
+            .flatten()
+            .any(|&argument| self.graph.has_capability(argument));
+        node.span.ensure(
+            !(monomorphized && self.graph.has_capability(ty) || alias_capability),
+            "non-wire capability at a monomorphized host boundary",
+        )
+    }
+
+    fn formal_instance(&self, symbol: usize) -> InstanceKey {
+        InstanceKey {
+            symbol,
+            arguments: formal_instance_variables(&self.generics[symbol]),
+        }
+    }
+
+    fn explicit_instance(
+        &mut self,
+        span: SourceSpan,
+        symbol: usize,
+        syntax: &SyntaxNode,
+    ) -> Parsed<InstanceKey> {
+        let arguments = children(syntax, K::TypeExpr)
+            .map(|ty| self.read_syntax(span, &ty))
+            .collect::<Parsed<Vec<_>>>()?;
+        span.ensure(
+            arguments.len() == self.generics[symbol].parameters.len(),
+            "wrong number of type arguments",
+        )?;
+        Ok(InstanceKey { symbol, arguments })
+    }
+
+    fn inferred_instance(
+        &self,
+        span: SourceSpan,
+        symbol: usize,
+        bindings: &FxHashMap<TypeId, TypeId>,
+    ) -> Parsed<InstanceKey> {
+        let arguments = self.generics[symbol]
+            .parameters
+            .iter()
+            .map(|(_, param)| bindings.get(param).copied())
+            .collect::<Option<_>>();
+        Ok(InstanceKey {
+            symbol,
+            arguments: need(arguments, span, INFER_GENERIC)?,
+        })
+    }
+
+    fn unify(
+        &self,
+        span: SourceSpan,
+        variables: &[TypeId],
+        formal: TypeId,
+        actual: TypeId,
+        bindings: &mut FxHashMap<TypeId, TypeId>,
+    ) -> Parsed<()> {
+        let actual_type = &self.graph.types[actual.0];
+        if matches!(actual_type, Type::Scalar(_, ValueKind::Null)) && !self.graph.opaque(actual) {
+            return Ok(());
+        }
+        if variables.contains(&formal) {
+            if let Some(&previous) = bindings.get(&formal) {
+                // A record literal takes its nominal type from the bound parameter.
+                // The contextual check of the argument validates its fields.
+                if matches!(actual_type, Type::Record(_))
+                    && matches!(
+                        self.graph.nominal_type(self.graph.nonnull(previous)),
+                        Some((_, Members::Struct(_)))
+                    )
+                {
+                    return Ok(());
+                }
+                if !self.graph.assignable(actual, previous) {
+                    span.ensure(
+                        self.graph.assignable(previous, actual),
+                        "conflicting inferred type arguments",
+                    )?;
+                    bindings.insert(formal, actual);
+                }
+            } else {
+                bindings.insert(formal, actual);
+            }
+            return Ok(());
+        }
+        match (&self.graph.types[formal.0], actual_type) {
+            (Type::Nullable(inner), _) => self.unify(
+                span,
+                variables,
+                *inner,
+                self.graph.nonnull(actual),
+                bindings,
+            )?,
+            (_, Type::Nullable(inner)) => self.unify(span, variables, formal, *inner, bindings)?,
+            (Type::List(formal), Type::List(actual))
+            | (Type::Map(formal), Type::Map(actual))
+            | (Type::Consensus(formal), Type::Consensus(actual))
+            | (Type::Action(Some(formal)), Type::Action(Some(actual))) => {
+                self.unify(span, variables, *formal, *actual, bindings)?;
+            }
+            (Type::Map(item), Type::Record(fields)) => {
+                for (_, actual) in fields {
+                    self.unify(span, variables, *item, *actual, bindings)?;
+                }
+            }
+            (Type::Nominal(index), Type::Record(fields)) => {
+                if let Members::Struct(members) = &self.graph.nominal[*index].1 {
+                    for (name, actual) in fields {
+                        if let Some((_, formal, _)) =
+                            members.iter().find(|(field, ..)| field == name)
+                        {
+                            self.unify(span, variables, *formal, *actual, bindings)?;
+                        }
+                    }
+                }
+            }
+            (Type::Nominal(_), Type::Nominal(_)) => {
+                if let Some((formal, actual)) = self
+                    .instance_types
+                    .get(&formal)
+                    .zip(self.instance_types.get(&actual))
+                    && formal.symbol == actual.symbol
+                {
+                    for (&formal, &actual) in formal.arguments.iter().zip(&actual.arguments) {
+                        self.unify(span, variables, formal, actual, bindings)?;
+                    }
+                } else if let (Type::Nominal(a), Type::Nominal(b)) =
+                    (&self.graph.types[formal.0], actual_type)
+                    && self.graph.nominal[*a].0 == "VirtualCell"
+                    && self.graph.nominal[*b].0 == "VirtualCell"
+                {
+                    self.unify(
+                        span,
+                        variables,
+                        self.graph.nominal_arguments[a][0],
+                        self.graph.nominal_arguments[b][0],
+                        bindings,
+                    )?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn infer_argument(&mut self, entry: &Entry, scope: &Locals) -> Option<TypeId> {
+        match &entry.value {
+            PropExpr::Expression(_) => {
+                self.inference_type(entry.span, &entry_body(entry).ok()?.0, scope)
+            }
+            PropExpr::WriteTarget(_) => self.writable_type(entry, scope),
+            _ => self.infer_entry(entry, scope),
+        }
+    }
+
+    fn writable_type(&mut self, entry: &Entry, scope: &Locals) -> Option<TypeId> {
+        let PropExpr::WriteTarget(path) = &entry.value else {
+            return None;
+        };
+        let path_type = |name: &str| {
+            if let Some(&id) = scope.get(name) {
+                return Some(id);
+            }
+            let mut fields = name.split('.');
+            let head = *scope.get(fields.next()?)?;
+            fields.try_fold(head, |id, field| self.graph.member_type(id, field))
+        };
+        let access = crate::expr::resolve_path_access(path, |name| {
+            self.graph.expr_type(path_type(name)?).map(|ty| ty.kind)
+        })
+        .ok()?;
+        let ty = path_type(access.base)?;
+        if access.channel.is_some() {
+            let number = self.scalar_type("Float")?;
+            return Some(if ty == self.graph.nonnull(ty) {
+                number
+            } else {
+                self.nullable(number)
+            });
+        }
+        Some(ty)
+    }
+
+    fn inference_type(
+        &mut self,
+        span: SourceSpan,
+        expr: &SyntaxNode,
+        scope: &Locals,
+    ) -> Option<TypeId> {
+        match expr.kind() {
+            K::ParenExpr => self.inference_type(span, &expressions(expr).next()?, scope),
+            K::RecordExpr => {
+                let mut fields = Vec::new();
+                for field in children(expr, K::RecordField) {
+                    if has_token(&field, K::Ellipsis) {
+                        let value = expressions(&field).next()?;
+                        if let Some(ty) = self.inference_type(span, &value, scope)
+                            && matches!(self.graph.nominal_type(ty), Some((_, Members::Struct(_))))
+                        {
+                            return Some(ty);
+                        }
+                        continue;
+                    }
+                    let name = tokens(&field).next()?.text().into();
+                    let ty = if let Some(value) = expressions(&field).next() {
+                        self.inference_type(span, &value, scope)
+                    } else {
+                        scope.get(&name).copied()
+                    };
+                    if let Some(ty) = ty {
+                        fields.push((name, ty));
+                    }
+                }
+                fields
+                    .sort_unstable_by(|(left, _), (right, _): &(SmolStr, TypeId)| left.cmp(right));
+                Some(self.intern(Type::Record(fields)))
+            }
+            K::ListExpr => {
+                let mut item = None;
+                for value in expr.children() {
+                    let next = if value.kind() == K::ListSpread {
+                        let next =
+                            self.inference_type(span, &expressions(&value).next()?, scope)?;
+                        match self.graph.types[next.0] {
+                            Type::List(item) => Some(item),
+                            _ => None,
+                        }
+                    } else {
+                        self.inference_type(span, &value, scope)
+                    };
+                    item = self.join_branch(span, item, next).ok()?;
+                }
+                Some(self.intern(Type::List(item?)))
+            }
+            K::CallExpr | K::NameExpr => self
+                .infer_expr(span, expr, scope)
+                .or_else(|| self.check_name(span, expr, None, scope).ok().flatten()),
+            _ => self.infer_expr(span, expr, scope),
+        }
+    }
+
+    fn function_argument_types(&mut self, key: &InstanceKey) -> Parsed<(Vec<TypeId>, TypeId)> {
+        let definition = Arc::clone(&self.generics[key.symbol].node);
+        self.with_arguments(key, |linker| {
+            let mut read = |node: &Node| {
+                let entry = need(
+                    node.prop("@type"),
+                    node.span,
+                    "missing function declaration type",
+                )?;
+                linker.read(entry.span, entry.require_text("invalid function type")?)
+            };
+            let params = definition
+                .children
+                .iter()
+                .map(&mut read)
+                .collect::<Parsed<_>>()?;
+            Ok((params, read(&definition)?))
+        })
+    }
+
+    fn check_generic_function(
+        &mut self,
+        span: SourceSpan,
+        expr: &SyntaxNode,
+        symbol: usize,
+        explicit: Option<&SyntaxNode>,
+        expected: Option<TypeId>,
+        scope: &Locals,
+    ) -> Parsed<TypeId> {
+        let args: Vec<_> = expressions(expr).collect();
+        span.ensure(
+            child(expr, K::RecordField).is_none()
+                && args.len() == self.generics[symbol].node.children.len(),
+            "pure function expects its declared positional arguments",
+        )?;
+        let key = if let Some(explicit) = explicit {
+            self.explicit_instance(span, symbol, explicit)?
+        } else {
+            let formal = self.formal_instance(symbol);
+            let (params, result) = self.function_argument_types(&formal)?;
+            let mut bindings = FxHashMap::default();
+            if let Some(expected) = expected {
+                self.unify(span, &formal.arguments, result, expected, &mut bindings)?;
+            }
+            for (arg, formal_ty) in args.iter().zip(params) {
+                if let Some(actual) = self.inference_type(span, arg, scope) {
+                    self.unify(span, &formal.arguments, formal_ty, actual, &mut bindings)?;
+                }
+            }
+            self.inferred_instance(span, symbol, &bindings)?
+        };
+        let (params, result) = self.function_argument_types(&key)?;
+        for (arg, ty) in args.iter().zip(params) {
+            let found = self.check_expr(span, arg, Some(ty), scope)?;
+            span.ensure(
+                found.is_some(),
+                "cannot determine pure function argument type",
+            )?;
+        }
+        let function = self.instance_function(span, key)?;
+        self.graph
+            .generic_calls
+            .insert((span, expr.range()), function);
+        Ok(result)
+    }
+
+    fn infer_enum_instance(
+        &mut self,
+        span: SourceSpan,
+        expr: &SyntaxNode,
+        symbol: usize,
+        case: &str,
+        expected: Option<TypeId>,
+        scope: &Locals,
+    ) -> Parsed<InstanceKey> {
+        let formal = self.formal_instance(symbol);
+        let mut bindings = FxHashMap::default();
+        let ty = self.instance_type(span, formal.clone())?;
+        if let Some(expected) = expected {
+            self.unify(span, &formal.arguments, ty, expected, &mut bindings)?;
+        }
+        let payload = self
+            .graph
+            .case(ty, case)
+            .ok_or_else(|| invalid(span, format!("unknown enum case `{case}`")))?;
+        if let Some(payload) = payload {
+            if let Type::PayloadFields(fields) = self.graph.types[payload.0].clone() {
+                for arg in children(expr, K::RecordField) {
+                    let name = tokens(&arg).next();
+                    if let Some(formal_ty) = name.and_then(|name| {
+                        fields
+                            .iter()
+                            .find_map(|(field, ty)| (field == name.text()).then_some(*ty))
+                    }) && let Some(actual) = expressions(&arg)
+                        .next()
+                        .and_then(|arg| self.inference_type(span, &arg, scope))
+                    {
+                        self.unify(span, &formal.arguments, formal_ty, actual, &mut bindings)?;
+                    }
+                }
+            } else if let Some(actual) = expressions(expr)
+                .next()
+                .and_then(|arg| self.inference_type(span, &arg, scope))
+            {
+                self.unify(span, &formal.arguments, payload, actual, &mut bindings)?;
+            }
+        }
+        self.inferred_instance(span, symbol, &bindings)
+    }
+
+    fn register_generic(&mut self, node: &Node) -> Parsed<()> {
+        let name = node.name()?;
+        let file = node.span.file_id;
+        let identity = self
+            .module_uris
+            .get(file as usize)
+            .map(|uri| (uri.clone(), node.tag.clone(), SmolStr::new(name)));
+        let symbol = identity
+            .as_ref()
+            .and_then(|key| self.physical_generics.get(key))
+            .copied();
+        let index = symbol.unwrap_or(self.generics.len());
+        node.span.ensure(
+            self.generic_symbols
+                .insert((file, name.into()), (index, node.exported))
+                .is_none(),
+            "duplicate generic declaration",
+        )?;
+        if symbol.is_some() {
+            return Ok(());
+        }
+        let mut parameters = Vec::new();
+        let mut seen = FxHashSet::default();
+        let params = node.text("@type-params").unwrap_or_default();
+        for parameter in params
+            .trim_matches(['<', '>'])
+            .split(',')
+            .filter(|p| !p.is_empty())
+        {
+            node.span.ensure(
+                parameter
+                    .as_bytes()
+                    .first()
+                    .is_some_and(u8::is_ascii_uppercase)
+                    && parameter.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                    && seen.insert(parameter),
+                "generic parameters must be unique uppercase type identifiers",
+            )?;
+            let placeholder = self.intern(Type::Scalar(
+                format!("{TYPE_PARAMETER}{index}:{parameter}").into(),
+                ValueKind::Null,
+            ));
+            parameters.push((parameter.into(), placeholder));
+        }
+        node.span
+            .ensure(!parameters.is_empty(), "empty type parameter list")?;
+        if let Some(identity) = identity {
+            self.physical_generics.insert(identity, index);
+        }
+        let spelling = self.qualified_type(file, name);
+        self.generics.push(GenericDecl {
+            node: Arc::new(node.clone()),
+            parameters,
+            spelling,
+        });
+        Ok(())
+    }
+
+    fn qualified_type(&self, file: u32, name: &str) -> SmolStr {
+        let module = self
+            .module_names
+            .get(file as usize)
+            .map_or("main", SmolStr::as_str);
+        format!("{module}::{name}").into()
+    }
+
+    fn generic(&self, file: u32, name: &str, kind: crate::asset::SymbolKind) -> Option<usize> {
+        visible_symbol(&self.generic_symbols, &self.module_scopes, file, name, kind)
+            .map(|(index, _)| *index)
+    }
+
+    fn generic_type(&self, file: u32, name: &str) -> Option<usize> {
+        self.generic(file, name, crate::asset::SymbolKind::Type)
+            .filter(|&i| {
+                matches!(
+                    self.generics[i].node.tag.as_str(),
+                    "@struct" | "@enum" | "@alias"
+                )
+            })
+    }
+
+    fn generic_template(&self, file: u32, name: &str) -> Option<usize> {
+        self.generic(file, name, crate::asset::SymbolKind::Template)
+            .filter(|&i| self.generics[i].node.tag == "template")
+    }
+
+    fn with_arguments<T>(
+        &mut self,
+        key: &InstanceKey,
+        run: impl FnOnce(&mut Self) -> Parsed<T>,
+    ) -> Parsed<T> {
+        let arguments = self.generics[key.symbol]
+            .parameters
+            .iter()
+            .zip(&key.arguments)
+            .map(|((name, _), ty)| (name.clone(), *ty))
+            .collect();
+        let previous = std::mem::replace(&mut self.type_arguments, arguments);
+        let result = run(self);
+        self.type_arguments = previous;
+        result
+    }
+
+    fn enter_instance(&mut self, span: SourceSpan, key: &InstanceKey) -> Parsed<()> {
+        if let Some(previous) = self
+            .active_instances
+            .iter()
+            .find(|active| active.symbol == key.symbol)
+        {
+            let name = &self.generics[key.symbol].spelling;
+            return Err(invalid(
+                span,
+                if previous.arguments == key.arguments {
+                    format!("recursive specialization of `{name}`")
+                } else {
+                    format!("polymorphic recursion through `{name}`")
+                },
+            ));
+        }
+        span.ensure(
+            self.active_instances.len() < MAX_GENERIC_NESTING_DEPTH
+                && key
+                    .arguments
+                    .iter()
+                    .all(|&ty| self.generic_depth(ty) < MAX_GENERIC_NESTING_DEPTH),
+            "max_generic_nesting_depth exceeded",
+        )?;
+        span.ensure(
+            self.instances.contains(key) || self.instances.len() < MAX_MONOMORPHIZED_INSTANCES,
+            "max_monomorphized_instances exceeded",
+        )?;
+        self.instances.insert(key.clone());
+        self.active_instances.push(key.clone());
+        Ok(())
+    }
+
+    fn generic_depth(&self, id: TypeId) -> usize {
+        match self.graph.types[id.0] {
+            Type::Nominal(index) => self.graph.nominal_arguments.get(&index).map_or(0, |args| {
+                1 + args
+                    .iter()
+                    .map(|&ty| self.generic_depth(ty))
+                    .max()
+                    .unwrap_or(0)
+            }),
+            Type::List(inner)
+            | Type::Map(inner)
+            | Type::Nullable(inner)
+            | Type::Consensus(inner)
+            | Type::Action(Some(inner)) => 1 + self.generic_depth(inner),
+            _ => 0,
+        }
+    }
+
+    fn is_concrete(&self, key: &InstanceKey) -> bool {
+        key.arguments.iter().all(|&id| self.is_ground(id))
+    }
+
+    fn is_ground(&self, id: TypeId) -> bool {
+        let base = self.graph.nonnull(id);
+        match self.graph.types[base.0] {
+            Type::Nominal(index) => self
+                .graph
+                .nominal_arguments
+                .get(&index)
+                .is_none_or(|args| args.iter().all(|&ty| self.is_ground(ty))),
+            Type::List(inner)
+            | Type::Map(inner)
+            | Type::Consensus(inner)
+            | Type::Action(Some(inner)) => self.is_ground(inner),
+            _ => !self.graph.opaque(id),
+        }
+    }
+
+    fn instance_spelling(&self, span: SourceSpan, key: &InstanceKey) -> Parsed<SmolStr> {
+        let generic = &self.generics[key.symbol];
+        let args = key
+            .arguments
+            .iter()
+            .map(|&ty| self.canonical_argument(ty))
+            .collect::<Option<Vec<_>>>();
+        let args = need(
+            args,
+            span,
+            "generic argument requires a named value type or type annotation",
+        )?;
+        let name = format!("{}<{}>", generic.spelling, args.join(","));
+        span.ensure(
+            name.len() <= MAX_CONSTANT_STRING_BYTES,
+            "monomorphized type name limit exceeded",
+        )?;
+        Ok(name.into())
+    }
+
+    fn canonical_argument(&self, id: TypeId) -> Option<String> {
+        Some(match &self.graph.types[id.0] {
+            Type::Nominal(index) if self.graph.nominal[*index].0 == "VirtualCell" => {
+                let value = *self.graph.nominal_arguments.get(index)?.first()?;
+                format!("VirtualCell<{}>", self.canonical_argument(value)?)
+            }
+            Type::Nominal(index) => self
+                .graph
+                .nominal_qualified
+                .get(index)
+                .unwrap_or(&self.graph.nominal[*index].0)
+                .to_string(),
+            Type::Scalar(name, _) => match name.as_str() {
+                "u64" | "U64" | "UInt" => "UInt",
+                "Number" | "F64" | "Float" => "Float",
+                "I64" => "Int",
+                _ => name,
+            }
+            .to_owned(),
+            Type::List(inner) => format!("List<{}>", self.canonical_argument(*inner)?),
+            Type::Map(inner) => format!("Map<{}>", self.canonical_argument(*inner)?),
+            Type::Consensus(inner) => format!("Consensus<{}>", self.canonical_argument(*inner)?),
+            Type::Action(Some(inner)) => format!("Action<{}>", self.canonical_argument(*inner)?),
+            Type::Nullable(inner) => format!("{}?", self.canonical_argument(*inner)?),
+            Type::Union(_) => self.graph.portable_spelling(id)?,
+            _ => self.graph.portable_spelling(id)?,
+        })
+    }
+
+    fn instance_type(&mut self, span: SourceSpan, key: InstanceKey) -> Parsed<TypeId> {
+        if let Some(&id) = self.type_instances.get(&key) {
+            return Ok(id);
+        }
+        self.enter_instance(span, &key)?;
+        let result = self.with_arguments(&key, |linker| linker.link_instance_type(span, &key));
+        self.active_instances.pop();
+        let ty = result?;
+        self.type_instances.insert(key, ty);
+        Ok(ty)
+    }
+
+    fn link_instance_type(&mut self, span: SourceSpan, key: &InstanceKey) -> Parsed<TypeId> {
+        let definition = Arc::clone(&self.generics[key.symbol].node);
+        if definition.tag == "@alias" {
+            let ty = need(
+                definition.prop("@type"),
+                definition.span,
+                "missing alias type",
+            )?;
+            let (id, mut arguments) =
+                self.read_type(ty.span, ty.require_text("invalid alias type")?)?;
+            arguments.extend(key.arguments.iter().copied());
+            arguments.insert(id);
+            self.alias_arguments.insert(key.clone(), arguments);
+            return Ok(id);
+        }
+        let concrete = self.is_concrete(key);
+        let name = self.instance_spelling(span, key)?;
+        let index = self.graph.nominal.len();
+        self.graph
+            .nominal
+            .push((name.clone(), Members::Struct(Vec::new())));
+        let id = self.intern(Type::Nominal(index));
+        self.link_nominal_members(index, &definition)?;
+        self.graph
+            .nominal_arguments
+            .insert(index, key.arguments.clone());
+        self.instance_types.insert(id, key.clone());
+        self.graph.generic_origins.insert(id, key.symbol);
+        if let Some(uri) = self.module_uris.get(definition.span.file_id as usize) {
+            self.graph.nominal_modules.insert(index, uri.clone());
+        }
+        if concrete
+            || definition
+                .children
+                .iter()
+                .any(|member| member.prop("default").is_some())
+        {
+            let mut instance = self.instance_node(&definition, &name);
+            self.link_declarations(&mut instance)?;
+            self.graph.declarations.insert(instance.span, id);
+            let defaults: Vec<_> = instance
+                .children
+                .iter()
+                .filter_map(|member| {
+                    Some(FieldDefault {
+                        name: member.name().ok()?.into(),
+                        ty: self.graph.declaration_type(member.span)?,
+                        entry: member.prop("default")?.clone(),
+                    })
+                })
+                .collect();
+            if !defaults.is_empty() {
+                self.nominal_defaults.insert(id, defaults);
+                self.default_types.push(id);
+            }
+            if concrete {
+                self.specialized_types.push(instance);
+            }
+        }
+        Ok(id)
+    }
+
+    fn instance_node(&mut self, definition: &Node, name: &str) -> Node {
+        fn rebase(linker: &mut Linker, span: SourceSpan) -> SourceSpan {
+            let next = SourceSpan {
+                start: linker.next_instance_span,
+                ..span
+            };
+            linker.next_instance_span += span.len + 1;
+            linker
+                .graph
+                .authored_spans
+                .insert((next.file_id, next.start), span);
+            next
+        }
+        fn clone_node(linker: &mut Linker, node: &Node) -> Node {
+            Node {
+                span: rebase(linker, node.span),
+                entries: node
+                    .entries
+                    .iter()
+                    .filter(|entry| entry.field() != "@type-params")
+                    .cloned()
+                    .map(|mut entry| {
+                        entry.span = rebase(linker, entry.span);
+                        entry
+                    })
+                    .collect(),
+                children: node
+                    .children
+                    .iter()
+                    .map(|child| clone_node(linker, child))
+                    .collect(),
+                tag: node.tag.clone(),
+                exported: node.exported,
+                has_block: node.has_block,
+            }
+        }
+        let mut instance = clone_node(self, definition);
+        let name_entry = Arc::make_mut(&mut instance.entries)
+            .iter_mut()
+            .find(|entry| entry.name.is_none())
+            .expect("generic declaration name");
+        name_entry.value = PropExpr::Literal(UiValue::from(name));
+        instance
+    }
+
     fn virtual_region(&mut self) -> TypeId {
         if let Some(region) = self.cell_region {
             return region;
@@ -944,6 +2138,7 @@ impl Linker {
             ),
         ));
         let cell = self.intern(Type::Nominal(index));
+        self.graph.nominal_arguments.insert(index, vec![value]);
         self.cells.insert(value, cell);
         cell
     }
@@ -958,7 +2153,7 @@ impl Linker {
 
     fn nullable(&mut self, id: TypeId) -> TypeId {
         if self.graph.nonnull(id) != id
-            || matches!(self.graph.types[id.0], Type::Scalar(_, ValueKind::Null))
+            || matches!(&self.graph.types[id.0], Type::Scalar(name, ValueKind::Null) if name == "Null")
         {
             id
         } else {
@@ -967,6 +2162,12 @@ impl Linker {
     }
 
     fn scalar_type(&mut self, name: &str) -> Option<TypeId> {
+        let name = match name {
+            "UInt" | "U64" => "u64",
+            "Float" | "F64" => "Number",
+            "I64" => "Int",
+            _ => name,
+        };
         Some(self.intern(Type::Scalar(name.into(), scalar(name)?)))
     }
 
@@ -983,11 +2184,32 @@ impl Linker {
         self.graph
             .nominal
             .push((name.into(), Members::Struct(Vec::new())));
+        let qualified = if name.contains("::") {
+            name.into()
+        } else {
+            self.qualified_type(file, name)
+        };
+        self.graph.nominal_qualified.insert(index, qualified);
         Ok(index)
     }
 
     fn nominal(&self, file: u32, name: &str) -> Option<TypeId> {
-        visible_symbol(&self.names, &self.visible, &self.namespaces, file, name).map(|(id, _)| *id)
+        visible_symbol(
+            &self.names,
+            &self.module_scopes,
+            file,
+            name,
+            crate::asset::SymbolKind::Type,
+        )
+        .map(|(id, _)| *id)
+    }
+
+    fn qualify_descriptor_type(&mut self, index: usize, package: &str, name: &str) {
+        let qualified: SmolStr = format!("{}::{name}", canonical_module_name(package)).into();
+        let id = self.intern(Type::Nominal(index));
+        self.names.insert((u32::MAX, qualified.clone()), (id, true));
+        self.graph.nominal_qualified.insert(index, qualified);
+        self.graph.nominal_modules.insert(index, package.into());
     }
 
     fn resolve_alias(&mut self, node: &Node) -> Parsed<TypeId> {
@@ -1005,31 +2227,79 @@ impl Linker {
             ));
         }
         let entry = need(node.prop("@type"), node.span, "missing alias type")?;
-        let id = self.read(entry.span, entry.as_str().unwrap_or_default())?;
+        let arguments = std::mem::take(&mut self.type_arguments);
+        let resolved = self.read(entry.span, entry.as_str().unwrap_or_default());
+        self.type_arguments = arguments;
         self.active_aliases.remove(&node.span);
+        let id = resolved?;
         self.graph.declarations.insert(node.span, id);
         Ok(id)
     }
 
     fn read(&mut self, scope: SourceSpan, source: &str) -> Parsed<TypeId> {
+        let (id, arguments) = self.read_type(scope, source)?;
+        if !arguments.is_empty() {
+            self.type_site_arguments.insert(scope, arguments);
+        }
+        Ok(id)
+    }
+
+    fn read_type(
+        &mut self,
+        scope: SourceSpan,
+        source: &str,
+    ) -> Parsed<(TypeId, FxHashSet<TypeId>)> {
         let parse = fret_syntax::parse_type(source);
         if let Some(diagnostic) = parse.diagnostics().first() {
             return Err(invalid(scope, diagnostic.message.clone()));
         }
-        self.read_syntax(
+        let syntax = need(
+            child(&parse.root(), K::TypeExpr),
             scope,
-            &need(
-                child(&parse.root(), K::TypeExpr),
-                scope,
-                "missing declared type",
-            )?,
-        )
+            "missing declared type",
+        )?;
+        let outer = std::mem::take(&mut self.applied_alias_arguments);
+        let result = self.read_syntax(scope, &syntax);
+        let arguments = std::mem::replace(&mut self.applied_alias_arguments, outer);
+        Ok((result?, arguments))
     }
 
     fn read_syntax(&mut self, scope: SourceSpan, syntax: &SyntaxNode) -> Parsed<TypeId> {
         let ty = if let Some(name) = child(syntax, K::Name) {
             let name = compact(&name);
             let args = children(syntax, K::TypeExpr).collect::<Vec<_>>();
+            let mut spelling = compact(syntax);
+            let nullable = has_token(syntax, K::Question);
+            if nullable {
+                spelling.pop();
+            }
+            let instance = if let Some(&id) = self.instance_spellings.get(spelling.as_str()) {
+                Some(id)
+            } else if let Some(&ty) = self.type_arguments.get(name.as_str()) {
+                scope.ensure(args.is_empty(), "type parameter takes no type arguments")?;
+                Some(ty)
+            } else if let Some(symbol) = self.generic_type(scope.file_id, &name) {
+                scope.ensure(
+                    args.len() == self.generics[symbol].parameters.len(),
+                    "generic type requires all type arguments",
+                )?;
+                let arguments = args
+                    .iter()
+                    .map(|arg| self.read_syntax(scope, arg))
+                    .collect::<Parsed<_>>()?;
+                let key = InstanceKey { symbol, arguments };
+                let id = self.instance_type(scope, key.clone())?;
+                if let Some(arguments) = self.alias_arguments.get(&key) {
+                    self.applied_alias_arguments
+                        .extend(arguments.iter().copied());
+                }
+                Some(id)
+            } else {
+                None
+            };
+            if let Some(id) = instance {
+                return Ok(if nullable { self.nullable(id) } else { id });
+            }
             match (name.as_str(), args.as_slice()) {
                 ("List" | "Map" | "Consensus" | "Action", [arg]) => {
                     let arg = self.read_syntax(scope, arg)?;
@@ -1069,20 +2339,27 @@ impl Linker {
                     ));
                 }
                 (_, []) => {
-                    if let Some(kind) = scalar(&name) {
-                        Type::Scalar(name.into(), kind)
+                    if let Some(id) = self.scalar_type(&name) {
+                        self.graph.types[id.0].clone()
                     } else if let Some(id) = self.nominal(scope.file_id, &name) {
                         self.graph.types[id.0].clone()
                     } else if let Some((alias, _)) = visible_symbol(
                         &self.aliases,
-                        &self.visible,
-                        &self.namespaces,
+                        &self.module_scopes,
                         scope.file_id,
                         &name,
+                        crate::asset::SymbolKind::Type,
                     )
                     .cloned()
                     {
                         let id = self.resolve_alias(&alias)?;
+                        if let Some(arguments) = alias
+                            .prop("@type")
+                            .and_then(|entry| self.type_site_arguments.get(&entry.span))
+                        {
+                            self.applied_alias_arguments
+                                .extend(arguments.iter().copied());
+                        }
                         self.graph.types[id.0].clone()
                     } else {
                         return Err(invalid(scope, format!("unknown type `{name}`")));
@@ -1120,8 +2397,8 @@ fn scalar(name: &str) -> Option<ValueKind> {
     Some(match name {
         "Bool" => ValueKind::Bool,
         "Int" | "I64" | "Material" => ValueKind::I64,
-        "u64" | "U64" => ValueKind::U64,
-        "Number" | "Angle" | "Duration" | "F64" => ValueKind::F64,
+        "u64" | "U64" | "UInt" => ValueKind::U64,
+        "Number" | "Angle" | "Duration" | "Float" | "F64" => ValueKind::F64,
         "String" | "Filter" | "Role" | "PartName" | "RichText" | "Asset" => ValueKind::Str,
         "Length" => ValueKind::Length,
         "Color" => ValueKind::Color,
@@ -1133,6 +2410,25 @@ fn scalar(name: &str) -> Option<ValueKind> {
         "Object" => ValueKind::Object,
         _ => return None,
     })
+}
+
+pub(crate) fn is_reserved_type_name(name: &str) -> bool {
+    scalar(name).is_some()
+        || matches!(
+            name,
+            "Value"
+                | "Any"
+                | "NodeRef"
+                | "RowKey"
+                | "Size"
+                | "TrackSize"
+                | "List"
+                | "Map"
+                | "Action"
+                | "Consensus"
+                | "VirtualCell"
+                | "VirtualRegion"
+        )
 }
 
 impl Linker {
@@ -1194,6 +2490,13 @@ pub(crate) fn portable_link(
     tags: &[CustomTagSpec],
 ) -> Parsed<Arc<TypeGraph>> {
     let mut linker = Linker::default();
+    for name in [
+        "Null", "Bool", "Int", "u64", "Number", "String", "Length", "Color", "Vec2", "Vec3",
+        "Vec4", "Texture", "RowKey",
+    ] {
+        let ty = linker.read(SourceSpan::default(), name)?;
+        linker.nullable(ty);
+    }
     let nominals = source
         .declarations
         .iter()
@@ -1201,19 +2504,103 @@ pub(crate) fn portable_link(
         .map(|node| {
             let index = linker.reserve(node.span, node.name()?, node.exported)?;
             let ty = linker.intern(Type::Nominal(index));
+            if node.name()?.contains('<') {
+                linker.instance_spellings.insert(node.name()?.into(), ty);
+            } else {
+                linker.names.insert(
+                    (
+                        node.span.file_id,
+                        linker.graph.nominal_qualified[&index].clone(),
+                    ),
+                    (ty, node.exported),
+                );
+            }
             linker.graph.declarations.insert(node.span, ty);
             Ok((index, node))
         })
         .collect::<Parsed<Vec<_>>>()?;
     link_registered_types(&mut linker, tags)?;
     for (index, node) in nominals {
+        let name = node.name()?;
+        if name.contains('<') {
+            let parse = fret_syntax::parse_type(name);
+            let syntax = need(
+                child(&parse.root(), K::TypeExpr),
+                node.span,
+                "invalid IR instantiated type",
+            )?;
+            let base = need(
+                child(&syntax, K::Name),
+                node.span,
+                "invalid IR instantiated type name",
+            )?;
+            let base = compact(&base);
+            let args = children(&syntax, K::TypeExpr)
+                .map(|arg| linker.read_syntax(node.span, &arg))
+                .collect::<Parsed<Vec<_>>>()?;
+            let spelling = args
+                .iter()
+                .map(|&ty| linker.canonical_argument(ty))
+                .collect::<Option<Vec<_>>>();
+            node.span.ensure(
+                parse.diagnostics().is_empty()
+                    && base.contains("::")
+                    && !args.is_empty()
+                    && spelling.is_some_and(|args| name == format!("{base}<{}>", args.join(","))),
+                "IR instantiated type name must use canonical ground arguments",
+            )?;
+            linker.graph.nominal_arguments.insert(index, args);
+        }
         linker.link_nominal_members(index, node)?;
     }
     linker.graph.type_names.extend(linker.names.clone());
     verify_acyclic(&linker.graph, SourceSpan::default())?;
-    let mut nodes: Vec<_> = source.declarations.iter().collect();
-    while let Some(node) = nodes.pop() {
-        nodes.extend(&node.children);
+    let mut context_types = FxHashMap::default();
+    linker
+        .graph
+        .context_defaults
+        .resize(source.declarations("@context").count(), None);
+    for node in source.declarations("@context") {
+        let id = need(context_id(node), node.span, "invalid IR context id")?;
+        let ty = need(node.text("@type"), node.span, "missing IR context type")?;
+        let ty = linker.read(node.span, ty)?;
+        node.span.ensure(
+            !linker.graph.has_capability(ty),
+            "IR context requires a wire value type",
+        )?;
+        node.span.ensure(
+            context_types.insert(id, ty).is_none(),
+            "duplicate IR context id",
+        )?;
+        let slot = need(
+            linker.graph.context_defaults.get_mut(id.0 as usize),
+            node.span,
+            "IR context ids must be dense",
+        )?;
+        if let Some(default) = node.prop("default") {
+            let value = need(
+                default.literal(),
+                default.span,
+                "IR context default requires a folded value",
+            )?;
+            *slot = Some(value.clone());
+            linker.check_literal(default.span, ty, &value)?;
+        }
+        linker.graph.declarations.insert(node.span, ty);
+    }
+    SourceSpan::default().ensure(
+        context_types
+            .keys()
+            .all(|id| (id.0 as usize) < context_types.len()),
+        "IR context ids must be dense",
+    )?;
+    let mut nodes: Vec<_> = source
+        .declarations
+        .iter()
+        .map(|node| (node, true))
+        .collect();
+    while let Some((node, top)) = nodes.pop() {
+        nodes.extend(node.children.iter().map(|child| (child, false)));
         if let Some(entry) = node.prop("@virtual-adapter") {
             let adapter = need(
                 entry.as_str().and_then(|id| linker.adapters.get(id)),
@@ -1229,29 +2616,74 @@ pub(crate) fn portable_link(
             let ty = linker.read(node.span, &payload)?;
             linker.graph.declarations.insert(node.span, ty);
         }
-    }
-    for node in &source.declarations {
+        if matches!(node.tag.as_str(), "provide" | "consume") {
+            let id = need(
+                context_id(node),
+                node.span,
+                "IR context use requires a nominal id",
+            )?;
+            let ty = *need(context_types.get(&id), node.span, "unknown IR context id")?;
+            if let Some(spelling) = node.text("@type") {
+                node.span.ensure(
+                    linker.read(node.span, spelling)? == ty,
+                    "invalid IR context type annotation",
+                )?;
+            }
+            if node.tag == "consume" {
+                let total = if node.flag("inout-required") {
+                    node.prop("default").is_none()
+                } else {
+                    node.prop("default").is_some() || linker.graph.context_default(id).is_some()
+                };
+                node.span
+                    .ensure(total, "IR context consume has no total value or route")?;
+                node.span.ensure(
+                    !node.flag("inout-required") || node.flag("inout"),
+                    "IR required consumer must be writable",
+                )?;
+                let (kind, nullable) = linker.graph.storage(ty);
+                let expected = if nullable {
+                    format!("{kind}?")
+                } else {
+                    kind.into()
+                };
+                node.span.ensure(
+                    node.text("type") == Some(expected.as_str()),
+                    "IR consume storage does not match context type",
+                )?;
+            }
+            linker.graph.declarations.insert(node.span, ty);
+            continue;
+        }
         if !matches!(
             node.tag.as_str(),
-            "extern" | "state" | "computed" | "action"
+            "extern" | "state" | "computed" | "action" | "param" | "out" | "let" | "event"
         ) {
             continue;
         }
-        if node.tag == "action" && !node.children.is_empty() {
+        if matches!(node.tag.as_str(), "action" | "event") && !node.children.is_empty() {
             let id = need(
                 linker.payload_type(node)?,
                 node.span,
                 "missing IR action payload",
             )?;
             linker.graph.declarations.insert(node.span, id);
+            if node.tag == "action" {
+                linker.check_host_type(node, id)?;
+            }
             continue;
         }
         let Some(entry) = node.prop("@type") else {
-            node.span
-                .ensure(node.tag == "action", "IR declaration is missing its type")?;
+            node.span.ensure(
+                matches!(node.tag.as_str(), "action" | "event" | "let"),
+                "IR declaration is missing its type",
+            )?;
             continue;
         };
         let id = linker.read(entry.span, entry.require_text("invalid IR type")?)?;
+        if top && matches!(node.tag.as_str(), "state" | "extern" | "action") {
+            linker.check_host_type(node, id)?;
+        }
         let (storage, nullable) = linker.graph.storage(id);
         if node.tag == "extern" {
             node.span.ensure(
@@ -1259,7 +2691,10 @@ pub(crate) fn portable_link(
                     && node.prop("@nullable").is_some() == nullable,
                 "IR extern metadata does not match its type",
             )?;
-        } else if matches!(node.tag.as_str(), "state" | "computed") {
+        } else if matches!(
+            node.tag.as_str(),
+            "state" | "computed" | "param" | "out" | "let"
+        ) {
             let expected = if nullable {
                 format!("{storage}?")
             } else {
@@ -1369,7 +2804,7 @@ fn link_descriptor_types<'a>(
         }
         let index = linker.reserve(span, &descriptor.id, true)?;
         if let Some(package) = package {
-            linker.graph.nominal_modules.insert(index, package.into());
+            linker.qualify_descriptor_type(index, package, &descriptor.id);
         }
         registered_records.push((descriptor, index));
     }
@@ -1381,7 +2816,7 @@ fn link_descriptor_types<'a>(
             continue;
         }
         let index = linker.reserve(span, &descriptor.id, true)?;
-        linker.graph.nominal_modules.insert(index, package.into());
+        linker.qualify_descriptor_type(index, package, &descriptor.id);
         registered_variants.push((descriptor, index));
     }
     for (descriptor, index) in registered_records {
@@ -1443,7 +2878,11 @@ fn resolve_nodes(
     tags: &[CustomTagSpec],
 ) -> Parsed<()> {
     for node in nodes {
-        if node.tag != "use" && templates.contains_key(&(file, node.tag.clone())) {
+        let base = node
+            .tag
+            .split_once("::<")
+            .map_or(node.tag.as_str(), |(name, _)| name);
+        if node.tag != "use" && templates.contains_key(&(file, base.into())) {
             node.span.ensure(
                 crate::schema::registered_tag(tags, &node.tag).is_none(),
                 "template conflicts with a registered tag",
@@ -1518,27 +2957,398 @@ fn resolve_nodes(
     Ok(())
 }
 
+pub(crate) const SPECIALIZED_TEMPLATE: &str = "@instance:";
+
+pub(crate) fn template_origin(name: &str) -> &str {
+    if name.starts_with(SPECIALIZED_TEMPLATE) {
+        return name.split_once('<').map_or(name, |(base, _)| base);
+    }
+    name
+}
+
+impl Linker {
+    fn register_template_signature(&mut self, index: usize, declaration: &Node) -> Parsed<()> {
+        let mut events = FxHashMap::default();
+        let mut params = Locals::default();
+        let mut outputs = Locals::default();
+        for child in &declaration.children {
+            let ty = self.graph.declaration_type(child.span);
+            match child.tag.as_str() {
+                "event" => child.span.ensure(
+                    events.insert(child.name()?.into(), ty).is_none(),
+                    "duplicate template event",
+                )?,
+                "param" => {
+                    if let Some(ty) = ty {
+                        params.insert(child.name()?.into(), ty);
+                    }
+                }
+                "out" => {
+                    if let Some(ty) = ty {
+                        child.span.ensure(
+                            outputs.insert(child.name()?.into(), ty).is_none(),
+                            "duplicate template output",
+                        )?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.event_signatures.insert(index, events);
+        self.signatures.insert(index, params);
+        self.output_signatures.insert(index, outputs);
+        Ok(())
+    }
+
+    fn check_declaration(&mut self, index: usize, node: &mut Node) -> Parsed<()> {
+        let mut locals = self
+            .globals
+            .get(&node.span.file_id)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(events) = self.event_signatures.get(&index) {
+            for (name, payload) in events {
+                let prefix = if payload.is_some() {
+                    "self::"
+                } else {
+                    "@event-none:"
+                };
+                locals.insert(
+                    format!("{prefix}{name}").into(),
+                    payload.unwrap_or(TypeId(usize::MAX)),
+                );
+            }
+        }
+        self.check_node(node, &mut locals, None)?;
+        if node.tag == "template" {
+            self.finish_slot_signature(index, &node.children);
+            if grid_receiver(&node.children, &self.templates, &self.grid_receivers) {
+                self.grid_receivers.insert(index);
+            }
+        }
+        Ok(())
+    }
+
+    fn check_document(&mut self, source: &mut UiBlueprint, tags: &[CustomTagSpec]) -> Parsed<()> {
+        for generic in &mut self.generics {
+            if generic.node.tag == "template" {
+                let node = Arc::make_mut(&mut generic.node);
+                resolve_nodes(&mut node.children, node.span.file_id, &self.templates, tags)?;
+            }
+        }
+        let order = declaration_order(&source.declarations, &self.templates)?;
+        for index in order {
+            let declaration = &mut source.declarations[index];
+            if declaration.prop("@type-params").is_none()
+                && !matches!(
+                    declaration.tag.as_str(),
+                    "@alias" | "@const" | "@fn" | "@context"
+                )
+            {
+                self.check_declaration(index, declaration)?;
+            }
+        }
+        // Check each definition with opaque arguments, independently of the concrete calls.
+        // This also diagnoses errors in exported definitions with no call in the entry module.
+        for symbol in 0..self.generics.len() {
+            let generic = &self.generics[symbol];
+            let span = generic.node.span;
+            let key = InstanceKey {
+                symbol,
+                arguments: generic.parameters.iter().map(|&(_, ty)| ty).collect(),
+            };
+            match generic.node.tag.as_str() {
+                "template" => {
+                    self.instance_template(span, key)?;
+                }
+                "@fn" => {
+                    self.instance_function(span, key)?;
+                }
+                "@struct" => {
+                    let ty = self.instance_type(span, key)?;
+                    self.check_field_defaults(ty)?;
+                }
+                _ => {
+                    self.instance_type(span, key)?;
+                }
+            }
+        }
+        self.finish_field_defaults()?;
+        let mut indexes = FxHashMap::default();
+        let original = std::mem::take(&mut source.declarations);
+        for (index, node) in original.into_iter().enumerate() {
+            if node.prop("@type-params").is_none() {
+                indexes.insert(index, source.declarations.len());
+                source.declarations.push(node);
+            }
+        }
+        for (offset, (node, concrete)) in std::mem::take(&mut self.specialized_templates)
+            .into_iter()
+            .enumerate()
+        {
+            if concrete {
+                indexes.insert(
+                    self.source_template_count + offset,
+                    source.declarations.len(),
+                );
+                source.declarations.push(node);
+            }
+        }
+        source.declarations.append(&mut self.specialized_types);
+        self.templates.retain(|_, index| {
+            if let Some(&mapped) = indexes.get(index) {
+                *index = mapped;
+                true
+            } else {
+                false
+            }
+        });
+        super::output_cycles::check(
+            &source.declarations,
+            &self.templates,
+            &self.tag_outputs,
+            &self.graph,
+        )?;
+        self.graph.warnings = deprecation_warnings(source, self, &self.templates)?;
+        source
+            .declarations
+            .retain(|node| !matches!(node.tag.as_str(), "@alias" | "@const" | "@fn"));
+        Ok(())
+    }
+
+    fn specialize_template_call(&mut self, node: &mut Node, scope: &Locals) -> Parsed<()> {
+        let file = node.span.file_id;
+        let name = node.name()?;
+        let (base, explicit) = name
+            .split_once("::<")
+            .map_or((name, None), |(base, args)| (base, Some(args)));
+        let Some(symbol) = self.generic_template(file, base) else {
+            return node.span.ensure(
+                explicit.is_none(),
+                "unknown generic template in turbofish call",
+            );
+        };
+        let key = if let Some(explicit) = explicit {
+            let args = fret_syntax::parse_type(&format!("Arguments<{explicit}"));
+            node.span.ensure(
+                args.diagnostics().is_empty(),
+                "invalid template type arguments",
+            )?;
+            let syntax = need(
+                child(&args.root(), K::TypeExpr),
+                node.span,
+                "missing template type arguments",
+            )?;
+            self.explicit_instance(node.span, symbol, &syntax)?
+        } else {
+            let formal = self.formal_instance(symbol);
+            let definition = Arc::clone(&self.generics[symbol].node);
+            let types = self.with_arguments(&formal, |linker| {
+                definition
+                    .children
+                    .iter()
+                    .filter(|child| child.tag == "param")
+                    .map(|param| {
+                        let ty = need(param.prop("@type"), param.span, "missing parameter type")?;
+                        Ok((
+                            SmolStr::new(param.name()?),
+                            linker.read(ty.span, ty.require_text("invalid parameter type")?)?,
+                        ))
+                    })
+                    .collect::<Parsed<Locals>>()
+            })?;
+            let mut bindings = FxHashMap::default();
+            for entry in &*node.entries {
+                if crate::blueprint::call_root_property(entry) {
+                    continue;
+                }
+                if let Some(formal) = entry
+                    .name
+                    .as_ref()
+                    .and_then(|name| types.get(parameter_name(name)))
+                    && let Some(actual) = self.infer_argument(entry, scope)
+                {
+                    self.unify(
+                        node.span,
+                        &formal_instance_variables(&self.generics[symbol]),
+                        *formal,
+                        actual,
+                        &mut bindings,
+                    )?;
+                }
+            }
+            self.inferred_instance(node.span, symbol, &bindings)?
+        };
+        let index = self.instance_template(node.span, key)?;
+        let (instance, _) = &self.specialized_templates[index - self.source_template_count];
+        let name: SmolStr = instance.name()?.into();
+        self.templates.insert((file, name.clone()), index);
+        let entry = Arc::make_mut(&mut node.entries)
+            .iter_mut()
+            .find(|entry| entry.name.is_none())
+            .expect("lowered template name");
+        entry.value = PropExpr::Literal(UiValue::from(name));
+        Ok(())
+    }
+
+    fn instance_template(&mut self, span: SourceSpan, key: InstanceKey) -> Parsed<usize> {
+        if let Some(&index) = self.template_instances.get(&key) {
+            return Ok(index);
+        }
+        self.enter_instance(span, &key)?;
+        let result = self.with_arguments(&key, |linker| {
+            let definition = Arc::clone(&linker.generics[key.symbol].node);
+            linker.instance_spelling(span, &key)?;
+            let arguments = key
+                .arguments
+                .iter()
+                .map(|&ty| linker.graph.stable_type_name(ty))
+                .collect::<Vec<_>>()
+                .join(",");
+            let module = linker
+                .module_uris
+                .get(definition.span.file_id as usize)
+                .map_or_else(
+                    || {
+                        linker
+                            .qualified_type(definition.span.file_id, "")
+                            .trim_end_matches("::")
+                            .to_owned()
+                    },
+                    |uri| canonical_module_name(uri),
+                );
+            let name = format!(
+                "{SPECIALIZED_TEMPLATE}{module}::{}<{arguments}>",
+                definition.name()?,
+            );
+            let mut node = linker.instance_node(&definition, &name);
+            linker.link_declarations(&mut node)?;
+            let index = linker.source_template_count + linker.specialized_templates.len();
+            let concrete = linker.is_concrete(&key);
+            // Reserve the signature before checking the body. Nested specializations get their own index.
+            linker.specialized_templates.push((node.clone(), concrete));
+            linker.register_template_signature(index, &node)?;
+            linker.check_declaration(index, &mut node)?;
+            linker.specialized_templates[index - linker.source_template_count] = (node, concrete);
+            Ok(index)
+        });
+        self.active_instances.pop();
+        let index = result?;
+        self.template_instances.insert(key, index);
+        Ok(index)
+    }
+}
+
+fn canonical_module_name(module: &str) -> String {
+    use std::fmt::Write as _;
+
+    module
+        .split('/')
+        .map(|segment| {
+            let mut part = String::new();
+            for byte in segment.bytes() {
+                if byte.is_ascii_alphanumeric() {
+                    part.push(char::from(byte));
+                } else {
+                    let _ = write!(part, "_{byte:02x}");
+                }
+            }
+            if part.as_bytes().first().is_none_or(u8::is_ascii_digit) {
+                part.insert(0, '_');
+            }
+            part
+        })
+        .collect::<Vec<_>>()
+        .join("::")
+}
+
+fn reserved_type(name: &str) -> bool {
+    scalar(name).is_some()
+        || matches!(
+            name,
+            "Value"
+                | "Any"
+                | "NodeRef"
+                | "RowKey"
+                | "Size"
+                | "TrackSize"
+                | "List"
+                | "Map"
+                | "Action"
+                | "Consensus"
+                | "VirtualCell"
+                | "VirtualRegion"
+        )
+}
+
 pub(crate) fn link(source: &mut UiBlueprint, tags: &[CustomTagSpec]) -> Parsed<Arc<TypeGraph>> {
     let mut linker = Linker {
-        visible: crate::asset::visibility(source),
-        namespaces: source
-            .dependencies
-            .iter()
-            .map(|dep| dep.namespace.clone())
-            .collect(),
+        module_scopes: Arc::clone(&source.module_scopes),
         ..Linker::default()
     };
-    linker.graph.visible = linker.visible.clone();
-    linker.graph.namespaces = linker.namespaces.clone();
-    let mut templates = FxHashMap::default();
+    linker.graph.module_scopes = Arc::clone(&linker.module_scopes);
+    linker.module_uris = source
+        .dependencies
+        .iter()
+        .map(|dep| dep.uri.as_str().into())
+        .collect();
+    linker.module_names = source
+        .dependencies
+        .iter()
+        .map(|dep| {
+            let module = dep
+                .uri
+                .package_id()
+                .map(|name| name.trim_start_matches('@'))
+                .unwrap_or_else(|| {
+                    dep.uri
+                        .rel_path()
+                        .strip_suffix(".fret")
+                        .unwrap_or(dep.uri.rel_path())
+                });
+            canonical_module_name(module).into()
+        })
+        .collect();
+    linker.source_template_count = source.declarations.len();
+    linker.next_instance_span = source
+        .declarations
+        .iter()
+        .map(|node| node.span.start + node.span.len)
+        .max()
+        .unwrap_or(0)
+        + 1;
+    let mut templates = TemplateNames::default();
     let mut nominals = Vec::new();
+    let mut physical_nominals = FxHashMap::default();
+    let mut declarations = FxHashSet::default();
     for (index, node) in source.declarations.iter().enumerate() {
+        let namespace = match node.tag.as_str() {
+            "@alias" | "@enum" | "@struct" => Some("type"),
+            "@fn" | "@const" => Some("pure value"),
+            "template" => Some("template"),
+            _ => None,
+        };
+        if let Some(namespace) = namespace {
+            let name = node.name()?;
+            node.span.ensure(
+                namespace != "type" || !reserved_type(name),
+                "type declaration conflicts with an existing type",
+            )?;
+            if !declarations.insert((node.span.file_id, namespace, name)) {
+                return Err(invalid(
+                    node.span,
+                    format!("duplicate {namespace} declaration `{name}`"),
+                ));
+            }
+        }
+        if node.prop("@type-params").is_some() {
+            linker.register_generic(node)?;
+            if node.tag != "template" {
+                continue;
+            }
+        }
         match node.tag.as_str() {
             "@alias" => {
-                node.span.ensure(
-                    node.prop("@type-params").is_none(),
-                    "generic type aliases require monomorphization",
-                )?;
                 node.span.ensure(
                     linker
                         .aliases
@@ -1551,79 +3361,69 @@ pub(crate) fn link(source: &mut UiBlueprint, tags: &[CustomTagSpec]) -> Parsed<A
                 )?;
             }
             "@enum" | "@struct" => {
-                let index = linker.reserve(node.span, node.name()?, node.exported)?;
-                if let Some(dependency) = source.dependencies.get(node.span.file_id as usize) {
+                let file = node.span.file_id;
+                let name = node.name()?;
+                let identity = linker
+                    .module_uris
+                    .get(file as usize)
+                    .cloned()
+                    .map(|uri| (uri, SmolStr::new(name)));
+                let id = if let Some(id) = identity
+                    .as_ref()
+                    .and_then(|key| physical_nominals.get(key))
+                    .copied()
+                {
                     linker
-                        .graph
-                        .nominal_modules
-                        .insert(index, dependency.uri.as_str().into());
-                }
-                let id = linker.intern(Type::Nominal(index));
+                        .names
+                        .insert((file, name.into()), (id, node.exported));
+                    id
+                } else {
+                    let index = linker.reserve(node.span, name, node.exported)?;
+                    let id = linker.intern(Type::Nominal(index));
+                    if let Some(identity) = identity {
+                        linker
+                            .graph
+                            .nominal_modules
+                            .insert(index, identity.0.clone());
+                        physical_nominals.insert(identity, id);
+                    }
+                    nominals.push((index, node));
+                    id
+                };
                 linker.graph.declarations.insert(node.span, id);
-                nominals.push((index, node));
             }
             "template" => {
                 let name = node.name()?;
                 let file = node.span.file_id;
                 templates.insert((file, SmolStr::new(name)), index);
-                if node.exported {
-                    for (owner, visible) in linker
-                        .visible
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, visible)| visible.contains(&file))
-                    {
-                        let _ = visible;
-                        let definition = source.namespace(file);
-                        let scope = source.namespace(owner as u32);
-                        let relative = if definition == scope {
-                            ""
-                        } else if scope.is_empty() {
-                            definition
-                        } else if let Some(relative) = definition
-                            .strip_prefix(scope)
-                            .and_then(|rest| rest.strip_prefix("::"))
-                        {
-                            relative
-                        } else {
-                            continue;
-                        };
-                        let alias = if relative.is_empty() {
-                            name.into()
-                        } else {
-                            format!("{relative}::{name}").into()
-                        };
-                        node.span.ensure(
-                            templates.insert((owner as u32, alias), index).is_none(),
-                            "ambiguous imported template",
-                        )?;
-                    }
-                }
             }
             _ => {}
         }
     }
+    let template_ids: FxHashMap<_, _> = source
+        .declarations
+        .iter()
+        .enumerate()
+        .filter(|(_, node)| node.tag == "template")
+        .map(|(index, node)| (node.span, index))
+        .collect();
+    for (owner, scope) in linker.module_scopes.iter().enumerate() {
+        for (name, symbol) in scope.bindings(crate::asset::SymbolKind::Template) {
+            if let Some(&index) = template_ids.get(&symbol.span) {
+                templates.insert((owner as u32, name.clone()), index);
+            }
+        }
+    }
+    linker.graph.generic_qualifiers = linker.generic_symbols.clone();
+    linker.templates = templates;
     link_registered_types(&mut linker, tags)?;
-    for alias in source.declarations("@alias") {
+    for alias in source
+        .declarations("@alias")
+        .filter(|node| node.prop("@type-params").is_none())
+    {
         let name = alias.name()?;
         alias.span.ensure(
-            scalar(name).is_none()
-                && !matches!(
-                    name,
-                    "Value"
-                        | "Any"
-                        | "NodeRef"
-                        | "RowKey"
-                        | "Size"
-                        | "TrackSize"
-                        | "List"
-                        | "Map"
-                        | "Action"
-                        | "Consensus"
-                        | "VirtualCell"
-                        | "VirtualRegion"
-                )
-                && linker.nominal(alias.span.file_id, name).is_none(),
+            !is_reserved_type_name(name) && linker.nominal(alias.span.file_id, name).is_none(),
             "type alias conflicts with an existing type",
         )?;
         let id = linker.resolve_alias(alias)?;
@@ -1647,11 +3447,19 @@ pub(crate) fn link(source: &mut UiBlueprint, tags: &[CustomTagSpec]) -> Parsed<A
             resolve_nodes(
                 &mut declaration.children,
                 declaration.span.file_id,
-                &templates,
+                &linker.templates,
                 tags,
             )?;
         }
+        if declaration.prop("@type-params").is_some() {
+            continue;
+        }
         linker.link_declarations(declaration)?;
+        if matches!(declaration.tag.as_str(), "extern" | "state" | "action")
+            && let Some(ty) = linker.graph.declaration_type(declaration.span)
+        {
+            linker.check_host_type(declaration, ty)?;
+        }
         if declaration.tag == "action" {
             let file = declaration.span.file_id;
             let name = declaration.name()?;
@@ -1673,11 +3481,19 @@ pub(crate) fn link(source: &mut UiBlueprint, tags: &[CustomTagSpec]) -> Parsed<A
             )?;
         }
     }
-    linker.link_pure_declarations(&source.declarations)?;
+    linker.register_pure_declarations(&source.declarations)?;
+    linker.register_contexts(&source.declarations)?;
+    (0..linker.pure_nodes.len())
+        .try_for_each(|index| linker.compile_pure_declaration(index))
+        .and_then(|()| linker.fold_context_defaults(&mut source.declarations))
+        .map_err(|mut error| {
+            error.span = linker.graph.authored_span(error.span);
+            error
+        })?;
     for declaration in &source.declarations {
         let tokens = match declaration.tag.as_str() {
             "tokens" => std::slice::from_ref(declaration),
-            "theme" if declaration.exported => &declaration.children,
+            "theme" => &declaration.children,
             _ => continue,
         };
         for token in tokens
@@ -1687,9 +3503,7 @@ pub(crate) fn link(source: &mut UiBlueprint, tags: &[CustomTagSpec]) -> Parsed<A
             .filter(|token| token.exported)
         {
             if let Some(&ty) = linker.graph.declarations.get(&token.span) {
-                linker
-                    .exported_tokens
-                    .insert((token.span.file_id, token.tag.clone()), ty);
+                linker.exported_tokens.insert(token.span, ty);
             }
         }
     }
@@ -1760,8 +3574,6 @@ pub(crate) fn link(source: &mut UiBlueprint, tags: &[CustomTagSpec]) -> Parsed<A
             }
         }
     }
-    let mut globals = FxHashMap::<u32, Locals>::default();
-    let mut signatures = FxHashMap::default();
     for (index, declaration) in source.declarations.iter().enumerate() {
         let file = declaration.span.file_id;
         if let Some(&id) = linker.graph.declarations.get(&declaration.span)
@@ -1772,95 +3584,28 @@ pub(crate) fn link(source: &mut UiBlueprint, tags: &[CustomTagSpec]) -> Parsed<A
                 .annotation
                 .as_deref()
                 .unwrap_or(declaration.name()?);
-            globals.entry(file).or_default().insert(name.into(), id);
+            linker
+                .globals
+                .entry(file)
+                .or_default()
+                .insert(name.into(), id);
         }
-        if declaration.tag == "template" {
-            let mut events = FxHashMap::default();
-            for event in declaration
-                .children
-                .iter()
-                .filter(|node| node.tag == "event")
-            {
-                event.span.ensure(
-                    events
-                        .insert(
-                            event.name()?.into(),
-                            linker.graph.declarations.get(&event.span).copied(),
-                        )
-                        .is_none(),
-                    "duplicate template event",
-                )?;
-            }
-            linker.event_signatures.insert(index, events);
-            let mut params = Locals::default();
-            for child in declaration
-                .children
-                .iter()
-                .filter(|child| child.tag == "param")
-            {
-                if let Some(&id) = linker.graph.declarations.get(&child.span) {
-                    params.insert(child.name()?.into(), id);
-                }
-            }
-            signatures.insert(index, params);
-            let mut outputs = Locals::default();
-            for output in declaration
-                .children
-                .iter()
-                .filter(|child| child.tag == "out")
-            {
-                let name = output.name()?;
-                if let Some(&ty) = linker.graph.declarations.get(&output.span) {
-                    output.span.ensure(
-                        outputs.insert(name.into(), ty).is_none(),
-                        "duplicate template output",
-                    )?;
-                }
-            }
-            linker.output_signatures.insert(index, outputs);
+        if declaration.tag == "template" && declaration.prop("@type-params").is_none() {
+            linker.register_template_signature(index, declaration)?;
         }
     }
-    let order = declaration_order(&source.declarations, &templates)?;
-    for index in order {
-        let declaration = &mut source.declarations[index];
-        if matches!(declaration.tag.as_str(), "@alias" | "@const" | "@fn") {
-            continue;
-        }
-        let mut locals = globals
-            .get(&declaration.span.file_id)
-            .cloned()
-            .unwrap_or_default();
-        if let Some(events) = linker.event_signatures.get(&index) {
-            for (name, payload) in events {
-                let prefix = if payload.is_some() {
-                    "self::"
-                } else {
-                    "@event-none:"
-                };
-                locals.insert(
-                    format!("{prefix}{name}").into(),
-                    payload.unwrap_or(TypeId(usize::MAX)),
-                );
-            }
-        }
-        linker.check_node(declaration, &mut locals, &templates, &signatures, None)?;
-        if declaration.tag == "template" {
-            linker.finish_slot_signature(index, &declaration.children);
-            if grid_receiver(&declaration.children, &templates, &linker.grid_receivers) {
-                linker.grid_receivers.insert(index);
-            }
-        }
-    }
-    super::output_cycles::check(
-        &source.declarations,
-        &templates,
-        &linker.tag_outputs,
+    let result = linker.check_document(source, tags);
+    result.map_err(|mut error| {
+        error.span = linker.graph.authored_span(error.span);
+        error
+    })?;
+    verify_acyclic(&linker.graph, SourceSpan::default())?;
+    normalize_match_axes(
+        &mut source.declarations,
         &linker.graph,
-    )?;
-    linker.graph.warnings = deprecation_warnings(source, &linker, &templates)?;
-    source
-        .declarations
-        .retain(|node| !matches!(node.tag.as_str(), "@alias" | "@const" | "@fn"));
+        &FxHashMap::default(),
+        0,
+    );
     normalize_executable_metadata(&mut source.declarations, &linker.graph);
     Ok(Arc::new(linker.graph))
 }
@@ -1886,12 +3631,19 @@ fn declaration_order(
                     .ensure(active.insert(index), "template call cycle")?;
                 pending.push((index, true));
                 let mut nodes = vec![declaration];
+                let mut generics = FxHashSet::default();
                 while let Some(node) = nodes.pop() {
                     if node.tag == "use"
-                        && let Some(index) =
-                            templates.get(&(node.span.file_id, node.name()?.into()))
+                        && let Some(&index) = templates.get(&(
+                            node.span.file_id,
+                            node.name()?.split("::<").next().unwrap_or_default().into(),
+                        ))
                     {
-                        pending.push((*index, false));
+                        if declarations[index].prop("@type-params").is_none() {
+                            pending.push((index, false));
+                        } else if generics.insert(index) {
+                            nodes.push(&declarations[index]);
+                        }
                     }
                     nodes.extend(&node.children);
                 }
@@ -1987,13 +3739,24 @@ struct DeprecationScan<'a> {
 
 impl<'a> DeprecationScan<'a> {
     fn resolve(&self, span: SourceSpan, name: &str) -> Option<&'a Node> {
-        visible_symbol(
-            &self.symbols,
-            &self.linker.visible,
-            &self.linker.namespaces,
-            span.file_id,
-            name,
-        )
+        use crate::asset::SymbolKind;
+        [
+            SymbolKind::Template,
+            SymbolKind::Type,
+            SymbolKind::Value,
+            SymbolKind::Theme,
+            SymbolKind::Keyframes,
+        ]
+        .into_iter()
+        .find_map(|kind| {
+            visible_symbol(
+                &self.symbols,
+                &self.linker.module_scopes,
+                span.file_id,
+                name,
+                kind,
+            )
+        })
         .map(|(node, _)| *node)
     }
 
@@ -2004,8 +3767,10 @@ impl<'a> DeprecationScan<'a> {
     }
 
     fn warn(&mut self, note: &Entry, since: Option<&str>, span: SourceSpan, name: &str) {
+        let span = self.linker.graph.authored_span(span);
+        let origin = self.linker.graph.authored_span(note.span);
         if let Some(text) = note.as_str()
-            && self.seen.insert((note.span, span))
+            && self.seen.insert((origin, span))
         {
             let since = since
                 .map(|since| format!(" since {since}"))
@@ -2317,13 +4082,125 @@ fn has_deprecation(node: &Node) -> bool {
     has_own_deprecation(node) || node.children.iter().any(has_deprecation)
 }
 
+fn normalize_match_axes(
+    nodes: &mut [Node],
+    graph: &TypeGraph,
+    outer: &FxHashMap<SmolStr, SmolStr>,
+    depth: usize,
+) {
+    let mut bindings = outer.clone();
+    for node in nodes.iter().filter(|node| node.tag == "consume") {
+        if let Some(name) = node.text("as") {
+            bindings.remove(name);
+        }
+    }
+    for node in nodes {
+        if node.tag == "match" && !bindings.is_empty() && node.prop("@derived-key").is_some() {
+            let mut changed = false;
+            let axes = node
+                .entries
+                .iter()
+                .filter(|entry| entry.name.is_none() || entry.field() == "test")
+                .map(|entry| {
+                    let Ok((expr, _)) = entry_body(entry) else {
+                        return match &entry.value {
+                            PropExpr::Token(path) => format!("$({path})"),
+                            value => format!("{value:?}"),
+                        };
+                    };
+                    let mut projections = Vec::new();
+                    graph.visit_references(
+                        entry.span,
+                        &expr,
+                        &mut Vec::new(),
+                        &mut |reference, name| {
+                            if matches!(reference.kind(), K::NameExpr | K::RecordField)
+                                && let Some(path) = bindings.get(name)
+                            {
+                                projections.push((reference.range(), path.as_str()));
+                            }
+                        },
+                    );
+                    changed |= !projections.is_empty();
+                    compact_match_axis(&expr, &projections)
+                })
+                .collect::<Vec<_>>();
+            if changed
+                && let Some(key) = Arc::make_mut(&mut node.entries)
+                    .iter_mut()
+                    .find(|entry| entry.field() == "@derived-key")
+            {
+                key.value = PropExpr::Literal(format!("match:{}", axes.join(",")).into());
+            }
+        }
+        let mut child = std::borrow::Cow::Borrowed(&bindings);
+        let mut child_depth = depth;
+        if let Some(pattern) = graph.pattern(node.span) {
+            child_depth += 1;
+            for (name, path) in pattern.binding_projections() {
+                child
+                    .to_mut()
+                    .insert(name.into(), format!("@capture({depth},{path})").into());
+            }
+        }
+        if matches!(node.tag.as_str(), "for" | "virtual-for") {
+            for name in [node.text("item"), node.text("@index")]
+                .into_iter()
+                .flatten()
+            {
+                if child.contains_key(name) {
+                    child.to_mut().remove(name);
+                }
+            }
+        }
+        for name in node
+            .entries
+            .iter()
+            .filter(|entry| entry.field().starts_with("@slot-import:"))
+            .filter_map(Entry::as_str)
+        {
+            if child.contains_key(name) {
+                child.to_mut().remove(name);
+            }
+        }
+        if !node.children.is_empty() {
+            normalize_match_axes(&mut node.children, graph, &child, child_depth);
+        }
+        if node.tag == "let"
+            && let Ok(name) = node.name()
+        {
+            bindings.remove(name);
+        }
+    }
+}
+
+fn compact_match_axis(expr: &SyntaxNode, projections: &[(TextRange, &str)]) -> String {
+    if let Some((_, projection)) = projections.iter().find(|(range, _)| *range == expr.range())
+        && matches!(expr.kind(), K::NameExpr | K::RecordField)
+    {
+        return (*projection).to_owned();
+    }
+    if projections.is_empty() {
+        return compact(expr);
+    }
+    let mut axis = String::new();
+    for element in expr.children_with_tokens() {
+        match element {
+            SyntaxElement::Node(child) => axis.push_str(&compact_match_axis(&child, projections)),
+            SyntaxElement::Token(token) if !token.kind().is_trivia() => axis.push_str(token.text()),
+            _ => {}
+        }
+    }
+    axis
+}
+
 fn normalize_executable_metadata(nodes: &mut [Node], graph: &TypeGraph) {
     for node in nodes {
         let spelling = graph
             .declaration_type(node.span)
             .and_then(|ty| graph.portable_spelling(ty));
         if has_own_deprecation(node)
-            || spelling.is_some() && node.prop("@type").is_some()
+            || spelling.is_some() && (node.prop("@type").is_some() || node.tag == "let")
             || node.entries.iter().any(|entry| entry_unit(entry).is_some())
         {
             let mut entries: Vec<_> = node
@@ -2337,10 +4214,19 @@ fn normalize_executable_metadata(nodes: &mut [Node], graph: &TypeGraph) {
                     entry.annotation = None;
                 }
             }
-            if let Some(spelling) = spelling
-                && let Some(entry) = entries.iter_mut().find(|entry| entry.field() == "@type")
-            {
-                entry.value = PropExpr::Literal(UiValue::from(spelling));
+            if let Some(spelling) = spelling {
+                if let Some(entry) = entries.iter_mut().find(|entry| entry.field() == "@type") {
+                    entry.value = PropExpr::Literal(UiValue::from(spelling));
+                } else if node.tag == "let" {
+                    let (kind, nullable) = graph.storage(graph.declarations[&node.span]);
+                    entries.push(literal(node.span, Some("@type"), spelling));
+                    let storage = if nullable {
+                        format!("{kind}?")
+                    } else {
+                        kind.to_owned()
+                    };
+                    entries.push(literal(node.span, Some("type"), storage));
+                }
             }
             node.entries = entries.into();
         }
@@ -2419,6 +4305,10 @@ impl TypeGraph {
             Type::Value => Some("Value".into()),
             Type::RowKey => Some("RowKey".into()),
             Type::NodeRef => Some("NodeRef".into()),
+            Type::Nominal(index) if self.nominal[*index].0 == "VirtualCell" => {
+                let value = *self.nominal_arguments.get(index)?.first()?;
+                Some(format!("VirtualCell<{}>", self.portable_spelling(value)?))
+            }
             Type::Nominal(index) => Some(self.nominal[*index].0.to_string()),
             Type::Union(values) => Some(
                 values
@@ -2436,7 +4326,7 @@ impl TypeGraph {
                         text
                     })
                     .collect::<Vec<_>>()
-                    .join(" | "),
+                    .join("|"),
             ),
             _ => None,
         }
@@ -2452,6 +4342,30 @@ impl TypeGraph {
             _ => ValueKind::named(kind)?,
         };
         Some(ExprType::new(kind, nullable))
+    }
+
+    pub(crate) fn portable_builtin(
+        self: &Arc<Self>,
+        name: &str,
+        nullable: bool,
+    ) -> Option<LinkedType> {
+        let ty = if name == "RowKey" {
+            Type::RowKey
+        } else {
+            Type::Scalar(name.into(), scalar(name)?)
+        };
+        let mut id = TypeId(self.types.iter().position(|candidate| *candidate == ty)?);
+        if nullable {
+            id = TypeId(
+                self.types
+                    .iter()
+                    .position(|candidate| *candidate == Type::Nullable(id))?,
+            );
+        }
+        Some(LinkedType {
+            graph: Arc::clone(self),
+            id,
+        })
     }
 }
 
@@ -2713,6 +4627,10 @@ impl Linker {
     }
 
     fn static_value(&self, entry: &Entry) -> Parsed<UiValue> {
+        evaluate_constant(entry.span, &self.compile_static(entry)?)
+    }
+
+    fn compile_static(&self, entry: &Entry) -> Parsed<CompiledExpr> {
         let (body, prefix) = entry_body(entry)?;
         let compiled = CompiledExpr::compile_linked(
             &body,
@@ -2733,7 +4651,7 @@ impl Linker {
         )
         .map_err(|error| {
             invalid(
-                entry.span,
+                expression_span(entry.span, error.offset),
                 format!("expected compile-time constant: {error}"),
             )
         })?;
@@ -2741,60 +4659,131 @@ impl Linker {
             compiled.check_expanded_budget(MAX_PURE_EXPRESSION_OPS),
             "constant site exceeds the expression-step limit",
         )?;
-        evaluate_constant(entry.span, &compiled)
+        Ok(compiled)
+    }
+
+    fn field_default(&mut self, owner: TypeId, field: &FieldDefault) -> Parsed<Option<UiValue>> {
+        let key = (owner, field.name.clone());
+        if let Some(value) = self.checked_field_defaults.get(&key) {
+            return Ok(value.clone());
+        }
+        if !self.active_field_defaults.insert(key.clone()) {
+            return Err(invalid(
+                field.entry.span,
+                format!("cyclic field default `{}`", field.name),
+            ));
+        }
+        let instance = self.instance_types[&owner].clone();
+        let concrete = self.is_concrete(&instance);
+        let result = self.with_arguments(&instance, |linker| {
+            let entry = &field.entry;
+            linker.check_entry(entry, field.ty, &Locals::default())?;
+            let value = if let Some(value) = entry.literal() {
+                Some(value)
+            } else {
+                let (body, _) = entry_body(entry)?;
+                linker.compile_pure_dependencies(entry.span, &body, &mut Vec::new())?;
+                let compiled = linker.compile_static(entry)?;
+                if concrete {
+                    Some(evaluate_constant(entry.span, &compiled)?)
+                } else {
+                    None
+                }
+            };
+            if let Some(value) = &value {
+                linker.check_literal(entry.span, field.ty, value)?;
+            }
+            Ok(if concrete { value } else { None })
+        });
+        self.active_field_defaults.remove(&key);
+        let value = result?;
+        self.checked_field_defaults.insert(key, value.clone());
+        Ok(value)
+    }
+
+    fn check_field_defaults(&mut self, ty: TypeId) -> Parsed<()> {
+        if let Some(fields) = self.nominal_defaults.get(&ty).cloned() {
+            for field in fields {
+                self.field_default(ty, &field)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_field_defaults(&mut self) -> Parsed<()> {
+        let mut index = 0;
+        while let Some(&ty) = self.default_types.get(index) {
+            index += 1;
+            self.check_field_defaults(ty)?;
+        }
+        for instance in &mut self.specialized_types {
+            let Some(ty) = self.graph.declaration_type(instance.span) else {
+                continue;
+            };
+            for member in &mut instance.children {
+                let key = (ty, SmolStr::new(member.name()?));
+                if let Some(Some(value)) = self.checked_field_defaults.get(&key)
+                    && let Some(default) = Arc::make_mut(&mut member.entries)
+                        .iter_mut()
+                        .find(|entry| entry.field() == "default")
+                {
+                    default.value = PropExpr::Literal(value.clone());
+                    default.annotation = None;
+                }
+            }
+        }
+        Ok(())
     }
     fn pure(&self, file: u32, name: &str) -> Option<&PureSignature> {
         visible_symbol(
             &self.pure_names,
-            &self.visible,
-            &self.namespaces,
+            &self.module_scopes,
             file,
             name,
+            crate::asset::SymbolKind::Value,
         )
         .map(|(signature, _)| signature)
     }
 
-    fn link_pure_declarations(&mut self, nodes: &[Node]) -> Parsed<()> {
-        let mut indexes = Vec::new();
-        for (index, node) in nodes.iter().enumerate() {
-            if !matches!(node.tag.as_str(), "@fn" | "@const") {
-                continue;
-            }
-            node.span.ensure(
-                node.prop("@type-params").is_none(),
-                "generic functions require monomorphization",
-            )?;
-            let mut seen = FxHashSet::default();
-            let params = node
-                .children
-                .iter()
-                .map(|param| {
-                    let name = SmolStr::new(param.name()?);
-                    param.span.ensure(
-                        name == "_" || seen.insert(name.clone()),
-                        "duplicate function parameter",
-                    )?;
-                    Ok((
-                        name,
-                        need(
-                            self.graph.declaration_type(param.span),
-                            param.span,
-                            "missing parameter type",
-                        )?,
-                    ))
-                })
-                .collect::<Parsed<Vec<_>>>()?;
-            let result = need(
-                self.graph.declaration_type(node.span),
-                node.span,
-                "missing pure declaration type",
-            )?;
-            let signature = PureSignature {
-                index,
-                params,
-                result,
-                function: node.tag == "@fn",
-            };
+    fn pure_signature(&self, node: &Node, index: usize) -> Parsed<PureSignature> {
+        let mut seen = FxHashSet::default();
+        let params = node
+            .children
+            .iter()
+            .map(|param| {
+                let name = SmolStr::new(param.name()?);
+                param.span.ensure(
+                    name == "_" || seen.insert(name.clone()),
+                    "duplicate function parameter",
+                )?;
+                Ok((
+                    name,
+                    need(
+                        self.graph.declaration_type(param.span),
+                        param.span,
+                        "missing parameter type",
+                    )?,
+                ))
+            })
+            .collect::<Parsed<_>>()?;
+        let result = need(
+            self.graph.declaration_type(node.span),
+            node.span,
+            "missing pure declaration type",
+        )?;
+        Ok(PureSignature {
+            index,
+            params,
+            result,
+            function: node.tag == "@fn",
+        })
+    }
+
+    fn register_pure_declarations(&mut self, nodes: &[Node]) -> Parsed<()> {
+        for node in nodes.iter().filter(|node| {
+            matches!(node.tag.as_str(), "@fn" | "@const") && node.prop("@type-params").is_none()
+        }) {
+            let signature = self.pure_signature(node, self.pure_nodes.len())?;
             node.span.ensure(
                 self.pure_names
                     .insert(
@@ -2804,61 +4793,72 @@ impl Linker {
                     .is_none(),
                 "duplicate pure declaration",
             )?;
-            indexes.push(index);
-        }
-        for &index in &indexes {
-            let node = &nodes[index];
-            let signature = self.pure_names[&(node.span.file_id, node.name()?.into())]
-                .0
-                .clone();
-            let body = node.require_arg(1)?;
-            let scope = signature
-                .params
-                .iter()
-                .filter(|(name, _)| name != "_")
-                .cloned()
-                .collect();
-            self.check_expr(
-                body.span,
-                &entry_body(body)?.0,
-                Some(signature.result),
-                &scope,
-            )?;
-        }
-        for index in indexes {
-            self.compile_pure_declaration(nodes, index)?;
+            self.pure_nodes.push(node.clone());
         }
         Ok(())
     }
 
-    fn compile_pure_declaration(&mut self, nodes: &[Node], index: usize) -> Parsed<()> {
-        let node = &nodes[index];
-        let key = (node.span.file_id, SmolStr::new(node.name()?));
+    fn compile_pure_declaration(&mut self, index: usize) -> Parsed<()> {
         if self.pure_depths.contains_key(&index) {
             return Ok(());
         }
+        let node = self.pure_nodes[index].clone();
         node.span.ensure(
             self.active_pure.len() < MAX_WIRE_DEPTH,
             "pure call depth exceeded",
         )?;
-        if !self.active_pure.insert(node.span) {
-            return Err(invalid(
-                node.span,
-                format!("cyclic pure declaration `{}`", node.name()?),
-            ));
-        }
+        node.span.ensure(
+            self.active_pure.insert(node.span),
+            "cyclic pure declaration",
+        )?;
+        let key = (node.span.file_id, SmolStr::new(node.name()?));
         let signature = self.pure_names[&key].0.clone();
-        let entry = node.require_arg(1)?;
-        let (body, prefix) = entry_body(entry)?;
-        let mut scope = signature
-            .params
-            .iter()
-            .filter_map(|(name, _)| (name != "_").then_some(name.clone()))
-            .collect();
+        let outer = std::mem::take(&mut self.type_arguments);
+        let result = self.compile_pure_body(&node, &signature);
+        self.type_arguments = outer;
+        self.active_pure.remove(&node.span);
+        let (expr, depth) = result?;
+        if signature.function {
+            let function = self.function_scope(expr, &signature);
+            self.graph.functions.insert(key, (function, node.exported));
+        } else {
+            let value = evaluate_constant(node.require_arg(1)?.span, &expr)?;
+            node.span.ensure(
+                self.graph.accepts(signature.result, &value, 0),
+                "constant does not match its declared type",
+            )?;
+            self.graph.constants.insert(key, (value, node.exported));
+        }
+        self.pure_depths.insert(index, depth);
+        Ok(())
+    }
+
+    fn function_scope(
+        &self,
+        expr: CompiledExpr,
+        signature: &PureSignature,
+    ) -> Arc<ExpressionScope> {
+        CompiledExpr::pure_function(
+            expr,
+            signature
+                .params
+                .iter()
+                .map(|(name, _)| name != "_")
+                .collect(),
+            self.graph.expr_type(signature.result),
+        )
+    }
+
+    fn compile_pure_dependencies(
+        &mut self,
+        span: SourceSpan,
+        body: &SyntaxNode,
+        locals: &mut Vec<SmolStr>,
+    ) -> Parsed<usize> {
         let mut dependencies = Vec::new();
         self.graph
-            .visit_references(entry.span, &body, &mut scope, &mut |reference, name| {
-                if let Some(signature) = self.pure(key.0, name)
+            .visit_references(span, body, locals, &mut |reference, name| {
+                if let Some(signature) = self.pure(span.file_id, name)
                     && signature.function == (reference.kind() == K::CallExpr)
                 {
                     dependencies.push(signature.index);
@@ -2866,9 +4866,32 @@ impl Linker {
             });
         let mut depth = 1;
         for dependency in dependencies {
-            self.compile_pure_declaration(nodes, dependency)?;
+            self.compile_pure_declaration(dependency)?;
             depth = depth.max(1 + self.pure_depths[&dependency]);
         }
+        Ok(depth)
+    }
+
+    fn compile_pure_body(
+        &mut self,
+        node: &Node,
+        signature: &PureSignature,
+    ) -> Parsed<(CompiledExpr, usize)> {
+        let entry = node.require_arg(1)?;
+        let (body, prefix) = entry_body(entry)?;
+        let locals: Locals = signature
+            .params
+            .iter()
+            .filter(|(name, _)| name != "_")
+            .cloned()
+            .collect();
+        let result = self.check_expr(entry.span, &body, Some(signature.result), &locals)?;
+        let mut locals = signature
+            .params
+            .iter()
+            .filter_map(|(name, _)| (name != "_").then_some(name.clone()))
+            .collect();
+        let depth = self.compile_pure_dependencies(entry.span, &body, &mut locals)?;
         node.span
             .ensure(depth <= MAX_WIRE_DEPTH, "pure call depth exceeded")?;
         let expr = CompiledExpr::compile_linked(
@@ -2899,37 +4922,37 @@ impl Linker {
         )
         .map_err(|error| invalid(expression_span(entry.span, error.offset), error.to_string()))?;
         entry.span.ensure(
-            self.graph
-                .expr_types
-                .contains_key(&(entry.span, body.range())),
+            result.is_some(),
             "expression type does not match its declaration",
         )?;
         entry.span.ensure(
             expr.check_expanded_budget(MAX_PURE_EXPRESSION_OPS),
             "pure expression exceeds the expression-step limit",
         )?;
-        if signature.function {
-            let function = CompiledExpr::pure_function(
-                expr,
-                signature
-                    .params
-                    .iter()
-                    .map(|(name, _)| name != "_")
-                    .collect(),
-                self.graph.expr_type(signature.result),
-            );
-            self.graph.functions.insert(key, (function, node.exported));
-        } else {
-            let value = evaluate_constant(entry.span, &expr)?;
-            entry.span.ensure(
-                self.graph.accepts(signature.result, &value, 0),
-                "constant does not match its declared type",
-            )?;
-            self.graph.constants.insert(key, (value, node.exported));
+        Ok((expr, depth))
+    }
+
+    fn instance_function(
+        &mut self,
+        span: SourceSpan,
+        key: InstanceKey,
+    ) -> Parsed<Arc<ExpressionScope>> {
+        if let Some(instance) = self.specialized_functions.get(&key) {
+            return Ok(instance.clone());
         }
-        self.active_pure.remove(&node.span);
-        self.pure_depths.insert(index, depth);
-        Ok(())
+        self.enter_instance(span, &key)?;
+        let result = self.with_arguments(&key, |linker| {
+            let definition = Arc::clone(&linker.generics[key.symbol].node);
+            let mut node = linker.instance_node(&definition, definition.name()?);
+            linker.link_declarations(&mut node)?;
+            let signature = linker.pure_signature(&node, usize::MAX)?;
+            let (expr, _) = linker.compile_pure_body(&node, &signature)?;
+            Ok(linker.function_scope(expr, &signature))
+        });
+        self.active_instances.pop();
+        let instance = result?;
+        self.specialized_functions.insert(key, instance.clone());
+        Ok(instance)
     }
 
     fn payload_type(&mut self, node: &Node) -> Parsed<Option<TypeId>> {
@@ -3065,48 +5088,23 @@ impl Linker {
 
     fn override_type(&self, node: &Node) -> Parsed<TypeId> {
         let file = node.span.file_id;
-        let scope = self
-            .namespaces
+        let name = node.tag.as_str();
+        let target = self
+            .module_scopes
             .get(file as usize)
-            .map_or("", SmolStr::as_str);
-        let requested = node.tag.trim_start_matches('$');
-        let mut matches = self
-            .visible
-            .get(file as usize)
-            .into_iter()
-            .flatten()
-            .filter_map(|&file| {
-                let namespace = self.namespaces.get(file as usize)?;
-                let relative = if scope.is_empty() {
-                    namespace.as_str()
-                } else {
-                    namespace.strip_prefix(scope)?.strip_prefix("::")?
-                };
-                let key = requested.strip_prefix(relative)?.strip_prefix("::")?;
-                self.exported_tokens
-                    .get(&(file, format!("${key}").into()))
-                    .copied()
-            });
-        let ty = need(
-            matches.next(),
+            .and_then(|scope| scope.resolve_at(node.span, crate::asset::SymbolKind::Token, name));
+        need(
+            target.and_then(|symbol| self.exported_tokens.get(&symbol.span).copied()),
             node.span,
             "unknown or private token override",
-        )?;
-        node.span
-            .ensure(matches.next().is_none(), "ambiguous token override")?;
-        Ok(ty)
+        )
     }
 
-    fn output_locals(
-        &mut self,
-        nodes: &[Node],
-        templates: &FxHashMap<(u32, SmolStr), usize>,
-        locals: &mut Locals,
-    ) -> Parsed<()> {
+    fn output_locals(&mut self, nodes: &[Node], locals: &mut Locals) -> Parsed<()> {
         for (node, conditional) in block_handles(nodes) {
             let handle = node.text("@handle").expect("handle was collected");
             let mut outputs = if node.tag == "use" {
-                templates
+                self.templates
                     .get(&(node.span.file_id, node.name()?.into()))
                     .and_then(|index| self.output_signatures.get(index))
                     .cloned()
@@ -3144,12 +5142,13 @@ impl Linker {
         &mut self,
         owner: &Node,
         event: &Node,
-        templates: &FxHashMap<(u32, SmolStr), usize>,
         control: Option<&str>,
     ) -> Parsed<Option<TypeId>> {
         let name = event.name()?;
         if owner.tag == "use" {
-            let index = templates.get(&(owner.span.file_id, owner.name()?.into()));
+            let index = self
+                .templates
+                .get(&(owner.span.file_id, owner.name()?.into()));
             return Ok(index
                 .and_then(|index| self.event_signatures.get(index))
                 .and_then(|events| events.get(name))
@@ -3207,14 +5206,23 @@ impl Linker {
         })
     }
 
+    #[inline(never)]
     fn check_node(
         &mut self,
         node: &mut Node,
         scope: &mut Locals,
-        templates: &FxHashMap<(u32, SmolStr), usize>,
-        signatures: &FxHashMap<usize, Locals>,
         control: Option<&str>,
     ) -> Parsed<()> {
+        self.link_context_use(node, scope)?;
+        if matches!(node.tag.as_str(), "set" | "write-intent")
+            && let Some(target) = node.name().ok().map(crate::blueprint::path_head)
+            && !scope.contains_key(target)
+        {
+            self.check_context_reference(node.span, target)?;
+        }
+        if node.tag == "use" {
+            self.specialize_template_call(node, scope)?;
+        }
         let node_tag = node.tag.clone();
         if node_tag == "@choreography" {
             let entry = need(
@@ -3236,11 +5244,10 @@ impl Linker {
         };
         let file = node.span.file_id;
         let callee_index = if node.tag == "use" {
-            templates.get(&(file, node.name()?.into())).copied()
+            self.templates.get(&(file, node.name()?.into())).copied()
         } else {
             None
         };
-        let callee = callee_index.and_then(|index| signatures.get(&index));
         let declared = if node.flag("@token-override") {
             let ty = self.override_type(node)?;
             self.graph.declarations.insert(node.span, ty);
@@ -3248,6 +5255,20 @@ impl Linker {
         } else {
             self.graph.declarations.get(&node.span).copied()
         };
+        self.check_node_entries(node, scope, callee_index, declared)?;
+        self.check_node_children(node, scope, control, child_control, callee_index)
+    }
+
+    #[inline(never)]
+    fn check_node_entries(
+        &mut self,
+        node: &mut Node,
+        scope: &Locals,
+        callee_index: Option<usize>,
+        declared: Option<TypeId>,
+    ) -> Parsed<()> {
+        let file = node.span.file_id;
+        let node_tag = node.tag.clone();
         let shortcut_payload = self.shortcut_payload(node)?;
         let forwards_event = node.tag == "emit" && node.arg(0).is_some_and(|entry| {
             entry.annotation.as_deref() != Some("@emit-dynamic")
@@ -3470,7 +5491,8 @@ impl Linker {
                     "descriptor input port is read-only",
                 )?;
                 Some(self.read(entry.span, &kind)?)
-            } else if let Some(callee) = callee {
+            } else if let Some(callee) = callee_index.and_then(|index| self.signatures.get(&index))
+            {
                 if entry.name.is_some()
                     && !crate::blueprint::call_root_property(entry)
                     && entry.annotation.as_deref() != Some("@args-pack:")
@@ -3483,7 +5505,7 @@ impl Linker {
                 && position == 1
                 && matches!(
                     node.tag.as_str(),
-                    "param" | "state" | "computed" | "out" | "let"
+                    "param" | "state" | "computed" | "out" | "let" | "provide"
                 ))
                 || (field == "default" && matches!(node.tag.as_str(), "@member" | "consume"))
             {
@@ -3517,7 +5539,7 @@ impl Linker {
                         "action payload does not match its signature: {}",
                         error.message
                     );
-                } else if callee.is_some()
+                } else if callee_index.is_some()
                     && error.message == "expression type does not match its declaration"
                     && let Some(actual) = self.infer_entry(entry, scope)
                     && self.graph.storage(actual).0 != self.graph.storage(expected).0
@@ -3554,9 +5576,47 @@ impl Linker {
                 let (body, _) = entry_body(entry)?;
                 self.check_expr(entry.span, &body, None, scope)?;
             }
+            if let PropExpr::WriteTarget(target) = &entry.value {
+                let head = crate::blueprint::path_head(target);
+                if !scope.contains_key(head) {
+                    self.check_context_reference(entry.span, head)?;
+                }
+                if let Some(expected) = expected
+                    && node.tag == "use"
+                    && node.name()?.starts_with(SPECIALIZED_TEMPLATE)
+                {
+                    let actual = self.writable_type(entry, scope);
+                    entry.span.ensure(
+                        actual == Some(expected),
+                        "generic binding must match the parameter type",
+                    )?;
+                }
+            }
         }
         node.entries = entries.into();
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn check_node_children(
+        &mut self,
+        node: &mut Node,
+        scope: &Locals,
+        control: Option<&str>,
+        child_control: Option<&str>,
+        callee_index: Option<usize>,
+    ) -> Parsed<()> {
         let mut locals = scope.clone();
+        for token in node
+            .children
+            .iter()
+            .filter(|node| node.tag == "tokens")
+            .flat_map(|block| &block.children)
+        {
+            if let Some(ty) = self.graph.declaration_type(token.span) {
+                locals.insert(token.tag.clone(), ty);
+            }
+        }
         if node.tag == "template" {
             for child in node
                 .children
@@ -3616,26 +5676,38 @@ impl Linker {
             locals.extend(exports.iter().map(|(name, ty)| (name.clone(), *ty)));
             self.slot_exports.insert(node.span, exports);
         }
+        for child in node
+            .children
+            .iter_mut()
+            .filter(|node| node.tag == "consume")
+        {
+            self.check_node(child, &mut locals, child_control)?;
+        }
+        for child in node.children.iter().filter(|node| node.tag == "consume") {
+            if let (Some(name), Some(ty)) =
+                (child.text("as"), self.graph.declaration_type(child.span))
+            {
+                locals.insert(name.into(), ty);
+            }
+        }
         if matches!(node.tag.as_str(), "match" | "event-match") {
-            let domains = node
+            let columns: Vec<_> = node
                 .entries
                 .iter()
                 .filter(|entry| entry.name.is_none() || entry.field() == "test")
-                .map(|entry| {
-                    let ty = self.infer_entry(entry, scope);
-                    self.pattern_domain(entry.span, ty)
-                })
+                .map(|entry| self.infer_entry(entry, scope))
+                .collect();
+            let domains = columns
+                .iter()
+                .map(|&ty| self.pattern_domain(node.span, ty))
                 .collect::<Parsed<Vec<_>>>()?;
+            if node.tag == "match" {
+                self.graph.match_columns.insert(node.span, columns);
+            }
             let mut patterns = Vec::new();
             for arm in &mut node.children {
                 if !matches!(arm.tag.as_str(), "match-arm" | "event-arm") {
-                    self.check_node(
-                        arm,
-                        &mut locals.clone(),
-                        templates,
-                        signatures,
-                        child_control,
-                    )?;
+                    self.check_node(arm, &mut locals.clone(), child_control)?;
                     continue;
                 }
                 let entry = need(arm.prop("@pattern"), arm.span, "missing match pattern")?;
@@ -3647,7 +5719,7 @@ impl Linker {
                     literal(arm.span, Some("@pattern-binder"), binding.name.clone())
                 }));
                 arm.entries = entries.into();
-                self.check_node(arm, &mut arm_scope, templates, signatures, child_control)?;
+                self.check_node(arm, &mut arm_scope, child_control)?;
                 patterns.push(pattern.clone());
                 self.graph.patterns.insert(arm.span, pattern);
             }
@@ -3665,7 +5737,16 @@ impl Linker {
             validated.map_err(|error| invalid(node.span, error))?;
             return Ok(());
         }
-        self.output_locals(&node.children, templates, &mut locals)?;
+        for child in &mut node.children {
+            if child.tag == "use"
+                && child.text("@handle").is_some()
+                && let Err(error) = self.specialize_template_call(child, &locals)
+                && error.message != INFER_GENERIC
+            {
+                return Err(error);
+            }
+        }
+        self.output_locals(&node.children, &mut locals)?;
         let projections = callee_index
             .and_then(|index| self.slot_signatures.get(&index))
             .cloned();
@@ -3680,6 +5761,9 @@ impl Linker {
         let mut lets = FxHashSet::default();
         for index in 0..node.children.len() {
             let child = &node.children[index];
+            if child.tag == "consume" {
+                continue;
+            }
             if child.tag == "on" {
                 let event = child.name()?;
                 if self.tag_events.contains_key(&node.tag)
@@ -3708,7 +5792,7 @@ impl Linker {
                     .collect::<Vec<_>>();
                 if positional.is_some() || !bindings.is_empty() {
                     let ty = need(
-                        self.event_type(node, child, templates, control)?,
+                        self.event_type(node, child, control)?,
                         child.span,
                         "event payload binder requires a value-bearing event",
                     )?;
@@ -3763,13 +5847,7 @@ impl Linker {
                             event_locals.insert(binder.into(), ty);
                         }
                     }
-                    self.check_node(
-                        &mut node.children[index],
-                        &mut event_locals,
-                        templates,
-                        signatures,
-                        child_control,
-                    )?;
+                    self.check_node(&mut node.children[index], &mut event_locals, child_control)?;
                     continue;
                 }
             }
@@ -3783,7 +5861,7 @@ impl Linker {
                     let alias = child.text(&format!("@slot-import:{name}")).unwrap_or(name);
                     projection.insert(alias.into(), *ty);
                 }
-                self.check_node(child, &mut projection, templates, signatures, child_control)?;
+                self.check_node(child, &mut projection, child_control)?;
                 continue;
             }
             let locals = if node.tag == "use"
@@ -3794,7 +5872,10 @@ impl Linker {
             } else {
                 &mut locals
             };
-            self.check_node(child, locals, templates, signatures, child_control)?;
+            self.check_node(child, locals, child_control)?;
+            if child.tag == "use" && child.text("@handle").is_some() {
+                self.output_locals(std::slice::from_ref(child), locals)?;
+            }
             if child.tag == "let" {
                 let name = child.name()?;
                 if name == "_" {
@@ -3905,6 +5986,9 @@ impl Linker {
         if let Some(unit) = entry_unit(entry) {
             return self.scalar_type(unit);
         }
+        if let PropExpr::Token(path) = &entry.value {
+            return self.token_type(entry.span.file_id, path, scope);
+        }
         let value = entry.literal()?;
         if matches!(value, UiValue::Length(Length::Auto)) {
             return Some(self.intern(Type::Auto));
@@ -3988,22 +6072,10 @@ impl Linker {
                 let base = self.infer_expr(span, &expressions(expr).next()?, scope)?;
                 let field = tokens(expr).find(|token| token.kind() == K::Ident)?;
                 let nonnull = self.graph.nonnull(base);
-                let ty = match self.graph.types[nonnull.0] {
-                    Type::Nominal(index) => {
-                        if let Members::Struct(fields) = &self.graph.nominal[index].1 {
-                            fields
-                                .iter()
-                                .find_map(|(name, ty, _)| (name == field.text()).then_some(*ty))
-                        } else {
-                            None
-                        }
-                    }
-                    Type::Record(ref fields) | Type::PayloadFields(ref fields) => fields
-                        .iter()
-                        .find_map(|(name, ty)| (name == field.text()).then_some(*ty)),
-                    Type::Map(item) => return Some(self.nullable(item)),
-                    _ => None,
-                }?;
+                if let Type::Map(item) = self.graph.types[nonnull.0] {
+                    return Some(self.nullable(item));
+                }
+                let ty = self.graph.member_type(nonnull, field.text())?;
                 Some(if base == nonnull {
                     ty
                 } else {
@@ -4371,6 +6443,12 @@ impl Linker {
     }
 
     fn check_literal(&self, span: SourceSpan, expected: TypeId, value: &UiValue) -> Parsed<()> {
+        if self.graph.opaque(expected) {
+            return span.ensure(
+                value == &UiValue::Null && self.graph.nonnull(expected) != expected,
+                "literal cannot construct an opaque type parameter",
+            );
+        }
         if let Some(name) = value.as_str() {
             self.check_action_value(span, expected, name)?;
         }
@@ -4540,7 +6618,11 @@ impl Linker {
             K::TernaryExpr => {
                 let mut children = expressions(expr);
                 if let Some(test) = children.next() {
-                    self.check_expr(span, &test, None, scope)?;
+                    let ty = self.check_expr(span, &test, None, scope)?;
+                    span.ensure(
+                        ty.is_none_or(|ty| !self.graph.opaque(ty)),
+                        "opaque type parameter cannot be used as a condition",
+                    )?;
                 }
                 let yes = need(children.next(), span, "missing true branch")?;
                 let no = need(children.next(), span, "missing false branch")?;
@@ -4591,6 +6673,24 @@ impl Linker {
                 let mut children = Vec::new();
                 for operand in expressions(expr) {
                     children.push(self.check_expr(span, &operand, None, scope)?);
+                }
+                let opaque = children.iter().flatten().any(|&ty| self.graph.opaque(ty));
+                let equality = expr.kind() == K::BinaryExpr
+                    && tokens(expr).any(|token| matches!(token.kind(), K::EqEq | K::NotEq));
+                if matches!(
+                    expr.kind(),
+                    K::PostfixField | K::PostfixIndex | K::PrefixExpr | K::BinaryExpr
+                ) {
+                    span.ensure(!opaque || equality, "operation on an opaque type parameter")?;
+                }
+                if equality && !self.active_instances.is_empty() {
+                    span.ensure(
+                        children
+                            .iter()
+                            .flatten()
+                            .all(|&ty| !self.graph.has_capability(ty)),
+                        "generic equality requires value-comparable arguments",
+                    )?;
                 }
                 match expr.kind() {
                     K::BinaryExpr | K::PrefixExpr
@@ -4765,18 +6865,35 @@ impl Linker {
         expected: Option<TypeId>,
         scope: &Locals,
     ) -> Parsed<Option<TypeId>> {
-        let name = compact(&need(
-            child(expr, K::Name),
-            span,
-            "missing expression name",
-        )?);
+        let syntax = need(child(expr, K::Name), span, "missing expression name")?;
+        let name = tokens(&syntax)
+            .map(|token| token.text().to_owned())
+            .collect::<String>();
+        let explicit = child(&syntax, K::Turbofish);
         let call = expr.kind() == K::CallExpr;
         if !call && let Some(&ty) = scope.get(name.as_str()) {
+            span.ensure(
+                explicit.is_none(),
+                "type arguments require a generic declaration",
+            )?;
             return Ok(Some(ty));
+        }
+        self.check_context_reference(span, &name)?;
+        if call
+            && let Some(symbol) = self.generic(span.file_id, &name, crate::asset::SymbolKind::Value)
+            && self.generics[symbol].node.tag == "@fn"
+        {
+            return self
+                .check_generic_function(span, expr, symbol, explicit.as_ref(), expected, scope)
+                .map(Some);
         }
         if let Some(signature) = self.pure(span.file_id, &name).cloned()
             && signature.function == call
         {
+            span.ensure(
+                explicit.is_none(),
+                "type arguments require a generic function",
+            )?;
             let args: Vec<_> = expressions(expr).collect();
             span.ensure(
                 expr.children().all(|arg| arg.kind() != K::RecordField)
@@ -4809,11 +6926,23 @@ impl Linker {
             self.check_action_value(span, expected, action.map_or(&name, SmolStr::as_str))?;
         }
         let constructor = if let Some((qualifier, case)) = name.rsplit_once("::") {
-            let ty = if qualifier == "Consensus" {
+            let ty = if let Some(symbol) = self.generic_type(span.file_id, qualifier) {
+                let key = if let Some(explicit) = &explicit {
+                    self.explicit_instance(span, symbol, explicit)?
+                } else {
+                    self.infer_enum_instance(span, expr, symbol, case, expected, scope)?
+                };
+                Some(self.instance_type(span, key)?)
+            } else if qualifier == "Consensus" {
+                span.ensure(
+                    explicit.is_none(),
+                    "Consensus case type comes from its annotation",
+                )?;
                 expected
                     .map(|ty| self.graph.nonnull(ty))
                     .filter(|&ty| matches!(self.graph.types[ty.0], Type::Consensus(_)))
             } else {
+                span.ensure(explicit.is_none(), "type arguments require a generic enum")?;
                 self.resolve_value_type(span, qualifier)?
             };
             ty.filter(|&ty| self.graph.has_cases(ty))
@@ -4825,6 +6954,10 @@ impl Linker {
         } else {
             None
         };
+        span.ensure(
+            explicit.is_none() || constructor.is_some() && name.contains("::"),
+            "type arguments require a generic function or qualified enum case",
+        )?;
         if let Some((ty, case)) = constructor {
             let payload = self
                 .graph
@@ -4923,13 +7056,40 @@ impl Linker {
                 self.intern(Type::Scalar("RichText".into(), ValueKind::Str)),
             ));
         }
+        let typed_intrinsic =
+            call && crate::expr::requires_concrete_intrinsic_args(&name, expressions(expr).count());
         for arg in expr.children().filter(|arg| arg.kind() != K::Name) {
             if arg.kind() == K::RecordField {
                 if let Some(value) = expressions(&arg).next() {
                     self.check_expr(span, &value, None, scope)?;
                 }
             } else {
-                self.check_expr(span, &arg, None, scope)?;
+                let ty = self.check_expr(span, &arg, None, scope)?;
+                if call && let Some(ty) = ty {
+                    if typed_intrinsic && self.graph.opaque(ty) {
+                        return Err(invalid(
+                            span,
+                            format!("intrinsic `{name}` cannot consume an opaque type parameter"),
+                        ));
+                    }
+                    if name == "len" {
+                        span.ensure(
+                            self.graph.expr_type(ty).is_none_or(|ty| {
+                                matches!(
+                                    ty.kind,
+                                    ValueKind::Str
+                                        | ValueKind::List
+                                        | ValueKind::Object
+                                        | ValueKind::Null
+                                        | ValueKind::Vec2
+                                        | ValueKind::Vec3
+                                        | ValueKind::Vec4
+                                )
+                            }),
+                            "len requires a string, list, map or vector",
+                        )?;
+                    }
+                }
             }
         }
         if call && name == "minmax" {
@@ -4955,10 +7115,10 @@ impl Linker {
         }
         let alias = visible_symbol(
             &self.aliases,
-            &self.visible,
-            &self.namespaces,
+            &self.module_scopes,
             span.file_id,
             name,
+            crate::asset::SymbolKind::Type,
         )
         .map(|(node, _)| node.clone());
         alias.map(|node| self.resolve_alias(&node)).transpose()
@@ -5060,7 +7220,7 @@ impl Linker {
         let base = expected.map(|ty| self.graph.nonnull(ty));
         if let Some(ty) = base {
             span.ensure(
-                !self.graph.has_cases(ty),
+                !self.graph.has_cases(ty) && !self.graph.opaque(ty),
                 "enum value requires a linked case constructor",
             )?;
             span.ensure(
@@ -5156,6 +7316,9 @@ impl Linker {
                         .filter(|sig| !sig.function)
                         .map(|sig| sig.result)
                 });
+                if actual.is_none() {
+                    self.check_context_reference(span, &name)?;
+                }
                 if let Some((actual, expected)) = actual.zip(ty) {
                     span.ensure(
                         self.graph.assignable(actual, expected),
@@ -5177,6 +7340,23 @@ impl Linker {
                     .all(|(name, _, required)| !required || covered.contains_key(name)),
                 "missing required record field",
             )?;
+            if let Some(ty) = base
+                && let Some(defaults) = self.nominal_defaults.get(&ty).cloned()
+            {
+                let mut missing = Vec::new();
+                for field in defaults {
+                    if !covered.contains_key(&field.name)
+                        && let Some(value) = self.field_default(ty, &field)?
+                    {
+                        missing.push((field.name, value));
+                    }
+                }
+                if !missing.is_empty() {
+                    self.graph
+                        .generic_defaults
+                        .insert((span, expr.range()), missing);
+                }
+            }
             Ok(base)
         } else if let Some(ty) = expected {
             span.ensure(

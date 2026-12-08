@@ -1,5 +1,8 @@
+use std::sync::{Arc, OnceLock};
+
 use fret_base::{
-    BaseRuntime, ControlEvent, ControlInput, ControlState, WriteOutcome, WriteRejection,
+    BaseRuntime, CONTROL_TAGS, ControlEvent, ControlInput, ControlState, WriteOutcome,
+    WriteRejection,
 };
 use fret_core::{
     ChangeSource, EditMode, EditPhase, InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection,
@@ -9,7 +12,10 @@ use fret_core::{
     semantics::{SemanticActionRequest, SemanticsActions},
     text::TextLayoutCache,
 };
-use fret_data::{DataStore, UiValue, parse_blueprint, patch::MountedBlueprint};
+use fret_data::{
+    DataStore, UiValue, parse_blueprint,
+    patch::{CompiledModule, MountOptions, MountedBlueprint},
+};
 
 const FORM: &str = r#"
 @fret(1)
@@ -165,6 +171,16 @@ struct Ui {
     text: TextLayoutCache,
 }
 
+fn compiled_form() -> &'static Arc<CompiledModule> {
+    static MODULE: OnceLock<Arc<CompiledModule>> = OnceLock::new();
+    MODULE.get_or_init(|| {
+        parse_blueprint(FORM)
+            .unwrap()
+            .compile(CONTROL_TAGS)
+            .unwrap()
+    })
+}
+
 impl Ui {
     fn new(source: &str) -> Self {
         Self::with_store(source, DataStore::new())
@@ -173,15 +189,26 @@ impl Ui {
     fn with_store(source: &str, mut store: DataStore) -> Self {
         let mut base = BaseRuntime::default();
         let mut tree = UiTree::new();
-        let mount = base
-            .mount(
+        let mount = if std::ptr::eq(source, FORM) {
+            let mut options = MountOptions::default();
+            options.track_changes = true;
+            let mut mount = compiled_form()
+                .mount(&mut tree, &mut store, "Main", options)
+                .unwrap();
+            base.attach(&mut tree, &mut store, &mount).unwrap();
+            let _ = mount.take_delta(&mut store);
+            base.flush(&mut tree, &mut store, &mut mount).unwrap();
+            mount
+        } else {
+            base.mount(
                 &mut tree,
                 &mut store,
                 parse_blueprint(source).unwrap(),
                 "Main",
                 Default::default(),
             )
-            .unwrap();
+            .unwrap()
+        };
         let mut ui = Self {
             tree,
             store,

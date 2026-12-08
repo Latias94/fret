@@ -104,3 +104,9 @@ opt-level = 2
 
 [profile.dev.package.miniz_oxide]
 opt-level = 2
+
+[profile.dev.package.fret-syntax]
+opt-level = 1
+
+[profile.dev.package.fret-cpu]
+opt-level = 1

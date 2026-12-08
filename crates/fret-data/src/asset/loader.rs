@@ -1,10 +1,9 @@
-use std::{collections::hash_map::Entry, sync::Arc};
+use std::sync::Arc;
 
 use fret_syntax::ParseLimits;
-use rustc_hash::{FxHashMap, FxHashSet};
-use smol_str::{SmolStr, format_smolstr};
+use rustc_hash::FxHashMap;
 
-use super::{AssetProvider, AssetUri, LoadOutcome, load, visibility::Scopes};
+use super::{AssetProvider, AssetUri, LoadOutcome, load, visibility::SymbolKind};
 use crate::SandboxPolicy;
 use crate::blueprint::{
     BlueprintError, BlueprintNode, Diagnostic, SourceSpan, SourceStore, UiBlueprint, invalid,
@@ -119,197 +118,28 @@ impl std::fmt::Debug for AssetLoader<'_> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum SymbolKind {
-    Template,
-    Type,
-    Theme,
-    Keyframes,
-    Token,
-}
-
-impl SymbolKind {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Template => "template",
-            Self::Type => "type",
-            Self::Theme => "theme",
-            Self::Keyframes => "keyframes",
-            Self::Token => "token",
-        }
-    }
-}
-
-struct Symbol<'a> {
-    kind: SymbolKind,
-    name: &'a str,
-    node: &'a BlueprintNode,
-    exported: bool,
-}
-
-fn symbols<'a>(node: &'a BlueprintNode, out: &mut Vec<Symbol<'a>>) -> Result<(), BlueprintError> {
-    let kind = match node.tag.as_str() {
-        "template" => SymbolKind::Template,
-        "@enum" | "@struct" => SymbolKind::Type,
-        "theme" => SymbolKind::Theme,
-        "keyframes" => SymbolKind::Keyframes,
-        "layer" => {
-            for child in &node.children {
-                symbols(child, out)?;
-            }
-            return Ok(());
-        }
-        "tokens" => {
-            out.extend(node.children.iter().map(|child| Symbol {
-                kind: SymbolKind::Token,
-                name: child.tag.strip_prefix('$').unwrap_or(&child.tag),
-                node: child,
-                exported: node.exported || child.exported,
-            }));
-            return Ok(());
-        }
-        _ => return Ok(()),
-    };
-    out.push(Symbol {
-        kind,
-        name: node.name()?,
-        node,
-        exported: node.exported,
-    });
-    Ok(())
-}
-
 pub(super) fn validate_scopes(
     blueprint: &UiBlueprint,
     custom_tags: &[CustomTagSpec],
 ) -> Result<(), BlueprintError> {
-    let dependencies = &blueprint.dependencies;
-    let scopes = Scopes(dependencies);
-    validate_library_layers(blueprint, &scopes)?;
-    let mut by_file: Vec<_> = dependencies.iter().map(|_| Vec::new()).collect();
-    let mut themes = Vec::new();
-    for node in &blueprint.declarations {
-        symbols(node, &mut by_file[node.span.file_id as usize])
-            .map_err(|error| blueprint.attach_error_source(error))?;
-        if node.tag == "theme" {
-            let mut local = Vec::new();
-            for child in &node.children {
-                let owner = if child.span.file_id == node.span.file_id {
-                    &mut local
-                } else {
-                    &mut by_file[child.span.file_id as usize]
-                };
-                symbols(child, owner).map_err(|error| blueprint.attach_error_source(error))?;
-            }
-            themes.push((node.span, local));
-        }
-    }
-
-    let mut visible = FxHashMap::<(SymbolKind, SmolStr), &Symbol<'_>>::default();
-    let mut aliases = FxHashMap::default();
-    let file_scopes = dependencies
-        .iter()
-        .zip(&by_file)
-        .map(|(dep, symbols)| (dep.file_id, scopes.activation(dep.file_id), symbols));
-    let theme_scopes = themes
-        .iter()
-        .map(|(theme, symbols)| (theme.file_id, Some(*theme), symbols));
-    for (root, activation, local) in file_scopes.chain(theme_scopes) {
-        visible.clear();
-        aliases.clear();
-        let scope = blueprint.namespace(root);
-        let imports = scopes.files(root, activation, true);
-        let files = || std::iter::once(root).chain(imports.iter().copied());
-        for file in files() {
-            let namespace = blueprint.namespace(file);
-            let suffix = relative_namespace(namespace, scope);
-            let symbols = if file == root {
-                local
-            } else {
-                &by_file[file as usize]
-            };
-            for symbol in symbols.iter().filter(|item| file == root || item.exported) {
-                let name = if suffix.is_empty() {
-                    SmolStr::new(symbol.name)
-                } else {
-                    format_smolstr!("{suffix}::{}", symbol.name)
-                };
-                if symbol.kind == SymbolKind::Template
-                    && (builtin_tag(&name).is_some()
-                        || matches!(name.as_str(), "row" | "col" | "grid" | "spacer")
-                        || custom_tags.iter().any(|tag| tag.tag == name.as_str()))
-                {
-                    return Err(blueprint.attach_error_source(invalid(
-                        symbol.node.span,
-                        format!("template `{name}` collides with a registered tag"),
-                    )));
-                }
-                match visible.entry((symbol.kind, name)) {
-                    Entry::Occupied(entry) => {
-                        let kind = symbol.kind.name();
-                        let name = &entry.key().1;
-                        let message = if entry.get().node.span.file_id == symbol.node.span.file_id {
-                            format!("duplicate {kind} `{name}`")
-                        } else {
-                            format!("ambiguous imported {kind} `{name}`")
-                        };
-                        return Err(conflict(
-                            blueprint,
-                            symbol.node.span,
-                            message,
-                            entry.get().node.span,
-                            format!("other declaration of {kind} `{name}`"),
-                        ));
-                    }
-                    Entry::Vacant(entry) => {
-                        entry.insert(symbol);
-                    }
-                }
-            }
-        }
-        for file in files() {
-            for edge in scopes
-                .edges(file, activation, file == root)
-                .filter(|edge| edge.alias.is_some())
+    validate_library_layers(blueprint)?;
+    for scope in &*blueprint.module_scopes {
+        for (name, symbol) in scope.bindings(SymbolKind::Template) {
+            if builtin_tag(name).is_some()
+                || matches!(name.as_str(), "row" | "col" | "grid" | "spacer")
+                || custom_tags.iter().any(|tag| tag.tag == name.as_str())
             {
-                let name = relative_namespace(blueprint.namespace(edge.target), scope);
-                match aliases.entry(name) {
-                    Entry::Occupied(entry) => {
-                        let &(target, previous) = entry.get();
-                        if target != edge.target {
-                            return Err(conflict(
-                                blueprint,
-                                edge.directive,
-                                format!("ambiguous import alias `{name}`"),
-                                previous,
-                                format!("other import of alias `{name}`"),
-                            ));
-                        }
-                    }
-                    Entry::Vacant(entry) => {
-                        entry.insert((edge.target, edge.directive));
-                    }
-                }
+                return Err(blueprint.attach_error_source(invalid(
+                    symbol.span,
+                    format!("template `{name}` collides with a registered tag"),
+                )));
             }
         }
     }
     Ok(())
 }
 
-fn relative_namespace<'a>(namespace: &'a str, scope: &str) -> &'a str {
-    if namespace == scope {
-        ""
-    } else if scope.is_empty() {
-        namespace
-    } else {
-        namespace
-            .strip_prefix(scope)
-            .and_then(|suffix| suffix.strip_prefix("::"))
-            .unwrap_or(namespace)
-    }
-}
-
-fn conflict(
+pub(super) fn conflict(
     blueprint: &UiBlueprint,
     span: SourceSpan,
     message: String,
@@ -328,79 +158,57 @@ fn conflict(
     error
 }
 
-fn validate_library_layers(
-    blueprint: &UiBlueprint,
-    scopes: &Scopes<'_>,
-) -> Result<(), BlueprintError> {
-    let libraries: Vec<_> = blueprint
+fn validate_library_layers(blueprint: &UiBlueprint) -> Result<(), BlueprintError> {
+    let libraries = blueprint
         .dependencies
         .iter()
-        .map(|file| {
+        .filter(|file| {
             file.uri
                 .package_id()
                 .is_some_and(|package| blueprint.package_roots.is_library(package))
         })
-        .collect();
-    if !libraries.contains(&true) {
+        .collect::<Vec<_>>();
+    if libraries.is_empty() {
         return Ok(());
     }
 
-    let mut public_overrides = vec![None; libraries.len()];
-    let error = |span| {
-        blueprint.attach_error_source(invalid(
-            span,
-            "library packages cannot export styles in the `overrides` layer",
-        ))
-    };
+    let mut overrides = vec![Vec::new(); blueprint.dependencies.len()];
+    let mut themes = FxHashMap::default();
     for node in &blueprint.declarations {
-        let owner = node.span.file_id as usize;
-        let is_theme = node.tag == "theme";
-        let theme_imports = (is_theme && node.exported).then(|| {
-            scopes
-                .files(node.span.file_id, Some(node.span), true)
-                .into_iter()
-                .collect::<FxHashSet<_>>()
-        });
-        let rules = if is_theme {
-            &node.children
-        } else {
-            std::slice::from_ref(node)
-        };
-        for rule in rules
-            .iter()
-            .filter(|rule| rule.tag == "style" && rule.text("layer") == Some("overrides"))
-        {
-            let definition = rule.span.file_id as usize;
-            let exposed = if is_theme {
-                node.exported
-                    && (definition == owner
-                        || rule.exported
-                            && theme_imports
-                                .as_ref()
-                                .is_some_and(|imports| imports.contains(&rule.span.file_id)))
-            } else {
-                rule.exported
-            };
-            if (libraries[definition] && rule.exported) || (libraries[owner] && exposed) {
-                return Err(error(rule.span));
+        if node.tag == "theme" {
+            if let Some(rule) = node.children.iter().find_map(first_override) {
+                themes.insert(node.span, rule.span);
             }
-            if exposed {
-                public_overrides[owner].get_or_insert(rule.span);
-            }
+        } else if let Some(rule) = first_override(node) {
+            overrides[rule.span.file_id as usize].push(rule);
         }
     }
-    for file in blueprint
-        .dependencies
-        .iter()
-        .filter(|file| libraries[file.file_id as usize])
-    {
-        let imports = scopes.files(file.file_id, scopes.activation(file.file_id), false);
-        if let Some(span) = imports
-            .into_iter()
-            .find_map(|id| public_overrides[id as usize])
-        {
-            return Err(error(span));
+    for file in libraries {
+        let Some(scope) = blueprint.module_scope(file.file_id) else {
+            continue;
+        };
+        let sheet_rule = scope
+            .exported_sheet_owners()
+            .flat_map(|owner| overrides[owner as usize].iter())
+            .find(|rule| scope.exports_rule(rule.span.file_id, rule.visibility()))
+            .map(|rule| rule.span);
+        let theme_rule = scope
+            .exported_themes()
+            .find_map(|theme| themes.get(&theme).copied());
+        if let Some(span) = sheet_rule.or(theme_rule) {
+            return Err(blueprint.attach_error_source(invalid(
+                span,
+                "library packages cannot export styles in the `overrides` layer",
+            )));
         }
     }
     Ok(())
+}
+
+fn first_override(node: &BlueprintNode) -> Option<&BlueprintNode> {
+    match node.tag.as_str() {
+        "style" if node.text("layer") == Some("overrides") => Some(node),
+        "layer" => node.children.iter().find_map(first_override),
+        _ => None,
+    }
 }

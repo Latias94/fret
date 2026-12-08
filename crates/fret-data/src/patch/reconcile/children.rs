@@ -605,7 +605,7 @@ impl MountedBlueprint {
         if (tree.authored_semantics(id).is_some())
             && let Ok(mut target) = tree.node_mut(id)
         {
-            target.set_source_span(node.span);
+            target.set_source_span(program.type_tables.authored_span(node.span));
         }
         if writes_changed {
             tree.set_write_bindings(id, &node.writes);

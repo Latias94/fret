@@ -18,7 +18,7 @@ fn a_component_retains_its_root_while_class_attributes_and_action_change() {
         r#"
         @fret(1)
 
-        extern variant: String
+        extern variant: "outline" | "solid"
         extern open: Bool
         extern command: String
         extern item: Int
@@ -31,7 +31,7 @@ fn a_component_retains_its_root_while_class_attributes_and_action_change() {
         }
         template Control {
             param title: String = "Proceed"
-            param variant: String = "outline"
+            param variant: "outline" | "solid" = "outline"
             param open: Bool = false
             param on_click: Value = null
             param payload: Value = null

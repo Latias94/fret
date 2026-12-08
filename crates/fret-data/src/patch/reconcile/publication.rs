@@ -343,10 +343,11 @@ impl DataStore {
             .as_ref()
             .filter(|(token, _)| *token == mount.token)
             .map(|(_, program)| program);
+        let active_program = program.unwrap_or(&mount.program);
         let themes = mount.next_theme_stack(
-            program.unwrap_or(&mount.program),
+            active_program,
             self,
-            &mount.theme_overrides,
+            mount.theme_overrides.names(active_program),
         );
         let writes = FxHashSet::default();
         let force_reconcile = controllers.pending(tree, self, mount);

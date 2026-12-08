@@ -21,6 +21,7 @@ use std::{
 use thiserror::Error;
 
 mod compiler;
+mod finite;
 mod ops;
 mod path;
 pub(crate) mod wire;
@@ -31,7 +32,7 @@ pub use compiler::{
 };
 pub(crate) use compiler::{
     LinkContext, decode_string, encode_grid_tracks, leaf_literal, parse_body, query_path,
-    valid_track_text, validate_expression_fragment,
+    requires_concrete_intrinsic_args, valid_track_text, validate_expression_fragment,
 };
 pub use compiler::{PatternBinding, ProductSelection};
 pub(crate) use compiler::{valid_calc_length, valid_track_bound};
@@ -1238,6 +1239,51 @@ struct BoundedText<'a> {
     text: &'a mut String,
     end: usize,
 }
+
+fn write_format_segment(
+    out: &mut impl Write,
+    value: &UiValue,
+    precision: Option<usize>,
+) -> Result<(), EvalError> {
+    match (value, precision) {
+        (I64(value), Some(precision)) if precision != 0 => {
+            write!(out, "{value}.{:0>precision$}", "")
+        }
+        (I64(value), _) => write!(out, "{value}"),
+        (U64(value), Some(precision)) if precision != 0 => {
+            write!(out, "{value}.{:0>precision$}", "")
+        }
+        (U64(value), _) => write!(out, "{value}"),
+        (F64(value), Some(precision)) if value.is_finite() => {
+            write!(out, "{value:.precision$}")
+        }
+        (F64(value), None) if value.is_finite() => write!(out, "{value}"),
+        (Str(value), None) => out.write_str(value),
+        _ => return Err(EvalError::InvalidOperand),
+    }?;
+    Ok(())
+}
+
+pub(crate) fn format_segment(value: &UiValue, precision: Option<usize>) -> Option<String> {
+    let mut result = String::new();
+    write_format_segment(&mut result, value, precision).ok()?;
+    Some(result)
+}
+
+pub(crate) fn values_equal(left: &UiValue, right: &UiValue) -> bool {
+    Eq.evaluate(&[left.clone(), right.clone()]) == Bool(true)
+}
+
+pub(crate) fn numeric_order(left: &UiValue, right: &UiValue) -> Option<std::cmp::Ordering> {
+    use std::cmp::Ordering;
+    let args = [left.clone(), right.clone()];
+    match (Lt.evaluate(&args), Gt.evaluate(&args)) {
+        (Bool(true), _) => Some(Ordering::Less),
+        (_, Bool(true)) => Some(Ordering::Greater),
+        (Bool(false), Bool(false)) if values_equal(left, right) => Some(Ordering::Equal),
+        _ => None,
+    }
+}
 impl Write for BoundedText<'_> {
     fn write_str(&mut self, text: &str) -> fmt::Result {
         if text.len() > self.end.saturating_sub(self.text.len()) {
@@ -1430,22 +1476,7 @@ impl EvalScratch {
                 text: &mut self.text,
                 end,
             };
-            match (value.as_ref(), precision) {
-                (I64(value), Some(precision)) if precision != 0 => {
-                    write!(out, "{value}.{:0>precision$}", "")
-                }
-                (I64(value), _) => write!(out, "{value}"),
-                (U64(value), Some(precision)) if precision != 0 => {
-                    write!(out, "{value}.{:0>precision$}", "")
-                }
-                (U64(value), _) => write!(out, "{value}"),
-                (F64(value), Some(precision)) if value.is_finite() => {
-                    write!(out, "{value:.precision$}")
-                }
-                (F64(value), None) if value.is_finite() => write!(out, "{value}"),
-                (Str(value), None) => out.write_str(value),
-                _ => return Err(EvalError::InvalidOperand),
-            }?;
+            write_format_segment(&mut out, &value, precision)?;
         }
         Ok(())
     }

@@ -492,6 +492,31 @@ impl MountChanges {
     }
 }
 
+#[derive(Debug)]
+enum ThemeOverrides {
+    Entry(Box<[SmolStr]>),
+    Linked(Box<[SmolStr]>),
+}
+
+impl ThemeOverrides {
+    fn names<'a>(
+        &'a self,
+        program: &'a CompiledModule,
+    ) -> impl Iterator<Item = &'a SmolStr> + Clone {
+        let (names, entry) = match self {
+            Self::Entry(names) => (names, true),
+            Self::Linked(names) => (names, false),
+        };
+        names.iter().filter_map(move |name| {
+            if entry {
+                program.resolve_entry_theme(name)
+            } else {
+                Some(name)
+            }
+        })
+    }
+}
+
 data_records! {
     /// The compiled source and retained node identities for one mounted template.
     ///
@@ -500,7 +525,7 @@ data_records! {
     [] pub struct MountedBlueprint {
         tree: TreeId, store: StoreId, root: NodeId, surface: NodeId, template: SmolStr, namespace: MountId, program: Arc<CompiledModule>,
         nodes: SparseSecondaryMap<NodeId, MountedNode>, token: MountToken, themes: ThemeStack,
-        theme_overrides: Box<[SmolStr]>,
+        theme_overrides: ThemeOverrides,
         links: Option<Box<LinkIndex>>, dropped_mounts: Weak<DroppedMounts>,
         layers: FxHashMap<NodeId, Option<LayerRequest>>, layer_surface: Option<NodeId>, rtl: bool, root_rtl: bool,
         focus_rules: FxHashMap<NodeId, FocusConfig>, drag_rules: FxHashMap<NodeId, DragConfig>,
@@ -755,7 +780,7 @@ impl MountedBlueprint {
                     previous: id,
                     current,
                     site,
-                    current_site: current.map(|node| self.nodes[node].span),
+                    current_site: current.and_then(|node| self.source_span(node)),
                     evidence,
                     decision,
                     resources: ReloadResources {
@@ -904,7 +929,8 @@ impl MountedBlueprint {
         /// The prefix for this mount's local declarations and design tokens.
         pub fn namespace(&self) -> &MountId = &self.namespace;
         pub(crate) fn sandbox(&self) -> Option<&Sandbox> = self.program.sandbox.as_ref();
-        pub fn source_span(&self, id: NodeId) -> Option<Span> = Some(self.nodes.get(id)?.span);
+        pub fn source_span(&self, id: NodeId) -> Option<Span> =
+            Some(self.program.type_tables.authored_span(self.nodes.get(id)?.span));
         pub fn decorator_attachments(&self) -> &[super::DecoratorAttachment] = &self.decorators;
         /// Provides or clears the host-registered domain hit named by a portal opener.
         pub fn set_portal_domain_hit(&mut self, name: impl Into<SmolStr>, hit: Option<fret_core::behaviors::DomainHit>) -> () = self.portals.set_domain_hit(name.into(), hit);
@@ -1465,13 +1491,19 @@ impl MountedBlueprint {
             }
             true
         };
-        /// Applies theme layers in order. Subtree theme overrides retain precedence.
+        /// Applies entry-visible theme names in order. Subtree theme overrides retain precedence.
         pub fn set_themes(&mut self, tree: &mut UiTree, store: &mut DataStore,
             names: impl IntoIterator<Item = SmolStr>) -> Result<()> = {
             self.check_owner(tree, store)?;
             self.ensure_mounted(store)?;
-            let overrides: Box<[_]> = names.into_iter().collect();
-            if let Some(themes) = self.next_theme_stack(&self.program, store, &overrides) {
+            let names: Box<[_]> = names.into_iter().collect();
+            for name in &names {
+                if self.program.resolve_entry_theme(name).is_none() {
+                    return Err(invalid(Span::default(), format!("unknown theme `{name}`")));
+                }
+            }
+            let overrides = ThemeOverrides::Entry(names);
+            if let Some(themes) = self.next_theme_stack(&self.program, store, overrides.names(&self.program)) {
                 self.apply(tree, store, None, Some(themes), ApplyMode::Update, None)?;
             }
             self.theme_overrides = overrides;
@@ -1611,7 +1643,8 @@ accessors! {
         let mounted = MountedBlueprint {
             tree: tree.id(), store: store.id(), root: NodeId::default(), surface, template: template.into(), namespace,
             program: Arc::clone(&program),
-            nodes: SparseSecondaryMap::new(), token, themes: ThemeStack::new(), theme_overrides: Box::default(), links: None, dropped_mounts,
+            nodes: SparseSecondaryMap::new(), token, themes: ThemeStack::new(),
+            theme_overrides: ThemeOverrides::Entry(Box::default()), links: None, dropped_mounts,
             layers: FxHashMap::default(), layer_surface: None, rtl: tree.root_direction().is_rtl(), root_rtl: tree.root_direction().is_rtl(), exiting: FxHashSet::default(), retiring_layers: FxHashSet::default(), exit_paint: FxHashSet::default(), deferred_presence: FxHashSet::default(), focus_rules: FxHashMap::default(), drag_rules: FxHashMap::default(),
             instances: Instances::default(), node_instances: SparseSecondaryMap::new(),
             root_theme: ThemeScope::default(),
@@ -1641,7 +1674,7 @@ accessors! {
         mounted.retire_if_lost(tree, store);
         mounted.ensure_mounted(store)?;
         let program = mounted.compile_patch(store, &source, sandbox)?;
-        let themes = mounted.next_theme_stack(&program, store, &mounted.theme_overrides);
+        let themes = mounted.next_theme_stack(&program, store, mounted.theme_overrides.names(&program));
         mounted.apply(tree, store, Some((program, writes)), themes, ApplyMode::Update, None).map(|_| ())
     };
 }

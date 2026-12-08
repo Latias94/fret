@@ -81,11 +81,19 @@ fn lower_document(parse: &fret_syntax::Parse, file_id: u32) -> Parsed<UiBlueprin
     let mut lower = Lower {
         file_id,
         actions: FxHashMap::default(),
+        const_initializers: FxHashMap::default(),
         module_layer: None,
         templates: children(&root, K::Template)
             .filter_map(|node| child(&node, K::Name).map(|name| compact(&name).into()))
             .collect(),
     };
+    for node in children(&root, K::ConstDecl) {
+        if let Some(value) = expressions(&node).next() {
+            lower
+                .const_initializers
+                .insert(lower.pure_value_name(&node)?, value);
+        }
+    }
     for node in children(&root, K::StandaloneLeaf)
         .filter(|node| directive_key(node).as_deref() == Some("layer"))
     {
@@ -149,6 +157,7 @@ fn lower_document(parse: &fret_syntax::Parse, file_id: u32) -> Parsed<UiBlueprin
 struct Lower {
     file_id: u32,
     actions: FxHashMap<SmolStr, (SmolStr, Option<String>)>,
+    const_initializers: FxHashMap<SmolStr, SyntaxNode>,
     module_layer: Option<SmolStr>,
     templates: rustc_hash::FxHashSet<SmolStr>,
 }
@@ -175,6 +184,13 @@ impl Lower {
             "missing identifier",
         )
         .map(|token| token.text().into())
+    }
+
+    fn pure_value_name(&self, node: &SyntaxNode) -> Parsed<SmolStr> {
+        let exported = tokens(node)
+            .next()
+            .is_some_and(|token| token.text() == "export");
+        self.ident(node, usize::from(exported) + 1)
     }
 
     fn string(&self, token: &SyntaxToken) -> Parsed<String> {
@@ -321,9 +337,12 @@ impl Lower {
         &self,
         syntax: &SyntaxNode,
         tag: impl Into<SmolStr>,
-        entries: Vec<Entry>,
+        mut entries: Vec<Entry>,
         children: Vec<Node>,
     ) -> Node {
+        if let Some(visibility) = child(syntax, K::PackageVisibility) {
+            entries.push(self.literal(&visibility, Some("@export-package"), true));
+        }
         Node {
             tag: tag.into(),
             entries: entries.into(),
@@ -347,6 +366,12 @@ impl Lower {
 
     fn literal(&self, syntax: &SyntaxNode, name: Option<&str>, value: impl Into<UiValue>) -> Entry {
         self.entry(syntax, name, PropExpr::Literal(value.into()))
+    }
+
+    fn type_parameters(&self, node: &SyntaxNode, entries: &mut Vec<Entry>) {
+        if let Some(params) = child(node, K::TypeParams) {
+            entries.push(self.literal(&params, Some("@type-params"), compact(&params)));
+        }
     }
 
     fn value(&self, node: &SyntaxNode, name: Option<&str>) -> Parsed<Entry> {
@@ -390,31 +415,29 @@ impl Lower {
         }
         self.validate_declaration_attachments(node)?;
         let mut declaration = match node.kind() {
-            K::TypeAlias | K::ConstDecl | K::FnDecl => {
-                let exported = usize::from(
-                    tokens(node)
-                        .next()
-                        .is_some_and(|token| token.text() == "export"),
-                );
+            K::TypeAlias | K::ConstDecl | K::FnDecl | K::ContextDecl => {
                 let name = if node.kind() == K::TypeAlias {
                     compact(&self.get(node, K::Name)?).into()
                 } else {
-                    self.ident(node, exported + 1)?
+                    self.pure_value_name(node)?
                 };
                 let ty = self.get(node, K::TypeExpr)?;
                 let mut entries = vec![
                     self.literal(node, None, name),
                     self.literal(&ty, Some("@type"), compact(&ty)),
                 ];
-                if let Some(params) = child(node, K::TypeParams) {
-                    entries.push(self.literal(&params, Some("@type-params"), compact(&params)));
-                }
+                self.type_parameters(node, &mut entries);
                 let tag = match node.kind() {
                     K::TypeAlias => "@alias",
                     K::ConstDecl => "@const",
+                    K::ContextDecl => "@context",
                     _ => "@fn",
                 };
-                if tag != "@alias" {
+                if tag == "@context" {
+                    if let Some(default) = expressions(node).next() {
+                        entries.push(self.value_with_unit(&default, Some("default"))?);
+                    }
+                } else if tag != "@alias" {
                     // Keep pure bodies in CST form until their lexical declarations are linked.
                     let body = child(node, K::PureBlock).or_else(|| expressions(node).next());
                     let body = need(body, self.at(node), "missing pure declaration body")?;
@@ -456,11 +479,31 @@ impl Lower {
                     entry.span = span(self.file_id, alias.range());
                     entries.push(entry);
                 }
-                self.node(node, "import", entries, Vec::new())
+                let mut selected = Vec::new();
+                if let Some(list) = child(node, K::ImportList) {
+                    entries.push(self.literal(&list, Some("@selective-import"), true));
+                    for item in children(&list, K::ImportItem) {
+                        let mut identifiers =
+                            tokens(&item).filter(|token| token.kind() == K::Ident);
+                        let name =
+                            need(identifiers.next(), self.at(&item), "missing imported name")?;
+                        let mut source = self.literal(&item, None, name.text());
+                        source.span = span(self.file_id, name.range());
+                        let mut names = vec![source];
+                        if let Some(alias) = identifiers.nth(1) {
+                            let mut entry = self.literal(&item, Some("as"), alias.text());
+                            entry.span = span(self.file_id, alias.range());
+                            names.push(entry);
+                        }
+                        selected.push(self.node(&item, "@import-item", names, Vec::new()));
+                    }
+                }
+                self.node(node, "import", entries, selected)
             }
             K::Template => {
                 let name = compact(&self.get(node, K::Name)?);
                 let mut entries = vec![self.literal(node, None, name)];
+                self.type_parameters(node, &mut entries);
                 let seat = |item: &SyntaxNode| {
                     matches!(item.kind(), K::DirectiveAttachment | K::StandaloneLeaf)
                         && directive_key(item).as_deref() == Some("input-seat")
@@ -501,6 +544,9 @@ impl Lower {
                 self.node(node, "template", entries, output)
             }
             K::Enum | K::Struct => {
+                let mut entries =
+                    vec![self.literal(node, None, compact(&self.get(node, K::Name)?))];
+                self.type_parameters(node, &mut entries);
                 let mut members = Vec::new();
                 for member in node
                     .children()
@@ -530,7 +576,7 @@ impl Lower {
                     } else {
                         "@struct"
                     },
-                    vec![self.literal(node, None, compact(&self.get(node, K::Name)?))],
+                    entries,
                     members,
                 )
             }

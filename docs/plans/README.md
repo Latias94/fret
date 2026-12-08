@@ -35,6 +35,7 @@ flowchart TD
   P18 --> P19["19 Public API Hardening, Typed Action Schemas & Downstream Bridges<br/>(Parallel 19a | 19b -> 19c)"]
   P14 --> P20["20 Official Website & Live WASM Showcase (GitHub Pages)<br/>(Parallel alongside 15-17; zero kernel coupling)"]
   P14 --> P21["21 Component Extension Cookbook, Debug DX & Zero-Drift Doc Hygiene<br/>(Parallel 21a | 21b | 21c; bounded deliverables)"]
+  P14 --> P22["22 Post-Freeze Kernel, Renderer, DataStore & Production Ratchets<br/>(Parallel 22a | 22b | 22c; zero-syntax ABI-preserving wins)"]
 ```
 
 ## Plan Index (By Priority)
@@ -62,6 +63,7 @@ flowchart TD
 | **19** | [19-api-hardening-typed-actions-and-downstream-ecosystem-bridges.md](./19-api-hardening-typed-actions-and-downstream-ecosystem-bridges.md) | P1 | Parallel (`19a` \| `19b`) → `19c` | Planned | ADR-0001, ADR-0002, ADR-0003, ADR-0006, ADR-0011, ADR-0021, ADR-0024 |
 | **20** | [20-official-site-and-live-wasm-showcase.md](./20-official-site-and-live-wasm-showcase.md) | P2 | Parallel (`site/` + `.github/workflows/pages.yml` + `wasm-demos`) | In Progress | ADR-0001, ADR-0021, ADR-0022 |
 | **21** | [21-dx-extension-cookbook-and-doc-hygiene.md](./21-dx-extension-cookbook-and-doc-hygiene.md) | P2 | Parallel (`21a` \| `21b` \| `21c`) | Planned | ADR-0002, ADR-0012, ADR-0024, ADR-0025 |
+| **22** | [22-post-freeze-kernel-renderer-and-production-ratchets.md](./22-post-freeze-kernel-renderer-and-production-ratchets.md) | P1 | Parallel (`22a` \| `22b` \| `22c`) | Planned | ADR-0001, ADR-0006, ADR-0014, ADR-0021, ADR-0022, ADR-0023, ADR-0024 |
 
 ### Active sub-tracks
 
@@ -77,6 +79,10 @@ flowchart TD
 - **Plan 17 (In Progress — `17a` Done).**
   - `17a` (**Done @ `16ffbc23`**): Optional `backend-wgpu` feature, `PlatformWindowSeam` modular decomposition, `winit 0.31.0-beta.4`, `accesskit_xplat`, multi-MIME clipboard, and Airspace Firewall.
   - `17b` (Native OS Multi-View + System Compositor ABI escape hatch) and `17c` (Game HUD / Companion Viewport touch, keyboard occlusion, rotation & `fret-web` — explicitly excluding consumer mobile native-widget mimicry) remain Planned.
+- **Plan 22 (Planned — Post-Freeze Performance, Craft & Production Ratchets).**
+  - `22a` (Wave 5A): Renderer hot-path wins (eliminate double `collect()`, planar transform/scissor batching, `BoundsTree` baseline collapse, Newton cubic solver, alpha-gated IGN dithering, low-VGPR `sdf_quad.wgsl::fs_simple` entry point, clip folding, hysteresis trimming, per-column + full-stack `heap_gate` byte ledger), Taffy Layout efficiency & correctness package (`LayoutCache`, `reads_parent`, `measures_as_before`, broader relayout boundaries, flex/baseline fixes), `fret-host` `wgpu` heuristics, auto-inset clipped focus rings, single-source `kit_tags.rs`, deterministic `WorkCounts` + CLI `--trace` + public benchmark suite, `fret tokens import --from shadcn`, and all 6 production issue ratchets.
+  - `22b` (Wave 5B): Stratified rank-bitset topological `DataStore` sweep + unboxed native scalar columns, chunked/dirty-range GPU instance upload (eliminating single-glyph tail write amplification), trusted scalar/layout drag direct-write fast path, mount-time `extern readonly` `pinned_constants` + DBE, closed POD `extern readonly` `struct` `#[repr(C)]` Push-Constants + `u64` dirty mask, compact binary `.fretb` + per-template TOC + static SoA ROM archetypes + cascade cache, heterogeneous `VirtualRowPool` + latent-row focus reveal, and optional `StoreIngressQueue` / `DependentList` / `WriteAttribution`.
+  - `22c` (Wave 5C): Parallel per-glyph modulation side-table + paint-only `TextModifierRange` + `TextSpan` variations/features, real-time `Curve::Spring` + per-stop curves + 1D scrubbed keyframes + A/B value smoother, `UiCue` `subframe_offset_s` + `wheel_glide` + fling snap projection + discardable overscan pacing, compact CLDR data pack, and demand-driven optional crates (`kits/fret-package` signed `.fretb` OTA, `kits/fret-rich-editor`, C-ABI FFI).
 
 ## Shared Non-Negotiable Invariants (Every Plan)
 

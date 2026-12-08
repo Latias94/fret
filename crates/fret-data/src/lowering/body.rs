@@ -1,6 +1,8 @@
 use super::*;
 use rustc_hash::FxHashSet;
 
+const MAX_THEME_LIST_WORK: usize = 4096;
+
 impl Lower {
     pub(super) fn body(&mut self, items: &[SyntaxNode], call: bool) -> Parsed<Vec<Node>> {
         let mut output = Vec::new();
@@ -523,28 +525,17 @@ impl Lower {
             "theme" => {
                 let field = self.get(&payload, K::DirectiveField)?;
                 let value = need(
-                    expressions(&field).next(),
+                    child(&field, K::Name).or_else(|| expressions(&field).next()),
                     self.at(&field),
                     "missing theme name",
                 )?;
-                let read_name = |node: &SyntaxNode| {
-                    let token = need(
-                        strings(node)
-                            .next()
-                            .filter(|_| node.kind() == K::LiteralExpr),
-                        self.at(node),
-                        "expected a quoted theme name",
-                    )?;
-                    self.string(&token).map(UiValue::from)
-                };
                 let names = if value.kind() == K::ListExpr {
-                    UiValue::List(
-                        expressions(&value)
-                            .map(|item| read_name(&item))
-                            .collect::<Parsed<_>>()?,
-                    )
+                    let mut names = Vec::new();
+                    let mut remaining = MAX_THEME_LIST_WORK;
+                    self.append_theme_list(&value, &mut names, &mut remaining, 0)?;
+                    UiValue::List(names.into())
                 } else {
-                    read_name(&value)?
+                    self.theme_name(&value)?
                 };
                 entries.push(self.literal(&value, Some("theme"), names));
             }
@@ -624,6 +615,78 @@ impl Lower {
                 }
             }
             _ => return Err(self.error(node, format!("unsupported node directive @{key}"))),
+        }
+        Ok(())
+    }
+
+    fn theme_name(&self, node: &SyntaxNode) -> Parsed<UiValue> {
+        if matches!(node.kind(), K::Name | K::NameExpr) {
+            let name = if node.kind() == K::Name {
+                node.clone()
+            } else {
+                self.get(node, K::Name)?
+            };
+            self.at(&name).ensure(
+                child(&name, K::Turbofish).is_none(),
+                "theme names cannot take type arguments",
+            )?;
+            return Ok(UiValue::from(compact(&name)));
+        }
+        // TODO(wave-4-cutover): Require nominal theme names.
+        let token = need(
+            strings(node)
+                .next()
+                .filter(|_| node.kind() == K::LiteralExpr),
+            self.at(node),
+            "expected a theme name",
+        )?;
+        self.string(&token).map(UiValue::from)
+    }
+
+    fn append_theme_list(
+        &self,
+        list: &SyntaxNode,
+        names: &mut Vec<UiValue>,
+        remaining: &mut usize,
+        depth: usize,
+    ) -> Parsed<()> {
+        for item in list.children() {
+            let span = self.at(&item);
+            let spread = item.kind() == K::ListSpread;
+            if depth != 0 || spread {
+                span.ensure(*remaining > 0, "theme list expansion limit exceeded")?;
+                *remaining -= 1;
+            }
+            if !spread {
+                names.push(self.theme_name(&item)?);
+                continue;
+            }
+            let operand = need(
+                expressions(&item).next(),
+                span,
+                "missing theme spread operand",
+            )?;
+            let span = self.at(&operand);
+            span.ensure(
+                depth < ParseLimits::default().max_depth,
+                "theme list nesting limit exceeded",
+            )?;
+            let value = if operand.kind() == K::NameExpr {
+                let name = compact(&self.get(&operand, K::Name)?);
+                self.const_initializers.get(name.as_str()).ok_or_else(|| {
+                    invalid(
+                        span,
+                        format!("theme spread `{name}` must name a local const list"),
+                    )
+                })?
+            } else {
+                &operand
+            };
+            span.ensure(
+                value.kind() == K::ListExpr,
+                "theme spread requires a list literal or a local const with a list literal initializer",
+            )?;
+            self.append_theme_list(value, names, remaining, depth + 1)?;
         }
         Ok(())
     }
@@ -995,8 +1058,24 @@ impl Lower {
     }
 
     fn context(&self, node: &SyntaxNode) -> Parsed<Node> {
-        let key = need(strings(node).next(), self.at(node), "missing context key")?;
-        let mut entries = vec![self.literal(node, None, self.string(&key)?)];
+        let nominal = child(node, K::Name);
+        let mut entries = if let Some(name) = &nominal {
+            vec![
+                self.literal(name, None, compact(name)),
+                self.literal(name, Some("@nominal-context"), true),
+            ]
+        } else {
+            // TODO(wave-4-cutover): Remove quoted context keys after migrating the registries.
+            let key = need(strings(node).next(), self.at(node), "missing context key")?;
+            vec![self.literal(node, None, self.string(&key)?)]
+        };
+        let lower_value = |value: &SyntaxNode, field| {
+            if nominal.is_some() {
+                self.value_with_unit(value, field)
+            } else {
+                self.value(value, field)
+            }
+        };
         let tag = if node.kind() == K::Provide {
             if let Some(path) = child(node, K::Writable) {
                 entries.push(self.entry(
@@ -1011,7 +1090,7 @@ impl Lower {
                     self.at(node),
                     "missing provider value",
                 )?;
-                entries.push(self.value(&value, None)?);
+                entries.push(lower_value(&value, None)?);
             }
             "provide"
         } else {
@@ -1026,12 +1105,24 @@ impl Lower {
                         .text(),
                 ),
             );
-            if let Some(value) = expressions(node).next() {
-                entries.push(self.value(&value, Some("default"))?);
+            if nominal.is_some()
+                && let Some(ty) = child(node, K::TypeExpr)
+            {
+                entries.push(self.literal(&ty, Some("@type"), compact(&ty)));
             }
-            if tokens(node).any(|token| token.text() == "inout") {
+            if let Some(value) = expressions(node).next() {
+                entries.push(lower_value(&value, Some("default"))?);
+            }
+            let mut modifiers = tokens(node).skip(1);
+            if modifiers
+                .next()
+                .is_some_and(|token| token.text() == "inout")
+            {
                 entries.push(self.literal(node, Some("inout"), true));
-                if has_token(node, K::Bang) {
+                if modifiers
+                    .next()
+                    .is_some_and(|token| token.kind() == K::Bang)
+                {
                     self.at(node).ensure(
                         expressions(node).next().is_none(),
                         "required write route cannot have a default",

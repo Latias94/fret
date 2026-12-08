@@ -64,7 +64,7 @@ export template Hotbar {
     param slots: List<HotbarSlot> = []
     param current: RowKey? = null
     param label: String = "Hotbar"
-    param cue: String? = null
+    param cue: "hud-cue-click"? = null
     event activate(RowKey)
     forward root: Props<Layout, Paint, A11y>
     row &hotbar ...root export @part(root) {

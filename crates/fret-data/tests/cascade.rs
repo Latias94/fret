@@ -116,6 +116,7 @@ fn trace_follows_edge_fallback_and_redacts_private_selector_state() {
     let source = r#"
         @fret(1)
 
+        extern variant: "sensitive-class" | ""
         style (.item) {
             padding-top: 6px
         }
@@ -242,6 +243,7 @@ fn refined_selectors_precede_base_and_source_order_resolves_pseudo_ties() {
         r#"
         @fret(1)
 
+        extern variant: "caller" | "other"
         layer components {
             style (.base) {
                 width: 10px
@@ -265,7 +267,7 @@ fn refined_selectors_precede_base_and_source_order_resolves_pseudo_ties() {
             }
         }
         template Control {
-            param class: String
+            param class: "caller" | "other"
             box &target {
                 class: "base"
             }

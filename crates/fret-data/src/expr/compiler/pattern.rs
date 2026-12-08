@@ -219,6 +219,16 @@ pub struct ProductSelection<'p, 'v> {
 }
 
 impl TypedPattern {
+    pub(crate) fn binding_projections(&self) -> impl Iterator<Item = (&str, String)> {
+        self.bindings.iter().enumerate().map(|(index, binding)| {
+            let mut paths: SmallVec<[_; 4]> =
+                self.captures.iter().map(|paths| &paths[index]).collect();
+            paths.sort_unstable();
+            paths.dedup();
+            (binding.name.as_str(), format!("{paths:?}"))
+        })
+    }
+
     /// Read the legacy single-scrutinee Pattern CST.
     pub fn parse(node: &SyntaxNode, domain: Option<&MatchDomain>) -> Parsed<Self> {
         Self::parse_with_integer_policy(node, domain, false)
@@ -658,7 +668,7 @@ fn variant_fields<'v>(value: &'v UiValue, name: &str) -> Option<&'v UiObject> {
     variant_payload(variant_payload(value, name)?, "fields")?.as_object()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BindingPath {
     column: usize,
@@ -708,7 +718,7 @@ impl BindingPath {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 enum PayloadStep {
     Value(SmolStr),
     Field(SmolStr, SmolStr),

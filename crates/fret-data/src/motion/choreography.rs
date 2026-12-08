@@ -627,7 +627,7 @@ mod tests {
             PropExpr::Expression(_)
         ));
         let source = parse_blueprint(&format!("@fret(1)\n{frames}"))?;
-        let frames = keyframes(&source, None, Arc::default())?;
+        let frames = keyframes(&source, None)?;
         Program::link(
             &declaration,
             domain,

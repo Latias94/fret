@@ -1,7 +1,6 @@
 @fret(1)
 
-// The optional cue selects a class supplied by the host's cue profile.
-// Cue styles use @cue on click, or on value-change after an accepted wheel selection.
+// A host cue profile can style .hud-cue-click on click and .hud-cue-radial on value-change.
 export import "hotbar.fret"
 export import "radial_wheel.fret"
 export import "dialog_box.fret"
