@@ -212,13 +212,17 @@ impl WorkspaceManager {
             return Ok(None);
         }
 
+        if !surface_contains_item(dock.view(), surface, item) {
+            return Ok(None);
+        }
+
         if self.maximized.is_some() {
             self.restore_maximized(dock)?;
         }
 
         let mut frame = dock.begin_host_frame()?;
         let view = frame.view();
-        if view.item(item).is_none() {
+        if !surface_contains_item(view, surface, item) {
             let _ = frame.commit()?;
             return Ok(None);
         }
@@ -261,24 +265,27 @@ impl WorkspaceManager {
         &mut self,
         dock: &mut DockspaceSession,
     ) -> Result<bool, WorkspaceError> {
-        let Some(state) = self.maximized.take() else {
+        let Some(state) = self.maximized.as_ref() else {
             return Ok(false);
         };
         let mut frame = dock.begin_host_frame()?;
         let view = frame.view();
         let existing: Vec<ItemId> = state
             .hidden_siblings
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|&id| view.item(id).is_some())
             .collect();
-        let target_exists = view.item(state.item).is_some();
+        let target = state.item;
+        let target_exists = view.item(target).is_some();
         for other in existing {
             frame.set_item_visibility_current(other, true)?;
         }
         if target_exists {
-            frame.select_item_current(state.item)?;
+            frame.select_item_current(target)?;
         }
         let _ = frame.commit()?;
+        self.maximized = None;
         Ok(true)
     }
 
@@ -342,4 +349,19 @@ impl WorkspaceManager {
         *host = LogicalHost::new(session)?;
         Ok(true)
     }
+}
+
+fn surface_contains_item(view: DockspaceView<'_>, surface: SurfaceId, item: ItemId) -> bool {
+    view.surface(surface).is_some_and(|surface_view| {
+        surface_view
+            .main_root()
+            .into_iter()
+            .chain(
+                surface_view
+                    .contained()
+                    .filter_map(|floating| floating.root()),
+            )
+            .flat_map(|root| root.items())
+            .any(|candidate| candidate == item)
+    })
 }

@@ -69,10 +69,15 @@ pub struct SegmentedGaugeParams {
 impl SegmentedGaugeParams {
     pub fn to_payload(self) -> MaterialUniforms {
         let mut bytes = [0u8; 64];
-        write_f32(&mut bytes, 0, self.fill.clamp(0.0, 1.0));
-        write_f32(&mut bytes, 4, self.segments.max(1.0));
-        write_f32(&mut bytes, 8, self.gap.clamp(0.0, 0.5));
-        write_f32(&mut bytes, 12, self.ghost.clamp(0.0, 1.0));
+        write_f32(&mut bytes, 0, finite_clamp(self.fill, 0.0, 0.0, 1.0));
+        let segments = if self.segments.is_finite() {
+            self.segments.max(1.0)
+        } else {
+            1.0
+        };
+        write_f32(&mut bytes, 4, segments);
+        write_f32(&mut bytes, 8, finite_clamp(self.gap, 0.0, 0.0, 0.5));
+        write_f32(&mut bytes, 12, finite_clamp(self.ghost, 0.0, 0.0, 1.0));
         write_vec4(&mut bytes, 16, self.fill_color);
         write_vec4(&mut bytes, 32, self.track_color);
         write_vec4(&mut bytes, 48, self.ghost_color);
@@ -100,10 +105,18 @@ pub struct MaskedReticleParams {
 impl MaskedReticleParams {
     pub fn to_payload(self) -> MaterialUniforms {
         let mut bytes = [0u8; 64];
-        write_f32(&mut bytes, 0, self.spread.clamp(0.02, 0.45));
-        write_f32(&mut bytes, 4, self.thickness.clamp(0.002, 0.1));
-        write_f32(&mut bytes, 8, self.hit_flash.clamp(0.0, 1.0));
-        write_f32(&mut bytes, 12, self.inner_mask.clamp(0.0, 0.45));
+        write_f32(&mut bytes, 0, finite_clamp(self.spread, 0.02, 0.02, 0.45));
+        write_f32(
+            &mut bytes,
+            4,
+            finite_clamp(self.thickness, 0.002, 0.002, 0.1),
+        );
+        write_f32(&mut bytes, 8, finite_clamp(self.hit_flash, 0.0, 0.0, 1.0));
+        write_f32(
+            &mut bytes,
+            12,
+            finite_clamp(self.inner_mask, 0.0, 0.0, 0.45),
+        );
         write_vec4(&mut bytes, 16, self.reticle_color);
         write_vec4(&mut bytes, 32, self.hit_color);
         MaterialUniforms { bytes, len: 48 }
@@ -130,9 +143,9 @@ pub struct RadialSweepParams {
 impl RadialSweepParams {
     pub fn to_payload(self) -> MaterialUniforms {
         let mut bytes = [0u8; 64];
-        let inner = self.inner_radius.clamp(0.0, 0.49);
-        let outer = self.outer_radius.clamp(inner + 0.01, 0.5);
-        write_f32(&mut bytes, 0, self.progress.clamp(0.0, 1.0));
+        let inner = finite_clamp(self.inner_radius, 0.0, 0.0, 0.49);
+        let outer = finite_clamp(self.outer_radius, 0.5, inner + 0.01, 0.5);
+        write_f32(&mut bytes, 0, finite_clamp(self.progress, 0.0, 0.0, 1.0));
         write_f32(&mut bytes, 4, self.start_angle_rad);
         write_f32(&mut bytes, 8, inner);
         write_f32(&mut bytes, 12, outer);
@@ -425,6 +438,12 @@ pub const UI_PARTICLES: GameMaterialRecipe = GameMaterialRecipe {
 /// All optional stylized game HUD material recipes.
 pub const GAME_MATERIAL_RECIPES: &[GameMaterialRecipe] =
     &[SEGMENTED_GAUGE, MASKED_RETICLE, RADIAL_SWEEP, UI_PARTICLES];
+
+#[inline]
+fn finite_clamp(value: f32, default: f32, min: f32, max: f32) -> f32 {
+    let value = if value.is_finite() { value } else { default };
+    value.clamp(min, max)
+}
 
 fn write_f32(dst: &mut [u8; 64], offset: usize, value: f32) {
     let bits = if value.is_finite() { value } else { 0.0 }.to_le_bytes();

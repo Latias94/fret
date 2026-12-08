@@ -41,7 +41,7 @@ impl ChatOverlay {
     ) -> Result<Self, StackError> {
         let root = tree.occupant_id(root).ok_or(StackError::InvalidLayer)?;
         stack.check_layer(tree, root)?;
-        if stack.has_layer(root) {
+        if stack.has_layer_any_seat(root) {
             return Err(StackError::LayerAlreadyOpen);
         }
         set_pointer_filter(tree, root, PointerFilter::IgnoreTree);
@@ -73,7 +73,10 @@ impl ChatOverlay {
         self.set_open_for_seat(tree, stack, SeatId::PRIMARY, open)
     }
 
-    /// Enables or removes interactive chat for one split-screen seat.
+    /// Enables or removes interactive chat for one split-screen seat on this shared chat root.
+    ///
+    /// Hosts that want independent per-seat opacity and timers should bind separate
+    /// `ChatOverlay` instances to distinct retained nodes.
     pub fn set_open_for_seat(
         &mut self,
         tree: &mut UiTree,
@@ -97,21 +100,19 @@ impl ChatOverlay {
         } else {
             stack.remove_pointer_layer_for_seat(tree, seat, self.root)
         };
-        self.tick_for_seat(stack, seat, 0.0);
+        self.tick(stack, 0.0);
         Ok(changed)
     }
 
-    /// Advances the passive hold and fades in seconds. An open chat stays visible while covered.
+    /// Advances the shared passive hold and fade once per frame in seconds.
+    ///
+    /// The overlay stays visible whenever any split-screen seat has it open, including while
+    /// covered by a higher layer.
     pub fn tick(&mut self, stack: &ActivatableStack, dt: f32) {
-        self.tick_for_seat(stack, SeatId::PRIMARY, dt);
-    }
-
-    /// Advances visibility using the selected seat's interactive state.
-    pub fn tick_for_seat(&mut self, stack: &ActivatableStack, seat: SeatId, dt: f32) {
         let dt = f64::from(seconds(dt));
         let held = dt.min(self.hold_remaining);
         self.hold_remaining -= held;
-        if stack.has_pointer_layer_for_seat(seat, self.root) {
+        if stack.has_pointer_layer_any_seat(self.root) {
             self.fade_in(dt);
         } else {
             if held > 0.0 || self.hold_remaining > 0.0 {

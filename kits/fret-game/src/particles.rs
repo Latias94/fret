@@ -196,6 +196,17 @@ impl ParticleEmitter {
         self.enabled && seconds(self.rate_per_sec) > 0.0 && self.remaining() > 0.0
     }
 
+    /// Reports whether stepping this emitter into `pool` can still emit particles,
+    /// accounting for pool capacity and its active [`ReducedMotionPolicy`].
+    pub fn needs_frame_for(&self, pool: &UiParticlePool) -> bool {
+        self.needs_frame_with_policy(pool.reduced_motion, pool.capacity())
+    }
+
+    /// Reports whether this emitter can still emit under `policy` into a pool of `capacity`.
+    pub fn needs_frame_with_policy(&self, policy: ReducedMotionPolicy, capacity: usize) -> bool {
+        capacity > 0 && policy.rate_scale() > 0.0 && self.needs_frame()
+    }
+
     /// Advance a caller-owned emitter. At most one pool capacity can be spawned per step.
     /// A suspended emitter preserves its duration and fractional count.
     pub fn step_into(&mut self, pool: &mut UiParticlePool, dt: f32) -> usize {
@@ -210,10 +221,10 @@ impl ParticleEmitter {
     }
 
     fn advance(&mut self, dt: f32, policy: ReducedMotionPolicy, capacity: usize) -> usize {
-        let scale = policy.rate_scale();
-        if capacity == 0 || scale == 0.0 || !self.needs_frame() {
+        if !self.needs_frame_with_policy(policy, capacity) {
             return 0;
         }
+        let scale = policy.rate_scale();
         let dt = f64::from(dt).min(self.remaining());
         self.elapsed += dt;
         let emission = self.fractional + dt * f64::from(self.rate_per_sec) * f64::from(scale);
@@ -226,7 +237,7 @@ impl ParticleEmitter {
 ///
 /// Construction reserves the particle slots, index queues, and arrival buffer.
 /// Hosts may register emitters before animation starts, or step their own emitters
-/// and combine their [`ParticleEmitter::needs_frame`] results with the pool's.
+/// and combine their [`ParticleEmitter::needs_frame_for`] results with the pool's.
 #[derive(Debug)]
 pub struct UiParticlePool {
     particles: Box<[Option<Particle>]>,
@@ -267,9 +278,10 @@ impl UiParticlePool {
 
     pub fn needs_frame(&self) -> bool {
         self.is_active()
-            || (self.capacity() > 0
-                && self.reduced_motion.rate_scale() > 0.0
-                && self.emitters.iter().any(ParticleEmitter::needs_frame))
+            || self
+                .emitters
+                .iter()
+                .any(|emitter| emitter.needs_frame_for(self))
     }
 
     pub fn set_overflow_policy(&mut self, policy: OverflowPolicy) {

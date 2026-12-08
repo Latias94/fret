@@ -1,7 +1,7 @@
 //! Input intent for a HUD branch and contextual prompts for its actions.
 
 use bitflags::bitflags;
-use fret_core::behaviors::ControllerGlyphFamily;
+use fret_core::behaviors::{ControllerGlyphFamily, DismissReason};
 use fret_core::input::ContextTag;
 use fret_core::{
     ActionId, InputRoutePolicy as CoreRoutePolicy, NodeId, OccupantId, PointerFilter, ScopeId,
@@ -95,6 +95,9 @@ struct StackLayer {
 struct SeatStack {
     base_policy: InputRoutePolicy,
     layers: SmallVec<[StackLayer; 4]>,
+    owns_default_scope: bool,
+    previous_default_scope: Option<OccupantId>,
+    written_default_scope: Option<OccupantId>,
 }
 
 impl SeatStack {
@@ -102,6 +105,9 @@ impl SeatStack {
         Self {
             base_policy,
             layers: SmallVec::new(),
+            owns_default_scope: false,
+            previous_default_scope: None,
+            written_default_scope: None,
         }
     }
 
@@ -279,15 +285,20 @@ impl ActivatableStack {
         let attempts = tree.take_matching_dismiss_attempts(|attempt| {
             attempt.surface == surface
                 && attempt.seat == seat
+                && attempt.reason == DismissReason::Escape
                 && scoped_roots.contains(&attempt.root)
         });
         if !attempts.is_empty() {
-            let count = attempts.len() as u32;
+            let mut resolved = 0u32;
             for attempt in attempts {
-                let _ = tree.resolve_dismiss_attempt(attempt, true);
+                if tree.resolve_dismiss_attempt(attempt, true) {
+                    resolved = resolved.saturating_add(1);
+                }
             }
-            self.refresh(tree)?;
-            return Ok(CancelOutcome::Dismissed { attempts: count });
+            if resolved > 0 {
+                self.refresh(tree)?;
+                return Ok(CancelOutcome::Dismissed { attempts: resolved });
+            }
         }
         Ok(CancelOutcome::Popped(self.pop_for_seat(tree, seat)?))
     }
@@ -316,10 +327,27 @@ impl ActivatableStack {
     /// Releases the HUD scope. Call before discarding the stack while the HUD remains mounted.
     pub fn detach(&mut self, tree: &mut UiTree) -> Result<(), StackError> {
         self.check_scope(tree)?;
-        for stack in self.seats.values() {
-            Self::deactivate_pointer(tree, stack.layers.last().copied());
+        let drained: Vec<(SeatId, SeatStack)> = self.seats.drain().collect();
+        for (seat, stack) in drained {
+            if let Some(top) = stack
+                .layers
+                .last()
+                .copied()
+                .filter(|layer| layer.active_pointer_filter.is_some())
+            {
+                set_pointer_filter(tree, top.root, PointerFilter::IgnoreTree);
+            }
+            if stack.owns_default_scope
+                && stack.written_default_scope.is_some()
+                && tree.scope_tree().seat_default_scope(seat) == stack.written_default_scope
+            {
+                let restore = stack
+                    .previous_default_scope
+                    .filter(|occupant| occupant.is_live_in(tree))
+                    .map(|occupant| occupant.node);
+                let _ = tree.set_seat_default_scope(seat, restore);
+            }
         }
-        self.seats.clear();
         let _ = tree.set_active_stack_scope(self.hud.node, None);
         Ok(())
     }
@@ -337,6 +365,15 @@ impl ActivatableStack {
 
     pub(crate) fn has_pointer_layer_for_seat(&self, seat: SeatId, root: OccupantId) -> bool {
         self.seats.get(&seat).is_some_and(|stack| {
+            stack
+                .layers
+                .iter()
+                .any(|layer| layer.root == root && layer.active_pointer_filter.is_some())
+        })
+    }
+
+    pub(crate) fn has_pointer_layer_any_seat(&self, root: OccupantId) -> bool {
+        self.seats.values().any(|stack| {
             stack
                 .layers
                 .iter()
@@ -401,8 +438,10 @@ impl ActivatableStack {
         true
     }
 
-    pub(crate) fn has_layer(&self, root: OccupantId) -> bool {
-        self.has_layer_for_seat(SeatId::PRIMARY, root)
+    pub(crate) fn has_layer_any_seat(&self, root: OccupantId) -> bool {
+        self.seats
+            .values()
+            .any(|stack| stack.layers.iter().any(|layer| layer.root == root))
     }
 
     pub(crate) fn has_layer_for_seat(&self, seat: SeatId, root: OccupantId) -> bool {
@@ -424,33 +463,56 @@ impl ActivatableStack {
         }
     }
 
-    fn project_top_for_seat(&self, tree: &mut UiTree, seat: SeatId, previous: Option<StackLayer>) {
+    fn project_top_for_seat(
+        &mut self,
+        tree: &mut UiTree,
+        seat: SeatId,
+        previous: Option<StackLayer>,
+    ) {
         let top = self
             .seats
             .get(&seat)
             .and_then(|stack| stack.layers.last().copied());
         if top != previous {
-            Self::deactivate_pointer(tree, previous);
-            if let Some(top) = top
-                && let Some(filter) = top.active_pointer_filter
-            {
-                set_pointer_filter(tree, top.root, filter);
+            if let Some(prev) = previous.filter(|layer| layer.active_pointer_filter.is_some()) {
+                self.sync_pointer_filter(tree, prev.root);
+            }
+            if let Some(curr) = top.filter(|layer| layer.active_pointer_filter.is_some()) {
+                self.sync_pointer_filter(tree, curr.root);
             }
         }
         if seat == SeatId::PRIMARY {
             let _ =
                 tree.set_active_stack_scope(self.hud.node, Some(self.input_route_policy().into()));
         }
-        let _ = tree.set_seat_default_scope(
-            seat,
-            Some(top.map_or(self.hud.node, |layer| layer.root.node)),
-        );
+        let target_node = top.map_or(self.hud.node, |layer| layer.root.node);
+        let fallback_policy = self.input_route_policy_for_seat(seat);
+        let seat_stack = self
+            .seats
+            .entry(seat)
+            .or_insert_with(|| SeatStack::new(fallback_policy));
+        if !seat_stack.owns_default_scope {
+            seat_stack.previous_default_scope = tree.scope_tree().seat_default_scope(seat);
+            seat_stack.owns_default_scope = true;
+        }
+        if tree.set_seat_default_scope(seat, Some(target_node)) {
+            seat_stack.written_default_scope = tree.occupant_id(target_node);
+        }
     }
 
-    fn deactivate_pointer(tree: &mut UiTree, layer: Option<StackLayer>) {
-        if let Some(layer) = layer.filter(|layer| layer.active_pointer_filter.is_some()) {
-            set_pointer_filter(tree, layer.root, PointerFilter::IgnoreTree);
-        }
+    fn sync_pointer_filter(&self, tree: &mut UiTree, root: OccupantId) {
+        let active_filter = self.seats.values().find_map(|stack| {
+            stack
+                .layers
+                .last()
+                .filter(|layer| layer.root == root)
+                .and_then(|layer| layer.active_pointer_filter)
+        });
+        set_pointer_filter(
+            tree,
+            root,
+            active_filter.unwrap_or(PointerFilter::IgnoreTree),
+        );
     }
 }
 

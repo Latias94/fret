@@ -16,6 +16,7 @@ struct ParticleVertex {
     @location(4) @interpolate(flat) color: vec4<f32>,
     @location(5) @interpolate(flat) style: vec2<f32>,
     @location(6) atlas_uv: vec2<f32>,
+    @location(7) @interpolate(flat) atlas_rect: vec4<f32>,
 }
 
 fn particle_vec4(offset: u32) -> vec4<f32> {
@@ -31,7 +32,8 @@ fn particle_vec4(offset: u32) -> vec4<f32> {
     if index >= payload.y || payload.x >= storage_count || index >= storage_count - payload.x {
         // All six vertices coincide outside the clip volume for an absent record.
         return ParticleVertex(vec4<f32>(2.0, 2.0, 2.0, 1.0), vec2<f32>(0.0), vec2<f32>(0.0),
-                              vec4<f32>(0.0), instance, vec4<f32>(0.0), vec2<f32>(0.0), vec2<f32>(0.0));
+                              vec4<f32>(0.0), instance, vec4<f32>(0.0), vec2<f32>(0.0),
+                              vec2<f32>(0.0), vec4<f32>(0.0));
     }
     let offset = (payload.x + index) * 16u;
     let pos_size = particle_vec4(offset);
@@ -44,7 +46,7 @@ fn particle_vec4(offset: u32) -> vec4<f32> {
     let world_pos = pos_size.xy + rotated;
     let frame = fret_vertex(world_pos, uv, instance);
     return ParticleVertex(frame.position, frame.point, frame.unit, frame.surface_position, frame.instance,
-                          color, rot_shape.zw, mix(atlas.xy, atlas.zw, uv));
+                          color, rot_shape.zw, mix(atlas.xy, atlas.zw, uv), atlas);
 }
 
 fn particle_star_distance(p: vec2<f32>, points: f32) -> f32 {
@@ -111,7 +113,15 @@ fn particle_shade(input: ParticleVertex, texel: vec4<f32>) -> vec4<f32> {
     let dy = dpdy(input.atlas_uv);
     var texel = vec4<f32>(1.0);
     if u32(input.style.x) == 7u {
-        texel = textureSampleGrad(particle_atlas, particle_sampler, input.atlas_uv, dx, dy);
+        let dims = max(vec2<f32>(textureDimensions(particle_atlas, 0)), vec2<f32>(1.0));
+        let half_texel = vec2<f32>(0.5) / dims;
+        let uv_lo = min(input.atlas_rect.xy, input.atlas_rect.zw);
+        let uv_hi = max(input.atlas_rect.xy, input.atlas_rect.zw);
+        let center = 0.5 * (uv_lo + uv_hi);
+        let clamped_lo = min(uv_lo + half_texel, center);
+        let clamped_hi = max(uv_hi - half_texel, center);
+        let sample_uv = clamp(input.atlas_uv, clamped_lo, clamped_hi);
+        texel = textureSampleGrad(particle_atlas, particle_sampler, sample_uv, dx, dy);
     }
     return particle_shade(input, texel);
 }

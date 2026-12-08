@@ -18,7 +18,9 @@ pub use cache::{CjkLocale, GlyphFont, TextLayoutCache};
 pub use effect::TextEffect;
 pub use geometry::Caret;
 pub use ime::{ImeCommitStamp, ImePurpose, ImeQuery, Utf16Range};
-pub use reveal::VisibleCharsMode;
+pub use reveal::{
+    VisibleCharsMode, next_reveal_grapheme, reveal_grapheme_at, reveal_grapheme_count,
+};
 pub use semantics::SemanticTextRun;
 pub use style::{
     FontFeatureSettings, FontVariationSettings, TextDecoration, TextDecorationLine, TextShadow,

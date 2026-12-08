@@ -529,6 +529,18 @@ fn static_flash_stays_at_the_emitter_origin_and_skip_quiesces() {
     assert!(pool.needs_frame());
     pool.emitters_mut()[0].enabled = false;
     assert!(!pool.needs_frame());
+
+    // Caller-owned continuous emitters must also quiesce under Skip / ScaleCount(0) / capacity 0.
+    let mut caller_emitter = ParticleEmitter::new(config, 10.0);
+    assert!(caller_emitter.needs_frame());
+    assert!(caller_emitter.needs_frame_for(&pool));
+    pool.set_reduced_motion_policy(ReducedMotionPolicy::Skip);
+    assert!(!caller_emitter.needs_frame_for(&pool));
+    assert_eq!(caller_emitter.step_into(&mut pool, 0.5), 0);
+    pool.set_reduced_motion_policy(ReducedMotionPolicy::ScaleCount(0.0));
+    assert!(!caller_emitter.needs_frame_for(&pool));
+    let zero_pool = UiParticlePool::with_capacity(0, 1);
+    assert!(!caller_emitter.needs_frame_for(&zero_pool));
 }
 
 #[test]
@@ -735,7 +747,76 @@ fn particle_material_declares_frets_vertex_pulling_and_clip_contract() {
         "fret_clip_coverage(frame, item.clip)",
         "fret_material_opacity(item)",
         "fret_target_color(",
+        "@location(7) @interpolate(flat) atlas_rect: vec4<f32>",
+        "textureDimensions(particle_atlas, 0)",
     ] {
         assert!(UI_PARTICLES.wgsl.contains(required), "missing {required}");
     }
+}
+
+#[test]
+fn extreme_swept_arrival_keeps_receipt_inside_euclidean_target_region() {
+    let mut pool = UiParticlePool::with_capacity(1, 0);
+    let far = (1u64 << 60) as f32;
+    let speed = (1u64 << 61) as f32;
+    pool.spawn_with(1, |_, _| ParticleInit {
+        position: [-far, 0.0],
+        velocity: [speed, 0.0],
+        lifetime: 2.0,
+        user_data: 77,
+        ..Default::default()
+    });
+    let target = Rect::new(32.0, 0.0, 0.0, 0.0);
+    let radius = 1.0_f32;
+    pool.step(
+        1.0,
+        &[ForceField::AttractToRect {
+            rect: target,
+            strength: 0.0,
+            damping: 0.0,
+            arrival_radius: radius,
+            kill_on_arrive: true,
+        }],
+    );
+    let arrivals: Vec<ParticleArrival> = pool.drain_arrivals().collect();
+    assert_eq!(arrivals.len(), 1);
+    let [ax, ay] = arrivals[0].position;
+    assert!(ax.is_finite() && ay.is_finite());
+    let dist = (f64::from(ax) - 32.0).hypot(f64::from(ay));
+    assert!(
+        dist <= f64::from(radius),
+        "arrival point [{ax}, {ay}] must lie inside arrival region (dist={dist} > {radius})"
+    );
+    assert_eq!([ax, ay], [31.0, 0.0]);
+}
+
+#[test]
+fn fallback_draw_list_draws_quad_solid_even_when_atlas_is_present() {
+    let mut pool = UiParticlePool::with_capacity(2, 0);
+    let shapes = [
+        ParticleShape::Quad,
+        ParticleShape::Flipbook {
+            uv_rect: [0.0, 0.0, 0.5, 1.0],
+            cols: 2,
+            rows: 1,
+            fps: 1.0,
+            looping: false,
+        },
+    ];
+    pool.spawn_with(2, |_, i| ParticleInit {
+        position: [20.0 + 30.0 * i as f32, 20.0],
+        size: 10.0,
+        particle_shape: shapes[i],
+        color_curve: ColorCurve::constant([1.0, 0.5, 0.25, 1.0]),
+        ..Default::default()
+    });
+    let mut list = DrawList::new();
+    assert_eq!(pool.emit_draw_list(&mut list, Some(TextureId(9)), 1.0), 2);
+    assert!(
+        matches!(
+            list.commands(),
+            [DrawCmd::SdfQuad { .. }, DrawCmd::Sprite { .. }]
+        ),
+        "plain Quad must emit SdfQuad solid color while Flipbook samples the atlas"
+    );
 }

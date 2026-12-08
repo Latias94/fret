@@ -125,7 +125,8 @@ pub enum DialogAdvance {
     AdvanceRequested,
 }
 
-/// Reveals a host-localized line on Unicode scalar boundaries without mid-line layout reflow.
+/// Reveals a host-localized line on extended Unicode grapheme cluster boundaries without
+/// mid-line layout reflow.
 ///
 /// Use [`Self::apply_to_tree`] (or [`Self::full_text`] + [`Self::visible_chars_for_motion`]) so
 /// `fret-core` shapes the complete wrapped paragraph once and reveals glyphs post-shaping via
@@ -147,7 +148,7 @@ impl DialogBox {
             return None;
         }
         let line: Arc<str> = line.into();
-        let total_chars = line.chars().count();
+        let total_chars = fret_core::text::reveal_grapheme_count(&line);
         let delay = f64::from(characters_per_second).recip();
         Some(Self {
             line,
@@ -163,7 +164,7 @@ impl DialogBox {
     /// Starts the host's next line, including when consecutive lines share the same text.
     pub fn set_line(&mut self, line: impl Into<Arc<str>>) {
         self.line = line.into();
-        self.total_chars = self.line.chars().count();
+        self.total_chars = fret_core::text::reveal_grapheme_count(&self.line);
         self.visible_chars = 0;
         self.visible_bytes = 0;
         self.until_next_character = self.seconds_per_character;
@@ -175,11 +176,12 @@ impl DialogBox {
         &self.line
     }
 
+    /// Total extended Unicode grapheme clusters in the active line.
     pub fn total_chars(&self) -> usize {
         self.total_chars
     }
 
-    /// Number of Unicode scalar characters currently revealed (for `TextStyle::visible_chars`).
+    /// Number of extended Unicode grapheme clusters currently revealed (for `TextStyle::visible_chars`).
     pub fn visible_chars(&self) -> usize {
         self.visible_chars
     }
@@ -240,19 +242,21 @@ impl DialogBox {
         !already_same
     }
 
-    /// Reveals any characters due this frame, carrying fractional time between ticks.
+    /// Reveals any extended grapheme clusters due this frame, carrying fractional time between ticks.
     pub fn tick(&mut self, dt: f32) -> bool {
         let mut remaining = f64::from(seconds(dt));
         let before = self.visible_bytes;
-        for character in self.line[self.visible_bytes..].chars() {
+        while let Some(grapheme) =
+            fret_core::text::next_reveal_grapheme(&self.line[self.visible_bytes..])
+        {
             if remaining < self.until_next_character {
                 self.until_next_character -= remaining;
                 break;
             }
             remaining -= self.until_next_character;
-            self.visible_bytes += character.len_utf8();
+            self.visible_bytes += grapheme.len();
             self.visible_chars += 1;
-            self.until_next_character = self.seconds_per_character * pause_weight(character);
+            self.until_next_character = self.seconds_per_character * pause_weight(grapheme);
         }
         before != self.visible_bytes
     }
@@ -273,10 +277,13 @@ impl DialogBox {
     }
 }
 
-fn pause_weight(character: char) -> f64 {
-    match character {
-        '.' | '!' | '?' | '…' | '。' | '！' | '？' | '؟' | '\n' => 3.0,
-        ',' | ';' | ':' | '，' | '、' | '；' | '：' | '،' | '؛' => 2.0,
+fn pause_weight(grapheme: &str) -> f64 {
+    if grapheme == "\r\n" {
+        return 3.0;
+    }
+    match grapheme.chars().next() {
+        Some('.' | '!' | '?' | '…' | '。' | '！' | '？' | '؟' | '\n') => 3.0,
+        Some(',' | ';' | ':' | '，' | '、' | '；' | '：' | '،' | '؛') => 2.0,
         _ => 1.0,
     }
 }

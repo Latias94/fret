@@ -179,24 +179,29 @@ impl Particle {
         }
 
         let path = ArrivalPath::new(start, self.position);
-        let mut first_hit = None;
+        let mut first_hit: Option<(f64, Rect, f64)> = None;
         let mut kill = false;
         for attraction in fields.iter().filter_map(|field| field.attraction()) {
             if self.arrived && !attraction.kill {
                 continue;
             }
-            if let Some(hit) = path.contact(attraction.rect, f64::from(attraction.radius)) {
-                first_hit = Some(first_hit.map_or(hit, |first: f64| first.min(hit)));
+            let radius = f64::from(attraction.radius);
+            if let Some(hit) = path.contact(attraction.rect, radius) {
+                if first_hit.is_none_or(|(best, _, _)| hit < best) {
+                    first_hit = Some((hit, attraction.rect, radius));
+                }
                 kill |= attraction.kill;
             }
         }
-        let receipt = first_hit.filter(|_| !self.arrived).map(|hit| {
-            self.arrived = true;
-            ParticleArrival {
-                position: path.point(hit),
-                user_data: self.user_data,
-            }
-        });
+        let receipt = first_hit
+            .filter(|_| !self.arrived)
+            .map(|(hit, rect, radius)| {
+                self.arrived = true;
+                ParticleArrival {
+                    position: path.contact_point(rect, radius, hit),
+                    user_data: self.user_data,
+                }
+            });
         (
             !kill && self.age < f64::from(seconds(self.lifetime)),
             receipt,
@@ -248,8 +253,51 @@ impl ArrivalPath {
         }
     }
 
-    fn point(&self, t: f64) -> [f32; 2] {
-        std::array::from_fn(|axis| (self.start[axis] + self.delta[axis] * t) as f32)
+    fn point_f64(&self, t: f64) -> [f64; 2] {
+        std::array::from_fn(|axis| self.start[axis] + self.delta[axis] * t)
+    }
+
+    fn contact_point(&self, rect: Rect, radius: f64, t: f64) -> [f32; 2] {
+        let raw = self.point_f64(t);
+        if is_inside_arrival_region(raw, rect, radius) {
+            return [raw[0] as f32, raw[1] as f32];
+        }
+        let refined = self
+            .line_entry_point(raw, rect, radius)
+            .unwrap_or_else(|| project_onto_arrival_region(raw, rect, radius));
+        clamp_f32_into_arrival_region(refined, rect, radius)
+    }
+
+    fn line_entry_point(&self, origin: [f64; 2], rect: Rect, radius: f64) -> Option<[f64; 2]> {
+        let len = self.delta[0].hypot(self.delta[1]);
+        if !len.is_finite() || len == 0.0 {
+            return None;
+        }
+        let dir = [self.delta[0] / len, self.delta[1] / len];
+        let [left, top, width, height] = [rect.x, rect.y, rect.width, rect.height].map(f64::from);
+        let enter = if width == 0.0 && height == 0.0 {
+            line_circle_entry(origin, dir, [left, top], radius)
+        } else {
+            let [right, bottom] = [left + width, top + height];
+            let horizontal =
+                line_box_entry(origin, dir, [left - radius, top], [right + radius, bottom]);
+            if radius == 0.0 {
+                horizontal
+            } else {
+                [
+                    horizontal,
+                    line_box_entry(origin, dir, [left, top - radius], [right, bottom + radius]),
+                    line_circle_entry(origin, dir, [left, top], radius),
+                    line_circle_entry(origin, dir, [right, top], radius),
+                    line_circle_entry(origin, dir, [right, bottom], radius),
+                    line_circle_entry(origin, dir, [left, bottom], radius),
+                ]
+                .into_iter()
+                .flatten()
+                .reduce(f64::min)
+            }
+        }?;
+        Some([origin[0] + dir[0] * enter, origin[1] + dir[1] * enter])
     }
 
     fn contact(&self, rect: Rect, radius: f64) -> Option<f64> {
@@ -311,4 +359,90 @@ impl ArrivalPath {
         let enter = offset / (-dot + discriminant.sqrt());
         (enter <= 1.0).then_some(enter)
     }
+}
+
+fn line_box_entry(origin: [f64; 2], dir: [f64; 2], min: [f64; 2], max: [f64; 2]) -> Option<f64> {
+    let (mut enter, mut leave) = (f64::NEG_INFINITY, f64::INFINITY);
+    for axis in 0..2 {
+        if dir[axis] == 0.0 {
+            if origin[axis] < min[axis] || origin[axis] > max[axis] {
+                return None;
+            }
+        } else {
+            let a = (min[axis] - origin[axis]) / dir[axis];
+            let b = (max[axis] - origin[axis]) / dir[axis];
+            enter = enter.max(a.min(b));
+            leave = leave.min(a.max(b));
+        }
+    }
+    (enter <= leave && enter.is_finite()).then_some(enter)
+}
+
+fn line_circle_entry(
+    origin: [f64; 2],
+    dir: [f64; 2],
+    center: [f64; 2],
+    radius: f64,
+) -> Option<f64> {
+    let [ox, oy] = [origin[0] - center[0], origin[1] - center[1]];
+    let proj = ox * dir[0] + oy * dir[1];
+    let cross = ox * dir[1] - oy * dir[0];
+    let discriminant = radius * radius - cross * cross;
+    if discriminant < 0.0 {
+        return None;
+    }
+    let enter = -proj - discriminant.sqrt();
+    enter.is_finite().then_some(enter)
+}
+
+fn nearest_point_in_rect(point: [f64; 2], rect: Rect) -> [f64; 2] {
+    let [left, top, width, height] = [rect.x, rect.y, rect.width, rect.height].map(f64::from);
+    [
+        point[0].clamp(left, left + width),
+        point[1].clamp(top, top + height),
+    ]
+}
+
+fn is_inside_arrival_region(point: [f64; 2], rect: Rect, radius: f64) -> bool {
+    if !point[0].is_finite() || !point[1].is_finite() {
+        return false;
+    }
+    let nearest = nearest_point_in_rect(point, rect);
+    (point[0] - nearest[0]).hypot(point[1] - nearest[1]) <= radius
+}
+
+fn project_onto_arrival_region(point: [f64; 2], rect: Rect, radius: f64) -> [f64; 2] {
+    let nearest = nearest_point_in_rect(point, rect);
+    if !point[0].is_finite() || !point[1].is_finite() {
+        return nearest;
+    }
+    let dx = point[0] - nearest[0];
+    let dy = point[1] - nearest[1];
+    let dist = dx.hypot(dy);
+    if dist <= radius || dist == 0.0 {
+        point
+    } else {
+        let scale = radius / dist;
+        [nearest[0] + dx * scale, nearest[1] + dy * scale]
+    }
+}
+
+fn clamp_f32_into_arrival_region(point: [f64; 2], rect: Rect, radius: f64) -> [f32; 2] {
+    let inside = project_onto_arrival_region(point, rect, radius);
+    let nearest = nearest_point_in_rect(inside, rect);
+    let mut out = [inside[0] as f32, inside[1] as f32];
+    for _ in 0..2 {
+        if is_inside_arrival_region(out.map(f64::from), rect, radius) {
+            break;
+        }
+        for axis in 0..2 {
+            let target = nearest[axis] as f32;
+            if f64::from(out[axis]) > nearest[axis] {
+                out[axis] = out[axis].next_down().max(target);
+            } else if f64::from(out[axis]) < nearest[axis] {
+                out[axis] = out[axis].next_up().min(target);
+            }
+        }
+    }
+    out
 }

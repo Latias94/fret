@@ -118,8 +118,8 @@ impl UiParticlePool {
             if let Some(transform) = transform {
                 list.push_transform(transform.matrix());
             }
-            if let Some(texture) = texture
-                .filter(|_| matches!(shape, ParticleShape::Flipbook { .. } | ParticleShape::Quad))
+            if let Some(texture) =
+                texture.filter(|_| matches!(shape, ParticleShape::Flipbook { .. }))
             {
                 let [u0, v0, u1, v1] = instance.uv_rect;
                 list.push_sprite(

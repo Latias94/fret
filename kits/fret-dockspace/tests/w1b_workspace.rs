@@ -197,3 +197,104 @@ fn workspace_manager_toggles_pane_maximize_and_switches_named_presets() {
     assert!(default_map.placement(TIMELINE).is_some());
     assert!(default_map.placement(INSPECTOR).is_some());
 }
+
+#[test]
+fn toggle_maximize_rejects_cross_surface_or_unknown_surface_and_preserves_existing_state() {
+    let surface_a = SURFACE;
+    let surface_b = SurfaceId::new(2);
+    let layout = DockspaceLayout::new([
+        DockspaceSurfaceLayout::new(
+            surface_a,
+            DockspaceRootLayout::new(
+                RootId::new(1),
+                DockspaceNode::split(
+                    DockspaceAxis::Horizontal,
+                    [
+                        (DockspaceNode::pane(INSPECTOR), 0.5),
+                        (DockspaceNode::pane(OUTLINER), 0.5),
+                    ],
+                )
+                .unwrap(),
+            ),
+        ),
+        DockspaceSurfaceLayout::new(
+            surface_b,
+            DockspaceRootLayout::new(RootId::new(2), DockspaceNode::pane(VIEWPORT)),
+        ),
+    ])
+    .unwrap();
+    let mut host = LogicalHost::from_layout(layout, DockPolicy::default()).unwrap();
+    let mut workspace = WorkspaceManager::new();
+
+    // Cross-surface request (surface A + item on surface B) must be a no-op and hide nothing.
+    assert_eq!(
+        workspace
+            .toggle_maximize(host.session_mut(), surface_a, VIEWPORT)
+            .unwrap(),
+        None
+    );
+    assert_eq!(workspace.maximized(), None);
+    assert!(!host.session().view().item_is_hidden(INSPECTOR));
+    assert!(!host.session().view().item_is_hidden(OUTLINER));
+
+    // Unknown surface must also be rejected cleanly.
+    assert_eq!(
+        workspace
+            .toggle_maximize(host.session_mut(), SurfaceId::new(99), INSPECTOR)
+            .unwrap(),
+        None
+    );
+    assert_eq!(workspace.maximized(), None);
+
+    // Valid maximize on surface A.
+    assert_eq!(
+        workspace
+            .toggle_maximize(host.session_mut(), surface_a, INSPECTOR)
+            .unwrap(),
+        Some(INSPECTOR)
+    );
+    assert!(host.session().view().item_is_hidden(OUTLINER));
+
+    // Subsequent invalid cross-surface request must NOT restore or lose existing maximized state.
+    assert_eq!(
+        workspace
+            .toggle_maximize(host.session_mut(), surface_a, VIEWPORT)
+            .unwrap(),
+        None
+    );
+    assert_eq!(workspace.maximized(), Some((surface_a, INSPECTOR)));
+    assert!(host.session().view().item_is_hidden(OUTLINER));
+}
+
+#[test]
+fn restore_maximized_preserves_state_when_host_frame_fails_and_succeeds_on_retry() {
+    let mut host = make_studio_host();
+    let mut workspace = WorkspaceManager::new();
+    let _ = present(&mut host);
+
+    assert_eq!(
+        workspace
+            .toggle_maximize(host.session_mut(), SURFACE, VIEWPORT)
+            .unwrap(),
+        Some(VIEWPORT)
+    );
+
+    // Hold a suspended DockspaceUpdate lease so begin_host_frame() fails with update_in_progress.
+    let pending_update = host.session_mut().begin_host_frame().unwrap().suspend();
+
+    assert!(
+        workspace.restore_maximized(host.session_mut()).is_err(),
+        "begin_host_frame must reject while an update lease is active"
+    );
+    // Saved maximize state MUST remain intact for retry.
+    assert_eq!(workspace.maximized(), Some((SURFACE, VIEWPORT)));
+
+    // Release the pending update and retry restore -> succeeds and reveals all hidden siblings.
+    drop(pending_update);
+    assert!(workspace.restore_maximized(host.session_mut()).unwrap());
+    assert_eq!(workspace.maximized(), None);
+    let restored = present(&mut host);
+    assert!(restored.placement(VIEWPORT).is_some());
+    assert!(restored.placement(TIMELINE).is_some());
+    assert!(restored.placement(INSPECTOR).is_some());
+}
