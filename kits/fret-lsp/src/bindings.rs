@@ -235,11 +235,11 @@ mod tests {
 
     #[test]
     fn version_one_anchors_validate_both_source_spans() {
-        let fret = include_str!("../tests/fixtures/bindings/hud.fret");
-        let rust = include_str!("../tests/fixtures/bindings/hud.rs");
+        let fret = include_str!("../tests/fixtures/bindings/hud.fret").replace("\r\n", "\n");
+        let rust = include_str!("../tests/fixtures/bindings/hud.rs").replace("\r\n", "\n");
         let entries = parse_index(include_str!("../tests/fixtures/bindings/index.json"));
-        let index = DocumentIndex::new("hud.fret", fret);
-        let source = Source::new("hud.rs", rust);
+        let index = DocumentIndex::new("hud.fret", &fret);
+        let source = Source::new("hud.rs", &rust);
         assert_eq!(entries.len(), 2);
         for (entry, (fret_name, rust_name)) in
             entries.iter().zip([("hp", "PLAYER_HP"), ("cast", "Cast")])

@@ -87,8 +87,8 @@ fn scaffold(template: &Template, destination: &Path) -> CliResult<()> {
     let mut writes = Vec::new();
     for (name, after) in [
         ("Cargo.toml", manifest(name)?.into_bytes()),
-        ("src/main.rs", MAIN_RS.as_bytes().to_vec()),
-        ("ui/main.fret", source.as_bytes().to_vec()),
+        ("src/main.rs", MAIN_RS.replace("\r\n", "\n").into_bytes()),
+        ("ui/main.fret", source.replace("\r\n", "\n").into_bytes()),
     ] {
         let path = project.join(name);
         match path.symlink_metadata() {

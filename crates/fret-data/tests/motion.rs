@@ -1063,7 +1063,7 @@ style (box) { @animation(track: "missing", frames: missing, duration: 1000ms, cu
         (
             r#"@fret(1)
 style (box) { @cue(focus, "audio/focus.ogg", haptic: "strong") }"#,
-            "light, medium, or heavy",
+            "none, light, medium, heavy, selection, success, warning or error",
         ),
         (
             r#"@fret(1)

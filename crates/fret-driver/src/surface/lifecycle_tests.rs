@@ -67,7 +67,15 @@ fn vram_rebuild_renders_retained_content_in_one_frame_and_parks_between_frames()
         .frame_gpu(SurfaceId::ROOT, wake, 0, &mut render)
         .unwrap()
         .unwrap();
-    assert_eq!(&pixels[..4], &[128, 0, 0, 128]);
+    // Opacity 0.5 over 8-bit UNORM yields 127.5, which GPUs legitimately round to 127 or 128.
+    assert!(
+        pixels[0].abs_diff(128) <= 1
+            && pixels[1] == 0
+            && pixels[2] == 0
+            && pixels[3].abs_diff(128) <= 1,
+        "unexpected premultiplied pixel: {:?}",
+        &pixels[..4]
+    );
     for tick in 1..120 {
         assert!(
             runtime

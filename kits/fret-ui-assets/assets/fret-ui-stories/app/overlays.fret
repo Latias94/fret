@@ -21,6 +21,7 @@ state commands: List<CommandItem> = [
 export template Story {
     col {
         width: 100%
+        min-height: 100%
         padding: 24px
         gap: 12px
         bg: $(surface.base)

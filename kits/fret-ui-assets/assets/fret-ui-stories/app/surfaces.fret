@@ -4,13 +4,14 @@
 @story("app.surfaces")
 
 import "@fret-ui/app/index.fret"
-import "@fret-ui/app/themes/light.fret"
+import "_themes.fret"
 
 state page: Int = 1
 
 export template Story {
     col {
         width: 100%
+        min-height: 100%
         padding: 20px
         gap: 12px
         bg: $(surface.base)
@@ -18,7 +19,7 @@ export template Story {
         row {
             align-items: "center"
             gap: 8px
-            Avatar(label: "Ada Lovelace")
+            Avatar(label: "Ada Lovelace", initials: "AL")
             Tag(label: "Draft")
             StatusIcon(tone: Success)
             Kbd(label: "Shift")
@@ -28,10 +29,10 @@ export template Story {
             slides: [{ id: "atlas", label: "Atlas" }, { id: "orion", label: "Orion" }],
         )
         FileDropzone
-        Progress(value: 0.55, label: "Importing assets")
+        Progress(value: 55, label: "Importing assets")
         Skeleton
         ScrollArea {
-            root { height: 90px }
+            root { height: 128px }
             Empty(title: "No recent files")
         }
     }

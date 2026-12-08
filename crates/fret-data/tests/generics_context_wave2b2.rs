@@ -576,13 +576,14 @@ template Main {
 "#,
     );
     let (bytes, loaded) = portable(&program);
-    let payload = std::str::from_utf8(&bytes[84..]).unwrap();
+    let payload = &bytes[84..];
+    let contains_bytes = |needle: &[u8]| payload.windows(needle.len()).any(|w| w == needle);
     assert!(
-        payload.contains("main::Boxed<List<Int?>,UInt>"),
-        "{payload}"
+        contains_bytes(b"main::Boxed<List<Int?>,UInt>"),
+        "{payload:?}"
     );
-    assert!(!payload.contains("@type-params"));
-    assert!(!payload.contains("\"identity\"}"));
+    assert!(!contains_bytes(b"@type-params"));
+    assert!(!contains_bytes(b"identity"));
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let mount = loaded

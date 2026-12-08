@@ -1244,6 +1244,34 @@ template Main {
         "W139",
         0,
     );
+
+    // 4. Forwarded `...root` container without its own `color` and externally styled `export @part`
+    //    text inside a colored container must NOT trigger false positives -> W139 = 0.
+    count(
+        r#"export style (.unrelated) { color: #f8fafc }
+template BrandCard {
+    forward root: Props<Layout>
+    col ...root {
+        gap: 8px
+        text("Launch settings") export @part(caption)
+        slot content {
+            text("Ready")
+        }
+    }
+}
+template ColoredParentWithPart {
+    box {
+        color: #f8fafc
+        text("Caption") export @part(caption)
+    }
+}
+template Main {
+    BrandCard { root { width: 240px } }
+    ColoredParentWithPart
+}"#,
+        "W139",
+        0,
+    );
 }
 
 #[test]

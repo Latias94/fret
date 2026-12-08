@@ -82,12 +82,14 @@ const BINDING_INDEX: &str = include_str!("fixtures/bindings/index.json");
 
 #[tokio::test]
 async fn binding_definitions_round_trip_and_keep_native_fret_locations() {
+    let hud_fret = HUD_FRET.replace("\r\n", "\n");
+    let hud_rust = HUD_RUST.replace("\r\n", "\n");
     let directory = tempfile::tempdir().unwrap();
     let root = dunce::canonicalize(directory.path()).unwrap();
     let fret = uri(&root.join("hud.fret"));
     let rust = uri(&root.join("hud.rs"));
-    fs::write(root.join("hud.fret"), HUD_FRET).unwrap();
-    fs::write(root.join("hud.rs"), HUD_RUST).unwrap();
+    fs::write(root.join("hud.fret"), &hud_fret).unwrap();
+    fs::write(root.join("hud.rs"), &hud_rust).unwrap();
     fs::create_dir(root.join("target")).unwrap();
     fs::write(root.join("target/.fret-index.json"), BINDING_INDEX).unwrap();
     let mut lsp = Session::new(&root).await;
@@ -95,27 +97,27 @@ async fn binding_definitions_round_trip_and_keep_native_fret_locations() {
     let reverse = lsp
         .request(
             "textDocument/definition",
-            at(&rust, HUD_RUST, HUD_RUST.find("PLAYER_HP").unwrap()),
+            at(&rust, &hud_rust, hud_rust.find("PLAYER_HP").unwrap()),
         )
         .await;
-    let hp = HUD_FRET.find("hp:").unwrap();
+    let hp = hud_fret.find("hp:").unwrap();
     assert_eq!(reverse.as_array().unwrap().len(), 1);
     assert_eq!(reverse[0]["uri"], fret.as_str());
-    assert_eq!(reverse[0]["range"]["start"], position(HUD_FRET, hp));
-    assert_eq!(reverse[0]["range"]["end"], position(HUD_FRET, hp + 2));
-    let generated = HUD_RUST.find("PLAYER_HP").unwrap();
+    assert_eq!(reverse[0]["range"]["start"], position(&hud_fret, hp));
+    assert_eq!(reverse[0]["range"]["end"], position(&hud_fret, hp + 2));
+    let generated = hud_rust.find("PLAYER_HP").unwrap();
     for byte in [generated - 1, generated + "PLAYER_HP".len()] {
         assert!(
-            lsp.request("textDocument/definition", at(&rust, HUD_RUST, byte))
+            lsp.request("textDocument/definition", at(&rust, &hud_rust, byte))
                 .await
                 .is_null()
         );
     }
 
-    lsp.open(&fret, 1, HUD_FRET).await;
-    let use_site = HUD_FRET.find("{hp:").unwrap() + 1;
+    lsp.open(&fret, 1, &hud_fret).await;
+    let use_site = hud_fret.find("{hp:").unwrap() + 1;
     let forward = lsp
-        .request("textDocument/definition", at(&fret, HUD_FRET, use_site))
+        .request("textDocument/definition", at(&fret, &hud_fret, use_site))
         .await;
     assert_eq!(forward.as_array().unwrap().len(), 2);
     assert_eq!(forward[0], reverse[0]);
@@ -125,7 +127,7 @@ async fn binding_definitions_round_trip_and_keep_native_fret_locations() {
     let action = lsp
         .request(
             "textDocument/definition",
-            at(&fret, HUD_FRET, HUD_FRET.find("cast()").unwrap()),
+            at(&fret, &hud_fret, hud_fret.find("cast()").unwrap()),
         )
         .await;
     assert_eq!(action.as_array().unwrap().len(), 2);
@@ -135,18 +137,20 @@ async fn binding_definitions_round_trip_and_keep_native_fret_locations() {
 
 #[tokio::test]
 async fn binding_definitions_use_live_overlays_and_discard_stale_anchors() {
+    let hud_fret = HUD_FRET.replace("\r\n", "\n");
+    let hud_rust = HUD_RUST.replace("\r\n", "\n");
     let directory = tempfile::tempdir().unwrap();
     let root = dunce::canonicalize(directory.path()).unwrap();
     let fret = uri(&root.join("hud.fret"));
     let rust = uri(&root.join("hud.rs"));
-    fs::write(root.join("hud.fret"), HUD_FRET).unwrap();
-    fs::write(root.join("hud.rs"), HUD_RUST).unwrap();
+    fs::write(root.join("hud.fret"), &hud_fret).unwrap();
+    fs::write(root.join("hud.rs"), &hud_rust).unwrap();
     fs::create_dir(root.join("target")).unwrap();
     let index = root.join("target/.fret-index.json");
     let mut lsp = Session::new(&root).await;
-    lsp.open(&fret, 1, HUD_FRET).await;
-    let fret_site = at(&fret, HUD_FRET, HUD_FRET.find("hp:").unwrap());
-    let rust_site = at(&rust, HUD_RUST, HUD_RUST.find("PLAYER_HP").unwrap());
+    lsp.open(&fret, 1, &hud_fret).await;
+    let fret_site = at(&fret, &hud_fret, hud_fret.find("hp:").unwrap());
+    let rust_site = at(&rust, &hud_rust, hud_rust.find("PLAYER_HP").unwrap());
     assert!(!index.exists());
     assert!(
         lsp.request("textDocument/definition", rust_site.clone())
@@ -170,7 +174,7 @@ async fn binding_definitions_use_live_overlays_and_discard_stale_anchors() {
         );
     }
     fs::write(&index, BINDING_INDEX).unwrap();
-    let renamed = HUD_FRET
+    let renamed = hud_fret
         .replace("extern hp:", "extern mp:")
         .replace("{hp:", "{mp:");
     lsp.change(&fret, 2, json!([{"text": renamed}])).await;
@@ -179,9 +183,9 @@ async fn binding_definitions_use_live_overlays_and_discard_stale_anchors() {
             .await
             .is_null()
     );
-    lsp.change(&fret, 3, json!([{"text": HUD_FRET}])).await;
+    lsp.change(&fret, 3, json!([{"text": hud_fret}])).await;
 
-    let draft = format!("// unsaved\n{HUD_RUST}");
+    let draft = format!("// unsaved\n{hud_rust}");
     lsp.notify(
         "textDocument/didOpen",
         json!({"textDocument": {"uri": rust, "languageId": "rust", "version": 1, "text": draft}}),

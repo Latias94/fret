@@ -658,6 +658,11 @@ impl<'a> NodeStyles<'a, '_> {
             .any(|(_, _, entry, _)| predicate(entry))
     }
 
+    pub(super) fn definitely_styles(&self, name: &str) -> bool {
+        self.matching(|rule| rule.property(name))
+            .any(|(_, _, _, selector)| selector.matches(self.node) == Match::Certain)
+    }
+
     pub(super) fn definite_property(&self, name: &str) -> Option<&'a BlueprintEntry> {
         self.property_in_pose(name, None)
     }

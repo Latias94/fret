@@ -382,8 +382,7 @@ impl<'a> SkinLint<'a> {
                 _ => {}
             }
             let next_parent = if is_color_container(node)
-                && (node.prop("color").is_some()
-                    || index.for_node(node).could_style("color", |_| true))
+                && (node.prop("color").is_some() || index.for_node(node).definitely_styles("color"))
             {
                 Some(node)
             } else {
@@ -729,12 +728,15 @@ fn is_static_empty_text(node: &BlueprintNode) -> bool {
 }
 
 fn forwards_dynamic_style(node: &BlueprintNode) -> bool {
-    node.entries
-        .iter()
-        .any(|entry| entry.name.is_none() && entry.as_str() == Some("...rest"))
-        || node
-            .prop("class")
-            .is_some_and(|entry| !matches!(entry.value, PropExpr::Literal(_)))
+    node.entries.iter().any(|entry| {
+        (entry.name.is_none() && entry.as_str() == Some("...rest"))
+            || entry
+                .name
+                .as_deref()
+                .is_some_and(|name| name.starts_with("@export-part:"))
+    }) || node
+        .prop("class")
+        .is_some_and(|entry| !matches!(entry.value, PropExpr::Literal(_)))
 }
 
 fn uri_package_scope(uri: &str) -> &str {

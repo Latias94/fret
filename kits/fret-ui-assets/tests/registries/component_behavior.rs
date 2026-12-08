@@ -1476,3 +1476,132 @@ fn app_button_variants_press_immediately_and_keep_legible_affordances() {
         }
     }
 }
+
+#[test]
+fn wave2c_dialog_embedded_confirm_dialog_root_style_and_icon_button_regressions() {
+    use fret_core::layout::FlexDirection;
+
+    // 1. Embedded Dialog renders inline (not modal), toggles via `open`, and ConfirmDialog
+    //    receives the package-exported `.app-dialog` layout styles (`W138` + `W140` regression).
+    let mut store = DataStore::new();
+    let open = store.path("embedded_open");
+    let confirm_open = store.path("confirm_open");
+    assert!(store.set(open, true.into()));
+    assert!(store.set(confirm_open, false.into()));
+    let mut ui = mount(
+        "app",
+        "dark",
+        r#"
+        import "@fret-ui/app/components/dialog.fret"
+        import "@fret-ui/app/components/confirm_dialog.fret"
+        extern embedded_open: Bool
+        extern confirm_open: Bool
+        action confirmed()
+        "#,
+        r#"
+        Dialog(
+            open <=> embedded_open,
+            presentation: Embedded,
+            title: "Inline settings",
+            description: "Embedded panel body",
+            show_cancel: true,
+            show_confirm: true,
+        ) {
+            on confirm => emit confirmed()
+        }
+        ConfirmDialog(open <=> confirm_open, title: "Archive project")
+        "#,
+        store,
+    );
+    ui.pump(Duration::ZERO).unwrap();
+    let dialog_root = keyed(&ui, "dialog");
+    let panel = keyed(&ui, "dialog_panel");
+    assert!(
+        ui.with_mount(|_, _, base, _| base.control(dialog_root).is_none())
+            .unwrap(),
+        "embedded Dialog should mount a plain inline box instead of a modal dialog controller"
+    );
+    assert!(
+        ui.tree.layers().paint_order().next().is_none() && ui.tree.layer_surface(panel).is_none(),
+        "embedded Dialog panel must render inline, not in a modal overlay layer"
+    );
+    let panel_bounds = ui.tree.bounds(panel).unwrap();
+    assert!(
+        panel_bounds.width > 100.0 && panel_bounds.height > 40.0,
+        "embedded Dialog panel must have visible inline bounds: {panel_bounds:?}"
+    );
+    let confirm_btn = keyed(&ui, "dialog_confirm");
+    ui.click(&Finder::Key("dialog_confirm"), true).unwrap();
+    let actions = ui.take_output().actions;
+    assert!(
+        actions.iter().any(
+            |action| matches!(action, UiAction::Trigger { source, .. } if *source == confirm_btn)
+        ),
+        "clicking embedded dialog confirm button should emit confirm action: {actions:?}"
+    );
+
+    // ConfirmDialog root must inherit exported `.app-dialog` style (`width: 100%`, `flex-direction: column`).
+    let confirm_root = keyed(&ui, "confirm_dialog");
+    let confirm_style = ui.tree.style(confirm_root).unwrap();
+    assert_eq!(confirm_style.width, Length::Percent(100.0));
+    assert_eq!(confirm_style.flex_direction, FlexDirection::Column);
+
+    // Closing `embedded_open` unmounts the inline panel (only ConfirmDialog's parked panel remains).
+    assert!(ui.store.set(open, false.into()));
+    ui.pump(Duration::ZERO).unwrap();
+    assert!(
+        ui.tree.find_by_key(dialog_root, "dialog_panel").is_none(),
+        "embedded Dialog panel should hide when `open` becomes false"
+    );
+
+    // 2. `Button(size: Icon)` with a prefix slot hides the inner text caption while preserving
+    //    its accessible label, whereas `Button(size: Icon)` without icon slots keeps fallback text
+    //    (`W138` lowercase `size != icon` regression).
+    let mut ui = mount(
+        "app",
+        "dark",
+        r#"import "@fret-ui/app/components/button.fret""#,
+        r#"
+        Button(label: "Close panel", size: Icon, variant: Ghost, test_id: "icon_with_prefix") {
+            slot prefix {
+                box { width: 14px; height: 14px }
+            }
+        }
+        Button(label: "Fallback", size: Icon, variant: Outline, test_id: "icon_fallback")
+        "#,
+        DataStore::new(),
+    );
+    ui.pump(Duration::ZERO).unwrap();
+    let with_prefix = only(&ui, &Finder::TestId("icon_with_prefix"));
+    let prefix_bounds = ui.tree.bounds(with_prefix).unwrap();
+    assert_eq!(
+        prefix_bounds.width, prefix_bounds.height,
+        "icon-size button should be square: {prefix_bounds:?}"
+    );
+    let has_text_descendant = |root: NodeId| {
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            if matches!(ui.tree.kind(node), Some(NodeKind::Text(_))) {
+                return true;
+            }
+            stack.extend_from_slice(ui.tree.children(node));
+        }
+        false
+    };
+    assert!(
+        !has_text_descendant(with_prefix),
+        "Button(size: Icon) with prefix slot must suppress the visible caption text"
+    );
+    assert_eq!(
+        only(
+            &ui,
+            &Finder::Label("Close panel").and(Finder::Role(SemanticsRole::Button))
+        ),
+        with_prefix
+    );
+    let fallback = only(&ui, &Finder::TestId("icon_fallback"));
+    assert!(
+        has_text_descendant(fallback),
+        "Button(size: Icon) without prefix/suffix slots should retain fallback caption text"
+    );
+}
