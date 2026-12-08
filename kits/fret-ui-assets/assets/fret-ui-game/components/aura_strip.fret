@@ -52,7 +52,7 @@ export template AuraStrip {
         role: "list"
         aria-label: label
         for aura in (effects) key (aura.id) {
-            let debuff = aura.polarity == Debuff
+            let debuff = aura.polarity == AuraPolarity::Debuff
             let ink = debuff ? $(signal.danger) : $(resource.health)
             let stacks = aura.stacks ?? 1
             let seconds = aura.remaining_seconds

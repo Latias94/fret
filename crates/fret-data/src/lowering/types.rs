@@ -396,6 +396,16 @@ impl TypeGraph {
         self.fact(file, name).map(|(_, ty)| ty)
     }
 
+    /// Returns the linked type of a sub-expression recorded during lowering.
+    pub fn expr_type_at(&self, span: SourceSpan, range: TextRange) -> Option<TypeId> {
+        self.expr_types.get(&(span, range)).copied()
+    }
+
+    /// Returns whether a sub-expression resolved to a linked enum case constructor.
+    pub fn is_enum_constructor(&self, span: SourceSpan, range: TextRange) -> bool {
+        self.constructors.contains_key(&(span, range))
+    }
+
     pub(crate) fn accepts_controller_output(
         &self,
         span: SourceSpan,

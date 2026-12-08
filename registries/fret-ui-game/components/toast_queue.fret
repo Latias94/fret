@@ -52,7 +52,7 @@ export template ToastQueue {
         role: "list"
         aria-label: label
         for notice in (notifications) key (notice.id) {
-            let kind = notice.kind ?? System
+            let kind = notice.kind ?? GameToastKind::System
             let category = match (kind) {
                 Achievement => achievement_label,
                 Loot => loot_label,

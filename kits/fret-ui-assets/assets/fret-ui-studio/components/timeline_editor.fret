@@ -192,6 +192,7 @@ layer components {
         position: "absolute"
         inset-start: 0px
         width: 100%
+        color: $(text.secondary)
         padding-start: $(space.lg)
         padding-end: $(space.sm)
         border-bottom-width: 1
@@ -199,6 +200,9 @@ layer components {
     }
     style (.studio-timeline-track.child) {
         padding-start: $(space.lg) * 2
+    }
+    style (.studio-timeline-track.muted) {
+        color: $(text.muted)
     }
     style (.studio-timeline-track.group) {
         font-weight: 600
@@ -262,11 +266,10 @@ export template DopeSheet {
                 class: "studio-timeline-rail"
                 width: track_width
                 for track in (rows) key (track.id) {
-                    text(track.label) @class(group, track.group) @class(child, track.child) @class(selected, track.selected) {
+                    text(track.label) @class(group, track.group) @class(child, track.child) @class(selected, track.selected) @class(muted, track.muted || track.locked) {
                         class: "studio-timeline-track"
                         inset-top: track.top
                         height: track.height
-                        color: track.muted || track.locked ? $(text.muted) : null
                         aria-label: f"{track.label}{track.muted ? ", muted" : ""}{track.locked ? ", locked" : ""}{track.collapsed ? ", collapsed" : ""}"
                     }
                 }

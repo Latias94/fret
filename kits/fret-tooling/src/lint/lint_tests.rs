@@ -1309,3 +1309,39 @@ fn w133_virtual_collection_adapter_contract() {
         1,
     );
 }
+
+#[test]
+fn w134_unqualified_enum_case_in_expr_flags_silent_datastore_reads() {
+    // 1. Unqualified enum variant in `==`, reversed `!=`, and non-nullable `??` -> W134
+    let diags = warnings(
+        r#"enum Polarity { Buff, Debuff }
+template Main {
+    param kind: Polarity = Buff
+    let a = kind == Debuff
+    let b = Buff != kind
+    let c = kind ?? Buff
+    text(a || b ? "x" : "y") { key: "out" }
+}"#,
+        "W134",
+    );
+    assert_eq!(diags.len(), 3, "{diags:?}");
+    assert!(diags[0].message.contains("Polarity::Debuff"), "{diags:?}");
+    assert!(diags[1].message.contains("Polarity::Buff"), "{diags:?}");
+    assert!(diags[2].message.contains("Polarity::Buff"), "{diags:?}");
+
+    // 2. Qualified enum cases, nullable `??`, and lowercase locals -> W134 = 0
+    count(
+        r#"enum Polarity { Buff, Debuff }
+template Main {
+    param kind: Polarity = Buff
+    param maybe: Polarity? = null
+    let debuff = Polarity::Debuff
+    let a = kind == Polarity::Debuff
+    let b = kind == debuff
+    let c = maybe ?? Buff
+    text(a || b ? "x" : "y") { key: "out" }
+}"#,
+        "W134",
+        0,
+    );
+}

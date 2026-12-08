@@ -63,8 +63,8 @@ export template Story {
                 root { position: "absolute"; inset-left: 50% - 56px; inset-top: 102px }
             }
             hud::NameplatePool(plates: [
-                { id: "iris-plate", name: "Iris", x: 168, y: 94, health: 0.76, shield: 0.24 },
-                { id: "warden-plate", name: "Gate Warden", x: 705, y: 75, health: 0.52, shield: 0.1, hostile: true, elite: true },
+                { id: "iris-plate", name: "Iris", x: 168, y: 112, health: 0.76, shield: 0.24 },
+                { id: "warden-plate", name: "Gate Warden", x: 680, y: 112, health: 0.52, shield: 0.1, hostile: true, elite: true },
             ])
             hud::WorldMarkerPool
             hud::DamageNumberPool
@@ -116,7 +116,7 @@ export template Story {
             }
             col {
                 class: "hud-story-column"
-                flex-basis: 332px
+                flex-basis: 430px
                 hud::CrossHotbar(
                     active: Right,
                     left: { north: { id: "heal", label: "Heal" }, west: { id: "ward", label: "Ward" },

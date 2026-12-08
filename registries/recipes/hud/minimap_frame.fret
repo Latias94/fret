@@ -48,6 +48,7 @@ style (.hud-minimap-zoom) {
     color: $(hud.ink)
     font-family: $(hud.font)
     font-size: $(hud.title-size) * $(view.scale)
+    text-align: "center"
     cursor: "pointer"
     :hover:not(:disabled) { border-color: $(hud.accent) }
     :active:not(:disabled) { bg: $(hud.local-row) }

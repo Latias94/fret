@@ -143,6 +143,7 @@ fn skin_contracts<'a>(
     lint.shared_styles(palettes);
     if let Some(types) = types {
         lint.enum_selector_variants(types);
+        lint.unqualified_enum_reads(types);
     }
     for collision in index.collisions() {
         lint.state_override(collision);

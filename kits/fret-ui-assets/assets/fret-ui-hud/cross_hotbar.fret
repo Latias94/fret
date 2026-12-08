@@ -81,7 +81,9 @@ template FaceAction {
             root { color: enabled ? $(hud.accent) : $(hud.muted); text-align: "center"; font-weight: 700 }
         }
         HudLabel(label: label, budget: 7) { root { text-align: "center" } }
-        HudProgress(label: cooldown_label, progress: cooldown, ink: $(signal.warning))
+        if (cooldown > 0) {
+            HudProgress(label: cooldown_label, progress: cooldown, ink: $(signal.warning))
+        }
     }
 }
 
@@ -121,8 +123,8 @@ export template CrossHotbar {
                     root { font-weight: 700; color: current ? $(hud.accent) : $(hud.muted) }
                 }
                 grid {
-                    columns: [56px * $(view.scale), 56px * $(view.scale), 56px * $(view.scale)]
-                    rows: [46px * $(view.scale), 46px * $(view.scale), 46px * $(view.scale)]
+                    columns: [62px * $(view.scale), 62px * $(view.scale), 62px * $(view.scale)]
+                    rows: [54px * $(view.scale), 54px * $(view.scale), 54px * $(view.scale)]
                     gap: $(hud.space-xs) * $(view.scale)
                     FaceAction(ability: actions.north, glyph: north_glyph, row_index: 1, column_index: 2, cooldown_label: cooldown_label, empty_label: empty_label) {
                         on activate(id) => emit self::activate(trigger: trigger, ability: id)

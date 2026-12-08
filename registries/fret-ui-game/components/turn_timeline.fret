@@ -48,8 +48,8 @@ export template TurnTimeline {
         aria-label: label
         for unit, index in (units) key (unit.id) {
             let current = unit.id == active
-            let enemy = unit.faction == Enemy
-            let ally = unit.faction == Friendly || unit.faction == Squad
+            let enemy = unit.faction == Faction::Enemy
+            let ally = unit.faction == Faction::Friendly || unit.faction == Faction::Squad
             let side = enemy ? enemy_label : ally ? ally_label : neutral_label
             let ink = enemy ? $(faction.enemy) : ally ? $(faction.friendly) : $(faction.neutral)
             col &turn @class(current-turn, current) {
