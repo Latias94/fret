@@ -1,4 +1,4 @@
-use super::{ApplyMode, MountedBlueprint, PreparedApply, Span, presentation_spans};
+use super::{ApplyMode, MountedBlueprint, PreparedApply, Span, ThemeOverrides, presentation_spans};
 use crate::DataStore;
 use crate::patch::{
     CompiledModule, EnvironmentScope, MountOptions, ThemeStack, VirtualAdapters,
@@ -197,7 +197,7 @@ impl MountedBlueprint {
             VirtualAdapters::default(),
         )
         .map_err(|error| program.source.attach_error_source(error.into()))?;
-        mount.theme_overrides = themes.iter().cloned().collect();
+        mount.theme_overrides = ThemeOverrides::Linked(themes.iter().cloned().collect());
         Ok(mount)
     }
 
@@ -260,7 +260,11 @@ impl MountedBlueprint {
         store: &mut DataStore,
         rebind: bool,
     ) -> Result<PreparedPoolSlot, VirtualRowPoolError> {
-        let themes = self.next_theme_stack(&self.program, store, &self.theme_overrides);
+        let themes = self.next_theme_stack(
+            &self.program,
+            store,
+            self.theme_overrides.names(&self.program),
+        );
         let plan = self
             .prepare_apply(
                 tree,
@@ -318,8 +322,9 @@ impl MountedBlueprint {
         if let Some(plan) = prepared {
             self.publish_pool_slot(tree, store, plan);
         }
-        if self.theme_overrides.as_ref() != overrides {
-            self.theme_overrides = overrides.into();
+        if !matches!(&self.theme_overrides, ThemeOverrides::Linked(current) if current.as_ref() == overrides)
+        {
+            self.theme_overrides = ThemeOverrides::Linked(overrides.into());
         }
     }
 

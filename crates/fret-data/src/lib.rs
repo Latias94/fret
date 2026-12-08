@@ -21,7 +21,7 @@ pub mod schema;
 pub mod store;
 pub mod value;
 pub use action_wire::{ActionWireEnvelope, ActionWireError, ActionWirePayload};
-pub use asset::{ResourceStatus, TextureResolution};
+pub use asset::{ResourceStatus, SymbolKind, TextureResolution, VisibleBinding};
 pub use blueprint::{
     BlueprintEntry, BlueprintError, BlueprintNode, Diagnostic, PropExpr, SourceSnapshot,
     SourceSpan, SourceStore, UiBlueprint, parse_blueprint, parse_blueprint_document,

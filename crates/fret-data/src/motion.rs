@@ -27,7 +27,11 @@ use fret_core::{ActionId, NodeId, UiTree};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
-use std::{collections::BTreeMap, num::NonZeroU32, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroU32,
+    sync::Arc,
+};
 
 pub(crate) mod choreography;
 
@@ -37,16 +41,13 @@ pub(crate) const FINITE_EXIT_SECONDS: u64 = 10;
 
 pub(crate) struct Keyframes {
     names: ModuleNames,
-    visible: Arc<[FxHashSet<u32>]>,
     frames: FxHashMap<SmolStr, KeyframeDefinition>,
 }
 
 impl Keyframes {
     fn resolve(&self, source: &UiBlueprint, entry: &Entry) -> Result<&KeyframeDefinition> {
         let name = entry.require_text("expected a keyframes name")?;
-        let key = self
-            .names
-            .resolve(source, &self.visible, name, entry.span)?;
+        let key = self.names.resolve(source, &[], name, entry.span)?;
         entry.need(self.frames.get(key), "missing linked keyframes")
     }
 }
@@ -55,6 +56,7 @@ impl Keyframes {
 pub(crate) struct KeyframeDefinition {
     tracks: Arc<[AuthoredTrack]>,
     markers: Arc<[AuthoredMarker]>,
+    style_writes: Arc<[SmolStr]>,
 }
 
 #[derive(Debug)]
@@ -133,6 +135,7 @@ pub(crate) struct Timeline {
     animation: Arc<Animation>,
     tokens: Option<Arc<[AuthoredTrack]>>,
     markers: Arc<[AuthoredMarker]>,
+    style_writes: Arc<[SmolStr]>,
     delay: Option<MotionInput>,
     restart: Option<MotionInput>,
     delay_limit_ms: f64,
@@ -176,6 +179,11 @@ pub(crate) fn impulse_fired(previous: Option<&UiValue>, next: Option<&UiValue>) 
 }
 
 impl Timeline {
+    /// The properties and marker grants of the linked definition, including token-backed tracks.
+    pub(crate) fn style_writes(&self) -> impl Iterator<Item = &str> {
+        self.style_writes.iter().map(SmolStr::as_str)
+    }
+
     pub(crate) fn affects_opacity(&self) -> bool {
         self.animation
             .tracks
@@ -203,6 +211,7 @@ impl Timeline {
             animation: Arc::new(animation),
             tokens: uses_tokens.then(|| keyframes.tracks.clone()),
             markers: keyframes.markers.clone(),
+            style_writes: keyframes.style_writes.clone(),
             delay: None,
             restart: None,
             delay_limit_ms: 0.0,
@@ -316,18 +325,13 @@ pub(crate) fn authored_transform_number(property: MotionProperty, value: &UiValu
         .then_some(number)
 }
 
-pub(crate) fn keyframes(
-    source: &UiBlueprint,
-    sandbox: Option<&Sandbox>,
-    visible: Arc<[FxHashSet<u32>]>,
-) -> Checked<Keyframes> {
+pub(crate) fn keyframes(source: &UiBlueprint, sandbox: Option<&Sandbox>) -> Checked<Keyframes> {
     let names = ModuleNames::index(source, "keyframes")?;
     let mut definitions = FxHashMap::default();
     let mut declarations = source.declarations("keyframes").peekable();
     if declarations.peek().is_none() {
         return Ok(Keyframes {
             names,
-            visible,
             frames: definitions,
         });
     }
@@ -340,6 +344,7 @@ pub(crate) fn keyframes(
         let name = names.declaration(source, node)?;
         let mut tracks = BTreeMap::<MotionProperty, Vec<_>>::new();
         let mut markers = Vec::new();
+        let mut style_writes = BTreeSet::new();
         let mut offsets = FxHashSet::default();
         for frame in &node.children {
             let entry = frame.require_arg(0)?;
@@ -363,6 +368,10 @@ pub(crate) fn keyframes(
                             *name = Arc::from(sandbox.action(name, span)?.as_str());
                         }
                     }
+                    style_writes.insert(SmolStr::new(match &event {
+                        AuthoredMarkerEvent::Cue(_) => "cue",
+                        AuthoredMarkerEvent::Emit(_) => "action",
+                    }));
                     markers.push(AuthoredMarker {
                         offset,
                         span,
@@ -375,7 +384,11 @@ pub(crate) fn keyframes(
                 let valid = node.entries.len() == 1 && node.children.is_empty();
                 node.span
                     .ensure(valid, "expected one keyframe property value")?;
-                let frames = tracks.entry(prop).or_default();
+                let frames = tracks.entry(prop).or_insert_with(|| {
+                    let name = crate::schema::canonical_property("", &node.tag);
+                    style_writes.insert(SmolStr::new(name));
+                    Vec::new()
+                });
                 let unique = frames.last().is_none_or(|&(at, _)| at != offset);
                 node.span.ensure(unique, "duplicate keyframe property")?;
                 if !matches!(entry.value, PropExpr::Token(_)) {
@@ -403,12 +416,12 @@ pub(crate) fn keyframes(
         let keyframes = KeyframeDefinition {
             tracks,
             markers: markers.into(),
+            style_writes: style_writes.into_iter().collect(),
         };
         definitions.insert(name, keyframes);
     }
     Ok(Keyframes {
         names,
-        visible,
         frames: definitions,
     })
 }

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
 use std::sync::Arc;
 
@@ -168,6 +169,66 @@ pub(super) struct ThemeTokens {
 }
 
 impl CompiledModule {
+    pub(super) fn validate_token_imports(&self) -> Parsed<()> {
+        if !self.source.has_linked_tokens() {
+            return Ok(());
+        }
+        fn visit(
+            program: &CompiledModule,
+            node: &Node,
+            inherited: &FxHashSet<SmolStr>,
+        ) -> Parsed<()> {
+            let mut lexical = Cow::Borrowed(inherited);
+            if node.tag != "theme" {
+                for block in node.children.iter().filter(|child| child.tag == "tokens") {
+                    lexical
+                        .to_mut()
+                        .extend(block.children.iter().map(|token| token.tag.clone()));
+                }
+            }
+            if let Some(names) = program.linked_themes(node) {
+                for name in names.iter() {
+                    lexical
+                        .to_mut()
+                        .extend(program.themes[name].tokens.keys().cloned());
+                }
+            }
+            for entry in node.entries.iter() {
+                let check = |name: &str| {
+                    if !program.source.known_token(name)
+                        || lexical.contains(name)
+                        || visible_token_name(&program.source, entry.span, name).is_some()
+                    {
+                        return Ok(());
+                    }
+                    Err(invalid(
+                        entry.span,
+                        format!("token `{name}` is outside the module's import visibility"),
+                    ))
+                };
+                if let PropExpr::Token(name) = &entry.value {
+                    check(name)?;
+                } else if let Some(expr) = program.expression(entry) {
+                    for name in expr
+                        .dependencies()
+                        .filter_map(|id| program.symbols.resolve(id))
+                        .filter(|name| name.starts_with('$'))
+                    {
+                        check(name)?;
+                    }
+                }
+            }
+            for child in &node.children {
+                visit(program, child, &lexical)?;
+            }
+            Ok(())
+        }
+        self.source
+            .declarations
+            .iter()
+            .try_for_each(|node| visit(self, node, &FxHashSet::default()))
+    }
+
     pub(super) fn register_system_theme(&mut self, name: &SmolStr, node: &Node) -> Parsed<()> {
         let contrast = if let Some(entry) = node.prop("high-contrast") {
             entry.need(
@@ -262,7 +323,14 @@ impl CompiledModule {
     ) -> Parsed<FxHashMap<&str, &Entry>> {
         let mut active: FxHashMap<_, _> = self.base.token_entries().collect();
         for name in names {
-            active.extend(self.theme(name, Span::default())?.token_entries());
+            for (key, entry) in self.theme(name, Span::default())?.token_entries() {
+                if !active.get(key).is_some_and(|previous| {
+                    self.source
+                        .token_override_shadows(previous.span, entry.span)
+                }) {
+                    active.insert(key, entry);
+                }
+            }
         }
         Ok(active)
     }
@@ -275,10 +343,11 @@ impl CompiledModule {
         let PropExpr::Token(reference) = &entry.value else {
             return Ok(None);
         };
-        let canonical = self.source.canonical_token(entry.span.file_id, reference);
+        let canonical = visible_token_name(&self.source, entry.span, reference)
+            .map(Cow::Borrowed)
+            .unwrap_or_else(|| unbound_token_name(&self.source, entry.span, reference));
         active
             .get_key_value(canonical.as_ref())
-            .or_else(|| active.get_key_value(reference.as_str()))
             .map(|(&name, &entry)| Some((name, entry)))
             .ok_or_else(|| invalid(entry.span, format!("unknown theme token `{canonical}`")))
     }
@@ -314,7 +383,30 @@ pub(super) fn inline_token(source: &UiBlueprint, node: &Node) -> Parsed<SmolStr>
         node.args().count() == 1 && node.children.is_empty(),
         "expected one token value",
     )?;
-    Ok(source.canonical_token(node.span.file_id, &name).into())
+    if node.flag("@token-override") {
+        return source.token_override(node.span, &name).map(Into::into);
+    }
+    Ok(visible_token_name(source, node.span, &name).map_or_else(
+        || source.qualified_token(node.span.file_id, &name).into(),
+        SmolStr::new,
+    ))
+}
+
+fn visible_token_name<'a>(source: &'a UiBlueprint, span: Span, name: &str) -> Option<&'a str> {
+    source
+        .token_reference_at(span, name)
+        .or_else(|| source.host_palette_token(span, name))
+}
+
+fn unbound_token_name<'a>(source: &UiBlueprint, span: Span, name: &'a str) -> Cow<'a, str> {
+    if let Some(dependency) = source.dependencies.get(span.file_id as usize) {
+        return Cow::Owned(format!(
+            "$@unbound:{:?}:{:?}::{name}",
+            dependency.uri.as_str(),
+            dependency.namespace,
+        ));
+    }
+    source.qualified_token(span.file_id, name)
 }
 
 impl Expansion<'_> {
@@ -335,10 +427,12 @@ impl Expansion<'_> {
         }
         let mut definitions = FxHashMap::default();
         for node in blocks().flat_map(|block| &block.children) {
-            definitions.insert(
+            let previous = definitions.insert(
                 inline_token(&self.program.source, node)?,
                 node.require_arg(0)?,
             );
+            node.span
+                .ensure(previous.is_none(), "duplicate lexical token")?;
         }
         let mut tokens = FxHashMap::default();
         for (name, entry) in &definitions {
@@ -381,10 +475,12 @@ impl Expansion<'_> {
         }
         let mut definitions = FxHashMap::default();
         for node in blocks.iter().flat_map(|block| &block.children) {
-            definitions.insert(
+            let previous = definitions.insert(
                 inline_token(&self.program.source, node)?,
                 node.require_arg(0)?,
             );
+            node.span
+                .ensure(previous.is_none(), "duplicate style token")?;
         }
         let mut tokens = FxHashMap::default();
         for (name, entry) in &definitions {
@@ -468,10 +564,23 @@ impl Expansion<'_> {
         name: &str,
         span: Span,
     ) -> Checked<PathId> {
-        if let Some(path) = scope.frames().find_map(|frame| frame.tokens.get(name)) {
-            return Ok(*path);
-        }
         let program = self.program;
+        let linked = visible_token_name(&program.source, span, name);
+        if scope.id().is_some() {
+            let lexical = linked
+                .map(Cow::Borrowed)
+                .unwrap_or_else(|| program.source.qualified_token(span.file_id, name));
+            if let Some(path) = scope
+                .frames()
+                .find_map(|frame| frame.tokens.get(lexical.as_ref()))
+            {
+                return Ok(*path);
+            }
+        }
+        let canonical = linked
+            .map(Cow::Borrowed)
+            .unwrap_or_else(|| unbound_token_name(&program.source, span, name));
+        let name = canonical.as_ref();
         let named = || scope.names().filter_map(|name| program.themes.get(name));
         if let Some(owner) = scope.frames().next() {
             let themes = self.themes;
@@ -486,7 +595,15 @@ impl Expansion<'_> {
                     .chain(std::iter::once(&program.base))
                     .find_map(|layer| layer.tokens.get(name))
             };
-            let local = named().find_map(|layer| layer.tokens.get(name));
+            let local = named()
+                .find_map(|layer| layer.tokens.get(name))
+                .filter(|entry| {
+                    !inherited(name).is_some_and(|previous| {
+                        program
+                            .source
+                            .token_override_shadows(previous.span, entry.span)
+                    })
+                });
             // Resolve inherited aliases against the active named layers as well.
             if let Some(entry) = local.or_else(|| {
                 inherited(name).filter(|entry| matches!(entry.value, PropExpr::Token(_)))

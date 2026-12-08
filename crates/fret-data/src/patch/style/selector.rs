@@ -170,7 +170,7 @@ impl Selector {
         &self,
         tag: &str,
         node: &NodeStyleState,
-        runtime: RuntimeAttrs<'_>,
+        runtime: &impl Fn(&str, Option<&AttributeValue>) -> bool,
     ) -> bool {
         self.positive.matches_state(node, runtime)
             && !self.excluded.iter().any(|exclude| {
@@ -189,10 +189,25 @@ impl Selector {
         node: &NodeStyleState,
         runtime: RuntimeAttrs<'_>,
     ) -> Option<CascadeTier> {
+        self.matching_tier_with(tag, node, |name, expected| {
+            runtime.is_some_and(|(tree, id)| match expected {
+                None => tree.state_attr_matches(id, name, None),
+                Some(expected) => runtime_attribute_value(name, expected)
+                    .is_some_and(|text| tree.state_attr_matches(id, name, Some(text))),
+            })
+        })
+    }
+
+    pub(super) fn matching_tier_with(
+        &self,
+        tag: &str,
+        node: &NodeStyleState,
+        runtime: impl Fn(&str, Option<&AttributeValue>) -> bool,
+    ) -> Option<CascadeTier> {
         self.arms()
             .filter(|arm| {
                 arm.arm_potentially_matches(tag, node, true)
-                    && arm.arm_matches_dynamic(tag, node, runtime)
+                    && arm.arm_matches_dynamic(tag, node, &runtime)
             })
             .map(|arm| arm.matcher.tier)
             .max()
@@ -211,6 +226,25 @@ impl Selector {
 
     pub(super) fn attributes(&self) -> impl Iterator<Item = &Attribute> {
         self.compounds().flat_map(|compound| &compound.attrs)
+    }
+
+    pub(super) fn fact_values(
+        &self,
+        id: crate::lowering::types::FactId,
+    ) -> impl Iterator<Item = &AttributeValue> {
+        self.compounds()
+            .flat_map(|compound| &compound.facts)
+            .filter_map(move |(fact, value)| (*fact == id).then_some(value.as_ref()).flatten())
+    }
+
+    pub(super) fn uses_fact(&self, id: crate::lowering::types::FactId) -> bool {
+        self.compounds()
+            .any(|compound| compound.facts.iter().any(|(fact, _)| *fact == id))
+    }
+
+    pub(super) fn uses_class(&self, key: &str) -> bool {
+        self.compounds()
+            .any(|compound| compound.parts.iter().any(|(id, name)| !id && name == key))
     }
 
     fn compounds(&self) -> impl Iterator<Item = &Compound> {
@@ -319,20 +353,16 @@ impl Compound {
             })
     }
 
-    fn matches_state(&self, node: &NodeStyleState, runtime: RuntimeAttrs<'_>) -> bool {
+    fn matches_state(
+        &self,
+        node: &NodeStyleState,
+        runtime: &impl Fn(&str, Option<&AttributeValue>) -> bool,
+    ) -> bool {
         node.pseudo.contains(self.states)
             && self.attrs.iter().all(|attr @ (name, expected)| {
                 !runtime_attr(name)
                     || self.authored_attr(node, attr)
-                    || runtime.is_some_and(|(tree, id)| match expected {
-                        None => tree.state_attr_matches(id, name, None),
-                        Some(AttributeValue::Value(value)) => {
-                            syntax::runtime_matches(tree, id, name, value)
-                        }
-                        Some(AttributeValue::Label(label)) => {
-                            tree.state_attr_matches(id, name, Some(label))
-                        }
-                    })
+                    || runtime(name, expected.as_ref())
             })
     }
 
@@ -347,6 +377,16 @@ impl Compound {
 
 pub(super) fn runtime_attr(name: &str) -> bool {
     name.starts_with("data-")
+}
+
+pub(super) fn runtime_attribute_value<'a>(
+    name: &str,
+    expected: &'a AttributeValue,
+) -> Option<&'a str> {
+    match expected {
+        AttributeValue::Value(value) => syntax::runtime_value(name, value),
+        AttributeValue::Label(label) => Some(label),
+    }
 }
 
 fn attr_matches(value: &UiValue, expected: Option<&AttributeValue>) -> bool {

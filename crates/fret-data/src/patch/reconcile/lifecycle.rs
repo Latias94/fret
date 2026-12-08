@@ -20,7 +20,11 @@ impl MountedBlueprint {
                 Ok(FlushStats::default())
             };
         }
-        let themes = self.next_theme_stack(&self.program, store, &self.theme_overrides);
+        let themes = self.next_theme_stack(
+            &self.program,
+            store,
+            self.theme_overrides.names(&self.program),
+        );
         let stats = self.apply(tree, store, None, themes, ApplyMode::Update, Some(settle))?;
         self.reap_frame_exits(tree, store, true);
         if store.settle_focus_requests(tree, Some(tree.interaction_root(self.root))) {
@@ -177,18 +181,18 @@ impl MountedBlueprint {
         let mut scoped: ThemeStack = scope.names().map(SmolStr::new).collect();
         scoped.reverse();
         self.theme_overrides
-            .iter()
+            .names(module)
             .cloned()
             .chain(scoped)
             .filter(|name| module.themes.contains_key(name))
             .collect()
     }
 
-    pub(in crate::patch) fn next_theme_stack(
+    pub(in crate::patch) fn next_theme_stack<'a>(
         &self,
-        program: &CompiledModule,
+        program: &'a CompiledModule,
         store: &DataStore,
-        overrides: &[SmolStr],
+        overrides: impl IntoIterator<Item = &'a SmolStr, IntoIter: Clone>,
     ) -> Option<ThemeStack> {
         let next = program
             .system_themes(store, (self.tree, self.surface))

@@ -63,7 +63,7 @@ export template DialogBox {
     param cancel_label: String = "Cancel"
     param show_advance: Bool = false
     param show_cancel: Bool = false
-    param cue: String? = null
+    param cue: "hud-cue-click"? = null
     event choose(RowKey)
     event advance()
     event cancel()

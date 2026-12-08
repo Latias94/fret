@@ -113,7 +113,9 @@ template InspectorNumber {
         min: mixed ? null : caps.min; max: mixed ? null : caps.max;
         soft-min: mixed ? caps.mixed_min : caps.soft_min; soft-max: mixed ? caps.mixed_max : caps.soft_max;
         drag-speed: caps.speed ?? 0.01; step: step; integer: integer; precision: 2;
-        text &handle @part(handle) { key: "handle";  class: f"workbench-handle {lower(handle)}"; value: handle; }
+        text &handle @part(handle) @class(x, lower(handle) == "x") @class(y, lower(handle) == "y") @class(z, lower(handle) == "z") @class(w, lower(handle) == "w") {
+            key: "handle"; class: "workbench-handle"; value: handle;
+        }
         text_input &input @part(input) @class(mixed, mixed) { key: "input";
             class: "workbench-number-input"; aria-label: title; aria-valuetext: mixed ? "—" : null;
             placeholder: mixed ? "—" : ""; read-only: read_only;

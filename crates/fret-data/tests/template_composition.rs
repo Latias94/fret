@@ -236,7 +236,7 @@ fn wrappers_accumulate_classes_and_forward_ordered_handlers() {
         action leaf() = "leaf"
         action middle() = "middle"
         action outer() = "outer"
-        state variant: String = "outer"
+        state variant: "outer" | "other" = "outer"
         style (.outer.middle.leaf) {
             width: 93px
         }
@@ -245,7 +245,7 @@ fn wrappers_accumulate_classes_and_forward_ordered_handlers() {
         }
         template Leaf {
             event activate()
-            param variant: String
+            param variant: "outer" | "other"
             forward root: Props<Paint>
             button ...root {
                 value: "Run"
@@ -258,7 +258,7 @@ fn wrappers_accumulate_classes_and_forward_ordered_handlers() {
         }
         template Wrapper {
             event activate()
-            param variant: String
+            param variant: "outer" | "other"
             Leaf(variant: variant) {
                 root { class: "middle" }
                 on activate => {
@@ -660,7 +660,7 @@ template Field {
 }
 template Editor {
     param inout value: String? = null
-    param extra_class: String = ""
+    param extra_class: "" | "custom" = ""
     param height: Int = 20
     text_input @fact(source, "slot") {
         role: "textbox"

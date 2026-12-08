@@ -213,32 +213,80 @@ fn tab_event_types() -> Vec<fret_data::schema::TypeDescriptor> {
 }
 
 const PALETTE_TOKENS: &str = r##"
-    accent.active: #884444; accent.hover: #b66655; accent.primary: #9b483c; accent.subtle: #c28275;
-    axis.x.base: #b43a36; axis.x.ink: #ffb6a6; axis.y.base: #34735b; axis.y.ink: #8addbc;
-    axis.z.base: #54629a; axis.z.ink: #c6d2ff; axis.w.base: #897733; axis.w.ink: #eadd8d;
-    border.control: #674842; border.default: #87645f; border.focus: #efb294;
-    border.strong: #a97569; border.subtle: #49312f;
-    control.disabled-fill-mix: 0.4; control.height: 32px; control.height-xs: 20px;
-    control.height-sm: 26px; control.height-lg: 38px; control.height-xl: 44px; control.row-height: 30px;
-    density.chrome: 32px; density.input: 22px; density.section: 28px; dirty.indicator: #fab860;
-    font.ui: "Noto Sans"; font.mono: "Noto Mono";
-    font.size-xs: 10px; font.size-sm: 12px; font.size-md: 14px; font.size-lg: 16px;
-    overlay.blur: 8px; radius.xs: 2px; radius.sm: 4px; radius.md: 6px; radius.lg: 9px; radius.pill: 32px;
-    scrim.modal: #220c16a0; scrub.fill: #38272b;
-    shadow.control: "none"; shadow.pressed: "none"; shadow.solid: "none";
-    space.xs: 4px; space.sm: 8px; space.md: 12px; space.lg: 16px; space.xl: 24px;
-    status.danger: #fd7770; status.danger-solid: #a22922; status.danger-on-solid: #ffeeee;
-    surface.clip: "padding-box"; surface.control: #472c2b; surface.elevated: #583734;
-    surface.frame: #2a171e; surface.hover: #67403a; surface.input: #38262a;
-    surface.panel: #291b20; surface.pressed: #4b2d36; surface.raised: #37242b; surface.section: #38242c;
-    text.disabled: #856b67; text.muted: #ab9690; text.on-accent: #fff9ed;
-    text.primary: #f4e2cf; text.secondary: #bfaba1;
+    export accent.active: Color = #884444
+    export accent.hover: Color = #b66655
+    export accent.primary: Color = #9b483c
+    export accent.subtle: Color = #c28275
+    export axis.x.base: Color = #b43a36
+    export axis.x.ink: Color = #ffb6a6
+    export axis.y.base: Color = #34735b
+    export axis.y.ink: Color = #8addbc
+    export axis.z.base: Color = #54629a
+    export axis.z.ink: Color = #c6d2ff
+    export axis.w.base: Color = #897733
+    export axis.w.ink: Color = #eadd8d
+    export border.control: Color = #674842
+    export border.default: Color = #87645f
+    export border.focus: Color = #efb294
+    export border.strong: Color = #a97569
+    export border.subtle: Color = #49312f
+    export control.disabled-fill-mix: Number = 0.4
+    export control.height: Length = 32px
+    export control.height-xs: Length = 20px
+    export control.height-sm: Length = 26px
+    export control.height-lg: Length = 38px
+    export control.height-xl: Length = 44px
+    export control.row-height: Length = 30px
+    export density.chrome: Length = 32px
+    export density.input: Length = 22px
+    export density.section: Length = 28px
+    export dirty.indicator: Color = #fab860
+    export font.ui: String = "Noto Sans"
+    export font.mono: String = "Noto Mono"
+    export font.size-xs: Length = 10px
+    export font.size-sm: Length = 12px
+    export font.size-md: Length = 14px
+    export font.size-lg: Length = 16px
+    export overlay.blur: Length = 8px
+    export radius.xs: Length = 2px
+    export radius.sm: Length = 4px
+    export radius.md: Length = 6px
+    export radius.lg: Length = 9px
+    export radius.pill: Length = 32px
+    export scrim.modal: Color = #220c16a0
+    export scrub.fill: Color = #38272b
+    export shadow.control: String = "none"
+    export shadow.pressed: String = "none"
+    export shadow.solid: String = "none"
+    export space.xs: Length = 4px
+    export space.sm: Length = 8px
+    export space.md: Length = 12px
+    export space.lg: Length = 16px
+    export space.xl: Length = 24px
+    export status.danger: Color = #fd7770
+    export status.danger-solid: Color = #a22922
+    export status.danger-on-solid: Color = #ffeeee
+    export surface.clip: String = "padding-box"
+    export surface.control: Color = #472c2b
+    export surface.elevated: Color = #583734
+    export surface.frame: Color = #2a171e
+    export surface.hover: Color = #67403a
+    export surface.input: Color = #38262a
+    export surface.panel: Color = #291b20
+    export surface.pressed: Color = #4b2d36
+    export surface.raised: Color = #37242b
+    export surface.section: Color = #38242c
+    export text.disabled: Color = #856b67
+    export text.muted: Color = #ab9690
+    export text.on-accent: Color = #fff9ed
+    export text.primary: Color = #f4e2cf
+    export text.secondary: Color = #bfaba1
 "##;
 
 const ICONS: &str = r#"@fret(1)
 @tokens {
-    icon.info: "M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18M12 11v5m0-8v1"
-    icon.search: "M10 3a7 7 0 1 0 0 14a7 7 0 0 0 0-14m5 12l6 6"
+    export icon.info: String = "M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18M12 11v5m0-8v1"
+    export icon.search: String = "M10 3a7 7 0 1 0 0 14a7 7 0 0 0 0-14m5 12l6 6"
 }
 export template Icon {
     param path: String
@@ -427,7 +475,9 @@ fn provider() -> MemoryAssetProvider {
             insert(
                 &mut provider,
                 &format!("{package}/themes/{filename}.fret"),
-                &format!("@fret(1)\n@tokens {{ surface.base: {background}; {PALETTE_TOKENS} }}"),
+                &format!(
+                    "@fret(1)\n@tokens {{ export surface.base: Color = {background}; {PALETTE_TOKENS} }}"
+                ),
             );
         }
     }

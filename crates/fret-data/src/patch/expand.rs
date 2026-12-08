@@ -21,7 +21,7 @@ use super::{
     CompiledModule, CustomTagSpec, Desired, ExprMode, Identity, MountedNode, NodeStyleState,
     Property, PropertyValue, Template, WriteBindings, canonical_property, is_flow,
 };
-use crate::asset::{ModuleNames, binding_path};
+use crate::asset::{ModuleNames, SymbolKind, binding_path};
 use crate::blueprint::{
     BlueprintEntry as Entry, BlueprintManifest, BlueprintNode as Node, Parsed as Result, PropExpr,
     SourceSpan as Span, SpanCheck, UiBlueprint, call_root_property, commit_policy, fail, invalid,
@@ -148,6 +148,8 @@ impl Node {
 impl CompiledModule {
     fn index_declarations(&mut self, source: &UiBlueprint, validate: bool) -> Result<()> {
         self.visible = crate::asset::visibility(source).into();
+        let template_names = ModuleNames::index(source, "template")?;
+        let mut by_span = FxHashMap::default();
         self.manifest
             .bodies
             .reserve_exact(source.declarations.len());
@@ -181,13 +183,22 @@ impl CompiledModule {
                 let file = node.span.file_id;
                 let name = if authored.starts_with(SPECIALIZED_TEMPLATE) {
                     authored.into()
-                } else if node.exported || file == 0 || source.dependencies.is_empty() {
-                    SmolStr::from(source.qualified(node)?)
                 } else {
-                    format_smolstr!("@{file}::{authored}")
+                    let canonical = template_names.declaration(source, node)?;
+                    if file == 0
+                        || source.module_scope(0).is_none_or(|root| {
+                            root.resolve(SymbolKind::Template, &canonical)
+                                .is_some_and(|symbol| symbol.span == node.span)
+                        })
+                    {
+                        canonical
+                    } else {
+                        format_smolstr!("@{file}::{authored}")
+                    }
                 };
                 self.named_templates
                     .insert((file, authored.into()), name.clone());
+                by_span.insert(node.span, name.clone());
                 let previous = self.templates.insert(name.clone(), Template::Source(index));
                 node.span
                     .ensure(!validate || previous.is_none(), "duplicate template")?;
@@ -204,6 +215,14 @@ impl CompiledModule {
             };
             self.manifest
                 .declare(source, node, index, template.as_deref())?;
+        }
+        for (file, scope) in source.module_scopes.iter().enumerate() {
+            for (alias, symbol) in scope.bindings(SymbolKind::Template) {
+                if let Some(name) = by_span.get(&symbol.span) {
+                    self.named_templates
+                        .insert((file as u32, alias.clone()), name.clone());
+                }
+            }
         }
         Ok(())
     }
@@ -225,13 +244,6 @@ impl CompiledModule {
         if let Some(name) = self.named_templates.get(&key) {
             return name.clone();
         }
-        let name = self.source.canonical_name(file, reference);
-        if let Some(index) = self.templates.get(name.as_ref()).and_then(Template::index) {
-            let node = &self.source.declarations[index];
-            if node.exported && self.visible_from(file, node.span.file_id) {
-                return name.into();
-            }
-        }
         // An unresolved key can never select a private declaration from another file.
         format_smolstr!("@{file}::{reference}")
     }
@@ -245,26 +257,33 @@ impl CompiledModule {
         if name.starts_with(SPECIALIZED_TEMPLATE) {
             return None;
         }
-        let (name, template) = self.templates.get_key_value(name)?;
-        let index = template.index()?;
-        let node = &self.source.declarations[index];
-        let file = node.span.file_id;
-        (file == 0
-            || self.source.dependencies.is_empty()
-            || node.exported && self.visible_from(0, file))
-        .then_some(name.as_str())
+        if self.source.module_scope(0).is_some() {
+            return self
+                .named_templates
+                .get(&(0, name.into()))
+                .map(SmolStr::as_str);
+        }
+        self.templates
+            .get_key_value(name)
+            .map(|(name, _)| name.as_str())
     }
 
     pub(super) fn scoped_entry_template_name(&self, file: u32, reference: &str) -> Option<&str> {
-        if !reference.contains("::") {
-            let qualified = self.source.canonical_name(file, reference);
-            if qualified != reference
-                && let Some(name) = self.entry_template_name(&qualified)
-            {
-                return Some(name);
-            }
-        }
-        self.entry_template_name(reference)
+        let index = self.scoped_template_index(file, reference)?;
+        self.named_templates
+            .get_key_value(&(0, reference.into()))
+            .filter(|(_, name)| self.templates.get(*name).and_then(Template::index) == Some(index))
+            .map(|((_, spelling), _)| spelling.as_str())
+            .or_else(|| {
+                self.entry_template_spellings
+                    .get(&index)
+                    .map(SmolStr::as_str)
+            })
+    }
+
+    pub(super) fn scoped_template_index(&self, file: u32, reference: &str) -> Option<usize> {
+        let name = self.named_templates.get(&(file, reference.into()))?;
+        self.templates.get(name)?.index()
     }
 
     pub(super) fn lower(
@@ -310,11 +329,7 @@ impl CompiledModule {
             ..seed
         };
         program.index_declarations(&source, true)?;
-        let keyframes = motion::keyframes(
-            &source,
-            program.sandbox.as_ref(),
-            Arc::clone(&program.visible),
-        )?;
+        let keyframes = motion::keyframes(&source, program.sandbox.as_ref())?;
         let theme_names = ModuleNames::index(&source, "theme")?;
         program.link_theme_references(&source, &theme_names)?;
         {
@@ -460,6 +475,29 @@ impl CompiledModule {
             program.compile_template(name, Span::default(), 1)?;
         }
         program.compile_virtual_sites()?;
+        for ((file, alias), name) in &program.named_templates {
+            if *file != 0 {
+                continue;
+            }
+            if let Some(index) = program.templates.get(name).and_then(Template::index) {
+                program
+                    .entry_template_spellings
+                    .entry(index)
+                    .and_modify(|previous| {
+                        if alias < previous {
+                            previous.clone_from(alias);
+                        }
+                    })
+                    .or_insert_with(|| alias.clone());
+                if alias != name {
+                    program
+                        .templates
+                        .insert(alias.clone(), Template::Compiled(index));
+                }
+            }
+        }
+        program.validate_token_imports()?;
+        program.link_cascade()?;
         program.sites = super::instances::AuthoredSites::compile(&program);
         program.choreography = super::choreography::Compiled::link(&program, &keyframes)?;
         super::validation::validate_source(&program, &source)?;
@@ -1407,10 +1445,7 @@ impl CompiledModule {
                 continue;
             };
             let PropExpr::Literal(value) = &entry.value else {
-                return fail(
-                    entry.span,
-                    "expected a quoted theme name or list of quoted names",
-                );
+                return fail(entry.span, "expected a theme name or list of names");
             };
             let references = value
                 .as_list()
@@ -1418,7 +1453,7 @@ impl CompiledModule {
             let keys = references
                 .iter()
                 .map(|value| {
-                    let name = entry.need(value.as_str(), "expected a quoted theme name")?;
+                    let name = entry.need(value.as_str(), "expected a theme name")?;
                     names
                         .resolve(source, &self.visible, name, entry.span)
                         .cloned()
@@ -1431,6 +1466,16 @@ impl CompiledModule {
 
     pub(super) fn linked_themes(&self, node: &Node) -> Option<&Arc<[SmolStr]>> {
         self.theme_references.get(&node.prop("theme")?.span)
+    }
+
+    pub(super) fn resolve_entry_theme(&self, name: &str) -> Option<&SmolStr> {
+        if let Some(scope) = self.source.module_scope(0) {
+            scope
+                .resolve(SymbolKind::Theme, name)
+                .and_then(|symbol| self.theme_declarations.get(&symbol.span))
+        } else {
+            self.themes.get_key_value(name).map(|(name, _)| name)
+        }
     }
 
     fn validate_element(&self, node: &Node) -> Checked<()> {
@@ -2258,7 +2303,11 @@ impl<'program> Expansion<'program> {
         'program: 'a,
     {
         let mut out = Vec::new();
-        root.component = Some(template);
+        root.component = Some(
+            self.program
+                .entry_template_name(template)
+                .unwrap_or(template),
+        );
         root.input_role = self.program.template_input_role(template);
         root.at_component_root = true;
         self.template_body(&root, nodes, &mut out, 1, None, pool)?;
@@ -3814,7 +3863,7 @@ impl<'program> Expansion<'program> {
             &token_scope
         };
         for (decl, effect) in &rule.properties {
-            let prop = canonical_property(tag, &decl.tag);
+            let (prop, runtime) = super::style::rule_property(tag, spec, &decl.tag);
             let value = match effect {
                 Some(effect) => {
                     let entries = if decl
@@ -3842,7 +3891,6 @@ impl<'program> Expansion<'program> {
                     (false, None),
                 )?,
             };
-            let runtime = spec.map_or(prop, |spec| spec.runtime_property(prop));
             styles
                 .props
                 .push(Property(runtime.into(), value, Some(decl.span)));

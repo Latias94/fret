@@ -145,7 +145,7 @@ impl MountedBlueprint {
         let shorthands: BTreeSet<_> = declarations
             .clone()
             .map(|(property, _, _)| property.0.as_str())
-            .chain(["row-gap", "column-gap"])
+            .chain(["row-gap", "column-gap", "origin-x", "origin-y"])
             .collect();
         let tokens = TokenTrace {
             mount: self,
@@ -209,7 +209,7 @@ impl MountedBlueprint {
             }
             if matches!(
                 name.as_str(),
-                "gap" | "box-shadow" | "shadow-offset" | "gradient"
+                "gap" | "box-shadow" | "shadow-offset" | "gradient" | "transform-origin"
             ) {
                 for &other in shorthands
                     .iter()

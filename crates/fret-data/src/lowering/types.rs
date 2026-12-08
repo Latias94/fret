@@ -140,8 +140,7 @@ pub struct TypeGraph {
     generic_defaults: FxHashMap<(SourceSpan, TextRange), Vec<(SmolStr, UiValue)>>,
     authored_spans: BTreeMap<(u32, usize), SourceSpan>,
     context_defaults: Vec<Option<UiValue>>,
-    visible: Vec<FxHashSet<u32>>,
-    namespaces: Vec<SmolStr>,
+    module_scopes: Arc<[crate::asset::ModuleScope]>,
     expr_types: FxHashMap<(SourceSpan, TextRange), TypeId>,
     warnings: Vec<Diagnostic>,
 }
@@ -249,8 +248,14 @@ impl TypeGraph {
     }
 
     pub(crate) fn constant(&self, file: u32, name: &str) -> Option<&UiValue> {
-        visible_symbol(&self.constants, &self.visible, &self.namespaces, file, name)
-            .map(|(value, _)| value)
+        visible_symbol(
+            &self.constants,
+            &self.module_scopes,
+            file,
+            name,
+            crate::asset::SymbolKind::Value,
+        )
+        .map(|(value, _)| value)
     }
 
     pub(crate) fn function(
@@ -262,10 +267,10 @@ impl TypeGraph {
         self.generic_calls.get(&(span, node.range())).or_else(|| {
             visible_symbol(
                 &self.functions,
-                &self.visible,
-                &self.namespaces,
+                &self.module_scopes,
                 span.file_id,
                 name,
+                crate::asset::SymbolKind::Value,
             )
             .map(|(function, _)| function)
         })
@@ -308,7 +313,15 @@ impl TypeGraph {
         span: SourceSpan,
         expression: &SyntaxNode,
     ) -> Option<ExprType> {
-        self.expr_type(*self.expr_types.get(&(span, expression.range()))?)
+        self.expr_type(self.expression_type_id(span, expression)?)
+    }
+
+    pub(crate) fn expression_type_id(
+        &self,
+        span: SourceSpan,
+        expression: &SyntaxNode,
+    ) -> Option<TypeId> {
+        self.expr_types.get(&(span, expression.range())).copied()
     }
 
     pub(crate) fn localization_record(
@@ -500,19 +513,19 @@ impl TypeGraph {
             || self.generic_origins.get(&id).is_some_and(|symbol| {
                 visible_symbol(
                     &self.generic_qualifiers,
-                    &self.visible,
-                    &self.namespaces,
+                    &self.module_scopes,
                     file,
                     qualifier,
+                    crate::asset::SymbolKind::Type,
                 )
                 .is_some_and(|(other, _)| symbol == other)
             })
             || visible_symbol(
                 &self.type_names,
-                &self.visible,
-                &self.namespaces,
+                &self.module_scopes,
                 file,
                 qualifier,
+                crate::asset::SymbolKind::Type,
             )
             .is_some_and(|(qualified, _)| *qualified == id)
     }
@@ -1048,8 +1061,7 @@ struct Linker {
     pure_depths: FxHashMap<usize, usize>,
     constant_sites: FxHashMap<SourceSpan, Entry>,
     pattern_references: FxHashMap<SourceSpan, Vec<PatternReference>>,
-    visible: Vec<FxHashSet<u32>>,
-    namespaces: Vec<SmolStr>,
+    module_scopes: Arc<[crate::asset::ModuleScope]>,
     module_names: Vec<SmolStr>,
     module_uris: Vec<SmolStr>,
     generic_symbols: FxHashMap<(u32, SmolStr), (usize, bool)>,
@@ -1094,7 +1106,7 @@ struct Linker {
     cells: FxHashMap<TypeId, TypeId>,
     cell_region: Option<TypeId>,
     tag_outputs: FxHashMap<SmolStr, Vec<crate::schema::OutputDescriptor>>,
-    exported_tokens: FxHashMap<(u32, SmolStr), (TypeId, bool)>,
+    exported_tokens: FxHashMap<SourceSpan, TypeId>,
     pattern_domains: FxHashMap<TypeId, Arc<MatchDomain>>,
     pattern_domain_work: usize,
 }
@@ -1145,43 +1157,18 @@ struct PureSignature {
 
 fn visible_symbol<'a, T>(
     symbols: &'a FxHashMap<(u32, SmolStr), (T, bool)>,
-    visible: &[FxHashSet<u32>],
-    namespaces: &[SmolStr],
+    scopes: &[crate::asset::ModuleScope],
     file: u32,
     name: &str,
+    kind: crate::asset::SymbolKind,
 ) -> Option<&'a (T, bool)> {
-    if let Some(symbol) = symbols.get(&(file, name.into())) {
-        return Some(symbol);
-    }
-    let scope = namespaces.get(file as usize).map_or("", SmolStr::as_str);
-    let mut matches = visible
-        .get(file as usize)
-        .into_iter()
-        .flatten()
-        .filter_map(|&owner| {
-            let namespace = namespaces.get(owner as usize)?.as_str();
-            let relative = if namespace == scope {
-                ""
-            } else if scope.is_empty() {
-                namespace
-            } else {
-                namespace.strip_prefix(scope)?.strip_prefix("::")?
-            };
-            let key = if relative.is_empty() {
-                name
-            } else {
-                name.strip_prefix(relative)?.strip_prefix("::")?
-            };
-            symbols
-                .get(&(owner, key.into()))
-                .filter(|(_, exported)| *exported)
-        });
-    let found = matches.next();
-    if matches.next().is_some() {
-        None
-    } else {
-        found.or_else(|| symbols.get(&(u32::MAX, name.into())))
-    }
+    symbols
+        .get(&(file, name.into()))
+        .or_else(|| {
+            let symbol = scopes.get(file as usize)?.resolve(kind, name)?;
+            symbols.get(&(symbol.span.file_id, symbol.name.clone()))
+        })
+        .or_else(|| symbols.get(&(u32::MAX, name.into())))
 }
 
 fn expression_span(mut span: SourceSpan, offset: usize) -> SourceSpan {
@@ -1236,8 +1223,14 @@ impl Linker {
     }
 
     fn context_symbol(&self, file: u32, name: &str) -> Option<ContextId> {
-        visible_symbol(&self.contexts, &self.visible, &self.namespaces, file, name)
-            .map(|(id, _)| *id)
+        visible_symbol(
+            &self.contexts,
+            &self.module_scopes,
+            file,
+            name,
+            crate::asset::SymbolKind::Context,
+        )
+        .map(|(id, _)| *id)
     }
 
     fn check_context_reference(&self, span: SourceSpan, name: &str) -> Parsed<()> {
@@ -1387,16 +1380,12 @@ impl Linker {
             let id = self.scalar_type(name)?;
             return Some(if ty.nullable { self.nullable(id) } else { id });
         }
-        let name = path.strip_prefix('$')?;
+        let _ = path.strip_prefix('$')?;
         scope.get(path).copied().or_else(|| {
-            visible_symbol(
-                &self.exported_tokens,
-                &self.visible,
-                &self.namespaces,
-                file,
-                name,
-            )
-            .map(|(ty, _)| *ty)
+            self.module_scopes
+                .get(file as usize)
+                .and_then(|scope| scope.resolve(crate::asset::SymbolKind::Token, path))
+                .and_then(|symbol| self.exported_tokens.get(&symbol.span).copied())
         })
     }
 
@@ -1828,28 +1817,23 @@ impl Linker {
         format!("{module}::{name}").into()
     }
 
-    fn generic(&self, file: u32, name: &str) -> Option<usize> {
-        visible_symbol(
-            &self.generic_symbols,
-            &self.visible,
-            &self.namespaces,
-            file,
-            name,
-        )
-        .map(|(index, _)| *index)
+    fn generic(&self, file: u32, name: &str, kind: crate::asset::SymbolKind) -> Option<usize> {
+        visible_symbol(&self.generic_symbols, &self.module_scopes, file, name, kind)
+            .map(|(index, _)| *index)
     }
 
     fn generic_type(&self, file: u32, name: &str) -> Option<usize> {
-        self.generic(file, name).filter(|&i| {
-            matches!(
-                self.generics[i].node.tag.as_str(),
-                "@struct" | "@enum" | "@alias"
-            )
-        })
+        self.generic(file, name, crate::asset::SymbolKind::Type)
+            .filter(|&i| {
+                matches!(
+                    self.generics[i].node.tag.as_str(),
+                    "@struct" | "@enum" | "@alias"
+                )
+            })
     }
 
     fn generic_template(&self, file: u32, name: &str) -> Option<usize> {
-        self.generic(file, name)
+        self.generic(file, name, crate::asset::SymbolKind::Template)
             .filter(|&i| self.generics[i].node.tag == "template")
     }
 
@@ -2210,7 +2194,14 @@ impl Linker {
     }
 
     fn nominal(&self, file: u32, name: &str) -> Option<TypeId> {
-        visible_symbol(&self.names, &self.visible, &self.namespaces, file, name).map(|(id, _)| *id)
+        visible_symbol(
+            &self.names,
+            &self.module_scopes,
+            file,
+            name,
+            crate::asset::SymbolKind::Type,
+        )
+        .map(|(id, _)| *id)
     }
 
     fn qualify_descriptor_type(&mut self, index: usize, package: &str, name: &str) {
@@ -2354,10 +2345,10 @@ impl Linker {
                         self.graph.types[id.0].clone()
                     } else if let Some((alias, _)) = visible_symbol(
                         &self.aliases,
-                        &self.visible,
-                        &self.namespaces,
+                        &self.module_scopes,
                         scope.file_id,
                         &name,
+                        crate::asset::SymbolKind::Type,
                     )
                     .cloned()
                     {
@@ -2419,6 +2410,25 @@ fn scalar(name: &str) -> Option<ValueKind> {
         "Object" => ValueKind::Object,
         _ => return None,
     })
+}
+
+pub(crate) fn is_reserved_type_name(name: &str) -> bool {
+    scalar(name).is_some()
+        || matches!(
+            name,
+            "Value"
+                | "Any"
+                | "NodeRef"
+                | "RowKey"
+                | "Size"
+                | "TrackSize"
+                | "List"
+                | "Map"
+                | "Action"
+                | "Consensus"
+                | "VirtualCell"
+                | "VirtualRegion"
+        )
 }
 
 impl Linker {
@@ -3273,16 +3283,10 @@ fn reserved_type(name: &str) -> bool {
 
 pub(crate) fn link(source: &mut UiBlueprint, tags: &[CustomTagSpec]) -> Parsed<Arc<TypeGraph>> {
     let mut linker = Linker {
-        visible: crate::asset::visibility(source),
-        namespaces: source
-            .dependencies
-            .iter()
-            .map(|dep| dep.namespace.clone())
-            .collect(),
+        module_scopes: Arc::clone(&source.module_scopes),
         ..Linker::default()
     };
-    linker.graph.visible = linker.visible.clone();
-    linker.graph.namespaces = linker.namespaces.clone();
+    linker.graph.module_scopes = Arc::clone(&linker.module_scopes);
     linker.module_uris = source
         .dependencies
         .iter()
@@ -3392,41 +3396,22 @@ pub(crate) fn link(source: &mut UiBlueprint, tags: &[CustomTagSpec]) -> Parsed<A
                 let name = node.name()?;
                 let file = node.span.file_id;
                 templates.insert((file, SmolStr::new(name)), index);
-                if node.exported {
-                    for (owner, visible) in linker
-                        .visible
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, visible)| visible.contains(&file))
-                    {
-                        let _ = visible;
-                        let definition = source.namespace(file);
-                        let scope = source.namespace(owner as u32);
-                        let relative = if definition == scope {
-                            ""
-                        } else if scope.is_empty() {
-                            definition
-                        } else if let Some(relative) = definition
-                            .strip_prefix(scope)
-                            .and_then(|rest| rest.strip_prefix("::"))
-                        {
-                            relative
-                        } else {
-                            continue;
-                        };
-                        let alias = if relative.is_empty() {
-                            name.into()
-                        } else {
-                            format!("{relative}::{name}").into()
-                        };
-                        node.span.ensure(
-                            templates.insert((owner as u32, alias), index).is_none(),
-                            "ambiguous imported template",
-                        )?;
-                    }
-                }
             }
             _ => {}
+        }
+    }
+    let template_ids: FxHashMap<_, _> = source
+        .declarations
+        .iter()
+        .enumerate()
+        .filter(|(_, node)| node.tag == "template")
+        .map(|(index, node)| (node.span, index))
+        .collect();
+    for (owner, scope) in linker.module_scopes.iter().enumerate() {
+        for (name, symbol) in scope.bindings(crate::asset::SymbolKind::Template) {
+            if let Some(&index) = template_ids.get(&symbol.span) {
+                templates.insert((owner as u32, name.clone()), index);
+            }
         }
     }
     linker.graph.generic_qualifiers = linker.generic_symbols.clone();
@@ -3438,7 +3423,7 @@ pub(crate) fn link(source: &mut UiBlueprint, tags: &[CustomTagSpec]) -> Parsed<A
     {
         let name = alias.name()?;
         alias.span.ensure(
-            linker.nominal(alias.span.file_id, name).is_none(),
+            !is_reserved_type_name(name) && linker.nominal(alias.span.file_id, name).is_none(),
             "type alias conflicts with an existing type",
         )?;
         let id = linker.resolve_alias(alias)?;
@@ -3508,7 +3493,7 @@ pub(crate) fn link(source: &mut UiBlueprint, tags: &[CustomTagSpec]) -> Parsed<A
     for declaration in &source.declarations {
         let tokens = match declaration.tag.as_str() {
             "tokens" => std::slice::from_ref(declaration),
-            "theme" if declaration.exported => &declaration.children,
+            "theme" => &declaration.children,
             _ => continue,
         };
         for token in tokens
@@ -3518,10 +3503,7 @@ pub(crate) fn link(source: &mut UiBlueprint, tags: &[CustomTagSpec]) -> Parsed<A
             .filter(|token| token.exported)
         {
             if let Some(&ty) = linker.graph.declarations.get(&token.span) {
-                linker.exported_tokens.insert(
-                    (token.span.file_id, token.tag.trim_start_matches('$').into()),
-                    (ty, true),
-                );
+                linker.exported_tokens.insert(token.span, ty);
             }
         }
     }
@@ -3757,13 +3739,24 @@ struct DeprecationScan<'a> {
 
 impl<'a> DeprecationScan<'a> {
     fn resolve(&self, span: SourceSpan, name: &str) -> Option<&'a Node> {
-        visible_symbol(
-            &self.symbols,
-            &self.linker.visible,
-            &self.linker.namespaces,
-            span.file_id,
-            name,
-        )
+        use crate::asset::SymbolKind;
+        [
+            SymbolKind::Template,
+            SymbolKind::Type,
+            SymbolKind::Value,
+            SymbolKind::Theme,
+            SymbolKind::Keyframes,
+        ]
+        .into_iter()
+        .find_map(|kind| {
+            visible_symbol(
+                &self.symbols,
+                &self.linker.module_scopes,
+                span.file_id,
+                name,
+                kind,
+            )
+        })
         .map(|(node, _)| *node)
     }
 
@@ -4744,10 +4737,10 @@ impl Linker {
     fn pure(&self, file: u32, name: &str) -> Option<&PureSignature> {
         visible_symbol(
             &self.pure_names,
-            &self.visible,
-            &self.namespaces,
+            &self.module_scopes,
             file,
             name,
+            crate::asset::SymbolKind::Value,
         )
         .map(|(signature, _)| signature)
     }
@@ -5095,36 +5088,16 @@ impl Linker {
 
     fn override_type(&self, node: &Node) -> Parsed<TypeId> {
         let file = node.span.file_id;
-        let scope = self
-            .namespaces
+        let name = node.tag.as_str();
+        let target = self
+            .module_scopes
             .get(file as usize)
-            .map_or("", SmolStr::as_str);
-        let requested = node.tag.trim_start_matches('$');
-        let mut matches = self
-            .visible
-            .get(file as usize)
-            .into_iter()
-            .flatten()
-            .filter_map(|&file| {
-                let namespace = self.namespaces.get(file as usize)?;
-                let relative = if scope.is_empty() {
-                    namespace.as_str()
-                } else {
-                    namespace.strip_prefix(scope)?.strip_prefix("::")?
-                };
-                let key = requested.strip_prefix(relative)?.strip_prefix("::")?;
-                self.exported_tokens
-                    .get(&(file, key.into()))
-                    .map(|(ty, _)| *ty)
-            });
-        let ty = need(
-            matches.next(),
+            .and_then(|scope| scope.resolve_at(node.span, crate::asset::SymbolKind::Token, name));
+        need(
+            target.and_then(|symbol| self.exported_tokens.get(&symbol.span).copied()),
             node.span,
             "unknown or private token override",
-        )?;
-        node.span
-            .ensure(matches.next().is_none(), "ambiguous token override")?;
-        Ok(ty)
+        )
     }
 
     fn output_locals(&mut self, nodes: &[Node], locals: &mut Locals) -> Parsed<()> {
@@ -6907,7 +6880,7 @@ impl Linker {
         }
         self.check_context_reference(span, &name)?;
         if call
-            && let Some(symbol) = self.generic(span.file_id, &name)
+            && let Some(symbol) = self.generic(span.file_id, &name, crate::asset::SymbolKind::Value)
             && self.generics[symbol].node.tag == "@fn"
         {
             return self
@@ -7142,10 +7115,10 @@ impl Linker {
         }
         let alias = visible_symbol(
             &self.aliases,
-            &self.visible,
-            &self.namespaces,
+            &self.module_scopes,
             span.file_id,
             name,
+            crate::asset::SymbolKind::Type,
         )
         .map(|(node, _)| node.clone());
         alias.map(|node| self.resolve_alias(&node)).transpose()

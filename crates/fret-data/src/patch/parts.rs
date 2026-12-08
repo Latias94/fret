@@ -8,7 +8,7 @@ use super::{CompiledModule, MountedBlueprint};
 use crate::blueprint::{Parsed, SourceSpan, SpanCheck, fail, invalid};
 use crate::motion::Effect;
 use crate::schema::TagDescriptor;
-use crate::{BlueprintEntry, BlueprintNode, UiBlueprint};
+use crate::{BlueprintEntry, BlueprintNode};
 
 impl MountedBlueprint {
     /// Checks membership through the live authored subtree, stopping at attachment boundaries.
@@ -260,7 +260,6 @@ impl PublicParts {
 
     pub(super) fn validate_style(
         &self,
-        source: &UiBlueprint,
         component: &str,
         name: &str,
         node: &BlueprintNode,
@@ -279,24 +278,8 @@ impl PublicParts {
                 part.grants.contains("motion") && part.grants.contains("layout")
             }
             Some(Effect::Animation(_, None) | Effect::Exit(None)) => part.grants.contains("motion"),
-            Some(Effect::Animation(_, Some(_)) | Effect::Exit(Some(_))) => {
-                let frames = node.require_arg(0)?;
-                let reference = frames.require_text("expected keyframe name")?;
-                let name = source.canonical_name(frames.span.file_id, reference);
-                part.grants.contains("motion")
-                    && source.declarations("keyframes").any(|definition| {
-                        definition.name().is_ok_and(|declared| {
-                            source.canonical_name(definition.span.file_id, declared) == name
-                        }) && definition
-                            .children
-                            .iter()
-                            .flat_map(|frame| &frame.children)
-                            .all(|track| match track.tag.as_str() {
-                                "cue" => part.grants.contains("cue"),
-                                "emit" => part.grants.contains("action"),
-                                property => allows(property),
-                            })
-                    })
+            Some(Effect::Animation(_, Some(timeline)) | Effect::Exit(Some(timeline))) => {
+                part.grants.contains("motion") && timeline.style_writes().all(allows)
             }
         };
         if !allowed {

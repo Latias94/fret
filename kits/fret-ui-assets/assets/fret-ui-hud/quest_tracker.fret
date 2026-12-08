@@ -96,7 +96,7 @@ export template QuestTracker {
     param tracked_label: String = "Tracked"
     param show_track: Bool = false
     param completion_announcement: String = ""
-    param cue: String? = null
+    param cue: "hud-cue-click"? = null
     event toggle(RowKey)
     event track(RowKey)
     forward root: Props<Layout, Paint, A11y>
