@@ -136,10 +136,6 @@ impl TimedControls {
         self.slots.remove(id);
     }
 
-    pub(super) fn retain(&mut self, mut keep: impl FnMut(&ControlId) -> bool) {
-        self.slots.retain(|id, _| keep(id));
-    }
-
     pub(super) fn iter(&self) -> impl Iterator<Item = &ControlId> {
         self.slots.keys()
     }
@@ -180,7 +176,13 @@ impl BaseRuntime {
                 self.spring_loads.contains_key(&event.target.node)
             })
         {
-            self.spring_open_layer(tree, store, self.spring_loads[&event.target.node], event);
+            let id = self.spring_loads[&event.target.node];
+            match self.controls.get(id).map(|control| &control.behavior) {
+                Some(crate::controls::Behavior::TreeView(_)) => {
+                    self.spring_expand_tree_row(tree, store, id, event);
+                }
+                _ => self.spring_open_layer(tree, store, id, event),
+            }
         }
     }
 
@@ -231,6 +233,14 @@ impl BaseRuntime {
             self.timed.clock.injected = true;
             self.rebase_toast_deadlines(tree, old, time);
             self.rebase_layer_deadlines(tree, old, time);
+            self.rebase_menu_deadlines(tree, old, time);
+            for &id in &self.autoplay_carousels {
+                if let crate::controls::Behavior::Carousel(carousel) =
+                    &mut self.controls[id].behavior
+                {
+                    carousel.rebase(old, time);
+                }
+            }
         }
     }
 

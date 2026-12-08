@@ -709,3 +709,55 @@ template PIE {
     assert_semantic_label(&ui.tree, game, SemanticsRole::Group, "Secure relay");
     assert_clean_layout(&ui, "single-tree PIE");
 }
+
+#[test]
+fn transition_curtain_is_split_screen_contained_and_tv_safe_frame_applies_overscan() {
+    let blueprint = fixture(
+        br#"@fret(1)
+import "@fret-ui/game/index.fret" as game
+
+template SplitHud {
+    row {
+        width: 960px
+        height: 540px
+        box {
+            key: "p1-pane"
+            position: "relative"
+            width: 480px
+            height: 540px
+            game::HudSafeFrame(band: "title", label: "P1 Safe") {
+                slot content {
+                    col {
+                        gap: 8px
+                        game::VitalBar(label: "HP", current: 0.7, ghost: 0.85, shield: 0.25)
+                        game::ActionPromptChip(glyph: "A", action_label: "Interact")
+                        game::InventorySlotCard(label: "Blade", quantity: 2, rarity: "legendary")
+                        game::WorldMarkerPin(label: "Beacon", distance: "42m", offscreen: true)
+                    }
+                }
+            }
+            game::TransitionCurtain(covered: true, label: "Loading P1")
+        }
+    }
+}
+"#,
+    );
+    let mut ui = mount(blueprint, "SplitHud", (960.0, 540.0), DataStore::new());
+    pump(&mut ui);
+    let curtain = node(&ui, "game-curtain");
+    let curtain_bounds = ui.tree.bounds(curtain).unwrap();
+    assert!(
+        (curtain_bounds.width - 480.0).abs() <= 1.0 && (curtain_bounds.height - 540.0).abs() <= 1.0,
+        "TransitionCurtain must stay within split-screen pane 480x540, got {curtain_bounds:?}"
+    );
+
+    themes(&mut ui, &["game::tv"]);
+    pump(&mut ui);
+    let inner = node(&ui, "game-safe-inner");
+    let inner_bounds = ui.tree.bounds(inner).unwrap();
+    // 5% title-safe inset per edge -> 90% of 480x540 = 432x486.
+    assert!(
+        (inner_bounds.width - 432.0).abs() <= 2.0 && (inner_bounds.height - 486.0).abs() <= 2.0,
+        "TV title-safe HudSafeFrame must leave 90% inner area (432x486), got {inner_bounds:?}"
+    );
+}

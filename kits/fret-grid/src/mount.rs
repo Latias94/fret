@@ -78,6 +78,61 @@ struct PendingSelection {
 }
 
 impl Entry {
+    fn edit_selection(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        seat: fret_core::SeatId,
+        reason: ChangeReason,
+        edit: impl FnOnce(&mut Grid, &mut UiTree) -> bool,
+    ) -> bool {
+        let node = self.parts.root();
+        if !self.parts.owns(tree, node) {
+            return false;
+        }
+        let bound = self.selection.port().mode() != PortMode::Local;
+        let previous = bound.then(|| {
+            self.grid
+                .selected()
+                .cursor(seat)
+                .cloned()
+                .unwrap_or_default()
+        });
+        self.grid.reset_selection_delta();
+        if !edit(&mut self.grid, tree) {
+            return false;
+        }
+        if let Some(previous) = previous.filter(|_| self.grid.selection_changed()) {
+            let cursor = self
+                .grid
+                .selected()
+                .cursor(seat)
+                .cloned()
+                .unwrap_or_default();
+            self.grid.set_selection_anchor(seat, previous);
+            let value = self.grid.selection_value();
+            let origin = EditOrigin {
+                target: node,
+                surface: tree.interaction_root(node),
+                seat,
+                source: tree.active_input_device_for_seat(seat).source(),
+            };
+            if let Some(key) = self.selection.commit_once(
+                tree,
+                store,
+                &self.parts,
+                origin,
+                EditProposal::absolute(value.clone(), EditPhase::Commit, reason),
+            ) {
+                self.pending = Some(PendingSelection { key, value, cursor });
+            }
+            self.read_selection(tree);
+        } else {
+            self.grid.publish_selection(tree, node);
+        }
+        true
+    }
+
     fn sync_selection(
         &mut self,
         tree: &mut UiTree,
@@ -147,57 +202,35 @@ impl GridMounts {
         let Some(entry) = self.entries.get_mut(&node) else {
             return false;
         };
-        if !entry.parts.owns(tree, node) {
-            return false;
-        }
-        let seat = event.seat();
-        let bound = entry.selection.port().mode() != PortMode::Local;
-        let previous = bound.then(|| {
-            entry
-                .grid
-                .selected()
-                .cursor(seat)
-                .cloned()
-                .unwrap_or_default()
-        });
-        entry.grid.reset_selection_delta();
-        if !entry.grid.route_selection_input(tree, event, response) {
-            return false;
-        }
-        if let Some(previous) = previous.filter(|_| entry.grid.selection_changed()) {
-            let cursor = entry
-                .grid
-                .selected()
-                .cursor(seat)
-                .cloned()
-                .unwrap_or_default();
-            entry.grid.set_selection_anchor(seat, previous);
-            let value = entry.grid.selection_value();
-            let source = tree.active_input_device_for_seat(seat).source();
-            let reason = match event {
-                InputEvent::KeyDown { .. } | InputEvent::Navigate { .. } => ChangeReason::StepKey,
-                _ => ChangeReason::TriggerToggle,
-            };
-            let origin = EditOrigin {
-                target: node,
-                surface: tree.interaction_root(node),
-                seat,
-                source,
-            };
-            if let Some(key) = entry.selection.commit_once(
+        let reason = match event {
+            InputEvent::KeyDown { .. } | InputEvent::Navigate { .. } => ChangeReason::StepKey,
+            _ => ChangeReason::TriggerToggle,
+        };
+        entry.edit_selection(tree, store, event.seat(), reason, |grid, tree| {
+            grid.route_selection_input(tree, event, response)
+        })
+    }
+
+    /// Commits a content-space marquee through the mounted selection port.
+    pub fn select_marquee(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        node: NodeId,
+        start: [f64; 2],
+        end: [f64; 2],
+        additive: bool,
+    ) -> bool {
+        let seat = fret_core::SeatId::PRIMARY;
+        self.entries.get_mut(&node).is_some_and(|entry| {
+            entry.edit_selection(
                 tree,
                 store,
-                &entry.parts,
-                origin,
-                EditProposal::absolute(value.clone(), EditPhase::Commit, reason),
-            ) {
-                entry.pending = Some(PendingSelection { key, value, cursor });
-            }
-            entry.read_selection(tree);
-        } else {
-            entry.grid.publish_selection(tree, node);
-        }
-        true
+                seat,
+                ChangeReason::TriggerToggle,
+                |grid, tree| grid.commit_marquee(Some(tree), seat, start, end, additive),
+            )
+        })
     }
 
     /// Looks up the pending selection proposal behind a dispatched request or host write.
@@ -308,7 +341,7 @@ impl GridMounts {
         );
         for &node in &delta.sessions_reset {
             if let Some(entry) = self.entries.get_mut(&node) {
-                entry.grid.reset_sessions();
+                entry.grid.reset_sessions(tree);
                 entry
                     .selection
                     .cancel(tree, ChangeReason::Programmatic, true);

@@ -1,57 +1,439 @@
+//! Headless typewriter reveal controller over `fret-core` post-shaping `visible_chars`.
+//!
+//! Keeps the complete string on the `text` part so wrapped multi-line dialogue never reflows
+//! or jumps words mid-reveal, and reveals instantaneously when `reduced-motion` is enabled.
+
 use std::time::Duration;
 
-use fret_core::{PseudoState, UiTree, semantics::SemanticsRole};
-use fret_data::DataStore;
+use fret_core::{
+    ChangeSource, InputEvent, NodeKind, PseudoState as P, SeatId, UiTree, WakeReason,
+    input::{KeyCode, PointerButton},
+    semantics::{LiveRegion, SemanticsRole as R},
+};
+use fret_data::{
+    DataStore, UiValue,
+    schema::{PropSpec, PropType},
+};
+use smol_str::SmolStr;
 
 use crate::{
     BaseRuntime, ControlId, ControlKind, ControlPartSpec, ControlProjector, ControlSpec,
-    ControlState, PartCardinality,
+    ControlState, EditOrigin, PartCardinality, PartId,
+    controls::{Behavior, drag_number::scalar},
     projector::Projection,
-    registry::{project, schema_parts},
+    registry::{action_port, project, schema_parts},
     runtime::RoutedInput,
 };
 
-const PARTS: [ControlPartSpec; 1] = [ControlPartSpec::new("text", PartCardinality::ZeroOrOne)];
+const TEXT: PartId = PartId("text");
+const ADVANCE: PartId = PartId("advance");
+const PARTS: [ControlPartSpec; 2] = [
+    ControlPartSpec::new(TEXT.0, PartCardinality::ZeroOrOne),
+    ControlPartSpec::new(ADVANCE.0, PartCardinality::ZeroOrOne),
+];
+const OUTPUTS: &[&str] = &["data-state", "data-progress"];
 
 pub(crate) const SPEC: ControlSpec = ControlSpec {
     parts: &PARTS,
     schema_parts: &schema_parts(PARTS),
-    projections: &[project(
-        None,
-        SemanticsRole::Text,
-        PseudoState::empty(),
-        &[],
-    )],
+    ports: &[action_port("complete"), action_port("advance")],
+    properties: &[
+        PropSpec::new("text", PropType::Text),
+        PropSpec::new("speed", PropType::Scalar),
+        PropSpec::new("paused", PropType::Bool),
+        PropSpec::new("reduced-motion", PropType::Bool),
+        PropSpec::new("punctuation-pause", PropType::Scalar),
+    ],
+    projections: &[
+        project(None, R::Group, P::empty(), OUTPUTS),
+        project(Some(TEXT), R::Text, P::empty(), OUTPUTS),
+        project(Some(ADVANCE), R::Button, P::empty(), &["data-state"]),
+    ],
+    visual_outputs: OUTPUTS,
+    metadata: crate::spec::TagMetadata::RESETTABLE,
     ..ControlSpec::leaf("typewriter", ControlKind::Typewriter)
 };
 
-#[derive(Debug, Default)]
-pub(crate) struct Typewriter;
+#[derive(Debug)]
+pub(crate) struct Typewriter {
+    text: SmolStr,
+    total_chars: usize,
+    visible_chars: usize,
+    visible_bytes: usize,
+    chars_per_sec: f64,
+    punctuation_pause: f64,
+    paused: bool,
+    reduced_motion: bool,
+    until_next: Duration,
+    completed_emitted: bool,
+    advance_requested: bool,
+    needs_schedule: bool,
+}
+
+impl Default for Typewriter {
+    fn default() -> Self {
+        Self {
+            text: SmolStr::default(),
+            total_chars: 0,
+            visible_chars: 0,
+            visible_bytes: 0,
+            chars_per_sec: 30.0,
+            punctuation_pause: 3.0,
+            paused: false,
+            reduced_motion: false,
+            until_next: Duration::ZERO,
+            completed_emitted: false,
+            advance_requested: false,
+            needs_schedule: false,
+        }
+    }
+}
 
 impl Typewriter {
+    pub(crate) fn configure(&mut self, prop: impl Fn(&str) -> UiValue) {
+        let next_speed = scalar(&prop("speed"))
+            .filter(|value| value.is_finite() && *value > 0.0)
+            .unwrap_or(30.0);
+        self.chars_per_sec = next_speed;
+        self.punctuation_pause = scalar(&prop("punctuation-pause"))
+            .filter(|value| value.is_finite() && *value >= 1.0)
+            .unwrap_or(3.0);
+        self.paused = prop("paused").as_bool().unwrap_or(false);
+        self.reduced_motion = prop("reduced-motion").as_bool().unwrap_or(false);
+
+        if let Some(next_text) = prop("text").as_str()
+            && next_text != self.text.as_str()
+        {
+            self.reset_for_line(next_text);
+        }
+        if self.reduced_motion && !self.is_complete() {
+            self.reveal_all();
+        }
+        self.needs_schedule = !self.paused && !self.reduced_motion && !self.is_complete();
+    }
+
+    pub(crate) fn default_value(&self) -> UiValue {
+        UiValue::Null
+    }
+
+    pub(crate) fn accepts(&self, value: &UiValue) -> bool {
+        matches!(value, UiValue::Null | UiValue::Str(_))
+    }
+
+    fn reset_for_line(&mut self, line: &str) {
+        self.text = SmolStr::new(line);
+        self.total_chars = line.chars().count();
+        self.visible_chars = 0;
+        self.visible_bytes = 0;
+        self.completed_emitted = self.total_chars == 0;
+        self.advance_requested = false;
+        self.until_next = self.char_delay(1.0);
+        if self.reduced_motion {
+            self.reveal_all();
+        }
+        self.needs_schedule = !self.paused && !self.is_complete();
+    }
+
+    fn is_complete(&self) -> bool {
+        self.visible_chars >= self.total_chars
+    }
+
+    fn reveal_all(&mut self) {
+        self.visible_chars = self.total_chars;
+        self.visible_bytes = self.text.len();
+        self.until_next = Duration::ZERO;
+        self.needs_schedule = false;
+    }
+
+    fn char_delay(&self, multiplier: f64) -> Duration {
+        let secs = (multiplier / self.chars_per_sec.max(0.001)).max(0.0001);
+        Duration::try_from_secs_f64(secs).unwrap_or(Duration::from_millis(33))
+    }
+
+    fn pause_multiplier(&self, ch: char) -> f64 {
+        match ch {
+            '.' | '!' | '?' | '…' | '。' | '！' | '？' | '؟' | '\n' => self.punctuation_pause,
+            ',' | ';' | ':' | '，' | '、' | '；' | '：' | '،' | '؛' => {
+                (self.punctuation_pause * 0.65).max(1.0)
+            }
+            _ => 1.0,
+        }
+    }
+
+    fn sync_text_node(&self, tree: &mut UiTree, control: &ControlState) {
+        let Some(text_node) = control.part(TEXT) else {
+            return;
+        };
+        if !self.text.is_empty() {
+            let matches_text = matches!(
+                tree.kind(text_node),
+                Some(NodeKind::Text(current)) if current.as_str() == self.text.as_str()
+            );
+            if !matches_text {
+                let _ = tree.set_text_authoritative(text_node, self.text.clone());
+            }
+        }
+        let target_visible = if self.reduced_motion || self.is_complete() {
+            None
+        } else {
+            Some(u32::try_from(self.visible_chars).unwrap_or(u32::MAX))
+        };
+        if tree.text_style(text_node).and_then(|s| s.visible_chars) != target_visible
+            && let Ok(mut node) = tree.node_mut(text_node)
+        {
+            let value = match target_visible {
+                Some(count) => UiValue::I64(i64::from(count)),
+                None => UiValue::Null,
+            };
+            let _ = node.apply_property("visible-chars", &value);
+        }
+    }
+
     pub(crate) fn project(
         &self,
         projector: &ControlProjector,
         tree: &mut UiTree,
         control: &ControlState,
     ) {
-        projector.project(tree, &SPEC, control.root, None, Projection::default());
+        self.sync_text_node(tree, control);
+        let state = if self.is_complete() {
+            "complete"
+        } else {
+            "revealing"
+        };
+        let progress = if self.total_chars == 0 {
+            1.0
+        } else {
+            self.visible_chars as f32 / self.total_chars as f32
+        };
+        let mut root_proj = Projection {
+            state: Some(state),
+            ..Projection::default()
+        };
+        root_proj.attr("data-progress", format!("{progress:.3}"));
+        root_proj.semantics.live = Some(LiveRegion::Polite);
+        projector.project(tree, &SPEC, control.root, None, root_proj);
+
+        if let Some(text_node) = control.part(TEXT) {
+            let mut text_proj = Projection {
+                state: Some(state),
+                ..Projection::default()
+            };
+            text_proj.attr("data-progress", format!("{progress:.3}"));
+            projector.project(tree, &SPEC, text_node, Some(TEXT), text_proj);
+        }
+        if let Some(advance) = control.part(ADVANCE) {
+            projector.project(
+                tree,
+                &SPEC,
+                advance,
+                Some(ADVANCE),
+                Projection {
+                    state: Some(state),
+                    ..Projection::default()
+                },
+            );
+        }
     }
 
     pub(in crate::runtime) fn route(
-        _runtime: &mut BaseRuntime,
-        _id: ControlId,
-        _input: &mut RoutedInput<'_>,
+        runtime: &mut BaseRuntime,
+        id: ControlId,
+        input: &mut RoutedInput<'_>,
     ) -> bool {
-        false
+        let should_schedule = {
+            let Some(control) = runtime.controls.get(id) else {
+                return false;
+            };
+            let Behavior::Typewriter(tw) = &control.behavior else {
+                return false;
+            };
+            tw.needs_schedule
+        };
+        if should_schedule {
+            Self::schedule_next(runtime, input.tree, id);
+        }
+
+        let trigger_advance = match input.event {
+            InputEvent::Confirm { .. } => true,
+            InputEvent::KeyDown {
+                stroke,
+                repeat: false,
+            } if matches!(stroke.key, KeyCode::Enter | KeyCode::Space)
+                && !stroke.modifiers.shortcut() =>
+            {
+                true
+            }
+            InputEvent::PointerUp {
+                button: PointerButton::Primary,
+                ..
+            } => {
+                let advance = runtime.controls[id].part(ADVANCE);
+                input.target.is_some_and(|target| {
+                    advance == Some(target) || target == runtime.controls[id].root
+                })
+            }
+            _ => false,
+        };
+        if !trigger_advance {
+            return false;
+        }
+        let seat = input.event.seat();
+        let source = match input.event {
+            InputEvent::Confirm { device, .. } => device.source(),
+            InputEvent::PointerUp { id, .. } => id.source(),
+            _ => ChangeSource::Keyboard,
+        };
+        let target = input.target.unwrap_or(runtime.controls[id].root);
+        let surface = input.surface;
+        let (completed_now, emit_advance) = {
+            let Behavior::Typewriter(tw) = &mut runtime.controls[id].behavior else {
+                return false;
+            };
+            if !tw.is_complete() {
+                tw.reveal_all();
+                let first_complete = !tw.completed_emitted;
+                tw.completed_emitted = true;
+                (first_complete, false)
+            } else if !tw.advance_requested {
+                tw.advance_requested = true;
+                (false, true)
+            } else {
+                (false, false)
+            }
+        };
+        runtime.timed.remove(&id);
+        let origin = EditOrigin {
+            target,
+            surface,
+            seat,
+            source,
+        };
+        if completed_now {
+            let _ = runtime.emit_control_action(input.tree, id, origin, "complete", None);
+        }
+        if emit_advance {
+            let _ = runtime.emit_control_action(input.tree, id, origin, "advance", None);
+        }
+        runtime.project(input.tree, id);
+        true
+    }
+
+    pub(crate) fn schedule_next(runtime: &mut BaseRuntime, tree: &UiTree, id: ControlId) {
+        let Some(control) = runtime.controls.get(id) else {
+            return;
+        };
+        let Behavior::Typewriter(tw) = &control.behavior else {
+            return;
+        };
+        if tw.paused || tw.reduced_motion || tw.is_complete() {
+            runtime.timed.remove(&id);
+            return;
+        }
+        let now = runtime.timed.now(tree);
+        let wait = tw.until_next.max(Duration::from_millis(1));
+        let root = control.root;
+        let _ = runtime.timed.schedule_deadline(
+            tree,
+            id,
+            root,
+            WakeReason::Controller,
+            now.saturating_add(wait),
+        );
     }
 
     pub(crate) fn advance(
-        _runtime: &mut BaseRuntime,
-        _tree: &mut UiTree,
+        runtime: &mut BaseRuntime,
+        tree: &mut UiTree,
         _store: &mut DataStore,
-        _id: ControlId,
-        _elapsed: Duration,
+        id: ControlId,
+        elapsed: Duration,
     ) {
+        let Some(control) = runtime.controls.get(id) else {
+            return;
+        };
+        let root = control.root;
+        let surface = tree.interaction_root(root);
+        let (changed, completed_now, still_active) = {
+            let Behavior::Typewriter(tw) = &mut runtime.controls[id].behavior else {
+                return;
+            };
+            if tw.paused || tw.is_complete() {
+                tw.needs_schedule = false;
+                (false, false, false)
+            } else {
+                let mut remaining = elapsed;
+                let before = tw.visible_chars;
+                while tw.visible_bytes < tw.text.len() {
+                    if remaining < tw.until_next {
+                        tw.until_next = tw.until_next.saturating_sub(remaining);
+                        break;
+                    }
+                    remaining = remaining.saturating_sub(tw.until_next);
+                    let Some(ch) = tw.text[tw.visible_bytes..].chars().next() else {
+                        break;
+                    };
+                    tw.visible_bytes += ch.len_utf8();
+                    tw.visible_chars += 1;
+                    let mult = tw.pause_multiplier(ch);
+                    tw.until_next = tw.char_delay(mult);
+                }
+                let done = tw.is_complete();
+                let first_complete = done && !tw.completed_emitted;
+                if done {
+                    tw.completed_emitted = true;
+                    tw.needs_schedule = false;
+                }
+                (tw.visible_chars != before, first_complete, !done)
+            }
+        };
+        if still_active {
+            Self::schedule_next(runtime, tree, id);
+        } else {
+            runtime.timed.remove(&id);
+        }
+        if completed_now {
+            let _ = runtime.emit_control_action(
+                tree,
+                id,
+                EditOrigin {
+                    target: root,
+                    surface,
+                    seat: SeatId::PRIMARY,
+                    source: ChangeSource::Programmatic,
+                },
+                "complete",
+                None,
+            );
+        }
+        if changed || completed_now {
+            runtime.project(tree, id);
+        }
+    }
+
+    /// Triggers initial deadline scheduling once a typewriter has mounted with text.
+    pub(crate) fn ensure_scheduled(runtime: &mut BaseRuntime, tree: &UiTree, id: ControlId) {
+        let should = matches!(
+            runtime.controls.get(id).map(|c| &c.behavior),
+            Some(Behavior::Typewriter(tw)) if tw.needs_schedule
+        );
+        if should {
+            Self::schedule_next(runtime, tree, id);
+        }
+    }
+}
+
+impl BaseRuntime {
+    /// Arms a mounted `typewriter` control's `OneShotDeadline` schedule immediately after mount/prop update.
+    pub fn arm_typewriter(&mut self, tree: &UiTree, id: ControlId) {
+        Typewriter::ensure_scheduled(self, tree, id);
+    }
+
+    /// Returns the number of characters currently revealed by a `typewriter` control.
+    pub fn typewriter_visible_chars(&self, id: ControlId) -> Option<usize> {
+        match &self.controls.get(id)?.behavior {
+            Behavior::Typewriter(tw) => Some(tw.visible_chars),
+            _ => None,
+        }
     }
 }

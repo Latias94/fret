@@ -1,5 +1,6 @@
 @fret(1)
 
+import "@fret-ui/game/tokens.fret"
 import "cue_profiles.fret"
 
 @layer(components)
@@ -9,12 +10,12 @@ style (.hud-quest-tracker) {
     max-width: 360px
     padding: 10px
     gap: 8px
-    bg: #171c24
-    border-width: 1
-    border-color: #68798a
+    bg: $(hud.panel)
+    border-width: $(hud.outline-width)
+    border-color: $(hud.outline)
 }
 style (.hud-quest-heading) {
-    color: #ade8d9
+    color: $(hud.accent)
     font-size: 13px
     font-weight: 700
 }
@@ -31,21 +32,21 @@ style (.hud-quest-action) {
     padding: 6px
     align-items: "center"
     gap: 4px
-    bg: #25323e
-    border-width: 1
-    border-color: #68798a
-    color: #f3f6fa
+    bg: $(hud.band)
+    border-width: $(hud.outline-width)
+    border-color: $(hud.outline)
+    color: $(hud.ink)
     cursor: "pointer"
 }
 style (.hud-quest-action:hover) {
-    border-color: #f3f6fa
+    border-color: $(hud.ink)
 }
 style (.hud-quest-action:focus-visible) {
-    ring-width: 2
-    ring-color: #ade8d9
+    ring-width: $(hud.focus-width)
+    ring-color: $(hud.accent)
 }
 style (.hud-quest-action:selected) {
-    border-color: #ade8d9
+    border-color: $(hud.accent)
 }
 style (.hud-quest-objectives) {
     gap: 4px
@@ -60,18 +61,18 @@ style (.hud-quest-objective-heading) {
     gap: 6px
 }
 style (.hud-quest-copy) {
-    color: #f3f6fa
+    color: $(hud.ink)
     font-size: 13px
 }
 style (.hud-quest-progress) {
     height: 3px
-    bg: #394857
+    bg: $(hud.track)
 }
 style (.hud-quest-fill) {
     width: 100%
     height: 3px
     origin-x: 0
-    bg: #ade8d9
+    bg: $(hud.accent)
 }
 
 export struct QuestObjective {

@@ -314,7 +314,7 @@ fn passive_recycling_preserves_the_cursor_and_restores_the_active_descendant() {
     let down = PointerPhase::Down(PointerButton::Primary).at(pointer, [5.0; 2]);
     let up = PointerPhase::Up(PointerButton::Primary).at(pointer, [5.0; 2]);
     let mut response = tree.dispatch(surface, down.clone(), Default::default());
-    assert!(!grid.handle_selection_input(&tree, &down, &mut response));
+    assert!(!grid.handle_selection_input(&mut tree, &down, &mut response));
     let mut stale = tree.dispatch(surface, up.clone(), Default::default());
     assert_eq!(tree.input_activation(), Some(first));
 
@@ -339,7 +339,7 @@ fn passive_recycling_preserves_the_cursor_and_restores_the_active_descendant() {
     assert_ne!(tree.semantics_id(first), identity);
     assert!(!original.is_live_in(&tree));
     assert_eq!(tree.focused(), Some(owner));
-    assert!(!grid.handle_selection_input(&tree, &up, &mut stale));
+    assert!(!grid.handle_selection_input(&mut tree, &up, &mut stale));
     assert!(grid.selected().is_empty());
 
     grid.scroll_to([180.0; 2]);
@@ -570,4 +570,194 @@ fn content_revision_refreshes_resident_slot_without_changing_identity() {
     assert_eq!(refreshed, Some(node));
     assert_eq!(grid.node(&slot), Some(node));
     assert_eq!(tree.semantics_id(node), identity);
+}
+
+#[test]
+fn gamepad_navigates_virtual_cells_and_exits_each_outer_edge() {
+    use fret_core::layout::{EdgeInsets, Length, Overflow, Position};
+
+    for (direction, middle, edge, sibling_point) in [
+        (
+            NavDirection::Up,
+            Cell::new(1, 2),
+            Cell::new(0, 2),
+            [40.0, 5.0],
+        ),
+        (
+            NavDirection::Down,
+            Cell::new(3, 2),
+            Cell::new(4, 2),
+            [40.0, 75.0],
+        ),
+        (
+            NavDirection::Left,
+            Cell::new(2, 1),
+            Cell::new(2, 0),
+            [5.0, 40.0],
+        ),
+        (
+            NavDirection::Right,
+            Cell::new(2, 3),
+            Cell::new(2, 4),
+            [75.0, 40.0],
+        ),
+    ] {
+        let mut tree = UiTree::new();
+        let surface = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let box_at = |[x, y]: [f32; 2], size: f32| {
+            NodeStyle::default().with(|style| {
+                style.width = Length::Px(size);
+                style.height = Length::Px(size);
+                style.position = Position::Absolute;
+                style.inset = EdgeInsets {
+                    left: Some(Length::Px(x)),
+                    top: Length::Px(y),
+                    ..Default::default()
+                };
+                style.focus_mode = FocusMode::All;
+                style.overflow_x = Overflow::Clip;
+                style.overflow_y = Overflow::Clip;
+            })
+        };
+        let owner = tree
+            .spawn_child(surface, NodeKind::Box, box_at([20.0; 2], 40.0))
+            .unwrap();
+        let sibling = tree
+            .spawn_child(surface, NodeKind::Box, box_at(sibling_point, 10.0))
+            .unwrap();
+        let mut grid = Grid::new(GridLayout::Matrix {
+            row_heights: vec![20.0; 5],
+            column_widths: vec![20.0; 5],
+        })
+        .unwrap();
+        grid.set_viewport([40.0; 2]).unwrap();
+        grid.set_options(GridOptions {
+            overscan: 0,
+            ..Default::default()
+        });
+        let start = Cell::new(2, 2);
+        for (cell, key) in [(start, "start"), (middle, "middle"), (edge, "edge")] {
+            grid.insert_cell(cell, item(key)).unwrap();
+        }
+        grid.scroll_to(
+            if matches!(direction, NavDirection::Up | NavDirection::Left) {
+                [20.0; 2]
+            } else {
+                [40.0; 2]
+            },
+        );
+        assert!(grid.select_item(&"start".into(), Modifiers::default()));
+        let sync = |grid: &mut Grid, tree: &mut UiTree| {
+            grid.sync_nodes(tree, owner, &[], |_, _| {}).unwrap();
+            tree.layout(LayoutPass::new(ViewportMetrics::new([100.0; 2])));
+            grid.settle_focus(tree);
+        };
+        sync(&mut grid, &mut tree);
+        let seat = SeatId::PRIMARY;
+        assert!(tree.set_focus_for_seat(surface, seat, owner));
+        assert!(grid.node(&GridSlot::Item("middle".into())).is_some());
+        assert!(grid.node(&GridSlot::Item("edge".into())).is_none());
+        let event = InputEvent::Navigate {
+            direction,
+            device: ActiveInputDevice::Gamepad,
+            seat,
+        };
+        for expected in ["middle", "edge"] {
+            let mut response = tree.dispatch(surface, event.clone(), Default::default());
+            assert!(grid.handle_selection_input(&mut tree, &event, &mut response));
+            assert!(response.consumed);
+            sync(&mut grid, &mut tree);
+            assert_cursor(&grid, &tree, owner, expected);
+            assert_eq!(tree.focused(), Some(owner));
+        }
+        let mut response = tree.dispatch(surface, event.clone(), Default::default());
+        assert!(grid.handle_selection_input(&mut tree, &event, &mut response));
+        sync(&mut grid, &mut tree);
+        assert_eq!(tree.focused(), Some(sibling), "{direction:?}");
+        assert!(tree.nav_continuation(surface, seat).is_none());
+    }
+}
+
+#[test]
+fn pointer_marquee_keeps_extending_across_both_virtual_axes_on_frame_ticks() {
+    use fret_core::layout::{Length, Overflow};
+
+    let mut grid = Grid::new(GridLayout::Matrix {
+        row_heights: vec![20.0; 20],
+        column_widths: vec![20.0; 20],
+    })
+    .unwrap();
+    grid.set_viewport([60.0; 2]).unwrap();
+    grid.set_options(GridOptions {
+        overscan: 0,
+        ..Default::default()
+    });
+    for (cell, key) in [
+        (Cell::new(1, 1), "near"),
+        (Cell::new(5, 5), "far"),
+        (Cell::new(19, 19), "last"),
+    ] {
+        grid.insert_cell(cell, item(key)).unwrap();
+    }
+    let mut tree = UiTree::new();
+    let owner = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|style| {
+            style.width = Length::Px(60.0);
+            style.height = Length::Px(60.0);
+            style.overflow_x = Overflow::Clip;
+            style.overflow_y = Overflow::Clip;
+        }),
+    );
+    let sync = |grid: &mut Grid, tree: &mut UiTree| {
+        grid.sync_nodes(tree, owner, &[], |_, _| {}).unwrap();
+        tree.layout(LayoutPass::new(ViewportMetrics::new([60.0; 2])));
+    };
+    let send = |grid: &mut Grid, tree: &mut UiTree, event: InputEvent| {
+        let mut response = tree.dispatch(owner, event.clone(), Default::default());
+        grid.handle_selection_input(tree, &event, &mut response)
+    };
+    sync(&mut grid, &mut tree);
+    assert!(grid.node(&GridSlot::Item("far".into())).is_none());
+    let pointer = PointerId::Mouse;
+    let primary = PointerButton::Primary;
+    assert!(!send(
+        &mut grid,
+        &mut tree,
+        PointerPhase::Down(primary).at(pointer, [5.0; 2])
+    ));
+    assert!(send(
+        &mut grid,
+        &mut tree,
+        PointerPhase::Move([60.0; 2]).at(pointer, [65.0; 2])
+    ));
+    sync(&mut grid, &mut tree);
+    sync(&mut grid, &mut tree);
+    let scroll = tree.pointer_capture(pointer).unwrap().target;
+    assert_eq!(tree.scroll_limit(scroll), [340.0; 2]);
+    for _ in 0..4 {
+        let _ = tree.tick_animations(0.025);
+        sync(&mut grid, &mut tree);
+    }
+    assert!(grid.scroll_offset().iter().all(|&offset| offset > 60.0));
+    assert!(grid.node(&GridSlot::Item("near".into())).is_none());
+    let far = grid.node(&GridSlot::Item("far".into())).unwrap();
+    assert!(tree.pseudo_state(far).contains(PseudoState::SELECTED));
+    assert!(send(
+        &mut grid,
+        &mut tree,
+        PointerPhase::Move([55.0; 2]).at(pointer, [120.0; 2])
+    ));
+    let previous = grid.scroll_offset();
+    let _ = tree.tick_animations(0.025);
+    sync(&mut grid, &mut tree);
+    assert!(grid.scroll_offset()[0] > previous[0] && grid.scroll_offset()[1] > previous[1]);
+    assert!(send(
+        &mut grid,
+        &mut tree,
+        PointerPhase::Up(primary).at(pointer, [120.0; 2])
+    ));
+    assert_selected(&grid, &["far", "near"]);
+    assert!(tree.pointer_capture(pointer).is_none());
+    assert!(tree.kind(scroll).is_none());
 }

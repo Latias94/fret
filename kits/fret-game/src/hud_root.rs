@@ -129,3 +129,86 @@ fn inset_rect(rect: Rect, insets: Edges<f32>) -> Option<Rect> {
     let inner = Rect::new(rect.x + left, rect.y + top, width, height);
     (width > 0.0 && height > 0.0 && valid_rect(inner)).then_some(inner)
 }
+
+/// Broadcast TV overscan safe-area bands (90% title-safe, 95% action-safe).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TvSafeArea {
+    /// 5% inset per edge (90% centered title-safe region).
+    TitleSafe90,
+    /// 2.5% inset per edge (95% centered action-safe region).
+    ActionSafe95,
+}
+
+impl TvSafeArea {
+    /// Returns per-edge logical pixel insets for the supplied viewport size.
+    pub fn insets(self, viewport: Rect) -> Edges<f32> {
+        if !valid_rect(viewport) {
+            return Edges::default();
+        }
+        let ratio = match self {
+            Self::TitleSafe90 => 0.05,
+            Self::ActionSafe95 => 0.025,
+        };
+        let x = viewport.width * ratio;
+        let y = viewport.height * ratio;
+        Edges {
+            left: x,
+            right: x,
+            top: y,
+            bottom: y,
+        }
+    }
+
+    /// Computes the inset rectangle inside `viewport`.
+    pub fn rect(self, viewport: Rect) -> Option<Rect> {
+        inset_rect(viewport, self.insets(viewport))
+    }
+}
+
+/// Standard couch co-op split-screen pane partitions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitScreenPreset {
+    Single,
+    Horizontal2P,
+    Vertical2P,
+    Quad4P,
+}
+
+impl SplitScreenPreset {
+    /// Number of seat viewports in this preset.
+    pub const fn seat_count(self) -> usize {
+        match self {
+            Self::Single => 1,
+            Self::Horizontal2P | Self::Vertical2P => 2,
+            Self::Quad4P => 4,
+        }
+    }
+
+    /// Returns the viewport pane for zero-based `seat_index`, or `None` if out of bounds.
+    pub fn pane(self, viewport: Rect, seat_index: usize) -> Option<Rect> {
+        if !valid_rect(viewport) || viewport.width <= 0.0 || viewport.height <= 0.0 {
+            return None;
+        }
+        let half_w = viewport.width * 0.5;
+        let half_h = viewport.height * 0.5;
+        let rect = match (self, seat_index) {
+            (Self::Single, 0) => viewport,
+            (Self::Horizontal2P, 0) => Rect::new(viewport.x, viewport.y, viewport.width, half_h),
+            (Self::Horizontal2P, 1) => {
+                Rect::new(viewport.x, viewport.y + half_h, viewport.width, half_h)
+            }
+            (Self::Vertical2P, 0) => Rect::new(viewport.x, viewport.y, half_w, viewport.height),
+            (Self::Vertical2P, 1) => {
+                Rect::new(viewport.x + half_w, viewport.y, half_w, viewport.height)
+            }
+            (Self::Quad4P, 0) => Rect::new(viewport.x, viewport.y, half_w, half_h),
+            (Self::Quad4P, 1) => Rect::new(viewport.x + half_w, viewport.y, half_w, half_h),
+            (Self::Quad4P, 2) => Rect::new(viewport.x, viewport.y + half_h, half_w, half_h),
+            (Self::Quad4P, 3) => {
+                Rect::new(viewport.x + half_w, viewport.y + half_h, half_w, half_h)
+            }
+            _ => return None,
+        };
+        valid_rect(rect).then_some(rect)
+    }
+}

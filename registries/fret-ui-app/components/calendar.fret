@@ -110,7 +110,15 @@ style (.app-calendar-weekday) {
     overflow-wrap: "anywhere"
     selectable: false
 }
+style (.app-calendar-grid-scroll) {
+    width: 100%
+    flex-shrink: 0
+    min-width: 0px
+    max-height: 24rem
+}
 style (.app-calendar-grid) {
+    width: 100%
+    flex-direction: "column"
     flex-shrink: 0
     min-width: 0px
     gap: $(space.hairline) * 2
@@ -217,10 +225,26 @@ export template Calendar {
     param previous_month_label: String = "Previous month"
     param next_month_label: String = "Next month"
     param next_year_label: String = "Next year"
+    param drill_up_label: String = "Choose month or year"
     forward root: Props<Layout, Paint, A11y>
 
     calendar &calendar @class(embedded, embedded) ...root {
         class: "app-calendar"
+        CalendarBody(view: view, previous_year_label: previous_year_label, previous_month_label: previous_month_label, next_month_label: next_month_label, next_year_label: next_year_label, drill_up_label: drill_up_label) {
+            export @part(grid = grid, styles: [paint])
+        }
+    }
+}
+
+export template CalendarBody {
+    param view: CalendarView
+    param previous_year_label: String = "Previous year"
+    param previous_month_label: String = "Previous month"
+    param next_month_label: String = "Next month"
+    param next_year_label: String = "Next year"
+    param drill_up_label: String = "Choose month or year"
+    box {
+        display: "contents"
         row {
             gap: $(space.xs)
             align-items: "center"
@@ -234,7 +258,12 @@ export template Calendar {
                 aria-label: previous_month_label
                 CalendarChevron(path: $(icons::icon.chevron-left))
             }
-            text(view.label) { class: "app-calendar-title" }
+            button @part(drill-up) {
+                class: "app-calendar-nav app-calendar-title"
+                width: "auto"
+                aria-label: drill_up_label
+                text(view.label) { class: "app-calendar-title" }
+            }
             button @part(next-month) {
                 class: "app-calendar-nav"
                 aria-label: next_month_label
@@ -246,6 +275,7 @@ export template Calendar {
                 CalendarChevron(path: "m6 6 6 6-6 6 m6-12 6 6-6 6")
             }
         }
+        if (len(view.weekdays) > 0) {
         grid {
             class: "app-calendar-weekdays"
             for weekday in (view.weekdays) key (weekday.full) @bounded(max: 7) {
@@ -255,17 +285,24 @@ export template Calendar {
                 }
             }
         }
-        col @part(grid) export @part(grid) {
-            class: "app-calendar-grid"
-            for week in (view.rows) key (week.key) @bounded(max: 6) {
-                grid @part(week) {
-                    class: "app-calendar-week"
-                    item-key: week.key
-                    for day in (week.cells) key (day.date) @bounded(max: 7) {
-                        text(day.day) @part(day) {
-                            class: "app-calendar-day"
-                            item-key: day.date
-                            grid-column: day.column + 1
+        }
+        scroll_view {
+            scroll-axis: "vertical"
+            focusable: false
+            class: "app-calendar-grid-scroll"
+            col @part(grid) export @part(grid) {
+                class: "app-calendar-grid"
+                for week in (view.rows) key (week.key) @bounded(max: 72) {
+                    grid @part(week) {
+                        class: "app-calendar-week"
+                        item-key: week.key
+                        grid-template-columns: len(view.weekdays) > 0 ? "repeat(7, minmax(0, 1fr))" : "repeat(4, minmax(0, 1fr))"
+                        for day in (week.cells) key (day.date) @bounded(max: 7) {
+                            text(day.day) @part(day) {
+                                class: "app-calendar-day"
+                                item-key: day.date
+                                grid-column: day.column + 1
+                            }
                         }
                     }
                 }

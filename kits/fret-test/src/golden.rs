@@ -300,6 +300,10 @@ impl Default for CpuGoldenRenderer {
     fn default() -> Self {
         let mut renderer = CpuUiRenderer::new();
         renderer.set_threads(1);
+        renderer.set_glyph_presentation(
+            fret_render::glyph::GammaParams::from_gamma_and_contrast(1.8, 1.0),
+            fret_render::glyph::DEFAULT_GLYPH_DISPLAY_TRANSFER,
+        );
         Self(renderer)
     }
 }
@@ -472,7 +476,10 @@ impl GoldenRenderer {
         let instance = wgpu::Instance::default();
         let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
         let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
-        let renderer = WgpuUiRenderer::new(&device, &adapter)?;
+        let mut renderer = WgpuUiRenderer::new(&device, &adapter)?;
+        renderer.set_gamma(fret_render::glyph::GammaParams::from_gamma_and_contrast(
+            1.8, 1.0,
+        ));
         let mut state = renderer.create_pass_state();
         state.set_glyph_display_transfer(fret_render::ColorTransfer::Srgb);
         Ok(Self {

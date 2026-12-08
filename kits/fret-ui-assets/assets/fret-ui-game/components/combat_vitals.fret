@@ -1,0 +1,153 @@
+@fret(1)
+
+import "../tokens.fret"
+
+@layer(components)
+
+style (.game-vital) {
+    gap: $(hud.space-xs) * $(view.scale)
+    pointer-filter: "ignore-tree"
+}
+style (.game-vital-header) {
+    justify-content: "space-between"
+    align-items: "baseline"
+    gap: $(hud.space-sm) * $(view.scale)
+}
+style (.game-vital-label) {
+    color: $(hud.ink)
+    font-family: $(hud.font)
+    font-size: $(hud.label-size) * $(view.scale)
+    font-weight: 600
+}
+style (.game-vital-readout) {
+    color: $(hud.muted)
+    font-family: $(hud.font)
+    font-size: $(hud.label-size) * $(view.scale)
+    font-variant-numeric: "tabular"
+}
+style (.game-vital-track) {
+    position: "relative"
+    width: 100%
+    height: 12px * $(view.scale)
+    bg: $(hud.track)
+    border-width: $(hud.outline-width)
+    border-color: $(hud.outline)
+    radius: $(hud.radius)
+    clip-children: true
+}
+style (.game-vital-ghost) {
+    position: "absolute"
+    inset-top: 0px
+    inset-left: 0px
+    width: 100%
+    height: 100%
+    origin-x: 0
+    bg: $(signal.warning)
+}
+style (.game-vital-fill) {
+    position: "absolute"
+    inset-top: 0px
+    inset-left: 0px
+    width: 100%
+    height: 100%
+    origin-x: 0
+    bg: $(resource.health)
+}
+style (.game-vital-fill.kind-mana) { bg: $(resource.mana) }
+style (.game-vital-fill.kind-stamina) { bg: $(resource.stamina) }
+style (.game-vital-fill.kind-shield) { bg: $(resource.shield) }
+style (.game-vital-shield) {
+    position: "absolute"
+    inset-top: 0px
+    inset-left: 0px
+    width: 100%
+    height: 3px * $(view.scale)
+    origin-x: 0
+    bg: $(resource.shield)
+}
+
+style (.game-prompt-chip) {
+    padding-top: $(hud.space-xs) * $(view.scale)
+    padding-bottom: $(hud.space-xs) * $(view.scale)
+    padding-start: $(hud.space-sm) * $(view.scale)
+    padding-end: $(hud.space-sm) * $(view.scale)
+    gap: $(hud.space-xs) * $(view.scale)
+    align-items: "center"
+    bg: $(hud.panel)
+    border-width: $(hud.outline-width)
+    border-color: $(hud.outline)
+    radius: $(hud.radius)
+}
+style (.game-prompt-glyph) {
+    padding-start: 6px * $(view.scale)
+    padding-end: 6px * $(view.scale)
+    bg: $(hud.band)
+    border-width: $(hud.outline-width)
+    border-color: $(hud.accent)
+    radius: $(hud.radius)
+    color: $(hud.accent)
+    font-family: $(hud.font)
+    font-size: $(hud.label-size) * $(view.scale)
+    font-weight: 700
+}
+style (.game-prompt-action) {
+    color: $(hud.ink)
+    font-family: $(hud.font)
+    font-size: $(hud.label-size) * $(view.scale)
+}
+
+export template VitalBar {
+    param label: String = "Health"
+    param kind: "health" | "mana" | "stamina" | "shield" = "health"
+    param current: Number = 1
+    param ghost: Number = 1
+    param shield: Number = 0
+    param readout: String = ""
+    forward root: Props<Layout, Paint, A11y>
+    let clamped_current = clamp(current, 0, 1)
+    let clamped_ghost = clamp(ghost, 0, 1)
+    let clamped_shield = clamp(shield, 0, 1)
+    col &vital ...root export @part(root) {
+        class: "game-vital"
+        role: "progressbar"
+        aria-label: label
+        aria-valuenow: clamped_current * 100
+        row &header {
+            class: "game-vital-header"
+            text(label) { class: "game-vital-label" }
+            if (readout != "") {
+                text(readout) { class: "game-vital-readout" }
+            }
+        }
+        box &track export @part(track) {
+            class: "game-vital-track"
+            box &ghost_fill {
+                class: "game-vital-ghost"
+                scale-x: clamped_ghost
+            }
+            box &current_fill @class(kind-mana, kind == "mana") @class(kind-stamina, kind == "stamina") @class(kind-shield, kind == "shield") {
+                class: "game-vital-fill"
+                scale-x: clamped_current
+            }
+            if (clamped_shield > 0) {
+                box &shield_overlay {
+                    class: "game-vital-shield"
+                    scale-x: clamped_shield
+                }
+            }
+        }
+    }
+}
+
+export template ActionPromptChip {
+    param glyph: String = "A"
+    param action_label: String = "Interact"
+    forward root: Props<Layout, Paint, A11y>
+    row &chip ...root export @part(root) {
+        class: "game-prompt-chip"
+        role: "group"
+        aria-label: f"{glyph} {action_label}"
+        text(glyph) { class: "game-prompt-glyph" }
+        text(action_label) { class: "game-prompt-action" }
+    }
+}

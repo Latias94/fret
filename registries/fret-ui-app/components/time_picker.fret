@@ -147,14 +147,43 @@ export template TimePicker {
     event select_slot(Value)
     forward root: Props<Layout, Paint, A11y>
 
-    let third = view.segments[2]
-    let meridiem = third.key == "meridiem" ? third : view.segments[3]
     time_picker ...root {
         class: "app-time-picker"
         aria-label: label
         text(label) {
             class: "app-time-picker-label"
         }
+        TimeSegments(view: view, hour_label: hour_label, minute_label: minute_label, second_label: second_label, meridiem_label: meridiem_label)
+        if (show_slots && len(view.slots) > 0) {
+            listbox {
+                class: "app-time-slots"
+                aria-label: slots_label
+                value: view.value
+                on change(time) => emit self::select_slot(time)
+                scroll_view @part(content) {
+                    class: "app-time-slots-scroll"
+                    focusable: false
+                    scroll-axis: "vertical"
+                    for entry in (view.slots) key (entry.time) @bounded(max: 1440) {
+                        text(entry.label) @part(option) {
+                            class: "app-time-slot"
+                            item-key: entry.time
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export template TimeSegments {
+    param view: TimePickerView
+    param hour_label: String = "Hours"
+    param minute_label: String = "Minutes"
+    param second_label: String = "Seconds"
+    param meridiem_label: String = "AM or PM"
+    let third = view.segments[2]
+    let meridiem = third.key == "meridiem" ? third : view.segments[3]
         row {
             class: "app-time-picker-frame"
             row {
@@ -183,24 +212,4 @@ export template TimePicker {
                 }
             }
         }
-        if (show_slots && len(view.slots) > 0) {
-            listbox {
-                class: "app-time-slots"
-                aria-label: slots_label
-                value: view.value
-                on change(time) => emit self::select_slot(time)
-                scroll_view @part(content) {
-                    class: "app-time-slots-scroll"
-                    focusable: false
-                    scroll-axis: "vertical"
-                    for entry in (view.slots) key (entry.time) @bounded(max: 1440) {
-                        text(entry.label) @part(option) {
-                            class: "app-time-slot"
-                            item-key: entry.time
-                        }
-                    }
-                }
-            }
-        }
-    }
 }

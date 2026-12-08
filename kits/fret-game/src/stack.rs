@@ -91,6 +91,40 @@ struct StackLayer {
     active_pointer_filter: Option<PointerFilter>,
 }
 
+#[derive(Debug)]
+struct SeatStack {
+    base_policy: InputRoutePolicy,
+    layers: SmallVec<[StackLayer; 4]>,
+}
+
+impl SeatStack {
+    fn new(base_policy: InputRoutePolicy) -> Self {
+        Self {
+            base_policy,
+            layers: SmallVec::new(),
+        }
+    }
+
+    fn active_node(&self, hud: NodeId) -> NodeId {
+        self.layers.last().map_or(hud, |layer| layer.root.node)
+    }
+
+    fn input_route_policy(&self) -> InputRoutePolicy {
+        self.layers
+            .last()
+            .map_or(self.base_policy, |layer| layer.policy)
+    }
+}
+
+/// The result of giving a seat's Cancel/B input to the active presentation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelOutcome {
+    /// Core had a dismissal request. The request was accepted and the stack stayed open.
+    Dismissed { attempts: u32 },
+    /// No presentation claimed the input, so the current seat's stack was popped.
+    Popped(Option<NodeId>),
+}
+
 /// A HUD base and a stack of layers whose top supplies the HUD branch's input intent.
 ///
 /// Use retained descendants and Core overlays on the HUD's surface. When the HUD shares
@@ -100,8 +134,7 @@ struct StackLayer {
 pub struct ActivatableStack {
     hud: OccupantId,
     scope: ScopeId,
-    base_policy: InputRoutePolicy,
-    layers: SmallVec<[StackLayer; 4]>,
+    seats: FxHashMap<SeatId, SeatStack>,
 }
 
 impl ActivatableStack {
@@ -121,24 +154,35 @@ impl ActivatableStack {
         let scope = tree
             .set_active_stack_scope(hud, Some(policy.into()))
             .ok_or(StackError::HudUnavailable)?;
+        let mut seats = FxHashMap::default();
+        seats.insert(SeatId::PRIMARY, SeatStack::new(policy));
         Ok(Self {
             hud: root,
             scope,
-            base_policy: policy,
-            layers: SmallVec::new(),
+            seats,
         })
     }
 
     pub fn active_node(&self) -> NodeId {
-        self.layers
-            .last()
-            .map_or(self.hud.node, |layer| layer.root.node)
+        self.active_node_for_seat(SeatId::PRIMARY)
+    }
+
+    /// Returns the branch owned by `seat`. Each seat has an independent back stack.
+    pub fn active_node_for_seat(&self, seat: SeatId) -> NodeId {
+        self.seats
+            .get(&seat)
+            .map_or(self.hud.node, |stack| stack.active_node(self.hud.node))
     }
 
     pub fn input_route_policy(&self) -> InputRoutePolicy {
-        self.layers
-            .last()
-            .map_or(self.base_policy, |layer| layer.policy)
+        self.input_route_policy_for_seat(SeatId::PRIMARY)
+    }
+
+    /// Returns the route intent for one split-screen seat.
+    pub fn input_route_policy_for_seat(&self, seat: SeatId) -> InputRoutePolicy {
+        self.seats
+            .get(&seat)
+            .map_or(InputRoutePolicy::GAME_ONLY, SeatStack::input_route_policy)
     }
 
     /// Updates the HUD's route, for example when nearby world targets become selectable.
@@ -147,10 +191,27 @@ impl ActivatableStack {
         tree: &mut UiTree,
         policy: InputRoutePolicy,
     ) -> Result<(), StackError> {
+        self.set_base_policy_for_seat(tree, SeatId::PRIMARY, policy)
+    }
+
+    /// Changes the base route for one seat without affecting another seat's stack.
+    pub fn set_base_policy_for_seat(
+        &mut self,
+        tree: &mut UiTree,
+        seat: SeatId,
+        policy: InputRoutePolicy,
+    ) -> Result<(), StackError> {
         self.refresh(tree)?;
-        self.base_policy = policy;
-        if self.layers.is_empty() {
-            let _ = tree.set_active_stack_scope(self.hud.node, Some(policy.into()));
+        let empty = {
+            let stack = self
+                .seats
+                .entry(seat)
+                .or_insert_with(|| SeatStack::new(policy));
+            stack.base_policy = policy;
+            stack.layers.is_empty()
+        };
+        if empty {
+            self.project_top_for_seat(tree, seat, None);
         }
         Ok(())
     }
@@ -162,36 +223,103 @@ impl ActivatableStack {
         root: NodeId,
         policy: InputRoutePolicy,
     ) -> Result<(), StackError> {
+        self.push_for_seat(tree, SeatId::PRIMARY, root, policy)
+    }
+
+    /// Pushes a layer for one seat. The layer identity and opening generation remain
+    /// retained Core credentials, while another seat can keep a different top layer.
+    pub fn push_for_seat(
+        &mut self,
+        tree: &mut UiTree,
+        seat: SeatId,
+        root: NodeId,
+        policy: InputRoutePolicy,
+    ) -> Result<(), StackError> {
         self.refresh(tree)?;
         let root = tree.occupant_id(root).ok_or(StackError::InvalidLayer)?;
-        self.push_layer(tree, root, policy, None)
+        self.push_layer_for_seat(tree, seat, root, policy, None)
     }
 
     pub fn pop(&mut self, tree: &mut UiTree) -> Result<Option<NodeId>, StackError> {
+        self.pop_for_seat(tree, SeatId::PRIMARY)
+    }
+
+    /// Pops only the selected seat's top layer.
+    pub fn pop_for_seat(
+        &mut self,
+        tree: &mut UiTree,
+        seat: SeatId,
+    ) -> Result<Option<NodeId>, StackError> {
         self.refresh(tree)?;
-        let previous = self.layers.pop();
-        self.project_top(tree, previous);
+        let previous = self
+            .seats
+            .get_mut(&seat)
+            .and_then(|stack| stack.layers.pop());
+        self.project_top_for_seat(tree, seat, previous);
         Ok(previous.map(|layer| layer.root.node))
+    }
+
+    /// Gives Cancel/B to Core dismissal first, then pops this seat's back stack.
+    ///
+    /// Call this after dispatching the input event through `UiTree`. Core queues a
+    /// `DismissAttempt` for an eligible dropdown, dialog, or managed capture. Accepting
+    /// that request here prevents the screen stack from consuming the same gesture.
+    pub fn handle_cancel(
+        &mut self,
+        tree: &mut UiTree,
+        seat: SeatId,
+    ) -> Result<CancelOutcome, StackError> {
+        self.check_scope(tree)?;
+        let surface = tree.interaction_root(self.hud.node);
+        let scoped_roots: SmallVec<[NodeId; 8]> = tree
+            .surface_layers(surface)
+            .map(|layer| layer.root)
+            .filter(|&root| in_hud_scope(tree, self.hud.node, self.scope, root))
+            .collect();
+        let attempts = tree.take_matching_dismiss_attempts(|attempt| {
+            attempt.surface == surface
+                && attempt.seat == seat
+                && scoped_roots.contains(&attempt.root)
+        });
+        if !attempts.is_empty() {
+            let count = attempts.len() as u32;
+            for attempt in attempts {
+                let _ = tree.resolve_dismiss_attempt(attempt, true);
+            }
+            self.refresh(tree)?;
+            return Ok(CancelOutcome::Dismissed { attempts: count });
+        }
+        Ok(CancelOutcome::Popped(self.pop_for_seat(tree, seat)?))
     }
 
     /// Retires layers that closed, left this scope, or lost their retained occupant.
     pub fn refresh(&mut self, tree: &mut UiTree) -> Result<(), StackError> {
         self.check_scope(tree)?;
-        let previous = self.layers.last().copied();
-        self.layers.retain(|layer| {
-            layer.root.is_live_in(tree)
-                && tree.layer_open_generation(layer.root.node) == layer.opening
-                && in_hud_scope(tree, self.hud.node, self.scope, layer.root.node)
-        });
-        self.project_top(tree, previous);
+        let seats: SmallVec<[SeatId; 2]> = self.seats.keys().copied().collect();
+        for seat in seats {
+            let previous = self
+                .seats
+                .get(&seat)
+                .and_then(|stack| stack.layers.last().copied());
+            if let Some(stack) = self.seats.get_mut(&seat) {
+                stack.layers.retain(|layer| {
+                    layer.root.is_live_in(tree)
+                        && tree.layer_open_generation(layer.root.node) == layer.opening
+                        && in_hud_scope(tree, self.hud.node, self.scope, layer.root.node)
+                });
+            }
+            self.project_top_for_seat(tree, seat, previous);
+        }
         Ok(())
     }
 
     /// Releases the HUD scope. Call before discarding the stack while the HUD remains mounted.
     pub fn detach(&mut self, tree: &mut UiTree) -> Result<(), StackError> {
         self.check_scope(tree)?;
-        Self::deactivate_pointer(tree, self.layers.last().copied());
-        self.layers.clear();
+        for stack in self.seats.values() {
+            Self::deactivate_pointer(tree, stack.layers.last().copied());
+        }
+        self.seats.clear();
         let _ = tree.set_active_stack_scope(self.hud.node, None);
         Ok(())
     }
@@ -207,50 +335,80 @@ impl ActivatableStack {
         Ok(())
     }
 
-    pub(crate) fn has_pointer_layer(&self, root: OccupantId) -> bool {
-        self.layers
-            .iter()
-            .any(|layer| layer.root == root && layer.active_pointer_filter.is_some())
+    pub(crate) fn has_pointer_layer_for_seat(&self, seat: SeatId, root: OccupantId) -> bool {
+        self.seats.get(&seat).is_some_and(|stack| {
+            stack
+                .layers
+                .iter()
+                .any(|layer| layer.root == root && layer.active_pointer_filter.is_some())
+        })
     }
 
-    pub(crate) fn push_layer(
+    pub(crate) fn push_layer_for_seat(
         &mut self,
         tree: &mut UiTree,
+        seat: SeatId,
         root: OccupantId,
         policy: InputRoutePolicy,
         active_pointer_filter: Option<PointerFilter>,
     ) -> Result<(), StackError> {
         self.check_layer(tree, root)?;
-        if self.has_layer(root) {
+        if self.has_layer_for_seat(seat, root) {
             return Err(StackError::LayerAlreadyOpen);
         }
-        let previous = self.layers.last().copied();
-        self.layers.push(StackLayer {
-            root,
-            opening: tree.layer_open_generation(root.node),
-            policy,
-            active_pointer_filter,
-        });
-        self.project_top(tree, previous);
+        let previous = self
+            .seats
+            .get(&seat)
+            .and_then(|stack| stack.layers.last().copied());
+        let fallback_policy = self.input_route_policy_for_seat(seat);
+        self.seats
+            .entry(seat)
+            .or_insert_with(|| SeatStack::new(fallback_policy))
+            .layers
+            .push(StackLayer {
+                root,
+                opening: tree.layer_open_generation(root.node),
+                policy,
+                active_pointer_filter,
+            });
+        self.project_top_for_seat(tree, seat, previous);
         Ok(())
     }
 
-    pub(crate) fn remove_pointer_layer(&mut self, tree: &mut UiTree, root: OccupantId) -> bool {
+    pub(crate) fn remove_pointer_layer_for_seat(
+        &mut self,
+        tree: &mut UiTree,
+        seat: SeatId,
+        root: OccupantId,
+    ) -> bool {
         let Some(index) = self
-            .layers
-            .iter()
+            .seats
+            .get(&seat)
+            .into_iter()
+            .flat_map(|stack| stack.layers.iter())
             .position(|layer| layer.root == root && layer.active_pointer_filter.is_some())
         else {
             return false;
         };
-        let previous = self.layers.last().copied();
-        self.layers.remove(index);
-        self.project_top(tree, previous);
+        let previous = self
+            .seats
+            .get(&seat)
+            .and_then(|stack| stack.layers.last().copied());
+        if let Some(stack) = self.seats.get_mut(&seat) {
+            stack.layers.remove(index);
+        }
+        self.project_top_for_seat(tree, seat, previous);
         true
     }
 
     pub(crate) fn has_layer(&self, root: OccupantId) -> bool {
-        self.layers.iter().any(|layer| layer.root == root)
+        self.has_layer_for_seat(SeatId::PRIMARY, root)
+    }
+
+    pub(crate) fn has_layer_for_seat(&self, seat: SeatId, root: OccupantId) -> bool {
+        self.seats
+            .get(&seat)
+            .is_some_and(|stack| stack.layers.iter().any(|layer| layer.root == root))
     }
 
     fn check_scope(&self, tree: &UiTree) -> Result<(), StackError> {
@@ -266,18 +424,27 @@ impl ActivatableStack {
         }
     }
 
-    fn project_top(&self, tree: &mut UiTree, previous: Option<StackLayer>) {
-        let top = self.layers.last().copied();
-        if top == previous {
-            return;
+    fn project_top_for_seat(&self, tree: &mut UiTree, seat: SeatId, previous: Option<StackLayer>) {
+        let top = self
+            .seats
+            .get(&seat)
+            .and_then(|stack| stack.layers.last().copied());
+        if top != previous {
+            Self::deactivate_pointer(tree, previous);
+            if let Some(top) = top
+                && let Some(filter) = top.active_pointer_filter
+            {
+                set_pointer_filter(tree, top.root, filter);
+            }
         }
-        Self::deactivate_pointer(tree, previous);
-        if let Some(top) = top
-            && let Some(filter) = top.active_pointer_filter
-        {
-            set_pointer_filter(tree, top.root, filter);
+        if seat == SeatId::PRIMARY {
+            let _ =
+                tree.set_active_stack_scope(self.hud.node, Some(self.input_route_policy().into()));
         }
-        let _ = tree.set_active_stack_scope(self.hud.node, Some(self.input_route_policy().into()));
+        let _ = tree.set_seat_default_scope(
+            seat,
+            Some(top.map_or(self.hud.node, |layer| layer.root.node)),
+        );
     }
 
     fn deactivate_pointer(tree: &mut UiTree, layer: Option<StackLayer>) {
@@ -326,6 +493,7 @@ pub enum PromptDevice {
     GamepadXbox,
     GamepadPlayStation,
     GamepadSwitch,
+    GamepadSteamDeck,
     Touch,
 }
 
@@ -334,9 +502,10 @@ impl PromptDevice {
     pub fn for_seat(tree: &UiTree, seat: SeatId) -> Self {
         match tree.controller_glyph_family_for_seat(seat) {
             ControllerGlyphFamily::Kbm => Self::KeyboardMouse,
-            ControllerGlyphFamily::Xbox | ControllerGlyphFamily::SteamDeck => Self::GamepadXbox,
+            ControllerGlyphFamily::Xbox => Self::GamepadXbox,
             ControllerGlyphFamily::PlayStation => Self::GamepadPlayStation,
             ControllerGlyphFamily::Nintendo => Self::GamepadSwitch,
+            ControllerGlyphFamily::SteamDeck => Self::GamepadSteamDeck,
             ControllerGlyphFamily::Touch => Self::Touch,
         }
     }
@@ -396,14 +565,15 @@ impl InputActionBar {
         action: ActionId,
     ) -> Option<&InputPrompt> {
         stack.check_scope(tree).ok()?;
-        if let Some(layer) = stack.layers.last() {
+        if let Some(layer) = stack.seats.get(&seat).and_then(|stack| stack.layers.last()) {
             stack.check_layer(tree, layer.root).ok()?;
             if tree.layer_open_generation(layer.root.node) != layer.opening {
                 return None;
             }
         }
         let surface = tree.interaction_root(stack.hud.node);
-        let context = tree.capture_command_context(surface, seat, Some(stack.active_node()))?;
+        let context =
+            tree.capture_command_context(surface, seat, Some(stack.active_node_for_seat(seat)))?;
         self.resolve(context.tags(), action, PromptDevice::for_seat(tree, seat))
     }
 }

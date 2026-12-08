@@ -464,19 +464,23 @@ pub struct DamageNumberProjection {
 struct ActiveDamageNumber {
     event: DamageNumberEvent,
     motion: DamageNumberMotion,
+    anchor: [f32; 2],
     remaining: f32,
+    sequence: u64,
 }
 
 /// A fixed set of paint slots allocated at creation and reused in place after expiry.
 #[derive(Debug)]
 pub struct DamageNumberPool {
     slots: Box<[Option<ActiveDamageNumber>]>,
+    next_sequence: u64,
 }
 
 impl DamageNumberPool {
     pub fn new(capacity: usize) -> Self {
         Self {
             slots: vec![None; capacity].into_boxed_slice(),
+            next_sequence: 0,
         }
     }
 
@@ -486,20 +490,76 @@ impl DamageNumberPool {
 
     /// Fills the vacant slot with the lowest index. Returns `None` on invalid input or a full pool.
     pub fn spawn(&mut self, event: DamageNumberEvent, motion: DamageNumberMotion) -> Option<usize> {
+        self.spawn_at(event, motion, [0.0, 0.0])
+    }
+
+    /// Fills the lowest vacant slot at a screen-space anchor offset relative to the pool root.
+    pub fn spawn_at(
+        &mut self,
+        event: DamageNumberEvent,
+        motion: DamageNumberMotion,
+        anchor: [f32; 2],
+    ) -> Option<usize> {
+        self.spawn_inner(event, motion, anchor, false)
+    }
+
+    /// Spawns into the lowest vacant slot, or deterministically evicts the oldest active slot.
+    pub fn spawn_evicting(
+        &mut self,
+        event: DamageNumberEvent,
+        motion: DamageNumberMotion,
+    ) -> Option<usize> {
+        self.spawn_at_evicting(event, motion, [0.0, 0.0])
+    }
+
+    /// Spawns at `anchor` into a vacant slot, or evicts the oldest active slot when full.
+    pub fn spawn_at_evicting(
+        &mut self,
+        event: DamageNumberEvent,
+        motion: DamageNumberMotion,
+        anchor: [f32; 2],
+    ) -> Option<usize> {
+        self.spawn_inner(event, motion, anchor, true)
+    }
+
+    fn spawn_inner(
+        &mut self,
+        event: DamageNumberEvent,
+        motion: DamageNumberMotion,
+        anchor: [f32; 2],
+        evict_oldest: bool,
+    ) -> Option<usize> {
         let duration = seconds(motion.duration);
-        if duration == 0.0
+        if self.slots.is_empty()
+            || duration == 0.0
             || !event.amount.is_finite()
             || !motion.drift.into_iter().all(f32::is_finite)
+            || !anchor.into_iter().all(f32::is_finite)
             || !motion.arc_height.is_finite()
             || motion.arc_height < 0.0
         {
             return None;
         }
-        let index = self.slots.iter().position(Option::is_none)?;
+        let index = match self.slots.iter().position(Option::is_none) {
+            Some(index) => index,
+            None if evict_oldest => {
+                self.slots
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, slot)| Some((slot.as_ref()?.sequence, idx)))
+                    .min_by_key(|&(seq, idx)| (seq, idx))?
+                    .1
+            }
+            None => return None,
+        };
+        let sequence = self.next_sequence;
+        self.next_sequence = self.next_sequence.wrapping_add(1);
         self.slots[index] = Some(ActiveDamageNumber {
             event,
             motion: DamageNumberMotion { duration, ..motion },
+            anchor,
             remaining: duration,
+            sequence,
         });
         Some(index)
     }
@@ -525,10 +585,46 @@ impl DamageNumberPool {
         let progress = 1.0 - alpha;
         let arc = number.motion.arc_height * (4.0 * progress * alpha);
         let [x, y] = number.motion.drift;
+        let [ax, ay] = number.anchor;
         Some(DamageNumberProjection {
             event: number.event,
-            offset: [x * progress, (y * progress - arc).max(-f32::MAX)],
+            offset: [ax + x * progress, (ay + y * progress - arc).max(-f32::MAX)],
             alpha,
         })
     }
+}
+
+/// Formats a damage number into a caller-supplied stack buffer without heap allocation.
+pub fn format_damage_into(buffer: &mut [u8; 23], event: DamageNumberEvent) -> &str {
+    let mut len = 0usize;
+    let rounded = event.amount.round();
+    let negative = rounded.is_sign_negative() && rounded != 0.0;
+    let magnitude = rounded.abs().min(999_999_999.0) as u64;
+    if negative {
+        buffer[len] = b'-';
+        len += 1;
+    }
+    let mut digits = [0u8; 16];
+    let mut count = 0usize;
+    let mut value = magnitude;
+    if value == 0 {
+        digits[0] = b'0';
+        count = 1;
+    } else {
+        while value > 0 && count < digits.len() {
+            digits[count] = b'0' + (value % 10) as u8;
+            value /= 10;
+            count += 1;
+        }
+    }
+    while count > 0 && len < buffer.len() {
+        count -= 1;
+        buffer[len] = digits[count];
+        len += 1;
+    }
+    if event.critical && len < buffer.len() {
+        buffer[len] = b'!';
+        len += 1;
+    }
+    std::str::from_utf8(&buffer[..len]).unwrap_or("0")
 }

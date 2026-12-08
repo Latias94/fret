@@ -30,15 +30,21 @@ impl InspectorController {
                 }
             })
             .collect();
-        let schema = objects.iter().find_map(|target| target.schema.as_deref());
-        let id = schema.map(|schema| SchemaId(schema.type_name.clone()));
+        let schemas: Vec<&fret_data::UiSchema> = objects
+            .iter()
+            .filter_map(|target| target.schema.as_deref())
+            .collect();
+        let intersected = intersect_schemas(&schemas);
+        let id = intersected
+            .as_ref()
+            .map(|schema| SchemaId(schema.type_name.clone()));
         if self.schema != id {
             self.retire_selection();
             self.schema = id;
         }
         let previous = std::mem::take(&mut self.fields);
         self.groups.clear();
-        let Some(schema) = schema else { return };
+        let Some(schema) = intersected else { return };
         let mut active_keys = HashSet::new();
         for meta in &schema.fields {
             let group = GroupId(meta.category.clone().unwrap_or_default());
@@ -480,4 +486,220 @@ fn wrong_collection() -> WriteRejection {
 
 fn stale_draft() -> WriteRejection {
     rejection("map.stale_draft", "The map entry is no longer available")
+}
+
+/// Computes the compatible field intersection across all resolved target schemas.
+///
+/// Homogeneous selections pass through unchanged; heterogeneous selections (e.g. `Light` + `Mesh`)
+/// expose every shared field path whose reflected `FieldKind` intersects cleanly, with conservative
+/// bounds and read-only aggregation and a deterministic composite `type_name`.
+fn intersect_schemas(schemas: &[&fret_data::UiSchema]) -> Option<fret_data::UiSchema> {
+    let (&first, rest) = schemas.split_first()?;
+    if rest
+        .iter()
+        .all(|schema| schema.type_name == first.type_name && *schema == first)
+    {
+        return Some(first.clone());
+    }
+    let mut names: Vec<&str> = schemas
+        .iter()
+        .map(|schema| schema.type_name.as_str())
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    let type_name = SmolStr::from(names.join("+"));
+    let mut fields = Vec::new();
+    for field in &first.fields {
+        let mut merged = field.clone();
+        let mut present_in_all = true;
+        for other in rest {
+            let Some(candidate) = other.fields.iter().find(|f| f.path == field.path) else {
+                present_in_all = false;
+                break;
+            };
+            let Some(next) = intersect_field(&merged, candidate) else {
+                present_in_all = false;
+                break;
+            };
+            merged = next;
+        }
+        if present_in_all {
+            fields.push(merged);
+        }
+    }
+    Some(fret_data::UiSchema { type_name, fields })
+}
+
+fn intersect_field(a: &FieldMeta, b: &FieldMeta) -> Option<FieldMeta> {
+    let kind = intersect_kind(&a.kind, &b.kind)?;
+    let step = match (a.step, b.step) {
+        (Some(sa), Some(sb)) => Some(sa.max(sb)),
+        (Some(s), None) | (None, Some(s)) => Some(s),
+        (None, None) => None,
+    };
+    Some(FieldMeta {
+        path: a.path.clone(),
+        label: if !a.label.is_empty() {
+            a.label.clone()
+        } else {
+            b.label.clone()
+        },
+        category: if a.category == b.category {
+            a.category.clone()
+        } else {
+            a.category.clone().or_else(|| b.category.clone())
+        },
+        kind,
+        read_only: a.read_only || b.read_only,
+        unit: (a.unit == b.unit).then(|| a.unit.clone()).flatten(),
+        precision: match (a.precision, b.precision) {
+            (Some(pa), Some(pb)) => Some(pa.min(pb)),
+            (Some(p), None) | (None, Some(p)) => Some(p),
+            (None, None) => None,
+        },
+        step,
+        tooltip: a.tooltip.clone().or_else(|| b.tooltip.clone()),
+    })
+}
+
+pub(crate) fn kinds_compatible(a: &FieldKind, b: &FieldKind) -> bool {
+    intersect_kind(a, b).is_some()
+}
+
+fn intersect_kind(a: &FieldKind, b: &FieldKind) -> Option<FieldKind> {
+    match (a, b) {
+        (FieldKind::Bool, FieldKind::Bool) => Some(FieldKind::Bool),
+        (FieldKind::String, FieldKind::String) => Some(FieldKind::String),
+        (FieldKind::Color, FieldKind::Color) => Some(FieldKind::Color),
+        (FieldKind::Rgb, FieldKind::Rgb) => Some(FieldKind::Rgb),
+        (
+            FieldKind::Int {
+                min: a_min,
+                max: a_max,
+            },
+            FieldKind::Int {
+                min: b_min,
+                max: b_max,
+            },
+        ) => {
+            let min = match (*a_min, *b_min) {
+                (Some(x), Some(y)) => Some(x.max(y)),
+                (x, y) => x.or(y),
+            };
+            let max = match (*a_max, *b_max) {
+                (Some(x), Some(y)) => Some(x.min(y)),
+                (x, y) => x.or(y),
+            };
+            if min.zip(max).is_some_and(|(lo, hi)| lo > hi) {
+                return None;
+            }
+            Some(FieldKind::Int { min, max })
+        }
+        (
+            FieldKind::UInt {
+                min: a_min,
+                max: a_max,
+            },
+            FieldKind::UInt {
+                min: b_min,
+                max: b_max,
+            },
+        ) => {
+            let min = match (*a_min, *b_min) {
+                (Some(x), Some(y)) => Some(x.max(y)),
+                (x, y) => x.or(y),
+            };
+            let max = match (*a_max, *b_max) {
+                (Some(x), Some(y)) => Some(x.min(y)),
+                (x, y) => x.or(y),
+            };
+            if min.zip(max).is_some_and(|(lo, hi)| lo > hi) {
+                return None;
+            }
+            Some(FieldKind::UInt { min, max })
+        }
+        (
+            FieldKind::Float {
+                min: a_min,
+                max: a_max,
+                drag_speed: a_speed,
+            },
+            FieldKind::Float {
+                min: b_min,
+                max: b_max,
+                drag_speed: b_speed,
+            },
+        ) => {
+            let min = match (*a_min, *b_min) {
+                (Some(x), Some(y)) => Some(x.max(y)),
+                (x, y) => x.or(y),
+            };
+            let max = match (*a_max, *b_max) {
+                (Some(x), Some(y)) => Some(x.min(y)),
+                (x, y) => x.or(y),
+            };
+            if min.zip(max).is_some_and(|(lo, hi)| lo > hi) {
+                return None;
+            }
+            Some(FieldKind::Float {
+                min,
+                max,
+                drag_speed: a_speed.min(*b_speed),
+            })
+        }
+        (FieldKind::Vec2 { drag_speed: a }, FieldKind::Vec2 { drag_speed: b }) => {
+            Some(FieldKind::Vec2 {
+                drag_speed: a.min(*b),
+            })
+        }
+        (FieldKind::Vec3 { drag_speed: a }, FieldKind::Vec3 { drag_speed: b }) => {
+            Some(FieldKind::Vec3 {
+                drag_speed: a.min(*b),
+            })
+        }
+        (FieldKind::Vec4 { drag_speed: a }, FieldKind::Vec4 { drag_speed: b }) => {
+            Some(FieldKind::Vec4 {
+                drag_speed: a.min(*b),
+            })
+        }
+        (FieldKind::Enum(a), FieldKind::Enum(b)) => {
+            let shared: Vec<SmolStr> = a
+                .iter()
+                .filter(|choice| b.iter().any(|other| other == *choice))
+                .cloned()
+                .collect();
+            (!shared.is_empty()).then_some(FieldKind::Enum(shared))
+        }
+        (FieldKind::Asset { types: a }, FieldKind::Asset { types: b }) => {
+            if a.is_empty() {
+                Some(FieldKind::Asset { types: b.clone() })
+            } else if b.is_empty() {
+                Some(FieldKind::Asset { types: a.clone() })
+            } else {
+                let shared: Vec<SmolStr> = a
+                    .iter()
+                    .filter(|kind| b.iter().any(|other| other == *kind))
+                    .cloned()
+                    .collect();
+                (!shared.is_empty()).then_some(FieldKind::Asset { types: shared })
+            }
+        }
+        (FieldKind::Optional(a), FieldKind::Optional(b)) => {
+            Some(FieldKind::Optional(Box::new(intersect_kind(a, b)?)))
+        }
+        (FieldKind::List(a), FieldKind::List(b)) => {
+            Some(FieldKind::List(Box::new(intersect_kind(a, b)?)))
+        }
+        (FieldKind::Map { key: ka, value: va }, FieldKind::Map { key: kb, value: vb }) => {
+            Some(FieldKind::Map {
+                key: Box::new(intersect_kind(ka, kb)?),
+                value: Box::new(intersect_kind(va, vb)?),
+            })
+        }
+        (FieldKind::Record(a), FieldKind::Record(b)) => {
+            let schema = intersect_schemas(&[a, b])?;
+            (!schema.fields.is_empty()).then_some(FieldKind::Record(schema))
+        }
+        _ => None,
+    }
 }

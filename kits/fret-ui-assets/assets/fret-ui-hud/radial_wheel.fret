@@ -1,5 +1,6 @@
 @fret(1)
 
+import "@fret-ui/game/tokens.fret"
 import "cue_profiles.fret"
 
 @layer(components)
@@ -10,14 +11,14 @@ style (.hud-radial) {
     pointer-filter: "ignore-self"
 }
 style (.hud-radial-wheel) {
-    bg: #171c24
-    border-width: 1
-    border-color: #68798a
+    bg: $(hud.panel)
+    border-width: $(hud.outline-width)
+    border-color: $(hud.outline)
     radius: 999
 }
 style (.hud-radial-wheel:focus-visible) {
-    ring-width: 2
-    ring-color: #ade8d9
+    ring-width: $(hud.focus-width)
+    ring-color: $(hud.accent)
     ring-offset: 2
 }
 style (.hud-radial-item) {
@@ -25,10 +26,10 @@ style (.hud-radial-item) {
     height: 28px
     padding-start: 4px
     padding-end: 4px
-    bg: #25323e
-    border-width: 1
-    border-color: #68798a
-    color: #f3f6fa
+    bg: $(hud.band)
+    border-width: $(hud.outline-width)
+    border-color: $(hud.outline)
+    color: $(hud.ink)
     font-size: 12px
     text-align: "center"
     vertical-align: "center"
@@ -37,24 +38,24 @@ style (.hud-radial-item) {
     pointer-filter: "ignore-tree"
 }
 style (.hud-radial-item:selected) {
-    bg: #ade8d9
-    color: #171c24
-    border-color: #ade8d9
+    bg: $(hud.accent)
+    color: $(hud.panel)
+    border-color: $(hud.accent)
 }
 style (.hud-radial-item:disabled) {
-    opacity: 0.55
+    opacity: $(hud.disabled-opacity)
 }
 style (.hud-radial-cancel) {
     min-height: 32px
     padding: 6px
-    color: #f3f6fa
-    bg: #25323e
-    border-width: 1
-    border-color: #68798a
+    color: $(hud.ink)
+    bg: $(hud.band)
+    border-width: $(hud.outline-width)
+    border-color: $(hud.outline)
 }
 style (.hud-radial-cancel:focus-visible) {
-    ring-width: 2
-    ring-color: #ade8d9
+    ring-width: $(hud.focus-width)
+    ring-color: $(hud.accent)
 }
 export struct RadialItem {
     id: String

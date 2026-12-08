@@ -52,7 +52,7 @@ fn generated_fixture_compiles_and_pins_the_descriptor_schema() {
     };
     assert_eq!(
         generate(&blueprint, &options).unwrap().code,
-        include_str!("fixtures/typed.rs"),
+        include_str!("fixtures/typed.rs").replace("\r\n", "\n"),
     );
     assert_eq!(generated::ENGINE_SCHEMA_DIGEST, manifest.digest());
     options.engine_schema.as_mut().unwrap().general_properties = "0".repeat(64);

@@ -95,8 +95,17 @@ fn descriptor() -> TagDescriptor {
             ],
             [
                 ("path", "String"),
+                ("section", "String"),
+                ("section_expanded", "Bool"),
+                ("depth", "Int"),
                 ("favorite", "Bool"),
                 ("in_favorites", "Bool"),
+                ("override_state", "String"),
+                ("keyframe", "String"),
+                ("collapsible", "Bool"),
+                ("child_count", "Int"),
+                ("match_start", "Int"),
+                ("match_end", "Int"),
             ],
         ),
         record(
@@ -124,7 +133,11 @@ fn descriptor() -> TagDescriptor {
                 ("driven", "Bool", false),
                 ("read_only_reason", "String", true),
             ],
-            [("draft", "InspectorDraft")],
+            [
+                ("draft", "InspectorDraft"),
+                ("color", "Consensus<Color>"),
+                ("asset_types", "List<String>"),
+            ],
         ),
         record(
             "InspectorDraft",
@@ -219,6 +232,7 @@ struct ChannelRoute {
     channel: Option<VectorChannel>,
     generation: (u64, u64),
     numeric: bool,
+    color_exposure: bool,
 }
 
 /// Publishes typed rows from a mounted `reflection_inspector` and settles its requests.
@@ -301,6 +315,7 @@ impl ModelInspectorParts {
             let mut rows = Vec::new();
             let mut routes = HashMap::new();
             let view = controller.view();
+            let filter_query = view.filter.trim().to_lowercase();
             for field in view.favorites {
                 let prefix = favorite_row_prefix(&field.meta.path);
                 project_field(
@@ -308,13 +323,33 @@ impl ModelInspectorParts {
                     field,
                     has_request,
                     &prefix,
+                    "",
+                    true,
+                    0,
+                    &filter_query,
                     &mut rows,
                     &mut routes,
                 );
             }
-            for section in view.sections.into_iter().filter(|section| section.expanded) {
+            for section in view.sections {
+                let section_name = section.id.0.clone();
+                let expanded = section.expanded;
+                if !expanded {
+                    continue;
+                }
                 for field in section.fields {
-                    project_field(controller, field, has_request, "", &mut rows, &mut routes);
+                    project_field(
+                        controller,
+                        field,
+                        has_request,
+                        "",
+                        &section_name,
+                        expanded,
+                        0,
+                        &filter_query,
+                        &mut rows,
+                        &mut routes,
+                    );
                 }
             }
             mount.publish_typed_controller_output(
@@ -376,6 +411,30 @@ impl ModelInspectorParts {
         {
             return InspectorAction::Handled;
         }
+        if let Some(fields) = payload.as_ref().and_then(UiValue::as_object)
+            && let Some(op) = fields.get("op").and_then(UiValue::as_str)
+            && let Some(path) = fields.get("path").and_then(UiValue::as_str)
+        {
+            match op {
+                "toggle_section" => {
+                    controller.toggle_section(&crate::GroupId(path.into()));
+                    return InspectorAction::Handled;
+                }
+                "toggle_favorite" => {
+                    if let Some(schema) = controller.view().schema {
+                        controller.toggle_favorite(schema, path);
+                    }
+                    return InspectorAction::Handled;
+                }
+                "revert_override" => {
+                    return edit_result(controller.revert_override(path, sink).map(Some));
+                }
+                "toggle_keyframe" => {
+                    return edit_result(controller.toggle_keyframe(path, sink).map(Some));
+                }
+                _ => return InspectorAction::Handled,
+            }
+        }
         let request = payload
             .as_ref()
             .and_then(UiValue::as_object)
@@ -388,13 +447,14 @@ impl ModelInspectorParts {
         if controller.row_generation(&route.path) != route.generation {
             return InspectorAction::Handled;
         }
+        let supports_relative = route.numeric || route.color_exposure;
         let (phase, reason, mode) = match &published.edit {
             Some(edit) if edit.tx == *tx => {
                 let mode = match &edit.mode {
-                    EditMode::RelativeDelta(delta) if route.numeric && delta.is_finite() => {
+                    EditMode::RelativeDelta(delta) if supports_relative && delta.is_finite() => {
                         Some(edit.mode.clone())
                     }
-                    EditMode::ScaleRatio(ratio) if route.numeric && ratio.is_finite() => {
+                    EditMode::ScaleRatio(ratio) if supports_relative && ratio.is_finite() => {
                         Some(edit.mode.clone())
                     }
                     EditMode::RelativeDelta(_) | EditMode::ScaleRatio(_) => None,
@@ -468,11 +528,16 @@ fn public_port(mount: &MountedBlueprint, store: &DataStore, root: NodeId, key: &
     mount.active_prop(store, root, key).unwrap_or(UiValue::Null)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn project_field(
     controller: &InspectorController,
     field: FieldView,
     has_request: bool,
     prefix: &str,
+    section_name: &str,
+    section_expanded: bool,
+    depth: i64,
+    filter_query: &str,
     rows: &mut Vec<UiValue>,
     routes: &mut HashMap<SmolStr, ChannelRoute>,
 ) {
@@ -515,28 +580,48 @@ fn project_field(
                         channel: Some(channel.channel),
                         generation,
                         numeric: true,
+                        color_exposure: false,
                     },
                 );
             }
             record
         })
         .collect();
-    let scalar = match crate::collections::payload_kind(&field.meta.kind) {
-        FieldKind::Float { .. } => ("number", Vec::new()),
-        FieldKind::Bool => ("boolean", Vec::new()),
-        FieldKind::String => ("text", Vec::new()),
+    let payload = crate::collections::payload_kind(&field.meta.kind);
+    let (kind, choices, asset_types) = match payload {
+        FieldKind::Float { .. } => ("number", Vec::new(), Vec::new()),
+        FieldKind::Int { .. } => ("int", Vec::new(), Vec::new()),
+        FieldKind::UInt { .. } => ("uint", Vec::new(), Vec::new()),
+        FieldKind::Bool => ("boolean", Vec::new(), Vec::new()),
+        FieldKind::String => ("text", Vec::new(), Vec::new()),
+        FieldKind::Color => ("color", Vec::new(), Vec::new()),
+        FieldKind::Rgb => ("rgb", Vec::new(), Vec::new()),
+        FieldKind::Asset { types } => (
+            "asset",
+            Vec::new(),
+            types
+                .iter()
+                .map(|ty| UiValue::from(ty.as_str()))
+                .collect::<Vec<_>>(),
+        ),
+        FieldKind::Record(_) => ("record", Vec::new(), Vec::new()),
+        FieldKind::List(_) => ("list", Vec::new(), Vec::new()),
+        FieldKind::Map { .. } => ("map", Vec::new(), Vec::new()),
         FieldKind::Enum(choices) => (
             "enum",
             choices
                 .iter()
                 .map(|choice| object([("id", choice.as_str().into())]))
                 .collect::<Vec<_>>(),
+            Vec::new(),
         ),
-        _ => ("unavailable", Vec::new()),
+        _ => ("unavailable", Vec::new(), Vec::new()),
     };
-    let (kind, choices) = scalar;
+    let is_numeric = matches!(kind, "number" | "int" | "uint");
+    let is_color = matches!(kind, "color" | "rgb");
+    let is_container = matches!(kind, "record" | "list" | "map");
     let scalar = {
-        let editable = editable && kind != "unavailable";
+        let editable = editable && !matches!(kind, "unavailable" | "record" | "list" | "map");
         let reading = channel_consensus(field.value.clone());
         let unavailable = object([("Unavailable", "Unavailable".into())]);
         let id = format_smolstr!("{row}/scalar");
@@ -547,7 +632,8 @@ fn project_field(
                     path: path.clone(),
                     channel: None,
                     generation,
-                    numeric: kind == "number",
+                    numeric: is_numeric,
+                    color_exposure: is_color,
                 },
             );
         }
@@ -556,7 +642,7 @@ fn project_field(
             ("kind", kind.into()),
             (
                 "number",
-                if kind == "number" {
+                if is_numeric {
                     reading.clone()
                 } else {
                     unavailable.clone()
@@ -572,12 +658,14 @@ fn project_field(
             ),
             (
                 "text",
-                if matches!(kind, "text" | "enum") {
-                    reading
+                if matches!(kind, "text" | "enum" | "asset") {
+                    reading.clone()
                 } else {
-                    unavailable
+                    unavailable.clone()
                 },
             ),
+            ("color", if is_color { reading } else { unavailable }),
+            ("asset_types", UiValue::List(asset_types.into())),
             ("choices", UiValue::List(choices.into())),
             ("editable", editable.into()),
             ("driven", field.driven.into()),
@@ -596,18 +684,84 @@ fn project_field(
     } else {
         field.meta.label
     };
+    let (match_start, match_end) = fuzzy_match_span(&label, filter_query);
+    let override_state = match field.override_state {
+        Consensus::Same(crate::OverrideState::Overridden) => "overridden",
+        Consensus::Same(crate::OverrideState::Inherited) => "inherited",
+        Consensus::Mixed => "mixed",
+        _ => "unsupported",
+    };
+    let keyframe = match field.keyframe {
+        Consensus::Same(crate::KeyframeMark::KeyedAtPlayhead) => "keyed",
+        Consensus::Same(crate::KeyframeMark::AnimatedUnkeyed) => "animated_unkeyed",
+        Consensus::Same(crate::KeyframeMark::Unanimated) => "unanimated",
+        Consensus::Mixed => "mixed",
+        _ => "unsupported",
+    };
+    let child_count = field.children.len() as i64;
     rows.push(object([
         ("id", row.into()),
         ("label", label.into()),
         ("path", path.clone().into()),
+        ("section", section_name.into()),
+        ("section_expanded", section_expanded.into()),
+        ("depth", UiValue::I64(depth)),
         ("favorite", field.favorite.into()),
         ("in_favorites", (!prefix.is_empty()).into()),
+        ("override_state", override_state.into()),
+        ("keyframe", keyframe.into()),
+        ("collapsible", (is_container || child_count > 0).into()),
+        ("child_count", UiValue::I64(child_count)),
+        (
+            "match_start",
+            match_start.map_or(UiValue::Null, UiValue::I64),
+        ),
+        ("match_end", match_end.map_or(UiValue::Null, UiValue::I64)),
         ("channels", UiValue::List(channels)),
         ("scalar", scalar),
     ]));
     for child in field.children {
-        project_field(controller, child, has_request, prefix, rows, routes);
+        project_field(
+            controller,
+            child,
+            has_request,
+            prefix,
+            section_name,
+            section_expanded,
+            depth + 1,
+            filter_query,
+            rows,
+            routes,
+        );
     }
+}
+
+fn fuzzy_match_span(label: &str, query_lower: &str) -> (Option<i64>, Option<i64>) {
+    if query_lower.is_empty() {
+        return (None, None);
+    }
+    let lower = label.to_lowercase();
+    if let Some(start) = lower.find(query_lower) {
+        return (Some(start as i64), Some((start + query_lower.len()) as i64));
+    }
+    let mut query_chars = query_lower.chars();
+    let Some(mut target) = query_chars.next() else {
+        return (None, None);
+    };
+    let mut first = None;
+    for (idx, ch) in lower.char_indices() {
+        if ch == target {
+            if first.is_none() {
+                first = Some(idx);
+            }
+            let last = idx + ch.len_utf8();
+            match query_chars.next() {
+                Some(next) => target = next,
+                None => return (first.map(|v| v as i64), Some(last as i64)),
+            }
+        }
+    }
+    (None, None)
 }
 
 fn draft_model(draft: Option<FieldDraft>) -> UiValue {

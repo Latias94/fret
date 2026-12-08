@@ -316,42 +316,46 @@ impl BaseRuntime {
             },
         };
         let mut busy = false;
-        self.timed.retain(|&id| {
-            let Some(control) = self.controls.get_mut(id) else {
-                return false;
-            };
-            let Behavior::Menus(menu) = &mut control.behavior else {
-                return true;
-            };
-            let Some(hold) = menu.context_hold else {
-                return true;
-            };
-            if hold.surface != input.surface {
-                return true;
-            }
-            let cancel = match *input.event {
-                InputEvent::PointerDown { .. } if input.pointer_device == hold.contact.0 => {
-                    let same_mount = input.target.is_some_and(|target| {
-                        input.tree.same_interaction_mount(hold.target, target)
-                    });
-                    busy |= same_mount;
-                    same_mount
+        let cancelled: SmallVec<[_; 4]> = self
+            .timed
+            .iter()
+            .copied()
+            .filter(|&id| {
+                let Behavior::Menus(menu) = &self.controls[id].behavior else {
+                    return false;
+                };
+                let Some(hold) = menu.context_hold else {
+                    return false;
+                };
+                if hold.surface != input.surface {
+                    return false;
                 }
-                InputEvent::WindowFocus(false) => true,
-                InputEvent::PointerMove { id, point, .. } if contact == Some(hold.contact) => {
-                    (point[0] - hold.point[0]).hypot(point[1] - hold.point[1])
-                        > input.tree.gesture_slop(id)
+                match *input.event {
+                    InputEvent::PointerDown { .. } if input.pointer_device == hold.contact.0 => {
+                        let same_mount = input.target.is_some_and(|target| {
+                            input.tree.same_interaction_mount(hold.target, target)
+                        });
+                        busy |= same_mount;
+                        same_mount
+                    }
+                    InputEvent::WindowFocus(false) => true,
+                    InputEvent::PointerMove { id, point, .. } if contact == Some(hold.contact) => {
+                        (point[0] - hold.point[0]).hypot(point[1] - hold.point[1])
+                            > input.tree.gesture_slop(id)
+                    }
+                    InputEvent::PointerUp { .. }
+                    | InputEvent::PointerLeave { .. }
+                    | InputEvent::PointerCancel { .. } => contact == Some(hold.contact),
+                    _ => false,
                 }
-                InputEvent::PointerUp { .. }
-                | InputEvent::PointerLeave { .. }
-                | InputEvent::PointerCancel { .. } => contact == Some(hold.contact),
-                _ => false,
-            };
-            if cancel {
+            })
+            .collect();
+        for id in cancelled {
+            if let Behavior::Menus(menu) = &mut self.controls[id].behavior {
                 menu.context_hold = None;
             }
-            !cancel || menu.hover.is_some()
-        });
+            self.sync_menu_deadline(input.tree, id);
+        }
         let InputEvent::PointerDown {
             button: PointerButton::Primary,
             point,
@@ -368,7 +372,6 @@ impl BaseRuntime {
                 .tree
                 .can_interact_in(input.surface, target, Interaction::Activate)
             && let Some(id) = self.context_menu_at(input.tree, target)
-            && self.timed.insert(input.tree, id, self.controls[id].root)
             && let Behavior::Menus(menu) = &mut self.controls[id].behavior
             && menu.context_hold.is_none()
         {
@@ -379,9 +382,12 @@ impl BaseRuntime {
                 identity: input.tree.semantics_id(target),
                 capture: input.tree.pointer_capture_for_device(device, pointer),
                 point,
-                remaining: CONTEXT_HOLD_DELAY,
+                deadline: self
+                    .timed
+                    .now(input.tree)
+                    .saturating_add(CONTEXT_HOLD_DELAY),
             });
-            input.tree.request_anim_frame(target);
+            self.sync_menu_deadline(input.tree, id);
         }
     }
 }
@@ -394,7 +400,7 @@ pub(super) struct ContextHold {
     pub(super) identity: u64,
     pub(super) capture: Option<PointerCapture>,
     pub(super) point: [f32; 2],
-    pub(super) remaining: Duration,
+    pub(super) deadline: Duration,
 }
 
 pub(super) fn visible_menu_bounds(

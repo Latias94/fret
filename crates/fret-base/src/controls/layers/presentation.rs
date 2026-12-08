@@ -247,6 +247,10 @@ impl BaseRuntime {
                 self.cancel_layer_close(tree, id, blocked);
             }
         }
+        let blocked = self.controls[id].spec.kind == ControlKind::Tooltip
+            && self.controls[id]
+                .decorator_anchor
+                .is_some_and(|anchor| self.anchor_has_open_popover(tree, anchor));
         let now = self.timed.now(tree);
         let control = &mut self.controls[id];
         let root = control.root;
@@ -407,6 +411,7 @@ impl BaseRuntime {
             layers.hover.dwell = None;
         }
         if requested
+            && !blocked
             && has_exit
             && available
             && permitted
@@ -540,6 +545,47 @@ impl BaseRuntime {
             .collect();
         for id in changed {
             self.project(tree, id);
+        }
+    }
+
+    pub(in crate::runtime) fn anchor_has_open_popover(
+        &self,
+        tree: &UiTree,
+        anchor: NodeId,
+    ) -> bool {
+        self.part_decorators(anchor).iter().copied().any(|id| {
+            matches!(&self.controls[id].behavior, Behavior::Layers(layers)
+                if layers.kind == ControlKind::Popover && layers.presented(tree))
+        })
+    }
+
+    pub(in crate::runtime) fn sync_sibling_tooltips(&mut self, tree: &mut UiTree, id: ControlId) {
+        let control = &self.controls[id];
+        let Some(anchor) = control
+            .decorator_anchor
+            .filter(|_| control.spec.kind == ControlKind::Popover)
+        else {
+            return;
+        };
+        if !self.anchor_has_open_popover(tree, anchor) {
+            return;
+        }
+        let tips: SmallVec<[_; 2]> = self
+            .part_decorators(anchor)
+            .iter()
+            .copied()
+            .filter(|&sibling| self.controls[sibling].spec.kind == ControlKind::Tooltip)
+            .collect();
+        for sibling in tips {
+            let control = &mut self.controls[sibling];
+            if let Behavior::Layers(layers) = &mut control.behavior {
+                layers.hover.dwell = None;
+                layers.hover.suppressed = true;
+                if !matches!(control.port, crate::ValuePort::TwoWay { .. }) {
+                    control.value_state.accepted = UiValue::Bool(false);
+                }
+            }
+            self.project(tree, sibling);
         }
     }
 

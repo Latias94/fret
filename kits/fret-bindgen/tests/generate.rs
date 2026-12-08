@@ -48,7 +48,7 @@ fn fixture_options() -> Options {
 fn output_matches_compiled_fixture() {
     let blueprint = parse_blueprint(SOURCE).unwrap();
     let result = generate(&blueprint, &fixture_options()).unwrap();
-    assert_eq!(result.code, GENERATED);
+    assert_eq!(result.code, GENERATED.replace("\r\n", "\n"));
     assert!(result.dependencies.is_empty());
 }
 

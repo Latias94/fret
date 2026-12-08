@@ -12,6 +12,7 @@ pub mod compass;
 pub mod hotbar;
 pub mod hud_root;
 pub mod inventory;
+pub mod materials;
 pub mod minimap;
 pub mod mount;
 pub mod narrative;

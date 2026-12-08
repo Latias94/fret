@@ -1,13 +1,17 @@
-// fret-story {"schema": 1, "id": "game.tactical-hud", "title": "Tactical HUD", "symbols": ["Scoreboard", "DeathRecap", "ObjectiveBanner", "HudLabel", "HudProgress"], "viewport": [800, 600]}
+// fret-story {"schema": 1, "id": "game.tactical-hud", "title": "Tactical HUD", "symbols": ["Scoreboard", "DeathRecap", "ObjectiveBanner", "HudLabel", "HudProgress", "HudSafeFrame", "VitalBar", "ActionPromptChip", "InventorySlotCard", "WorldMarkerPin"], "viewport": [800, 680]}
 @fret(1)
 
 @story("game.tactical-hud")
 
 import "@fret-ui/game/tokens.fret" as game
 import "@fret-ui/game/components/_primitives.fret"
+import "@fret-ui/game/components/combat_vitals.fret"
 import "@fret-ui/game/components/death_recap.fret"
+import "@fret-ui/game/components/hud_safe_frame.fret"
+import "@fret-ui/game/components/inventory_grid.fret"
 import "@fret-ui/game/components/objective_banner.fret"
 import "@fret-ui/game/components/scoreboard.fret"
+import "@fret-ui/game/components/world_marker_pin.fret"
 
 state teams: List<ScoreboardTeam> = [
     {
@@ -53,6 +57,19 @@ export template Story {
             width: 240px
             HudLabel(label: "Shield charge")
             HudProgress(label: "Shield charge", progress: 0.6, ink: $(game::resource.shield), meter: true)
+        }
+        HudSafeFrame(band: "action", label: "Combat overlay") {
+            slot content {
+                row {
+                    gap: 12px
+                    flex-wrap: "wrap"
+                    align-items: "center"
+                    VitalBar(label: "Health", kind: "health", current: 0.72, ghost: 0.85, shield: 0.25, readout: "72 / 100")
+                    ActionPromptChip(glyph: "E", action_label: "Interact")
+                    InventorySlotCard(label: "Medkit", quantity: 3, rarity: "rare", selected: true)
+                    WorldMarkerPin(label: "Relay", distance: "120m", faction: "friendly")
+                }
+            }
         }
     }
 }

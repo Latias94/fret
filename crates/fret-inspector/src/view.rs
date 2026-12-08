@@ -178,17 +178,17 @@ impl ReadTarget<'_> {
             return sample;
         };
         let path = meta.path.as_str();
-        if self
+        let Some(target_kind) = self
             .schema
             .as_ref()
             .and_then(|schema| schema.field_kind(path))
-            != Some(&meta.kind)
-        {
+            .filter(|target_kind| crate::inspector::kinds_compatible(target_kind, &meta.kind))
+        else {
             sample.value = Err(ReasonId("field.incompatible".into()));
             return sample;
-        }
+        };
         sample.value = match object.get_field(path) {
-            Some(value) if meta.kind.accepts_value(&value) => Ok(value),
+            Some(value) if target_kind.accepts_value(&value) => Ok(value),
             Some(_) => Err(ReasonId("field.incompatible".into())),
             None => Err(ReasonId("field.unavailable".into())),
         };

@@ -1,0 +1,97 @@
+@fret(1)
+
+import "../tokens.fret"
+
+@layer(components)
+
+style (.game-inv-slot) {
+    position: "relative"
+    min-width: 56px * $(view.scale)
+    min-height: 56px * $(view.scale)
+    padding: $(hud.space-xs) * $(view.scale)
+    gap: 2px * $(view.scale)
+    justify-content: "space-between"
+    bg: $(hud.panel)
+    border-width: $(hud.outline-width)
+    border-color: $(hud.outline)
+    radius: $(hud.radius)
+    cursor: "pointer"
+}
+style (.game-inv-slot.rarity-rare) { border-color: $(rarity.rare) }
+style (.game-inv-slot.rarity-epic) { border-color: $(rarity.epic) }
+style (.game-inv-slot.rarity-legendary) { border-color: $(rarity.legendary) }
+style (.game-inv-slot:selected) {
+    bg: $(hud.band)
+    border-color: $(hud.accent)
+}
+style (.game-inv-slot:focus-visible) {
+    ring-width: $(hud.focus-width)
+    ring-color: $(hud.accent)
+    ring-offset: 1
+}
+style (.game-inv-slot:disabled) {
+    opacity: $(hud.disabled-opacity)
+    cursor: "auto"
+}
+style (.game-inv-label) {
+    color: $(hud.ink)
+    font-family: $(hud.font)
+    font-size: $(hud.label-size) * $(view.scale)
+    font-weight: 600
+}
+style (.game-inv-qty) {
+    color: $(hud.muted)
+    font-family: $(hud.font)
+    font-size: $(hud.label-size) * $(view.scale)
+    font-variant-numeric: "tabular"
+}
+style (.game-inv-cooldown-track) {
+    width: 100%
+    height: 3px * $(view.scale)
+    bg: $(hud.track)
+}
+style (.game-inv-cooldown-fill) {
+    width: 100%
+    height: 100%
+    origin-x: 0
+    bg: $(hud.accent)
+}
+
+export template InventorySlotCard {
+    param label: String = "Empty"
+    param quantity: Int = 0
+    param rarity: "common" | "rare" | "epic" | "legendary" = "common"
+    param cooldown: Number = 0
+    param selected: Bool = false
+    param disabled: Bool = false
+    event activate()
+    forward root: Props<Layout, Paint, A11y>
+    let cd = clamp(cooldown, 0, 1)
+    button &slot @class(rarity-rare, rarity == "rare") @class(rarity-epic, rarity == "epic") @class(rarity-legendary, rarity == "legendary") ...root export @part(root) {
+        class: "game-inv-slot"
+        selected: selected
+        disabled: disabled
+        aria-label: label
+        on click => emit self::activate()
+        text(label) {
+            class: "game-inv-label"
+            pointer-filter: "ignore-tree"
+        }
+        if (quantity > 1) {
+            text(f"x{quantity}") {
+                class: "game-inv-qty"
+                pointer-filter: "ignore-tree"
+            }
+        }
+        if (cd > 0) {
+            box &cd_track {
+                class: "game-inv-cooldown-track"
+                pointer-filter: "ignore-tree"
+                box &cd_fill {
+                    class: "game-inv-cooldown-fill"
+                    scale-x: cd
+                }
+            }
+        }
+    }
+}

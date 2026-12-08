@@ -1,0 +1,40 @@
+@fret(1)
+
+import "../tokens.fret"
+
+@layer(components)
+
+style (.game-safe-frame) {
+    position: "relative"
+    width: 100%
+    height: 100%
+    pointer-filter: "ignore-self"
+}
+style (.game-safe-frame-inner) {
+    position: "absolute"
+    pointer-filter: "ignore-self"
+}
+
+// Container-relative HUD safe frame honoring desktop/handheld/TV 90% title-safe and
+// 95% action-safe overscan insets and split-screen pane containment.
+export template HudSafeFrame {
+    param band: "title" | "action" = "action"
+    param label: String = "HUD Safe Area"
+    forward root: Props<Layout, Paint, A11y>
+    computed edge_inset: Length = band == "title" ? $(view.title-inset) : $(view.action-inset)
+    box &safe_frame ...root export @part(root) {
+        key: "game-safe-frame"
+        class: "game-safe-frame"
+        role: "group"
+        aria-label: label
+        box &safe_inner export @part(content) {
+            key: "game-safe-inner"
+            class: "game-safe-frame-inner"
+            inset-top: edge_inset
+            inset-bottom: edge_inset
+            inset-start: edge_inset
+            inset-end: edge_inset
+            slot content {}
+        }
+    }
+}

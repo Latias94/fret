@@ -1,0 +1,231 @@
+// Dense Studio workbench DataTable skin consuming `kits/fret-table` (`DATA_TABLE_TAG`).
+// Supports both virtualized `TableWindow` projection (omit `rows` and register `DATA_TABLE_TAG`)
+// and static preview rows [{ id, cells [{ id, label }] }] with tabular monospace numeric columns.
+@fret(1)
+
+export enum StudioDataTableVariant { default, embedded }
+
+export struct StudioDataTableColumn {
+    id: RowKey
+    label: String
+}
+
+export struct StudioDataTableRow {
+    id: RowKey
+    cells: List<StudioDataTableColumn>
+}
+
+@style-facts {
+    variant: StudioDataTableVariant
+}
+
+layer components {
+    style (.studio-data-table) {
+        width: 100%
+        min-width: 0px
+        flex-direction: "column"
+        clip-children: true
+        bg: $(surface.panel)
+        border-width: 1
+        border-color: $(border.subtle)
+        radius: $(radius.sm)
+    }
+    style (.studio-data-table[variant=embedded]) {
+        border-width: 0
+        radius: 0px
+    }
+    export style (.studio-data-table-columns) {
+        width: 100%
+        align-items: "center"
+        flex-shrink: 0
+        border-bottom-width: 1
+        border-color: $(border.subtle)
+        bg: $(surface.section)
+    }
+    style (.studio-data-table-viewport) {
+        width: 100%
+        flex-direction: "column"
+        flex-shrink: 0
+        clip-children: true
+        overscroll-behavior: "contain"
+        bg: $(surface.input)
+    }
+    export style (.studio-data-table-row) {
+        width: 100%
+        align-items: "center"
+        flex-shrink: 0
+        bg: $(surface.input)
+        border-bottom-width: 1
+        border-color: $(border.subtle)
+        @transition(bg, 60.0ms, "ease-out")
+    }
+    export style (.studio-data-table-row:hover:not(:selected)) {
+        bg: $(surface.hover)
+    }
+    export style (.studio-data-table-row.last-row) {
+        border-bottom-width: 0
+    }
+    export style (.studio-data-table-cell) {
+        width: 0px
+        min-width: 0px
+        flex-grow: 1
+        padding-y: $(space.xs)
+        padding-start: $(space.sm)
+        padding-end: $(space.sm)
+        color: $(text.primary)
+        font-family: $(font.ui)
+        font-size: $(font.size-sm)
+        text-align: "start"
+        text-overflow: "ellipsis"
+        max-lines: 1
+        font-variant-numeric: "tabular"
+    }
+    export style (.studio-data-table-cell.studio-data-table-column) {
+        color: $(text.secondary)
+        font-weight: 600
+    }
+    export style (.studio-data-table-cell:not(.studio-data-table-column):hover:not(:selected)) {
+        bg: $(surface.hover)
+    }
+    export style (.studio-data-table-row:selected, .studio-data-table-cell:selected) {
+        bg: $(accent.subtle)
+        inset-shadow-color: $(border.focus)
+        inset-shadow-spread: 1px
+    }
+    export style (.studio-data-table-row:focus-visible, .studio-data-table-cell:focus-visible, .studio-data-table-sort-header:focus-visible) {
+        ring-color: $(border.focus)
+        ring-width: 2
+        ring-offset: -2px
+    }
+    style (.studio-data-table-empty) {
+        width: 100%
+        padding: $(space.md)
+        color: $(text.secondary)
+        font-family: $(font.ui)
+        font-size: $(font.size-sm)
+    }
+}
+
+export template DataTable {
+    param label: String = "Studio data table"
+    param variant: StudioDataTableVariant = default
+    param row_height: Int = 24
+    param viewport_height: Int = 120
+    param columns: List<StudioDataTableColumn>? = null
+    param rows: List<StudioDataTableRow>? = null
+    param selected: RowKey? = null
+    param empty: Bool = false
+    param empty_label: String = "No entries"
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    box &data_table export @part(root) @fact(variant, variant) ...root {
+        key: "studio_data_table"
+        class: "studio-data-table"
+        role: "table"
+        aria-label: label
+        if (has_slot("header")) {
+            box &data_table_header @part(header) {
+                width: 100%
+                min-height: $(density.section)
+                align-items: "center"
+                gap: $(space.sm)
+                padding-x: $(space.md)
+                padding-y: $(space.xs)
+                bg: $(surface.section)
+                border-bottom-width: 1
+                border-color: $(border.subtle)
+                slot header
+            }
+        }
+        if (has_slot("columns") || len(columns) > 0) {
+            box &data_table_columns @part(columns) @class(studio-data-table-windowed, rows == null && !has_slot("columns")) {
+                key: "studio_data_table_columns"
+                class: "studio-data-table-columns"
+                role: "row"
+                style (.studio-data-table-windowed) { height: row_height }
+                slot columns {
+                    if (rows == null) {
+                        for column in (columns) key (column.id) {
+                            box @part(column-clip) {
+                                width: 0px
+                                height: 100%
+                                flex-grow: 1
+                                clip-children: true
+                                pointer-filter: "ignore-self"
+                                box @part(column) {
+                                    key: column.id
+                                    class: "studio-data-table-sort-header"
+                                    width: 100%
+                                    height: 100%
+                                    align-items: "center"
+                                    role: "columnheader"
+                                    aria-label: column.label
+                                    cursor: "pointer"
+                                    style (:hover) { bg: $(surface.hover) }
+                                    text(column.label) {
+                                        class: "studio-data-table-cell studio-data-table-column"
+                                        role: "box"
+                                        pointer-filter: "ignore-tree"
+                                    }
+                                }
+                                box @part(resize-divider) {
+                                    key: "data_table_resize"
+                                    position: "absolute"
+                                    inset-right: 0px
+                                    width: 6px
+                                    height: 100%
+                                    cursor: "col-resize"
+                                    pointer-filter: "stop"
+                                    style (:hover, :active) { bg: $(border.focus) }
+                                }
+                            }
+                        }
+                    } else {
+                        for column in (columns) key (column.id) {
+                            text &data_table_column @part(column) {
+                                key: column.id
+                                class: "studio-data-table-cell studio-data-table-column"
+                                role: "columnheader"
+                                value: column.label
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        data_table &data_table_viewport @part(viewport) {
+            key: "studio_data_table_viewport"
+            class: "studio-data-table-viewport"
+            role: "box"
+            row-height: row_height
+            height: viewport_height
+            if (empty == true || (rows != null && len(rows) == 0 && !has_slot("row"))) {
+                slot empty {
+                    text &data_table_empty @part(empty) {
+                        class: "studio-data-table-empty"
+                        value: empty_label
+                    }
+                }
+            }
+            slot row {
+                for row, index in (rows) key (row.id) {
+                    box &data_table_row @part(row) @class(last-row, index + 1 == len(rows)) {
+                        key: "studio_data_table_row"
+                        class: "studio-data-table-row"
+                        role: "row"
+                        height: row_height
+                        selected: row.id == selected
+                        slot cell(row: row) {
+                            for cell in (row.cells) key (cell.id) {
+                                text &data_table_cell @part(cell) {
+                                    class: "studio-data-table-cell"
+                                    role: "cell"
+                                    value: cell.label
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

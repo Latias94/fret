@@ -1,5 +1,6 @@
 @fret(1)
 
+import "@fret-ui/game/tokens.fret"
 import "cue_profiles.fret"
 
 @layer(components)
@@ -9,17 +10,17 @@ style (.hud-dialog) {
     max-width: 560px
     padding: 12px
     gap: 8px
-    bg: #171c24
-    border-width: 1
-    border-color: #68798a
+    bg: $(hud.panel)
+    border-width: $(hud.outline-width)
+    border-color: $(hud.outline)
 }
 style (.hud-dialog-speaker) {
-    color: #ade8d9
+    color: $(hud.accent)
     font-size: 13px
     font-weight: 700
 }
 style (.hud-dialog-line) {
-    color: #f3f6fa
+    color: $(hud.ink)
     font-size: 15px
 }
 style (.hud-dialog-actions) {
@@ -29,21 +30,21 @@ style (.hud-dialog-actions) {
 style (.hud-dialog-action) {
     min-height: 32px
     padding: 6px
-    bg: #25323e
-    border-width: 1
-    border-color: #68798a
-    color: #f3f6fa
+    bg: $(hud.band)
+    border-width: $(hud.outline-width)
+    border-color: $(hud.outline)
+    color: $(hud.ink)
     cursor: "pointer"
 }
 style (.hud-dialog-action:hover) {
-    border-color: #f3f6fa
+    border-color: $(hud.ink)
 }
 style (.hud-dialog-action:focus-visible) {
-    ring-width: 2
-    ring-color: #ade8d9
+    ring-width: $(hud.focus-width)
+    ring-color: $(hud.accent)
 }
 style (.hud-dialog-action:disabled) {
-    opacity: 0.55
+    opacity: $(hud.disabled-opacity)
     cursor: "auto"
 }
 

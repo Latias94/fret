@@ -10,8 +10,9 @@ const SPEC: &str = include_str!("../../../docs/fret-language-spec.md");
 #[test]
 fn formats_multiline_node_match_patterns() {
     let fixture =
-        include_str!("../../../crates/fret-syntax/tests/fixtures/multiline_match_node.fret");
-    for input in [fixture.to_owned(), fixture.replace('\n', "\r\n")] {
+        include_str!("../../../crates/fret-syntax/tests/fixtures/multiline_match_node.fret")
+            .replace("\r\n", "\n");
+    for input in [fixture.clone(), fixture.replace('\n', "\r\n")] {
         for line_width in [35, 100] {
             let options = FormatOptions {
                 line_width,
@@ -95,8 +96,9 @@ fn formats_pre_freeze_syntax_with_stable_normalized_trees_and_edits() {
         ast::{self, AstNode},
     };
 
-    let fixture = include_str!("../../../crates/fret-syntax/tests/fixtures/pre_freeze.fret");
-    for input in [fixture.to_owned(), fixture.replace('\n', "\r\n")] {
+    let fixture = include_str!("../../../crates/fret-syntax/tests/fixtures/pre_freeze.fret")
+        .replace("\r\n", "\n");
+    for input in [fixture.clone(), fixture.replace('\n', "\r\n")] {
         for line_width in [34, 60, 100, 180] {
             let options = FormatOptions {
                 line_width,
@@ -272,7 +274,8 @@ fn assert_valid_edits(source: &Source, edits: &[TextEdit], expected: &str) {
 
 #[test]
 fn formats_specification_examples() {
-    let section = SPEC
+    let spec = SPEC.replace("\r\n", "\n");
+    let section = spec
         .split_once("## 5. Normative examples\n")
         .unwrap()
         .1

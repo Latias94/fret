@@ -165,6 +165,8 @@ impl BaseRuntime {
             if let Behavior::Menus(menu) = &mut self.controls[step.id].behavior {
                 menu.closing = true;
                 menu.hover = None;
+                menu.hover_leave = None;
+                menu.context_hold = None;
                 self.timed.remove(&step.id);
             }
         }

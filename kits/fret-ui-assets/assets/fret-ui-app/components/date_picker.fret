@@ -96,7 +96,8 @@ export template DatePicker {
             text_input @part(input) export @part(input) {
                 class: "app-input-group app-field-control numeric app-date-picker-input"
                 aria-label: label
-                aria-errormessage: "#date_picker_error"
+                aria-errormessage: view.invalid && view.error != null ? "#date_picker_error" : null
+                aria-invalid: view.invalid
                 text-direction: "auto"
                 value: view.draft
                 placeholder: placeholder

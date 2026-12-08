@@ -1,12 +1,9 @@
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
-use serde_json::{Number, Value, json};
-
+use super::json::{Number, Value};
 use super::{Error, Object, invalid, join, object};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
     Color,
     Dimension,
@@ -25,12 +22,51 @@ pub(super) enum Kind {
 }
 
 impl Kind {
+    pub(super) fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "color" => Self::Color,
+            "dimension" => Self::Dimension,
+            "fontFamily" => Self::FontFamily,
+            "fontWeight" => Self::FontWeight,
+            "number" => Self::Number,
+            "duration" => Self::Duration,
+            "cubicBezier" => Self::CubicBezier,
+            "shadow" => Self::Shadow,
+            "border" => Self::Border,
+            "typography" => Self::Typography,
+            "string" => Self::String,
+            "strokeStyle" => Self::StrokeStyle,
+            "gradient" => Self::Gradient,
+            "transition" => Self::Transition,
+            _ => return None,
+        })
+    }
+
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Color => "color",
+            Self::Dimension => "dimension",
+            Self::FontFamily => "fontFamily",
+            Self::FontWeight => "fontWeight",
+            Self::Number => "number",
+            Self::Duration => "duration",
+            Self::CubicBezier => "cubicBezier",
+            Self::Shadow => "shadow",
+            Self::Border => "border",
+            Self::Typography => "typography",
+            Self::String => "string",
+            Self::StrokeStyle => "strokeStyle",
+            Self::Gradient => "gradient",
+            Self::Transition => "transition",
+        }
+    }
+
     pub(super) fn declared(properties: &Object, path: &str) -> Result<Option<Self>, Error> {
         properties
             .get("$type")
             .map(|kind| {
                 kind.as_str()
-                    .and_then(|_| serde_json::from_value(kind.clone()).ok())
+                    .and_then(Self::from_name)
                     .ok_or_else(|| invalid(path, format!("unsupported $type {kind}")))
             })
             .transpose()
@@ -522,7 +558,7 @@ pub(super) fn edited_color(rgba: [u8; 4], previous: [u8; 4], original: &Value) -
             for (index, component) in components.iter_mut().take(3).enumerate() {
                 if rgba[index] != previous[index] {
                     let channel = f64::from(rgba[index]) / 255.0;
-                    *component = json!(if linear {
+                    *component = Value::from(if linear {
                         srgb_to_linear(channel)
                     } else {
                         channel
@@ -530,10 +566,10 @@ pub(super) fn edited_color(rgba: [u8; 4], previous: [u8; 4], original: &Value) -
                 }
             }
         }
-        fields.insert("hex".into(), json!(hex([r, g, b, 255])));
+        fields.insert("hex".into(), Value::from(hex([r, g, b, 255])));
     }
     if a != previous[3] {
-        fields.insert("alpha".into(), json!(f64::from(a) / 255.0));
+        fields.insert("alpha".into(), Value::from(f64::from(a) / 255.0));
     }
     Value::Object(fields)
 }
@@ -564,11 +600,17 @@ pub(super) fn byte_channel(component: f64) -> u8 {
 }
 
 pub(super) fn color_json([r, g, b, a]: [u8; 4]) -> Value {
-    let components = [r, g, b].map(|channel| f64::from(channel) / 255.0);
+    let components = [r, g, b]
+        .into_iter()
+        .map(|channel| Value::from(f64::from(channel) / 255.0))
+        .collect::<Vec<_>>();
     let fallback = hex([r, g, b, 255]);
-    let mut color = json!({ "colorSpace": "srgb", "components": components, "hex": fallback });
+    let mut fields = Object::new();
+    fields.insert("colorSpace".into(), Value::from("srgb"));
+    fields.insert("components".into(), Value::Array(components));
+    fields.insert("hex".into(), Value::from(fallback));
     if a != 255 {
-        color["alpha"] = json!(f64::from(a) / 255.0);
+        fields.insert("alpha".into(), Value::from(f64::from(a) / 255.0));
     }
-    color
+    Value::Object(fields)
 }

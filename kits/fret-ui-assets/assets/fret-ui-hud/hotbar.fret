@@ -1,5 +1,6 @@
 @fret(1)
 
+import "@fret-ui/game/tokens.fret"
 import "cue_profiles.fret"
 
 @layer(components)
@@ -16,40 +17,40 @@ style (.hud-hotbar-slot) {
     gap: 4px
     flex-direction: "column"
     justify-content: "center"
-    bg: #171c24
-    border-width: 1
-    border-color: #68798a
+    bg: $(hud.panel)
+    border-width: $(hud.outline-width)
+    border-color: $(hud.outline)
     cursor: "pointer"
 }
 style (.hud-hotbar-slot:selected) {
-    bg: #273741
-    border-color: #ade8d9
+    bg: $(hud.band)
+    border-color: $(hud.accent)
 }
 style (.hud-hotbar-slot:hover) {
-    border-color: #f3f6fa
+    border-color: $(hud.ink)
 }
 style (.hud-hotbar-slot:focus-visible) {
-    ring-color: #ade8d9
-    ring-width: 2
+    ring-color: $(hud.accent)
+    ring-width: $(hud.focus-width)
     ring-offset: 1
 }
 style (.hud-hotbar-slot:disabled) {
-    opacity: 0.65
+    opacity: $(hud.disabled-opacity)
     cursor: "auto"
 }
 style (.hud-hotbar-label) {
     font-size: 13px
-    color: #f3f6fa
+    color: $(hud.ink)
 }
 style (.hud-hotbar-track) {
     height: 3px
-    bg: #394857
+    bg: $(hud.track)
 }
 style (.hud-hotbar-cooldown) {
     width: 100%
     height: 3px
     origin-x: 0
-    bg: #ade8d9
+    bg: $(hud.accent)
 }
 
 export struct HotbarSlot {

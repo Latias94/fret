@@ -1,0 +1,71 @@
+@fret(1)
+
+import "@fret-ui/game/tokens.fret"
+
+@layer(components)
+
+style (.hud-rebind-row) {
+    justify-content: "space-between"
+    align-items: "center"
+    gap: $(hud.space-md) * $(view.scale)
+    padding: $(hud.space-sm) * $(view.scale)
+    bg: $(hud.panel)
+    border-width: $(hud.outline-width)
+    border-color: $(hud.outline)
+    radius: $(hud.radius)
+}
+style (.hud-rebind-action) {
+    color: $(hud.ink)
+    font-family: $(hud.font)
+    font-size: $(hud.label-size) * $(view.scale)
+    font-weight: 600
+}
+style (.hud-rebind-trigger) {
+    min-width: 96px * $(view.scale)
+    min-height: 32px * $(view.scale)
+    padding-start: $(hud.space-sm) * $(view.scale)
+    padding-end: $(hud.space-sm) * $(view.scale)
+    justify-content: "center"
+    align-items: "center"
+    bg: $(hud.band)
+    border-width: $(hud.outline-width)
+    border-color: $(hud.outline)
+    radius: $(hud.radius)
+    color: $(hud.accent)
+    cursor: "pointer"
+}
+style (.hud-rebind-trigger[data-capturing="true"]) {
+    border-color: $(hud.accent)
+    ring-width: $(hud.focus-width)
+    ring-color: $(hud.accent)
+}
+style (.hud-rebind-trigger:focus-visible) {
+    ring-width: $(hud.focus-width)
+    ring-color: $(hud.accent)
+    ring-offset: 1
+}
+
+export template KeybindCapture {
+    param action_label: String = "Interact"
+    param binding: String = "Key(E)"
+    param allow_modifiers: Bool = true
+    event change(String)
+    event cancel()
+    forward root: Props<Layout, Paint, A11y>
+    input_capture &capture ...root export @part(root) {
+        class: "hud-rebind-row"
+        value: binding
+        allow-modifiers: allow_modifiers
+        on change(next) => emit self::change(next)
+        on cancel => emit self::cancel()
+        text(action_label) @part(label) {
+            class: "hud-rebind-action"
+        }
+        button @part(trigger) {
+            key: "rebind-trigger"
+            class: "hud-rebind-trigger"
+            aria-label: f"{action_label}: {binding}"
+            text(binding) { pointer-filter: "ignore-tree" }
+        }
+    }
+}

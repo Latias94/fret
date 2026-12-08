@@ -85,6 +85,14 @@ impl PortValueState {
         }
     }
 
+    pub(crate) fn set_draft_proposal(&mut self, proposal: &EditProposal) {
+        if let Some(draft) = &mut self.draft {
+            draft.mode = DraftMode::from(proposal.mode());
+            draft.text = None;
+            self.value.stage_draft(proposal.value.clone());
+        }
+    }
+
     fn mark_submitted(&mut self, frame: u64) -> Option<EditKey> {
         let draft = self.draft.as_mut()?;
         if !self

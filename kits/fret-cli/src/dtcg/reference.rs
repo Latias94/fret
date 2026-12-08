@@ -4,7 +4,7 @@ use std::{
     rc::Rc,
 };
 
-use serde_json::{Value, json};
+use super::json::{self, Value};
 
 use super::value::{self, Kind, ReferenceKinds};
 use super::{Document, Error, invalid, join, validate_name, validate_path};
@@ -158,7 +158,7 @@ impl Pointer {
                 }
             }
         }
-        json!({ "$ref": pointer })
+        json::obj([("$ref", Value::from(pointer))])
     }
 }
 

@@ -389,10 +389,27 @@ impl BaseRuntime {
         if !self.owns(tree, store) {
             return None;
         }
-        let (id, target) = self
+        let attached = if matches!(input.event, ControlEvent::Activate) {
+            self.activate_attached_popover(
+                tree,
+                store,
+                EditOrigin {
+                    target: input.target,
+                    surface,
+                    seat: input.seat,
+                    source: input.source,
+                },
+            )
+        } else {
+            None
+        };
+        let Some((id, target)) = self
             .text_field_at(tree, input.target)
             .map(|id| (id, input.target))
-            .or_else(|| self.target(tree, input.target))?;
+            .or_else(|| self.target(tree, input.target))
+        else {
+            return attached;
+        };
         let control = &self.controls[id];
         if matches!(input.event, ControlEvent::Cancel) {
             let key = control.edit_key().filter(|key| key.seat == input.seat)?;
@@ -446,7 +463,9 @@ impl BaseRuntime {
                     );
                 }
                 Behavior::Choices(_) => {
-                    return self.activate_choices(tree, store, surface, id, target, seat, source);
+                    return self
+                        .activate_choices(tree, store, surface, id, target, seat, source)
+                        .or(attached);
                 }
                 Behavior::Form(_) => {
                     return self.activate_form(tree, store, surface, id, target, seat, source);
@@ -470,11 +489,28 @@ impl BaseRuntime {
                 Behavior::Feedback(_) => {
                     return self.activate_feedback(tree, store, surface, id, target, seat, source);
                 }
+                Behavior::Carousel(_) => {
+                    return super::carousel::Carousel::activate(
+                        self,
+                        tree,
+                        store,
+                        id,
+                        EditOrigin {
+                            target,
+                            surface,
+                            seat,
+                            source,
+                        },
+                    );
+                }
                 Behavior::TreeView(_) => {
                     return self.activate_tree_view(tree, store, surface, id, target, seat, source);
                 }
                 _ => {}
             }
+        }
+        if attached.is_some() {
+            return attached;
         }
         control.spec.value_port()?;
         if !control.writable()
@@ -817,8 +853,13 @@ impl BaseRuntime {
             }
             return;
         }
+        let gamepad_axis_for_ui = matches!(event, InputEvent::GamepadAxis { .. })
+            && tree.window_has_focus(surface)
+            && tree.input_route_policy(surface, snapshot.focus.unwrap_or(surface))
+                != InputRoutePolicy::EngineOnly;
         let control_owned = match response.verdict {
             InputRoutingVerdict::ControlDefault | InputRoutingVerdict::ConsumedByUi => true,
+            InputRoutingVerdict::PassToEngine if gamepad_axis_for_ui => true,
             InputRoutingVerdict::Capture => matches!(
                 event,
                 InputEvent::PointerMove { .. } | InputEvent::PointerUp { .. }
@@ -949,7 +990,9 @@ impl BaseRuntime {
             surface,
             event,
             before,
-            target: response.target,
+            target: response
+                .target
+                .or_else(|| gamepad_axis_for_ui.then_some(before).flatten()),
             composing,
             ime_commit,
             confirmed_field_edit,
@@ -962,6 +1005,14 @@ impl BaseRuntime {
             pointer_device,
             cleanup_only: false,
         };
+        if super::input_capture::InputCapture::intercept_armed(self, &mut input) {
+            response.consumed = true;
+            if response.verdict == InputRoutingVerdict::PassToEngine {
+                response.verdict = InputRoutingVerdict::ControlDefault;
+            }
+            self.settle_logical_focus(tree);
+            return;
+        }
         let text_edit = self.route_text_field(&mut input, pin_paste);
         input.confirmed_field_edit |= text_edit;
         let collection_first = self.collection_enter_precedes_form(&input);
@@ -983,6 +1034,9 @@ impl BaseRuntime {
             | self.route_leaf(&mut input);
         let confirmed_field_edit = input.confirmed_field_edit;
         response.consumed |= routed;
+        if gamepad_axis_for_ui && routed && response.verdict == InputRoutingVerdict::PassToEngine {
+            response.verdict = InputRoutingVerdict::ControlDefault;
+        }
         if !routed && let Some(target) = tree.input_control_key() {
             let key = match event {
                 InputEvent::KeyDown { stroke, .. } => Some(stroke.key.clone()),
@@ -1049,6 +1103,7 @@ impl BaseRuntime {
             response.consumed |= self.resolve_routed_dismissals(tree, store, surface, None);
         }
         self.settle_logical_focus(tree);
+        super::carousel::Carousel::refresh_timers(self, tree);
         if let Some(lock) = tree.take_pointer_lock_request() {
             response.pointer_lock = Some(lock);
         }
@@ -1164,7 +1219,14 @@ impl BaseRuntime {
                 Some(DismissReason::Blur),
             );
         }
+        if let Some(capture) = input.capture_before
+            && let Some((id, _)) = self.target(input.tree, capture.target)
+            && matches!(self.controls[id].behavior, Behavior::Carousel(_))
+        {
+            consumed |= super::carousel::Carousel::route(self, id, &mut input);
+        }
         self.settle_logical_focus(input.tree);
+        super::carousel::Carousel::refresh_timers(self, input.tree);
         self.project_focused_pin_slots(input.tree, event.seat(), snapshot.focus);
         consumed
     }
@@ -1458,9 +1520,7 @@ impl BaseRuntime {
                 control.value_state.issue = None;
             }
             if !authored_live {
-                control
-                    .value_state
-                    .set_draft_absolute(proposal.value.clone());
+                control.value_state.set_draft_proposal(proposal);
             }
         } else {
             control.value_state.issue = Some(WriteIssue::Rejected(WriteRejection {
@@ -1559,8 +1619,30 @@ impl BaseRuntime {
                     || control
                         .part(INPUT)
                         .is_some_and(|input| tree.marked_range_utf16(input).is_some())
-                    || number.scrub_baseline(&control.accepted).is_none()
                 {
+                    return false;
+                }
+                if number.scrub_baseline(&control.accepted).is_none() {
+                    let mods = tree.input_modifiers();
+                    if mods.ctrl
+                        && !mods.alt
+                        && !mods.meta
+                        && let Some(input) = control.part(INPUT)
+                        && tree.can_interact_for_seat(
+                            surface,
+                            SeatId::PRIMARY,
+                            input,
+                            Interaction::Edit,
+                        )
+                        && tree.set_focus_for_seat(surface, SeatId::PRIMARY, input)
+                    {
+                        tree.set_text_editing(input, true);
+                        if let Some(edit) = tree.text_edit(input) {
+                            let end = edit.draft().encode_utf16().count();
+                            let _ = tree.set_text_selection_utf16(input, [0, end]);
+                        }
+                        return true;
+                    }
                     return false;
                 }
                 let Some(gesture) = tree

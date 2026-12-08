@@ -305,8 +305,8 @@ fn check_incremental_pure_block_switch(separator: &str, expression_valid: bool) 
 
 #[test]
 fn pre_freeze_incremental_edits_preserve_tree_diagnostics_and_checkpoints() {
-    let source = include_str!("fixtures/pre_freeze.fret");
-    let mut before = parse(source);
+    let source = include_str!("fixtures/pre_freeze.fret").replace("\r\n", "\n");
+    let mut before = parse(&source);
     assert!(before.is_ok(), "{:?}", before.diagnostics());
     for (old, new, valid) in [
         ("1_024", "1_0.2_5e-1_0", true),

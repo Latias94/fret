@@ -1,8 +1,13 @@
 use std::f32::consts::TAU;
 
-use fret_core::input::{GestureSpec, PointerLockCursor};
+use fret_core::input::{GamepadAxis, GestureSpec, PointerLockCursor};
 
 use super::*;
+
+const SNAP_BACK_LOCKOUT_NS: u64 = 80_000_000;
+const STICK_HIGH_DEFLECTION: f32 = 0.65;
+const STICK_SNAP_OPPOSITE_DOT: f32 = -0.45;
+const STICK_DEFAULT_DEADZONE: f32 = 0.25;
 
 impl Menus {
     pub(super) fn radial_target(
@@ -16,10 +21,11 @@ impl Menus {
             .aims
             .iter()
             .find(|aim| (aim.surface, aim.seat) == (surface, seat))?;
-        (tree.semantics_id(aim.node) == aim.identity
-            && control.part_key(aim.node) == Some(aim.key.as_str())
-            && tree.can_interact_for_seat(surface, seat, aim.node, Interaction::Activate))
-        .then_some(aim.node)
+        let node = aim.node?;
+        (tree.semantics_id(node) == aim.identity
+            && control.part_key(node) == Some(aim.key.as_str())
+            && tree.can_interact_for_seat(surface, seat, node, Interaction::Activate))
+        .then_some(node)
     }
 
     fn aim_sector(
@@ -49,6 +55,12 @@ impl Menus {
         self.aims
             .retain(|aim| (aim.surface, aim.seat) != (surface, seat));
         self.aims.extend(target);
+    }
+
+    fn radial_aim_entry(&self, surface: NodeId, seat: SeatId) -> Option<&RadialAim> {
+        self.aims
+            .iter()
+            .find(|aim| (aim.surface, aim.seat) == (surface, seat))
     }
 }
 
@@ -120,6 +132,92 @@ impl BaseRuntime {
                 if input.key() == Some(KeyCode::Escape) {
                     self.clear_radial_aim(input.tree, id, input.surface, seat);
                     return Some(true);
+                }
+                match input.event {
+                    InputEvent::GamepadAxis {
+                        axis:
+                            axis @ (GamepadAxis::LeftStickX
+                            | GamepadAxis::LeftStickY
+                            | GamepadAxis::RightStickX
+                            | GamepadAxis::RightStickY),
+                        ..
+                    } => {
+                        let right =
+                            matches!(axis, GamepadAxis::RightStickX | GamepadAxis::RightStickY);
+                        let vector = if right {
+                            [
+                                input.tree.gamepad_axis(seat, GamepadAxis::RightStickX),
+                                input.tree.gamepad_axis(seat, GamepadAxis::RightStickY),
+                            ]
+                        } else {
+                            [
+                                input.tree.gamepad_axis(seat, GamepadAxis::LeftStickX),
+                                input.tree.gamepad_axis(seat, GamepadAxis::LeftStickY),
+                            ]
+                        };
+                        let _ = self.aim_radial_stick(input.tree, input.surface, seat, id, vector);
+                        return Some(true);
+                    }
+                    InputEvent::GamepadAxis {
+                        axis: GamepadAxis::L2 | GamepadAxis::R2,
+                        value,
+                        ..
+                    } if *value < 0.25 => {
+                        let aimed = {
+                            let control = &self.controls[id];
+                            match &control.behavior {
+                                Behavior::Menus(menu) => {
+                                    menu.radial_target(input.tree, control, input.surface, seat)
+                                }
+                                _ => None,
+                            }
+                        };
+                        if let Some(target) = aimed {
+                            self.clear_radial_aim(input.tree, id, input.surface, seat);
+                            let _ = self.activate_menus(
+                                input.tree,
+                                input.store,
+                                input.surface,
+                                id,
+                                target,
+                                seat,
+                                ChangeSource::Gamepad,
+                                false,
+                            );
+                            return Some(true);
+                        }
+                    }
+                    InputEvent::Navigate { direction, .. } => {
+                        if self.step_radial_ring(input.tree, input.surface, seat, id, *direction) {
+                            return Some(true);
+                        }
+                    }
+                    InputEvent::Confirm { device, .. } => {
+                        let aimed = {
+                            let control = &self.controls[id];
+                            match &control.behavior {
+                                Behavior::Menus(menu) => {
+                                    menu.radial_target(input.tree, control, input.surface, seat)
+                                }
+                                _ => None,
+                            }
+                        };
+                        if let Some(target) = aimed {
+                            self.clear_radial_aim(input.tree, id, input.surface, seat);
+                            let _ = self.activate_menus(
+                                input.tree,
+                                input.store,
+                                input.surface,
+                                id,
+                                target,
+                                seat,
+                                device.source(),
+                                false,
+                            );
+                            return Some(true);
+                        }
+                    }
+                    _ => {}
                 }
                 if let Some(KeyCode::Arrow(direction)) = input.key()
                     && input.tree.input_control_key().is_some()
@@ -355,6 +453,151 @@ impl BaseRuntime {
         active
     }
 
+    /// Updates a radial menu from a normalized analog stick vector with snap-back lockout protection.
+    ///
+    /// When a thumbstick returns rapidly from high deflection into the deadzone, an 80 ms lockout
+    /// suppresses opposite-hemisphere recoil samples so releasing the stick never misfires the
+    /// opposite sector.
+    pub fn aim_radial_stick(
+        &mut self,
+        tree: &mut UiTree,
+        surface: NodeId,
+        seat: SeatId,
+        id: ControlId,
+        direction: [f32; 2],
+    ) -> Option<NodeId> {
+        if self.owner.is_none_or(|owner| owner.0 != tree.id()) {
+            return None;
+        }
+        let control = self.controls.get(id)?;
+        let Behavior::Menus(menu) = &control.behavior else {
+            return None;
+        };
+        if menu.kind != ControlKind::RadialMenu
+            || !tree.can_interact_for_seat(surface, seat, control.root, Interaction::Activate)
+        {
+            return None;
+        }
+        let now_ns = (tree.input_time() * 1e9) as u64;
+        let stick_deadzone = if menu.deadzone > 0.0 && menu.deadzone < 1.0 {
+            menu.deadzone
+        } else {
+            STICK_DEFAULT_DEADZONE
+        };
+        let mag = direction[0].hypot(direction[1]);
+        let prev = menu.radial_aim_entry(surface, seat).cloned();
+        let prev_dir = prev.as_ref().and_then(|entry| entry.stick_dir);
+        let prev_mag = prev.as_ref().map_or(0.0, |entry| entry.peak_mag);
+        let prev_lockout = prev.as_ref().map_or(0, |entry| entry.snap_lockout_until_ns);
+
+        if mag <= stick_deadzone || !mag.is_finite() {
+            // Returning into the deadzone from high deflection arms snap-back lockout while
+            // preserving the last aimed sector for release-to-confirm.
+            let lockout = if prev_mag >= STICK_HIGH_DEFLECTION {
+                now_ns.saturating_add(SNAP_BACK_LOCKOUT_NS)
+            } else {
+                prev_lockout
+            };
+            if let Some(mut entry) = prev {
+                entry.peak_mag = 0.0;
+                entry.snap_lockout_until_ns = lockout;
+                self.set_radial_aim(tree, id, surface, seat, Some(entry));
+            }
+            return self
+                .controls
+                .get(id)
+                .and_then(|control| match &control.behavior {
+                    Behavior::Menus(menu) => menu.radial_target(tree, control, surface, seat),
+                    _ => None,
+                });
+        }
+
+        let unit = [direction[0] / mag, direction[1] / mag];
+        if now_ns < prev_lockout
+            && let Some(old_dir) = prev_dir
+            && (unit[0] * old_dir[0] + unit[1] * old_dir[1]) < STICK_SNAP_OPPOSITE_DOT
+        {
+            // Ignore opposite-hemisphere recoil spike during snap-back lockout window.
+            return prev.and_then(|entry| entry.node);
+        }
+
+        let active = menu
+            .aim_sector(tree, control, surface, seat, direction, stick_deadzone)
+            .filter(|&node| tree.can_interact_for_seat(surface, seat, node, Interaction::Activate));
+        let aim = active.and_then(|node| {
+            let mut entry = radial_aim(tree, &control.keys, surface, seat, node)?;
+            entry.stick_dir = Some(unit);
+            entry.peak_mag = mag.max(prev_mag);
+            entry.snap_lockout_until_ns = 0;
+            Some(entry)
+        });
+        self.set_radial_aim(tree, id, surface, seat, aim);
+        active
+    }
+
+    /// Steps one sector clockwise (`Right`/`Down`) or counter-clockwise (`Left`/`Up`) around the ring.
+    pub fn step_radial_ring(
+        &mut self,
+        tree: &mut UiTree,
+        surface: NodeId,
+        seat: SeatId,
+        id: ControlId,
+        direction: NavDirection,
+    ) -> bool {
+        let step: isize = match direction {
+            NavDirection::Right | NavDirection::Down => 1,
+            NavDirection::Left | NavDirection::Up => -1,
+            _ => return false,
+        };
+        let next = {
+            let Some(control) = self.controls.get(id) else {
+                return false;
+            };
+            let Behavior::Menus(menu) = &control.behavior else {
+                return false;
+            };
+            if menu.kind != ControlKind::RadialMenu {
+                return false;
+            }
+            let items: SmallVec<[NodeId; 8]> = control
+                .parts
+                .iter()
+                .filter(|part| {
+                    part.owner.part == ITEM
+                        && tree.can_interact_for_seat(
+                            surface,
+                            seat,
+                            part.node,
+                            Interaction::Activate,
+                        )
+                })
+                .map(|part| part.node)
+                .collect();
+            if items.is_empty() {
+                return false;
+            }
+            let current = menu
+                .radial_target(tree, control, surface, seat)
+                .and_then(|node| items.iter().position(|&item| item == node));
+            let target_index = match current {
+                Some(idx) => {
+                    let len = items.len() as isize;
+                    ((idx as isize + step).rem_euclid(len)) as usize
+                }
+                None if step > 0 => 0,
+                None => items.len() - 1,
+            };
+            let target_node = items[target_index];
+            radial_aim(tree, &control.keys, surface, seat, target_node)
+        };
+        if next.is_some() {
+            self.set_radial_aim(tree, id, surface, seat, next);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Clears one seat's aim without affecting another seat's selection.
     pub fn clear_radial_aim(
         &mut self,
@@ -433,13 +676,16 @@ impl BaseRuntime {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) struct RadialAim {
     pub(super) surface: NodeId,
     pub(super) seat: SeatId,
-    node: NodeId,
+    node: Option<NodeId>,
     identity: u64,
     key: SmolStr,
+    stick_dir: Option<[f32; 2]>,
+    peak_mag: f32,
+    snap_lockout_until_ns: u64,
 }
 
 fn radial_aim(
@@ -452,9 +698,12 @@ fn radial_aim(
     Some(RadialAim {
         surface,
         seat,
-        node,
+        node: Some(node),
         identity: tree.semantics_id(node),
         key: keys.get(&node)?.clone(),
+        stick_dir: None,
+        peak_mag: 0.0,
+        snap_lockout_until_ns: 0,
     })
 }
 

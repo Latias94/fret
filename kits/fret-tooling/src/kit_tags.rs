@@ -46,6 +46,8 @@ pub(super) const TAGS: &[CustomTagSpec] = &[
     slotted_game_tag("game_compass_tape"),
     slotted_game_tag("game_threat_ring"),
     slotted_game_tag("game_damage_numbers"),
+    slotted_game_tag("game_combat_feed"),
+    slotted_game_tag("game_world_markers"),
 ];
 
 const fn slotted_game_tag(tag: &'static str) -> CustomTagSpec {

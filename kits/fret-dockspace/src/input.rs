@@ -1,13 +1,13 @@
 //! Pointer arbitration against the last presented surface output.
 
-use std::collections::HashSet;
+use std::{collections::HashSet, time::Duration};
 
 use dockspace::{
     geometry::LogicalPoint,
     host::{LogicalPointerEvent, PointerClearance, SurfaceDisplayList},
     model::{ItemId, SurfaceId},
     runtime::{
-        DockspaceSession,
+        DockspaceRuntimeError, DockspaceSession,
         paint::{DockspaceReceiverRole, SurfacePresentationArtifact},
         pointer::{
             HostPointerCapture, HostPointerEvent, HostPointerHit, PointerButton, PointerDeviceKind,
@@ -16,7 +16,18 @@ use dockspace::{
     },
 };
 
-use crate::{PanePlacement, pane::rect};
+use crate::{
+    PanePlacement,
+    pane::{contains, rect},
+};
+
+/// Visible tab header geometry for one presented item tab.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PresentedTab {
+    pub item: ItemId,
+    pub bounds: fret_render::Rect,
+    pub selected: bool,
+}
 
 /// Visible pane placements for a single committed surface, in back-to-front paint order.
 #[derive(Debug, Clone, PartialEq)]
@@ -24,6 +35,7 @@ pub struct PresentedPaneMap {
     surface: SurfaceId,
     artifact: SurfacePresentationArtifact,
     panes: Vec<PanePlacement>,
+    tabs: Vec<PresentedTab>,
     source_gaps: HashSet<ItemId>,
     background_contained: HashSet<ItemId>,
 }
@@ -61,13 +73,40 @@ impl PresentedPaneMap {
                 }
             }
         }
+        let tabs = display
+            .tabs()
+            .filter_map(|tab| {
+                let item = tab.item?;
+                let bounds = rect(tab.visible_bounds);
+                (bounds.width > 0.0 && bounds.height > 0.0).then_some(PresentedTab {
+                    item,
+                    bounds,
+                    selected: tab.selected,
+                })
+            })
+            .collect();
         Self {
             surface,
             artifact,
             panes,
+            tabs,
             source_gaps,
             background_contained,
         }
+    }
+
+    /// Returns visible item tab headers captured in this committed display list.
+    pub fn tabs(&self) -> &[PresentedTab] {
+        &self.tabs
+    }
+
+    /// Finds the topmost visible item tab header covering `point`.
+    pub fn tab_at(&self, point: [f32; 2]) -> Option<PresentedTab> {
+        self.tabs
+            .iter()
+            .rev()
+            .copied()
+            .find(|tab| contains(tab.bounds, point))
     }
 
     /// Checks that upstream still grants input authority to this exact output.
@@ -263,4 +302,93 @@ fn role(receiver: PresentedDockReceiver) -> DockspaceReceiverRole {
 
 fn point_array(point: LogicalPoint) -> [f32; 2] {
     [point.x() as f32, point.y() as f32]
+}
+
+/// Hostless spring-loaded tab-header hover switch during active drags.
+///
+/// While a drag hovers over an unselected tab header for `dwell`, returns that tab's
+/// [`ItemId`] once so the host can activate it via [`activate_tab`] and reveal its pane
+/// as a drop target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TabSpringLoad {
+    dwell: Duration,
+    hover: Option<(SurfaceId, ItemId)>,
+    elapsed: Duration,
+    fired: bool,
+}
+
+impl Default for TabSpringLoad {
+    fn default() -> Self {
+        Self::new(Duration::from_millis(400))
+    }
+}
+
+impl TabSpringLoad {
+    pub fn new(dwell: Duration) -> Self {
+        Self {
+            dwell,
+            hover: None,
+            elapsed: Duration::ZERO,
+            fired: false,
+        }
+    }
+
+    pub fn dwell(&self) -> Duration {
+        self.dwell
+    }
+
+    pub fn reset(&mut self) {
+        self.hover = None;
+        self.elapsed = Duration::ZERO;
+        self.fired = false;
+    }
+
+    /// Advances the spring-load timer by injected `elapsed` while a drag hovers `point`.
+    /// Returns `Some(item)` once when the dwell threshold expires on an unselected tab.
+    pub fn update(
+        &mut self,
+        presented: &PresentedPaneMap,
+        drag_active: bool,
+        point: Option<[f32; 2]>,
+        elapsed: Duration,
+    ) -> Option<ItemId> {
+        if !drag_active {
+            self.reset();
+            return None;
+        }
+        let target = point
+            .and_then(|pt| presented.tab_at(pt))
+            .filter(|tab| !tab.selected)
+            .map(|tab| (presented.surface(), tab.item));
+        let Some((surface, item)) = target else {
+            self.reset();
+            return None;
+        };
+        if self.hover != Some((surface, item)) {
+            self.hover = Some((surface, item));
+            self.elapsed = Duration::ZERO;
+            self.fired = false;
+        }
+        if self.fired {
+            return None;
+        }
+        self.elapsed = self.elapsed.saturating_add(elapsed);
+        if self.elapsed >= self.dwell {
+            self.fired = true;
+            Some(item)
+        } else {
+            None
+        }
+    }
+}
+
+/// Activates an item's tab in one host frame commit (e.g. when [`TabSpringLoad`] fires).
+pub fn activate_tab(
+    dock: &mut DockspaceSession,
+    item: ItemId,
+) -> Result<bool, DockspaceRuntimeError> {
+    let mut frame = dock.begin_host_frame()?;
+    frame.select_item_current(item)?;
+    let _ = frame.commit()?;
+    Ok(true)
 }

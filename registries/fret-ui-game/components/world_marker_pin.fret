@@ -1,0 +1,53 @@
+@fret(1)
+
+import "../tokens.fret"
+
+@layer(components)
+
+style (.game-world-pin) {
+    padding-top: $(hud.space-xs) * $(view.scale)
+    padding-bottom: $(hud.space-xs) * $(view.scale)
+    padding-start: $(hud.space-sm) * $(view.scale)
+    padding-end: $(hud.space-sm) * $(view.scale)
+    gap: 2px * $(view.scale)
+    align-items: "center"
+    bg: $(hud.panel)
+    border-width: $(hud.outline-width)
+    border-color: $(faction.neutral)
+    radius: $(hud.radius)
+    pointer-filter: "ignore-tree"
+}
+style (.game-world-pin.faction-friendly) { border-color: $(faction.friendly) }
+style (.game-world-pin.faction-hostile) { border-color: $(faction.enemy) }
+style (.game-world-pin.is-offscreen) { border-color: $(hud.accent) }
+style (.game-world-pin.is-occluded) { opacity: 0.4 }
+style (.game-world-pin-label) {
+    color: $(hud.ink)
+    font-family: $(hud.font)
+    font-size: $(hud.label-size) * $(view.scale)
+    font-weight: 600
+}
+style (.game-world-pin-distance) {
+    color: $(hud.muted)
+    font-family: $(hud.font)
+    font-size: $(hud.label-size) * $(view.scale)
+    font-variant-numeric: "tabular"
+}
+
+export template WorldMarkerPin {
+    param label: String = "Objective"
+    param distance: String = ""
+    param faction: "neutral" | "friendly" | "hostile" = "neutral"
+    param offscreen: Bool = false
+    param occluded: Bool = false
+    forward root: Props<Layout, Paint, A11y>
+    col &pin @class(faction-friendly, faction == "friendly") @class(faction-hostile, faction == "hostile") @class(is-offscreen, offscreen) @class(is-occluded, occluded) ...root export @part(root) {
+        class: "game-world-pin"
+        role: "group"
+        aria-label: f"{label}{distance == "" ? "" : " "}{distance}"
+        text(label) { class: "game-world-pin-label" }
+        if (distance != "") {
+            text(distance) { class: "game-world-pin-distance" }
+        }
+    }
+}
