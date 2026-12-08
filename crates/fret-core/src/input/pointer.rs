@@ -745,6 +745,9 @@ impl UiTree {
         {
             self.input.pointer_lock = Some(false);
         }
+        if next.is_none_or(|capture| capture.press.is_none()) {
+            self.clear_touch_highlight(device, id);
+        }
         if let Some(old) = old {
             if next.is_none_or(|next| {
                 next.surface != old.surface
@@ -769,6 +772,7 @@ impl UiTree {
         let active = self.space_press_target() == Some(node)
             || self.input.captures.iter().any(|capture| {
                 capture.point.is_some()
+                    && !self.touch_highlight_pending(*capture)
                     && capture.press.is_some_and(|press| {
                         self.is_within(capture.spec.target, node)
                             && self.is_within(node, press.owner)

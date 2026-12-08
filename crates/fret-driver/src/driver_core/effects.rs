@@ -1,4 +1,6 @@
-use fret_core::{CursorIcon, UiTree};
+use fret_base::BaseRuntime;
+use fret_core::{CursorIcon, NodeId, SurfaceWakeDemand, UiTree, WakeDemand};
+use fret_data::DataStore;
 
 /// A synchronous operation on the window presenting the current input or frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -24,6 +26,46 @@ impl IntoIterator for PlatformEffects {
 }
 
 impl super::HostSessionDriver {
+    /// Combines retained UI, layout feedback, and controller timers for one presenting root.
+    pub fn wake_demand(
+        tree: &UiTree,
+        store: &DataStore,
+        controls: &BaseRuntime,
+        root: NodeId,
+        monotonic_ns: u64,
+    ) -> SurfaceWakeDemand {
+        let mut wake = tree.surface_wake_demand(root, monotonic_ns);
+        if tree.kind(root).is_some() && store.has_pending_layout_feedback(tree, root) {
+            wake.demand = WakeDemand::ContinuousFrame;
+        } else {
+            wake.demand = wake.demand.combine(
+                controls
+                    .surface_timer_wake_demand(tree, root, monotonic_ns)
+                    .demand,
+            );
+        }
+        wake
+    }
+
+    /// Whether this wake admits a frame at the supplied time. A parked surface can still
+    /// process input or semantics. An invalidation supplies an immediate one-shot deadline.
+    pub fn should_present(demand: WakeDemand, monotonic_ns: u64) -> bool {
+        match demand {
+            WakeDemand::Parked => false,
+            WakeDemand::ContinuousFrame => true,
+            WakeDemand::OneShotDeadline { deadline_ns } => monotonic_ns >= deadline_ns,
+        }
+    }
+
+    pub fn frame_effects(demand: WakeDemand, monotonic_ns: u64) -> PlatformEffects {
+        Self::platform_effects(
+            None,
+            None,
+            Self::should_present(demand, monotonic_ns),
+            false,
+        )
+    }
+
     /// Settles cursor and redraw requests from normalized input and the updated UI.
     pub fn input_effects(
         tree: &UiTree,
@@ -55,7 +97,7 @@ impl super::HostSessionDriver {
     }
 }
 
-pub(crate) fn redraw_after_input(tree: &UiTree, changed: bool) -> bool {
+pub fn redraw_after_input(tree: &UiTree, changed: bool) -> bool {
     changed
         || tree.has_dirty_visuals()
         || tree.has_active_animations()
@@ -84,6 +126,25 @@ mod tests {
                 .into_iter()
                 .next()
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn parked_and_future_deadlines_issue_no_redraw_effects() {
+        let frame = |demand, now| {
+            HostSessionDriver::frame_effects(demand, now)
+                .into_iter()
+                .next()
+        };
+        for now in 0..240 {
+            assert_eq!(frame(WakeDemand::Parked, now), None);
+        }
+        let wake = WakeDemand::OneShotDeadline { deadline_ns: 10 };
+        assert_eq!(frame(wake, 9), None);
+        assert_eq!(frame(wake, 10), Some(PlatformEffect::RequestRedraw));
+        assert_eq!(
+            frame(WakeDemand::ContinuousFrame, 0),
+            Some(PlatformEffect::RequestRedraw)
         );
     }
 }

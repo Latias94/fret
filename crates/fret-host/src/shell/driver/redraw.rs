@@ -316,7 +316,14 @@ fn control_timer_redraw<'a>(
 ) -> (bool, Option<Instant>) {
     let next = surfaces
         .into_iter()
-        .filter_map(|ui| ui.control_timer_deadline(now))
+        .filter_map(|ui| {
+            if ui.tree.has_pending_touch_highlight() {
+                ui.next_deadline(now)
+                    .or_else(|| ui.control_timer_deadline(now))
+            } else {
+                ui.control_timer_deadline(now)
+            }
+        })
         .min();
     if next.is_some_and(|deadline| deadline <= now) {
         (true, None)

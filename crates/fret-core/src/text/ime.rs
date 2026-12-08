@@ -67,6 +67,41 @@ records! {
     }
 }
 
+macro_rules! keyboard_hint {
+    ($(#[$doc:meta])* $name:ident { $($variant:ident => $spelling:literal),+ $(,)? }) => {
+        $(#[$doc])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum $name { $($variant),+ }
+
+        impl $name {
+            pub const AUTHORED_NAMES: &'static [&'static str] = &[$($spelling),+];
+
+            pub fn named(name: &str) -> Option<Self> {
+                match name { $($spelling => Some(Self::$variant),)+ _ => None }
+            }
+
+            pub const fn as_str(self) -> &'static str {
+                match self { $(Self::$variant => $spelling),+ }
+            }
+        }
+    };
+}
+
+keyboard_hint! {
+    /// Preferred software keyboard layout for a text editor.
+    InputMode {
+        Text => "text", Numeric => "numeric", Decimal => "decimal", Search => "search",
+        Email => "email", Url => "url", None => "none",
+    }
+}
+
+keyboard_hint! {
+    /// Preferred software keyboard action label for a text editor.
+    EnterKeyHint {
+        Enter => "enter", Done => "done", Go => "go", Next => "next", Search => "search", Send => "send",
+    }
+}
+
 impl TextEditState {
     pub(super) fn advance_ime_epoch(&mut self, state: ImeCommitState) {
         self.ime_epoch = self.ime_epoch.checked_add(1).expect("IME epoch exhausted");
@@ -401,6 +436,22 @@ impl UiTree {
             let purpose = if self.secret_text(node) { ImePurpose::Password }
                 else { edit.config().map_or(ImePurpose::Normal, |config| config.ime_purpose) };
             Some(ImeQuery { node, purpose, cursor_area, marked_range_utf16: marked.map(|range| edit.to_utf16(range)) })
+        };
+        /// Reveals the focused editor after a viewport change. For a multiline editor, reveal
+        /// the caret so a keyboard occlusion can leave part of the editor outside the viewport.
+        pub fn reveal_focused_text_input(&mut self, root: NodeId, text: &mut TextLayoutCache) -> bool = {
+            let Some(node) = self.focused() else { return false; };
+            if !self.window_has_focus(root) || !self.can_interact_in(root, node, Interaction::Edit) {
+                return false;
+            }
+            let Some(edit) = self.active_text_edit(node) else { return false; };
+            if !edit.config().is_some_and(|config| config.multiline) {
+                return self.scroll_into_view(root, node);
+            }
+            let Some(view) = text.editor_view(self, root, node) else { return false; };
+            let caret = edit.caret();
+            let rect = edit.range_bounds(&view.geometry, caret..caret).translated(view.origin);
+            self.reveal_in_scroll_ancestors(root, node, rect)
         };
         pub fn selected_range_utf16(&self, id: NodeId) -> Option<Utf16Range> = {
             let edit = self.text_edit(id)?;

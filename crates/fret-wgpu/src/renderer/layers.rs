@@ -612,6 +612,13 @@ fn scene_mask_parent(layer: &LayerDraw, draws: &[LayerDraw]) -> Option<usize> {
         .filter(|&parent| draws[parent].uses_parent_scene())
 }
 
+impl UiPassState {
+    pub(super) fn drop_compositing_targets(&mut self) {
+        self.layers = None;
+        self.backdrop = None;
+    }
+}
+
 impl WgpuUiRenderer {
     /// Records isolated-layer and optional backdrop pre-passes before the main UI pass.
     /// Supply the main attachment's physical size and submit the pre-pass and UI in order.

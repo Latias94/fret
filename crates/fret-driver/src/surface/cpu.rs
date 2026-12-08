@@ -3,13 +3,13 @@ use fret_cpu::CpuUiRenderer;
 /// Software renderer and resource cache shared by the session's windows.
 #[derive(Debug)]
 pub struct SharedCpuContext {
-    pub(crate) renderer: CpuUiRenderer,
-    pub(crate) generation: u64,
+    pub renderer: CpuUiRenderer,
+    pub generation: u64,
     upload_revision: u64,
 }
 
 impl SharedCpuContext {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             renderer: CpuUiRenderer::new(),
             generation: 0,
@@ -17,7 +17,7 @@ impl SharedCpuContext {
         }
     }
 
-    pub(crate) fn sync_uploads(
+    pub fn sync_uploads(
         &mut self,
         uploads: &super::TextureUploads,
     ) -> Result<(), super::TextureUploadError> {
@@ -32,5 +32,11 @@ impl SharedCpuContext {
     pub fn renderer_mut(&mut self) -> &mut CpuUiRenderer {
         self.generation = self.generation.wrapping_add(1);
         &mut self.renderer
+    }
+}
+
+impl Default for SharedCpuContext {
+    fn default() -> Self {
+        Self::new()
     }
 }

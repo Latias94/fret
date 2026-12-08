@@ -17,7 +17,7 @@ mod whitespace;
 pub use cache::{CjkLocale, GlyphFont, TextLayoutCache};
 pub use effect::TextEffect;
 pub use geometry::Caret;
-pub use ime::{ImeCommitStamp, ImePurpose, ImeQuery, Utf16Range};
+pub use ime::{EnterKeyHint, ImeCommitStamp, ImePurpose, ImeQuery, InputMode, Utf16Range};
 pub use reveal::{
     VisibleCharsMode, next_reveal_grapheme, reveal_grapheme_at, reveal_grapheme_count,
 };
@@ -354,6 +354,10 @@ records! {
         /// Time between caret visibility changes. `None` or zero keeps the caret solid.
         pub caret_blink_interval_ms: Option<u32>,
         pub ime_purpose: ImePurpose,
+        /// Overrides the platform keyboard layout hint for this editor.
+        pub input_mode: Option<InputMode>,
+        /// Labels the software keyboard's action key.
+        pub enter_key_hint: Option<EnterKeyHint>,
     }
     #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
     /// An editor document transaction. Revisions increase and are unique across incarnations.
@@ -401,6 +405,8 @@ impl Default for TextEditConfig {
             middle_mouse_paste: false,
             caret_blink_interval_ms: Some(530),
             ime_purpose: ImePurpose::Normal,
+            input_mode: None,
+            enter_key_hint: None,
         }
     }
 }

@@ -265,7 +265,7 @@ records! {
     #[derive(Clone, PartialEq, Eq, Hash)]
     pub struct CueId(pub SmolStr);
     #[derive(Clone, PartialEq, Copy, Eq, Default)]
-    pub enum HapticKind { #[default] None, Light, Medium, Heavy, }
+    pub enum HapticKind { #[default] None, Light, Medium, Heavy, Selection, Success, Warning, Error, }
     #[derive(Clone, PartialEq)]
     pub struct CueSpec { pub cue: CueId, pub haptic: HapticKind, pub param: Option<f32> }
 
@@ -388,13 +388,34 @@ impl ActionInterner {
 
 impl PointerId {
     accessors! {
-        pub(crate) fn device(self) -> ActiveInputDevice = match self {
+        pub fn device(self) -> ActiveInputDevice = match self {
             Self::Mouse => ActiveInputDevice::Mouse,
             Self::Touch(_) => ActiveInputDevice::Touch,
-            Self::Pen(_) => ActiveInputDevice::Pen,
+            Self::Pen(_) => ActiveInputDevice::Stylus,
             Self::Ray(_) => ActiveInputDevice::Ray3D,
         };
         pub fn source(self) -> ChangeSource = self.device().source();
+    }
+}
+
+impl UiTree {
+    /// Captures a revision-bound clipboard request from a platform clipboard event or menu.
+    pub fn request_clipboard(
+        &mut self,
+        root: NodeId,
+        intent: ClipboardIntent,
+    ) -> Option<ClipboardRequest> {
+        let target = self.focused()?;
+        let key = match intent {
+            ClipboardIntent::Copy => "c",
+            ClipboardIntent::Cut => "x",
+            ClipboardIntent::Paste => "v",
+        };
+        let stroke = KeyStroke::logical(
+            KeyCode::Character(key.into()),
+            self.shortcut_platform().primary_modifiers(),
+        );
+        self.clipboard_key(root, target, &stroke, false)?.clipboard
     }
 }
 
@@ -512,7 +533,7 @@ impl SeatId {
 }
 
 macro_rules! devices {
-    ($($(#[$attr:meta])* $variant:ident: $name:literal,)*) => {
+    ($($(#[$attr:meta])* $variant:ident: $name:literal => $source:ident,)*) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
         pub enum ActiveInputDevice { $($(#[$attr])* $variant,)* }
 
@@ -521,7 +542,7 @@ macro_rules! devices {
                 match self { $(Self::$variant => $name,)* }
             }
             pub fn source(self) -> ChangeSource {
-                match self { $(Self::$variant => ChangeSource::$variant,)* }
+                match self { $(Self::$variant => ChangeSource::$source,)* }
             }
             pub(crate) fn focus_visible(self) -> bool {
                 matches!(self, Self::Keyboard | Self::Gamepad)
@@ -531,12 +552,43 @@ macro_rules! devices {
 }
 
 devices! {
-    #[default] Mouse: "mouse",
-    Touch: "touch",
-    Pen: "pen",
-    Keyboard: "keyboard",
-    Gamepad: "gamepad",
-    Ray3D: "ray3d",
+    #[default] Mouse: "mouse" => Mouse,
+    Touch: "touch" => Touch,
+    Stylus: "stylus" => Pen,
+    Keyboard: "keyboard" => Keyboard,
+    Gamepad: "gamepad" => Gamepad,
+    Ray3D: "ray3d" => Ray3D,
+}
+
+impl ActiveInputDevice {
+    /// Alias for the stylus modality used by existing Rust integrations.
+    #[allow(non_upper_case_globals)]
+    pub const Pen: Self = Self::Stylus;
+}
+
+/// Direct finger panning admitted by this node along the hit route.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum TouchAction {
+    #[default]
+    Auto,
+    None,
+    PanX,
+    PanY,
+    Manipulation,
+}
+
+impl TouchAction {
+    pub const AUTHORED_NAMES: &'static [&'static str] =
+        &["auto", "none", "pan-x", "pan-y", "manipulation"];
+
+    fn pan_axes(self) -> [bool; 2] {
+        match self {
+            Self::Auto | Self::Manipulation => [true, true],
+            Self::None => [false, false],
+            Self::PanX => [true, false],
+            Self::PanY => [false, true],
+        }
+    }
 }
 
 macro_rules! input_events {
@@ -587,7 +639,7 @@ macro_rules! input_events {
                     Self::Pinch { pointer, position, delta, phase } => PointerInput { id: pointer, point: position, phase: PointerPhase::Pinch(delta, phase), pen: None },
                     Self::Rotate { pointer, position, delta, phase } => PointerInput { id: pointer, point: position, phase: PointerPhase::Rotate(delta, phase), pen: None },
                     Self::DoubleTap { pointer, position } => PointerInput { id: pointer, point: position, phase: PointerPhase::DoubleTap, pen: None },
-                    Self::Pen(ref pen) => PointerInput { id: PointerId::Pen(pen.id), point: pen.sample.point, phase: pen.phase.into(), pen: Some(pen) },
+                    Self::Pen(ref pen) => PointerInput { id: pen.pointer_id(), point: pen.sample.point, phase: pen.phase.into(), pen: Some(pen) },
                     _ => return None,
                 })
             }

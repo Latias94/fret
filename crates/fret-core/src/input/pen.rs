@@ -59,9 +59,14 @@ pub struct PenInput {
 }
 
 impl PenInput {
+    /// Stable pointer identity for this stylus contact, including OS cancellation.
+    pub fn pointer_id(&self) -> PointerId {
+        PointerId::Pen(self.id)
+    }
+
     /// Projects this packet onto the ordinary pointer event shape for modality-neutral clients.
     pub fn pointer_event(&self) -> InputEvent {
-        PointerPhase::from(self.phase).at(PointerId::Pen(self.id), self.sample.point)
+        PointerPhase::from(self.phase).at(self.pointer_id(), self.sample.point)
     }
 
     pub(super) fn map_surface(&mut self, mapping: SurfaceMapping, point: [f32; 2]) {

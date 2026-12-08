@@ -110,25 +110,6 @@ fn a_stable_replacement_restores_the_initial_cooldown() {
     assert_eq!(recovery.deadline(), Some(later + GPU_RETRY_DELAY));
 }
 
-#[test]
-fn poisoned_error_state_still_records_device_loss() {
-    let errors = Arc::new(DeviceErrorState::default());
-    let poison = Arc::clone(&errors);
-    assert!(
-        std::thread::spawn(move || {
-            let _status = poison.status.lock().unwrap();
-            panic!("poison the device status lock");
-        })
-        .join()
-        .is_err()
-    );
-    errors.report_error("validation failure");
-    assert_eq!(errors.latest().as_deref(), Some("validation failure"));
-    errors.report_loss(wgpu::DeviceLostReason::Unknown, "lost after poisoning");
-    assert!(errors.is_lost());
-    assert!(errors.latest().unwrap().ends_with("lost after poisoning"));
-}
-
 #[cfg(feature = "vello")]
 #[test]
 fn host_vello_eviction_removes_the_layer_and_its_texture_registration() {

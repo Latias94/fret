@@ -359,6 +359,20 @@ impl Drop for UiPassState {
 }
 
 impl UiPassState {
+    /// Drops transient compositing targets and the prepared frame's resource pins.
+    /// Prepare again before recording. Commands already submitted retain their resources.
+    pub fn purge_vram(&mut self) {
+        self.prepared = None;
+        self.drop_compositing_targets();
+        self.resources.clear();
+        self.revisions.textures.clear();
+        self.revisions.materials.clear();
+        self.pipeline_pins = [None, None];
+        self.glyph_pins.retire();
+        self.glyph_pins = Arc::default();
+        self.last_stats = FrameStats::default();
+    }
+
     /// Number of backdrop captures required by the current screen pass.
     pub fn backdrop_count(&self) -> usize {
         self.prepared
@@ -520,6 +534,24 @@ impl WgpuUiRenderer {
         self.atlas.clear();
         if let Some(atlas) = self.private_atlas.as_mut() {
             atlas.clear();
+        }
+    }
+
+    /// Releases transient targets for these passes. On a memory warning, also evicts cached
+    /// public and private glyphs. Passes from another renderer are ignored.
+    pub fn purge_vram<'a>(
+        &mut self,
+        passes: impl IntoIterator<Item = &'a mut UiPassState>,
+        memory_warning: bool,
+    ) {
+        for pass in passes {
+            if Arc::ptr_eq(&pass.renderer_id, &self.id) {
+                pass.purge_vram();
+            }
+        }
+        if memory_warning {
+            self.clear_glyph_atlas();
+            self.reclaim_unused_glyph_pages();
         }
     }
 

@@ -87,8 +87,8 @@ impl HostSession {
         if self.rendering.cpu.is_some() {
             return;
         }
-        self.rendering.gpu_suspended = true;
-        self.release_gpu(true);
+        self.drop_gpu_attachments();
+        self.rendering.suspend_gpu();
         app.purge_gpu_resources();
     }
 
@@ -103,12 +103,15 @@ impl HostSession {
     }
 
     fn release_gpu(&mut self, preserve_external_device: bool) {
-        // Release every swapchain and device-scoped resource before creating any replacement.
+        self.drop_gpu_attachments();
+        self.rendering.release_gpu(preserve_external_device);
+    }
+
+    fn drop_gpu_attachments(&mut self) {
         for window in self.windows.values_mut() {
             window.gpu = None;
             window.frame = None;
         }
-        self.rendering.release_gpu(preserve_external_device);
     }
 
     fn rebuild_gpu(

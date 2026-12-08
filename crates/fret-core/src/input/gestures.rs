@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use smallvec::SmallVec;
 
 use super::{
@@ -9,9 +11,13 @@ use super::{
     },
     take_by,
 };
-use crate::{DirtyFlags, NodeId, SeatId, UiTree, behaviors::Interaction};
+use crate::{
+    DirtyFlags, NodeId, SeatId, UiTree, WakeDemand, WakeReason,
+    behaviors::{Interaction, wake::ScopedWakeLease},
+};
 
 const CLICK_WINDOW: f64 = 0.5;
+const TOUCH_HIGHLIGHT_DELAY_NS: u64 = 60_000_000;
 
 #[derive(Debug, Default)]
 pub(super) struct GestureClock {
@@ -22,6 +28,17 @@ pub(super) struct GestureClock {
     blink_elapsed: f32,
     modifiers: Modifiers,
     inactive_windows: SmallVec<[NodeId; 2]>,
+    touch_highlights: SmallVec<[TouchHighlight; 2]>,
+    touch_pan_axes: SmallVec<[(GestureId, [bool; 2]); 2]>,
+}
+
+#[derive(Debug)]
+struct TouchHighlight {
+    device: InputDeviceId,
+    pointer: PointerId,
+    deadline: u64,
+    host_clock: bool,
+    _wake: ScopedWakeLease,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -314,6 +331,7 @@ impl UiTree {
         let mut events = self.validate_gesture(id);
         let released = self.input.arena.release(id, point, time_ns, allow_tap);
         self.publish_gesture_events(&released, [0.0; 2]);
+        self.forget_touch_pan_axes(id);
         self.retire_edge_scroll_gesture(id);
         events.extend(released);
         events
@@ -379,11 +397,18 @@ impl UiTree {
             .min()
     }
 
+    /// Whether the caret/input clock needs a fresh host sample before settling a delayed press.
+    #[doc(hidden)]
+    pub fn has_pending_touch_highlight(&self) -> bool {
+        !self.input.gestures.touch_highlights.is_empty()
+    }
+
     /// Resolves due Hold candidates even when no pointer movement arrives.
     pub fn advance_gestures(&mut self, time_ns: u64) -> GestureEvents {
         let time_ns = time_ns.max(self.input_time_ns());
         self.input.gestures.advanced_ns = time_ns;
         self.input.gestures.now = self.input_time().max(time_ns as f64 / 1e9);
+        self.settle_touch_highlights();
         let due: SmallVec<[_; GestureArena::MAX_SEQUENCES]> = self
             .input
             .arena
@@ -435,6 +460,7 @@ impl UiTree {
             .sequence(id)
             .is_some_and(|sequence| sequence.phase == SequencePhase::Cancelled)
         {
+            self.forget_touch_pan_axes(id);
             self.retire_edge_scroll_gesture(id);
             self.cancel_transfer(id);
         }
@@ -491,6 +517,7 @@ impl UiTree {
     pub(super) fn cancel_gesture(&mut self, id: GestureId) -> GestureEvents {
         let events = self.input.arena.cancel(id);
         self.publish_gesture_events(&events, [0.0; 2]);
+        self.forget_touch_pan_axes(id);
         self.retire_edge_scroll_gesture(id);
         if !events.is_empty() {
             self.cancel_transfer(id);
@@ -618,6 +645,9 @@ impl UiTree {
         {
             self.collect_scroll_gestures(id, root, target);
         }
+        if self.input.arena.has_scroll_candidate(id) {
+            self.defer_touch_highlight(capture);
+        }
         self.set_capture_for(device, pointer, Some(capture));
         if let Some(collect) = collector {
             collect(&mut GestureCollector {
@@ -631,10 +661,26 @@ impl UiTree {
     }
 
     fn collect_scroll_gestures(&mut self, id: GestureId, root: NodeId, target: NodeId) {
+        let allowed = self
+            .routed_ancestors(root, target)
+            .fold([true; 2], |axes, node| {
+                let local = self
+                    .styles
+                    .touch_action(node)
+                    .copied()
+                    .unwrap_or_default()
+                    .pan_axes();
+                [axes[0] && local[0], axes[1] && local[1]]
+            });
+        if allowed == [false; 2] {
+            return;
+        }
         let mut node = Some(target);
         let mut depth = self.routed_ancestors(root, target).count();
         while let Some(scroller) = node {
-            let [horizontal, vertical] = self.scroll_limit(scroller).map(|limit| limit != 0.0);
+            let limits = self.scroll_limit(scroller);
+            let [horizontal, vertical] =
+                std::array::from_fn(|axis| allowed[axis] && limits[axis] != 0.0);
             if (horizontal || vertical)
                 && self.can_interact_in(root, scroller, Interaction::Pointer)
                 && let Some(occupant) = self.occupant_epoch(scroller)
@@ -668,6 +714,98 @@ impl UiTree {
             node = self.route_parent(scroller);
             depth = depth.saturating_sub(1);
         }
+        if allowed != [true; 2] && self.input.arena.has_scroll_candidate(id) {
+            self.input.gestures.touch_pan_axes.push((id, allowed));
+        }
+    }
+
+    fn forget_touch_pan_axes(&mut self, id: GestureId) {
+        self.input
+            .gestures
+            .touch_pan_axes
+            .retain(|(gesture, _)| *gesture != id);
+    }
+
+    fn touch_pan_delta(&self, id: GestureId, delta: [f32; 2]) -> [f32; 2] {
+        self.input
+            .gestures
+            .touch_pan_axes
+            .iter()
+            .find(|&&(gesture, _)| gesture == id)
+            .map_or(delta, |&(_, axes)| {
+                std::array::from_fn(|axis| if axes[axis] { delta[axis] } else { 0.0 })
+            })
+    }
+
+    fn defer_touch_highlight(&mut self, capture: Capture) {
+        let Some(owner) = capture
+            .press
+            .and_then(|press| self.occupant_id(press.owner))
+        else {
+            return;
+        };
+        let (now, elapsed) = self.frame_monotonic_ns.map_or_else(
+            || {
+                let now = self.input_time_ns();
+                (now, Some(Duration::from_nanos(now)))
+            },
+            |now| (now, None),
+        );
+        let deadline = now.saturating_add(TOUCH_HIGHLIGHT_DELAY_NS);
+        let demand = WakeDemand::OneShotDeadline {
+            deadline_ns: deadline,
+        };
+        if let Some(wake) = self.register_scoped_wake(
+            capture.surface,
+            owner,
+            WakeReason::PointerWork,
+            demand,
+            elapsed,
+        ) {
+            self.input.gestures.touch_highlights.push(TouchHighlight {
+                device: capture.device,
+                pointer: capture.spec.id,
+                deadline,
+                host_clock: elapsed.is_none(),
+                _wake: wake,
+            });
+        }
+    }
+
+    pub(super) fn touch_highlight_pending(&self, capture: Capture) -> bool {
+        self.input
+            .gestures
+            .touch_highlights
+            .iter()
+            .any(|pending| (pending.device, pending.pointer) == (capture.device, capture.spec.id))
+    }
+
+    pub(super) fn clear_touch_highlight(&mut self, device: InputDeviceId, pointer: PointerId) {
+        self.input
+            .gestures
+            .touch_highlights
+            .retain(|pending| (pending.device, pending.pointer) != (device, pointer));
+    }
+
+    fn settle_touch_highlights(&mut self) -> bool {
+        let elapsed = self.input_time_ns();
+        let host = self.frame_monotonic_ns;
+        let due = |pending: &TouchHighlight| {
+            let now = if pending.host_clock {
+                host.unwrap_or(elapsed)
+            } else {
+                elapsed
+            };
+            pending.deadline <= now
+        };
+        let mut changed = false;
+        while let Some(pending) = take_by(&mut self.input.gestures.touch_highlights, due) {
+            if let Some(capture) = self.capture_for(pending.device, pending.pointer) {
+                self.refresh_press_path(capture);
+                changed = true;
+            }
+        }
+        changed
     }
 
     pub(super) fn publish_gesture_events(
@@ -676,6 +814,7 @@ impl UiTree {
         surface_delta: [f32; 2],
     ) {
         use GestureDelivery::{Begin, Cancel, End, SuppressClick, Update};
+        let mut cancelled_touch_owners = SmallVec::<[_; 4]>::new();
         for event in events {
             let Some(sequence) = self.input.arena.sequence(event.gesture).copied() else {
                 continue;
@@ -712,13 +851,20 @@ impl UiTree {
                             );
                         }
                     }
-                    if self.occupant_epoch(event.owner.node) == Some(event.owner.occupant)
+                    let touch_lease = matches!(pointer, PointerId::Touch(_))
+                        && self.input.arena.is_legacy(event.gesture);
+                    let owner = (event.gesture, event.owner.node);
+                    if (!touch_lease || !cancelled_touch_owners.contains(&owner))
+                        && self.occupant_epoch(event.owner.node) == Some(event.owner.occupant)
                         && self
                             .input
                             .arena
                             .transfer(event.gesture)
                             .is_none_or(|transfer| transfer.session.origin().tree == self.id())
                     {
+                        if touch_lease {
+                            cancelled_touch_owners.push(owner);
+                        }
                         self.with_input_origin(sequence.surface, sequence.seat, |tree| {
                             let _ = tree.trigger(
                                 event.owner.node,
@@ -746,10 +892,13 @@ impl UiTree {
                     ScrollSample {
                         source,
                         phase: ScrollPhase::Started,
-                        delta: [
-                            sequence.down[0] - sequence.last[0],
-                            sequence.down[1] - sequence.last[1],
-                        ],
+                        delta: self.touch_pan_delta(
+                            event.gesture,
+                            [
+                                sequence.down[0] - sequence.last[0],
+                                sequence.down[1] - sequence.last[1],
+                            ],
+                        ),
                         point: sequence.last,
                         time_ns: sequence.time_ns,
                     },
@@ -759,7 +908,7 @@ impl UiTree {
                     ScrollSample {
                         source,
                         phase: ScrollPhase::Moved,
-                        delta: surface_delta,
+                        delta: self.touch_pan_delta(event.gesture, surface_delta),
                         point: sequence.last,
                         time_ns: sequence.time_ns,
                     },
@@ -935,20 +1084,25 @@ impl UiTree {
         changed
     }
 
-    /// Advances the virtual click and caret clock in seconds. Returns whether the caret changed visibility.
+    /// Advances the virtual input clock in seconds. Returns whether a caret blink or delayed
+    /// touch highlight changed the surface visuals.
     pub fn tick_caret(&mut self, dt: f32) -> bool {
-        if !dt.is_finite() || dt <= 0.0 {
-            return false;
+        let advance = dt.is_finite() && dt > 0.0;
+        if advance {
+            self.input.gestures.now += f64::from(dt);
         }
-        self.input.gestures.now += f64::from(dt);
+        let highlight = self.settle_touch_highlights();
+        if !advance {
+            return highlight;
+        }
         let Some((root, id)) = self.blink_target() else {
-            return false;
+            return highlight;
         };
         let Some(half_period) = self.caret_half_period(id) else {
-            return false;
+            return highlight;
         };
         if !self.window_has_focus(root) {
-            return false;
+            return highlight;
         }
         let before = self.caret_is_visible(root, id);
         let elapsed = &mut self.input.gestures.blink_elapsed;
@@ -957,7 +1111,7 @@ impl UiTree {
         if changed {
             self.mark_dirty(id, DirtyFlags::PAINT);
         }
-        changed
+        changed || highlight
     }
 
     /// Returns the delay until the next caret blink for a host's on-demand redraw scheduler.

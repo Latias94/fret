@@ -1,29 +1,36 @@
+use crate::driver_core::Instant;
+
 use std::sync::{
     Arc, Mutex, MutexGuard, PoisonError,
     atomic::{AtomicBool, Ordering},
 };
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[cfg(feature = "vello")]
 use fret_render::{TextureId, UiSurface, UvRect};
 use fret_wgpu::{GammaParams, WgpuUiRenderer};
 
 use super::{GpuError, gpu_error};
-use crate::records;
 
 type DeviceWake = dyn Fn(Arc<DeviceErrorState>, Arc<str>, bool) + Send + Sync;
 
 #[derive(Default)]
-pub(crate) struct DeviceStatus {
+struct DeviceStatus {
     latest: Option<Arc<str>>,
     wake: Option<Arc<DeviceWake>>,
+}
+
+impl std::fmt::Debug for DeviceStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceStatus").finish_non_exhaustive()
+    }
 }
 
 /// A per-device observer shared between the native host and an embedding engine.
 #[derive(Default)]
 pub struct DeviceErrorState {
     lost: AtomicBool,
-    pub(crate) status: Mutex<DeviceStatus>,
+    status: Mutex<DeviceStatus>,
 }
 
 impl std::fmt::Debug for DeviceErrorState {
@@ -43,7 +50,7 @@ impl DeviceErrorState {
         self.lost.load(Ordering::Acquire)
     }
 
-    pub(crate) fn if_live<T>(&self, operation: impl FnOnce() -> T) -> Option<T> {
+    pub fn if_live<T>(&self, operation: impl FnOnce() -> T) -> Option<T> {
         (!self.is_lost()).then(operation)
     }
 
@@ -72,7 +79,7 @@ impl DeviceErrorState {
         }
     }
 
-    pub(crate) fn attach(self: &Arc<Self>, wake: Arc<DeviceWake>) {
+    pub fn attach(self: &Arc<Self>, wake: Arc<DeviceWake>) {
         let mut status = self.lock_status();
         status.wake = Some(wake.clone());
         let pending = status.latest.clone();
@@ -87,6 +94,7 @@ impl DeviceErrorState {
         self.status.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn install(self: &Arc<Self>, device: &wgpu::Device) {
         let uncaptured = Arc::clone(self);
         device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
@@ -96,6 +104,26 @@ impl DeviceErrorState {
         device
             .set_device_lost_callback(move |reason, message| dropped.report_loss(reason, &message));
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn poisoned_error_state_still_records_device_loss() {
+    let errors = Arc::new(DeviceErrorState::default());
+    let poison = Arc::clone(&errors);
+    assert!(
+        std::thread::spawn(move || {
+            let _status = poison.status.lock().unwrap();
+            panic!("poison the device status lock");
+        })
+        .join()
+        .is_err()
+    );
+    errors.report_error("validation failure");
+    assert_eq!(errors.latest().as_deref(), Some("validation failure"));
+    errors.report_loss(wgpu::DeviceLostReason::Unknown, "lost after poisoning");
+    assert!(errors.is_lost());
+    assert!(errors.latest().unwrap().ends_with("lost after poisoning"));
 }
 
 /// The engine supplies an associated instance, adapter, device and queue. Forward the
@@ -112,13 +140,13 @@ pub struct SharedGpuConfig {
 }
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct GpuRequirements {
+pub struct GpuRequirements {
     features: wgpu::Features,
     limits: wgpu::Limits,
 }
 
 impl GpuRequirements {
-    pub(crate) fn validate(&self, device: &wgpu::Device) -> Result<(), GpuError> {
+    pub fn validate(&self, device: &wgpu::Device) -> Result<(), GpuError> {
         if !device.features().contains(self.features) || !self.limits.check_limits(&device.limits())
         {
             return Err(gpu_error(
@@ -128,6 +156,7 @@ impl GpuRequirements {
         Ok(())
     }
 
+    #[cfg(any(not(target_arch = "wasm32"), test))]
     fn descriptor(&self, backend: wgpu::Backend) -> wgpu::DeviceDescriptor<'static> {
         let mut limits = self.limits.clone();
         if backend == wgpu::Backend::Dx12 {
@@ -145,7 +174,7 @@ impl GpuRequirements {
 }
 
 impl SharedGpuConfig {
-    pub(crate) fn requirements(&self) -> GpuRequirements {
+    pub fn requirements(&self) -> GpuRequirements {
         GpuRequirements {
             features: self.required_features,
             limits: self.required_limits.clone(),
@@ -154,7 +183,7 @@ impl SharedGpuConfig {
 }
 
 #[derive(Debug)]
-pub(crate) enum GpuOwnership {
+pub enum GpuOwnership {
     Owned(GpuRequirements),
     External {
         requirements: GpuRequirements,
@@ -169,7 +198,7 @@ impl Default for GpuOwnership {
 }
 
 impl GpuOwnership {
-    pub(crate) fn external(config: SharedGpuConfig) -> Result<Self, GpuError> {
+    pub fn external(config: SharedGpuConfig) -> Result<Self, GpuError> {
         let requirements = config.requirements();
         requirements.validate(&config.device)?;
         Ok(Self::External {
@@ -178,25 +207,21 @@ impl GpuOwnership {
         })
     }
 
-    pub(crate) fn initial_instance(&self) -> Option<wgpu::Instance> {
+    pub fn initial_instance(&self) -> Option<wgpu::Instance> {
         match self {
             Self::Owned(_) => Some(wgpu::Instance::default()),
             Self::External { startup, .. } => Some(startup.as_ref()?.instance.clone()),
         }
     }
 
-    pub(crate) fn startup_errors(&self) -> Option<&Arc<DeviceErrorState>> {
+    pub fn startup_errors(&self) -> Option<&Arc<DeviceErrorState>> {
         match self {
             Self::Owned(_) => None,
             Self::External { startup, .. } => Some(&startup.as_ref()?.errors),
         }
     }
 
-    pub(crate) fn retain_external_device(
-        &mut self,
-        instance: &wgpu::Instance,
-        gpu: &SharedGpuContext,
-    ) {
+    pub fn retain_external_device(&mut self, instance: &wgpu::Instance, gpu: &SharedGpuContext) {
         if let Self::External {
             requirements,
             startup,
@@ -221,16 +246,16 @@ pub struct SharedGpuContext {
     pub queue: wgpu::Queue,
     pub renderer: WgpuUiRenderer,
     pub errors: Arc<DeviceErrorState>,
-    pub(crate) adapter: wgpu::Adapter,
-    pub(crate) submissions: WindowSubmissions,
-    pub(crate) textures: super::GpuTextureCache,
+    pub adapter: wgpu::Adapter,
+    pub submissions: WindowSubmissions,
+    pub textures: super::GpuTextureCache,
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct WindowSubmissions(u64);
+pub struct WindowSubmissions(u64);
 
 impl WindowSubmissions {
-    pub(crate) fn submit(
+    pub fn submit(
         &mut self,
         queue: &wgpu::Queue,
         frame: wgpu::CommandBuffer,
@@ -248,7 +273,8 @@ impl Drop for SharedGpuContext {
 }
 
 impl SharedGpuContext {
-    pub(crate) fn request(
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn request(
         instance: &wgpu::Instance,
         surface: Option<&wgpu::Surface<'_>>,
         requirements: &GpuRequirements,
@@ -301,6 +327,7 @@ impl SharedGpuContext {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn request_device(
         adapter: wgpu::Adapter,
         requirements: &GpuRequirements,
@@ -314,7 +341,7 @@ impl SharedGpuContext {
             .ok_or_else(|| gpu_error("device lost before renderer initialization"))
     }
 
-    pub(crate) fn from_shared(config: &SharedGpuConfig) -> Result<Option<Self>, GpuError> {
+    pub fn from_shared(config: &SharedGpuConfig) -> Result<Option<Self>, GpuError> {
         Self::from_device(
             config.adapter.clone(),
             config.device.clone(),
@@ -358,6 +385,7 @@ impl SharedGpuContext {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn is_software_adapter(info: &wgpu::AdapterInfo) -> bool {
     info.device_type == wgpu::DeviceType::Cpu || (info.vendor, info.device) == (0x1414, 0x008c)
 }
@@ -377,19 +405,19 @@ fn standalone_device_caps_the_dx12_heap_only() {
     );
 }
 
-pub(crate) const GPU_RECOVERY_ATTEMPTS: u8 = 4;
-pub(crate) const GPU_RETRY_DELAY: Duration = Duration::from_millis(250);
-pub(crate) const GPU_STABLE_PERIOD: Duration = Duration::from_secs(10);
+pub const GPU_RECOVERY_ATTEMPTS: u8 = 4;
+pub const GPU_RETRY_DELAY: Duration = Duration::from_millis(250);
+pub const GPU_STABLE_PERIOD: Duration = Duration::from_secs(10);
 
-#[derive(Default)]
-pub(crate) struct GpuRecovery {
+#[derive(Debug, Default)]
+pub struct GpuRecovery {
     pending: Option<(Arc<DeviceErrorState>, Instant)>,
     attempts: u8,
     recovered_at: Option<Instant>,
 }
 
 impl GpuRecovery {
-    pub(crate) fn begin(
+    pub fn begin(
         &mut self,
         device: Arc<DeviceErrorState>,
         now: Instant,
@@ -405,7 +433,7 @@ impl GpuRecovery {
         self.schedule(device, now, reason)
     }
 
-    pub(crate) fn schedule(
+    pub fn schedule(
         &mut self,
         device: Arc<DeviceErrorState>,
         now: Instant,
@@ -420,29 +448,28 @@ impl GpuRecovery {
         Ok(())
     }
 
-    pub(crate) fn deadline(&self) -> Option<Instant> {
+    pub fn deadline(&self) -> Option<Instant> {
         self.pending.as_ref().map(|(_, at)| *at)
     }
 
-    pub(crate) fn take_due(&mut self, now: Instant) -> Option<Arc<DeviceErrorState>> {
+    pub fn take_due(&mut self, now: Instant) -> Option<Arc<DeviceErrorState>> {
         let (device, _) = self.pending.take_if(|(_, at)| now >= *at)?;
         self.attempts += 1;
         Some(device)
     }
 
-    pub(crate) fn recovered(&mut self, now: Instant) {
+    pub fn recovered(&mut self, now: Instant) {
         self.recovered_at = Some(now);
     }
 }
 
-records! {
-    #[cfg(feature = "vello")]
-    #[derive(Debug)]
-    pub struct VectorFrame<'a, 'r> {
-        prepass: &'a mut fret_wgpu::VelloPrepass<'r>,
-        encoder: &'a mut wgpu::CommandEncoder, pub screen: UiSurface,
-        validation: Option<(&'a wgpu::Device, &'a mut Option<wgpu::ErrorScopeGuard>)>,
-    }
+#[cfg(feature = "vello")]
+#[derive(Debug)]
+pub struct VectorFrame<'a, 'r> {
+    prepass: &'a mut fret_wgpu::VelloPrepass<'r>,
+    encoder: &'a mut wgpu::CommandEncoder,
+    pub screen: UiSurface,
+    validation: Option<(&'a wgpu::Device, &'a mut Option<wgpu::ErrorScopeGuard>)>,
 }
 
 #[cfg(feature = "vello")]
@@ -460,7 +487,7 @@ impl<'a, 'r> VectorFrame<'a, 'r> {
         }
     }
 
-    pub(crate) fn with_validation(
+    pub fn with_validation(
         mut self,
         device: &'a wgpu::Device,
         scope: &'a mut Option<wgpu::ErrorScopeGuard>,

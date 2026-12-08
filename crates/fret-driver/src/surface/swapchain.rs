@@ -14,12 +14,12 @@ pub enum DisplayColor {
     Hdr { paper_white_nits: Option<f32> },
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct GpuOptions {
-    pub(crate) clear_color: Color,
-    pub(crate) present_mode: wgpu::PresentMode,
-    pub(crate) transparent: bool,
-    pub(crate) color: DisplayColor,
+#[derive(Debug, Clone, Copy)]
+pub struct GpuOptions {
+    pub clear_color: Color,
+    pub present_mode: wgpu::PresentMode,
+    pub transparent: bool,
+    pub color: DisplayColor,
 }
 
 fn presentation_color(
@@ -64,7 +64,7 @@ fn presentation_color(
     Some((format, Space::Auto, 1.0))
 }
 
-pub(crate) fn config_from_capabilities(
+pub fn config_from_capabilities(
     caps: &wgpu::SurfaceCapabilities,
     size: [u32; 2],
     limit: u32,
@@ -107,7 +107,7 @@ pub(crate) fn config_from_capabilities(
     ))
 }
 
-pub(crate) fn window_clear(
+pub fn window_clear(
     color: Color,
     format: wgpu::TextureFormat,
     linear_hdr: bool,
@@ -137,7 +137,7 @@ pub(crate) fn window_clear(
     }
 }
 
-pub(crate) fn native_pass(
+pub fn native_pass(
     renderer: &WgpuUiRenderer,
     format: wgpu::TextureFormat,
     linear_hdr: bool,
@@ -153,16 +153,17 @@ pub(crate) fn native_pass(
     pass
 }
 
-pub(crate) struct WindowGpu {
-    pub(crate) pass: UiPassState,
-    pub(crate) surface: wgpu::Surface<'static>,
-    pub(crate) config: wgpu::SurfaceConfiguration,
-    pub(crate) clear_color: wgpu::Color,
-    pub(crate) paper_white: f32,
+#[derive(Debug)]
+pub struct WindowGpu {
+    pub pass: UiPassState,
+    pub surface: wgpu::Surface<'static>,
+    pub config: wgpu::SurfaceConfiguration,
+    pub clear_color: wgpu::Color,
+    pub paper_white: f32,
 }
 
 impl WindowGpu {
-    pub(crate) fn record(
+    pub fn record(
         &mut self,
         renderer: &WgpuUiRenderer,
         encoder: &mut wgpu::CommandEncoder,
@@ -196,7 +197,7 @@ impl WindowGpu {
         )
     }
 
-    pub(crate) fn new(
+    pub fn new(
         surface: wgpu::Surface<'static>,
         gpu: &SharedGpuContext,
         size: [u32; 2],
