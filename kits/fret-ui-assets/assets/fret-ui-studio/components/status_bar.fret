@@ -78,6 +78,7 @@ export template StatusBar {
         }
         text &metric export @part(metric) {
             class: "studio-status-metric"
+            display: metric == "" ? "none" : "flex"
             value: metric
             selectable: true
         }

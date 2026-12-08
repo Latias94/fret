@@ -8,7 +8,7 @@ import "property_row.fret"
 layer components {
     style (.studio-reference-panel) {
         width: 280px
-        max-width: --available - width ?? 280
+        max-width: min(280px, $(env.vw))
         padding: $(space.sm)
         gap: $(space.sm)
         flex-direction: "column"
@@ -30,7 +30,7 @@ layer components {
     }
     style (.studio-reference-options) {
         width: 244px
-        max-width: --available - width ?? 244
+        max-width: min(244px, $(env.vw))
         min-width: 0px
         flex-direction: "column"
         bg: $(surface.overlay)
@@ -210,7 +210,7 @@ export template PreviewInspector {
                 text &preview_source_mesh {
                     value: "Built-in"
                     class: "studio-property-readonly"
-                    color: $(text.muted)
+                    color: $(text.secondary)
                 }
             }
         }

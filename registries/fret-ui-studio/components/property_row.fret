@@ -186,7 +186,6 @@ layer components {
         text-box-trim: "cap-alphabetic"
         wrap: false
         text-overflow: "ellipsis"
-        clip-children: true
     }
     export style (.studio-inspector-checkbox) {
         width: 18px

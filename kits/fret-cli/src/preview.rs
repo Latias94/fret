@@ -984,6 +984,14 @@ fn render_entry(
         scale_factor: options.scale,
     };
     let root = mounted.root();
+    let _ = tree.node_mut(root).map(|mut node| {
+        node.edit_style(|style| {
+            style.width = fret_core::layout::Length::Percent(100.0);
+            style.height = fret_core::layout::Length::Percent(100.0);
+            style.flex_direction = fret_core::layout::FlexDirection::Column;
+            style.align_items = fret_core::layout::AlignItems::START;
+        })
+    });
     let input = SurfaceFrameInput::new(root, viewport, options.scale, fixture.step_seconds())
         .for_surface(surface);
     let mut probe = probe::PreviewProbe {

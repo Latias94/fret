@@ -10,6 +10,30 @@ import "@fret-ui/studio/components/workbench_outliner.fret"
 import "@fret-ui/studio/components/workbench_preview.fret"
 import "@fret-ui/studio/themes/dark.fret"
 
+theme light {
+    import "@fret-ui/studio/themes/light.fret"
+}
+theme dark {
+    import "@fret-ui/studio/themes/dark.fret"
+}
+theme high_contrast {
+    import "@fret-ui/studio/themes/high_contrast.fret"
+}
+
+style (.studio-editors-trigger) {
+    height: $(density.input)
+    padding-x: $(space.sm)
+    align-items: "center"
+    justify-content: "center"
+    color: $(text.primary)
+    font-family: $(font.ui)
+    font-size: $(font.size-sm)
+    bg: $(surface.control)
+    border-width: 1
+    border-color: $(border.subtle)
+    radius: $(radius.xs)
+}
+
 state picker_open: Bool = false
 state color_open: Bool = false
 state query: String = ""
@@ -23,6 +47,7 @@ export template Story {
         AssetPickerPopover(open <=> picker_open, query <=> query, empty: true) {
             slot trigger {
                 button("Find an asset") {
+                    class: "studio-editors-trigger"
                     on click => {
                         set picker_open = !picker_open
                     }

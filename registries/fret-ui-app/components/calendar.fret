@@ -33,7 +33,7 @@ export struct CalendarView {
     rows: List<CalendarWeek>
 }
 
-style (.app-calendar) {
+export(package) style (.app-calendar) {
     width: 100%
     max-width: 352px
     min-width: 0px
