@@ -86,7 +86,7 @@ jobs:
         shell: bash
         run: echo "date=$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -118,7 +118,7 @@ jobs:
       # Bevy-style short-circuit: skip entire build if today's exact lockfile cache already exists
       - name: Probe today's exact Tier-1 cache
         id: exact
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: ${{ steps.paths.outputs.paths }}
           key: fret-ci-v1-${{ runner.os }}-${{ matrix.toolchain }}-${{ matrix.target_bucket }}-${{ hashFiles('Cargo.lock', 'kits/Cargo.lock', 'fuzz/Cargo.lock') }}-${{ steps.date.outputs.date }}
@@ -202,7 +202,7 @@ jobs:
 
       - name: Save compact Tier-1 cache
         if: steps.exact.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: ${{ steps.paths.outputs.paths }}
           key: fret-ci-v1-${{ runner.os }}-${{ matrix.toolchain }}-${{ matrix.target_bucket }}-${{ hashFiles('Cargo.lock', 'kits/Cargo.lock', 'fuzz/Cargo.lock') }}-${{ steps.date.outputs.date }}

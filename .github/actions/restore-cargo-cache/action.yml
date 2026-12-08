@@ -56,7 +56,7 @@ runs:
 
     - name: Restore pre-warmed Cargo cache (read-only)
       id: restore
-      uses: actions/cache/restore@v4
+      uses: actions/cache/restore@v6
       with:
         path: ${{ steps.paths.outputs.paths }}
         # Exact match intentionally left open-ended so restore-keys pick the latest daily snapshot
