@@ -1,6 +1,9 @@
 use std::sync::{Arc, LazyLock};
 
-use fret_core::{SurfaceMapping, layout::ViewportMetrics};
+use fret_core::{
+    SurfaceMapping,
+    layout::{Length, ViewportMetrics},
+};
 
 use crate::{UiValue, expr::ExprType};
 
@@ -46,6 +49,10 @@ pub struct SurfaceEnvironment {
     pub viewport: ViewportMetrics,
     pub dpi: f32,
     pub scale: f32,
+    /// Occlusion measured upward from the viewport's bottom edge in logical pixels.
+    pub keyboard_inset_bottom: f32,
+    /// Whether the host reports a coarse primary pointing device on this surface.
+    pub pointer_coarse: bool,
     pub color_scheme: Option<ColorScheme>,
     pub high_contrast: bool,
     pub reduced_transparency: bool,
@@ -56,7 +63,7 @@ pub struct SurfaceEnvironment {
     pub breakpoints: Breakpoints,
 }
 
-pub(crate) const NAMES: [&str; 15] = [
+pub(crate) const NAMES: [&str; 17] = [
     "$env.vw",
     "$env.vh",
     "$env.bp",
@@ -67,13 +74,15 @@ pub(crate) const NAMES: [&str; 15] = [
     "$env.safe-left",
     "$env.dpi",
     "$env.scale",
+    "$env.keyboard-inset-bottom",
+    "$env.pointer-coarse",
     "$env.color-scheme",
     "$env.high-contrast",
     "$env.reduced-transparency",
     "$env.font-scale",
     "$env.hdr-headroom",
 ];
-pub(crate) const METRIC_COUNT: usize = 10;
+pub(crate) const METRIC_COUNT: usize = 12;
 
 static BREAKPOINTS: LazyLock<[Arc<str>; 4]> =
     LazyLock::new(|| ["sm", "md", "lg", "xl"].map(Arc::from));
@@ -90,6 +99,8 @@ impl SurfaceEnvironment {
             viewport,
             dpi,
             scale,
+            keyboard_inset_bottom: 0.0,
+            pointer_coarse: false,
             color_scheme: None,
             high_contrast: false,
             reduced_transparency: false,
@@ -139,7 +150,19 @@ impl SurfaceEnvironment {
             number(safe[3]),
             number(self.dpi),
             number(self.scale),
+            UiValue::Length(Length::Px(self.keyboard_inset())),
+            UiValue::Bool(self.pointer_coarse),
         ]
+    }
+
+    /// Returns the usable inset in logical pixels, bounded by the viewport height.
+    pub fn keyboard_inset(self) -> f32 {
+        if self.keyboard_inset_bottom.is_finite() {
+            self.keyboard_inset_bottom
+                .clamp(0.0, self.viewport.size[1].max(0.0))
+        } else {
+            0.0
+        }
     }
 
     pub(crate) fn preferences(self) -> [UiValue; 5] {
@@ -174,7 +197,11 @@ pub(crate) fn system_type(name: &str) -> Option<ExprType> {
         "$env.safe-area" => Vec4,
         "$env.bp" | "$locale.dir" | "$locale.tag" | "ui.input.device" => Str,
         "$locale.rev" => I64,
-        "$env.high-contrast" | "$env.reduced-transparency" | "$env.reduced-motion" => Bool,
+        "$env.keyboard-inset-bottom" => Length,
+        "$env.high-contrast"
+        | "$env.reduced-transparency"
+        | "$env.reduced-motion"
+        | "$env.pointer-coarse" => Bool,
         "$env.color-scheme" => return Some(ExprType::new(Str, true)),
         input => match input.strip_prefix("$input.")?.rsplit('.').next()? {
             "device" | "glyph-family" => Str,

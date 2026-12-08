@@ -12,7 +12,7 @@ use fret_data::{
 
 /// Run admission first. A batch captured by the normal flush is authoritative,
 /// even if a subsequent host hook failed. Deliver its effects in the shell.
-pub(crate) fn admit_publication<A>(
+pub fn admit_publication<A>(
     mut runtime: UiSurfaceRuntime<'_>,
     frame: Option<(SurfaceFrameInput, FrameClockSample)>,
     app: &mut A,
@@ -38,10 +38,10 @@ pub(crate) fn admit_publication<A>(
 
 /// Owns the Cancel obligation for edit begins already handed to the application.
 #[derive(Debug, Default)]
-pub(crate) struct EditLeases(HashMap<TransactionId, Vec<PublishedAction>>);
+pub struct EditLeases(HashMap<TransactionId, Vec<PublishedAction>>);
 
 impl EditLeases {
-    pub(crate) fn authorize(&mut self, actions: &mut Vec<PublishedAction>, tree: &UiTree) {
+    pub fn authorize(&mut self, actions: &mut Vec<PublishedAction>, tree: &UiTree) {
         let mut retired = Vec::new();
         actions.retain(|item| {
             if item.is_deliverable_in(tree) {
@@ -72,11 +72,11 @@ impl EditLeases {
         }
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
-    pub(crate) fn cancel_all(&mut self) -> Vec<PublishedAction> {
+    pub fn cancel_all(&mut self) -> Vec<PublishedAction> {
         let mut leases: Vec<_> = self.0.drain().collect();
         leases.sort_unstable_by_key(|(tx, _)| tx.0);
         leases
@@ -86,7 +86,7 @@ impl EditLeases {
             .collect()
     }
 
-    pub(crate) fn cancel_input(
+    pub fn cancel_input(
         &self,
         tree: &mut UiTree,
         store: &mut DataStore,
@@ -132,14 +132,14 @@ impl EditLeases {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum EditInterrupt {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditInterrupt {
     Escape,
     Undo,
 }
 
 impl EditInterrupt {
-    pub(crate) fn from_event(event: &InputEvent) -> Option<Self> {
+    pub fn from_event(event: &InputEvent) -> Option<Self> {
         let InputEvent::KeyDown {
             stroke,
             repeat: false,
@@ -163,7 +163,7 @@ impl EditInterrupt {
     }
 }
 
-pub(crate) fn edit_transaction(item: &PublishedAction) -> Option<TransactionId> {
+pub fn edit_transaction(item: &PublishedAction) -> Option<TransactionId> {
     item.edit
         .as_ref()
         .map(|edit| edit.tx)

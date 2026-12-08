@@ -4,21 +4,15 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 mod app_host;
-#[cfg(all(
-    target_arch = "wasm32",
-    any(feature = "backend-cpu", feature = "backend-wgpu")
-))]
-mod browser;
+pub mod browser;
 #[cfg(feature = "backend-cpu")]
 mod cpu;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod driver_core;
+pub use fret_driver::driver_core;
 pub mod hot_reload;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "shell/mod.rs"]
 pub mod session;
-#[cfg(not(target_arch = "wasm32"))]
-mod surface;
+pub use fret_driver::surface;
 #[cfg(all(feature = "backend-wgpu", not(target_arch = "wasm32")))]
 pub use surface::DisplayColor;
 
@@ -31,7 +25,6 @@ pub use app_host::{ActionContext, AppHost};
 pub use browser::{BrowserPresentError, BrowserPresenter};
 #[cfg(feature = "backend-cpu")]
 pub use cpu::{CpuPresentError, CpuPresenter};
-#[cfg(not(target_arch = "wasm32"))]
 pub use driver_core::{
     BlackboxFrame, DriverClockSample, HostSessionDriver, PlatformEffect, PlatformEffects,
     PresentGear,
@@ -56,21 +49,7 @@ pub use surface::{CompositorLayerPlacement, RenderSlotContext, RenderSlots, rend
 #[cfg(not(target_arch = "wasm32"))]
 pub use surface::{TextureUploadError, TextureUploads};
 
-/// A retained application UI surface.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct SurfaceId(pub u64);
-
-impl SurfaceId {
-    pub const ROOT: Self = Self(1);
-}
-
-/// An independent native window lifetime.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct HostWindowId(pub u64);
-
-impl HostWindowId {
-    pub const PRIMARY: Self = Self(1);
-}
+pub use fret_driver::{HostWindowId, SurfaceId};
 
 #[cfg(not(target_arch = "wasm32"))]
 macro_rules! records {

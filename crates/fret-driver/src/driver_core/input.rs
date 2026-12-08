@@ -7,7 +7,8 @@ use fret_data::DataStore;
 
 use super::{NativeScroll, PhysicalPress};
 
-pub(crate) struct InputTarget<'a> {
+#[derive(Debug)]
+pub struct InputTarget<'a> {
     pub tree: &'a mut UiTree,
     pub store: &'a mut DataStore,
     pub controls: &'a mut BaseRuntime,
@@ -16,14 +17,15 @@ pub(crate) struct InputTarget<'a> {
 }
 
 /// An input sample with the physical ownership captured by the platform adapter.
-pub(crate) struct DriverInput<'a> {
+#[derive(Debug)]
+pub struct DriverInput<'a> {
     pub event: &'a InputEvent,
     pub origin: InputOrigin,
     pub scroll: Option<NativeScroll>,
     pub pointer: (Option<InputDeviceId>, Option<PhysicalPress>),
 }
 
-pub(crate) fn dispatch_input(
+pub fn dispatch_input(
     InputTarget {
         tree,
         store,

@@ -1,7 +1,6 @@
-use std::{
-    collections::HashMap,
-    time::{Duration, Instant},
-};
+use crate::driver_core::Instant;
+
+use std::{collections::HashMap, time::Duration};
 
 use fret_core::input::{
     InputDeviceId, PhysicalSequenceId, PointerPhase as Mouse, ScrollPhase, ScrollSample,
@@ -14,7 +13,7 @@ use super::pointer::PlatformDevice;
 use super::pointer::PointerSequences;
 use crate::SurfaceId;
 
-pub(crate) const MOMENTUM_HANDOFF_WINDOW: Duration = Duration::from_millis(120);
+pub const MOMENTUM_HANDOFF_WINDOW: Duration = Duration::from_millis(120);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct WheelDirection {
@@ -61,8 +60,8 @@ enum TrackpadState {
     Restart,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ScrollMotion {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollMotion {
     Direct,
     InferMomentum,
     FingerWithMomentum,
@@ -70,18 +69,18 @@ pub(crate) enum ScrollMotion {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct TrackpadOutcome {
-    pub(crate) phase: ScrollPhase,
-    pub(crate) swallow: bool,
+pub struct TrackpadOutcome {
+    pub phase: ScrollPhase,
+    pub swallow: bool,
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct TrackpadHandoff {
+pub struct TrackpadHandoff {
     streams: HashMap<(InputDeviceId, PointerId), TrackpadStream>,
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct TrackpadStream {
+pub struct TrackpadStream {
     state: TrackpadState,
     sequence: Option<PhysicalSequenceId>,
     interrupted: bool,
@@ -90,7 +89,7 @@ pub(crate) struct TrackpadStream {
 }
 
 impl TrackpadHandoff {
-    pub(crate) fn retire(&mut self, now: Instant) -> Vec<ScrollSourceId> {
+    pub fn retire(&mut self, now: Instant) -> Vec<ScrollSourceId> {
         let mut retired = Vec::new();
         self.streams.retain(|&(device, pointer), stream| {
             let Some(sequence) = stream.sequence else {
@@ -109,7 +108,7 @@ impl TrackpadHandoff {
         retired
     }
 
-    pub(crate) fn retire_source(&mut self, source: ScrollSourceId, now: Instant) {
+    pub fn retire_source(&mut self, source: ScrollSourceId, now: Instant) {
         if let Some(stream) = self.streams.get_mut(&(source.device, source.pointer))
             && stream.sequence == Some(source.sequence)
         {
@@ -117,7 +116,7 @@ impl TrackpadHandoff {
         }
     }
 
-    pub(crate) fn block_sample(
+    pub fn block_sample(
         &mut self,
         input: &mut PointerSequences<impl Copy + Default>,
         key: (InputDeviceId, PointerId),
@@ -135,22 +134,19 @@ impl TrackpadHandoff {
         stream.state = TrackpadState::RetiredTail(now);
     }
 
-    pub(crate) fn interrupt(&mut self) {
+    pub fn interrupt(&mut self) {
         for stream in self.streams.values_mut() {
             stream.interrupt();
         }
     }
 
-    pub(crate) fn interrupt_device(&mut self, device: InputDeviceId) {
+    pub fn interrupt_device(&mut self, device: InputDeviceId) {
         if let Some(stream) = self.streams.get_mut(&(device, PointerId::Mouse)) {
             stream.interrupt();
         }
     }
 
-    pub(crate) fn source(
-        &self,
-        (device, pointer): (InputDeviceId, PointerId),
-    ) -> Option<ScrollSourceId> {
+    pub fn source(&self, (device, pointer): (InputDeviceId, PointerId)) -> Option<ScrollSourceId> {
         let sequence = self.streams.get(&(device, pointer))?.sequence?;
         Some(ScrollSourceId {
             device,
@@ -159,7 +155,7 @@ impl TrackpadHandoff {
         })
     }
 
-    pub(crate) fn cursor_moved(
+    pub fn cursor_moved(
         &mut self,
         device: InputDeviceId,
         position: impl Into<[f64; 2]>,
@@ -170,14 +166,14 @@ impl TrackpadHandoff {
         }
     }
 
-    pub(crate) fn pane_switched(&mut self, previous: SurfaceId, target: SurfaceId) {
+    pub fn pane_switched(&mut self, previous: SurfaceId, target: SurfaceId) {
         for stream in self.streams.values_mut() {
             stream.pane_switched(previous, target);
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn sample(
+    pub fn sample(
         &mut self,
         input: &mut PointerSequences<impl Copy + Default>,
         (device, pointer): (InputDeviceId, PointerId),
@@ -266,16 +262,16 @@ impl TrackpadHandoff {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct NativeScroll {
-    pub(crate) sample: ScrollSample,
-    pub(crate) modifiers: Modifiers,
+#[derive(Debug, Clone, Copy)]
+pub struct NativeScroll {
+    pub sample: ScrollSample,
+    pub modifiers: Modifiers,
     /// `None` denotes a discrete wheel tick.
-    pub(crate) state: Option<ScrollSessionState>,
+    pub state: Option<ScrollSessionState>,
 }
 
 impl NativeScroll {
-    pub(crate) fn cancel(source: ScrollSourceId, time_ns: u64) -> Self {
+    pub fn cancel(source: ScrollSourceId, time_ns: u64) -> Self {
         Self {
             sample: ScrollSample {
                 source,
@@ -289,7 +285,7 @@ impl NativeScroll {
         }
     }
 
-    pub(crate) fn event(self) -> InputEvent {
+    pub fn event(self) -> InputEvent {
         let ScrollSample {
             source,
             phase,
@@ -304,7 +300,7 @@ impl NativeScroll {
         .at(source.pointer, point)
     }
 
-    pub(crate) fn routed(mut self, event: &InputEvent) -> Self {
+    pub fn routed(mut self, event: &InputEvent) -> Self {
         match *event {
             InputEvent::Wheel { point, delta, .. } => {
                 self.sample.point = point;
@@ -353,8 +349,7 @@ impl TrackpadStream {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn reset(&mut self) {
+    pub fn reset(&mut self) {
         self.state = match self.state {
             TrackpadState::Ended(_)
             | TrackpadState::AwaitingDirection(_)
@@ -366,13 +361,13 @@ impl TrackpadStream {
         self.pane_handoff_target = None;
     }
 
-    pub(crate) fn interrupt(&mut self) {
+    pub fn interrupt(&mut self) {
         // A click or key can retire the scroller between fingers and momentum.
         // At the next wheel sample, only a retired owner can carry this handoff.
         self.interrupted = true;
     }
 
-    pub(crate) fn cursor_moved(
+    pub fn cursor_moved(
         &mut self,
         position: impl Into<[f64; 2]>,
         mapping: fret_render::SurfaceMapping,
@@ -384,7 +379,7 @@ impl TrackpadStream {
         }
     }
 
-    pub(crate) fn pane_switched(&mut self, previous: crate::SurfaceId, target: crate::SurfaceId) {
+    pub fn pane_switched(&mut self, previous: crate::SurfaceId, target: crate::SurfaceId) {
         if let TrackpadState::Ended(ended) | TrackpadState::AwaitingDirection(ended) = self.state
             && ended.surface == Some(previous)
         {
@@ -403,7 +398,7 @@ impl TrackpadStream {
         }
     }
 
-    pub(crate) fn phase(
+    pub fn phase(
         &mut self,
         phase: ScrollPhase,
         delta: [f32; 2],
@@ -516,25 +511,24 @@ impl TrackpadStream {
     }
 }
 
-#[cfg(any(target_os = "windows", test))]
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct WheelOverlay {
-    pub(crate) surface: crate::SurfaceId,
-    pub(crate) root: fret_core::NodeId,
-    pub(crate) opening: u64,
+pub struct WheelOverlay {
+    pub surface: crate::SurfaceId,
+    pub root: fret_core::NodeId,
+    pub opening: u64,
 }
 
 #[cfg(any(target_os = "windows", test))]
 #[derive(Debug, Default)]
-pub(crate) struct FractionalWheelTail(HashMap<PlatformDevice, (EndedWheel, WheelOverlay)>);
+pub struct FractionalWheelTail(HashMap<PlatformDevice, (EndedWheel, WheelOverlay)>);
 
 #[cfg(any(target_os = "windows", test))]
 impl FractionalWheelTail {
-    pub(crate) fn clear(&mut self, device: PlatformDevice) {
+    pub fn clear(&mut self, device: PlatformDevice) {
         self.0.remove(&device);
     }
 
-    pub(crate) fn swallow(
+    pub fn swallow(
         &mut self,
         device: PlatformDevice,
         delta: [f32; 2],
@@ -555,7 +549,7 @@ impl FractionalWheelTail {
             .is_some_and(|&(_, overlay)| !overlay_live(overlay))
     }
 
-    pub(crate) fn record(
+    pub fn record(
         &mut self,
         device: PlatformDevice,
         delta: [f32; 2],

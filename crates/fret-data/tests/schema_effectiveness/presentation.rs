@@ -110,6 +110,7 @@ fn layout_and_quad(coverage: &mut Coverage) {
         "scroll-mode": r#""reserve""# => scroll_mode = ScrollMode::Reserve;
         "overflow-anchor": r#""none""# => overflow_anchor = OverflowAnchor::None;
         "overscroll-behavior": r#""contain""# => overscroll_behavior = OverscrollBehavior::Contain;
+        "touch-action": r#""pan-y""# => touch_action = fret_core::input::TouchAction::PanY;
     );
 
     coverage.general(&["mirror-rtl", "scroll-axis", "clip-path"]);

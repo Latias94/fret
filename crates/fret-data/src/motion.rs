@@ -725,7 +725,9 @@ accessors! {
     fn parse_haptic(entry: &Entry) -> Result<HapticKind> = Ok(match entry.as_str() {
         Some("none") => HapticKind::None, Some("light") => HapticKind::Light,
         Some("medium") => HapticKind::Medium, Some("heavy") => HapticKind::Heavy,
-        _ => return fail(entry.span, "expected none, light, medium, or heavy"),
+        Some("selection") => HapticKind::Selection, Some("success") => HapticKind::Success,
+        Some("warning") => HapticKind::Warning, Some("error") => HapticKind::Error,
+        _ => return fail(entry.span, "expected none, light, medium, heavy, selection, success, warning or error"),
     });
     fn property(name: &str, span: SourceSpan) -> Result<MotionProperty> = MotionProperty::from_name(name)
         .ok_or_else(|| invalid(span, format!("unsupported motion property `{name}`")));

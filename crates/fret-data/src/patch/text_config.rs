@@ -1,7 +1,7 @@
 use fret_core::{
     NodeId, OccupantId, UiTree,
     semantics::SemanticsFlags,
-    text::{ImePurpose, TextEditConfig},
+    text::{EnterKeyHint, ImePurpose, InputMode, TextEditConfig},
 };
 
 use super::style::{prop_name, text_input_multiline};
@@ -139,6 +139,24 @@ fn apply(config: &mut TextEditConfig, name: &str, value: &UiValue) -> Result<(),
                 Some("search") => ImePurpose::Search,
                 _ => return Err("a named IME purpose"),
             };
+            return Ok(());
+        }
+        "input-mode" => {
+            config.input_mode = Some(
+                value
+                    .as_str()
+                    .and_then(InputMode::named)
+                    .ok_or("a named input mode")?,
+            );
+            return Ok(());
+        }
+        "enter-key-hint" => {
+            config.enter_key_hint = Some(
+                value
+                    .as_str()
+                    .and_then(EnterKeyHint::named)
+                    .ok_or("a named enter key hint")?,
+            );
             return Ok(());
         }
         _ => return Err("a named editor option"),

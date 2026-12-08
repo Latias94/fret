@@ -1,4 +1,7 @@
-use fret_core::{NodeKind, text::ImePurpose};
+use fret_core::{
+    NodeKind,
+    text::{EnterKeyHint, ImePurpose, InputMode},
+};
 use fret_data::{TextureResolution, UiValue, asset::AssetUri};
 use fret_render::{
     AxisStretchMode, Color, DrawCmd, IconStyle, MaterialId, NineSliceInsets, Rect, StrokeLineCap,
@@ -62,6 +65,8 @@ template Main { text { value: "Copy me"; selectable: true } }"#,
             "max-length": "12" => max_length = Some(12);
             "caret-blink-ms": "42" => caret_blink_interval_ms = Some(42);
             "ime-purpose": r#""search""# => ime_purpose = ImePurpose::Search;
+            "input-mode": r#""decimal""# => input_mode = Some(InputMode::Decimal);
+            "enter-key-hint": r#""send""# => enter_key_hint = Some(EnterKeyHint::Send);
         );
     }
 

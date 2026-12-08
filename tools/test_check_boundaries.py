@@ -55,7 +55,7 @@ class BoundaryReportTests(unittest.TestCase):
                 target = command[command.index("--target") + 1]
                 return trees.get((root, target), f"0 {root} v1.0.0\n")
 
-            if manifest == "crates/fret-host/Cargo.toml":
+            if manifest in {"crates/fret-host/Cargo.toml", "crates/fret-driver/Cargo.toml"}:
                 manifest = "Cargo.toml"
             elif Path(manifest).is_absolute() and "backend-cpu" in command:
                 manifest = "examples/settings-starter/Cargo.toml"
@@ -121,6 +121,20 @@ class BoundaryReportTests(unittest.TestCase):
                     "fret-host": [edge], "fret-dockspace": [edge],
                 })
                 self.assertEqual(status, 0, stderr)
+
+    def test_driver_rejects_windowing_and_accessibility_in_all_features(self):
+        status, _, stderr, _ = self.report(
+            dependencies={"fret-driver": [
+                {"name": "winit-core", "rename": "native", "kind": "dev", "target": "cfg(windows)"},
+            ]},
+            resolved={"Cargo.toml": {
+                "fret-driver": [self.edge("helper", "dev")],
+                "helper": [self.edge("accesskit_xplat", "build")],
+            }},
+        )
+        self.assertEqual(status, 1)
+        self.assertIn("fret-driver: forbidden external dependencies ['winit-core']", stderr)
+        self.assertIn("fret-driver -> helper -> accesskit_xplat", stderr)
 
     def test_dockspace_owner_is_matched_by_manifest_path_even_for_inactive_declarations(self):
         for kind in (None, "build", "dev"):
@@ -313,7 +327,7 @@ class BoundaryReportTests(unittest.TestCase):
         self.assertIn("fret-host -> wgpu-core", stderr)
         self.assertIn("fret-settings-starter -> naga", stderr)
         queries = [command for command in commands if "--no-default-features" in command]
-        self.assertEqual(len(queries), 2 * len(check_boundaries.CI_TARGETS))
+        self.assertEqual(len(queries), 3 * len(check_boundaries.CI_TARGETS))
         self.assertTrue(all("--filter-platform" in command for command in queries))
 
     def test_minimal_closure_ignores_dev_edges_and_allows_platform_support(self):

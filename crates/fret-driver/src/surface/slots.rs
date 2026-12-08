@@ -52,13 +52,13 @@ pub struct CompositorLayerPlacement {
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct CompositorFrame {
+pub struct CompositorFrame {
     pub placements: Vec<CompositorLayerPlacement>,
     live: bool,
 }
 
 impl CompositorFrame {
-    pub(crate) fn publish(&mut self, deliver: impl FnOnce(&[CompositorLayerPlacement])) {
+    pub fn publish(&mut self, deliver: impl FnOnce(&[CompositorLayerPlacement])) {
         let has_placements = !self.placements.is_empty();
         if self.live || has_placements {
             deliver(&self.placements);
@@ -113,7 +113,7 @@ impl RenderSlots {
         self.active.set(None);
     }
 
-    /// Routes this slot's geometry to [`crate::HostApp::compositor_layers`] for presentation
+    /// Routes this slot's geometry to the host compositor for presentation
     /// by an application-owned native compositor plane.
     pub fn bind_compositor_plane(&mut self, id: u32) {
         self.bindings.insert(id, SlotBinding::CompositorPlane);
@@ -151,7 +151,7 @@ impl RenderSlots {
 
     /// Adapts backend-resolved geometry to the host's same-pass callback.
     /// Pass the attachment's effective paper-white multiplier (1.0 for SDR).
-    pub(crate) fn same_pass_callback<'a>(
+    pub fn same_pass_callback<'a>(
         &'a mut self,
         mut placement: impl FnMut(u32) -> Option<(SurfaceId, u32)> + 'a,
         target: PassTargetKey,

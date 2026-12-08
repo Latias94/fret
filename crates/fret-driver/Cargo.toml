@@ -1,0 +1,36 @@
+[package]
+name = "fret-driver"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Normalized Fret input, frame scheduling, and presentation for caller-owned surfaces."
+exclude = ["/tests/"]
+
+[lints]
+workspace = true
+
+[features]
+default = ["backend-wgpu"]
+backend-cpu = ["dep:fret-cpu"]
+backend-wgpu = ["dep:fret-wgpu", "dep:wgpu", "dep:pollster", "dep:raw-window-handle"]
+vello = ["backend-wgpu", "fret-wgpu/vello"]
+
+[dependencies]
+fret-base = { workspace = true }
+fret-core = { workspace = true }
+fret-cpu = { workspace = true, optional = true }
+fret-data = { workspace = true }
+fret-render = { workspace = true }
+fret-wgpu = { workspace = true, optional = true }
+thiserror = { workspace = true }
+wgpu = { workspace = true, optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+pollster = { workspace = true, optional = true }
+raw-window-handle = { version = "0.6", optional = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+web-time = "1"

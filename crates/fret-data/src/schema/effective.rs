@@ -135,7 +135,9 @@ pub(crate) fn property_effects(
         | "drag-effect"
         | "drag-handle"
         | "block-shortcuts"
-        | "overscroll-behavior" => (&[Hit], &[]),
+        | "overscroll-behavior"
+        | "touch-action" => (&[Hit], &[]),
+        "input-mode" | "enter-key-hint" => (&[Control], &[]),
         name if name.starts_with("nav-") => (&[Hit], &[]),
         "disabled" | "read-only" => (&[A11y, Control, Hit, Match], &[]),
         "checked" | "selected" | "expanded" | "open" | "when" | "dirty" | "closable" => {

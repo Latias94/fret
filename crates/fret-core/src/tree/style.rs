@@ -7,6 +7,7 @@ use fret_render::{
 };
 use slotmap::SparseSecondaryMap;
 
+use crate::input::TouchAction;
 use crate::layout::{
     AlignContent, AlignItems, AlignSelf, CalcId, CalcLengths, Direction, Display, EdgeInsets,
     FlexDirection, FlexWrap, GridAutoFlow, GridPlacement, GridTrack, InlineEdgePrecedence,
@@ -672,6 +673,9 @@ style_columns! {
       }
     }
     sparse {
+        /// Finger panning policy for the node's hit route.
+        touch_action in touch_actions: TouchAction [Dirty::HIT] = TouchAction::Auto => "touch-action" =>
+            parse_enum!(v, TouchAction, "auto" => Auto, "none" => None, "pan-x" => PanX, "pan-y" => PanY, "manipulation" => Manipulation),
         flex_basis in flex_bases: Length [STYLE_LAYOUT] = Length::Auto => "flex-basis" => read_length()?,
         grid_auto_flow in grid_auto_flows: GridAutoFlow [STYLE_LAYOUT] = GridAutoFlow::Row => "grid-auto-flow" =>
             parse_enum!(v, GridAutoFlow, "row" => Row, "column" => Column, "row dense" => RowDense, "column dense" => ColumnDense),

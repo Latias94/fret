@@ -3,19 +3,19 @@ use fret_core::{LockOwner, input::InputDeviceId};
 use crate::HostWindowId;
 
 #[derive(Debug)]
-pub(crate) struct MouseMotion {
-    pub(crate) window: HostWindowId,
-    pub(crate) device: InputDeviceId,
-    pub(crate) owner: LockOwner,
-    pub(crate) delta: [f64; 2],
-    pub(crate) samples: u32,
+pub struct MouseMotion {
+    pub window: HostWindowId,
+    pub device: InputDeviceId,
+    pub owner: LockOwner,
+    pub delta: [f64; 2],
+    pub samples: u32,
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct MouseMotionBatch(Option<MouseMotion>);
+pub struct MouseMotionBatch(Option<MouseMotion>);
 
 impl MouseMotionBatch {
-    pub(crate) fn precedes_window_event(
+    pub fn precedes_window_event(
         &self,
         window: HostWindowId,
         device: Option<InputDeviceId>,
@@ -25,7 +25,7 @@ impl MouseMotionBatch {
             .is_some_and(|motion| motion.window != window || Some(motion.device) != device)
     }
 
-    pub(crate) fn cursor_retracts<P: Copy + Into<[f64; 2]>>(
+    pub fn cursor_retracts<P: Copy + Into<[f64; 2]>>(
         &self,
         press: Option<P>,
         cursor: Option<P>,
@@ -44,7 +44,7 @@ impl MouseMotionBatch {
             })
     }
 
-    pub(crate) fn cursor_moved<P: Copy + Into<[f64; 2]>>(
+    pub fn cursor_moved<P: Copy + Into<[f64; 2]>>(
         &mut self,
         window: HostWindowId,
         device: InputDeviceId,
@@ -60,7 +60,7 @@ impl MouseMotionBatch {
         }
     }
 
-    pub(crate) fn push(
+    pub fn push(
         &mut self,
         window: HostWindowId,
         device: InputDeviceId,
@@ -84,7 +84,7 @@ impl MouseMotionBatch {
         }
     }
 
-    pub(crate) fn take(&mut self) -> Option<MouseMotion> {
+    pub fn take(&mut self) -> Option<MouseMotion> {
         self.0.take()
     }
 }

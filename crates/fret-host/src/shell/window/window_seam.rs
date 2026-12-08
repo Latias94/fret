@@ -371,6 +371,9 @@ impl CaretClock {
 
     pub(in crate::session) fn tick(&mut self, ui: &mut HostedSurface, now: Instant) -> bool {
         let previous = std::mem::replace(&mut self.0, now);
+        if ui.tree.has_pending_touch_highlight() {
+            ui.tree.sample_frame_time(ui.control_clock_ns(now));
+        }
         ui.tree
             .tick_caret(now.duration_since(previous).as_secs_f32())
     }

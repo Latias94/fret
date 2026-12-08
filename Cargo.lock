@@ -1266,6 +1266,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "fret-driver"
+version = "0.2.0"
+dependencies = [
+ "fret-base",
+ "fret-core",
+ "fret-cpu",
+ "fret-data",
+ "fret-render",
+ "fret-wgpu",
+ "pollster",
+ "raw-window-handle",
+ "thiserror 2.0.21",
+ "web-time",
+ "wgpu",
+]
+
+[[package]]
 name = "fret-grid"
 version = "0.2.0"
 dependencies = [
@@ -1298,6 +1315,7 @@ dependencies = [
  "fret-datetime",
  "fret-devtools",
  "fret-dockspace",
+ "fret-driver",
  "fret-grid",
  "fret-inspector",
  "fret-render",

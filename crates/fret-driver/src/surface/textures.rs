@@ -4,11 +4,11 @@ use std::{collections::HashMap, fmt};
 
 use fret_render::{DrawCmd, DrawList, TextureId};
 
-#[cfg(all(feature = "backend-wgpu", not(target_arch = "wasm32")))]
+#[cfg(feature = "backend-wgpu")]
 use fret_render::{AlphaMode, Color, ColorTransfer};
-#[cfg(all(feature = "backend-wgpu", not(target_arch = "wasm32")))]
+#[cfg(feature = "backend-wgpu")]
 use fret_wgpu::{ExternalTextureDesc, TextureSamplerDesc, WgpuUiRenderer};
-#[cfg(all(feature = "backend-wgpu", not(target_arch = "wasm32")))]
+#[cfg(feature = "backend-wgpu")]
 use std::collections::hash_map::Entry;
 
 /// A rejected RGBA8 upload or renderer synchronization.
@@ -26,7 +26,7 @@ pub enum TextureUploadError {
     #[cfg(feature = "backend-cpu")]
     #[error(transparent)]
     Cpu(#[from] fret_cpu::CpuRenderError),
-    #[cfg(all(feature = "backend-wgpu", not(target_arch = "wasm32")))]
+    #[cfg(feature = "backend-wgpu")]
     #[error(
         "texture {id:?} extent {width} × {height} exceeds the GPU's 2D texture limit of {limit}"
     )]
@@ -36,7 +36,7 @@ pub enum TextureUploadError {
         height: u32,
         limit: u32,
     },
-    #[cfg(all(feature = "backend-wgpu", not(target_arch = "wasm32")))]
+    #[cfg(feature = "backend-wgpu")]
     #[error(transparent)]
     Gpu(#[from] fret_wgpu::RenderError),
 }
@@ -112,7 +112,7 @@ impl TextureUploads {
         self.revision
     }
 
-    pub(crate) fn has_updates_for(&self, list: &DrawList, since: u64) -> bool {
+    pub fn has_updates_for(&self, list: &DrawList, since: u64) -> bool {
         self.revision != since
             && list.commands().iter().any(|command| match *command {
                 DrawCmd::Sprite { texture, .. } | DrawCmd::ExternalTexture { texture, .. } => self
@@ -127,7 +127,7 @@ impl TextureUploads {
     /// Start `applied_revision` at zero for each new renderer. Keep it paired with this
     /// registry and that renderer. Each changed entry is converted into a new `CpuTexture`.
     #[cfg(feature = "backend-cpu")]
-    pub(crate) fn sync_cpu(
+    pub fn sync_cpu(
         &self,
         renderer: &mut fret_cpu::CpuUiRenderer,
         applied_revision: &mut u64,
@@ -149,27 +149,27 @@ impl TextureUploads {
 
 /// GPU backing textures for one renderer and one upload registry.
 /// Create a fresh cache alongside each new renderer to replay the retained uploads.
-#[cfg(all(feature = "backend-wgpu", not(target_arch = "wasm32")))]
+#[cfg(feature = "backend-wgpu")]
 #[derive(Debug, Default)]
-pub(crate) struct GpuTextureCache {
+pub struct GpuTextureCache {
     entries: HashMap<TextureId, GpuTexture>,
     applied_revision: u64,
     encoded: Vec<u8>,
 }
 
-#[cfg(all(feature = "backend-wgpu", not(target_arch = "wasm32")))]
+#[cfg(feature = "backend-wgpu")]
 #[derive(Debug)]
 struct GpuTexture {
     texture: wgpu::Texture,
     revision: u64,
 }
 
-#[cfg(all(feature = "backend-wgpu", not(target_arch = "wasm32")))]
+#[cfg(feature = "backend-wgpu")]
 impl GpuTextureCache {
     /// Publishes new views before frame preparation and queues changed content for submission.
     /// The device and queue must belong to the renderer. A dimension change replaces the
     /// registered view with the same sample mode, which also updates prepared draws.
-    pub(crate) fn sync(
+    pub fn sync(
         &mut self,
         uploads: &TextureUploads,
         device: &wgpu::Device,
@@ -255,7 +255,7 @@ impl GpuTextureCache {
 }
 
 /// Matches the CPU and static sprite paths' linear-premultiplied, sRGB-encoded texels.
-#[cfg(all(feature = "backend-wgpu", not(target_arch = "wasm32")))]
+#[cfg(feature = "backend-wgpu")]
 fn encode_premultiplied(rgba: &[u8], encoded: &mut Vec<u8>) {
     use std::sync::OnceLock;
 
@@ -385,7 +385,7 @@ mod tests {
         assert_eq!(applied, replayed);
     }
 
-    #[cfg(all(feature = "backend-wgpu", not(target_arch = "wasm32")))]
+    #[cfg(feature = "backend-wgpu")]
     #[test]
     fn premultiplies_in_linear_light_and_reuses_staging_bytes() {
         let mut encoded = Vec::new();

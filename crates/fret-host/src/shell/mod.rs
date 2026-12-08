@@ -414,6 +414,7 @@ impl HostedSurface {
 
     fn sample_control_clock(&mut self, now: Instant) {
         let nanos = self.control_clock_ns(now);
+        self.tree.sample_frame_time(nanos);
         self.controls.sample_timer_time(&self.tree, nanos);
     }
 
@@ -445,29 +446,13 @@ impl HostedSurface {
 
     /// Samples redraw work using the same monotonic nanosecond domain as the frame clock.
     pub fn wake_demand(&self, monotonic_ns: u64) -> SurfaceWakeDemand {
-        use WakeDemand::{ContinuousFrame, OneShotDeadline, Parked};
-        let mut wake = self.tree.surface_wake_demand(self.root, monotonic_ns);
-        if self.tree.kind(self.root).is_some()
-            && self
-                .store
-                .has_pending_layout_feedback(&self.tree, self.root)
-        {
-            wake.demand = ContinuousFrame;
-            return wake;
-        }
-        let timers = self
-            .controls
-            .surface_timer_wake_demand(&self.tree, self.root, monotonic_ns);
-        wake.demand = match (wake.demand, timers.demand) {
-            (ContinuousFrame, _) | (_, ContinuousFrame) => ContinuousFrame,
-            (Parked, demand) | (demand, Parked) => demand,
-            (OneShotDeadline { deadline_ns: a }, OneShotDeadline { deadline_ns: b }) => {
-                OneShotDeadline {
-                    deadline_ns: a.min(b),
-                }
-            }
-        };
-        wake
+        HostSessionDriver::wake_demand(
+            &self.tree,
+            &self.store,
+            &self.controls,
+            self.root,
+            monotonic_ns,
+        )
     }
 
     fn instant_at_deadline(&self, demand: WakeDemand) -> Option<Instant> {
@@ -1304,7 +1289,11 @@ impl HostSession {
             #[cfg(feature = "backend-wgpu")] gpu_ownership: GpuOwnership,
         ) -> Self = Self {
             #[cfg(feature = "backend-wgpu")]
-            rendering: crate::surface::SurfaceRuntime::with_gpu(config.backend, gpu_ownership),
+            rendering: if config.backend == HostBackend::Cpu {
+                Default::default()
+            } else {
+                crate::surface::SurfaceRuntime::with_gpu(gpu_ownership)
+            },
             #[cfg(not(feature = "backend-wgpu"))]
             rendering: Default::default(),
             config, surfaces: HashMap::from([(SurfaceId::ROOT, (primary.into(), KeepLifecycle::Keep))]),

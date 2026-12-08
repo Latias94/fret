@@ -3,32 +3,35 @@
 mod clock;
 mod effects;
 mod input;
+mod mobile;
 mod motion;
 mod pointer;
 mod publication;
 mod scroll;
 
-pub(crate) use clock::{SurfaceClock, sequential_frame_clock};
-pub(crate) use effects::redraw_after_input;
+pub use clock::{SurfaceClock, sequential_frame_clock};
+pub use effects::redraw_after_input;
 pub use effects::{PlatformEffect, PlatformEffects};
-pub(crate) use input::{DriverInput, InputTarget, dispatch_input};
-pub(crate) use motion::MouseMotion;
-#[cfg(test)]
-pub(crate) use motion::MouseMotionBatch;
-pub(crate) use pointer::{NativePress, PhysicalPress, PlatformDevice, PointerSequences};
-#[cfg(test)]
-pub(crate) use publication::edit_transaction;
-pub(crate) use publication::{EditInterrupt, EditLeases, admit_publication};
+pub use input::{DriverInput, InputTarget, dispatch_input};
+pub use mobile::mobile_frame;
+pub use motion::MouseMotion;
+pub use motion::MouseMotionBatch;
+pub use pointer::{NativeCursor, NativePress, PhysicalPress, PlatformDevice, PointerSequences};
+pub use publication::edit_transaction;
+pub use publication::{EditInterrupt, EditLeases, admit_publication};
 #[cfg(target_os = "windows")]
-pub(crate) use scroll::FractionalWheelTail;
-#[cfg(test)]
-pub(crate) use scroll::TrackpadStream;
-#[cfg(any(target_os = "windows", test))]
-pub(crate) use scroll::WheelOverlay;
-pub(crate) use scroll::{MOMENTUM_HANDOFF_WINDOW, NativeScroll, ScrollMotion, TrackpadHandoff};
+pub use scroll::FractionalWheelTail;
+pub use scroll::TrackpadStream;
+pub use scroll::WheelOverlay;
+pub use scroll::{MOMENTUM_HANDOFF_WINDOW, NativeScroll, ScrollMotion, TrackpadHandoff};
 
 use std::collections::{HashMap, VecDeque};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use std::time::Instant;
+#[cfg(target_arch = "wasm32")]
+pub use web_time::Instant;
 
 use crate::{HostWindowId, SurfaceId};
 
@@ -105,7 +108,7 @@ impl Blackbox {
 /// Input coalescing, presentation cadence and opt-in diagnostic receipts for a session.
 #[derive(Debug, Default)]
 pub struct HostSessionDriver {
-    pub(crate) mouse_motion: motion::MouseMotionBatch,
+    pub mouse_motion: motion::MouseMotionBatch,
     gear: PresentGear,
     surface_gears: HashMap<SurfaceId, PresentGear>,
     blackbox: Option<Box<Blackbox>>,
@@ -144,24 +147,19 @@ impl HostSessionDriver {
         self.blackbox.iter().flat_map(|tape| tape.frames.iter())
     }
 
-    pub(crate) fn note_input(&mut self) {
+    pub fn note_input(&mut self) {
         if let Some(tape) = &mut self.blackbox {
             tape.events = tape.events.saturating_add(1);
         }
     }
 
-    pub(crate) fn note_pointer_samples(&mut self, samples: u32) {
+    pub fn note_pointer_samples(&mut self, samples: u32) {
         if let Some(tape) = &mut self.blackbox {
             tape.pointer_samples = tape.pointer_samples.saturating_add(samples);
         }
     }
 
-    pub(crate) fn note_presented(
-        &mut self,
-        real: Instant,
-        window: HostWindowId,
-        surface: SurfaceId,
-    ) {
+    pub fn note_presented(&mut self, real: Instant, window: HostWindowId, surface: SurfaceId) {
         if let Some(tape) = &mut self.blackbox {
             tape.presented(real, window, surface);
         }

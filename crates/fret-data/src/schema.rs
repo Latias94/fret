@@ -535,6 +535,7 @@ general_properties! {
     Enum(&["persistent", "popover", "hover-card", "menu", "modal", "tooltip"]) => ["layer"],
     Enum(&["normal", "anywhere", "break-word"]) => ["overflow-wrap"],
     Enum(&["auto", "contain"]) => ["overscroll-behavior"],
+    Enum(fret_core::input::TouchAction::AUTHORED_NAMES) => ["touch-action"],
     Enum(&["pass", "stop", "stop-scroll", "ignore-self", "ignore-tree"]) => ["pointer-filter"],
     Enum(&["relative", "absolute", "sticky"]) => ["position"],
     Enum(fret_core::semantics::SemanticsRole::AUTHORED_NAMES) => ["role"],
@@ -562,6 +563,14 @@ pub(crate) const TEXT_INPUT_PROPS: &[PropSpec] = &[
     PropSpec::new("middle-mouse-paste", Bool),
     PropSpec::new("max-length", Value(ValueKind::I64)),
     PropSpec::new("caret-blink-ms", Value(ValueKind::I64)),
+    PropSpec::new(
+        "input-mode",
+        Enum(fret_core::text::InputMode::AUTHORED_NAMES),
+    ),
+    PropSpec::new(
+        "enter-key-hint",
+        Enum(fret_core::text::EnterKeyHint::AUTHORED_NAMES),
+    ),
     PropSpec::new(
         "ime-purpose",
         Enum(&[

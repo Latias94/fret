@@ -35,6 +35,7 @@ ALLOWED_INTERNAL_DEPS: dict[str, set[str]] = {
     "fret-devtools": {"fret-base", "fret-canvas", "fret-core", "fret-data", "fret-render"},
     "fret-wgpu": {"fret-render"},
     "fret-a11y": {"fret-core", "fret-render"},
+    "fret-driver": {"fret-base", "fret-core", "fret-cpu", "fret-data", "fret-render", "fret-wgpu"},
     "fret-host": {
         "fret-a11y",
         "fret-base",
@@ -43,6 +44,7 @@ ALLOWED_INTERNAL_DEPS: dict[str, set[str]] = {
         "fret-data",
         "fret-devtools",
         "fret-dockspace",
+        "fret-driver",
         "fret-render",
         "fret-wgpu",
     },
@@ -91,7 +93,8 @@ HOSTLESS_RUNTIME = {
     "fret-grid", "fret-table", "fret-timeline",
 }
 HOSTLESS = HOSTLESS_RUNTIME | {"fret-tooling", "fret-ui-assets", "fret-lsp"}
-RUNTIME_SOURCE_CRATES = HOSTLESS_RUNTIME | {"fret-wgpu"}
+RUNTIME_SOURCE_CRATES = HOSTLESS_RUNTIME | {"fret-driver", "fret-wgpu"}
+DRIVER_FORBIDDEN_FAMILIES = {"winit", "accesskit"}
 
 FORBIDDEN_EXTERNAL_DEPS: dict[str, set[str]] = {
     "fret-render": {"wgpu", "winit", "accesskit", "taffy", "parley"} | PROC_MACRO_DEPS,
@@ -116,6 +119,7 @@ ALLOWED_EXTERNAL_DEPS = {
     "fret-canvas": set(),
     "fret-cpu": {"rustc-hash", "smallvec", "swash"},
     "fret-dockspace": {"dockspace", "dockspace_chrome"},
+    "fret-driver": {"pollster", "raw-window-handle", "thiserror", "web-time", "wgpu"},
     "fret-lsp": {"dunce", "serde_json", "tempfile", "tokio", "tower-lsp-server"},
     "fret-tooling": {"serde", "serde_json", "sha2", "thiserror"},
     "fret-wgpu": {"bytemuck", "etagere", "rustc-hash", "swash", "thiserror", "vello_gpu", "wgpu"},
@@ -131,10 +135,10 @@ CI_TARGETS = (
     "x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc", "aarch64-apple-darwin", "wasm32-unknown-unknown",
 )
 ENGINE_FAMILIES = {"bevy", "godot", "gdnative"}
-LSP_FORBIDDEN = {"winit", "fret-host", "fret-wgpu", "fret-cpu", "fret-a11y"}
+LSP_FORBIDDEN = {"winit", "fret-host", "fret-driver", "fret-wgpu", "fret-cpu", "fret-a11y"}
 LSP_FORBIDDEN_FAMILIES = {"wgpu", "accesskit"}
 MINIMAL_FORBIDDEN = {
-    "fret-host", "fret-wgpu", "fret-a11y", "softbuffer", "raw-window-handle",
+    "fret-host", "fret-driver", "fret-wgpu", "fret-a11y", "softbuffer", "raw-window-handle",
     "naga", "ash", "metal", "objc2-app-kit", "objc2-ui-kit", "objc2-metal", "glow",
     "arboard", "clipboard-win", "wl-clipboard-rs", "notify", "zbus", "fonttide",
 }
@@ -437,7 +441,7 @@ def check_workspace(manifest: str, allowed: dict[str, set[str]], errors: list[st
         dependencies = {
             dep["name"]
             for dep in pkg["dependencies"]
-            if dep.get("kind") != "dev" or name == "fret-syntax"
+            if dep.get("kind") != "dev" or name in {"fret-driver", "fret-syntax"}
         }
         internal_deps = {dep for dep in dependencies if dep.startswith("fret-")}
         disallowed_internal = sorted(internal_deps - allowed.get(name, set()))
@@ -461,6 +465,12 @@ def check_workspace(manifest: str, allowed: dict[str, set[str]], errors: list[st
             errors.append(
                 f"{name}: forbidden external dependencies {sorted(disallowed_external)}"
             )
+        if name == "fret-driver":
+            chain = resolved_dependency_chain(
+                meta, name, set(), DRIVER_FORBIDDEN_FAMILIES, include_root_dev=True,
+            )
+            if chain:
+                errors.append(f"{name}: forbidden platform dependency chain: {chain}")
 
         package_manifest = root if path == root_path else read_manifest(path)
         if path != root_path:
@@ -526,7 +536,9 @@ def check_dependency_closures(manifest: str, packages: set[str], errors: list[st
                     break
 
 
-def resolved_dependency_chain(meta: dict, root: str, forbidden: set[str], families: set[str]) -> str | None:
+def resolved_dependency_chain(
+    meta: dict, root: str, forbidden: set[str], families: set[str], *, include_root_dev: bool = False,
+) -> str | None:
     packages = {pkg["id"]: pkg["name"] for pkg in meta["packages"]}
     nodes = {node["id"]: node for node in meta["resolve"]["nodes"]}
     member, = (pkg for pkg in meta["workspace_members"] if packages[pkg] == root)
@@ -540,7 +552,8 @@ def resolved_dependency_chain(meta: dict, root: str, forbidden: set[str], famili
         if packages[package] in forbidden or in_families(packages[package], families):
             return " -> ".join(chain)
         for dep in sorted(nodes[package]["deps"], key=lambda dep: dep["pkg"], reverse=True):
-            if any(kind["kind"] != "dev" for kind in dep["dep_kinds"]):
+            root_dev = include_root_dev and package == member
+            if root_dev or any(kind["kind"] != "dev" for kind in dep["dep_kinds"]):
                 pending.append((dep["pkg"], chain + [packages[dep["pkg"]]]))
     return None
 
@@ -592,6 +605,8 @@ def check_cpu_resolution(label: str, manifest: str, root: str, lock_flags: list[
 
 
 def check_cpu_host(errors: list[str]) -> None:
+    driver = "crates/fret-driver/Cargo.toml"
+    check_cpu_resolution(driver, driver, "fret-driver", ["--locked"], errors)
     host = "crates/fret-host/Cargo.toml"
     check_cpu_resolution(host, host, "fret-host", ["--locked"], errors)
 
