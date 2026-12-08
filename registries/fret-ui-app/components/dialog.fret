@@ -9,7 +9,7 @@ export enum DialogPresentation { Modal, Embedded }
     presentation: DialogPresentation
 }
 
-style (.app-dialog) {
+export(package) style (.app-dialog) {
     width: 100%
     flex-direction: "column"
     align-items: "start"
@@ -75,7 +75,7 @@ export template Dialog {
     event confirm()
     param dismiss_on_backdrop: Bool = true
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
-    if (presentation != embedded) {
+    if (presentation != DialogPresentation::Embedded) {
         let close_event_only = request_close || request_dismiss || (provided(open) && !connected(open))
         dialog &dialog ...root {
             key: "dialog"

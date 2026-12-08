@@ -524,6 +524,25 @@ impl<'a> StyleIndex<'a> {
             })
     }
 
+    pub(super) fn class_rules(&self) -> impl Iterator<Item = (&'a BlueprintNode, bool, &str)> {
+        self.shared
+            .iter()
+            .map(|rule| (rule, false))
+            .chain(self.themed.iter().flatten().map(|rule| (rule, true)))
+            .flat_map(|(rule, themed)| {
+                rule.selectors.iter().flat_map(move |selector| {
+                    selector
+                        .positive
+                        .iter()
+                        .chain(selector.any_of.iter().flatten().flatten())
+                        .filter_map(move |atom| match atom {
+                            Atom::Class(name) => Some((rule.node, themed, name.as_str())),
+                            _ => None,
+                        })
+                })
+            })
+    }
+
     pub(super) fn for_node(&self, node: &'a BlueprintNode) -> NodeStyles<'a, '_> {
         NodeStyles {
             index: self,
@@ -596,6 +615,18 @@ impl<'a> NodeStyles<'a, '_> {
                     ))
                 })
             })
+    }
+
+    pub(super) fn has_local_class_rule(&self, class: &str) -> bool {
+        self.local.iter().any(|rule| {
+            rule.selectors.iter().any(|selector| {
+                selector
+                    .positive
+                    .iter()
+                    .chain(selector.any_of.iter().flatten().flatten())
+                    .any(|atom| matches!(atom, Atom::Class(name) if name == class))
+            })
+        })
     }
 
     pub(super) fn matching_rules(&self) -> impl Iterator<Item = (&Rule<'a>, &Selector)> {

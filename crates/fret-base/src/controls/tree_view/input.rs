@@ -606,22 +606,31 @@ impl BaseRuntime {
         let seat = input.event.seat();
         let mut selection = std::mem::take(&mut view.selection);
         let mut delta = std::mem::take(&mut view.selection_delta);
-        let topology = view.topology(input.tree);
-        let cursor = view
-            .active_entry(&control.value_state.accepted, seat)
-            .filter(|entry| topology.focusable(&entry.key))
-            .map(|entry| SeatSelectionCursor {
-                anchor: Some(entry.key.clone()),
-                range_head: Some(entry.key.clone()),
-            });
-        selection.select_all(&topology, &mut delta);
-        let value = UiValue::List(
-            topology
-                .presentation_order()
-                .filter(|key| selection.contains(*key))
-                .map(RowKey::to_value)
-                .collect(),
-        );
+        let (value, cursor) = {
+            let topology = view.topology(input.tree);
+            let cursor = view
+                .active_entry(&control.value_state.accepted, seat)
+                .filter(|entry| topology.focusable(&entry.key))
+                .map(|entry| SeatSelectionCursor {
+                    anchor: Some(entry.key.clone()),
+                    range_head: Some(entry.key.clone()),
+                });
+            let value = crate::runtime::collection::propose_select_all(
+                &mut selection,
+                &mut delta,
+                &topology,
+                |selection| {
+                    UiValue::List(
+                        topology
+                            .presentation_order()
+                            .filter(|key| selection.contains(*key))
+                            .map(RowKey::to_value)
+                            .collect(),
+                    )
+                },
+            );
+            (value, cursor)
+        };
         view.selection = selection;
         view.selection_delta = delta;
         view.selection_stamp = None;

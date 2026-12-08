@@ -928,10 +928,12 @@ impl BaseRuntime {
                 };
                 let mut selection = std::mem::take(&mut collection.selection);
                 let mut delta = std::mem::take(&mut collection.selection_delta);
-                let topology = OptionsTopology::new(collection, input.tree);
-                selection.select_all(&topology, &mut delta);
-                let value =
-                    ordered_selection(&selection, |key| collection.indices.get(key).copied());
+                let value = {
+                    let topology = OptionsTopology::new(collection, input.tree);
+                    propose_select_all(&mut selection, &mut delta, &topology, |selection| {
+                        ordered_selection(selection, |key| collection.indices.get(key).copied())
+                    })
+                };
                 collection.selection = selection;
                 collection.selection_delta = delta;
                 collection.sync_selection(&control.value_state.accepted);

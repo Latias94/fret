@@ -123,7 +123,7 @@ impl<'a> SkinLint<'a> {
                 };
                 let mut hits = Vec::new();
                 collect_unqualified_enum_reads(&root, entry.span, types, &mut hits);
-                for (range, case_name, enum_name) in hits {
+                for (range, authored_name, case_name, enum_name) in hits {
                     let start_u32 = range.start.saturating_sub(prefix);
                     let len_u32 = range.end.saturating_sub(range.start);
                     let span = SourceSpan {
@@ -131,16 +131,16 @@ impl<'a> SkinLint<'a> {
                         start: entry.span.start.saturating_add(start_u32 as usize),
                         len: len_u32 as usize,
                     };
-                    warnings.push((span, case_name, enum_name));
+                    warnings.push((span, authored_name, case_name, enum_name));
                 }
             }
         }
-        for (span, case_name, enum_name) in warnings {
+        for (span, authored_name, case_name, enum_name) in warnings {
             self.warn(
                 span,
                 "W138_UNQUALIFIED_ENUM_CASE_IN_EXPR",
                 format!(
-                    "`{case_name}` is read as an untyped DataStore path instead of enum case `{enum_name}::{case_name}`"
+                    "`{authored_name}` is read as an untyped DataStore path instead of enum case `{enum_name}::{case_name}`"
                 ),
                 &format!("qualify as `{enum_name}::{case_name}` or use `match`"),
             );
@@ -204,7 +204,7 @@ fn collect_unqualified_enum_reads(
     node: &SyntaxNode,
     entry_span: SourceSpan,
     types: &TypeGraph,
-    out: &mut Vec<(fret_syntax::TextRange, String, String)>,
+    out: &mut Vec<(fret_syntax::TextRange, String, String, String)>,
 ) {
     if node.kind() == K::BinaryExpr {
         let is_eq = non_trivia_tokens(node).any(|token| matches!(token.kind(), K::EqEq | K::NotEq));
@@ -229,7 +229,7 @@ fn check_enum_pair(
     candidate: &SyntaxNode,
     entry_span: SourceSpan,
     types: &TypeGraph,
-    out: &mut Vec<(fret_syntax::TextRange, String, String)>,
+    out: &mut Vec<(fret_syntax::TextRange, String, String, String)>,
 ) {
     let mut inner = candidate.clone();
     while inner.kind() == K::ParenExpr {
@@ -243,12 +243,7 @@ fn check_enum_pair(
     }
     let name = inner.text();
     let name = name.trim();
-    if name.contains("::")
-        || !name
-            .chars()
-            .next()
-            .is_some_and(|ch| ch.is_ascii_uppercase())
-    {
+    if name.is_empty() || name.contains("::") {
         return;
     }
     if types.is_enum_constructor(entry_span, inner.range())
@@ -263,8 +258,16 @@ fn check_enum_pair(
     let Some((enum_name, Members::Enum(variants))) = types.nominal_type(base) else {
         return;
     };
-    if variants.iter().any(|(variant, _)| variant == name) {
-        out.push((inner.range(), name.to_owned(), enum_name.to_owned()));
+    if let Some((variant, _)) = variants
+        .iter()
+        .find(|(variant, _)| variant.eq_ignore_ascii_case(name))
+    {
+        out.push((
+            inner.range(),
+            name.to_owned(),
+            variant.to_string(),
+            enum_name.to_owned(),
+        ));
     }
 }
 

@@ -42,8 +42,8 @@ use input::{SelectOpenIntent, SelectPress};
 use parts::{CollectionParts, text_label};
 use popup::CollectionOpenRequest;
 pub(super) use selection::{
-    KeyOrder, ordered_selection, prepare_range_cursor, repair_selection_endpoints, row_keys,
-    same_selection, sync_selection_readback,
+    KeyOrder, ordered_selection, prepare_range_cursor, propose_select_all,
+    repair_selection_endpoints, row_keys, same_selection, sync_selection_readback,
 };
 use selection::{OptionChoice, OptionItem, OptionsTopology, is_row_key, key_text, without_key};
 use virtual_window::Row;
