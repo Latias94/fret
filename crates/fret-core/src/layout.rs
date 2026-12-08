@@ -1729,6 +1729,13 @@ impl UiTree {
         }
     }
 
+    pub(crate) fn has_pending_nav_layout(&self, surface: NodeId) -> bool {
+        !self.layout.pending.is_empty()
+            && self
+                .layout
+                .has_pending(&LayoutScope::new(self, Some(surface)))
+    }
+
     /// Lays out pending branches and publishes the resulting input geometry.
     pub fn layout(&mut self, pass: LayoutPass<'_>) {
         let snap = pass.pixel_snap();
@@ -1785,6 +1792,7 @@ impl UiTree {
             );
         }
         self.settle_layer_reveals(&scope);
+        self.settle_nav_continuations(scope.surface);
     }
 
     fn set_layout_text_input(&mut self, scope: &LayoutScope, next: Option<(FontScope, f32)>) {

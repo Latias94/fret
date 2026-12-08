@@ -959,7 +959,7 @@ fn a_submenu_outside_press_delegates_to_the_top_level_context_panel() {
         panic!("expected one dismissal receipt, got {attempts:?}");
     };
     assert_eq!(attempt.root, child);
-    assert_eq!(attempt.reason, DismissReason::Backdrop);
+    assert_eq!(attempt.reason, DismissReason::PointerDownOutside);
     assert!(
         ui.base
             .dismiss_attempt(&mut ui.tree, &mut ui.store, *attempt)

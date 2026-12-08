@@ -97,6 +97,7 @@ pub(crate) const FIELD: ControlSpec = ControlSpec {
     keyed_parts: &[],
     visual_outputs: STATUS,
     parked_input_keepalive: false,
+    metadata: crate::spec::TagMetadata::EMPTY,
 };
 
 pub(crate) const FIELDSET: ControlSpec = ControlSpec {
@@ -161,6 +162,7 @@ pub(crate) const PIN_INPUT: ControlSpec = ControlSpec {
     keyed_parts: &[],
     visual_outputs: &[],
     parked_input_keepalive: false,
+    metadata: crate::spec::TagMetadata::EMPTY,
 };
 
 #[derive(Debug)]

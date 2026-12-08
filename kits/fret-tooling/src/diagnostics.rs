@@ -330,7 +330,11 @@ fn unknown_member<'a>(
         }
         D::Part => (
             C::UnknownPart,
-            tag.parts.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            tag.parts
+                .iter()
+                .filter(|p| !super::parts::is_implicit_root_part(p))
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>(),
         ),
         D::PublicPart => (
             C::UnknownPublicPart,

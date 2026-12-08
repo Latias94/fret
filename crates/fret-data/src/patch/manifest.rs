@@ -26,7 +26,8 @@ pub(super) struct ManifestBody {
     template: Option<ManifestEntry>,
     sites: Vec<SiteEntry>,
     calls: Vec<Call>,
-    row_templates: Vec<(u32, SmolStr)>,
+    template_references: Vec<(u32, SmolStr)>,
+    input_roles: Vec<ManifestEntry>,
     parameters: SmallVec<[Parameter; 4]>,
     state: FxHashMap<SmolStr, (Span, bool)>,
     forwards_rest: bool,
@@ -149,7 +150,7 @@ impl ManifestGraph {
         let mut body = ManifestBody::default();
         if let Some(name) = template {
             body.template = Some(site(name, node.span));
-            body.input_seat(node);
+            body.input_role(node);
         } else {
             self.globals.push(index);
             let declaration = match node.tag.as_str() {
@@ -197,7 +198,7 @@ impl ManifestGraph {
             if seen.insert(body) {
                 let body = &self.bodies[body];
                 pending.extend(body.calls.iter().filter_map(|call| call.callee));
-                pending.extend(body.row_templates.iter().filter_map(|(file, name)| {
+                pending.extend(body.template_references.iter().filter_map(|(file, name)| {
                     let template = program.scoped_entry_template_name(*file, name)?;
                     program.templates.get(template)?.index()
                 }));
@@ -226,10 +227,11 @@ impl ManifestGraph {
 }
 
 impl ManifestBody {
-    fn input_seat(&mut self, node: &Node) {
+    fn input_role(&mut self, node: &Node) {
         if let Some(entry) = node.prop("@input-seat")
             && let Some(role) = entry.as_str()
         {
+            self.input_roles.push(site(role, entry.span));
             self.sites.push(SiteEntry::InputSeat(site(
                 &format!("$input.{role}.device"),
                 entry.span,
@@ -450,17 +452,19 @@ impl ManifestBody {
         parameter: Option<(usize, Option<&Entry>)>,
         in_template: bool,
     ) -> Parsed<()> {
-        self.input_seat(node);
-        if in_template
-            && node.tag == "tree_view"
-            && let Some(entry) = node
-                .entries
-                .iter()
-                .rfind(|entry| parameter_name(entry.field()) == "row-template")
-            && let PropExpr::Literal(crate::UiValue::Str(name)) = &entry.value
-        {
-            self.row_templates
-                .push((entry.span.file_id, SmolStr::new(name.as_ref())));
+        self.input_role(node);
+        if in_template && let Some(tag) = program.custom_tag(&node.tag) {
+            for &property in tag.template_ref_props {
+                if let Some(entry) = node
+                    .entries
+                    .iter()
+                    .rfind(|entry| parameter_name(entry.field()) == property)
+                    && let PropExpr::Literal(crate::UiValue::Str(name)) = &entry.value
+                {
+                    self.template_references
+                        .push((entry.span.file_id, SmolStr::new(name.as_ref())));
+                }
+            }
         }
         if in_template && !is_flow(&node.tag) && super::expand::projected_content(node) {
             let rest = self.take_rest_marker(node);
@@ -631,6 +635,7 @@ impl CompiledModule {
         for id in bodies {
             let body = &self.manifest.bodies[id];
             out.templates.extend(body.template.clone());
+            out.input_roles.extend_from_slice(&body.input_roles);
             for site in &body.sites {
                 trace.describe(id, site, &mut out);
             }

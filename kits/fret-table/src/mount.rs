@@ -27,6 +27,7 @@ use fret_core::{
 use fret_data::{
     DataStore, ValueKind,
     patch::{CustomPropSpec, CustomTagSpec, MountDelta, MountedBlueprint},
+    schema::{AdapterDescriptor, AdapterTopology, VirtualSourcePolicy},
 };
 
 use crate::{
@@ -47,7 +48,28 @@ pub const DATA_TABLE_TAG: CustomTagSpec = CustomTagSpec::new(
         kind: ValueKind::Length,
         required: false,
     }],
-);
+)
+.with_virtual_source_policy(VirtualSourcePolicy::SlotThenRows {
+    slot: "row",
+    rows: "rows",
+})
+.with_adapters(table_adapters)
+.with_projected_contract("fret-table", 1);
+
+fn table_adapters() -> Vec<AdapterDescriptor> {
+    vec![AdapterDescriptor {
+        id: "data-table".into(),
+        viewport: "root".into(),
+        topology: AdapterTopology::Bounded,
+        capacity: 128,
+        dimensions: 1,
+        row_type: Some("Any".into()),
+        cell_type: None,
+        writable_fields: Default::default(),
+        reset: fret_base::VIRTUAL_ROW_RESET.id.into(),
+        lease: "fret-table.rows".into(),
+    }]
+}
 
 /// Dispatch the same delta to every kit that owns nodes in this tree.
 #[derive(Debug, Default)]

@@ -508,6 +508,7 @@ fn editing_reveals_the_caret_inside_an_outer_scroll_view() {
 
 fn bind_shortcut(tree: &mut UiTree, key: KeyCode, modifiers: Modifiers) {
     tree.keymap_mut().bind(KeyBinding {
+        when: None,
         args: None,
         chord: KeyChord::single(KeyStroke::logical(key, modifiers)),
         context: None,

@@ -104,6 +104,10 @@ pub(crate) const TREE_VIEW: ControlSpec = ControlSpec {
     keyed_parts: &[ITEM],
     visual_outputs: ROW_OUTPUTS,
     parked_input_keepalive: false,
+    metadata: crate::spec::TagMetadata {
+        template_ref_props: &["row-template"],
+        ..crate::spec::TagMetadata::EMPTY
+    },
     properties: &[
         ROW_VALUE.value_properties()[0],
         ROW_VALUE.value_properties()[1],

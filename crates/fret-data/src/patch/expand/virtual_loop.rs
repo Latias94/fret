@@ -51,18 +51,24 @@ impl Expansion<'_> {
 
     // `None` means the provider owns the viewport for this candidate.
     fn virtual_source(&mut self, scope: &Scope<'_>, node: &Node) -> Checked<Option<ViewportTier>> {
-        let tier = if node.tag.rsplit("::").next() == Some("data_table") {
-            if scope.project_slot("row").is_some() {
+        let tier = if let Some(crate::schema::VirtualSourcePolicy::SlotThenRows { slot, rows }) =
+            self.program
+                .custom_tag(&node.tag)
+                .map(|tag| tag.virtual_source_policy)
+        {
+            if scope.project_slot(slot).is_some() {
                 Some(ViewportTier::Slot)
-            } else if let Some((Local::Expr(rows), "")) = scope.lookup("rows") {
+            } else if let Some((Local::Expr(rows), "")) = scope.lookup(rows) {
                 self.watched.extend(rows.dependencies());
                 match self.evaluate(rows, node.span)? {
                     Null => None,
                     List(_) => Some(ViewportTier::Rows),
                     _ => {
-                        return Err(
-                            invalid(node.span, "data table rows must be a list or null").into()
-                        );
+                        return Err(invalid(
+                            node.span,
+                            "virtual source rows must be a list or null",
+                        )
+                        .into());
                     }
                 }
             } else {

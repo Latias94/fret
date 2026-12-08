@@ -849,9 +849,10 @@ fn state<T>(value: &Consensus<T>, same: impl FnOnce(&T) -> &'static str) -> &'st
 fn display_value(value: &Consensus<UiValue>, draft: Option<&FieldDraft>) -> UiValue {
     match (value, draft.map(|draft| &draft.mode)) {
         (_, Some(EditMode::Absolute(value))) => value.clone(),
-        (Consensus::Same(value), Some(mode @ EditMode::RelativeDelta(_))) => {
-            mode.apply_to(value).unwrap_or(UiValue::Null)
-        }
+        (
+            Consensus::Same(value),
+            Some(mode @ (EditMode::RelativeDelta(_) | EditMode::ScaleRatio(_))),
+        ) => mode.apply_to(value).unwrap_or(UiValue::Null),
         (Consensus::Same(value), None) => value.clone(),
         _ => UiValue::Null,
     }

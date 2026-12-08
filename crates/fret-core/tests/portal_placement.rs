@@ -527,3 +527,168 @@ fn rotated_local_modal_scrim_and_input_follow_the_panel_clip() {
         assert!(1.0 - transmission <= scrim.a + 1e-6);
     }
 }
+
+#[test]
+fn split_screen_local_dialog_pause_disconnect_and_reconnect() {
+    use fret_core::{
+        ActiveInputDevice, GamepadAxis, InputEvent, InputRoutePolicy, RoutingVerdict, ScopeExtent,
+    };
+
+    let mut tree = UiTree::new();
+    let surface = rect(&mut tree, [240.0, 200.0]);
+    let left = rect(&mut tree, [110.0, 200.0]);
+    let right = rect(&mut tree, [130.0, 200.0]);
+    let p1_return = rect(&mut tree, [30.0, 24.0]);
+    let p2_return = rect(&mut tree, [30.0, 24.0]);
+    let local = rect(&mut tree, [60.0, 45.0]);
+    let pause = rect(&mut tree, [160.0, 140.0]);
+    for (parent, child) in [
+        (surface, left),
+        (surface, right),
+        (left, p1_return),
+        (right, p2_return),
+        (surface, local),
+        (surface, pause),
+    ] {
+        tree.append_child(parent, child).unwrap();
+    }
+    for node in [p1_return, p2_return, local, pause] {
+        tree.node_mut(node)
+            .unwrap()
+            .edit_style(|style| style.focus_mode = FocusMode::All)
+            .unwrap();
+    }
+    tree.set_active_stack_scope(left, Some(InputRoutePolicy::UiThenEngine));
+    tree.set_active_stack_scope(right, Some(InputRoutePolicy::EngineOnly));
+    let (p1, p2) = (SeatId::PRIMARY, SeatId(2));
+    assert!(tree.set_seat_default_scope(p1, Some(left)));
+    assert!(tree.set_seat_default_scope(p2, Some(right)));
+    assert!(tree.set_focus_for_seat(surface, p1, p1_return));
+    assert_eq!(tree.focused_for_seat(p2), None);
+    let mut text = TextLayoutCache::new();
+    layout(&mut tree, surface, &mut text);
+    let local_host = tree
+        .capture_portal_host(surface, left, PortalClip::Panel, PortalModal::Local)
+        .unwrap();
+    let pause_host = tree
+        .capture_portal_host(surface, right, PortalClip::Surface, PortalModal::Surface)
+        .unwrap();
+    let dialog = |root| {
+        Layer::new(root, LayerKind::Modal).with(|layer| {
+            layer.initial_focus = Some(root);
+            layer.dismiss_on_escape = true;
+            layer.managed_dismissal = true;
+        })
+    };
+    let confirm = |seat| InputEvent::Confirm {
+        seat,
+        device: ActiveInputDevice::Gamepad,
+    };
+    let cancel = |seat| InputEvent::Cancel {
+        seat,
+        device: ActiveInputDevice::Gamepad,
+    };
+    let aim = InputEvent::GamepadAxis {
+        seat: p2,
+        axis: GamepadAxis::LeftStickX,
+        value: 1.0,
+    };
+    tree.set_click_action(pause, Some(ActionId(71)));
+
+    // P1 opens inventory while the unfocused P2 is aiming and firing.
+    tree.open_portal(local_host, dialog(local), Some(p1_return), None, p1)
+        .unwrap();
+    let record = tree.scope_tree().presentation_scope(local).unwrap();
+    assert_eq!(
+        (record.opening_seat, record.scope_extent),
+        (Some(p1), ScopeExtent::LocalPanel)
+    );
+    assert_eq!(tree.focused_for_seat(p1), Some(local));
+    assert_eq!(tree.focused_for_seat(p2), None);
+    assert_eq!(tree.seat_default_scope(p2), Some(right));
+    assert_eq!(
+        tree.input_route_policy(surface, right),
+        InputRoutePolicy::EngineOnly
+    );
+    for event in [aim.clone(), confirm(p2)] {
+        let response = tree.dispatch(surface, event, Default::default());
+        assert_eq!(response.verdict, RoutingVerdict::PassToEngine);
+        assert!(!response.consumed);
+    }
+    let _ = tree.tick_animations(0.0);
+    assert_eq!(tree.focused_for_seat(p2), None);
+    assert!(
+        tree.dispatch(surface, cancel(p1), Default::default())
+            .consumed
+    );
+    let old_local_receipt = tree.drain_dismiss_attempts().next().unwrap();
+
+    // P2 opens pause from a live launcher. Its global trap owns both seats' input.
+    assert!(tree.set_focus_for_seat(surface, p2, p2_return));
+    tree.open_portal(pause_host, dialog(pause), Some(p2_return), None, p2)
+        .unwrap();
+    let record = tree.scope_tree().presentation_scope(pause).unwrap();
+    assert_eq!(
+        (record.opening_seat, record.scope_extent),
+        (Some(p2), ScopeExtent::SurfaceGlobal)
+    );
+    for seat in [p1, p2] {
+        assert_eq!(tree.focused_for_seat(seat), Some(pause));
+        assert!(!tree.set_focus_for_seat(surface, seat, p1_return));
+        assert!(!tree.set_focus_for_seat(surface, seat, p2_return));
+        assert!(
+            tree.dispatch(surface, confirm(seat), Default::default())
+                .consumed
+        );
+    }
+    assert_ne!(
+        tree.dispatch(surface, aim, Default::default()).verdict,
+        RoutingVerdict::PassToEngine
+    );
+    assert_eq!(
+        tree.drain_actions()
+            .filter(|action| matches!(
+                action,
+                fret_core::UiAction::Trigger {
+                    action: ActionId(71),
+                    ..
+                }
+            ))
+            .count(),
+        2
+    );
+    let old_context = tree.layer_command_context(pause, p1).unwrap().clone();
+    assert!(
+        tree.dispatch(surface, cancel(p1), Default::default())
+            .consumed
+    );
+    let old_pause_receipt = tree.drain_dismiss_attempts().next().unwrap();
+    let generation = tree.input_seat_generation(p1);
+
+    // Disconnect revokes the local opening, return addresses, and receipts on both layers.
+    tree.disconnect_gamepad_seat(p1);
+    assert_ne!(tree.input_seat_generation(p1), generation);
+    assert_eq!(tree.layer_open_generation(local), None);
+    assert_eq!(tree.focused_for_seat(p1), None);
+    assert_eq!(tree.seat_default_scope(p1), None);
+    assert!(!old_context.is_valid_in(&tree));
+    assert!(!tree.resolve_dismiss_attempt(old_local_receipt, true));
+    assert!(!tree.resolve_dismiss_attempt(old_pause_receipt, true));
+    assert_eq!(tree.focused_for_seat(p2), Some(pause));
+
+    // The same seat ID reconnects. Closing pause restores only P2's surviving target.
+    assert!(tree.set_seat_default_scope(p1, Some(left)));
+    assert!(
+        tree.dispatch(surface, cancel(p2), Default::default())
+            .consumed
+    );
+    let fresh_receipt = tree.drain_dismiss_attempts().next().unwrap();
+    assert_eq!(fresh_receipt.seat, p2);
+    assert!(tree.resolve_dismiss_attempt(fresh_receipt, true));
+    assert_eq!(tree.focused_for_seat(p2), Some(p2_return));
+    assert_eq!(tree.focused_for_seat(p1), None);
+    assert!(!old_context.is_valid_in(&tree));
+    assert!(!tree.resolve_dismiss_attempt(old_local_receipt, true));
+    assert!(!tree.resolve_dismiss_attempt(old_pause_receipt, true));
+    assert!(tree.drain_dismiss_attempts().next().is_none());
+}

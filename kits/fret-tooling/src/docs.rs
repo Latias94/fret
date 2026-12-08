@@ -212,7 +212,7 @@ pub fn minimal_skin(tag: &TagDescriptor) -> Result<String, SkinError> {
         .parts
         .iter()
         .zip(counts)
-        .filter(|(_, count)| *count != 0)
+        .filter(|(part, count)| *count != 0 && !super::parts::is_implicit_root_part(part))
     {
         match part.placement {
             Placement::Root if count == 1 && root.is_none() => root = Some(part),

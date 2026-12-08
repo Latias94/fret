@@ -277,9 +277,13 @@ impl Lower {
                                 "focus scope requires a string",
                             )?;
                             let name = self.string(&value)?;
-                            self.at(&field)
-                                .ensure(name == "remember", "unknown focus scope policy")?;
-                            entries.push(self.literal(&field, Some("focus-scope"), true));
+                            if crate::schema::FocusScopePolicy::named(&name).is_none() {
+                                return Err(self.error(
+                                    &field,
+                                    format!("unimplemented focus scope policy `{name}`"),
+                                ));
+                            }
+                            entries.push(self.literal(&field, Some("focus-scope"), name));
                             continue;
                         }
                         let property = format!("nav-{name}");
@@ -305,8 +309,10 @@ impl Lower {
                     if unavailable.as_deref() == Some("block") {
                         entries.push(self.literal(&item, Some("@focus-unavailable"), true));
                     }
-                    for entry in &mut entries[first..] {
-                        entry.annotation = Some("@call-root".into());
+                    if call {
+                        for entry in &mut entries[first..] {
+                            entry.annotation = Some("@call-root".into());
+                        }
                     }
                 }
                 K::StandaloneLeaf => {
@@ -460,6 +466,7 @@ impl Lower {
         match key.as_str() {
             "anchor" => self.push_source_anchor(node, entries)?,
             "key" => self.push_site_key(node, entries)?,
+            "input-seat" => self.input_seat(node, entries)?,
             "fact" => {
                 let name = compact(&self.get(&payload, K::SurfaceKey)?);
                 let name = format!("@fact:{name}");
@@ -541,7 +548,6 @@ impl Lower {
                 )?;
                 entries.push(self.literal(&field, Some("@container-axis"), axis.text()));
             }
-            "input-seat" => self.input_seat(node, entries)?,
             "virtual" => self.virtual_fields(node, &payload, entries)?,
             "class" => {
                 let class = compact(&self.get(&payload, K::SurfaceKey)?);

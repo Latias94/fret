@@ -6,32 +6,17 @@ use fret_core::{
     input::{KeyCode, NavDirection},
 };
 use smol_str::SmolStr;
-use thiserror::Error;
 
 use crate::{
     CalendarKeyAction, CalendarSelection, CalendarSelectionMode, CalendarState, Date,
-    DateFormatSpec, DateTimeParseError, PickerEditKey, PickerUpdate, edit::PickerSession,
+    DateFormatSpec, DateValidationError, PickerEditKey, PickerUpdate, edit::PickerSession,
 };
-
-#[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
-pub enum DatePickerError {
-    #[error(transparent)]
-    Parse(#[from] DateTimeParseError),
-    #[error("This date is unavailable.")]
-    DateUnavailable,
-    #[error("This date range is unavailable.")]
-    RangeUnavailable,
-    #[error("Choose an end date.")]
-    IncompleteRange,
-    #[error("The date selection does not match the picker mode.")]
-    SelectionMode,
-}
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum DatePickerValidation {
     #[default]
     Valid,
-    Invalid(DatePickerError),
+    Invalid(DateValidationError),
 }
 
 #[derive(Debug)]
@@ -106,12 +91,18 @@ impl DatePickerState {
     /// Reports loss of focus from the entire picker, including its popup.
     pub fn blur(&mut self) -> PickerUpdate<CalendarSelection> {
         self.focused = false;
-        if !self.is_composing()
-            && let Ok(selection) = self.candidate()
+        self.cancel_composition();
+        if !self.open
+            && !self.edit.session().is_active()
+            && self.draft_is_text
+            && matches!(self.validation, DatePickerValidation::Invalid(_))
         {
-            return self.finish(selection);
+            return PickerUpdate::handled();
         }
-        self.cancel()
+        match self.candidate() {
+            Ok(selection) => self.finish(selection),
+            Err(error) => self.reject_draft(error),
+        }
     }
 
     /// Receives the whole editor draft as supplied by the text editor.
@@ -196,7 +187,7 @@ impl DatePickerState {
             KeyCode::Arrow(NavDirection::Down) if modifiers.alt && !modifiers.shift => {
                 self.open_calendar()
             }
-            KeyCode::Escape if !modifiers.alt => self.cancel(),
+            KeyCode::Escape if !modifiers.alt => self.revert(),
             KeyCode::Enter | KeyCode::NumpadEnter if !modifiers.alt && !modifiers.shift => {
                 self.commit()
             }
@@ -217,16 +208,14 @@ impl DatePickerState {
         if *key == KeyCode::Escape {
             return self.handle_key(key, modifiers);
         }
-        let action = self.calendar.handle_key(key, modifiers, rtl);
-        self.handle_calendar_action(action)
+        self.apply_calendar(|calendar| calendar.handle_key(key, modifiers, rtl))
     }
 
     pub fn click_date(&mut self, date: Date) -> PickerUpdate<CalendarSelection> {
         if !self.open || self.is_composing() {
             return PickerUpdate::ignored();
         }
-        let action = self.calendar.click_date(date);
-        self.handle_calendar_action(action)
+        self.apply_calendar(|calendar| calendar.click_date(date))
     }
 
     pub fn hover_date(&mut self, date: Option<Date>) {
@@ -235,11 +224,15 @@ impl DatePickerState {
         }
     }
 
-    pub fn navigate_months(&mut self, months: i32) -> CalendarKeyAction {
+    pub(crate) fn apply_calendar(
+        &mut self,
+        activate: impl FnOnce(&mut CalendarState) -> CalendarKeyAction,
+    ) -> PickerUpdate<CalendarSelection> {
         if !self.open || self.is_composing() {
-            return CalendarKeyAction::Ignored;
+            return PickerUpdate::ignored();
         }
-        self.calendar.navigate_months(months)
+        let action = activate(&mut self.calendar);
+        self.handle_calendar_action(action)
     }
 
     pub fn commit(&mut self) -> PickerUpdate<CalendarSelection> {
@@ -255,7 +248,7 @@ impl DatePickerState {
         }
     }
 
-    pub fn cancel(&mut self) -> PickerUpdate<CalendarSelection> {
+    pub fn revert(&mut self) -> PickerUpdate<CalendarSelection> {
         if !self.open
             && !self.draft_is_text
             && !self.is_composing()
@@ -276,12 +269,15 @@ impl DatePickerState {
     pub fn sync_external(
         &mut self,
         value: CalendarSelection,
-    ) -> Result<PickerUpdate<CalendarSelection>, DatePickerError> {
+    ) -> Result<PickerUpdate<CalendarSelection>, DateValidationError> {
         self.validate(value)?;
         let mut update = PickerUpdate::handled();
         self.edit.replace(value, &mut update);
         self.calendar.restore_selection(value);
-        if !(self.is_composing() || self.focused && self.draft_is_text) {
+        if !(self.is_composing()
+            || self.draft_is_text
+                && (self.focused || matches!(self.validation, DatePickerValidation::Invalid(_))))
+        {
             self.reset_draft();
         }
         Ok(update)
@@ -292,7 +288,7 @@ impl DatePickerState {
         &mut self,
         value: CalendarSelection,
         revision: u64,
-    ) -> Result<bool, DatePickerError> {
+    ) -> Result<bool, DateValidationError> {
         if revision < self.edit.revision() {
             return Ok(false);
         }
@@ -321,7 +317,7 @@ impl DatePickerState {
         &mut self,
         key: PickerEditKey,
         outcome: WriteOutcome<CalendarSelection>,
-    ) -> Result<bool, DatePickerError> {
+    ) -> Result<bool, DateValidationError> {
         if !self.edit.awaits_receipt(key) {
             return Ok(false);
         }
@@ -352,16 +348,24 @@ impl DatePickerState {
             Ok(selection) => self.finish(selection),
             Err(error) => {
                 self.draft = SmolStr::new(text);
-                self.validation = DatePickerValidation::Invalid(error);
-                let mut update = PickerUpdate::handled();
-                // An open calendar keeps its edit until selection or dismissal.
-                if !self.open {
-                    self.edit.cancel(&mut update);
-                    self.restore_display_selection();
+                if self.open {
+                    self.validation = DatePickerValidation::Invalid(error);
+                    PickerUpdate::handled()
+                } else {
+                    self.reject_draft(error)
                 }
-                update
             }
         }
+    }
+
+    fn reject_draft(&mut self, error: DateValidationError) -> PickerUpdate<CalendarSelection> {
+        let mut update = PickerUpdate::handled();
+        self.edit.cancel(&mut update);
+        self.restore_display_selection();
+        self.close_calendar();
+        self.draft_is_text = true;
+        self.validation = DatePickerValidation::Invalid(error);
+        update
     }
 
     fn stage_text(&mut self, text: SmolStr) -> PickerUpdate<CalendarSelection> {
@@ -375,7 +379,7 @@ impl DatePickerState {
 
     fn observe_input(
         &mut self,
-        candidate: Result<CalendarSelection, DatePickerError>,
+        candidate: Result<CalendarSelection, DateValidationError>,
         mut update: PickerUpdate<CalendarSelection>,
     ) -> PickerUpdate<CalendarSelection> {
         match candidate {
@@ -400,9 +404,9 @@ impl DatePickerState {
     ) -> PickerUpdate<CalendarSelection> {
         match action {
             CalendarKeyAction::Ignored => PickerUpdate::ignored(),
-            CalendarKeyAction::Unchanged | CalendarKeyAction::FocusMoved(_) => {
-                PickerUpdate::handled()
-            }
+            CalendarKeyAction::Unchanged
+            | CalendarKeyAction::FocusMoved(_)
+            | CalendarKeyAction::ViewChanged(_) => PickerUpdate::handled(),
             CalendarKeyAction::SelectionChanged(CalendarSelection::RangePending(date)) => {
                 let mut update = PickerUpdate::handled();
                 self.edit.begin(&mut update);
@@ -417,7 +421,7 @@ impl DatePickerState {
         }
     }
 
-    fn candidate(&self) -> Result<CalendarSelection, DatePickerError> {
+    fn candidate(&self) -> Result<CalendarSelection, DateValidationError> {
         if self.draft_is_text {
             return self.parse_draft(&self.draft, self.format);
         }
@@ -430,7 +434,7 @@ impl DatePickerState {
         &self,
         text: &str,
         format: DateFormatSpec,
-    ) -> Result<CalendarSelection, DatePickerError> {
+    ) -> Result<CalendarSelection, DateValidationError> {
         if text.trim().is_empty() {
             return Ok(CalendarSelection::Empty);
         }
@@ -442,24 +446,20 @@ impl DatePickerState {
         Ok(selection)
     }
 
-    fn validate(&self, selection: CalendarSelection) -> Result<(), DatePickerError> {
+    fn validate(&self, selection: CalendarSelection) -> Result<(), DateValidationError> {
         let options = self.calendar.options();
         match (options.selection_mode, selection) {
             (_, CalendarSelection::Empty) => Ok(()),
-            (CalendarSelectionMode::Single, CalendarSelection::Single(date)) => options
-                .constraint
-                .allows(date)
-                .then_some(())
-                .ok_or(DatePickerError::DateUnavailable),
-            (CalendarSelectionMode::Range, CalendarSelection::Range(range)) => options
-                .constraint
-                .allows_range(range)
-                .then_some(())
-                .ok_or(DatePickerError::RangeUnavailable),
-            (CalendarSelectionMode::Range, CalendarSelection::RangePending(_)) => {
-                Err(DatePickerError::IncompleteRange)
+            (CalendarSelectionMode::Single, CalendarSelection::Single(date)) => {
+                options.constraint.validate_date(date)
             }
-            _ => Err(DatePickerError::SelectionMode),
+            (CalendarSelectionMode::Range, CalendarSelection::Range(range)) => {
+                options.constraint.validate_date_range(range)
+            }
+            (CalendarSelectionMode::Range, CalendarSelection::RangePending(_)) => {
+                Err(DateValidationError::IncompleteRange)
+            }
+            _ => Err(DateValidationError::SelectionMode),
         }
     }
 

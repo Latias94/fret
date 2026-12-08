@@ -1,6 +1,9 @@
 use std::hash::Hash;
 
-use fret_data::{VirtualRowPool, VirtualRowPoolError};
+use fret_data::{
+    VirtualRowPool, VirtualRowPoolError,
+    patch::{MountedBlueprint, VirtualAdapterError, VirtualWindowSnapshot},
+};
 
 use crate::virtual_axis::{VirtualFocusOutcome, VirtualFocusRequest};
 
@@ -45,8 +48,7 @@ impl Collection {
         request: &VirtualFocusRequest<RowKey>,
     ) -> Option<usize> {
         if !request.is_current(tree, request.owner())
-            || self.popup()
-                && self.content.and_then(|node| tree.layer_surface(node)) != Some(request.surface)
+            || self.popup() && !self.presented_on(tree, request.surface)
         {
             return None;
         }
@@ -82,7 +84,13 @@ impl Collection {
     pub(super) fn live_row(&self, tree: &UiTree, row: Row) -> bool {
         row.occupant
             .is_some_and(|occupant| occupant.is_live_in(tree))
-            && (!self.external || tree.parent(row.node) == self.content)
+            && (!self.external
+                || if self.authored_virtual {
+                    self.content
+                        .is_some_and(|content| within(tree, row.node, content))
+                } else {
+                    tree.parent(row.node) == self.content
+                })
     }
 
     pub(super) fn active_node(&self, tree: &UiTree) -> Option<NodeId> {
@@ -129,6 +137,17 @@ impl Collection {
         self.enabled_live(tree, index).then_some(index)
     }
 
+    fn presented_on(&self, tree: &UiTree, surface: NodeId) -> bool {
+        self.open.presented
+            && self.content.is_some_and(|content| {
+                if self.embedded {
+                    tree.interaction_root(content) == surface
+                } else {
+                    tree.layer_surface(content) == Some(surface)
+                }
+            })
+    }
+
     fn item_focus_outcome(
         &self,
         tree: &UiTree,
@@ -151,6 +170,61 @@ impl Collection {
 }
 
 impl BaseRuntime {
+    /// Stages an authored collection window with its current keyboard targets pinned.
+    /// Include the pinned row payloads in `snapshot`; mount admission checks the complete window.
+    pub fn stage_collection_window(
+        &self,
+        tree: &UiTree,
+        mount: &mut MountedBlueprint,
+        id: ControlId,
+        adapter: &str,
+        snapshot: VirtualWindowSnapshot,
+    ) -> Result<bool, VirtualAdapterError> {
+        let Some(collection) = self.collection(id) else {
+            return Ok(false);
+        };
+        let control = &self.controls[id];
+        if self.owner.is_none_or(|owner| owner.0 != tree.id())
+            || !self.control_owned_by(id, mount.root_instance())
+        {
+            return Ok(false);
+        }
+        let mut pins = SmallVec::<[_; 4]>::new();
+        if let Some(owner) = collection.editor_owner(control) {
+            for (seat, focus) in tree.focused_seats() {
+                if focus != owner {
+                    continue;
+                }
+                let index = collection
+                    .focus
+                    .cursor(seat)
+                    .and_then(|key| collection.focus_index(tree, key))
+                    .or_else(|| {
+                        (collection.focus_seat.unwrap_or(SeatId::PRIMARY) == seat)
+                            .then_some(collection.active)
+                            .flatten()
+                    });
+                let Some(row) = index.and_then(|index| collection.eligible_bound_node(tree, index))
+                else {
+                    continue;
+                };
+                let Some(lease) = mount.virtual_row_lease_for_node(tree, row) else {
+                    continue;
+                };
+                if let Some(pin) = mount.lease_virtual_row_key(
+                    tree,
+                    lease.occupant().node,
+                    adapter,
+                    snapshot.revision().generation,
+                )? {
+                    pins.push(pin);
+                }
+            }
+        }
+        mount.set_virtual_adapter(adapter, snapshot.pin_keys(pins))?;
+        Ok(true)
+    }
+
     pub(in crate::runtime) fn restore_collection_item(
         &mut self,
         tree: &mut UiTree,
@@ -320,9 +394,7 @@ impl BaseRuntime {
         let Some(index) = collection.focus_index(tree, key) else {
             return false;
         };
-        if collection.popup()
-            && collection.content.and_then(|node| tree.layer_surface(node)) != Some(surface)
-        {
+        if collection.popup() && !collection.presented_on(tree, surface) {
             return false;
         }
         let Some(owner) = collection.editor_owner(&self.controls[id]) else {
@@ -390,7 +462,10 @@ impl BaseRuntime {
         if !self.owns(tree, store) {
             return Err(VirtualRowPoolError::ForeignOwner);
         }
-        let Some(collection) = self.collection(id).filter(|collection| collection.external) else {
+        let Some(collection) = self
+            .collection(id)
+            .filter(|collection| collection.external && !collection.authored_virtual)
+        else {
             return Ok(false);
         };
         let Some(content) = collection.content else {
@@ -511,12 +586,6 @@ impl BaseRuntime {
         let active: SmallVec<[NodeId; 32]> = collection.rows.iter().map(|row| row.node).collect();
         let live: rustc_hash::FxHashSet<_> = active.iter().copied().collect();
         collection.index_rows();
-        let mut seats: SmallVec<[_; 2]> = collection
-            .focus
-            .iter()
-            .map(|request| request.seat)
-            .collect();
-        seats.sort_unstable();
         for row in previous.into_iter().filter(|row| !live.contains(&row.node)) {
             tree.clear_logical_focus_item(row.node);
             self.owners.remove(&row.node);
@@ -528,6 +597,26 @@ impl BaseRuntime {
         self.owners
             .extend(active.into_iter().map(|node| (node, owner)));
         self.project(tree, id);
+        self.settle_collection_reveals(tree, store, id);
+        self.settle_logical_focus(tree);
+        Ok(true)
+    }
+
+    pub(in crate::runtime) fn settle_collection_reveals(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        id: ControlId,
+    ) {
+        let Some(collection) = self.collection(id) else {
+            return;
+        };
+        let mut seats: SmallVec<[_; 2]> = collection
+            .focus
+            .iter()
+            .map(|request| request.seat)
+            .collect();
+        seats.sort_unstable();
         for seat in seats {
             let collection = self.collection_mut(id).expect("attached collection");
             let Some(request) = collection.focus.get(seat) else {
@@ -559,7 +648,5 @@ impl BaseRuntime {
                 );
             }
         }
-        self.settle_logical_focus(tree);
-        Ok(true)
     }
 }

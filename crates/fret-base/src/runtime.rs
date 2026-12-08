@@ -1,3 +1,5 @@
+#[path = "controls/carousel.rs"]
+pub(crate) mod carousel;
 #[path = "controls/choices.rs"]
 pub(crate) mod choices;
 #[path = "controls/collection/mod.rs"]
@@ -7,12 +9,16 @@ pub(crate) mod disclosure;
 #[path = "controls/form.rs"]
 pub(crate) mod form;
 mod input;
+#[path = "controls/input_capture.rs"]
+pub(crate) mod input_capture;
 #[path = "controls/layers/mod.rs"]
 pub(crate) mod layers;
 #[path = "controls/menus/mod.rs"]
 pub(crate) mod menus;
 #[path = "controls/range.rs"]
 pub(crate) mod range;
+#[path = "controls/slot_transfer.rs"]
+pub(crate) mod slot_transfer;
 mod tabs;
 mod timers;
 #[path = "controls/toasts.rs"]
@@ -20,6 +26,8 @@ pub(crate) mod toasts;
 mod transaction;
 #[path = "controls/tree_view/mod.rs"]
 pub(crate) mod tree_view;
+#[path = "controls/typewriter.rs"]
+pub(crate) mod typewriter;
 pub(crate) mod value_outputs;
 
 use std::{
@@ -229,6 +237,8 @@ struct MountedControls {
 #[derive(Debug, Default)]
 pub struct BaseRuntime {
     owner: Option<(TreeId, StoreId)>,
+    seat_scopes: FxHashMap<InstanceId, input::SeatScopes>,
+    owned_seat_scopes: FxHashMap<SeatId, OccupantId>,
     projector: Option<ControlProjector>,
     controls: SlotMap<ControlId, ControlState>,
     roots: FxHashMap<NodeId, ControlId>,
@@ -246,6 +256,7 @@ pub struct BaseRuntime {
     pending_scrub_groups: FxHashMap<fret_core::TransactionId, transaction::PendingScrubGroup>,
     button_space: Option<choices::SpacePress>,
     timed: timers::TimedControls,
+    spring_loads: FxHashMap<NodeId, ControlId>,
     paused_toasts: FxHashSet<ControlId>,
     indicators: FxHashSet<ControlId>,
     anchored_overlays: FxHashSet<ControlId>,
@@ -561,6 +572,7 @@ impl BaseRuntime {
         let mut removed = SmallVec::<[PartBinding; 8]>::new();
         let mut added = SmallVec::<[PartBinding; 8]>::new();
         let instance = mount.root_instance();
+        self.sync_seat_scopes(tree, store, mount, delta);
         for &node in delta.removed.iter().chain(&delta.parts_changed) {
             if let Some(id) = self.mount_control(instance, node) {
                 let current = mounted_spec(mount, node);
@@ -702,6 +714,12 @@ impl BaseRuntime {
             }
         }
         for &node in &delta.sessions_reset {
+            if let Some(owner) = self.part_owner(node)
+                && owner.part == collection::OPTION
+                && self.control_owned_by(owner.control, instance)
+            {
+                affected.push(owner.control);
+            }
             let owner = self
                 .part_owner(node)
                 .filter(|owner| {
@@ -713,6 +731,18 @@ impl BaseRuntime {
                 .flatten()
             {
                 self.cancel(tree, id, true);
+                if self.controls[id].root == node && self.controls[id].spec.metadata.reset.is_some()
+                {
+                    match self.controls[id].behavior {
+                        Behavior::Layers(_) => self.retire_layers(tree, id),
+                        Behavior::Menus(_) => self.retire_menus(tree, id),
+                        Behavior::Feedback(_) => self.retire_feedback(tree, id),
+                        _ => {}
+                    }
+                    self.retire_button_space(tree, id);
+                    self.timed.remove(&id);
+                    self.controls[id].behavior = Behavior::new(self.controls[id].spec.kind);
+                }
                 affected.push(id);
             }
         }
@@ -846,6 +876,7 @@ impl BaseRuntime {
                 _ => {}
             }
             self.sync_port(tree, store, mount, id, delta.sessions_reset.contains(&root));
+            self.settle_collection_reveals(tree, store, id);
             self.sync_menu_radio(tree, store, id, false);
             self.queue_value_output(id);
             self.project(tree, id);
@@ -1158,6 +1189,7 @@ impl BaseRuntime {
             return;
         }
         self.advance_timer_clock(tree, elapsed);
+        self.advance_spring_loads(tree, store);
         self.tick(tree, frame);
         self.advance_menu_corridors(tree);
         self.reconcile_pending_layer_hover(tree);
@@ -1179,6 +1211,12 @@ impl BaseRuntime {
                 Behavior::Layers(_) => self.advance_layers(tree, store, id, elapsed),
                 Behavior::Feedback(_) => self.advance_feedback(tree, store, id, elapsed),
                 Behavior::TreeView(_) => self.advance_tree_view(tree, store, id, elapsed),
+                Behavior::Carousel(_)
+                | Behavior::Typewriter(_)
+                | Behavior::SlotTransfer(_)
+                | Behavior::InputCapture(_) => {
+                    self.advance_leaf(tree, store, id, elapsed);
+                }
                 _ => {}
             }
         }

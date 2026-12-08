@@ -11,6 +11,66 @@ use smallvec::SmallVec;
 
 use crate::{NodeId, OccupantId, TreeId, UiTree, WakeDemand};
 
+/// A clock snapshot usable while mutating independent input state. Presenters can
+/// supply an absolute host sample or advance elapsed motion time directly.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct InputClock {
+    elapsed: u64,
+    host: Option<u64>,
+}
+
+impl InputClock {
+    pub(crate) fn now(self) -> u64 {
+        self.host.unwrap_or(self.elapsed)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OneShotDeadline {
+    due: u64,
+    host_time: bool,
+}
+
+impl OneShotDeadline {
+    pub(crate) fn after(clock: InputClock, delay: Duration) -> Self {
+        let ns = u64::try_from(delay.as_nanos()).unwrap_or(u64::MAX);
+        Self {
+            due: clock.now().saturating_add(ns),
+            host_time: clock.host.is_some(),
+        }
+    }
+
+    pub(crate) fn remaining(self, clock: InputClock) -> u64 {
+        let now = if self.host_time {
+            clock.now()
+        } else {
+            clock.elapsed
+        };
+        self.due.saturating_sub(now)
+    }
+
+    pub(crate) fn is_due(self, clock: InputClock) -> bool {
+        self.remaining(clock) == 0
+    }
+
+    pub(crate) fn deadline_ns(self, clock: InputClock, now: u64) -> u64 {
+        if self.host_time {
+            self.due
+        } else {
+            now.saturating_add(self.remaining(clock))
+        }
+    }
+}
+
+impl UiTree {
+    pub(crate) fn input_clock(&self) -> InputClock {
+        InputClock {
+            elapsed: u64::try_from(self.motion_time().as_nanos()).unwrap_or(u64::MAX),
+            host: self.frame_monotonic_ns,
+        }
+    }
+}
+
 new_key_type! { struct WakeSlot; }
 
 /// A generational key scoped to its issuing tree.
@@ -28,6 +88,9 @@ pub enum WakeReason {
     Scroll,
     Toast,
     Tooltip,
+    SafeCorridor,
+    SpringLoad,
+    GamepadRepeat,
     Caret,
     ShortcutChord,
     PointerWork,

@@ -626,6 +626,7 @@ impl PublishedAction {
         };
         let mode = match self.edit.as_ref().map(|edit| &edit.mode).or(action_mode) {
             Some(EditMode::RelativeDelta(_)) => EditMode::RelativeDelta(0.0),
+            Some(EditMode::ScaleRatio(_)) => EditMode::ScaleRatio(1.0),
             _ => EditMode::Absolute(UiValue::Null),
         };
         if let UiAction::SetPath {

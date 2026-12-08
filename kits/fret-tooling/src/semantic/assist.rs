@@ -174,7 +174,7 @@ fn part_owner(node: &SyntaxNode, catalog: &DescriptorCatalog, scope: &TagScope) 
                 .resolve(catalog, owner)
                 .ok()
                 .flatten()
-                .is_some_and(|tag| !tag.parts.is_empty())
+                .is_some_and(crate::parts::owns_descendant_parts)
         })
 }
 
@@ -377,7 +377,11 @@ fn complete_tag_members(
         }
     }
     if site.is_none() || site == Some(D::Part) {
-        for part in &tag.parts {
+        for part in tag
+            .parts
+            .iter()
+            .filter(|part| !crate::parts::is_implicit_root_part(part))
+        {
             add(
                 &part.id,
                 C::Part,

@@ -1,10 +1,20 @@
 use std::collections::BTreeMap;
 
-use fret_data::schema::{DescriptorCatalog, Placement, TagDescriptor};
+use fret_data::schema::{DescriptorCatalog, PartDescriptor, Placement, TagDescriptor};
 use fret_syntax::{SyntaxKind as K, SyntaxNode};
 
 use super::catalog::{TagScope, canonical_descriptor_property};
 use super::semantic::index::{child, key, name, trimmed};
+
+pub(crate) fn is_implicit_root_part(part: &PartDescriptor) -> bool {
+    part.placement == Placement::Root && part.id == "root" && part.key.is_none()
+}
+
+pub(crate) fn owns_descendant_parts(tag: &TagDescriptor) -> bool {
+    tag.parts
+        .iter()
+        .any(|part| part.placement != Placement::Root)
+}
 
 pub(super) fn part_control<'a>(
     node: &SyntaxNode,
@@ -13,9 +23,14 @@ pub(super) fn part_control<'a>(
 ) -> Option<(SyntaxNode, &'a TagDescriptor)> {
     std::iter::successors(Some(node), |node| node.parent())
         .filter(|node| node.kind() == K::Node)
-        .find_map(|node| {
-            let tag = scope.resolve(catalog, &name(node)?).ok()??;
-            (!tag.parts.is_empty()).then(|| (node.clone(), tag))
+        .find_map(|candidate| {
+            let tag = scope.resolve(catalog, &name(candidate)?).ok()??;
+            let owns = if candidate.range() == node.range() {
+                tag.parts.iter().any(|part| !is_implicit_root_part(part))
+            } else {
+                owns_descendant_parts(tag)
+            };
+            owns.then(|| (candidate.clone(), tag))
         })
 }
 
@@ -94,7 +109,11 @@ pub(super) fn validate_control_parts(
     }
     let count = |id: &str| counts.get(id).copied().unwrap_or(0);
     for part in &tag.parts {
-        let actual = count(&part.id);
+        let actual = if is_implicit_root_part(part) {
+            count(&part.id).max(1)
+        } else {
+            count(&part.id)
+        };
         let required = part
             .required_when
             .as_deref()

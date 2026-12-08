@@ -435,7 +435,6 @@ pub(crate) fn grid_track_property(tag: &str, name: &str) -> Option<&'static str>
         _ => None,
     }
 }
-
 pub(super) fn shared_kind(tag: &str, name: &str) -> Option<PropType> {
     common_properties(tag)
         .find(|prop| prop.name == name)

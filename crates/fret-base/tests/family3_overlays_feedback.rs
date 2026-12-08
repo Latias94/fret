@@ -1055,7 +1055,7 @@ fn immediate_outside_press_defers_popover_blur_to_the_host() {
             panic!("expected one immediate dismissal receipt, got {attempts:?}");
         };
         assert_eq!(attempt.root, panel);
-        assert_eq!(attempt.reason, DismissReason::Backdrop);
+        assert_eq!(attempt.reason, DismissReason::PointerDownOutside);
         assert!(
             scene
                 .base

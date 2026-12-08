@@ -162,7 +162,8 @@ fn reachable_private_state_is_generated_without_a_private_entry_constant() {
 #[test]
 fn entry_bindings_include_literal_row_template_dependencies_in_the_declaring_namespace() {
     const TREE_VIEW_TAG: CustomTagSpec = CustomTagSpec::new("tree_view", &[])
-        .with_properties(&[PropSpec::new("row-template", PropType::Text)]);
+        .with_properties(&[PropSpec::new("row-template", PropType::Text)])
+        .with_template_ref_props(&["row-template"]);
     let mut provider = MemoryAssetProvider::new(PackageRoots::new());
     provider
         .insert(

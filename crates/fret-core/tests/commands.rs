@@ -1274,3 +1274,174 @@ fn execution_reevaluates_host_availability_and_publishes_exactly_the_resolved_ar
         }]
     ));
 }
+
+#[test]
+fn typed_when_filters_display_and_first_stroke_and_keeps_context_depth() {
+    use fret_core::{WhenCompileError, WhenExpr as W, WhenOperand as O};
+
+    let (mut tree, surface, outliner, _) = setup();
+    let scoped = ActionId(31);
+    let global = ActionId(32);
+    for action in [scoped, global] {
+        tree.commands_mut()
+            .register(CommandDescriptor::new(action, "When test"));
+    }
+    let chord = KeyChord::single(KeyStroke::logical(KeyCode::Function(6), Default::default()));
+    let slot = || O::Slot("count".into());
+    let int = |value| O::Value(UiValue::I64(value));
+    let not = |expr| W::Not(Box::new(expr));
+    let defined = || W::Defined("count".into());
+    let all = W::And(
+        Box::new(defined()),
+        Box::new(W::Or(
+            Box::new(W::Eq(slot(), int(2))),
+            Box::new(W::Ge(slot(), int(4))),
+        )),
+    );
+    for (expr, expected) in [
+        (all, true),
+        (W::Ne(slot(), int(1)), true),
+        (W::Lt(slot(), int(3)), true),
+        (W::Le(slot(), int(2)), true),
+        (W::Gt(slot(), int(2)), false),
+        (not(W::Eq(slot(), int(3))), true),
+        (not(W::Eq(slot(), O::Value(UiValue::U64(2)))), false),
+        (not(W::Defined("missing".into())), false),
+        (not(W::Eq(O::Slot("missing".into()), int(2))), false),
+        (not(W::Eq(O::Slot("masked".into()), int(2))), false),
+        (not(W::Defined("masked".into())), false),
+        (
+            not(W::And(
+                Box::new(W::Gt(slot(), int(2))),
+                Box::new(W::Defined("missing".into())),
+            )),
+            false,
+        ),
+    ] {
+        tree.set_command_context_slot(
+            outliner,
+            "count",
+            Some(ContextSlotValue::Value(UiValue::I64(2))),
+        );
+        tree.set_command_context_slot(
+            surface,
+            "masked",
+            Some(ContextSlotValue::Value(UiValue::I64(2))),
+        );
+        tree.mask_command_context_slot(outliner, "masked");
+        let condition = tree.keymap_mut().compile_when(&expr).unwrap();
+        let mut binding = KeyBinding::new(chord.clone(), scoped);
+        binding.context = Some(ContextTag("Outliner".into()));
+        binding.when = Some(condition);
+        assert!(tree.install_keymap(
+            surface,
+            vec![KeyBinding::new(chord.clone(), global), binding]
+        ));
+        let context = tree
+            .capture_command_context(surface, SeatId::PRIMARY, None)
+            .unwrap();
+        assert_eq!(
+            tree.effective_command_shortcut(scoped, &context).is_some(),
+            expected,
+            "{expr:?}"
+        );
+        assert!(function(&mut tree, surface, 6));
+        let winner = if expected { scoped } else { global };
+        assert!(
+            matches!(tree.drain_actions().next(), Some(UiAction::Trigger { action, .. }) if action == winner),
+            "{expr:?}"
+        );
+        assert!(tree.keymap_mut().remove_when(condition));
+        assert!(tree.effective_command_shortcut(scoped, &context).is_none());
+    }
+    assert_eq!(
+        tree.keymap_mut()
+            .compile_when(&W::Eq(int(3), O::Value(UiValue::Bool(true)))),
+        Err(WhenCompileError::Operand)
+    );
+    let deep = (0..20).fold(defined(), |expr, _| not(expr));
+    let broad = (0..6).fold(defined(), |expr, _| {
+        W::And(Box::new(expr.clone()), Box::new(expr))
+    });
+    for expr in [deep, broad] {
+        assert_eq!(
+            tree.keymap_mut().compile_when(&expr),
+            Err(WhenCompileError::Limit)
+        );
+    }
+}
+
+#[test]
+fn when_chord_continuation_and_timeout_require_the_live_filtered_context() {
+    use fret_core::{WhenExpr, WhenOperand};
+
+    let (mut tree, surface, outliner, _) = setup();
+    let short = ActionId(51);
+    let long = ActionId(52);
+    for action in [short, long] {
+        tree.commands_mut()
+            .register(CommandDescriptor::new(action, "Chord"));
+    }
+    let step = |code| {
+        ShortcutStroke::from(KeyStroke::logical(
+            KeyCode::Function(code),
+            Default::default(),
+        ))
+    };
+    let condition = tree
+        .keymap_mut()
+        .compile_when(&WhenExpr::Eq(
+            WhenOperand::Slot("armed".into()),
+            WhenOperand::Value(UiValue::Bool(true)),
+        ))
+        .unwrap();
+    let mut first = KeyBinding::new(KeyChord::single(step(7)), short);
+    first.when = Some(condition);
+    let mut second = KeyBinding::new(KeyChord::new([step(7), step(8)]).unwrap(), long);
+    second.when = Some(condition);
+    assert!(tree.install_keymap(surface, vec![first, second]));
+    let arm = |tree: &mut UiTree| {
+        tree.set_command_context_slot(
+            outliner,
+            "armed",
+            Some(ContextSlotValue::Value(UiValue::Bool(true))),
+        )
+    };
+    tree.sample_frame_time(0);
+    let mut now = 0;
+    let mut expire = |tree: &mut UiTree| {
+        now += 2;
+        let _ = tree.advance_keymap_clock(Duration::from_secs(now));
+    };
+    arm(&mut tree);
+    assert!(function(&mut tree, surface, 7));
+    assert!(tree.pending_key_chord().is_some());
+    assert!(tree.drain_actions().next().is_none());
+    assert!(function(&mut tree, surface, 8));
+    assert!(
+        matches!(tree.drain_actions().next(), Some(UiAction::Trigger { action, .. }) if action == long)
+    );
+
+    assert!(function(&mut tree, surface, 7));
+    expire(&mut tree);
+    assert!(
+        matches!(tree.drain_actions().next(), Some(UiAction::Trigger { action, .. }) if action == short)
+    );
+    for timeout in [false, true] {
+        arm(&mut tree);
+        assert!(function(&mut tree, surface, 7));
+        tree.mask_command_context_slot(outliner, "armed");
+        if timeout {
+            expire(&mut tree);
+        } else {
+            let _ = function(&mut tree, surface, 8);
+        }
+        assert!(tree.pending_key_chord().is_none());
+        assert!(tree.drain_actions().next().is_none());
+    }
+    arm(&mut tree);
+    assert!(function(&mut tree, surface, 7));
+    assert!(tree.keymap_mut().remove_when(condition));
+    expire(&mut tree);
+    assert!(tree.drain_actions().next().is_none());
+}

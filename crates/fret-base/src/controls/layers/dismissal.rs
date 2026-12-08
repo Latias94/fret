@@ -56,6 +56,34 @@ impl Layers {
 }
 
 impl BaseRuntime {
+    pub(in crate::runtime) fn spring_open_layer(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        id: ControlId,
+        spring: fret_core::SpringLoadEvent,
+    ) {
+        let Behavior::Layers(layers) = &self.controls[id].behavior else {
+            return;
+        };
+        if layers.requested_open
+            || layers.delegate_open
+            || layers.pending_close.is_some()
+            || self.controls[id].edit_key().is_some()
+        {
+            return;
+        }
+        let _ = self.activate_layers(
+            tree,
+            store,
+            spring.surface,
+            id,
+            spring.target.node,
+            spring.drag_id.seat,
+            ChangeSource::Programmatic,
+        );
+    }
+
     pub(super) fn cancel_layer_close(&mut self, tree: &mut UiTree, id: ControlId, blocked: bool) {
         let control = &mut self.controls[id];
         let Behavior::Layers(layers) = &mut control.behavior else {
@@ -354,9 +382,9 @@ fn has_deliverable_dismiss(tree: &UiTree, store: &DataStore, content: NodeId) ->
 
 fn dismiss_change_reason(reason: DismissReason) -> ChangeReason {
     match reason {
-        DismissReason::Backdrop => ChangeReason::OutsidePress,
+        DismissReason::Backdrop | DismissReason::PointerDownOutside => ChangeReason::OutsidePress,
         DismissReason::Escape => ChangeReason::Escape,
-        DismissReason::Blur => ChangeReason::Blur,
+        DismissReason::Blur | DismissReason::FocusOutside => ChangeReason::Blur,
         DismissReason::Wheel => ChangeReason::Wheel,
     }
 }

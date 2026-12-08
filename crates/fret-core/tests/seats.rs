@@ -773,3 +773,110 @@ fn opening_an_outer_modal_moves_focus_from_a_subsurface() {
     assert!(tree.close_layer(modal));
     assert_eq!(tree.focused_for_seat(P2), Some(item));
 }
+
+#[test]
+fn focus_scope_branch_admits_pointer_and_focus_then_retires_with_its_opening() {
+    use fret_core::behaviors::{DismissReason, Interaction, OutsidePressPolicy};
+
+    let mut tree = UiTree::new();
+    let surface = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let modal = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let branch = tree.spawn(NodeKind::Box, NodeStyle::default());
+    for (node, bounds) in [
+        (surface, Rect::new(0.0, 0.0, 250.0, 100.0)),
+        (modal, Rect::new(10.0, 0.0, 80.0, 50.0)),
+        (branch, Rect::new(120.0, 0.0, 80.0, 50.0)),
+    ] {
+        tree.node_mut(node).unwrap().set_bounds(bounds).unwrap();
+    }
+    let modal_item = child(&mut tree, modal, 10.0);
+    let portal_item = child(&mut tree, branch, 120.0);
+    for item in [modal_item, portal_item] {
+        tree.set_control_activation(item, true);
+    }
+    tree.open_layer(
+        surface,
+        Layer::new(modal, LayerKind::Modal).with(|layer| {
+            layer.initial_focus = Some(modal_item);
+            layer.dismiss_on_backdrop = true;
+            layer.dismiss_on_focus_outside = true;
+            layer.managed_dismissal = true;
+            layer.outside_press = OutsidePressPolicy::Sloppy;
+        }),
+    )
+    .unwrap();
+    let overlay = Layer::new(branch, LayerKind::HoverCard).with(|layer| {
+        layer.dismiss_on_backdrop = true;
+        layer.dismiss_on_focus_outside = true;
+        layer.managed_dismissal = true;
+        layer.outside_press = OutsidePressPolicy::Sloppy;
+    });
+    tree.open_layer(surface, overlay).unwrap();
+    assert!(!tree.can_interact_in(surface, portal_item, Interaction::Focus));
+    assert!(tree.set_focus_scope_branch(modal, branch, true));
+    let record = tree.scope_tree().presentation_scope(modal).unwrap();
+    let branches = tree.scope_tree().focus_scope_branches(record.id);
+    assert_eq!(branches.len(), 1);
+    assert_eq!(branches[0].branch, tree.occupant_id(branch).unwrap());
+    assert_eq!(tree.hit_test(surface, [125.0, 5.0]), Some(portal_item));
+    assert!(tree.set_focus_in(surface, portal_item));
+    assert!(tree.drain_dismiss_attempts().next().is_none());
+    assert!(tree.set_focus_in(surface, modal_item));
+    let focus_outside = tree.drain_dismiss_attempts().next().unwrap();
+    assert_eq!(
+        (focus_outside.root, focus_outside.reason),
+        (branch, DismissReason::FocusOutside)
+    );
+    assert!(tree.resolve_dismiss_attempt(focus_outside, false));
+    let _ = tree.dispatch(
+        surface,
+        PointerPhase::Down(PointerButton::Primary).at(PointerId::Mouse, [15.0, 5.0]),
+        Default::default(),
+    );
+    let pointer_outside = tree.drain_dismiss_attempts().next().unwrap();
+    assert_eq!(
+        (pointer_outside.root, pointer_outside.reason),
+        (branch, DismissReason::PointerDownOutside)
+    );
+    assert!(tree.resolve_dismiss_attempt(pointer_outside, true));
+    tree.open_layer(surface, overlay).unwrap();
+    assert!(!tree.can_interact_in(surface, portal_item, Interaction::Focus));
+    assert!(tree.layers().contains(modal));
+}
+
+#[test]
+fn physical_hover_cue_uses_the_triggering_seat() {
+    use fret_core::{InputDeviceId, PointerDispatchOptions};
+
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.node_mut(root)
+        .unwrap()
+        .set_bounds(Rect::new(0.0, 0.0, 100.0, 40.0))
+        .unwrap();
+    let target = child(&mut tree, root, 10.0);
+    tree.set_control_activation(target, true);
+    tree.set_cue_capacity(4);
+    set_cue(&mut tree, target, CueTrigger::Hover);
+    let device = InputDeviceId(16);
+    tree.set_pointer_device_seat(device, P2);
+    let primary_device = tree.active_input_device_for_seat(P1);
+    let response = tree.dispatch_with_pointer_options(
+        root,
+        PointerPhase::Move([20.0, 0.0]).at(PointerId::Mouse, [15.0, 5.0]),
+        Default::default(),
+        PointerDispatchOptions {
+            device: Some(device),
+            ..Default::default()
+        },
+    );
+    assert_eq!(response.target, Some(target));
+    let cues: Vec<_> = tree.drain_cues().collect();
+    assert_eq!(cues.len(), 1);
+    assert_eq!((cues[0].seat, cues[0].trigger), (P2, CueTrigger::Hover));
+    assert_eq!(
+        tree.active_input_device_for_seat(P2),
+        ActiveInputDevice::Mouse
+    );
+    assert_eq!(tree.active_input_device_for_seat(P1), primary_device);
+}

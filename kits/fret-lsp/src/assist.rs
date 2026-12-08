@@ -183,8 +183,12 @@ impl Assist<'_> {
         if let Some(part) = part {
             let part = spelling(&part).0;
             if let Some(tag) = nodes.filter_map(name).find_map(|owner| {
-                self.tag(&owner)
-                    .filter(|tag| tag.parts.iter().any(|candidate| candidate.id == part))
+                self.tag(&owner).filter(|tag| {
+                    tag.parts.iter().any(|candidate| {
+                        candidate.placement != fret_data::schema::Placement::Root
+                            && candidate.id == part
+                    })
+                })
             }) {
                 choices.extend(event_choices(tag, part));
             }

@@ -143,6 +143,10 @@ impl LinkedType {
         (ValueKind::named(name), nullable)
     }
 
+    pub(crate) fn is_row_key(&self) -> bool {
+        self.graph.types[self.graph.nonnull(self.id).0] == Type::RowKey
+    }
+
     pub(crate) fn accepts_kind(&self, kind: ValueKind) -> bool {
         self.graph.accepts_kind(self.id, kind)
     }
@@ -1131,6 +1135,60 @@ fn scalar(name: &str) -> Option<ValueKind> {
     })
 }
 
+impl Linker {
+    fn register_adapters(&mut self, descriptor: &crate::schema::TagDescriptor) -> Parsed<()> {
+        if !descriptor.adapters.is_empty() {
+            let span = SourceSpan::default();
+            crate::schema::validate_descriptor(descriptor)
+                .map_err(|error| invalid(span, error.to_string()))?;
+            for adapter in &descriptor.adapters {
+                span.ensure(
+                    self.adapters
+                        .insert(adapter.id.as_str().into(), adapter.clone())
+                        .is_none(),
+                    "duplicate virtual adapter descriptor ID",
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn link_registered_types(linker: &mut Linker, tags: &[CustomTagSpec]) -> Parsed<()> {
+    let (descriptors, fallback) = tags.iter().fold(
+        (Vec::new(), Vec::new()),
+        |(mut descriptors, mut fallback), tag| {
+            if let Some(descriptor) = tag.authoring_descriptor() {
+                descriptors.push(descriptor);
+            } else {
+                fallback.extend(tag.record_types());
+            }
+            (descriptors, fallback)
+        },
+    );
+    for descriptor in &descriptors {
+        linker.register_adapters(descriptor)?;
+    }
+    link_descriptor_types(
+        linker,
+        descriptors
+            .iter()
+            .flat_map(|descriptor| {
+                descriptor
+                    .types
+                    .iter()
+                    .map(|record| (Some(descriptor.package.as_str()), record))
+            })
+            .chain(fallback.iter().map(|record| (None, record))),
+        descriptors.iter().flat_map(|descriptor| {
+            descriptor
+                .variants
+                .iter()
+                .map(|variant| (descriptor.package.as_str(), variant))
+        }),
+    )
+}
+
 pub(crate) fn portable_link(
     source: &UiBlueprint,
     tags: &[CustomTagSpec],
@@ -1153,6 +1211,25 @@ pub(crate) fn portable_link(
     }
     linker.graph.type_names.extend(linker.names.clone());
     verify_acyclic(&linker.graph, SourceSpan::default())?;
+    let mut nodes: Vec<_> = source.declarations.iter().collect();
+    while let Some(node) = nodes.pop() {
+        nodes.extend(&node.children);
+        if let Some(entry) = node.prop("@virtual-adapter") {
+            let adapter = need(
+                entry.as_str().and_then(|id| linker.adapters.get(id)),
+                entry.span,
+                "unknown virtual adapter descriptor",
+            )?;
+            let payload = need(
+                adapter.row_type.as_ref().or(adapter.cell_type.as_ref()),
+                entry.span,
+                "virtual adapter requires a payload type",
+            )?
+            .clone();
+            let ty = linker.read(node.span, &payload)?;
+            linker.graph.declarations.insert(node.span, ty);
+        }
+    }
     for node in &source.declarations {
         if !matches!(
             node.tag.as_str(),
@@ -1357,38 +1434,6 @@ fn link_descriptor_types<'a>(
         };
     }
     Ok(())
-}
-
-fn link_registered_types(linker: &mut Linker, tags: &[CustomTagSpec]) -> Parsed<()> {
-    let (descriptors, fallback) = tags.iter().fold(
-        (Vec::new(), Vec::new()),
-        |(mut descriptors, mut fallback), tag| {
-            if let Some(descriptor) = tag.authoring_descriptor() {
-                descriptors.push(descriptor);
-            } else {
-                fallback.extend(tag.record_types());
-            }
-            (descriptors, fallback)
-        },
-    );
-    link_descriptor_types(
-        linker,
-        descriptors
-            .iter()
-            .flat_map(|descriptor| {
-                descriptor
-                    .types
-                    .iter()
-                    .map(|record| (Some(descriptor.package.as_str()), record))
-            })
-            .chain(fallback.iter().map(|record| (None, record))),
-        descriptors.iter().flat_map(|descriptor| {
-            descriptor
-                .variants
-                .iter()
-                .map(|variant| (descriptor.package.as_str(), variant))
-        }),
-    )
 }
 
 fn resolve_nodes(
@@ -1667,20 +1712,6 @@ pub(crate) fn link(source: &mut UiBlueprint, tags: &[CustomTagSpec]) -> Parsed<A
         if !descriptor.material_uniforms.is_empty() {
             crate::schema::validate_descriptor(&descriptor)
                 .map_err(|error| invalid(SourceSpan::default(), error.to_string()))?;
-        }
-        if !descriptor.adapters.is_empty() {
-            let span = SourceSpan::default();
-            crate::schema::validate_descriptor(&descriptor)
-                .map_err(|error| invalid(span, error.to_string()))?;
-            for adapter in &descriptor.adapters {
-                span.ensure(
-                    linker
-                        .adapters
-                        .insert(adapter.id.as_str().into(), adapter.clone())
-                        .is_none(),
-                    "duplicate virtual adapter descriptor ID",
-                )?;
-            }
         }
         let outputs: Vec<_> = descriptor
             .outputs

@@ -24,8 +24,8 @@ use fret_data::{
 };
 use fret_datetime::{
     CalendarLocaleLabels, CalendarOptions, CalendarSelection, CalendarSelectionMode, CalendarState,
-    Date, DateConstraint, DateFilter, DateFormatSpec, DatePickerState, DateRange, HourCycle,
-    MonthGridHeight, Time, TimeFormatSpec, TimePickerOptions, TimePickerState, TimeSegment,
+    Date, DateConstraint, DateFilter, DateFormatSpec, DatePickerState, DateRange, HourCycle, Time,
+    TimeFormatSpec, TimePickerOptions, TimePickerState, TimeSegment,
     mount::{
         CalendarTarget, DATETIME_TAGS, DateTimeMount, publish_calendar, publish_date_picker,
         publish_time_picker,
@@ -145,7 +145,7 @@ fn flush(ui: &mut FretTester, mounts: &mut [&mut DateTimeMount]) {
 
 fn put_calendar(store: &mut DataStore, state: &CalendarState, labels: &CalendarLocaleLabels) {
     let path = store.path(MONTH);
-    publish_calendar(store, path, &state.grid(), labels);
+    publish_calendar(store, path, state, labels);
 }
 
 fn project_calendar(
@@ -155,7 +155,7 @@ fn project_calendar(
     labels: &CalendarLocaleLabels,
 ) {
     ui.with_mount(|tree, store, _, mounted| {
-        assert!(mount.project_calendar(tree, store, mounted, &state.grid(), labels));
+        assert!(mount.project_calendar(tree, store, mounted, state, labels));
     })
     .unwrap();
     ui.settle(FRAME, 60).unwrap();
@@ -352,7 +352,13 @@ fn official_calendar_projects_keyed_days_and_mirrors_navigation() {
                 calendar.calendar_action(tree, store, mounted, request)
             })
             .unwrap();
-        assert_eq!(target, Some(CalendarTarget::NavigateMonths(1)));
+        assert_eq!(
+            target,
+            Some(CalendarTarget::Page {
+                forward: true,
+                larger: false
+            })
+        );
         target.unwrap().activate(&mut state);
         put_calendar(&mut ui.store, &state, &labels);
         flush(&mut ui, &mut [&mut calendar]);
@@ -372,7 +378,7 @@ fn official_calendar_renders_exact_rows_and_range_preview() {
     let mut state = CalendarState::new(
         feb(12),
         CalendarOptions {
-            grid_height: MonthGridHeight::Exact,
+            fixed_weeks: false,
             selection_mode: CalendarSelectionMode::Range,
             today: Some(feb(20)),
             ..Default::default()
@@ -707,8 +713,8 @@ fn datetime_story_routes_its_host_views_and_authored_actions() {
     let popup_path = store.path("datetime.story.popup");
     let date_path = store.path("datetime.story.date");
     let time_path = store.path("datetime.story.time");
-    publish_calendar(&mut store, month_path, &month.grid(), &labels);
-    publish_calendar(&mut store, popup_path, &date.calendar().grid(), &labels);
+    publish_calendar(&mut store, month_path, &month, &labels);
+    publish_calendar(&mut store, popup_path, date.calendar(), &labels);
     publish_date_picker(&mut store, date_path, &date);
     publish_time_picker(&mut store, time_path, &clock);
     let mut ui = mount_asset(
@@ -780,7 +786,7 @@ fn datetime_story_routes_its_host_views_and_authored_actions() {
         [UiAction::Trigger { payload: None, .. }]
     ));
     assert_eq!(
-        date.cancel().edits().next().unwrap().phase,
+        date.revert().edits().next().unwrap().phase,
         EditPhase::Cancel
     );
     publish_date_picker(&mut ui.store, date_path, &date);

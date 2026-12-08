@@ -1,6 +1,7 @@
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex, Weak},
+    time::Duration,
 };
 
 use smallvec::SmallVec;
@@ -22,7 +23,7 @@ use super::{
 use crate::{
     DirtyFlags, InputRoutePolicy, NodeId, NodeKind, NodeStyle, OccupantId, PointerFilter,
     RoutingVerdict, Transform2d, UiTree,
-    behaviors::{Interaction, Layer, LayerKind},
+    behaviors::{Interaction, Layer, LayerKind, wake::OneShotDeadline},
     layout::{LayoutDirection, Length},
     semantics::{SemanticsFlags, SemanticsNode},
     spatial::TransformSpace,
@@ -174,6 +175,34 @@ pub struct ActiveTransferDrag<'a> {
     pub session: &'a DragSession,
 }
 
+/// Opens a drop target or hover target after a transfer dwells over it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpringLoad {
+    pub dwell: Duration,
+}
+
+/// A dwell that expired while the issuing transfer and target were still live.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpringLoadEvent {
+    pub drag_id: TransferDragIdentity,
+    pub surface: NodeId,
+    pub target: OccupantId,
+    pub opening_generation: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SpringDwell {
+    event: SpringLoadEvent,
+    phase: SpringPhase,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum SpringPhase {
+    Waiting(OneShotDeadline),
+    Ready,
+    Delivered,
+}
+
 #[derive(Debug)]
 pub(super) struct DragCompletions(Mutex<DragInbox>);
 
@@ -270,6 +299,7 @@ pub(super) struct ActiveTransfer {
     pub(super) position: Option<DragPointer>,
     pub(super) over: Option<DropHit>,
     pub(super) preview: NodeId,
+    spring: Option<SpringDwell>,
     legacy: bool,
 }
 
@@ -517,6 +547,216 @@ impl Drop for DragSession {
 }
 
 impl UiTree {
+    /// Configures a target for the next transfer hover sample. Ordinary pointer
+    /// hovers never acquire a dwell.
+    pub fn set_spring_load(&mut self, target: NodeId, config: Option<SpringLoad>) {
+        if self.input.spring_load_targets.get(&target).copied() == config {
+            return;
+        }
+        if let Some(config) = config.filter(|_| self.kind(target).is_some()) {
+            self.input.spring_load_targets.insert(target, config);
+        } else {
+            self.input.spring_load_targets.remove(&target);
+        }
+        self.clear_spring_loads(|_, node| node == target);
+    }
+
+    fn spring_target(
+        &self,
+        root: NodeId,
+        hit: Option<NodeId>,
+        over: Option<DropHit>,
+    ) -> Option<NodeId> {
+        if let Some((target, _)) = over
+            && self.input.spring_load_targets.contains_key(&target)
+        {
+            return Some(target);
+        }
+        self.routed_ancestors(root, hit?).find(|&node| {
+            self.input.spring_load_targets.contains_key(&node) && self.drop_target(node).is_none()
+        })
+    }
+
+    fn spring_event(&self, transfer: &ActiveTransfer, target: NodeId) -> Option<SpringLoadEvent> {
+        Some(SpringLoadEvent {
+            drag_id: transfer.session.identity(),
+            surface: transfer.root,
+            target: self.occupant_id(target)?,
+            opening_generation: self.layer_open_generation(self.routed_root(target)),
+        })
+    }
+
+    fn spring_still_hovered(&self, transfer: &ActiveTransfer, spring: SpringLoadEvent) -> bool {
+        let target = spring.target.node;
+        if !self.window_has_focus(transfer.root)
+            || !self.can_interact_for_seat(
+                transfer.root,
+                transfer.session.seat,
+                target,
+                Interaction::Pointer,
+            )
+            || !self.input_route_policy(transfer.root, target).allows_ui()
+            || self.spring_event(transfer, target) != Some(spring)
+            || !self.input.spring_load_targets.contains_key(&target)
+            || !transfer.session.is_live()
+        {
+            return false;
+        }
+        let Some(position) = transfer.position.filter(|position| !position.needs_rehit) else {
+            return false;
+        };
+        let (hit, over) = if position.has_custom_policy() {
+            // Custom filters are host-owned. Use the last accepted sample while its
+            // hit remains visible and require a fresh sample after a pending rehit.
+            let hit = position
+                .hit
+                .filter(|&hit| self.filtered_hit_still_visible(hit, position.point));
+            let over = transfer.over.filter(|&(node, zone)| {
+                hit.is_some_and(|hit| self.is_within(hit, node))
+                    && self.transfer_drop_allowed(&transfer.session, node, zone)
+            });
+            (hit, over)
+        } else {
+            let options = DispatchOptions::default();
+            let current = self.drag_pointer_at(transfer.root, position.point, options);
+            (
+                current.hit,
+                self.pick_drag_target(transfer.root, current, &transfer.session, options),
+            )
+        };
+        self.spring_target(transfer.root, hit, over) == Some(target)
+    }
+
+    fn sync_spring_load(&mut self, id: GestureId) {
+        let Some(transfer) = self.input.arena.transfer(id) else {
+            return;
+        };
+        let spring = if self.input.spring_load_targets.is_empty() {
+            None
+        } else {
+            transfer
+                .position
+                .and_then(|position| self.spring_target(transfer.root, position.hit, transfer.over))
+                .and_then(|target| self.spring_event(transfer, target))
+                .map(|event| {
+                    transfer
+                        .spring
+                        .filter(|spring| spring.event == event)
+                        .unwrap_or_else(|| SpringDwell {
+                            event,
+                            phase: SpringPhase::Waiting(OneShotDeadline::after(
+                                self.input_clock(),
+                                self.input.spring_load_targets[&event.target.node].dwell,
+                            )),
+                        })
+                })
+        };
+        if let Some(transfer) = self.input.arena.transfer_mut(id) {
+            transfer.spring = spring;
+        }
+    }
+
+    pub(crate) fn spring_load_wake(&self, root: NodeId, now: u64) -> Option<u64> {
+        if self.input.spring_load_targets.is_empty() {
+            return None;
+        }
+        let clock = self.input_clock();
+        self.input
+            .arena
+            .transfers()
+            .filter_map(|(_, transfer)| {
+                let spring = transfer.spring?;
+                if transfer.root != root {
+                    return None;
+                }
+                let SpringPhase::Waiting(deadline) = spring.phase else {
+                    return None;
+                };
+                self.spring_still_hovered(transfer, spring.event)
+                    .then(|| deadline.deadline_ns(clock, now))
+            })
+            .min()
+    }
+
+    pub(crate) fn tick_spring_loads(&mut self) -> bool {
+        if self.input.spring_load_targets.is_empty() {
+            return false;
+        }
+        let clock = self.input_clock();
+        let mut expired = false;
+        for id in self.transfer_ids() {
+            let Some(transfer) = self.input.arena.transfer(id) else {
+                continue;
+            };
+            let Some(mut spring) = transfer.spring else {
+                continue;
+            };
+            let live = self.spring_still_hovered(transfer, spring.event);
+            if live
+                && matches!(spring.phase, SpringPhase::Waiting(deadline) if deadline.is_due(clock))
+            {
+                spring.phase = SpringPhase::Ready;
+                expired = true;
+            }
+            if let Some(transfer) = self.input.arena.transfer_mut(id) {
+                transfer.spring = live.then_some(spring);
+            }
+        }
+        expired
+    }
+
+    /// Takes an expired dwell for this surface once, while its transfer still
+    /// hovers the original occupant in the same presentation.
+    pub fn take_spring_load(&mut self, root: NodeId) -> Option<SpringLoadEvent> {
+        self.take_spring_load_matching(|event| event.surface == root)
+    }
+
+    /// Takes a ready dwell owned by the caller, leaving other consumers' events queued.
+    pub fn take_spring_load_matching(
+        &mut self,
+        matches: impl Fn(SpringLoadEvent) -> bool,
+    ) -> Option<SpringLoadEvent> {
+        for id in self.transfer_ids() {
+            let Some(transfer) = self.input.arena.transfer(id) else {
+                continue;
+            };
+            let Some(mut spring) = transfer.spring.filter(|spring| {
+                matches!(spring.phase, SpringPhase::Ready) && matches(spring.event)
+            }) else {
+                continue;
+            };
+            let live = self.spring_still_hovered(transfer, spring.event);
+            spring.phase = SpringPhase::Delivered;
+            if let Some(transfer) = self.input.arena.transfer_mut(id) {
+                transfer.spring = live.then_some(spring);
+            }
+            if live {
+                return Some(spring.event);
+            }
+        }
+        None
+    }
+
+    fn clear_spring_loads(&mut self, matches: impl Fn(&Self, NodeId) -> bool) {
+        if self.input.spring_load_targets.is_empty()
+            && self.input.arena.transfers().next().is_none()
+        {
+            return;
+        }
+        for id in self.transfer_ids() {
+            if let Some(spring) = self
+                .input
+                .arena
+                .transfer(id)
+                .and_then(|transfer| transfer.spring)
+                && matches(self, spring.event.target.node)
+                && let Some(transfer) = self.input.arena.transfer_mut(id)
+            {
+                transfer.spring = None;
+            }
+        }
+    }
+
     /// Whether a bounded scan of the attached transfers found a revoked origin credential.
     /// On-demand presenters can use this to wake the receiving surface even without input.
     pub fn has_revoked_transfer_drags(&self) -> bool {
@@ -1099,6 +1339,7 @@ impl UiTree {
                 position: None,
                 over: None,
                 preview,
+                spring: None,
                 legacy,
             },
         );
@@ -1128,6 +1369,9 @@ impl UiTree {
             transfer.position = Some(position);
         }
         self.move_drag_preview(id, point);
+        if !self.input.spring_load_targets.is_empty() {
+            self.reconcile_transfer_over(id, point, DispatchOptions::default());
+        }
         None
     }
 
@@ -1421,6 +1665,7 @@ impl UiTree {
             return false;
         };
         transfer.position = None;
+        transfer.spring = None;
         self.set_transfer_over(id, None);
         self.retire_edge_scroll_gesture(id);
         true
@@ -1450,6 +1695,7 @@ impl UiTree {
     }
 
     pub(super) fn clear_transfer_overs(&mut self, matches: impl Fn(&Self, NodeId) -> bool) {
+        self.clear_spring_loads(&matches);
         let ids: SmallVec<[_; GestureArena::MAX_SEQUENCES]> = self
             .input
             .arena
@@ -1742,6 +1988,7 @@ impl UiTree {
             transfer.position = Some(position);
         }
         self.set_transfer_over(id, over);
+        self.sync_spring_load(id);
     }
 
     /// Refreshes a stationary drag after edge scrolling. Supply the current hit and drop policies.
@@ -1761,6 +2008,9 @@ impl UiTree {
                 || position.drop_filtered && options.drop_allowed.is_none()
             {
                 self.set_transfer_over(id, None);
+                if let Some(transfer) = self.input.arena.transfer_mut(id) {
+                    transfer.spring = None;
+                }
             } else {
                 self.reconcile_transfer_over(id, position.point, options);
             }

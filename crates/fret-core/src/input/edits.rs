@@ -217,21 +217,25 @@ impl AuthoredEvent {
     }
 
     /// Routes the resolved edit of the winning writer. The expression supplies the
-    /// absolute value and the original proposal supplies any cumulative relative delta.
+    /// absolute value and the original proposal supplies any cumulative delta or ratio.
     pub fn path_edit(
         &self,
         path: PathId,
         value: UiValue,
         channel: Option<VectorChannel>,
     ) -> UiAction {
-        let delta = self
-            .edit
-            .as_ref()
-            .and_then(CoreEditProposal::relative_delta);
+        let mode = match self.edit.as_ref().map(|edit| (&edit.mode, edit.phase)) {
+            Some((EditMode::RelativeDelta(delta), _)) => EditMode::RelativeDelta(*delta),
+            Some((EditMode::ScaleRatio(_), EditPhase::Begin | EditPhase::Cancel)) => {
+                EditMode::ScaleRatio(1.0)
+            }
+            Some((EditMode::ScaleRatio(ratio), _)) => EditMode::ScaleRatio(*ratio),
+            _ => EditMode::Absolute(value),
+        };
         UiAction::SetPath {
             source: self.origin,
             path,
-            mode: delta.map_or(EditMode::Absolute(value), EditMode::RelativeDelta),
+            mode,
             phase: self
                 .edit
                 .as_ref()
@@ -591,6 +595,7 @@ impl UiTree {
                     *phase = EditPhase::Cancel;
                     *mode = match mode {
                         EditMode::RelativeDelta(_) => EditMode::RelativeDelta(0.0),
+                        EditMode::ScaleRatio(_) => EditMode::ScaleRatio(1.0),
                         EditMode::Absolute(_) => EditMode::Absolute(UiValue::Null),
                     };
                     *reason = ChangeReason::Programmatic;
@@ -662,6 +667,7 @@ impl UiTree {
         let baseline = (phase == EditPhase::Begin).then(|| match &mode {
             EditMode::Absolute(_) => mode.clone(),
             EditMode::RelativeDelta(_) => EditMode::RelativeDelta(0.0),
+            EditMode::ScaleRatio(_) => EditMode::ScaleRatio(1.0),
         });
         let previous = self.input.actions.len();
         self.emit_edit_from(source, origin, mode, phase, source_kind, reason);
@@ -975,7 +981,9 @@ impl UiTree {
                 || masked_editor(owner.node)
                 || match &proposal.mode {
                     EditMode::Absolute(value) => !self.accepts_trigger_payload(origin, Some(value)),
-                    EditMode::RelativeDelta(delta) => !delta.is_finite(),
+                    EditMode::RelativeDelta(delta) | EditMode::ScaleRatio(delta) => {
+                        !delta.is_finite()
+                    }
                 }
             {
                 return false;

@@ -887,6 +887,13 @@ impl BaseRuntime {
                             },
                         );
                     }
+                } else if !popup && let InputEvent::Navigate { direction, .. } = input.event {
+                    return input.tree.continue_nav_at_boundary(
+                        input.surface,
+                        seat,
+                        self.controls[id].root,
+                        *direction,
+                    );
                 }
             }
             KeyCode::Character(_)

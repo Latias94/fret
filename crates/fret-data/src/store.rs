@@ -457,7 +457,14 @@ struct MountInput {
     seat: SeatId,
     profile: InputProfilePaths,
     motion: PathId,
-    roles: Vec<(SmolStr, Arc<InputRoleBinding>, InputProfilePaths)>,
+    roles: Vec<MountInputRole>,
+}
+
+struct MountInputRole {
+    name: SmolStr,
+    binding: Arc<InputRoleBinding>,
+    profile: InputProfilePaths,
+    seat_generation: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -1513,12 +1520,11 @@ impl DataStore {
         let primary = profile(seat);
         let roles = roles
             .iter()
-            .map(|(role, seat)| {
-                (
-                    role.clone(),
-                    Arc::new(InputRoleBinding::new(*seat)),
-                    profile(*seat),
-                )
+            .map(|(role, seat)| MountInputRole {
+                name: role.clone(),
+                binding: Arc::new(InputRoleBinding::new(*seat)),
+                profile: profile(*seat),
+                seat_generation: tree.input_seat_generation(*seat),
             })
             .collect();
         self.mounts.get_mut(&token).expect("active mount").input = Some(MountInput {
@@ -1558,7 +1564,7 @@ impl DataStore {
                 input
                     .roles
                     .iter()
-                    .map(|(_, role, path)| (*path, role.seat())),
+                    .map(|role| (role.profile, role.binding.seat())),
             )
             .collect();
         let motion = input.motion;
@@ -1576,10 +1582,32 @@ impl DataStore {
     }
 
     pub(crate) fn has_input_role(&self, token: MountToken, name: &str) -> bool {
+        self.mount_input_role_seat(token, name).is_some()
+    }
+
+    fn mount_input_role(&self, token: MountToken, name: &str) -> Option<&MountInputRole> {
         self.mounts
-            .get(&token)
-            .and_then(|mount| mount.input.as_ref())
-            .is_some_and(|input| input.roles.iter().any(|(role, _, _)| role == name))
+            .get(&token)?
+            .input
+            .as_ref()?
+            .roles
+            .iter()
+            .find(|role| role.name == name)
+    }
+
+    pub(crate) fn mount_input_role_seat(&self, token: MountToken, name: &str) -> Option<SeatId> {
+        Some(self.mount_input_role(token, name)?.binding.seat())
+    }
+
+    pub(crate) fn live_mount_input_role_seat(
+        &self,
+        tree: &UiTree,
+        token: MountToken,
+        name: &str,
+    ) -> Option<SeatId> {
+        let role = self.mount_input_role(token, name)?;
+        let seat = role.binding.seat();
+        (tree.input_seat_generation(seat) == role.seat_generation).then_some(seat)
     }
 
     pub(crate) fn set_mount_input_seat(&mut self, tree: &UiTree, token: MountToken, seat: SeatId) {
@@ -1631,12 +1659,12 @@ impl DataStore {
             }
             if input.profile.0.contains(&path) {
                 route.origin_seat = true;
-            } else if let Some((_, role, _)) = input
+            } else if let Some(role) = input
                 .roles
                 .iter()
-                .find(|(_, _, slots)| slots.0.contains(&path))
+                .find(|role| role.profile.0.contains(&path))
             {
-                route.roles.push(role.clone());
+                route.roles.push(role.binding.clone());
             } else if let Some(computed) = self.slot(path).and_then(|slot| slot.computed.as_ref()) {
                 pending.extend(computed.expr.dependencies());
             }
@@ -1661,8 +1689,8 @@ impl DataStore {
                 input
                     .roles
                     .iter()
-                    .find(|(name, _, _)| name == role)?
-                    .2
+                    .find(|entry| entry.name == role)?
+                    .profile
                     .path(field)
             }
         }
@@ -1682,11 +1710,12 @@ impl DataStore {
         else {
             return false;
         };
-        let Some((_, current, path)) = input.roles.iter().find(|(name, _, _)| name == role) else {
+        let Some(role) = input.roles.iter_mut().find(|entry| entry.name == role) else {
             return false;
         };
-        let changed = current.rebind(seat);
-        let path = *path;
+        let changed = role.binding.rebind(seat);
+        role.seat_generation = tree.input_seat_generation(seat);
+        let path = role.profile;
         let surface = input.surface;
         self.update_input_binding(tree, surface, seat, path, changed);
         true
@@ -1742,7 +1771,7 @@ impl DataStore {
                 input
                     .roles
                     .iter()
-                    .map(|(_, role, path)| (*path, role.seat())),
+                    .map(|role| (role.profile, role.binding.seat())),
             ) {
                 let generation = tree.input_seat_generation(seat);
                 let values = InputProfilePaths::values(tree, surface, seat);
@@ -2315,7 +2344,7 @@ impl DataStore {
                 input
                     .roles
                     .iter()
-                    .map(|(_, role, path)| (*path, role.seat())),
+                    .map(|role| (role.profile, role.binding.seat())),
             ) {
                 overlay.extend(
                     path.0.into_iter().zip(
@@ -4034,7 +4063,11 @@ impl DataStore {
             return (None, (phase == EditPhase::Commit).then_some(Rejected));
         }
         match &mode {
-            EditMode::RelativeDelta(delta) if !delta.is_finite() => return (None, Some(Rejected)),
+            EditMode::RelativeDelta(operand) | EditMode::ScaleRatio(operand)
+                if !operand.is_finite() =>
+            {
+                return (None, Some(Rejected));
+            }
             EditMode::Absolute(value) if phase != EditPhase::Cancel => {
                 let limit = self
                     .trees
@@ -4166,8 +4199,7 @@ impl DataStore {
         if phase == EditPhase::Begin {
             if active.is_none()
                 && capture.is_none_or(|captured| captured == revision)
-                && (!matches!(mode, EditMode::RelativeDelta(_))
-                    || mode.apply_to(&current).is_some())
+                && (matches!(mode, EditMode::Absolute(_)) || mode.apply_to(&current).is_some())
             {
                 self.local_edits.insert(
                     address,

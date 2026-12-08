@@ -15,7 +15,7 @@ use fret_core::{
 };
 use fret_data::{
     DataStore, SandboxTags, UiValue,
-    schema::{PropSpec, PropType},
+    schema::{PartRole, PropSpec, PropType, PropertyCoercion, PropertyCoercionSpec},
 };
 use fret_render::Color;
 use smallvec::SmallVec;
@@ -74,6 +74,7 @@ const PROPERTIES: &[PropSpec] = &[
     PropSpec::new("sloppy-outside-press", PropType::Bool),
     PropSpec::new("dismiss-on-blur", PropType::Bool),
     PropSpec::new("delay-ms", PropType::Scalar),
+    PropSpec::new("spring-load-delay", PropType::Scalar),
     PropSpec::new("warm-group", PropType::Text),
     PropSpec::new("interactive", PropType::Bool),
     PropSpec::new("follow-cursor", PropType::Bool),
@@ -93,9 +94,14 @@ const MODAL_PARTS: [ControlPartSpec; 3] = [
     ControlPartSpec::new(CLOSE.0, Count::ZeroOrMore),
 ];
 const ANCHORED_PARTS: [ControlPartSpec; 3] = [
-    ControlPartSpec::new(TRIGGER.0, Count::One),
+    ControlPartSpec::new(TRIGGER.0, Count::One).with_role(PartRole::Decorator),
     MODAL_PARTS[1],
     MODAL_PARTS[2],
+];
+const POPOVER_PARTS: [ControlPartSpec; 3] = [
+    ANCHORED_PARTS[0].with_routes(&["context"]),
+    ANCHORED_PARTS[1],
+    ANCHORED_PARTS[2],
 ];
 const ALERT_PARTS: [ControlPartSpec; 4] = [
     MODAL_PARTS[0],
@@ -145,6 +151,7 @@ const fn overlay_spec(
         keyed_parts: &[],
         visual_outputs: ATTRS,
         parked_input_keepalive: false,
+        metadata: crate::spec::TagMetadata::EMPTY,
     }
 }
 
@@ -210,32 +217,49 @@ pub(crate) const DRAWER: ControlSpec = ControlSpec {
     kind: ControlKind::Drawer,
     ..SHEET
 };
-pub(crate) const POPOVER: ControlSpec = overlay_spec(
-    "popover",
-    ControlKind::Popover,
-    &ANCHORED_PARTS,
-    &schema_parts(ANCHORED_PARTS),
-    DIALOG_PROJECTIONS,
-);
-pub(crate) const TOOLTIP: ControlSpec = overlay_spec(
-    "tooltip",
-    ControlKind::Tooltip,
-    &ANCHORED_PARTS,
-    &schema_parts(ANCHORED_PARTS),
-    &[
-        ROOT,
-        DISMISS,
-        project(Some(TRIGGER), Role::Auto, P::empty(), ATTRS),
-        project(Some(CONTENT), Role::Tooltip, P::OPEN, ATTRS),
-    ],
-);
-pub(crate) const HOVER_CARD: ControlSpec = overlay_spec(
-    "hover_card",
-    ControlKind::HoverCard,
-    &ANCHORED_PARTS,
-    &schema_parts(ANCHORED_PARTS),
-    DIALOG_PROJECTIONS,
-);
+pub(crate) const POPOVER: ControlSpec = ControlSpec {
+    metadata: crate::spec::TagMetadata::RESETTABLE,
+    ..overlay_spec(
+        "popover",
+        ControlKind::Popover,
+        &POPOVER_PARTS,
+        &schema_parts(POPOVER_PARTS),
+        DIALOG_PROJECTIONS,
+    )
+};
+const HOVER_METADATA: crate::spec::TagMetadata = crate::spec::TagMetadata {
+    coercions: &[PropertyCoercionSpec::new(
+        "delay",
+        "delay-ms",
+        PropertyCoercion::DurationToMs,
+    )],
+    ..crate::spec::TagMetadata::RESETTABLE
+};
+pub(crate) const TOOLTIP: ControlSpec = ControlSpec {
+    metadata: HOVER_METADATA,
+    ..overlay_spec(
+        "tooltip",
+        ControlKind::Tooltip,
+        &ANCHORED_PARTS,
+        &schema_parts(ANCHORED_PARTS),
+        &[
+            ROOT,
+            DISMISS,
+            project(Some(TRIGGER), Role::Auto, P::empty(), ATTRS),
+            project(Some(CONTENT), Role::Tooltip, P::OPEN, ATTRS),
+        ],
+    )
+};
+pub(crate) const HOVER_CARD: ControlSpec = ControlSpec {
+    metadata: HOVER_METADATA,
+    ..overlay_spec(
+        "hover_card",
+        ControlKind::HoverCard,
+        &ANCHORED_PARTS,
+        &schema_parts(ANCHORED_PARTS),
+        DIALOG_PROJECTIONS,
+    )
+};
 
 #[derive(Debug)]
 pub(crate) struct Layers {
@@ -245,6 +269,7 @@ pub(crate) struct Layers {
     requested_open: bool,
     content: Option<NodeId>,
     trigger: Option<OccupantId>,
+    spring_target: Option<NodeId>,
     retired: bool,
     opening: Option<LayerOpening>,
     pending_close: Option<PendingClose>,
@@ -286,6 +311,7 @@ impl Layers {
             requested_open: false,
             content: None,
             trigger: None,
+            spring_target: None,
             retired: false,
             opening: None,
             pending_close: None,

@@ -291,7 +291,7 @@ impl UiTree {
             if self.portal_modal_panel(layer.root).is_some()
                 || layer.kind == LayerKind::Persistent
                 || !(layer.kind.traps_focus()
-                    || self.layer_dismisses(layer, DismissReason::Backdrop)
+                    || self.layer_dismisses(layer, layer.outside_dismiss_reason())
                     || self.layer_dismisses(layer, DismissReason::Wheel))
                 || !self.layer_applies_with_global_scope(surface, layer)
             {

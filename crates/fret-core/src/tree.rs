@@ -1065,6 +1065,60 @@ impl UiTree {
         self.children_changed([parent]);
         Ok(())
     }
+    /// Replaces plain, single-line decorative text in an independently sized clipped box.
+    /// Every other text node follows the ordinary authoritative update and layout path.
+    pub fn set_text_decorative_fixed(
+        &mut self,
+        id: NodeId,
+        text: impl Into<SmolStr>,
+    ) -> Result<(), TreeError> {
+        use crate::layout::{AlignItems, Length, Overflow};
+        use crate::text::WhiteSpace;
+        let text = text.into();
+        let kind = self.kind(id).ok_or(TreeError::MissingNode)?;
+        let layout = &self.styles.layout[id];
+        let flags = &self.styles.flags[id];
+        let style = TextStyle::defaulted(self.text_styles.get(id));
+        let fixed =
+            |length| matches!(length, Length::Px(value) if value.is_finite() && value >= 0.0);
+        let single_line = |value: &str| {
+            !value.contains([
+                '\n', '\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}',
+            ])
+        };
+        // An ancestor can forward its first child's baseline into a baseline-aligned row.
+        let baseline = successors(Some(id), |&node| self.layout_parent(node)).any(|node| {
+            let align = self.styles.layout[node].align_self.or_else(|| {
+                self.layout_parent(node)
+                    .map(|parent| self.styles.layout[parent].align_items)
+            });
+            align == Some(AlignItems::BASELINE)
+        });
+        if !matches!(kind, NodeKind::Text(old) if single_line(old))
+            || !single_line(&text)
+            || !fixed(layout.width)
+            || !fixed(layout.height)
+            || flags.overflow_x != Overflow::Hidden
+            || flags.overflow_y != Overflow::Hidden
+            || style.wrap && !matches!(style.white_space, WhiteSpace::NoWrap | WhiteSpace::Pre)
+            || baseline
+            || self.text_edits.contains_key(id)
+            || !self.children(id).is_empty()
+            || flags.display == Display::Contents
+        {
+            return self.set_text_authoritative(id, text);
+        }
+        let NodeKind::Text(current) = &mut self.kinds[id] else {
+            unreachable!()
+        };
+        if update(current, text) {
+            let mut dirty = Dirty::PAINT;
+            dirty.set(Dirty::A11Y, self.eligibility(id).is_a11y_projected());
+            self.mark_dirty(id, dirty);
+        }
+        Ok(())
+    }
+
     pub(crate) fn set_kind(&mut self, id: NodeId, kind: NodeKind) -> Result<(), TreeError> {
         self.refresh_text_occupant(id);
         if let NodeKind::Text(text) = &kind {

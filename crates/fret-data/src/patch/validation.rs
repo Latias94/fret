@@ -38,7 +38,12 @@ impl<'a> DeclaredType<'a> {
             return Ok(None);
         };
         let name = entry.require_text("expected a type name")?;
+        let name = node
+            .text("@type")
+            .filter(|ty| ty.trim_end_matches('?') == "RowKey")
+            .unwrap_or(name);
         let kind = match name.trim_end_matches('?') {
+            "RowKey" => ValueKind::Null,
             "any" => return Ok(None),
             "action" => ValueKind::Str,
             name => ValueKind::named(name)
@@ -254,6 +259,20 @@ pub(super) fn validate_control_descriptors(tags: &[TagSpec]) -> Parsed<()> {
                 format!("conflicting descriptors for tag `{}`", tag.tag),
             );
         }
+        if !tag.property_coercions.is_empty()
+            || !tag.port_domains.is_empty()
+            || !tag.template_ref_props.is_empty()
+            || tag.virtual_source_policy != crate::schema::VirtualSourcePolicy::Adapter
+            || tag.reset_contract.is_some()
+            || tag.root_part.is_some()
+            || tag.adapters.is_some()
+        {
+            let descriptor = tag
+                .authoring_descriptor()
+                .unwrap_or_else(|| tag.descriptor("fret", 1, tag.tag));
+            crate::schema::validate_descriptor(&descriptor)
+                .map_err(|error| invalid(Span::default(), error.to_string()))?;
+        }
         let mut projections = FxHashSet::default();
         for projection in tag.projections() {
             if !projections.insert(projection.part) {
@@ -363,6 +382,7 @@ pub(super) fn validate_properties(module: &CompiledModule) -> Vec<BlueprintError
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct WriteDomain {
     kind: ValueKind,
+    row_key: bool,
     nullable: bool,
 }
 
@@ -374,46 +394,82 @@ impl WriteDomain {
             .iter()
             .find(|port| port.name == name && port.request_action.is_some())?;
         let flag = |name| node.prop(name).and_then(|entry| constant(module, entry));
-        let number = node.tag == "drag_number" && port.kind == PortKind::Number;
-        let kind = match port.kind {
-            PortKind::Number if number && flag("integer") == Some(UiValue::Bool(true)) => {
-                ValueKind::I64
+        let domain = spec.port_domain(name);
+        let row_key = domain.is_some_and(|domain| domain.row_key);
+        let kind = if row_key {
+            ValueKind::Null
+        } else {
+            match port.kind {
+                PortKind::Number
+                    if domain
+                        .and_then(|domain| domain.integer_prop)
+                        .is_some_and(|name| flag(name) == Some(UiValue::Bool(true))) =>
+                {
+                    ValueKind::I64
+                }
+                PortKind::Number => ValueKind::F64,
+                PortKind::Bool => ValueKind::Bool,
+                PortKind::String => ValueKind::Str,
+                PortKind::Value | PortKind::Scalar => spec.property(name)?.kind.value_kind()?,
+                PortKind::Action => return None,
             }
-            PortKind::Number => ValueKind::F64,
-            PortKind::Bool => ValueKind::Bool,
-            PortKind::String => ValueKind::Str,
-            PortKind::Value | PortKind::Scalar => spec.property(name)?.kind.value_kind()?,
-            PortKind::Action => return None,
         };
-        let nullable = number
-            && node.prop("allow-empty").is_some()
-            && flag("allow-empty") != Some(UiValue::Bool(false));
-        Some(Self { kind, nullable })
+        let nullable = domain
+            .and_then(|domain| domain.nullable_prop)
+            .is_some_and(|name| {
+                node.prop(name).is_some() && flag(name) != Some(UiValue::Bool(false))
+            });
+        Some(Self {
+            kind,
+            row_key,
+            nullable,
+        })
     }
 
-    pub(super) fn numeric_or_empty_samples(self) -> impl Iterator<Item = UiValue> {
-        let sample = match self.kind {
-            ValueKind::F64 => Some(UiValue::F64(0.0)),
-            ValueKind::I64 => Some(UiValue::I64(0)),
-            _ => None,
+    pub(super) fn accepts_destination(self, mut accepts: impl FnMut(&UiValue) -> bool) -> bool {
+        let accepts_value = if self.row_key {
+            // The destination can select a single key representation. The store checks
+            // each actual key on write, preserving the destination's declared type.
+            [
+                UiValue::from("key"),
+                UiValue::I64(0),
+                UiValue::U64(u64::MAX),
+            ]
+            .iter()
+            .any(&mut accepts)
+        } else {
+            let sample = match self.kind {
+                ValueKind::F64 => Some(UiValue::F64(0.0)),
+                ValueKind::I64 => Some(UiValue::I64(0)),
+                _ => None,
+            };
+            sample.as_ref().is_none_or(&mut accepts)
         };
-        sample
-            .into_iter()
-            .chain(self.nullable.then_some(UiValue::Null))
+        accepts_value && (!self.nullable || accepts(&UiValue::Null))
     }
 
     fn check(self, target: DeclaredType<'_>, span: Span) -> Parsed<()> {
-        if (target.kind == self.kind
-            || target.kind == ValueKind::F64 && self.kind == ValueKind::I64)
-            && (!self.nullable || target.nullable)
-        {
+        let target_row_key = target.name.trim_end_matches('?') == "RowKey";
+        let is_key_kind = |kind| matches!(kind, ValueKind::I64 | ValueKind::U64 | ValueKind::Str);
+        let accepts = if self.row_key {
+            target_row_key || is_key_kind(target.kind)
+        } else if target_row_key {
+            is_key_kind(self.kind)
+        } else {
+            target.kind == self.kind || target.kind == ValueKind::F64 && self.kind == ValueKind::I64
+        };
+        if accepts && (!self.nullable || target.nullable) {
             return Ok(());
         }
         fail(
             span,
             format!(
                 "two-way write domain `{}`{} is incompatible with target `{}`",
-                kind_name(self.kind),
+                if self.row_key {
+                    "RowKey"
+                } else {
+                    kind_name(self.kind)
+                },
                 if self.nullable { " or null" } else { "" },
                 target.name,
             ),
@@ -924,7 +980,14 @@ impl<'a> SourceValidation<'a> {
         }
         if !is_flow(&node.tag) {
             for entry in node.entries.iter() {
-                let name = canonical_property(&node.tag, entry.field());
+                let name = canonical_property(&node.tag, parameter_name(entry.field()));
+                if !self.check_properties
+                    && let Some(spec) = self.module.custom_tag(&node.tag)
+                    && (spec.property_coercion(name).is_some() || spec.is_row_key_property(name))
+                    && let Some(kind) = spec.authored_property_kind(name)
+                {
+                    self.check_property(&node.tag, name, kind, entry, locals)?;
+                }
                 if let Some(domain) = WriteDomain::for_port(self.module, node, name) {
                     if (entry.field().starts_with("bind:")
                         || entry
@@ -1358,6 +1421,43 @@ impl<'a> SourceValidation<'a> {
                 format!("`{tag}` property `{name}`")
             }
         };
+        if let Some(spec) = self.module.custom_tag(tag) {
+            if let Some(coercion) = spec.property_coercion(name) {
+                if let Some(value) = constant(self.module, entry) {
+                    entry.span.ensure(coercion.conversion.convert(&value).is_some(), "invalid property value for declared unit conversion (expected nonnegative logical pixels or milliseconds)")?;
+                } else if let Some(actual) = self.entry_kind(entry, locals) {
+                    entry.span.ensure(
+                        match coercion.conversion {
+                            crate::schema::PropertyCoercion::DurationToMs => {
+                                matches!(actual, ValueKind::I64 | ValueKind::F64)
+                            }
+                            crate::schema::PropertyCoercion::LengthPxToF64 => matches!(
+                                actual,
+                                ValueKind::Length | ValueKind::I64 | ValueKind::F64
+                            ),
+                        },
+                        "invalid property type for declared unit conversion",
+                    )?;
+                }
+                entry.span.ensure(
+                    !entry.field().starts_with("bind:"),
+                    "converted property is read-only",
+                )?;
+                return Ok(());
+            }
+            if spec.is_row_key_property(name) {
+                if let Some(kind) = self.entry_kind(entry, locals) {
+                    entry.span.ensure(
+                        matches!(
+                            kind,
+                            ValueKind::Str | ValueKind::I64 | ValueKind::U64 | ValueKind::Null
+                        ),
+                        "property requires a RowKey",
+                    )?;
+                }
+                return Ok(());
+            }
+        }
         if let Some(value) = constant(self.module, entry) {
             if (tag, name) == ("render-slot", "id") {
                 return super::style::validate_render_slot_id(&value, entry.span);
@@ -1807,8 +1907,13 @@ impl<'a> SourceValidation<'a> {
             return self.states[local.as_ref()];
         }
         self.module.externs.get(path).and_then(|(external, _)| {
-            (external.kind != ValueKind::Null).then_some(DeclaredType {
-                name: kind_name(external.kind),
+            let row_key = external.linked.as_ref().is_some_and(|ty| ty.is_row_key());
+            (external.kind != ValueKind::Null || row_key).then_some(DeclaredType {
+                name: if row_key {
+                    "RowKey"
+                } else {
+                    kind_name(external.kind)
+                },
                 kind: external.kind,
                 row: None,
                 nullable: external.nullable,
@@ -1898,6 +2003,8 @@ impl<'a> SourceValidation<'a> {
     ) -> Parsed<()> {
         if let Some(actual) = self.entry_kind(entry, locals)
             && actual != expected.kind
+            && !(expected.name.trim_end_matches('?') == "RowKey"
+                && matches!(actual, ValueKind::I64 | ValueKind::U64 | ValueKind::Str))
             && !(actual == ValueKind::Null && (expected.name == "action" || expected.nullable))
             && !(widen_parameter && expected.kind == ValueKind::F64 && actual == ValueKind::I64)
         {
@@ -1935,12 +2042,7 @@ impl<'a> SourceValidation<'a> {
             let count =
                 self.possible_parts(&node.children, &scope, PartParent::Controller, query)?;
             if count < part.min_count {
-                if spec
-                    .authoring_descriptor()
-                    .as_ref()
-                    .and_then(|descriptor| descriptor.part(part.name))
-                    .is_some_and(|part| part.role == crate::schema::PartRole::Decorator)
-                {
+                if part.role == crate::schema::PartRole::Decorator {
                     continue;
                 }
                 if let Some(name) = part.required_when
@@ -2996,11 +3098,19 @@ fn validate_parts(
         }
         if let Some(spec) = nested {
             let mut parts = PartRequirements::new(spec, node.span);
-            if attachment_endpoint
+            if let Some(attachment) = attachment_endpoint
                 .as_ref()
-                .is_some_and(|endpoint| endpoint.attachment.is_some())
+                .and_then(|endpoint| endpoint.attachment.as_ref())
             {
-                parts.observe("trigger", PartParent::Controller, node.span, None)?;
+                for part in spec.parts().iter().filter(|part| {
+                    part.role == crate::schema::PartRole::Decorator
+                        && attachment
+                            .route
+                            .as_ref()
+                            .is_none_or(|route| part.routes.contains(&route.as_str()))
+                }) {
+                    parts.observe(part.name, PartParent::Controller, node.span, None)?;
+                }
             }
             parts.keys.complete = !conditional_children;
             validate_parts(module, children, PartParent::Controller, Some(&mut parts))?;

@@ -10,6 +10,7 @@ use fret_core::{
     layout::{LayoutPass, Length, Overflow, ViewportMetrics},
 };
 use fret_render::Rect;
+use std::time::Duration;
 
 fn box_at(tree: &mut UiTree, parent: Option<NodeId>, rect: Rect, mode: FocusMode) -> NodeId {
     let node = tree.spawn(
@@ -484,13 +485,71 @@ fn rested_menu_corridor_delivers_filtered_blank_hit_once() {
             .target,
         Some(trigger)
     );
+    let corridor_wake = |tree: &UiTree| {
+        tree.surface_wake_snapshot(root, tree.frame_monotonic_ns())
+            .unwrap()
+            .sources
+            .into_iter()
+            .find(|source| source.reason == fret_core::WakeReason::SafeCorridor)
+            .map(|source| source.demand)
+    };
+    assert_eq!(
+        corridor_wake(&tree),
+        Some(fret_core::WakeDemand::OneShotDeadline {
+            deadline_ns: 300_000_000,
+        })
+    );
     let _ = tree.tick_animations(0.31);
+    assert_eq!(corridor_wake(&tree), None);
     assert_eq!(tree.pointer_hit_in(root, pointer), None);
     assert_eq!(
         tree.take_rested_submenu_hover_update(),
         Some((root, None, ChangeSource::Mouse))
     );
     assert_eq!(tree.take_rested_submenu_hover_update(), None);
+}
+
+#[test]
+fn corridor_connects_flush_vertical_edges_and_tolerates_curved_motion_until_stall() {
+    let anchor = Rect::new(0.0, 20.0, 20.0, 20.0);
+    for (side, popup, gap) in [
+        (
+            PlacementSide::Above,
+            Rect::new(30.0, 0.0, 30.0, 20.0),
+            [25.0, 20.0],
+        ),
+        (
+            PlacementSide::Below,
+            Rect::new(30.0, 40.0, 30.0, 20.0),
+            [25.0, 40.0],
+        ),
+    ] {
+        assert!(SafeCorridor::rect_poly_contains(anchor, popup, side, gap));
+        assert!(!SafeCorridor::rect_poly_contains(
+            anchor,
+            popup,
+            side,
+            [70.0, gap[1]]
+        ));
+    }
+    let mut corridor = SafeCorridor::with_stall([20.0, 20.0], Duration::from_millis(50));
+    let popup = Rect::new(80.0, 0.0, 40.0, 60.0);
+    for (from, to) in [
+        ([20.0, 20.0], [38.0, 26.0]),
+        ([38.0, 26.0], [36.0, 27.0]),
+        ([36.0, 27.0], [55.0, 33.0]),
+    ] {
+        assert!(corridor.advance(popup, Some(PlacementSide::Right), from, to));
+    }
+    corridor.tick(0.03);
+    assert!(corridor.advance(
+        popup,
+        Some(PlacementSide::Right),
+        [55.0, 33.0],
+        [54.0, 31.0]
+    ));
+    corridor.tick(0.021);
+    assert!(!corridor.is_active());
 }
 
 #[test]
@@ -772,6 +831,7 @@ fn gamepad_axes_coalesce_into_eight_directions_and_keep_explicit_links_first() {
     for ((_, vector), target) in directions.into_iter().zip(targets) {
         assert!(tree.set_focus_for_seat(root, seat, center));
         stick(&mut tree, [0.0; 2]);
+        let _ = tree.tick_animations(0.1);
         stick(&mut tree, vector);
         assert_eq!(tree.focused_for_seat(seat), Some(target));
         assert!(tree.set_focus_for_seat(root, seat, center));
@@ -1101,4 +1161,349 @@ fn hostless_clipboard_validates_ime_readonly_secrets_and_the_request_editor() {
             }
         )));
     }
+}
+
+#[test]
+fn nav_continuation_coalesces_and_runs_once_after_layout() {
+    use fret_core::layout::FlexDirection;
+
+    let mut tree = UiTree::new();
+    let rect = Rect::new(0.0, 0.0, 200.0, 60.0);
+    let root = box_at(&mut tree, None, rect, FocusMode::None);
+    tree.node_mut(root)
+        .unwrap()
+        .edit_style(|style| style.flex_direction = FlexDirection::Row)
+        .unwrap();
+    let grid = box_at(
+        &mut tree,
+        Some(root),
+        Rect::new(0.0, 0.0, 50.0, 30.0),
+        FocusMode::None,
+    );
+    let origin = box_at(
+        &mut tree,
+        Some(grid),
+        Rect::new(0.0, 0.0, 20.0, 20.0),
+        FocusMode::All,
+    );
+    let first = box_at(
+        &mut tree,
+        Some(root),
+        Rect::new(50.0, 0.0, 20.0, 20.0),
+        FocusMode::All,
+    );
+    let last = box_at(
+        &mut tree,
+        Some(root),
+        Rect::new(70.0, 0.0, 20.0, 20.0),
+        FocusMode::All,
+    );
+    let seat = SeatId(7);
+    let navigate = |tree: &mut UiTree, direction| {
+        tree.dispatch(
+            root,
+            InputEvent::Navigate {
+                direction,
+                device: ActiveInputDevice::Gamepad,
+                seat,
+            },
+            Default::default(),
+        )
+    };
+    let metrics = ViewportMetrics::new([rect.width, rect.height]);
+
+    assert!(tree.set_focus_for_seat(root, seat, origin));
+    assert!(tree.continue_nav_at_boundary(root, seat, grid, NavDirection::Right));
+    let pending = tree.nav_continuation(root, seat).unwrap();
+    assert!(navigate(&mut tree, NavDirection::Right).consumed);
+    assert_eq!(tree.nav_continuation(root, seat), Some(pending));
+    assert_eq!(tree.focused_for_seat(seat), Some(origin));
+    tree.layout(LayoutPass::new(metrics));
+    assert_eq!(tree.nav_continuation(root, seat), None);
+    assert_eq!(tree.focused_for_seat(seat), Some(first));
+    tree.layout(LayoutPass::new(metrics));
+    assert_eq!(tree.focused_for_seat(seat), Some(first));
+    assert!(navigate(&mut tree, NavDirection::Right).consumed);
+    assert_eq!(tree.focused_for_seat(seat), Some(last));
+
+    assert!(tree.set_focus_for_seat(root, seat, origin));
+    assert!(tree.defer_nav_continuation(root, seat, grid, NavDirection::Right));
+    let _ = navigate(&mut tree, NavDirection::Left);
+    assert!(!tree.cancel_nav_continuation(root, seat));
+    assert!(tree.defer_nav_continuation(root, seat, grid, NavDirection::Right));
+    let _ = tree.dispatch(root, InputEvent::WindowFocus(false), Default::default());
+    assert!(!tree.cancel_nav_continuation(root, seat));
+    let _ = tree.dispatch(root, InputEvent::WindowFocus(true), Default::default());
+    assert!(tree.continue_nav_at_boundary(root, seat, grid, NavDirection::Right));
+    assert_eq!(tree.focused_for_seat(seat), Some(first));
+
+    let layer = box_at(&mut tree, None, rect, FocusMode::None);
+    let item = box_at(&mut tree, Some(layer), rect, FocusMode::All);
+    tree.open_layer(root, Layer::new(layer, LayerKind::Modal))
+        .unwrap();
+    assert!(tree.set_focus_for_seat(root, seat, item));
+    assert!(tree.defer_nav_continuation(root, seat, layer, NavDirection::Right));
+    assert!(tree.close_layer(layer));
+    assert!(!tree.cancel_nav_continuation(root, seat));
+}
+
+#[test]
+fn gamepad_settings_apply_per_seat_and_lock_out_opposite_snap_back() {
+    let mut tree = UiTree::new();
+    let root = box_at(
+        &mut tree,
+        None,
+        Rect::new(0.0, 0.0, 160.0, 60.0),
+        FocusMode::None,
+    );
+    let [left, center, right] = [10.0, 60.0, 110.0].map(|x| {
+        box_at(
+            &mut tree,
+            Some(root),
+            Rect::new(x, 10.0, 20.0, 20.0),
+            FocusMode::All,
+        )
+    });
+    let (custom, default) = (SeatId(3), SeatId(4));
+    let settings = fret_core::AxisSettings {
+        deadzone: 0.55,
+        livezone: 0.9,
+        engage_threshold: 0.75,
+        release_threshold: 0.2,
+    };
+    assert!(tree.set_gamepad_axis_settings(custom, settings));
+    assert!(!tree.set_gamepad_axis_settings(
+        custom,
+        fret_core::AxisSettings {
+            deadzone: f32::NAN,
+            ..settings
+        }
+    ));
+    assert_eq!(tree.gamepad_axis_settings(custom), settings);
+    assert_eq!(
+        tree.gamepad_axis_settings(default),
+        fret_core::AxisSettings::default()
+    );
+    for seat in [custom, default] {
+        assert!(tree.set_focus_for_seat(root, seat, center));
+    }
+    let stick = |tree: &mut UiTree, ms: u64, seat, value| {
+        tree.sample_frame_time(ms * 1_000_000);
+        let _ = tree.dispatch(
+            root,
+            InputEvent::GamepadAxis {
+                seat,
+                axis: GamepadAxis::LeftStickX,
+                value,
+            },
+            Default::default(),
+        );
+        let _ = tree.tick_animations(0.0);
+    };
+    stick(&mut tree, 0, custom, 0.65);
+    stick(&mut tree, 0, default, 0.65);
+    assert_eq!(tree.focused_for_seat(custom), Some(center));
+    assert_eq!(tree.focused_for_seat(default), Some(right));
+    stick(&mut tree, 1, default, 0.0);
+    stick(&mut tree, 5, custom, 1.0);
+    assert_eq!(tree.focused_for_seat(custom), Some(right));
+    assert!(tree.set_focus_for_seat(root, custom, center));
+    stick(&mut tree, 6, custom, 0.65);
+    assert!(
+        tree.surface_wake_snapshot(root, 6_000_000)
+            .unwrap()
+            .sources
+            .iter()
+            .any(
+                |source| source.reason == fret_core::WakeReason::GamepadRepeat
+                    && source.demand
+                        == fret_core::WakeDemand::OneShotDeadline {
+                            deadline_ns: 355_000_000
+                        }
+            )
+    );
+    stick(&mut tree, 10, custom, 0.0);
+    stick(&mut tree, 11, custom, -1.0);
+    assert_eq!(tree.focused_for_seat(custom), Some(center));
+    stick(&mut tree, 91, custom, -1.0);
+    assert_eq!(tree.focused_for_seat(custom), Some(left));
+}
+
+#[test]
+fn gamepad_hold_accelerates_and_only_repeats_while_held() {
+    let mut tree = UiTree::new();
+    let root = box_at(
+        &mut tree,
+        None,
+        Rect::new(0.0, 0.0, 250.0, 60.0),
+        FocusMode::None,
+    );
+    let items = [0.0, 30.0, 60.0, 90.0, 120.0, 150.0].map(|x| {
+        box_at(
+            &mut tree,
+            Some(root),
+            Rect::new(x, 10.0, 20.0, 20.0),
+            FocusMode::All,
+        )
+    });
+    let seat = SeatId(7);
+    let direction = NavDirection::Right;
+    assert!(tree.set_focus_for_seat(root, seat, items[0]));
+    assert!(tree.set_gamepad_repeat_settings(
+        seat,
+        fret_core::GamepadRepeatSettings {
+            initial_delay: Duration::from_millis(100),
+            repeat_interval: Duration::from_millis(50),
+            min_interval: Duration::from_millis(35)
+        }
+    ));
+    let sample = |tree: &mut UiTree, ms: u64| {
+        tree.sample_frame_time(ms * 1_000_000);
+        let _ = tree.tick_animations(0.0);
+    };
+    let hold = |tree: &mut UiTree, direction| {
+        let _ = tree.dispatch(
+            root,
+            InputEvent::GamepadNavigationHold { seat, direction },
+            Default::default(),
+        );
+    };
+    sample(&mut tree, 0);
+    let _ = tree.dispatch(
+        root,
+        InputEvent::Navigate {
+            direction,
+            device: ActiveInputDevice::Gamepad,
+            seat,
+        },
+        Default::default(),
+    );
+    sample(&mut tree, 500);
+    assert_eq!(tree.focused_for_seat(seat), Some(items[1]));
+    hold(&mut tree, Some(direction));
+    for (ms, item) in [(500, 2), (599, 2), (600, 3), (650, 4), (689, 4), (690, 5)] {
+        sample(&mut tree, ms);
+        assert_eq!(tree.focused_for_seat(seat), Some(items[item]));
+    }
+    let repeat_wake = |tree: &UiTree, now| {
+        tree.surface_wake_snapshot(root, now)
+            .unwrap()
+            .sources
+            .into_iter()
+            .find(|source| source.reason == fret_core::WakeReason::GamepadRepeat)
+            .map(|source| source.demand)
+    };
+    assert_eq!(
+        repeat_wake(&tree, 690_000_000),
+        Some(fret_core::WakeDemand::OneShotDeadline {
+            deadline_ns: 725_000_000
+        })
+    );
+    assert!(tree.set_focus_for_seat(root, seat, items[0]));
+    hold(&mut tree, None);
+    assert_eq!(repeat_wake(&tree, 690_000_000), None);
+    sample(&mut tree, 900);
+    assert_eq!(tree.focused_for_seat(seat), Some(items[0]));
+
+    hold(&mut tree, Some(direction));
+    sample(&mut tree, 901);
+    tree.disconnect_gamepad_seat(seat);
+    assert!(tree.set_focus_for_seat(root, seat, items[0]));
+    assert_eq!(repeat_wake(&tree, 901_000_000), None);
+    sample(&mut tree, 1200);
+    assert_eq!(tree.focused_for_seat(seat), Some(items[0]));
+}
+
+#[test]
+fn spatial_navigation_excludes_behind_horizon_nodes_and_restores_scope_memory() {
+    use fret_core::Transform2d;
+
+    let mut tree = UiTree::new();
+    let root = box_at(
+        &mut tree,
+        None,
+        Rect::new(0.0, 0.0, 200.0, 80.0),
+        FocusMode::None,
+    );
+    let scope = box_at(
+        &mut tree,
+        Some(root),
+        Rect::new(5.0, 0.0, 130.0, 60.0),
+        FocusMode::None,
+    );
+    let hidden = box_at(
+        &mut tree,
+        Some(root),
+        Rect::new(145.0, 10.0, 20.0, 20.0),
+        FocusMode::All,
+    );
+    let from = box_at(
+        &mut tree,
+        Some(root),
+        Rect::new(175.0, 10.0, 20.0, 20.0),
+        FocusMode::All,
+    );
+    let near = box_at(
+        &mut tree,
+        Some(scope),
+        Rect::new(100.0, 10.0, 20.0, 20.0),
+        FocusMode::All,
+    );
+    let remembered = box_at(
+        &mut tree,
+        Some(scope),
+        Rect::new(15.0, 10.0, 20.0, 20.0),
+        FocusMode::All,
+    );
+    tree.node_mut(root)
+        .unwrap()
+        .set_transform(Transform2d {
+            perspective: 100.0,
+            ..Default::default()
+        })
+        .unwrap();
+    tree.node_mut(hidden)
+        .unwrap()
+        .set_transform(Transform2d {
+            translate_z: 101.0,
+            ..Default::default()
+        })
+        .unwrap();
+    tree.node_mut(near)
+        .unwrap()
+        .set_transform(Transform2d {
+            rotate_y: 0.3,
+            ..Default::default()
+        })
+        .unwrap();
+    tree.set_focus_scope(
+        scope,
+        Some(FocusScope {
+            remember_last: true,
+            ..Default::default()
+        }),
+    );
+    let seat = SeatId::PRIMARY;
+    let left = |tree: &mut UiTree| {
+        tree.dispatch(
+            root,
+            InputEvent::Navigate {
+                direction: NavDirection::Left,
+                device: ActiveInputDevice::Gamepad,
+                seat,
+            },
+            Default::default(),
+        )
+    };
+    assert_eq!(tree.visual_bounds(hidden), None);
+    assert!(tree.set_focus_for_seat(root, seat, hidden));
+    let _ = left(&mut tree);
+    assert_eq!(tree.focused_for_seat(seat), Some(hidden));
+    assert!(tree.set_focus_for_seat(root, seat, from));
+    assert!(left(&mut tree).consumed);
+    assert_eq!(tree.focused_for_seat(seat), Some(near));
+    assert!(tree.set_focus_for_seat(root, seat, remembered));
+    assert!(tree.set_focus_for_seat(root, seat, from));
+    assert!(left(&mut tree).consumed);
+    assert_eq!(tree.focused_for_seat(seat), Some(remembered));
 }

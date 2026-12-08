@@ -682,6 +682,14 @@ impl<T: ?Sized> Default for GridNavDelegate<T> {
     }
 }
 
+/// A logical grid step distinguishes a true edge from blocked cells in that direction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GridNavStep<'a, K> {
+    Target(&'a K),
+    Boundary,
+    Blocked,
+}
+
 impl<T: ?Sized> GridNavDelegate<T> {
     pub fn navigate_with_column<'a, K>(
         &self,
@@ -693,16 +701,34 @@ impl<T: ?Sized> GridNavDelegate<T> {
     where
         T: GridTopology<K>,
     {
+        match self.step_with_column(topology, from, direction, desired_column) {
+            GridNavStep::Target(key) => Some(key),
+            GridNavStep::Boundary | GridNavStep::Blocked => None,
+        }
+    }
+
+    pub fn step_with_column<'a, K>(
+        &self,
+        topology: &'a T,
+        from: Option<&K>,
+        direction: NavDirection,
+        desired_column: &mut Option<usize>,
+    ) -> GridNavStep<'a, K>
+    where
+        T: GridTopology<K>,
+    {
         use Ordering::{Equal, Greater, Less};
 
-        let mut cells = topology.presentation_order().filter_map(|key| {
-            topology.eligibility(key).is_focusable().then_some(())?;
-            Some((key, topology.cell(key)?))
-        });
+        let mut cells = topology
+            .presentation_order()
+            .filter_map(|key| Some((key, topology.cell(key)?)));
+        let focusable = |key: &K| topology.eligibility(key).is_focusable();
         let Some(origin) = from.and_then(|key| topology.cell(key)) else {
-            let (key, cell) = cells.next()?;
+            let Some((key, cell)) = cells.find(|(key, _)| focusable(key)) else {
+                return GridNavStep::Blocked;
+            };
             *desired_column = Some(cell.column);
-            return Some(key);
+            return GridNavStep::Target(key);
         };
         let (row, column) = match direction {
             NavDirection::Up => (Less, Equal),
@@ -719,24 +745,35 @@ impl<T: ?Sized> GridNavDelegate<T> {
         } else {
             origin.column
         };
-        let (key, cell) = cells
+        let mut direction_has_cells = false;
+        let next = cells
             .filter(|(_, cell)| {
-                cell.row.cmp(&origin.row) == row
-                    && (column == Equal || cell.column.cmp(&origin.column) == column)
+                let in_direction = cell.row.cmp(&origin.row) == row
+                    && (column == Equal || cell.column.cmp(&origin.column) == column);
+                direction_has_cells |= in_direction;
+                in_direction
             })
+            .filter(|(key, _)| focusable(key))
             .min_by_key(|(_, cell)| {
                 (
                     cell.row.abs_diff(origin.row),
                     cell.column.abs_diff(desired),
                     cell.column,
                 )
-            })?;
+            });
+        let Some((key, cell)) = next else {
+            return if direction_has_cells {
+                GridNavStep::Blocked
+            } else {
+                GridNavStep::Boundary
+            };
+        };
         *desired_column = Some(if column == Equal {
             desired
         } else {
             cell.column
         });
-        Some(key)
+        GridNavStep::Target(key)
     }
 }
 
@@ -1344,6 +1381,14 @@ mod tests {
         );
         let navigation = GridNavDelegate::default();
         let mut desired = None;
+        assert_eq!(
+            navigation.step_with_column(&grid, Some(&2), NavDirection::Right, &mut desired),
+            GridNavStep::Blocked
+        );
+        assert_eq!(
+            navigation.step_with_column(&grid, Some(&0), NavDirection::Up, &mut desired),
+            GridNavStep::Boundary
+        );
         let mut from = Some(&0);
         for (direction, key, column) in [
             (NavDirection::Down, 2, 4),

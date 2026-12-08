@@ -137,6 +137,7 @@ fn control_y_redoes_only_on_the_control_platform() {
             ShortcutPlatform::Control.primary_modifiers(),
         );
         tree.keymap_mut().bind(KeyBinding {
+            when: None,
             args: None,
             chord: KeyChord::single(ctrl_y.clone()),
             context: None,
@@ -199,6 +200,7 @@ fn escape_cancels_ime_then_requests_modal_dismissal_without_ending_a_change_edit
 
     let shortcut = KeyStroke::logical(KeyCode::Function(2), Modifiers::default());
     tree.keymap_mut().bind(KeyBinding {
+        when: None,
         args: None,
         chord: KeyChord::single(shortcut.clone()),
         context: None,
@@ -268,6 +270,7 @@ fn mac_option_arrows_move_and_extend_by_paragraph_before_shortcuts() {
         (NavDirection::Down, true),
     ] {
         tree.keymap_mut().bind(KeyBinding {
+            when: None,
             args: None,
             chord: KeyChord::single(stroke(direction, shift)),
             context: None,

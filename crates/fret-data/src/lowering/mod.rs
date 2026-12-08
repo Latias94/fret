@@ -219,6 +219,7 @@ impl Lower {
                 "codec" => matches!(node.kind(), K::Extern | K::Action),
                 "theme" => node.kind() == K::Theme,
                 "deprecated" => true,
+                "input-seat" => node.kind() == K::Template,
                 _ => false,
             };
             if !allowed {

@@ -17,7 +17,7 @@ pub struct EditOrigin {
 #[derive(Debug, Clone, PartialEq)]
 pub struct EditProposal {
     pub(crate) value: UiValue,
-    pub(crate) mode: EditMode,
+    mode: EditMode,
     pub phase: EditPhase,
     pub reason: ChangeReason,
 }
@@ -29,9 +29,33 @@ impl EditProposal {
         phase: EditPhase,
         reason: ChangeReason,
     ) -> Option<Self> {
-        (delta.is_finite() && value.as_f64().is_some_and(f64::is_finite)).then_some(Self {
+        Self::numeric(value, delta, EditMode::RelativeDelta, phase, reason)
+    }
+
+    /// Proposes a cumulative multiplier of the value at Begin.
+    pub fn scale_ratio(
+        value: UiValue,
+        ratio: f64,
+        phase: EditPhase,
+        reason: ChangeReason,
+    ) -> Option<Self> {
+        Self::numeric(value, ratio, EditMode::ScaleRatio, phase, reason)
+    }
+
+    fn numeric(
+        value: UiValue,
+        operand: f64,
+        mode: fn(f64) -> EditMode,
+        phase: EditPhase,
+        reason: ChangeReason,
+    ) -> Option<Self> {
+        (operand.is_finite()
+            && (value.as_f64().is_some_and(f64::is_finite)
+                || value.as_i64().is_some()
+                || value.as_u64().is_some()))
+        .then_some(Self {
             value,
-            mode: EditMode::RelativeDelta(delta),
+            mode: mode(operand),
             phase,
             reason,
         })

@@ -237,6 +237,14 @@ impl Transactions {
         phase: EditPhase,
         mode: &EditMode,
     ) -> Result<(), StepError> {
+        if let EditMode::ScaleRatio(ratio) = mode
+            && (!ratio.is_finite()
+                || matches!(phase, EditPhase::Begin | EditPhase::Cancel) && *ratio != 1.0)
+        {
+            return Err(transaction_error(format!(
+                "{id:?} published invalid scale ratio {ratio} for {phase:?}"
+            )));
+        }
         match self.edits.entry(id) {
             Entry::Vacant(entry) => {
                 let terminal = match (phase, mode) {

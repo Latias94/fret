@@ -14,7 +14,8 @@ use super::{
     take_by,
 };
 use crate::{
-    InputRoutePolicy, NodeId, OccupantId, PseudoState, RoutingVerdict, SeatId, UiTree,
+    ActiveInputDevice, InputRoutePolicy, NodeId, OccupantId, PseudoState, RoutingVerdict, SeatId,
+    UiTree,
     behaviors::{DismissReason, FocusCause, Interaction, Layer, OutsidePressPolicy},
     layout::scroll::WheelRoute,
     tree::accessors,
@@ -377,7 +378,7 @@ impl UiTree {
         {
             Some(FocusOnPointer::KeepPrior) => return None,
             Some(FocusOnPointer::Redirect(owner))
-                if self.focus_in(root, SeatId::PRIMARY, Some(owner), FocusCause::Pointer) =>
+                if self.focus_in(root, self.event_seat(), Some(owner), FocusCause::Pointer) =>
             {
                 return None;
             }
@@ -391,7 +392,7 @@ impl UiTree {
                     .find(|&id| self.accepts_pointer_focus(id))
             });
         if let Some(focus) = focus {
-            self.focus_in(root, SeatId::PRIMARY, Some(focus), FocusCause::Pointer);
+            self.focus_in(root, self.event_seat(), Some(focus), FocusCause::Pointer);
         } else {
             self.blur_pointer_focus(root);
         }
@@ -1606,7 +1607,12 @@ impl UiTree {
                 && self.layer_open_generation(press.root) == Some(press.generation)
                 && let Some(layer) = self.outside_dismissal_layer(root, dismissal_hit, point, false)
                 && layer.root == press.root
-                && self.dismiss_layer(layer, DismissReason::Backdrop, source, SeatId::PRIMARY)
+                && self.dismiss_layer(
+                    layer,
+                    layer.outside_dismiss_reason(),
+                    source,
+                    self.event_seat(),
+                )
             {
                 (hit, shield) = self.dispatch_hit::<TRACE>(root, point, filters.hit);
                 through_press = press.through.and_then(|(owner, press)| {
@@ -1674,7 +1680,12 @@ impl UiTree {
                 }
             } else {
                 if let Some(generation) = self.layer_open_generation(layer.root)
-                    && self.dismiss_layer(layer, DismissReason::Backdrop, source, SeatId::PRIMARY)
+                    && self.dismiss_layer(
+                        layer,
+                        layer.outside_dismiss_reason(),
+                        source,
+                        self.event_seat(),
+                    )
                     && self.layer_open_generation(layer.root) == Some(generation)
                 {
                     self.input.outside_presses.push(PointerPress {
@@ -1707,7 +1718,7 @@ impl UiTree {
             && let Some(layer) = self.outside_dismissal_layer(root, dismissal_hit, point, true)
         {
             wheel_requested_dismissal =
-                self.dismiss_layer(layer, DismissReason::Wheel, source, SeatId::PRIMARY);
+                self.dismiss_layer(layer, DismissReason::Wheel, source, self.event_seat());
             (hit, shield) = self.dispatch_hit::<TRACE>(root, point, filters.hit);
         }
         let menu_opener_toggle = matches!(
@@ -2119,7 +2130,7 @@ impl UiTree {
                         return response;
                     }
                 }
-                self.activate(root, path, source, SeatId::PRIMARY, point);
+                self.activate(root, path, source, self.event_seat(), point);
                 if self.finish_click(root, device, id, PointerButton::Primary, press, point) {
                     response.consumed |= self.bubble(path, &EventKind::DoubleClick, source);
                 }
@@ -2362,6 +2373,7 @@ impl UiTree {
         sequence: Option<PhysicalSequenceId>,
     ) -> bool {
         use PointerPhase::{Down, Move, Up};
+        let seat = self.pointer_device_seat(device);
         match phase {
             Down(button) | Up(button) => {
                 let press = (id, button);
@@ -2385,7 +2397,7 @@ impl UiTree {
                     state: ButtonState::Held,
                     surface: Some(root),
                 });
-                self.switch_device(SeatId::PRIMARY, id.device());
+                self.switch_device(seat, id.device());
             }
             _ if self.input.buttons.iter().any(|p| {
                 p.device == device && p.key.0 == id && p.state == ButtonState::Suppressed
@@ -2394,28 +2406,94 @@ impl UiTree {
                 return true;
             }
             Move(delta) if id == PointerId::Mouse => {
-                for (total, change) in self.input.mouse_drift.iter_mut().zip(delta) {
-                    if change.is_finite() {
-                        *total += change;
-                    }
-                }
-                let [dx, dy] = self.input.mouse_drift;
-                if dx * dx + dy * dy > 16.0 {
-                    self.switch_device_with_focus(SeatId::PRIMARY, id.device(), true);
+                let active = self.active_input_device_for_seat(seat);
+                let now = self.input_clock().now();
+                if active == id.device()
+                    || self
+                        .input
+                        .pointer_drift
+                        .entry(seat)
+                        .or_default()
+                        .intentional(now, delta, active == ActiveInputDevice::Gamepad)
+                {
+                    self.switch_device_with_focus(seat, id.device(), true);
                 }
             }
             Move(_) if matches!(id, PointerId::Touch(_)) => {}
             Move(delta)
-                if id.device() != self.active_input_device()
+                if id.device() != self.active_input_device_for_seat(seat)
                     || delta
                         .into_iter()
                         .any(|value| value.is_finite() && value != 0.0) =>
             {
-                self.switch_device_with_focus(SeatId::PRIMARY, id.device(), true);
+                self.switch_device_with_focus(seat, id.device(), true);
             }
             _ => {}
         }
         false
+    }
+}
+
+/// Mouse displacement decays in the injected clock domain; intentional clicks and
+/// gamepad actions reset it. Passive stick/mouse noise cannot keep accumulating.
+#[derive(Debug, Default)]
+pub(super) struct PointerDrift {
+    displacement: [f32; 2],
+    last_sample: Option<u64>,
+    pub(super) last_switch: Option<u64>,
+}
+
+impl PointerDrift {
+    pub(super) fn reset(&mut self, now: u64) {
+        self.displacement = [0.0; 2];
+        self.last_sample = Some(now);
+        self.last_switch = Some(now);
+    }
+
+    fn intentional(&mut self, now: u64, delta: [f32; 2], from_gamepad: bool) -> bool {
+        let elapsed = self.last_sample.map_or(0, |last| now.saturating_sub(last));
+        self.last_sample = Some(now);
+        let decay = (-((elapsed as f64) / 60_000_000.0)).exp() as f32;
+        let [dx, dy] = delta.map(|axis| if axis.is_finite() { axis } else { 0.0 });
+        let length = dx.hypot(dy);
+        let motion = if length > 1.0 { [dx, dy] } else { [0.0; 2] };
+        for (total, change) in self.displacement.iter_mut().zip(motion) {
+            *total = (*total * decay + change).clamp(-64.0, 64.0);
+        }
+        let [x, y] = self.displacement;
+        let distance = x.hypot(y);
+        let debounced = self
+            .last_switch
+            .is_none_or(|last| now.saturating_sub(last) >= 120_000_000);
+        if from_gamepad {
+            distance >= 16.0 || debounced && distance > 7.0
+        } else {
+            distance > 4.0
+        }
+    }
+}
+
+impl UiTree {
+    /// Associates a physical pointer device with its input seat. Each device has one owner.
+    pub fn set_pointer_device_seat(&mut self, device: InputDeviceId, seat: SeatId) {
+        let previous = self.pointer_device_seat(device);
+        if previous == seat {
+            return;
+        }
+        self.clear_pointer_device_hover(device);
+        if seat == SeatId::PRIMARY {
+            self.input.pointer_seats.remove(&device);
+        } else {
+            self.input.pointer_seats.insert(device, seat);
+        }
+    }
+
+    pub fn pointer_device_seat(&self, device: InputDeviceId) -> SeatId {
+        self.input
+            .pointer_seats
+            .get(&device)
+            .copied()
+            .unwrap_or(SeatId::PRIMARY)
     }
 }
 

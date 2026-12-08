@@ -1,3 +1,7 @@
+pub(crate) use crate::runtime::carousel;
+pub(crate) use crate::runtime::input_capture;
+pub(crate) use crate::runtime::slot_transfer;
+pub(crate) use crate::runtime::typewriter;
 pub(crate) mod drag_number;
 pub(crate) mod tabs;
 pub(crate) mod toggle;
@@ -38,6 +42,10 @@ pub(crate) enum Behavior {
     Layers(Box<Layers>),
     Feedback(Box<Feedback>),
     TreeView(Box<TreeView>),
+    Carousel(Box<carousel::Carousel>),
+    Typewriter(Box<typewriter::Typewriter>),
+    SlotTransfer(Box<slot_transfer::SlotTransfer>),
+    InputCapture(Box<input_capture::InputCapture>),
 }
 
 impl Behavior {
@@ -88,12 +96,20 @@ impl Behavior {
                 Self::Feedback(Box::new(Feedback::new(kind)))
             }
             ControlKind::TreeView => Self::TreeView(Box::new(TreeView::new(kind))),
+            ControlKind::Carousel => Self::Carousel(Box::default()),
+            ControlKind::Typewriter => Self::Typewriter(Box::default()),
+            ControlKind::SlotTransfer => Self::SlotTransfer(Box::default()),
+            ControlKind::InputCapture => Self::InputCapture(Box::default()),
         }
     }
 
     pub fn configure(&mut self, prop: impl Fn(&str) -> UiValue) {
         match self {
-            Self::Toggle => {}
+            Self::Toggle
+            | Self::Carousel(_)
+            | Self::Typewriter(_)
+            | Self::SlotTransfer(_)
+            | Self::InputCapture(_) => {}
             Self::Tabs(tabs) => tabs.configure(prop),
             Self::DragNumber(number) => number.configure(prop),
             Self::Choices(choices) => choices.configure(prop),
@@ -111,6 +127,10 @@ impl Behavior {
     pub fn default_value(&self) -> UiValue {
         match self {
             Self::Toggle => UiValue::Bool(false),
+            Self::Carousel(_)
+            | Self::Typewriter(_)
+            | Self::SlotTransfer(_)
+            | Self::InputCapture(_) => UiValue::Null,
             Self::Tabs(tabs) => tabs
                 .tabs
                 .first()
@@ -139,6 +159,10 @@ impl Behavior {
     pub fn accepts(&self, value: &UiValue) -> bool {
         match self {
             Self::Toggle => matches!(value, UiValue::Bool(_) | UiValue::Null),
+            Self::Carousel(_)
+            | Self::Typewriter(_)
+            | Self::SlotTransfer(_)
+            | Self::InputCapture(_) => matches!(value, UiValue::Null),
             Self::Tabs(_) => matches!(
                 value,
                 UiValue::Null | UiValue::Str(_) | UiValue::I64(_) | UiValue::U64(_)
@@ -170,6 +194,10 @@ impl Behavior {
             Self::Layers(layers) => layers.project(projector, tree, control),
             Self::Feedback(feedback) => feedback.project(projector, tree, control),
             Self::TreeView(view) => view.project(projector, tree, control),
+            Self::Carousel(behavior) => behavior.project(projector, tree, control),
+            Self::Typewriter(behavior) => behavior.project(projector, tree, control),
+            Self::SlotTransfer(behavior) => behavior.project(projector, tree, control),
+            Self::InputCapture(behavior) => behavior.project(projector, tree, control),
         }
     }
 }

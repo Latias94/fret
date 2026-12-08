@@ -1396,7 +1396,9 @@ fn route_editor_binding(ui: &mut HostedSurface, action: UiAction) -> Option<fret
     };
     let value = match mode {
         EditMode::Absolute(value) => value.clone(),
-        EditMode::RelativeDelta(_) => mode.apply_to(ui.store.public_value(path)?)?,
+        EditMode::RelativeDelta(_) | EditMode::ScaleRatio(_) => {
+            mode.apply_to(ui.store.public_value(path)?)?
+        }
     };
     let _ = ui.store.set(path, value.clone());
     if let Some(key) = ui.controls.edit_key_for_action(&action)

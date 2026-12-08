@@ -41,6 +41,22 @@ impl InputRoutePolicy {
     }
 }
 
+/// Spatial extent of a presentation's input boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScopeExtent {
+    LocalPanel,
+    #[default]
+    SurfaceGlobal,
+}
+
+/// A non-modal presentation admitted into an otherwise containing focus scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FocusScopeBranch {
+    pub scope: ScopeId,
+    pub branch: OccupantId,
+    pub opening_generation: u64,
+}
+
 /// Independent routing rules of a registered scope boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ScopePolicy {
@@ -102,6 +118,8 @@ pub struct ScopeRecord {
     pub surface_root: Option<NodeId>,
     pub mount_scope: Option<NodeId>,
     pub opening_generation: u64,
+    pub opening_seat: Option<SeatId>,
+    pub scope_extent: ScopeExtent,
     pub active: bool,
     pub policy: ScopePolicy,
     modal_panel: Option<NodeId>,
@@ -127,6 +145,10 @@ struct ScopeColumns {
     active: Vec<bool>,
     policies: Vec<ScopePolicy>,
     modal_panels: Vec<Option<NodeId>>,
+    opening_seats: Vec<Option<SeatId>>,
+    extents: Vec<ScopeExtent>,
+    seat_defaults: FxHashMap<SeatId, OccupantId>,
+    branches: FxHashMap<ScopeId, SmallVec<[FocusScopeBranch; 1]>>,
 }
 
 impl ScopeKind {
@@ -177,6 +199,8 @@ impl ScopeTree {
             surface_root: columns.surfaces[row],
             mount_scope: columns.mounts[row],
             opening_generation: columns.openings[row],
+            opening_seat: columns.opening_seats[row],
+            scope_extent: columns.extents[row],
             active: columns.active[row],
             policy: columns.policies[row],
             modal_panel: columns.modal_panels[row],
@@ -242,6 +266,8 @@ impl ScopeTree {
         columns.active.push(scope.active);
         columns.policies.push(scope.policy);
         columns.modal_panels.push(scope.modal_panel);
+        columns.opening_seats.push(scope.opening_seat);
+        columns.extents.push(scope.scope_extent);
         id
     }
 
@@ -261,6 +287,8 @@ impl ScopeTree {
         columns.active[row] = scope.active;
         columns.policies[row] = scope.policy;
         columns.modal_panels[row] = scope.modal_panel;
+        columns.opening_seats[row] = scope.opening_seat;
+        columns.extents[row] = scope.scope_extent;
     }
 
     pub(crate) fn unregister(&mut self, node: NodeId, kind: ScopeKind) {
@@ -301,6 +329,9 @@ impl ScopeTree {
         columns.active.swap_remove(row);
         columns.policies.swap_remove(row);
         columns.modal_panels.swap_remove(row);
+        columns.opening_seats.swap_remove(row);
+        columns.extents.swap_remove(row);
+        columns.branches.remove(&id);
         if let Some(&moved) = columns.ids.get(row) {
             columns.rows.insert(moved, row);
         }
@@ -309,12 +340,19 @@ impl ScopeTree {
     /// Retires registrations for a removed node or the previous occupant of its slot.
     /// Layer close bookkeeping reads the registration, so run it before retiring the row.
     pub(crate) fn retire_node(&mut self, node: NodeId) {
-        if let Some(columns) = &mut self.columns
-            && let Some(registrations) = columns.by_node.remove(&node)
-        {
-            for (_, id) in registrations {
-                Self::remove_row(columns, id);
+        if let Some(columns) = &mut self.columns {
+            columns
+                .seat_defaults
+                .retain(|_, occupant| occupant.node != node);
+            if let Some(registrations) = columns.by_node.remove(&node) {
+                for (_, id) in registrations {
+                    Self::remove_row(columns, id);
+                }
             }
+            columns.branches.retain(|_, branches| {
+                branches.retain(|branch| branch.branch.node != node);
+                !branches.is_empty()
+            });
         }
     }
 
@@ -333,6 +371,7 @@ impl ScopeTree {
             scope.surface_root = None;
             scope.surface_registration = None;
             scope.modal_panel = None;
+            scope.opening_seat = None;
             self.update(scope);
         }
     }
@@ -343,6 +382,13 @@ impl ScopeTree {
         };
         scope.active = false;
         self.update(scope);
+        if let Some(columns) = &mut self.columns {
+            columns.branches.remove(&scope.id);
+            columns.branches.retain(|_, branches| {
+                branches.retain(|branch| branch.branch.node != root);
+                !branches.is_empty()
+            });
+        }
         true
     }
 
@@ -371,7 +417,140 @@ impl ScopeTree {
     }
 }
 
+impl ScopeTree {
+    /// The retained default pane credential, if one has been assigned.
+    pub fn seat_default_scope(&self, seat: SeatId) -> Option<OccupantId> {
+        self.columns.as_ref()?.seat_defaults.get(&seat).copied()
+    }
+
+    pub fn focus_scope_branches(&self, scope: ScopeId) -> &[FocusScopeBranch] {
+        self.columns
+            .as_ref()
+            .and_then(|columns| columns.branches.get(&scope))
+            .map_or(&[], |branches| branches.as_slice())
+    }
+
+    pub fn presentation_scope(&self, root: NodeId) -> Option<ScopeRecord> {
+        self.presentation(root)
+    }
+
+    pub(crate) fn forget_seat(&mut self, seat: SeatId) {
+        if let Some(columns) = &mut self.columns {
+            columns.seat_defaults.remove(&seat);
+        }
+    }
+}
+
 impl UiTree {
+    /// Binds a seat without focus to its pane's input route. A retired occupant or seat
+    /// loses the binding. Setting a new binding also registers the seat on its surface.
+    pub fn set_seat_default_scope(&mut self, seat: SeatId, pane: Option<NodeId>) -> bool {
+        if let Some(pane) = pane {
+            let Some(occupant) = self.occupant_id(pane) else {
+                return false;
+            };
+            let surface = self.interaction_root(pane);
+            self.note_seat_surface(surface, seat);
+            self.scope_tree
+                .columns
+                .get_or_insert_with(Box::default)
+                .seat_defaults
+                .insert(seat, occupant);
+        } else {
+            self.scope_tree.forget_seat(seat);
+        }
+        self.reconcile_input_route_policy();
+        true
+    }
+
+    pub fn seat_default_scope(&self, seat: SeatId) -> Option<NodeId> {
+        let occupant = self.scope_tree.seat_default_scope(seat)?;
+        (occupant.is_live_in(self)
+            && self.is_available(occupant.node)
+            && self.interaction_mount_live(occupant.node))
+        .then_some(occupant.node)
+    }
+
+    pub(crate) fn seat_scope_target(&self, surface: NodeId, seat: SeatId) -> Option<NodeId> {
+        self.focused_for_seat(seat)
+            .filter(|&node| self.anchor_presents_on(surface, node))
+            .or_else(|| {
+                self.seat_default_scope(seat)
+                    .filter(|&pane| self.anchor_presents_on(surface, pane))
+            })
+            .or_else(|| {
+                self.interactive_layers(surface)
+                    .rfind(|layer| {
+                        self.scope_tree
+                            .presentation(layer.root)
+                            .is_some_and(|scope| {
+                                scope.opening_seat == Some(seat)
+                                    && scope.scope_extent == ScopeExtent::LocalPanel
+                            })
+                    })
+                    .map(|layer| layer.root)
+            })
+    }
+
+    /// Admits a live non-modal layer into a focus boundary, for example a separate
+    /// portal carrying a combobox list. Both credentials must remain live in this opening.
+    pub fn set_focus_scope_branch(&mut self, scope: NodeId, branch: NodeId, allowed: bool) -> bool {
+        let Some(boundary) = self
+            .scope_tree
+            .presentation(scope)
+            .or_else(|| self.live_scope_at(scope, ScopeKind::FocusScope))
+        else {
+            return false;
+        };
+        if !allowed {
+            if let Some(columns) = &mut self.scope_tree.columns
+                && let Some(branches) = columns.branches.get_mut(&boundary.id)
+            {
+                branches.retain(|entry| entry.branch.node != branch);
+                if branches.is_empty() {
+                    columns.branches.remove(&boundary.id);
+                }
+            }
+        } else {
+            let Some(presentation) = self.scope_tree.presentation(branch) else {
+                return false;
+            };
+            let Some(occupant) = self.occupant_id(branch) else {
+                return false;
+            };
+            if scope == branch
+                || !boundary.active
+                || !self.layer_presentation_is_live(branch)
+                || self
+                    .layers
+                    .layer(branch)
+                    .is_none_or(|layer| layer.kind == LayerKind::Modal)
+                || !boundary
+                    .surface_root
+                    .is_some_and(|surface| presentation.surface_root == Some(surface))
+                || !self.same_interaction_mount(scope, branch)
+                || self.logical_scope_contains(branch, scope)
+            {
+                return false;
+            }
+            let branches = self
+                .scope_tree
+                .columns
+                .get_or_insert_with(Box::default)
+                .branches
+                .entry(boundary.id)
+                .or_default();
+            branches.retain(|entry| entry.branch.node != branch);
+            branches.push(FocusScopeBranch {
+                scope: boundary.id,
+                branch: occupant,
+                opening_generation: presentation.opening_generation,
+            });
+        }
+        self.invalidate_pointer_geometry();
+        true
+    }
+
     /// Registers an input surface at the point where its owner begins routing it.
     pub fn register_surface_scope(&mut self, root: NodeId) -> Option<ScopeId> {
         if let Some(scope) = self.live_scope_at(root, ScopeKind::Surface) {
@@ -433,6 +612,8 @@ impl UiTree {
             surface_root,
             mount_scope,
             opening_generation: 0,
+            opening_seat: None,
+            scope_extent: ScopeExtent::SurfaceGlobal,
             active: true,
             policy,
             modal_panel: None,
@@ -513,6 +694,12 @@ impl UiTree {
     }
 
     pub fn input_route_policy(&self, surface: NodeId, target: NodeId) -> InputRoutePolicy {
+        if self
+            .active_modal_for(surface, target)
+            .is_some_and(|modal| self.scope_contains(modal.root, target))
+        {
+            return InputRoutePolicy::UiOnly;
+        }
         let mut next = self.nearest_scope(target);
         // A retained reparent cannot authorize a cycle through an old presentation edge.
         for _ in 0..self.scope_tree.len() {
@@ -549,10 +736,12 @@ impl UiTree {
         let target = self.focused_for_seat(seat).filter(|&node| {
             self.can_interact_for_seat(surface, seat, node, super::Interaction::Focus)
         });
+        let trap = self.focus_trap(surface, seat);
         self.input_route_policy(
             surface,
             target
-                .or_else(|| self.focus_trap(surface, seat))
+                .or(trap)
+                .or_else(|| self.seat_scope_target(surface, seat))
                 .unwrap_or(surface),
         )
     }
@@ -627,6 +816,7 @@ impl UiTree {
         opener: Option<OccupantId>,
         mount: Option<NodeId>,
         (portal, modal_panel): (bool, Option<NodeId>),
+        opening_seat: Option<SeatId>,
     ) -> u64 {
         let node = layer.root;
         let occupant = self.occupant_epoch(node).expect("validated layer root");
@@ -656,6 +846,12 @@ impl UiTree {
             surface_root: Some(surface),
             mount_scope: mount,
             opening_generation,
+            opening_seat,
+            scope_extent: if modal_panel.is_some() || mount.is_some() {
+                ScopeExtent::LocalPanel
+            } else {
+                ScopeExtent::SurfaceGlobal
+            },
             active: true,
             policy: Self::layer_policy(layer),
             modal_panel,
@@ -686,8 +882,10 @@ impl UiTree {
             wheel: layer.occlude || layer.kind == LayerKind::Modal,
             dismiss: [
                 DismissReason::Backdrop,
+                DismissReason::PointerDownOutside,
                 DismissReason::Escape,
                 DismissReason::Blur,
+                DismissReason::FocusOutside,
                 DismissReason::Wheel,
             ]
             .into_iter()
@@ -778,7 +976,9 @@ impl UiTree {
 
     pub(crate) fn layer_local_extent(&self, root: NodeId) -> Option<NodeId> {
         let scope = self.scope_tree.presentation(root)?;
-        scope.modal_panel.or(scope.mount_scope)
+        (scope.scope_extent == ScopeExtent::LocalPanel)
+            .then(|| scope.modal_panel.or(scope.mount_scope))
+            .flatten()
     }
 
     pub(crate) fn layer_matches_mount(&self, layer: Layer, target: Option<NodeId>) -> bool {
@@ -801,6 +1001,27 @@ impl UiTree {
     }
 
     pub(crate) fn scope_contains(&self, scope: NodeId, node: NodeId) -> bool {
+        self.logical_scope_contains(scope, node)
+            || self
+                .scope_tree
+                .presentation(scope)
+                .or_else(|| self.live_scope_at(scope, ScopeKind::FocusScope))
+                .is_some_and(|boundary| {
+                    boundary.active
+                        && self
+                            .scope_tree
+                            .focus_scope_branches(boundary.id)
+                            .iter()
+                            .any(|branch| {
+                                branch.branch.is_live_in(self)
+                                    && self.layer_open_generation(branch.branch.node)
+                                        == Some(branch.opening_generation)
+                                    && self.logical_scope_contains(branch.branch.node, node)
+                            })
+                })
+    }
+
+    fn logical_scope_contains(&self, scope: NodeId, node: NodeId) -> bool {
         self.is_within(node, scope)
             || self.containing_layer(node).is_some_and(|child| {
                 self.logical_layer_ancestors(child)

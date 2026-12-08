@@ -55,6 +55,7 @@ pub(crate) struct PickerSession<T> {
     binding: Option<TransactionId>,
     pending: Vec<TransactionId>,
     displayed_commit: Option<TransactionId>,
+    embedded: bool,
 }
 
 impl<T: Copy + PartialEq> PickerSession<T> {
@@ -65,7 +66,13 @@ impl<T: Copy + PartialEq> PickerSession<T> {
             binding: None,
             pending: Vec::new(),
             displayed_commit: None,
+            embedded: false,
         }
+    }
+
+    /// A composite owns the transaction while its children keep only their local draft.
+    pub(crate) fn embed(&mut self) {
+        self.embedded = true;
     }
 
     pub(crate) fn session(&self) -> &EditSession<T, T> {
@@ -143,7 +150,7 @@ impl<T: Copy + PartialEq> PickerSession<T> {
     }
 
     pub(crate) fn begin(&mut self, update: &mut PickerUpdate<T>) {
-        if self.session.is_active() {
+        if self.embedded || self.session.is_active() {
             return;
         }
         let tx = TransactionId::allocate();
@@ -156,6 +163,10 @@ impl<T: Copy + PartialEq> PickerSession<T> {
     }
 
     pub(crate) fn live(&mut self, value: T, update: &mut PickerUpdate<T>) {
+        if self.embedded {
+            self.value.stage_draft(value);
+            return;
+        }
         if let (Some(tx), Some(&baseline)) = (self.session.active_tx(), self.session.baseline())
             && self.session.draft() != Some(&value)
             && self.session.update_live(tx, value)
@@ -165,6 +176,10 @@ impl<T: Copy + PartialEq> PickerSession<T> {
     }
 
     pub(crate) fn commit(&mut self, value: T, update: &mut PickerUpdate<T>) {
+        if self.embedded {
+            self.value.stage_draft(value);
+            return;
+        }
         let Some(tx) = self.session.active_tx() else {
             return;
         };
@@ -204,5 +219,26 @@ impl<T: Copy + PartialEq> PickerSession<T> {
             baseline,
             value,
         }
+    }
+}
+
+pub(crate) fn key_digit(key: &fret_core::input::KeyCode) -> Option<u8> {
+    use fret_core::input::KeyCode::*;
+    match key {
+        Character(text) => match text.as_bytes() {
+            [digit @ b'0'..=b'9'] => Some(digit - b'0'),
+            _ => None,
+        },
+        Numpad0 => Some(0),
+        Numpad1 => Some(1),
+        Numpad2 => Some(2),
+        Numpad3 => Some(3),
+        Numpad4 => Some(4),
+        Numpad5 => Some(5),
+        Numpad6 => Some(6),
+        Numpad7 => Some(7),
+        Numpad8 => Some(8),
+        Numpad9 => Some(9),
+        _ => None,
     }
 }

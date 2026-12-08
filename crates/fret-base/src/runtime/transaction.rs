@@ -19,7 +19,11 @@ use super::{
 use crate::{
     ControlId, ControlKind, ControlPortSpec, DraftPhase, EditKey, EditOrigin, EditProposal,
     LocalSlotId, MountedParts, PortDelta, PortKind, PortMode, ValuePort, WriteIssue, WriteOutcome,
-    WriteRejection, controls::Behavior, port::WriteRoute, registry::INPUT, write::Draft,
+    WriteRejection,
+    controls::Behavior,
+    port::WriteRoute,
+    registry::INPUT,
+    write::{Draft, DraftMode},
 };
 
 #[doc(hidden)]
@@ -75,7 +79,7 @@ impl PortValueState {
 
     pub(crate) fn set_draft_absolute(&mut self, value: UiValue) {
         if let Some(draft) = &mut self.draft {
-            draft.relative_delta = None;
+            draft.mode = DraftMode::Absolute;
             draft.text = None;
             self.value.stage_draft(value);
         }
@@ -252,7 +256,7 @@ impl PortTransaction<'_> {
             surface_occupant,
             source,
             reason,
-            relative_delta: None,
+            mode: DraftMode::Absolute,
             phase: DraftPhase::Editing,
             text: None,
             scrub: None,
@@ -267,13 +271,7 @@ impl PortTransaction<'_> {
         Some(key)
     }
 
-    fn start_writer(
-        &mut self,
-        tree: &mut UiTree,
-        store: &DataStore,
-        route: WriteRoute,
-        relative: bool,
-    ) -> bool {
+    fn start_writer(&mut self, tree: &mut UiTree, store: &DataStore, route: WriteRoute) -> bool {
         let Some(draft) = self.control.draft.as_mut() else {
             return false;
         };
@@ -289,13 +287,8 @@ impl PortTransaction<'_> {
                 let target = store
                     .vector_projection(path)
                     .map_or((path, None), |(path, channel)| (path, Some(channel)));
-                let sent = queue_path_edit(
-                    tree,
-                    target,
-                    draft,
-                    draft.begin_mode(relative),
-                    EditPhase::Begin,
-                );
+                let sent =
+                    queue_path_edit(tree, target, draft, draft.begin_mode(), EditPhase::Begin);
                 draft.host_target = sent.then_some(target);
                 sent
             }
@@ -312,7 +305,7 @@ impl PortTransaction<'_> {
                     draft,
                     value,
                     EditPhase::Begin,
-                    draft.begin_mode(relative),
+                    draft.begin_mode(),
                 );
                 draft.authored_begin
             }
@@ -365,10 +358,9 @@ impl PortTransaction<'_> {
             let revision = self.control.revision.wrapping_add(1);
             return Some((key, Submission::Accepted { value, revision }));
         }
-        let relative = draft.relative_delta.is_some();
-        let needs_begin =
-            relative || matches!(route, WriteRoute::LocalPath(_) | WriteRoute::HostPath(_));
-        if needs_begin && !self.start_writer(tree, store, route, relative) {
+        let needs_begin = draft.mode != DraftMode::Absolute
+            || matches!(route, WriteRoute::LocalPath(_) | WriteRoute::HostPath(_));
+        if needs_begin && !self.start_writer(tree, store, route) {
             return None;
         }
         let draft = self.control.draft.as_ref()?;
@@ -543,11 +535,7 @@ impl PortTransaction<'_> {
             && !queued_cancel
             && (draft.phase == DraftPhase::Editing || retracted_commit)
         {
-            let mode = if draft.relative_delta.is_some() {
-                EditMode::RelativeDelta(0.0)
-            } else {
-                EditMode::Absolute(UiValue::Null)
-            };
+            let mode = draft.mode.baseline(|| UiValue::Null);
             queue_path_edit(tree, target, &draft, mode, EditPhase::Cancel);
         }
         if draft.authored_begin
@@ -558,11 +546,7 @@ impl PortTransaction<'_> {
                 value,
             )
         {
-            let mode = if draft.relative_delta.is_some() {
-                EditMode::RelativeDelta(0.0)
-            } else {
-                EditMode::Absolute(value.clone())
-            };
+            let mode = draft.mode.baseline(|| value.clone());
             dispatch_request_phase(tree, route, &draft, &value, EditPhase::Cancel, mode);
         }
         Some(draft)
@@ -573,10 +557,7 @@ impl PortTransaction<'_> {
         if draft.phase != DraftPhase::Editing || !draft.matches_nodes(tree, self.root) {
             return None;
         }
-        draft.relative_delta = match proposal.mode {
-            EditMode::RelativeDelta(delta) => Some(delta),
-            EditMode::Absolute(_) => None,
-        };
+        draft.mode = DraftMode::from(proposal.mode());
         draft.reason = proposal.reason;
         draft.text = None;
         if proposal.phase == EditPhase::Live {
@@ -784,11 +765,10 @@ impl ControlledPort {
             return None;
         }
         let key = self.prepare_edit(tree, store, parts, origin, &proposal)?;
-        let relative = matches!(proposal.mode, EditMode::RelativeDelta(_));
         let mut transaction = self.transaction();
         if transaction.preview(tree, proposal).is_some()
             && let Some(route) = transaction.pin_writer(tree, store)
-            && transaction.start_writer(tree, store, route, relative)
+            && transaction.start_writer(tree, store, route)
         {
             return Some(key);
         }
@@ -936,7 +916,7 @@ impl ControlledPort {
 
     fn accepts_proposal(&self, proposal: &EditProposal) -> bool {
         self.accepts_value(proposal.value())
-            && (!matches!(proposal.mode(), EditMode::RelativeDelta(_))
+            && (matches!(proposal.mode(), EditMode::Absolute(_))
                 || matches!(self.spec.kind, PortKind::Number | PortKind::Scalar))
     }
 
@@ -1398,17 +1378,11 @@ impl BaseRuntime {
         }
     }
 
-    pub(super) fn start_host_edit(
-        &mut self,
-        tree: &mut UiTree,
-        store: &DataStore,
-        id: ControlId,
-        relative: bool,
-    ) {
+    pub(super) fn start_host_edit(&mut self, tree: &mut UiTree, store: &DataStore, id: ControlId) {
         if let Some(route) = self.pin_writer(tree, store, id)
             && let Some(mut port) = self.controlled_port(id)
         {
-            port.start_writer(tree, store, route, relative);
+            port.start_writer(tree, store, route);
         }
     }
 

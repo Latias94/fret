@@ -125,7 +125,7 @@ fn pointer_focus_is_visible_on_text_editors_but_not_buttons() {
 }
 
 #[test]
-fn focus_visible_follows_programmatic_handoff_and_survives_mouse_motion() {
+fn programmatic_focus_uses_seat_modality_and_passive_mouse_motion_keeps_the_ring() {
     use fret_core::{PseudoState, input::PointerPhase};
 
     let mut tree = UiTree::new();
@@ -159,8 +159,10 @@ fn focus_visible_follows_programmatic_handoff_and_survives_mouse_motion() {
     assert_eq!(tree.focused(), Some(editor));
     assert!(tree.focus_visible());
     assert!(tree.set_focus_in(root, button));
+    assert!(!tree.focus_visible());
     assert!(
-        tree.pseudo_state(button)
+        !tree
+            .pseudo_state(button)
             .contains(PseudoState::FOCUS_VISIBLE)
     );
     assert!(key(
@@ -173,8 +175,8 @@ fn focus_visible_follows_programmatic_handoff_and_survives_mouse_motion() {
         }
     ));
     assert_eq!(tree.focused(), Some(editor));
-    assert!(key(&mut tree, root, KeyCode::Tab, Modifiers::default()));
-    assert_eq!(tree.focused(), Some(button));
+    assert!(tree.set_focus_in(root, button));
+    assert!(tree.focus_visible());
     let _ = tree.dispatch(
         root,
         PointerPhase::Move([15.0, 0.0]).at(PointerId::Mouse, [25.0, 10.0]),
@@ -588,6 +590,7 @@ fn control_key_claim_respects_focused_path_keymaps_and_text_editing() {
     assert_eq!(tree.focused(), Some(row));
 
     tree.keymap_mut().bind(KeyBinding {
+        when: None,
         args: None,
         chord: KeyChord::single(KeyStroke::logical(down.clone(), Modifiers::default())),
         context: None,

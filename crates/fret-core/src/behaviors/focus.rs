@@ -21,7 +21,7 @@ use crate::{
 
 mod navigation;
 mod seats;
-pub use navigation::{NavTrap, SpatialNav};
+pub use navigation::{NavContinuation, NavTrap, SpatialNav};
 pub use seats::ControllerGlyphFamily;
 use seats::FocusSeats;
 
@@ -61,6 +61,7 @@ records! {
     }
     #[derive(Default)]
     pub(crate) struct FocusState {
+        continuations: std::collections::BTreeMap<(NodeId, SeatId), NavContinuation>,
         seats: FocusSeats, candidates: FxHashSet<NodeId>, autofocus: FxHashSet<NodeId>, rules: FxHashMap<NodeId, FocusRules>,
         logical_items: FxHashMap<NodeId, LogicalFocusItem>,
         logical_cursors: FxHashMap<NodeId, LogicalFocusCursors>,
@@ -723,6 +724,15 @@ impl UiTree {
         }
     }
 
+    pub(crate) fn note_seat_surface(&mut self, root: NodeId, seat: SeatId) {
+        if self.is_available(root) {
+            let focus = self.focus.seats.get_mut(seat);
+            if focus.target.is_none() {
+                focus.surface = Some(root);
+            }
+        }
+    }
+
     pub(crate) fn sync_focus_surface(&mut self, root: NodeId, seat: SeatId) {
         if let Some(id) = self.focused_for_seat(seat)
             && self.focus_surface(seat) != Some(root)
@@ -873,7 +883,6 @@ impl UiTree {
             && (editor
                 || match cause {
                     FocusCause::Pointer => false,
-                    FocusCause::Programmatic if old.is_some() => was_visible,
                     _ => focus.device.focus_visible(),
                 });
         focus.visible = visible;
@@ -883,6 +892,11 @@ impl UiTree {
             ChangeSource::Programmatic
         };
         let changed = old != id;
+        if changed || id.is_none() || cause != FocusCause::Navigated {
+            self.focus
+                .continuations
+                .retain(|&(_, owner), _| owner != seat);
+        }
         if changed || matches!(cause, FocusCause::Programmatic | FocusCause::Accessibility) {
             focus.revision = focus.revision.wrapping_add(1);
             if cause != FocusCause::Restored {
@@ -949,6 +963,12 @@ impl UiTree {
         }
         if primary && changed && pointer_scope != self.pointer_scope(root) {
             self.invalidate_pointer_geometry();
+        }
+        if changed
+            && cause != FocusCause::Restored
+            && let Some(old) = old
+        {
+            self.dismiss_focus_outside_layers(root, seat, old, id, source);
         }
         if cause == FocusCause::Restored
             && id.is_some_and(|id| self.ancestors(id).any(|node| self.has_tooltip(node)))
@@ -1081,7 +1101,8 @@ impl UiTree {
         fn scope_traps_pointer(&self, id: NodeId) -> bool = self.focus_scope_policy(id).pointer;
         pub(crate) fn focus_trap(&self, root: NodeId, seat: SeatId) -> Option<NodeId> = {
             let focused = self.focused_for_seat(seat);
-            self.focus_trap_in(root, self.keyboard_layer_after_close(root, focused, &[]), focused, focused)
+            let target = self.seat_scope_target(root, seat);
+            self.focus_trap_in(root, self.keyboard_layer_after_close(root, target, &[]), focused, target)
         };
         pub(crate) fn can_restore_command_target(&self, root: NodeId, target: NodeId, closing: &[NodeId]) -> bool = {
             if !closing.is_empty()

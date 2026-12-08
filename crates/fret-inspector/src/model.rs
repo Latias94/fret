@@ -394,7 +394,10 @@ impl ModelInspectorParts {
                     EditMode::RelativeDelta(delta) if route.numeric && delta.is_finite() => {
                         Some(edit.mode.clone())
                     }
-                    EditMode::RelativeDelta(_) => None,
+                    EditMode::ScaleRatio(ratio) if route.numeric && ratio.is_finite() => {
+                        Some(edit.mode.clone())
+                    }
+                    EditMode::RelativeDelta(_) | EditMode::ScaleRatio(_) => None,
                     EditMode::Absolute(_)
                         if matches!(edit.phase, EditPhase::Begin | EditPhase::Cancel) =>
                     {
@@ -614,6 +617,7 @@ fn draft_model(draft: Option<FieldDraft>) -> UiValue {
     let (mode, value) = match draft.mode {
         EditMode::Absolute(value) => ("absolute", value),
         EditMode::RelativeDelta(delta) => ("relative_delta", delta.into()),
+        EditMode::ScaleRatio(ratio) => ("scale_ratio", ratio.into()),
     };
     // Native scalar and channel editors carry scalar drafts on the typed wire.
     let value = match value {

@@ -12,7 +12,7 @@ use smallvec::SmallVec;
 
 use super::focus::FocusAddress;
 use super::placement::PlacementConstraints;
-use super::scope::ScopeKind;
+use super::scope::{ScopeExtent, ScopeKind};
 use super::{FocusCause, Interaction, PlacedLayer, Placement, PlacementSize, PlacementTarget};
 use crate::{
     AttrChannel, ChangeSource, CommandContext, CueTrigger, DirtyFlags, EditMode, EditPhase, NodeId,
@@ -47,6 +47,7 @@ records! {
         pub scrim_opacity: f32,
         pub dismiss_on_escape: bool, pub dismiss_on_backdrop: bool, pub dismiss_on_blur: bool,
         pub outside_press: OutsidePressPolicy, pub dismiss_on_wheel: bool,
+        pub dismiss_on_focus_outside: bool,
         /// Waits for a dismissal receipt before closing a non-modal overlay.
         pub managed_dismissal: bool,
         /// Optional owner of the authored `open` binding for direct dismissal receipts.
@@ -61,7 +62,7 @@ records! {
         pub block_shortcuts: bool, pub hide_on_close: bool,
     }
     #[derive(Clone, Copy, PartialEq, Eq)]
-    pub enum DismissReason { Backdrop, Escape, Blur, Wheel }
+    pub enum DismissReason { Backdrop, PointerDownOutside, Escape, Blur, FocusOutside, Wheel }
     #[derive(Clone, Copy, PartialEq, Eq)]
     /// A host decision requested by a layer. Each request can be resolved once.
     pub struct DismissAttempt {
@@ -155,6 +156,7 @@ impl Layer {
             dismiss_on_blur: false,
             outside_press: OutsidePressPolicy::Intentional,
             dismiss_on_wheel: false,
+            dismiss_on_focus_outside: false,
             managed_dismissal: false,
             dismiss_open_target: None,
             click_through_dismiss: false,
@@ -182,8 +184,17 @@ impl Layer {
     pub(super) fn allows_dismiss(self, reason: DismissReason) -> bool {
         !self.is_passive_menu()
             && match reason {
-                DismissReason::Backdrop => {
-                    self.kind != LayerKind::Persistent && self.dismiss_on_backdrop
+                DismissReason::Backdrop | DismissReason::PointerDownOutside => {
+                    self.kind != LayerKind::Persistent
+                        && reason == self.outside_dismiss_reason()
+                        && self.dismiss_on_backdrop
+                }
+                DismissReason::FocusOutside => {
+                    self.dismiss_on_focus_outside
+                        && matches!(
+                            self.kind,
+                            LayerKind::Menu | LayerKind::Popover | LayerKind::HoverCard
+                        )
                 }
                 DismissReason::Escape => {
                     self.dismiss_on_escape
@@ -202,6 +213,14 @@ impl Layer {
                         && self.dismiss_on_wheel
                 }
             }
+    }
+
+    pub(crate) fn outside_dismiss_reason(self) -> DismissReason {
+        if self.kind == LayerKind::Modal {
+            DismissReason::Backdrop
+        } else {
+            DismissReason::PointerDownOutside
+        }
     }
 
     pub(crate) fn position(self) -> Option<(PlacementTarget, Placement)> {
@@ -439,7 +458,17 @@ impl UiTree {
     /// An exiting layer reopens with its entrance seeded from the interrupted exit.
     /// The controller must close an active managed sibling before opening a submenu.
     pub fn open_layer(&mut self, surface: NodeId, layer: Layer) -> Result<(), TreeError> {
-        self.open_layer_inner(surface, layer, None, None)
+        self.open_layer_inner(surface, layer, None, None, self.current_input_seat())
+    }
+
+    /// Opens a presentation on behalf of an explicit seat, even when that seat has no focus.
+    pub fn open_layer_for_seat(
+        &mut self,
+        surface: NodeId,
+        layer: Layer,
+        seat: SeatId,
+    ) -> Result<(), TreeError> {
+        self.open_layer_inner(surface, layer, None, None, Some(seat))
     }
 
     /// Supplies the opener for the next presentation of a retained layer, including authored layers.
@@ -450,6 +479,7 @@ impl UiTree {
     ) -> bool {
         if self.kind(root).is_none()
             || opener.surface_origin().tree != self.id()
+            || !opener.is_valid_in(self)
             || self.is_within(opener.target(), root)
         {
             return false;
@@ -466,11 +496,12 @@ impl UiTree {
         opener: Arc<CommandContext>,
     ) -> Result<(), TreeError> {
         if opener.surface_origin() != self.surface_origin(surface)
+            || !opener.is_valid_in(self)
             || self.is_within(opener.target(), layer.root)
         {
             return Err(TreeError::InvalidLayer);
         }
-        self.open_layer_inner(surface, layer, Some(opener), None)
+        self.open_layer_inner(surface, layer, Some(opener), None, None)
     }
 
     fn open_layer_inner(
@@ -479,6 +510,7 @@ impl UiTree {
         layer: Layer,
         opener: Option<Arc<CommandContext>>,
         portal: Option<portal::Presentation>,
+        seat_hint: Option<SeatId>,
     ) -> Result<(), TreeError> {
         let id = layer.root;
         let mount = self.layer_mount_owner(layer);
@@ -547,28 +579,36 @@ impl UiTree {
         if let Some(sibling) = sibling {
             let _ = self.retire_layer(sibling.root);
         }
+        let opening_seat = opener.as_ref().map(|context| context.seat()).or(seat_hint);
+        if let Some(seat) = opening_seat {
+            self.note_seat_surface(surface, seat);
+        }
+        let open_generation = self.register_layer_scope(
+            surface,
+            layer,
+            logical_opener,
+            mount,
+            (portal.is_some(), panel),
+            opening_seat,
+        );
+        let local = self.layer_local_extent(id).is_some();
         let seats: SmallVec<[_; 1]> = self
             .focus_seats()
             .filter(|&seat| {
-                let in_panel = panel.is_none_or(|panel| {
-                    self.focused_for_seat(seat).is_none_or(|node| {
-                        self.surface_ancestors(node)
-                            .any(|ancestor| ancestor == panel)
-                    })
-                });
-                let in_mount = mount.is_none_or(|mount| {
-                    self.focused_for_seat(seat).map_or_else(
-                        || self.focus_surface(seat) == Some(mount) || surface == mount,
-                        |node| self.mount_scope(node) == Some(mount),
-                    )
-                });
-                in_mount
-                    && in_panel
+                let target = self.seat_scope_target(surface, seat);
+                let in_extent = !local
+                    || target.is_some_and(|node| self.layer_matches_mount(layer, Some(node)))
+                    || target.is_none()
+                        && (opening_seat == Some(seat)
+                            || opening_seat.is_none() && seat == SeatId::PRIMARY);
+                in_extent
                     && (self.focus_surface(seat).is_some_and(|root| {
                         root == surface
                             || layer.kind == LayerKind::Modal
                                 && self.surface_ancestors(root).any(|node| node == surface)
-                    }) || seat == SeatId::PRIMARY && self.focused().is_none())
+                    }) || target.is_some()
+                        || opening_seat == Some(seat)
+                        || seat == SeatId::PRIMARY && self.focused().is_none())
             })
             .collect();
         let opener_node = logical_opener.map(|opener| opener.node);
@@ -585,13 +625,6 @@ impl UiTree {
                 prefer_opener,
             })
             .collect();
-        let open_generation = self.register_layer_scope(
-            surface,
-            layer,
-            logical_opener,
-            mount,
-            (portal.is_some(), panel),
-        );
         let command_seat = opener.as_ref().map(|opener| opener.seat());
         let mut command_openings = SmallVec::new();
         if let Some(opener) = opener {
@@ -603,7 +636,7 @@ impl UiTree {
         let domain_hit = portal.as_ref().and_then(portal::Presentation::domain_hit);
         let trapping = layer.kind.traps_focus() && !layer.is_passive_menu();
         if trapping || layer.kind.is_popover() {
-            for seat in seats.iter().copied().chain([SeatId::PRIMARY]) {
+            for seat in seats.iter().copied() {
                 if command_openings.iter().any(|(owner, _)| *owner == seat) {
                     continue;
                 }
@@ -950,7 +983,11 @@ impl UiTree {
                 let idle_in_scope = blocking
                     && self.layer_local_extent(root).is_none()
                     && self.focused_for_seat(seat).is_none()
-                    && self.focus_surface(seat) == Some(surface);
+                    && self.focus_surface(seat) == Some(surface)
+                    && self.layers.open[index]
+                        .return_focus
+                        .iter()
+                        .any(|focus| focus.seat == seat);
                 (focused.is_some() || idle_in_scope).then(|| {
                     let target = self
                         .scope_return_targets(focused.unwrap_or(root), root)
@@ -1208,12 +1245,12 @@ impl UiTree {
         {
             return None;
         }
-        let reason = if wheel {
-            DismissReason::Wheel
-        } else {
-            DismissReason::Backdrop
-        };
         for layer in self.dismissal_layers(surface).rev() {
+            let reason = if wheel {
+                DismissReason::Wheel
+            } else {
+                layer.outside_dismiss_reason()
+            };
             if layer.kind == LayerKind::Persistent
                 || self.portal_modal_panel(layer.root).is_some()
                     && !self.layer_applies_at(layer.root, point)
@@ -1286,7 +1323,13 @@ impl UiTree {
         if layer.needs_dismiss_receipt() {
             return self.request_dismissal(layer, reason, source, seat);
         }
-        self.commit_dismissal(layer, source, seat, reason == DismissReason::Blur, false)
+        self.commit_dismissal(
+            layer,
+            source,
+            seat,
+            matches!(reason, DismissReason::Blur | DismissReason::FocusOutside),
+            false,
+        )
     }
 
     fn request_dismissal(
@@ -1353,7 +1396,7 @@ impl UiTree {
 
     fn accepts_dismissal(&self, layer: Layer, reason: DismissReason) -> bool {
         self.layer_dismisses(layer, reason)
-            || reason == DismissReason::Blur
+            || matches!(reason, DismissReason::Blur | DismissReason::FocusOutside)
                 && self.layers.menu_group(layer.root) == Some(layer.root)
                 && self.layer_can_dismiss(layer)
                 && self.layer_surface(layer.root).is_some_and(|surface| {
@@ -1445,7 +1488,10 @@ impl UiTree {
             layer,
             attempt.source,
             attempt.seat,
-            attempt.reason == DismissReason::Blur,
+            matches!(
+                attempt.reason,
+                DismissReason::Blur | DismissReason::FocusOutside
+            ),
             port_settled,
         )
     }
@@ -1508,6 +1554,61 @@ impl UiTree {
                 LayerClose::Blur
             },
         )
+    }
+
+    pub(crate) fn retire_seat_layers(&mut self, seat: SeatId) {
+        self.layers
+            .dismiss_attempts
+            .retain(|attempt| attempt.seat != seat);
+        self.layers
+            .next_command_openers
+            .retain(|_, context| context.seat() != seat);
+        for entry in &mut self.layers.open {
+            entry.return_focus.retain(|focus| focus.seat != seat);
+            entry.command_openings.retain(|(owner, _)| *owner != seat);
+            if entry.command_seat == Some(seat) {
+                entry.command_seat = None;
+            }
+            if entry
+                .dismiss_attempt
+                .is_some_and(|attempt| attempt.seat == seat)
+            {
+                entry.dismiss_attempt = None;
+            }
+        }
+        let recoveries = self.close_layers_where(None, LayerClose::Cancel, |tree, root| {
+            tree.scope_tree
+                .presentation_scope(root)
+                .is_some_and(|scope| {
+                    scope.opening_seat == Some(seat)
+                        && scope.scope_extent == ScopeExtent::LocalPanel
+                })
+        });
+        self.restore_layer_focus(recoveries, |_, _| true);
+    }
+
+    pub(crate) fn dismiss_focus_outside_layers(
+        &mut self,
+        surface: NodeId,
+        seat: SeatId,
+        old: NodeId,
+        new: Option<NodeId>,
+        source: ChangeSource,
+    ) {
+        let layers: SmallVec<[Layer; 2]> = self
+            .dismissal_layers(surface)
+            .rev()
+            .filter(|layer| {
+                self.layer_dismisses(*layer, DismissReason::FocusOutside)
+                    && self.layer_contains_hit(*layer, old)
+                    && new.is_none_or(|node| !self.layer_contains_hit(*layer, node))
+            })
+            .collect();
+        for layer in layers {
+            if self.layer_presentation_is_live(layer.root) {
+                self.dismiss_layer(layer, DismissReason::FocusOutside, source, seat);
+            }
+        }
     }
 
     pub(crate) fn dismiss_blurred_layers(&mut self, surface: NodeId, source: ChangeSource) -> bool {

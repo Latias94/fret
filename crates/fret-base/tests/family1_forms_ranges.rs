@@ -644,8 +644,12 @@ fn releasing_snap_reanchors_linear_and_logarithmic_curves() {
         ui.pointer(PointerPhase::Up(button), pointer, next);
         assert!(ui.store.publish_frame(&mut ui.tree, []).unwrap().into_actions().collect::<Vec<_>>().iter().any(|action| matches!(
             action,
-            UiAction::SetPath { path, phase: EditPhase::Commit, mode: EditMode::RelativeDelta(delta), .. }
-                if *path == reading && (*delta - (expected - 20.0)).abs() < 1e-10
+            UiAction::SetPath { path, phase: EditPhase::Commit, mode, .. }
+                if *path == reading && match mode {
+                    EditMode::ScaleRatio(ratio) if logarithmic => (*ratio - expected / 20.0).abs() < 1e-10,
+                    EditMode::RelativeDelta(delta) if !logarithmic => (*delta - (expected - 20.0)).abs() < 1e-10,
+                    _ => false,
+                }
         )));
     }
 }

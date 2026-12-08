@@ -723,6 +723,7 @@ fn suppressed_mouse_input_clears_the_previous_keymap_claim() {
     let bounds = Rect::new(0.0, 0.0, 80.0, 80.0);
     tree.node_mut(root).unwrap().set_bounds(bounds).unwrap();
     tree.keymap_mut().bind(KeyBinding {
+        when: None,
         args: None,
         chord: KeyChord::single(character("k")),
         context: None,
@@ -1225,6 +1226,7 @@ fn keymap_uses_scope_priority_chords_and_ime_gate() {
         (Some("editor"), 4),
     ] {
         tree.keymap_mut().bind(KeyBinding {
+            when: None,
             args: None,
             chord: KeyChord::new([character("k").into(), character("s").into()]).unwrap(),
             context: context.map(|s| ContextTag(s.into())),
@@ -1236,6 +1238,7 @@ fn keymap_uses_scope_priority_chords_and_ime_gate() {
         });
     }
     tree.keymap_mut().bind(KeyBinding {
+        when: None,
         args: None,
         chord: KeyChord::single(KeyStroke {
             physical_key: None,
@@ -1343,6 +1346,7 @@ fn gamepad_modality_and_modal_shield_are_independent_of_pointer_jitter() {
     assert_eq!(tree.focused(), Some(b));
     assert!(tree.focus_visible());
     tree.keymap_mut().bind(KeyBinding {
+        when: None,
         args: None,
         chord: KeyChord::single(character("k")),
         context: None,
@@ -1375,25 +1379,26 @@ fn gamepad_modality_and_modal_shield_are_independent_of_pointer_jitter() {
         key(KeyCode::Modifier, Modifiers::default()),
         Default::default(),
     );
-    for (x, dx) in [(80.0, 2.0), (82.0, 2.0)] {
+    for sample in 1..=20 {
+        tree.sample_frame_time(sample * 8_000_000);
         let _ = tree.dispatch(
             root,
             InputEvent::PointerMove {
                 id: PointerId::Mouse,
-                delta: [dx, 0.0],
-                point: [x, 5.0],
+                delta: [1.0, 0.0],
+                point: [60.0 + sample as f32, 5.0],
             },
             Default::default(),
         );
+        assert_eq!(tree.active_input_device(), ActiveInputDevice::Gamepad);
+        assert!(!tree.pseudo_state(b).contains(PseudoState::HOVERED));
     }
-    assert_eq!(tree.active_input_device(), ActiveInputDevice::Gamepad);
-    assert!(!tree.pseudo_state(b).contains(PseudoState::HOVERED));
     let _ = tree.dispatch(
         root,
         InputEvent::PointerMove {
             id: PointerId::Mouse,
-            delta: [1.0, 0.0],
-            point: [83.0, 5.0],
+            delta: [8.0, 0.0],
+            point: [88.0, 5.0],
         },
         Default::default(),
     );
@@ -1764,6 +1769,7 @@ fn empty_preedit_and_aborted_chord_allow_edit_keys_inside_modal() {
     );
     tree.set_key_context(input, Some(ContextTag("edit".into())));
     tree.keymap_mut().bind(KeyBinding {
+        when: None,
         args: None,
         chord: KeyChord::new([character("k").into(), character("s").into()]).unwrap(),
         context: Some(ContextTag("edit".into())),
@@ -2403,6 +2409,7 @@ fn a_modified_dead_key_matches_its_unmodified_letter_regardless_of_case() {
         ..Default::default()
     };
     tree.keymap_mut().bind(KeyBinding {
+        when: None,
         args: None,
         chord: KeyChord::single(KeyStroke::logical(KeyCode::Character("é".into()), mods)),
         action: ActionId(43),
@@ -2821,6 +2828,7 @@ fn unavailable_surface_does_not_switch_device_or_consume_another_surfaces_chord(
     let stroke =
         |letter: &str| KeyStroke::logical(KeyCode::Character(letter.into()), Modifiers::PRIMARY);
     tree.keymap_mut().bind(KeyBinding {
+        when: None,
         args: None,
         chord: KeyChord::new([stroke("k").into(), stroke("s").into()]).unwrap(),
         context: None,
@@ -2870,4 +2878,57 @@ fn unavailable_surface_does_not_switch_device_or_consume_another_surfaces_chord(
             ..
         }]
     ));
+}
+
+#[test]
+fn scale_ratio_uses_begin_value_and_merges_only_the_active_channel() {
+    use fret_core::{EditMode, UiValue, value::VectorChannel};
+
+    let baseline = UiValue::F64(12.0);
+    for (ratio, expected) in [(1.0, 12.0), (2.0, 24.0), (0.5, 6.0), (-0.25, -3.0)] {
+        assert_eq!(
+            EditMode::ScaleRatio(ratio).apply_to(&baseline),
+            Some(UiValue::F64(expected))
+        );
+    }
+    let baseline = UiValue::Vec3([4.0, 8.0, 16.0]);
+    let latest = UiValue::Vec3([42.0, 72.0, 176.0]);
+    for (ratio, y) in [(2.0, 16.0), (0.5, 4.0), (1.0, 8.0)] {
+        assert_eq!(
+            EditMode::ScaleRatio(ratio).apply_channel(VectorChannel::Y, &baseline, &latest),
+            Some(UiValue::Vec3([42.0, y, 176.0]))
+        );
+    }
+    for ratio in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mode = EditMode::ScaleRatio(ratio);
+        assert_eq!(mode.apply_to(&UiValue::I64(10)), None);
+        assert_eq!(
+            mode.apply_channel(VectorChannel::Y, &baseline, &latest),
+            None
+        );
+    }
+    assert_eq!(
+        EditMode::ScaleRatio(2.0).apply_to(&UiValue::F64(f64::MAX)),
+        None
+    );
+    assert_eq!(
+        EditMode::ScaleRatio(1.0).apply_to(&UiValue::I64(i64::MAX - 1)),
+        Some(UiValue::I64(i64::MAX - 1))
+    );
+    assert_eq!(
+        EditMode::ScaleRatio(0.5).apply_to(&UiValue::I64(7)),
+        Some(UiValue::I64(4))
+    );
+    assert_eq!(
+        EditMode::ScaleRatio(2.0).apply_to(&UiValue::U64(7)),
+        Some(UiValue::U64(14))
+    );
+    assert_eq!(
+        EditMode::RelativeDelta(0.5).apply_to(&UiValue::I64(7)),
+        Some(UiValue::I64(8))
+    );
+    assert_eq!(
+        EditMode::Absolute(UiValue::Bool(true)).apply_to(&UiValue::I64(7)),
+        Some(UiValue::Bool(true))
+    );
 }

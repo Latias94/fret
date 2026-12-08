@@ -306,6 +306,20 @@ impl UiTree {
         use RoutingVerdict::*;
         let seat = event.seat();
         let primary = seat == SeatId::PRIMARY;
+        match &event {
+            Navigate { direction, .. } => self.note_nav_direction(root, seat, *direction),
+            KeyDown { stroke, .. } => match stroke.key {
+                Arrow(direction) => self.note_nav_direction(root, seat, direction),
+                Escape => {
+                    self.cancel_nav_continuation(root, seat);
+                }
+                _ => {}
+            },
+            Cancel { .. } => {
+                self.cancel_nav_continuation(root, seat);
+            }
+            _ => {}
+        }
         let available = self.is_available(root);
         let window_focused = self.window_has_focus(root);
         if TRACE {
@@ -376,7 +390,7 @@ impl UiTree {
         let scope = self.focus_trap(root, seat);
         let allowed = |id| self.can_interact_for_seat(root, seat, id, Interaction::Focus);
         let target = self.focused_for_seat(seat).filter(|&id| allowed(id));
-        let route_policy = self.input_route_policy(root, target.or(scope).unwrap_or(root));
+        let route_policy = self.focused_input_route_policy(root, seat);
         if !route_policy.allows_ui()
             && scope.is_none()
             && matches!(

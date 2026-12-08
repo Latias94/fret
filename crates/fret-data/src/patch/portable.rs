@@ -23,7 +23,7 @@ use crate::{
 
 const MAGIC: &[u8; 8] = b"FRETB\0\r\n";
 const CONTAINER_VERSION: u32 = 1;
-const IR_SCHEMA: u32 = 3;
+const IR_SCHEMA: u32 = 4;
 const HEADER_BYTES: usize = 8 + 4 + 4 + 4 + 64;
 const MAX_PAYLOAD: usize = 8 * 1024 * 1024;
 type Route = (u32, SmolStr, SmolStr, Option<VectorChannel>);
@@ -74,6 +74,7 @@ struct ExecutableNode {
     entries: Vec<ExecutableEntry>,
     children: Vec<ExecutableNode>,
     exported: bool,
+    has_block: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -166,7 +167,10 @@ impl CompiledModule {
                             encode(self.expression(&target).ok_or(FretbError::Unsupported)?)?,
                         )
                     }
-                    PropExpr::Literal(value) if portable_literal(value) => {
+                    PropExpr::Literal(value)
+                        if portable_literal(value)
+                            || focus_reference(entry.field(), value).is_some() =>
+                    {
                         Operand::Literal(value.clone())
                     }
                     PropExpr::Token(path) => Operand::ReadToken(path.clone()),
@@ -196,6 +200,7 @@ impl CompiledModule {
             tag: node.tag.clone(),
             entries,
             exported: node.exported,
+            has_block: node.has_block,
             children: node
                 .children
                 .iter()
@@ -319,6 +324,9 @@ impl CompiledIr {
         verifier.seed.type_tables =
             crate::lowering::types::portable_link(&blueprint, tags).map_err(invalid)?;
         verifier.validate_dataflow(&blueprint)?;
+        for template in blueprint.declarations("template") {
+            verify_focus_references(&template.children, &BTreeSet::new())?;
+        }
         super::admission::verify_container_axes(&verifier.seed, &blueprint).map_err(invalid)?;
         Ok((blueprint, verifier.seed, verifier.proof))
     }
@@ -466,6 +474,114 @@ fn invalid(error: impl std::fmt::Display) -> FretbError {
     FretbError::Invalid(error.to_string())
 }
 
+fn identifier(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    bytes
+        .next()
+        .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+fn focus_reference<'a>(name: &str, value: &'a UiValue) -> Option<&'a str> {
+    if matches!(name, "nav-up" | "nav-down" | "nav-left" | "nav-right")
+        && let UiValue::Object(reference) = value
+        && reference.len() == 1
+    {
+        return reference
+            .get("@node-ref")?
+            .as_str()
+            .filter(|name| identifier(name));
+    }
+    None
+}
+
+fn verify_focus_references<'a>(
+    nodes: &'a [BlueprintNode],
+    enclosing: &BTreeSet<&'a str>,
+) -> Result<(), FretbError> {
+    let mut handles = enclosing.clone();
+    handles.extend(
+        crate::lowering::types::block_handles(nodes)
+            .into_iter()
+            .filter_map(|(node, _)| node.text("@handle")),
+    );
+    for node in nodes {
+        for entry in node.entries.iter() {
+            if let PropExpr::Literal(value) = &entry.value
+                && let Some(reference) = focus_reference(entry.field(), value)
+                && !handles.contains(reference)
+            {
+                return Err(invalid("unknown lexical NodeRef in focus topology"));
+            }
+        }
+        verify_focus_references(&node.children, &handles)?;
+    }
+    Ok(())
+}
+
+fn metadata(
+    node: &ExecutableNode,
+    element: bool,
+    name: &str,
+    value: &Operand,
+) -> Result<bool, FretbError> {
+    let tag = node.tag.as_str();
+    let text = match value {
+        Operand::Literal(value) => value.as_str(),
+        _ => None,
+    };
+    let valid = match name {
+        "@input-seat" if element || matches!(tag, "template" | "use") => {
+            text.is_some_and(identifier)
+        }
+        "@handle" if element || tag == "use" => text.is_some_and(identifier),
+        "@container-axis" if element => matches!(text, Some("inline" | "block")),
+        "@attach-target" if element || tag == "use" => text.is_some_and(identifier),
+        "@attach-route" if element || tag == "use" => {
+            text.is_some_and(crate::blueprint::namespace_segment)
+                && node
+                    .entries
+                    .iter()
+                    .any(|entry| entry.name.as_deref() == Some("@attach-target"))
+        }
+        "@focus-unavailable" if element => matches!(value, Operand::Literal(UiValue::Bool(true))),
+        "focus-scope" if element => {
+            if let Some(name) = text
+                && crate::schema::FocusScopePolicy::named(name).is_none()
+            {
+                return Err(invalid(format!(
+                    "unimplemented focus scope policy `{name}`"
+                )));
+            }
+            return Ok(false);
+        }
+        "@virtual-adapter" if element || tag == "virtual-for" => {
+            text.is_some_and(|id| !id.is_empty())
+        }
+        "@virtual-when" if element => {
+            matches!(value, Operand::Literal(UiValue::Bool(_)) | Operand::Eval(_))
+        }
+        "@virtual-frozen-rows" | "@virtual-frozen-cols" if element => {
+            matches!(value, Operand::Literal(UiValue::U64(value)) if u32::try_from(*value).is_ok())
+        }
+        "capacity" | "rows" | "cols" | "overscan" if tag == "virtual-for" => {
+            matches!(value, Operand::Literal(UiValue::U64(value)) if u32::try_from(*value).is_ok())
+        }
+        "item" | "@index" if tag == "virtual-for" => text.is_some_and(identifier),
+        "@site-key" | "@derived-key"
+            if matches!(tag, "if" | "else-if" | "else" | "slot" | "virtual-for") =>
+        {
+            text.is_some_and(|key| !key.is_empty())
+        }
+        "key" if tag == "use" => text.is_some_and(|key| !key.is_empty()),
+        _ => return Ok(false),
+    };
+    if !valid {
+        return Err(invalid(format!("invalid IR metadata `{name}`")));
+    }
+    Ok(true)
+}
+
 #[derive(Clone, Copy)]
 enum Context {
     Document,
@@ -530,7 +646,7 @@ impl Verifier<'_> {
                 (PayloadFields, "@payload-field") | (Document, "extern" | "state" | "computed") => {
                     Leaf
                 }
-                (Content, "if" | "else-if" | "else") => Content,
+                (Content, "if" | "else-if" | "else" | "use" | "slot" | "virtual-for") => Content,
                 (Content, "on") => Handler,
                 (Handler, "event-if") => HandlerArms,
                 (HandlerArms, "event-arm") => Handler,
@@ -559,23 +675,22 @@ impl Verifier<'_> {
                 if !seen.insert(name) && name != "@container-axis" {
                     return Err(invalid("duplicate IR site field"));
                 }
-                if element {
-                    if !matches!(name.as_str(), "@handle" | "@container-axis" | "@input-seat") {
-                        let property = name.strip_prefix("bind:").unwrap_or(name);
-                        if property.starts_with("on-") || matches!(property, "cue" | "haptic") {
-                            return Err(FretbError::Unsupported);
-                        }
-                        let effects = resolve_property_effects(&node.tag, property, self.tags)
-                            .ok_or(FretbError::Unsupported)?;
-                        self.proof.effects.push((id, effects));
+                if metadata(node, element, name, &entry.value)? {
+                    if entry.annotation.is_some() {
+                        return Err(invalid("IR metadata cannot carry an annotation"));
                     }
+                } else if element {
+                    let property = name.strip_prefix("bind:").unwrap_or(name);
+                    if property.starts_with("on-") || matches!(property, "cue" | "haptic") {
+                        return Err(FretbError::Unsupported);
+                    }
+                    let effects = resolve_property_effects(&node.tag, property, self.tags)
+                        .ok_or(FretbError::Unsupported)?;
+                    self.proof.effects.push((id, effects));
                 } else if !matches!(
                     name.as_str(),
                     "@type" | "@codec" | "@secret" | "@nullable" | "read-only" | "type" | "arg"
-                ) && !(matches!(node.tag.as_str(), "if" | "else-if" | "else")
-                    && matches!(name.as_str(), "@site-key" | "@derived-key"))
-                    && !(node.tag == "@member" && name == "default")
-                    && !(node.tag == "template" && name == "@input-seat")
+                ) && !(node.tag == "@member" && name == "default")
                 {
                     return Err(FretbError::Unsupported);
                 }
@@ -583,9 +698,14 @@ impl Verifier<'_> {
                 return Err(FretbError::Unsupported);
             }
             let value = match &entry.value {
-                Operand::Literal(value) if portable_literal(value) => {
+                Operand::Literal(value)
+                    if portable_literal(value)
+                        || focus_reference(entry.name.as_deref().unwrap_or(""), value)
+                            .is_some() =>
+                {
                     if value
                         .as_str()
+                        .or_else(|| focus_reference(entry.name.as_deref().unwrap_or(""), value))
                         .is_some_and(|value| value.len() > limits.max_string_bytes)
                     {
                         return Err(invalid("IR string admission limit exceeded"));
@@ -643,6 +763,29 @@ impl Verifier<'_> {
                 span,
             });
         }
+        let required_arg = |index: usize| {
+            entries
+                .iter()
+                .filter(|entry| entry.name.is_none())
+                .nth(index)
+        };
+        if node.tag == "virtual-for"
+            && (!seen.iter().any(|key| *key == "@virtual-adapter")
+                || !seen.iter().any(|key| *key == "item")
+                || required_arg(0).is_some())
+        {
+            return Err(invalid("IR virtual loop requires an adapter and item"));
+        }
+        if matches!(node.tag.as_str(), "use" | "slot")
+            && (required_arg(0).and_then(Entry::as_str).is_none() || required_arg(1).is_some())
+        {
+            return Err(invalid("invalid IR template call or slot name"));
+        }
+        if matches!(node.tag.as_str(), "set" | "write-intent")
+            && (entries.len() != 2 || required_arg(1).is_none())
+        {
+            return Err(invalid("IR write requires exactly two operands"));
+        }
         let before_children = self.proof.node_records;
         let children = node
             .children
@@ -663,7 +806,7 @@ impl Verifier<'_> {
             children,
             span,
             exported: node.exported,
-            has_block: true,
+            has_block: node.has_block,
         })
     }
 
@@ -792,7 +935,7 @@ impl Verifier<'_> {
             mutation: &mutation,
         };
         for template in blueprint.declarations("template") {
-            self.check_content(&template.children, &dataflow, &mut routes)?;
+            self.check_content(&template.children, &dataflow, &mut Vec::new(), &mut routes)?;
         }
         self.proof.routes = routes;
         if self.proof.binding_records > self.policy.limits.max_bindings {
@@ -827,7 +970,13 @@ impl Verifier<'_> {
         if let PropExpr::Token(name) = &entry.value {
             return system_type(name);
         }
-        self.seed.expression(entry)?.infer_type(
+        let expr = self.seed.expression(entry)?;
+        if let Some(access) = expr.path_access()
+            && let Some(base) = types.get(self.seed.symbols.resolve(access.base)?)
+        {
+            return route_type(base, access.channel).ok();
+        }
+        expr.infer_type(
             &mut |id| {
                 let name = self.seed.symbols.resolve(id)?;
                 types
@@ -843,16 +992,26 @@ impl Verifier<'_> {
         if let Some(value) = entry.literal() {
             return expected.accepts(&value);
         }
+        if let Some(expr) = self.seed.expression(entry)
+            && let Some(access) = expr.path_access()
+            && access.channel.is_none()
+            && let Some(name) = self.seed.symbols.resolve(access.base)
+            && let Some(actual) = types.get(name)
+            && actual.is_row_key()
+        {
+            return expected.is_row_key() && (!actual.storage().1 || expected.storage().1);
+        }
         self.kind(entry, types).is_some_and(|actual| {
             expected.accepts_kind(actual.kind)
                 && (!actual.nullable || expected.accepts_kind(crate::ValueKind::Null))
         })
     }
 
-    fn check_content(
+    fn check_content<'a>(
         &self,
-        nodes: &[BlueprintNode],
+        nodes: &'a [BlueprintNode],
         dataflow: &Dataflow<'_>,
+        locals: &mut Vec<&'a str>,
         routes: &mut Vec<Route>,
     ) -> Result<(), FretbError> {
         let Dataflow {
@@ -867,10 +1026,11 @@ impl Verifier<'_> {
                 if reads.iter().any(|read| private.contains(read)) {
                     return Err(invalid("secret read controls an observable IR site"));
                 }
-                if reads
-                    .iter()
-                    .any(|read| !types.contains_key(*read) && !crate::value::is_system_token(read))
-                {
+                if reads.iter().any(|read| {
+                    !types.contains_key(*read)
+                        && !crate::value::is_system_token(read)
+                        && !locals.contains(&crate::blueprint::path_head(read))
+                }) {
                     return Err(invalid("undeclared IR read"));
                 }
                 if entry.field().starts_with("bind:") {
@@ -884,7 +1044,9 @@ impl Verifier<'_> {
                         .symbols
                         .resolve(access.base)
                         .ok_or_else(|| invalid("invalid IR binding symbol"))?;
-                    if !mutation.contains_key(name) {
+                    if !mutation.contains_key(name)
+                        || locals.contains(&crate::blueprint::path_head(name))
+                    {
                         return Err(invalid("IR binding route is read-only"));
                     }
                     if access.channel.is_some() {
@@ -943,7 +1105,9 @@ impl Verifier<'_> {
                     if private.contains(name) {
                         return Err(invalid("IR write route is private"));
                     }
-                    if mutation.get(name).copied() != Some(node.tag.as_str()) {
+                    if mutation.get(name).copied() != Some(node.tag.as_str())
+                        || locals.contains(&crate::blueprint::path_head(name))
+                    {
                         return Err(invalid(
                             "IR write route is read-only or uses the wrong operation",
                         ));
@@ -968,7 +1132,13 @@ impl Verifier<'_> {
                 }
                 _ => {}
             }
-            self.check_content(&node.children, dataflow, routes)?;
+            let enclosing = locals.len();
+            if node.tag == "virtual-for" {
+                locals.extend(node.text("item"));
+                locals.extend(node.text("@index"));
+            }
+            self.check_content(&node.children, dataflow, locals, routes)?;
+            locals.truncate(enclosing);
         }
         Ok(())
     }
@@ -984,13 +1154,16 @@ struct Dataflow<'a> {
 fn route_type(base: &LinkedType, channel: Option<VectorChannel>) -> Result<ExprType, FretbError> {
     use crate::ValueKind::*;
 
+    let Some(channel) = channel else {
+        return base.graph.expr_type(base.id).ok_or(FretbError::Unsupported);
+    };
     let width = match base.storage().0 {
         Some(Vec2) => 2,
         Some(Vec3) => 3,
         Some(Vec4) => 4,
         _ => 0,
     };
-    if channel.is_none_or(|channel| channel.index() >= width) {
+    if channel.index() >= width {
         return Err(invalid("IR route channel is outside the declared vector"));
     }
     Ok(ExprType::new(F64, false))

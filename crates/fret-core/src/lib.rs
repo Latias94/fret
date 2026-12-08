@@ -24,33 +24,34 @@ pub mod value;
 pub use behaviors::wake::{WakeLease, WakeLeaseId, WakeLeaseSnapshot, WakeReason, WakeRegistry};
 pub use behaviors::{
     CollectionTopology, ControlledValue, CoreEditProposal, EditAddress, EditSession,
-    InputRoutePolicy, ItemEligibility, NavDelegate, PopupHopCredential, RoutingVerdict, ScopeId,
-    ScopeKind, ScopePolicy, ScopeTree, SeatSelectionCursor, SelectionCore, SelectionDelta,
-    TransactionSink, TransactionTargetStatus, WriterAuthority,
+    FocusScopeBranch, InputRoutePolicy, ItemEligibility, NavContinuation, NavDelegate,
+    PopupHopCredential, RoutingVerdict, ScopeExtent, ScopeId, ScopeKind, ScopePolicy, ScopeTree,
+    SeatSelectionCursor, SelectionCore, SelectionDelta, TransactionSink, TransactionTargetStatus,
+    WriterAuthority,
 };
 pub use eligibility::NodeEligibility;
 pub use fret_render::SurfaceMapping;
 pub use input::{
     ActionId, ActionInterner, ActiveInputDevice, ActiveTransferDrag, ArenaCandidateId,
-    AuthoredEvent, CandidateState, CaptureIntercept, CaptureRule, ChangeReason, ChangeSource,
-    ClipboardIntent, ClipboardRequest, CommandAvailability, CommandContext, CommandDescriptor,
-    CommandRegistry, CommandRoute, CommitPolicy, ContextDomain, ContextFallback, ContextKey,
-    ContextLookup, ContextOrigin, ContextSlotValue, ContextTag, CueId, CueTrigger, CursorIcon,
-    CursorResolver, DispatchOptions, DragAxis, DragEffect, DragHandles, DragPreview,
+    AuthoredEvent, AxisSettings, CandidateState, CaptureIntercept, CaptureRule, ChangeReason,
+    ChangeSource, ClipboardIntent, ClipboardRequest, CommandAvailability, CommandContext,
+    CommandDescriptor, CommandRegistry, CommandRoute, CommitPolicy, ContextDomain, ContextFallback,
+    ContextKey, ContextLookup, ContextOrigin, ContextSlotValue, ContextTag, CueId, CueTrigger,
+    CursorIcon, CursorResolver, DispatchOptions, DragAxis, DragEffect, DragHandles, DragPreview,
     DragPreviewContent, DropDestination, EditMode, EditPhase, EventKind, FallbackLayerId,
-    FocusOnPointer, GamepadAxis, GestureAdmissionError, GestureArena, GestureCollection,
-    GestureCollector, GestureDelivery, GestureEvent, GestureEvents, GestureId, GestureRegistration,
-    GestureSlop, GestureSpec, HapticKind, HitFilter, InputDeviceId, InputEvent, InputOrigin,
-    InputResponse, InputRoutingVerdict, InputSample, KeyBinding, KeyChord, KeyCode, KeyRoutePolicy,
-    KeyStroke, Keymap, LockOwner, Modifiers, NavDirection, OwnerStamp, PendingKeyChord,
-    PhysicalKey, PhysicalSequenceId, PointerButton, PointerDispatchOptions, PointerId,
-    PointerSequenceKey, Ray3, RoutingEvent, RoutingOutcome, RoutingReason, RoutingTrace,
+    FocusOnPointer, GamepadAxis, GamepadRepeatSettings, GestureAdmissionError, GestureArena,
+    GestureCollection, GestureCollector, GestureDelivery, GestureEvent, GestureEvents, GestureId,
+    GestureRegistration, GestureSlop, GestureSpec, HapticKind, HitFilter, InputDeviceId,
+    InputEvent, InputOrigin, InputResponse, InputRoutingVerdict, InputSample, KeyBinding, KeyChord,
+    KeyCode, KeyRoutePolicy, KeyStroke, Keymap, LockOwner, Modifiers, NavDirection, OwnerStamp,
+    PendingKeyChord, PhysicalKey, PhysicalSequenceId, PointerButton, PointerDispatchOptions,
+    PointerId, PointerSequenceKey, Ray3, RoutingEvent, RoutingOutcome, RoutingReason, RoutingTrace,
     RoutingTraceEntry, RoutingTraceSubscription, ScrollCandidate, ScrollDecision, ScrollPhase,
     ScrollSample, ScrollSessionState, ScrollSourceId, ScrollWriteLease, SeatId, SequencePhase,
-    ShortcutPlatform, ShortcutStroke, SkippedHit, SurfaceOrigin, TransactionId,
-    TransferDragHandoff, TransferDropValidator, UiAction, UiCue, UndoPolicy, ValueEdit,
-    WorldPointerRouter, WorldPointerTarget, WorldUiFace, WorldUiHit, WorldUiPanel, WorldUiQuad,
-    WriteBinding,
+    ShortcutPlatform, ShortcutStroke, SkippedHit, SpringLoad, SpringLoadEvent, SurfaceOrigin,
+    TransactionId, TransferDragHandoff, TransferDropValidator, UiAction, UiCue, UndoPolicy,
+    ValueEdit, WhenCompileError, WhenExpr, WhenExprId, WhenOperand, WorldPointerRouter,
+    WorldPointerTarget, WorldUiFace, WorldUiHit, WorldUiPanel, WorldUiQuad, WriteBinding,
 };
 pub use removals::{RemovalCursor, RemovalLagged};
 pub use resource::{

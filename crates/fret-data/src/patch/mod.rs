@@ -53,7 +53,8 @@ pub use row_pool::{VirtualFieldSource, VirtualWriteScope};
 pub use style::{CascadeTier, Selector};
 pub(crate) use style::{coerce_kind, valid_compositing_binding, valid_edge_length};
 pub use virtual_adapter::{
-    VirtualAdapterError, VirtualAdapterSnapshot, VirtualAdapters, VirtualRowLease, VirtualRowSize,
+    VirtualAdapterError, VirtualAdapterSnapshot, VirtualAdapters, VirtualKeyLease, VirtualRowLease,
+    VirtualRowSize,
 };
 
 pub use virtual_adapter::window::{
@@ -243,6 +244,13 @@ data_records! {
         commit_policies: &'static [(&'static str, &'static [crate::schema::CommitPolicy])],
         value_events: &'static [(&'static str, &'static str)],
         record_types: Option<fn() -> Vec<crate::schema::TypeDescriptor>>,
+        pub(crate) root_part: Option<(crate::schema::PartRole, &'static [&'static str])>,
+        pub(crate) property_coercions: &'static [crate::schema::PropertyCoercionSpec],
+        pub(crate) port_domains: &'static [crate::schema::PortDomainSpec],
+        pub(crate) template_ref_props: &'static [&'static str],
+        pub(crate) virtual_source_policy: crate::schema::VirtualSourcePolicy,
+        pub(crate) reset_contract: Option<crate::schema::ResetSpec>,
+        pub(crate) adapters: Option<fn() -> Vec<crate::schema::AdapterDescriptor>>,
     }
     /// Required properties are validated on the element. Reactive consumers still check the runtime kind.
     [Clone, Copy, PartialEq, Eq] pub struct CustomPropSpec { pub name: &'static str, pub kind: ValueKind, pub required: bool, }
@@ -306,6 +314,7 @@ data_records! {
     }
     [] struct MountedNode {
         identity: Identity, owner: Option<InstanceId>, tag: SmolStr, span: Span, props: Vec<Property>, rules: StyleRules,
+        input_role: Option<SmolStr>,
         style: NodeStyleState, forced: Option<Box<(fret_core::OccupantId, PseudoState)>>,
         active: Vec<Property>, effects: Option<Box<Effects>>,
         text_edit: Option<TextEditConfig>, text_selectable: bool, max_string_bytes: Option<usize>, writes: WriteBindings, host_container: bool,
@@ -391,6 +400,13 @@ impl TagSpec {
             && self.value_events == other.value_events
             && same_factory(self.record_types, other.record_types)
             && same_factory(self.authoring, other.authoring)
+            && self.root_part == other.root_part
+            && self.property_coercions == other.property_coercions
+            && self.port_domains == other.port_domains
+            && self.template_ref_props == other.template_ref_props
+            && self.virtual_source_policy == other.virtual_source_policy
+            && self.reset_contract == other.reset_contract
+            && same_factory(self.adapters, other.adapters)
     }
     pub const fn new(tag: &'static str, props: &'static [CustomPropSpec]) -> Self {
         Self {
@@ -413,6 +429,13 @@ impl TagSpec {
             commit_policies: &[],
             value_events: &[],
             record_types: None,
+            root_part: None,
+            property_coercions: &[],
+            port_domains: &[],
+            template_ref_props: &[],
+            virtual_source_policy: crate::schema::VirtualSourcePolicy::Adapter,
+            reset_contract: None,
+            adapters: None,
         }
     }
 
@@ -428,7 +451,8 @@ impl TagSpec {
     pub fn authoring_descriptor(&self) -> Option<crate::schema::TagDescriptor> {
         self.authoring.map(|describe| describe()).or_else(|| {
             let package = self.package?;
-            Some(self.descriptor(package, self.contract?, &format!("{package}.{}", self.tag)))
+            let contract = self.contract?;
+            Some(self.descriptor(package, contract, &format!("{package}.{}", self.tag)))
         })
     }
 
@@ -500,6 +524,95 @@ impl TagSpec {
 
     pub(crate) fn record_types(&self) -> Vec<crate::schema::TypeDescriptor> {
         self.record_types.map_or_else(Vec::new, |types| types())
+    }
+
+    /// Declares the retained root as an attachment endpoint, independently of named parts.
+    pub const fn with_root_part(
+        mut self,
+        role: crate::schema::PartRole,
+        routes: &'static [&'static str],
+    ) -> Self {
+        self.root_part = Some((role, routes));
+        self
+    }
+
+    pub const fn with_property_coercions(
+        mut self,
+        coercions: &'static [crate::schema::PropertyCoercionSpec],
+    ) -> Self {
+        self.property_coercions = coercions;
+        self
+    }
+
+    pub(crate) fn property_coercion(
+        &self,
+        name: &str,
+    ) -> Option<crate::schema::PropertyCoercionSpec> {
+        self.property_coercions
+            .iter()
+            .find(|spec| spec.property == name)
+            .copied()
+    }
+
+    pub(crate) fn runtime_property<'a>(&self, name: &'a str) -> &'a str {
+        self.property_coercion(name)
+            .map_or(name, |spec| spec.runtime)
+    }
+
+    pub(crate) fn authored_property_kind(&self, name: &str) -> Option<PropType> {
+        self.property_coercion(name)
+            .map(|spec| spec.conversion.source_kind())
+            .or_else(|| self.property(name).map(|prop| prop.kind))
+    }
+
+    pub const fn with_port_domains(
+        mut self,
+        domains: &'static [crate::schema::PortDomainSpec],
+    ) -> Self {
+        self.port_domains = domains;
+        self
+    }
+
+    pub(crate) fn port_domain(&self, name: &str) -> Option<crate::schema::PortDomainSpec> {
+        self.port_domains
+            .iter()
+            .find(|domain| domain.port == name)
+            .copied()
+    }
+
+    pub(crate) fn is_row_key_property(&self, name: &str) -> bool {
+        self.ports.iter().any(|port| {
+            (port.name == name || port.default_prop == Some(name))
+                && self
+                    .port_domain(port.name)
+                    .is_some_and(|domain| domain.row_key)
+        })
+    }
+
+    pub const fn with_template_ref_props(mut self, properties: &'static [&'static str]) -> Self {
+        self.template_ref_props = properties;
+        self
+    }
+
+    pub const fn with_virtual_source_policy(
+        mut self,
+        policy: crate::schema::VirtualSourcePolicy,
+    ) -> Self {
+        self.virtual_source_policy = policy;
+        self
+    }
+
+    pub const fn with_reset_contract(mut self, reset: crate::schema::ResetSpec) -> Self {
+        self.reset_contract = Some(reset);
+        self
+    }
+
+    pub const fn with_adapters(
+        mut self,
+        adapters: fn() -> Vec<crate::schema::AdapterDescriptor>,
+    ) -> Self {
+        self.adapters = Some(adapters);
+        self
     }
 
     /// Describes properties consumed by the tag in addition to general properties.

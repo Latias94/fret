@@ -546,7 +546,9 @@ impl MountedBlueprint {
             if retagged || old.style.part != node.style.part {
                 store.mount_changes_mut(self.token).part_changed(id);
             }
-            if old.controller_outputs != node.controller_outputs {
+            if old.controller_outputs != node.controller_outputs
+                || old.input_role != node.input_role
+            {
                 store.mount_changes_mut(self.token).changed(id);
             }
             reset
@@ -676,6 +678,8 @@ impl MountedBlueprint {
             ..
         } = frame;
         let virtual_subtree = context.virtual_subtree;
+        let membership_changed =
+            old.len() != next.len() || old.iter().any(|id| *id != NodeId::default());
         for id in old.into_iter().filter(|id| *id != NodeId::default()) {
             if virtual_subtree
                 || self.virtual_rows.contains_key(&id)
@@ -721,7 +725,20 @@ impl MountedBlueprint {
                 next.extend(children.filter(|&id| !authored(id)));
             }
         }
-        if tree.children(parent) != next.as_slice() {
+        let reordered = tree.children(parent) != next.as_slice();
+        if (membership_changed || reordered) && !self.focus_rules.is_empty() {
+            let scope = tree.navigation_scope(parent);
+            if self
+                .focus_rules
+                .get(&scope)
+                .is_some_and(FocusConfig::is_roving)
+            {
+                store
+                    .mount_changes_mut(self.token)
+                    .queue_configuration(scope);
+            }
+        }
+        if reordered {
             if self.nodes.contains_key(parent) {
                 let changes = store.mount_changes_mut(self.token);
                 changes.changed(parent);

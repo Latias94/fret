@@ -8,7 +8,7 @@ use fret_data::patch::{
     CustomTagSpec, MountOptions, VirtualAdapterSnapshot, VirtualAdapters, VirtualRowSize,
     patch_blueprint,
 };
-use fret_data::schema::{AdapterDescriptor, AdapterTopology, TagDescriptor};
+use fret_data::schema::{AdapterDescriptor, AdapterTopology, TagDescriptor, VirtualSourcePolicy};
 use fret_data::{DataStore, UiValue, ValueKey, parse_blueprint};
 
 fn descriptor(tag: &str, adapter: &str, topology: AdapterTopology) -> TagDescriptor {
@@ -34,13 +34,22 @@ fn rows_descriptor() -> TagDescriptor {
 }
 
 fn table_descriptor() -> TagDescriptor {
-    descriptor("data_table", "data-table", AdapterTopology::Bounded)
+    let mut result = descriptor("data_table", "data-table", AdapterTopology::Bounded);
+    result.virtual_source = Some(fret_data::schema::VirtualSourceDescriptor {
+        slot: "row".into(),
+        rows: "rows".into(),
+    });
+    result
 }
 
 const ROW_TAGS: &[CustomTagSpec] =
     &[CustomTagSpec::new("row_viewport", &[]).with_authoring_descriptor(rows_descriptor)];
-const TABLE_TAGS: &[CustomTagSpec] =
-    &[CustomTagSpec::new("data_table", &[]).with_authoring_descriptor(table_descriptor)];
+const TABLE_TAGS: &[CustomTagSpec] = &[CustomTagSpec::new("data_table", &[])
+    .with_virtual_source_policy(VirtualSourcePolicy::SlotThenRows {
+        slot: "row",
+        rows: "rows",
+    })
+    .with_authoring_descriptor(table_descriptor)];
 
 fn cells_descriptor() -> TagDescriptor {
     let mut result = descriptor("cell_viewport", "cells", AdapterTopology::Fixed);

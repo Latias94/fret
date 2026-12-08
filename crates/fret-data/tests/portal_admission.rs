@@ -126,11 +126,10 @@ fn domain_opener_captures_the_presentation_seat_and_reopens_on_rebind() {
         Some((key.clone(), 3))
     );
     assert_eq!(opening.domain_hit().unwrap().panel_rect(), Some(anchor));
-    let primary = tree
-        .layer_command_context(overlay, SeatId::PRIMARY)
-        .unwrap();
-    assert!(primary.is_valid_in(&tree));
-    assert_eq!(primary.domain_hit(), opening.domain_hit());
+    assert!(
+        tree.layer_command_context(overlay, SeatId::PRIMARY)
+            .is_none()
+    );
     tree.set_click_action(overlay, Some(ActionId(1)));
     assert!(tree.trigger_for_seat(
         overlay,
@@ -168,8 +167,7 @@ fn domain_opener_captures_the_presentation_seat_and_reopens_on_rebind() {
     assert!(!rebound.is_valid_in(&tree));
     assert!(
         tree.layer_command_context(overlay, SeatId::PRIMARY)
-            .unwrap()
-            .is_valid_in(&tree)
+            .is_none()
     );
 }
 

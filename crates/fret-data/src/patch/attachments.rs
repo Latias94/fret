@@ -36,7 +36,7 @@ pub struct DecoratorAttachment {
 
 #[derive(Debug, Default)]
 pub(super) struct Topology {
-    roots: FxHashMap<SourceSpan, SourceSpan>,
+    roots: FxHashMap<SourceSpan, SmallVec<[SourceSpan; 2]>>,
 }
 
 type VisibleHandles<'a> = FxHashMap<&'a str, Option<&'a BlueprintNode>>;
@@ -46,8 +46,8 @@ impl Topology {
         self.roots.is_empty()
     }
 
-    pub(super) fn primary_site(&self, call: SourceSpan) -> Option<SourceSpan> {
-        self.roots.get(&call).copied()
+    pub(super) fn owner_sites(&self, call: SourceSpan) -> &[SourceSpan] {
+        self.roots.get(&call).map_or(&[], SmallVec::as_slice)
     }
 
     pub(super) fn compile(program: &CompiledModule) -> Parsed<Self> {
@@ -87,14 +87,26 @@ impl Topology {
                     .ok_or_else(|| invalid(node.span, "unknown lexical attachment target"))?
                     .as_ref()
                     .ok_or_else(|| invalid(node.span, "ambiguous lexical attachment target"))?;
-                let (site, primary) = root(program, owner, PartRole::Primary)?;
-                let (decorator_site, decorator) = root(program, node, PartRole::Decorator)?;
-                self.roots.insert(owner.span, site);
-                self.roots.insert(node.span, decorator_site);
+                let primary = roots(program, owner, PartRole::Primary)?;
+                let decorator = roots(program, node, PartRole::Decorator)?;
+                self.roots
+                    .insert(owner.span, primary.iter().map(|site| site.span).collect());
+                self.roots
+                    .insert(node.span, decorator.iter().map(|site| site.span).collect());
                 node.span.ensure(
-                    owner.span != node.span && owner.prop("@attach-target").is_none(),
+                    owner.span != node.span,
                     "attachment target must own a primary",
                 )?;
+                let mut chain = FxHashSet::default();
+                chain.insert(node.span);
+                let mut ancestor = Some(*owner);
+                while let Some(target) = ancestor {
+                    node.span
+                        .ensure(chain.insert(target.span), "cyclic decorator attachment")?;
+                    ancestor = target
+                        .text("@attach-target")
+                        .and_then(|name| visible.get(name).copied().flatten());
+                }
                 if let Some(route) = node.text("@attach-route") {
                     let admits = |descriptor: &TagDescriptor, role| {
                         descriptor
@@ -103,8 +115,12 @@ impl Topology {
                             .any(|part| part.role == role && part.routes.contains(route))
                     };
                     node.span.ensure(
-                        admits(&primary, PartRole::Primary)
-                            && admits(&decorator, PartRole::Decorator),
+                        primary
+                            .iter()
+                            .all(|site| admits(&site.descriptor, PartRole::Primary))
+                            && decorator
+                                .iter()
+                                .all(|site| admits(&site.descriptor, PartRole::Decorator)),
                         "attachment route is outside the descriptor grants",
                     )?;
                     if node.prop("when").is_none() {
@@ -128,63 +144,95 @@ impl Topology {
     }
 }
 
-fn root(
-    program: &CompiledModule,
-    node: &BlueprintNode,
-    role: PartRole,
-) -> Parsed<(SourceSpan, TagDescriptor)> {
-    let mut pending = Vec::from([(node, 0)]);
-    let mut result = None;
-    while let Some((candidate, depth)) = pending.pop() {
+type Branches = SmallVec<[(u32, usize); 2]>;
+
+struct OwnerSite {
+    span: SourceSpan,
+    descriptor: TagDescriptor,
+    branches: Branches,
+}
+
+fn roots(program: &CompiledModule, node: &BlueprintNode, role: PartRole) -> Parsed<Vec<OwnerSite>> {
+    let mut pending = vec![(node, 0, Branches::new())];
+    let mut result: Vec<OwnerSite> = Vec::new();
+    let mut next_chain: u32 = 0;
+    while let Some((candidate, depth, branches)) = pending.pop() {
         node.span
             .ensure(depth < 64, "attachment root exceeds the expansion limit")?;
-        if candidate.tag == "use" {
+        let children = if candidate.tag == "use" {
             let name = program.template_name(candidate.span.file_id, candidate.name()?);
             let index = program
                 .templates
                 .get(&name)
                 .and_then(super::Template::index)
                 .ok_or_else(|| invalid(candidate.span, "unknown attachment template"))?;
-            pending.extend(
-                program.source.declarations[index]
-                    .children
-                    .iter()
-                    .map(|node| (node, depth + 1)),
-            );
-            continue;
-        }
-        if let Some(descriptor) = program
-            .custom_tag(&candidate.tag)
-            .and_then(|tag| tag.authoring_descriptor())
-        {
-            let has_role = match role {
-                PartRole::Primary => {
-                    !descriptor
-                        .parts
-                        .iter()
-                        .any(|part| part.role == PartRole::Decorator)
-                        && descriptor
-                            .parts
-                            .iter()
-                            .any(|part| part.role == PartRole::Primary)
+            &program.source.declarations[index].children
+        } else {
+            let custom = program.custom_tag(&candidate.tag);
+            if let Some(tag) =
+                custom.or_else(|| crate::schema::builtin_tag(&candidate.tag).copied())
+            {
+                let descriptor = tag
+                    .authoring_descriptor()
+                    .unwrap_or_else(|| tag.descriptor("fret-data", 1, tag.tag));
+                if descriptor.parts.iter().any(|part| part.role == role) {
+                    node.span.ensure(
+                        result.iter().all(|site| {
+                            branches.iter().any(|&(chain, arm)| {
+                                site.branches.iter().any(|&(other_chain, other_arm)| {
+                                    chain == other_chain && arm != other_arm
+                                })
+                            })
+                        }),
+                        "attachment requires one unambiguous owner",
+                    )?;
+                    result.push(OwnerSite {
+                        span: candidate.span,
+                        descriptor,
+                        branches,
+                    });
+                    continue;
                 }
-                PartRole::Decorator => descriptor
-                    .parts
-                    .iter()
-                    .any(|part| part.role == PartRole::Decorator),
-            };
-            if has_role {
-                node.span.ensure(
-                    result.is_none(),
-                    "attachment requires one unambiguous owner",
-                )?;
-                result = Some((candidate.span, descriptor));
+                if custom.is_some() {
+                    continue;
+                }
+            }
+            &candidate.children
+        };
+        if candidate.tag == "match" {
+            let chain = next_chain;
+            next_chain += 1;
+            for (arm_index, child) in children.iter().enumerate() {
+                let mut branches = branches.clone();
+                if child.tag == "match-arm" {
+                    branches.push((chain, arm_index));
+                }
+                pending.push((child, depth + 1, branches));
             }
             continue;
         }
-        pending.extend(candidate.children.iter().map(|node| (node, depth + 1)));
+        let mut chain = None;
+        for (arm_index, child) in children.iter().enumerate() {
+            let mut branches = branches.clone();
+            match child.tag.as_str() {
+                "if" => {
+                    chain = Some(next_chain);
+                    next_chain += 1;
+                }
+                "else-if" | "else" => {}
+                _ => chain = None,
+            }
+            if let Some(chain) = chain {
+                branches.push((chain, arm_index));
+            }
+            pending.push((child, depth + 1, branches));
+        }
     }
-    result.ok_or_else(|| invalid(node.span, "missing descriptor-approved attachment owner"))
+    node.span.ensure(
+        !result.is_empty(),
+        "missing descriptor-approved attachment owner",
+    )?;
+    Ok(result)
 }
 
 pub(super) fn validate_candidate(nodes: &[Desired]) -> Parsed<()> {
@@ -201,16 +249,23 @@ pub(super) fn validate_candidate(nodes: &[Desired]) -> Parsed<()> {
                     "ambiguous mounted attachment handle",
                 )?;
             }
-            attachments.extend(endpoint.attachment.as_ref());
+            attachments.extend(
+                endpoint
+                    .attachment
+                    .as_ref()
+                    .map(|attachment| (owner, attachment)),
+            );
         }
         pending.extend(&node.children);
     }
     let mut counts = FxHashMap::default();
     let mut claims = FxHashSet::default();
-    for attachment in attachments {
+    let mut parents = FxHashMap::default();
+    for (decorator, attachment) in attachments {
         let Some(&owner) = handles.get(&attachment.target) else {
             continue;
         };
+        parents.insert(decorator, (owner, attachment.span));
         let count = counts.entry(owner).or_insert(0);
         *count += 1;
         attachment
@@ -223,6 +278,14 @@ pub(super) fn validate_candidate(nodes: &[Desired]) -> Parsed<()> {
                 .is_none_or(|route| claims.insert((owner, route))),
             "conflicting exclusive attachment route",
         )?;
+    }
+    for &decorator in parents.keys() {
+        let mut seen = FxHashSet::default();
+        let mut current = decorator;
+        while let Some(&(primary, span)) = parents.get(&current) {
+            span.ensure(seen.insert(current), "cyclic decorator attachment")?;
+            current = primary;
+        }
     }
     Ok(())
 }

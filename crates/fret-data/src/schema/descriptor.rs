@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use super::{
-    PartPlacement, PortKind, PortPhase, PropSpec, PropType, StyleGroup, TagSpec, WireValue,
+    PartPlacement, PortKind, PortPhase, PropSpec, PropType, PropertyCoercion, StyleGroup, TagSpec,
+    VirtualSourcePolicy, WireValue,
 };
 use super::{canonical_json as json, effective};
 
@@ -97,9 +98,21 @@ record! {
         public_parts: Vec<PublicPartDescriptor>, adapters: Vec<AdapterDescriptor>,
         #[serde(deserialize_with = "required_nullable")] reset_contract: Option<ResetDescriptor>,
         material_uniforms: Vec<UniformDescriptor>, types: Vec<TypeDescriptor>,
-        assets: Vec<AssetDescriptor>, directives: Vec<DirectiveDescriptor>;
+        assets: Vec<AssetDescriptor>, directives: Vec<DirectiveDescriptor>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")] property_coercions: Vec<PropertyCoercionDescriptor>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")] port_domains: Vec<PortDomainDescriptor>,
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")] #[serde(serialize_with = "serialize_set", deserialize_with = "unique_set")] template_ref_props: BTreeSet<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")] virtual_source: Option<VirtualSourceDescriptor>;
         canonical_input: CanonicalInput
     }
+    pub struct PropertyCoercionDescriptor { property: String, runtime: String, conversion: PropertyCoercion }
+    pub struct PortDomainDescriptor {
+        port: String,
+        #[serde(default, skip_serializing_if = "is_false")] row_key: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")] integer_prop: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")] nullable_prop: Option<String>,
+    }
+    pub struct VirtualSourceDescriptor { slot: String, rows: String }
     pub struct PropertyDescriptor {
         key: String, #[serde(rename = "type")] kind: String, nullable: bool,
         #[serde(serialize_with = "serialize_set", deserialize_with = "unique_set")] modes: BTreeSet<BindingMode>, forward: bool,
@@ -670,6 +683,55 @@ pub fn validate_descriptor(descriptor: &TagDescriptor) -> Result<(), DescriptorE
             )?;
         }
     }
+    unique(
+        d.property_coercions
+            .iter()
+            .map(|spec| spec.property.as_str()),
+        "property coercion",
+    )?;
+    unique(
+        d.port_domains.iter().map(|spec| spec.port.as_str()),
+        "port domain",
+    )?;
+    for spec in &d.property_coercions {
+        require(
+            property(&spec.property)
+                .is_some_and(|p| p.kind == spec.conversion.source_type() && p.port.is_none())
+                && property(&spec.runtime).is_some_and(|p| {
+                    (p.kind == "Number" || spec.runtime == spec.property) && p.port.is_none()
+                }),
+            "invalid property coercion",
+        )?;
+    }
+    for spec in &d.port_domains {
+        let port = d.ports.iter().find(|port| port.id == spec.port);
+        require(
+            port.and_then(|port| property(&port.property))
+                .is_some_and(|p| {
+                    (!spec.row_key || p.kind == "RowKey")
+                        && (spec.integer_prop.is_none() || p.kind == "Number")
+                        && [spec.integer_prop.as_deref(), spec.nullable_prop.as_deref()]
+                            .into_iter()
+                            .flatten()
+                            .all(|flag| {
+                                property(flag).is_some_and(|p| p.kind == "Bool" && !p.nullable)
+                            })
+                }),
+            "invalid port write domain",
+        )?;
+    }
+    require(
+        d.template_ref_props
+            .iter()
+            .all(|key| property(key).is_some_and(|p| p.kind == "String")),
+        "invalid template-reference property",
+    )?;
+    if let Some(source) = &d.virtual_source {
+        require(
+            !source.slot.is_empty() && !source.rows.is_empty() && !d.adapters.is_empty(),
+            "invalid virtual source policy",
+        )?;
+    }
     if let Some(positional) = &d.positional {
         require(
             property(positional).is_some_and(|p| {
@@ -1068,7 +1130,7 @@ fn shared_definition_matches(d: &TagDescriptor, p: &PropertyDescriptor, common: 
             ("value", _) if p.port.is_some() => true,
             ("item-key", _) => p.kind == "RowKey",
             ("id", "render-slot" | "render_slot") => p.kind == "Int",
-            ("placement-inset" | "backdrop-blur", "command_palette") => p.kind == "Length",
+
             _ => false,
         };
     let baseline = effective::property_effects(&d.key, &p.key).0;
@@ -1297,6 +1359,13 @@ impl DescriptorCatalog {
         )?;
         let projected = registration.descriptor(package, actual.contract, &actual.behavior);
         require(
+            actual.property_coercions == projected.property_coercions
+                && actual.port_domains == projected.port_domains
+                && actual.template_ref_props == projected.template_ref_props
+                && actual.virtual_source == projected.virtual_source,
+            "runtime tag metadata mismatch",
+        )?;
+        require(
             actual.parts == projected.parts,
             "runtime part contract mismatch",
         )?;
@@ -1385,16 +1454,12 @@ fn property_kind(kind: PropType) -> String {
 
 fn project_property(tag: &str, prop: PropSpec) -> PropertyDescriptor {
     let (effects, groups) = effective::property_effects(tag, prop.name);
-    let source_type = effective::lowering_type(tag, prop.name);
-    let nullable = matches!(prop.kind, PropType::Any) && source_type != Some("RowKey");
-    let mut kind = property_kind(prop.kind);
-    let mut codec = None;
-    if let Some(source_type) = source_type {
-        kind = source_type.into();
-        if source_type == "Length" {
-            codec = Some("logical-px".into());
-        }
-    }
+    let source_type = effective::lowering_type(tag, prop.name)
+        .filter(|ty| matches!(*ty, "Size" | "List<TrackSize>"));
+    let nullable = matches!(prop.kind, PropType::Any);
+    let kind = source_type
+        .map(str::to_owned)
+        .unwrap_or_else(|| property_kind(prop.kind));
     PropertyDescriptor {
         key: prop.name.into(),
         kind,
@@ -1410,7 +1475,7 @@ fn project_property(tag: &str, prop: PropSpec) -> PropertyDescriptor {
             )
             .map(str::to_owned)
             .collect(),
-        codec,
+        codec: None,
         required: prop.required,
         default: None,
         effects: effects.iter().copied().collect(),
@@ -1434,12 +1499,38 @@ impl TagSpec {
                 .filter(|p| !locals.contains(p.name))
                 .map(|p| project_property(self.tag, p)),
         );
-        for name in ["hold-duration", "delay"] {
-            if effective::lowering_type(self.tag, name).is_some() && !locals.contains(name) {
-                properties.push(project_property(
-                    self.tag,
-                    PropSpec::new(name, PropType::Scalar),
-                ));
+        for coercion in self.property_coercions {
+            let mut property = project_property(
+                self.tag,
+                PropSpec::new(coercion.property, coercion.conversion.source_kind()),
+            );
+            property.kind = coercion.conversion.source_type().into();
+            if coercion.conversion == PropertyCoercion::LengthPxToF64 {
+                property.codec = Some("logical-px".into());
+            }
+            if let Some(existing) = properties
+                .iter_mut()
+                .find(|prop| prop.key == coercion.property)
+            {
+                property.required = existing.required;
+                *existing = property;
+            } else {
+                properties.push(property);
+            }
+        }
+        for port in self.ports() {
+            if let Some(domain) = self.port_domain(port.name) {
+                for property in properties.iter_mut().filter(|property| {
+                    property.key == port.name || port.default_prop == Some(property.key.as_str())
+                }) {
+                    if domain.row_key {
+                        property.kind = "RowKey".into();
+                        property.nullable = false;
+                    }
+                    if domain.nullable_prop.is_some() {
+                        property.nullable = true;
+                    }
+                }
             }
         }
         let metadata = self.control_metadata();
@@ -1550,27 +1641,13 @@ impl TagSpec {
                 })
             })
             .collect();
-        let parts = self
+        let mut parts: Vec<_> = self
             .parts()
             .iter()
             .map(|part| PartDescriptor {
                 id: part.name.into(),
-                role: if package == "fret-base"
-                    && part.name == "trigger"
-                    && matches!(self.tag, "tooltip" | "hover_card" | "popover")
-                {
-                    PartRole::Decorator
-                } else {
-                    PartRole::Primary
-                },
-                routes: if package == "fret-base"
-                    && part.name == "trigger"
-                    && matches!(self.tag, "base_button" | "hold_button" | "popover")
-                {
-                    ["context".into()].into()
-                } else {
-                    BTreeSet::new()
-                },
+                role: part.role,
+                routes: part.routes.iter().map(|route| (*route).into()).collect(),
                 placement: match part.placement {
                     PartPlacement::DirectChild => Placement::Child,
                     PartPlacement::Descendant => Placement::Descendant,
@@ -1593,6 +1670,20 @@ impl TagSpec {
                 pair: part.paired_key.map(str::to_owned),
             })
             .collect();
+        if let Some((role, routes)) = self.root_part {
+            parts.push(PartDescriptor {
+                id: "root".into(),
+                role,
+                placement: Placement::Root,
+                min: 1,
+                max: Some(1),
+                parent: None,
+                required_when: None,
+                key: None,
+                pair: None,
+                routes: routes.iter().map(|route| (*route).into()).collect(),
+            });
+        }
         let mut outputs = BTreeMap::new();
         for name in metadata.visual_outputs {
             outputs.insert(*name, "root");
@@ -1677,12 +1768,47 @@ impl TagSpec {
             },
             active_descendant: metadata.active_descendant_target.map(|part| part.0.into()),
             public_parts: Vec::new(),
-            adapters: Vec::new(),
-            reset_contract: None,
+            adapters: self.adapters.map_or_else(Vec::new, |adapters| adapters()),
+            reset_contract: self.reset_contract.map(|reset| ResetDescriptor {
+                id: reset.id.into(),
+                revoke: reset.revoke.iter().map(|value| (*value).into()).collect(),
+                restore: reset.restore.iter().map(|value| (*value).into()).collect(),
+            }),
             material_uniforms: Vec::new(),
             types: self.record_types(),
             assets: Vec::new(),
             directives: Vec::new(),
+            property_coercions: self
+                .property_coercions
+                .iter()
+                .map(|spec| PropertyCoercionDescriptor {
+                    property: spec.property.into(),
+                    runtime: spec.runtime.into(),
+                    conversion: spec.conversion,
+                })
+                .collect(),
+            port_domains: self
+                .port_domains
+                .iter()
+                .map(|spec| PortDomainDescriptor {
+                    port: spec.port.into(),
+                    row_key: spec.row_key,
+                    integer_prop: spec.integer_prop.map(str::to_owned),
+                    nullable_prop: spec.nullable_prop.map(str::to_owned),
+                })
+                .collect(),
+            template_ref_props: self
+                .template_ref_props
+                .iter()
+                .map(|value| (*value).into())
+                .collect(),
+            virtual_source: match self.virtual_source_policy {
+                VirtualSourcePolicy::Adapter => None,
+                VirtualSourcePolicy::SlotThenRows { slot, rows } => Some(VirtualSourceDescriptor {
+                    slot: slot.into(),
+                    rows: rows.into(),
+                }),
+            },
             canonical_input: CanonicalInput::default(),
         }
     }

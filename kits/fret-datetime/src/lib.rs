@@ -5,7 +5,9 @@
 #![forbid(unsafe_code)]
 
 pub mod calendar;
+pub mod date_field;
 pub mod date_picker;
+pub mod date_time_picker;
 pub mod format;
 pub mod mount;
 pub mod semantics;
@@ -14,11 +16,13 @@ pub mod time_picker;
 mod edit;
 
 pub use calendar::{
-    CalendarCell, CalendarKeyAction, CalendarOptions, CalendarSelection, CalendarSelectionMode,
-    CalendarState, DateConstraint, DateFilter, DateRange, MonthGrid, MonthGridHeight,
-    RangeDisabledPolicy, WeekStart,
+    CalendarCell, CalendarKeyAction, CalendarOptions, CalendarPeriod, CalendarSelection,
+    CalendarSelectionMode, CalendarState, CalendarView, DateConstraint, DateFilter, DateRange,
+    DateValidationError, MonthGrid, WeekStart,
 };
-pub use date_picker::{DatePickerError, DatePickerState, DatePickerValidation};
+pub use date_field::{DateFieldOptions, DateFieldState, DateSegment, DateSegmentValue};
+pub use date_picker::{DatePickerState, DatePickerValidation};
+pub use date_time_picker::{DateTimePickerError, DateTimePickerState};
 pub use edit::{PickerEdit, PickerEditKey, PickerUpdate};
 pub use format::{
     CalendarLocaleLabels, DateFormatSpec, DateOrder, DateTimeParseError, HourCycle, TimeFormatSpec,
