@@ -3,7 +3,7 @@
 import "button.fret"
 import "overlay_motion.fret"
 import "@fret-ui/icons/index.fret" as icons
-export enum DialogPresentation { modal, embedded }
+export enum DialogPresentation { Modal, Embedded }
 
 @style-facts {
     presentation: DialogPresentation
@@ -19,7 +19,7 @@ export style (.app-dialog-panel) {
     padding: $(space.xl)
     radius: $(radius.xl)
 }
-style (.app-dialog-panel[presentation=embedded]) {
+style (.app-dialog-panel[presentation=Embedded]) {
     box-shadow: $(shadow.control)
 }
 export style (.app-dialog-panel.app-overlay-motion) {
@@ -57,7 +57,7 @@ export style (.app-dialog-footer) {
 }
 export template Dialog {
     param inout open: Bool = false
-    param presentation: DialogPresentation = modal
+    param presentation: DialogPresentation = Modal
     param role: String = "dialog"
     param title: String = "Project settings"
     param description: String = ""
@@ -177,7 +177,7 @@ export template Dialog {
                 }
             }
             if (open) {
-                col &dialog_panel @fact(presentation, embedded) {
+                col &dialog_panel @fact(presentation, Embedded) {
                     key: "dialog_panel"
                     class: "app-overlay-surface app-dialog-panel"
                     width: 100%

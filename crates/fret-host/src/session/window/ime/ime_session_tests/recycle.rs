@@ -48,7 +48,7 @@ template Row {
     state caption: String = ""
     box {
         key: "row"; width: 100%; height: 70px; flex-direction: "column";
-        on transition-end => emit flip_complete()
+        on transition_end => emit flip_complete()
         drag_number {
             key: "number"; value <=> amount;
             box @part(handle) { key: "handle"; width: 50px; height: 22px; }

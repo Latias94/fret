@@ -206,18 +206,13 @@ template Main {
     let rel_input = tree.find_by_key(root, "rel_input").unwrap();
     let _ = tree.set_focus_in(root, rel_input);
     tree.set_text_editing(rel_input, true);
+    let select_all_modifier = tree.shortcut_platform().primary_modifiers();
     runtime.dispatch(
         &mut tree,
         &mut store,
         root,
         InputEvent::KeyDown {
-            stroke: KeyStroke::logical(
-                KeyCode::Character("a".into()),
-                Modifiers {
-                    ctrl: true,
-                    ..Default::default()
-                },
-            ),
+            stroke: KeyStroke::logical(KeyCode::Character("a".into()), select_all_modifier),
             repeat: false,
         },
         Default::default(),

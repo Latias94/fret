@@ -88,7 +88,7 @@ fn contrast(first: Color, second: Color) -> f32 {
 }
 
 const HC_APP: &str = r#"
-import "@fret-ui/app/themes/high-contrast.fret"
+import "@fret-ui/app/themes/high_contrast.fret"
 import "@fret-ui/app/components/data_grid.fret"
 import "@fret-ui/app/components/scroll_area.fret"
 "#;
@@ -196,7 +196,7 @@ fn combobox_option_keeps_its_active_indicator_during_pointer_press() {
 
 #[test]
 fn table_selection_stays_visible_when_hovered_without_keyboard_focus() {
-    for theme in ["light", "dark", "high-contrast"] {
+    for theme in ["light", "dark", "high_contrast"] {
         let mut ui = mount(
             &format!(
                 r#"
@@ -258,7 +258,7 @@ fn studio_property_exposes_state_and_a_copyable_reason() {
         import "@fret-ui/studio/components/property_row.fret"
         "#,
         r#"
-        PropertyRow(label: "Exposure", mixed: true, keyframe_state: driven,
+        PropertyRow(label: "Exposure", mixed: true, keyframe_state: Driven,
             reason: "Driven by lighting rig")
         PropertyRow(label: "Gain", keyframed: true)
         "#,
@@ -347,7 +347,7 @@ fn studio_virtual_asset_grid_keeps_one_tab_stop_and_moves_its_active_option() {
         import "@fret-ui/studio/components/asset_grid.fret"
         "#,
         r#"
-        AssetGrid(virtual: true, content_height: 112) {
+        AssetGrid(virtualized: true, content_height: 112) {
             row {
                 AssetTile(asset_key: "a", label: "Scene") {
                     root { width: 90px; height: 54px }

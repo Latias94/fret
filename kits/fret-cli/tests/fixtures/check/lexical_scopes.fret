@@ -32,7 +32,7 @@ template Content {
     }
 }
 template Wrapper {
-    Content() @theme(apply: "wrapper") {
+    Content() @theme(apply: wrapper) {
         slot body {
             slot body {
                 box {
@@ -44,7 +44,7 @@ template Wrapper {
 }
 template Main {
     box &popup_parent {
-        box @anchor-to(&opener) @theme(apply: "toolbar") {
+        box @anchor-to(&opener) @theme(apply: toolbar) {
             layer: "popover"
             open: true
             border-color: $(opener-accent)
@@ -60,11 +60,11 @@ template Main {
         }
         box &opener
     }
-    box @theme(apply: "light") {
+    box @theme(apply: light) {
         @tokens {
             caller-accent: #abcdef
         }
-        Content() @theme(apply: "wrapper")
+        Content() @theme(apply: wrapper)
         Wrapper() {
             slot body {
                 box {

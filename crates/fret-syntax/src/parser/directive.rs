@@ -309,13 +309,8 @@ impl<'a> Parser<'a> {
             }
             Read::Ref => self.reference(),
             Read::Record => self.record_expr(),
-            Read::MotionName => self.motion_reference(|p| {
-                p.string();
-            }),
             Read::ThemeApplication if self.kind() == K::LBracket => self.list_expr(),
-            Read::ThemeApplication => {
-                self.motion_reference(|p| p.node(K::LiteralExpr, Self::literal))
-            }
+            Read::MotionName | Read::ThemeApplication => self.name(),
             Read::StaticCount if self.kind() == K::Ident => self.name(),
             Read::StaticCount => {
                 self.numeric(Num::Uint);

@@ -31,7 +31,7 @@ style (.app-tabs-list) {
     radius: $(radius.md)
 }
 style (.app-tabs-list[data-orientation="vertical"]) {
-    width: "auto"
+    width: auto
     flex-direction: "column"
     flex-shrink: 0
 }

@@ -318,14 +318,10 @@ impl DocumentIndex {
                     );
                 }
             }
-            K::Provide | K::Consume => {
-                if let Some(token) = string_token(node) {
-                    self.string_reference(R::Context, token.text(), token.range());
-                }
-                if node.kind() == K::Consume
-                    && let Some(alias) = direct_tokens(node)
-                        .skip_while(|token| token.text() != "as")
-                        .nth(1)
+            K::Consume => {
+                if let Some(alias) = direct_tokens(node)
+                    .skip_while(|token| token.text() != "as")
+                    .nth(1)
                     && alias.kind() == K::Ident
                 {
                     let mut scope = scope_of(node, LEXICAL_SCOPES);
@@ -363,6 +359,7 @@ impl DocumentIndex {
                     K::EmitOp => R::Action,
                     K::Provide | K::Consume => R::Context,
                     K::Case | K::Edge => R::EnumCase,
+                    K::Track => R::Keyframes,
                     K::DirectiveField => {
                         let Some(kind) = directive_field_reference(parent) else {
                             return;
@@ -375,9 +372,6 @@ impl DocumentIndex {
                     .filter(|token| token.kind() == K::Ident)
                     .collect();
                 self.qualified_reference(kind, &tokens);
-            }
-            K::LiteralExpr if theme_application_reference(node) == Some(R::Theme) => {
-                self.motion_reference(R::Theme, node);
             }
             K::Selector | K::FlatSelector => {
                 let names: Vec<_> = node
@@ -456,9 +450,6 @@ impl DocumentIndex {
                 }
             }
             K::ExportPart => self.collect_public_part(node),
-            K::Track if identifier(node, 0).is_some_and(|token| token.text() == "play") => {
-                self.motion_reference(R::Keyframes, node);
-            }
             K::DirectiveAttachment | K::StandaloneLeaf | K::StandaloneBlock => {
                 self.collect_directive(node, motion_tokens);
             }
@@ -619,27 +610,14 @@ impl DocumentIndex {
                     self.symbol_in_scope(node, S::PrivatePart, text, range, bytes(owner.range()));
                 }
             }
-            "animation" | "exit" => {
-                if let Some(field) = directive_field(&payload, "frames")
-                    .filter(|field| direct_tokens(field).any(|token| token.kind() == K::Colon))
-                {
-                    self.motion_reference(ReferenceKind::Keyframes, &field);
-                } else {
-                    self.positional_motion_reference(node, motion_tokens);
-                }
+            "animation" | "exit"
+                if directive_field(&payload, "frames").is_none_or(|field| {
+                    !direct_tokens(&field).any(|token| token.kind() == K::Colon)
+                }) =>
+            {
+                self.positional_motion_reference(node, motion_tokens);
             }
             _ => {}
-        }
-    }
-
-    fn motion_reference(&mut self, kind: ReferenceKind, node: &SyntaxNode) {
-        if let Some(token) = string_token(node) {
-            self.string_reference(kind, token.text(), token.range());
-        } else if let Some(name) = child(node, K::Name) {
-            let tokens = direct_tokens(&name)
-                .filter(|token| token.kind() == K::Ident)
-                .collect::<Vec<_>>();
-            self.qualified_reference(kind, &tokens);
         }
     }
 
@@ -661,14 +639,6 @@ impl DocumentIndex {
             .filter(|token| !token.kind.is_trivia());
         let Some(mut token) = args.next() else { return };
         let text = |token: &LexToken| &source[token.range.start as usize..token.range.end as usize];
-        let kind = ReferenceKind::Keyframes;
-        if matches!(token.kind, K::String | K::Raw) {
-            if args.next().is_some_and(|next| next.kind == K::RParen) {
-                self.string_reference(kind, text(token), token.range);
-            }
-            return;
-        }
-
         let mut names = Vec::new();
         loop {
             if token.kind != K::Ident || !value_name(text(token)) {
@@ -684,54 +654,7 @@ impl DocumentIndex {
                 _ => return,
             }
         }
-        self.reference_path(kind, names.into_iter());
-    }
-
-    fn string_reference(&mut self, kind: ReferenceKind, text: &str, range: TextRange) {
-        let Some(decoded) = fret_syntax::decode_string_literal(text) else {
-            return;
-        };
-        if !decoded.split("::").all(value_name) {
-            return;
-        }
-        let Some(opener) = text.find('"') else {
-            return;
-        };
-        let mut source = &text[opener + 1..];
-        let mut start = range.start + opener as u32 + 1;
-        let mut segments = decoded.split("::").peekable();
-        let mut qualifier = None;
-        while let Some(segment) = segments.next() {
-            let alias = segments.peek().is_some();
-            // Valid names are ASCII. A cooked escape in a name can only be a Unicode scalar escape.
-            let Some(name) = encoded_prefix(source, segment.len()) else {
-                return;
-            };
-            let end = start + name.len() as u32;
-            self.reference(
-                if alias {
-                    ReferenceKind::ImportAlias
-                } else {
-                    kind
-                },
-                segment,
-                qualifier.clone(),
-                TextRange::new(start, end),
-                None,
-            );
-            if alias {
-                let Some(separator) = encoded_prefix(&source[name.len()..], 2) else {
-                    return;
-                };
-                let consumed = name.len() + separator.len();
-                source = &source[consumed..];
-                start += consumed as u32;
-                qualifier = Some(qualifier.map_or_else(
-                    || segment.to_owned(),
-                    |prefix| format!("{prefix}::{segment}"),
-                ));
-            }
-        }
+        self.reference_path(ReferenceKind::Keyframes, names.into_iter());
     }
 
     fn collect_public_part(&mut self, node: &SyntaxNode) {
@@ -944,6 +867,7 @@ fn directive_field_reference(field: &SyntaxNode) -> Option<ReferenceKind> {
     let directive = key(field.parent()?.parent()?)?;
     match (trimmed(&directive).0, trimmed(&key(field)?).0) {
         ("theme", "apply") => Some(ReferenceKind::Theme),
+        ("animation", "frames") => Some(ReferenceKind::Keyframes),
         ("bounded", "max")
         | ("virtual", "capacity" | "rows" | "cols" | "overscan" | "frozen-rows" | "frozen-cols") => {
             Some(ReferenceKind::Constant)
@@ -993,25 +917,4 @@ const LEXICAL_SCOPES: &[K] = &[
     K::Module,
 ];
 
-pub(super) fn value_name(name: &str) -> bool {
-    name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
-        && name.split('_').all(|segment| {
-            !segment.is_empty()
-                && segment
-                    .bytes()
-                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
-        })
-}
-
-fn encoded_prefix(text: &str, decoded_len: usize) -> Option<&str> {
-    let mut rest = text;
-    for _ in 0..decoded_len {
-        let len = if rest.starts_with("\\u{") {
-            rest.find('}')? + 1
-        } else {
-            1
-        };
-        rest = rest.get(len..)?;
-    }
-    text.get(..text.len() - rest.len())
-}
+pub(super) use fret_syntax::is_value_name as value_name;

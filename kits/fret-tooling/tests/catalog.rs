@@ -283,7 +283,7 @@ fn scrubber_docs_and_skin_are_driven_by_the_descriptor() {
     for item in [
         "timeline::Scrubber",
         "visibility` - Presence",
-        "visibility-change",
+        "visibility_change",
         "scrubbing",
         "marker-label",
         "Owner `track`",

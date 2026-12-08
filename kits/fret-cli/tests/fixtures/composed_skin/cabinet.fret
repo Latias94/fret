@@ -1,9 +1,10 @@
 @fret(1)
 
 extern receiver_band: String = "receiver.band"
+export context cabinet_band: String
 export template RecordCabinet {
     param caption: String = "Signal log"
-    provide "cabinet.band" <=> receiver_band
+    provide cabinet_band <=> receiver_band
     box &cabinet {
         width: 320px
         height: 260px

@@ -720,7 +720,7 @@ async fn completions_resolve_partial_documents_and_context() {
 }
 
 #[tokio::test]
-async fn quoted_motion_and_theme_references_navigate_to_visible_exports() {
+async fn nominal_motion_and_theme_references_navigate_nested_exports() {
     let directory = tempfile::tempdir().unwrap();
     let root = dunce::canonicalize(directory.path()).unwrap();
     let leaf = "@fret(1)\nexport keyframes pulse { to { opacity: 1 } }\nexport theme dark {}\ntheme private {}\n";
@@ -731,10 +731,10 @@ enum Stage { Ready, Done }
 template Main {
     state step: Stage = Ready
     choreography flow(step) {
-        from Ready -> Done { &panel { play "ui::skin::pulse" duration: 80ms curve: "linear" } }
+        from Ready -> Done { &panel { play ui::skin::pulse duration: 80ms curve: "linear" } }
     }
-    box &panel @theme(apply: "ui::skin::dark") @animation(track: "base", frames: "ui::skin::pulse", duration: 80ms, curve: "linear")
-    box @theme(apply: "ui::skin::private")
+    box &panel @theme(apply: ui::skin::dark) @animation(track: "base", frames: ui::skin::pulse, duration: 80ms, curve: "linear")
+    box @theme(apply: ui::skin::private)
 }
 "#;
     for (name, text) in [
@@ -756,7 +756,7 @@ template Main {
         "{diagnostics:?}"
     );
     for (name, line) in [("pulse", 1), ("dark", 2)] {
-        let offset = entry.find(&format!("::{name}\"")).unwrap() + 2;
+        let offset = entry.find(&format!("::{name}")).unwrap() + 2;
         let site = at(&main_uri, entry, offset);
         let definitions = lsp.request("textDocument/definition", site.clone()).await;
         assert_eq!(definitions[0]["uri"], motion_uri.as_str());
@@ -1172,7 +1172,7 @@ template Main {
     choreography flow(step) {
         from Ready -> Done { &panel { play ui::reveal duration: 80ms curve: "linear" } }
     }
-    box &panel @theme(apply: "ui::dusk") @animation(track: "base", frames: r"ui::reveal", duration: 80ms, curve: "linear", phase: "exit")
+    box &panel @theme(apply: ui::dusk) @animation(track: "base", frames: ui::reveal, duration: 80ms, curve: "linear", phase: "exit")
 }
 "#;
     for (file, text) in [
@@ -1239,7 +1239,7 @@ template Main {
 
     for (version, directive) in [(2, "@animation("), (3, "@exit(")] {
         let shorthand = entry.replace(
-            r#"@animation(track: "base", frames: r"ui::reveal", duration: 80ms, curve: "linear", phase: "exit")"#,
+            r#"@animation(track: "base", frames: ui::reveal, duration: 80ms, curve: "linear", phase: "exit")"#,
             &format!("{directive}ui::reveal)"),
         );
         lsp.change(&main_uri, version, json!([{"text": shorthand}]))

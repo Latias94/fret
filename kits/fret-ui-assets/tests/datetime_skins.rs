@@ -44,6 +44,7 @@ const TIME_PICKER: &str = "test.time";
 
 fn mount(theme: &str, rtl: bool, size: (f32, f32), body: &str, store: DataStore) -> FretTester {
     let direction = if rtl { "rtl" } else { "ltr" };
+    let theme = theme.replace('-', "_");
     let source = format!(
         r#"@fret(1)
 import "@fret-ui/app/index.fret"

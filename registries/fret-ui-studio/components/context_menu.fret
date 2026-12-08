@@ -202,7 +202,7 @@ layer components {
         color: $(text.disabled)
     }
 }
-export enum MenuEntryKind { command, checkbox, radio, heading }
+export enum MenuEntryKind { Command, Checkbox, Radio, Heading }
 
 export struct MenuOption {
     id: RowKey
@@ -212,7 +212,7 @@ export struct MenuOption {
     disabled: Bool = false
     separator: Bool = false
     variant: String = "default"
-    kind: MenuEntryKind = command
+    kind: MenuEntryKind = Command
     group: String = ""
     checked: Bool? = null
     default_checked: Bool? = null
@@ -227,7 +227,7 @@ export struct MenuEntry {
     disabled: Bool = false
     separator: Bool = false
     variant: String = "default"
-    kind: MenuEntryKind = command
+    kind: MenuEntryKind = Command
     group: String = ""
     checked: Bool? = null
     default_checked: Bool? = null
@@ -288,11 +288,11 @@ template StudioMenuCaption {
             flex-shrink: 0
             if (indicator) {
                 icon &checkmark @part(indicator) {
-                    path: item.kind == "radio" ? "M12 7a5 5 0 1 0 0 10a5 5 0 1 0 0 -10" : $(icons::icon.check)
+                    path: item.kind == MenuEntryKind::Radio ? "M12 7a5 5 0 1 0 0 10a5 5 0 1 0 0 -10" : $(icons::icon.check)
                     class: "studio-context-check studio-context-ink"
                     width: 14px
                     height: 14px
-                    stroke-width: item.kind == "radio" ? 0 : 2.57
+                    stroke-width: item.kind == MenuEntryKind::Radio ? 0 : 2.57
                     stroke-linecap: "round"
                     stroke-linejoin: "round"
                 }
@@ -316,7 +316,7 @@ template StudioMenuCheckable {
     param check_request: Action<MenuCheckRequest>? = null
     event select(RowKey)
     state initial_checked: Bool = item.default_checked == true
-    if (item.kind == "radio") {
+    if (item.kind == MenuEntryKind::Radio) {
         menu_item_radio &radio @part(entry) @class(destructive, item.variant == "destructive") {
             class: "studio-context-option"
             item-key: item.id
@@ -357,7 +357,7 @@ template StudioMenuEntry {
             role: "separator"
             aria-orientation: "horizontal"
         }
-    } else if (item.kind == "heading") {
+    } else if (item.kind == MenuEntryKind::Heading) {
         text &heading {
             class: "studio-context-heading"
             value: item.label
@@ -366,7 +366,7 @@ template StudioMenuEntry {
         StudioMenuCheckable &controlled_check(item: item, checked: item.checked, check_request: check_request) {
             on select(key) => emit self::select(key)
         }
-    } else if (item.kind == "radio" || item.kind == "checkbox" || item.default_checked != null) {
+    } else if (item.kind == MenuEntryKind::Radio || item.kind == MenuEntryKind::Checkbox || item.default_checked != null) {
         StudioMenuCheckable &local_check(item: item) {
             on select(key) => emit self::select(key)
         }
@@ -530,7 +530,7 @@ export template ContextMenu {
         menu &context_menu @part(entry) ...root {
             menu-group: menu_group
             open <=>? open
-            on open-change(next) => {
+            on open_change(next) => {
                 if (next == true) { emit self::open() }
             }
             disabled: disabled
@@ -562,14 +562,14 @@ export template ContextMenu {
             open <=>? open
             disabled: disabled
             placement-point: point
-            on context-menu => {
+            on context_menu => {
                 if (!disabled) { emit self::open() }
             }
             if (has_slot("target")) {
                 box &context_target @part(trigger) {
                     key: "context_target"
                     focusable: false
-                    on context-menu => {
+                    on context_menu => {
                         if (!disabled) { emit self::open() }
                     }
                     slot target
@@ -601,7 +601,7 @@ export template ContextMenu {
                     key: "context_target"
                     focusable: false
                     aria-label: label
-                    on context-menu => {
+                    on context_menu => {
                         if (!disabled) {
                             set context_open = true
                             emit self::open()
@@ -615,7 +615,7 @@ export template ContextMenu {
                     class: "studio-context-target"
                     focusable: true
                     aria-label: label
-                    on context-menu => {
+                    on context_menu => {
                         if (!disabled) {
                             set context_open = true
                             emit self::open()

@@ -37,7 +37,7 @@ fn package_names_link_through_a_selective_barrel() {
 import { Panel as Card, night, appear } from "index.fret"
 template Main {
     Card @theme(apply: night);
-    box @animation(track: "entry", frames: "appear", duration: 100ms, curve: "linear");
+    box @animation(track: "entry", frames: appear, duration: 100ms, curve: "linear");
     box { key: "public_skin"; class: "public-skin" }
 }
 "#;
@@ -1252,34 +1252,29 @@ fn public_part_animation_authorizes_the_linked_keyframes_tracks() {
     let entry = r#"@fret(1)
 import { fade as appear } from "./motion.fret"
 style (Card::part(face)) {
-    @animation(track: "part", frames: FRAMES, duration: 1s, curve: "linear")
+    @animation(track: "part", frames: appear, duration: 1s, curve: "linear")
 }
 template Card { box export @part(face) { key: "face" } }
 template Main { Card; }
 "#;
     let motion = "@fret(1)\nexport keyframes fade { from { opacity: 0.25 } to { opacity: 0.75 } }";
-    for reference in ["appear", "\"appear\""] {
-        let entry = entry.replace("FRAMES", reference);
-        let program = load(
-            "main.fret",
-            &[("main.fret", &entry), ("motion.fret", motion)],
-        )
-        .unwrap()
-        .compile(&[])
+    let program = load(
+        "main.fret",
+        &[("main.fret", entry), ("motion.fret", motion)],
+    )
+    .unwrap()
+    .compile(&[])
+    .unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mount = program
+        .mount(&mut tree, &mut store, "Main", Default::default())
         .unwrap();
-        let mut tree = UiTree::new();
-        let mut store = DataStore::new();
-        let mount = program
-            .mount(&mut tree, &mut store, "Main", Default::default())
-            .unwrap();
-        let face = tree.find_by_key(mount.root(), "face").unwrap();
-        assert!(tree.tick_animations(0.5));
-        assert_eq!(tree.style(face).unwrap().opacity, 0.5, "{reference}");
-    }
+    let face = tree.find_by_key(mount.root(), "face").unwrap();
+    assert!(tree.tick_animations(0.5));
+    assert_eq!(tree.style(face).unwrap().opacity, 0.5);
 
-    let entry = entry
-        .replace("FRAMES", "appear")
-        .replace("style (Card", "import \"unrelated.fret\"\nstyle (Card");
+    let entry = entry.replace("style (Card", "import \"unrelated.fret\"\nstyle (Card");
     let unrelated = "@fret(1)\nkeyframes appear { from { opacity: 0.5 } }";
     for track in ["translate-x: 20px", "@cue(marker, \"motion/disallowed\")"] {
         let motion = format!("@fret(1)\nexport keyframes fade {{ from {{ {track} }} }}");
@@ -1422,17 +1417,19 @@ template Main {{ {body} }}
 }
 
 #[test]
-fn theme_list_spreads_apply_local_const_and_inline_lists_in_source_order() {
+fn theme_list_spreads_link_nominal_names_in_source_order() {
     let entry = r#"@fret(1)
 theme early { style (.panel) { opacity: 0.125 } }
 theme base { style (.panel) { opacity: 0.25; width: 22px } }
 theme overlay { style (.panel) { opacity: 0.5; height: 34px } }
 theme high_contrast { style (.panel) { opacity: 0.75 } }
-const overrides: List<String> = ["overlay"]
-const base_layers: List<String> = ["base", ...overrides]
+const base: String = "Base palette"
+const overlay: String = "Overlay palette"
+const overrides: List<String> = [overlay]
+const base_layers: List<String> = [base, ...overrides]
 template Main {
     box @theme(apply: [early, ...base_layers, high_contrast]) { key: "full"; class: "panel" }
-    box @theme(apply: [early, ...base_layers]) { key: "spread"; class: "panel" }
+    box @theme(apply: [early, ...[base, ...[overlay]]]) { key: "spread"; class: "panel" }
     box @theme(apply: [...[base], early]) { key: "inline"; class: "panel" }
 }
 "#;
@@ -1478,6 +1475,21 @@ fn theme_list_spreads_report_unknown_or_unsupported_operands_at_their_spans() {
             operand
         );
     }
+}
+
+#[test]
+fn theme_application_rejects_a_quoted_item_in_a_const_spread() {
+    let entry = r#"@fret(1)
+theme base {}
+const layers: List<String> = ["base"]
+template Main { box @theme(apply: [...layers]); }
+"#;
+    let error = fret_data::parse_blueprint(entry).unwrap_err();
+    assert!(error.message.contains("expected a theme name"), "{error}");
+    assert_eq!(
+        &entry[error.span.start..error.span.start + error.span.len],
+        "\"base\""
+    );
 }
 
 #[test]

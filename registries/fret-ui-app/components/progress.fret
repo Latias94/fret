@@ -67,7 +67,7 @@ style (.app-progress-fill:rtl) {
 style (.app-progress-fill.indeterminate) {
     @animation(
         track: "app-progress-travel",
-        frames: "app_progress_travel",
+        frames: app_progress_travel,
         duration: 900.0ms,
         curve: "ease-in-out",
         iterations: "infinite",
@@ -89,7 +89,7 @@ style (.app-spinner) {
 style (.app-spinner-icon.animated) {
     @animation(
         track: "app-spinner-turn",
-        frames: "app_spinner_turn",
+        frames: app_spinner_turn,
         duration: 850.0ms,
         curve: "linear",
         iterations: "infinite"

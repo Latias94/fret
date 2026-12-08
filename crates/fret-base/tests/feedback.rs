@@ -34,7 +34,7 @@ template Quarry {
         flex-direction: "column"
         dialog &gate { key: "gate";
             open: gate_open
-            on open-change(open) => emit request_gate(open)
+            on open_change(open) => emit request_gate(open)
             box &lever @part(trigger) { key: "lever";
                 width: 40px
                 height: 24px
@@ -249,7 +249,7 @@ template Tidepool {
             flex-direction: "column"
             dialog &hatch { key: "hatch";
                 open: gate_open
-                on open-change(open) => emit steer_hatch(open)
+                on open_change(open) => emit steer_hatch(open)
                 box {
                     box &rope @part(trigger) { key: "rope";
                         width: 48px
@@ -1544,7 +1544,7 @@ fn toast_exit_reserves_slot_and_identity_until_motion_finishes() {
             }
         }
         style (.notice) {
-            @animation(track: "fade", frames: "fade", duration: 100.0ms, curve: "linear", phase: "exit")
+            @animation(track: "fade", frames: fade, duration: 100.0ms, curve: "linear", phase: "exit")
         }
         template Main {
             toast_viewport &deck { key: "deck";

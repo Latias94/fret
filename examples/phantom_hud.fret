@@ -148,7 +148,7 @@ export template PhantomHud {
 
     choreography cutin_flow(cutin_phase) {
         from Resting -> Active {
-            &cutin { play "cutin_in" duration: 160ms curve: "ease-out" phase: enter }
+            &cutin { play cutin_in duration: 160ms curve: "ease-out" phase: enter }
         }
     }
 

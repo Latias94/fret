@@ -16,7 +16,7 @@ layer components {
         bg: $(surface.panel)
     }
     style (.studio-property-row.reflow) {
-        height: "auto"
+        height: auto
         min-height: max($(density.row) * 1px, $(font.size-md) * 1.5 + 2px)
         padding-y: $(space.xs) / 2
     }
@@ -90,9 +90,9 @@ layer components {
     }
     style (.studio-keyframe-icon) {
         color: $(keyframe.none)
-        [keyframe-state=keyed] { color: $(keyframe.keyed) }
-        [keyframe-state=animated] { color: $(keyframe.animated) }
-        [keyframe-state=driven] { color: $(keyframe.driven) }
+        [keyframe-state=Keyed] { color: $(keyframe.keyed) }
+        [keyframe-state=Animated] { color: $(keyframe.animated) }
+        [keyframe-state=Driven] { color: $(keyframe.driven) }
     }
     style (.studio-property-action.row-action[data-visual-hover]) {
         opacity: 1
@@ -421,7 +421,7 @@ export template PropertyGroup {
         slot default
     }
 }
-export enum KeyframeState { none, keyed, animated, driven }
+export enum KeyframeState { None, Keyed, Animated, Driven }
 
 export template PropertyRow {
     param label: String = "Property"
@@ -430,7 +430,7 @@ export template PropertyRow {
     param reflow: Bool = false
     param overridden: Bool = false
     param keyframed: Bool = false
-    param keyframe_state: KeyframeState = keyframed ? KeyframeState::keyed : KeyframeState::none
+    param keyframe_state: KeyframeState = keyframed ? KeyframeState::Keyed : KeyframeState::None
     param label_indent: Int = 0
     param read_only: Bool = false
     param disabled: Bool = false
@@ -443,12 +443,12 @@ export template PropertyRow {
     event keyframe()
     event copy()
     forward root: Props<Layout, Paint, A11y>
-    let driven: Bool = match (keyframe_state) { driven => true, _ => false }
-    let animated: Bool = match (keyframe_state) { keyed | animated => true, _ => false }
+    let driven: Bool = match (keyframe_state) { Driven => true, _ => false }
+    let animated: Bool = match (keyframe_state) { Keyed | Animated => true, _ => false }
     let has_details: Bool = mixed || driven || animated || reason != ""
     let keyframe_action: String = match (keyframe_state) {
-        driven => "Driven",
-        keyed => "Remove keyframe for",
+        Driven => "Driven",
+        Keyed => "Remove keyframe for",
         _ => "Add keyframe for",
     }
     box &property @part(property) @class(reflow, reflow || has_details) @class(with-details, has_details) ...root {
@@ -571,18 +571,18 @@ export template PropertyRow {
                         disabled: read_only || !can_keyframe
                         aria-label: f"{keyframe_action} {label}"
                         tooltip: match (keyframe_state) {
-                            driven => reason,
-                            animated => "Animated at another frame",
-                            keyed => "Keyed at playhead",
-                            none => "Add keyframe",
+                            Driven => reason,
+                            Animated => "Animated at another frame",
+                            Keyed => "Keyed at playhead",
+                            None => "Add keyframe",
                         }
                         on click => emit self::keyframe()
                         icon @fact(keyframe-state, keyframe_state) {
                             class: "studio-keyframe-icon"
                             path: match (keyframe_state) {
-                                none | animated => "M12 4 20 12 12 20 4 12Z M12 6.5 6.5 12 12 17.5 17.5 12Z",
-                                driven => "M12 3 21 12 12 21 3 12Z M12 8 8 12 12 16 16 12Z",
-                                keyed => "M12 3 21 12 12 21 3 12Z",
+                                None | Animated => "M12 4 20 12 12 20 4 12Z M12 6.5 6.5 12 12 17.5 17.5 12Z",
+                                Driven => "M12 3 21 12 12 21 3 12Z M12 8 8 12 12 16 16 12Z",
+                                Keyed => "M12 3 21 12 12 21 3 12Z",
                             }
                             width: 13px
                             height: 13px

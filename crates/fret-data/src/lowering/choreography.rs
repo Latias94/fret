@@ -28,25 +28,16 @@ pub(crate) fn lower(
 }
 
 pub(crate) fn keyframes_reference(node: &SyntaxNode, file_id: u32) -> Parsed<Entry> {
-    let (name, name_span) = if let Some(name) = children(node, K::Name).next() {
-        (compact(&name), span(file_id, name.range()))
-    } else {
-        // TODO(wave-4-cutover): Remove quoted keyframes references.
-        let token = need(
-            tokens(node).find(|token| matches!(token.kind(), K::String | K::Raw)),
-            span(file_id, node.range()),
-            "missing keyframes name",
-        )?;
-        let token_span = span(file_id, token.range());
-        let name = crate::expr::decode_string(&token)
-            .map_err(|error| invalid(token_span, error.to_string()))?;
-        (name, token_span)
-    };
+    let name = need(
+        children(node, K::Name).next(),
+        span(file_id, node.range()),
+        "missing keyframes name",
+    )?;
     Ok(Entry {
         name: None,
-        value: PropExpr::Literal(name.into()),
+        value: PropExpr::Literal(compact(&name).into()),
         annotation: None,
-        span: name_span,
+        span: span(file_id, name.range()),
     })
 }
 

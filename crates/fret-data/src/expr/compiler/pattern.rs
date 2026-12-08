@@ -875,7 +875,6 @@ impl<'a> PatternParser<'a> {
                 None => &full,
             };
             let parenthesized = tokens(node).any(|token| token.kind() == K::LParen);
-            // Declared lowercase cases retain their legacy spelling until cutover.
             if let Some(payload) = column.variant(label) {
                 if let Some(ty) = column.id {
                     (self.variant_reference)(node.range(), ty, label);

@@ -126,7 +126,7 @@ fn studio_chrome_and_density_layers_resolve_in_the_registry_namespace() {
             box {
                 width: 260px
                 flex-direction: "column"
-                box &outer @theme(apply: "fixture_colors") {
+                box &outer @theme(apply: fixture_colors) {
                     key: "outer"
                     height: $(density.row)
                     bg: $(surface.frame)
@@ -156,12 +156,12 @@ fn studio_chrome_and_density_layers_resolve_in_the_registry_namespace() {
                     studio::IconButton(label: "Reset", icon: $(studio::icons-icon.reset))
                     DensityProbe()
                 }
-                box &compact @theme(apply: "compact") {
+                box &compact @theme(apply: compact) {
                     key: "compact"
                     studio::IconButton(label: "Reset", icon: $(studio::icons-icon.reset))
                     DensityProbe()
                 }
-                box &comfortable @theme(apply: "comfortable") {
+                box &comfortable @theme(apply: comfortable) {
                     key: "comfortable"
                     studio::IconButton(label: "Reset", icon: $(studio::icons-icon.reset))
                     DensityProbe()

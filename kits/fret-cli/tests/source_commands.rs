@@ -86,57 +86,19 @@ fn disk_and_package_entries_have_the_same_identity() {
 
 #[test]
 fn checks_official_registry_directories_with_their_palette_contract() {
-    for registry in ["registries/fret-ui-app", "registries/fret-ui-studio"] {
-        let output = fret(&["check", registry, "--builtin", "--format=json"]);
-        let mut diagnostics: Vec<Value> = serde_json::from_str(&output).unwrap();
-        // TODO(wave-4-cutover): Remove this filter when the published sources migrate.
-        diagnostics.retain(|item| !legacy_registry_naming_warning(item));
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for registry in [
+        "registries/fret-ui-app",
+        "registries/fret-ui-studio",
+        "registries/fret-ui-game",
+        "registries/fret-ui-icons",
+    ] {
+        let (status, diagnostics) = check(&root, &[registry, "--builtin"]);
         assert!(
-            diagnostics.is_empty(),
-            "{registry}: expected zero static diagnostics, got {diagnostics:?}"
+            status == 0 && diagnostics.is_empty(),
+            "{registry}: exit {status}, diagnostics {diagnostics:?}"
         );
     }
-}
-
-fn legacy_registry_naming_warning(item: &Value) -> bool {
-    let (start, name, message) = match (item["uri"].as_str(), item["code"].as_str()) {
-        (
-            Some(
-                "@fret-ui/app/themes/high-contrast.fret"
-                | "@fret-ui/studio/themes/high-contrast.fret",
-            ),
-            Some("non_snake_module_filename"),
-        ) => (
-            0,
-            "",
-            "Module filename `high-contrast.fret` should be snake_case.",
-        ),
-        (Some("@fret-ui/studio/components/asset_grid.fret"), Some("rust_keyword_collision")) => {
-            let source =
-                include_str!("../../../registries/fret-ui-studio/components/asset_grid.fret");
-            (
-                source.find("param virtual:").unwrap() + "param ".len(),
-                "virtual",
-                "`virtual` collides with a Rust 2024 keyword.",
-            )
-        }
-        (Some("@fret-ui/studio/components/workbench_inspector.fret"), Some("unused_binding")) => {
-            let source = include_str!(
-                "../../../registries/fret-ui-studio/components/workbench_inspector.fret"
-            );
-            (
-                source.find("Same(value) => \"\"").unwrap() + "Same(".len(),
-                "value",
-                "Unused binding `value`.",
-            )
-        }
-        _ => return false,
-    };
-    item["severity"] == "warning"
-        && item["span"] == json!({"start": start, "end": start + name.len()})
-        && item["message"]
-            .as_str()
-            .is_some_and(|text| text.starts_with(message))
 }
 
 fn check(root: &Path, args: &[&str]) -> (i32, Vec<Value>) {
@@ -217,19 +179,20 @@ template Main {
 }
 
 #[test]
-fn check_fix_preserves_lowercase_cases_in_matches_on_function_results() {
+fn check_fix_preserves_nominal_cases_in_matches_on_function_results() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("main.fret");
     let source = r#"@fret(1)
-enum Status { ready, done }
-fn status() -> Status = Status::ready
-fn code() -> Int = match (status()) { ready => 1, done => 2 }
+enum Status { Ready, Done }
+fn status() -> Status = Status::Ready
+fn code() -> Int = match (status()) { Ready => 1, Done => 2 }
 template Main { text(f"{code()}") }
 "#;
     fs::write(&path, source).unwrap();
-    let (status, diagnostics) = check(root.path(), &["main.fret", "--fix"]);
-    assert_eq!(status, 0, "{diagnostics:?}");
-    assert!(diagnostics.iter().all(|item| item["edits"] == json!([])));
+    assert_eq!(
+        check(root.path(), &["main.fret", "--fix", "--deny-warnings"]),
+        (0, Vec::new())
+    );
     assert_eq!(fs::read_to_string(path).unwrap(), source);
 }
 

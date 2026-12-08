@@ -20,7 +20,7 @@ export template Story {
             gap: 8px
             Avatar(label: "Ada Lovelace")
             Tag(label: "Draft")
-            StatusIcon(tone: success)
+            StatusIcon(tone: Success)
             Kbd(label: "Shift")
         }
         Carousel(

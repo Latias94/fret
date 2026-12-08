@@ -1,7 +1,7 @@
 @fret(1)
 
 import "../tokens.fret"
-import "_primitives.fret"
+import "primitives.fret"
 
 style (.game-curtain) {
     position: "absolute"

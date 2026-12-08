@@ -8,7 +8,7 @@ theme dark @theme(palette: "dark") {
     import "@fret-ui/app/themes/dark.fret" as app
 }
 theme high_contrast @theme(contrast: true) {
-    import "@fret-ui/app/themes/high-contrast.fret" as app
+    import "@fret-ui/app/themes/high_contrast.fret" as app
 }
 extern settings_profile: String = "settings.profile"
 action settings_save() = "settings.save"

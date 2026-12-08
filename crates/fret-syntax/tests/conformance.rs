@@ -80,13 +80,13 @@ fn positive() {
     );
     check(
         "top",
-        "export enum ButtonSize { xs, sm, Custom(Int) }",
+        "export enum ButtonSize { Xs, Sm, Custom(Int) }",
         parse_top_item,
         true,
     );
     check(
         "body_item",
-        "consume inout \"theme.accent\" as accent: Color = #fff",
+        "consume inout theme::accent as accent: Color = #fff",
         parse_body_item,
         true,
     );
@@ -177,7 +177,7 @@ fn positive() {
     );
     check(
         "body_item",
-        "box @animation(track: \"x\", frames: \"fade\", duration: 400ms, curve: \"linear\") {}",
+        "box @animation(track: \"x\", frames: fade, duration: 400ms, curve: \"linear\") {}",
         parse_body_item,
         true,
     );
@@ -297,7 +297,7 @@ fn negative() {
     );
     check(
         "body_item",
-        "box @animation(track: \"x\", frames: \"fade\", duration: 1s, curve: \"linear\", fill: \"bad\") {}",
+        "box @animation(track: \"x\", frames: fade, duration: 1s, curve: \"linear\", fill: \"bad\") {}",
         parse_body_item,
         false,
     );
@@ -757,7 +757,7 @@ fn key_sliced_numeric_candidates_keep_frozen_checkpoints_across_edits() {
 }
 
 #[test]
-fn motion_track_accepts_nominal_and_legacy_subjects_with_bare_phases() {
+fn motion_track_requires_nominal_subjects_and_bare_phases() {
     let parse_track = |track: &str| {
         let source = format!(
             "template Main {{ let enter = \"exit\"; choreography flow(status) {{ from Hidden -> Open {{ &panel {{ {track} }} }} }} }}"
@@ -767,11 +767,9 @@ fn motion_track_accepts_nominal_and_legacy_subjects_with_bare_phases() {
         parsed
     };
     for track in [
-        r#"play "fade" duration: 120ms curve: "linear" phase: enter"#,
-        r#"play "fx::fade" phase: exit curve: "linear" duration: 120ms at 2ms"#,
-        r##"play r#"fx::fade"# duration: 120ms curve: "linear""##,
+        r#"play fade duration: 120ms curve: "linear" phase: enter"#,
+        r#"play fx::fade phase: exit curve: "linear" duration: 120ms at 2ms"#,
         r#"play fade duration: 120ms curve: "linear""#,
-        r#"play fx::fade duration: 120ms curve: "linear""#,
         r#"transition opacity duration: 120ms curve: "linear" phase: enter"#,
     ] {
         let parsed = parse_track(track);
@@ -785,7 +783,13 @@ fn motion_track_accepts_nominal_and_legacy_subjects_with_bare_phases() {
             1
         );
     }
-    for subject in ["::fade", "fade()", "fx::fade::<Int>"] {
+    for subject in [
+        "::fade",
+        "fade()",
+        "fx::fade::<Int>",
+        r#""fade""#,
+        r##"r#"fx::fade"#"##,
+    ] {
         let track = format!(r#"play {subject} duration: 120ms curve: "linear""#);
         assert!(!parse_track(&track).is_ok(), "{track}");
     }
@@ -796,7 +800,7 @@ fn motion_track_accepts_nominal_and_legacy_subjects_with_bare_phases() {
         "fx::enter",
         "Enter",
     ] {
-        let track = format!(r#"play "fade" duration: 120ms curve: "linear" phase: {phase}"#);
+        let track = format!(r#"play fade duration: 120ms curve: "linear" phase: {phase}"#);
         let parsed = parse_track(&track);
         let [diagnostic] = parsed.diagnostics() else {
             panic!("{track}: {:?}", parsed.diagnostics());
@@ -894,7 +898,7 @@ fn predictive_successors() {
         ),
         (
             parse_body_item,
-            "on click-event(v) => { let x: Int = v\n emit write_intent(target, x) }",
+            "on click_event(v) => { let x: Int = v\n emit write_intent(target, x) }",
             "on click => emit save(x <=> y)",
         ),
         (
@@ -948,7 +952,7 @@ fn binder_and_removed_constructs() {
             format!("for {binder} in (xs) key (1) {{}}"),
             format!("box &{binder}"),
             format!("slot item({binder})"),
-            format!("consume \"a\" as {binder}: Int"),
+            format!("consume a as {binder}: Int"),
         ] {
             check("binder", &source, parse_body_item, false);
         }
@@ -1079,9 +1083,9 @@ fn directive_payloads() {
         check("portal fields", &source, parse_body_item, true);
     }
     for fields in [
-        "track: \"glow\", frames: \"pulse\", duration: 180ms, curve: \"linear\"",
-        "curve: \"linear\", duration: 180ms, frames: \"pulse\", track: \"glow\"",
-        "frames: \"pulse\", iterations: 2, delay: 0ms, direction: \"reverse\", fill: \"both\", phase: \"exit\", curve: \"linear\", track: \"glow\", duration: 180ms",
+        "track: \"glow\", frames: pulse, duration: 180ms, curve: \"linear\"",
+        "curve: \"linear\", duration: 180ms, frames: pulse, track: \"glow\"",
+        "frames: pulse, iterations: 2, delay: 0ms, direction: \"reverse\", fill: \"both\", phase: \"exit\", curve: \"linear\", track: \"glow\", duration: 180ms",
     ] {
         let source = format!("box @animation({fields})");
         check("animation fields", &source, parse_body_item, true);
@@ -1093,8 +1097,8 @@ fn directive_payloads() {
         "box @virtual(adapter: \"x\", frozen_rows: 1)",
         "for x @virtual(adapter: \"x\", rows: 8) {}",
         "for x @virtual(adapter: \"x\", cols: 8, rows: 2, capacity: 4) {}",
-        "box @animation(track: \"a\", frames: \"b\", duration: 1s, curve: \"x\", bad: 1)",
-        "box @animation(track: \"a\", frames: \"b\", duration: 1s, curve: \"x\", track: \"b\")",
+        "box @animation(track: \"a\", frames: b, duration: 1s, curve: \"x\", bad: 1)",
+        "box @animation(track: \"a\", frames: b, duration: 1s, curve: \"x\", track: \"b\")",
         "box { @focus { up: &a; up: &b } }",
         "box @part()",
         "box @visual-from(&ref)",
@@ -1146,7 +1150,7 @@ fn committed_ownership_and_diagnostic_spans() {
         ),
         (
             parse_top_item,
-            "template T { choreography flow(x) { from * -> A { &node { play \"a\" duration: 1s curve: \"linear\" extra: 1 } } } }",
+            "template T { choreography flow(x) { from * -> A { &node { play a duration: 1s curve: \"linear\" extra: 1 } } } }",
             "extra",
             DiagnosticCode::UnexpectedToken,
         ),
@@ -1167,7 +1171,7 @@ fn committed_ownership_and_diagnostic_spans() {
 fn choreography_tracks() {
     for source in [
         "template T { choreography flow(x) { from * -> A { handoff: overlap(1ms)\n cue(\"ok\", param: 1, haptic: \"soft\") at 0ms\n &node { transition opacity curve: \"linear\" duration: a recover b phase: exit at 0ms } } } }",
-        "template T { choreography flow(x) { from A -> B { handoff: wait-exit\n &node { play \"fade\" duration: 1ms curve: \"linear\" } } } }",
+        "template T { choreography flow(x) { from A -> B { handoff: wait-exit\n &node { play fade duration: 1ms curve: \"linear\" } } } }",
     ] {
         check("motion", source, parse_top_item, true);
     }
@@ -1178,8 +1182,8 @@ fn choreography_tracks() {
         "template T { choreography flow(x) { from A -> B { handoff: unknown } } }",
         "template T { choreography flow(x) { from A -> B { handoff: wait-exit; handoff: wait-exit } } }",
         "template T { choreography flow(x) { from A -> B { &node { stop \"fade\" } } } }",
-        "template T { choreography flow(x) { from A -> B { &node { play \"fade\" duration: 1ms } } } }",
-        "template T { choreography flow(x) { from A -> B { &node { play \"fade\" duration: 1ms curve: \"linear\" duration: 2ms } } } }",
+        "template T { choreography flow(x) { from A -> B { &node { play fade duration: 1ms } } } }",
+        "template T { choreography flow(x) { from A -> B { &node { play fade duration: 1ms curve: \"linear\" duration: 2ms } } } }",
     ] {
         check("invalid motion", source, parse_top_item, false);
     }
@@ -1258,7 +1262,7 @@ fn wave_one_declarations_and_path_dispatch() {
         "export(package) import {\n A, Box as Card, foo as type,\n } from \"ui.fret\"",
         "export(package) type ResultList<\nT, E,\n> =\n List<Result<T, E>>",
         "export struct Choice<T> { let:\n String =\n \"Label\", value: T }",
-        "export enum Result<T> { Idle, legacy(auto: Bool), Ready(T), Pair(first: T, second: T) }",
+        "export enum Result<T> { Idle, Legacy(auto: Bool), Ready(T), Pair(first: T, second: T) }",
         "export const limit:\n Int =\n 1_000",
         "export context theme: Theme = dark",
         "context required: Theme",
@@ -1286,6 +1290,7 @@ fn wave_one_declarations_and_path_dispatch() {
         "import { Card } as views",
         "struct Pair<t> {}",
         "enum Result<> { Empty }",
+        "enum Result<T> { idle, Ready(T) }",
         "type ListOf<T = Int> = List<T>",
         "const required: Int",
         "fn f(x: Int) Int = x",
@@ -1346,7 +1351,7 @@ fn wave_one_trailing_operator_continuations() {
             "value <=>|rows[1_024].value using change",
             "value <=>?|outer ??|inner",
             "provide ui::theme:|dark",
-            "provide \"shared\" <=>|value",
+            "provide shared <=>|value",
             "consume inout ui::theme as t:|Theme =|dark",
             "on open_change =>|{ set target =|value }",
         ] {
@@ -1388,9 +1393,9 @@ fn wave_one_local_bindings_payloads_and_match_arity() {
         "for _row, _idx in (rows) key (1) {}",
         "consume ui::theme as theme",
         "consume inout ui::theme as theme = dark",
-        "consume \"theme\" as theme: Theme = dark",
+        "consume theme as theme: Theme = dark",
         "on drop(src, dst: _dst, auto: _, _) => emit save(src: src, dst: null)",
-        "on open-change => emit (target)(1)",
+        "on open_change => emit (target)(1)",
         "on drop(src, dst) => { match (src,\n dst) { (Ready, Ready) |\n (Ready, _) =>\n emit save()\n _ => { set open = false } } }",
         "match (drag, role) { (Drop(src: Active(_value), ...), Admin) => { box {} } _ => {} }",
         "match (drag) { Drop(src, ...) => {} Msg(_msg) => {} }",
@@ -1402,6 +1407,9 @@ fn wave_one_local_bindings_payloads_and_match_arity() {
         "let __unused = 4",
         "let _1 = 4",
         "consume ui::theme as _theme",
+        r#"consume "theme" as theme: Theme = dark"#,
+        r#"provide r"theme": dark"#,
+        "on open-change => emit save()",
         "on drop(_src) => emit save()",
         "on drop(_: x) => emit save()",
         "on drop(auto) => emit save()",
@@ -1513,7 +1521,7 @@ fn wave_one_typed_directives_and_edge_lists() {
         ),
         (Node, false, "@theme(apply: app::night)", true),
         (Node, false, "@theme(apply: [...base, app::night])", true),
-        (Node, false, r#"@theme(apply: "app::night")"#, true),
+        (Node, false, r#"@theme(apply: "app::night")"#, false),
         (Node, false, "@theme(apply: current ?? app::night)", false),
         (
             Node,
@@ -1525,6 +1533,12 @@ fn wave_one_typed_directives_and_edge_lists() {
             Node,
             false,
             r#"@animation(track: "pulse", frames: choose(), duration: 120ms, curve: "linear")"#,
+            false,
+        ),
+        (
+            Node,
+            false,
+            r#"@animation(track: "pulse", frames: r"fx::pulse", duration: 120ms, curve: "linear")"#,
             false,
         ),
         (

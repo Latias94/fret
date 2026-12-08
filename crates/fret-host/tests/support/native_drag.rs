@@ -345,7 +345,7 @@ fn closing_drag_origin_flushes_cancel_before_destroying_the_surface() {
                         draggable: true
                         drag-kind: 7
                         drag-handle: 42
-                        on drag-cancel => emit test_cancel()
+                        on drag_cancel => emit test_cancel()
                     }
                 }
                 "#,

@@ -8,7 +8,7 @@ style (.app-separator) {
     pointer-filter: "ignore-tree"
 }
 style (.app-separator.vertical) {
-    width: "auto"
+    width: auto
     align-self: "stretch"
     flex-direction: "column"
 }

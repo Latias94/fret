@@ -18,7 +18,7 @@ layer components {
         overscroll-behavior: "contain"
     }
     style (.studio-console-header) {
-        height: "auto"
+        height: auto
         min-height: $(density.section)
         flex-wrap: "wrap"
         row-gap: 0px

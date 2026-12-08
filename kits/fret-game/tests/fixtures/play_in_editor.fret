@@ -10,8 +10,8 @@ theme light @theme(palette: "light") {
     import "@fret-ui/studio/themes/light.fret" as studio
 }
 theme contrast @theme(contrast: true) {
-    import "@fret-ui/studio/themes/high-contrast.fret" as studio
-    import "@fret-ui/game/themes/high-contrast.fret" as game
+    import "@fret-ui/studio/themes/high_contrast.fret" as studio
+    import "@fret-ui/game/themes/high_contrast.fret" as game
 }
 
 extern readonly shield: Number = "play.health.shield"

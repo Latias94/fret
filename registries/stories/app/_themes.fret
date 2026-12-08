@@ -10,5 +10,5 @@ export theme dark {
     import "@fret-ui/app/themes/dark.fret"
 }
 export theme high_contrast {
-    import "@fret-ui/app/themes/high-contrast.fret"
+    import "@fret-ui/app/themes/high_contrast.fret"
 }

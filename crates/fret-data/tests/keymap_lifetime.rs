@@ -250,7 +250,7 @@ fn authored_context_menu_inherits_the_hit_row_over_the_event_anchor() {
         template Main {
             box &pane {
                 command-context { document: "doc-a" }
-                on context-menu => emit show()
+                on context_menu => emit show()
                 box &row {
                     command-context { target: 42 }
                 }

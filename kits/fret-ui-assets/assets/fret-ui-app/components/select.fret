@@ -9,6 +9,18 @@ export struct ChoiceItem {
     disabled: Bool = false
 }
 
+/// An option with a stable selection ID and an application-defined value.
+export struct SelectOption<T> {
+    id: RowKey
+    label: String
+    value: T
+    disabled: Bool = false
+}
+
+export(package) fn choice_item<T>(option: SelectOption<T>) -> ChoiceItem = {
+    id: option.id, label: option.label, disabled: option.disabled
+}
+
 style (.app-select) {
     width: 100%
 }

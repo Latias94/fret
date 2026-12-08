@@ -44,7 +44,7 @@ export template Story {
             Button &save_button(label: "Save") {
                 on activate => emit save()
             }
-            Button(label: "Preview", variant: outline) {
+            Button(label: "Preview", variant: Outline) {
                 style (::part(caption)) { text-overflow: "ellipsis" }
             }
         }

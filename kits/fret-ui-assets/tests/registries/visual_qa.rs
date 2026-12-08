@@ -35,6 +35,7 @@ const TICK: Duration = Duration::from_millis(16);
 
 fn mount(registry: &'static str, theme: &str, body: &str, store: DataStore) -> FretTester {
     let [width, height] = SIZE;
+    let theme = theme.replace('-', "_");
     let source = format!(
         r#"
         @fret(1)
@@ -525,7 +526,7 @@ fn visual_qa_straight_edge_border_contrast_across_themes() {
         let number = store.path("number");
         assert!(store.set(number, 12.0.into()));
         let control = if registry == "app" {
-            r#"Button(label: "Apply", variant: "outline") { root { width: 136px } }"#
+            r#"Button(label: "Apply", variant: Outline) { root { width: 136px } }"#
         } else {
             r#"ScrubNumber(target: number) { root { width: 136px } }"#
         };
@@ -755,11 +756,11 @@ fn linear_contrast(a: Color, b: Color) -> f32 {
 
 #[test]
 fn visual_qa_disabled_button_contrast() {
-    const VARIANTS: [&str; 5] = ["solid", "secondary", "outline", "ghost", "destructive"];
+    const VARIANTS: [&str; 5] = ["Solid", "Secondary", "Outline", "Ghost", "Destructive"];
     let body = VARIANTS
         .map(|variant| {
             format!(
-                r#"Button(label: "MMMM {variant}", variant: "{variant}", disabled: true) {{ root {{ width: 172px }} }}"#,
+                r#"Button(label: "MMMM {variant}", variant: {variant}, disabled: true) {{ root {{ width: 172px }} }}"#,
             )
         })
         .join("\n");
@@ -795,7 +796,7 @@ fn visual_qa_disabled_button_contrast() {
             let caption = ui.tree.find_by_key(button, "caption").unwrap();
             let caption_bounds = visual(&ui, caption);
             let ink = ui.tree.style(caption).unwrap().text_color;
-            if variant == "ghost" {
+            if variant == "Ghost" {
                 assert_eq!(style.background.a, 0.0);
                 assert_eq!(style.border_color.a, 0.0);
             } else {
@@ -840,8 +841,8 @@ fn visual_qa_keyboard_and_gamepad_focus_rings() {
         r#"
         box {
             gap: 24px
-            Button(label: "First", variant: "outline")
-            Button(label: "Second", variant: "outline")
+            Button(label: "First", variant: Outline)
+            Button(label: "Second", variant: Outline)
         }
         "#,
         DataStore::new(),

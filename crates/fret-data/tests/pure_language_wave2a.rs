@@ -399,7 +399,7 @@ template Main {
     choreography flow(mode) {
         from First -> Second {
             handoff: overlap(offset)
-            &target { play "appear" duration: duration curve: "linear" at offset }
+            &target { play appear duration: duration curve: "linear" at offset }
             cue("motion/arrival") at offset
         }
     }

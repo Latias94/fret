@@ -274,7 +274,7 @@ const PALETTES: &[Palette] = &[
         ],
     ),
     (
-        "high-contrast",
+        "high_contrast",
         Some("export theme high_contrast @theme(contrast: true)"),
         &[
             ("text.muted", "#D4D4E8"),

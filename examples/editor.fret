@@ -70,7 +70,7 @@ theme light @theme(palette: "light") {
     import "@fret-ui/studio/themes/light.fret"
 }
 theme high_contrast @theme(contrast: true) {
-    import "@fret-ui/studio/themes/high-contrast.fret"
+    import "@fret-ui/studio/themes/high_contrast.fret"
 }
 keymap {
     @shortcut("Primary+Z", editor_undo)
@@ -181,7 +181,7 @@ template EditorWorkspace {
             studio::MenuBar &editor_menu(
                 menus: editor_menus,
             ) {
-                root { width: "auto" }
+                root { width: auto }
                 on select(key) => emit editor_menu_command(key)
             }
             spacer {
@@ -226,7 +226,7 @@ template EditorWorkspace {
                     height: 100%
                     min-height: 0px
                     flex-direction: "column"
-                    on context-menu => emit editor_context("outliner")
+                    on context_menu => emit editor_context("outliner")
                 }
             }
             slot second {
@@ -256,7 +256,7 @@ template EditorWorkspace {
                             }
                             studio::CanvasEditors()
                             studio::AssetGrid &asset_browser(
-                                virtual: true,
+                                virtualized: true,
                                 multiple: true,
                                 selection: editor_grid_selection,
                                 content_height: editor_grid_height,
@@ -326,7 +326,7 @@ template EditorWorkspace {
                         host_slot &inspector_fields {
                             key: "inspector_fields"
                             class: "panel"
-                            on context-menu => emit editor_context("properties")
+                            on context_menu => emit editor_context("properties")
                         }
                     }
                 }
@@ -343,7 +343,7 @@ template EditorWorkspace {
         studio::StatusBar &editor_status(
             label: editor_status_text,
             metric: editor_selection_label,
-            tone: info,
+            tone: Info,
         )
         studio::ContextMenu &editor_context(
             open: editor_context_open,
@@ -430,6 +430,6 @@ template EditorPreview {
             height: 0px
             flex-grow: 1
         }
-        studio::StatusBar &preview_status(label: editor_preview_status, tone: info)
+        studio::StatusBar &preview_status(label: editor_preview_status, tone: Info)
     }
 }

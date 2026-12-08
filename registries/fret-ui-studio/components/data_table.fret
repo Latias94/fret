@@ -3,7 +3,7 @@
 // and static preview rows [{ id, cells [{ id, label }] }] with tabular monospace numeric columns.
 @fret(1)
 
-export enum StudioDataTableVariant { default, embedded }
+export enum StudioDataTableVariant { Default, Embedded }
 
 export struct StudioDataTableColumn {
     id: RowKey
@@ -31,7 +31,7 @@ layer components {
         border-color: $(border.subtle)
         radius: $(radius.sm)
     }
-    style (.studio-data-table[variant=embedded]) {
+    style (.studio-data-table[variant=Embedded]) {
         border-width: 0
         radius: 0px
     }
@@ -109,7 +109,7 @@ layer components {
 
 export template DataTable {
     param label: String = "Studio data table"
-    param variant: StudioDataTableVariant = default
+    param variant: StudioDataTableVariant = Default
     param row_height: Int = 24
     param viewport_height: Int = 120
     param columns: List<StudioDataTableColumn>? = null

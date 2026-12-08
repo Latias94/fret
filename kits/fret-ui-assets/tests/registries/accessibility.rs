@@ -453,8 +453,8 @@ fn progress_and_alerts_publish_numeric_values_and_explicit_live_priority() {
         box {
             flex-direction: "column"
             ProgressBar(label: "Export", value: progress)
-            Alert(title: "Export rejected", tone: danger)
-            Alert(title: "Export queued", tone: info)
+            Alert(title: "Export rejected", tone: Danger)
+            Alert(title: "Export queued", tone: Info)
         }
         "#,
     );

@@ -252,12 +252,12 @@ const PRESENCE: ControlPortSpec = ControlPortSpec {
     kind: PortKind::Bool,
     phase: PortPhase::Presence,
     default_prop: Some("default-open"),
-    request_action: Some("open-change"),
+    request_action: Some("open_change"),
 };
 const PORTAL_PANEL: CustomTagSpec = CustomTagSpec::new("portal_panel", &[])
     .with_properties(&PRESENCE.value_properties())
     .with_control_metadata(&[PRESENCE], &[])
-    .with_value_events(&[("open-change", "Bool")]);
+    .with_value_events(&[("open_change", "Bool")]);
 
 fn portal_panel_descriptor() -> TagDescriptor {
     let mut descriptor = PORTAL_PANEL.descriptor("test", 1, "portal-panel");

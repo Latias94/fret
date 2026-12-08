@@ -107,7 +107,7 @@ theme light @theme(palette: "light") {
     import "@fret-ui/app/themes/light.fret" as app
 }
 theme high_contrast @theme(contrast: true) {
-    import "@fret-ui/app/themes/high-contrast.fret" as app
+    import "@fret-ui/app/themes/high_contrast.fret" as app
 }
 style (.showcase-root) {
     width: 100vw
@@ -144,9 +144,9 @@ theme light @theme(palette: "light") {
     import "@fret-ui/app/themes/light.fret" as commands
 }
 theme high_contrast @theme(contrast: true) {
-    import "@fret-ui/studio/themes/high-contrast.fret"
-    import "@fret-ui/app/themes/high-contrast.fret" as app
-    import "@fret-ui/app/themes/high-contrast.fret" as commands
+    import "@fret-ui/studio/themes/high_contrast.fret"
+    import "@fret-ui/app/themes/high_contrast.fret" as app
+    import "@fret-ui/app/themes/high_contrast.fret" as commands
 }
 style (.showcase-root) {
     width: 100vw
@@ -194,9 +194,9 @@ theme light @theme(palette: "light") {
     import "@fret-ui/studio/themes/light.fret" as studio
 }
 theme high_contrast @theme(contrast: true) {
-    import "@fret-ui/app/themes/high-contrast.fret" as app
-    import "@fret-ui/app/themes/high-contrast.fret" as commands
-    import "@fret-ui/studio/themes/high-contrast.fret" as studio
+    import "@fret-ui/app/themes/high_contrast.fret" as app
+    import "@fret-ui/app/themes/high_contrast.fret" as commands
+    import "@fret-ui/studio/themes/high_contrast.fret" as studio
 }
 action preview_settings_open() = "preview.settings.open"
 action preview_settings_reload() = "preview.settings.reload"
@@ -281,7 +281,7 @@ template Showcase {
                 class: "showcase-dual-app-pane"
                 app::CardFrame &dual_app_card(title: "Project settings", description: "App workspace settings alongside the Studio inspector.") {
                     slot default {
-                        app::Badge &dual_badge(label: "Ready", tone: "success")
+                        app::Badge &dual_badge(label: "Ready", tone: Success)
                         text &committed_name {
                             key: "committed_name"
                             class: "showcase-settings-summary"
@@ -318,7 +318,7 @@ template Showcase {
                                             class: "showcase-settings-warning"
                                             value: "Project settings changed elsewhere. Reload to edit the current values."
                                         }
-                                        app::Button &settings_reload(label: "Reload settings", variant: outline, test_id: "settings-reload") {
+                                        app::Button &settings_reload(label: "Reload settings", variant: Outline, test_id: "settings-reload") {
                                             on activate => emit preview_settings_reload()
                                         }
                                     }
@@ -335,7 +335,7 @@ template Showcase {
                                 }
                             }
                         }
-                        app::Button &settings_undo(part: "trigger", label: "Undo settings change", variant: ghost, disabled: !(settings_can_undo ?? false), test_id: "settings-undo") {
+                        app::Button &settings_undo(part: "trigger", label: "Undo settings change", variant: Ghost, disabled: !(settings_can_undo ?? false), test_id: "settings-undo") {
                             on activate => emit preview_settings_undo()
                         }
                     }
@@ -1338,10 +1338,10 @@ theme showcase_light {{
     import "{theme_pkg}/themes/light.fret"
 }}
 theme showcase_high_contrast {{
-    import "@fret-ui/app/themes/high-contrast.fret" as app
-    import "@fret-ui/app/themes/high-contrast.fret" as commands
-    import "@fret-ui/studio/themes/high-contrast.fret" as studio
-    import "{theme_pkg}/themes/high-contrast.fret"
+    import "@fret-ui/app/themes/high_contrast.fret" as app
+    import "@fret-ui/app/themes/high_contrast.fret" as commands
+    import "@fret-ui/studio/themes/high_contrast.fret" as studio
+    import "{theme_pkg}/themes/high_contrast.fret"
 }}
 template Showcase {{
     box &story_shell {{

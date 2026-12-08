@@ -16,10 +16,10 @@ layer components {
     }
     style (.studio-status-indicator) {
         bg: $(text.muted)
-        [tone=success] { bg: $(status.success) }
-        [tone=warning] { bg: $(status.warning) }
-        [tone=danger] { bg: $(status.danger) }
-        [tone=info] { bg: $(status.info) }
+        [tone=Success] { bg: $(status.success) }
+        [tone=Warning] { bg: $(status.warning) }
+        [tone=Danger] { bg: $(status.danger) }
+        [tone=Info] { bg: $(status.info) }
     }
     style (.studio-status-label) {
         width: 0px
@@ -45,7 +45,7 @@ layer components {
         text-overflow: "ellipsis"
     }
 }
-export enum StatusTone { neutral, info, success, warning, danger }
+export enum StatusTone { Neutral, Info, Success, Warning, Danger }
 
 @style-facts {
     tone: StatusTone
@@ -54,7 +54,7 @@ export enum StatusTone { neutral, info, success, warning, danger }
 export template StatusBar {
     param label: String = "Ready"
     param metric: String = ""
-    param tone: StatusTone = neutral
+    param tone: StatusTone = Neutral
     forward root: Props<Layout, Paint, A11y>
     row &status_bar @part(status) ...root {
         class: "studio-status-bar"
