@@ -2,8 +2,10 @@
 #![forbid(unsafe_code)]
 
 mod assist;
+mod bindings;
 mod files;
 mod index;
+mod inlay;
 mod positions;
 mod project;
 mod syntax;
@@ -181,6 +183,7 @@ impl LanguageServer for Backend {
                 hover_provider: Some(HoverProviderCapability::Simple(true)),
                 document_symbol_provider: Some(OneOf::Left(true)),
                 definition_provider: Some(OneOf::Left(true)),
+                inlay_hint_provider: Some(OneOf::Left(true)),
                 references_provider: Some(OneOf::Left(true)),
                 rename_provider: Some(OneOf::Right(RenameOptions {
                     prepare_provider: Some(true),
@@ -416,14 +419,18 @@ impl LanguageServer for Backend {
         params: GotoDefinitionParams,
     ) -> Result<Option<GotoDefinitionResponse>> {
         self.work(move |workspace| {
-            let (project, uri, _, byte) = workspace.at(&params.text_document_position_params)?;
-            let locations: Vec<_> = project
-                .index
-                .definitions(&uri, byte)
-                .into_iter()
-                .filter_map(|location| lsp_location(project, location))
-                .collect();
+            let locations = workspace.definitions(&params.text_document_position_params);
             (!locations.is_empty()).then_some(GotoDefinitionResponse::Array(locations))
+        })
+        .await
+    }
+
+    async fn inlay_hint(&self, params: InlayHintParams) -> Result<Option<Vec<InlayHint>>> {
+        self.work(move |workspace| {
+            let (project, uri, source) = workspace.document(&params.text_document.uri)?;
+            let index = project.index.semantic(&uri)?;
+            let visible = positions::span(source, params.range)?;
+            Some(inlay::hints(index, source, visible))
         })
         .await
     }

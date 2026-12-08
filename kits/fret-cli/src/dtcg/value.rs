@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 
-use super::json::{Number, Value};
+use fret_render::oklab_to_linear_srgb;
+
+use super::json::{self, Number, Value};
 use super::{Error, Object, invalid, join, object};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -460,11 +462,11 @@ pub(super) fn rgba(value: &Value, path: &str) -> Result<[u8; 4], Error> {
     }
     let fields = object(value, path, "expected a structured color")?;
     let space = match fields.get("colorSpace").and_then(Value::as_str) {
-        Some(space @ ("srgb" | "srgb-linear" | "display-p3")) => space,
+        Some(space @ ("srgb" | "srgb-linear" | "display-p3" | "oklch")) => space,
         _ => {
             return Err(invalid(
                 path,
-                "expected the srgb, srgb-linear, or display-p3 color space",
+                "expected the srgb, srgb-linear, display-p3, or oklch color space",
             ));
         }
     };
@@ -474,16 +476,27 @@ pub(super) fn rgba(value: &Value, path: &str) -> Result<[u8; 4], Error> {
     {
         return Err(invalid(path, "unexpected color field"));
     }
-    let components = fields
+    let components: &[Value; 3] = fields
         .get("components")
         .and_then(Value::as_array)
-        .filter(|components| components.len() == 3)
+        .and_then(|components| components.as_slice().try_into().ok())
         .ok_or_else(|| invalid(path, "expected three color components"))?;
     let mut rgb = [0.0; 3];
-    for (channel, component) in rgb.iter_mut().zip(components) {
-        if component.as_str() != Some("none") {
-            *channel = interval(component, path, "color component")?;
+    for (index, (channel, component)) in rgb.iter_mut().zip(components).enumerate() {
+        if component.as_str() == Some("none") {
+            continue;
         }
+        *channel = match (space, index) {
+            ("oklch", 1) => component
+                .as_f64()
+                .filter(|chroma| *chroma >= 0.0)
+                .ok_or_else(|| invalid(path, "OKLCH chroma must be finite and nonnegative"))?,
+            ("oklch", 2) => component
+                .as_f64()
+                .filter(|hue| (0.0..360.0).contains(hue))
+                .ok_or_else(|| invalid(path, "OKLCH hue must be in [0, 360)"))?,
+            _ => interval(component, path, "color component")?,
+        };
     }
     let alpha = fields
         .get("alpha")
@@ -500,23 +513,119 @@ pub(super) fn rgba(value: &Value, path: &str) -> Result<[u8; 4], Error> {
                 .ok_or_else(|| invalid(path, "hex fallback must be #rrggbb"))
         })
         .transpose()?;
-    let [r, g, b] = match (space, fallback) {
-        ("srgb", _) => rgb.map(byte_channel),
-        (_, Some([r, g, b, _])) => [r, g, b],
-        ("srgb-linear", None) => rgb.map(|channel| byte_channel(linear_to_srgb(channel))),
+    let oklch = if space == "oklch" {
+        let [lightness, chroma, hue] = rgb;
+        let hue = hue.to_radians();
+        let linear = oklab_to_linear_srgb([lightness, chroma * hue.cos(), chroma * hue.sin()]);
+        if linear
+            .into_iter()
+            .any(|channel| !(channel as f32).is_finite())
+        {
+            return Err(invalid(
+                path,
+                "OKLCH color is outside the .fret numeric range",
+            ));
+        }
+        Some(linear)
+    } else {
+        None
+    };
+    let encode = |channel: f64| byte_channel(linear_to_srgb(channel.clamp(0.0, 1.0)));
+    let [r, g, b] = match (space, fallback, oklch) {
+        ("srgb", _, _) => rgb.map(byte_channel),
+        (_, Some([r, g, b, _]), _) => [r, g, b],
+        (_, None, Some(linear)) => linear.map(encode),
+        ("srgb-linear", None, _) => rgb.map(encode),
         _ => {
-            // Display P3 and sRGB share a D65 white point. Transform between
-            // their linear primaries, then clip to the destination gamut.
+            // Display P3 and sRGB share a D65 white point.
             let [r, g, b] = rgb.map(srgb_to_linear);
             [
                 1.2249401763 * r - 0.2249401763 * g,
                 -0.0420569547 * r + 1.0420569547 * g,
                 -0.0196375546 * r - 0.0786360456 * g + 1.0982736001 * b,
             ]
-            .map(|channel| byte_channel(linear_to_srgb(channel.clamp(0.0, 1.0))))
+            .map(encode)
         }
     };
     Ok([r, g, b, byte_channel(alpha)])
+}
+
+pub(super) fn read_color_expression(raw: &str, path: &str) -> Result<Option<Value>, Error> {
+    let Some((name, args)) = raw
+        .trim()
+        .strip_suffix(')')
+        .and_then(|raw| raw.split_once('('))
+    else {
+        return Ok(None);
+    };
+    let space = match name.trim_end() {
+        "oklch" => "oklch",
+        "display_p3" => "display-p3",
+        "linear_rgba" => "srgb-linear",
+        _ => return Ok(None),
+    };
+    let args = args.trim_end().trim_end_matches(',');
+    let channels = args
+        .split(',')
+        .enumerate()
+        .map(|(index, component)| {
+            color_number(component.trim(), space == "oklch" && index == 2)
+                .map(Value::Number)
+                .ok_or_else(|| invalid(path, "color expressions require literal components"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let [first, second, third, alpha @ ..] = channels.as_slice() else {
+        return Err(invalid(path, "expected three color components"));
+    };
+    if alpha.len() > 1 || name.trim_end() == "linear_rgba" && alpha.is_empty() {
+        return Err(invalid(path, "invalid color alpha argument"));
+    }
+    let components = [first, second, third];
+    let alpha = alpha.first();
+    let mut result = json::obj([
+        ("colorSpace", Value::from(space)),
+        (
+            "components",
+            Value::Array(components.iter().map(|&value| value.clone()).collect()),
+        ),
+    ]);
+    if let Some(alpha) = alpha {
+        result
+            .as_object_mut()
+            .expect("color object")
+            .insert("alpha".into(), alpha.clone());
+    }
+    rgba(&result, path)?;
+    Ok(Some(result))
+}
+
+fn color_number(raw: &str, hue: bool) -> Option<Number> {
+    let raw = raw.replace('_', "");
+    if let Ok(number) = raw.parse::<Number>()
+        && (!hue
+            || number
+                .as_f64()
+                .is_some_and(|hue| (0.0..360.0).contains(&hue)))
+    {
+        return Some(number);
+    }
+    if hue {
+        for (unit, scale) in [
+            ("deg", 1.0),
+            ("rad", 180.0 / std::f64::consts::PI),
+            ("turn", 360.0),
+        ] {
+            if let Some(number) = raw.strip_suffix(unit) {
+                return Number::from_f64((number.parse::<f64>().ok()? * scale).rem_euclid(360.0));
+            }
+        }
+    }
+    let number = raw.parse::<f64>().ok()?;
+    Number::from_f64(if hue {
+        number.rem_euclid(360.0)
+    } else {
+        number
+    })
 }
 
 pub(super) fn linear_to_srgb(linear: f64) -> f64 {
@@ -549,6 +658,9 @@ pub(super) fn edited_color(rgba: [u8; 4], previous: [u8; 4], original: &Value) -
     let space = fields["colorSpace"].as_str().unwrap_or_default();
     let [r, g, b, a] = rgba;
     if rgba[..3] != previous[..3] {
+        if space == "oklch" {
+            return color_json(rgba);
+        }
         // For Display P3, the original components jointly determine the sRGB
         // channels. An edit to the projected color updates its sRGB fallback.
         if space != "display-p3"

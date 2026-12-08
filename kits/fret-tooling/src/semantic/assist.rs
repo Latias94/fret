@@ -267,7 +267,10 @@ impl DocumentIndex {
                             owner,
                             range: token.range(),
                             context,
-                            container,
+                            container: node
+                                .parent()
+                                .and_then(SyntaxNode::parent)
+                                .map(|node| bytes(node.range())),
                             binding_write,
                             directive_owner: None,
                         });

@@ -295,6 +295,14 @@ pub(crate) fn is_source(path: &Path) -> bool {
         .is_some_and(|extension| extension == "fret")
 }
 
+pub(crate) fn is_rust_source(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| extension == "rs")
+}
+
+pub(crate) fn read_text(base: &Path, path: &Path) -> Option<String> {
+    String::from_utf8(read(base, path, MAX_SOURCE_BYTES).ok()?).ok()
+}
+
 pub(crate) fn raw_file_path(uri: &Uri) -> Option<PathBuf> {
     if !uri.scheme().as_str().eq_ignore_ascii_case("file")
         || uri.query().is_some()

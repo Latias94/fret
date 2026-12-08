@@ -13,6 +13,207 @@ use std::fs;
 use support::{Session, at, position, uri};
 
 #[tokio::test]
+async fn hardware_inlays_use_authored_evidence_and_the_visible_utf16_range() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = uri(&directory.path().join("hardware.fret"));
+    let flat = "        box { bg: #fff }";
+    let rounded = "        box { bg: #fff; radius: 4px }";
+    let expensive = "        box { isolate-layer: true; backdrop-blur: 8px }";
+    let numeric = "        /* 🦊 */ text(\"123.45 ms\") { font-variant-numeric: \"tabular\" }";
+    let nonnumeric = "        text(\"🦊\") { font-variant-numeric: \"tabular\" }";
+    let disabled = "        box { isolate-layer: false; backdrop-blur: 0px }";
+    let source = format!(
+        "@fret(1)\r\ntemplate Main {{\r\n    col {{\r\n{flat}\r\n{rounded}\r\n{expensive}\r\n{numeric}\r\n{nonnumeric}\r\n{disabled}\r\n        // backdrop-blur: 16px\r\n    }}\r\n}}\r\n"
+    );
+    let mut lsp = Session::new(directory.path()).await;
+    lsp.open(&file, 1, &source).await;
+    assert!(lsp.diagnostics(&file, Some(1)).await.is_empty());
+    let request = |start, end| {
+        json!({"textDocument": {"uri": file}, "range": {
+            "start": {"line": start, "character": 0},
+            "end": {"line": end, "character": 0}
+        }})
+    };
+    let hints = lsp.request("textDocument/inlayHint", request(0, 12)).await;
+    let labels = |line| {
+        hints
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|hint| hint["position"]["line"] == line)
+            .filter_map(|hint| hint["label"].as_str())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    assert!(labels(3).contains("fs_simple"), "{hints}");
+    assert!(labels(4).contains("fs_main"), "{hints}");
+    assert!(!labels(4).contains("fs_simple"), "{hints}");
+    assert!(labels(5).contains("isolation"), "{hints}");
+    assert!(labels(5).contains("backdrop-blur"), "{hints}");
+    assert!(labels(6).contains("tabular-ascii"), "{hints}");
+    let numeric_end = source.find(numeric).unwrap() + numeric.rfind('"').unwrap() + 1;
+    assert!(hints.as_array().unwrap().iter().any(|hint| {
+        hint["position"] == position(&source, numeric_end)
+            && hint["label"].as_str().unwrap().contains("tabular-ascii")
+    }));
+    for line in [7, 8, 9] {
+        assert!(labels(line).is_empty(), "{hints}");
+    }
+    let visible = lsp.request("textDocument/inlayHint", request(5, 6)).await;
+    assert_eq!(visible.as_array().unwrap().len(), 2);
+    assert!(
+        visible
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|hint| { hint["position"]["line"] == 5 && hint.get("textEdits").is_none() })
+    );
+
+    let draft = source.replace("radius: 4px", "radius: 0px");
+    lsp.change(&file, 2, json!([{"text": draft}])).await;
+    let updated = lsp.request("textDocument/inlayHint", request(4, 5)).await;
+    assert_eq!(updated.as_array().unwrap().len(), 1);
+    assert!(updated[0]["label"].as_str().unwrap().contains("fs_simple"));
+}
+
+const HUD_FRET: &str = include_str!("fixtures/bindings/hud.fret");
+const HUD_RUST: &str = include_str!("fixtures/bindings/hud.rs");
+const BINDING_INDEX: &str = include_str!("fixtures/bindings/index.json");
+
+#[tokio::test]
+async fn binding_definitions_round_trip_and_keep_native_fret_locations() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = dunce::canonicalize(directory.path()).unwrap();
+    let fret = uri(&root.join("hud.fret"));
+    let rust = uri(&root.join("hud.rs"));
+    fs::write(root.join("hud.fret"), HUD_FRET).unwrap();
+    fs::write(root.join("hud.rs"), HUD_RUST).unwrap();
+    fs::create_dir(root.join("target")).unwrap();
+    fs::write(root.join("target/.fret-index.json"), BINDING_INDEX).unwrap();
+    let mut lsp = Session::new(&root).await;
+
+    let reverse = lsp
+        .request(
+            "textDocument/definition",
+            at(&rust, HUD_RUST, HUD_RUST.find("PLAYER_HP").unwrap()),
+        )
+        .await;
+    let hp = HUD_FRET.find("hp:").unwrap();
+    assert_eq!(reverse.as_array().unwrap().len(), 1);
+    assert_eq!(reverse[0]["uri"], fret.as_str());
+    assert_eq!(reverse[0]["range"]["start"], position(HUD_FRET, hp));
+    assert_eq!(reverse[0]["range"]["end"], position(HUD_FRET, hp + 2));
+    let generated = HUD_RUST.find("PLAYER_HP").unwrap();
+    for byte in [generated - 1, generated + "PLAYER_HP".len()] {
+        assert!(
+            lsp.request("textDocument/definition", at(&rust, HUD_RUST, byte))
+                .await
+                .is_null()
+        );
+    }
+
+    lsp.open(&fret, 1, HUD_FRET).await;
+    let use_site = HUD_FRET.find("{hp:").unwrap() + 1;
+    let forward = lsp
+        .request("textDocument/definition", at(&fret, HUD_FRET, use_site))
+        .await;
+    assert_eq!(forward.as_array().unwrap().len(), 2);
+    assert_eq!(forward[0], reverse[0]);
+    assert_eq!(forward[1]["uri"], rust.as_str());
+    assert_eq!(forward[1]["range"]["start"]["line"], 2);
+
+    let action = lsp
+        .request(
+            "textDocument/definition",
+            at(&fret, HUD_FRET, HUD_FRET.find("cast()").unwrap()),
+        )
+        .await;
+    assert_eq!(action.as_array().unwrap().len(), 2);
+    assert_eq!(action[1]["uri"], rust.as_str());
+    assert_eq!(action[1]["range"]["start"]["line"], 6);
+}
+
+#[tokio::test]
+async fn binding_definitions_use_live_overlays_and_discard_stale_anchors() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = dunce::canonicalize(directory.path()).unwrap();
+    let fret = uri(&root.join("hud.fret"));
+    let rust = uri(&root.join("hud.rs"));
+    fs::write(root.join("hud.fret"), HUD_FRET).unwrap();
+    fs::write(root.join("hud.rs"), HUD_RUST).unwrap();
+    fs::create_dir(root.join("target")).unwrap();
+    let index = root.join("target/.fret-index.json");
+    let mut lsp = Session::new(&root).await;
+    lsp.open(&fret, 1, HUD_FRET).await;
+    let fret_site = at(&fret, HUD_FRET, HUD_FRET.find("hp:").unwrap());
+    let rust_site = at(&rust, HUD_RUST, HUD_RUST.find("PLAYER_HP").unwrap());
+    assert!(!index.exists());
+    assert!(
+        lsp.request("textDocument/definition", rust_site.clone())
+            .await
+            .is_null()
+    );
+    assert_eq!(
+        lsp.request("textDocument/definition", fret_site.clone())
+            .await
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    for malformed in ["{", r#"{"version":2,"entries":[]}"#] {
+        fs::write(&index, malformed).unwrap();
+        assert!(
+            lsp.request("textDocument/definition", rust_site.clone())
+                .await
+                .is_null()
+        );
+    }
+    fs::write(&index, BINDING_INDEX).unwrap();
+    let renamed = HUD_FRET
+        .replace("extern hp:", "extern mp:")
+        .replace("{hp:", "{mp:");
+    lsp.change(&fret, 2, json!([{"text": renamed}])).await;
+    assert!(
+        lsp.request("textDocument/definition", rust_site.clone())
+            .await
+            .is_null()
+    );
+    lsp.change(&fret, 3, json!([{"text": HUD_FRET}])).await;
+
+    let draft = format!("// unsaved\n{HUD_RUST}");
+    lsp.notify(
+        "textDocument/didOpen",
+        json!({"textDocument": {"uri": rust, "languageId": "rust", "version": 1, "text": draft}}),
+    )
+    .await;
+    assert_eq!(
+        lsp.request("textDocument/definition", fret_site.clone())
+            .await
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let mut refreshed: Value = serde_json::from_str(BINDING_INDEX).unwrap();
+    refreshed["entries"][0]["rust_line"] = json!(4);
+    refreshed["entries"][0]["fret_uri"] = json!(fret);
+    fs::write(&index, refreshed.to_string()).unwrap();
+    let forward = lsp
+        .request("textDocument/definition", fret_site.clone())
+        .await;
+    assert_eq!(forward[1]["range"]["start"]["line"], 3);
+    let reverse = lsp
+        .request(
+            "textDocument/definition",
+            at(&rust, &draft, draft.find("PLAYER_HP").unwrap()),
+        )
+        .await;
+    assert_eq!(reverse[0]["uri"], fret.as_str());
+    assert_eq!(reverse[0]["range"]["start"], fret_site["position"]);
+}
+
+#[tokio::test]
 async fn naming_warnings_match_the_source_api_even_when_loading_or_parsing_fails() {
     let directory = tempfile::tempdir().unwrap();
     let file = uri(&directory.path().join("MyModule.fret"));
@@ -326,6 +527,57 @@ template Main {
             "{code}: {result}"
         );
     }
+}
+
+#[tokio::test]
+async fn beginner_diagnostics_distinguish_help_from_versioned_edits() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = uri(&directory.path().join("panel.fret"));
+    let mut lsp = Session::new(directory.path()).await;
+    let source = "@fret(1)\r\ntemplate Main { box { align-items: /* 🦊 */ \"cetner\" } }\r\n";
+    lsp.open(&file, 1, source).await;
+    let items = lsp.diagnostics(&file, Some(1)).await;
+    let issue = items
+        .iter()
+        .find(|issue| issue["code"] == "E012_INVALID_ENUM")
+        .unwrap_or_else(|| panic!("{items:?}"));
+    let actions = |issue: &Value| {
+        json!({
+            "textDocument": {"uri": file},
+            "range": issue["range"],
+            "context": {"diagnostics": [issue], "only": ["quickfix"]}
+        })
+    };
+    let edits = lsp.request("textDocument/codeAction", actions(issue)).await;
+    assert_eq!(edits.as_array().unwrap().len(), 1, "{edits}");
+    let change = &edits[0]["edit"]["documentChanges"][0];
+    let start = source.find("\"cetner\"").unwrap();
+    assert_eq!(change["textDocument"]["version"], 1);
+    assert_eq!(
+        change["edits"],
+        json!([{
+            "newText": "\"center\"",
+            "range": {"start": position(source, start), "end": position(source, start + 8)}
+        }])
+    );
+
+    let draft = "@fret(1)\ntemplate Main { text(display_name) }\n";
+    lsp.change(&file, 2, json!([{"text": draft}])).await;
+    let items = lsp.diagnostics(&file, Some(2)).await;
+    let issue = items
+        .iter()
+        .find(|issue| issue["code"] == "W121_UNDECLARED_EXTERN")
+        .unwrap_or_else(|| panic!("{items:?}"));
+    assert!(
+        issue["message"]
+            .as_str()
+            .unwrap()
+            .contains("\nhelp: Use `extern readonly display_name: Type`")
+    );
+    assert_eq!(
+        lsp.request("textDocument/codeAction", actions(issue)).await,
+        json!([])
+    );
 }
 
 #[tokio::test]

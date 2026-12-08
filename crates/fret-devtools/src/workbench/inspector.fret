@@ -1,0 +1,45 @@
+@fret(1)
+
+extern readonly inspector_open: Bool
+extern readonly inspector_status: String
+extern readonly inspector_error: String
+
+export template Inspector {
+    col {
+        width: 100vw
+        height: 100vh
+        align-items: "end"
+        if (inspector_error != "") {
+            text(inspector_error) {
+                width: 100%
+                max-width: 360px
+                height: 26px
+                max-height: 100%
+                padding: 4px
+                color: #ffffff
+                font-size: 12px
+                wrap: false
+                max-lines: 1
+                text-overflow: "ellipsis"
+            }
+        }
+        box { flex-grow: 1 }
+        if (inspector_open) {
+            col {
+                key: "inspector-panel"
+                width: 100%
+                max-width: 250px
+                padding: 8px
+                bg: #151e2d
+                radius: 4px
+                text(inspector_status) {
+                    color: #e8f0ff
+                    font-size: 12px
+                    wrap: false
+                    max-lines: 1
+                    text-overflow: "ellipsis"
+                }
+            }
+        }
+    }
+}

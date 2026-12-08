@@ -1,0 +1,42 @@
+@fret(1)
+
+action launch() = "launch"
+
+style (.launch) {
+    bg: #24344c
+    :hover { bg: #304a6f }
+}
+
+export template Flat {
+    base_button {
+        key: "launch"
+        class: "launch"
+        aria-label: "Launch"
+        width: 100px
+        height: 32px
+        on press => emit launch()
+        text("Launch") { color: #eff5ff }
+    }
+}
+
+export template Framed {
+    base_button {
+        key: "launch"
+        width: 140px
+        height: 48px
+        padding: 4px
+        on press => emit launch()
+        row {
+            gap: 4px
+            box { width: 12px; height: 12px; bg: #e99243 }
+            box @part(trigger) {
+                key: "trigger"
+                class: "launch"
+                aria-label: "Launch"
+                width: 100px
+                height: 32px
+                text("Launch") { color: #eff5ff }
+            }
+        }
+    }
+}

@@ -1,0 +1,22 @@
+@fret(1)
+
+export template Main {
+    state charged: Bool = false
+
+    col {
+        padding: 24px
+        bg: #151d2a
+        hold_button {
+            hold-duration: 650ms
+            box @part(trigger) {
+                padding: 12px
+                bg: #244151
+                aria-label: "Charge shield"
+                on press => set charged = true
+                text(charged ? "Shield ready" : "Hold to charge shield") {
+                    color: #b0f1ec
+                }
+            }
+        }
+    }
+}

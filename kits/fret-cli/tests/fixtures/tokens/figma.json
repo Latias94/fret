@@ -1,0 +1,21 @@
+{
+  "palette": {
+    "$type": "color",
+    "brand": {
+      "$value": {"colorSpace": "display-p3", "components": [1, 0.3, 0.1], "alpha": 0.75, "hex": "#cc3300"},
+      "$extensions": {
+        "com.figma": {
+          "scopes": ["ALL_FILLS"],
+          "modes": {
+            "Light": {"colorSpace": "display-p3", "components": [1, 0.3, 0.1], "alpha": 0.75, "hex": "#cc3300"},
+            "Dark": {"colorSpace": "oklch", "components": [0.734567890123456789, 0.243, 275.51003], "alpha": 0.875}
+          }
+        }
+      }
+    },
+    "interactive": {"$value": "{palette.brand}"},
+    "brand-opacity": {"$type": "number", "$ref": "#/palette/brand/$value/alpha"},
+    "surface": {"$value": "#fafafa", "modes": {"Dark": "#141821"}},
+    "outline": {"$value": "#566677"}
+  }
+}

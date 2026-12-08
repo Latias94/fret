@@ -9,6 +9,7 @@ mod perf;
 mod skin;
 mod views;
 mod why_not;
+pub mod workbench;
 
 use std::{
     fmt,

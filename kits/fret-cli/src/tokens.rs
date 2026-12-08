@@ -1,8 +1,11 @@
+mod color;
 mod contrast;
+mod palette;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
+    fs,
     path::PathBuf,
 };
 
@@ -16,24 +19,102 @@ use fret_render::Color;
 use fret_tooling::{ByteSpan, Diagnostic, Severity, standard_tags};
 use serde::Serialize;
 
-use crate::{CliResult, TOKENS_USAGE, check, files::Sources, next, set_once, source_option, utf8};
+use crate::{CliResult, check, files::Sources, next, set_once, source_option, utf8, write_output};
+
+const CHECK_USAGE: &str = "Usage: fret tokens check <entry.fret> [--wcag <aa|aaa>] [--apca] \
+[--apca-threshold <Lc>] [--json] [--root <dir>] [--package @org/pkg=<dir>]... [--builtin]";
+pub(super) const IMPORT_USAGE: &str =
+    "Usage: fret tokens import --from shadcn <theme.json> [-o|--output|--out <theme.fret>]";
+pub(super) const DERIVE_USAGE: &str =
+    "Usage: fret tokens derive --accent <color> --neutral <color> [-o|--output|--out <theme.fret>]";
+
+pub(super) fn import_run(mut args: impl Iterator<Item = OsString>) -> CliResult<bool> {
+    let mut from = None;
+    let mut input = None;
+    let mut output = None;
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("-h" | "--help") => {
+                println!("{IMPORT_USAGE}");
+                return Ok(true);
+            }
+            Some("--from") => set_once(&mut from, utf8(next(&mut args, &arg)?)?, "--from")?,
+            Some("-o" | "--output" | "--out") => set_once(
+                &mut output,
+                PathBuf::from(next(&mut args, &arg)?),
+                "--output",
+            )?,
+            Some(flag) if flag.starts_with('-') => {
+                return Err(format!("unknown option {arg:?}").into());
+            }
+            _ => set_once(&mut input, PathBuf::from(arg), "input")?,
+        }
+    }
+    if from.as_deref() != Some("shadcn") {
+        return Err(IMPORT_USAGE.into());
+    }
+    let input = input.ok_or(IMPORT_USAGE)?;
+    let source = palette::import_shadcn(&fs::read_to_string(&input)?)
+        .map_err(|error| format!("{}: {error}", input.display()))?;
+    write_output(output.as_deref(), &source)?;
+    Ok(true)
+}
+
+pub(super) fn derive_run(mut args: impl Iterator<Item = OsString>) -> CliResult<bool> {
+    let mut accent = None;
+    let mut neutral = None;
+    let mut output = None;
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("-h" | "--help") => {
+                println!(
+                    "{DERIVE_USAGE}\nColors accept CSS OKLCH, HSL or hex. Generates light and dark palettes as sRGB hex tokens."
+                );
+                return Ok(true);
+            }
+            Some("--accent") => set_once(&mut accent, utf8(next(&mut args, &arg)?)?, "--accent")?,
+            Some("--neutral") => {
+                set_once(&mut neutral, utf8(next(&mut args, &arg)?)?, "--neutral")?
+            }
+            Some("-o" | "--output" | "--out") => set_once(
+                &mut output,
+                PathBuf::from(next(&mut args, &arg)?),
+                "--output",
+            )?,
+            _ => return Err(format!("unknown argument {arg:?}\n{DERIVE_USAGE}").into()),
+        }
+    }
+    let source = palette::derive(&accent.ok_or(DERIVE_USAGE)?, &neutral.ok_or(DERIVE_USAGE)?)?;
+    write_output(output.as_deref(), &source)?;
+    Ok(true)
+}
 
 pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> CliResult<bool> {
     let mut sources = Sources::default();
     let mut entry = None;
     let mut threshold: Option<f64> = None;
     let mut apca = false;
+    let mut wcag = None;
     let mut json = false;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("-h" | "--help") => {
                 println!(
-                    "{TOKENS_USAGE}\nText requires 4.5:1 contrast (7:1 in high-contrast layers). Non-text cues require 3:1.\nDisabled text uses a separate starter policy of 3:1 (4.5:1 in high contrast).\nAPCA defaults to |Lc| ≥ 60 for active text and 30 for disabled text and non-text cues."
+                    "{CHECK_USAGE}\n--wcag aa requires 4.5:1 for text in every layer. --wcag aaa requires 7:1.\nWithout --wcag, text uses AA in ordinary layers and AAA in high-contrast layers.\nNon-text cues require 3:1. Disabled text requires 3:1 (4.5:1 in high contrast).\nWCAG failures suggest the nearest passing OKLCH lightness when one exists.\nAPCA defaults to |Lc| ≥ 60 for active text and 30 for disabled text and non-text cues."
                 );
                 return Ok(true);
             }
             Some("--root" | "--package" | "--builtin") => {
                 source_option(&mut sources, &arg, &mut args)?
+            }
+            Some("--wcag") => {
+                let value = utf8(next(&mut args, &arg)?)?;
+                let level = match value.to_ascii_lowercase().as_str() {
+                    "aa" => Wcag::Aa,
+                    "aaa" => Wcag::Aaa,
+                    _ => return Err("expected --wcag aa or --wcag aaa".into()),
+                };
+                set_once(&mut wcag, level, "--wcag")?;
             }
             Some("--apca") => apca = true,
             Some("--apca-threshold") => {
@@ -53,7 +134,11 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> CliResult<bool> {
         return Err("expected a finite --apca-threshold in (0, 108]".into());
     }
 
-    let (files, entry) = sources.resolve(&entry.ok_or(TOKENS_USAGE)?)?;
+    let options = ContrastOptions {
+        wcag,
+        apca: apca.then_some(threshold),
+    };
+    let (files, entry) = sources.resolve(&entry.ok_or(CHECK_USAGE)?)?;
     let uri = files.project_uri(&entry)?;
     let mut provider = files.into_provider()?;
     let mut report = Report {
@@ -66,7 +151,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> CliResult<bool> {
     let tags = standard_tags();
     match load_blueprint(&mut *provider, &uri) {
         Ok(LoadOutcome::Ready(blueprint)) => match blueprint.clone().compile(&tags) {
-            Ok(_) => inspect(&mut report, &blueprint, apca.then_some(threshold)),
+            Ok(_) => inspect(&mut report, &blueprint, options),
             Err(error) => {
                 report.diagnostics = fret_tooling::check_error(&error, uri.as_str(), &tags)
             }
@@ -133,6 +218,12 @@ impl Report<'_> {
             if let (Some(lc), Some(min)) = (pair.lc, pair.min_lc) {
                 eprintln!("  Lc {lc:+.6} (minimum |Lc| {min})");
             }
+            if let Some(suggestion) = &pair.suggestion {
+                eprintln!(
+                    "  help: try {} for {} (OKLCH L {:.6}, CR {:.6}:1)",
+                    suggestion.replacement, pair.foreground, suggestion.lightness, suggestion.cr
+                );
+            }
         }
         println!("tokens check {} ({} pairs)", self.status, self.pairs.len());
     }
@@ -196,6 +287,8 @@ struct Pair {
     min_lc: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    suggestion: Option<contrast::Suggestion>,
 }
 
 type Definitions<'a> = BTreeMap<String, &'a BlueprintNode>;
@@ -216,7 +309,19 @@ fn token_blocks<'a>(blueprint: &UiBlueprint, nodes: &'a [BlueprintNode]) -> Defi
         .collect()
 }
 
-fn inspect(report: &mut Report<'_>, blueprint: &UiBlueprint, apca: Option<f64>) {
+#[derive(Clone, Copy)]
+enum Wcag {
+    Aa,
+    Aaa,
+}
+
+#[derive(Clone, Copy)]
+struct ContrastOptions {
+    wcag: Option<Wcag>,
+    apca: Option<f64>,
+}
+
+fn inspect(report: &mut Report<'_>, blueprint: &UiBlueprint, options: ContrastOptions) {
     let base = token_blocks(blueprint, &blueprint.declarations);
     let mut light = base.clone();
     let mut dark = base.clone();
@@ -266,27 +371,34 @@ fn inspect(report: &mut Report<'_>, blueprint: &UiBlueprint, apca: Option<f64>) 
             if has_palette { "light" } else { "base" },
             &light,
             false,
-            apca,
+            options,
         );
     }
     if has_dark && !dark.is_empty() {
-        inspect_layer(report, blueprint, "dark", &dark, false, apca);
+        inspect_layer(report, blueprint, "dark", &dark, false, options);
     }
     if !contrast.is_empty() {
         let mut high = if has_dark { dark } else { light.clone() };
         high.extend(contrast.clone());
-        inspect_layer(report, blueprint, "high-contrast", &high, true, apca);
+        inspect_layer(report, blueprint, "high-contrast", &high, true, options);
         if has_dark && !light.is_empty() {
             light.extend(contrast);
             if light != high {
-                inspect_layer(report, blueprint, "high-contrast-light", &light, true, apca);
+                inspect_layer(
+                    report,
+                    blueprint,
+                    "high-contrast-light",
+                    &light,
+                    true,
+                    options,
+                );
             }
         }
     }
     for (name, layer) in named_layers {
         let mut definitions = base.clone();
         definitions.extend(layer);
-        inspect_layer(report, blueprint, &name, &definitions, false, apca);
+        inspect_layer(report, blueprint, &name, &definitions, false, options);
     }
     if report.pairs.is_empty() && report.diagnostics.is_empty() {
         report.diagnostics.push(Diagnostic::unresolved(
@@ -302,7 +414,7 @@ fn inspect_layer(
     theme: &str,
     definitions: &Definitions<'_>,
     high_contrast: bool,
-    apca: Option<f64>,
+    options: ContrastOptions,
 ) {
     let colors = resolve(blueprint, theme, definitions, &mut report.diagnostics);
     let scopes: BTreeSet<_> = definitions
@@ -329,15 +441,17 @@ fn inspect_layer(
             };
             let foreground_color = colors.get(&foreground).copied();
             let background_color = colors.get(&background).copied();
-            let min_cr = rule.ratio(high_contrast);
-            let min_lc = apca.map(|threshold| if rule == Rule::Text { threshold } else { 30.0 });
+            let min_cr = rule.ratio(high_contrast, options.wcag);
+            let min_lc = options
+                .apca
+                .map(|threshold| if rule == Rule::Text { threshold } else { 30.0 });
             let opaque_surface = colors
                 .get(&key("surface.base"))
                 .copied()
                 .filter(|color| color.a == 1.0);
-            let metrics = foreground_color
-                .zip(background_color)
-                .and_then(|(fg, bg)| contrast::measure(fg, bg, opaque_surface, apca.is_some()));
+            let metrics = foreground_color.zip(background_color).and_then(|(fg, bg)| {
+                contrast::measure(fg, bg, opaque_surface, options.apca.is_some())
+            });
             let (cr, lc, message) = match metrics {
                 Some((cr, lc)) => (Some(cr), lc, None),
                 None if foreground_color.is_none() || background_color.is_none() => (
@@ -353,6 +467,10 @@ fn inspect_layer(
             };
             let passed = cr.is_some_and(|cr| cr >= min_cr)
                 && min_lc.is_none_or(|min| lc.is_some_and(|lc| lc.abs() >= min));
+            let suggestion = foreground_color.zip(background_color).and_then(|(fg, bg)| {
+                cr.filter(|cr| *cr < min_cr)?;
+                contrast::suggest(fg, bg, opaque_surface, min_cr, min_lc)
+            });
             report.pairs.push(Pair {
                 theme: theme.into(),
                 rule: rule.name(),
@@ -368,6 +486,7 @@ fn inspect_layer(
                 lc,
                 min_lc,
                 message,
+                suggestion,
             });
         };
         for surface in SURFACES {
@@ -434,10 +553,10 @@ impl Rule {
         }
     }
 
-    fn ratio(self, high: bool) -> f64 {
-        match (self, high) {
-            (Self::Text, true) => 7.0,
-            (Self::Text, false) | (Self::Disabled, true) => 4.5,
+    fn ratio(self, high: bool, wcag: Option<Wcag>) -> f64 {
+        match (self, high, wcag) {
+            (Self::Text, _, Some(Wcag::Aaa)) | (Self::Text, true, None) => 7.0,
+            (Self::Text, _, _) | (Self::Disabled, true, _) => 4.5,
             _ => 3.0,
         }
     }

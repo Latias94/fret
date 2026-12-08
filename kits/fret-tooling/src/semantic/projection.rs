@@ -85,7 +85,7 @@ pub(crate) struct AmbiguousTag {
     pub related: Vec<Location>,
 }
 
-pub(super) fn imported_document<'a>(
+pub(crate) fn imported_document<'a>(
     projection: &Projection<'a>,
     documents: &[Projection<'a>],
     from: &DocumentIndex,

@@ -272,7 +272,7 @@ fn count_entries(value: &Value) -> usize {
     }
 }
 
-fn merge(
+pub(super) fn merge(
     mut inherited: Object,
     local: Object,
     parent_type: Option<&Value>,

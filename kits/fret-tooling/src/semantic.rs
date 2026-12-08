@@ -15,7 +15,7 @@ pub use assist::{Completion, CompletionKind, Hover, complete, hover, hover_proje
 pub(crate) use assist::{DescriptorSite, DescriptorSiteKind};
 pub use index::{deprecation, documentation};
 pub use module_scope::{ImportedSymbol, SymbolSite};
-pub(crate) use projection::{ProjectedTag, resolve_projected_tag};
+pub(crate) use projection::{ProjectedTag, imported_document, resolve_projected_tag};
 pub use rename::{Projection, RenameDocument, RenameError, plan_rename, plan_rename_with_catalog};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -1,0 +1,62 @@
+@fret(1)
+
+enum Mode { Compact, Expanded }
+type Selection = List<Mode>
+extern ratio: Number = "preview.ratio"
+extern enabled: Bool = "preview.enabled"
+extern mode: Mode = "preview.mode"
+extern selection: Selection = "preview.selection"
+extern reading: Consensus<Number> = "preview.reading"
+extern readonly caption: String = "preview.caption"
+extern secret password: String = "preview.password"
+state local_only: Bool = false
+action report(selection: Selection, mode: Mode) = "preview.report"
+
+template Main {
+    col {
+        slider {
+            key: "slider"
+            value <=> ratio
+            min: 0
+            max: 10
+            step: 1
+            width: 116px
+            height: 24px
+            box @part(track) {
+                width: 116px
+                height: 24px
+                box @part(thumb) {
+                    key: "thumb"
+                    width: 16px
+                    height: 20px
+                }
+            }
+        }
+        button {
+            key: "report"
+            width: 80px
+            height: 24px
+            on click => {
+                emit write_intent(enabled, !enabled)
+                emit report(selection: selection, mode: mode)
+            }
+        }
+        text(caption) {
+            key: "caption"
+            width: 64px
+        }
+        text($(input.glyph-family)) { key: "glyphs" }
+        box { key: "division"; opacity: 1.0 / ratio recover 0.25 }
+        box {
+            key: "hdr"
+            height: 10px
+            bg: linear_rgba($(env.hdr-headroom), 0, 0, 1)
+        }
+        text(match (reading) {
+            Same(_) => "same",
+            SameNull => "null",
+            Mixed => "mixed",
+            Unavailable(reason) => reason,
+        }) { key: "reading" }
+    }
+}
