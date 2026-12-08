@@ -9,7 +9,7 @@ use fret_syntax::{
 };
 
 use super::{
-    SkinLint,
+    DUPLICATE_RTL_FLIP, RTL_FLIP_HINT, SkinLint,
     cascade::{NodeStyles, StyleIndex},
     not_rendered, text,
 };
@@ -56,13 +56,15 @@ impl<'a> SkinLint<'a> {
                         .rtl_rotation_rules()
                         .filter(|entry| literal_half_turn(entry))
                     {
-                        self.duplicate_rtl_flip(rotation);
+                        self.duplicate_rtl_flip(rotation, false);
                     }
                     if let Some(rotation) = styles.mirrored_rtl_rotation()
                         && (branch == Some(true) && literal_half_turn(rotation)
                             || rtl_ternary(rotation))
                     {
-                        self.duplicate_rtl_flip(rotation);
+                        let can_remove_inline = literal_half_turn(rotation) && branch == Some(true)
+                            || rtl_ternary_parts(rotation).is_some_and(|(_, ltr)| zero_angle(ltr));
+                        self.duplicate_rtl_flip(rotation, can_remove_inline);
                     }
                 }
             }
@@ -70,13 +72,23 @@ impl<'a> SkinLint<'a> {
         }
     }
 
-    fn duplicate_rtl_flip(&mut self, rotation: &BlueprintEntry) {
-        self.warn_once(self.warning(
+    fn duplicate_rtl_flip(&mut self, rotation: &BlueprintEntry, can_remove_inline: bool) {
+        use crate::machine_fix::lint_edits;
+
+        let mut issue = self.warning(
             rotation.span,
-            "W120_DUPLICATE_RTL_ICON_FLIP",
+            DUPLICATE_RTL_FLIP,
             "this icon combines mirror-rtl with a half-turn in RTL",
-            "keep a single RTL transform on this icon",
-        ));
+            RTL_FLIP_HINT,
+        );
+        if let Some(root) = self.fixes.root(self.blueprint, rotation.span) {
+            let edits = lint_edits::rtl_rotation(&root, rotation.span, can_remove_inline);
+            if !edits.is_empty() {
+                issue.fix = Some("Remove the redundant RTL rotation".into());
+                lint_edits::set_edits(&mut issue, edits);
+            }
+        }
+        self.warn_once(issue);
     }
 
     fn subpixel_icon_stroke(&mut self, node: &BlueprintNode, styles: &NodeStyles<'_, '_>) {
@@ -232,41 +244,42 @@ fn rtl_condition(node: SyntaxNode) -> Option<bool> {
 }
 
 fn rtl_ternary(entry: &BlueprintEntry) -> bool {
-    let Some(ternary) = entry_expression(entry).filter(|node| node.kind() == K::TernaryExpr) else {
-        return false;
-    };
+    rtl_ternary_parts(entry).is_some_and(|(rtl, _)| half_turn_expr(rtl))
+}
+
+fn rtl_ternary_parts(entry: &BlueprintEntry) -> Option<(SyntaxNode, SyntaxNode)> {
+    let ternary = entry_expression(entry).filter(|node| node.kind() == K::TernaryExpr)?;
     let mut operands = ternary
         .children()
         .filter(|child| Expr::cast(child.clone()).is_some());
-    let Some(then_is_rtl) = operands.next().and_then(rtl_condition) else {
-        return false;
-    };
-    operands
-        .nth(usize::from(!then_is_rtl))
-        .and_then(ungroup)
-        .is_some_and(half_turn_expr)
+    let then_is_rtl = rtl_condition(operands.next()?)?;
+    let yes = ungroup(operands.next()?)?;
+    let no = ungroup(operands.next()?)?;
+    Some(if then_is_rtl { (yes, no) } else { (no, yes) })
 }
 
-fn half_turn_expr(mut node: SyntaxNode) -> bool {
+fn half_turn_expr(node: SyntaxNode) -> bool {
+    angle(node).is_some_and(half_turn)
+}
+
+fn zero_angle(node: SyntaxNode) -> bool {
+    angle(node).is_some_and(|angle| angle == 0.0)
+}
+
+fn angle(node: SyntaxNode) -> Option<f64> {
     if node.kind() == K::PrefixExpr && ast::token(&node, K::Minus).is_some() {
-        let Some(operand) = expression(&node).and_then(ungroup) else {
-            return false;
-        };
-        node = operand;
+        return angle(ungroup(expression(&node)?)?).map(|value| -value);
     }
     if node.kind() != K::LiteralExpr {
-        return false;
+        return None;
     }
-    ast::token(&node, K::NumCandidate).is_some_and(|token| {
-        let text = token.text();
-        let (number, scale) = [("deg", PI / 180.0), ("rad", 1.0), ("turn", TAU)]
-            .into_iter()
-            .find_map(|(unit, scale)| text.strip_suffix(unit).map(|number| (number, scale)))
-            .unwrap_or((text, 1.0));
-        number
-            .parse::<f64>()
-            .is_ok_and(|number| half_turn(number * scale))
-    })
+    let token = ast::token(&node, K::NumCandidate)?;
+    let text = token.text();
+    let (number, scale) = [("deg", PI / 180.0), ("rad", 1.0), ("turn", TAU)]
+        .into_iter()
+        .find_map(|(unit, scale)| text.strip_suffix(unit).map(|number| (number, scale)))
+        .unwrap_or((text, 1.0));
+    Some(number.parse::<f64>().ok()? * scale)
 }
 
 fn literal_half_turn(entry: &BlueprintEntry) -> bool {

@@ -126,7 +126,9 @@ fn auto_isolation_applies_background_and_text_opacity_once() {
         let pixels = read_pixels(&device, queue.submit([encoder.finish()]), &readback);
         assert_pixel_near(&pixels, 100, 32, [2, 2, 2, 128]);
         assert!(
-            pixels.contains(&[128; 4]),
+            pixels
+                .iter()
+                .any(|pixel| pixel.iter().all(|&channel| channel.abs_diff(128) <= 1)),
             "opaque text at half group opacity"
         );
         assert!(pixels.iter().all(|pixel| pixel[3] <= 128));

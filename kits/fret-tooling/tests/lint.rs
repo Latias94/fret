@@ -119,6 +119,35 @@ fn popup_list_height_checks_the_content_and_scroll_view_together() {
 }
 
 #[test]
+fn popup_height_fix_requires_the_cascade_to_stop_supplying_fixed_height() {
+    let source = r#"
+style (.results) { height: 90px }
+template Main {
+    select {
+        button @part(trigger) { label: "Choose" }
+        scroll_view @part(content) { class: "results"; height: 120px }
+    }
+}
+"#;
+    let diagnostics = warnings(source, "W105");
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert!(diagnostics[0].edits.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn rtl_rotation_fix_preserves_the_inline_ltr_angle_over_a_style() {
+    let source = r#"
+style (.glyph) { rotation: 90deg }
+template Main {
+    icon { class: "glyph"; path: "M0 0 H10"; mirror-rtl: true; rotation: $(locale.dir) == "rtl" ? 180deg : 0deg }
+}
+"#;
+    let diagnostics = warnings(source, "W120");
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert!(diagnostics[0].edits.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn focus_shadow_uses_the_primary_inset_and_honors_offsets() {
     let check = |shadow: &str, focus: &str, expected| {
         count(
@@ -467,7 +496,7 @@ fn keyed_value_narrowing_requires_evidence_of_numeric_keys() {
         ("RowKey?", "RowKey", "item.id", 0),
         ("String?", "RowKey", "\"fixed\"", 0),
     ] {
-        count(
+        let diagnostics = warnings(
             &format!(
                 r#"struct Choice {{ id: {keys}; label: String }}
 template Main {{
@@ -480,7 +509,11 @@ template Main {{
 }}"#
             ),
             "W116",
-            expected,
+        );
+        assert_eq!(diagnostics.len(), expected, "{diagnostics:?}");
+        assert!(
+            diagnostics.iter().all(|item| item.edits.is_empty()),
+            "{diagnostics:?}"
         );
     }
     count(
@@ -493,6 +526,64 @@ template Main {
         "W116",
         1,
     );
+    for (second_part, second_key, edit_count) in [
+        ("item", "item-key: 2", 2),
+        ("item", r#"item-key: "1""#, 0),
+        ("item", "item-key: other", 0),
+        ("item", r#"key: "1""#, 0),
+        ("item", r#"key: "2""#, 1),
+        ("item", "key: other", 0),
+        (
+            r#"name: other == "two" ? "item" : "item""#,
+            r#"key: "1""#,
+            0,
+        ),
+    ] {
+        let diagnostics = warnings(
+            &format!(
+                r#"
+template Main {{
+    state selected: List<String> = []
+    param other: String = "two"
+    checkbox_group {{
+        value <=> selected
+        text("One") @part(item) {{ item-key: 1 }}
+        text("Two") @part({second_part}) {{ {second_key} }}
+    }}
+}}
+"#
+            ),
+            "W116",
+        );
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(diagnostics[0].edits.len(), edit_count, "{diagnostics:?}");
+    }
+}
+
+#[test]
+fn keyed_value_warnings_keep_each_control_at_a_shared_type_span() {
+    let diagnostics = warnings(
+        r#"
+template Main {
+    state selected: List<String> = []
+    row {
+        checkbox_group { value <=> selected; text("One") @part(item) { item-key: 1 } }
+        checkbox_group { value <=> selected; text("Two") @part(item) { item-key: 2 } }
+        toggle_group { multiple: true; value <=> selected; text("Three") @part(item) { item-key: 3 } }
+    }
+}
+"#,
+        "W116",
+    );
+    assert_eq!(diagnostics.len(), 3, "{diagnostics:?}");
+    assert!(
+        diagnostics
+            .iter()
+            .all(|item| item.span == diagnostics[0].span)
+    );
+    assert_eq!(diagnostics[0].message, diagnostics[1].message);
+    assert_ne!(diagnostics[0].related_spans, diagnostics[1].related_spans);
+    assert_ne!(diagnostics[0].message, diagnostics[2].message);
 }
 
 #[test]

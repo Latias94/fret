@@ -12,6 +12,7 @@ use fret_data::{
 use fret_tooling::{
     ByteSpan, Diagnostic as Issue, Severity, Source, TextEdit, apply_fixes,
     catalog::standard_descriptor_catalog,
+    diagnostics::DiagnosticTag as IssueTag,
     semantic::{RenameDocument, RenameError, plan_rename_with_catalog},
 };
 use serde_json::json;
@@ -466,11 +467,9 @@ impl Workspace {
         }
         let (name, prepared) = project.index.site(&uri, byte)?;
         self.rename_plan(project, &uri, byte, name).ok()?;
-        let refs = project.index.references(&uri, byte, true);
-        let targets: BTreeSet<_> = refs.iter().map(|location| &location.uri).collect();
-        for target in targets {
-            let (path, _, snapshot) = writable(project, target).ok()?;
-            self.validated_version(project, target, &path, snapshot)
+        for target in project.index.rename_documents(&uri, byte) {
+            let (path, _, snapshot) = writable(project, &target).ok()?;
+            self.validated_version(project, &target, &path, snapshot)
                 .ok()?;
         }
         range(source, prepared)
@@ -758,7 +757,8 @@ fn convert_diagnostic(
     report: &ProjectIssue,
 ) -> Diagnostic {
     let issue = &report.diagnostic;
-    let foreign = (issue.uri != uri.as_str())
+    let local = issue.uri == uri.as_str();
+    let foreign = (!local)
         .then(|| project.files.package_roots().resolve(&issue.uri).ok())
         .flatten();
     let primary = foreign.as_ref().and_then(|uri| {
@@ -827,6 +827,15 @@ fn convert_diagnostic(
             Severity::Warning => DiagnosticSeverity::WARNING,
         }),
         code: Some(NumberOrString::String(issue.code.to_owned())),
+        tags: (local && !issue.tags.is_empty()).then(|| {
+            issue
+                .tags
+                .iter()
+                .map(|tag| match tag {
+                    IssueTag::Deprecated => tower_lsp_server::ls_types::DiagnosticTag::DEPRECATED,
+                })
+                .collect()
+        }),
         source: Some("fret".to_owned()),
         message,
         related_information: (!related_information.is_empty()).then_some(related_information),

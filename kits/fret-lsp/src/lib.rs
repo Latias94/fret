@@ -308,6 +308,7 @@ impl LanguageServer for Backend {
                 let mut candidates =
                     complete(index, &workspace.catalog, &scope, index.position(byte)?)
                         .into_iter()
+                        .filter(|item| !matches!(item.kind, CompletionKind::Symbol(_)))
                         .map(|item| {
                             let label = if item.kind == CompletionKind::Directive
                                 && source.text()[replace.start..byte].starts_with('@')
@@ -333,6 +334,13 @@ impl LanguageServer for Backend {
                     label: item.label.clone(),
                     kind: Some(item.kind),
                     detail: Some(item.detail),
+                    documentation: item.documentation.map(|value| {
+                        Documentation::MarkupContent(MarkupContent {
+                            kind: MarkupKind::Markdown,
+                            value,
+                        })
+                    }),
+                    tags: item.deprecated.then(|| vec![CompletionItemTag::DEPRECATED]),
                     text_edit: Some(CompletionTextEdit::Edit(TextEdit {
                         range,
                         new_text: format!("{}{}", item.label, item.suffix),
@@ -380,7 +388,7 @@ impl LanguageServer for Backend {
             };
             Some(Hover {
                 contents: HoverContents::Markup(MarkupContent {
-                    kind: MarkupKind::PlainText,
+                    kind: MarkupKind::Markdown,
                     value: contents,
                 }),
                 range: range(source, span),

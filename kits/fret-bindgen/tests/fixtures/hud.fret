@@ -22,7 +22,7 @@ computed caption: Value = host.message
 @tokens {
     draft: "Theme draft"
 }
-theme night {
+export theme night {
     @tokens {
         draft: "Night draft"
     }

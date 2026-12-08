@@ -394,7 +394,7 @@ impl<'a> Layer<'a> {
     }
 
     fn token(&mut self, blueprint: &UiBlueprint, node: &'a BlueprintNode) -> Result<(), Error> {
-        let name = qualified_symbol(blueprint.namespace(node.span.file_id), &node.tag);
+        let name = qualified_source_token(blueprint, node.span.file_id, &node.tag);
         let path = decode_symbol(&name)?;
         if let Some((previous, _)) = self.tokens.insert(path.clone(), (name.clone(), node)) {
             check_collision(&path, &previous, &name)?;
@@ -426,9 +426,8 @@ fn read_token(
     let mut properties = metadata.properties.clone();
     let original = metadata.original.as_ref();
     let preview = metadata.preview.as_ref();
-    let namespace = blueprint.namespace(entry.span.file_id);
     let value = if let PropExpr::Token(target) = &entry.value {
-        let canonical = qualified_symbol(namespace, target);
+        let canonical = qualified_source_token(blueprint, entry.span.file_id, target);
         let symbol = if names.contains(canonical.as_str()) {
             canonical.as_str()
         } else if names.contains(target.as_str()) {
@@ -744,12 +743,13 @@ fn decode_path(path: &str) -> Result<String, Error> {
     Ok(output)
 }
 
-fn qualified_symbol(namespace: &str, token: &str) -> String {
-    let raw = token.strip_prefix('$').unwrap_or(token);
-    if namespace.is_empty() || raw.starts_with("env.") || raw.starts_with("locale.") {
-        format!("${raw}")
+fn qualified_source_token(blueprint: &UiBlueprint, file_id: u32, raw: &str) -> String {
+    let local = raw.strip_prefix('$').unwrap_or(raw);
+    let namespace = blueprint.namespace(file_id);
+    if namespace.is_empty() || local.starts_with("env.") || local.starts_with("locale.") {
+        format!("${local}")
     } else {
-        format!("${namespace}::{raw}")
+        format!("${namespace}::{local}")
     }
 }
 

@@ -73,18 +73,24 @@ async fn naming_warnings_match_the_source_api_even_when_loading_or_parsing_fails
         let index = DocumentIndex::new(file.as_str(), text);
         let expected = source_diagnostics(&index, &catalog, &TagScope::default());
         let expected: Vec<_> = expected
-            .iter()
+            .into_iter()
             .filter(|item| item.severity == Severity::Warning)
             .collect();
         assert_eq!(actual.len(), expected.len());
         for (published, local) in actual.into_iter().zip(expected) {
             assert_eq!(published["code"], local.code.as_str());
-            assert_eq!(published["message"], local.message);
+            let span = local.primary.bytes;
+            let expected = local.into_diagnostic();
+            let message = match expected.fix {
+                Some(fix) => format!("{}\nFix: {fix}", expected.message),
+                None => expected.message,
+            };
+            assert_eq!(published["message"], message);
             assert_eq!(
                 published["range"],
                 json!({
-                    "start": position(text, local.primary.bytes.start),
-                    "end": position(text, local.primary.bytes.end),
+                    "start": position(text, span.start),
+                    "end": position(text, span.end),
                 })
             );
         }
@@ -149,6 +155,61 @@ async fn unsaved_import_revalidates_every_open_dependent() {
     assert!(lsp.diagnostics(&part, Some(5)).await.is_empty());
     assert!(lsp.diagnostics(&middle, Some(2)).await.is_empty());
     assert!(lsp.diagnostics(&entry, Some(1)).await.is_empty());
+}
+
+#[tokio::test]
+async fn check_lints_supply_versioned_lsp_quick_fixes() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = uri(&directory.path().join("fixes.fret"));
+    let source = r#"@fret(1)
+template Main {
+    let unused = 2
+    state selected: List<String> = []
+    row {
+        select {
+            button @part(trigger) { label: "Choose" }
+            scroll_view @part(content) { height: 120px }
+        }
+        split_pane { orientation: "vertical"; box @part(first); box @part(second); box @part(handle) }
+        icon { path: "M0 0 H10"; mirror-rtl: true; rotation: $(locale.dir) == "rtl" ? 180deg : 0deg }
+        checkbox_group { value <=> selected; text("One") @part(item) { item-key: 1 } }
+    }
+}
+"#;
+    let mut lsp = Session::new(directory.path()).await;
+    lsp.open(&file, 17, source).await;
+    let diagnostics = lsp.diagnostics(&file, Some(17)).await;
+    for (code, replacement) in [
+        ("unused_binding", "_unused"),
+        ("W105_FIXED_POPUP_SCROLL_HEIGHT", "max-height"),
+        (
+            "W114_SPLITTER_MISSING_RESIZE_CURSOR",
+            " { cursor: \"ns-resize\" }",
+        ),
+        ("W120_DUPLICATE_RTL_ICON_FLIP", ""),
+        ("W116_KEYED_PART_VALUE_TYPE_MISMATCH", "\"1\""),
+    ] {
+        let issue = diagnostics
+            .iter()
+            .find(|item| item["code"] == code)
+            .unwrap_or_else(|| panic!("{code}: {diagnostics:?}"));
+        let result = lsp
+            .request(
+                "textDocument/codeAction",
+                json!({
+                    "textDocument":{"uri":file}, "range":issue["range"],
+                    "context":{"diagnostics":[issue], "only":["quickfix"]}
+                }),
+            )
+            .await;
+        assert_eq!(result.as_array().unwrap().len(), 1, "{code}: {result}");
+        let change = &result[0]["edit"]["documentChanges"][0];
+        assert_eq!(change["textDocument"]["version"], 17);
+        assert_eq!(
+            change["edits"][0]["newText"], replacement,
+            "{code}: {result}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -715,6 +776,489 @@ template Main {
 }
 
 #[tokio::test]
+async fn nominal_symbols_keep_their_declarations_and_selective_aliases() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = dunce::canonicalize(directory.path()).unwrap();
+    let library = r#"@fret(1)
+export(package) context tone: String = "fallback"
+/// Use a **named** greeting.
+export(package) const greeting: String = "hello" @deprecated(note: "Use a context value", since: "2.0")
+export(package) fn label<T>(input: T) -> T = input
+export(package) type Caption = String
+export(package) enum Mode { Idle, Active }
+export(package) struct Entry<T> { value: T }
+"#;
+    let barrel = r#"@fret(1)
+export(package) import { tone as palette, greeting as message, label, Caption, Mode, Entry } from "nominal.fret"
+"#;
+    let source = r#"@fret(1)
+import "barrel.fret" as ui
+import { message as headline } from "barrel.fret"
+state choice: ui::Mode = ui::Mode::Idle
+state example: ui::Entry<ui::Caption> = { value: "hi" }
+template Child {
+    consume ui::palette as caption
+    text(caption)
+}
+template Main {
+    provide ui::palette: ui::label::<ui::Caption>(headline)
+    Child
+}
+"#;
+    for (file, text) in [
+        ("nominal.fret", library),
+        ("barrel.fret", barrel),
+        ("main.fret", source),
+    ] {
+        fs::write(root.join(file), text).unwrap();
+    }
+    let main_uri = uri(&root.join("main.fret"));
+    let library_uri = uri(&root.join("nominal.fret"));
+    let barrel_uri = uri(&root.join("barrel.fret"));
+    let mut lsp = Session::new(&root).await;
+    lsp.open(&main_uri, 1, source).await;
+    let diagnostics = lsp.diagnostics(&main_uri, Some(1)).await;
+    assert!(
+        diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic["severity"] == 2),
+        "{diagnostics:?}"
+    );
+    let usage = source.find("(headline)").unwrap() + 1;
+    let deprecated = diagnostics
+        .iter()
+        .filter(|item| item["code"] == "W002_DEPRECATED")
+        .collect::<Vec<_>>();
+    assert_eq!(deprecated.len(), 1, "{diagnostics:?}");
+    assert_eq!(deprecated[0]["tags"], json!([2]));
+    // Keep the compiler's expression span, including the closing delimiter.
+    assert_eq!(
+        deprecated[0]["range"],
+        json!({"start": position(source, usage), "end": position(source, usage + "headline)".len())})
+    );
+
+    for (text, start, length) in [
+        ("consume ui::palette", "tone:", 4),
+        ("provide ui::palette", "tone:", 4),
+        ("ui::label", "label<T>", 5),
+        ("ui::Caption", "Caption =", 7),
+        ("ui::Entry", "Entry<T>", 5),
+        ("ui::Mode", "Mode {", 4),
+        ("ui::Mode::Idle", "Idle,", 4),
+        ("headline", "greeting:", 8),
+        ("(headline", "greeting:", 8),
+    ] {
+        let offset = source.find(text).unwrap()
+            + text.rsplit_once("::").map_or_else(
+                || usize::from(text.starts_with('(')),
+                |(prefix, _)| prefix.len() + 2,
+            );
+        let target = library.find(start).unwrap();
+        let definition = lsp
+            .request("textDocument/definition", at(&main_uri, source, offset))
+            .await;
+        assert_eq!(
+            definition,
+            json!([{"uri":library_uri,"range":{"start":position(library,target),"end":position(library,target+length)}}]),
+            "{text}"
+        );
+    }
+    let mut params = at(
+        &main_uri,
+        source,
+        source.find("provide ui::palette").unwrap() + "provide ui::".len(),
+    );
+    params["context"] = json!({"includeDeclaration": false});
+    let references = lsp.request("textDocument/references", params).await;
+    assert_eq!(references.as_array().unwrap().len(), 4, "{references}");
+
+    lsp.open(&library_uri, 2, library).await;
+    let generic = at(
+        &library_uri,
+        library,
+        library.find("input: T").unwrap() + "input: ".len(),
+    );
+    let definition = lsp
+        .request("textDocument/definition", generic.clone())
+        .await;
+    let start = library.find("label<T>").unwrap() + "label<".len();
+    assert_eq!(definition[0]["range"]["start"], position(library, start));
+    for (mut params, new_name, expected) in [
+        (
+            at(&main_uri, source, usage),
+            "heading",
+            vec![(&main_uri, 2)],
+        ),
+        (
+            at(&library_uri, library, library.find("greeting:").unwrap()),
+            "salutation",
+            vec![(&barrel_uri, 1), (&library_uri, 1)],
+        ),
+        (generic, "ValueType", vec![(&library_uri, 3)]),
+    ] {
+        params["newName"] = json!(new_name);
+        let result = lsp.request("textDocument/rename", params).await;
+        let changes = result["documentChanges"].as_array().unwrap();
+        assert_eq!(changes.len(), expected.len(), "{result}");
+        for (uri, count) in expected {
+            let edits = changes
+                .iter()
+                .find(|item| item["textDocument"]["uri"] == uri.as_str())
+                .unwrap()["edits"]
+                .as_array()
+                .unwrap();
+            assert_eq!(edits.len(), count, "{result}");
+            assert!(
+                edits.iter().all(|edit| edit["newText"] == new_name),
+                "{edits:?}"
+            );
+        }
+    }
+    let params = at(&main_uri, source, usage + 3);
+    let hover = lsp.request("textDocument/hover", params.clone()).await;
+    assert_eq!(hover["contents"]["kind"], "markdown");
+    let text = hover["contents"]["value"].as_str().unwrap();
+    for expected in [
+        "**named** greeting",
+        "**Deprecated** since 2.0",
+        "Use a context value",
+    ] {
+        assert!(text.contains(expected), "{text}");
+    }
+    let completion = lsp.request("textDocument/completion", params).await;
+    let item = completion
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["label"] == "headline")
+        .unwrap();
+    assert_eq!(item["tags"], json!([1]));
+    assert_eq!(item["documentation"]["kind"], "markdown");
+    assert!(
+        item["documentation"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("**named** greeting")
+    );
+
+    for (version, annotation, note) in [
+        (
+            3,
+            r#"@deprecated("Use the new greeting")"#,
+            "Use the new greeting",
+        ),
+        (4, "@deprecated", "**Deprecated**"),
+    ] {
+        let changed = library.replace(
+            r#"@deprecated(note: "Use a context value", since: "2.0")"#,
+            annotation,
+        );
+        lsp.change(&library_uri, version, json!([{"text": changed}]))
+            .await;
+        lsp.diagnostics(&library_uri, Some(version)).await;
+        lsp.change(&main_uri, version, json!([{"text": source}]))
+            .await;
+        let issues = lsp.diagnostics(&main_uri, Some(version)).await;
+        let warning = issues
+            .iter()
+            .find(|item| item["code"] == "W002_DEPRECATED")
+            .unwrap_or_else(|| panic!("{issues:?}"));
+        assert_eq!(warning["tags"], json!([2]));
+        assert_eq!(
+            warning["range"],
+            json!({"start": position(source, usage), "end": position(source, usage + "headline".len())})
+        );
+        let params = at(&main_uri, source, usage + 3);
+        let hover = lsp.request("textDocument/hover", params.clone()).await;
+        assert!(
+            hover["contents"]["value"]
+                .as_str()
+                .is_some_and(|text| text.contains(note)),
+            "{hover}"
+        );
+        let items = lsp.request("textDocument/completion", params).await;
+        assert!(
+            items
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["label"] == "headline" && item["tags"] == json!([1])),
+            "{items}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn dependency_deprecations_tag_the_usage_and_keep_its_location_on_the_relay() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = dunce::canonicalize(directory.path()).unwrap();
+    let library = r#"@fret(1)
+const old: Int = 1 @deprecated(note: "Use the new value")
+export template Panel { text(f"Value: {old}") }
+"#;
+    let source = "@fret(1)\nimport \"library.fret\"\ntemplate Main { Panel }\n";
+    fs::write(root.join("library.fret"), library).unwrap();
+    fs::write(root.join("main.fret"), source).unwrap();
+    let library_uri = uri(&root.join("library.fret"));
+    let main_uri = uri(&root.join("main.fret"));
+    let mut lsp = Session::new(&root).await;
+    lsp.open(&main_uri, 1, source).await;
+    let relayed = lsp.diagnostics(&main_uri, Some(1)).await;
+    let warning = relayed
+        .iter()
+        .find(|issue| issue["code"] == "W002_DEPRECATED")
+        .unwrap_or_else(|| panic!("{relayed:?}"));
+    let import = source.find("\"library.fret\"").unwrap();
+    assert_eq!(
+        warning["range"],
+        json!({"start": position(source, import), "end": position(source, import + "\"library.fret\"".len())})
+    );
+    assert!(warning["tags"].is_null(), "{warning}");
+    let related = &warning["relatedInformation"][0]["location"];
+    assert_eq!(related["uri"], library_uri.as_str());
+    assert_eq!(
+        related["range"]["start"],
+        position(library, library.find("{old}").unwrap() + 1)
+    );
+
+    lsp.open(&library_uri, 1, library).await;
+    let direct = lsp.diagnostics(&library_uri, Some(1)).await;
+    let warning = direct
+        .iter()
+        .find(|issue| issue["code"] == "W002_DEPRECATED")
+        .unwrap_or_else(|| panic!("{direct:?}"));
+    assert_eq!(warning["tags"], json!([2]));
+    assert_eq!(warning["range"], related["range"]);
+}
+
+#[tokio::test]
+async fn selective_import_completion_uses_the_target_exports_through_diamond_reexports() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = dunce::canonicalize(directory.path()).unwrap();
+    let leaf = r#"@fret(1)
+/// Enter or leave the panel.
+/// Use this animation on the root.
+export keyframes pulse @deprecated(note: "Use appear", since: "2.0") { to { opacity: 1 } }
+keyframes private { to { opacity: 0 } }
+"#;
+    let branch = "@fret(1)\nexport import { pulse as reveal } from \"motion.fret\"\n";
+    let barrel = "@fret(1)\nexport import \"left.fret\"\nexport import \"right.fret\"\n";
+    let source = r#"@fret(1)
+import { reveal } from "barrel.fret"
+template Main { box @animation(track: "base", frames: reveal, duration: 80ms, curve: "linear") }
+"#;
+    for (file, text) in [
+        ("motion.fret", leaf),
+        ("left.fret", branch),
+        ("right.fret", branch),
+        ("barrel.fret", barrel),
+        ("main.fret", source),
+    ] {
+        fs::write(root.join(file), text).unwrap();
+    }
+    let main_uri = uri(&root.join("main.fret"));
+    let leaf_uri = uri(&root.join("motion.fret"));
+    let mut lsp = Session::new(&root).await;
+    lsp.open(&main_uri, 1, source).await;
+    let diagnostics = lsp.diagnostics(&main_uri, Some(1)).await;
+    assert!(
+        diagnostics.iter().all(|item| item["severity"] == 2),
+        "{diagnostics:?}"
+    );
+    let declaration = leaf.find("pulse").unwrap();
+    for (offset, _) in source.match_indices("reveal") {
+        let definition = lsp
+            .request("textDocument/definition", at(&main_uri, source, offset))
+            .await;
+        assert_eq!(
+            definition,
+            json!([{"uri": leaf_uri, "range": {"start": position(leaf, declaration), "end": position(leaf, declaration + "pulse".len())}}])
+        );
+    }
+
+    for (version, prefix, label, target) in [
+        (2, "pu", "pulse", "motion.fret"),
+        (3, "re", "reveal", "barrel.fret"),
+    ] {
+        let partial = source.replace(
+            "{ reveal } from \"barrel.fret\"",
+            &format!("{{ {prefix} }} from \"{target}\""),
+        );
+        lsp.change(&main_uri, version, json!([{"text": partial}]))
+            .await;
+        lsp.diagnostics(&main_uri, Some(version)).await;
+        let offset = partial.find("{ ").unwrap() + 2;
+        let choices = lsp
+            .request(
+                "textDocument/completion",
+                at(&main_uri, &partial, offset + prefix.len()),
+            )
+            .await;
+        let [item] = choices.as_array().unwrap().as_slice() else {
+            panic!("{choices}")
+        };
+        assert_eq!(item["label"], label);
+        assert_eq!(item["tags"], json!([1]));
+        assert_eq!(
+            item["documentation"],
+            json!({"kind": "markdown", "value": "**Deprecated** since 2.0\n\nUse appear\n\nEnter or leave the panel.\nUse this animation on the root."})
+        );
+        assert_eq!(
+            item["textEdit"],
+            json!({"newText": label, "range": {"start": position(&partial, offset), "end": position(&partial, offset + prefix.len())}})
+        );
+    }
+}
+
+#[tokio::test]
+async fn function_calls_resolve_past_same_named_parameters() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = dunce::canonicalize(directory.path()).unwrap();
+    let source = "@fret(1)\nfn label() -> Int = 1\nfn other(label: Int) -> Int = label()\ntemplate Main { text(f\"{other(2)}\") }\n";
+    let path = root.join("main.fret");
+    fs::write(&path, source).unwrap();
+    let file = uri(&path);
+    let mut lsp = Session::new(&root).await;
+    lsp.open(&file, 1, source).await;
+    let diagnostics = lsp.diagnostics(&file, Some(1)).await;
+    assert!(
+        diagnostics.iter().all(|item| item["severity"] == 2),
+        "{diagnostics:?}"
+    );
+
+    let declaration = source.find("label()").unwrap();
+    let call = source.rfind("label()").unwrap();
+    let parameter = source.find("label: Int").unwrap();
+    let range = |offset| json!({"start": position(source, offset), "end": position(source, offset + "label".len())});
+    let use_site = at(&file, source, call);
+    let definition = lsp
+        .request("textDocument/definition", use_site.clone())
+        .await;
+    assert_eq!(
+        definition,
+        json!([{"uri": file, "range": range(declaration)}])
+    );
+    for (mut params, name, sites) in [
+        (use_site, "caption", vec![declaration, call]),
+        (at(&file, source, parameter), "input", vec![parameter]),
+    ] {
+        params["newName"] = json!(name);
+        let result = lsp.request("textDocument/rename", params).await;
+        let edits: Vec<_> = sites
+            .into_iter()
+            .map(|offset| json!({"range": range(offset), "newText": name}))
+            .collect();
+        assert_eq!(
+            result["documentChanges"][0]["edits"],
+            json!(edits),
+            "{result}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn nominal_motion_references_and_completions_follow_selective_reexports() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = dunce::canonicalize(directory.path()).unwrap();
+    let leaf = "@fret(1)\n/// Enter or leave the panel.\nexport keyframes pulse { to { opacity: 1 } }\nexport theme dark {}\nexport keyframes hidden { to { opacity: 0 } }\n";
+    let barrel = r#"@fret(1)
+export import { pulse as reveal, dark as dusk } from "motion.fret"
+"#;
+    let entry = r#"@fret(1)
+import "barrel.fret" as ui
+enum Stage { Ready, Done }
+template Main {
+    state step: Stage = Ready
+    choreography flow(step) {
+        from Ready -> Done { &panel { play ui::reveal duration: 80ms curve: "linear" } }
+    }
+    box &panel @theme(apply: "ui::dusk") @animation(track: "base", frames: r"ui::reveal", duration: 80ms, curve: "linear", phase: "exit")
+}
+"#;
+    for (file, text) in [
+        ("motion.fret", leaf),
+        ("barrel.fret", barrel),
+        ("main.fret", entry),
+    ] {
+        fs::write(root.join(file), text).unwrap();
+    }
+    let main_uri = uri(&root.join("main.fret"));
+    let motion_uri = uri(&root.join("motion.fret"));
+    let barrel_uri = uri(&root.join("barrel.fret"));
+    let mut lsp = Session::new(&root).await;
+    lsp.open(&main_uri, 1, entry).await;
+    let diagnostics = lsp.diagnostics(&main_uri, Some(1)).await;
+    assert!(
+        diagnostics.iter().all(|item| item["severity"] == 2),
+        "{diagnostics:?}"
+    );
+    for (name, line) in [("ui::reveal", 2), ("ui::dusk", 3)] {
+        for (offset, _) in entry.match_indices(name) {
+            let site = at(&main_uri, entry, offset + 4);
+            let definitions = lsp.request("textDocument/definition", site.clone()).await;
+            assert_eq!(
+                definitions[0]["uri"],
+                motion_uri.as_str(),
+                "{name}: {definitions}"
+            );
+            assert_eq!(definitions[0]["range"]["start"]["line"], line);
+            let completion = lsp.request("textDocument/completion", site).await;
+            let items = completion.as_array().unwrap();
+            assert!(
+                items.iter().any(|item| item["label"] == name),
+                "{name}: {completion}"
+            );
+            assert!(
+                items.iter().all(|item| item["label"] != "ui::hidden"),
+                "{completion}"
+            );
+        }
+    }
+    let offset = entry.find("ui::reveal").unwrap() + "ui::".len();
+    let mut site = at(&main_uri, entry, offset);
+    site["context"] = json!({"includeDeclaration": true});
+    let references = lsp.request("textDocument/references", site.clone()).await;
+    assert_eq!(references.as_array().unwrap().len(), 5, "{references}");
+    site["newName"] = json!("unfold");
+    let result = lsp.request("textDocument/rename", site).await;
+    let changes = result["documentChanges"].as_array().unwrap();
+    assert_eq!(changes.len(), 2, "{result}");
+    for (uri, count) in [(&main_uri, 2), (&barrel_uri, 1)] {
+        let edits = changes
+            .iter()
+            .find(|item| item["textDocument"]["uri"] == uri.as_str())
+            .unwrap()["edits"]
+            .as_array()
+            .unwrap();
+        assert_eq!(edits.len(), count, "{result}");
+        assert!(
+            edits.iter().all(|edit| edit["newText"] == "unfold"),
+            "{result}"
+        );
+    }
+
+    for (version, directive) in [(2, "@animation("), (3, "@exit(")] {
+        let shorthand = entry.replace(
+            r#"@animation(track: "base", frames: r"ui::reveal", duration: 80ms, curve: "linear", phase: "exit")"#,
+            &format!("{directive}ui::reveal)"),
+        );
+        lsp.change(&main_uri, version, json!([{"text": shorthand}]))
+            .await;
+        lsp.diagnostics(&main_uri, Some(version)).await;
+        let offset = shorthand.find(directive).unwrap() + directive.len() + "ui::".len();
+        let result = lsp
+            .request("textDocument/definition", at(&main_uri, &shorthand, offset))
+            .await;
+        assert_eq!(
+            result[0]["uri"],
+            motion_uri.as_str(),
+            "{directive}: {result}"
+        );
+        assert_eq!(result[0]["range"]["start"]["line"], 2);
+    }
+}
+
+#[tokio::test]
 async fn navigation_and_rename_follow_namespaces_and_lexical_scopes() {
     let directory = tempfile::tempdir().unwrap();
     let root = dunce::canonicalize(directory.path()).unwrap();
@@ -1245,6 +1789,28 @@ async fn bundled_palettes_and_templates_resolve_to_openable_sources() {
             .await
             .is_null()
     );
+    let alias_uri = support::uri(&directory.path().join("selective.fret"));
+    let alias_source = r#"@fret(1)
+import { Icon as Artwork } from "@fret-ui/icons/index.fret"
+template View { Artwork(path: "M0 0 H10") }
+"#;
+    lsp.open(&alias_uri, 1, alias_source).await;
+    let alias = alias_source.rfind("Artwork").unwrap();
+    let mut params = at(&alias_uri, alias_source, alias + 1);
+    let prepared = lsp
+        .request("textDocument/prepareRename", params.clone())
+        .await;
+    assert_eq!(
+        prepared,
+        json!({"start":position(alias_source, alias),"end":position(alias_source, alias + "Artwork".len())})
+    );
+    params["newName"] = json!("LocalIcon");
+    let result = lsp.request("textDocument/rename", params).await;
+    let changes = result["documentChanges"].as_array().unwrap();
+    assert_eq!(changes.len(), 1, "{result}");
+    assert_eq!(changes[0]["textDocument"]["uri"], alias_uri.as_str());
+    assert_eq!(changes[0]["edits"].as_array().unwrap().len(), 2);
+
     lsp.open(&target, 1, &source).await;
     let hover = lsp
         .request("textDocument/hover", at(&target, &source, declaration))

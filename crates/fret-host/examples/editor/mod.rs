@@ -1441,18 +1441,18 @@ const INSPECTOR: &[u8] = br#"
     import "workbench_inspector.fret" as studio
     import "@fret-ui/studio/components/workbench_preview.fret" as preview
     import "@fret-ui/studio/themes/dark.fret"
-    import "@fret-ui/app/themes/dark.fret" as app_palette
+    import "@fret-ui/app/themes/dark.fret" as app
     theme dark @theme(palette: "dark") {
         import "@fret-ui/studio/themes/dark.fret"
-        import "@fret-ui/app/themes/dark.fret" as app_palette
+        import "@fret-ui/app/themes/dark.fret" as app
     }
     theme light @theme(palette: "light") {
         import "@fret-ui/studio/themes/light.fret"
-        import "@fret-ui/app/themes/light.fret" as app_palette
+        import "@fret-ui/app/themes/light.fret" as app
     }
     theme high_contrast @theme(contrast: true) {
         import "@fret-ui/studio/themes/high-contrast.fret"
-        import "@fret-ui/app/themes/high-contrast.fret" as app_palette
+        import "@fret-ui/app/themes/high-contrast.fret" as app
     }
 "#;
 

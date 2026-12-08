@@ -211,6 +211,12 @@ fn positive() {
         parse_body_item,
         true,
     );
+    check(
+        "top",
+        "export theme dark { @tokens { override.bar: #65D6D0; export.bar: #fff; } }",
+        parse_top_item,
+        true,
+    );
 }
 #[test]
 fn negative() {

@@ -12,11 +12,12 @@ use fret_data::{
     schema::DescriptorCatalog,
 };
 use fret_tooling::{
-    Diagnostic, ProjectSchema, Severity, Source, SourceOverlay, apply_fixes,
+    Applicability, Diagnostic, ProjectSchema, Severity, Source, SourceOverlay, apply_fixes,
     catalog::{TagScope, standard_descriptor_catalog},
     check_blueprint, check_error,
     diagnostics::{
-        SourceDiagnostic, distinct_compiler_diagnostics, projection_diagnostics, source_diagnostics,
+        BlueprintChecks, SourceDiagnostic, distinct_compiler_diagnostics, projection_diagnostics,
+        source_diagnostics,
     },
     semantic::{DocumentIndex, Projection},
     sha256,
@@ -187,9 +188,14 @@ pub(super) fn inspect(
     }
     let mut schema = schema.then(|| ProjectSchema::new(tags));
     let mut entry_found = entry.is_none();
-    for (uri, blueprint) in candidates {
-        let (compiled, items) = inspect_blueprint(&blueprint, provider, tags);
-        diagnostics.extend(items);
+    let mut checks = BlueprintChecks::default();
+    for (uri, blueprint) in &candidates {
+        let (compiled, compiler) = checks.check(blueprint, provider, tags);
+        diagnostics.extend(merge_source_diagnostics(
+            blueprint,
+            provider.package_roots(),
+            compiler,
+        ));
         let Some(compiled) = compiled else {
             continue;
         };
@@ -198,7 +204,7 @@ pub(super) fn inspect(
                 Ok(manifest) => {
                     entry_found = true;
                     if let Some(schema) = &mut schema {
-                        schema.add(&blueprint, &manifest);
+                        schema.add(blueprint, &manifest);
                     }
                     continue;
                 }
@@ -207,9 +213,10 @@ pub(super) fn inspect(
             }
         }
         if let Some(schema) = &mut schema {
-            schema.add(&blueprint, &compiled.manifest_all()?);
+            schema.add(blueprint, &compiled.manifest_all()?);
         }
     }
+    diagnostics.extend(checks.finish());
     if !entry_found
         && !diagnostics
             .iter()
@@ -417,16 +424,27 @@ pub(super) fn inspect_blueprint(
     provider: &mut dyn AssetProvider,
     tags: &[CustomTagSpec],
 ) -> (Option<std::sync::Arc<CompiledModule>>, Vec<Diagnostic>) {
+    let (compiled, compiler) = check_blueprint(blueprint, provider, tags);
+    (
+        compiled,
+        merge_source_diagnostics(blueprint, provider.package_roots(), compiler),
+    )
+}
+
+fn merge_source_diagnostics(
+    blueprint: &UiBlueprint,
+    roots: &PackageRoots,
+    compiler: Vec<Diagnostic>,
+) -> Vec<Diagnostic> {
     let sources = blueprint.source_snapshots.iter().map(|snapshot| {
         (
             snapshot.uri().map_or("<source>", AssetUri::as_str),
             snapshot.bytes(),
         )
     });
-    let mut diagnostics = inspect_sources(sources, provider.package_roots());
-    let (compiled, compiler) = check_blueprint(blueprint, provider, tags);
+    let mut diagnostics = inspect_sources(sources, roots);
     diagnostics.extend(distinct_compiler_diagnostics(&diagnostics, compiler));
-    (compiled, diagnostics)
+    diagnostics
 }
 
 fn inspect_sources<'a>(
@@ -499,11 +517,13 @@ fn fix(
             options.schema_output.is_some(),
         )?;
         let mut edits = BTreeMap::<_, Vec<_>>::new();
-        for item in report
-            .diagnostics
-            .iter()
-            .filter(|item| !item.edits.is_empty())
-        {
+        for item in report.diagnostics.iter().filter(|item| {
+            !item.edits.is_empty()
+                && matches!(
+                    item.applicability,
+                    None | Some(Applicability::MachineApplicable)
+                )
+        }) {
             edits
                 .entry(item.uri.clone())
                 .or_default()

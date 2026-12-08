@@ -12,41 +12,143 @@ mod overlays;
 mod parts;
 mod styles;
 
+use std::collections::BTreeMap;
+
 use fret_data::{
     BlueprintEntry, BlueprintNode, PropExpr, SourceSpan, UiBlueprint, UiValue,
     patch::CustomTagSpec, schema::TypeGraph,
 };
 
-use crate::{Diagnostic, RelatedSpan, compiler_diagnostics::Palettes};
+use crate::{
+    ByteSpan, Diagnostic, RelatedSpan, compiler_diagnostics::Palettes,
+    machine_fix::lint_edits::FixSites,
+};
 
-use self::cascade::StyleIndex;
 use self::parts::{template, template_call};
+use self::{accessibility::ResizeCursors, cascade::StyleIndex};
 
 pub(crate) use naming::{check as naming_lints, filename_warning};
 pub(crate) use parts::rejected_duplicate_parts;
 
-pub(crate) fn skin_contracts(
-    blueprint: &UiBlueprint,
-    uri: &str,
+const FIXED_POPUP_HEIGHT: &str = "W105_FIXED_POPUP_SCROLL_HEIGHT";
+const DUPLICATE_RTL_FLIP: &str = "W120_DUPLICATE_RTL_ICON_FLIP";
+const RTL_FLIP_HINT: &str = "keep a single RTL transform on this icon";
+
+#[derive(Debug, Default)]
+pub(crate) struct SkinChecks<'a> {
+    resize_cursors: ResizeCursors<'a>,
+    indexes: Vec<(&'a UiBlueprint, StyleIndex<'a>)>,
+    warnings: BTreeMap<String, BTreeMap<(ByteSpan, &'static str), Diagnostic>>,
+}
+
+impl<'a> SkinChecks<'a> {
+    pub(crate) fn check(
+        &mut self,
+        blueprint: &'a UiBlueprint,
+        uri: &'a str,
+        tags: &[CustomTagSpec],
+        palettes: &Palettes,
+        types: Option<&TypeGraph>,
+    ) -> Vec<Diagnostic> {
+        self.resize_cursors.begin_blueprint();
+        let index = StyleIndex::new(blueprint);
+        let mut diagnostics = Vec::new();
+        for issue in skin_contracts(
+            blueprint,
+            uri,
+            tags,
+            palettes,
+            types,
+            &index,
+            &mut self.resize_cursors,
+        ) {
+            if matches!(issue.code, FIXED_POPUP_HEIGHT | DUPLICATE_RTL_FLIP) {
+                self.warnings
+                    .entry(issue.uri.clone())
+                    .or_default()
+                    .entry((issue.span, issue.code))
+                    .and_modify(|previous| {
+                        if previous.edits != issue.edits {
+                            omit_style_edit(previous);
+                        }
+                    })
+                    .or_insert(issue);
+            } else {
+                diagnostics.push(issue);
+            }
+        }
+        self.indexes.push((blueprint, index));
+        diagnostics
+    }
+
+    pub(crate) fn diagnostics(mut self) -> Vec<Diagnostic> {
+        let mut diagnostics = self.resize_cursors.diagnostics();
+        if self.warnings.is_empty() {
+            return diagnostics;
+        }
+        // Another entry may supply a fallback style even when it has no warning of its own.
+        for (blueprint, index) in self.indexes {
+            for node in index.nodes() {
+                let uri = blueprint
+                    .source_snapshot(node.span.file_id)
+                    .and_then(|source| source.uri())
+                    .map_or("<source>", |uri| uri.as_str());
+                let Some(warnings) = self.warnings.get_mut(uri) else {
+                    continue;
+                };
+                for (property, code) in [
+                    ("height", FIXED_POPUP_HEIGHT),
+                    ("rotation", DUPLICATE_RTL_FLIP),
+                ] {
+                    if let Some(entry) = node.prop(property)
+                        && let Some(issue) = warnings.get_mut(&(entry.span.into(), code))
+                        && !issue.edits.is_empty()
+                        && index.for_node(node).could_style(property, |entry| {
+                            property == "rotation" || overlays::fixed_height(&entry.value)
+                        })
+                    {
+                        omit_style_edit(issue);
+                    }
+                }
+            }
+        }
+        diagnostics.extend(self.warnings.into_values().flat_map(BTreeMap::into_values));
+        diagnostics
+    }
+}
+
+fn omit_style_edit(issue: &mut Diagnostic) {
+    issue.edits.clear();
+    issue.applicability = None;
+    if issue.code == DUPLICATE_RTL_FLIP {
+        issue.fix = Some(RTL_FLIP_HINT.into());
+    }
+}
+
+fn skin_contracts<'a>(
+    blueprint: &'a UiBlueprint,
+    uri: &'a str,
     tags: &[CustomTagSpec],
     palettes: &Palettes,
     types: Option<&TypeGraph>,
+    index: &StyleIndex<'a>,
+    resize_cursors: &mut ResizeCursors<'a>,
 ) -> Vec<Diagnostic> {
     let mut lint = SkinLint {
         blueprint,
         uri,
         diagnostics: Vec::new(),
+        fixes: FixSites::default(),
     };
-    let index = StyleIndex::new(blueprint);
     lint.shared_styles(palettes);
     for collision in index.collisions() {
         lint.state_override(collision);
     }
-    let mut diagnostics = controls::check_controls(&mut lint, &index, tags);
+    let mut diagnostics = controls::check_controls(&mut lint, index, tags, resize_cursors);
     for hit in keyed::narrowed_bindings(blueprint, tags, types) {
         lint.keyed_value(hit);
     }
-    lint.rtl_icons(&blueprint.declarations, &index, None, false);
+    lint.rtl_icons(&blueprint.declarations, index, None, false);
     lint.inline_scroll_containment(tags);
     lint.linked_contracts(tags, types);
     diagnostics.extend(lint.diagnostics);
@@ -57,6 +159,7 @@ struct SkinLint<'a> {
     blueprint: &'a UiBlueprint,
     uri: &'a str,
     diagnostics: Vec<Diagnostic>,
+    fixes: FixSites,
 }
 
 impl<'a> SkinLint<'a> {

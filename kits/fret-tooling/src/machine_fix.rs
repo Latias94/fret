@@ -1,7 +1,7 @@
 //! Revision-pinned diagnostics and candidate edits for common authoring mistakes.
 
 mod bindings;
-mod imports;
+pub(crate) mod lint_edits;
 mod visual;
 mod web;
 
@@ -141,7 +141,6 @@ struct Analysis<'a> {
     documents: &'a [Projection<'a>],
     catalog: &'a DescriptorCatalog,
     scope: &'a TagScope,
-    template_imports: imports::TemplateImports<'a>,
     values: BTreeMap<&'a str, Vec<&'a Symbol>>,
 }
 
@@ -171,7 +170,6 @@ impl<'a> Analysis<'a> {
             documents,
             catalog,
             scope,
-            template_imports: imports::TemplateImports::new(projection, documents),
             values,
         }
     }
@@ -191,7 +189,7 @@ impl<'a> Analysis<'a> {
         name: &str,
         offset: usize,
     ) -> Option<Option<ProjectedTag<'a>>> {
-        let tag = resolve_projected_tag(
+        resolve_projected_tag(
             projection,
             self.documents,
             self.catalog,
@@ -199,12 +197,7 @@ impl<'a> Analysis<'a> {
             name,
             offset,
         )
-        .ok()?;
-        if tag.is_some() {
-            Some(tag)
-        } else {
-            self.template_imports.resolve(projection, name, offset)
-        }
+        .ok()
     }
 
     fn value(&self, name: &str, offset: usize) -> Option<&'a Symbol> {

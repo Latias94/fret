@@ -56,7 +56,10 @@ fn contracts_blueprint() -> UiBlueprint {
 #[test]
 fn generic_bindings_compile_and_keep_authored_attributes() {
     let generated = generate(&contracts_blueprint(), &Options::default()).unwrap();
-    assert_eq!(generated.code, include_str!("fixtures/contracts.rs"));
+    assert_eq!(
+        generated.code,
+        include_str!("fixtures/contracts.rs").replace("\r\n", "\n")
+    );
     for fragment in [
         "/// A typed item.\n/// Its value and optional size are supplied by the host.",
         "/// The host updates this collection.",

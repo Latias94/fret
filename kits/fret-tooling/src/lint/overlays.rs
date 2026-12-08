@@ -12,8 +12,8 @@ use fret_syntax::{
 use crate::semantic::index::{child, trimmed};
 
 use super::{
-    SkinLint, descendants, emit_action, literal_bool, not_rendered, parts::scoped_descendants,
-    styles::style_prop, template_call, text,
+    FIXED_POPUP_HEIGHT, SkinLint, descendants, emit_action, literal_bool, not_rendered,
+    parts::scoped_descendants, styles::style_prop, template_call, text,
 };
 
 pub(super) const POPUP_COLLECTIONS: &[&str] = &[
@@ -168,17 +168,20 @@ impl<'a> SkinLint<'a> {
     }
 
     fn height_warning(&mut self, height: &BlueprintEntry) {
-        if self.diagnostics.iter().any(|item| {
-            item.code == "W105_FIXED_POPUP_SCROLL_HEIGHT" && item.span == height.span.into()
-        }) {
-            return;
-        }
-        self.warn(
+        use crate::machine_fix::lint_edits;
+
+        let mut issue = self.warning(
             height.span,
-            "W105_FIXED_POPUP_SCROLL_HEIGHT",
+            FIXED_POPUP_HEIGHT,
             "a fixed height can keep a short popup list from shrinking",
             "replace fixed height with max-height so short popup lists shrink naturally",
         );
+        if let Some(root) = self.fixes.root(self.blueprint, height.span)
+            && let Some(edit) = lint_edits::popup_height(&root, height.span)
+        {
+            lint_edits::set_edits(&mut issue, vec![edit]);
+        }
+        self.warn_once(issue);
     }
 
     fn duplicate_close_event(
@@ -382,7 +385,7 @@ fn full_height(value: &PropExpr) -> bool {
     ) || matches!(value, PropExpr::Literal(UiValue::Str(text)) if text.as_ref() == "100%")
 }
 
-fn fixed_height(value: &PropExpr) -> bool {
+pub(super) fn fixed_height(value: &PropExpr) -> bool {
     match value {
         PropExpr::Literal(UiValue::Length(Length::Percent(_) | Length::Auto)) => false,
         PropExpr::Literal(UiValue::Length(_)) => true,

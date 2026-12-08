@@ -721,7 +721,7 @@ fn datetime_story_routes_its_host_views_and_authored_actions() {
         BuiltinAssetProvider::new(),
         "@fret-ui/stories/app/datetime.fret",
         "Story",
-        (768.0, 440.0),
+        (768.0, 640.0),
         store,
     );
     ui.tree.set_root_language(Direction::Rtl, None);

@@ -1,6 +1,9 @@
+use std::cell::OnceCell;
+
 use fret_syntax::{
-    SyntaxElement, SyntaxKind as K, SyntaxNode, SyntaxToken, TextRange,
+    ParseLimits, SyntaxElement, SyntaxKind as K, SyntaxNode, SyntaxToken, TextRange,
     ast::{AstNode, On},
+    lexer::{LexToken, lex},
 };
 
 use super::*;
@@ -15,6 +18,56 @@ pub(super) fn direct_tokens(node: &SyntaxNode) -> impl Iterator<Item = SyntaxTok
             SyntaxElement::Token(token) if !token.kind().is_trivia() => Some(token),
             _ => None,
         })
+}
+
+pub fn documentation(node: &SyntaxNode) -> Option<String> {
+    let comments = node.leading_doc_comments();
+    (!comments.is_empty()).then(|| {
+        comments
+            .iter()
+            .map(|comment| {
+                let text = comment.text().strip_prefix("///").unwrap_or_default();
+                text.strip_prefix(' ').unwrap_or(text)
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    })
+}
+
+pub fn deprecation(node: &SyntaxNode) -> Option<Deprecation> {
+    let annotation = node.children().find(|attachment| {
+        attachment.kind() == K::DirectiveAttachment
+            && key(attachment).is_some_and(|key| trimmed(&key).0 == "deprecated")
+    })?;
+    let payload = child(&annotation, K::DirectivePayload);
+    let field = |name| {
+        let token = string_token(&directive_field(payload.as_ref()?, name)?)?;
+        fret_syntax::decode_string_literal(token.text())
+    };
+    let shorthand = || {
+        let tokens = payload_tokens(payload.as_ref()?);
+        let [token] = tokens.as_slice() else {
+            return None;
+        };
+        fret_syntax::decode_string_literal(token.text())
+    };
+    Some(Deprecation {
+        note: field("note").or_else(shorthand),
+        since: field("since"),
+    })
+}
+
+fn visibility(node: &SyntaxNode) -> Visibility {
+    if direct_tokens(node)
+        .next()
+        .is_none_or(|token| token.text() != "export")
+    {
+        Visibility::Private
+    } else if child(node, K::PackageVisibility).is_some() {
+        Visibility::Package
+    } else {
+        Visibility::Public
+    }
 }
 
 pub(super) fn identifier(node: &SyntaxNode, nth: usize) -> Option<SyntaxToken> {
@@ -111,55 +164,70 @@ fn scope_of(node: &SyntaxNode, kinds: &[K]) -> ByteSpan {
 impl DocumentIndex {
     pub(super) fn collect(&mut self) {
         let root = self.parse.root();
+        let motion_tokens = OnceCell::new();
         for node in root.descendants() {
             if ancestor(&node, K::ErrorNode).is_some() || ancestor(&node, K::OpaqueTree).is_some() {
                 continue;
             }
-            self.collect_node(&node);
+            self.collect_node(&node, &motion_tokens);
         }
         self.symbols.sort_by_key(|symbol| symbol.span.bytes);
         self.references
             .sort_by_key(|reference| reference.span.bytes);
     }
 
-    fn collect_node(&mut self, node: &SyntaxNode) {
+    fn collect_node(&mut self, node: &SyntaxNode, motion_tokens: &OnceCell<Vec<LexToken>>) {
         use ReferenceKind as R;
         use SymbolKind as S;
         match node.kind() {
             K::Import => self.collect_import(node),
-            K::Template => {
-                if let Some(name) = child(node, K::Name) {
-                    let (text, range) = trimmed(&name);
-                    self.symbol(node, S::Template, text, range, &[K::Module]);
-                }
-            }
-            K::Enum | K::Struct => {
-                if let Some(name) = child(node, K::Name) {
-                    let (text, range) = trimmed(&name);
-                    let kind = if node.kind() == K::Enum {
-                        S::Enum
-                    } else {
-                        S::Record
+            K::Template | K::Enum | K::Struct | K::TypeAlias => {
+                if let Some(token) = child(node, K::Name).and_then(|name| identifier(&name, 0)) {
+                    let kind = match node.kind() {
+                        K::Template => S::Template,
+                        K::Enum => S::Enum,
+                        K::Struct => S::Record,
+                        _ => S::TypeAlias,
                     };
-                    self.symbol(node, kind, text, range, &[K::Module]);
+                    self.symbol(node, kind, token.text(), token.range(), &[K::Module]);
                 }
             }
-            K::EnumCase | K::Field | K::Event | K::Out | K::Let => {
+            K::TypeParams => {
+                if let Some(owner) = node.parent() {
+                    for token in direct_tokens(node).filter(|token| token.kind() == K::Ident) {
+                        self.symbol_in_scope(
+                            node,
+                            S::TypeParameter,
+                            token.text(),
+                            token.range(),
+                            bytes(owner.range()),
+                        );
+                    }
+                }
+            }
+            K::EnumCase | K::Field | K::Event | K::Out | K::Let | K::FnParam => {
                 let (kind, nth) = match node.kind() {
                     K::EnumCase => (S::EnumCase, 0),
                     K::Field => (S::Field, 0),
                     K::Event => (S::Event, 1),
                     K::Out => (S::Output, 1),
+                    K::FnParam => (S::Local, 0),
                     _ => (S::Local, 1),
                 };
-                if let Some(token) = identifier(node, nth) {
-                    self.symbol(
+                if let Some(token) = identifier(node, nth).filter(|token| token.text() != "_") {
+                    let mut scope = scope_of(
                         node,
-                        kind,
-                        token.text(),
-                        token.range(),
-                        &[K::Template, K::Module],
+                        match node.kind() {
+                            K::EnumCase | K::Field => &[K::Enum, K::Struct],
+                            K::FnParam => &[K::FnDecl],
+                            K::Let => LEXICAL_SCOPES,
+                            _ => &[K::Template, K::Module],
+                        },
                     );
+                    if node.kind() == K::Let {
+                        scope.start = node.range().end as usize;
+                    }
+                    self.symbol_in_scope(node, kind, token.text(), token.range(), scope);
                 }
             }
             K::StyleFact => {
@@ -190,18 +258,23 @@ impl DocumentIndex {
                     );
                 }
             }
-            K::Theme | K::LayerBlock | K::Keyframes | K::Keymap => {
+            K::Theme
+            | K::LayerBlock
+            | K::Keyframes
+            | K::Keymap
+            | K::ContextDecl
+            | K::ConstDecl
+            | K::FnDecl => {
                 let kind = match node.kind() {
                     K::Theme => S::Theme,
                     K::LayerBlock => S::Layer,
                     K::Keyframes => S::Keyframes,
-                    _ => S::Keymap,
+                    K::Keymap => S::Keymap,
+                    K::ContextDecl => S::Context,
+                    K::ConstDecl => S::Constant,
+                    _ => S::Function,
                 };
-                let nth = usize::from(
-                    direct_tokens(node)
-                        .next()
-                        .is_some_and(|token| token.text() == "export"),
-                ) + 1;
+                let nth = 1 + usize::from(visibility(node) != Visibility::Private);
                 if let Some(token) = identifier(node, nth) {
                     self.symbol(
                         node,
@@ -219,35 +292,45 @@ impl DocumentIndex {
                 }
                 self.collect_slot_bindings(node);
             }
-            K::ForNode | K::On | K::Consume => {
-                let binder = if node.kind() == K::On {
-                    On::cast(node.clone()).and_then(|on| on.payload_binder())
-                } else {
-                    identifier(node, 1)
-                };
-                if let Some(token) = binder {
-                    if node.kind() == K::Consume {
-                        if token.text() == "as"
-                            && let Some(alias) = identifier(node, 2)
-                        {
-                            self.symbol(
-                                node,
-                                S::Local,
-                                alias.text(),
-                                alias.range(),
-                                &[K::Block, K::Template, K::Module],
-                            );
-                        }
-                    } else {
-                        let mut scope = bytes(node.range());
-                        if node.kind() == K::ForNode
-                            && let Some(key) =
-                                direct_tokens(node).find(|token| token.text() == "key")
-                        {
-                            scope.start = key.range().end as usize;
-                        }
-                        self.symbol_in_scope(node, S::Local, token.text(), token.range(), scope);
-                    }
+            K::ForNode => {
+                let mut scope = bytes(node.range());
+                if let Some(key) = direct_tokens(node).find(|token| token.text() == "key") {
+                    scope.start = key.range().end as usize;
+                }
+                for token in direct_tokens(node)
+                    .skip(1)
+                    .take_while(|token| {
+                        matches!(token.kind(), K::Ident | K::Comma) && token.text() != "in"
+                    })
+                    .filter(|token| token.kind() == K::Ident && token.text() != "_")
+                {
+                    self.symbol_in_scope(node, S::Local, token.text(), token.range(), scope);
+                }
+            }
+            K::On => {
+                if let Some(binder) = On::cast(node.clone()).and_then(|on| on.payload_binder()) {
+                    self.symbol_in_scope(
+                        node,
+                        S::Local,
+                        binder.text(),
+                        binder.range(),
+                        bytes(node.range()),
+                    );
+                }
+            }
+            K::Provide | K::Consume => {
+                if let Some(token) = string_token(node) {
+                    self.string_reference(R::Context, token.text(), token.range());
+                }
+                if node.kind() == K::Consume
+                    && let Some(alias) = direct_tokens(node)
+                        .skip_while(|token| token.text() != "as")
+                        .nth(1)
+                    && alias.kind() == K::Ident
+                {
+                    let mut scope = scope_of(node, LEXICAL_SCOPES);
+                    scope.start = node.range().end as usize;
+                    self.symbol_in_scope(node, S::Local, alias.text(), alias.range(), scope);
                 }
             }
             K::Ref => {
@@ -271,18 +354,30 @@ impl DocumentIndex {
                 }
             }
             K::Name => {
-                let kind = match node.parent().map(SyntaxNode::kind) {
-                    Some(K::Node) => R::Node,
-                    Some(K::NameExpr) => R::Value,
-                    Some(K::CallExpr) => R::Call,
-                    Some(K::TypeExpr) => R::Type,
-                    Some(K::EmitOp) => R::Action,
+                let Some(parent) = node.parent() else { return };
+                let kind = match parent.kind() {
+                    K::Node => R::Node,
+                    K::NameExpr => theme_application_reference(parent).unwrap_or(R::Value),
+                    K::CallExpr => R::Call,
+                    K::TypeExpr => R::Type,
+                    K::EmitOp => R::Action,
+                    K::Provide | K::Consume => R::Context,
+                    K::Case | K::Edge => R::EnumCase,
+                    K::DirectiveField => {
+                        let Some(kind) = directive_field_reference(parent) else {
+                            return;
+                        };
+                        kind
+                    }
                     _ => return,
                 };
                 let tokens: Vec<_> = direct_tokens(node)
                     .filter(|token| token.kind() == K::Ident)
                     .collect();
                 self.qualified_reference(kind, &tokens);
+            }
+            K::LiteralExpr if theme_application_reference(node) == Some(R::Theme) => {
+                self.motion_reference(R::Theme, node);
             }
             K::Selector | K::FlatSelector => {
                 let names: Vec<_> = node
@@ -327,9 +422,9 @@ impl DocumentIndex {
                     let (_, range) = trimmed(node);
                     match node.parent().map(SyntaxNode::kind) {
                         Some(K::TokenDefinition | K::TokenExport) => {
-                            if let Some(container) = ancestor(node, K::StandaloneBlock) {
+                            if let Some(declaration) = node.parent() {
                                 self.symbol(
-                                    container,
+                                    declaration,
                                     S::Token,
                                     &path,
                                     range,
@@ -362,12 +457,10 @@ impl DocumentIndex {
             }
             K::ExportPart => self.collect_public_part(node),
             K::Track if identifier(node, 0).is_some_and(|token| token.text() == "play") => {
-                if let Some(token) = string_token(node) {
-                    self.string_reference(R::Keyframes, &token);
-                }
+                self.motion_reference(R::Keyframes, node);
             }
             K::DirectiveAttachment | K::StandaloneLeaf | K::StandaloneBlock => {
-                self.collect_directive(node)
+                self.collect_directive(node, motion_tokens);
             }
             _ => {}
         }
@@ -397,14 +490,44 @@ impl DocumentIndex {
             fret_syntax::decode_string_literal(path.text()),
             self.span(path.range()),
         ) {
+            let selections = child(node, K::ImportList).map(|list| {
+                list.children()
+                    .filter_map(|item| {
+                        let name = identifier(&item, 0)?;
+                        self.reference(
+                            ReferenceKind::ImportItem,
+                            name.text(),
+                            None,
+                            name.range(),
+                            None,
+                        );
+                        let alias = identifier(&item, 2).and_then(|alias| {
+                            self.symbol(
+                                &item,
+                                SymbolKind::SelectiveAlias,
+                                alias.text(),
+                                alias.range(),
+                                &[K::Theme, K::Module],
+                            );
+                            self.span(alias.range())
+                        });
+                        Some(ImportSelection {
+                            name: name.text().to_owned(),
+                            span: self.span(name.range())?,
+                            alias,
+                        })
+                    })
+                    .collect()
+            });
+            let visibility = visibility(node);
             self.imports.push(Import {
                 path: path_text,
                 span,
                 alias: alias.map(|token| token.text().to_owned()),
                 scope: scope_of(node, &[K::Theme, K::Module]),
-                exported: direct_tokens(node)
-                    .next()
-                    .is_some_and(|token| token.text() == "export"),
+                exported: visibility != Visibility::Private,
+                visibility,
+                selection: selections,
             });
         }
     }
@@ -465,7 +588,7 @@ impl DocumentIndex {
         }
     }
 
-    fn collect_directive(&mut self, node: &SyntaxNode) {
+    fn collect_directive(&mut self, node: &SyntaxNode, motion_tokens: &OnceCell<Vec<LexToken>>) {
         use SymbolKind as S;
         let Some(directive_key) = key(node) else {
             return;
@@ -496,45 +619,86 @@ impl DocumentIndex {
                     self.symbol_in_scope(node, S::PrivatePart, text, range, bytes(owner.range()));
                 }
             }
-            "animation" => {
-                if let Some(token) =
-                    directive_field(&payload, "frames").and_then(|field| string_token(&field))
+            "animation" | "exit" => {
+                if let Some(field) = directive_field(&payload, "frames")
+                    .filter(|field| direct_tokens(field).any(|token| token.kind() == K::Colon))
                 {
-                    self.string_reference(ReferenceKind::Keyframes, &token);
-                }
-            }
-            "theme" => {
-                if let Some(field) = directive_field(&payload, "apply") {
-                    if let Some(literal) =
-                        child(&field, K::LiteralExpr).and_then(|node| string_token(&node))
-                    {
-                        self.string_reference(ReferenceKind::Theme, &literal);
-                    } else if let Some(list) = child(&field, K::ListExpr) {
-                        for literal in list.children().filter(|item| item.kind() == K::LiteralExpr)
-                        {
-                            if let Some(token) = string_token(&literal) {
-                                self.string_reference(ReferenceKind::Theme, &token);
-                            }
-                        }
-                    }
+                    self.motion_reference(ReferenceKind::Keyframes, &field);
+                } else {
+                    self.positional_motion_reference(node, motion_tokens);
                 }
             }
             _ => {}
         }
     }
 
-    fn string_reference(&mut self, kind: ReferenceKind, token: &SyntaxToken) {
-        let Some(decoded) = fret_syntax::decode_string_literal(token.text()) else {
+    fn motion_reference(&mut self, kind: ReferenceKind, node: &SyntaxNode) {
+        if let Some(token) = string_token(node) {
+            self.string_reference(kind, token.text(), token.range());
+        } else if let Some(name) = child(node, K::Name) {
+            let tokens = direct_tokens(&name)
+                .filter(|token| token.kind() == K::Ident)
+                .collect::<Vec<_>>();
+            self.qualified_reference(kind, &tokens);
+        }
+    }
+
+    fn positional_motion_reference(
+        &mut self,
+        node: &SyntaxNode,
+        motion_tokens: &OnceCell<Vec<LexToken>>,
+    ) {
+        let Some(open) = direct_tokens(node).find(|token| token.kind() == K::LParen) else {
+            return;
+        };
+        let root = self.parse.root();
+        let source = root.text();
+        // The named-field reader can end the recovered attachment just before `::`.
+        let tokens = motion_tokens.get_or_init(|| lex(source, ParseLimits::default()).tokens);
+        let start = tokens.partition_point(|token| token.range.start < open.range().end);
+        let mut args = tokens[start..]
+            .iter()
+            .filter(|token| !token.kind.is_trivia());
+        let Some(mut token) = args.next() else { return };
+        let text = |token: &LexToken| &source[token.range.start as usize..token.range.end as usize];
+        let kind = ReferenceKind::Keyframes;
+        if matches!(token.kind, K::String | K::Raw) {
+            if args.next().is_some_and(|next| next.kind == K::RParen) {
+                self.string_reference(kind, text(token), token.range);
+            }
+            return;
+        }
+
+        let mut names = Vec::new();
+        loop {
+            if token.kind != K::Ident || !value_name(text(token)) {
+                return;
+            }
+            names.push((text(token), token.range));
+            match args.next().map(|next| next.kind) {
+                Some(K::RParen) => break,
+                Some(K::ColonColon) => {
+                    let Some(next) = args.next() else { return };
+                    token = next;
+                }
+                _ => return,
+            }
+        }
+        self.reference_path(kind, names.into_iter());
+    }
+
+    fn string_reference(&mut self, kind: ReferenceKind, text: &str, range: TextRange) {
+        let Some(decoded) = fret_syntax::decode_string_literal(text) else {
             return;
         };
         if !decoded.split("::").all(value_name) {
             return;
         }
-        let Some(opener) = token.text().find('"') else {
+        let Some(opener) = text.find('"') else {
             return;
         };
-        let mut source = &token.text()[opener + 1..];
-        let mut start = token.range().start + opener as u32 + 1;
+        let mut source = &text[opener + 1..];
+        let mut start = range.start + opener as u32 + 1;
         let mut segments = decoded.split("::").peekable();
         let mut qualifier = None;
         while let Some(segment) = segments.next() {
@@ -609,6 +773,11 @@ impl DocumentIndex {
                 | K::Enum
                 | K::EnumCase
                 | K::Struct
+                | K::TypeAlias
+                | K::TypeParams
+                | K::ConstDecl
+                | K::FnDecl
+                | K::ContextDecl
                 | K::Field
                 | K::StyleFact
                 | K::Choreo
@@ -660,29 +829,45 @@ impl DocumentIndex {
     }
 
     fn qualified_reference(&mut self, kind: ReferenceKind, tokens: &[SyntaxToken]) {
-        let Some(last) = tokens.last() else {
+        self.reference_path(
+            kind,
+            tokens.iter().map(|token| (token.text(), token.range())),
+        );
+    }
+
+    fn reference_path<'a>(
+        &mut self,
+        kind: ReferenceKind,
+        mut names: impl DoubleEndedIterator<Item = (&'a str, TextRange)> + ExactSizeIterator,
+    ) {
+        let count = names.len();
+        let Some((last, range)) = names.next_back() else {
             return;
         };
-        let qualifier = if tokens.len() > 1 {
-            let first = &tokens[0];
+        let mut qualifier = None;
+        for (id, (name, range)) in names.enumerate() {
+            let type_owner = id + 2 == count
+                && matches!(
+                    kind,
+                    ReferenceKind::EnumCase | ReferenceKind::Value | ReferenceKind::Call
+                )
+                && name.starts_with(|c: char| c.is_ascii_uppercase());
             self.reference(
-                ReferenceKind::ImportAlias,
-                first.text(),
-                None,
-                first.range(),
+                if type_owner {
+                    ReferenceKind::TypeQualifier
+                } else {
+                    ReferenceKind::ImportAlias
+                },
+                name,
+                qualifier.clone(),
+                range,
                 None,
             );
-            Some(
-                tokens[..tokens.len() - 1]
-                    .iter()
-                    .map(SyntaxToken::text)
-                    .collect::<Vec<_>>()
-                    .join("::"),
-            )
-        } else {
-            None
-        };
-        self.reference(kind, last.text(), qualifier, last.range(), None);
+            qualifier = Some(
+                qualifier.map_or_else(|| name.to_owned(), |prefix| format!("{prefix}::{name}")),
+            );
+        }
+        self.reference(kind, last, qualifier, range, None);
     }
 
     fn symbol(
@@ -708,11 +893,8 @@ impl DocumentIndex {
             return;
         }
         if let (Some(span), Some(declaration)) = (self.span(range), self.span(node.range())) {
-            let exported = direct_tokens(node).any(|token| token.text() == "export")
-                || (kind == SymbolKind::Token
-                    && node
-                        .parent()
-                        .is_some_and(|parent| parent.kind() == K::Module));
+            let visibility = visibility(node);
+            let exported = visibility != Visibility::Private;
             self.symbols.push(Symbol {
                 name: name.to_owned(),
                 kind,
@@ -720,6 +902,9 @@ impl DocumentIndex {
                 declaration,
                 scope,
                 exported,
+                visibility,
+                documentation: documentation(node),
+                deprecation: deprecation(node),
             });
         }
     }
@@ -752,9 +937,61 @@ fn directive_field(payload: &SyntaxNode, name: &str) -> Option<SyntaxNode> {
     })
 }
 
+fn directive_field_reference(field: &SyntaxNode) -> Option<ReferenceKind> {
+    if field.kind() != K::DirectiveField {
+        return None;
+    }
+    let directive = key(field.parent()?.parent()?)?;
+    match (trimmed(&directive).0, trimmed(&key(field)?).0) {
+        ("theme", "apply") => Some(ReferenceKind::Theme),
+        ("bounded", "max")
+        | ("virtual", "capacity" | "rows" | "cols" | "overscan" | "frozen-rows" | "frozen-cols") => {
+            Some(ReferenceKind::Constant)
+        }
+        _ => None,
+    }
+}
+
+fn theme_application_reference(value: &SyntaxNode) -> Option<ReferenceKind> {
+    let parent = value.parent()?;
+    let field = std::iter::successors(Some(parent), |node| node.parent())
+        .find(|node| !matches!(node.kind(), K::ListExpr | K::ListSpread))?;
+    (directive_field_reference(field) == Some(ReferenceKind::Theme)).then_some(
+        if parent.kind() == K::ListSpread {
+            ReferenceKind::Constant
+        } else {
+            ReferenceKind::Theme
+        },
+    )
+}
+
 fn string_token(node: &SyntaxNode) -> Option<SyntaxToken> {
     direct_tokens(node).find(|token| matches!(token.kind(), K::String | K::Raw))
 }
+
+fn payload_tokens(node: &SyntaxNode) -> Vec<SyntaxToken> {
+    let mut tokens = node
+        .descendants()
+        .flat_map(|node| direct_tokens(&node).collect::<Vec<_>>())
+        .filter(|token| token.kind() != K::Missing)
+        .collect::<Vec<_>>();
+    tokens.sort_by_key(|token| token.range().start);
+    tokens
+}
+
+const LEXICAL_SCOPES: &[K] = &[
+    K::PureBlock,
+    K::FnDecl,
+    K::Block,
+    K::Node,
+    K::IfNode,
+    K::ForNode,
+    K::NodeArm,
+    K::ValueArm,
+    K::Slot,
+    K::Template,
+    K::Module,
+];
 
 pub(super) fn value_name(name: &str) -> bool {
     name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)

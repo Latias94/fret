@@ -45,41 +45,14 @@ pub enum RenameError {
 
 type Identity = (usize, usize);
 
-fn value_kind(kind: SymbolKind) -> bool {
-    use SymbolKind as S;
-    matches!(
-        kind,
-        S::Param | S::State | S::Computed | S::Extern | S::Action | S::Local | S::SlotBinding
-    )
-}
-
-fn matches_kind(reference: ReferenceKind, symbol: SymbolKind) -> bool {
-    use ReferenceKind as R;
-    use SymbolKind as S;
-    match reference {
-        R::ImportAlias => symbol == S::ImportAlias,
-        R::Node | R::Selector => symbol == S::Template,
-        R::Value => value_kind(symbol),
-        R::Write => value_kind(symbol),
-        R::Call => symbol == S::Action || value_kind(symbol),
-        R::Action => symbol == S::Action || symbol == S::Param,
-        R::Handle => symbol == S::Handle,
-        R::Token => symbol == S::Token,
-        R::Type => false,
-        R::Theme => symbol == S::Theme,
-        R::Keyframes => symbol == S::Keyframes,
-        R::Param => symbol == S::Param,
-        R::PublicPart => symbol == S::PublicPart,
-        R::PartExport => matches!(symbol, S::PrivatePart | S::PublicPart),
-    }
-}
-
 fn same_namespace(a: SymbolKind, b: SymbolKind) -> bool {
-    a == b || (value_kind(a) && value_kind(b))
-}
-
-fn visible(import: &Import, index: &DocumentIndex, offset: usize) -> bool {
-    covers(import.scope, offset) && import.scope.end <= index.source().len()
+    use SymbolKind as S;
+    let value = |kind: S| kind.is_value() || matches!(kind, S::Action | S::Function);
+    a == b
+        || a.is_type() && b.is_type()
+        || value(a) && value(b)
+        || a == S::SelectiveAlias
+        || b == S::SelectiveAlias
 }
 
 struct Resolver<'a> {
@@ -123,111 +96,25 @@ impl Resolver<'_> {
             })
     }
 
-    fn lookup(
+    fn imported(
         &self,
         document: usize,
-        offset: usize,
-        qualifier: Option<&str>,
-        name: &str,
-        kind: ReferenceKind,
-    ) -> Result<Option<Identity>, RenameError> {
-        let projection = &self.projections[document];
-        let index = projection.index;
-        if matches!(kind, ReferenceKind::Node | ReferenceKind::Selector) {
-            let qualified = qualifier.map(|alias| format!("{alias}::{name}"));
-            return Ok(
-                match self.tag(document, offset, qualified.as_deref().unwrap_or(name))? {
-                    Some(ProjectedTag::Template { index, symbol }) => self
-                        .projections
-                        .iter()
-                        .position(|projection| projection.index.uri() == index.uri())
-                        .map(|id| (id, symbol)),
-                    _ => None,
-                },
-            );
-        }
-        if qualifier.is_none() {
-            let mut local: Vec<_> = index
-                .symbols
-                .iter()
-                .enumerate()
-                .filter(|(_, symbol)| {
-                    symbol.name == name
-                        && matches_kind(kind, symbol.kind)
-                        && covers(symbol.scope, offset)
-                        && (symbol.kind != SymbolKind::SlotBinding
-                            || self.slot_shadows(document, symbol.span.bytes))
-                })
-                .collect();
-            local.sort_by_key(|(_, symbol)| symbol.scope.end - symbol.scope.start);
-            if let Some((id, first)) = local.first() {
-                if local
-                    .get(1)
-                    .is_some_and(|(_, symbol)| symbol.scope == first.scope)
-                {
-                    return Err(RenameError::Ambiguous);
-                }
-                return Ok(Some((document, *id)));
-            }
-        }
-        if matches!(
-            kind,
-            ReferenceKind::Theme | ReferenceKind::Keyframes | ReferenceKind::ImportAlias
-        ) {
-            let mut candidates = BTreeSet::new();
-            let imports = index.visible_imports(offset, |from, path| {
-                let uri = self
-                    .projections
-                    .iter()
-                    .find(|doc| doc.index.uri() == from.uri())?
-                    .imports
-                    .get(path)?;
-                self.projections
-                    .iter()
-                    .find(|doc| doc.index.uri() == uri)
-                    .map(|doc| doc.index)
-            });
-            for (prefix, imported) in imports {
-                if prefix.as_deref() != qualifier {
-                    continue;
-                }
-                let target = self
-                    .projections
-                    .iter()
-                    .position(|doc| doc.index.uri() == imported.uri())
-                    .expect("resolved import projection");
-                candidates.extend(imported.symbols().iter().enumerate().filter_map(
-                    |(id, symbol)| {
-                        (symbol.exported && symbol.name == name && matches_kind(kind, symbol.kind))
-                            .then_some((target, id))
-                    },
-                ));
-            }
-            return self.unique(candidates);
-        }
-        let mut candidates = BTreeSet::new();
-        for import in index
-            .imports
+        from: &DocumentIndex,
+        path: &str,
+    ) -> Option<&DocumentIndex> {
+        super::projection::imported_document(
+            &self.projections[document],
+            self.projections,
+            from,
+            path,
+        )
+    }
+
+    fn identity(&self, site: SymbolSite<'_>) -> Option<Identity> {
+        self.projections
             .iter()
-            .filter(|import| visible(import, index, offset) && import.alias.as_deref() == qualifier)
-        {
-            let Some(uri) = projection.imports.get(&import.path) else {
-                continue;
-            };
-            for (other_id, other) in self
-                .projections
-                .iter()
-                .enumerate()
-                .filter(|(_, other)| other.index.uri() == uri)
-            {
-                for (id, symbol) in other.index.symbols.iter().enumerate() {
-                    if symbol.exported && symbol.name == name && matches_kind(kind, symbol.kind) {
-                        candidates.insert((other_id, id));
-                    }
-                }
-            }
-        }
-        self.unique(candidates)
+            .position(|doc| doc.index.uri() == site.index.uri())
+            .map(|document| (document, site.id))
     }
 
     fn unique(&self, candidates: BTreeSet<Identity>) -> Result<Option<Identity>, RenameError> {
@@ -266,11 +153,10 @@ impl Resolver<'_> {
             let Some(owner) = reference.owner.as_deref() else {
                 return Ok(None);
             };
-            let (qualifier, name) = owner
-                .rsplit_once("::")
-                .map_or((None, owner), |(alias, name)| (Some(alias), name));
-            let Some((target_document, target_id)) =
-                self.lookup(document, offset, qualifier, name, R::Node)?
+            let Some(ProjectedTag::Template {
+                index: target,
+                symbol: target_id,
+            }) = self.tag(document, offset, owner)?
             else {
                 if reference.kind == R::PartExport {
                     let node = index
@@ -296,7 +182,12 @@ impl Resolver<'_> {
                 }
                 return Ok(None);
             };
-            let target = self.projections[target_document].index;
+            let Some((target_document, _)) = self.identity(SymbolSite {
+                index: target,
+                id: target_id,
+            }) else {
+                return Ok(None);
+            };
             let owner = &target.symbols[target_id];
             let candidates = target
                 .symbols
@@ -304,27 +195,44 @@ impl Resolver<'_> {
                 .enumerate()
                 .filter(|(_, symbol)| {
                     symbol.name == reference.name
-                        && matches_kind(
-                            if reference.kind == R::PartExport {
-                                R::PublicPart
-                            } else {
-                                reference.kind
-                            },
-                            symbol.kind,
-                        )
+                        && (if reference.kind == R::PartExport {
+                            R::PublicPart
+                        } else {
+                            reference.kind
+                        })
+                        .accepts(symbol.kind)
                         && symbol.scope == owner.declaration.bytes
                 })
                 .map(|(id, _)| (target_document, id))
                 .collect();
             return self.unique(candidates);
         }
-        self.lookup(
-            document,
-            offset,
-            reference.qualifier.as_deref(),
-            &reference.name,
-            reference.kind,
-        )
+        if matches!(reference.kind, R::Node | R::Selector) {
+            let qualified = reference
+                .qualifier
+                .as_ref()
+                .map(|alias| format!("{alias}::{}", reference.name));
+            if !matches!(
+                self.tag(
+                    document,
+                    offset,
+                    qualified.as_deref().unwrap_or(&reference.name)
+                )?,
+                Some(ProjectedTag::Template { .. })
+            ) {
+                return Ok(None);
+            }
+        }
+        Ok(index
+            .resolve_reference_with(
+                reference,
+                &|from, path| self.imported(document, from, path),
+                |symbol| {
+                    symbol.kind != SymbolKind::SlotBinding
+                        || self.slot_shadows(document, symbol.span.bytes)
+                },
+            )?
+            .and_then(|(_, binding)| self.identity(binding)))
     }
 }
 
@@ -336,11 +244,15 @@ fn valid_name(kind: SymbolKind, name: &str) -> bool {
     };
     match kind {
         SymbolKind::Template => value() || type_name(),
-        SymbolKind::Enum | SymbolKind::Record => type_name(),
+        SymbolKind::Enum
+        | SymbolKind::Record
+        | SymbolKind::TypeAlias
+        | SymbolKind::TypeParameter => type_name(),
+        SymbolKind::EnumCase => value() || type_name(),
         SymbolKind::PublicPart | SymbolKind::PrivatePart | SymbolKind::Token => {
             is_surface_key(name)
         }
-        kind if value_kind(kind) => {
+        kind if kind.is_value() || matches!(kind, SymbolKind::Function | SymbolKind::Action) => {
             let parsed = fret_syntax::parse_expr(name);
             value()
                 && parsed.is_ok()
@@ -480,7 +392,19 @@ pub fn plan_rename_with_catalog(
     {
         return Err(RenameError::Unsupported(declaration.kind));
     }
-    if !valid_name(declaration.kind, new_name) {
+    let name_kind = if declaration.kind == S::SelectiveAlias {
+        target_index
+            .imported_item(declaration.span.bytes, |from, path| {
+                resolver.imported(target.0, from, path)
+            })
+            .ok_or(RenameError::Missing)?
+            .declaration
+            .symbol()
+            .kind
+    } else {
+        declaration.kind
+    };
+    if !valid_name(name_kind, new_name) {
         return Err(RenameError::InvalidName(new_name.to_owned()));
     }
     if declaration.kind == S::Template {
@@ -535,7 +459,6 @@ pub fn plan_rename_with_catalog(
         }
         for reference in &index.references {
             if reference.name == declaration.name
-                && matches_kind(reference.kind, declaration.kind)
                 && let Some(resolved) = resolver.resolve(document_id, reference)?
                 && resolver.same(target, resolved)
             {
@@ -543,7 +466,10 @@ pub fn plan_rename_with_catalog(
                     &index.source()[reference.span.bytes.start..reference.span.bytes.end];
                 let escaped_reference = matches!(
                     reference.kind,
-                    ReferenceKind::Theme | ReferenceKind::Keyframes | ReferenceKind::ImportAlias
+                    ReferenceKind::Theme
+                        | ReferenceKind::Keyframes
+                        | ReferenceKind::Context
+                        | ReferenceKind::ImportAlias
                 ) && fret_syntax::decode_cooked_string_body(original)
                     .as_deref()
                     == Some(declaration.name.as_str());
@@ -625,10 +551,11 @@ pub fn plan_rename_with_catalog(
         if declaration.exported {
             for (id, projection) in candidates.iter().enumerate() {
                 for import in projection.index.imports().iter().filter(|import| {
-                    projection
-                        .imports
-                        .get(&import.path)
-                        .is_some_and(|uri| uri == target_index.uri())
+                    import.selection.is_none()
+                        && projection
+                            .imports
+                            .get(&import.path)
+                            .is_some_and(|uri| uri == target_index.uri())
                 }) {
                     let visible_name = import.alias.as_ref().map_or_else(
                         || new_name.to_owned(),

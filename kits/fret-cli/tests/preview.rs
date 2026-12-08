@@ -381,7 +381,7 @@ fn studio_outliner_guide_slots_can_have_zero_width() {
             "--root",
             root.to_str().unwrap(),
             "--builtin",
-            "--size=720x760",
+            "--size=720x820",
         ],
         true,
     );

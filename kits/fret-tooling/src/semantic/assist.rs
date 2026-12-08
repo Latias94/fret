@@ -657,17 +657,24 @@ pub fn hover_projection(
         .iter()
         .find(|symbol| hits(symbol.span.bytes, offset))
     {
+        if symbol.kind == SymbolKind::SelectiveAlias
+            && let Some(item) = index.imported_item(symbol.span.bytes, |from, path| {
+                super::projection::imported_document(projection, documents, from, path)
+            })
+        {
+            return Some(Hover {
+                span: symbol.span,
+                contents: symbol_detail(item.declaration.symbol()),
+            });
+        }
         return Some(Hover {
             span: symbol.span,
             contents: if symbol.kind == SymbolKind::Template {
                 resolve_projected_tag(projection, documents, catalog, scope, &symbol.name, offset)
                     .err()
-                    .map_or_else(
-                        || format!("Template {}", symbol.name),
-                        |error| error.message,
-                    )
+                    .map_or_else(|| symbol_detail(symbol), |error| error.message)
             } else {
-                format!("{:?} {}", symbol.kind, symbol.name)
+                symbol_detail(symbol)
             },
         });
     }
@@ -683,7 +690,7 @@ pub fn hover_projection(
                 Ok(Some(ProjectedTag::Template { index, symbol }))
                     if site.kind == DescriptorSiteKind::Tag =>
                 {
-                    Some(format!("Template {}", index.symbols()[symbol].name))
+                    Some(symbol_detail(&index.symbols()[symbol]))
                 }
                 Err(error) if site.kind == DescriptorSiteKind::Tag => Some(error.message),
                 _ => None,
@@ -706,20 +713,27 @@ pub fn hover_projection(
         .iter()
         .filter(|reference| hits(reference.span.bytes, offset))
     {
-        if reference.qualifier.is_none() {
-            let mut declarations: Vec<_> = index
-                .symbols
-                .iter()
-                .filter(|symbol| symbol.name == reference.name && covers(symbol.scope, offset))
-                .collect();
-            declarations.sort_by_key(|symbol| symbol.scope.end - symbol.scope.start);
-            if let Some(symbol) = declarations.first() {
-                return Some(Hover {
-                    span: reference.span,
-                    contents: format!("{:?} {}", symbol.kind, symbol.name),
-                });
-            }
+        if let Ok(Some((site, _))) = index.resolve_reference(reference, |from, path| {
+            super::projection::imported_document(projection, documents, from, path)
+        }) {
+            return Some(Hover {
+                span: reference.span,
+                contents: symbol_detail(site.symbol()),
+            });
         }
     }
     None
+}
+
+fn symbol_detail(symbol: &Symbol) -> String {
+    let mut text = format!("{:?} {}", symbol.kind, symbol.name);
+    if let Some(deprecation) = &symbol.deprecation {
+        text.push_str("\n\n");
+        text.push_str(&deprecation.markdown());
+    }
+    if let Some(docs) = &symbol.documentation {
+        text.push_str("\n\n");
+        text.push_str(docs);
+    }
+    text
 }

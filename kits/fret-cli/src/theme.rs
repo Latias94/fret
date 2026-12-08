@@ -138,14 +138,24 @@ fn scaffold(
             let color = colors
                 .iter()
                 .find_map(|&(name, value)| (name == key).then_some(value));
-            if let Some(color) = color {
-                let value = token.arg(0).ok_or("expected a built-in token value")?.span;
-                writeln!(theme, "{indent}{}{color}", &source[span.start..value.start])?;
+            let value_span = token.arg(0).ok_or("expected a built-in token value")?.span;
+            let value_text =
+                color.unwrap_or(&source[value_span.start..value_span.start + value_span.len]);
+            if selected.is_some() {
+                let prefix = source[span.start..value_span.start].trim_start();
+                let key_src = prefix
+                    .strip_prefix("export ")
+                    .unwrap_or(prefix)
+                    .split(':')
+                    .next()
+                    .unwrap_or(key)
+                    .trim();
+                writeln!(theme, "{indent}{key_src}: {value_text}")?;
             } else {
                 writeln!(
                     theme,
-                    "{indent}{}",
-                    source[span.start..span.start + span.len].trim()
+                    "{indent}{}{value_text}",
+                    &source[span.start..value_span.start]
                 )?;
             }
         }

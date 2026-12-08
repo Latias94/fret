@@ -472,10 +472,19 @@ impl CompanionPalettes {
             },
             path: Some(path),
         };
+        let unaliased = projected == role.as_str();
         choice.insert(&mut self.projections, (root.into(), projected));
         choice.insert(&mut self.roles, (root.into(), role.clone()));
         if root.starts_with("@fret-ui/") {
-            choice.insert(&mut self.relative_roles, role.clone());
+            let relative_choice = if unaliased {
+                choice
+            } else {
+                PaletteChoice {
+                    priority: PalettePriority::Module,
+                    path: choice.path,
+                }
+            };
+            relative_choice.insert(&mut self.relative_roles, role.clone());
         }
     }
 
@@ -502,18 +511,18 @@ impl CompanionPalettes {
                 (primary, entry) => primary.or(entry),
             }
         };
-        let choice = match uri.package_id() {
-            Some("@fret-ui/stories") => match uri.rel_path().split('/').next()? {
-                "app" => pick("@fret-ui/app"),
-                "studio" => pick("@fret-ui/studio"),
-                _ => None,
-            },
+        let choice = match companion_package(uri) {
             Some(package) => pick(package),
-            None if uri.scheme().is_none() => std::iter::successors(Some(uri.as_str()), |path| {
-                (!path.is_empty()).then(|| path.rsplit_once('/').map_or("", |(dir, _)| dir))
-            })
-            .find_map(lookup)
-            .or_else(|| self.relative_roles.get(role)),
+            None if uri.scheme().is_none() => copied_package_root(uri.as_str())
+                .as_deref()
+                .and_then(pick)
+                .or_else(|| {
+                    std::iter::successors(Some(uri.as_str()), |path| {
+                        (!path.is_empty()).then(|| path.rsplit_once('/').map_or("", |(dir, _)| dir))
+                    })
+                    .find_map(lookup)
+                })
+                .or_else(|| self.relative_roles.get(role)),
             None => None,
         }?;
         choice.path.as_deref()
@@ -575,14 +584,48 @@ fn insert_unique<K: Eq + std::hash::Hash>(
         .or_insert(Some(path));
 }
 
+fn companion_package(uri: &AssetUri) -> Option<&str> {
+    match uri.package_id() {
+        Some("@fret-ui/stories") => match uri.rel_path().split('/').next()? {
+            "app" => Some("@fret-ui/app"),
+            "studio" => Some("@fret-ui/studio"),
+            _ => None,
+        },
+        other => other,
+    }
+}
+
+fn copied_package_root(path: &str) -> Option<SmolStr> {
+    if let Some((prefix, _)) = path.split_once("/stories/app/") {
+        Some(format_smolstr!("{prefix}/app"))
+    } else if let Some((prefix, _)) = path.split_once("/stories/studio/") {
+        Some(format_smolstr!("{prefix}/studio"))
+    } else if path.starts_with("stories/app/") {
+        Some(SmolStr::new_static("app"))
+    } else if path.starts_with("stories/studio/") {
+        Some(SmolStr::new_static("studio"))
+    } else if let Some((prefix, _)) = path.split_once("/components/") {
+        Some(SmolStr::from(prefix))
+    } else if let Some((prefix, _)) = path.split_once("/stories/") {
+        Some(SmolStr::from(prefix))
+    } else {
+        None
+    }
+}
+
 fn palette_key(source: &UiBlueprint, file: u32, name: SmolStr) -> (SmolStr, SmolStr) {
     let uri = &source.dependencies[file as usize].uri;
-    (
-        companion_root(uri)
-            .unwrap_or_else(|| uri.package_scope())
-            .into(),
-        name,
-    )
+    let scope = companion_root(uri)
+        .or_else(|| companion_package(uri))
+        .map(SmolStr::from)
+        .or_else(|| {
+            uri.scheme()
+                .is_none()
+                .then(|| copied_package_root(uri.as_str()))
+                .flatten()
+        })
+        .unwrap_or_else(|| uri.package_scope().into());
+    (scope, name)
 }
 
 fn local_palette_name(source: &UiBlueprint, owner: u32, file: u32, name: &str) -> SmolStr {

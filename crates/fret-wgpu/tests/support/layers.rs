@@ -1207,20 +1207,35 @@ fn signed_focus_rings_match_cpu_pixels_and_screen_snapping_at_each_dpi() {
             .prepare(&mut state, &queue, &list, target, surface)
             .unwrap();
         let offscreen: Vec<[u8; 4]> = read_layers(&device, &queue, &renderer, &mut state, target);
+        // Hardware Rgba8UnormSrgb ROPs permit +/-1 sRGB LSB or +/-1 UNORM8 linear blend step
+        // (<= 1/255 linear ~= 0.00392, which the 12.92x sRGB toe amplifies in dark channels).
+        let srgb_linear = |v: u8| {
+            let s = f32::from(v) / 255.0;
+            if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let channel_ok = |g: u8, c: u8| {
+            g.abs_diff(c) <= 1 || (srgb_linear(g) - srgb_linear(c)).abs() <= 1.0 / 255.0
+        };
         let differing = offscreen
             .iter()
             .zip(&cpu_pixels)
-            .filter(|(gpu, cpu)| gpu != cpu)
+            .filter(|(gpu, cpu)| gpu.iter().zip(cpu.iter()).any(|(&g, &c)| !channel_ok(g, c)))
             .count();
         assert_eq!(
             differing,
             0,
-            "CPU and GPU differ at DPR {scale_factor}: {:?}",
+            "CPU and GPU differ beyond 1-LSB UNORM8 ROP tolerance at DPR {scale_factor}: {:?}",
             offscreen
                 .iter()
                 .zip(&cpu_pixels)
                 .enumerate()
-                .filter(|(_, (gpu, cpu))| gpu != cpu)
+                .filter(|(_, (gpu, cpu))| {
+                    gpu.iter().zip(cpu.iter()).any(|(&g, &c)| !channel_ok(g, c))
+                })
                 .take(16)
                 .map(|(index, (gpu, cpu))| ((index as u32 % SIDE, index as u32 / SIDE), gpu, cpu))
                 .collect::<Vec<_>>()
