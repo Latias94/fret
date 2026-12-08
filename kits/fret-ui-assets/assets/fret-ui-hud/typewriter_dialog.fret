@@ -29,12 +29,21 @@ style (.hud-typewriter-advance) {
     min-height: 32px * $(view.scale)
     padding-start: $(hud.space-md) * $(view.scale)
     padding-end: $(hud.space-md) * $(view.scale)
+    align-items: "center"
+    justify-content: "center"
     bg: $(hud.band)
     border-width: $(hud.outline-width)
     border-color: $(hud.outline)
     radius: $(hud.radius)
     color: $(hud.ink)
     cursor: "pointer"
+}
+style (.hud-typewriter-advance-label) {
+    color: $(hud.ink)
+    font-family: $(hud.font)
+    font-size: $(hud.label-size) * $(view.scale)
+    font-weight: 600
+    pointer-filter: "ignore-tree"
 }
 style (.hud-typewriter-advance:focus-visible) {
     ring-width: $(hud.focus-width)
@@ -69,7 +78,7 @@ export template TypewriterDialog {
             key: "tw-advance"
             class: "hud-typewriter-advance"
             aria-label: advance_label
-            text(advance_label) { pointer-filter: "ignore-tree" }
+            text(advance_label) { class: "hud-typewriter-advance-label" }
         }
     }
 }

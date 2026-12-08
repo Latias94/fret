@@ -21,13 +21,13 @@ export struct DateFieldView {
     error: String?
 }
 
-style (.app-date-field) {
+export(package) style (.app-date-field) {
     flex-direction: "column"
     align-items: "start"
     gap: $(space.xs)
     min-width: 0px
 }
-style (.app-date-field-error) {
+export(package) style (.app-date-field-error) {
     color: $(status.danger)
     font-family: $(font.ui)
     font-size: $(font.size-sm)

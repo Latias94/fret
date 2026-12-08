@@ -27,6 +27,13 @@ style (.hud-hold-btn[data-state="holding"]) {
     bg: $(hud.band)
     border-color: $(hud.accent)
 }
+style (.hud-hold-label) {
+    color: $(hud.ink)
+    font-family: $(hud.font)
+    font-size: $(hud.label-size) * $(view.scale)
+    font-weight: 600
+    pointer-filter: "ignore-tree"
+}
 
 export template HoldAction {
     param label: String = "Hold to Confirm"
@@ -44,7 +51,7 @@ export template HoldAction {
             key: "hold-trigger"
             class: "hud-hold-btn"
             aria-label: label
-            text(label) { pointer-filter: "ignore-tree" }
+            text(label) { class: "hud-hold-label" }
         }
     }
 }

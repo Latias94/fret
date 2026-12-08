@@ -7,5 +7,10 @@ import "_craft_page.fret"
 import "_themes.fret"
 
 export template Story {
-    CraftPage()
+    col {
+        width: 100%
+        min-height: 100%
+        bg: $(surface.base)
+        CraftPage()
+    }
 }

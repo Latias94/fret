@@ -35,6 +35,12 @@ style (.hud-transfer-slot:focus-visible) {
     ring-color: $(hud.accent)
     ring-offset: 1
 }
+style (.hud-transfer-label) {
+    color: $(hud.ink)
+    font-family: $(hud.font)
+    font-size: $(hud.label-size) * $(view.scale)
+    pointer-filter: "ignore-tree"
+}
 
 export struct TransferSlotItem {
     id: RowKey
@@ -63,7 +69,7 @@ export template InventoryTransfer {
                 item-key: item.id
                 class: "hud-transfer-slot"
                 aria-label: item.label
-                text(item.label) { pointer-filter: "ignore-tree" }
+                text(item.label) { class: "hud-transfer-label" }
             }
         }
     }
