@@ -804,7 +804,7 @@ impl UiTree {
         pub fn root_locale(&self) -> Option<&str> = self.root_locale.as_deref();
         pub fn dirty_nodes(&self) -> &[NodeId] = &self.dirty_queue;
         pub fn dirty_flags(&self, id: NodeId) -> DirtyFlags =
-            self.links.contains_key(id).then(|| self.dirty[id].0).unwrap_or_default();
+            if self.links.contains_key(id) { self.dirty[id].0 } else { DirtyFlags::default() };
         /// Reports whether the draw list needs rebuilding since the last `clear_dirty`.
         pub fn has_dirty_visuals(&self) -> bool = self.dirty_visuals || !self.state_attr_dirty.is_empty();
         pub(crate) fn mark_semantics(&mut self, id: NodeId) -> () =

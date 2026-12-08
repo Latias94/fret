@@ -143,7 +143,9 @@ fn text_and_text_input_render_the_same_fallback_color_emoji_and_advance() {
             assert!(
                 image
                     .data
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .any(|rgba| rgba[3] > 0 && rgba[0] != rgba[2])
             );
 

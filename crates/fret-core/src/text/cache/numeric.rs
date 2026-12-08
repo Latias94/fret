@@ -204,7 +204,7 @@ impl TextShaper {
             return None;
         }
         let key = GlyphKey {
-            font_id: self.intern(&run.run()),
+            font_id: self.intern(run.run()),
             glyph_id: 0,
             size_px_q4: (run.run().font_size() * 16.0).round() as u16,
         };
