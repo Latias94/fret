@@ -639,6 +639,18 @@ pub(in crate::runtime) fn ordered_selection(
     UiValue::List(entries.into_iter().map(|(_, key)| key.to_value()).collect())
 }
 
+/// Computes the ordered `select_all` proposal against `topology` without mutating
+/// accepted selection state ahead of write acknowledgement.
+pub(in crate::runtime) fn propose_select_all(
+    selection: &mut SelectionCore<RowKey>,
+    delta: &mut SelectionDelta<RowKey>,
+    topology: &impl CollectionTopology<RowKey>,
+    format: impl FnOnce(&SelectionCore<RowKey>) -> UiValue,
+) -> UiValue {
+    selection.select_all(topology, delta);
+    format(selection)
+}
+
 pub(super) fn is_row_key(value: &UiValue) -> bool {
     matches!(value, UiValue::Str(_) | UiValue::I64(_) | UiValue::U64(_))
 }

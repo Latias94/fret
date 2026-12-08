@@ -1,6 +1,8 @@
+use std::collections::HashMap;
+
 use fret_core::NodeStyle;
 use fret_data::{
-    BlueprintEntry, BlueprintNode, PropExpr, SourceSpan, UiBlueprint, ValueKind,
+    BlueprintEntry, BlueprintNode, PropExpr, SourceSpan, UiBlueprint, UiValue, ValueKind,
     schema::{Members, Type, TypeGraph},
 };
 use fret_syntax::{SyntaxKind as K, decode_string_literal};
@@ -12,7 +14,7 @@ use crate::{
 
 use super::{
     SkinLint,
-    cascade::{Collision, NodeStyles},
+    cascade::{Collision, NodeStyles, StyleIndex},
     descendants, literal_bool, text,
 };
 
@@ -319,6 +321,178 @@ impl<'a> SkinLint<'a> {
     /// runtime `data-*` attribute (`data-side`, `data-align`, `data-edge`, `data-orientation`,
     /// `data-drop-zone`, boolean `data-*` flags) — must match a valid value (catching typos and
     /// wrong-case values that would otherwise compile silently and never match at runtime).
+    /// W139: `text` and `rich_text` nodes do not inherit `color` from parent containers in Fret.
+    /// When a container (`button`, `box`, `row`, `col`, `stack`, `grid`, `scroll_view`) authors
+    /// `color` (inline or via a matching style) while a descendant `text` node inside the same
+    /// template supplies no `color` of its own, the child renders as default `#000000` (invisible
+    /// on dark themes).
+    pub(super) fn parent_text_color_not_inherited(&mut self, index: &StyleIndex<'a>) {
+        for template in self.blueprint.declarations("template") {
+            self.walk_parent_text_color(&template.children, index, None);
+        }
+    }
+
+    fn walk_parent_text_color(
+        &mut self,
+        nodes: &'a [BlueprintNode],
+        index: &StyleIndex<'a>,
+        color_parent: Option<&'a BlueprintNode>,
+    ) {
+        for node in nodes {
+            if literal_bool(node.prop("when"), false) {
+                continue;
+            }
+            match node.tag.as_str() {
+                "style" | "on" | "state" | "computed" | "tokens" | "theme" => continue,
+                "if" | "else-if" if literal_bool(node.arg(0), false) => continue,
+                "if" | "else-if" | "else" | "for" | "match" | "match-arm" => {
+                    self.walk_parent_text_color(&node.children, index, color_parent);
+                    continue;
+                }
+                "slot" => {
+                    self.walk_parent_text_color(&node.children, index, color_parent);
+                    continue;
+                }
+                "text" | "rich_text" => {
+                    if let Some(parent) = color_parent
+                        && !is_static_empty_text(node)
+                        && !forwards_dynamic_style(node)
+                        && node.prop("color").is_none()
+                        && !index.for_node(node).could_style("color", |_| true)
+                    {
+                        let mut item = self.warning(
+                            node.span,
+                            "W139_PARENT_TEXT_COLOR_NOT_INHERITED",
+                            format!(
+                                "`{}` has no `color` of its own; parent `{}` `color` is not inherited in Fret and falls back to default black",
+                                node.tag, parent.tag
+                            ),
+                            "set `color` directly on this text node or apply a text class",
+                        );
+                        let parent_span =
+                            parent.prop("color").map_or(parent.span, |entry| entry.span);
+                        item.related_spans.push(self.related(
+                            parent_span,
+                            format!("Parent `{}` supplies `color` here, which does not inherit to child text", parent.tag),
+                        ));
+                        self.warn_once(item);
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            let next_parent = if is_color_container(node)
+                && (node.prop("color").is_some()
+                    || index.for_node(node).could_style("color", |_| true))
+            {
+                Some(node)
+            } else {
+                color_parent
+            };
+            self.walk_parent_text_color(&node.children, index, next_parent);
+        }
+    }
+
+    /// W140: Referencing a static class name that matches zero visible style rules in scope while
+    /// an imported module declares a non-exported (or package-private cross-package) style rule for
+    /// that exact class silently drops all layout and visual styling.
+    pub(super) fn unexported_imported_classes(&mut self, index: &StyleIndex<'a>) {
+        let mut by_class: HashMap<&str, Vec<(&'a BlueprintNode, bool)>> = HashMap::new();
+        for (rule_node, themed, class_name) in index.class_rules() {
+            by_class
+                .entry(class_name)
+                .or_default()
+                .push((rule_node, themed));
+        }
+        if by_class.is_empty() {
+            return;
+        }
+        for template in self.blueprint.declarations("template") {
+            for node in descendants(&template.children) {
+                if matches!(
+                    node.tag.as_str(),
+                    "style"
+                        | "on"
+                        | "if"
+                        | "else-if"
+                        | "else"
+                        | "for"
+                        | "match"
+                        | "match-arm"
+                        | "slot"
+                        | "@root"
+                ) {
+                    continue;
+                }
+                let node_styles = index.for_node(node);
+                let mut authored: Vec<(&str, SourceSpan)> = Vec::new();
+                if let Some(entry) = node.prop("class")
+                    && let Some(raw) = text(Some(entry))
+                {
+                    for token in raw.split_whitespace() {
+                        if identifier(token) {
+                            authored.push((token, entry.span));
+                        }
+                    }
+                }
+                for entry in node.entries.iter() {
+                    if let Some(class_name) = entry
+                        .name
+                        .as_deref()
+                        .and_then(|name| name.strip_prefix("class:"))
+                        && identifier(class_name)
+                        && !literal_bool(Some(entry), false)
+                    {
+                        authored.push((class_name, entry.span));
+                    }
+                }
+                for (class_name, span) in authored {
+                    if node_styles.has_local_class_rule(class_name) {
+                        continue;
+                    }
+                    let Some(rules) = by_class.get(class_name) else {
+                        continue;
+                    };
+                    if rules.iter().any(|&(rule, themed)| {
+                        rule_visible_to(self.blueprint, rule, themed, node.span.file_id)
+                    }) {
+                        continue;
+                    }
+                    let Some(&(hidden_rule, _)) = rules
+                        .iter()
+                        .find(|&&(rule, _)| rule.span.file_id != node.span.file_id)
+                    else {
+                        continue;
+                    };
+                    let same_pkg =
+                        same_package(self.blueprint, node.span.file_id, hidden_rule.span.file_id);
+                    let fix = if same_pkg {
+                        format!(
+                            "mark the imported rule with `export(package) style` (or `export style`) so this module can match `.{class_name}`"
+                        )
+                    } else {
+                        format!(
+                            "mark the imported rule with `export style` so external packages can match `.{class_name}`"
+                        )
+                    };
+                    let mut item = self.warning(
+                        span,
+                        "W140_UNEXPORTED_IMPORTED_CLASS",
+                        format!(
+                            "class `.{class_name}` matches no visible style here, but an imported module defines a non-exported style for `.{class_name}`"
+                        ),
+                        &fix,
+                    );
+                    item.related_spans.push(self.related(
+                        hidden_rule.span,
+                        format!("Non-exported style targeting `.{class_name}` is declared here"),
+                    ));
+                    self.warn_once(item);
+                }
+            }
+        }
+    }
+
     pub(super) fn enum_selector_variants(&mut self, types: &TypeGraph) {
         for style in descendants(&self.blueprint.declarations).filter(|node| node.tag == "style") {
             let file_id = style.span.file_id;
@@ -533,6 +707,79 @@ pub(super) fn top_level_colons(selector: &str) -> impl Iterator<Item = usize> + 
         }
         None
     })
+}
+
+fn is_color_container(node: &BlueprintNode) -> bool {
+    matches!(
+        node.tag.as_str(),
+        "box" | "row" | "col" | "stack" | "grid" | "button" | "scroll_view"
+    )
+}
+
+fn is_static_empty_text(node: &BlueprintNode) -> bool {
+    let content = node
+        .prop("text")
+        .or_else(|| node.prop("value"))
+        .or_else(|| node.arg(0));
+    match content.map(|entry| &entry.value) {
+        Some(PropExpr::Literal(UiValue::Str(s))) => s.is_empty(),
+        None => true,
+        _ => false,
+    }
+}
+
+fn forwards_dynamic_style(node: &BlueprintNode) -> bool {
+    node.entries
+        .iter()
+        .any(|entry| entry.name.is_none() && entry.as_str() == Some("...rest"))
+        || node
+            .prop("class")
+            .is_some_and(|entry| !matches!(entry.value, PropExpr::Literal(_)))
+}
+
+fn uri_package_scope(uri: &str) -> &str {
+    if uri.starts_with('@') {
+        let mut parts = uri.splitn(3, '/');
+        if let (Some(scope), Some(pkg)) = (parts.next(), parts.next()) {
+            let len = scope.len() + 1 + pkg.len();
+            return &uri[..len.min(uri.len())];
+        }
+    }
+    if let Some((scheme, rest)) = uri.split_once("://") {
+        let root = rest.split('/').next().unwrap_or(rest);
+        return &uri[..scheme.len() + 3 + root.len()];
+    }
+    ""
+}
+
+fn same_package(blueprint: &UiBlueprint, importer: u32, definition: u32) -> bool {
+    match (
+        blueprint.dependencies.get(importer as usize),
+        blueprint.dependencies.get(definition as usize),
+    ) {
+        (Some(importer), Some(definition)) => {
+            uri_package_scope(importer.uri.as_str()) == uri_package_scope(definition.uri.as_str())
+        }
+        _ => importer == definition,
+    }
+}
+
+fn rule_visible_to(
+    blueprint: &UiBlueprint,
+    rule: &BlueprintNode,
+    themed: bool,
+    target_file_id: u32,
+) -> bool {
+    if themed || rule.span.file_id == target_file_id {
+        return true;
+    }
+    if !rule.exported {
+        false
+    } else if literal_bool(rule.prop("@export-package"), true) {
+        same_package(blueprint, target_file_id, rule.span.file_id)
+    } else {
+        true
+    }
 }
 
 fn plain_primitive(node: &BlueprintNode) -> bool {

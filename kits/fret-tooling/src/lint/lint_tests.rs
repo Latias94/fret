@@ -1157,7 +1157,7 @@ fn w137_virtual_collection_adapter_contract() {
 
 #[test]
 fn w138_unqualified_enum_case_in_expr_flags_silent_datastore_reads() {
-    // 1. Unqualified enum variant in `==`, reversed `!=`, and non-nullable `??` -> W138
+    // 1. Unqualified enum variant (both PascalCase and wrong-case lowercase) in `==`, reversed `!=`, and non-nullable `??` -> W138
     let diags = warnings(
         r#"enum Polarity { Buff, Debuff }
 template Main {
@@ -1165,14 +1165,16 @@ template Main {
     let a = kind == Debuff
     let b = Buff != kind
     let c = kind ?? Buff
-    text(a || b ? "x" : "y") { key: "out" }
+    let d = kind != debuff
+    text(a || b || d ? "x" : "y") { key: "out" }
 }"#,
         "W138",
     );
-    assert_eq!(diags.len(), 3, "{diags:?}");
+    assert_eq!(diags.len(), 4, "{diags:?}");
     assert!(diags[0].message.contains("Polarity::Debuff"), "{diags:?}");
     assert!(diags[1].message.contains("Polarity::Buff"), "{diags:?}");
     assert!(diags[2].message.contains("Polarity::Buff"), "{diags:?}");
+    assert!(diags[3].message.contains("Polarity::Debuff"), "{diags:?}");
 
     // 2. Qualified enum cases, nullable `??`, and lowercase locals -> W138 = 0
     count(
@@ -1189,4 +1191,166 @@ template Main {
         "W138",
         0,
     );
+}
+
+#[test]
+fn w139_parent_text_color_not_inherited_flags_unstyled_descendant_text() {
+    // 1. Inline parent color + nested unstyled text -> W139 = 1 with related parent span.
+    let diags = warnings(
+        r#"template Main {
+    button {
+        color: #f8fafc
+        row {
+            text("Save")
+        }
+    }
+}"#,
+        "W139",
+    );
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert_eq!(diags[0].code, "W139_PARENT_TEXT_COLOR_NOT_INHERITED");
+    assert_eq!(diags[0].related_spans.len(), 1, "{diags:?}");
+
+    // 2. Class-styled parent color + bare child text -> W139 = 1.
+    count(
+        r#"style (.hud-btn) { color: #f8fafc }
+template Main {
+    button {
+        class: "hud-btn"
+        text("Attack")
+    }
+}"#,
+        "W139",
+        1,
+    );
+
+    // 3. Explicit child text color (inline, static class, conditional @class, or direct button label) -> W139 = 0.
+    count(
+        r#"style (.hud-btn) { color: #f8fafc }
+style (.hud-lbl) { color: #e2e8f0 }
+template Main {
+    param active: Bool = true
+    col {
+        button {
+            class: "hud-btn"
+            text("Inline") { color: #f8fafc }
+            text("Class") { class: "hud-lbl" }
+            text("Conditional") @class(hud-lbl, active)
+            text("")
+        }
+        button("Direct label") { class: "hud-btn" }
+    }
+}"#,
+        "W139",
+        0,
+    );
+}
+
+#[test]
+fn w140_unexported_imported_class_flags_private_and_cross_package_styles() {
+    use fret_data::asset::{AssetBytes, AssetUri, LoadOutcome, PackageRoots, load_blueprint};
+
+    let check_pkg = |files: &[(&str, &'static str)], entry: &str| -> Vec<Diagnostic> {
+        let mut roots = PackageRoots::default();
+        roots.insert("@pkg/a").unwrap();
+        roots.insert("@pkg/b").unwrap();
+        let mut provider = MemoryAssetProvider::new(roots);
+        for &(uri, source) in files {
+            provider
+                .insert(uri, AssetBytes::Static(source.as_bytes()))
+                .unwrap();
+        }
+        let LoadOutcome::Ready(blueprint) =
+            load_blueprint(&mut provider, &AssetUri::new(entry).unwrap()).unwrap()
+        else {
+            panic!("{entry} should load");
+        };
+        let (compiled, diagnostics) = check_blueprint(&blueprint, &mut provider, &standard_tags());
+        assert!(compiled.is_some(), "{diagnostics:?}");
+        diagnostics
+            .into_iter()
+            .filter(|d| {
+                d.code == "W140_UNEXPORTED_IMPORTED_CLASS" && d.severity == Severity::Warning
+            })
+            .collect()
+    };
+
+    // 1. Same-package private style referenced by importer -> W140 = 1 with related span to hidden style.
+    let diags = check_pkg(
+        &[
+            (
+                "@pkg/a/base.fret",
+                "@fret(1)\nstyle (.shared-frame) { padding: 8px }\nexport template Base { box { class: \"shared-frame\" } }\n",
+            ),
+            (
+                "@pkg/a/consumer.fret",
+                "@fret(1)\nimport \"base.fret\"\ntemplate Consumer { box { class: \"shared-frame\" } }\n",
+            ),
+        ],
+        "@pkg/a/consumer.fret",
+    );
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert_eq!(diags[0].related_spans.len(), 1, "{diags:?}");
+    assert!(
+        diags[0]
+            .fix
+            .as_deref()
+            .unwrap_or("")
+            .contains("export(package) style")
+    );
+
+    // 2. Same-package `export(package) style` -> W140 = 0.
+    let diags = check_pkg(
+        &[
+            (
+                "@pkg/a/base.fret",
+                "@fret(1)\nexport(package) style (.shared-frame) { padding: 8px }\nexport template Base { box { class: \"shared-frame\" } }\n",
+            ),
+            (
+                "@pkg/a/consumer.fret",
+                "@fret(1)\nimport \"base.fret\"\ntemplate Consumer { box { class: \"shared-frame\" } }\n",
+            ),
+        ],
+        "@pkg/a/consumer.fret",
+    );
+    assert!(diags.is_empty(), "{diags:?}");
+
+    // 3. Cross-package `export(package) style` -> W140 = 1 recommending `export style`.
+    let diags = check_pkg(
+        &[
+            (
+                "@pkg/a/base.fret",
+                "@fret(1)\nexport(package) style (.shared-frame) { padding: 8px }\nexport template Base { box { class: \"shared-frame\" } }\n",
+            ),
+            (
+                "@pkg/b/consumer.fret",
+                "@fret(1)\nimport \"@pkg/a/base.fret\"\ntemplate Consumer { box { class: \"shared-frame\" } }\n",
+            ),
+        ],
+        "@pkg/b/consumer.fret",
+    );
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert!(
+        diags[0]
+            .fix
+            .as_deref()
+            .unwrap_or("")
+            .contains("export style")
+    );
+
+    // 4. Cross-package `export style` -> W140 = 0.
+    let diags = check_pkg(
+        &[
+            (
+                "@pkg/a/base.fret",
+                "@fret(1)\nexport style (.shared-frame) { padding: 8px }\nexport template Base { box { class: \"shared-frame\" } }\n",
+            ),
+            (
+                "@pkg/b/consumer.fret",
+                "@fret(1)\nimport \"@pkg/a/base.fret\"\ntemplate Consumer { box { class: \"shared-frame\" } }\n",
+            ),
+        ],
+        "@pkg/b/consumer.fret",
+    );
+    assert!(diags.is_empty(), "{diags:?}");
 }

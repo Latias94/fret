@@ -143,6 +143,8 @@ fn skin_contracts<'a>(
         fixes: FixSites::default(),
     };
     lint.shared_styles(palettes);
+    lint.parent_text_color_not_inherited(index);
+    lint.unexported_imported_classes(index);
     if let Some(types) = types {
         lint.enum_selector_variants(types);
         lint.unqualified_enum_reads(types);

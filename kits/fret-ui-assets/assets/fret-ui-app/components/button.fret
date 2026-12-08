@@ -315,7 +315,7 @@ export template Button {
                     slot prefix
                 }
             }
-            if (size != icon || (!has_slot("prefix") && !has_slot("suffix"))) {
+            if (size != ButtonSize::Icon || (!has_slot("prefix") && !has_slot("suffix"))) {
                 AppButtonCaption(label: label, variant: variant, size: size, disabled: disabled, loading: loading)
             }
             if (has_slot("suffix")) {
@@ -350,7 +350,7 @@ export template Button {
                         slot prefix
                     }
                 }
-                if (size != icon || (!has_slot("prefix") && !has_slot("suffix"))) {
+                if (size != ButtonSize::Icon || (!has_slot("prefix") && !has_slot("suffix"))) {
                     text &caption export @part(caption) @fact(variant, variant) @fact(size, size) @class(app-button-caption-disabled, disabled) @class(loading, loading) {
                         key: "caption"
                         class: "app-button-text app-button-caption"
@@ -423,7 +423,7 @@ template HoldButton {
                     slot prefix
                 }
             }
-            if (size != icon || (!has_slot("prefix") && !has_slot("suffix"))) {
+            if (size != ButtonSize::Icon || (!has_slot("prefix") && !has_slot("suffix"))) {
                 text &caption export @part(caption) @fact(variant, variant) @fact(size, size) @class(app-button-caption-disabled, disabled) @class(loading, loading) {
                     key: "caption"
                     class: "app-button-text app-button-caption"
