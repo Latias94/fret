@@ -2,7 +2,9 @@ use fret_render::{Affine2d, Rect};
 use rustc_hash::FxHashMap;
 
 use super::{Curve, SpringState, TransitionSpec, valid_duration};
-use crate::{ChangeSource, DirtyFlags, EventKind, NodeId, OccupantEpoch, UiTree, WakeReason};
+use crate::{
+    ChangeSource, ClockDomain, DirtyFlags, EventKind, NodeId, OccupantEpoch, UiTree, WakeReason,
+};
 
 #[derive(Debug, Default)]
 pub(crate) struct LayoutTransitions {
@@ -317,14 +319,16 @@ impl UiTree {
         }
     }
 
-    pub(super) fn tick_layout_transitions(&mut self, seconds: f32) -> bool {
+    pub(super) fn tick_layout_transitions(&mut self, deltas: [f32; 2]) -> bool {
         self.motion.flips.tick_count = self.motion.flips.tick_count.wrapping_add(1);
         let reduced = self.reduced_motion();
         let mut changed = std::mem::take(&mut self.motion.flips.changed_scratch);
         let mut completed = std::mem::take(&mut self.motion.flips.completed_scratch);
+        let nodes = &self.motion.nodes;
         self.motion.flips.tracks.retain(|&id, flip| {
+            let clock = nodes.get(&id).map_or(ClockDomain::Real, |node| node.clock);
             let offset = flip.track.sample().offset;
-            if reduced || !flip.track.advance(seconds) {
+            if reduced || !flip.track.advance(deltas[clock.index()]) {
                 completed.push((id, flip.occupant));
                 false
             } else {
@@ -381,7 +385,7 @@ mod tests {
             }),
         );
         tree.layout_transition_changed(row, a, b);
-        assert!(tree.tick_layout_transitions(0.125));
+        assert!(tree.tick_layout_transitions([0.125; 2]));
         assert_eq!(
             tree.surface_wake_demand(surface, 0).demand,
             WakeDemand::ContinuousFrame
@@ -400,11 +404,11 @@ mod tests {
             tree.surface_wake_demand(surface, 0).demand,
             WakeDemand::Parked
         );
-        assert!(!tree.tick_layout_transitions(0.5));
+        assert!(!tree.tick_layout_transitions([0.5; 2]));
         assert!(tree.pending_actions().is_empty());
 
         tree.layout_transition_changed(row, a, b);
-        assert!(tree.tick_layout_transitions(0.5));
+        assert!(tree.tick_layout_transitions([0.5; 2]));
         assert!(
             matches!(tree.pending_actions(), [UiAction::Trigger { source, action: ActionId(7), .. }] if *source == row)
         );

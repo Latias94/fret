@@ -100,6 +100,7 @@ pub(crate) enum Event<'a> {
         id: MarkerId,
         origin: Origin,
         target: Option<Generation>,
+        crossing: Duration,
         event: &'a AuthoredMarkerEvent,
     },
     ReleaseExit {
@@ -139,6 +140,15 @@ impl Prepared {
             .iter()
             .flat_map(|schedule| schedule.exits.iter().map(|&(generation, _)| generation))
     }
+
+    pub(crate) fn writers(&self) -> impl Iterator<Item = (Generation, Phase, MotionProperty)> + '_ {
+        self.transition.iter().flat_map(|schedule| {
+            schedule
+                .tracks
+                .iter()
+                .map(|track| (track.generation, track.phase, track.property))
+        })
+    }
 }
 
 #[derive(Debug, Default)]
@@ -174,7 +184,14 @@ struct BoundTrack {
 struct BoundChannel {
     property: MotionProperty,
     initial: Option<Pose>,
-    frames: Box<[(f32, Pose)]>,
+    frames: Box<[PoseStop]>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PoseStop {
+    offset: f32,
+    pose: Pose,
+    curve: Option<Curve>,
 }
 
 #[derive(Debug)]
@@ -188,7 +205,7 @@ struct Running {
     until: Duration,
     curve: Curve,
     initial: Option<Pose>,
-    frames: Box<[(f32, Pose)]>,
+    frames: Box<[PoseStop]>,
 }
 
 impl Runtime {
@@ -291,7 +308,7 @@ impl Runtime {
     pub(crate) fn commit(
         &mut self,
         prepared: Prepared,
-        now: Duration,
+        (now, previous_now): (Duration, Duration),
         origin: Origin,
         reduced: bool,
         mut emit: impl FnMut(Event<'_>) -> bool,
@@ -299,13 +316,12 @@ impl Runtime {
         if self.previous != prepared.expected || self.epoch != prepared.epoch {
             return false;
         }
-        let now = self.monotonic(now);
         let previous = self.previous.replace(prepared.next);
         let Some(mut schedule) = prepared.transition else {
             return true;
         };
         if let Some(active) = self.active.take() {
-            let elapsed = now.saturating_sub(active.start);
+            let elapsed = self.now.max(previous_now).saturating_sub(active.start);
             let mut sampled = BTreeMap::new();
             for track in active.schedule.tracks {
                 if !reduced {
@@ -334,13 +350,13 @@ impl Runtime {
                         .get(&(track.generation, lane))
                         .or_else(|| sampled.get(&(track.interrupted?, lane)))
                 };
-                let lanes = writer_channels(track.property);
+                let lanes = track.property.writer_channels();
                 if lanes.len() == 1 {
                     if let Some(pose) = sample(track.property) {
                         track.initial = Some(*pose);
                     }
                 } else {
-                    let mut initial = track.initial.unwrap_or(track.frames[0].1);
+                    let mut initial = track.initial.unwrap_or(track.frames[0].pose);
                     let mut interrupted = false;
                     for (index, lane) in lanes.into_iter().enumerate() {
                         if let Some(pose) = sample(lane) {
@@ -354,6 +370,7 @@ impl Runtime {
                 }
             }
         }
+        self.now = now;
         self.epoch += 1;
         self.active = Some(Playback {
             from: previous.expect("a transition has a previous observation"),
@@ -405,6 +422,7 @@ impl Runtime {
                     id: marker.id,
                     origin: active.origin,
                     target: marker.target,
+                    crossing: active.start.saturating_add(marker.at),
                     event: &marker.event,
                 })
             {
@@ -523,7 +541,7 @@ impl Program {
             )?;
             let mut channels = Vec::new();
             for property in track.kind.properties() {
-                for lane in writer_channels(property) {
+                for lane in property.writer_channels() {
                     self.span.ensure(
                         writers.insert((generation, track.phase, lane)),
                         "candidate choreography targets alias one channel",
@@ -536,14 +554,19 @@ impl Program {
                     channels.push(BoundChannel {
                         property: *property,
                         initial: Some(values.current),
-                        frames: Box::new([(1.0, values.resting)]),
+                        frames: Box::new([PoseStop {
+                            offset: 1.0,
+                            pose: values.resting,
+                            curve: None,
+                        }]),
                     });
                 }
                 TrackKind::Play(tracks) => {
                     for authored in tracks.iter() {
                         let property = authored.property;
                         let mut frames = Vec::with_capacity(authored.frames.len());
-                        for (offset, entry) in &authored.frames {
+                        for stop in &authored.frames {
+                            let entry = &stop.entry;
                             let value = match &entry.value {
                                 PropExpr::Token(_) => {
                                     candidate.theme_value(generation, track.phase, entry)?
@@ -556,7 +579,11 @@ impl Program {
                                 }
                             };
                             let value = keyframe_value(property, value, entry.span)?;
-                            frames.push((*offset, candidate.encode(property, &value, entry.span)?));
+                            frames.push(PoseStop {
+                                offset: stop.offset,
+                                pose: candidate.encode(property, &value, entry.span)?,
+                                curve: stop.curve,
+                            });
                         }
                         let initial = if track.phase == Phase::Exit {
                             Some(
@@ -697,16 +724,13 @@ impl Track {
                 (TrackKind::Play(old), TrackKind::Play(new)) => {
                     old == new
                         && old.iter().zip(new.iter()).all(|(old, new)| {
-                            old.frames
-                                .iter()
-                                .zip(&new.frames)
-                                .all(|((_, old), (_, new))| {
-                                    let PropExpr::Token(path) = &old.value else {
-                                        return true;
-                                    };
-                                    source.canonical_token(old.span.file_id, path)
-                                        == next_source.canonical_token(new.span.file_id, path)
-                                })
+                            old.frames.iter().zip(&new.frames).all(|(old, new)| {
+                                let PropExpr::Token(path) = &old.entry.value else {
+                                    return true;
+                                };
+                                source.canonical_token(old.entry.span.file_id, path)
+                                    == next_source.canonical_token(new.entry.span.file_id, path)
+                            })
                         })
                 }
                 (TrackKind::Transition(old), TrackKind::Transition(new)) => old == new,
@@ -716,7 +740,7 @@ impl Track {
 }
 
 fn sample_channels(property: MotionProperty, pose: Pose) -> SmallVec<[(MotionProperty, Pose); 4]> {
-    let lanes = writer_channels(property);
+    let lanes = property.writer_channels();
     if lanes.len() == 1 {
         return smallvec::smallvec![(property, pose)];
     }
@@ -729,36 +753,45 @@ fn sample_channels(property: MotionProperty, pose: Pose) -> SmallVec<[(MotionPro
 
 impl Running {
     fn pose(&self, elapsed: Duration) -> Pose {
-        let first = self.frames[0].1;
-        let initial = self.initial.unwrap_or(first);
+        let first = self.frames[0];
+        let initial = self.initial.unwrap_or(first.pose);
         let elapsed = elapsed.min(self.until);
         if elapsed < self.at {
             return initial;
         }
         let elapsed = elapsed.saturating_sub(self.at);
         if elapsed >= self.duration {
-            return self.frames[self.frames.len() - 1].1;
+            return self.frames[self.frames.len() - 1].pose;
         }
         if elapsed.is_zero() {
             return initial;
         }
         let progress = (elapsed.as_secs_f64() / self.duration.as_secs_f64()) as f32;
-        let index = self
-            .frames
-            .partition_point(|(offset, _)| *offset <= progress);
-        let (start, mut from) = index
-            .checked_sub(1)
-            .map_or((0.0, initial), |index| self.frames[index]);
-        if index == 1 && start == 0.0 {
-            from = initial;
+        let index = self.frames.partition_point(|stop| stop.offset <= progress);
+        let mut from = index.checked_sub(1).map_or(
+            PoseStop {
+                offset: 0.0,
+                pose: initial,
+                curve: None,
+            },
+            |index| self.frames[index],
+        );
+        if index == 1 && from.offset == 0.0 {
+            from.pose = initial;
         }
-        if let Some(&(end, to)) = self.frames.get(index) {
-            return from.mix(to, self.curve.sample((progress - start) / (end - start)));
+        let curve = from.curve.unwrap_or(self.curve);
+        let seconds = self.duration.as_secs_f32();
+        if let Some(to) = self.frames.get(index) {
+            let span = to.offset - from.offset;
+            return from.pose.mix(
+                to.pose,
+                curve.sample_with_duration((progress - from.offset) / span, seconds * span),
+            );
         }
-        if self.frames.len() == 1 && start == 0.0 {
-            return initial.mix(first, self.curve.sample(progress));
+        if self.frames.len() == 1 && from.offset == 0.0 {
+            return initial.mix(first.pose, curve.sample_with_duration(progress, seconds));
         }
-        from
+        from.pose
     }
 
     fn release(&self, epoch: u64, emit: &mut impl FnMut(Event<'_>) -> bool) {

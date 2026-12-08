@@ -159,6 +159,54 @@ class ReleaseBenchmarks(unittest.TestCase):
         data["frameworks"]["fret"]["build"] = None
         self.assertIn("3 samples and 5 warmup frames", run.markdown(self.replay(data)))
 
+    def test_wave6_uses_case_specific_sample_counts(self):
+        self.assertEqual(run.case_samples("GuiStartup", 16), 1)
+        self.assertEqual(run.case_samples("HudTelemetry", None), 14_400)
+        self.assertEqual(run.case_samples("HudTelemetry", 16), 16)
+        self.assertEqual(run.case_samples("A11yIdleOn", None), 1024)
+
+    def test_offscreen_receipt_requires_adapter_and_draw_metrics(self):
+        result = {"id": "GuiStartup", "samples": 1, "gpu_max": {"draw_calls": 1}}
+        with self.assertRaisesRegex(ValueError, "adapter metadata"):
+            run.validate_workloads("gui-bench", [result], 16, expected=("GuiStartup",))
+        result["details"] = {"render_target": {"adapter": "test"}}
+        run.validate_workloads("gui-bench", [result], 16, expected=("GuiStartup",))
+
+    def test_software_receipt_requires_explicit_backend_and_raster_work(self):
+        target = {"backend": "fret-cpu", "commands_drawn_last_frame": 1,
+                  "pixels_touched_last_frame": 1}
+        result = {"id": "GuiStartup", "samples": 1, "gpu_max": None,
+                  "details": {"render_target": target}}
+        with self.assertRaisesRegex(ValueError, "GPU work"):
+            run.validate_workloads("gui-bench", [result], 16, expected=("GuiStartup",))
+        run.validate_workloads("gui-bench", [result], 16, expected=("GuiStartup",), gui_backend="cpu")
+        target["pixels_touched_last_frame"] = 0
+        with self.assertRaisesRegex(ValueError, "CPU raster work"):
+            run.validate_workloads("gui-bench", [result], 16, expected=("GuiStartup",), gui_backend="cpu")
+
+    def test_fretb_width_counts_shared_transitive_and_ignores_dev_deps(self):
+        packages = ("consumer", *run.DIRECT_FRETB, "fret-syntax", "winit", "icu_properties")
+
+        def edge(name, kind=None):
+            return {"pkg": name, "dep_kinds": [{"kind": kind}]}
+
+        deps = {
+            "consumer": [edge(name) for name in run.DIRECT_FRETB],
+            "fret-data": [edge("fret-core"), edge("fret-syntax")],
+            "fret-core": [edge("icu_properties"), edge("winit", "dev")],
+        }
+        receipt = run.fretb_width({
+            "packages": [{"id": name, "name": name} for name in packages],
+            "resolve": {"root": "consumer", "nodes": [
+                {"id": name, "deps": deps.get(name, [])} for name in packages
+            ]},
+        })
+        self.assertEqual(receipt["dependencies"], 5)
+        self.assertEqual(receipt["transitive_beyond_direct"], 2)
+        self.assertEqual(receipt["fret_syntax_parents"], ["fret-data"])
+        self.assertEqual(receipt["icu_packages"], ["icu_properties"])
+        self.assertFalse(receipt["has_winit"])
+
 
 if __name__ == "__main__":
     unittest.main()

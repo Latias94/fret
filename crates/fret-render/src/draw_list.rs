@@ -17,6 +17,8 @@ use crate::{
     visual::GradientData,
 };
 
+pub use crate::types::GlyphModulation;
+
 static DRAW_LIST_IDS: AtomicU64 = AtomicU64::new(0);
 static FONT_NAMESPACES: AtomicU64 = AtomicU64::new(1);
 
@@ -232,6 +234,7 @@ const _: () = assert!(size_of::<DrawCmd>() <= 64);
 pub struct DrawList {
     commands: Vec<DrawCmd>,
     glyphs: Vec<PositionedGlyph>,
+    glyph_modulations: Vec<GlyphModulation>,
     icons: Vec<Icon>,
     decorations: Vec<QuadDecorationRecord>,
     box_shadows: Vec<BoxShadow>,
@@ -245,7 +248,7 @@ pub struct DrawList {
     id: u64,
     revision_base: u64,
     font_scope: FontScope,
-    capacity_window: crate::capacity::CapacityWindow<12>,
+    capacity_window: crate::capacity::CapacityWindow<13>,
 }
 
 /// Identifies the font cache and its current database revision.
@@ -283,6 +286,7 @@ impl Clone for DrawList {
         Self {
             commands: self.commands.clone(),
             glyphs: self.glyphs.clone(),
+            glyph_modulations: self.glyph_modulations.clone(),
             icons: self.icons.clone(),
             decorations: self.decorations.clone(),
             box_shadows: self.box_shadows.clone(),
@@ -310,6 +314,7 @@ impl DrawList {
         Self {
             commands: Vec::with_capacity(commands),
             glyphs: Vec::with_capacity(glyphs),
+            glyph_modulations: Vec::new(),
             icons: Vec::new(),
             decorations: Vec::new(),
             box_shadows: Vec::new(),
@@ -337,6 +342,21 @@ impl DrawList {
     #[inline]
     pub fn glyphs(&self) -> &[PositionedGlyph] {
         &self.glyphs
+    }
+
+    /// Optional color scales parallel to `glyphs`. Icon and unmodulated frames return `None`.
+    pub fn glyph_modulations(&self, source: GlyphRunSource) -> Option<&[GlyphModulation]> {
+        if self.glyph_modulations.is_empty() {
+            return None;
+        }
+        let (GlyphRunSource::Text { start, count } | GlyphRunSource::PrivateText { start, count }) =
+            source
+        else {
+            return None;
+        };
+        let start = start as usize;
+        self.glyph_modulations
+            .get(start..start.checked_add(count as usize)?)
     }
 
     /// Returns immutable icon data referenced by glyph-run commands.
@@ -639,6 +659,7 @@ impl DrawList {
         self.bump_revision();
         self.commands.clear();
         self.glyphs.clear();
+        self.glyph_modulations.clear();
         self.icons.clear();
         self.decorations.clear();
         self.box_shadows.clear();
@@ -671,6 +692,7 @@ impl DrawList {
         recycle!(
             commands,
             glyphs,
+            glyph_modulations,
             icons,
             decorations,
             box_shadows,
@@ -696,6 +718,7 @@ impl DrawList {
         for glyph in &self.glyphs {
             hash_glyph(&mut hash, glyph);
         }
+        hash.write(bytemuck::cast_slice(&self.glyph_modulations));
         self.icons.len().hash(&mut hash);
         for icon in &self.icons {
             icon.fingerprint().hash(&mut hash);
@@ -793,6 +816,13 @@ impl DrawList {
                                 for glyph in glyphs {
                                     hash_glyph(hash, glyph);
                                 }
+                            }
+                            if let Some(scales) = self.glyph_modulations(*source)
+                                && scales
+                                    .iter()
+                                    .any(|scale| *scale != GlyphModulation::IDENTITY)
+                            {
+                                hash.write(bytemuck::cast_slice(scales));
                             }
                         }
                     }
@@ -919,8 +949,42 @@ impl DrawList {
                 y: glyph.y + y,
                 ..*glyph
             }));
+        if !self.glyph_modulations.is_empty() {
+            self.glyph_modulations
+                .resize(self.glyphs.len(), GlyphModulation::IDENTITY);
+        }
         GlyphRunSource::Text {
             start,
+            count: glyphs.len() as u32,
+        }
+    }
+
+    /// Appends one sampled run. Displacements are folded into pen positions so that clipping,
+    /// damage and all backends use the same geometry. Color scales live in a parallel table.
+    pub fn append_modulated_glyphs_at(
+        &mut self,
+        glyphs: &[PositionedGlyph],
+        [x, y]: [f32; 2],
+        mut sample: impl FnMut(usize) -> ([f32; 2], GlyphModulation),
+    ) -> GlyphRunSource {
+        let start = self.glyphs.len();
+        for (ordinal, glyph) in glyphs.iter().enumerate() {
+            let ([dx, dy], modulation) = sample(ordinal);
+            if self.glyph_modulations.is_empty() && modulation != GlyphModulation::IDENTITY {
+                self.glyph_modulations
+                    .resize(start + ordinal + 1, GlyphModulation::IDENTITY);
+                self.glyph_modulations[start + ordinal] = modulation;
+            } else if !self.glyph_modulations.is_empty() {
+                self.glyph_modulations.push(modulation);
+            }
+            self.glyphs.push(PositionedGlyph {
+                x: glyph.x + (x + dx),
+                y: glyph.y + (y + dy),
+                ..*glyph
+            });
+        }
+        GlyphRunSource::Text {
+            start: start as u32,
             count: glyphs.len() as u32,
         }
     }

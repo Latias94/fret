@@ -1,6 +1,8 @@
 //! Headless egui UI passes and CPU tessellation at one pixel per point.
 //! Texture deltas are discarded after tessellation. This path has no native GPU command counters.
 
+#![forbid(unsafe_code)]
+
 use std::{hint::black_box, sync::Arc};
 
 use egui::scroll_area::ScrollBarVisibility;
@@ -9,9 +11,15 @@ use egui::{
     TextEdit, Ui, Vec2,
 };
 use fret_bench::{
-    B4_X_STEP, B4_Y_STEP, B5_WIDTHS, Gpu, Report, WORKLOADS, measure, print_reports, sample,
-    scroll_offset, wanted,
+    B4_X_STEP, B4_Y_STEP, B5_WIDTHS, Gpu, Report, WORKLOADS,
+    accessibility::Consumer,
+    fixtures::{
+        CARD_SIZE, GRID_FILL, PAGE_CARDS, PAGE_COLUMNS, ROW_HEIGHT, SCROLL_STEP, WIRE_COUNT,
+        page_label, row_label, row_window, wire_points,
+    },
+    measure, print_reports, sample, scroll_offset, wanted,
 };
+use serde_json::json;
 
 const GRID_SIDE: usize = 100;
 const TILE_SIZE: f32 = 12.0;
@@ -21,7 +29,7 @@ const FILL: Color32 = Color32::from_rgb(89, 124, 149);
 const ACCENT: Color32 = Color32::from_rgb(231, 124, 149);
 
 fn main() {
-    let reports: Vec<_> = WORKLOADS
+    let mut reports: Vec<_> = WORKLOADS
         .into_iter()
         .filter(|id| wanted(id))
         .map(|id| match id {
@@ -35,6 +43,20 @@ fn main() {
             _ => Report::skip(id, "No egui implementation is registered for this workload"),
         })
         .collect();
+    for (id, workload) in [
+        ("PageSwitchCold", cold_page as fn(&'static str) -> Report),
+        ("Retained10k", steady_grid),
+        ("List10k", virtual_list),
+        ("Wires1000", wires),
+        ("A11yIdleOff", a11y_steady),
+        ("A11yIdleOn", a11y_steady),
+        ("A11yScroll100kOff", virtual_list),
+        ("A11yScroll100kOn", virtual_list),
+    ] {
+        if wanted(id) {
+            reports.push(workload(id));
+        }
+    }
     print_reports("egui", &reports);
 }
 
@@ -61,12 +83,188 @@ fn frame_input(size: Vec2) -> RawInput {
 }
 
 fn run_frame(context: &Context, size: Vec2, draw: impl FnMut(&mut Ui)) {
+    matrix_frame(context, size, draw);
+}
+
+fn matrix_frame(
+    context: &Context,
+    size: Vec2,
+    draw: impl FnMut(&mut Ui),
+) -> Option<accesskit::TreeUpdate> {
     let mut output = context.run_ui(frame_input(size), draw);
     let shapes = std::mem::take(&mut output.shapes);
     let meshes = context.tessellate(shapes, output.pixels_per_point);
+    let update = output.platform_output.accesskit_update.take();
     output.drop_without_applying_deltas();
     debug_assert!(!meshes.is_empty());
     drop(black_box(meshes));
+    update
+}
+
+const MATRIX_SIZE: Vec2 = egui::vec2(VIEWPORT_WIDTH, VIEWPORT_HEIGHT);
+const MATRIX_FILL: Color32 = Color32::from_rgb(GRID_FILL[0], GRID_FILL[1], GRID_FILL[2]);
+
+fn matrix_context(accessibility: bool) -> Context {
+    let context = Context::default();
+    let mut fonts = egui::FontDefinitions::empty();
+    fonts.font_data.insert(
+        "Noto Sans".into(),
+        Arc::new(egui::FontData::from_static(ttf_noto_sans::REGULAR)),
+    );
+    for family in fonts.families.values_mut() {
+        family.push("Noto Sans".into());
+    }
+    context.set_fonts(fonts);
+    if accessibility {
+        context.enable_accesskit();
+    } else {
+        context.disable_accesskit();
+    }
+    context
+}
+
+fn cold_page(id: &'static str) -> Report {
+    let labels: [_; PAGE_CARDS] = std::array::from_fn(page_label);
+    sample(id, "Fresh egui context, first immediate layout and shaping of 64 cards with host labels, then CPU tessellation", |_| {
+        let context = matrix_context(false);
+        measure(|| {
+            matrix_frame(&context, MATRIX_SIZE, |ui| {
+                for (index, label) in labels.iter().enumerate() {
+                    let min = egui::pos2((index % PAGE_COLUMNS) as f32 * 236.0, (index / PAGE_COLUMNS) as f32 * 48.0);
+                    let card = Rect::from_min_size(min, CARD_SIZE.into());
+                    ui.painter().rect_filled(card, 0.0, MATRIX_FILL);
+                    let painted = ui.painter().text(min, egui::Align2::LEFT_TOP, label, FontId::proportional(12.0), Color32::WHITE);
+                    assert!(painted.width() > 0.0);
+                    let accent = Rect::from_min_size(min + egui::vec2(0.0, 14.0), egui::vec2(44.0, 3.0));
+                    ui.painter().rect_filled(accent, 0.0, ACCENT);
+                }
+            });
+            None
+        })
+    }).with_details(json!({"cards": PAGE_CARDS, "retained_widget_nodes": null}))
+}
+
+fn steady_grid(id: &'static str) -> Report {
+    let context = matrix_context(false);
+    sample(id, "One fill change in an immediate 99 × 100 box grid with a root and 99 row groups. egui placement, painting and CPU tessellation", |frame| {
+        measure(|| {
+            matrix_frame(&context, MATRIX_SIZE, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
+                for row in 0..99 {
+                    ui.horizontal(|ui| {
+                        for column in 0..100 {
+                            let (_, rect) = ui.allocate_space(egui::vec2(9.0, 7.0));
+                            let color = if row == 98 && column == 99 && frame.is_multiple_of(2) { Color32::WHITE } else { MATRIX_FILL };
+                            ui.painter().rect_filled(rect, 0.0, color);
+                        }
+                    });
+                }
+            });
+            None
+        })
+    }).with_details(json!({"logical_elements": 10_000, "retained_widget_tree_heap_bytes": null}))
+}
+
+fn a11y_steady(id: &'static str) -> Report {
+    let enabled = id.ends_with("On");
+    let context = matrix_context(enabled);
+    let mut consumer = Consumer::default();
+    sample(id, "Paint-only 32 × 16 indicator change and a static 'Hold Space to cast' label. Immediate egui layout, CPU tessellation and AccessKit consumer when enabled", |frame| {
+        let measurement = measure(|| {
+            if let Some(update) = matrix_frame(&context, MATRIX_SIZE, |ui| {
+                let (_, rect) = ui.allocate_space(egui::vec2(32.0, 16.0));
+                ui.painter().rect_filled(rect, 0.0, if frame.is_multiple_of(2) { Color32::WHITE } else { MATRIX_FILL });
+                ui.label(RichText::new("Hold Space to cast").font(FontId::proportional(12.0)));
+            }) {
+                consumer.apply(update);
+            }
+            None
+        });
+        assert_eq!(consumer.tree.is_some(), enabled);
+        if let Some(tree) = &consumer.tree {
+            assert!(contains_prompt(tree.state().root()));
+        }
+        if frame + 1 == fret_bench::warmup() {
+            consumer.updates = 0;
+            consumer.peak_nodes = 0;
+        }
+        measurement
+    }).with_details(json!({"accesskit_active": enabled, "sampled_updates": consumer.updates, "update_nodes_max": consumer.peak_nodes}))
+}
+
+fn contains_prompt(node: accesskit_consumer::NodeRef<'_>) -> bool {
+    node.data().value() == Some("Hold Space to cast")
+        || node.data().label() == Some("Hold Space to cast")
+        || node.children().any(contains_prompt)
+}
+
+fn virtual_list(id: &'static str) -> Report {
+    let enabled = id.ends_with("On");
+    let rows = if id == "List10k" { 10_000 } else { 100_000 };
+    let context = matrix_context(enabled);
+    let mut consumer = Consumer::default();
+    let limit = rows as f32 * ROW_HEIGHT - VIEWPORT_HEIGHT;
+    let mut materialized = 0;
+    sample(id, "29 px steps through a 960 × 768 viewport with 24 px labeled rows. egui ScrollArea window, CPU tessellation and AccessKit consumer when enabled", |frame| {
+        let y = scroll_offset(frame, SCROLL_STEP, f64::from(limit)) as f32;
+        let measurement = measure(|| {
+            if let Some(update) = matrix_frame(&context, MATRIX_SIZE, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
+                ScrollArea::vertical().vertical_scroll_offset(y).animated(false).auto_shrink(false)
+                    .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden).content_margin(Margin::ZERO)
+                    .show_viewport(ui, |ui, viewport| {
+                        let origin = ui.max_rect().min.to_vec2();
+                        ui.set_min_size(egui::vec2(VIEWPORT_WIDTH, rows as f32 * ROW_HEIGHT));
+                        let visible = row_window(viewport.top(), viewport.height(), rows);
+                        assert_eq!(visible.start, row_window(y, VIEWPORT_HEIGHT, rows).start);
+                        let band = visible.start.saturating_sub(2)..(visible.end + 2).min(rows);
+                        materialized = band.len();
+                        for row in band {
+                            let rect = Rect::from_min_size(egui::pos2(0.0, row as f32 * ROW_HEIGHT) + origin, egui::vec2(VIEWPORT_WIDTH, ROW_HEIGHT));
+                            ui.painter().rect_filled(rect, 0.0, MATRIX_FILL);
+                            ui.push_id(row, |ui| {
+                                ui.put(rect, Label::new(RichText::new(row_label(row)).font(FontId::proportional(12.0))));
+                            });
+                        }
+                    });
+            }) {
+                consumer.apply(update);
+            }
+            None
+        });
+        assert!(materialized > 0 && materialized <= 37);
+        assert_eq!(consumer.tree.is_some(), enabled);
+        if frame + 1 == fret_bench::warmup() {
+            consumer.updates = 0;
+            consumer.peak_nodes = 0;
+        }
+        measurement
+    }).with_details(json!({"model_rows": rows, "materialized_rows_last_frame": materialized, "accesskit_active": enabled, "sampled_updates": consumer.updates, "update_nodes_max": consumer.peak_nodes}))
+}
+
+fn wires(id: &'static str) -> Report {
+    let context = matrix_context(false);
+    sample(
+        id,
+        "Generate and CPU tessellate the same 1,000 moving cubic 2 px strokes with egui's painter",
+        |frame| {
+            measure(|| {
+                matrix_frame(&context, MATRIX_SIZE, |ui| {
+                    for wire in 0..WIRE_COUNT {
+                        ui.painter()
+                            .add(egui::epaint::CubicBezierShape::from_points_stroke(
+                                wire_points(wire, frame).map(Into::into),
+                                false,
+                                Color32::TRANSPARENT,
+                                egui::Stroke::new(2.0, Color32::WHITE),
+                            ));
+                    }
+                });
+                None
+            })
+        },
+    )
+    .with_details(json!({"wires": WIRE_COUNT}))
 }
 
 fn tiles(edit_text: bool) -> Report {

@@ -7,7 +7,7 @@ use std::{
 };
 
 use fret_core::{
-    NodeId, OccupantId, PseudoState, TreeId, UiTree,
+    ClockDomain, NodeId, OccupantId, PseudoState, TreeId, UiTree,
     behaviors::{MarkerEvent, MotionProperty},
 };
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -24,11 +24,12 @@ use crate::motion::{AuthoredMarkerEvent, FINITE_EXIT_SECONDS, Keyframes, keyfram
 use crate::sandbox::{Checked, SandboxLimit};
 use crate::store::{MountToken, next_id};
 use crate::{
-    BlueprintEntry as Entry, BlueprintNode as Node, PropExpr, SourceSpan as Span, UiValue,
+    BlueprintEntry as Entry, BlueprintNode as Node, DataStore, PropExpr, SourceSpan as Span,
+    UiValue,
 };
 
 use super::{
-    CompiledModule, Desired, InstanceId, MountedNode, Property, PropertyValue,
+    CompiledModule, Desired, InstanceId, MountedBlueprint, MountedNode, Property, PropertyValue,
     expand::{Expansion, Scope},
     theme_scope::ThemeScope,
 };
@@ -213,6 +214,37 @@ pub(crate) struct Mount {
 struct Player {
     declaration: Arc<Declaration>,
     runtime: Runtime,
+    clock: ClockDomain,
+    playback_clock: ClockDomain,
+}
+
+impl MountedBlueprint {
+    /// Selects the clock for future edges of a choreography in a mounted template instance.
+    /// An already committed edge keeps its clock through completion or interruption.
+    #[must_use]
+    pub fn set_choreography_clock_domain(
+        &self,
+        tree: &UiTree,
+        store: &mut DataStore,
+        instance: InstanceId,
+        name: &str,
+        clock: ClockDomain,
+    ) -> bool {
+        let token = MountToken(self.root_instance().0);
+        if tree.kind(self.root()).is_none() {
+            return false;
+        }
+        let Some(player) = store
+            .choreography
+            .mounts
+            .get_mut(&(tree.id(), token))
+            .and_then(|mount| mount.players.get_mut(&Observer(instance, name.into())))
+        else {
+            return false;
+        };
+        player.clock = clock;
+        true
+    }
 }
 
 #[derive(Default)]
@@ -386,6 +418,16 @@ impl Mount {
                 EXIT_LIMIT,
                 &mut candidate,
             )?;
+            for (generation, phase, property) in next.writers() {
+                let node = match phase {
+                    Phase::Exit => Some(candidate.old[&generation].0),
+                    Phase::Enter => candidate.desired[&generation].1,
+                };
+                declaration.program.span.ensure(
+                    node.is_none_or(|node| !candidate.tree.motion_sample_leased(node, property)),
+                    "choreography channel already has an exclusive writer",
+                )?;
+            }
             if let Some(reuse) = &mut reuse_on_reload
                 && previous.is_some()
             {
@@ -431,7 +473,6 @@ impl Mount {
         (root, privacy_generation): (NodeId, u64),
         plan: Plan,
     ) {
-        let now = tree.motion_time();
         let reduced = tree.reduced_motion();
         let (source, seat) = tree.motion_origin();
         let origin = Origin {
@@ -459,7 +500,9 @@ impl Mount {
         if let Some(reuse) = plan.reuse_on_reload {
             // Release obsolete writers before the accepted plans can claim their channels.
             for (key, mut player) in players.extract_if(|key, _| !reuse.contains(key)) {
-                player.runtime.cancel(|event| output.apply(&key, event));
+                player
+                    .runtime
+                    .cancel(|event| output.apply(&key, event, None));
             }
             let retained: FxHashSet<_> = plan
                 .live
@@ -481,7 +524,9 @@ impl Mount {
                                 .is_some_and(|target| target.is_live_in(output.tree))
                 });
                 if !valid {
-                    player.runtime.cancel(|event| output.apply(key, event));
+                    player
+                        .runtime
+                        .cancel(|event| output.apply(key, event, None));
                 }
             }
         }
@@ -498,26 +543,35 @@ impl Mount {
             observation,
         } in plan.prepared
         {
-            let mut player = Player {
-                declaration,
-                runtime: players
-                    .remove(&key)
-                    .map(|player| player.runtime)
-                    .unwrap_or_default(),
-            };
-            let accepted = player
-                .runtime
-                .commit(observation, now, origin, reduced, |event| {
-                    output.apply(&key, event)
-                });
+            let mut player = players.remove(&key).unwrap_or_else(|| Player {
+                declaration: Arc::clone(&declaration),
+                runtime: Runtime::default(),
+                clock: ClockDomain::Real,
+                playback_clock: ClockDomain::Real,
+            });
+            player.declaration = declaration;
+            let now = output.tree.motion_time_in(player.clock);
+            let previous_now = output.tree.motion_time_in(player.playback_clock);
+            let changes_state = observation.changes_state();
+            let accepted =
+                player
+                    .runtime
+                    .commit(observation, (now, previous_now), origin, reduced, |event| {
+                        output.apply(&key, event, None)
+                    });
             debug_assert!(accepted, "prepared against the published observation");
+            if accepted && changes_state {
+                player.playback_clock = player.clock;
+            }
             if player.runtime.busy() {
                 self.active.push(key.clone());
             }
             self.players.insert(key, player);
         }
         for (key, mut player) in players {
-            player.runtime.cancel(|event| output.apply(&key, event));
+            player
+                .runtime
+                .cancel(|event| output.apply(&key, event, None));
         }
         self.prune_generations();
         if !self.active.is_empty() {
@@ -531,7 +585,6 @@ impl Mount {
         actions: &mut fret_core::input::ActionInterner,
         privacy_generation: u64,
     ) -> bool {
-        let now = tree.motion_time();
         let reduced = tree.reduced_motion();
         let mut output = Output {
             tree,
@@ -545,11 +598,12 @@ impl Mount {
         let was_active = self.active.len();
         let exits = output.exits.len();
         self.active.retain(|key| {
-            self.players
-                .get_mut(key)
-                .expect("active choreography")
+            let player = self.players.get_mut(key).expect("active choreography");
+            let clock = player.playback_clock;
+            let now = output.tree.motion_time_in(clock);
+            player
                 .runtime
-                .advance(now, reduced, |event| output.apply(key, event))
+                .advance(now, reduced, |event| output.apply(key, event, Some(clock)))
         });
         if self.active.len() != was_active || output.exits.len() != exits {
             self.prune_generations();
@@ -752,7 +806,7 @@ fn default_pose(property: MotionProperty) -> Pose {
 }
 
 impl Output<'_> {
-    fn apply(&mut self, observer: &Observer, event: Event<'_>) -> bool {
+    fn apply(&mut self, observer: &Observer, event: Event<'_>, clock: Option<ClockDomain>) -> bool {
         match event {
             Event::Paint {
                 generation,
@@ -783,6 +837,7 @@ impl Output<'_> {
                 origin,
                 target,
                 event,
+                crossing,
                 ..
             } => {
                 if origin.privacy_generation != self.privacy_generation {
@@ -795,9 +850,15 @@ impl Output<'_> {
                     AuthoredMarkerEvent::Cue(cue) => MarkerEvent::Cue(cue.clone()),
                     AuthoredMarkerEvent::Emit(name) => MarkerEvent::Emit(self.actions.intern(name)),
                 };
-                return self
-                    .tree
-                    .emit_motion_marker(node, (origin.source, origin.seat), &marker);
+                let offset = clock.map_or(0.0, |clock| {
+                    self.tree.motion_subframe_offset_s(clock, crossing)
+                });
+                return self.tree.emit_motion_marker_at(
+                    node,
+                    (origin.source, origin.seat),
+                    &marker,
+                    offset,
+                );
             }
             Event::ReleaseExit { generation, .. } => {
                 let Some(root) = self.exits.remove(&(observer.clone(), generation)) else {
@@ -844,5 +905,202 @@ pub(super) fn freeze(tree: &mut UiTree, root: NodeId) {
                 style.margin = EdgeInsets::ZERO;
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        frame::{SurfaceFrame, SurfaceFrameInput},
+        parse_blueprint,
+    };
+    use fret_core::{behaviors::Curve, layout::ViewportMetrics};
+
+    use super::*;
+
+    const SOURCE: &str = r#"@fret(1)
+export enum Mode { First, Second }
+state mode: Mode = First
+state focus_sequence: Int = 0
+state alpha: Number = 1.0
+keyframes outgoing { from { opacity: 1 } to { opacity: 0 } }
+keyframes incoming { from { opacity: 0 } to { opacity: 1 } }
+keyframes ui_slide {
+    from { translate-x: 0px; curve: "ease-in"; }
+    50% { translate-x: 16px; }
+    to { translate-x: 32px; }
+}
+style (.fade) { @transition(opacity, 250ms, "linear") }
+template Main {
+    choreography gameplay(mode) {
+        from First -> Second {
+            handoff: wait-exit
+            &old { play outgoing duration: 250ms curve: "linear" phase: exit }
+            &new { play incoming duration: 250ms curve: "linear" }
+            cue("audio/sim") at 0ms
+        }
+    }
+    choreography interface(mode) {
+        from First -> Second {
+            &steady { play ui_slide duration: 500ms curve: "linear" }
+            cue("audio/real") at 62.5ms
+        }
+    }
+    box &panel @portal-host(space: local, clip: panel, modal: local) {
+        width: 160px
+        height: 80px
+    }
+    box &steady { key: "steady"; class: "fade"; opacity: alpha; width: 40px; height: 20px; }
+    if (mode == "First") @key("old-branch") {
+        box &old { key: "old"; width: 30px; height: 15px; }
+    }
+    if (mode == "Second") @key("new-branch") {
+        box &new { key: "new"; width: 30px; height: 15px; }
+        box &overlay @portal(to: &panel) {
+            key: "overlay"
+            width: 80px
+            height: 40px
+            button { key: "focus"; width: 30px; height: 20px; focusable: true; @focus { request: focus_sequence } }
+        }
+    }
+}
+"#;
+
+    #[test]
+    fn frozen_sim_wait_exit_allows_real_choreography_transitions_portal_and_focus() {
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        tree.set_cue_capacity(8);
+        let mut mount = parse_blueprint(SOURCE)
+            .unwrap()
+            .compile(&[])
+            .unwrap()
+            .mount(&mut tree, &mut store, "Main", Default::default())
+            .unwrap();
+        let root = mount.root();
+        let instance = mount.root_instance();
+        let mode = store.find_path(&mount.namespace().qualify("mode")).unwrap();
+        let alpha = store
+            .find_path(&mount.namespace().qualify("alpha"))
+            .unwrap();
+        let sequence = store
+            .find_path(&mount.namespace().qualify("focus_sequence"))
+            .unwrap();
+        assert!(mount.set_choreography_clock_domain(
+            &tree,
+            &mut store,
+            instance,
+            "gameplay",
+            ClockDomain::Sim
+        ));
+        let mut text = Default::default();
+        let mut paint = Default::default();
+        let mut draw = Default::default();
+        let mut frame = |tree: &mut UiTree,
+                         store: &mut DataStore,
+                         mount: &mut MountedBlueprint,
+                         epoch,
+                         real_dt,
+                         sim_dt| {
+            let input =
+                SurfaceFrameInput::new(root, ViewportMetrics::new([240.0, 180.0]), 1.0, real_dt)
+                    .with_frame_epoch(epoch);
+            SurfaceFrame {
+                tree,
+                store,
+                text: &mut text,
+                paint_cache: &mut paint,
+                draw_list: &mut draw,
+            }
+            .step(input, [mount], |tree| {
+                let _ = tree.tick_animations_domains_for_frame(epoch, real_dt, sim_dt);
+            })
+            .unwrap();
+        };
+        let old = tree.find_by_key(root, "old").unwrap();
+        let steady = tree.find_by_key(root, "steady").unwrap();
+        frame(&mut tree, &mut store, &mut mount, 1, 0.0, 0.0);
+        assert!(store.set(mode, "Second".into()));
+        assert!(store.set(alpha, 0.0.into()));
+        frame(&mut tree, &mut store, &mut mount, 2, 0.125, 0.0);
+
+        let new = tree.find_by_key(root, "new").unwrap();
+        let overlay = tree.find_by_key(root, "overlay").unwrap();
+        let focus = tree.find_by_key(root, "focus").unwrap();
+        assert_eq!(tree.layer_surface(overlay), Some(root));
+        assert!(tree.layer_placement(overlay).is_some());
+        assert!(!mount.is_live_node(old));
+        assert_eq!(tree.style(old).unwrap().opacity, 1.0);
+        assert_eq!(tree.style(new).unwrap().opacity, 0.0);
+        assert_eq!(tree.style(steady).unwrap().opacity, 0.5);
+        let eased = Curve::CubicBezier(0.42, 0.0, 1.0, 1.0).sample(0.5) * 16.0;
+        assert_eq!(tree.transform(steady).unwrap().translate[0], eased);
+        let cues: Vec<_> = tree.drain_cues().collect();
+        assert_eq!(cues.len(), 1);
+        assert_eq!(cues[0].cue.0.as_str(), "audio/real");
+        assert_eq!(cues[0].subframe_offset_s, 0.0625);
+
+        assert!(store.set(sequence, 1.into()));
+        frame(&mut tree, &mut store, &mut mount, 3, 0.125, 0.0);
+        assert_eq!(tree.focused(), Some(focus));
+        assert_eq!(tree.style(steady).unwrap().opacity, 0.0);
+        assert_eq!(tree.transform(steady).unwrap().translate[0], 16.0);
+        assert_eq!(tree.style(old).unwrap().opacity, 1.0);
+        assert_eq!(tree.style(new).unwrap().opacity, 0.0);
+        assert!(tree.drain_cues().next().is_none());
+
+        frame(&mut tree, &mut store, &mut mount, 4, 0.125, 0.375);
+        assert!(tree.kind(old).is_none());
+        assert_eq!(tree.style(new).unwrap().opacity, 0.5);
+        assert_eq!(tree.focused(), Some(focus));
+        let cues: Vec<_> = tree.drain_cues().collect();
+        assert_eq!(cues.len(), 1);
+        assert_eq!(cues[0].cue.0.as_str(), "audio/sim");
+        assert!((cues[0].subframe_offset_s - 1.0 / 12.0).abs() < 1e-6);
+        assert_eq!(tree.animation_tick_count(), 4);
+    }
+
+    #[test]
+    fn scrub_writer_conflict_rejects_choreography_before_publication() {
+        use crate::motion::scrub::ScrubTrackError;
+        use fret_core::behaviors::{KeyframeTrack, TransitionSpec};
+
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let mut mount = parse_blueprint(SOURCE)
+            .unwrap()
+            .compile(&[])
+            .unwrap()
+            .mount(&mut tree, &mut store, "Main", Default::default())
+            .unwrap();
+        let root = mount.root();
+        let mode = store.find_path(&mount.namespace().qualify("mode")).unwrap();
+        let alpha = store
+            .find_path(&mount.namespace().qualify("alpha"))
+            .unwrap();
+        let steady = tree.find_by_key(root, "steady").unwrap();
+        let old = tree.find_by_key(root, "old").unwrap();
+        let track =
+            KeyframeTrack::new(MotionProperty::TranslateX, vec![(0.0, 5.0.into())]).unwrap();
+        let timing = TransitionSpec {
+            duration: 1.0,
+            curve: Curve::Linear,
+        };
+        let scrub = store
+            .bind_scrubbed_keyframes(&mut tree, steady, alpha, track.clone(), timing)
+            .unwrap();
+        assert!(store.set(mode, "Second".into()));
+        assert!(mount.flush(&mut tree, &mut store).is_err());
+        assert!(mount.is_live_node(old));
+        assert!(tree.find_by_key(root, "new").is_none());
+        assert_eq!(tree.transform(steady).unwrap().translate[0], 5.0);
+
+        assert!(scrub.detach(&mut tree));
+        mount.flush(&mut tree, &mut store).unwrap();
+        assert!(tree.find_by_key(root, "new").is_some());
+        assert!(matches!(
+            store.bind_scrubbed_keyframes(&mut tree, steady, alpha, track, timing),
+            Err(ScrubTrackError::WriterConflict)
+        ));
     }
 }

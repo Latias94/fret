@@ -67,7 +67,44 @@ impl SpringState {
         }
     }
 
-    pub(super) fn settled(self) -> bool {
+    pub(crate) fn settled(self) -> bool {
         (self.pos - self.target).abs() <= 0.0001 && self.vel.abs() <= 0.001
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::ValueSmoother;
+
+    #[test]
+    fn smoother_retargets_without_discarding_momentum() {
+        let mut smoother = ValueSmoother::new(0.0, 1.0);
+        assert!(smoother.retarget(100.0));
+        let value = smoother.advance(0.125);
+        let velocity = smoother.velocity();
+        assert!(value > 0.0 && velocity > 0.0);
+
+        assert!(smoother.retarget(-25.0));
+        assert!(!smoother.retarget(f32::NAN));
+        assert_eq!(smoother.advance(0.0), value);
+        assert_eq!(smoother.velocity(), velocity);
+        assert!(smoother.advance(0.001) > value);
+        assert_eq!(smoother.advance(4.0), -25.0);
+        assert_eq!(smoother.velocity(), 0.0);
+        assert!(!smoother.is_active());
+    }
+
+    #[test]
+    fn smoother_retargets_without_allocating() {
+        let mut smoother = ValueSmoother::new(20.0, 0.2);
+        let allocations = allocation_counter::measure(|| {
+            for _ in 0..256 {
+                for target in [50.0, -15.0] {
+                    assert!(smoother.retarget(target));
+                    std::hint::black_box(smoother.advance(1.0 / 240.0));
+                }
+            }
+        });
+        assert_eq!(allocations.bytes_total, 0);
     }
 }

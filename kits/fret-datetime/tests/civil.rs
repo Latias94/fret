@@ -484,6 +484,53 @@ fn time_formats_resolve_noon_midnight_and_custom_meridiems() {
 }
 
 #[test]
+fn compact_calendar_labels_resolve_locale_and_week_start() {
+    let english = CalendarLocaleLabels::for_locale("en-US");
+    assert_eq!(english, CalendarLocaleLabels::default());
+    assert_eq!(english.weekday_full(Weekday::Monday), "Monday");
+    assert_eq!(english.first_day_of_week, Weekday::Sunday);
+    assert_eq!(english.era(1), "AD");
+    assert_eq!(english.era(0), "BC");
+    assert_eq!(CalendarLocaleLabels::for_locale("unknown"), english);
+
+    let cases = [
+        ("en-US", "Mon", "January", "AD", Weekday::Sunday),
+        #[cfg(feature = "locale-zh-cn")]
+        ("zh_CN", "周一", "一月", "公元", Weekday::Monday),
+        #[cfg(feature = "locale-ja-jp")]
+        ("ja-JP", "月", "1月", "西暦", Weekday::Sunday),
+        #[cfg(feature = "locale-de-de")]
+        ("de", "Mo.", "Januar", "n. Chr.", Weekday::Monday),
+        #[cfg(feature = "locale-fr-fr")]
+        ("fr-FR", "lun.", "janvier", "ap. J.-C.", Weekday::Monday),
+        #[cfg(feature = "locale-es-es")]
+        ("es-ES", "lun", "enero", "d. C.", Weekday::Monday),
+        #[cfg(feature = "locale-ar-eg")]
+        ("ar-EG", "الاثنين", "يناير", "م", Weekday::Saturday),
+    ];
+    for (locale, monday, january, era, first_day) in cases {
+        let labels = CalendarLocaleLabels::for_locale(locale);
+        let new_year = date(2024, 1, 1);
+        assert_eq!(labels.weekday_short(Weekday::Monday), monday);
+        assert_eq!(labels.month_name(new_year), january);
+        assert_eq!(labels.era(2024), era);
+        assert_eq!(labels.first_day_of_week, first_day);
+        let options = CalendarOptions::for_locale(locale);
+        assert_eq!(options.week_start, WeekStart(first_day));
+        let calendar = CalendarState::new(new_year, options);
+        assert_eq!(
+            calendar.month_grids().next().unwrap().cells()[0]
+                .unwrap()
+                .date
+                .weekday(),
+            first_day
+        );
+    }
+    #[cfg(not(feature = "locale-zh-cn"))]
+    assert_eq!(CalendarLocaleLabels::for_locale("zh-CN"), english);
+}
+
+#[test]
 fn two_month_pages_keep_one_focus_and_fit_at_civil_edges() {
     use KeyCode::{Arrow, PageDown, PageUp};
     let mut calendar = CalendarState::new(

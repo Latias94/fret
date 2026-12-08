@@ -7,7 +7,7 @@ use fret_core::{
     input::{KeyCode, NavDirection},
 };
 
-use crate::{Date, DateTimeParseError, Weekday};
+use crate::{CalendarLocaleLabels, Date, DateTimeParseError, Weekday};
 use thiserror::Error;
 
 const COLUMNS: usize = 7;
@@ -238,6 +238,16 @@ pub struct CalendarOptions {
     pub selection_mode: CalendarSelectionMode,
     pub constraint: DateConstraint,
     pub today: Option<Date>,
+}
+
+impl CalendarOptions {
+    /// Uses the locale's CLDR week start with the standard calendar options.
+    pub fn for_locale(locale: &str) -> Self {
+        Self {
+            week_start: WeekStart(CalendarLocaleLabels::for_locale(locale).first_day_of_week),
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for CalendarOptions {

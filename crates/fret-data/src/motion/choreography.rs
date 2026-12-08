@@ -2,8 +2,6 @@
 
 use std::{collections::BTreeSet, num::NonZeroU32, ops::Range, sync::Arc, time::Duration};
 
-use fret_core::behaviors::MaterialParam as MaterialChannel;
-
 use crate::expr::{CompiledExpr, EvalScratch, MatchDomain, PathAccessError};
 use crate::value::ValueSlots;
 
@@ -151,7 +149,7 @@ pub(crate) struct Program {
     edge_markers: Vec<Range<usize>>,
     tracks: Vec<Track>,
     markers: Vec<Marker>,
-    span: SourceSpan,
+    pub(crate) span: SourceSpan,
 }
 
 impl Program {
@@ -170,7 +168,8 @@ impl Program {
     pub(crate) fn writers(&self) -> impl Iterator<Item = (&SmolStr, MotionProperty)> {
         self.tracks.iter().flat_map(|track| {
             track.kind.properties().flat_map(move |property| {
-                writer_channels(property)
+                property
+                    .writer_channels()
                     .into_iter()
                     .map(|lane| (&track.site, lane))
             })
@@ -363,7 +362,7 @@ impl Program {
                     _ => return Err(invalid(item.span, "expected play or transition").into()),
                 };
                 for property in kind.properties() {
-                    for lane in writer_channels(property) {
+                    for lane in property.writer_channels() {
                         item.span.ensure(
                             writers.insert((site.clone(), phase, lane)),
                             "simultaneous choreography writers for one target property",
@@ -495,18 +494,6 @@ impl TrackKind {
         transition
             .into_iter()
             .chain(frames.iter().map(|track| track.property))
-    }
-}
-
-/// Shadow offsets and material vectors overlap their individual component writers.
-fn writer_channels(property: MotionProperty) -> SmallVec<[MotionProperty; 4]> {
-    match property {
-        ShadowOffset => smallvec::smallvec![ShadowOffsetX, ShadowOffsetY],
-        MaterialParam(param) if MaterialChannel::vec4(param.byte_offset()) == Some(param) => (0..4)
-            .filter_map(|lane| MaterialChannel::float(param.byte_offset() + lane * 4))
-            .map(MotionProperty::MaterialParam)
-            .collect(),
-        _ => smallvec::smallvec![property],
     }
 }
 
@@ -715,6 +702,7 @@ mod tests {
                     origin,
                     target,
                     event,
+                    ..
                 } => {
                     let name = match event {
                         AuthoredMarkerEvent::Cue(cue) => cue.cue.0.clone(),
@@ -752,9 +740,11 @@ mod tests {
         let plan = runtime
             .prepare(program, &state.into(), ms(cap), candidate)
             .unwrap();
-        assert!(runtime.commit(plan, ms(time), origin(), reduced, |event| {
-            observed.receive(event)
-        }));
+        assert!(
+            runtime.commit(plan, (ms(time), ms(time)), origin(), reduced, |event| {
+                observed.receive(event)
+            })
+        );
     }
 
     #[test]

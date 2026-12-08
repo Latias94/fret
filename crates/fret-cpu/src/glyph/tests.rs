@@ -44,6 +44,61 @@ fn coverage(color: Color) -> GlyphCoverage {
 }
 
 #[test]
+fn modulated_glyph_run_matches_individually_tinted_draws() {
+    use crate::{CpuPixelFormat, CpuTarget, CpuUiRenderer};
+    use fret_render::{DamageRegion, DrawList, GlyphModulation};
+
+    let glyphs = [
+        positioned(AHEM, 'A', 14, [4.0, 20.0]),
+        positioned(AHEM, 'B', 14, [26.0, 20.0]),
+        positioned(AHEM, 'C', 14, [48.0, 20.0]),
+    ];
+    let base = Color::from_linear(0.8, 0.5, 1.0, 0.8);
+    let samples = [
+        ([0.0, 2.0], [1.0, 0.0, 0.5, 0.75]),
+        ([1.0, -2.0], [0.0, 1.0, 0.25, 0.5]),
+        ([0.0, 0.0], [1.0, 1.0, 1.0, 0.0]),
+    ];
+    let mut batched = DrawList::new();
+    let run = batched.append_modulated_glyphs_at(&glyphs, [0.0; 2], |ordinal| {
+        let (shift, color_scale) = samples[ordinal];
+        (shift, GlyphModulation { color_scale })
+    });
+    batched.push_glyph_pass(run, base, [0.0; 2], 0.0);
+    let mut reference = DrawList::new();
+    for (glyph, ([x, y], [red, green, blue, alpha])) in glyphs.iter().zip(samples) {
+        reference.push_glyph_run_at(
+            std::slice::from_ref(glyph),
+            Color::from_linear(base.r * red, base.g * green, base.b * blue, base.a * alpha),
+            (x, y),
+        );
+    }
+    let mut renderer = CpuUiRenderer::new();
+    let mut render = |list: &DrawList| {
+        let mut pixels = vec![0; 64 * 32 * 4];
+        renderer
+            .render(
+                list,
+                CpuTarget {
+                    pixels: &mut pixels,
+                    width: 64,
+                    height: 32,
+                    stride: 64 * 4,
+                    format: CpuPixelFormat::Rgba8Srgb,
+                    scale_factor: 1.0,
+                },
+                DamageRegion::FULL,
+                &font_resolver(|_| Some(source(AHEM))),
+            )
+            .unwrap();
+        pixels
+    };
+    let expected = render(&reference);
+    assert!(expected.iter().any(|channel| *channel != 0));
+    assert_eq!(render(&batched), expected);
+}
+
+#[test]
 fn fill_shadow_and_stroke_use_local_baseline_and_translation_snap() {
     let mut cache = CpuGlyphCache::default();
     let lookups = Cell::new(0);

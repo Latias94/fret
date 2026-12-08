@@ -9,6 +9,8 @@ mod eligibility;
 pub mod input;
 pub mod layout;
 mod lifecycle;
+#[path = "behaviors/motion/api.rs"]
+mod motion_api;
 pub mod observe;
 pub mod paint;
 mod removals;
@@ -57,6 +59,8 @@ pub use input::{
     AlphaHitMask, AlphaMaskHitFilter, ExternalDropHandoff, ExternalDropOutcome, OverlayHostScope,
     PointerVerdict,
 };
+pub use layout::scroll::{OverscanPrewarmBudget, project_fling_snap_target};
+pub use motion_api::{ClockDomain, MotionSampleLease, ValueSmoother};
 pub use removals::{RemovalCursor, RemovalLagged};
 pub use resource::{
     AtlasRegion, MaterialPaintLease, ResourceStatus, TextureResolution, TextureResource,
@@ -66,7 +70,10 @@ pub use state::{
     FrameStage, OccupantEpoch, OccupantId, SurfaceWakeDemand, SurfaceWakeSnapshot, WakeDemand,
 };
 pub use surface::{UiScalePolicy, UiScaleSnap};
-pub use text::{ImePurpose, ImeQuery, Utf16Range};
+pub use text::{
+    HoldAction, ImePurpose, ImeQuery, MirrorPolicy, RichSpan, RichSpanHit, RichToken,
+    RichTokenPaint, RichTokenVisual, TextModifierRange, TextModifierUnit, Utf16Range,
+};
 pub use tree::{
     ClipPath, DirtyFlags, FocusMode, NodeId, NodeKind, NodeMut, NodeStyle, PointerFilter,
     PseudoChange, PseudoState, Transform2d, TreeError, TreeId, UiTree,

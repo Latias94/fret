@@ -5,6 +5,60 @@ use fret_render::Color;
 use super::{ResolvedTextStyle, TextPresentation};
 use crate::{DirtyFlags, NodeId, NodeKind, UiTree};
 
+/// Units used to locate a modifier in logical reading order.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TextModifierUnit {
+    /// Extended grapheme clusters. A ligature samples its leading cluster.
+    #[default]
+    Char,
+    Word,
+    /// Lines after wrapping, including explicit line breaks.
+    Line,
+}
+
+/// Reveals the selected interval without changing shaping, wrapping, or semantics.
+/// Positions are normalized to the text extent in the selected unit. `falloff` is the
+/// width of the alpha ramp in that same space. Units outside `[start, end]` are unaffected.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TextModifierRange {
+    pub start: f32,
+    pub end: f32,
+    pub falloff: f32,
+    pub progress: f32,
+    pub unit: TextModifierUnit,
+}
+
+impl TextModifierRange {
+    pub(super) fn alpha(self, position: f32) -> f32 {
+        let Self {
+            start,
+            end,
+            falloff,
+            progress,
+            ..
+        } = self;
+        if ![start, end, falloff, progress, position]
+            .into_iter()
+            .all(f32::is_finite)
+            || end <= start
+            || position < start
+            || position > end
+            || progress >= 1.0
+        {
+            return 1.0;
+        }
+        if progress <= 0.0 {
+            return 0.0;
+        }
+        let front = start + (end - start + falloff.max(0.0)) * progress;
+        if falloff <= 0.0 {
+            if position <= front { 1.0 } else { 0.0 }
+        } else {
+            ((front - position) / falloff).clamp(0.0, 1.0)
+        }
+    }
+}
+
 /// A paint-only effect sampled at deterministic caller-driven time.
 /// Displacements are in logical pixels. Wave and rainbow frequencies are cycles per glyph.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -170,6 +224,32 @@ impl EffectSample {
         }
     }
 
+    pub(super) fn run_ink(
+        self,
+        range: &std::ops::Range<usize>,
+        count: usize,
+        fill: Color,
+    ) -> (Color, f32) {
+        match self.effect {
+            TextEffect::Fade { speed, .. } => {
+                let leading = if speed < 0.0 {
+                    range.end - 1
+                } else {
+                    range.start
+                };
+                self.ink(leading, count, fill)
+            }
+            TextEffect::Rainbow { .. } => {
+                let [red, green, blue, _] = self.ink(range.start, count, fill).0.to_array();
+                (
+                    Color::from_linear(red.max(0.25), green.max(0.25), blue.max(0.25), fill.a),
+                    1.0,
+                )
+            }
+            _ => self.ink(range.start, count, fill),
+        }
+    }
+
     fn phase(self, index: usize, speed: f32, frequency: f32) -> f64 {
         (self.seconds * f64::from(speed) + index as f64 * f64::from(frequency)).rem_euclid(1.0)
     }
@@ -183,6 +263,29 @@ fn jitter_hash(index: u64, step: u64) -> u64 {
 }
 
 impl UiTree {
+    /// Updates a paint-only range without touching text geometry or animation scheduling.
+    pub fn set_text_modifier_range(
+        &mut self,
+        id: NodeId,
+        modifier: Option<TextModifierRange>,
+    ) -> bool {
+        if self.kind(id).and_then(NodeKind::text_content).is_none()
+            || self
+                .text_style(id)
+                .and_then(|style| style.text_modifier_range)
+                == modifier
+        {
+            return false;
+        }
+        self.text_styles
+            .entry(id)
+            .expect("live text node")
+            .or_default()
+            .text_modifier_range = modifier;
+        self.mark_dirty(id, DirtyFlags::PAINT);
+        true
+    }
+
     pub(crate) fn has_text_effect_work(&self) -> bool {
         !self.reduced_motion()
             && self

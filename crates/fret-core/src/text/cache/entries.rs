@@ -39,6 +39,10 @@ impl LayoutEntries {
         self.items.get(&key).map(|resident| &resident.layout)
     }
 
+    pub(super) fn just_finished(&self, key: LayoutKey) -> Option<&CachedTextLayout> {
+        self.transient.as_ref().or_else(|| self.get(key))
+    }
+
     pub(super) fn begin(&mut self, key: LayoutKey) -> &mut CachedTextLayout {
         self.transient = None;
         &mut self.items.entry(key).or_default().layout

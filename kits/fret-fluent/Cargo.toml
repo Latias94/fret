@@ -10,6 +10,16 @@ readme = "README.md"
 [lints]
 workspace = true
 
+[features]
+default = ["all-locales"]
+all-locales = ["locale-zh-cn", "locale-ja-jp", "locale-de-de", "locale-fr-fr", "locale-es-es", "locale-ar-eg"]
+locale-zh-cn = []
+locale-ja-jp = []
+locale-de-de = []
+locale-fr-fr = []
+locale-es-es = []
+locale-ar-eg = []
+
 [dependencies]
 fluent-bundle = "0.16"
 fluent-langneg = "0.13"

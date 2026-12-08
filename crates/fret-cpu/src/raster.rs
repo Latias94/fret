@@ -313,13 +313,20 @@ impl Frame<'_> {
                 });
             }
             DrawCmd::GlyphRun {
-                color,
-                tint_color_glyphs,
-                ..
+                tint_color_glyphs, ..
             } => {
                 let (gamma, transfer) = self.glyph_presentation;
-                let coverage = GlyphCoverage::new(color, gamma, transfer);
-                for mask in &self.scene.masks[draw.masks.clone()] {
+                let mut ink = None;
+                for (mask, color) in &self.scene.masks[draw.masks.clone()] {
+                    let color = *color;
+                    let coverage = match ink {
+                        Some((previous, coverage)) if previous == color => coverage,
+                        _ => {
+                            let coverage = GlyphCoverage::new(color, gamma, transfer);
+                            ink = Some((color, coverage));
+                            coverage
+                        }
+                    };
                     let pixels = draw.space.bounds(mask.bounds, pixels, self.scale, 0.0);
                     paint_pixels(canvas, pixels, |x, y| {
                         let point = local(x, y);

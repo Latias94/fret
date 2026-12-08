@@ -1,5 +1,165 @@
 # Fret cross-framework workload results
 
+## Wave 6 Apple M4
+
+Headless Apple M4 Mac mini, macOS 27.2.1 (26B131), `aarch64-apple-darwin`, rustc 1.100.0
+(`0ef1bc386`). The stripped release binaries used `CARGO_INCREMENTAL=0` and `sccache`, built from
+the Track C worktree based on `8a40ca93`. See the [reproduction commands](README.md#wave-6-reproduction).
+wgpu reported `metal found no adapters`. The matrix and the telemetry, reload and admission HUD
+cases use CPU paths. The GUI receipt uses the explicit single-threaded `fret-cpu` fallback.
+
+### Cross-Framework Matrix
+
+Run window 2026-12-08 22:44:34.875–22:44:54.147 UTC. Each case uses 16 warmup frames and 1,024
+samples. Allocated bytes are per sample on the benchmark thread. Time covers the phase defined
+in the [workload table](README.md#cross-framework-matrix).
+
+| Framework | Workload | Window s | Median ms | P99 ms | Alloc B median / max |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Fret 0.2.0 | `PageSwitchCold` | 1.262 | 1.0924 | 2.2098 | 3,420,518 / 3,420,518 |
+| Fret 0.2.0 | `Retained10k` | 0.106 | 0.0985 | 0.2336 | 0 / 0 |
+| Fret 0.2.0 | `List10k` | 0.160 | 0.1528 | 0.2391 | 427,677 / 464,085 |
+| Fret 0.2.0 | `Wires1000` | 1.200 | 1.1576 | 1.4747 | 384,000 / 384,000 |
+| Fret 0.2.0 | `A11yIdleOff` | 0.001 | 0.0005 | 0.0005 | 0 / 0 |
+| Fret 0.2.0 | `A11yIdleOn` | 0.001 | 0.0005 | 0.0005 | 0 / 0 |
+| Fret 0.2.0 | `A11yScroll100kOff` | 0.174 | 0.1544 | 0.4697 | 427,677 / 464,085 |
+| Fret 0.2.0 | `A11yScroll100kOn` | 0.335 | 0.3029 | 0.7126 | 597,397 / 690,990 |
+| Fret 0.2.0 | `FixedFoldCold` | 1.090 | 1.0053 | 1.1212 | 3,212,622 / 3,212,622 |
+| Fret 0.2.0 | `ScalarDirect` | 4.264 | 0.0189 | 0.0880 | 0 / 0 |
+| Fret 0.2.0 | `Scalar2PC` | 4.263 | 0.0247 | 0.1337 | 0 / 0 |
+| egui 0.37.0 | `PageSwitchCold` | 0.497 | 0.4321 | 1.0057 | 2,506,752 / 2,506,752 |
+| egui 0.37.0 | `Retained10k` | 0.846 | 0.7833 | 1.2427 | 3,483,950 / 3,483,950 |
+| egui 0.37.0 | `List10k` | 0.045 | 0.0428 | 0.0527 | 235,022 / 255,950 |
+| egui 0.37.0 | `Wires1000` | 0.789 | 0.6559 | 2.3986 | 6,691,070 / 6,691,070 |
+| egui 0.37.0 | `A11yIdleOff` | 0.003 | 0.0023 | 0.0210 | 11,824 / 11,824 |
+| egui 0.37.0 | `A11yIdleOn` | 0.006 | 0.0035 | 0.0269 | 15,661 / 15,661 |
+| egui 0.37.0 | `A11yScroll100kOff` | 0.058 | 0.0435 | 0.1580 | 235,022 / 255,950 |
+| egui 0.37.0 | `A11yScroll100kOn` | 0.129 | 0.1147 | 0.3540 | 455,222 / 495,452 |
+| Bevy UI 0.20.1 | `PageSwitchCold` | 2.537 | 1.6364 | 2.3295 | 4,263,821 / 4,263,821 |
+| Bevy UI 0.20.1 | `Retained10k` | 0.945 | 0.8501 | 2.1752 | 0 / 64 |
+| Bevy UI 0.20.1 | `List10k` | 0.020 | 0.0175 | 0.0608 | 6,240 / 22,960 |
+| Bevy UI 0.20.1 | `Wires1000` | 0.019 | 0.0177 | 0.0435 | 0 / 0 |
+
+| Executable | Stripped bytes | 10k-node heap before / after first layout (B) | 10k-case RSS MiB |
+| --- | ---: | ---: | ---: |
+| Fret | 22,742,432 | 4,288,072 / 5,407,232 | 18.97 |
+| egui | 4,647,024 | — | 10.47 |
+| Bevy UI | 28,265,600 | 16,323,743 / 72,313,699 | 90.09 |
+
+- Fret's connected AccessKit consumer verified `Hold Space to cast` in reading order with one
+  inline box. The warmed paint-only case allocated 0 B with AccessKit both off and on. The active
+  100k-row case increased latency and allocations. Its synchronous bridge plus consumer peak was
+  0.4750 ms with at most 62 nodes per update and 1,024 sampled updates. Native adapter IPC was outside
+  the timed phase.
+- Both Fret scalar arms recorded zero allocator bytes and deadline misses at 240 Hz. The measured
+  gap covers publication API cost, including direct eligibility or full 2PC. Phase A needs its
+  own instrumentation to attribute the gap.
+- Both cold Fret variants mounted 194 nodes and produced 1,984 glyph instances. Folding the width
+  and fill inputs reduced the archive from 25,483 B to 24,163 B and median allocated bytes by
+  207,896 B. The result is a baseline for these bindings.
+- The Bevy wire case writes centerline polylines. Fret and egui time CPU stroke tessellation.
+
+### 144 Hz GUI CPU Fallback
+
+The startup, eager list and resize cases ran 2026-12-08 22:44:54.279–22:47:16.807 UTC. Each paced
+case used 16 warmup frames and 1,024 samples. Rendering used full damage on a single CPU thread at
+scale 1.0. All 1,024 sampled frames in each paced case missed the 6.944 ms schedule deadline.
+
+One cold process reached the first completed offscreen frame in 18.641 ms (14.290 ms in process).
+The 3.010 s idle window consumed 0.011 ms of process CPU time with 37.02 MiB RSS and zero rendered
+frames. VRAM and OS wakeup measurements require platform collection.
+
+| Workload | Window s | Median ms | P99 ms | Sort or resize endpoint P99 ms | Alloc B median / max |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `GuiApp30` | 7.695 | 7.3598 | 8.8117 | 13.1631 | 0 / 368,333 |
+| `GuiApp300` | 9.266 | 8.4657 | 17.3881 | 13.8472 | 0 / 3,604,785 |
+| `GuiApp3000` | 12.058 | 9.4306 | 31.9222 | 52.9576 | 0 / 33,025,649 |
+| `GuiResize` | 17.682 | 19.4190 | 48.0340 | 29.4600 | 28,750,330 / 70,374,074 |
+
+The touch-pan fling cases ran 2026-12-08 22:59:46.120–23:00:58.029 UTC, with 16 warmup frames
+and 1,024 samples each. Both reached 604 px of scroll offset with 884 inertial frames and 42
+retained nodes at the end. Both missed all 1,024 deadlines with full-damage CPU rasterization.
+
+| Workload | Window s | Median ms | P99 ms | Alloc B median / max | RSS MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `GuiList10k` | 35.743 | 34.8650 | 39.3471 | 0 / 452,144 | 38.23 |
+| `GuiList1m` | 34.979 | 33.2455 | 52.9230 | 0 / 452,144 | 38.25 |
+
+All seven wgpu GUI cases skipped at adapter selection. Compositor, display and physical input
+timing remain to be verified. [Real-display checklist](README.md#real-display-interactive-verification-checklist)
+
+#### Supplemental Metal Run
+
+The stripped release harness ran offscreen on the Apple M4 Pro MacBook Pro described in the HUD
+receipt, using its integrated Metal adapter with `Rgba8Unorm` color at scale 1.0. Processes ran
+2026-12-08 23:05:35–23:06:26 UTC. Startup took 56.750 ms in process, with 0.445 ms of process CPU
+time and 33.52 MiB RSS in the 3.073 s idle probe. Startup has one sample with zero warmup. Each
+paced case has 16 warmup frames and 1,024 samples. The scheduler counts wall-clock deadline misses.
+
+| Workload | Window s | Median ms | P99 ms | Sort or resize endpoint P99 ms | Late frames |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `GuiApp30` | 7.113 | 1.1902 | 3.6373 | 6.6907 | 548 |
+| `GuiApp300` | 7.106 | 1.5238 | 9.3703 | 10.8776 | 770 |
+| `GuiApp3000` | 7.108 | 1.7398 | 30.0626 | 53.8110 | 841 |
+| `GuiList10k` | 7.128 | 2.5845 | 4.7007 | — | 700 |
+| `GuiList1m` | 7.109 | 2.5556 | 4.1600 | — | 716 |
+| `GuiResize` | 10.908 | 15.2119 | 33.0811 | 18.3459 | 1,022 |
+
+Each virtual list ended with 42 retained nodes and recorded 884 inertial frames. Each paced
+workload recorded a maximum of two GPU draws per sample.
+
+### 240 Hz Hostless HUD
+
+Run window 2026-12-08 22:47:17.133–22:48:42.751 UTC, with 16 warmup frames per case.
+
+| Workload | Samples | Window s | P99.9 ms | Max ms | Alloc B median / max | Late frames |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `HudTelemetry` | 14,400 | 59.997 | 1.4535 | 11.1381 | 23,555 / 46,039 | 22 |
+| `HudScene10k` | Skipped | — | — | — | — | — |
+| `HudReload5000` | 1,024 | 4.277 | 16.7175 | 18.8534 | 0 / 48,528,524 | 433 |
+| `HudRejectFretb` | 1,024 | 20.795 | 54.4802 | 56.8099 | 24,132,382 / 24,132,382 | 1,024 |
+
+- Telemetry and the 128 combat text slots missed the 0 B allocation gate. P99.9 was under the
+  4.167 ms frame budget, with 22 late frames across the measured minute.
+- Reload publication ran 43 times. P99 and max were both 18.7885 ms, exceeding the 0.5 ms budget.
+  P99 on frames without a reload was 0.1589 ms.
+- The invalid isolated-layer archive was rejected and the existing HUD remained drawable. The
+  admission attempts exceeded the frame budget.
+- `HudScene10k` skipped on the headless Mac mini at adapter selection.
+
+#### Supplemental Metal Run
+
+MacBook Pro `Mac16,7` with Apple M4 Pro and 48 GiB RAM, macOS 27.2.1 (26B131). The Mac mini's
+stripped release binary ran `HudScene10k` in the logged-in session using the integrated Apple M4 Pro
+Metal adapter. The pass rendered offscreen at 960 × 768, scale 1.0, with `Rgba8Unorm` color and
+`Depth32Float` depth. The process ran 2026-12-08 23:02:48–23:02:56 UTC with 16 warmup pairs and
+1,024 measured pairs over 4.267 s.
+
+| Phase | Median ms | P99 ms | P99.9 ms |
+| --- | ---: | ---: | ---: |
+| Scene only | 0.4085 | — | — |
+| Scene + UI | 2.9166 | 3.9637 | 6.8980 |
+| Paired net UI cost | 2.4710 | 3.4970 | 6.2393 |
+
+The 10,000-node tree used 5,407,620 B of retained heap against the 8,600,000 B budget. Fret issued at
+most one draw and uploaded 16 instance bytes per sample. Scene + UI allocated 9,349 B per sample.
+692 paired submissions missed the 240 Hz schedule deadline.
+
+### FRETB Consumer
+
+The `.fretb` consumer built from a fresh target at 21:54:53–22:02:59 UTC on 2026-12-08. Cargo
+timings recorded 486 s under concurrent compilation load, with 0 fresh and 91 dirty build units.
+The run used `cargo build --locked --release --timings`, default features off, `SCCACHE_RECACHE=1`
+and Cargo's native job count (10). It produced a 12,382,512 B stripped consumer. The smoke test
+mounted a 24,163 B archive, laid out 194 nodes and extracted 192 draw commands and 1,984 glyphs.
+
+The host dependency graph contained 73 packages (three direct, 70 transitive), with zero `winit`
+and `chrono`. **The syntax-free gate failed** because `fret-data` unconditionally links
+`fret-syntax`. The graph also contains 11 existing ICU packages through the text stack. The compact
+CLDR kits introduce zero ICU dependencies for formatting.
+
+## Legacy B1–B7
+
 macOS-27.0-arm64-arm-64bit-Mach-O · Apple M4 · rustc 1.100.0 (0ef1bc386 2026-11-09)
 
 128 samples and 16 warmup frames per process. Cargo build job limit 4. See [method and reproduction commands](README.md).

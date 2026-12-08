@@ -9,6 +9,16 @@ description = "Hostless Gregorian calendar, date picker, and time picker control
 readme = "README.md"
 exclude = ["/tests/"]
 
+[features]
+default = ["all-locales"]
+all-locales = ["locale-zh-cn", "locale-ja-jp", "locale-de-de", "locale-fr-fr", "locale-es-es", "locale-ar-eg"]
+locale-zh-cn = []
+locale-ja-jp = []
+locale-de-de = []
+locale-fr-fr = []
+locale-es-es = []
+locale-ar-eg = []
+
 [dependencies]
 fret-base.workspace = true
 fret-core.workspace = true
