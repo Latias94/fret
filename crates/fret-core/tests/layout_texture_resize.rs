@@ -236,7 +236,7 @@ fn pending_textures_reflow_nested_flex_and_refresh_fixed_box_uvs_on_resize() {
                         );
                     }
                 }
-                assert!(!tree.needs_layout(&LayoutPass::new(metrics)));
+                assert!(!tree.needs_layout(&LayoutPass::new(metrics).with_text(&mut text, 1.0)));
                 tree.clear_dirty();
                 tree.layout(
                     LayoutPass::new(metrics)

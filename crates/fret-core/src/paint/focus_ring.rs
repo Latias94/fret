@@ -57,6 +57,29 @@ pub(super) fn inset_offset(
     if fits(outer_edge(offset)) {
         return None;
     }
+    // Leave rings on completely offscreen nodes untouched so existing clip culling stays intact.
+    let intersects_clips = {
+        let x = bounds.x;
+        let y = bounds.y;
+        let right = bounds.x + bounds.width;
+        let bottom = bounds.y + bounds.height;
+        let cx = f32::midpoint(x, right);
+        let cy = f32::midpoint(y, bottom);
+        [[x, y], [right, y], [right, bottom], [x, bottom], [cx, cy]]
+            .into_iter()
+            .any(|point| {
+                world.point(point).is_some_and(|surface| {
+                    clips.iter().all(|clip| {
+                        clip.inverse
+                            .and_then(|inverse| inverse.point(surface))
+                            .is_some_and(|point| clip.contour.contains(point))
+                    })
+                })
+            })
+    };
+    if !intersects_clips {
+        return None;
+    }
 
     let gap = offset.max(0.0);
     let room = bounds.width.min(bounds.height) * 0.5 - width;

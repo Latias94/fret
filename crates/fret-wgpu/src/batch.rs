@@ -886,7 +886,7 @@ mod tests {
                 .iter()
                 .map(|batch| batch.key)
                 .collect::<Vec<_>>(),
-            [first, left_scissor, right_scissor, transformed]
+            [first, left_scissor, transformed, right_scissor]
         );
         let mut ranks = [0; ROWS * 4];
         for (rank, &index) in batcher.permutation.iter().enumerate() {
@@ -897,7 +897,9 @@ mod tests {
             assert!(ranks[row * 4 + 1] < ranks[row * 4 + 3]);
         }
         assert_eq!(batcher.breaks.count(BatchBreakReason::Barrier), 0);
-        assert_eq!(batcher.breaks.count(BatchBreakReason::HardwareScissor), 2);
+        assert_eq!(batcher.breaks.count(BatchBreakReason::HardwareScissor), 1);
+        assert_eq!(batcher.breaks.count(BatchBreakReason::TransformChange), 1);
+        assert_eq!(batcher.breaks.count(BatchBreakReason::OverlapOrder), 1);
     }
 
     #[test]

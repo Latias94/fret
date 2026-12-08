@@ -35,6 +35,7 @@ impl PaintKey {
 #[derive(Debug)]
 pub(super) struct PaintDamage {
     surfaces: FxHashMap<(TreeId, NodeId), Snapshot>,
+    forgotten: rustc_hash::FxHashSet<(TreeId, NodeId)>,
     marks: Vec<(usize, PaintKey)>,
     scan: CommandScan,
     previous_indices: FxHashMap<RecordKey, Option<usize>>,
@@ -45,6 +46,7 @@ impl Default for PaintDamage {
     fn default() -> Self {
         Self {
             surfaces: FxHashMap::default(),
+            forgotten: rustc_hash::FxHashSet::default(),
             marks: Vec::new(),
             scan: CommandScan::default(),
             previous_indices: FxHashMap::default(),
@@ -69,21 +71,31 @@ impl PaintDamage {
     pub(super) fn remove_surface(&mut self, key: (TreeId, NodeId)) {
         self.region = DamageRegion::EMPTY;
         if let Some(previous) = self.surfaces.remove(&key) {
+            self.forgotten.remove(&key);
             for record in previous.records {
                 record.bounds.add_to(&mut self.region);
             }
-        } else {
-            // Another surface's extraction may have pruned this retired root.
+        } else if self.forgotten.remove(&key) {
+            // Another surface's extraction pruned this retired root before its own removal extract.
             self.region = DamageRegion::FULL;
         }
     }
 
     pub(super) fn forget_surface(&mut self, key: (TreeId, NodeId)) {
-        self.surfaces.remove(&key);
+        if self.surfaces.remove(&key).is_some() {
+            self.forgotten.insert(key);
+        }
     }
 
     pub(super) fn retain_surfaces(&mut self, keep: impl Fn((TreeId, NodeId)) -> bool) {
-        self.surfaces.retain(|&key, _| keep(key));
+        let forgotten = &mut self.forgotten;
+        self.surfaces.retain(|&key, _| {
+            let retained = keep(key);
+            if !retained {
+                forgotten.insert(key);
+            }
+            retained
+        });
     }
 
     pub(super) fn finish(

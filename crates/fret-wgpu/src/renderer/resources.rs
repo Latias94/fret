@@ -261,7 +261,8 @@ mod retained_capacity_tests {
                 NodeKind::Box,
                 NodeStyle::default().with(|style| style.background = Color::WHITE),
             );
-            tree.node_mut(root)
+            let _ = tree
+                .node_mut(root)
                 .unwrap()
                 .set_bounds(Rect::new(0.0, 0.0, 8.0, 8.0));
             extract_draw_list(&tree, root, &mut text, &mut paint, 1.0, &mut list);

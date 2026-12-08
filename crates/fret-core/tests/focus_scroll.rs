@@ -76,37 +76,59 @@ fn focus_ring_insets_at_a_rounded_scroll_edge_and_recovers_inside_the_scrollport
     use fret_render::{Color, Corners, DrawCmd, DrawList, QuadDecoration};
 
     let mut tree = UiTree::new();
-    let frame = boxed(
-        &mut tree,
-        None,
-        NodeStyle::default(),
-        Rect::new(0.0, 0.0, 160.0, 100.0),
-    );
-    let root = boxed(
-        &mut tree,
-        Some(frame),
-        scroll_style().with(|style| style.corners = Corners::all(12.0)),
-        Rect::new(21.0, 17.0, 80.0, 48.0),
-    );
-    let target = boxed(
-        &mut tree,
-        Some(root),
-        focus_style().with(|style| {
-            style.decoration = Some(QuadDecoration {
-                ring_width: 2.0,
-                ring_offset: 1.0,
-                ring_color: Color::WHITE,
-                ..Default::default()
-            });
+    let frame = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|style| {
+            style.width = Length::Px(160.0);
+            style.height = Length::Px(100.0);
         }),
-        Rect::new(25.0, 65.0, 24.0, 12.0),
     );
-    boxed(
-        &mut tree,
-        Some(root),
-        NodeStyle::default(),
-        Rect::new(21.0, 180.0, 8.0, 8.0),
-    );
+    let root = tree
+        .spawn_child(
+            frame,
+            NodeKind::Box,
+            scroll_style().with(|style| {
+                style.position = fret_core::layout::Position::Absolute;
+                style.inset.left = Some(Length::Px(21.0));
+                style.inset.top = Length::Px(17.0);
+                style.width = Length::Px(80.0);
+                style.height = Length::Px(48.0);
+                style.corners = Corners::all(12.0);
+            }),
+        )
+        .unwrap();
+    let target = tree
+        .spawn_child(
+            root,
+            NodeKind::Box,
+            focus_style().with(|style| {
+                style.position = fret_core::layout::Position::Absolute;
+                style.inset.left = Some(Length::Px(4.0));
+                style.inset.top = Length::Px(48.0);
+                style.width = Length::Px(24.0);
+                style.height = Length::Px(12.0);
+                style.decoration = Some(QuadDecoration {
+                    ring_width: 2.0,
+                    ring_offset: 1.0,
+                    ring_color: Color::WHITE,
+                    ..Default::default()
+                });
+            }),
+        )
+        .unwrap();
+    tree.spawn_child(
+        root,
+        NodeKind::Box,
+        NodeStyle::default().with(|style| {
+            style.position = fret_core::layout::Position::Absolute;
+            style.inset.left = Some(Length::Px(0.0));
+            style.inset.top = Length::Px(163.0);
+            style.width = Length::Px(8.0);
+            style.height = Length::Px(8.0);
+        }),
+    )
+    .unwrap();
+    tree.layout(LayoutPass::new(ViewportMetrics::new([160.0, 100.0])));
     assert!(tree.navigate_focus_for_seat(frame, SeatId::PRIMARY, target));
     let mut text = TextLayoutCache::new();
     let mut paint = PaintCache::new();

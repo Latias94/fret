@@ -2884,13 +2884,13 @@ mod tests {
         let field = tree.spawn(NodeKind::Text("".into()), NodeStyle::default());
         let key = (tree.id(), field);
         tree.set_text_input(field, Some(Default::default()));
-        assert!(tree.set_text_placeholder(field, Some("Private hint".into())));
         tree.node_mut(field)
             .unwrap()
             .set_semantics(Some(SemanticsNode::default().with(|node| {
                 node.flags = SemanticsFlags::SECRET;
             })))
             .unwrap();
+        assert!(tree.set_text_placeholder(field, Some("Private hint".into())));
         tree.set_bounds(field, Rect::new(0.0, 0.0, 220.0, 40.0));
         extract_draw_list(&tree, field, &mut cache, &mut paint, 1.0, &mut draw);
         assert!(draw.commands().iter().any(|command| matches!(
