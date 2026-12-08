@@ -1,0 +1,35 @@
+@fret(1)
+
+import "@fret-ui/studio/components/inspector_section.fret"
+import "@fret-ui/studio/components/scrub_number.fret"
+import "@fret-ui/studio/components/status_bar.fret"
+import "@fret-ui/studio/components/tool_strip.fret"
+import "@fret-ui/studio/themes/dark.fret"
+
+theme dark @theme(palette: "dark") { import "@fret-ui/studio/themes/dark.fret" }
+theme light @theme(palette: "light") { import "@fret-ui/studio/themes/light.fret" }
+theme high_contrast @theme(contrast: true) { import "@fret-ui/studio/themes/high_contrast.fret" }
+
+state expanded: Bool = true
+state depth: Number = 12.0
+state zoom: Number = 1.0
+state tool: RowKey = "move"
+
+export template Demo {
+    col &studio_story {
+        key: "studio-story"
+        height: 100%
+        padding: $(space.xl)
+        gap: $(space.md)
+        bg: $(surface.base)
+        text("Scene inspector") { color: $(text.primary); font-family: $(font.ui); font-size: 24px; font-weight: 650 }
+        StatusBar &status_bar(label: "Scene · Orbital Relay", metric: f"Depth {depth}")
+        ToolStrip &tools(tools: [{ id: "move", label: "Move" }, { id: "frame", label: "Frame" }], active_key: tool) {
+            on activate(next) => set tool = next
+        }
+        InspectorSection &camera(label: "Camera", expanded <=> expanded) {
+            ScrubNumber &depth_field(label: "Depth", target <=> depth)
+            ScrubNumber &zoom_field(label: "Zoom", target <=> zoom)
+        }
+    }
+}

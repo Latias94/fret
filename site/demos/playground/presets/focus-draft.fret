@@ -1,0 +1,46 @@
+@fret(1)
+
+state note: String = "Hold position"
+state count: Int = 0
+
+style (.field) {
+    width: 100%
+    height: 44px
+    padding-inline: 14px
+    vertical-align: "center"
+    bg: #233247
+    color: #f0f5fe
+    caret-color: #8fd6ff
+    selection-color: #508acb77
+    radius: 6px
+    :focus-visible { ring-width: 2; ring-offset: -2px; ring-color: #8fd6ff }
+}
+
+export template Demo {
+    col &desk {
+        key: "edit-desk"
+        height: 100%
+        padding: 20px
+        gap: 14px
+        bg: $(env.high-contrast) ? #000 : ($(env.color-scheme) == "light" ? #e8eff6 : #152033)
+        text("Dispatch note") {
+            color: $(env.color-scheme) == "light" ? #1b334e : #f0f5fe
+            font-size: 23px
+        }
+        text_input &draft {
+            key: "draft"
+            class: "field"
+            value <=> note using enter
+            aria-label: "Dispatch note"
+        }
+        text(f"Committed: {note}") {
+            color: $(env.color-scheme) == "light" ? #244c77 : #a5c8ed
+        }
+        base_button &counter {
+            class: "field"
+            align-items: "center"
+            on press => set count = count + 1
+            text(f"Acknowledge   {count}") { color: #f0f5fe }
+        }
+    }
+}

@@ -3,64 +3,67 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Fret · App &amp; Studio Component Gallery (Canvas2D)</title>
+  <meta name="description" content="Interactive stories composed from the official Fret App and Studio registries.">
+  <title>Component Gallery · Fret</title>
   <link rel="icon" href="../../assets/fret-icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="../../assets/style.css">
+  <link rel="stylesheet" href="../../assets/player.css">
+  <script type="module" src="./gallery.js"></script>
 </head>
-<body class="demo-shell">
-  <header class="demo-topbar">
-    <div class="demo-topbar-left">
-      <a class="btn btn-sm" href="../">← All Demos</a>
-      <strong style="font-size: 0.95rem;">App &amp; Studio Component Gallery</strong>
-      <span class="badge badge-green">Canvas2D · @fret-ui/app + @fret-ui/studio</span>
-    </div>
-    <div class="demo-topbar-left">
-      <button class="btn btn-sm" data-theme="dark" type="button">Dark</button>
-      <button class="btn btn-sm" data-theme="light" type="button">Light</button>
-      <button class="btn btn-sm" data-theme="hc" type="button">High Contrast</button>
-      <a class="btn btn-sm" href="https://github.com/Latias94/fret/tree/main/registries">Registries</a>
+<body>
+  <header class="site-header">
+    <div class="wrap nav-bar">
+      <a class="brand" href="../../"><img src="../../assets/fret-icon.svg" alt=""><span>Fret</span></a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="../">Demos</a>
+        <a aria-current="page" href="./">Gallery</a>
+        <a class="hide-sm" href="../../docs/design-system.md">Design system</a>
+      </nav>
     </div>
   </header>
 
-  <main class="demo-stage" style="overflow: auto;">
-    <canvas id="canvas" tabindex="0" aria-label="App and Studio component gallery"></canvas>
-    <div id="placeholder" class="fallback-box" hidden>
-      <span class="badge badge-blue" style="margin-bottom: 10px;">Phase 1 WASM Module Pending Build</span>
-      <h2 style="margin: 6px 0 10px;">Official App &amp; Studio Dual-Registry Preview</h2>
-      <p style="color: var(--text-muted); margin: 0 0 16px;">
-        Interactive Canvas2D WASM bundle (<code>site/wasm-demos</code>) wires here in Plan 20 Phase 1. Below is the verified dual-registry render
-        (<code>@fret-ui/app</code> Project Settings dialog over the <code>@fret-ui/studio</code> workspace):
-      </p>
-      <div class="media-frame" style="margin-bottom: 16px;">
-        <img src="../../media/dual-dark.png" alt="Dual-registry App and Studio preview">
+  <main class="wrap workbench">
+    <div class="workbench-intro">
+      <h1>Component Gallery</h1>
+      <p>Try the App and Studio skins with the same retained controllers, then change their palette or reading direction.</p>
+    </div>
+    <div class="gallery-grid">
+      <aside class="story-list" aria-label="Gallery stories">
+        <button type="button" class="story-button" data-story="app" aria-pressed="true">
+          <span>@fret-ui/app</span><strong>Project settings</strong>
+        </button>
+        <button type="button" class="story-button" data-story="studio" aria-pressed="false">
+          <span>@fret-ui/studio</span><strong>Scene inspector</strong>
+        </button>
+        <a id="story-source" href="./stories/app.fret">Read story source ↗</a>
+      </aside>
+      <div class="workbench-panel preview-panel">
+        <div class="pane-toolbar">
+          <h2 id="story-title">Project settings</h2>
+          <div class="pane-actions" role="group" aria-label="Gallery controls">
+            <button class="btn btn-sm" type="button" data-theme-choice="dark" aria-pressed="true">Dark</button>
+            <button class="btn btn-sm" type="button" data-theme-choice="light" aria-pressed="false">Light</button>
+            <button class="btn btn-sm" type="button" data-theme-choice="hc" aria-pressed="false">High Contrast</button>
+            <button class="btn btn-sm" type="button" id="rtl" aria-pressed="false">RTL</button>
+            <button class="btn btn-sm" type="button" id="backend-toggle" disabled>WebGPU ⇄ Canvas2D</button>
+          </div>
+        </div>
+        <div class="preview-area gallery-preview">
+          <div id="surface" class="player-surface" tabindex="0" aria-label="Interactive Fret component story" aria-describedby="canvas-keys">
+            <textarea id="ime-input" class="ime-input" tabindex="-1" aria-label="Fret canvas text input" autocomplete="off" autocapitalize="off" spellcheck="false" rows="1"></textarea>
+            <div id="player-placeholder" class="player-placeholder">
+              <p>Loading the Fret player…</p>
+              <img id="gallery-fallback" src="../../media/dual-dark.png" alt="App project settings over a Studio workspace" hidden>
+            </div>
+          </div>
+        </div>
+        <div class="preview-status">
+          <span id="backend-name" class="backend-label">Auto</span>
+          <span id="player-status" role="status">Starting the browser runtime…</span>
+          <span id="canvas-keys" class="visually-hidden">Use Tab to move between Fret controls and Shift plus Escape to return to the toolbar.</span>
+        </div>
       </div>
-      <a class="btn btn-primary btn-sm" href="../sandbox/">Launch Live 3D WebGPU Sandbox →</a>
     </div>
   </main>
-
-  <footer class="demo-statusbar">
-    <span id="status" role="status">Loading gallery WASM…</span>
-    <span><code>cargo run --release -p fret-host --example gallery</code></span>
-  </footer>
-
-  <script type="module">
-    const canvas = document.getElementById('canvas');
-    const placeholder = document.getElementById('placeholder');
-    const status = document.getElementById('status');
-
-    try {
-      const mod = await import('./pkg/fret_web_demos.js');
-      await mod.default();
-      const app = mod.GalleryApp.create(canvas);
-      status.textContent = 'Live · Toggle Dark / Light / High Contrast in the top bar.';
-      for (const btn of document.querySelectorAll('[data-theme]')) {
-        btn.addEventListener('click', () => app.set_theme(btn.dataset.theme));
-      }
-    } catch {
-      canvas.hidden = true;
-      placeholder.hidden = false;
-      status.textContent = 'Showing verified static dual-registry capture · Wire site/wasm-demos (Plan 20 Phase 1) for interactive Canvas2D.';
-    }
-  </script>
 </body>
 </html>
