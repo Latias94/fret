@@ -21,8 +21,8 @@ Design a hostless, background-safe automation driver shared identically across `
   1. The live semantic/AccessKit projection tree with stable per-snapshot `element_token`s (role, label, state bits, bounds, scroll offsets, `active_descendant`).
   2. Ground-truth offscreen rendered pixels (CPU or GPU) from that exact frame.
   3. A single-use / epoch-bound **`capture_id`** so stale coordinate or token actions fail fast with `StaleCapture` instead of acting on shifted geometry.
-- **Hierarchical Action Ladder with native verification**:
-  1. **Rung 1 (Structural / `element_token`, self-verifiable)**: Invoke semantic actions (`invoke`, `set_value`, `focus`, `expand`, `select`, `scroll_into_view`) via real `SemanticsProjection` / `BaseRuntime` paths and return structured post-action verification.
+- **Hierarchical Action Ladder with native verification & ergonomic `fret-test` crate**:
+  1. **Rung 1 (Structural / `element_token` & `fret-a11y` semantic locators, self-verifiable)**: Invoke semantic actions (`invoke`, `set_value`, `focus`, `expand`, `select`, `scroll_into_view`) via real `SemanticsProjection` / `BaseRuntime` paths and expose semantic-first Rust unit-test locators (`ui.by_role(Role::SpinButton, "Roughness").drag_delta(...)` — enforcing 100% accessibility coverage by construction rather than brittle `(x, y)` coordinates), virtual dual-clock fast-forwarding (`ui.step_frames(600, Dt::hz_240())`), and inline unit-test budget ratchets (`assert_zero_heap_alloc!`, `assert_relayout_count!`, `assert_draw_calls!`).
   2. **Rung 2 (Coordinate / InputEvent fallback, `capture_id`-guarded)**: Dispatch real `InputEvent`s (`click`, `drag`, `type_text`, `press_key`, `hotkey`, `scroll`, `ime_compose`) gated by a valid `capture_id`.
 - **Fail-fast targeting, `RoutingTrace` & full-page interaction invariant oracles**:
   - Reject ambiguous/malformed targets before dispatch.

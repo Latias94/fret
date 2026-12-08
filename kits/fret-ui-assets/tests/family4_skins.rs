@@ -371,7 +371,11 @@ fn mount(source: &'static str, orientation: &str) -> FretTester {
         );
     }
     let mut store = fret_data::DataStore::new();
-    let command = if source == STUDIO { "command" } else { "item" };
+    let (command, checkbox, radio) = if source == STUDIO {
+        ("Command", "Checkbox", "Radio")
+    } else {
+        ("item", "checkbox", "radio")
+    };
     let record = |id: &str, label: &str, kind: &str, checked: bool| {
         UiValue::Object(Arc::new(
             [
@@ -406,9 +410,9 @@ fn mount(source: &'static str, orientation: &str) -> FretTester {
     let items = UiValue::List(
         vec![
             record("copy", "Copy", command, false),
-            record("snap", "Snap", "checkbox", false),
-            record("linear", "Linear", "radio", true),
-            record("log", "Log", "radio", false),
+            record("snap", "Snap", checkbox, false),
+            record("linear", "Linear", radio, true),
+            record("log", "Log", radio, false),
             submenu,
         ]
         .into(),

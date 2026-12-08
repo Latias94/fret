@@ -8,6 +8,7 @@ use std::{
 use serde_json::{Value, json};
 
 const SKILL: &str = include_str!("../../../skills/fret-authoring/SKILL.md");
+const QUICKREF: &str = include_str!("../../../skills/fret-authoring/references/ebnf-quickref.md");
 const CLI_README: &str = include_str!("../README.md");
 const ROUTING_SNIPPET: &str = include_str!("../../../docs/ai/AGENTS-snippet.md");
 
@@ -135,7 +136,7 @@ fn quick_reference_matches_the_live_schema() {
             "--schema-json",
         ],
     );
-    let skill = SKILL.replace("\r\n", "\n");
+    let skill = QUICKREF.replace("\r\n", "\n");
     let (_, reference) = skill.split_once("## Schema quick reference\n").unwrap();
     let (reference, _) = reference.split_once("\n## ").unwrap();
     let (_, version) = reference.split_once("schema version `").unwrap();

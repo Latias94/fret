@@ -36,7 +36,7 @@ Independent `PseudoState` bits represent five dimensions on each retained node.
 
 ### 3.1 Color Tokens (`$(app::surface.base)`)
 
-| Token | Dark (`dark.fret`) | Light (`light.fret`) | High-Contrast (`high-contrast.fret`) |
+| Token | Dark (`dark.fret`) | Light (`light.fret`) | High-Contrast (`high_contrast.fret`) |
 | --- | --- | --- | --- |
 | `surface.base` / `raised` | `#09090b` / `#111216` | `#f5f6f8` / `#ffffff` | `#000000` / `#0a0a0a` |
 | `surface.elevated` / `overlay` | `#1b1c22` / `#1f2027` | `#eef0f4` / `#ffffff` | `#141414` / `#000000` |
@@ -72,7 +72,7 @@ change the accent palette through tokens.
 
 ### 4.1 Color Tokens (`$(studio::surface.base)`)
 
-| Token | Studio Dark (`dark.fret`) | Studio Light (`light.fret`) | Studio High-Contrast (`high-contrast.fret`) | Role |
+| Token | Studio Dark (`dark.fret`) | Studio Light (`light.fret`) | Studio High-Contrast (`high_contrast.fret`) | Role |
 | --- | --- | --- | --- | --- |
 | `surface.base` / `raised` | `#15181e` / `#1c2028` | `#e8ebf0` / `#f3f5f8` | `#05070a` / `#11151b` | Canvas and docked panels |
 | `surface.elevated` / `overlay` | `#232833` / `#262c38` | `#ffffff` / `#ffffff` | `#19202a` / `#202833` | Raised toolbars and floating surfaces |

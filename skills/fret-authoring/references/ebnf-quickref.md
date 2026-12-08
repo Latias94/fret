@@ -55,6 +55,20 @@ Deprecated     = "@" "deprecated" "(" L(("note" | "since") ":" S) ")" ;
 | Composition | `Card &card(label: title) { @key("card") }` keeps the default slot. `Card() {}` supplies it empty. Put modifiers before child structures. Publish a `::part` endpoint for styling, keep the controller attachment private and match predicates on one node. |
 | Motion, text and focus | `play fx::pulse`, `@animation(frames: fx::pulse, track: "pulse", duration: 180ms, curve: "ease-out", restart: seq)` and `@theme(apply: ui::night)` link bare symbols. Use `delay: min(idx * 30ms, 300ms)` for a bounded offset. `@focus { request: seq; left: auto }` and `restart` observe the initial value silently, then fire on non-null changes. Choreography exact pairs outrank one-sided wildcard pairs. Use `rich_text(rich_spans([span("Ready")]))` for structured text. |
 
+## Schema quick reference
+
+The CLI project schema version `1` identifies its schema report. Consult `fret docs <tag>` for that tag's effective properties, ports, events, parts and projections.
+
+| Scope | Property | Kind | Enum values |
+| --- | --- | --- | --- |
+| general | `flex-wrap` | `enum` | `wrap`, `nowrap`, `wrap-reverse` |
+| general | `align-items` | `enum` | `start`, `center`, `end`, `stretch`, `baseline` |
+| general | `white-space` | `enum` | `normal`, `nowrap`, `pre`, `pre-wrap`, `pre-line` |
+| general | `aria-hidden` | `bool` | — |
+| general | `clip-children` | `bool` | — |
+| general | `pointer-filter` | `enum` | `pass`, `stop`, `stop-scroll`, `ignore-self`, `ignore-tree` |
+| `tree_view` | `row-template` | `text` | — |
+
 ## Specification map
 
 | Section of *The `.fret` language specification* | Consult for |
