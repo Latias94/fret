@@ -6,7 +6,7 @@ mod support;
 use std::collections::BTreeSet;
 
 use fret_base::{BaseRuntime, CONTROL_TAGS};
-use fret_canvas::{hit_test_cubic, sample_cubic_at_t};
+use fret_canvas::{CURVE_SDF_SHADER_WGSL, SdfCurveInstance, hit_test_cubic, sample_cubic_at_t};
 use fret_core::{
     EditPhase, NodeKind, NodeStyle, TransactionSink, UiTree, layout::Direction, text::TextStyle,
 };
@@ -15,11 +15,12 @@ use fret_graph::{
     ConnectionRejectReason, ConnectionTarget, EdgeDraft, EdgeId, GRAPH_CANVAS_TAG, GraphConfig,
     GraphController, GraphEdge, GraphEdit, GraphHit, GraphInput, GraphLabelKind, GraphLodConfig,
     GraphLodTier, GraphMinimap, GraphMount, GraphNode, GraphNodeId, GraphPaint, GraphRenderOutput,
-    GraphSnapshot, GraphTransaction, GraphValidator, PortDirection, PortId, PortRef, PortSide,
-    PortSlot, PortSpec, STROKE_SHADER_WGSL, SelectionTool, build_graph_scene,
+    GraphSnapshot, GraphTransaction, GraphValidator, GraphWirePaint, PortDirection, PortId,
+    PortRef, PortSide, PortSlot, PortSpec, STROKE_SHADER_WGSL, SelectionTool, build_graph_sandwich,
+    build_graph_scene,
     geometry::{node_rect, port_anchor, screen_to_world},
 };
-use fret_render::{Color, DrawCmd, DrawList, MaterialId, Rect};
+use fret_render::{BorderWidths, Color, DrawCmd, DrawList, MaterialId, QuadPaint, Rect};
 use fret_test::{FretTester, measure_allocations};
 use support::{MOUSE, movement, press, release, screen, send};
 
@@ -343,7 +344,7 @@ fn compact_connection_feedback_paints_over_neighboring_markers() {
         phases: Vec::new(),
         undo: Vec::new(),
     };
-    assert!(graph.set_view([160.0, 70.0], 0.25));
+    assert!(graph.set_view([160.0, 70.0], 0.4));
     assert_eq!(graph.lod(), GraphLodTier::Compact);
     let paint = GraphPaint::default();
     let mut output = GraphRenderOutput::default();
@@ -459,10 +460,11 @@ fn shader_overview_keeps_500_keyed_cards_wires_and_headers() {
         (1.0, GraphLodTier::Full),
         (0.55, GraphLodTier::Full),
         (0.5, GraphLodTier::Compact),
-        (0.25, GraphLodTier::Compact),
+        (0.35, GraphLodTier::Compact),
+        (0.349, GraphLodTier::Overview),
         (0.1875, GraphLodTier::Overview),
     ] {
-        let center = if tier == GraphLodTier::Overview {
+        let center = if zoom == 0.1875 {
             [1986.0, 1148.0]
         } else {
             [390.0, 210.0]
@@ -497,7 +499,7 @@ fn shader_overview_keeps_500_keyed_cards_wires_and_headers() {
             tier == GraphLodTier::Full
         );
     }
-    assert_eq!(output.labels().len(), 500);
+    assert!(output.labels().is_empty());
     assert_eq!(
         output
             .draw_list()
@@ -516,6 +518,8 @@ fn shader_overview_keeps_500_keyed_cards_wires_and_headers() {
             .register_font_bytes(ttf_noto_sans::REGULAR)
             > 0
     );
+    assert!(graph.set_view([390.0, 210.0], 0.55));
+    build_graph_scene(&graph, &settings, WIRE_MATERIAL, &mut output);
     let first = output.labels().first().unwrap();
     assert_eq!(first.text, "UV Scale");
     let mut labels = DrawList::new();
@@ -672,6 +676,76 @@ fn shader_graph_1000_wires_cpu_draw_budget() {
     }
 }
 
+#[test]
+fn analytic_wires_and_cards_sandwich_retained_widgets_without_a_cpu_wire_mesh() {
+    const CURVE: MaterialId = MaterialId(5);
+    const RETAINED: Color = Color::WHITE;
+    let mut graph = stress_graph();
+    let paint = GraphPaint {
+        show_grid: false,
+        ..GraphPaint::default()
+    };
+    let renderer = GraphWirePaint::Analytic {
+        curve: CURVE,
+        stroke: WIRE_MATERIAL,
+    };
+    let mut output = GraphRenderOutput::default();
+    build_graph_sandwich(&graph, &paint, renderer, &mut output, |draw, widget| {
+        assert_eq!(widget.opacity, 1.0);
+        assert!(!widget.labels.is_empty());
+        draw.push_quad(
+            widget.card(A).unwrap(),
+            RETAINED,
+            BorderWidths::default(),
+            1.0,
+            QuadPaint::default(),
+        );
+    });
+    assert!(output.wire_mesh().indices.is_empty());
+    assert!(output.wire_mesh().vertices.is_empty());
+    let list = output.draw_list();
+    let commands = list.commands();
+    let retained = commands
+        .iter()
+        .position(|command| matches!(command, DrawCmd::SdfQuad { fill, .. } if *fill == RETAINED))
+        .unwrap();
+    let first_port = commands
+        .iter()
+        .position(|command| matches!(command, DrawCmd::SdfQuad { fill, .. } if *fill == paint.port))
+        .unwrap();
+    assert!(retained < first_port);
+    let curves = commands.iter().enumerate().filter_map(|(index, command)| {
+        if let DrawCmd::CustomMaterial {
+            material: CURVE,
+            payload,
+            vertex_count: 4,
+            ..
+        } = command
+        {
+            assert!(index < retained);
+            assert_eq!(
+                list.material_payload(*payload).unwrap().len(),
+                SdfCurveInstance::BYTE_SIZE
+            );
+            Some(index)
+        } else {
+            None
+        }
+    });
+    assert_eq!(curves.count(), WIRES);
+
+    assert!(graph.set_view([256.0, 224.0], 0.4));
+    build_graph_sandwich(&graph, &paint, renderer, &mut output, |_, widget| {
+        assert!((widget.opacity - 0.5).abs() < 1e-6);
+    });
+    assert!(graph.set_view([256.0, 224.0], 0.349));
+    build_graph_sandwich(&graph, &paint, renderer, &mut output, |_, _| {
+        panic!("schematic cards do not lay out or shape detail widgets");
+    });
+    assert!(output.labels().is_empty());
+    assert!(output.draw_list().glyphs().is_empty());
+}
+
 fn mesh_covers(mesh: &fret_canvas::StrokeMesh, point: [f32; 2]) -> bool {
     mesh.indices.as_chunks::<3>().0.iter().any(|tri| {
         let [a, b, c] = tri.map(|index| mesh.vertices[index as usize].position);
@@ -821,18 +895,25 @@ fn stroke_shader() -> String {
 }
 
 #[test]
-fn stroke_shader_validates_without_an_adapter() {
+fn wire_shaders_validate_without_an_adapter() {
     use wgpu::naga::{
         front::wgsl,
         valid::{Capabilities, ValidationFlags, Validator},
     };
 
-    let source = stroke_shader();
-    let module = wgsl::parse_str(&source)
-        .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&source)));
-    Validator::new(ValidationFlags::all(), Capabilities::default())
-        .validate(&module)
-        .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&source)));
+    for source in [
+        stroke_shader(),
+        format!(
+            "{}\n{CURVE_SDF_SHADER_WGSL}",
+            fret_render::QUAD_SHADER_PRELUDE
+        ),
+    ] {
+        let module = wgsl::parse_str(&source)
+            .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&source)));
+        Validator::new(ValidationFlags::all(), Capabilities::default())
+            .validate(&module)
+            .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&source)));
+    }
 }
 
 #[cfg(target_os = "macos")]

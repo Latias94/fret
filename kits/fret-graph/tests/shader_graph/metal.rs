@@ -1,5 +1,6 @@
+use fret_canvas::{CURVE_SDF_SHADER_WGSL, SdfCurveInstance};
 use fret_graph::{GraphController, GraphPaint, GraphRenderOutput, build_graph_scene};
-use fret_render::{DrawList, Rect, UiSurface};
+use fret_render::{Color, DrawList, QUAD_SHADER_PRELUDE, Rect, StrokeLineCap, UiSurface};
 use fret_test::golden::RgbaImage;
 use fret_wgpu::{MaterialDesc, PassTargetKey, UiRenderPass, WgpuUiRenderer};
 use wgpu::util::DeviceExt;
@@ -9,15 +10,7 @@ const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const TARGET: PassTargetKey = PassTargetKey::new(FORMAT);
 
 pub(super) fn render_wire_budget(graph: &GraphController, shader: &str) {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::METAL,
-        ..wgpu::InstanceDescriptor::new_without_display_handle()
-    });
-    let adapter =
-        pollster::block_on(instance.request_adapter(&Default::default())).expect("Metal adapter");
-    assert_eq!(adapter.get_info().backend, wgpu::Backend::Metal);
-    let (device, queue) =
-        pollster::block_on(adapter.request_device(&Default::default())).expect("Metal device");
+    let (adapter, device, queue) = metal_device();
     let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let storage = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("graph stroke storage"),
@@ -32,7 +25,13 @@ pub(super) fn render_wire_budget(graph: &GraphController, shader: &str) {
             count: None,
         }],
     });
-    let pipeline = stroke_pipeline(&device, &renderer, &storage, shader);
+    let pipeline = wire_pipeline(
+        &device,
+        &renderer,
+        Some(&storage),
+        shader,
+        wgpu::PrimitiveTopology::TriangleList,
+    );
     let material = renderer.register_material(
         "@test/graph-wire",
         MaterialDesc {
@@ -64,14 +63,9 @@ pub(super) fn render_wire_budget(graph: &GraphController, shader: &str) {
 
     let mut list = DrawList::new();
     output.emit_wire_layer(&mut list, material);
-    let surface = UiSurface::Offscreen {
-        width: SIZE[0] as f32,
-        height: SIZE[1] as f32,
-        scale_factor: 1.0,
-    };
     let mut state = renderer.create_pass_state();
     let stats = renderer
-        .prepare(&mut state, &queue, &list, TARGET, surface)
+        .prepare(&mut state, &queue, &list, TARGET, surface())
         .unwrap();
     assert_eq!(stats.custom_materials, 1);
     assert!((1..=8).contains(&stats.draw_calls));
@@ -96,15 +90,142 @@ pub(super) fn render_wire_budget(graph: &GraphController, shader: &str) {
     assert_eq!(pixels.pixel(4, 4), Some([0; 4]));
 }
 
-fn stroke_pipeline(
+fn metal_device() -> (wgpu::Adapter, wgpu::Device, wgpu::Queue) {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::METAL,
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
+    });
+    let adapter =
+        pollster::block_on(instance.request_adapter(&Default::default())).expect("Metal adapter");
+    assert_eq!(adapter.get_info().backend, wgpu::Backend::Metal);
+    let (device, queue) =
+        pollster::block_on(adapter.request_device(&Default::default())).expect("Metal device");
+    (adapter, device, queue)
+}
+
+fn surface() -> UiSurface {
+    UiSurface::Offscreen {
+        width: SIZE[0] as f32,
+        height: SIZE[1] as f32,
+        scale_factor: 1.0,
+    }
+}
+
+#[test]
+#[ignore = "requires a live Metal adapter on the host"]
+fn analytic_curves_match_the_cpu_oracle_on_metal() {
+    let (adapter, device, queue) = metal_device();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    let shader = format!("{QUAD_SHADER_PRELUDE}\n{CURVE_SDF_SHADER_WGSL}");
+    let pipeline = wire_pipeline(
+        &device,
+        &renderer,
+        None,
+        &shader,
+        wgpu::PrimitiveTopology::TriangleStrip,
+    );
+    let material = renderer.register_material(
+        "@test/analytic-curve",
+        MaterialDesc {
+            target: TARGET,
+            pipeline,
+            shader_clipped: true,
+            batchable: true,
+            extra_layouts: [None; 3],
+        },
+    );
+    let curves = [
+        SdfCurveInstance::new(
+            [[36.0, 60.0], [120.0, 18.0], [120.0, 143.0], [206.0, 110.0]],
+            5.0,
+            StrokeLineCap::Round,
+            Color::WHITE,
+        )
+        .unwrap(),
+        SdfCurveInstance::new(
+            [
+                [40.25, 164.0],
+                [80.0, 164.0],
+                [100.0, 164.0],
+                [130.25, 164.0],
+            ],
+            5.0,
+            StrokeLineCap::Butt,
+            Color::WHITE,
+        )
+        .unwrap(),
+        SdfCurveInstance::new(
+            [
+                [40.25, 194.0],
+                [80.0, 194.0],
+                [100.0, 194.0],
+                [130.25, 194.0],
+            ],
+            5.0,
+            StrokeLineCap::Square,
+            Color::WHITE,
+        )
+        .unwrap(),
+        SdfCurveInstance::miter_join(
+            [52.0, 226.0],
+            [80.25, 226.0],
+            [80.25, 256.0],
+            5.0,
+            2.0,
+            Color::WHITE,
+        )
+        .unwrap(),
+    ];
+    let mut list = DrawList::new();
+    for curve in curves {
+        assert!(curve.emit(&mut list, material, 1.0));
+    }
+    let mut state = renderer.create_pass_state();
+    let stats = renderer
+        .prepare(&mut state, &queue, &list, TARGET, surface())
+        .unwrap();
+    assert_eq!((stats.custom_materials, stats.draw_calls), (4, 1));
+    let pixels = read_render(&device, &queue, |pass| {
+        renderer
+            .render_screen(&state, &mut UiRenderPass::new(pass, SIZE))
+            .unwrap();
+    });
+    if let Some(dir) = std::env::var_os("FRET_GOLDEN_ARTIFACT_DIR") {
+        pixels
+            .save_png(&std::path::PathBuf::from(dir).join("wave6-analytic-curves.png"))
+            .unwrap();
+    }
+    let mut aa_samples = 0;
+    for curve in curves {
+        let bounds = curve.bounds(1.0).unwrap();
+        for column in bounds.x.floor() as u32..(bounds.x + bounds.width).ceil() as u32 {
+            for row in bounds.y.floor() as u32..(bounds.y + bounds.height).ceil() as u32 {
+                let coverage = curve.coverage([column as f32 + 0.5, row as f32 + 0.5], 1.0);
+                let observed = f32::from(pixels.pixel(column, row).unwrap()[3]) / 255.0;
+                if coverage > 0.05 && coverage < 0.95 {
+                    aa_samples += 1;
+                }
+                assert!(
+                    (observed - coverage).abs() < 0.04,
+                    "({column}, {row}): Metal {observed}, CPU {coverage}"
+                );
+            }
+        }
+    }
+    assert!(aa_samples > 100);
+}
+
+fn wire_pipeline(
     device: &wgpu::Device,
     renderer: &WgpuUiRenderer,
-    storage: &wgpu::BindGroupLayout,
+    storage: Option<&wgpu::BindGroupLayout>,
     shader: &str,
+    topology: wgpu::PrimitiveTopology,
 ) -> wgpu::RenderPipeline {
+    let layouts = [Some(renderer.material_layout()), storage];
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: None,
-        bind_group_layouts: &[Some(renderer.material_layout()), Some(storage)],
+        bind_group_layouts: &layouts[..if storage.is_some() { 2 } else { 1 }],
         immediate_size: 0,
     });
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -130,7 +251,10 @@ fn stroke_pipeline(
                 write_mask: wgpu::ColorWrites::ALL,
             })],
         }),
-        primitive: Default::default(),
+        primitive: wgpu::PrimitiveState {
+            topology,
+            ..Default::default()
+        },
         depth_stencil: None,
         multisample: Default::default(),
         multiview_mask: None,

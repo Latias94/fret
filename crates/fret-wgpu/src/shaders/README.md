@@ -1,8 +1,10 @@
-# Fret Built-In WGSL Shaders (Explicit Manifest, Zero Permutation Explosion)
+# Fret WGSL Shaders
 
-Enforced by `tools/check_boundaries.py` (`BUILTIN_WGSL_MANIFEST`) and ADR-0022. Every built-in
-`.wgsl` module must represent a universal renderer primitive, share the `@group(0)` ABI with zero
-combinatorial variant generation, and compile optional pipelines lazily on first use.
+`BUILTIN_WGSL_MANIFEST` in `tools/check_boundaries.py` enumerates the `.wgsl` and `.wesl` sources
+shipped by this backend.
+Add entries by renderer responsibility, including reusable modules that support a universal
+primitive. The manifest is an ownership check under ADR-0022. Optional pipelines compile lazily
+on first use and are keyed by pass compatibility. Application effects belong in custom materials.
 
 ## Bind Group ABI
 
@@ -22,3 +24,30 @@ Call `fret_clip_coverage(input, item.clip)` before divergent fragment control fl
 coverage to the premultiplied output. For vertex pulling, `fret_vertex` constructs `FretVertex`
 from a point and the active transform. Use `fret_target_color` for HDR white scaling and output
 transfer.
+
+## Modular Materials
+
+Supply `.wgsl` or `.wesl` text from `include_str!`, a host asset provider, or a build step.
+Give each module a stable path such as `hud::common`. Compose one source per material at
+registration or build time and use that source to create its `wgpu::ShaderModule`.
+
+```wgsl
+import fret::prelude;
+import hud::common::{halftone, tint};
+@if(scanlines) import hud::scanlines::{scanline_gain};
+@if(!scanlines) fn scanline_gain(row: f32) -> f32 { return 1.0; }
+```
+
+Pass the entry path and a `ShaderFeatureFlags` set to `fret_render::ShaderComposer::compose`.
+The composer handles named imports, `@if(feature)` and `@if(!feature)` on module declarations
+and imports, and braces grouping multiple guarded items. Unlisted features evaluate to false.
+`fret::prelude` supplies the material ABI exactly once across a dependency diamond. Imported
+declarations bring referenced helpers with them. The resulting WGSL uses one global namespace,
+so use distinct helper names across linked modules. Aliases and qualified symbol references
+require a full WESL compiler. The GPU shader compiler validates the resulting WGSL.
+
+Built-ins can use `import fret::frame;` to compose the `FRAME_SHADER_PRELUDE` variant with its
+private trailing globals. Compose those shaders at build time and register their sources in the
+manifest. Animate uniform data in the 64-byte material
+payload, for example `material-param.float.0` and `material-param.vec4.16`. Preparing subsequent
+frames consumes that data with the same compiled pipeline.

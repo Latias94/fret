@@ -6,7 +6,7 @@ pub enum GraphLodTier {
     Full,
     /// Port targets use markers without labels.
     Compact,
-    /// Cards, headers and wires remain. Port targets are hidden.
+    /// Schematic cards and wires remain. Text and pointer port targets are hidden.
     Overview,
 }
 
@@ -34,7 +34,7 @@ impl Default for GraphLodConfig {
     fn default() -> Self {
         Self {
             full_zoom: 0.55,
-            compact_zoom: 0.25,
+            compact_zoom: 0.35,
         }
     }
 }
@@ -59,5 +59,12 @@ impl GraphLodConfig {
         } else {
             GraphLodTier::Overview
         }
+    }
+
+    /// Fade retained details out before dropping their layout and text work.
+    pub fn detail_opacity(self, zoom: f64) -> f32 {
+        let band = (self.full_zoom - self.compact_zoom).min(0.1);
+        let fraction = ((zoom - self.compact_zoom) / band).clamp(0.0, 1.0) as f32;
+        fraction * fraction * (3.0 - 2.0 * fraction)
     }
 }

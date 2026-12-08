@@ -26,3 +26,21 @@ expanded node or group exposes corner and edge grips. A node grip respects the p
 content bounds, and a group grip retains its member nodes inside those bounds. Move and resize
 samples are cumulative from `Begin`. The read-only projections for guides, the knife stroke,
 splice feedback, and resize grips feed `build_graph_scene` and are available to custom painters.
+
+Use `build_graph_sandwich` for a standalone pane, or `record_graph_sandwich` to append the same
+paint to a surface `DrawList`. The graph records its background, wires, and card silhouettes
+before calling the host to paint retained widgets. Ports and editing feedback follow the widgets.
+Cull card layout to `GraphWidgetLayer::card` and apply its opacity to the widget output. With the
+default zoom tiers, widget opacity fades through `0.45x` to `0.35x`. Schematic frames below that
+range keep silhouettes and wires while skipping the widget callback and label projection.
+
+For GPU analytic wires, register a batchable, shader-clipped triangle strip by appending
+`fret_canvas::CURVE_SDF_SHADER_WGSL` to `fret_render::QUAD_SHADER_PRELUDE`. Pass its material to
+`GraphWirePaint::Analytic` along with the existing vertex-pulled stroke material for directed
+arrowheads. Each cubic has a 48-byte payload. `build_graph_scene` retains the vertex-pulled stroke
+path for callers already using it. Both paths query the headless `jellyflow` spatial index before
+projecting visible geometry.
+
+`GraphController::solve_layout` sends immutable node bounds and edges to a `GraphLayoutSolver`.
+`LayeredLayoutSolver` assigns topological ranks with deterministic key ordering. Apply returned
+placements through the same document transaction path as other graph edits.

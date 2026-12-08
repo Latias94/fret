@@ -5,6 +5,7 @@
 use fret_core::{EditSession, TransactionId};
 
 pub mod curve;
+mod curve_sdf;
 mod geometry;
 pub mod gradient;
 pub mod painter;
@@ -17,6 +18,7 @@ pub mod stroke;
 pub use curve::{
     BezierCurve, CurveKey, CurveKeyId, CurveSnapshot, CurveTransaction, TangentMode, TangentSide,
 };
+pub use curve_sdf::{CURVE_SDF_SHADER_WGSL, SdfCurveInstance};
 pub use gradient::{
     GradientInterpolation, GradientRamp, GradientSnapshot, GradientStop, GradientStopId,
     GradientTransaction,

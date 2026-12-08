@@ -3,8 +3,8 @@
 use std::num::NonZeroU32;
 
 use fret_canvas::{
-    CanvasCmd, GridAxis, Painter2D, PathBuilder, Stroke, StrokeBatch, StrokeMesh, StrokeOptions,
-    StrokePaint, StrokeVertex, ViewPanner,
+    CanvasCmd, GridAxis, Painter2D, PathBuilder, SdfCurveInstance, Stroke, StrokeBatch, StrokeMesh,
+    StrokeOptions, StrokePaint, StrokeVertex, ViewPanner,
 };
 use fret_core::{
     NodeId, TreeId,
@@ -12,6 +12,7 @@ use fret_core::{
 };
 use fret_render::{
     BorderWidths, ClipShape, Color, Corners, DrawCmd, DrawList, MaterialId, QuadPaint, Rect,
+    StrokeLineCap,
 };
 use smallvec::SmallVec;
 use smol_str::SmolStr;
@@ -27,6 +28,45 @@ use crate::{
 /// buffer from [`GraphRenderOutput::write_stroke_upload`] as read-only storage at group 1,
 /// binding 0. Use premultiplied alpha blending and declare the material shader-clipped.
 pub const STROKE_SHADER_WGSL: &str = include_str!("stroke.wgsl");
+
+/// Wire rendering for one graph pane. Analytic cubics use the batchable quad ABI.
+/// Arrowheads still use the registered feathered triangle-list material.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraphWirePaint {
+    Stroke(MaterialId),
+    Analytic {
+        curve: MaterialId,
+        stroke: MaterialId,
+    },
+}
+
+impl GraphWirePaint {
+    fn stroke(self) -> MaterialId {
+        match self {
+            Self::Stroke(stroke) | Self::Analytic { stroke, .. } => stroke,
+        }
+    }
+}
+
+/// Detail projection between the graph underlay and overlay. Compute retained widget layout
+/// from `card` only when this callback is run. Schematic frames skip the callback altogether.
+#[derive(Debug, Clone, Copy)]
+pub struct GraphWidgetLayer<'a> {
+    pub labels: &'a [GraphLabel],
+    pub opacity: f32,
+    graph: &'a GraphController,
+}
+
+impl GraphWidgetLayer<'_> {
+    pub fn card(&self, id: GraphNodeId) -> Option<Rect> {
+        let snapshot = self.graph.snapshot();
+        let bounds = self
+            .graph
+            .pane_geometry()
+            .node(snapshot, snapshot.node(id)?)?;
+        Some(bounds.bounds)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GraphPaint {
@@ -150,6 +190,7 @@ impl GraphRenderOutput {
     }
 
     /// Records the clipped wire, arrowhead, and live preview layers to a caller's draw list.
+    /// Use [`build_graph_sandwich`] to integrate analytic wire draws and retained widgets.
     pub fn emit_wire_layer(&self, out: &mut DrawList, material: MaterialId) {
         if self.batches.is_empty() {
             return;
@@ -171,34 +212,93 @@ pub fn build_graph_scene(
     wire_material: MaterialId,
     out: &mut GraphRenderOutput,
 ) {
+    build_graph_sandwich(
+        graph,
+        paint,
+        GraphWirePaint::Stroke(wire_material),
+        out,
+        |_, _| {},
+    );
+}
+
+/// Records background, groups, wires and card silhouettes, then caller-owned retained
+/// widgets, then ports, connection preview and editing feedback inside one pane clip.
+/// Below the schematic threshold the underlay still paints and the widget callback is skipped.
+pub fn build_graph_sandwich(
+    graph: &GraphController,
+    paint: &GraphPaint,
+    wires: GraphWirePaint,
+    out: &mut GraphRenderOutput,
+    retained: impl FnOnce(&mut DrawList, GraphWidgetLayer<'_>),
+) {
+    let mut draw = std::mem::take(&mut out.draw_list);
+    draw.clear();
+    record_graph_sandwich(graph, paint, wires, out, &mut draw, retained);
+    out.draw_list = draw;
+}
+
+/// Appends a clipped sandwich to an existing surface `DrawList`, sharing its side tables.
+/// Use this variant from a retained `PaintOverlay` or another host paint seam.
+pub fn record_graph_sandwich(
+    graph: &GraphController,
+    paint: &GraphPaint,
+    wires: GraphWirePaint,
+    out: &mut GraphRenderOutput,
+    draw: &mut DrawList,
+    retained: impl FnOnce(&mut DrawList, GraphWidgetLayer<'_>),
+) {
     let viewport = graph.viewport();
     out.viewport = viewport;
-    out.draw_list.clear();
     out.mesh.clear();
     out.batches.clear();
     out.labels.clear();
     out.painter.clear();
     out.arrows.clear();
-    out.draw_list.push(DrawCmd::PushClip(ClipShape::new(
+    draw.push(DrawCmd::PushClip(ClipShape::new(
         viewport,
         Corners::default(),
     )));
-    quad(
-        &mut out.draw_list,
-        viewport,
-        paint.background,
-        Color::TRANSPARENT,
-    );
+    quad(draw, viewport, paint.background, Color::TRANSPARENT);
     if paint.show_grid {
-        paint_grid(graph.view(), viewport, paint, &mut out.draw_list);
+        paint_grid(graph.view(), viewport, paint, draw);
     }
-    paint_groups(graph, paint, out);
-    build_wires(graph, paint, out);
-    emit_batches(&out.mesh, &out.batches, &mut out.draw_list, wire_material);
-    paint_nodes(graph, paint, out);
-    paint_selection(graph, paint, out);
-    paint_edit_feedback(graph, paint, out);
-    out.draw_list.push(DrawCmd::PopClip);
+    paint_groups(graph, paint, out, draw);
+    let (underlay_batches, preview) = build_wires(graph, paint, wires, out, draw);
+    emit_batches(
+        &out.mesh,
+        &out.batches[..underlay_batches],
+        draw,
+        wires.stroke(),
+    );
+    paint_nodes(graph, paint, out, draw);
+    let opacity = graph.detail_opacity();
+    prepare_ports(graph, paint, out, opacity);
+    if graph.lod() != GraphLodTier::Overview && opacity > 0.0 {
+        retained(
+            draw,
+            GraphWidgetLayer {
+                labels: &out.labels,
+                opacity,
+                graph,
+            },
+        );
+    }
+    match (wires, preview) {
+        (GraphWirePaint::Analytic { curve, .. }, Some(preview)) => {
+            preview.emit(draw, curve, paint.scale_factor);
+        }
+        _ => emit_batches(
+            &out.mesh,
+            &out.batches[underlay_batches..],
+            draw,
+            wires.stroke(),
+        ),
+    }
+    out.painter.emit_draw_list(draw, FLATNESS_PX);
+    out.painter.clear();
+    paint_selection(graph, paint, draw);
+    paint_edit_feedback(graph, paint, draw);
+    draw.push(DrawCmd::PopClip);
 }
 
 fn paint_grid(view: &ViewPanner, viewport: Rect, paint: &GraphPaint, out: &mut DrawList) {
@@ -216,40 +316,54 @@ fn paint_grid(view: &ViewPanner, viewport: Rect, paint: &GraphPaint, out: &mut D
     }
 }
 
-fn paint_groups(graph: &GraphController, paint: &GraphPaint, out: &mut GraphRenderOutput) {
+fn paint_groups(
+    graph: &GraphController,
+    paint: &GraphPaint,
+    out: &mut GraphRenderOutput,
+    draw: &mut DrawList,
+) {
     let pane = graph.pane_geometry();
-    for group in graph.snapshot().groups() {
+    for (group, projected) in pane.groups(graph.snapshot(), pane.viewport) {
         let rect = group_rect(group);
-        let Some(projected) = pane.rect(rect) else {
-            continue;
-        };
         let header = pane.header(rect);
         let border = selection_border(graph, GraphSelectId::Group(group.id), paint);
-        quad(&mut out.draw_list, projected.bounds, paint.group, border);
-        quad(&mut out.draw_list, header, paint.header, Color::TRANSPARENT);
-        push_label(
-            out,
-            GraphLabelKind::Group(group.id),
-            &group.title,
-            label_inset(header),
-        );
+        quad(draw, projected.bounds, paint.group, border);
+        quad(draw, header, paint.header, Color::TRANSPARENT);
+        if pane.tier != GraphLodTier::Overview {
+            push_label(
+                out,
+                GraphLabelKind::Group(group.id),
+                &group.title,
+                label_inset(header),
+            );
+        }
     }
 }
 
-fn build_wires(graph: &GraphController, paint: &GraphPaint, out: &mut GraphRenderOutput) {
+fn build_wires(
+    graph: &GraphController,
+    paint: &GraphPaint,
+    renderer: GraphWirePaint,
+    out: &mut GraphRenderOutput,
+    draw: &mut DrawList,
+) -> (usize, Option<SdfCurveInstance>) {
     let pane = graph.pane_geometry();
     let space = StrokeSpace {
         viewport: pane.viewport,
         scale: paint.scale_factor,
     };
     let preview = graph.connection_preview();
-    for (id, wire) in graph.geometry().wires() {
+    let padding = match renderer {
+        GraphWirePaint::Analytic { .. } if space.scale.is_finite() && space.scale > 0.0 => {
+            2.0 / space.scale
+        }
+        _ => 2.0,
+    };
+    for (edge, wire) in graph.visible_wires(padding) {
+        let id = edge.id;
         if preview.and_then(|preview| preview.replacing) == Some(id) {
             continue;
         }
-        let Some(edge) = graph.snapshot().edge(id) else {
-            continue;
-        };
         let color = if graph.splice_preview_edge() == Some(id) {
             paint.connection_ok
         } else if graph.selection().contains(GraphSelectId::Edge(id)) {
@@ -258,8 +372,16 @@ fn build_wires(graph: &GraphController, paint: &GraphPaint, out: &mut GraphRende
             edge.style.color
         };
         let projected = pane.wire(wire.cubic);
-        if projected.visible() && space.append_cubic(out, projected.cubic, color, edge.style.width)
-        {
+        let emitted = match renderer {
+            GraphWirePaint::Analytic { curve, .. } => space
+                .analytic(projected.cubic, color, edge.style.width)
+                .is_some_and(|instance| instance.emit(draw, curve, space.scale)),
+            GraphWirePaint::Stroke(_) => {
+                projected.visible()
+                    && space.append_cubic(out, projected.cubic, color, edge.style.width)
+            }
+        };
+        if emitted {
             if edge.style.directed
                 && let Some(points) = wire.arrowhead(pane.view, 11.0, 8.0)
             {
@@ -281,7 +403,8 @@ fn build_wires(graph: &GraphController, paint: &GraphPaint, out: &mut GraphRende
         }
     }
     let wires = out.mesh.finish_batch();
-    let mut preview_batch = None;
+    let mut stroke_preview = None;
+    let mut analytic_preview = None;
     if let Some(preview) = preview {
         let color = match preview.target {
             Some(ConnectionTarget::Valid { .. }) => paint.connection_ok,
@@ -289,15 +412,23 @@ fn build_wires(graph: &GraphController, paint: &GraphPaint, out: &mut GraphRende
             None => paint.selection,
         };
         let projected = pane.wire(preview.cubic);
-        if projected.visible() {
-            space.append_cubic(out, projected.cubic, color, 2.0);
+        match renderer {
+            GraphWirePaint::Analytic { .. } => {
+                analytic_preview = space.analytic(projected.cubic, color, 2.0)
+            }
+            GraphWirePaint::Stroke(_) if projected.visible() => {
+                space.append_cubic(out, projected.cubic, color, 2.0);
+                stroke_preview = out.mesh.finish_batch();
+            }
+            GraphWirePaint::Stroke(_) => {}
         }
-        preview_batch = out.mesh.finish_batch();
     }
     out.batches.extend(wires);
     out.batches
         .extend(append_arrows(&mut out.mesh, &out.arrows));
-    out.batches.extend(preview_batch);
+    let underlay = out.batches.len();
+    out.batches.extend(stroke_preview);
+    (underlay, analytic_preview)
 }
 
 struct StrokeSpace {
@@ -306,6 +437,17 @@ struct StrokeSpace {
 }
 
 impl StrokeSpace {
+    fn analytic(
+        &self,
+        points: [GraphPoint; 4],
+        color: Color,
+        width: f32,
+    ) -> Option<SdfCurveInstance> {
+        let instance = SdfCurveInstance::new(points, width, StrokeLineCap::Round, color)?;
+        instance.bounds(self.scale)?.intersection(self.viewport)?;
+        Some(instance)
+    }
+
     fn append_cubic(
         &self,
         out: &mut GraphRenderOutput,
@@ -389,28 +531,40 @@ fn emit_batches(
     }
 }
 
-fn paint_nodes(graph: &GraphController, paint: &GraphPaint, out: &mut GraphRenderOutput) {
-    let snapshot = graph.snapshot();
+fn paint_nodes(
+    graph: &GraphController,
+    paint: &GraphPaint,
+    out: &mut GraphRenderOutput,
+    draw: &mut DrawList,
+) {
     let pane = graph.pane_geometry();
-    for node in snapshot.nodes() {
-        let Some(projected) = pane.node(snapshot, node) else {
-            continue;
-        };
-        let screen = projected.bounds;
+    for (node, screen) in graph.visible_nodes() {
         let header = pane.header(node_rect(node));
-        quad(&mut out.draw_list, screen, paint.node, Color::TRANSPARENT);
-        quad(&mut out.draw_list, header, paint.header, Color::TRANSPARENT);
+        quad(draw, screen, paint.node, Color::TRANSPARENT);
+        quad(draw, header, paint.header, Color::TRANSPARENT);
         let border = selection_border(graph, GraphSelectId::Node(node.id), paint);
         if border.a > 0.0 {
-            quad(&mut out.draw_list, screen, Color::TRANSPARENT, border);
+            quad(draw, screen, Color::TRANSPARENT, border);
         }
-        push_label(
-            out,
-            GraphLabelKind::Node(node.id),
-            &node.title,
-            label_inset(header),
-        );
+        if pane.tier != GraphLodTier::Overview {
+            push_label(
+                out,
+                GraphLabelKind::Node(node.id),
+                &node.title,
+                label_inset(header),
+            );
+        }
     }
+}
+
+fn prepare_ports(
+    graph: &GraphController,
+    paint: &GraphPaint,
+    out: &mut GraphRenderOutput,
+    opacity: f32,
+) {
+    let snapshot = graph.snapshot();
+    let pane = graph.pane_geometry();
     let target = graph
         .connection_preview()
         .and_then(|preview| preview.target.as_ref());
@@ -433,12 +587,10 @@ fn paint_nodes(graph: &GraphController, paint: &GraphPaint, out: &mut GraphRende
                 });
             }
         }
-        out.painter.emit_draw_list(&mut out.draw_list, FLATNESS_PX);
-        out.painter.clear();
         return;
     }
     let mut feedback = None;
-    for (node, port, anchor) in pane.ports(snapshot) {
+    for (node, port, anchor) in graph.visible_ports() {
         let reference = PortRef::new(node.id, port.key);
         let [x, y] = anchor.point;
         let active = target.filter(|target| target.port() == reference);
@@ -450,7 +602,10 @@ fn paint_nodes(graph: &GraphController, paint: &GraphPaint, out: &mut GraphRende
             {
                 paint.selection
             }
-            None => paint.port,
+            None => Color {
+                a: paint.port.a * opacity,
+                ..paint.port
+            },
         };
         let marker = CanvasCmd::Circle {
             center: anchor.point,
@@ -480,14 +635,12 @@ fn paint_nodes(graph: &GraphController, paint: &GraphPaint, out: &mut GraphRende
     if let Some(marker) = feedback {
         out.painter.push(marker);
     }
-    out.painter.emit_draw_list(&mut out.draw_list, FLATNESS_PX);
-    out.painter.clear();
 }
 
-fn paint_selection(graph: &GraphController, paint: &GraphPaint, out: &mut GraphRenderOutput) {
+fn paint_selection(graph: &GraphController, paint: &GraphPaint, draw: &mut DrawList) {
     match graph.selection_overlay() {
         Some(SelectionOverlay::Marquee(rect)) => quad(
-            &mut out.draw_list,
+            draw,
             screen_rect(graph.view(), rect),
             paint.selection_fill,
             paint.selection,
@@ -501,7 +654,7 @@ fn paint_selection(graph: &GraphController, paint: &GraphPaint, out: &mut GraphR
                         [start, end].map(|point| world_to_screen(graph.view(), point))
                     });
             Painter2D::emit_segments(
-                &mut out.draw_list,
+                draw,
                 segments,
                 Stroke {
                     width: 1.0,
@@ -513,9 +666,9 @@ fn paint_selection(graph: &GraphController, paint: &GraphPaint, out: &mut GraphR
     }
 }
 
-fn paint_edit_feedback(graph: &GraphController, paint: &GraphPaint, out: &mut GraphRenderOutput) {
+fn paint_edit_feedback(graph: &GraphController, paint: &GraphPaint, draw: &mut DrawList) {
     Painter2D::emit_segments(
-        &mut out.draw_list,
+        draw,
         graph.alignment_guides().iter().map(|guide| {
             guide
                 .segment
@@ -527,7 +680,7 @@ fn paint_edit_feedback(graph: &GraphController, paint: &GraphPaint, out: &mut Gr
         },
     );
     Painter2D::emit_segments(
-        &mut out.draw_list,
+        draw,
         graph.knife_path().windows(2).map(|pair| [pair[0], pair[1]]),
         Stroke {
             width: 2.0,
@@ -544,7 +697,7 @@ fn paint_edit_feedback(graph: &GraphController, paint: &GraphPaint, out: &mut Gr
         } else {
             paint.background
         };
-        quad(&mut out.draw_list, grip.rect, color, paint.selection);
+        quad(draw, grip.rect, color, paint.selection);
     }
 }
 

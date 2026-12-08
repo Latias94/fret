@@ -38,7 +38,10 @@ pub use font::{FontResolver, FontSource, font_resolver};
 pub use homography::Homography2d;
 pub use icon::{Icon, IconId, IconPath, IconStyle, StrokeLineCap, StrokeLineJoin};
 pub use oklab::{linear_srgb_to_oklab, oklab_to_linear_srgb};
-pub use quad_shader::{FRAME_SHADER_PRELUDE, QUAD_SHADER_PRELUDE};
+pub use quad_shader::{
+    FRAME_SHADER_PRELUDE, QUAD_SHADER_PRELUDE, ShaderComposeError, ShaderComposer,
+    ShaderFeatureFlags, ShaderModuleSource,
+};
 pub use sprite::{
     AlphaHitMask, AxisStretchMode, NineSliceStyle, SpriteRadialFill, map_sprite_local_to_uv,
 };
