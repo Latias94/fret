@@ -86,7 +86,6 @@ export template CompassBar {
                     key: f"hud-compass-{item}"
                     item-key: item
                     class: "hud-compass-marker"
-                    aria-hidden: true
                 }
             }
         }

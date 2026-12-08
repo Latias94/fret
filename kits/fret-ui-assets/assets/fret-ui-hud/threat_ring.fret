@@ -43,7 +43,6 @@ export template ThreatRing {
     game_threat_ring &ring ...root export @part(root) {
         key: "hud-threat-ring"
         class: "hud-threat-ring"
-        aria-hidden: true
         if (show_guide) {
             box { class: "hud-threat-guide" }
         }

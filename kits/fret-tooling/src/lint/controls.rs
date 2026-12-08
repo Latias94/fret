@@ -18,6 +18,18 @@ use super::{
     template, template_call, text,
 };
 
+fn static_aria_hidden_entry<'a>(local: &NodeStyles<'a, '_>) -> Option<&'a BlueprintEntry> {
+    let entry = local
+        .definite_property("aria-hidden")
+        .filter(|entry| matches!(entry.value, PropExpr::Literal(UiValue::Bool(true))))?;
+    if local.could_style("aria-hidden", |entry| {
+        !matches!(entry.value, PropExpr::Literal(UiValue::Bool(true)))
+    }) {
+        return None;
+    }
+    Some(entry)
+}
+
 pub(super) fn check_controls<'a>(
     lint: &mut SkinLint<'a>,
     index: &StyleIndex<'a>,
@@ -72,6 +84,19 @@ pub(super) fn check_controls<'a>(
         let Some(spec) = tags.iter().find(|spec| spec.tag == control.tag) else {
             continue;
         };
+        if let Some(entry) = static_aria_hidden_entry(&local) {
+            diagnostics.push(Diagnostic::warning(
+                blueprint,
+                entry.span,
+                uri,
+                "W142_ARIA_HIDDEN_BLOCKS_PAINT",
+                format!(
+                    "static `aria-hidden: true` on `{}` sets `SemanticsFlags::HIDDEN` and prevents painting the entire control",
+                    control.tag
+                ),
+                "remove `aria-hidden: true` (or bind it dynamically); use `opacity: 0` and `pointer-filter: \"ignore-tree\"` for initially hidden visual projections".to_owned(),
+            ));
+        }
         let mut parts = Vec::new();
         let complete = collect_parts(blueprint, &control.children, tags, &mut parts, 0);
         if control.tag == "base_button"
@@ -131,6 +156,19 @@ pub(super) fn check_controls<'a>(
                 continue;
             };
             let local = index.for_node(part);
+            if let Some(entry) = static_aria_hidden_entry(&local) {
+                diagnostics.push(Diagnostic::warning(
+                    blueprint,
+                    entry.span,
+                    uri,
+                    "W142_ARIA_HIDDEN_BLOCKS_PAINT",
+                    format!(
+                        "static `aria-hidden: true` on `{}` `@part({name})` sets `SemanticsFlags::HIDDEN` and prevents painting this part",
+                        control.tag
+                    ),
+                    "remove `aria-hidden: true` (or bind it dynamically); use `opacity: 0` and `pointer-filter: \"ignore-tree\"` for initially hidden visual slots".to_owned(),
+                ));
+            }
             if (name == "content" && is_overlay(&control.tag))
                 || (name == "item"
                     && spec

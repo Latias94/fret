@@ -1451,3 +1451,80 @@ template Main { button { class: "btn"; label: "Go" } }"#,
         0,
     );
 }
+
+#[test]
+fn w142_static_aria_hidden_on_controls_and_parts_warns_but_dynamic_or_revealed_does_not() {
+    let count = |body: &str, expected: usize| {
+        let source = format!("@fret(1)\n{body}\n");
+        let blueprint = parse_blueprint(&source).unwrap();
+        let mut provider = MemoryAssetProvider::default();
+        let (compiled, diagnostics) = check_blueprint(&blueprint, &mut provider, &standard_tags());
+        assert!(compiled.is_some(), "{diagnostics:?}");
+        let hits: Vec<_> = diagnostics
+            .into_iter()
+            .filter(|issue| {
+                issue.code == "W142_ARIA_HIDDEN_BLOCKS_PAINT" && issue.severity == Severity::Warning
+            })
+            .collect();
+        assert_eq!(hits.len(), expected, "{hits:?}\nsource:\n{source}");
+    };
+
+    // 1. Static `aria-hidden: true` on a projected HUD control root -> W142 = 1.
+    count(
+        r#"template Main {
+    game_threat_ring {
+        aria-hidden: true
+        box @part(slot) { item-key: "0"; opacity: 0 }
+    }
+}"#,
+        1,
+    );
+
+    // 2. Static `aria-hidden: true` on a control `@part(slot)` -> W142 = 1.
+    count(
+        r#"template Main {
+    game_compass_tape {
+        text("N") @part(slot) { item-key: "0"; opacity: 0; aria-hidden: true }
+    }
+}"#,
+        1,
+    );
+
+    // 3. Dynamic `aria-hidden` binding -> W142 = 0.
+    count(
+        r#"state hidden: Bool = false
+template Main {
+    game_threat_ring {
+        aria-hidden: hidden
+        box @part(slot) { item-key: "0"; opacity: 0 }
+    }
+}"#,
+        0,
+    );
+
+    // 4. Conditional style rule revealing `aria-hidden: false` -> W142 = 0.
+    count(
+        r#"style (.ring) {
+    aria-hidden: true
+    [data-open="true"] { aria-hidden: false }
+}
+template Main {
+    game_threat_ring {
+        class: "ring"
+        box @part(slot) { item-key: "0"; opacity: 0 }
+    }
+}"#,
+        0,
+    );
+
+    // 5. Passive paint-hidden HUD projection with `opacity: 0` + `pointer-filter: "ignore-tree"` -> W142 = 0.
+    count(
+        r#"template Main {
+    game_threat_ring {
+        pointer-filter: "ignore-tree"
+        box @part(slot) { item-key: "0"; opacity: 0 }
+    }
+}"#,
+        0,
+    );
+}

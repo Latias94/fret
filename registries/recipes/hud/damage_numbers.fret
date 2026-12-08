@@ -43,7 +43,6 @@ export template DamageNumberPool {
     game_damage_numbers &pool ...root export @part(root) {
         key: "hud-damage-numbers"
         class: "hud-damage-pool"
-        aria-hidden: true
         for item in (damage_slots) key (item) {
             text("") @part(slot) {
                 key: f"hud-damage-{item}"

@@ -264,6 +264,97 @@ fn native_window_lifecycle_uses_the_workspace_outbox_and_close_tokens() {
 }
 
 #[test]
+fn closing_last_tab_on_native_surface_via_input_surfaces_close_surface_effect() {
+    let main = SurfaceId::new(1);
+    let source = ItemId::new(1);
+    let sibling = ItemId::new(2);
+    let layout = DockLayout::new([DockSurface::new(
+        main,
+        DockRoot::new(RootId::new(1), DockNode::tabs([source, sibling])),
+    )])
+    .unwrap();
+    let mut dock = Dockspace::from_layout(
+        layout,
+        DockPolicy {
+            allow_multiview: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let surface = dock
+        .pop_out(
+            native_pane(&dock, source).unwrap(),
+            Some(PhysicalRect::new(80.0, 60.0, 420.0, 320.0).unwrap()),
+            None,
+        )
+        .unwrap();
+    let _ = dock.drain_effects();
+
+    let mut chrome = DockChromeState::new();
+    let mut input = DockInputController::new();
+    let mut text = TextLayoutCache::new();
+    let mut titles = TabTextNodes::new();
+    let style = TextStyle::default();
+    let mut labels = TabLabelMeasurer::new(
+        &mut text,
+        &mut titles,
+        style.resolve(Direction::Ltr, None, 13.0),
+        1.0,
+    );
+    let frame = chrome
+        .solve(
+            &dock,
+            surface,
+            LogicalRect::new(0.0, 0.0, 420.0, 320.0).unwrap(),
+            LayoutDirection::Ltr,
+            &DefaultMetrics,
+            &mut labels,
+        )
+        .unwrap();
+    let tab = frame
+        .tabs()
+        .iter()
+        .find(|tab| tab.item == Some(source))
+        .expect("popped-out tab");
+    let strip = frame.strip(tab.tabs_node).expect("tab strip");
+    let close_rect = strip
+        .tabs
+        .iter()
+        .find(|entry| entry.key == tab.key)
+        .and_then(|entry| entry.close_bounds)
+        .expect("closable tab close button");
+    let close_center = LogicalPoint::new(
+        close_rect.x() + close_rect.width() * 0.5,
+        close_rect.y() + close_rect.height() * 0.5,
+    )
+    .unwrap();
+    let (route, outcome) = input
+        .pointer_down(
+            &mut dock,
+            &mut chrome,
+            &frame,
+            close_center,
+            PointerButton::Primary,
+            PointerClearance::Unobstructed,
+            &DefaultMetrics,
+        )
+        .unwrap();
+    assert_eq!(route, PointerRoute::Dock);
+    assert!(matches!(
+        outcome.close_outcome,
+        Some(CloseOutcome::Closed { .. })
+    ));
+    assert!(
+        outcome
+            .window_effects
+            .contains(&DockEffect::CloseSurface { surface }),
+        "TabClose must drain CloseSurface effect into outcome.window_effects, got {:?}",
+        outcome.window_effects
+    );
+    assert!(dock.drain_effects().is_empty());
+}
+
+#[test]
 fn restore_clamps_to_the_nearest_monitor_after_disconnect() {
     let saved = PhysicalRect::new(-1850.0, 70.0, 640.0, 400.0).unwrap();
     let main = PhysicalRect::new(0.0, 24.0, 1920.0, 1056.0).unwrap();

@@ -215,3 +215,49 @@ fn hud_kit_suite_mounts_interacts_and_sends_chat_message() {
         "submitted chat message must appear in ChatOverlay log"
     );
 }
+
+#[test]
+fn hud_kit_suite_projected_telemetry_remains_painted_and_field_does_not_collapse() {
+    let blueprint = load_story("@fret-ui/stories/game/hud_kit_suite.fret");
+    let mut ui = FretTester::mount_with_store(
+        blueprint,
+        "Story",
+        (960.0, 640.0),
+        &standard_tags(),
+        DataStore::new(),
+    )
+    .expect("@fret-ui/hud kit suite story must mount on compact 960x640 viewport");
+    ui.pump(Duration::from_millis(16)).unwrap();
+
+    // Compact viewports must not flex-shrink the 316px HUD field down to 2px.
+    let field = ui
+        .tree
+        .find_by_key(ui.root(), "hud-story-field")
+        .expect("hud-story-field");
+    let field_bounds = ui.tree.bounds(field).expect("hud-story-field bounds");
+    assert!(
+        field_bounds.height >= 315.0,
+        "hud-story-field must keep its 316px height on compact viewports, got {field_bounds:?}"
+    );
+
+    // Projected HUD telemetry roots and slots must remain paint-eligible (`is_painted() == true`),
+    // never silenced by static `aria-hidden: true` (`SemanticsFlags::HIDDEN`).
+    for key in [
+        "hud-threat-ring",
+        "hud-threat-0",
+        "hud-world-markers",
+        "hud-marker-0",
+        "hud-damage-numbers",
+        "hud-damage-0",
+        "hud-compass-0",
+    ] {
+        let node = ui
+            .tree
+            .find_by_key(ui.root(), key)
+            .unwrap_or_else(|| panic!("missing HUD key {key}"));
+        assert!(
+            ui.tree.is_painted(node),
+            "projected HUD node `{key}` must stay paint-eligible so GameHudMount projections draw"
+        );
+    }
+}

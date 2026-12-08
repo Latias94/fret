@@ -45,7 +45,6 @@ export template WorldMarkerPool {
     game_world_markers &markers ...root export @part(root) {
         key: "hud-world-markers"
         class: "hud-world-markers"
-        aria-hidden: true
         for item in (marker_slots) key (item) {
             box &marker @part(slot) {
                 key: f"hud-marker-{item}"

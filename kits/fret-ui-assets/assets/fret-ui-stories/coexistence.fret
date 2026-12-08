@@ -25,6 +25,7 @@ state sample_count: Number = 8.0
 export template Story {
     col {
         width: 100%
+        min-height: 100%
         padding: $(studio::space.xl)
         gap: $(studio::space.md)
         bg: $(studio::surface.base)

@@ -48,6 +48,7 @@ export template Story {
             key: "hud-story-field"
             position: "relative"
             height: 316px
+            flex-shrink: 0
             bg: $(game::hud.band)
             border-width: $(game::hud.outline-width)
             border-color: $(game::hud.outline)

@@ -301,6 +301,7 @@ impl DockInputController {
                     let close_outcome = dock.request_close(scope)?;
                     outcome.repaint |= !matches!(close_outcome, CloseOutcome::Vetoed);
                     outcome.close_outcome = Some(close_outcome);
+                    outcome.take_effects(dock);
                     Ok((PointerRoute::Dock, outcome))
                 }
                 TabStripHit::ScrollBackward => {
