@@ -1,28 +1,19 @@
 use std::collections::{HashMap, HashSet};
 
-use dockspace::geometry::{LogicalPoint, LogicalRect, LogicalSize};
-use dockspace::host::{
-    LogicalHost, LogicalPaintOutcome, SurfaceDisplayList, SurfaceDisplayStep, SurfaceMeasurer,
-    SurfaceMetrics,
-};
-use dockspace::model::{
-    DockAnchor, DockPlacement, DockspaceAxis, DockspaceLayout, ItemId, SurfaceId as DockSurfaceId,
-};
-use dockspace::policy::DockPolicy;
-use dockspace::runtime::{
-    DockspaceSession, DockspaceSubmittedAction, HostInputOutcome,
-    close::DockspaceClosePlan,
-    paint::{DockspaceReceiverRole, SurfacePresentationResult, SurfaceUnavailableReason},
-    persistence::DockspaceDocumentBootstrap,
-    pointer::{PointerDeviceKind, PointerId as DockPointerId},
+use dockspace::{
+    CloseOutcome, ClosePolicy, CloseResolution, CloseScope, DockDocument, DockLayout, DockNode,
+    DockPolicy, DockRoot, Dockspace, DragSource, DropZone, ExternalKey, ItemId, ItemKeyMap,
+    LayoutDirection, LogicalPoint, LogicalRect, LogicalSize, RootId, SurfaceId as DockSurfaceId,
+    TabDecl, TabKey, UnknownKeyPolicy,
 };
 use fret_core::{
-    CursorIcon, PointerId,
+    PointerId,
     input::InputDeviceId,
     text::{ResolvedTextStyle, TextLayoutCache},
 };
 use fret_dockspace::{
-    FretSurfaceMeasurer, PaneCapture, PanePlacement, PresentedPaneMap, TabTextNodes, pane_hit,
+    DockChromeState, DockInputController, PaneCapture, PanePlacement, SolvedSurface, StaticMetrics,
+    TabLabelMeasurer, TabTextNodes,
 };
 use fret_render::{DrawList, SurfaceMapping};
 
@@ -33,94 +24,74 @@ use super::{
 pub(super) const DOCK_SURFACE: DockSurfaceId = DockSurfaceId::new(1);
 pub(super) type DockContact = (InputDeviceId, PointerId);
 
-fn open_items(host: &LogicalHost) -> impl Iterator<Item = ItemId> + '_ {
-    host.view()
-        .surface(DOCK_SURFACE)
-        .into_iter()
-        .flat_map(|surface| {
-            surface
-                .main_root()
-                .into_iter()
-                .chain(surface.contained().filter_map(|pane| pane.root()))
-        })
-        .flat_map(|root| root.items())
+pub(super) fn dock_metrics() -> StaticMetrics {
+    StaticMetrics::with_min_pane_size(
+        LogicalSize::new(96.0, 68.0).expect("valid minimum dock pane size"),
+    )
+}
+
+fn policy() -> DockPolicy {
+    DockPolicy {
+        allow_contained_floating: true,
+        allow_multiview: false,
+        close: ClosePolicy::Confirm,
+        ..DockPolicy::default()
+    }
+}
+
+fn first_item_in_node(node: &DockNode, exclude: Option<ItemId>) -> Option<ItemId> {
+    match node {
+        DockNode::Pane(item) => (*item != exclude.unwrap_or(ItemId::new(0))).then_some(*item),
+        DockNode::Tabs { tabs, .. } => tabs.iter().find_map(|tab| match tab {
+            TabDecl::Item(item) => (*item != exclude.unwrap_or(ItemId::new(0))).then_some(*item),
+            TabDecl::Layout { node, .. } => first_item_in_node(node, exclude),
+        }),
+        DockNode::Split { children, .. } => children
+            .iter()
+            .find_map(|(child, _)| first_item_in_node(child, exclude)),
+        DockNode::Grid { children, .. } => children
+            .iter()
+            .find_map(|child| first_item_in_node(child, exclude)),
+    }
 }
 
 pub(super) struct DockContainer {
-    pub(super) host: LogicalHost,
+    pub(super) dock: Dockspace,
+    pub(super) chrome: DockChromeState,
+    pub(super) input: DockInputController,
+    pub(super) keys: Option<ItemKeyMap>,
     bindings: HashMap<ItemId, SurfaceId>,
     items: HashMap<SurfaceId, ItemId>,
     pub(super) presented: Option<DockPresentation>,
     pub(super) list: DrawList,
     pub(super) titles: TabTextNodes,
     pub(super) epoch: u64,
-    pub(super) pointers: HashMap<DockContact, DockPointerId>,
     pub(super) swallowed_release: HashSet<DockContact>,
     pub(super) hovered: HashMap<DockContact, ItemId>,
     pub(super) captures: HashMap<DockContact, PaneCapture>,
     pub(super) dock_presses: HashSet<DockContact>,
-    pub(super) raised_presses: HashSet<DockContact>,
     pub(super) physical_presses: HashMap<DockContact, PhysicalPress>,
     pub(super) file_target: Option<(SurfaceId, [f32; 2])>,
     pub(super) scroll: super::driver::DockScroll,
-    pub(super) workspace_focus: bool,
-    next_pointer: u64,
+    pub(super) pending_focus: Option<ItemId>,
+    pub(super) pending_closes: Vec<dockspace::ClosePlan>,
     pub(super) input_clock: std::time::Instant,
     pub(super) a11y: DockAccessibility,
     pub(super) closing: HashSet<SurfaceId>,
 }
 
 pub(super) struct DockPresentation {
-    pub(super) panes: PresentedPaneMap,
+    pub(super) surface: SolvedSurface,
     pub(super) mapping: SurfaceMapping,
-    resize_handles: Vec<(DockspaceReceiverRole, LogicalRect, CursorIcon)>,
-}
-
-impl DockPresentation {
-    pub(super) fn resize_cursor(
-        &self,
-        role: DockspaceReceiverRole,
-        bounds: LogicalRect,
-    ) -> Option<CursorIcon> {
-        self.resize_handles
-            .iter()
-            .rfind(|(handle, rect, _)| *handle == role && *rect == bounds)
-            .map(|(_, _, cursor)| *cursor)
-    }
-}
-
-fn dock_resize_cursor(horizontal: bool, vertical: bool) -> Option<CursorIcon> {
-    match (horizontal, vertical) {
-        (true, true) => Some(CursorIcon::Move),
-        (true, false) => Some(CursorIcon::ColResize),
-        (false, true) => Some(CursorIcon::RowResize),
-        (false, false) => None,
-    }
-}
-
-#[test]
-fn splitter_cursor_tracks_resize_axes_not_divider_orientation() {
-    assert_eq!(dock_resize_cursor(true, false), Some(CursorIcon::ColResize));
-    assert_eq!(dock_resize_cursor(false, true), Some(CursorIcon::RowResize));
-    assert_eq!(dock_resize_cursor(true, true), Some(CursorIcon::Move));
-    assert_eq!(dock_resize_cursor(false, false), None);
-}
-
-fn policy() -> DockPolicy {
-    let mut policy = DockPolicy::default();
-    policy.set_allow_contained_floating(true);
-    policy.set_allow_native_surfaces(false);
-    policy
 }
 
 impl DockContainer {
-    fn new(host: LogicalHost, bindings: HashMap<ItemId, SurfaceId>) -> Result<Self, HostError> {
-        if !host
-            .view()
-            .surfaces()
-            .map(|surface| surface.id())
-            .eq([DOCK_SURFACE])
-        {
+    fn new(
+        dock: Dockspace,
+        keys: Option<ItemKeyMap>,
+        bindings: HashMap<ItemId, SurfaceId>,
+    ) -> Result<Self, HostError> {
+        if dock.surfaces() != [DOCK_SURFACE] {
             return Err(HostError::Dock);
         }
         let items: HashMap<_, _> = bindings
@@ -128,80 +99,46 @@ impl DockContainer {
             .map(|(&item, &surface)| (surface, item))
             .collect();
         if items.len() != bindings.len()
-            || (host.session().document_id().is_some()
-                && open_items(&host).any(|item| !bindings.contains_key(&item)))
+            || (keys.is_some()
+                && dock
+                    .all_items()
+                    .into_iter()
+                    .any(|item| !bindings.contains_key(&item)))
         {
             return Err(HostError::Dock);
         }
         Ok(Self {
-            host,
+            dock,
+            chrome: DockChromeState::new(),
+            input: DockInputController::new(),
+            keys,
             bindings,
             items,
             presented: None,
             list: DrawList::new(),
             titles: TabTextNodes::new(),
             epoch: 0,
-            pointers: HashMap::new(),
             swallowed_release: HashSet::new(),
             hovered: HashMap::new(),
             captures: HashMap::new(),
             dock_presses: HashSet::new(),
-            raised_presses: HashSet::new(),
             physical_presses: HashMap::new(),
             file_target: None,
             scroll: Default::default(),
-            workspace_focus: false,
-            next_pointer: 1,
+            pending_focus: None,
+            pending_closes: Vec::new(),
             input_clock: std::time::Instant::now(),
             a11y: DockAccessibility::default(),
             closing: HashSet::new(),
         })
     }
 
-    pub(super) fn known_pointer(&self, contact: DockContact) -> Option<DockPointerId> {
-        if contact == (InputDeviceId::DEFAULT, PointerId::Mouse) {
-            return Some(dockspace::host::DEFAULT_MOUSE_POINTER);
-        }
-        self.pointers.get(&contact).copied()
+    pub(super) fn has_active_manipulation(&self) -> bool {
+        self.input.has_active_gesture(&self.dock)
     }
 
-    pub(super) fn pointer(&mut self, contact: DockContact) -> DockPointerId {
-        if let Some(pointer) = self.known_pointer(contact) {
-            return pointer;
-        }
-        *self.pointers.entry(contact).or_insert_with(|| {
-            self.next_pointer += 1;
-            DockPointerId::new(self.next_pointer)
-        })
-    }
-
-    pub(super) fn forget_pointer(&mut self, contact: DockContact) {
-        self.pointers.remove(&contact);
-    }
-
-    pub(super) fn active_manipulations(
-        &self,
-    ) -> impl Iterator<Item = (DockContact, DockPointerId)> + '_ {
-        std::iter::once((
-            (InputDeviceId::DEFAULT, PointerId::Mouse),
-            dockspace::host::DEFAULT_MOUSE_POINTER,
-        ))
-        .chain(
-            self.pointers
-                .iter()
-                .map(|(&contact, &pointer)| (contact, pointer)),
-        )
-        .filter(|&(_, pointer)| self.host.has_active_manipulation(pointer))
-    }
-
-    pub(super) fn report_focus(
-        &mut self,
-        focus: dockspace::runtime::DockspaceHostFocus,
-    ) -> Result<bool, HostError> {
-        let mut frame = self.host.session_mut().begin_host_frame()?;
-        frame.report_host_focus(DOCK_SURFACE, focus)?;
-        let report = frame.commit()?;
-        Ok(report.repaint_surfaces().contains(&DOCK_SURFACE))
+    pub(super) fn is_item_open(&self, item: ItemId) -> bool {
+        self.dock.item_location(item).is_some()
     }
 
     pub(super) fn item(&self, surface: SurfaceId) -> ItemId {
@@ -219,7 +156,7 @@ impl DockContainer {
     }
 
     pub(super) fn bound_item(&self, surface: SurfaceId) -> Option<ItemId> {
-        if self.host.session().document_id().is_some() {
+        if self.keys.is_some() {
             self.items.get(&surface).copied()
         } else {
             Some(ItemId::new(surface.0))
@@ -229,7 +166,7 @@ impl DockContainer {
     pub(super) fn placement(&self, surface: SurfaceId) -> Option<PanePlacement> {
         self.presented
             .as_ref()?
-            .panes
+            .surface
             .placement(self.bound_item(surface)?)
     }
 
@@ -239,108 +176,168 @@ impl DockContainer {
             return None;
         }
         let position = LogicalPoint::new(f64::from(point[0]), f64::from(point[1])).ok()?;
-        let (pane, local) = pane_hit(
-            self.host.session(),
-            &frame.panes,
-            position,
-            PointerDeviceKind::Mouse,
-        )?;
+        let (pane, local) = frame.surface.pane_hit(position)?;
         Some((self.surface(pane.item), local))
     }
 
-    pub(super) fn is_source_gap(&self, surface: SurfaceId) -> bool {
-        let Some(item) = self.bound_item(surface) else {
-            return false;
-        };
-        self.host.view().is_item_open(item)
-            && self
-                .presented
-                .as_ref()
-                .is_some_and(|frame| frame.panes.is_source_gap(item))
-    }
-
     pub(super) fn open_surfaces(&self) -> Vec<SurfaceId> {
-        open_items(&self.host)
+        self.dock
+            .all_items()
+            .into_iter()
             .map(|item| self.surface(item))
             .collect()
     }
 
+    fn main_anchor_node(&self, exclude: Option<ItemId>) -> Option<dockspace::NodeId> {
+        let layout = self.dock.to_layout();
+        let surf = layout.surfaces.iter().find(|s| s.id == DOCK_SURFACE)?;
+        let main = surf.main.as_ref()?;
+        let item = first_item_in_node(&main.node, exclude)?;
+        self.dock.item_location(item).map(|loc| loc.node)
+    }
+
+    fn default_float_bounds(&self) -> LogicalRect {
+        let (w, h) = self
+            .presented
+            .as_ref()
+            .map(|frame| {
+                let bounds = frame.surface.layout().bounds;
+                (bounds.width(), bounds.height())
+            })
+            .unwrap_or((800.0, 600.0));
+        let fw = (w * 0.55).clamp(200.0, w.max(200.0));
+        let fh = (h * 0.55).clamp(160.0, h.max(160.0));
+        let fx = ((w - fw) * 0.5).max(16.0);
+        let fy = ((h - fh) * 0.5).max(16.0);
+        LogicalRect::new(fx, fy, fw, fh)
+            .unwrap_or_else(|_| LogicalRect::new(48.0, 48.0, 420.0, 300.0).expect("float rect"))
+    }
+
     pub(super) fn show(&mut self, surface: SurfaceId) -> Result<(), HostError> {
         let item = self.bound_item(surface).ok_or(HostError::Dock)?;
-        let view = self.host.view();
-        let select = view.is_item_open(item);
-        let placement = view
-            .surface(DOCK_SURFACE)
-            .and_then(|surface| surface.main_root())
-            .and_then(|root| root.items().next().map(DockAnchor::Item))
-            .map_or(DockPlacement::Main(DOCK_SURFACE), DockPlacement::Center);
-        product(&mut self.host, |frame| {
-            if select {
-                frame.set_item_visibility_current(item, true)?;
-                frame.select_item_current(item)
-            } else {
-                frame.open_item_current(item, placement)
-            }
-        })
+        if self.is_item_open(item) {
+            let _ = self.dock.set_item_visibility(item, true)?;
+            let _ = self.dock.activate_item(item)?;
+            self.pending_focus = Some(item);
+            return Ok(());
+        }
+        if let Some(anchor) = self.main_anchor_node(None) {
+            self.dock.add_item(item, anchor, DropZone::Center, None)?;
+        } else {
+            let mut layout = self.dock.to_layout();
+            let surf = layout
+                .surfaces
+                .iter_mut()
+                .find(|s| s.id == DOCK_SURFACE)
+                .ok_or(HostError::Dock)?;
+            surf.main = Some(DockRoot::new(RootId::new(1), DockNode::tabs([item])));
+            self.dock.reset_layout(layout)?;
+        }
+        let _ = self.dock.activate_item(item);
+        self.pending_focus = Some(item);
+        Ok(())
     }
 
     pub(super) fn float(&mut self, surface: SurfaceId) -> Result<(), HostError> {
         let item = self.bound_item(surface).ok_or(HostError::Dock)?;
-        product(&mut self.host, |frame| {
-            frame.float_item_current(item, DOCK_SURFACE)
-        })
+        let loc = self.dock.item_location(item).ok_or(HostError::Dock)?;
+        let layout = self.dock.to_layout();
+        if let Some(fl) = layout
+            .surfaces
+            .iter()
+            .find(|s| s.id == DOCK_SURFACE)
+            .and_then(|s| s.floating.iter().find(|f| f.root.id == loc.root))
+            && self.dock.items_in_root(loc.root).len() <= 1
+        {
+            let _ = self.dock.bring_floating_to_front(DOCK_SURFACE, fl.id)?;
+            self.pending_focus = Some(item);
+            return Ok(());
+        }
+        let source = if loc.tab_index.is_some() {
+            DragSource::Tab {
+                tabs: loc.node,
+                key: TabKey::Item(item),
+            }
+        } else {
+            DragSource::Pane(loc.node)
+        };
+        let bounds = self.default_float_bounds();
+        self.dock.float_source(source, DOCK_SURFACE, bounds, None)?;
+        self.pending_focus = Some(item);
+        Ok(())
     }
 
     pub(super) fn dock_back(&mut self, surface: SurfaceId) -> Result<(), HostError> {
         let item = self.bound_item(surface).ok_or(HostError::Dock)?;
-        let placement = self
-            .host
-            .view()
-            .surface(DOCK_SURFACE)
-            .and_then(|surface| surface.main_root())
-            .and_then(|root| root.items().find(|&candidate| candidate != item))
-            .map_or(DockPlacement::Main(DOCK_SURFACE), |anchor| {
-                DockPlacement::Center(DockAnchor::Item(anchor))
-            });
-        product(&mut self.host, |frame| {
-            frame.dock_item_current(item, placement)
-        })
+        let loc = self.dock.item_location(item).ok_or(HostError::Dock)?;
+        let layout = self.dock.to_layout();
+        let dock_surf = layout
+            .surfaces
+            .iter()
+            .find(|s| s.id == DOCK_SURFACE)
+            .ok_or(HostError::Dock)?;
+        let Some(_floating) = dock_surf.floating.iter().find(|f| f.root.id == loc.root) else {
+            return Err(HostError::Dock);
+        };
+        let anchor = self.main_anchor_node(Some(item));
+        self.dock.remove_item(item)?;
+        let _ = self.dock.drain_events();
+        if let Some(node) = anchor {
+            self.dock.add_item(item, node, DropZone::Center, None)?;
+        } else {
+            let mut next = self.dock.to_layout();
+            let surf = next
+                .surfaces
+                .iter_mut()
+                .find(|s| s.id == DOCK_SURFACE)
+                .ok_or(HostError::Dock)?;
+            surf.main = Some(DockRoot::new(RootId::new(1), DockNode::tabs([item])));
+            self.dock.reset_layout(next)?;
+        }
+        let _ = self.dock.activate_item(item);
+        self.pending_focus = Some(item);
+        Ok(())
+    }
+
+    pub(super) fn record_close_outcome(&mut self, outcome: CloseOutcome) {
+        match outcome {
+            CloseOutcome::Pending(plan) => self.pending_closes.push(plan),
+            CloseOutcome::Closed { items } => {
+                for item in items {
+                    self.closing.insert(self.surface(item));
+                }
+            }
+            CloseOutcome::Vetoed => {}
+        }
     }
 
     pub(super) fn request_close(&mut self, surface: SurfaceId) -> Result<(), HostError> {
         let item = self.bound_item(surface).ok_or(HostError::Dock)?;
-        let mut frame = self.host.session_mut().begin_host_frame()?;
-        frame.request_close_item_current(item)?;
-        frame.complete_unpainted_surfaces(SurfaceUnavailableReason::Deferred)?;
-        frame.commit()?;
+        let outcome = self.dock.request_close(CloseScope::Item(item))?;
+        self.record_close_outcome(outcome);
         Ok(())
     }
 
     pub(super) fn resolve_close(
         &mut self,
-        plan: &DockspaceClosePlan,
+        plan: &dockspace::ClosePlan,
         decision: CloseDecision,
     ) -> Result<(), HostError> {
         let decision = match decision {
-            CloseDecision::Allow => dockspace::close::CloseDecision::Allow,
-            CloseDecision::Cancel => dockspace::close::CloseDecision::Veto,
+            CloseDecision::Allow => dockspace::CloseDecision::Approve,
+            CloseDecision::Cancel => dockspace::CloseDecision::Veto,
             CloseDecision::Defer => return Ok(()),
         };
-        let mut frame = self.host.session_mut().begin_host_frame()?;
-        let items: Vec<_> = frame.pending_close_decisions(plan.request()).collect();
-        for item in items {
-            frame.resolve_close(plan.request(), item.token(), decision)?;
-            if decision == dockspace::close::CloseDecision::Veto {
-                break;
-            }
-        }
-        frame.complete_unpainted_surfaces(SurfaceUnavailableReason::Deferred)?;
-        frame.commit()?;
-        if decision == dockspace::close::CloseDecision::Allow {
-            for item in plan.items() {
-                if !self.host.view().is_item_open(item.item()) {
-                    self.closing.insert(self.surface(item.item()));
+        for entry in &plan.pending_items {
+            match self.dock.resolve_close(entry.token, decision) {
+                CloseResolution::Completed { closed_items, .. } => {
+                    for item in closed_items {
+                        self.closing.insert(self.surface(item));
+                    }
+                    break;
                 }
+                CloseResolution::Cancelled { .. } | CloseResolution::Stale => break,
+                CloseResolution::Waiting { .. } => {}
             }
         }
         Ok(())
@@ -352,13 +349,10 @@ impl DockContainer {
         text: &mut TextLayoutCache,
         size: [f32; 2],
         scale: f32,
-    ) -> Result<LogicalPaintOutcome<SurfaceDisplayList>, HostError> {
+    ) -> Result<SolvedSurface, HostError> {
         let bounds = LogicalRect::new(0.0, 0.0, f64::from(size[0]), f64::from(size[1]))
             .map_err(|_| HostError::Dock)?;
-        let minimum = LogicalSize::new(96.0, 68.0).map_err(|_| HostError::Dock)?;
-        let metrics = SurfaceMetrics::new(bounds)
-            .with_pane_sizing(minimum)
-            .with_default_overflow_controls();
+        let metrics = dock_metrics();
         for surface in self.open_surfaces() {
             self.titles.set_title(
                 self.item(surface),
@@ -366,68 +360,19 @@ impl DockContainer {
             );
         }
         let mut measurer =
-            FretSurfaceMeasurer::new(text, &mut self.titles, chrome_text_style(), scale, metrics);
-        Ok(self
-            .host
-            .paint_display_list_with(DOCK_SURFACE, |request| measurer.measure_request(request))?)
+            TabLabelMeasurer::new(text, &mut self.titles, chrome_text_style(), scale);
+        Ok(self.chrome.solve(
+            &self.dock,
+            DOCK_SURFACE,
+            bounds,
+            LayoutDirection::Ltr,
+            &metrics,
+            &mut measurer,
+        )?)
     }
 
-    pub(super) fn publish(
-        &mut self,
-        display: &SurfaceDisplayList,
-        token: dockspace::host::LogicalPresentationToken,
-        mapping: SurfaceMapping,
-        presented: bool,
-    ) -> Result<(bool, bool), HostError> {
-        let result = if presented {
-            SurfacePresentationResult::Presented
-        } else {
-            SurfacePresentationResult::Dropped
-        };
-        // LogicalHost's token only exposes its artifacts when consumed. Settle the
-        // affine outputs with the same report-and-commit protocol as finish_presentation.
-        let outputs = token.into_outputs();
-        let artifact = outputs
-            .first()
-            .ok_or(HostError::Dock)?
-            .presentation_artifact();
-        let session = self.host.session_mut();
-        session
-            .report_surface_presentations(outputs, result)
-            .map_err(dockspace::host::LogicalPresentationError::from)?;
-        let report = session.begin_host_frame()?.commit()?;
-        let accepted = presented
-            && report
-                .surface_presentation_commits()
-                .iter()
-                .any(|commit| commit.presents(artifact));
-        if accepted {
-            self.presented = Some(DockPresentation {
-                panes: PresentedPaneMap::from_display_list(display, artifact),
-                mapping,
-                resize_handles: display
-                    .steps()
-                    .iter()
-                    .filter_map(|step| match step {
-                        SurfaceDisplayStep::Splitter(splitter) if splitter.operable => Some((
-                            DockspaceReceiverRole::Splitter,
-                            splitter.hit_bounds,
-                            dock_resize_cursor(
-                                splitter.axis == DockspaceAxis::Horizontal,
-                                splitter.axis == DockspaceAxis::Vertical,
-                            )?,
-                        )),
-                        SurfaceDisplayStep::SplitterJunction(junction) => Some((
-                            DockspaceReceiverRole::SplitterJunction,
-                            junction.hit_bounds,
-                            dock_resize_cursor(junction.has_horizontal, junction.has_vertical)?,
-                        )),
-                        _ => None,
-                    })
-                    .collect(),
-            });
-        }
-        Ok((accepted, report.repaint_surfaces().contains(&DOCK_SURFACE)))
+    pub(super) fn commit_presentation(&mut self, surface: SolvedSurface, mapping: SurfaceMapping) {
+        self.presented = Some(DockPresentation { surface, mapping });
     }
 }
 
@@ -440,50 +385,29 @@ pub(super) fn chrome_text_style() -> ResolvedTextStyle<'static> {
     }
 }
 
-fn product(
-    host: &mut LogicalHost,
-    submit: impl FnOnce(
-        &mut dockspace::runtime::DockspaceHostFrame<'_>,
-    )
-        -> Result<DockspaceSubmittedAction, dockspace::runtime::DockspaceRuntimeError>,
-) -> Result<(), HostError> {
-    let mut frame = host.session_mut().begin_host_frame()?;
-    let action = submit(&mut frame)?;
-    frame.complete_unpainted_surfaces(SurfaceUnavailableReason::Deferred)?;
-    let report = frame.commit()?;
-    match report.submitted_action_outcome(action) {
-        Some(HostInputOutcome::ProductActionApplied(_)) => Ok(()),
-        _ => Err(HostError::Dock),
-    }
-}
-
 impl HostSession {
     /// Installs a contained docking workspace before the native event loop starts.
     /// Numeric item IDs correspond to the IDs passed to `add_tab`.
-    pub fn set_dockspace(&mut self, layout: DockspaceLayout) -> Result<(), HostError> {
-        self.install_dock(DockContainer::new(
-            LogicalHost::from_layout(layout, policy())?,
-            HashMap::new(),
-        )?)
+    pub fn set_dockspace(&mut self, layout: DockLayout) -> Result<(), HostError> {
+        let dock = Dockspace::from_layout(layout, policy())?;
+        self.install_dock(DockContainer::new(dock, None, HashMap::new())?)
     }
 
-    /// Installs a workspace with an upstream document binding for JSON snapshots.
+    /// Installs a workspace with an upstream external key map for JSON snapshots.
     pub fn set_dockspace_document(
         &mut self,
-        layout: DockspaceLayout,
-        bootstrap: DockspaceDocumentBootstrap,
+        layout: DockLayout,
+        keys: ItemKeyMap,
         panes: impl IntoIterator<Item = (ItemId, SurfaceId)>,
     ) -> Result<(), HostError> {
-        let session = DockspaceSession::from_persistent_layout(layout, policy(), bootstrap)?;
+        let dock = Dockspace::from_layout(layout, policy())?;
         let mut bindings = HashMap::new();
         for (item, surface) in panes {
-            if session.external_key_for_item(item).is_none()
-                || bindings.insert(item, surface).is_some()
-            {
+            if keys.key_of(item).is_none() || bindings.insert(item, surface).is_some() {
                 return Err(HostError::Dock);
             }
         }
-        self.install_dock(DockContainer::new(LogicalHost::new(session)?, bindings)?)
+        self.install_dock(DockContainer::new(dock, Some(keys), bindings)?)
     }
 
     /// Cold-start restore of a dockspace document. On rejection the installed fallback is unchanged.
@@ -492,22 +416,30 @@ impl HostSession {
         json: &[u8],
         panel_id: impl Fn(&str) -> Option<SurfaceId>,
     ) -> Result<(), HostError> {
-        let keys = std::cell::RefCell::new(HashMap::new());
+        let text = std::str::from_utf8(json).map_err(|_| HostError::Dock)?;
+        let document = DockDocument::from_json(text)?;
+        let mut keys = ItemKeyMap::new();
+        let mut recognized: HashMap<ExternalKey, SurfaceId> = HashMap::new();
         let surfaces = &self.surfaces;
-        let session = DockspaceSession::from_document_json(json, policy(), |_, key| {
-            let Some(surface) = panel_id(key).filter(|surface| surfaces.contains_key(surface))
-            else {
-                return false;
-            };
-            keys.borrow_mut().insert(key.to_owned(), surface);
-            true
-        })?;
-        let bindings = keys
-            .into_inner()
-            .into_iter()
-            .filter_map(|(key, surface)| Some((session.item_id_for_external_key(&key)?, surface)))
+        let (layout, report) =
+            document.into_layout_with_policy(&mut keys, UnknownKeyPolicy::KeepVisible, |key| {
+                let Some(surface) =
+                    panel_id(key.as_str()).filter(|surface| surfaces.contains_key(surface))
+                else {
+                    return false;
+                };
+                recognized.insert(key.clone(), surface);
+                true
+            })?;
+        if !report.unknown_keys.is_empty() {
+            return Err(HostError::Dock);
+        }
+        let bindings: HashMap<_, _> = keys
+            .iter()
+            .filter_map(|(item, key)| Some((item, *recognized.get(key)?)))
             .collect();
-        self.install_dock(DockContainer::new(LogicalHost::new(session)?, bindings)?)
+        let dock = Dockspace::from_layout(layout, policy())?;
+        self.install_dock(DockContainer::new(dock, Some(keys), bindings)?)
     }
 
     fn install_dock(&mut self, dock: DockContainer) -> Result<(), HostError> {
@@ -525,13 +457,10 @@ impl HostSession {
 
     /// Saves the upstream layout document, including its stable external pane keys.
     pub fn snapshot_workspace(&mut self) -> Result<Vec<u8>, HostError> {
-        Ok(self
-            .dock
-            .as_mut()
-            .ok_or(HostError::Dock)?
-            .host
-            .session_mut()
-            .save_document_json()?)
+        let dock = self.dock.as_ref().ok_or(HostError::Dock)?;
+        let keys = dock.keys.as_ref().ok_or(HostError::Dock)?;
+        let document = dock.dock.save_document(keys, None)?;
+        Ok(document.to_json_pretty()?.into_bytes())
     }
 
     pub(super) fn window_for_surface(&self, surface: SurfaceId) -> Option<HostWindowId> {
@@ -539,7 +468,7 @@ impl HostSession {
             dock.placement(surface).is_some()
                 || dock
                     .bound_item(surface)
-                    .is_some_and(|item| dock.host.view().is_item_open(item))
+                    .is_some_and(|item| dock.is_item_open(item))
         }) {
             return Some(HostWindowId::PRIMARY);
         }

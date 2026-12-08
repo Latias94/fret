@@ -75,6 +75,10 @@ def workspace(root: Path, core: Path, kits: Path) -> None:
         features = ', features = ["hot-reload"]' if name == "fret-host" else ""
         dependencies.append(f'{name} = {{ version = "={packages[name][0]}", default-features = false{features} }}')
     patches = [f'{name} = {{ path = {json.dumps(path)} }}' for name, (_, path) in sorted(packages.items())]
+    patches.extend([
+        'dockspace = { git = "https://github.com/Latias94/dockspace.git", branch = "main" }',
+        'dockspace_chrome = { git = "https://github.com/Latias94/dockspace.git", branch = "main" }',
+    ])
     (root / "Cargo.toml").write_text("\n".join([
         '[package]', 'name = "fret-packaged-smoke"', 'version = "0.0.0"', 'edition = "2024"',
         '[workspace]', 'resolver = "2"', f"members = {json.dumps(members)}",

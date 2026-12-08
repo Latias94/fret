@@ -113,7 +113,7 @@ ALLOWED_EXTERNAL_DEPS = {
     "fret-bindgen": {"syn", "quote", "thiserror"},
     "fret-canvas": set(),
     "fret-cpu": {"rustc-hash", "smallvec", "swash"},
-    "fret-dockspace": {"dockspace"},
+    "fret-dockspace": {"dockspace", "dockspace_chrome"},
     "fret-lsp": {"dunce", "serde_json", "tempfile", "tokio", "tower-lsp-server"},
     "fret-tooling": {"serde", "serde_json", "sha2", "thiserror"},
     "fret-wgpu": {"bytemuck", "etagere", "rustc-hash", "swash", "thiserror", "vello_gpu", "wgpu"},
@@ -359,7 +359,12 @@ def declared_package_names(dependencies: dict) -> set[str]:
 
 
 def check_dependency_policy(
-    path: Path, dependencies: set[str], errors: list[str], *, workspace_member: bool = True,
+    path: Path,
+    dependencies: set[str],
+    errors: list[str],
+    *,
+    workspace_member: bool = True,
+    package_name: str | None = None,
 ) -> None:
     if path.is_relative_to(ROOT):
         path = path.relative_to(ROOT)
@@ -367,8 +372,11 @@ def check_dependency_policy(
         errors.append(f"{path.as_posix()}: chrono is forbidden in Fret workspace dependencies")
     if "fret-dock" in dependencies:
         errors.append(f"{path.as_posix()}: fret-dock is a retired package")
-    if "dockspace" in dependencies and path not in DOCKSPACE_OWNERS:
-        errors.append(f"{path.as_posix()}: dockspace may only be declared by fret-host and fret-dockspace")
+    for dep in ("dockspace", "dockspace_chrome"):
+        if dep == "dockspace" and not workspace_member and package_name == "dockspace_chrome":
+            continue
+        if dep in dependencies and path not in DOCKSPACE_OWNERS:
+            errors.append(f"{path.as_posix()}: {dep} may only be declared by fret-host and fret-dockspace")
 
 
 def check_patches(path: Path, manifest: dict, errors: list[str]) -> None:
@@ -402,8 +410,11 @@ def check_workspace(manifest: str, allowed: dict[str, set[str]], errors: list[st
         if pkg["id"] not in members:
             # Product lockfiles catch chrono when they enter resolution.
             check_dependency_policy(
-                Path(pkg["manifest_path"]), {dep["name"] for dep in pkg["dependencies"]}, errors,
+                Path(pkg["manifest_path"]),
+                {dep["name"] for dep in pkg["dependencies"]},
+                errors,
                 workspace_member=False,
+                package_name=pkg["name"],
             )
 
     unknown = sorted(set(packages) - set(allowed))

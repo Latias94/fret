@@ -2,14 +2,7 @@
 
 use std::{collections::HashMap, sync::Arc, time::Instant};
 
-use dockspace::geometry::LogicalPoint;
-use dockspace::host::{LogicalPointerEvent, PointerClearance};
-use dockspace::model::ItemId;
-use dockspace::runtime::pointer::{
-    HostPointerEvent, PointerButton as DockButton, PointerCancelReason, PointerDeviceKind,
-    PointerEventMetadata, ScrollCancelReason, ScrollDelta, ScrollDeviceId, ScrollEvent,
-    ScrollModifiers, ScrollMomentum, ScrollPhase as DockScrollPhase, ScrollSequenceId,
-};
+use dockspace::{DragModifiers, ItemId, LogicalPoint};
 use fret_core::input::{
     InputDeviceId, PointerPhase as Mouse, ScrollPhase, ScrollSample, ScrollSessionState,
     ScrollSourceId,
@@ -20,7 +13,7 @@ use fret_core::{
     CursorIcon, FrameStage, InputEvent, InputOrigin, InputResponse, InputSample, Modifiers,
     PointerButton, PointerId, UiTree,
 };
-use fret_dockspace::{PaneCapture, PointerRoute, pane_hit, raises_contained, route_pointer};
+use fret_dockspace::{DockInputOutcome, PaneCapture, PointerClearance, PointerRoute, SurfaceHit};
 use winit::dpi::PhysicalPosition;
 use winit::event::{
     DeviceEvent, DeviceId, ElementState, Ime, Modifiers as NativeModifiers, MouseScrollDelta,
@@ -31,7 +24,9 @@ use winit::event_loop::{ActiveEventLoop, DeviceEvents};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::WindowId;
 
-use super::super::docking::{DOCK_SURFACE, DockContact};
+#[cfg(test)]
+use super::super::docking::DOCK_SURFACE;
+use super::super::docking::{DockContact, dock_metrics};
 use super::super::input::{
     MOMENTUM_HANDOFF_WINDOW, NativeScroll, PhysicalPress, ScrollMotion,
     cancel_intercepted_key_chord, dispatch_surface_input, intercept_skips_input,
@@ -292,72 +287,21 @@ impl DockScroll {
         }
     }
 
-    fn sample(&self, scroll: NativeScroll) -> Option<(ScrollEvent, Option<ScrollReceiver>)> {
-        let ScrollSample {
-            source,
-            phase,
-            delta,
-            ..
-        } = scroll.sample;
-        let device = ScrollDeviceId::new(source.device.0);
-        let sequence = ScrollSequenceId::new(source.sequence.0);
+    fn sample(&self, scroll: NativeScroll) -> Option<Option<ScrollReceiver>> {
+        let ScrollSample { source, phase, .. } = scroll.sample;
         let active = self
             .sequences
             .get(&(source.device, source.pointer))
             .filter(|stream| stream.source == source);
         let receiver = active.map(|stream| stream.receiver);
-        let [x, y] = delta.map(f64::from);
-        let delta = ScrollDelta::LogicalPoints { x, y };
-        let await_momentum = scroll.state == Some(ScrollSessionState::AwaitMomentum);
-        let (sample, receiver) = match (scroll.state, phase, receiver) {
-            (None, _, _) => (DockScrollPhase::Discrete { delta }, None),
-            (_, ScrollPhase::Started, _) | (_, ScrollPhase::Moved, None) => (
-                DockScrollPhase::Begin {
-                    sequence,
-                    delta: Some(delta),
-                },
-                None,
-            ),
-            (_, ScrollPhase::Moved, Some(_)) => {
-                (DockScrollPhase::Update { sequence, delta }, receiver)
+        match (scroll.state, phase, receiver) {
+            (None, _, _) => Some(None),
+            (_, ScrollPhase::Started, _) | (_, ScrollPhase::Moved, None) => Some(None),
+            (_, ScrollPhase::Moved | ScrollPhase::Ended | ScrollPhase::Cancelled, Some(_)) => {
+                Some(receiver)
             }
-            // Keep the dock provider's sequence open over the native finger-to-momentum gap.
-            (_, ScrollPhase::Ended, Some(ScrollReceiver::Dock)) if await_momentum => {
-                (DockScrollPhase::Update { sequence, delta }, receiver)
-            }
-            (_, ScrollPhase::Ended, Some(_)) => (
-                DockScrollPhase::End {
-                    sequence,
-                    delta: Some(delta),
-                },
-                receiver,
-            ),
-            (_, ScrollPhase::Cancelled, Some(_)) => (
-                DockScrollPhase::Cancel {
-                    sequence,
-                    reason: ScrollCancelReason::PlatformCancelled,
-                },
-                receiver,
-            ),
-            _ => return None,
-        };
-        let Modifiers {
-            shift,
-            ctrl,
-            alt,
-            meta,
-            ..
-        } = scroll.modifiers;
-        let modifiers = ScrollModifiers::new(shift, ctrl, alt, meta);
-        let momentum = if scroll.state == Some(ScrollSessionState::NativeMomentum) {
-            ScrollMomentum::Momentum
-        } else {
-            ScrollMomentum::Unknown
-        };
-        Some((
-            ScrollEvent::new(device, sample, momentum, modifiers),
-            receiver,
-        ))
+            _ => None,
+        }
     }
 
     fn remember(&mut self, scroll: NativeScroll, receiver: ScrollReceiver) {
@@ -461,8 +405,7 @@ mod scroll_source_tests {
         assert_eq!((tick.sample.source.device, tick.sample.source.pointer), b);
         assert!(tick.sample.source.sequence.0 > source.sequence.0);
         assert_eq!(tick.sample.time_ns, 11_000_000);
-        let (event, receiver) = dock.sample(tick).unwrap();
-        assert!(matches!(event.phase(), DockScrollPhase::Discrete { .. }));
+        let receiver = dock.sample(tick).unwrap();
         assert!(receiver.is_none());
         dock.remember(tick, ScrollReceiver::Dock);
 
@@ -470,11 +413,10 @@ mod scroll_source_tests {
             sample(&mut trackpad, &mut native, a, track(ScrollPhase::Moved), 12).unwrap();
         assert_eq!(momentum.state, Some(ScrollSessionState::NativeMomentum));
         assert_eq!(momentum.sample.source, source);
-        assert!(
-            matches!(dock.sample(momentum), Some((event, Some(ScrollReceiver::Dock)))
-            if matches!(event.phase(), DockScrollPhase::Update { sequence, .. }
-                if sequence == ScrollSequenceId::new(source.sequence.0)))
-        );
+        assert!(matches!(
+            dock.sample(momentum),
+            Some(Some(ScrollReceiver::Dock))
+        ));
         dock.remember(momentum, ScrollReceiver::Dock);
 
         let retired = dock.retire(|_| true);
@@ -486,7 +428,7 @@ mod scroll_source_tests {
         assert!(sample(&mut trackpad, &mut native, a, track(ScrollPhase::Moved), 15).is_none());
         assert!(matches!(
             dock.sample(momentum),
-            Some((_, Some(ScrollReceiver::Blocked)))
+            Some(Some(ScrollReceiver::Blocked))
         ));
 
         let other_start = sample(
@@ -523,10 +465,10 @@ mod scroll_source_tests {
             )
             .unwrap();
             assert_eq!(moved.sample.source, started.sample.source);
-            assert!(
-                matches!(dock.sample(moved), Some((event, Some(ScrollReceiver::Dock)))
-                if matches!(event.phase(), DockScrollPhase::Update { .. }))
-            );
+            assert!(matches!(
+                dock.sample(moved),
+                Some(Some(ScrollReceiver::Dock))
+            ));
         }
     }
 }
@@ -1874,62 +1816,64 @@ impl<A: HostApp> Driver<A> {
         else {
             return false;
         };
-        let active: Vec<_> = dock
-            .active_manipulations()
-            .filter(|&(source, _)| only.is_none_or(|only| only == source))
+        let matching_presses: Vec<_> = dock
+            .dock_presses
+            .iter()
+            .copied()
+            .filter(|&source| only.is_none_or(|only| only == source))
             .collect();
-        for &(source, pointer) in &active {
-            match dock.host.cancel_pointer(
-                pointer,
-                DOCK_SURFACE,
-                PointerCancelReason::ExplicitCancellation,
-            ) {
-                Ok(_) => {
-                    dock.swallowed_release.insert(source);
-                    dock.dock_presses.remove(&source);
-                    dock.raised_presses.remove(&source);
-                }
-                Err(error) => self.app.on_error(id, &error.to_string()),
-            }
+        let has_gesture = dock.has_active_manipulation();
+        let has_popup = only.is_none() && dock.chrome.has_open_popup();
+        if !has_gesture && !has_popup {
+            return false;
         }
-        if !active.is_empty() {
+        if only.is_some() && matching_presses.is_empty() {
+            return false;
+        }
+        let cancelled = dock.input.cancel(&mut dock.dock, &mut dock.chrome);
+        for &source in &matching_presses {
+            dock.swallowed_release.insert(source);
+            dock.dock_presses.remove(&source);
+        }
+        if cancelled {
             if let Some(window) = self.session.windows.get_mut(&id)
-                && active
-                    .iter()
-                    .any(|&((_, pointer), _)| pointer == PointerId::Mouse)
-                && dock.active_manipulations().next().is_none()
+                && (only.is_none()
+                    || matching_presses
+                        .iter()
+                        .any(|&(_, pointer)| pointer == PointerId::Mouse))
+                && !dock.has_active_manipulation()
             {
                 window.set_dock_cursor(None);
             }
-            if self.session.drag.is_empty() && dock.active_manipulations().next().is_none() {
+            if self.session.drag.is_empty() && !dock.has_active_manipulation() {
                 event_loop.listen_device_events(DeviceEvents::WhenFocused);
             }
             self.request_dock_redraw();
         }
-        !active.is_empty()
+        cancelled
     }
 
-    fn submit_dock_pointer(
-        &mut self,
-        event_loop: &dyn ActiveEventLoop,
-        logical: LogicalPointerEvent,
-    ) {
-        let dock = self.session.dock.as_mut().expect("docked window");
-        match dock.host.submit_pointer(logical) {
-            Ok(report) => {
-                if dock.active_manipulations().next().is_some() {
-                    event_loop.listen_device_events(DeviceEvents::Always);
-                } else if self.session.drag.is_empty() {
-                    event_loop.listen_device_events(DeviceEvents::WhenFocused);
-                }
-                if report.repaint_surfaces().contains(&DOCK_SURFACE) {
-                    self.request_dock_redraw();
-                }
-                if let Err(error) = self.approve_dock_closes(event_loop) {
-                    self.app.on_error(HostWindowId::PRIMARY, &error.to_string());
-                }
+    fn apply_dock_outcome(&mut self, event_loop: &dyn ActiveEventLoop, outcome: DockInputOutcome) {
+        let has_pending_closes = {
+            let dock = self.session.dock.as_mut().expect("docked window");
+            if let Some(focus) = outcome.focus_item {
+                dock.pending_focus = Some(focus);
             }
-            Err(error) => self.app.on_error(HostWindowId::PRIMARY, &error.to_string()),
+            if let Some(close) = outcome.close_outcome {
+                dock.record_close_outcome(close);
+            }
+            if dock.has_active_manipulation() {
+                event_loop.listen_device_events(DeviceEvents::Always);
+            } else if self.session.drag.is_empty() {
+                event_loop.listen_device_events(DeviceEvents::WhenFocused);
+            }
+            !dock.pending_closes.is_empty()
+        };
+        if outcome.repaint {
+            self.request_dock_redraw();
+        }
+        if has_pending_closes && let Err(error) = self.approve_dock_closes(event_loop) {
+            self.app.on_error(HostWindowId::PRIMARY, &error.to_string());
         }
     }
 
@@ -1951,8 +1895,6 @@ impl<A: HostApp> Driver<A> {
                 window.set_dock_cursor(None);
             }
         }
-        let pointer = dock.known_pointer(contact);
-        dock.forget_pointer(contact);
         dock.physical_presses.remove(&contact);
         dock.swallowed_release.remove(&contact);
         let hovered = dock.hovered.remove(&contact);
@@ -1962,18 +1904,10 @@ impl<A: HostApp> Driver<A> {
             .map(|capture| capture.placement.item)
             .or(hovered)
             .map(|item| dock.surface(item));
-        let dock_press = dock.dock_presses.remove(&contact) | dock.raised_presses.remove(&contact);
-        if let Some(pointer) = pointer
-            && (dock_press || dock.host.has_active_manipulation(pointer))
-        {
-            if let Err(error) = dock.host.cancel_pointer(
-                pointer,
-                DOCK_SURFACE,
-                PointerCancelReason::ExplicitPlatformCancellation,
-            ) {
-                self.app.on_error(id, &error.to_string());
-            }
-            if self.session.drag.is_empty() && dock.active_manipulations().next().is_none() {
+        let dock_press = dock.dock_presses.remove(&contact);
+        if dock_press && dock.has_active_manipulation() {
+            dock.input.cancel(&mut dock.dock, &mut dock.chrome);
+            if self.session.drag.is_empty() && !dock.has_active_manipulation() {
                 event_loop.listen_device_events(DeviceEvents::WhenFocused);
             }
             self.request_dock_redraw();
@@ -2076,7 +2010,7 @@ impl<A: HostApp> Driver<A> {
             }
             InputEvent::PointerLeave { .. } => {
                 if source == PointerId::Mouse
-                    && dock.active_manipulations().next().is_none()
+                    && !dock.has_active_manipulation()
                     && let Some(window) = self.session.windows.get_mut(&id)
                 {
                     window.set_dock_cursor(None);
@@ -2101,11 +2035,7 @@ impl<A: HostApp> Driver<A> {
                 },
                 |device| self.session.drag.native.cursor(id, device).outside,
             );
-            if outside
-                && dock
-                    .known_pointer(contact)
-                    .is_some_and(|pointer| dock.host.has_active_manipulation(pointer))
-            {
+            if outside && dock.dock_presses.contains(&contact) && dock.has_active_manipulation() {
                 self.retire_dock_pointer(event_loop, contact, press);
                 return None;
             }
@@ -2114,197 +2044,324 @@ impl<A: HostApp> Driver<A> {
         if matches!(phase, Mouse::Up(PointerButton::Primary))
             && dock.swallowed_release.remove(&contact)
         {
-            dock.forget_pointer(contact);
             dock.physical_presses.remove(&contact);
             return None;
         }
-        let pointer = dock.pointer(contact);
-        let device = match source {
-            PointerId::Mouse => PointerDeviceKind::Mouse,
-            PointerId::Touch(_) => PointerDeviceKind::Touch,
-            PointerId::Pen(_) => PointerDeviceKind::Pen,
-            PointerId::Ray(_) => PointerDeviceKind::Unknown,
-        };
         let window = self.session.windows.get_mut(&id)?;
-        let frame = dock.presented.as_ref()?;
-        let map = &frame.panes;
-        let capture = dock.captures.get(&contact).copied();
         let position = LogicalPoint::new(f64::from(point[0]), f64::from(point[1])).ok();
-        let clearance = if window.occluded || !frame.mapping.contains_logical_point(point) {
-            PointerClearance::Blocked
-        } else {
-            position
-                .and_then(|position| pane_hit(dock.host.session(), map, position, device))
-                .and_then(|(pane, local)| {
-                    let surface = dock.surface(pane.item);
-                    let (ui, _) = self.session.surfaces.get(&surface)?;
-                    Some(self.app.pointer_clearance(surface, ui, local))
-                })
-                .unwrap_or(PointerClearance::Unobstructed)
+        let (clearance, frame_bounds_ok) = {
+            let frame = dock.presented.as_ref()?;
+            let in_bounds = !window.occluded && frame.mapping.contains_logical_point(point);
+            let clearance = if !in_bounds {
+                PointerClearance::Blocked
+            } else {
+                position
+                    .and_then(|pos| frame.surface.pane_hit(pos))
+                    .and_then(|(pane, local)| {
+                        let surface = dock.surface(pane.item);
+                        let (ui, _) = self.session.surfaces.get(&surface)?;
+                        Some(self.app.pointer_clearance(surface, ui, local))
+                    })
+                    .unwrap_or(PointerClearance::Unobstructed)
+            };
+            (clearance, in_bounds)
         };
-        let button_to_dock = |button| match button {
-            PointerButton::Primary => DockButton::Primary,
-            PointerButton::Secondary => DockButton::Secondary,
-            PointerButton::Middle => DockButton::Middle,
-            PointerButton::Other(other) => DockButton::Other(other),
+        let _ = frame_bounds_ok;
+
+        let scroll_delta = match phase {
+            Mouse::Wheel(delta, _) | Mouse::TrackpadScroll(delta, ..) => Some(delta),
+            _ => None,
         };
-        let sample = match phase {
-            Mouse::Down(button) => HostPointerEvent::ButtonPressed(button_to_dock(button)),
-            Mouse::Up(button) if source != PointerId::Mouse => {
-                HostPointerEvent::ContactEnded(button_to_dock(button))
+        if let Some(delta) = scroll_delta {
+            let existing_receiver = scroll_sample.and_then(|s| dock.scroll.sample(s))?;
+            let frame = dock.presented.as_ref()?;
+            let mut repaint = false;
+            let mut route = match existing_receiver {
+                Some(ScrollReceiver::Dock) => {
+                    if pane_lock.is_none()
+                        && let Some(pos) = position
+                        && !matches!(
+                            phase,
+                            Mouse::TrackpadScroll(.., ScrollPhase::Ended | ScrollPhase::Cancelled)
+                        )
+                    {
+                        let (_, r) = dock.input.pointer_scroll(
+                            &mut dock.chrome,
+                            &frame.surface,
+                            pos,
+                            delta,
+                            clearance,
+                        );
+                        repaint = r;
+                    }
+                    PointerRoute::Dock
+                }
+                Some(ScrollReceiver::Pane(capture)) => {
+                    let item = capture.placement.item;
+                    let placement = frame.surface.placement(item).unwrap_or(capture.placement);
+                    let local = position.map_or(capture.local, |_| placement.captured_point(point));
+                    PointerRoute::Pane {
+                        item,
+                        local,
+                        raise_floating: None,
+                    }
+                }
+                Some(ScrollReceiver::Blocked) => PointerRoute::Blocked,
+                None => {
+                    if let Some(pos) = position {
+                        if pane_lock.is_some() {
+                            match frame.surface.pane_hit(pos) {
+                                Some((placement, local))
+                                    if clearance == PointerClearance::Unobstructed =>
+                                {
+                                    PointerRoute::Pane {
+                                        item: placement.item,
+                                        local,
+                                        raise_floating: None,
+                                    }
+                                }
+                                _ => PointerRoute::Blocked,
+                            }
+                        } else {
+                            let (r, rp) = dock.input.pointer_scroll(
+                                &mut dock.chrome,
+                                &frame.surface,
+                                pos,
+                                delta,
+                                clearance,
+                            );
+                            repaint = rp;
+                            r
+                        }
+                    } else {
+                        PointerRoute::Blocked
+                    }
+                }
+            };
+            if let Some(modal_pane) = pane_lock {
+                route = match route {
+                    PointerRoute::Pane { item, .. }
+                        if dock.surface(item) == modal_pane
+                            || matches!(
+                                phase,
+                                Mouse::TrackpadScroll(
+                                    ..,
+                                    ScrollPhase::Ended | ScrollPhase::Cancelled
+                                )
+                            ) =>
+                    {
+                        route
+                    }
+                    _ => PointerRoute::Blocked,
+                };
             }
-            Mouse::Up(button) => HostPointerEvent::ButtonReleased(button_to_dock(button)),
-            _ => HostPointerEvent::Moved,
-        };
-        let scrolling = matches!(phase, Mouse::Wheel(..) | Mouse::TrackpadScroll(..));
-        let scroll = scroll_sample.and_then(|sample| dock.scroll.sample(sample));
-        if scrolling && scroll.is_none() {
-            return None;
+            if let Some(scroll_sample) = scroll_sample {
+                let frame = dock.presented.as_ref()?;
+                let receiver = match route {
+                    PointerRoute::Dock => ScrollReceiver::Dock,
+                    PointerRoute::Pane { item, local, .. } => {
+                        frame.surface.placement(item).map_or_else(
+                            || existing_receiver.unwrap_or(ScrollReceiver::Blocked),
+                            |placement| ScrollReceiver::Pane(PaneCapture { placement, local }),
+                        )
+                    }
+                    PointerRoute::Blocked => ScrollReceiver::Blocked,
+                };
+                dock.scroll.remember(scroll_sample, receiver);
+                if matches!(receiver, ScrollReceiver::Blocked)
+                    && let Some(now) = self
+                        .session
+                        .drag
+                        .native
+                        .instant_at(scroll_sample.sample.time_ns)
+                {
+                    window
+                        .trackpad
+                        .retire_source(scroll_sample.sample.source, now);
+                }
+            }
+            if repaint {
+                self.request_dock_redraw();
+            }
+            return match route {
+                PointerRoute::Pane { item, local, .. } => {
+                    let surface = self.session.dock.as_ref()?.surface(item);
+                    Some((surface, phase.at(source, local)))
+                }
+                PointerRoute::Dock | PointerRoute::Blocked => None,
+            };
         }
-        let logical = scroll
-            .map_or_else(
-                || LogicalPointerEvent::mouse(DOCK_SURFACE, position, sample, clearance),
-                |(scroll, _)| {
-                    LogicalPointerEvent::scroll(DOCK_SURFACE, position, scroll, clearance)
-                },
-            )
-            .with_pointer(pointer)
-            .with_metadata(PointerEventMetadata::new(
-                device,
-                scroll_sample.map_or_else(
-                    || dock.input_clock.elapsed(),
-                    |scroll| std::time::Duration::from_nanos(scroll.sample.time_ns),
-                ),
-            ))
-            .with_docking_enabled(!window.modifiers.state().alt_key());
+
         let dock_press = dock.dock_presses.contains(&contact);
         let ending = matches!(phase, Mouse::Up(PointerButton::Primary));
-        let end_raise = ending && dock.raised_presses.remove(&contact);
         if ending {
             dock.dock_presses.remove(&contact);
         }
-        let mut route = match scroll.and_then(|(_, receiver)| receiver) {
-            Some(ScrollReceiver::Dock) => PointerRoute::Dock(logical),
-            Some(ScrollReceiver::Pane(capture)) => {
-                let item = capture.placement.item;
-                let placement = map.placement(item).unwrap_or(capture.placement);
-                let local = position.map_or(capture.local, |_| placement.captured_point(point));
-                PointerRoute::Pane { item, local }
-            }
-            Some(ScrollReceiver::Blocked) => PointerRoute::Blocked,
-            None if !scrolling && dock_press => PointerRoute::Dock(logical),
-            None if matches!(source, PointerId::Touch(_))
-                && capture.is_none()
-                && !matches!(phase, Mouse::Down(_))
-                && !dock.host.has_active_manipulation(pointer) =>
-            {
-                PointerRoute::Blocked
-            }
-            None => route_pointer(
-                dock.host.session(),
-                map,
-                logical,
-                capture.filter(|_| !scrolling),
-            ),
+        let capture = dock.captures.get(&contact).copied();
+        let metrics = dock_metrics();
+        let modifiers = DragModifiers {
+            suppress_docking: window.modifiers.state().alt_key(),
+            preserve_group_as_layout_tab: false,
         };
+        let now = dock.input_clock.elapsed();
+        let mut outcome = DockInputOutcome::default();
+        let mut route = if dock_press {
+            if pane_lock.is_some() && ending {
+                self.retire_dock_pointer(event_loop, contact, press);
+                return None;
+            }
+            if pane_lock.is_some() {
+                PointerRoute::Blocked
+            } else {
+                let frame = dock.presented.as_ref()?;
+                let result = match phase {
+                    Mouse::Move(_) => position
+                        .map(|pos| {
+                            dock.input.pointer_move(
+                                &mut dock.dock,
+                                &mut dock.chrome,
+                                &frame.surface,
+                                pos,
+                                modifiers,
+                                now,
+                                &metrics,
+                            )
+                        })
+                        .transpose(),
+                    Mouse::Up(button) => dock
+                        .input
+                        .pointer_up(
+                            &mut dock.dock,
+                            &mut dock.chrome,
+                            &frame.surface,
+                            position.unwrap_or(LogicalPoint::ZERO),
+                            button,
+                            &metrics,
+                        )
+                        .map(Some),
+                    _ => Ok(None),
+                };
+                match result {
+                    Ok(Some(out)) => outcome = out,
+                    Ok(None) => {}
+                    Err(error) => self.app.on_error(id, &error.to_string()),
+                }
+                PointerRoute::Dock
+            }
+        } else if let Some(cap) = capture {
+            let frame = dock.presented.as_ref()?;
+            let item = cap.placement.item;
+            let placement = frame.surface.placement(item).unwrap_or(cap.placement);
+            let local = position.map_or(cap.local, |_| placement.captured_point(point));
+            PointerRoute::Pane {
+                item,
+                local,
+                raise_floating: None,
+            }
+        } else if matches!(source, PointerId::Touch(_))
+            && !matches!(phase, Mouse::Down(_))
+            && !dock.has_active_manipulation()
+        {
+            PointerRoute::Blocked
+        } else if let Mouse::Down(button) = phase {
+            let pos = position?;
+            let modal_blocks_down = if let Some(modal_pane) = pane_lock {
+                let frame = dock.presented.as_ref()?;
+                !matches!(
+                    frame.surface.hit_test(pos),
+                    Some(SurfaceHit::Pane { placement, .. })
+                        if clearance == PointerClearance::Unobstructed
+                            && dock.surface(placement.item) == modal_pane
+                )
+            } else {
+                false
+            };
+            if modal_blocks_down {
+                PointerRoute::Blocked
+            } else {
+                let frame = dock.presented.as_ref()?;
+                match dock.input.pointer_down(
+                    &mut dock.dock,
+                    &mut dock.chrome,
+                    &frame.surface,
+                    pos,
+                    button,
+                    clearance,
+                    &metrics,
+                ) {
+                    Ok((route, out)) => {
+                        outcome = out;
+                        if route == PointerRoute::Dock && button == PointerButton::Primary {
+                            dock.dock_presses.insert(contact);
+                        }
+                        route
+                    }
+                    Err(error) => {
+                        self.app.on_error(id, &error.to_string());
+                        PointerRoute::Blocked
+                    }
+                }
+            }
+        } else if clearance != PointerClearance::Unobstructed {
+            PointerRoute::Blocked
+        } else {
+            let frame = dock.presented.as_ref()?;
+            match position.and_then(|pos| frame.surface.hit_test(pos)) {
+                Some(SurfaceHit::Pane {
+                    placement,
+                    local,
+                    background_floating,
+                }) => PointerRoute::Pane {
+                    item: placement.item,
+                    local,
+                    raise_floating: background_floating,
+                },
+                Some(SurfaceHit::PopupBackdrop) | None => PointerRoute::Blocked,
+                Some(_) => PointerRoute::Dock,
+            }
+        };
+
         if let Some(modal_pane) = pane_lock {
             route = match route {
                 PointerRoute::Pane { item, .. }
                     if dock.surface(item) == modal_pane
                         || matches!(
                             phase,
-                            Mouse::TrackpadScroll(.., ScrollPhase::Ended | ScrollPhase::Cancelled)
-                                | Mouse::Pinch(.., ScrollPhase::Ended | ScrollPhase::Cancelled)
+                            Mouse::Pinch(.., ScrollPhase::Ended | ScrollPhase::Cancelled)
                                 | Mouse::Rotate(.., ScrollPhase::Ended | ScrollPhase::Cancelled)
                         ) =>
                 {
                     route
                 }
-                PointerRoute::Dock(_) if end_raise || ending && dock_press => {
-                    self.retire_dock_pointer(event_loop, contact, press);
-                    return None;
-                }
-                PointerRoute::Dock(mut logical) => {
-                    if let Some((scroll, _)) = scroll
-                        && let DockScrollPhase::End { sequence, .. } = scroll.phase()
-                    {
-                        logical.event = HostPointerEvent::Scrolled(ScrollEvent::new(
-                            scroll.device(),
-                            DockScrollPhase::Cancel {
-                                sequence,
-                                reason: ScrollCancelReason::PlatformCancelled,
-                            },
-                            ScrollMomentum::Unknown,
-                            ScrollModifiers::Unknown,
-                        ));
-                        PointerRoute::Dock(logical)
-                    } else if matches!(
-                        scroll.map(|(scroll, _)| scroll.phase()),
-                        Some(DockScrollPhase::Cancel { .. })
-                    ) {
-                        route
-                    } else {
-                        PointerRoute::Blocked
-                    }
-                }
                 _ => PointerRoute::Blocked,
             };
         }
+
         if source == PointerId::Mouse
             && matches!(phase, Mouse::Move(_) | Mouse::Down(_) | Mouse::Up(_))
         {
+            let frame = dock.presented.as_ref()?;
             let cursor = match route {
-                PointerRoute::Dock(_) if dock_press && !ending => window.dock_cursor,
-                PointerRoute::Dock(_)
+                PointerRoute::Dock if dock_press && !ending => window.dock_cursor,
+                PointerRoute::Dock
                     if clearance == PointerClearance::Unobstructed
-                        && map.matches(dock.host.session()) =>
+                        && frame.surface.matches(&dock.dock) =>
                 {
-                    let resize = position
-                        .and_then(|position| {
-                            dock.host.session().host_pointer_hit_for_device(
-                                DOCK_SURFACE,
-                                position,
-                                device,
-                            )
-                        })
-                        .and_then(|hit| hit.drag_delivery())
-                        .and_then(|receiver| {
-                            frame.resize_cursor(receiver.descriptor().role(), receiver.bounds())
-                        });
-                    Some(resize.unwrap_or(CursorIcon::Default))
+                    Some(
+                        position
+                            .and_then(|pos| frame.surface.cursor_at(pos))
+                            .unwrap_or(CursorIcon::Default),
+                    )
                 }
                 _ => None,
             };
             window.set_dock_cursor(cursor);
         }
-        if let Some(scroll_sample) = scroll_sample {
-            let previous = scroll.and_then(|(_, receiver)| receiver);
-            let receiver = match route {
-                PointerRoute::Dock(_) => ScrollReceiver::Dock,
-                PointerRoute::Pane { item, local } => map.placement(item).map_or_else(
-                    || previous.unwrap_or(ScrollReceiver::Blocked),
-                    |placement| ScrollReceiver::Pane(PaneCapture { placement, local }),
-                ),
-                PointerRoute::Blocked => ScrollReceiver::Blocked,
-            };
-            dock.scroll.remember(scroll_sample, receiver);
-            if matches!(receiver, ScrollReceiver::Blocked)
-                && let Some(now) = self
-                    .session
-                    .drag
-                    .native
-                    .instant_at(scroll_sample.sample.time_ns)
-            {
-                window
-                    .trackpad
-                    .retire_source(scroll_sample.sample.source, now);
-            }
-        }
+
         if ending {
             dock.captures.remove(&contact);
             dock.physical_presses.remove(&contact);
             if source != PointerId::Mouse {
-                dock.pointers.remove(&contact);
                 dock.hovered.remove(&contact);
             }
         }
@@ -2313,7 +2370,6 @@ impl<A: HostApp> Driver<A> {
             _ => None,
         };
         if source == PointerId::Mouse
-            && !scrolling
             && let Some(previous) = dock
                 .hovered
                 .remove(&contact)
@@ -2330,64 +2386,49 @@ impl<A: HostApp> Driver<A> {
             window.request_redraw();
         }
         match route {
-            PointerRoute::Pane { item, local } => {
+            PointerRoute::Pane { item, local, .. } => {
                 let surface = dock.surface(item);
                 let outside_release = source == PointerId::Mouse
                     && matches!(phase, Mouse::Up(_))
                     && position.is_none();
-                if !scrolling
-                    && !outside_release
+                if !outside_release
                     && (source == PointerId::Mouse || !matches!(phase, Mouse::Up(_)))
                 {
                     dock.hovered.insert(contact, item);
                 }
-                if !scrolling
-                    && !outside_release
+                if !outside_release
                     && (matches!(phase, Mouse::Down(PointerButton::Primary))
                         || capture.is_some() && !ending)
-                    && let Some(placement) = map
-                        .placement(item)
+                    && let Some(placement) = dock
+                        .presented
+                        .as_ref()
+                        .and_then(|frame| frame.surface.placement(item))
                         .or(capture.map(|capture| capture.placement))
                 {
                     dock.captures
                         .insert(contact, PaneCapture { placement, local });
                 }
+                self.apply_dock_outcome(event_loop, outcome);
                 if matches!(phase, Mouse::Down(_)) {
-                    let raise = matches!(phase, Mouse::Down(PointerButton::Primary))
-                        && raises_contained(dock.host.session(), map, logical);
-                    if raise {
-                        dock.raised_presses.insert(contact);
-                    }
                     let previous = self.session.active_document_context();
-                    if raise {
-                        self.submit_dock_pointer(event_loop, logical);
-                        self.request_dock_redraw();
-                    }
                     self.change_dock_focus(event_loop, Some(surface));
                     self.publish_document_change(previous);
-                    self.report_dock_focus();
-                }
-                if end_raise {
-                    self.submit_dock_pointer(event_loop, logical);
                 }
                 Some((
                     surface,
                     phase.at(source, if outside_release { point } else { local }),
                 ))
             }
-            PointerRoute::Dock(logical) => {
-                if matches!(phase, Mouse::Down(PointerButton::Primary)) {
-                    dock.dock_presses.insert(contact);
-                }
-                if !matches!(
-                    phase,
-                    Mouse::Pinch(..) | Mouse::Rotate(..) | Mouse::DoubleTap
-                ) {
-                    self.submit_dock_pointer(event_loop, logical);
+            PointerRoute::Dock => {
+                self.apply_dock_outcome(event_loop, outcome);
+                None
+            }
+            PointerRoute::Blocked => {
+                if outcome.repaint {
+                    self.request_dock_redraw();
                 }
                 None
             }
-            PointerRoute::Blocked => None,
         }
     }
 
@@ -3148,61 +3189,33 @@ impl<A: HostApp> Driver<A> {
     ) {
         let id = HostWindowId::PRIMARY;
         let source = stream.source;
-        match stream.receiver {
-            ScrollReceiver::Pane(capture) if !finished => {
-                let surface = self
-                    .session
-                    .dock
-                    .as_ref()
-                    .expect("docked window")
-                    .surface(capture.placement.item);
-                let scroll = NativeScroll {
-                    sample: ScrollSample {
-                        source,
-                        phase: ScrollPhase::Cancelled,
-                        delta: [0.0; 2],
-                        point: capture.local,
-                        time_ns,
-                    },
-                    modifiers: Modifiers::default(),
-                    state: Some(ScrollSessionState::Direct),
-                };
-                self.dispatch_surface_with_stamp(
-                    event_loop,
-                    id,
-                    surface,
-                    scroll.event().into(),
-                    InputStamp::Scroll(scroll),
-                );
-            }
-            ScrollReceiver::Dock => {
-                let sequence = ScrollSequenceId::new(source.sequence.0);
-                let phase = if finished {
-                    DockScrollPhase::End {
-                        sequence,
-                        delta: None,
-                    }
-                } else {
-                    DockScrollPhase::Cancel {
-                        sequence,
-                        reason: ScrollCancelReason::PlatformCancelled,
-                    }
-                };
-                let scroll = ScrollEvent::new(
-                    ScrollDeviceId::new(source.device.0),
-                    phase,
-                    ScrollMomentum::Unknown,
-                    ScrollModifiers::Unknown,
-                );
-                let event = LogicalPointerEvent::scroll(
-                    DOCK_SURFACE,
-                    None,
-                    scroll,
-                    PointerClearance::Unobstructed,
-                );
-                self.submit_dock_pointer(event_loop, event);
-            }
-            _ => {}
+        if let ScrollReceiver::Pane(capture) = stream.receiver
+            && !finished
+        {
+            let surface = self
+                .session
+                .dock
+                .as_ref()
+                .expect("docked window")
+                .surface(capture.placement.item);
+            let scroll = NativeScroll {
+                sample: ScrollSample {
+                    source,
+                    phase: ScrollPhase::Cancelled,
+                    delta: [0.0; 2],
+                    point: capture.local,
+                    time_ns,
+                },
+                modifiers: Modifiers::default(),
+                state: Some(ScrollSessionState::Direct),
+            };
+            self.dispatch_surface_with_stamp(
+                event_loop,
+                id,
+                surface,
+                scroll.event().into(),
+                InputStamp::Scroll(scroll),
+            );
         }
     }
 
@@ -3269,9 +3282,6 @@ impl<A: HostApp> Driver<A> {
             }
         }
         self.dispatch(event_loop, id, InputEvent::WindowFocus(focused));
-        if id == HostWindowId::PRIMARY {
-            self.report_dock_focus();
-        }
     }
 
     fn modifiers_changed(&mut self, id: HostWindowId, modifiers: NativeModifiers) {
@@ -3432,12 +3442,7 @@ impl<A: HostApp> Driver<A> {
         {
             dock.presented.as_ref().and_then(|frame| {
                 let position = LogicalPoint::new(f64::from(point[0]), f64::from(point[1])).ok()?;
-                let (pane, local) = pane_hit(
-                    dock.host.session(),
-                    &frame.panes,
-                    position,
-                    PointerDeviceKind::Mouse,
-                )?;
+                let (pane, local) = frame.surface.pane_hit(position)?;
                 Some((dock.surface(pane.item), local))
             })
         } else {
@@ -3915,8 +3920,7 @@ impl<A: HostApp> Driver<A> {
                 let contact = (device, PointerId::Mouse);
                 let dock_drag = id == HostWindowId::PRIMARY
                     && self.session.dock.as_ref().is_some_and(|dock| {
-                        dock.known_pointer(contact)
-                            .is_some_and(|pointer| dock.host.has_active_manipulation(pointer))
+                        dock.dock_presses.contains(&contact) && dock.has_active_manipulation()
                     });
                 #[cfg(target_os = "linux")]
                 let wayland = matches!(

@@ -64,7 +64,7 @@ thiserror = { workspace = true }
 accesskit = { workspace = true }
 accesskit_xplat = "0.2.2"
 arboard = { version = "3.7", features = ["wayland-data-control"] }
-dockspace = { version = "0.2.1", default-features = false, features = ["serde"] }
+dockspace = { version = "0.3.0", git = "https://github.com/Latias94/dockspace.git", branch = "main", default-features = false, features = ["serde"] }
 fret-base = { workspace = true }
 fret-core = { workspace = true }
 fret-devtools = { workspace = true, optional = true }

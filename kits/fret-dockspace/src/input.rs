@@ -1,172 +1,18 @@
-//! Pointer arbitration against the last presented surface output.
+//! Hostless synchronous pointer arbitration, drag/resize gestures, and tab spring-loading.
 
-use std::{collections::HashSet, time::Duration};
+use std::time::Duration;
 
 use dockspace::{
-    geometry::LogicalPoint,
-    host::{LogicalPointerEvent, PointerClearance, SurfaceDisplayList},
-    model::{ItemId, SurfaceId},
-    runtime::{
-        DockspaceRuntimeError, DockspaceSession,
-        paint::{DockspaceReceiverRole, SurfacePresentationArtifact},
-        pointer::{
-            HostPointerCapture, HostPointerEvent, HostPointerHit, PointerButton, PointerDeviceKind,
-            PresentedDockReceiver,
-        },
-    },
+    CloseOutcome, CloseScope, DockEffect, DockError, Dockspace, DragModifiers, DragSource,
+    DragUpdate, FloatingId, ItemId, LayoutMetrics, LogicalPoint, NodeId, TabKey,
 };
+use dockspace_chrome::TabStripHit;
+use fret_core::PointerButton;
 
-use crate::{
-    PanePlacement,
-    pane::{contains, rect},
-};
+use crate::{DockChromeState, PanePlacement, PointerClearance, SolvedSurface, SurfaceHit};
 
-/// Visible tab header geometry for one presented item tab.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PresentedTab {
-    pub item: ItemId,
-    pub bounds: fret_render::Rect,
-    pub selected: bool,
-}
-
-/// Visible pane placements for a single committed surface, in back-to-front paint order.
-#[derive(Debug, Clone, PartialEq)]
-pub struct PresentedPaneMap {
-    surface: SurfaceId,
-    artifact: SurfacePresentationArtifact,
-    panes: Vec<PanePlacement>,
-    tabs: Vec<PresentedTab>,
-    source_gaps: HashSet<ItemId>,
-    background_contained: HashSet<ItemId>,
-}
-
-impl PresentedPaneMap {
-    /// Build from a display list and its exact renderer artifact. Publish only after
-    /// the upstream presentation commit confirms this artifact was presented.
-    pub fn from_display_list(
-        display: &SurfaceDisplayList,
-        artifact: SurfacePresentationArtifact,
-    ) -> Self {
-        let surface = display.surface();
-        let background_roots: HashSet<_> = display
-            .contained_frames()
-            .filter(|frame| !frame.is_frontmost)
-            .map(|frame| frame.root)
-            .collect();
-        let mut panes = Vec::new();
-        let mut source_gaps = HashSet::new();
-        let mut background_contained = HashSet::new();
-        for pane in display.panes() {
-            if pane.paint.is_source_gap() {
-                source_gaps.insert(pane.item);
-                continue;
-            }
-            let placement = PanePlacement::from_owned(surface, pane);
-            if placement
-                .layout_bounds
-                .intersection(placement.clip)
-                .is_some()
-            {
-                panes.push(placement);
-                if background_roots.contains(&pane.root) {
-                    background_contained.insert(pane.item);
-                }
-            }
-        }
-        let tabs = display
-            .tabs()
-            .filter_map(|tab| {
-                let item = tab.item?;
-                let bounds = rect(tab.visible_bounds);
-                (bounds.width > 0.0 && bounds.height > 0.0).then_some(PresentedTab {
-                    item,
-                    bounds,
-                    selected: tab.selected,
-                })
-            })
-            .collect();
-        Self {
-            surface,
-            artifact,
-            panes,
-            tabs,
-            source_gaps,
-            background_contained,
-        }
-    }
-
-    /// Returns visible item tab headers captured in this committed display list.
-    pub fn tabs(&self) -> &[PresentedTab] {
-        &self.tabs
-    }
-
-    /// Finds the topmost visible item tab header covering `point`.
-    pub fn tab_at(&self, point: [f32; 2]) -> Option<PresentedTab> {
-        self.tabs
-            .iter()
-            .rev()
-            .copied()
-            .find(|tab| contains(tab.bounds, point))
-    }
-
-    /// Checks that upstream still grants input authority to this exact output.
-    pub fn matches(&self, dock: &DockspaceSession) -> bool {
-        dock.presented_surface(self.surface)
-            .is_some_and(|surface| surface.matches_presentation_artifact(self.artifact))
-    }
-
-    /// Returns whether this item has a temporary source gap in this output.
-    pub fn is_source_gap(&self, item: ItemId) -> bool {
-        self.source_gaps.contains(&item)
-    }
-
-    pub fn surface(&self) -> SurfaceId {
-        self.surface
-    }
-
-    pub fn panes(&self) -> &[PanePlacement] {
-        &self.panes
-    }
-
-    pub fn placement(&self, item: ItemId) -> Option<PanePlacement> {
-        self.panes.iter().rfind(|pane| pane.item == item).copied()
-    }
-
-    fn hit(
-        &self,
-        dock: &DockspaceSession,
-        point: LogicalPoint,
-        device: PointerDeviceKind,
-    ) -> Option<HostPointerHit> {
-        let hit = dock.host_pointer_hit_for_device(self.surface, point, device)?;
-        hit.surface()
-            .matches_presentation_artifact(self.artifact)
-            .then_some(hit)
-    }
-
-    fn hit_pane(
-        &self,
-        hit: HostPointerHit,
-        point: LogicalPoint,
-    ) -> Option<(PanePlacement, [f32; 2])> {
-        if has_chrome(hit) {
-            return None;
-        }
-        let body = hit.delivery().or(hit.drag_delivery())?;
-        if role(body) != DockspaceReceiverRole::PaneBody {
-            return None;
-        }
-        let bounds = rect(body.bounds());
-        self.panes
-            .iter()
-            .rev()
-            .filter(|pane| pane.clip == bounds)
-            .find_map(|pane| {
-                pane.hit_point(point_array(point))
-                    .map(|local| (*pane, local))
-            })
-    }
-}
+const DRAG_THRESHOLD_PX: f64 = 4.0;
+const TAB_SCROLL_STEP_PX: f64 = 120.0;
 
 /// The last known placement and local position for an exact pointer's captured pane.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -175,144 +21,561 @@ pub struct PaneCapture {
     pub local: [f32; 2],
 }
 
-/// Decision for one edge; the caller retains the original event for pane delivery.
+/// Arbitration decision for one pointer or scroll edge.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PointerRoute {
-    Dock(LogicalPointerEvent),
-    Pane { item: ItemId, local: [f32; 2] },
+    /// Consumed by dockspace chrome, drag/resize gesture, or overflow popup.
+    Dock,
+    /// Delivered to an application pane at pane-local coordinates.
+    Pane {
+        item: ItemId,
+        local: [f32; 2],
+        raise_floating: Option<FloatingId>,
+    },
+    /// Blocked by an overlay, popup backdrop, or occluded clearance.
     Blocked,
 }
 
-/// Routes a logical edge in caller order, without changing its pointer, device, timestamp,
-/// capture, or clearance. Supply `pane_capture` only for the event's exact pointer.
-/// A retained capture outranks fresh hits and falls back to its stored origin or
-/// local position when the current placement or event position is unavailable.
-pub fn route_pointer(
-    dock: &DockspaceSession,
-    presented: &PresentedPaneMap,
-    event: LogicalPointerEvent,
-    pane_capture: Option<PaneCapture>,
-) -> PointerRoute {
-    if dock
-        .host_pointer_manipulation_surface(event.pointer)
-        .is_some()
-        || event.capture == HostPointerCapture::ProviderEndpoint
-    {
-        return PointerRoute::Dock(event);
-    }
-    if let Some(capture) = pane_capture {
-        let item = capture.placement.item;
-        let local = event
-            .position
-            .filter(|_| event.surface == capture.placement.surface)
-            .map_or(capture.local, |position| {
-                let placement = if presented.surface == event.surface && presented.matches(dock) {
-                    presented.placement(item).unwrap_or(capture.placement)
-                } else {
-                    capture.placement
-                };
-                placement.captured_point(point_array(position))
-            });
-        return PointerRoute::Pane { item, local };
-    }
-    let Some((hit, position)) = event_hit(dock, presented, event) else {
-        return PointerRoute::Blocked;
-    };
-    if matches!(event.event, HostPointerEvent::Scrolled(_)) {
-        if matches!(
-            hit.scroll_delivery().map(role),
-            Some(DockspaceReceiverRole::TabStripScroll | DockspaceReceiverRole::TabListMenuScroll)
-        ) {
-            return PointerRoute::Dock(event);
+/// Result of handling one pointer edge inside [`DockInputController`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DockInputOutcome {
+    pub repaint: bool,
+    pub close_outcome: Option<CloseOutcome>,
+    pub focus_item: Option<ItemId>,
+    pub manipulating: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PendingDrag {
+    Tab {
+        tabs_node: NodeId,
+        key: TabKey,
+        origin: LogicalPoint,
+        grab_offset: LogicalPoint,
+    },
+    Tabs {
+        tabs_node: NodeId,
+        origin: LogicalPoint,
+        grab_offset: LogicalPoint,
+    },
+    Floating {
+        floating: FloatingId,
+        origin: LogicalPoint,
+        grab_offset: LogicalPoint,
+        size: (f64, f64),
+    },
+}
+
+impl PendingDrag {
+    fn origin(self) -> LogicalPoint {
+        match self {
+            Self::Tab { origin, .. }
+            | Self::Tabs { origin, .. }
+            | Self::Floating { origin, .. } => origin,
         }
-    } else if has_chrome(hit) {
-        return PointerRoute::Dock(event);
+    }
+}
+
+/// Hostless pointer/gesture state machine driving [`Dockspace`] and [`DockChromeState`].
+#[derive(Debug, Default)]
+pub struct DockInputController {
+    pending_drag: Option<PendingDrag>,
+    active_button: Option<PointerButton>,
+}
+
+impl DockInputController {
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    presented
-        .hit_pane(hit, position)
-        .map_or(PointerRoute::Blocked, |(pane, local)| PointerRoute::Pane {
-            item: pane.item,
-            local,
-        })
-}
-
-/// Resolves a fresh pane hit using the exact presented dock output and its occlusion.
-/// The caller supplies any application-level clearance for events such as file drops.
-pub fn pane_hit(
-    dock: &DockspaceSession,
-    presented: &PresentedPaneMap,
-    position: LogicalPoint,
-    device: PointerDeviceKind,
-) -> Option<(PanePlacement, [f32; 2])> {
-    presented.hit_pane(presented.hit(dock, position, device)?, position)
-}
-
-/// Whether a primary press on a pane also belongs to dockspace for raising a
-/// background contained frame. Submit that same edge upstream alongside pane delivery.
-pub fn raises_contained(
-    dock: &DockspaceSession,
-    presented: &PresentedPaneMap,
-    event: LogicalPointerEvent,
-) -> bool {
-    if !matches!(
-        event.event,
-        HostPointerEvent::ButtonPressed(PointerButton::Primary)
-    ) {
-        return false;
+    pub fn has_active_gesture(&self, dock: &Dockspace) -> bool {
+        self.pending_drag.is_some() || dock.has_active_gesture()
     }
-    event_hit(dock, presented, event)
-        .and_then(|(hit, position)| presented.hit_pane(hit, position))
-        .is_some_and(|(pane, _)| presented.background_contained.contains(&pane.item))
-}
 
-fn event_hit(
-    dock: &DockspaceSession,
-    presented: &PresentedPaneMap,
-    event: LogicalPointerEvent,
-) -> Option<(HostPointerHit, LogicalPoint)> {
-    if presented.surface != event.surface
-        || event.clearance != PointerClearance::Unobstructed
-        || event.capture == HostPointerCapture::Foreign
-    {
-        return None;
+    /// Handles a pointer button press on `surface`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pointer_down(
+        &mut self,
+        dock: &mut Dockspace,
+        chrome: &mut DockChromeState,
+        surface: &SolvedSurface,
+        point: LogicalPoint,
+        button: PointerButton,
+        clearance: PointerClearance,
+        metrics: &dyn LayoutMetrics,
+    ) -> Result<(PointerRoute, DockInputOutcome), DockError> {
+        if clearance != PointerClearance::Unobstructed {
+            return Ok((PointerRoute::Blocked, DockInputOutcome::default()));
+        }
+        let Some(hit) = surface.hit_test(point) else {
+            return Ok((PointerRoute::Blocked, DockInputOutcome::default()));
+        };
+
+        let mut outcome = DockInputOutcome::default();
+        if button != PointerButton::Primary {
+            return match hit {
+                SurfaceHit::Pane {
+                    placement,
+                    local,
+                    background_floating,
+                } => Ok((
+                    PointerRoute::Pane {
+                        item: placement.item,
+                        local,
+                        raise_floating: background_floating,
+                    },
+                    outcome,
+                )),
+                SurfaceHit::PopupBackdrop => Ok((PointerRoute::Blocked, outcome)),
+                _ => Ok((PointerRoute::Dock, outcome)),
+            };
+        }
+
+        let sid = surface.surface();
+        let layout = surface.layout();
+        if let Some(fid) = hit.background_floating() {
+            outcome.repaint |= dock.bring_floating_to_front(sid, fid)?;
+        }
+        match hit {
+            SurfaceHit::PopupRow { tabs_node, key } => {
+                let changed = dock.select_tab(tabs_node, key)?;
+                if let Some(strip) = surface.strip(tabs_node) {
+                    chrome.ensure_tab_visible(tabs_node, key, strip);
+                }
+                chrome.close_popup();
+                outcome.repaint = true;
+                outcome.focus_item = drain_focus_item(dock).or_else(|| key.item());
+                let _ = changed;
+                Ok((PointerRoute::Dock, outcome))
+            }
+            SurfaceHit::PopupBody { .. } => Ok((PointerRoute::Dock, outcome)),
+            SurfaceHit::PopupBackdrop => {
+                outcome.repaint = chrome.close_popup();
+                Ok((PointerRoute::Blocked, outcome))
+            }
+            SurfaceHit::FloatingResize { floating, edge } => {
+                chrome.close_popup();
+                outcome.repaint |= dock.bring_floating_to_front(sid, floating)?;
+                if dock
+                    .begin_floating_resize(sid, floating, edge, point)
+                    .is_ok()
+                {
+                    self.active_button = Some(button);
+                    outcome.repaint = true;
+                    outcome.manipulating = true;
+                }
+                Ok((PointerRoute::Dock, outcome))
+            }
+            SurfaceHit::FloatingTitle { floating } => {
+                chrome.close_popup();
+                let raised = dock.bring_floating_to_front(sid, floating)?;
+                if let Some(fl) = layout.contained.iter().find(|f| f.id == floating) {
+                    let grab_offset = LogicalPoint::new(
+                        (point.x() - fl.outer_bounds.x()).max(0.0),
+                        (point.y() - fl.outer_bounds.y()).max(0.0),
+                    )
+                    .unwrap_or(LogicalPoint::ZERO);
+                    self.pending_drag = Some(PendingDrag::Floating {
+                        floating,
+                        origin: point,
+                        grab_offset,
+                        size: (fl.outer_bounds.width(), fl.outer_bounds.height()),
+                    });
+                    self.active_button = Some(button);
+                    outcome.manipulating = true;
+                }
+                outcome.repaint |= raised;
+                Ok((PointerRoute::Dock, outcome))
+            }
+            SurfaceHit::FloatingBody { .. } => {
+                outcome.repaint |= chrome.close_popup();
+                Ok((PointerRoute::Dock, outcome))
+            }
+            SurfaceHit::EdgeDockResize { side } => {
+                chrome.close_popup();
+                if dock
+                    .begin_edge_dock_resize(
+                        sid,
+                        side,
+                        point,
+                        layout.bounds,
+                        layout.direction,
+                        metrics,
+                    )
+                    .is_ok()
+                {
+                    self.active_button = Some(button);
+                    outcome.repaint = true;
+                    outcome.manipulating = true;
+                }
+                Ok((PointerRoute::Dock, outcome))
+            }
+            SurfaceHit::EdgeDockStrip {
+                side,
+                auto_collapsed,
+            } => {
+                chrome.close_popup();
+                // Respect dockspace v0.3.0 contract: never flip persisted open intent on auto-collapsed strips.
+                if !auto_collapsed && dock.toggle_edge_dock(sid, side).is_ok() {
+                    outcome.repaint = true;
+                }
+                Ok((PointerRoute::Dock, outcome))
+            }
+            SurfaceHit::Junction { id, .. } => {
+                chrome.close_popup();
+                if dock
+                    .begin_junction_resize(sid, id, point, layout.bounds, layout.direction, metrics)
+                    .is_ok()
+                {
+                    self.active_button = Some(button);
+                    outcome.repaint = true;
+                    outcome.manipulating = true;
+                }
+                Ok((PointerRoute::Dock, outcome))
+            }
+            SurfaceHit::Splitter { id, .. } => {
+                chrome.close_popup();
+                if dock
+                    .begin_splitter_resize(sid, id, point, layout.bounds, layout.direction, metrics)
+                    .is_ok()
+                {
+                    self.active_button = Some(button);
+                    outcome.repaint = true;
+                    outcome.manipulating = true;
+                }
+                Ok((PointerRoute::Dock, outcome))
+            }
+            SurfaceHit::TabStrip { tabs_node, hit, .. } => match hit {
+                TabStripHit::TabBody(key) => {
+                    chrome.close_popup();
+                    let changed = dock.select_tab(tabs_node, key)?;
+                    let scrolled = surface
+                        .strip(tabs_node)
+                        .is_some_and(|strip| chrome.ensure_tab_visible(tabs_node, key, strip));
+                    let grab_offset = surface
+                        .strip(tabs_node)
+                        .and_then(|s| s.tabs.iter().find(|t| t.key == key))
+                        .and_then(|t| {
+                            LogicalPoint::new(
+                                (point.x() - t.full_bounds.x()).max(0.0),
+                                (point.y() - t.full_bounds.y()).max(0.0),
+                            )
+                            .ok()
+                        })
+                        .unwrap_or(LogicalPoint::ZERO);
+                    self.pending_drag = Some(PendingDrag::Tab {
+                        tabs_node,
+                        key,
+                        origin: point,
+                        grab_offset,
+                    });
+                    self.active_button = Some(button);
+                    outcome.repaint |= changed || scrolled;
+                    outcome.focus_item = drain_focus_item(dock).or_else(|| key.item());
+                    outcome.manipulating = true;
+                    Ok((PointerRoute::Dock, outcome))
+                }
+                TabStripHit::TabClose(key) => {
+                    chrome.close_popup();
+                    let scope = match key {
+                        TabKey::Item(item) => CloseScope::Item(item),
+                        TabKey::Layout(node) => CloseScope::Node(node),
+                    };
+                    let close_outcome = dock.request_close(scope)?;
+                    outcome.repaint |= !matches!(close_outcome, CloseOutcome::Vetoed);
+                    outcome.close_outcome = Some(close_outcome);
+                    Ok((PointerRoute::Dock, outcome))
+                }
+                TabStripHit::ScrollBackward => {
+                    chrome.close_popup();
+                    if let Some(strip) = surface.strip(tabs_node) {
+                        outcome.repaint |=
+                            chrome.scroll_tab_strip(tabs_node, -TAB_SCROLL_STEP_PX, strip);
+                    }
+                    Ok((PointerRoute::Dock, outcome))
+                }
+                TabStripHit::ScrollForward => {
+                    chrome.close_popup();
+                    if let Some(strip) = surface.strip(tabs_node) {
+                        outcome.repaint |=
+                            chrome.scroll_tab_strip(tabs_node, TAB_SCROLL_STEP_PX, strip);
+                    }
+                    Ok((PointerRoute::Dock, outcome))
+                }
+                TabStripHit::OverflowMenu => {
+                    if chrome.open_popup_node() == Some(tabs_node) {
+                        chrome.close_popup();
+                    } else if let Some(anchor) = surface
+                        .strip(tabs_node)
+                        .and_then(|s| s.overflow_menu.or(Some(s.header_bounds)))
+                    {
+                        chrome.open_popup(tabs_node, anchor);
+                    }
+                    outcome.repaint = true;
+                    Ok((PointerRoute::Dock, outcome))
+                }
+                TabStripHit::EmptySpace => {
+                    chrome.close_popup();
+                    let grab_offset = surface
+                        .strip(tabs_node)
+                        .and_then(|s| {
+                            LogicalPoint::new(
+                                (point.x() - s.header_bounds.x()).max(0.0),
+                                (point.y() - s.header_bounds.y()).max(0.0),
+                            )
+                            .ok()
+                        })
+                        .unwrap_or(LogicalPoint::ZERO);
+                    self.pending_drag = Some(PendingDrag::Tabs {
+                        tabs_node,
+                        origin: point,
+                        grab_offset,
+                    });
+                    self.active_button = Some(button);
+                    outcome.manipulating = true;
+                    Ok((PointerRoute::Dock, outcome))
+                }
+            },
+            SurfaceHit::Pane {
+                placement,
+                local,
+                background_floating,
+            } => Ok((
+                PointerRoute::Pane {
+                    item: placement.item,
+                    local,
+                    raise_floating: background_floating,
+                },
+                outcome,
+            )),
+        }
     }
-    let position = event.position?;
-    Some((
-        presented.hit(dock, position, event.metadata.device())?,
-        position,
-    ))
+
+    /// Advances an active or pending drag/resize gesture on pointer motion.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pointer_move(
+        &mut self,
+        dock: &mut Dockspace,
+        _chrome: &mut DockChromeState,
+        surface: &SolvedSurface,
+        point: LogicalPoint,
+        modifiers: DragModifiers,
+        now: Duration,
+        metrics: &dyn LayoutMetrics,
+    ) -> Result<DockInputOutcome, DockError> {
+        let mut outcome = DockInputOutcome::default();
+        if let Some(pending) = self.pending_drag {
+            let origin = pending.origin();
+            let dist = (point.x() - origin.x()).hypot(point.y() - origin.y());
+            if dist < DRAG_THRESHOLD_PX {
+                outcome.manipulating = true;
+                return Ok(outcome);
+            }
+            self.pending_drag = None;
+            let sid = surface.surface();
+            match pending {
+                PendingDrag::Tab {
+                    tabs_node,
+                    key,
+                    grab_offset,
+                    ..
+                } => {
+                    if dock
+                        .begin_drag(
+                            DragSource::Tab {
+                                tabs: tabs_node,
+                                key,
+                            },
+                            sid,
+                            grab_offset,
+                            None,
+                        )
+                        .is_err()
+                    {
+                        self.active_button = None;
+                        return Ok(outcome);
+                    }
+                }
+                PendingDrag::Tabs {
+                    tabs_node,
+                    grab_offset,
+                    ..
+                } => {
+                    if dock
+                        .begin_drag(DragSource::Tabs(tabs_node), sid, grab_offset, None)
+                        .is_err()
+                    {
+                        self.active_button = None;
+                        return Ok(outcome);
+                    }
+                }
+                PendingDrag::Floating {
+                    floating,
+                    origin,
+                    grab_offset,
+                    size,
+                } => {
+                    if dock.policy().allow_docking && !dock.policy().locked {
+                        if dock
+                            .begin_drag(
+                                DragSource::Floating(floating),
+                                sid,
+                                grab_offset,
+                                Some(size),
+                            )
+                            .is_err()
+                        {
+                            let _ = dock.begin_floating_move(sid, floating, origin);
+                        }
+                    } else {
+                        let _ = dock.begin_floating_move(sid, floating, origin);
+                    }
+                }
+            }
+        }
+
+        if dock.is_resizing() {
+            let changed = dock.update_resize(point, metrics)?;
+            outcome.repaint = changed;
+            outcome.manipulating = true;
+            return Ok(outcome);
+        }
+
+        if dock.is_dragging() {
+            let layout = surface.layout();
+            let update = DragUpdate {
+                surface: Some(surface.surface()),
+                local_pos: Some(point),
+                surface_bounds: Some(layout.bounds),
+                direction: layout.direction,
+                tab_slot: surface.tab_drop_slot_at(point),
+                modifiers,
+                now,
+            };
+            let _ = dock.update_drag(&update, metrics)?;
+            outcome.repaint = true;
+            outcome.manipulating = true;
+            return Ok(outcome);
+        }
+
+        Ok(outcome)
+    }
+
+    /// Commits any active drag/resize gesture on pointer release.
+    pub fn pointer_up(
+        &mut self,
+        dock: &mut Dockspace,
+        _chrome: &mut DockChromeState,
+        _surface: &SolvedSurface,
+        _point: LogicalPoint,
+        button: PointerButton,
+        _metrics: &dyn LayoutMetrics,
+    ) -> Result<DockInputOutcome, DockError> {
+        let mut outcome = DockInputOutcome::default();
+        if self.active_button != Some(button) {
+            return Ok(outcome);
+        }
+        self.active_button = None;
+        if self.pending_drag.take().is_some() {
+            return Ok(outcome);
+        }
+        if dock.is_resizing() {
+            outcome.repaint = dock.commit_resize()?;
+            return Ok(outcome);
+        }
+        if dock.is_dragging() {
+            let _ = dock.commit_drag()?;
+            outcome.repaint = true;
+            outcome.focus_item = drain_focus_item(dock);
+            return Ok(outcome);
+        }
+        Ok(outcome)
+    }
+
+    /// Routes scroll events to tab-strip / popup scrolling or down to the underlying pane.
+    pub fn pointer_scroll(
+        &mut self,
+        chrome: &mut DockChromeState,
+        surface: &SolvedSurface,
+        point: LogicalPoint,
+        delta: [f32; 2],
+        clearance: PointerClearance,
+    ) -> (PointerRoute, bool) {
+        if clearance != PointerClearance::Unobstructed {
+            return (PointerRoute::Blocked, false);
+        }
+        let Some(hit) = surface.hit_test(point) else {
+            return (PointerRoute::Blocked, false);
+        };
+        match hit {
+            SurfaceHit::PopupRow { .. } | SurfaceHit::PopupBody { .. } => {
+                let repaint = surface
+                    .popup()
+                    .is_some_and(|p| chrome.scroll_popup(f64::from(delta[1]), &p.menu));
+                (PointerRoute::Dock, repaint)
+            }
+            SurfaceHit::PopupBackdrop => (PointerRoute::Blocked, false),
+            SurfaceHit::TabStrip { tabs_node, .. } => {
+                let primary = if delta[0].abs() >= delta[1].abs() {
+                    delta[0]
+                } else {
+                    delta[1]
+                };
+                let repaint = surface.strip(tabs_node).is_some_and(|strip| {
+                    chrome.scroll_tab_strip(tabs_node, f64::from(primary), strip)
+                });
+                (PointerRoute::Dock, repaint)
+            }
+            SurfaceHit::Pane {
+                placement,
+                local,
+                background_floating,
+            } => (
+                PointerRoute::Pane {
+                    item: placement.item,
+                    local,
+                    raise_floating: background_floating,
+                },
+                false,
+            ),
+            _ => (PointerRoute::Dock, false),
+        }
+    }
+
+    /// Cancels all pending and active dock gestures and closes any overflow popup.
+    pub fn cancel(&mut self, dock: &mut Dockspace, chrome: &mut DockChromeState) -> bool {
+        let had = self.pending_drag.take().is_some()
+            | self.active_button.take().is_some()
+            | dock.has_active_gesture();
+        dock.cancel_all_gestures();
+        let closed_popup = chrome.close_popup();
+        had || closed_popup
+    }
+
+    /// Polls native dwell-to-activate-tab timers during active drags.
+    pub fn poll_timers(&mut self, dock: &mut Dockspace, now: Duration) -> bool {
+        dock.poll_timers(now)
+    }
 }
 
-fn has_chrome(hit: HostPointerHit) -> bool {
-    [hit.delivery(), hit.drag_delivery()]
-        .into_iter()
-        .flatten()
-        .any(|receiver| {
-            !matches!(
-                role(receiver),
-                DockspaceReceiverRole::PaneBody | DockspaceReceiverRole::DropTarget
-            )
-        })
+fn drain_focus_item(dock: &mut Dockspace) -> Option<ItemId> {
+    let mut focus = None;
+    for effect in dock.drain_effects() {
+        if let DockEffect::FocusItem { item, .. } = effect {
+            focus = Some(item);
+        }
+    }
+    focus
 }
 
-fn role(receiver: PresentedDockReceiver) -> DockspaceReceiverRole {
-    receiver.descriptor().role()
-}
-
-fn point_array(point: LogicalPoint) -> [f32; 2] {
-    [point.x() as f32, point.y() as f32]
-}
-
-/// Hostless spring-loaded tab-header hover switch during active drags.
+/// Hostless hover-dwell tracker that spring-loads inactive dock tabs during an external drag.
 ///
-/// While a drag hovers over an unselected tab header for `dwell`, returns that tab's
-/// [`ItemId`] once so the host can activate it via [`activate_tab`] and reveal its pane
-/// as a drop target.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The caller supplies frame delta `dt` and active drag state so this stays hostless
+/// (`wasm32`-clean, zero ambient clocks).
+#[derive(Debug, Clone)]
 pub struct TabSpringLoad {
-    dwell: Duration,
-    hover: Option<(SurfaceId, ItemId)>,
+    delay: Duration,
+    hovered: Option<ItemId>,
     elapsed: Duration,
     fired: bool,
 }
@@ -324,71 +587,60 @@ impl Default for TabSpringLoad {
 }
 
 impl TabSpringLoad {
-    pub fn new(dwell: Duration) -> Self {
+    pub fn new(delay: Duration) -> Self {
         Self {
-            dwell,
-            hover: None,
+            delay,
+            hovered: None,
             elapsed: Duration::ZERO,
             fired: false,
         }
     }
 
-    pub fn dwell(&self) -> Duration {
-        self.dwell
-    }
-
+    /// Resets dwell tracking (for example when a drag ends or is cancelled).
     pub fn reset(&mut self) {
-        self.hover = None;
+        self.hovered = None;
         self.elapsed = Duration::ZERO;
         self.fired = false;
     }
 
-    /// Advances the spring-load timer by injected `elapsed` while a drag hovers `point`.
-    /// Returns `Some(item)` once when the dwell threshold expires on an unselected tab.
+    /// Advances dwell timing against the solved tab headers.
+    ///
+    /// Returns `Some(item)` once when an active drag hovers an unselected item tab for `delay`.
     pub fn update(
         &mut self,
-        presented: &PresentedPaneMap,
-        drag_active: bool,
+        surface: &SolvedSurface,
+        dragging: bool,
         point: Option<[f32; 2]>,
-        elapsed: Duration,
+        dt: Duration,
     ) -> Option<ItemId> {
-        if !drag_active {
+        if !dragging {
             self.reset();
             return None;
         }
         let target = point
-            .and_then(|pt| presented.tab_at(pt))
+            .and_then(|pos| surface.tab_at(pos))
             .filter(|tab| !tab.selected)
-            .map(|tab| (presented.surface(), tab.item));
-        let Some((surface, item)) = target else {
+            .and_then(|tab| tab.item);
+        let Some(item) = target else {
             self.reset();
             return None;
         };
-        if self.hover != Some((surface, item)) {
-            self.hover = Some((surface, item));
-            self.elapsed = Duration::ZERO;
+        if self.hovered != Some(item) {
+            self.hovered = Some(item);
+            self.elapsed = dt;
             self.fired = false;
+        } else if !self.fired {
+            self.elapsed = self.elapsed.saturating_add(dt);
         }
-        if self.fired {
-            return None;
-        }
-        self.elapsed = self.elapsed.saturating_add(elapsed);
-        if self.elapsed >= self.dwell {
+        if !self.fired && self.elapsed >= self.delay {
             self.fired = true;
-            Some(item)
-        } else {
-            None
+            return Some(item);
         }
+        None
     }
 }
 
-/// Activates an item's tab in one host frame commit (e.g. when [`TabSpringLoad`] fires).
-pub fn activate_tab(
-    dock: &mut DockspaceSession,
-    item: ItemId,
-) -> Result<bool, DockspaceRuntimeError> {
-    let mut frame = dock.begin_host_frame()?;
-    frame.select_item_current(item)?;
-    let _ = frame.commit()?;
-    Ok(true)
+/// Activates `item` inside `dock`, selecting every enclosing tab and opening collapsed edge docks.
+pub fn activate_tab(dock: &mut Dockspace, item: ItemId) -> Result<bool, DockError> {
+    dock.activate_item(item)
 }

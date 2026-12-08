@@ -22,10 +22,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use dockspace::{
-    host::{OwnedDragDecoration, OwnedDragPreview, SurfaceDisplayList},
-    runtime::paint::{DockspaceDropAction, DockspacePreviewVisual},
-};
+use dockspace::{DragSource, DropZone, SolvedOverlay, TabKey};
 use fret_base::{CONTROL_TAGS, UiSurfaceRuntime};
 use fret_core::behaviors::{KeepLifecycle, Placement};
 use fret_core::layout::Length;
@@ -43,6 +40,7 @@ use fret_data::asset::{
 use fret_data::frame::SurfaceFrameInput;
 use fret_data::patch::{CompiledModule, MountOptions, MountedBlueprint};
 use fret_data::{BlueprintError, DataStore, UiBlueprint};
+use fret_dockspace::SolvedSurface;
 use fret_host::session::{
     ClipboardService, HostApp, HostCommand, HostConfig, HostEvent, HostEventProxy, HostSession,
     HostedSurface, NativePopup, SharedGpuContext,
@@ -573,16 +571,15 @@ impl SmokeRun {
 
     fn finished_drag_preview(
         &mut self,
-        list: &SurfaceDisplayList,
-        matches_drag: impl FnOnce(&OwnedDragDecoration, &OwnedDragPreview) -> bool,
+        surface: &SolvedSurface,
+        matches_drag: impl FnOnce(DragSource, &SolvedOverlay) -> bool,
     ) -> Option<bool> {
-        // The active preview can project the target layout before the drop commits.
-        let preview = list.drag_preview();
-        if let Some(source) = list.drag_decoration() {
-            self.saw_drag_preview = preview.is_some_and(|preview| matches_drag(source, preview));
+        let overlay = surface.layout().overlay.as_ref();
+        if let Some(source) = surface.active_drag_source() {
+            self.saw_drag_preview = overlay.is_some_and(|overlay| matches_drag(source, overlay));
             return None;
         }
-        preview
+        overlay
             .is_none()
             .then(|| std::mem::take(&mut self.saw_drag_preview))
     }
@@ -838,19 +835,19 @@ impl Editor {
 
     fn smoke_frame(
         &mut self,
-        list: &SurfaceDisplayList,
+        surface: &SolvedSurface,
         items: docking::PaneItems,
         commands: &mut Vec<HostCommand>,
     ) {
         let Some(smoke) = &mut self.smoke else {
             return;
         };
-        let floating = docking::presented_floating(list, items.console);
+        let floating = docking::presented_floating(surface, items.console);
         let console_ok = self.console.count == LOG_COUNT + 1
             && !self.console.rows.window.is_empty()
             && smoke.console_glyphs;
         let next = match smoke.step.get() {
-            Smoke::Scene if docking::presented_floating(list, items.scene) == Some(false) => {
+            Smoke::Scene if docking::presented_floating(surface, items.scene) == Some(false) => {
                 commands.push(HostCommand::Show(CONSOLE));
                 Smoke::Docked
             }
@@ -870,9 +867,9 @@ impl Editor {
             Smoke::Docked if floating == Some(false) => Smoke::Failed,
             Smoke::Floating { offset } => {
                 let dragged = smoke.mode == SmokeMode::Drag;
-                let Some(previewed) = smoke.finished_drag_preview(list, |source, preview| {
-                    source.item == Some(items.console)
-                        && matches!(preview.visual, DockspacePreviewVisual::Contained { .. })
+                let Some(previewed) = smoke.finished_drag_preview(surface, |source, overlay| {
+                    matches!(source, DragSource::Tab { key, .. } if key == TabKey::Item(items.console))
+                        && overlay.floating_preview.is_some()
                 }) else {
                     return;
                 };
@@ -903,14 +900,20 @@ impl Editor {
                 Smoke::Returning { offset }
             }
             Smoke::Returning { offset } => {
-                let Some(previewed) = smoke.finished_drag_preview(list, |source, preview| {
-                    source.item == Some(items.console)
-                        && preview.target.is_some_and(|target| {
-                            matches!(
-                                target.action(),
-                                DockspaceDropAction::Merge | DockspaceDropAction::InsertTab { .. }
-                            )
-                        })
+                let Some(previewed) = smoke.finished_drag_preview(surface, |source, overlay| {
+                    let is_console =
+                        matches!(
+                            source,
+                            DragSource::Tab { key, .. } if key == TabKey::Item(items.console)
+                        ) || matches!(source, DragSource::Floating(_) | DragSource::Pane(_));
+                    let merges = overlay.tab_gap.is_some()
+                        || overlay.guide_clusters.iter().any(|cluster| {
+                            cluster
+                                .buttons
+                                .iter()
+                                .any(|button| button.active && button.zone == DropZone::Center)
+                        });
+                    is_console && merges && overlay.drop_preview.is_some()
                 }) else {
                     return;
                 };
@@ -918,7 +921,7 @@ impl Editor {
                     return;
                 }
                 if (smoke.mode == SmokeMode::Commands || previewed)
-                    && docking::shares_tab_group(list, items.scene, items.console)
+                    && docking::shares_tab_group(surface, items.scene, items.console)
                     && console_ok
                     && self.console.rows.offset == offset
                     && !self.popup_in_owner
@@ -1251,8 +1254,8 @@ impl HostApp for Editor {
         Vec::new()
     }
 
-    fn dock_presented(&mut self, window: HostWindowId, list: &SurfaceDisplayList) {
-        if window != PRIMARY || list.surface() != docking::SURFACE {
+    fn dock_presented(&mut self, window: HostWindowId, surface: &SolvedSurface) {
+        if window != PRIMARY || surface.surface() != docking::SURFACE {
             return;
         }
         let Some(items) = self.dock_items else {
@@ -1263,13 +1266,13 @@ impl HostApp for Editor {
             (CONSOLE, items.console, &mut self.console_floating),
             (PREVIEW, items.preview, &mut self.preview_floating),
         ] {
-            if let Some(floating) = docking::presented_floating(list, item)
+            if let Some(floating) = docking::presented_floating(surface, item)
                 && std::mem::replace(previous, floating) != floating
             {
                 commands.push(HostCommand::Redraw(pane));
             }
         }
-        self.smoke_frame(list, items, &mut commands);
+        self.smoke_frame(surface, items, &mut commands);
         if !commands.is_empty()
             && let Some(proxy) = &self.proxy
         {

@@ -1,11 +1,6 @@
-//! Logical allocation, clip, and pane-local input coordinates.
+//! Logical allocation, clip, clearance, and pane-local input coordinates.
 
-use dockspace::{
-    geometry::LogicalRect,
-    host::OwnedPane,
-    model::{ItemId, SurfaceId},
-    runtime::paint::{PaneContentGeometry, PanePaintRecord},
-};
+use dockspace::{ItemId, LogicalRect, SolvedPane, SurfaceId};
 use fret_core::{
     NodeId,
     layout::{RootSizing, ViewportMetrics},
@@ -14,6 +9,14 @@ use fret_data::frame::SurfaceFrameInput;
 use fret_render::{Rect, UiSurface};
 
 pub use fret_base::UiSurfaceRuntime;
+
+/// Whether a pointer edge is unobstructed by application overlays or modal guards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PointerClearance {
+    #[default]
+    Unobstructed,
+    Blocked,
+}
 
 /// An application's pane in the dockspace surface's logical coordinates.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -25,20 +28,12 @@ pub struct PanePlacement {
 }
 
 impl PanePlacement {
-    pub fn from_owned(surface: SurfaceId, pane: &OwnedPane) -> Self {
-        Self::from_geometry(surface, pane.item, pane.content_geometry)
-    }
-
-    pub fn from_record(surface: SurfaceId, pane: PanePaintRecord<'_>) -> Self {
-        Self::from_geometry(surface, pane.item(), pane.content_geometry())
-    }
-
-    fn from_geometry(surface: SurfaceId, item: ItemId, geometry: PaneContentGeometry) -> Self {
+    pub fn from_solved(surface: SurfaceId, pane: &SolvedPane) -> Self {
         Self {
             surface,
-            item,
-            layout_bounds: rect(geometry.layout_bounds()),
-            clip: rect(geometry.clip()),
+            item: pane.item,
+            layout_bounds: rect(pane.layout_bounds),
+            clip: rect(pane.clip_bounds),
         }
     }
 
@@ -66,9 +61,16 @@ impl PanePlacement {
         input
     }
 
+    /// Returns the visible intersection of `layout_bounds` and `clip`, if non-empty.
+    pub fn visible_bounds(self) -> Option<Rect> {
+        self.layout_bounds
+            .intersection(self.clip)
+            .filter(|rect| rect.width > 0.0 && rect.height > 0.0)
+    }
+
     /// Maps a fresh hit only within the visible allocation. Far edges are exclusive.
     pub fn hit_point(self, point: [f32; 2]) -> Option<[f32; 2]> {
-        let visible = self.layout_bounds.intersection(self.clip)?;
+        let visible = self.visible_bounds()?;
         contains(visible, point).then(|| self.captured_point(point))
     }
 

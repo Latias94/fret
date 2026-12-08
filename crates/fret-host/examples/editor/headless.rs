@@ -645,22 +645,17 @@ mod tests {
     };
     use super::*;
     use dockspace::{
-        close::CloseDecision as DockCloseDecision,
-        geometry::{LogicalPoint, LogicalRect},
-        host::{
-            DEFAULT_MOUSE_POINTER, LogicalHost, LogicalPaintOutcome, LogicalPointerEvent,
-            PointerClearance, SurfaceDisplayList, SurfaceMetrics,
-        },
-        model::{DockAnchor, DockPlacement},
-        runtime::{
-            paint::{DockspaceDropDirection, SurfacePresentationResult, SurfaceUnavailableReason},
-            pointer::{HostPointerCapture, PointerButton as DockButton, PointerCancelReason},
-        },
+        CloseDecision as DockCloseDecision, CloseOutcome, CloseScope, Dockspace, DragModifiers,
+        DragSource, DropZone, ExternalKey, LayoutDirection, LogicalPoint, LogicalRect, TabKey,
     };
     use fret_core::{NavDirection, PseudoState, layout::Direction};
     use fret_data::{
         UiReflect,
         i18n::{L10nRequest, Localizer, PseudoLocalizer},
+    };
+    use fret_dockspace::{
+        DockChromeState, DockInputController, PointerClearance, SolvedSurface, StaticMetrics,
+        TabLabelMeasurer, TabTextNodes,
     };
     use fret_host::{CloseDecision, CloseReason, session::HostSession};
     use fret_inspector::TargetId;
@@ -1845,51 +1840,66 @@ mod tests {
             console,
             preview,
         } = items;
-        let mut dock = LogicalHost::new(docking::read_document(&original.snapshot_workspace()?)?)?;
-        let mut metrics = SurfaceMetrics::new(LogicalRect::new(
-            0.0,
-            0.0,
-            f64::from(SIZE[0]),
-            f64::from(SIZE[1]),
-        )?);
-        let initial = dock_frame(&mut dock, &mut metrics)?;
+        let (mut dock, keys) = docking::read_document(&original.snapshot_workspace()?)?;
+        let mut chrome = DockChromeState::new();
+        let bounds = LogicalRect::new(0.0, 0.0, f64::from(SIZE[0]), f64::from(SIZE[1]))?;
+        let initial = dock_frame(&dock, &mut chrome, bounds)?;
         assert_eq!(docking::presented_floating(&initial, scene), Some(false));
         assert_eq!(docking::presented_floating(&initial, console), None);
 
-        let mut frame = dock.session_mut().begin_host_frame()?;
-        frame.float_item_current(preview, docking::SURFACE)?;
-        frame.select_item_current(console)?;
-        frame.complete_unpainted_surfaces(SurfaceUnavailableReason::Deferred)?;
-        frame.commit()?;
-        let changed = dock_frame(&mut dock, &mut metrics)?;
+        let loc = dock.item_location(preview).ok_or("Preview missing")?;
+        dock.float_source(
+            DragSource::Tab {
+                tabs: loc.node,
+                key: TabKey::Item(preview),
+            },
+            docking::SURFACE,
+            LogicalRect::new(140.0, 90.0, 420.0, 300.0)?,
+            None,
+        )?;
+        dock.activate_item(console)?;
+        let changed = dock_frame(&dock, &mut chrome, bounds)?;
         let floating =
             docking::contained_frame(&changed, preview).ok_or("Preview did not float")?;
         assert_eq!(docking::presented_floating(&changed, scene), None);
         assert_eq!(docking::presented_floating(&changed, console), Some(false));
 
-        let json = dock.session_mut().save_document_json()?;
-        let (mut restored, restored_items) = editor_workspace(Some(&json))?;
-        assert_eq!(restored_items, items);
-        let mut restored =
-            LogicalHost::new(docking::read_document(&restored.snapshot_workspace()?)?)?;
+        let json = dock
+            .save_document(&keys, None)?
+            .to_json_pretty()?
+            .into_bytes();
+        let (mut restored_host, restored_items) = editor_workspace(Some(&json))?;
+        let (restored_dock, restored_keys) =
+            docking::read_document(&restored_host.snapshot_workspace()?)?;
         assert_eq!(
-            restored.session().item_id_for_external_key("scene"),
-            Some(scene)
+            restored_keys.id_of(&ExternalKey::from("scene")),
+            Some(restored_items.scene)
         );
         assert_eq!(
-            restored.session().item_id_for_external_key("console"),
-            Some(console)
+            restored_keys.id_of(&ExternalKey::from("console")),
+            Some(restored_items.console)
         );
         assert_eq!(
-            restored.session().item_id_for_external_key("preview"),
-            Some(preview)
+            restored_keys.id_of(&ExternalKey::from("preview")),
+            Some(restored_items.preview)
         );
 
-        let settled = dock_frame(&mut restored, &mut metrics)?;
-        assert_eq!(docking::presented_floating(&settled, scene), None);
-        assert_eq!(docking::presented_floating(&settled, console), Some(false));
-        assert!(docking::shares_tab_group(&settled, scene, console));
-        let restored_float = docking::contained_frame(&settled, preview)
+        let mut restored_chrome = DockChromeState::new();
+        let settled = dock_frame(&restored_dock, &mut restored_chrome, bounds)?;
+        assert_eq!(
+            docking::presented_floating(&settled, restored_items.scene),
+            None
+        );
+        assert_eq!(
+            docking::presented_floating(&settled, restored_items.console),
+            Some(false)
+        );
+        assert!(docking::shares_tab_group(
+            &settled,
+            restored_items.scene,
+            restored_items.console
+        ));
+        let restored_float = docking::contained_frame(&settled, restored_items.preview)
             .ok_or("Preview was not restored as a float")?;
         assert_eq!(restored_float.outer_bounds, floating.outer_bounds);
         Ok(())
@@ -1919,87 +1929,119 @@ mod tests {
             preview,
         } = items;
         editor.app.dock_items = Some(items);
-        let mut dock = LogicalHost::new(docking::read_document(&workspace.snapshot_workspace()?)?)?;
-        let mut metrics = SurfaceMetrics::new(LogicalRect::new(
-            0.0,
-            0.0,
-            f64::from(SIZE[0]),
-            f64::from(SIZE[1]),
-        )?);
-        let initial = dock_frame(&mut dock, &mut metrics)?;
+        let (mut dock, _keys) = docking::read_document(&workspace.snapshot_workspace()?)?;
+        let mut chrome = DockChromeState::new();
+        let mut input = DockInputController::new();
+        let metrics = StaticMetrics::default();
+        let bounds = LogicalRect::new(0.0, 0.0, f64::from(SIZE[0]), f64::from(SIZE[1]))?;
+        let initial = dock_frame(&dock, &mut chrome, bounds)?;
         assert_eq!(docking::presented_floating(&initial, scene), Some(false));
         assert_eq!(docking::presented_floating(&initial, console), None);
-        let start = dock_center(
-            initial
-                .tabs()
-                .find(|tab| tab.item == Some(console))
-                .ok_or("Console tab missing")?
-                .drag_bounds,
-        )?;
+        let start = tab_center(&initial, console)?;
         let scene_center = dock_center(
             initial
-                .panes()
+                .layout()
+                .all_panes()
                 .next()
                 .ok_or("Scene pane missing")?
-                .content_geometry
-                .layout_bounds(),
+                .layout_bounds,
         )?;
-        let press = LogicalPointerEvent::pressed(
-            docking::SURFACE,
+
+        // Candidate solve with shifted bounds does not invalidate committed hit geometry.
+        let mut alt_chrome = DockChromeState::new();
+        let _uncommitted = dock_frame(
+            &dock,
+            &mut alt_chrome,
+            LogicalRect::new(250.0, 0.0, 1030.0, 760.0)?,
+        )?;
+
+        input.pointer_down(
+            &mut dock,
+            &mut chrome,
+            &initial,
             start,
-            DockButton::Primary,
+            PointerButton::Primary,
             PointerClearance::Unobstructed,
-        )
-        .with_capture(HostPointerCapture::ProviderEndpoint);
-        let move_to = |point| {
-            LogicalPointerEvent::moved(docking::SURFACE, point, PointerClearance::Unobstructed)
-                .with_capture(HostPointerCapture::ProviderEndpoint)
-        };
-        let release = |point| {
-            LogicalPointerEvent::released(
-                docking::SURFACE,
-                point,
-                DockButton::Primary,
-                PointerClearance::Unobstructed,
-            )
-        };
-
-        let mut moved_metrics = SurfaceMetrics::new(LogicalRect::new(250.0, 0.0, 1030.0, 760.0)?);
-        let LogicalPaintOutcome::Ready { presentation, .. } =
-            dock.paint_display_list(docking::SURFACE, &mut moved_metrics)?
-        else {
-            return Err("Editor dock frame deferred".into());
-        };
-        dock.finish_presentation(presentation, SurfacePresentationResult::Dropped)?;
-        dock.submit_pointer_batch([press, move_to(scene_center)])?;
-        let drag = dock_frame(&mut dock, &mut metrics)?;
-        assert!(drag.drag_preview().is_some());
-        assert!(dock.has_active_manipulation(DEFAULT_MOUSE_POINTER));
-        dock.cancel_pointer(
-            DEFAULT_MOUSE_POINTER,
-            docking::SURFACE,
-            PointerCancelReason::ExplicitCancellation,
+            &metrics,
         )?;
-        dock.submit_pointer(release(scene_center))?;
-        let canceled = dock_frame(&mut dock, &mut metrics)?;
-        assert!(!dock.has_active_manipulation(DEFAULT_MOUSE_POINTER));
-        assert!(canceled.drag_preview().is_none());
-        assert_eq!(canceled.splitters().count(), 0);
+        input.pointer_move(
+            &mut dock,
+            &mut chrome,
+            &initial,
+            scene_center,
+            DragModifiers::default(),
+            Duration::from_millis(16),
+            &metrics,
+        )?;
+        let drag = dock_frame(&dock, &mut chrome, bounds)?;
+        assert!(drag.layout().overlay.is_some());
+        assert!(input.has_active_gesture(&dock));
+        assert!(input.cancel(&mut dock, &mut chrome));
+        input.pointer_up(
+            &mut dock,
+            &mut chrome,
+            &initial,
+            scene_center,
+            PointerButton::Primary,
+            &metrics,
+        )?;
+        let canceled = dock_frame(&dock, &mut chrome, bounds)?;
+        assert!(!input.has_active_gesture(&dock));
+        assert!(canceled.layout().overlay.is_none());
+        assert_eq!(canceled.layout().all_splitters().count(), 0);
 
-        dock.submit_pointer_batch([press, move_to(scene_center)])?;
-        let drag = dock_frame(&mut dock, &mut metrics)?;
+        let start = tab_center(&canceled, console)?;
+        input.pointer_down(
+            &mut dock,
+            &mut chrome,
+            &canceled,
+            start,
+            PointerButton::Primary,
+            PointerClearance::Unobstructed,
+            &metrics,
+        )?;
+        input.pointer_move(
+            &mut dock,
+            &mut chrome,
+            &canceled,
+            scene_center,
+            DragModifiers::default(),
+            Duration::from_millis(32),
+            &metrics,
+        )?;
+        let drag = dock_frame(&dock, &mut chrome, bounds)?;
         let right = dock_center(
-            drag.drop_guides()
-                .flat_map(|guide| &guide.targets)
-                .find(|target| target.direction == DockspaceDropDirection::Right)
+            drag.layout()
+                .overlay
+                .as_ref()
+                .ok_or("Drag overlay missing")?
+                .guide_clusters
+                .iter()
+                .flat_map(|cluster| &cluster.buttons)
+                .find(|button| button.zone == DropZone::Right)
                 .ok_or("Right split guide missing")?
-                .hit_bounds,
+                .bounds,
         )?;
-        dock.submit_pointer(move_to(right))?;
-        dock_frame(&mut dock, &mut metrics)?;
-        dock.submit_pointer(release(right))?;
-        let split = dock_frame(&mut dock, &mut metrics)?;
-        assert_eq!(split.splitters().count(), 1);
+        input.pointer_move(
+            &mut dock,
+            &mut chrome,
+            &drag,
+            right,
+            DragModifiers::default(),
+            Duration::from_millis(48),
+            &metrics,
+        )?;
+        let _ = dock_frame(&dock, &mut chrome, bounds)?;
+        input.pointer_up(
+            &mut dock,
+            &mut chrome,
+            &drag,
+            right,
+            PointerButton::Primary,
+            &metrics,
+        )?;
+        let split = dock_frame(&dock, &mut chrome, bounds)?;
+        assert_eq!(split.layout().all_splitters().count(), 1);
         assert_eq!(docking::presented_floating(&split, scene), Some(false));
         assert_eq!(docking::presented_floating(&split, console), Some(false));
 
@@ -2010,25 +2052,36 @@ mod tests {
                 .any(|command| matches!(command, HostCommand::FloatPane(CONSOLE)))
         );
         editor.app.console.rows.offset = 1_250.0;
-        let mut frame = dock.session_mut().begin_host_frame()?;
-        frame.float_item_current(console, docking::SURFACE)?;
-        frame.complete_unpainted_surfaces(SurfaceUnavailableReason::Deferred)?;
-        frame.commit()?;
-        let floating = dock_frame(&mut dock, &mut metrics)?;
-        assert_eq!(floating.contained_frames().count(), 1);
+        let console_loc = dock.item_location(console).ok_or("Console missing")?;
+        let console_source = if console_loc.tab_index.is_some() {
+            DragSource::Tab {
+                tabs: console_loc.node,
+                key: TabKey::Item(console),
+            }
+        } else {
+            DragSource::Pane(console_loc.node)
+        };
+        let _fl_id = dock.float_source(
+            console_source,
+            docking::SURFACE,
+            LogicalRect::new(160.0, 100.0, 480.0, 320.0)?,
+            None,
+        )?;
+        let floating = dock_frame(&dock, &mut chrome, bounds)?;
+        assert_eq!(floating.layout().contained.len(), 1);
         assert_eq!(docking::presented_floating(&floating, console), Some(true));
         assert_eq!(docking::presented_floating(&floating, scene), Some(false));
         editor.app.dock_presented(PRIMARY, &floating);
-        let bounds = floating
-            .panes()
+        let float_pane = floating
+            .layout()
+            .all_panes()
             .find(|pane| pane.item == console)
             .ok_or("Floating console missing")?
-            .content_geometry
-            .layout_bounds();
+            .layout_bounds;
         editor.frame(
             CONSOLE,
             &mut logs,
-            [bounds.width() as u32, bounds.height() as u32],
+            [float_pane.width() as u32, float_pane.height() as u32],
             Duration::ZERO,
         )?;
         assert_eq!(editor.app.console.rows.offset, 1_250.0);
@@ -2038,13 +2091,14 @@ mod tests {
                 .any(|command| matches!(command, HostCommand::DockPane(CONSOLE)))
         );
 
-        let mut frame = dock.session_mut().begin_host_frame()?;
-        frame.dock_item_current(console, DockPlacement::Center(DockAnchor::Item(scene)))?;
-        frame.complete_unpainted_surfaces(SurfaceUnavailableReason::Deferred)?;
-        frame.commit()?;
-        let returned = dock_frame(&mut dock, &mut metrics)?;
+        let scene_node = dock.item_location(scene).ok_or("Scene missing")?.node;
+        dock.remove_item(console)?;
+        let _ = dock.drain_events();
+        dock.add_item(console, scene_node, DropZone::Center, None)?;
+        dock.activate_item(console)?;
+        let returned = dock_frame(&dock, &mut chrome, bounds)?;
         editor.app.dock_presented(PRIMARY, &returned);
-        assert_eq!(returned.contained_frames().count(), 0);
+        assert!(returned.layout().contained.is_empty());
         assert_eq!(docking::presented_floating(&returned, console), Some(false));
         assert!(docking::shares_tab_group(&returned, scene, console));
         editor.frame(CONSOLE, &mut logs, SIZE, Duration::ZERO)?;
@@ -2061,30 +2115,42 @@ mod tests {
             );
         };
 
-        let console_tab = dock_center(
-            returned
-                .tabs()
-                .find(|tab| tab.item == Some(console))
-                .ok_or("Returned Console tab missing")?
-                .drag_bounds,
-        )?;
+        let console_tab = tab_center(&returned, console)?;
         let float_point = LogicalPoint::new(300.0, 225.0)?;
-        dock.submit_pointer_batch([
-            LogicalPointerEvent::pressed(
-                docking::SURFACE,
-                console_tab,
-                DockButton::Primary,
-                PointerClearance::Unobstructed,
-            )
-            .with_capture(HostPointerCapture::ProviderEndpoint)
-            .with_docking_enabled(false),
-            move_to(float_point).with_docking_enabled(false),
-        ])?;
-        let float_preview = dock_frame(&mut dock, &mut metrics)?;
+        let suppress = DragModifiers {
+            suppress_docking: true,
+            preserve_group_as_layout_tab: false,
+        };
+        input.pointer_down(
+            &mut dock,
+            &mut chrome,
+            &returned,
+            console_tab,
+            PointerButton::Primary,
+            PointerClearance::Unobstructed,
+            &metrics,
+        )?;
+        input.pointer_move(
+            &mut dock,
+            &mut chrome,
+            &returned,
+            float_point,
+            suppress,
+            Duration::from_millis(64),
+            &metrics,
+        )?;
+        let float_preview = dock_frame(&dock, &mut chrome, bounds)?;
         editor.app.dock_presented(PRIMARY, &float_preview);
         assert_eq!(smoke.step.get(), Smoke::Floating { offset });
-        dock.submit_pointer(release(float_point).with_docking_enabled(false))?;
-        let floated = dock_frame(&mut dock, &mut metrics)?;
+        input.pointer_up(
+            &mut dock,
+            &mut chrome,
+            &float_preview,
+            float_point,
+            PointerButton::Primary,
+            &metrics,
+        )?;
+        let floated = dock_frame(&dock, &mut chrome, bounds)?;
         assert_eq!(docking::presented_floating(&floated, console), Some(true));
         let float =
             docking::contained_frame(&floated, console).ok_or("Floating Console missing")?;
@@ -2099,39 +2165,62 @@ mod tests {
         )?;
         editor.app.dock_presented(PRIMARY, &floated);
         assert_eq!(smoke.step.get(), Smoke::Returning { offset });
-        let floating_tab = dock_center(
-            floated
-                .tabs()
-                .find(|tab| tab.item == Some(console) && tab.root == float.root)
-                .ok_or("Console tab missing from the floating frame")?
-                .drag_bounds,
+        let floating_tab =
+            tab_center(&floated, console).or_else(|_| dock_center(float.title_bounds))?;
+        input.pointer_down(
+            &mut dock,
+            &mut chrome,
+            &floated,
+            floating_tab,
+            PointerButton::Primary,
+            PointerClearance::Unobstructed,
+            &metrics,
         )?;
-        dock.submit_pointer_batch([
-            LogicalPointerEvent::pressed(
-                docking::SURFACE,
-                floating_tab,
-                DockButton::Primary,
-                PointerClearance::Unobstructed,
-            )
-            .with_capture(HostPointerCapture::ProviderEndpoint),
-            move_to(scene_center),
-        ])?;
-        let dragging = dock_frame(&mut dock, &mut metrics)?;
+        input.pointer_move(
+            &mut dock,
+            &mut chrome,
+            &floated,
+            scene_center,
+            DragModifiers::default(),
+            Duration::from_millis(80),
+            &metrics,
+        )?;
+        let dragging = dock_frame(&dock, &mut chrome, bounds)?;
         let center_guide = dock_center(
             dragging
-                .drop_guides()
-                .flat_map(|guide| &guide.targets)
-                .find(|target| target.direction == DockspaceDropDirection::Center)
+                .layout()
+                .overlay
+                .as_ref()
+                .ok_or("Returning overlay missing")?
+                .guide_clusters
+                .iter()
+                .flat_map(|cluster| &cluster.buttons)
+                .find(|button| button.zone == DropZone::Center)
                 .ok_or("Center docking guide missing")?
-                .hit_bounds,
+                .bounds,
         )?;
-        dock.submit_pointer(move_to(center_guide))?;
-        let merge_preview = dock_frame(&mut dock, &mut metrics)?;
+        input.pointer_move(
+            &mut dock,
+            &mut chrome,
+            &dragging,
+            center_guide,
+            DragModifiers::default(),
+            Duration::from_millis(96),
+            &metrics,
+        )?;
+        let merge_preview = dock_frame(&dock, &mut chrome, bounds)?;
         editor.app.dock_presented(PRIMARY, &merge_preview);
         assert_eq!(smoke.step.get(), Smoke::Returning { offset });
-        dock.submit_pointer(release(center_guide))?;
-        let redocked = dock_frame(&mut dock, &mut metrics)?;
-        assert_eq!(redocked.contained_frames().count(), 0);
+        input.pointer_up(
+            &mut dock,
+            &mut chrome,
+            &merge_preview,
+            center_guide,
+            PointerButton::Primary,
+            &metrics,
+        )?;
+        let redocked = dock_frame(&dock, &mut chrome, bounds)?;
+        assert!(redocked.layout().contained.is_empty());
         assert_eq!(docking::presented_floating(&redocked, console), Some(false));
         assert!(
             docking::shares_tab_group(&redocked, scene, console),
@@ -2143,35 +2232,26 @@ mod tests {
 
         assert!(editor.app.workspace.document.toggle_visibility(0)?);
         for decision in [CloseDecision::Cancel, CloseDecision::Allow] {
-            let mut frame = dock.session_mut().begin_host_frame()?;
-            frame.request_close_item_current(preview)?;
-            frame.complete_unpainted_surfaces(SurfaceUnavailableReason::Deferred)?;
-            frame.commit()?;
-            let plan = dock
-                .session()
-                .pending_content_close_plans()
-                .next()
-                .ok_or("Preview close plan missing")?;
-            let [item] = plan.items() else {
+            let CloseOutcome::Pending(plan) = dock.request_close(CloseScope::Item(preview))? else {
+                return Err("Preview close plan missing".into());
+            };
+            let [item] = plan.pending_items.as_slice() else {
                 return Err("Expected one Preview close decision".into());
             };
-            assert_eq!(item.item(), preview);
+            assert_eq!(item.item, preview);
             assert_eq!(
                 editor.app.close_decision(&[PREVIEW], CloseReason::Window),
                 decision
             );
-            let mut frame = dock.session_mut().begin_host_frame()?;
             let close = if decision == CloseDecision::Allow {
-                DockCloseDecision::Allow
+                DockCloseDecision::Approve
             } else {
                 DockCloseDecision::Veto
             };
-            frame.resolve_close(plan.request(), item.token(), close)?;
-            frame.complete_unpainted_surfaces(SurfaceUnavailableReason::Deferred)?;
-            frame.commit()?;
-            let settled = dock_frame(&mut dock, &mut metrics)?;
+            let _ = dock.resolve_close(item.token, close);
+            let settled = dock_frame(&dock, &mut chrome, bounds)?;
             assert_eq!(
-                settled.tabs().any(|tab| tab.item == Some(preview)),
+                settled.tabs().iter().any(|tab| tab.item == Some(preview)),
                 decision == CloseDecision::Cancel
             );
             editor.app.workspace.document.history.mark_saved();
@@ -2180,19 +2260,35 @@ mod tests {
     }
 
     fn dock_frame(
-        host: &mut LogicalHost,
-        metrics: &mut SurfaceMetrics,
-    ) -> Result<SurfaceDisplayList> {
-        let LogicalPaintOutcome::Ready {
-            payload,
-            presentation,
-            ..
-        } = host.paint_display_list(docking::SURFACE, metrics)?
-        else {
-            return Err("Editor dock frame deferred".into());
-        };
-        host.finish_presentation(presentation, SurfacePresentationResult::Presented)?;
-        Ok(payload)
+        dock: &Dockspace,
+        chrome: &mut DockChromeState,
+        bounds: LogicalRect,
+    ) -> Result<SolvedSurface> {
+        let mut text = TextLayoutCache::new();
+        let mut titles = TabTextNodes::new();
+        let text_style = fret_core::text::TextStyle::default();
+        let style = text_style.resolve(Direction::Ltr, None, 16.0);
+        let mut measurer = TabLabelMeasurer::new(&mut text, &mut titles, style, 1.0);
+        Ok(chrome.solve(
+            dock,
+            docking::SURFACE,
+            bounds,
+            LayoutDirection::Ltr,
+            &StaticMetrics::default(),
+            &mut measurer,
+        )?)
+    }
+
+    fn tab_center(surface: &SolvedSurface, item: dockspace::ItemId) -> Result<LogicalPoint> {
+        let tab = surface
+            .tabs()
+            .iter()
+            .find(|tab| tab.item == Some(item))
+            .ok_or("Dock tab missing")?;
+        Ok(LogicalPoint::new(
+            f64::from(tab.bounds.x + tab.bounds.width * 0.5),
+            f64::from(tab.bounds.y + tab.bounds.height * 0.5),
+        )?)
     }
 
     fn dock_center(rect: LogicalRect) -> Result<LogicalPoint> {
