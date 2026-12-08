@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use fret_core::layout::Length;
-use fret_core::text::{FontWeight, InlineBox, RichText, TextSpan};
+use fret_core::text::{FontWeight, InlineBox, RichText, RichToken, TextSpan};
 use fret_core::{NodeId, NodeKind, UiTree};
 use smol_str::SmolStr;
 
@@ -9,7 +9,8 @@ use crate::expr::EvalError;
 use crate::i18n::{LocalizedPart, Localizer};
 use crate::value::{UiObject, UiValue, ValueKind};
 
-const PLACEHOLDER: char = '\u{fffc}';
+const PLACEHOLDER: char = RichToken::PLACEHOLDER;
+const WORD_JOINER: &str = "\u{2060}";
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum SpanStyle {
@@ -19,6 +20,7 @@ pub(crate) enum SpanStyle {
     Underline,
     Strikethrough,
     Overline,
+    Link,
 }
 
 impl SpanStyle {
@@ -30,6 +32,7 @@ impl SpanStyle {
             "underline" => Self::Underline,
             "strikethrough" => Self::Strikethrough,
             "overline" => Self::Overline,
+            "link" => Self::Link,
             _ => return None,
         })
     }
@@ -40,6 +43,7 @@ impl SpanStyle {
             Self::Weight => matches!(kind, ValueKind::I64 | ValueKind::F64),
             Self::Size => matches!(kind, ValueKind::Length | ValueKind::I64 | ValueKind::F64),
             Self::Underline | Self::Strikethrough | Self::Overline => kind == ValueKind::Bool,
+            Self::Link => kind == ValueKind::Str,
         }
     }
 
@@ -66,6 +70,15 @@ impl SpanStyle {
             Self::Underline => span.underline = value.as_bool()?,
             Self::Strikethrough => span.strikethrough = value.as_bool()?,
             Self::Overline => span.overline = value.as_bool()?,
+            Self::Link => {
+                let link = value.as_str()?;
+                if link.trim().is_empty()
+                    || link.contains([RichToken::PLACEHOLDER, RichToken::JOINER])
+                {
+                    return None;
+                }
+                span.link_id = Some(link.into());
+            }
         }
         Some(())
     }
@@ -112,6 +125,7 @@ struct Projection {
     alt: String,
     boxes: Vec<UiValue>,
     spans: Vec<UiValue>,
+    prompt_end: usize,
 }
 
 impl Projection {
@@ -179,20 +193,52 @@ impl Projection {
             .get("alt")
             .and_then(UiValue::as_str)
             .unwrap_or(&prompt.alt);
-        if alt.trim().is_empty()
-            || alt.contains(PLACEHOLDER)
-            || !valid_geometry(prompt.width, prompt.height)
-        {
+        let Some(token) = RichToken::new(
+            self.boxes.len() as u64,
+            [prompt.width, prompt.height],
+            alt.into(),
+        ) else {
             return Ok(false);
-        }
+        };
+        self.join_combo(limit)?;
         let index = self.text.len();
-        self.append(PLACEHOLDER.encode_utf8(&mut [0; 4]), alt, limit)?;
+        self.append(PLACEHOLDER.encode_utf8(&mut [0; 4]), token.alt(), limit)?;
+        self.prompt_end = self.text.len();
+        let inline = token.inline_box(index);
         self.boxes.push(UiValue::List(Arc::from([
-            UiValue::U64(index as u64),
-            UiValue::F64(f64::from(prompt.width)),
-            UiValue::F64(f64::from(prompt.height)),
+            UiValue::U64(inline.index as u64),
+            UiValue::F64(f64::from(inline.width)),
+            UiValue::F64(f64::from(inline.height)),
         ])));
         Ok(true)
+    }
+
+    fn join_combo(&mut self, limit: usize) -> Result<(), EvalError> {
+        let connector = &self.text[self.prompt_end..];
+        let last_span_end = self
+            .spans
+            .last()
+            .and_then(UiValue::as_list)
+            .and_then(|span| span[1].as_u64())
+            .unwrap_or(0);
+        if self.prompt_end == 0
+            || last_span_end > self.prompt_end as u64
+            || !(connector.is_empty() || matches!(connector.trim_matches(' '), "+" | "＋"))
+        {
+            return Ok(());
+        }
+        let added = (connector.chars().count() + 1).saturating_mul(WORD_JOINER.len());
+        if added > limit.saturating_sub(self.text.len()) {
+            return Err(EvalError::StringLimit);
+        }
+        let connector = SmolStr::new(connector);
+        self.text.truncate(self.prompt_end);
+        for ch in connector.chars() {
+            self.text.push_str(WORD_JOINER);
+            self.text.push(ch);
+        }
+        self.text.push_str(WORD_JOINER);
+        Ok(())
     }
 
     fn push_rich(

@@ -1,8 +1,8 @@
 use std::ops::Range;
 
 use fret_render::{
-    Affine2d, BlendMode, ClipShape, ColorMatrixId, DrawCmd, DrawList, FontResolver, GlyphRunSource,
-    PixelSnap, Rect, TextureId,
+    Affine2d, BlendMode, ClipShape, Color, ColorMatrixId, DrawCmd, DrawList, FontResolver,
+    GlyphRunSource, PixelSnap, Rect, TextureId,
 };
 use rustc_hash::FxHashMap;
 
@@ -27,7 +27,7 @@ pub(crate) struct Setup<'a> {
 #[derive(Debug, Default)]
 pub(crate) struct Scene {
     pub ops: Vec<Op>,
-    pub masks: Vec<PlacedMask>,
+    pub masks: Vec<(PlacedMask, Color)>,
     pub layers: Vec<Layer>,
     clips: Vec<Clip>,
     transforms: Vec<Option<Space>>,
@@ -307,18 +307,18 @@ impl Scene {
                 color,
                 offset,
                 stroke_width,
-                ..
+                tint_color_glyphs,
             } => {
                 if unit(color.a) == 0.0 {
                     return;
                 }
                 let mut bounds = PixelRect::default();
                 let start = self.masks.len();
-                let mut include = |mask: PlacedMask| {
+                let mut include = |mask: PlacedMask, color| {
                     let pixels = draw_bounds(mask.bounds, 0.0);
                     bounds = bounds.union(pixels);
                     if setup.intersects(pixels) {
-                        self.masks.push(mask);
+                        self.masks.push((mask, color));
                     }
                 };
                 match source {
@@ -338,7 +338,14 @@ impl Scene {
                         } else {
                             glyphs
                         };
-                        for &glyph in glyph_run {
+                        let modulation = setup.list.glyph_modulations(source).unwrap_or_default();
+                        for (index, &glyph) in glyph_run.iter().enumerate() {
+                            let color = modulation.get(index).map_or(color, |sample| {
+                                sample.apply(color, stroke_width == 0.0 && !tint_color_glyphs)
+                            });
+                            if unit(color.a) == 0.0 {
+                                continue;
+                            }
                             match cache.glyph(
                                 setup.list.font_scope(),
                                 glyph,
@@ -348,7 +355,7 @@ impl Scene {
                                 setup.scale,
                                 setup.fonts,
                             ) {
-                                Ok(Some(mask)) => include(mask),
+                                Ok(Some(mask)) => include(mask, color),
                                 Ok(None) => {}
                                 Err(_) => stats.missing_glyphs += 1,
                             }
@@ -359,7 +366,7 @@ impl Scene {
                             if let Some(mask) =
                                 glyphs.icon(icon, bounds, draw.space.world, setup.scale)
                             {
-                                include(mask);
+                                include(mask, color);
                             }
                         } else {
                             stats.unsupported_commands += 1;

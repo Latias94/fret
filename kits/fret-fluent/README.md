@@ -99,3 +99,20 @@ counts through compiled Fret expressions. It uses `allocation-counter` around
 the formatting call and checks both the rendered results and zero allocation
 counts. Fret expression evaluation and ownership of the resulting UI string
 are outside that measurement.
+
+## Compact CLDR data
+
+Use `fret_fluent::cldr::LocaleData::for_locale` to look up number symbols, currency symbols and
+placement, short decimal patterns, list conjunctions, relative-time patterns, and Gregorian
+calendar labels. Lookups match the primary language case-insensitively and fall back to `en-US`.
+The tables return static CLDR strings for use in host formatters.
+
+The default `all-locales` feature includes `en-US`, `zh-CN`, `ja-JP`, `de-DE`, `fr-FR`, `es-ES`,
+and `ar-EG`. Set `default-features = false` for `en-US` alone, and add individual features such as
+`locale-ja-jp` to compile only the locales the application needs.
+
+The data comes from Unicode CLDR 48.0.0 and is distributed under the Unicode License v3.
+Run `python3 kits/fret-fluent/tools/generate_cldr.py --check` from the repository root to verify
+the calendar projection used by `fret-datetime`. Add `--source /path/to/cldr-json` to also verify
+against a local checkout of the CLDR JSON `48.0.0` release. Use `--source` without `--check` to
+regenerate both kits' tables. [Data license](LICENSE-UNICODE)

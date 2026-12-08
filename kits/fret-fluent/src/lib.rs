@@ -1,5 +1,7 @@
 //! Host-provided Fluent catalogs for Fret's declarative localization bindings.
 
+pub mod cldr;
+
 mod number;
 mod pattern;
 

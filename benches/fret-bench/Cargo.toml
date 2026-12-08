@@ -19,8 +19,10 @@ all = "warn"
 strip = "symbols"
 
 [features]
-fret = ["dep:fret-base", "dep:fret-core", "dep:fret-data", "dep:fret-render", "dep:fret-wgpu", "dep:font-test-data", "dep:pollster", "dep:wgpu"]
-egui = ["dep:egui"]
+fret = ["dep:fret-a11y", "dep:fret-base", "dep:fret-canvas", "dep:fret-core", "dep:fret-data", "dep:fret-game", "dep:fret-render", "dep:fret-wgpu", "dep:accesskit", "dep:accesskit_consumer", "dep:cpu-time", "dep:font-test-data", "dep:png", "dep:pollster", "dep:smol_str", "dep:ttf-noto-sans", "dep:wgpu"]
+gui_cpu = ["fret", "dep:fret-cpu"]
+egui = ["dep:egui", "dep:accesskit", "dep:accesskit_consumer", "dep:ttf-noto-sans"]
+bevy_ui = ["dep:bevy", "dep:ttf-noto-sans"]
 slint = ["dep:slint", "dep:slint-interpreter", "dep:font-test-data", "dep:pollster"]
 gpui = ["dep:gpui"]
 
@@ -29,15 +31,26 @@ allocation-counter = "0.8"
 memory-stats = "1.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+smol_str = { version = "0.3", optional = true }
+ttf-noto-sans = { version = "0.1", default-features = false, features = ["regular"], optional = true }
 font-test-data = { version = "0.10", optional = true }
+accesskit = { version = "0.25", optional = true }
+accesskit_consumer = { version = "0.39.2", optional = true }
+cpu-time = { version = "1.0", optional = true }
+fret-a11y = { version = "0.2.0", path = "../../crates/fret-a11y", optional = true }
 fret-base = { version = "0.2.0", path = "../../crates/fret-base", optional = true }
+fret-canvas = { version = "0.2.0", path = "../../crates/fret-canvas", optional = true }
 fret-core = { version = "0.2.0", path = "../../crates/fret-core", optional = true }
+fret-cpu = { version = "0.2.0", path = "../../crates/fret-cpu", optional = true }
 fret-data = { version = "0.2.0", path = "../../crates/fret-data", optional = true }
+fret-game = { version = "0.2.0", path = "../../kits/fret-game", optional = true }
 fret-render = { version = "0.2.0", path = "../../crates/fret-render", optional = true }
 fret-wgpu = { version = "0.2.0", path = "../../crates/fret-wgpu", optional = true }
+png = { version = "0.18", optional = true }
 pollster = { version = "1", optional = true }
 wgpu = { version = "=30.0.2", optional = true }
 egui = { version = "=0.37.0", features = ["default_fonts"], optional = true }
+bevy = { version = "=0.20.1", default-features = false, features = ["std", "bevy_ui", "bevy_gizmos", "bevy_curve"], optional = true }
 slint = { version = "=1.15.1", default-features = false, features = ["std", "compat-1-2", "renderer-software", "unstable-fontique-07"], optional = true }
 slint-interpreter = { version = "=1.15.1", default-features = false, features = ["std", "compat-1-2"], optional = true }
 gpui = { version = "=0.2.2", default-features = false, features = ["test-support"], optional = true }
@@ -51,6 +64,21 @@ required-features = ["fret"]
 name = "egui"
 path = "src/bin/egui.rs"
 required-features = ["egui"]
+
+[[bin]]
+name = "bevy_ui"
+path = "src/bin/bevy_ui.rs"
+required-features = ["bevy_ui"]
+
+[[bin]]
+name = "gui-bench"
+path = "src/bin/gui_bench.rs"
+required-features = ["fret"]
+
+[[bin]]
+name = "fret-hud-bench"
+path = "src/bin/fret_hud_bench.rs"
+required-features = ["fret"]
 
 [[bin]]
 name = "slint"

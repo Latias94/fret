@@ -25,19 +25,25 @@ pub(super) struct MarkerBudget {
     remaining: usize,
     first: Option<NodeId>,
     cue_blocked: bool,
+    real_dt: f32,
 }
 
 impl Default for MarkerBudget {
     fn default() -> Self {
-        Self {
-            remaining: MARKER_BUDGET,
-            first: None,
-            cue_blocked: false,
-        }
+        Self::for_frame(0.0)
     }
 }
 
 impl MarkerBudget {
+    pub(super) fn for_frame(real_dt: f32) -> Self {
+        Self {
+            remaining: MARKER_BUDGET,
+            first: None,
+            cue_blocked: false,
+            real_dt,
+        }
+    }
+
     pub(super) fn saturated(&self) -> bool {
         self.remaining == 0 || self.cue_blocked
     }
@@ -46,6 +52,34 @@ impl MarkerBudget {
         // Move the first contender to the end after a saturated frame.
         self.first.filter(|_| self.saturated())
     }
+}
+
+pub(super) struct MarkerWindow {
+    elapsed: f64,
+    before: f64,
+    delta: f64,
+}
+
+impl MarkerWindow {
+    pub(super) fn new(elapsed: f64, before: f64, delta: f64) -> Self {
+        Self {
+            elapsed,
+            before,
+            delta,
+        }
+    }
+
+    fn subframe_offset_s(&self, crossing: f64, real_dt: f32) -> f32 {
+        if self.delta == 0.0 {
+            return 0.0;
+        }
+        ((crossing - self.before) / self.delta).clamp(0.0, 1.0) as f32 * real_dt
+    }
+}
+
+fn marker_time(iteration: f64, descending: bool, marker: &AnimationMarker) -> f64 {
+    let offset = f64::from(marker.offset);
+    iteration + if descending { 1.0 - offset } else { offset }
 }
 
 #[derive(Debug)]
@@ -183,13 +217,13 @@ impl Animation {
         &self,
         tree: &mut UiTree,
         id: NodeId,
-        (source_kind, seat): (ChangeSource, SeatId),
-        elapsed: f64,
+        origin: (ChangeSource, SeatId),
+        window: MarkerWindow,
         cursor: &mut MarkerCursor,
         budget: &mut MarkerBudget,
     ) {
         let before = cursor.through;
-        let after = self.normalized_time(elapsed);
+        let after = self.normalized_time(window.elapsed);
         let reversed = cursor.reversed;
         if self.markers.is_empty()
             || if reversed {
@@ -209,7 +243,7 @@ impl Animation {
             _ => (first_iteration, None),
         };
         let mut point = None;
-        let mut emit = |first: usize, end: usize| {
+        let mut emit = |first: usize, end: usize, iteration, descending| {
             if first >= end {
                 return first;
             }
@@ -219,17 +253,19 @@ impl Animation {
                 let queued = match &marker.event {
                     MarkerEvent::Cue(cue) => {
                         let point = *point.get_or_insert_with(|| tree.center(id));
+                        let crossing =
+                            marker_time(iteration, descending, marker) * f64::from(self.duration);
                         tree.try_emit_cue_spec(
                             id,
                             CueTrigger::AnimationMarker,
-                            source_kind,
-                            seat,
+                            origin,
                             point,
                             cue,
+                            window.subframe_offset_s(crossing, budget.real_dt),
                         )
                     }
                     MarkerEvent::Emit(action) => {
-                        tree.emit_trigger(id, *action, None, source_kind, seat);
+                        tree.emit_trigger(id, *action, None, origin.0, origin.1);
                         true
                     }
                 };
@@ -247,10 +283,7 @@ impl Animation {
             && iteration + 1.0 >= lower
         {
             let descending = self.direction.reversed(iteration);
-            let time = |marker: &AnimationMarker| {
-                let offset = f64::from(marker.offset);
-                iteration + if descending { 1.0 - offset } else { offset }
-            };
+            let time = |marker: &AnimationMarker| marker_time(iteration, descending, marker);
             let before_window = |marker: &AnimationMarker| {
                 let time = time(marker);
                 time < lower
@@ -283,7 +316,7 @@ impl Animation {
                     let group = first
                         + self.markers[first..end].partition_point(|marker| marker.offset < offset);
                     // Cross offsets in reverse, retaining source order within each one.
-                    let next = emit(resume.take().unwrap_or(group), end);
+                    let next = emit(resume.take().unwrap_or(group), end, iteration, descending);
                     if next < end {
                         cursor.resume = Some(MarkerResume::Crossing { iteration, next });
                         return;
@@ -291,7 +324,7 @@ impl Animation {
                     end = group;
                 }
             } else {
-                let next = emit(resume.take().unwrap_or(first), end);
+                let next = emit(resume.take().unwrap_or(first), end, iteration, descending);
                 if next < end {
                     cursor.resume = Some(MarkerResume::Crossing { iteration, next });
                     return;
@@ -311,10 +344,121 @@ impl Animation {
 mod tests {
     use std::num::NonZeroU32;
 
-    use crate::{CueId, EventKind, HapticKind, UiAction};
+    use crate::{ClockDomain, CueId, EventKind, HapticKind, UiAction};
 
     use super::*;
     use crate::behaviors::{AnimationDirection, AnimationIterations};
+
+    fn cue(name: &str) -> CueSpec {
+        CueSpec {
+            cue: CueId(name.into()),
+            haptic: HapticKind::None,
+            param: None,
+        }
+    }
+
+    #[test]
+    fn cues_report_real_subframe_time_for_delayed_scaled_and_reversed_playback() {
+        let mut tree = UiTree::new();
+        let id = tree.spawn(crate::NodeKind::Box, Default::default());
+        tree.set_motion_clock_domain(id, ClockDomain::Sim);
+        tree.set_cue_capacity(4);
+        tree.set_cue(id, CueTrigger::Click, Some(cue("immediate")));
+        assert!(tree.emit_cue(
+            id,
+            CueTrigger::Click,
+            ChangeSource::Programmatic,
+            SeatId::PRIMARY,
+            [0.0; 2]
+        ));
+        assert_eq!(tree.drain_cues().next().unwrap().subframe_offset_s, 0.0);
+
+        let animation = Animation {
+            delay: 0.125,
+            duration: 0.5,
+            markers: vec![
+                AnimationMarker {
+                    offset: 0.25,
+                    event: MarkerEvent::Cue(cue("quarter")),
+                },
+                AnimationMarker {
+                    offset: 1.0,
+                    event: MarkerEvent::Cue(cue("end")),
+                },
+            ],
+            ..Animation::default()
+        };
+        tree.set_animation(id, Some(animation.clone()));
+        assert!(tree.set_animation_playback_rate(id, None, 2.0));
+        assert!(tree.tick_animations_domains(0.25, 0.0));
+        assert!(tree.drain_cues().next().is_none());
+        assert!(!tree.tick_animations_domains(0.25, 0.5));
+        let offsets: Vec<_> = tree.drain_cues().map(|cue| cue.subframe_offset_s).collect();
+        assert_eq!(offsets, [0.0625, 0.15625]);
+
+        tree.restart_animation_track(
+            id,
+            None,
+            animation,
+            ChangeSource::Programmatic,
+            SeatId::PRIMARY,
+            false,
+        );
+        assert!(tree.seek_animation(id, None, 0.375));
+        assert!(tree.set_animation_playback_rate(id, None, -2.0));
+        let _ = tree.tick_animations_domains(0.125, 0.25);
+        let mut cues = tree.drain_cues();
+        let cue = cues.next().unwrap();
+        assert_eq!(cue.cue.0.as_str(), "quarter");
+        assert_eq!(cue.subframe_offset_s, 0.0625);
+        assert!(cues.next().is_none());
+    }
+
+    #[test]
+    fn a_retried_cue_uses_zero_when_its_crossing_is_in_an_earlier_frame() {
+        let mut tree = UiTree::new();
+        let id = tree.spawn(crate::NodeKind::Box, Default::default());
+        tree.set_cue_capacity(1);
+        tree.set_animation(
+            id,
+            Some(Animation {
+                markers: vec![
+                    AnimationMarker {
+                        offset: 0.25,
+                        event: MarkerEvent::Cue(cue("first")),
+                    },
+                    AnimationMarker {
+                        offset: 0.5,
+                        event: MarkerEvent::Cue(cue("second")),
+                    },
+                ],
+                ..Animation::default()
+            }),
+        );
+        assert!(tree.tick_animations(0.75));
+        assert_eq!(tree.drain_cues().next().unwrap().subframe_offset_s, 0.25);
+        assert!(tree.tick_animations(0.125));
+        let retried = tree.drain_cues().next().unwrap();
+        assert_eq!(retried.cue.0.as_str(), "second");
+        assert_eq!(retried.subframe_offset_s, 0.0);
+    }
+
+    #[test]
+    fn invalid_subframe_offsets_use_zero() {
+        let mut tree = UiTree::new();
+        let id = tree.spawn(crate::NodeKind::Box, Default::default());
+        tree.set_cue_capacity(1);
+        let marker = MarkerEvent::Cue(cue("marker"));
+        for offset in [f32::NAN, f32::INFINITY, -0.125] {
+            assert!(tree.emit_motion_marker_at(
+                id,
+                (ChangeSource::Programmatic, SeatId::PRIMARY),
+                &marker,
+                offset,
+            ));
+            assert_eq!(tree.drain_cues().next().unwrap().subframe_offset_s, 0.0);
+        }
+    }
 
     #[test]
     fn reduced_motion_delivers_only_the_last_pending_terminal_crossing() {

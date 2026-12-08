@@ -34,6 +34,7 @@ use std::{
 };
 
 pub(crate) mod choreography;
+pub(crate) mod scrub;
 
 pub(crate) const FOCUS_REQUEST: &str = "@focus-request";
 const FINITE_MOTION_SECONDS: u64 = 60;
@@ -62,7 +63,14 @@ pub(crate) struct KeyframeDefinition {
 #[derive(Debug)]
 struct AuthoredTrack {
     property: MotionProperty,
-    frames: Vec<(f32, Entry)>,
+    frames: Vec<AuthoredStop>,
+}
+
+#[derive(Debug)]
+struct AuthoredStop {
+    offset: f32,
+    entry: Entry,
+    curve: Option<Curve>,
 }
 
 impl PartialEq for AuthoredTrack {
@@ -71,8 +79,11 @@ impl PartialEq for AuthoredTrack {
             && self
                 .frames
                 .iter()
-                .map(|(at, entry)| (at, &entry.value))
-                .eq(other.frames.iter().map(|(at, entry)| (at, &entry.value)))
+                .map(|stop| (stop.offset, &stop.entry.value, stop.curve))
+                .eq(other
+                    .frames
+                    .iter()
+                    .map(|stop| (stop.offset, &stop.entry.value, stop.curve)))
     }
 }
 
@@ -205,7 +216,7 @@ impl Timeline {
             .tracks
             .iter()
             .flat_map(|track| &track.frames)
-            .any(|(_, entry)| matches!(entry.value, PropExpr::Token(_)));
+            .any(|stop| matches!(stop.entry.value, PropExpr::Token(_)));
         if !uses_tokens {
             animation.tracks = resolve_tracks(&keyframes.tracks, |entry| -> Result<_> {
                 Ok(entry.literal().unwrap_or(Null))
@@ -257,17 +268,28 @@ fn resolve_tracks<E: From<crate::BlueprintError>>(
             let frames = track
                 .frames
                 .iter()
-                .map(|(at, entry)| {
-                    let value = read(entry)?;
-                    Ok((*at, keyframe_value(track.property, value, entry.span)?))
+                .map(|stop| {
+                    let value = read(&stop.entry)?;
+                    Ok((
+                        stop.offset,
+                        keyframe_value(track.property, value, stop.entry.span)?,
+                    ))
                 })
                 .collect::<std::result::Result<_, E>>()?;
             let span = track
                 .frames
                 .first()
-                .map_or(SourceSpan::default(), |(_, entry)| entry.span);
-            KeyframeTrack::new(track.property, frames)
-                .map_err(|error| invalid(span, error.to_string()).into())
+                .map_or(SourceSpan::default(), |stop| stop.entry.span);
+            let mut resolved = KeyframeTrack::new(track.property, frames)
+                .map_err(|error| invalid(span, error.to_string()))?;
+            for stop in &track.frames {
+                if let Some(curve) = stop.curve {
+                    resolved = resolved
+                        .with_stop_curve(stop.offset, curve)
+                        .map_err(|error| invalid(stop.entry.span, error.to_string()))?;
+                }
+            }
+            Ok(resolved)
         })
         .collect()
 }
@@ -360,7 +382,20 @@ pub(crate) fn keyframes(source: &UiBlueprint, sandbox: Option<&Sandbox>) -> Chec
                 .ensure(valid, "expected `at <offset>` with properties or markers")?;
             let unique = offsets.insert(offset.abs().to_bits());
             entry.span.ensure(unique, "duplicate keyframe offset")?;
+            let mut curve = None;
+            for field in frame.children.iter().filter(|node| node.tag == "curve") {
+                field.span.ensure(
+                    curve.is_none() && field.entries.len() == 1 && field.children.is_empty(),
+                    "expected at most one curve per keyframe",
+                )?;
+                let entry = field.require_arg(0)?;
+                curve =
+                    Some(entry.need(easing(entry, std::iter::empty()), "invalid keyframe curve")?);
+            }
             for node in &frame.children {
+                if node.tag == "curve" {
+                    continue;
+                }
                 if let Some((mut event, span)) = parse_marker(source, node)? {
                     if let AuthoredMarkerEvent::Emit(name) = &mut event {
                         span.ensure(terminal, "keyframes emit is allowed only at to or 100%")?;
@@ -393,7 +428,9 @@ pub(crate) fn keyframes(source: &UiBlueprint, sandbox: Option<&Sandbox>) -> Chec
                     style_writes.insert(SmolStr::new(name));
                     Vec::new()
                 });
-                let unique = frames.last().is_none_or(|&(at, _)| at != offset);
+                let unique = frames
+                    .last()
+                    .is_none_or(|stop: &AuthoredStop| stop.offset != offset);
                 node.span.ensure(unique, "duplicate keyframe property")?;
                 if !matches!(entry.value, PropExpr::Token(_)) {
                     let value = entry.need(
@@ -402,7 +439,11 @@ pub(crate) fn keyframes(source: &UiBlueprint, sandbox: Option<&Sandbox>) -> Chec
                     )?;
                     keyframe_value(prop, value, entry.span)?;
                 }
-                frames.push((offset, entry.clone()));
+                frames.push(AuthoredStop {
+                    offset,
+                    entry: entry.clone(),
+                    curve,
+                });
             }
         }
         node.span.ensure(
@@ -413,7 +454,7 @@ pub(crate) fn keyframes(source: &UiBlueprint, sandbox: Option<&Sandbox>) -> Chec
         let tracks = tracks
             .into_iter()
             .map(|(property, mut frames)| {
-                frames.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                frames.sort_unstable_by(|a, b| a.offset.total_cmp(&b.offset));
                 AuthoredTrack { property, frames }
             })
             .collect();

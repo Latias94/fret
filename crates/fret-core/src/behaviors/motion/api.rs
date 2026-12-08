@@ -1,0 +1,85 @@
+use std::num::NonZeroU64;
+
+use crate::{
+    OccupantId,
+    behaviors::{MotionProperty, SpringState},
+    value::update,
+};
+
+/// Selects the host-supplied clock for motion playback.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ClockDomain {
+    #[default]
+    Real,
+    Sim,
+}
+
+impl ClockDomain {
+    pub(crate) const fn index(self) -> usize {
+        match self {
+            Self::Real => 0,
+            Self::Sim => 1,
+        }
+    }
+}
+
+/// An exclusive caller-sampled channel owned by a particular retained occupant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MotionSampleLease {
+    pub(crate) owner: OccupantId,
+    pub(crate) property: MotionProperty,
+    pub(crate) serial: NonZeroU64,
+}
+
+impl MotionSampleLease {
+    pub fn occupant(self) -> OccupantId {
+        self.owner
+    }
+}
+
+/// A scalar spring for values sampled before display formatting, such as HUD counters.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ValueSmoother {
+    spring: SpringState,
+    response: f32,
+}
+
+impl ValueSmoother {
+    /// Creates a critically damped smoother. `response` is the undamped period in seconds.
+    /// Non-finite initial values use zero. Invalid periods snap on the next positive step.
+    pub fn new(initial: f32, response: f32) -> Self {
+        let initial = if initial.is_finite() { initial } else { 0.0 };
+        Self {
+            spring: SpringState::new(initial, initial),
+            response,
+        }
+    }
+
+    pub fn value(&self) -> f32 {
+        self.spring.pos
+    }
+
+    pub fn velocity(&self) -> f32 {
+        self.spring.vel
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.spring.pos != self.spring.target || self.spring.vel != 0.0
+    }
+
+    /// Sets a finite target while preserving the current value and velocity.
+    pub fn retarget(&mut self, target: f32) -> bool {
+        target.is_finite() && update(&mut self.spring.target, target)
+    }
+
+    /// Advances by caller-supplied seconds and returns the current value.
+    pub fn advance(&mut self, seconds: f32) -> f32 {
+        if seconds.is_finite() && seconds > 0.0 && self.is_active() {
+            self.spring.advance(seconds, self.response, 1.0);
+            if self.spring.settled() {
+                self.spring = SpringState::new(self.spring.target, self.spring.target);
+            }
+        }
+        self.value()
+    }
+}

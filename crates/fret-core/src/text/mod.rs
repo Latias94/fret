@@ -9,17 +9,21 @@ mod gestures;
 mod history;
 mod ime;
 mod reveal;
+mod rich;
 mod semantics;
 mod style;
 mod typography;
 mod whitespace;
 
 pub use cache::{CjkLocale, GlyphFont, TextLayoutCache};
-pub use effect::TextEffect;
+pub use effect::{TextEffect, TextModifierRange, TextModifierUnit};
 pub use geometry::Caret;
 pub use ime::{EnterKeyHint, ImeCommitStamp, ImePurpose, ImeQuery, InputMode, Utf16Range};
 pub use reveal::{
     VisibleCharsMode, next_reveal_grapheme, reveal_grapheme_at, reveal_grapheme_count,
+};
+pub use rich::{
+    HoldAction, MirrorPolicy, RichSpan, RichSpanHit, RichToken, RichTokenPaint, RichTokenVisual,
 };
 pub use semantics::SemanticTextRun;
 pub use style::{
@@ -68,6 +72,7 @@ records! {
         pub underline: bool, pub strikethrough: bool, pub overline: bool, pub decoration_color: Option<Color>,
         pub font_family: Option<SmolStr>, pub font_style: Option<FontStyle>,
         pub background_color: Option<Color>, pub link_id: Option<SmolStr>,
+        pub font_variations: Option<FontVariationSettings>, pub font_features: Option<FontFeatureSettings>,
     }
     #[derive(Clone, Default, PartialEq)]
     /// In-flow inline boxes occupy a U+FFFC at their UTF-8 byte index.
@@ -238,6 +243,12 @@ text_styles! {
         parse_enum!(value, VisibleCharsMode, "after-shaping" => AfterShaping, "before-shaping" => BeforeShaping),
     /// Paint-only glyph motion or coloring driven by `UiTree::tick_animations`.
     text_effect: Option<TextEffect> = None,
+    /// Paint-only range driven by host or data progress, independent of the animation clock.
+    text_modifier_range: Option<TextModifierRange> = None,
+    /// Frame paint metadata for in-flow rich prompt slots.
+    inline_token_paints: Option<Arc<[RichTokenPaint]>> = None
+        => &'a [RichTokenPaint] => style.inline_token_paints.as_deref().unwrap_or_default()
+        => (!style.inline_token_paints.is_empty()).then(|| style.inline_token_paints.into()),
     /// Limits measured height and display lines. Editable and selectable text can scroll through
     /// the full layout, which also supplies accessibility text.
     max_lines: Option<NonZeroU32> = None; "max-lines" => typography::max_lines(value)?,
@@ -322,6 +333,8 @@ impl ResolvedTextStyle<'_> {
         self.selection_color = None;
         self.placeholder_color = None;
         self.text_effect = None;
+        self.text_modifier_range = None;
+        self.inline_token_paints = &[];
         if self.visible_chars_mode == VisibleCharsMode::AfterShaping {
             self.visible_chars = None;
             self.visible_ratio = None;

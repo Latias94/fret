@@ -1,17 +1,18 @@
 use std::{fmt::Write as _, sync::Arc};
 
+use fret_bench::fret_support::{layout_with_text, spawn_child, text_cache};
 use fret_bench::{
     B5_WIDTHS, B6_DIAMONDS, B6_SEEDS, Measurement, Report, ResizeProbe, measure, print_reports,
     sample, wanted, warmup,
 };
 use fret_core::{
-    InputEvent, NodeId, NodeKind, NodeStyle, PointerId, UiTree,
+    InputEvent, NodeKind, NodeStyle, PointerId, UiTree,
     layout::{
         Direction, Display, FlexDirection, GridTrack, LayoutPass, Length, Overflow, Size,
         ViewportMetrics,
     },
     paint::{PaintCache, extract_draw_list},
-    text::{Blob, GenericFamily, TextLayoutCache, TextStyle},
+    text::{TextLayoutCache, TextStyle},
 };
 use fret_data::{
     DataStore, UiValue,
@@ -23,12 +24,19 @@ use fret_render::{Color, DrawList};
 
 #[path = "../fret/gpu.rs"]
 mod gpu;
+#[path = "../fret/matrix.rs"]
+mod matrix;
 #[path = "../fret/virtual_scroll.rs"]
 mod virtual_scroll;
 
 fn main() {
+    if let Some(directory) = std::env::var_os("FRET_BENCH_EMIT_FRETB") {
+        matrix::emit_fretb(std::path::Path::new(&directory));
+        return;
+    }
     let mut reports = Vec::new();
     gpu::run(&mut reports);
+    matrix::run(&mut reports);
     for (id, run) in [
         ("B3", selection as fn() -> Report),
         ("B4", virtual_scroll::run),
@@ -41,28 +49,6 @@ fn main() {
         }
     }
     print_reports("Fret", &reports);
-}
-
-fn spawn_child(tree: &mut UiTree, parent: NodeId, kind: NodeKind, style: NodeStyle) -> NodeId {
-    let node = tree.spawn(kind, style);
-    tree.append_child(parent, node)
-        .expect("valid benchmark parent");
-    node
-}
-
-fn text_cache() -> TextLayoutCache {
-    let mut cache = TextLayoutCache::new();
-    let fonts = cache.font_collection_mut();
-    let families = fonts.register_fonts(Blob::new(Arc::new(font_test_data::AHEM)), None);
-    fonts.set_generic_families(
-        GenericFamily::SansSerif,
-        families.into_iter().map(|(id, _)| id),
-    );
-    cache
-}
-
-fn layout_with_text(tree: &mut UiTree, text: &mut TextLayoutCache, viewport: (f32, f32)) {
-    tree.layout(LayoutPass::new(ViewportMetrics::new(viewport.into())).with_text(text, 1.0));
 }
 
 fn selection() -> Report {
