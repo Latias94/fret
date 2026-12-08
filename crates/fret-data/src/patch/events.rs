@@ -7,19 +7,24 @@ use fret_core::{
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
+use smol_str::SmolStr;
 
 use super::{
     CompiledModule,
     submit::{SubmitPermit, SubmitReceiptError, SubmitStamp},
 };
-use crate::blueprint::{Parsed, PropExpr, SpanCheck, invalid};
-use crate::expr::{CompiledExpr, PathAccess};
+use crate::expr::{CompiledExpr, PathAccess, TypedPattern};
 use crate::frame::{
     AuthoredEdit, ConfirmationRequest, EditSettlement, PublishedAction, SettlementOutcome,
 };
+use crate::lowering::types::LinkedType;
 use crate::sandbox::{Checked, SandboxLimit};
 use crate::store::{DataStore, MountToken, StagedEvalError, StagedWrites, next_id};
 use crate::{BlueprintEntry, BlueprintNode, PathId, PathOrigin, PathPrivacy, SourceSpan};
+use crate::{
+    action_wire::PayloadKind,
+    blueprint::{Parsed, PropExpr, SpanCheck, invalid},
+};
 
 /// The route selected for an event on a live mounted node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -235,9 +240,13 @@ fn validate_public_effects(
                 .any(|path| captures.contains(&path) || store.is_diagnostic_redacted(path))
         };
         match op {
-            Operation::Let { path, value, .. }
-            | Operation::ForwardPayload {
+            Operation::Let {
                 path: Some(path),
+                value,
+                ..
+            }
+            | Operation::ForwardPayload {
+                bindings: Some(PayloadBindings::Positional(path)),
                 value,
                 ..
             } => {
@@ -245,10 +254,28 @@ fn validate_public_effects(
                     captures.insert(*path);
                 }
             }
+            Operation::ForwardPayload {
+                bindings: Some(PayloadBindings::Fields(fields)),
+                value,
+                ..
+            } => {
+                if private_control || private(value) {
+                    captures.extend(fields.iter().map(|(_, path)| *path));
+                }
+            }
             Operation::If { test, yes, no, .. } => {
                 let private_control = private_control || private(test);
                 validate_public_effects(store, yes, private_control, captures)?;
                 validate_public_effects(store, no, private_control, captures)?;
+            }
+            Operation::Match { tests, arms, .. } => {
+                let private_control = private_control || tests.iter().any(private);
+                for arm in arms {
+                    if private_control {
+                        captures.extend(arm.captures.iter().copied());
+                    }
+                    validate_public_effects(store, &arm.operations, private_control, captures)?;
+                }
             }
             Operation::Set {
                 target,
@@ -260,12 +287,17 @@ fn validate_public_effects(
                 "secret expression cannot control a public state write",
             )?,
             Operation::Emit {
-                action, arg, span, ..
+                action,
+                payload,
+                span,
+                ..
             } => span.ensure(
-                !private_control && !private(action) && !arg.as_deref().is_some_and(private),
+                !private_control && !private(action) && !payload.expression().is_some_and(private),
                 "secret expression cannot control a public action",
             )?,
-            Operation::Payload { .. } | Operation::ForwardPayload { path: None, .. } => {}
+            Operation::Payload { .. }
+            | Operation::ForwardPayload { bindings: None, .. }
+            | Operation::Let { path: None, .. } => {}
         }
     }
     Ok(())
@@ -274,19 +306,19 @@ fn validate_public_effects(
 #[derive(Debug, PartialEq)]
 pub(super) enum Operation {
     Payload {
-        path: PathId,
-        ty: crate::lowering::types::LinkedType,
+        bindings: Option<PayloadBindings>,
+        ty: LinkedType,
         codec: Option<crate::action_wire::WireCodec>,
         span: SourceSpan,
     },
     ForwardPayload {
-        path: Option<PathId>,
-        ty: crate::lowering::types::LinkedType,
+        bindings: Option<PayloadBindings>,
+        ty: LinkedType,
         value: CompiledExpr,
         span: SourceSpan,
     },
     Let {
-        path: PathId,
+        path: Option<PathId>,
         value: CompiledExpr,
         span: SourceSpan,
     },
@@ -298,8 +330,9 @@ pub(super) enum Operation {
     },
     Emit {
         action: CompiledExpr,
-        arg: Option<Box<CompiledExpr>>,
-        payload_type: Option<crate::lowering::types::LinkedType>,
+        dynamic: bool,
+        payload: EmitPayload,
+        payload_type: Option<LinkedType>,
         span: SourceSpan,
     },
     If {
@@ -308,6 +341,92 @@ pub(super) enum Operation {
         no: Vec<Self>,
         span: SourceSpan,
     },
+    Match {
+        tests: Box<[CompiledExpr]>,
+        arms: Box<[MatchArm]>,
+        span: SourceSpan,
+    },
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) enum EmitPayload {
+    Absent,
+    Positional(Box<CompiledExpr>),
+    NamedFields(Box<CompiledExpr>),
+}
+
+impl EmitPayload {
+    pub(super) fn into_expression(self) -> Option<CompiledExpr> {
+        match self {
+            Self::Absent => None,
+            Self::Positional(value) | Self::NamedFields(value) => Some(*value),
+        }
+    }
+
+    fn expression(&self) -> Option<&CompiledExpr> {
+        match self {
+            Self::Absent => None,
+            Self::Positional(value) | Self::NamedFields(value) => Some(value),
+        }
+    }
+
+    fn kind(&self) -> PayloadKind {
+        match self {
+            Self::Absent => PayloadKind::Absent,
+            Self::Positional(_) => PayloadKind::Value,
+            Self::NamedFields(_) => PayloadKind::Fields,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) enum PayloadBindings {
+    Positional(PathId),
+    Fields(Box<[(SmolStr, PathId)]>),
+}
+
+impl PayloadBindings {
+    pub(super) fn contains(&self, path: PathId) -> bool {
+        match self {
+            Self::Positional(binding) => *binding == path,
+            Self::Fields(fields) => fields.iter().any(|(_, binding)| *binding == path),
+        }
+    }
+
+    fn capture(
+        &self,
+        value: &UiValue,
+        locals: &mut StagedWrites,
+        captures: &mut SmallVec<[PathId; 4]>,
+        span: SourceSpan,
+    ) -> Checked<()> {
+        match self {
+            Self::Positional(path) => {
+                locals.capture(*path, value.clone());
+                captures.push(*path);
+            }
+            Self::Fields(fields) => {
+                let object = value
+                    .as_object()
+                    .ok_or_else(|| invalid(span, "expected a named event payload"))?;
+                for (field, path) in fields {
+                    let value = object.get(field.as_str()).ok_or_else(|| {
+                        invalid(span, format!("event payload is missing field `{field}`"))
+                    })?;
+                    locals.capture(*path, value.clone());
+                    captures.push(*path);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) struct MatchArm {
+    pub pattern: TypedPattern,
+    pub captures: Box<[PathId]>,
+    pub operations: Vec<Operation>,
 }
 
 pub(super) fn target(node: &BlueprintNode) -> Parsed<BlueprintEntry> {
@@ -355,6 +474,20 @@ impl Operation {
                 Some(false) => no.iter().any(Self::delivers),
                 None => yes.iter().chain(no).any(Self::delivers),
             },
+            Self::Match { tests, arms, .. } => {
+                let constants = tests
+                    .iter()
+                    .map(|test| test.constant().cloned())
+                    .collect::<Option<SmallVec<[UiValue; 8]>>>();
+                let delivers = |arm: &MatchArm| arm.operations.iter().any(Self::delivers);
+                if let Some(values) = constants {
+                    arms.iter()
+                        .find(|arm| arm.pattern.select_product(&values).is_some())
+                        .is_some_and(delivers)
+                } else {
+                    arms.iter().any(delivers)
+                }
+            }
             _ => false,
         }
     }
@@ -366,7 +499,8 @@ impl Operation {
             | Self::Let { span, .. }
             | Self::Set { span, .. }
             | Self::Emit { span, .. }
-            | Self::If { span, .. } => *span,
+            | Self::If { span, .. }
+            | Self::Match { span, .. } => *span,
         }
     }
 
@@ -376,13 +510,21 @@ impl Operation {
             Self::Set { value, .. }
             | Self::Let { value, .. }
             | Self::ForwardPayload { value, .. } => reads.push(value),
-            Self::Emit { action, arg, .. } => {
+            Self::Emit {
+                action, payload, ..
+            } => {
                 reads.push(action);
-                reads.extend(arg.as_deref());
+                reads.extend(payload.expression());
             }
             Self::If { test, yes, no, .. } => {
                 reads.push(test);
                 for op in yes.iter().chain(no) {
+                    op.visit_reads(reads);
+                }
+            }
+            Self::Match { tests, arms, .. } => {
+                reads.extend(tests.iter());
+                for op in arms.iter().flat_map(|arm| &arm.operations) {
                     op.visit_reads(reads);
                 }
             }
@@ -1504,28 +1646,34 @@ impl Prepared {
             };
             match op {
                 Operation::Payload {
-                    path,
+                    bindings,
                     ty,
                     codec,
                     span,
                 } => {
-                    let value = event
-                        .payload
-                        .as_ref()
-                        .and_then(|value| match codec {
-                            Some(codec) if *value != UiValue::Null => codec.decode(value),
-                            _ => Some(value.clone()),
-                        })
-                        .filter(|value| ty.accepts(value))
-                        .ok_or_else(|| {
-                            invalid(*span, "snapshot payload does not match its event type")
-                        })?;
+                    let mismatch =
+                        || invalid(*span, "snapshot payload does not match its event type");
+                    let value = event.payload.as_ref().ok_or_else(mismatch)?;
+                    let decoded;
+                    let value = if let Some(codec) = codec
+                        && *value != UiValue::Null
+                    {
+                        decoded = codec.decode(value).ok_or_else(mismatch)?;
+                        &decoded
+                    } else {
+                        value
+                    };
+                    span.ensure(
+                        ty.accepts(value),
+                        "snapshot payload does not match its event type",
+                    )?;
                     span.ensure(value.strings_fit(max), "event payload exceeds string limit")?;
-                    locals.capture(*path, value);
-                    captures.push(*path);
+                    if let Some(bindings) = bindings {
+                        bindings.capture(value, &mut locals, &mut captures, *span)?;
+                    }
                 }
                 Operation::ForwardPayload {
-                    path,
+                    bindings,
                     ty,
                     value,
                     span,
@@ -1535,15 +1683,16 @@ impl Prepared {
                         ty.accepts(&value),
                         "forwarded payload does not match its event type",
                     )?;
-                    if let Some(path) = *path {
-                        locals.capture(path, value);
-                        captures.push(path);
+                    if let Some(bindings) = bindings {
+                        bindings.capture(&value, &mut locals, &mut captures, *span)?;
                     }
                 }
                 Operation::Let { path, value, span } => {
                     let value = evaluate(value, *span)?;
-                    locals.capture(*path, value);
-                    captures.push(*path);
+                    if let Some(path) = *path {
+                        locals.capture(path, value);
+                        captures.push(path);
+                    }
                 }
                 Operation::Set {
                     target,
@@ -1585,7 +1734,8 @@ impl Prepared {
                 }
                 Operation::Emit {
                     action,
-                    arg,
+                    dynamic,
+                    payload,
                     payload_type,
                     span,
                 } => {
@@ -1598,17 +1748,26 @@ impl Prepared {
                     if value == UiValue::Null || value.as_str() == Some("") {
                         continue;
                     }
-                    let payload = arg.as_ref().map(|arg| evaluate(arg, span)).transpose()?;
+                    let signature = value
+                        .as_str()
+                        .and_then(|name| program.action_signatures.get(name));
+                    if let Some(signature) = signature {
+                        span.ensure(
+                            signature.accepts_call(payload.kind(), *dynamic),
+                            "action payload shape does not match its signature",
+                        )?;
+                    }
+                    let payload = payload
+                        .expression()
+                        .map(|arg| evaluate(arg, span))
+                        .transpose()?;
                     if let Some(ty) = payload_type {
                         span.ensure(
                             payload.as_ref().is_some_and(|payload| ty.accepts(payload)),
                             "action payload does not match its linked type",
                         )?;
                     }
-                    if let Some(signature) = value
-                        .as_str()
-                        .and_then(|name| program.action_signatures.get(name))
-                    {
+                    if let Some(signature) = signature {
                         span.ensure(
                             signature.accepts(payload.as_ref()),
                             "action payload does not match its signature",
@@ -1650,6 +1809,21 @@ impl Prepared {
                         return Err(invalid(*span, "event condition must be a boolean").into());
                     };
                     branches.push(if condition { yes.iter() } else { no.iter() });
+                }
+                Operation::Match { tests, arms, span } => {
+                    let snapshot = tests
+                        .iter()
+                        .map(|test| evaluate(test, *span))
+                        .collect::<Checked<SmallVec<[UiValue; 8]>>>()?;
+                    let (arm, selected) = arms
+                        .iter()
+                        .find_map(|arm| Some((arm, arm.pattern.select_product(&snapshot)?)))
+                        .ok_or_else(|| invalid(*span, "event match did not select an arm"))?;
+                    for (&path, value) in arm.captures.iter().zip(selected.values) {
+                        locals.capture(path, value.clone());
+                        captures.push(path);
+                    }
+                    branches.push(arm.operations.iter());
                 }
             }
         }

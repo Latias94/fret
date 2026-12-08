@@ -6,7 +6,7 @@ use super::expand::is_rest_marker;
 use super::{CompiledModule, Template, is_flow};
 use crate::blueprint::{
     BlueprintEntry as Entry, BlueprintManifest, BlueprintNode as Node, ManifestEntry, Parsed,
-    PropExpr, SourceSpan as Span, UiBlueprint, invalid, parameter_name, path_head, use_argument,
+    PropExpr, SourceSpan as Span, UiBlueprint, invalid, parameter_name, use_argument,
 };
 use crate::expr::{CompiledExpr as Expr, PathAccess};
 use crate::motion::{MarkerDependency, marker_dependencies};
@@ -44,6 +44,7 @@ enum SiteEntry {
     SetTarget(PathSite),
     Write(ManifestEntry),
     Extern(ManifestEntry),
+    InputSeat(ManifestEntry),
     Action(ManifestEntry),
     ActionResult(actions::Value),
     Asset(ManifestEntry),
@@ -148,6 +149,7 @@ impl ManifestGraph {
         let mut body = ManifestBody::default();
         if let Some(name) = template {
             body.template = Some(site(name, node.span));
+            body.input_seat(node);
         } else {
             self.globals.push(index);
             let declaration = match node.tag.as_str() {
@@ -224,6 +226,17 @@ impl ManifestGraph {
 }
 
 impl ManifestBody {
+    fn input_seat(&mut self, node: &Node) {
+        if let Some(entry) = node.prop("@input-seat")
+            && let Some(role) = entry.as_str()
+        {
+            self.sites.push(SiteEntry::InputSeat(site(
+                &format!("$input.{role}.device"),
+                entry.span,
+            )));
+        }
+    }
+
     pub(super) fn choreography_assets(&mut self, source: &UiBlueprint, node: &Node) -> Parsed<()> {
         for entry in crate::motion::choreography::cue_dependencies(source, node) {
             self.sites.push(SiteEntry::Asset(entry?));
@@ -254,7 +267,10 @@ impl ManifestBody {
 
     fn index_rest_nodes(&mut self, nodes: &[Node]) {
         for node in nodes {
-            if matches!(node.tag.as_str(), "if" | "else-if" | "else") {
+            if matches!(
+                node.tag.as_str(),
+                "if" | "else-if" | "else" | "match" | "match-arm"
+            ) {
                 self.index_rest_nodes(&node.children);
             } else if node.entries.iter().any(is_rest_marker) {
                 // This address identifies a node only during the manifest's compilation.
@@ -337,15 +353,7 @@ impl ManifestBody {
                 channel: access.channel,
                 ..site(canonical.as_ref(), span)
             },
-            scope: self.action_scopes.capture(
-                locals
-                    .iter()
-                    .rev()
-                    .find(|local| name == **local)
-                    .copied()
-                    .unwrap_or_else(|| path_head(name)),
-                locals,
-            ),
+            scope: self.action_scopes.capture(name, locals),
         })
     }
 
@@ -442,6 +450,7 @@ impl ManifestBody {
         parameter: Option<(usize, Option<&Entry>)>,
         in_template: bool,
     ) -> Parsed<()> {
+        self.input_seat(node);
         if in_template
             && node.tag == "tree_view"
             && let Some(entry) = node

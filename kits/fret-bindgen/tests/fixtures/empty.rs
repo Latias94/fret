@@ -38,6 +38,7 @@ impl Action {
         let payload = match &envelope.payload {
             ::fret_data::ActionWirePayload::NoPayload => None,
             ::fret_data::ActionWirePayload::Payload(value) => Some(value),
+            ::fret_data::ActionWirePayload::Fields(_) => return Err(::fret_data::ActionWireError::InvalidValue),
         };
         Self::decode(&envelope.action, payload)
     }

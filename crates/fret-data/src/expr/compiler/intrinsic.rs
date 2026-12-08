@@ -2,6 +2,11 @@ use super::super::{
     EvalError, EvalFault, ExprOptions, ScanCost, UiValue, ValueKind,
     ops::{self, ExprOp, ExprOp::*},
 };
+use super::{
+    ArgNames, CompiledExpr, K, Lowerer, Ops, Parsed, SyntaxNode, error, expression, ident,
+};
+use crate::patch::rich_text::{self, SpanStyle};
+use fret_core::text::TextSpan;
 use fret_core::{ClipPath, layout::Length};
 use fret_render::Color;
 use fret_render::{MAX_CLIP_POLYGON_VERTICES, MAX_GRADIENT_STOPS, oklab_to_linear_srgb};
@@ -17,6 +22,8 @@ pub(in crate::expr) enum Intrinsic {
     Record(Arc<[SmolStr]>),
     Repeat,
     Minmax,
+    GridTracks,
+    Span(usize),
     Polygon(usize),
     Gradient { linear: bool, stops: usize },
     Color(ColorSpace, usize),
@@ -48,6 +55,7 @@ impl Intrinsic {
             },
             "repeat" => Self::Repeat,
             "minmax" => Self::Minmax,
+            "span" if (1..=2).contains(&count) => Self::Span(count),
             "polygon" if (3..=MAX_CLIP_POLYGON_VERTICES).contains(&count) => Self::Polygon(count),
             "linear_gradient" if (3..=1 + MAX_GRADIENT_STOPS).contains(&count) => Self::Gradient {
                 linear: true,
@@ -75,7 +83,7 @@ impl Intrinsic {
                 name: "jitter",
                 count: 2,
             },
-            "polygon" | "linear_gradient" | "radial_gradient" => {
+            "polygon" | "linear_gradient" | "radial_gradient" | "span" => {
                 return Err("invalid constructor arity");
             }
             _ => return Err("unknown intrinsic"),
@@ -92,10 +100,12 @@ impl Intrinsic {
             Self::FilterContains { .. } => 3,
             Self::List(count)
             | Self::Polygon(count)
+            | Self::Span(count)
             | Self::TextEffect { count, .. }
             | Self::Color(_, count) => *count,
             Self::Record(names) => names.len(),
             Self::Repeat | Self::Minmax => 2,
+            Self::GridTracks => 1,
             Self::Gradient { linear, stops } => stops + usize::from(*linear),
         }
     }
@@ -108,7 +118,7 @@ impl Intrinsic {
             Self::Checked(op) => op.result_kind(operands),
             Self::FilterContains { .. } => Some(ValueKind::List),
             Self::List(_) => Some(ValueKind::List),
-            Self::Record(_) => Some(ValueKind::Object),
+            Self::Record(_) | Self::Span(_) => Some(ValueKind::Object),
             Self::Color(..) => Some(ValueKind::Color),
             _ => Some(ValueKind::Str),
         }
@@ -119,6 +129,7 @@ impl Intrinsic {
         args: &[UiValue],
         max_bytes: usize,
         scan: &Cell<ScanCost>,
+        scan_limit: ScanCost,
     ) -> Result<UiValue, EvalError> {
         use UiValue::{I64, List, Null, Object, Str};
         if args
@@ -137,10 +148,10 @@ impl Intrinsic {
                 return filter_contains(
                     args,
                     scan,
-                    ScanCost {
+                    scan_limit.tightened(ScanCost {
                         items: *max_items,
                         bytes: (*scan_bytes).min(max_bytes),
-                    },
+                    }),
                 );
             }
             Self::Checked(Neg) if matches!(args, [UiValue::U64(_)]) => {
@@ -173,6 +184,8 @@ impl Intrinsic {
             Self::Record(names) => Object(Arc::new(
                 names.iter().cloned().zip(args.iter().cloned()).collect(),
             )),
+            Self::Span(_) => rich_text::span(args)?,
+            Self::GridTracks => return encode_grid_tracks(&args[0], max_bytes),
             Self::Color(space, _) => {
                 UiValue::Color(space.convert(args).ok_or(EvalError::InvalidOperand)?)
             }
@@ -213,6 +226,68 @@ impl Intrinsic {
             (Self::TextEffect { name, .. }, _) => text_effect(name, args),
             _ => None,
         }
+    }
+}
+
+impl<R, T, D> Lowerer<'_, R, T, D>
+where
+    R: FnMut(&str) -> super::Access,
+    T: FnMut(&str) -> Option<super::ExprType>,
+    D: FnMut(&SyntaxNode) -> Option<super::MatchDomain>,
+{
+    pub(super) fn span(
+        &mut self,
+        node: &SyntaxNode,
+        args: &[SyntaxNode],
+        depth: usize,
+    ) -> Parsed<CompiledExpr> {
+        let [text, styles @ ..] = args else {
+            return Err(error(node, "span requires a positional String argument"));
+        };
+        if text.kind() == K::RecordField {
+            return Err(error(text, "span requires a positional String argument"));
+        }
+        let value = self.lower(text, depth)?;
+        if self
+            .result_type(&value)
+            .is_some_and(|ty| ty.kind != ValueKind::Str || ty.nullable)
+        {
+            return Err(error(text, "span text must be a non-null String"));
+        }
+        let mut ops = Ops::new();
+        ops.push(value.into_operand());
+        let mut names = ArgNames::new();
+        for arg in styles {
+            if arg.kind() != K::RecordField {
+                return Err(error(arg, "span styles require named arguments"));
+            }
+            let key = ident(arg)?;
+            let name = key.text();
+            let style = SpanStyle::named(name).ok_or_else(|| error(arg, "unknown span style"))?;
+            if names.iter().any(|existing| existing == name) {
+                return Err(error(arg, "duplicate span style"));
+            }
+            let value = self.lower(&expression(arg)?, depth)?;
+            if self
+                .result_type(&value)
+                .is_some_and(|ty| !style.accepts(ty.kind) || ty.nullable)
+                || value
+                    .constant()
+                    .is_some_and(|value| style.apply(&mut TextSpan::default(), value).is_none())
+            {
+                return Err(error(arg, "invalid value for span style"));
+            }
+            names.push(name.into());
+            ops.push(value.into_operand());
+        }
+        let count = if names.is_empty() {
+            1
+        } else {
+            ops.push(IntrinsicCall(Intrinsic::Record(names.into_vec().into())));
+            2
+        };
+        ops.push(IntrinsicCall(Intrinsic::Span(count)));
+        Ok(CompiledExpr::stack(ops))
     }
 }
 
@@ -310,6 +385,17 @@ fn is_calc(value: &UiValue) -> bool {
     value
         .as_str()
         .is_some_and(|text| text.starts_with("calc(") && text.ends_with(')'))
+}
+
+pub(crate) fn valid_calc_length(text: &str) -> bool {
+    text.starts_with("calc(")
+        && fret_core::tree::NodeStyle::default()
+            .calc_length(text)
+            .is_some()
+}
+
+pub(crate) fn valid_track_bound(value: &UiValue, flex: bool) -> bool {
+    encode_track(value, flex, false).is_some()
 }
 
 fn length_bounds_inverted(lower: Length, upper: Length) -> bool {
@@ -463,41 +549,104 @@ fn encode_length(length: Length) -> Option<String> {
 }
 
 fn encode_track(value: &UiValue, flex: bool, compound: bool) -> Option<String> {
-    if let UiValue::Length(length) = value {
-        let (amount, _) = ops::dimension(*length)?;
-        return (amount >= 0.0).then(|| encode_length(*length)).flatten();
+    match value {
+        UiValue::Length(Length::Auto) => return Some("auto".into()),
+        UiValue::Length(length) if nonnegative_length(*length) => return encode_length(*length),
+        _ => {}
     }
     let text = value.as_str()?;
-    match text {
-        "auto" | "min-content" | "max-content" => Some(text.to_owned()),
-        _ if flex
-            && text
-                .strip_suffix("fr")
-                .and_then(|value| value.parse::<f32>().ok())
-                .is_some_and(|value| value.is_finite() && value >= 0.0) =>
-        {
-            Some(text.to_owned())
-        }
-        _ if compound => {
-            let (low, high) = text
-                .strip_prefix("minmax(")?
-                .strip_suffix(')')?
-                .split_once(',')?;
-            let breadth = |text: &str, flex| {
-                let text = text.trim();
-                let value = crate::blueprint::literal_string(text)
-                    .flatten()
-                    .unwrap_or_else(|| UiValue::Str(text.into()));
-                encode_track(&value, flex, false)
-            };
-            Some(format!(
-                "minmax({}, {})",
-                breadth(low, false)?,
-                breadth(high, true)?
-            ))
-        }
-        _ => None,
+    if track_keyword(text) || flex && fraction(text) || valid_calc_length(text) {
+        return Some(text.to_owned());
     }
+    if !compound {
+        return None;
+    }
+    let (low, high) = minmax_bounds(text)?;
+    let breadth = |text: &str, flex| {
+        let value = crate::blueprint::literal_string(text)
+            .flatten()
+            .unwrap_or_else(|| UiValue::Str(text.into()));
+        encode_track(&value, flex, false)
+    };
+    Some(format!(
+        "minmax({}, {})",
+        breadth(low, false)?,
+        breadth(high, true)?
+    ))
+}
+
+/// Adapts the typed track list to Core's grid property input.
+pub(crate) fn encode_grid_tracks(value: &UiValue, max_bytes: usize) -> Result<UiValue, EvalError> {
+    let tracks = match value {
+        UiValue::List(tracks) => tracks,
+        UiValue::Null => return Ok(UiValue::Null),
+        UiValue::Str(text) if text.len() <= max_bytes => return Ok(value.clone()),
+        UiValue::Str(_) => return Err(EvalError::StringLimit),
+        _ => return Err(EvalError::InvalidOperand),
+    };
+    if tracks.len() > 1024 {
+        return Err(EvalError::InvalidOperand);
+    }
+    let mut text = String::new();
+    for track in tracks.iter() {
+        let track = encode_track(track, true, true).ok_or(EvalError::InvalidOperand)?;
+        let separator = usize::from(!text.is_empty());
+        if text
+            .len()
+            .saturating_add(separator)
+            .saturating_add(track.len())
+            > max_bytes
+        {
+            return Err(EvalError::StringLimit);
+        }
+        if separator != 0 {
+            text.push(' ');
+        }
+        text.push_str(&track);
+    }
+    Ok(if text.is_empty() {
+        UiValue::Null
+    } else {
+        UiValue::from(text)
+    })
+}
+
+fn fraction(text: &str) -> bool {
+    text.strip_suffix("fr")
+        .and_then(|value| value.parse::<f32>().ok())
+        .is_some_and(|value| value.is_finite() && value >= 0.0)
+}
+
+fn minmax_bounds(text: &str) -> Option<(&str, &str)> {
+    let (low, high) = text
+        .strip_prefix("minmax(")?
+        .strip_suffix(')')?
+        .split_once(',')?;
+    Some((low.trim(), high.trim()))
+}
+
+fn nonnegative_length(length: Length) -> bool {
+    ops::dimension(length).is_some_and(|(amount, _)| amount >= 0.0)
+}
+
+fn track_keyword(text: &str) -> bool {
+    matches!(text, "auto" | "min-content" | "max-content")
+}
+
+/// Checks the two string representations emitted for typed grid tracks.
+pub(crate) fn valid_track_text(text: &str) -> bool {
+    let breadth = |text, flex| {
+        track_keyword(text)
+            || flex && fraction(text)
+            || valid_calc_length(text)
+            || matches!(
+                crate::blueprint::literal_string(text).flatten(),
+                Some(UiValue::Length(length)) if nonnegative_length(length)
+            )
+    };
+    fraction(text)
+        || valid_calc_length(text)
+        || minmax_bounds(text).is_some_and(|(low, high)| breadth(low, false) && breadth(high, true))
 }
 
 fn polygon(args: &[UiValue]) -> Option<String> {

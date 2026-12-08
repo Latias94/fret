@@ -1,6 +1,6 @@
 use super::{
     ArgNames, CompiledExpr, EvalError, ExprCode, ExprError, LocalizeArgs, Ops, Parsed, PathAccess,
-    PathAccessError, PathId, Program, SelfMetric, UiValue, ValueKind,
+    PathAccessError, PathId, Program, ScanCost, SelfMetric, UiValue, ValueKind,
     ops::{BINARY, ExprOp, ExprOp::*, LengthUnit, index_key_error},
 };
 use UiValue::{Bool, F64, I64, Null, Str, U64};
@@ -17,13 +17,22 @@ use std::{fmt::Write, sync::Arc};
 
 mod intrinsic;
 mod pattern;
-pub use pattern::{EnumCase, MatchDomain, PatternCase, PatternSelection, TypedPattern};
+pub(crate) use intrinsic::{
+    encode_grid_tracks, valid_calc_length, valid_track_bound, valid_track_text,
+};
+pub(super) use pattern::PortablePattern;
+pub use pattern::{
+    CasePayload, EnumCase, MatchDomain, PatternBinding, PatternCase, PatternSelection, PatternType,
+    ProductSelection, TypedPattern,
+};
 
+use super::ExpressionScope;
+use crate::{SourceSpan, lowering::types::TypeGraph};
 pub(super) use intrinsic::{ColorSpace, Intrinsic};
 
 const MAX_DEPTH: usize = 128;
 const MAX_MATCH_ARMS: usize = 1024;
-const MAX_COLLECTION_ITEMS: usize = 1024;
+pub(super) const MAX_COLLECTION_ITEMS: usize = 1024;
 const MALFORMED: &str = "expected a complete expression";
 
 type Access = Result<PathAccess<PathId>, PathAccessError>;
@@ -33,11 +42,53 @@ type Access = Result<PathAccess<PathId>, PathAccessError>;
 pub struct ExprType {
     pub kind: ValueKind,
     pub nullable: bool,
+    length_domain: LengthDomain,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LengthDomain {
+    Length,
+    Auto,
+    Size,
 }
 
 impl ExprType {
     pub const fn new(kind: ValueKind, nullable: bool) -> Self {
-        Self { kind, nullable }
+        Self {
+            kind,
+            nullable,
+            length_domain: LengthDomain::Length,
+        }
+    }
+
+    pub(crate) const fn auto(nullable: bool) -> Self {
+        Self {
+            length_domain: LengthDomain::Auto,
+            ..Self::new(ValueKind::Length, nullable)
+        }
+    }
+
+    pub(crate) const fn size(nullable: bool) -> Self {
+        Self {
+            length_domain: LengthDomain::Size,
+            ..Self::new(ValueKind::Length, nullable)
+        }
+    }
+
+    pub(super) fn from_value(value: &UiValue) -> Self {
+        if matches!(value, UiValue::Length(Length::Auto)) {
+            Self::auto(false)
+        } else {
+            Self::from_kind(value.into())
+        }
+    }
+
+    pub(super) fn allows_auto(self) -> bool {
+        self.length_domain != LengthDomain::Length
+    }
+
+    pub(super) fn is_auto(self) -> bool {
+        self.length_domain == LengthDomain::Auto
     }
 
     pub(super) const fn from_kind(kind: ValueKind) -> Self {
@@ -45,19 +96,31 @@ impl ExprType {
     }
 
     pub(super) fn unify(self, other: Self) -> Option<Self> {
+        let nullable = self.nullable || other.nullable;
         match (self.kind, other.kind) {
             (ValueKind::Null, ValueKind::Null) => Some(Self::from_kind(ValueKind::Null)),
-            (ValueKind::Null, kind) | (kind, ValueKind::Null) => Some(Self::new(kind, true)),
-            (left, right) if left == right => {
-                Some(Self::new(left, self.nullable || other.nullable))
+            (ValueKind::Null, _) => Some(Self {
+                nullable: true,
+                ..other
+            }),
+            (_, ValueKind::Null) => Some(Self {
+                nullable: true,
+                ..self
+            }),
+            (ValueKind::Length, ValueKind::Length) if self.length_domain != other.length_domain => {
+                Some(Self::size(nullable))
             }
+            (left, right) if left == right => Some(Self { nullable, ..self }),
             _ => None,
         }
     }
 
     fn accepts(self, actual: Self) -> bool {
         self.nullable && actual.kind == ValueKind::Null
-            || self.kind == actual.kind && (self.nullable || !actual.nullable)
+            || self.kind == actual.kind
+                && (self.nullable || !actual.nullable)
+                && (self.length_domain == actual.length_domain
+                    || self.length_domain == LengthDomain::Size)
     }
 }
 
@@ -220,8 +283,85 @@ impl CompiledExpr {
             types: FxHashMap::default(),
             domains,
             binders: Vec::new(),
+            linked: None,
         }
         .lower(&node, 0)
+    }
+
+    pub(crate) fn compile_linked(
+        body: &SyntaxNode,
+        prefix_bytes: u32,
+        linked: LinkContext<'_>,
+        resolve: impl FnMut(&str) -> Access,
+        declared_type: impl FnMut(&str) -> Option<ExprType>,
+        options: ExprOptions<'_>,
+        binders: Vec<(SmolStr, Option<ExprType>)>,
+    ) -> Parsed<Self> {
+        Lowerer {
+            resolve,
+            declared_type,
+            options,
+            prefix_bytes,
+            types: FxHashMap::default(),
+            domains: Some(|_: &SyntaxNode| None),
+            binders,
+            linked: Some(linked),
+        }
+        .lower(body, 0)
+        .map_err(|mut err| {
+            err.offset = err.offset.saturating_sub(prefix_bytes as usize);
+            err
+        })
+    }
+
+    pub(crate) fn pure_function(
+        body: Self,
+        params: Vec<bool>,
+        result: Option<ExprType>,
+    ) -> Arc<ExpressionScope> {
+        Arc::new(ExpressionScope::new(
+            params.into(),
+            Vec::new(),
+            body,
+            result,
+            true,
+        ))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct LinkContext<'a> {
+    pub graph: &'a TypeGraph,
+    pub span: SourceSpan,
+    pub pure: bool,
+    pub locals: &'a [&'a str],
+}
+
+pub(crate) fn parse_body(source: &str, block: bool) -> Parsed<(SyntaxNode, u32)> {
+    if block {
+        const PREFIX: &str = "@fret(1)\ncomputed fragment: Value ";
+        let root = checked_root(&fret_syntax::parse(&format!("{PREFIX}{source}\n"))).map_err(
+            |mut err| {
+                err.offset = err.offset.saturating_sub(PREFIX.len());
+                err
+            },
+        )?;
+        Ok((
+            child(&child(&root, K::Computed)?, K::PureBlock)?,
+            PREFIX.len() as u32,
+        ))
+    } else if source.contains('\n') {
+        let root =
+            checked_root(&fret_syntax::parse_expr(&format!("({source})"))).map_err(|mut err| {
+                err.offset = err.offset.saturating_sub(1);
+                err
+            })?;
+        Ok((expression(&expression(&root)?)?, 1))
+    } else {
+        Ok((
+            expression(&checked_root(&fret_syntax::parse_expr(source))?)?,
+            0,
+        ))
     }
 }
 
@@ -380,6 +520,7 @@ fn scalar(node: &SyntaxNode, allow_unsuffixed_unsigned: bool) -> Parsed<UiValue>
         K::Ident if token.text() == "true" => Ok(Bool(true)),
         K::Ident if token.text() == "false" => Ok(Bool(false)),
         K::Ident if token.text() == "null" => Ok(Null),
+        K::Ident if token.text() == "auto" => Ok(UiValue::Length(Length::Auto)),
         _ => Err(token_error(&token, MALFORMED)),
     }
 }
@@ -389,8 +530,9 @@ fn numeric(
     negative: bool,
     allow_unsuffixed_unsigned: bool,
 ) -> Parsed<UiValue> {
-    let text = token.text();
     let invalid = || token_error(token, "invalid or out-of-range number");
+    let normalized = crate::value::normalize_numeric(token.text()).ok_or_else(invalid)?;
+    let text = normalized.as_ref();
     if let Some(digits) = text.strip_suffix("u64") {
         return digits
             .bytes()
@@ -549,7 +691,8 @@ struct Lowerer<'a, R, T, D> {
     prefix_bytes: u32,
     types: FxHashMap<PathId, ExprType>,
     domains: Option<D>,
-    binders: Vec<(SmolStr, ExprType)>,
+    binders: Vec<(SmolStr, Option<ExprType>)>,
+    linked: Option<LinkContext<'a>>,
 }
 
 impl<R, T, D> Lowerer<'_, R, T, D>
@@ -566,26 +709,35 @@ where
         if let Some(value) = lower_literal(node, self.domains.is_none())? {
             return Ok(CompiledExpr::literal(value));
         }
+        if let Some(linked) = self.linked
+            && let Some((case, named)) = linked.graph.constructor(linked.span, node).cloned()
+        {
+            if node.kind() == K::NameExpr {
+                return Ok(CompiledExpr::literal(UiValue::from(case.as_str())));
+            }
+            let payload = if named {
+                let (fields, mut ops) = self.record_fields(node, depth)?;
+                ops.push(IntrinsicCall(Intrinsic::Record(
+                    fields.into_iter().flatten().collect(),
+                )));
+                CompiledExpr::record(vec![("fields".into(), CompiledExpr::stack(ops))])
+            } else {
+                self.lower(&expression(node)?, depth)?
+            };
+            return Ok(CompiledExpr::record(vec![(case, payload)]));
+        }
         let ops = match node.kind() {
             K::ParenExpr => return self.lower(&expression(node)?, depth),
-            K::NameExpr if canonical_name(node)? == "transparent" => {
-                return Ok(CompiledExpr::literal(UiValue::Color(Color::TRANSPARENT)));
-            }
             K::NameExpr => {
                 let name = canonical_name(node)?;
-                if let Some((index, (_, ty))) = self
-                    .binders
-                    .iter()
-                    .rev()
-                    .enumerate()
-                    .find(|(_, (binder, _))| binder == &name)
-                {
-                    return Ok(CompiledExpr::stack(smallvec![MatchPayload(index, *ty)]));
-                }
-                return self.read(node, &name);
+                return self.read_name(node, &name);
             }
-            K::Ref => return self.read(node, &format_smolstr!("&{}", ident(node)?.text())),
+            K::Ref => {
+                self.require_ambient(node)?;
+                return self.read(node, &format_smolstr!("&{}", ident(node)?.text()));
+            }
             K::Query => {
+                self.require_ambient(node)?;
                 let path = query_path(node)?.ok_or_else(|| error(node, MALFORMED))?;
                 return if let Some(metric) = SelfMetric::parse(&path) {
                     Ok(CompiledExpr::stack(smallvec![Metric(metric)]))
@@ -599,10 +751,15 @@ where
                 let expr = self.lower(&expression(node)?, depth)?;
                 match token.kind() {
                     K::Bang => smallvec![require_bool(node, expr)?.into_operand(), Not],
-                    K::Minus => smallvec![
-                        expr.into_operand(),
-                        IntrinsicCall(Intrinsic::Checked(&ExprOp::Neg))
-                    ],
+                    K::Minus => {
+                        if self.result_type(&expr).is_some_and(ExprType::allows_auto) {
+                            return Err(error(node, "invalid arithmetic operand types"));
+                        }
+                        smallvec![
+                            expr.into_operand(),
+                            IntrinsicCall(Intrinsic::Checked(&ExprOp::Neg))
+                        ]
+                    }
                     _ => return Err(error(node, MALFORMED)),
                 }
             }
@@ -619,25 +776,130 @@ where
             K::FmtString | K::Interpolation => return self.format(node, depth),
             K::CallExpr => return self.call(node, depth),
             K::ListExpr => {
-                let mut operands = self.list(node.children(), depth)?;
+                let mut spreads = Vec::new();
+                let mut operands = Ops::new();
+                for item in node.children() {
+                    if operands.len() == MAX_COLLECTION_ITEMS {
+                        return Err(error(&item, "expression collection limit exceeded"));
+                    }
+                    let spread = item.kind() == K::ListSpread;
+                    let operand = if spread {
+                        expression(&item)?
+                    } else {
+                        item.clone()
+                    };
+                    let expr = self.lower(&operand, depth)?;
+                    if spread
+                        && self
+                            .result_type(&expr)
+                            .is_some_and(|ty| ty.kind != ValueKind::List || ty.nullable)
+                    {
+                        return Err(error(&item, "list spread requires a non-null list"));
+                    }
+                    spreads.push(spread);
+                    operands.push(expr.into_operand());
+                }
                 if operands.is_empty() {
                     return Ok(CompiledExpr::literal(UiValue::List(Arc::from([]))));
                 }
-                operands.push(IntrinsicCall(Intrinsic::List(operands.len())));
+                operands.push(if spreads.contains(&true) {
+                    ListSpread(spreads.into())
+                } else {
+                    IntrinsicCall(Intrinsic::List(operands.len()))
+                });
                 operands
             }
             K::RecordExpr => {
-                let (names, mut operands) = self.record(node, depth)?;
+                let (names, mut operands) = self.record_fields(node, depth)?;
                 if operands.is_empty() {
                     return Ok(CompiledExpr::literal(UiValue::Object(Arc::default())));
                 }
-                operands.push(IntrinsicCall(Intrinsic::Record(names.into_vec().into())));
+                operands.push(if names.iter().all(Option::is_some) {
+                    IntrinsicCall(Intrinsic::Record(names.into_iter().flatten().collect()))
+                } else {
+                    RecordSpread(names.into())
+                });
                 operands
             }
+            K::PureBlock => return self.pure_block(node, depth),
             K::MatchExpr => return self.match_expr(node, depth),
             _ => return Err(error(node, MALFORMED)),
         };
         Ok(CompiledExpr::stack(ops))
+    }
+
+    fn require_ambient(&self, node: &SyntaxNode) -> Parsed<()> {
+        if self.linked.is_some_and(|linked| linked.pure) {
+            return Err(error(
+                node,
+                "pure expression cannot read ambient state or capabilities",
+            ));
+        }
+        Ok(())
+    }
+
+    fn read_name(&mut self, node: &SyntaxNode, name: &str) -> Parsed<CompiledExpr> {
+        if let Some((index, (_, ty))) = self
+            .binders
+            .iter()
+            .rev()
+            .enumerate()
+            .find(|(_, (binder, _))| binder == name)
+        {
+            return Ok(CompiledExpr::stack(smallvec![MatchPayload(index, *ty)]));
+        }
+        if let Some(linked) = self.linked
+            && !linked.locals.contains(&name)
+            && (self.declared_type)(name).is_none()
+        {
+            if let Some(value) = linked.graph.constant(linked.span.file_id, name) {
+                return Ok(CompiledExpr::literal(value.clone()));
+            }
+            if let Some(action) = linked.graph.action_value(linked.span, node) {
+                return Ok(CompiledExpr::literal(UiValue::from(action)));
+            }
+        }
+        if name == "transparent"
+            && self.linked.is_none_or(|link| !link.locals.contains(&name))
+            && (self.declared_type)(name).is_none()
+        {
+            return Ok(CompiledExpr::literal(UiValue::Color(Color::TRANSPARENT)));
+        }
+        self.require_ambient(node)?;
+        self.read(node, name)
+    }
+
+    fn pure_block(&mut self, node: &SyntaxNode, depth: usize) -> Parsed<CompiledExpr> {
+        let start = self.binders.len();
+        let mut seen = rustc_hash::FxHashSet::default();
+        let mut bindings = Vec::new();
+        for binding in node.children().filter(|child| child.kind() == K::Let) {
+            let name = tokens(&binding)
+                .filter(|token| token.kind() == K::Ident)
+                .nth(1)
+                .ok_or_else(|| error(&binding, "missing let binding"))?;
+            let initializer = expression(&binding)?;
+            let value = self.lower(&initializer, depth)?;
+            let keep = name.text() != "_";
+            if keep {
+                if !seen.insert(SmolStr::new(name.text())) {
+                    return Err(error(&binding, "duplicate lexical let binding"));
+                }
+                let ty = self
+                    .linked
+                    .and_then(|link| link.graph.expression_type(link.span, &binding))
+                    .or_else(|| self.result_type(&value));
+                self.binders.push((name.text().into(), ty));
+            }
+            bindings.push((keep, value));
+        }
+        let tail = self.lower(&expression(node)?, depth)?;
+        self.binders.truncate(start);
+        let scope = ExpressionScope::new(Arc::from([]), bindings, tail, None, false);
+        Ok(CompiledExpr::stack(smallvec![Scope(
+            Arc::new(scope),
+            ScanCost::UNLIMITED
+        )]))
     }
 
     fn operands<const N: usize>(
@@ -655,8 +917,17 @@ where
     }
 
     fn read(&mut self, node: &SyntaxNode, path: &str) -> Parsed<CompiledExpr> {
-        self.resolve_read(path)
-            .map_err(|issue| error(node, issue.message()))
+        let value = self
+            .resolve_read(path)
+            .map_err(|issue| error(node, issue.message()))?;
+        if let Some(base) = value.direct_path()
+            && let Some(ty) = self
+                .linked
+                .and_then(|link| link.graph.expression_type(link.span, node))
+        {
+            self.types.insert(base, ty);
+        }
+        Ok(value)
     }
 
     fn resolve_read(&mut self, path: &str) -> Result<CompiledExpr, PathAccessError> {
@@ -680,12 +951,19 @@ where
         let base = expression(node)?;
         let indexed = node.kind() == K::PostfixIndex;
         let path = static_path(node);
-        if let Some(path) = path.as_ref()
+        if !self.linked.is_some_and(|linked| linked.pure)
+            && let Some(path) = path.as_ref()
             && !self.binders.iter().any(|(binder, _)| {
                 path == binder.as_str()
                     || path
                         .strip_prefix(binder.as_str())
                         .is_some_and(|tail| tail.starts_with(['.', '[']))
+            })
+            && !self.linked.is_some_and(|linked| {
+                let head = path.split(['.', '[']).next().unwrap_or(path);
+                !linked.locals.contains(&head)
+                    && (self.declared_type)(head).is_none()
+                    && linked.graph.constant(linked.span.file_id, head).is_some()
             })
         {
             match self.resolve_read(path) {
@@ -763,17 +1041,21 @@ where
         left: CompiledExpr,
         right: CompiledExpr,
     ) -> Parsed<CompiledExpr> {
-        if matches!(op, Add | Sub | Mul | Div | Rem)
-            && let (Some(left), Some(right)) = (self.result_type(&left), self.result_type(&right))
-            && (left.nullable
-                || right.nullable
-                || matches!(op, Add | Sub | Rem)
-                    && (left.kind == ValueKind::Length) != (right.kind == ValueKind::Length)
-                || op
-                    .result_kind(&[Some(left.kind), Some(right.kind)])
-                    .is_none())
-        {
-            return Err(error(node, "invalid arithmetic operand types"));
+        if matches!(op, Add | Sub | Mul | Div | Rem) {
+            let left = self.result_type(&left);
+            let right = self.result_type(&right);
+            if [left, right]
+                .into_iter()
+                .flatten()
+                .any(ExprType::allows_auto)
+                || matches!((left, right), (Some(left), Some(right)) if left.nullable
+                    || right.nullable
+                    || matches!(op, Add | Sub | Rem)
+                        && (left.kind == ValueKind::Length) != (right.kind == ValueKind::Length)
+                    || op.result_kind(&[Some(left.kind), Some(right.kind)]).is_none())
+            {
+                return Err(error(node, "invalid arithmetic operand types"));
+            }
         }
         Ok(CompiledExpr::stack(smallvec![
             left.into_operand(),
@@ -891,19 +1173,57 @@ where
     }
 
     fn record(&mut self, node: &SyntaxNode, depth: usize) -> Parsed<(ArgNames, Ops)> {
-        let mut names = ArgNames::new();
+        let (names, values) = self.record_fields(node, depth)?;
+        let names = names
+            .into_iter()
+            .collect::<Option<ArgNames>>()
+            .ok_or_else(|| {
+                error(
+                    node,
+                    "localization spread requires a statically known record",
+                )
+            })?;
+        Ok((names, values))
+    }
+
+    fn record_fields(
+        &mut self,
+        node: &SyntaxNode,
+        depth: usize,
+    ) -> Parsed<(Vec<Option<SmolStr>>, Ops)> {
+        let mut names = Vec::new();
         let mut seen = rustc_hash::FxHashSet::default();
         let mut operands = Ops::new();
-        for field in node.children() {
+        for field in node
+            .children()
+            .filter(|child| child.kind() == K::RecordField)
+        {
             if operands.len() == MAX_COLLECTION_ITEMS {
                 return Err(error(&field, "expression collection limit exceeded"));
+            }
+            if tokens(&field).any(|token| token.kind() == K::Ellipsis) {
+                let value = self.lower(&expression(&field)?, depth)?;
+                if self
+                    .result_type(&value)
+                    .is_some_and(|ty| ty.kind != ValueKind::Object || ty.nullable)
+                {
+                    return Err(error(&field, "record spread requires a non-null record"));
+                }
+                operands.push(value.into_operand());
+                names.push(None);
+                continue;
             }
             let key: SmolStr = ident(&field)?.text().into();
             if !seen.insert(key.clone()) {
                 return Err(error(&field, "duplicate record field"));
             }
-            names.push(key);
-            operands.push(self.lower(&expression(&field)?, depth)?.into_operand());
+            let value = if let Ok(value) = expression(&field) {
+                self.lower(&value, depth)?
+            } else {
+                self.read_name(&field, &key)?
+            };
+            names.push(Some(key));
+            operands.push(value.into_operand());
         }
         Ok((names, operands))
     }
@@ -914,20 +1234,69 @@ where
             .children()
             .filter(|child| child.kind() != K::Name)
             .collect();
+        if let Some(linked) = self.linked
+            && let Some(function) = linked.graph.function(linked.span.file_id, &name)
+        {
+            if args.len() != function.keep.len()
+                || args.iter().any(|arg| arg.kind() == K::RecordField)
+            {
+                return Err(error(
+                    node,
+                    "pure function expects its declared positional arguments",
+                ));
+            }
+            let mut ops = self.list(args.into_iter(), depth)?;
+            ops.push(Scope(
+                Arc::clone(function),
+                ScanCost {
+                    items: self.options.max_filter_items,
+                    bytes: self.options.max_filter_bytes,
+                },
+            ));
+            return Ok(CompiledExpr::stack(ops));
+        }
         if name == "t" {
+            self.require_ambient(node)?;
             return self.localize(node, &args, depth);
         }
         if name == "input_prompt" {
+            self.require_ambient(node)?;
             return self.input_prompt(node, &args, depth);
+        }
+        if name == "span" {
+            return self.span(node, &args, depth);
         }
         if matches!(
             name.as_str(),
             "provided" | "connected" | "local_route" | "has_slot" | "slot_has_output"
         ) {
+            self.require_ambient(node)?;
             return self.capability(node, &name, &args);
         }
-        // Emitted by the linked enum constructor lowering after payload validation.
-        if name == "variant" {
+        if name == "rich_spans" {
+            let [spans] = args.as_slice() else {
+                return Err(error(
+                    node,
+                    "rich_spans expects one list of spans and inline objects",
+                ));
+            };
+            let value = self.lower(spans, depth)?;
+            if self
+                .result_type(&value)
+                .is_some_and(|ty| ty.kind != ValueKind::List || ty.nullable)
+            {
+                return Err(error(
+                    node,
+                    "rich_spans expects one list of spans and inline objects",
+                ));
+            }
+            return Ok(CompiledExpr::stack(smallvec![
+                value.into_operand(),
+                RichSpans
+            ]));
+        }
+        // The unlinked evaluator also serves host-built expression programs.
+        if name == "variant" && self.linked.is_none() {
             let [label, payload] = args.as_slice() else {
                 return Err(error(node, "variant requires a case name and payload"));
             };
@@ -966,8 +1335,19 @@ where
         let mut types = smallvec::SmallVec::<[_; 4]>::new();
         for arg in args {
             let expr = self.lower(&arg, depth)?;
-            types.push(self.result_type(&expr));
+            types.push(
+                self.linked
+                    .and_then(|link| link.graph.expression_type(link.span, &arg))
+                    .or_else(|| self.result_type(&expr)),
+            );
             ops.push(expr.into_operand());
+        }
+        if matches!(
+            call,
+            Intrinsic::Checked(Min | Max | Clamp | Abs | Floor | Ceil | Round | Lerp)
+        ) && types.iter().flatten().copied().any(ExprType::allows_auto)
+        {
+            return Err(error(node, "invalid arithmetic operand types"));
         }
         if matches!(call, Intrinsic::Checked(Min | Max | Clamp))
             && types
@@ -1047,13 +1427,13 @@ where
                     if value.kind() != K::RecordExpr {
                         return Err(error(&value, "localization args must be a record"));
                     }
-                    values = Some(self.record(&value, depth)?);
+                    values = Some(value);
                 }
                 "inline" if inline.is_none() => {
                     if value.kind() != K::RecordExpr {
                         return Err(error(&value, "localization inline values must be a record"));
                     }
-                    inline = Some(self.record(&value, depth)?);
+                    inline = Some(value);
                 }
                 "fallback" if fallback.is_none() => fallback = Some(literal_string(&value)?),
                 "attr" | "domain" | "args" | "inline" | "fallback" => {
@@ -1063,44 +1443,111 @@ where
             }
         }
         let key = key.ok_or_else(|| error(node, "missing localization key"))?;
-        let (scalar_names, scalar_operands) = values.unwrap_or_default();
-        let (mut inline_names, mut inline_operands) = inline.unwrap_or_default();
-        if inline_operands
-            .iter()
-            .any(|operand| !is_input_prompt(operand))
-        {
-            return Err(error(
-                node,
-                "inline localization values must be input prompts",
-            ));
-        }
+        let record_args = values.iter().chain(inline.iter()).any(|record| {
+            record
+                .children()
+                .any(|field| tokens(&field).any(|token| token.kind() == K::Ellipsis))
+        });
         let mut names = ArgNames::new();
         let mut operands = Ops::new();
-        for (name, operand) in scalar_names.into_iter().zip(scalar_operands) {
-            if inline_names.contains(&name) {
+        let mut types = Vec::new();
+        let inline_count;
+        if record_args {
+            let mut fields = Vec::new();
+            let mut seen = rustc_hash::FxHashSet::default();
+            for (source, inline) in values
+                .iter()
+                .map(|node| (node, false))
+                .chain(inline.iter().map(|node| (node, true)))
+            {
+                let shape = self
+                    .linked
+                    .and_then(|linked| linked.graph.localization_record(linked.span, source))
+                    .ok_or_else(|| {
+                        error(
+                            source,
+                            "localization spread requires a statically known record",
+                        )
+                    })?;
+                for (name, prompt, ty) in shape {
+                    if inline && !prompt {
+                        return Err(error(
+                            source,
+                            "inline localization values must be input prompts",
+                        ));
+                    }
+                    if !seen.insert(name.clone()) {
+                        return Err(error(
+                            source,
+                            "duplicate scalar and inline localization argument",
+                        ));
+                    }
+                    fields.push((name.clone(), prompt, ty));
+                }
+                operands.push(self.lower(source, depth)?.into_operand());
+            }
+            fields.sort_by_key(|(_, prompt, _)| *prompt);
+            inline_count = fields.iter().filter(|(_, prompt, _)| *prompt).count();
+            for (name, prompt, ty) in fields {
+                names.push(name);
+                types.push((prompt, ty));
+            }
+            if operands.len() > 1 {
+                operands.push(RecordSpread(vec![None; operands.len()].into()));
+                operands = smallvec![CompiledExpr::stack(operands).into_operand()];
+            }
+        } else {
+            let (scalar_names, scalar_operands) = values
+                .as_ref()
+                .map(|record| self.record(record, depth))
+                .transpose()?
+                .unwrap_or_default();
+            let (mut inline_names, mut inline_operands) = inline
+                .as_ref()
+                .map(|record| self.record(record, depth))
+                .transpose()?
+                .unwrap_or_default();
+            if inline_operands
+                .iter()
+                .any(|operand| !is_input_prompt(operand))
+            {
                 return Err(error(
                     node,
-                    "duplicate scalar and inline localization argument",
+                    "inline localization values must be input prompts",
                 ));
             }
-            if is_input_prompt(&operand) {
-                inline_names.push(name);
-                inline_operands.push(operand);
-            } else {
-                names.push(name);
-                operands.push(operand);
+            for (name, operand) in scalar_names.into_iter().zip(scalar_operands) {
+                if inline_names.contains(&name) {
+                    return Err(error(
+                        node,
+                        "duplicate scalar and inline localization argument",
+                    ));
+                }
+                if is_input_prompt(&operand) {
+                    inline_names.push(name);
+                    inline_operands.push(operand);
+                } else {
+                    names.push(name);
+                    operands.push(operand);
+                }
+            }
+            inline_count = inline_names.len();
+            names.extend(inline_names);
+            operands.extend(inline_operands);
+            if self.options.localization.is_some() {
+                for operand in &operands {
+                    let actual = self.result_type(&CompiledExpr::stack(smallvec![operand.clone()]));
+                    types.push((is_input_prompt(operand), actual));
+                }
             }
         }
-        let inline_count = inline_names.len();
-        names.extend(inline_names);
-        operands.extend(inline_operands);
         if let Some(localization) = self.options.localization {
             domain = domain.or_else(|| localization.default_domain.clone());
             self.verify_catalog(
                 node,
                 (&key, attr.as_ref(), domain.as_ref()),
                 &names,
-                &operands,
+                &types,
                 localization,
             )?;
         }
@@ -1114,6 +1561,7 @@ where
                 program: Program::pack(operands, names, true),
                 domain,
                 inline_count,
+                record_args,
                 range: Some((
                     (error(node, MALFORMED).offset as u32).saturating_sub(self.prefix_bytes),
                     range.end.saturating_sub(self.prefix_bytes),
@@ -1176,7 +1624,7 @@ where
         node: &SyntaxNode,
         (key, attr, domain): (&str, Option<&SmolStr>, Option<&SmolStr>),
         names: &[SmolStr],
-        operands: &[ExprOp],
+        types: &[(bool, Option<ExprType>)],
         localization: &LocalizationProfile,
     ) -> Parsed<()> {
         let unverified = || {
@@ -1211,7 +1659,7 @@ where
                 "localization argument names do not match the pinned catalog",
             ));
         }
-        for (name, operand) in names.iter().zip(operands) {
+        for (name, &(prompt, actual)) in names.iter().zip(types) {
             let (_, expected) = message
                 .arguments
                 .iter()
@@ -1222,9 +1670,7 @@ where
                         "localization argument names do not match the pinned catalog",
                     )
                 })?;
-            let prompt = is_input_prompt(operand);
             let expected_prompt = *expected == ExprType::new(ValueKind::Object, false);
-            let actual = self.result_type(&CompiledExpr::stack(smallvec![operand.clone()]));
             if prompt != expected_prompt || !actual.is_some_and(|actual| expected.accepts(actual)) {
                 return Err(error(
                     node,
@@ -1236,38 +1682,67 @@ where
     }
 
     fn match_expr(&mut self, node: &SyntaxNode, depth: usize) -> Parsed<CompiledExpr> {
-        let scrutinee_node = expression(node)?;
-        let scrutinee = self.lower(&scrutinee_node, depth)?;
         let allow_unsuffixed_unsigned = self.domains.is_none();
-        let domain = self
-            .domains
-            .as_mut()
-            .and_then(|resolve| resolve(&scrutinee_node))
-            .or_else(|| {
-                self.result_type(&scrutinee)
-                    .and_then(MatchDomain::from_type)
-            });
+        let mut scrutinees = Ops::new();
+        let mut domains = Vec::new();
+        for source in node
+            .children()
+            .filter(|child| Expr::cast(child.clone()).is_some())
+        {
+            let scrutinee = self.lower(&source, depth)?;
+            let kind = self.result_type(&scrutinee);
+            let domain = self
+                .domains
+                .as_mut()
+                .and_then(|resolve| resolve(&source))
+                .or_else(|| kind.and_then(MatchDomain::from_type))
+                .unwrap_or(MatchDomain::Open {
+                    kind,
+                    nullable: kind.is_none_or(|ty| ty.nullable),
+                });
+            scrutinees.push(scrutinee.into_operand());
+            domains.push(domain);
+        }
+        let arity = scrutinees.len();
+        let legacy = self.linked.is_none() && arity == 1;
         let mut patterns = Vec::new();
         let mut branches = Ops::new();
         let mut known_type: Option<ExprType> = None;
+        let mut linked_patterns = true;
         for arm in node.children().filter(|child| child.kind() == K::ValueArm) {
             if patterns.len() == MAX_MATCH_ARMS {
                 return Err(error(&arm, "Match arm limit exceeded"));
             }
-            let pattern_node = child(&arm, K::Pattern)?;
-            let pattern = TypedPattern::parse_with_integer_policy(
-                &pattern_node,
-                domain.as_ref(),
-                allow_unsuffixed_unsigned,
-            )?;
-            if let Some((name, ty)) = pattern.binding() {
-                self.binders.push((name.into(), ty));
-            }
+            let pattern = if let Some(pattern) = self
+                .linked
+                .and_then(|link| link.graph.value_pattern(link.span, &arm))
+            {
+                pattern.clone()
+            } else if legacy {
+                linked_patterns = false;
+                TypedPattern::parse_with_integer_policy(
+                    &child(&arm, K::Pattern)?,
+                    domains.first(),
+                    allow_unsuffixed_unsigned,
+                )?
+            } else {
+                linked_patterns = false;
+                TypedPattern::parse_product(&arm, &domains, allow_unsuffixed_unsigned)?
+            };
+            let saved = self.binders.len();
+            self.binders
+                .extend(pattern.bindings().iter().map(|binding| {
+                    let ty = match (self.linked, binding.id) {
+                        (Some(link), Some(id)) => link.graph.expr_type(id),
+                        _ => Some(binding.ty),
+                    };
+                    (binding.name.clone(), ty)
+                }));
             let body = self.lower(&expression(&arm)?, depth)?;
-            if pattern.binding().is_some() {
-                self.binders.pop();
-            }
-            if let Some(ty) = self.result_type(&body) {
+            self.binders.truncate(saved);
+            if self.linked.is_none()
+                && let Some(ty) = self.result_type(&body)
+            {
                 known_type = Some(match known_type {
                     Some(previous) => previous
                         .unify(ty)
@@ -1278,13 +1753,24 @@ where
             patterns.push(pattern);
             branches.push(Nested(Arc::new(body)));
         }
-        TypedPattern::validate_match(&patterns, domain.as_ref())
-            .map_err(|message| error(node, message))?;
+        if linked_patterns {
+            Ok(())
+        } else if legacy {
+            TypedPattern::validate_match(&patterns, domains.first())
+        } else {
+            TypedPattern::validate_product(&patterns, &domains)
+        }
+        .map_err(|message| error(node, message))?;
         let program = Program::pack(branches, patterns.into_boxed_slice(), false);
-        Ok(CompiledExpr::stack(smallvec![
-            scrutinee.into_operand(),
-            Match(Arc::new(MatchTable { program }))
-        ]))
+        let result = self
+            .linked
+            .map(|link| link.graph.expression_type(link.span, node));
+        scrutinees.push(Match(Arc::new(MatchTable {
+            program,
+            arity,
+            result,
+        })));
+        Ok(CompiledExpr::stack(scrutinees))
     }
 }
 
@@ -1376,6 +1862,9 @@ fn pattern_matches(pattern: &UiValue, scrutinee: &UiValue) -> bool {
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct MatchTable {
     pub(super) program: Program<Box<[TypedPattern]>>,
+    pub(super) arity: usize,
+    // An inner None is a linked type without a single storage kind.
+    pub(super) result: Option<Option<ExprType>>,
 }
 
 impl MatchTable {
@@ -1383,7 +1872,7 @@ impl MatchTable {
         self.program
             .names
             .iter()
-            .map(|pattern| pattern.alternatives().len())
+            .map(TypedPattern::comparison_count)
             .sum()
     }
 
@@ -1396,19 +1885,13 @@ impl MatchTable {
 
     pub(super) fn select<'a, 'v>(
         &'a self,
-        scrutinee: &'v UiValue,
-    ) -> Result<(&'a CompiledExpr, Option<&'v UiValue>), EvalError> {
+        scrutinees: &'v [UiValue],
+    ) -> Result<(&'a CompiledExpr, ProductSelection<'a, 'v>), EvalError> {
         self.program
             .names
             .iter()
             .zip(self.branches())
-            .find_map(|(pattern, branch)| {
-                let selection = pattern.select(scrutinee)?;
-                Some((
-                    branch,
-                    selection.payload.filter(|_| pattern.binding().is_some()),
-                ))
-            })
+            .find_map(|(pattern, branch)| Some((branch, pattern.select_product(scrutinees)?)))
             .ok_or(EvalError::InvalidOperand)
     }
 
@@ -1419,6 +1902,8 @@ impl MatchTable {
             .collect();
         Self {
             program: Program::pack(branches, self.program.names.clone(), false),
+            arity: self.arity,
+            result: self.result,
         }
     }
 
@@ -1426,11 +1911,32 @@ impl MatchTable {
         &self,
         declared_type: &mut impl FnMut(PathId) -> Option<ExprType>,
         strict: bool,
+        inputs: &[Option<ExprType>],
+        outer: &[Option<ExprType>],
     ) -> Option<ExprType> {
-        let mut branches = self.branches();
-        let first = branches.next()?.infer_type(declared_type, strict)?;
-        branches.try_fold(first, |result, branch| {
-            result.unify(branch.infer_type(declared_type, strict)?)
-        })
+        if let Some(result) = self.result {
+            return result;
+        }
+        let mut branches =
+            self.program
+                .names
+                .iter()
+                .zip(self.branches())
+                .map(|(pattern, branch)| {
+                    let mut locals = smallvec::SmallVec::<[_; 8]>::from_slice(outer);
+                    for slot in 0..pattern.bindings().len() {
+                        let mut columns = pattern.direct_captures(slot);
+                        let ty = columns
+                            .next()
+                            .and_then(|column| inputs.get(column).copied().flatten());
+                        let ty = ty.filter(|ty| {
+                            columns.all(|column| inputs.get(column) == Some(&Some(*ty)))
+                        });
+                        locals.push(ty);
+                    }
+                    branch.infer_type_in(declared_type, strict, &locals)
+                });
+        let first = branches.next()??;
+        branches.try_fold(first, |result, branch| result.unify(branch?))
     }
 }

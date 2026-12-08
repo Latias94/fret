@@ -4,7 +4,7 @@ use fret_syntax::{
     ast::{AstNode, Expr},
 };
 
-use super::{SkinLint, keyed, literal_bool, not_rendered, template_call, text};
+use super::{SkinLint, emit_action, keyed, literal_bool, not_rendered, template_call, text};
 
 impl<'a> SkinLint<'a> {
     pub(super) fn multiline_enter(&mut self, node: &BlueprintNode) {
@@ -110,7 +110,7 @@ fn has_submit_shortcut(blueprint: &UiBlueprint, handler: &BlueprintNode) -> bool
         return false;
     };
     let Some(action) =
-        text(emit.arg(0)).filter(|_| emit.tag == "emit" && emit.prop("arg").is_none())
+        emit_action(blueprint, emit).filter(|_| emit.tag == "emit" && emit.entries.len() == 1)
     else {
         return false;
     };

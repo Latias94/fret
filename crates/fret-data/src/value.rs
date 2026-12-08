@@ -7,6 +7,7 @@ use fret_render::{Color, TextureId};
 use rustc_hash::FxHashMap;
 use smol_str::{SmolStr, format_smolstr};
 use std::{
+    borrow::Cow,
     hash::{Hash, Hasher},
     marker::PhantomData,
     mem::discriminant,
@@ -17,6 +18,24 @@ const LOCALE_REV_NAME: &str = "$locale.rev";
 const TEMPORARY_PATH: u32 = 1 << 31;
 pub(crate) const INPUT_DEVICE_PATH: &str = "ui.input.device";
 pub(crate) const REDUCED_MOTION_PATH: &str = "$env.reduced-motion";
+
+/// Removes separators between ASCII digits, leaving numeric syntax and units to the caller.
+pub(crate) fn normalize_numeric(text: &str) -> Option<Cow<'_, str>> {
+    let bytes = text.as_bytes();
+    if !bytes.contains(&b'_') {
+        return Some(Cow::Borrowed(text));
+    }
+    if bytes.first() == Some(&b'_')
+        || bytes.last() == Some(&b'_')
+        || bytes.windows(3).any(|window| {
+            window[1] == b'_' && !(window[0].is_ascii_digit() && window[2].is_ascii_digit())
+        })
+    {
+        return None;
+    }
+    Some(Cow::Owned(text.replace('_', "")))
+}
+
 accessors! {
     pub(crate) fn value_at(values: ValueSlots<'_>, path: PathId) -> &UiValue =
         values.get(path).unwrap_or(&UiValue::Null);
@@ -236,6 +255,15 @@ pub(crate) fn replace_row_field(row: &mut UiValue, field: &str, value: UiValue) 
         parent = child;
     }
     false
+}
+
+pub(crate) fn valid_layout_length(value: &UiValue, allow_auto: bool) -> bool {
+    match value {
+        UiValue::Length(Length::Auto) => allow_auto,
+        UiValue::Length(_) => value.length().is_some(),
+        UiValue::Str(text) => crate::expr::valid_calc_length(text),
+        _ => false,
+    }
 }
 
 pub(crate) fn value_is_finite(value: &UiValue) -> bool {

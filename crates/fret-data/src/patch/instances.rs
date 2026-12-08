@@ -107,6 +107,7 @@ pub(super) struct AuthoredSites {
     indices: FxHashMap<usize, usize>,
     keys: Vec<SmolStr>,
     structural: FxHashSet<usize>,
+    ambiguous_matches: FxHashSet<usize>,
 }
 
 impl AuthoredSites {
@@ -119,7 +120,52 @@ impl AuthoredSites {
         self.structural.contains(&std::ptr::from_ref(node).addr())
     }
 
+    pub fn can_flatten_match(&self, node: &BlueprintNode) -> bool {
+        !self
+            .ambiguous_matches
+            .contains(&std::ptr::from_ref(node).addr())
+    }
+
+    fn check_match_sites(&mut self, nodes: &[BlueprintNode]) {
+        use super::expand::{match_tests, nested_match};
+
+        let mut sites = FxHashMap::<SmolStr, Vec<(usize, Option<usize>)>>::default();
+        for node in nodes.iter().filter(|node| node.tag == "match") {
+            let Some(axes) = node.text("@derived-key") else {
+                continue;
+            };
+            let root = std::ptr::from_ref(node).addr();
+            let mut pending = vec![(node, SmolStr::new(axes), match_tests(node).count(), None)];
+            while let Some((node, axes, arity, continuation)) = pending.pop() {
+                for next in node.children.iter().filter_map(nested_match) {
+                    let combined_arity = arity + match_tests(next).count();
+                    if combined_arity <= 8
+                        && let Some(suffix) = next
+                            .text("@derived-key")
+                            .and_then(|key| key.strip_prefix("match:"))
+                    {
+                        pending.push((
+                            next,
+                            format_smolstr!("{axes},{suffix}"),
+                            combined_arity,
+                            Some(std::ptr::from_ref(next).addr()),
+                        ));
+                    }
+                }
+                sites.entry(axes).or_default().push((root, continuation));
+            }
+        }
+        for matches in sites.into_values() {
+            // Mutually exclusive arms of one match still belong to a single site.
+            if matches.iter().any(|(root, _)| *root != matches[0].0) {
+                self.ambiguous_matches
+                    .extend(matches.into_iter().filter_map(|(_, next)| next));
+            }
+        }
+    }
+
     fn visit(&mut self, program: &CompiledModule, nodes: &[BlueprintNode], parent: &str) {
+        self.check_match_sites(nodes);
         let mut sources = FxHashMap::default();
         for node in nodes
             .iter()
@@ -178,7 +224,14 @@ impl AuthoredSites {
             nodes.iter().any(|node| {
                 matches!(
                     node.tag.as_str(),
-                    "state" | "computed" | "out" | "provide" | "tokens" | "on" | "@choreography"
+                    "state"
+                        | "computed"
+                        | "out"
+                        | "provide"
+                        | "tokens"
+                        | "on"
+                        | "match"
+                        | "@choreography"
                 ) || node.prop("theme").is_some()
                     || node.text("@handle").is_some()
                         && program

@@ -23,7 +23,7 @@ export struct InspectorRow {
     override: String? = null; driven: Bool? = null; keyframe: String? = null;
     list_item: Bool? = null; error: String? = null; expanded: Bool? = null;
     path: String? = null; editor: String? = null; read_only_reason: String? = null;
-    value: Value = null; color_value: Color? = null; step: Number? = null;
+    value: Value = null; color_value: Color? = null; step: Number? = null; count: Int? = null;
 }
 
 style layer base (.workbench-value) { width: 100%; min-width: 0px; align-items: "center"; gap: $(space.xs); }

@@ -195,6 +195,11 @@ impl<'a> Synthesizer<'a> {
                     .or_else(|| (!sample.key).then_some(UiValue::Null))
             }
             Type::Scalar(name, kind) => self.scalar(name, *kind, sample),
+            Type::Auto => Some(UiValue::Length(Length::Auto)),
+            Type::Size | Type::TrackSize => self.scalar("Length", ValueKind::Length, sample),
+            Type::Record(_) | Type::PayloadFields(_) => {
+                self.skip("anonymous records require authored values")
+            }
             Type::RowKey => Some(sample.key_text()),
             Type::List(item) | Type::Map(item) => {
                 let is_list = matches!(self.graph.get_type(id), Some(Type::List(_)));

@@ -239,7 +239,7 @@ impl serde::Serializer for Json {
     type SerializeTupleVariant = TupleVariant;
     type SerializeMap = Object;
     type SerializeStruct = Object;
-    type SerializeStructVariant = ser::Impossible<String, Error>;
+    type SerializeStructVariant = StructVariant;
 
     integer_methods!(serialize_i8: i8, serialize_i16: i16, serialize_i32: i32, serialize_i64: i64,
         serialize_u8: u8, serialize_u16: u16, serialize_u32: u32, serialize_u64: u64);
@@ -370,10 +370,13 @@ impl serde::Serializer for Json {
         self,
         _: &'static str,
         _: u32,
-        _: &'static str,
-        _: usize,
+        variant: &'static str,
+        len: usize,
     ) -> Result<Self::SerializeStructVariant, Error> {
-        Err(Error::unsupported())
+        if !self.exact_integers {
+            return Err(Error::unsupported());
+        }
+        Ok(StructVariant(variant, self.serialize_map(Some(len))?))
     }
 }
 
@@ -511,6 +514,25 @@ impl ser::SerializeStruct for Object {
 
     fn end(self) -> Result<String, Error> {
         ser::SerializeMap::end(self)
+    }
+}
+
+struct StructVariant(&'static str, Object);
+
+impl ser::SerializeStructVariant for StructVariant {
+    type Ok = String;
+    type Error = Error;
+
+    fn serialize_field<T: Serialize + ?Sized>(
+        &mut self,
+        key: &'static str,
+        value: &T,
+    ) -> Result<(), Error> {
+        ser::SerializeStruct::serialize_field(&mut self.1, key, value)
+    }
+
+    fn end(self) -> Result<String, Error> {
+        Ok(variant_object(self.0, ser::SerializeStruct::end(self.1)?))
     }
 }
 

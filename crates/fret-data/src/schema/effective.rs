@@ -407,12 +407,31 @@ pub(crate) fn duration_runtime_property(tag: &str, name: &str) -> Option<&'stati
 
 /// Type used at the source boundary before descriptor-owned conversions.
 pub fn lowering_type(tag: &str, name: &str) -> Option<&'static str> {
+    let name = canonical_property(tag, name);
     if duration_runtime_property(tag, name).is_some() {
         return Some("Duration");
     }
+    if grid_track_property(tag, name).is_some() {
+        return Some("List<TrackSize>");
+    }
     match (tag, name) {
+        (
+            _,
+            "width" | "height" | "min-width" | "min-height" | "max-width" | "max-height"
+            | "flex-basis",
+        ) => Some("Size"),
         ("hold_button", "cancel-threshold") => Some("Length"),
         ("tabs" | "radio_group", "value" | "default-value") => Some("RowKey"),
+        _ => None,
+    }
+}
+
+pub(crate) fn grid_track_property(tag: &str, name: &str) -> Option<&'static str> {
+    match (tag, name) {
+        (_, "grid-template-columns") | ("grid", "columns") => Some("grid-template-columns"),
+        (_, "grid-template-rows") | ("grid", "rows") => Some("grid-template-rows"),
+        (_, "grid-auto-columns") => Some("grid-auto-columns"),
+        (_, "grid-auto-rows") => Some("grid-auto-rows"),
         _ => None,
     }
 }

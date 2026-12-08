@@ -26,10 +26,15 @@ mod path;
 pub(crate) mod wire;
 
 pub use compiler::{
-    CatalogSignature, EnumCase, ExprOptions, ExprType, LocalizationProfile, MatchDomain,
-    PatternCase, PatternSelection, TypedPattern,
+    CasePayload, CatalogSignature, EnumCase, ExprOptions, ExprType, LocalizationProfile,
+    MatchDomain, PatternCase, PatternSelection, PatternType, TypedPattern,
 };
-pub(crate) use compiler::{decode_string, leaf_literal, query_path, validate_expression_fragment};
+pub(crate) use compiler::{
+    LinkContext, decode_string, encode_grid_tracks, leaf_literal, parse_body, query_path,
+    valid_track_text, validate_expression_fragment,
+};
+pub use compiler::{PatternBinding, ProductSelection};
+pub(crate) use compiler::{valid_calc_length, valid_track_bound};
 pub(crate) use ops::index_key_error;
 pub use path::{PathAccess, PathAccessError, VectorChannel, resolve_path_access};
 
@@ -135,6 +140,7 @@ fn scoped_node_ref(target: &Arc<[UiValue; 3]>, max_bytes: usize) -> Result<UiVal
     Ok(UiValue::List(target))
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum ActionResult<'a> {
     Name(&'a str),
     Path(PathId),
@@ -158,6 +164,7 @@ pub struct LocalizeArgs {
     context: Option<SmolStr>,
     has_plural: bool,
     inline_count: usize,
+    record_args: bool,
     range: Option<(u32, u32)>,
 }
 
@@ -177,7 +184,11 @@ pub struct LocalizationCall<'a> {
 
 impl LocalizeArgs {
     fn split(&self) -> (&[ExprOp], Option<&ExprOp>) {
-        let count = self.program.names.len() + usize::from(self.has_plural);
+        let count = if self.record_args {
+            1
+        } else {
+            self.program.names.len()
+        } + usize::from(self.has_plural);
         let (args, fallback) = self.program.ops.split_at(count);
         (args, fallback.first())
     }
@@ -193,6 +204,86 @@ struct Program<A> {
     names: A,
     metrics: u8,
 }
+
+/// A lexical frame. Arguments are evaluated by the caller before the frame opens.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ExpressionScope {
+    keep: Arc<[bool]>,
+    bindings: Vec<(bool, CompiledExpr)>,
+    tail: CompiledExpr,
+    result: Option<ExprType>,
+    deps: SmallVec<[PathId; 4]>,
+    metrics: u8,
+    /// Pure calls share their body, so charge its expanded cost without traversing the DAG.
+    pure_cost: Option<usize>,
+}
+
+impl ExpressionScope {
+    fn new(
+        keep: Arc<[bool]>,
+        bindings: Vec<(bool, CompiledExpr)>,
+        tail: CompiledExpr,
+        result: Option<ExprType>,
+        pure: bool,
+    ) -> Self {
+        let mut scope = Self {
+            keep,
+            bindings,
+            tail,
+            result,
+            deps: SmallVec::new(),
+            metrics: 0,
+            pure_cost: None,
+        };
+        for expr in scope
+            .bindings
+            .iter()
+            .map(|(_, expr)| expr)
+            .chain([&scope.tail])
+        {
+            for path in expr.dependencies() {
+                if !scope.deps.contains(&path) {
+                    scope.deps.push(path);
+                }
+            }
+            scope.metrics |= expr.self_metrics();
+        }
+        if pure {
+            scope.pure_cost = Some(scope.expressions().fold(1usize, |cost, expr| {
+                cost.saturating_add(expr.op_count(&mut |_| 1))
+            }));
+        }
+        scope
+    }
+
+    fn expressions(&self) -> impl Iterator<Item = &CompiledExpr> {
+        self.bindings
+            .iter()
+            .map(|(_, expr)| expr)
+            .chain([&self.tail])
+    }
+
+    fn expressions_mut(&mut self) -> impl Iterator<Item = &mut CompiledExpr> {
+        self.bindings
+            .iter_mut()
+            .map(|(_, expr)| expr)
+            .chain([&mut self.tail])
+    }
+
+    fn substitute(&self, map: &mut impl FnMut(PathId) -> CompiledExpr) -> Self {
+        Self::new(
+            Arc::clone(&self.keep),
+            self.bindings
+                .iter()
+                .map(|(keep, expr)| (*keep, expr.substitute(map)))
+                .collect(),
+            self.tail.substitute(map),
+            self.result,
+            false,
+        )
+    }
+}
+
 impl<A> Program<A> {
     accessors! {
         fn pack(ops: Ops, names: A, locale: bool) -> Self = {
@@ -205,6 +296,7 @@ impl<A> Program<A> {
                 Metric(metric) => 1 << (*metric as u8),
                 Nested(expr) => expr.self_metrics(),
                 Match(table) => table.program.metrics,
+                Scope(scope, _) => scope.metrics,
                 _ => 0,
             });
             Self { ops, deps, names, metrics }
@@ -214,6 +306,7 @@ impl<A> Program<A> {
                 Path(path) => map(*path).into_operand(),
                 Nested(expr) => expr.substitute(map).into_operand(),
                 Match(table) => Match(Arc::new(table.substitute(map))),
+                Scope(scope, limits) if !scope.deps.is_empty() => Scope(Arc::new(scope.substitute(map)), *limits),
                 op => op.clone(),
             }));
     }
@@ -250,7 +343,7 @@ impl CompiledExpr {
         };
         fn into_operand(self) -> ExprOp = match self {
             Direct(path) => Path(path),
-            StackOps(mut code) if code.0.ops.len() == 1 => code.0.ops.remove(0),
+            StackOps(mut code) if matches!(code.0.ops.as_slice(), [Literal(_) | Path(_) | Metric(_) | MatchPayload(..) | NodeRef(..) | ScopedNodeRef(_)]) => code.0.ops.remove(0),
             _ => Nested(Arc::new(self)),
         };
         pub(crate) fn length_or(primary: &Arc<Self>, fallback: Option<Arc<Self>>, seed: &UiValue, clear: bool) -> Arc<Self> =
@@ -282,6 +375,41 @@ impl CompiledExpr {
         /// Evaluates against dense path slots. Missing paths and invalid operations yield `Null`.
         pub fn evaluate(&self, values: &[UiValue], localizer: Option<&dyn Localizer>, scratch: &mut EvalScratch,
             previous: Option<&UiValue>) -> UiValue = self.evaluate_limited(ValueSlots::dense(values), localizer, scratch, previous, usize::MAX).unwrap_or(Null);
+    }
+
+    pub(crate) fn record(fields: Vec<(SmolStr, Self)>) -> Self {
+        let (names, mut ops): (Vec<_>, Ops) = fields
+            .into_iter()
+            .map(|(name, expr)| (name, expr.into_operand()))
+            .unzip();
+        ops.push(IntrinsicCall(compiler::Intrinsic::Record(names.into())));
+        Self::stack(ops)
+    }
+
+    pub(crate) fn grid_tracks(self) -> Self {
+        Self::stack(smallvec![
+            self.into_operand(),
+            IntrinsicCall(compiler::Intrinsic::GridTracks),
+        ])
+    }
+
+    pub(crate) fn check_expanded_budget(&self, limit: usize) -> bool {
+        self.op_count(&mut |_| 1) <= limit
+    }
+
+    pub(crate) fn uses_structured_rich_text(&self) -> bool {
+        let ops = match self {
+            Direct(_) => return false,
+            StackOps(code) | Format(code) => &code.0.ops,
+            Localize { args, .. } => &args.program.ops,
+        };
+        ops.iter().any(|op| match op {
+            RichSpans => true,
+            Nested(expr) => expr.uses_structured_rich_text(),
+            Scope(scope, _) => scope.expressions().any(Self::uses_structured_rich_text),
+            Match(table) => table.branches().any(Self::uses_structured_rich_text),
+            _ => false,
+        })
     }
 
     /// Evaluates the expression and reports failed checked numeric conversions.
@@ -372,6 +500,11 @@ impl CompiledExpr {
                             }
                         }
                     }
+                    Scope(scope, _) if !scope.deps.is_empty() => {
+                        for expr in Arc::make_mut(scope).expressions_mut() {
+                            expr.scope_node_refs(epoch);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -429,6 +562,9 @@ impl CompiledExpr {
                 Match(table) => table
                     .branches()
                     .for_each(|expr| expr.collect_path_accesses(accesses)),
+                Scope(scope, _) if !scope.deps.is_empty() => scope
+                    .expressions()
+                    .for_each(|expr| expr.collect_path_accesses(accesses)),
                 _ => {}
             }
         }
@@ -465,6 +601,9 @@ impl CompiledExpr {
                 Match(table) => table
                     .branches()
                     .for_each(|expr| expr.walk_localizations(visit)),
+                Scope(scope, _) if scope.deps.contains(&PathId::LOCALE_REV) => scope
+                    .expressions()
+                    .for_each(|expr| expr.walk_localizations(visit)),
                 _ => {}
             }
         }
@@ -473,6 +612,10 @@ impl CompiledExpr {
     /// Lists string literals and whole paths that can supply the expression result.
     /// Branch conditions and operands consumed by other operations are discarded.
     pub(crate) fn action_results(&self) -> ActionResults<'_> {
+        self.action_results_in(&mut Vec::new())
+    }
+
+    fn action_results_in<'a>(&'a self, locals: &mut Vec<ActionResults<'a>>) -> ActionResults<'a> {
         let ops = match self {
             Direct(path) => return smallvec![ActionResult::Path(*path)],
             StackOps(code) => &code.0.ops,
@@ -486,14 +629,53 @@ impl CompiledExpr {
             }
             let result = match op {
                 Path(path) => smallvec![ActionResult::Path(*path)],
-                Metric(_) | MatchPayload(..) => SmallVec::new(),
+                Metric(_) => SmallVec::new(),
+                MatchPayload(depth, _) => {
+                    locals.iter().rev().nth(*depth).cloned().unwrap_or_default()
+                }
                 Try(_) => continue,
                 Literal(Str(name)) | NodeRef(_, name) => smallvec![ActionResult::Name(name)],
                 Literal(_) | ScopedNodeRef(_) => SmallVec::new(),
-                Nested(expr) => expr.action_results(),
+                Nested(expr) => expr.action_results_in(locals),
                 Match(table) => {
-                    stack.pop();
-                    table.branches().flat_map(Self::action_results).collect()
+                    let start = stack.len().saturating_sub(table.arity);
+                    let inputs = stack.drain(start..).collect::<SmallVec<[_; 8]>>();
+                    let base = locals.len();
+                    let mut results = ActionResults::new();
+                    for (pattern, branch) in table.program.names.iter().zip(table.branches()) {
+                        for slot in 0..pattern.bindings().len() {
+                            locals.push(
+                                pattern
+                                    .direct_captures(slot)
+                                    .filter_map(|column| inputs.get(column))
+                                    .flatten()
+                                    .copied()
+                                    .collect(),
+                            );
+                        }
+                        results.extend(branch.action_results_in(locals));
+                        locals.truncate(base);
+                    }
+                    results
+                }
+                Scope(scope, _) => {
+                    let start = stack.len().saturating_sub(scope.keep.len());
+                    let base = locals.len();
+                    locals.extend(
+                        stack
+                            .drain(start..)
+                            .zip(scope.keep.iter())
+                            .filter_map(|(result, keep)| keep.then_some(result)),
+                    );
+                    for (keep, expr) in &scope.bindings {
+                        if *keep {
+                            let result = expr.action_results_in(locals);
+                            locals.push(result);
+                        }
+                    }
+                    let result = scope.tail.action_results_in(locals);
+                    locals.truncate(base);
+                    result
                 }
                 JumpIfFalse(_) => {
                     stack.pop();
@@ -548,6 +730,16 @@ impl CompiledExpr {
         declared_type: &mut impl FnMut(PathId) -> Option<ExprType>,
         strict: bool,
     ) -> Option<ExprType> {
+        self.infer_type_in(declared_type, strict, &[])
+    }
+
+    pub(super) fn infer_type_in(
+        &self,
+        declared_type: &mut impl FnMut(PathId) -> Option<ExprType>,
+        strict: bool,
+        locals: &[Option<ExprType>],
+    ) -> Option<ExprType> {
+        let local = |depth: usize| locals.iter().rev().nth(depth).copied().flatten();
         let ops = match self {
             Direct(path) => return declared_type(*path),
             Format(code) => {
@@ -563,9 +755,10 @@ impl CompiledExpr {
                         };
                         let operand = match op {
                             Path(path) => declared_type(*path),
-                            Literal(value) => Some(ExprType::from_kind(ValueKind::from(value))),
+                            Literal(value) => Some(ExprType::from_value(value)),
                             NodeRef(..) => Some(ExprType::from_kind(ValueKind::Str)),
-                            Nested(expr) => expr.infer_type(declared_type, true),
+                            MatchPayload(depth, ty) => local(*depth).or(*ty),
+                            Nested(expr) => expr.infer_type_in(declared_type, true, locals),
                             _ => None,
                         }?;
                         if !format_operand(operand, precision) {
@@ -595,7 +788,7 @@ impl CompiledExpr {
             }
             let kind = match op {
                 Path(path) => declared_type(*path),
-                MatchPayload(_, ty) => Some(*ty),
+                MatchPayload(depth, ty) => local(*depth).or(*ty),
                 Try(_) => continue,
                 Metric(metric) => Some(ExprType::new(
                     ValueKind::F64,
@@ -604,13 +797,34 @@ impl CompiledExpr {
                         SelfMetric::AvailableWidth | SelfMetric::AvailableHeight
                     ),
                 )),
-                Literal(value) => Some(ExprType::from_kind(value.into())),
+                Literal(value) => Some(ExprType::from_value(value)),
                 NodeRef(..) => Some(ExprType::from_kind(ValueKind::Str)),
                 ScopedNodeRef(_) => Some(ExprType::from_kind(ValueKind::List)),
-                Nested(expr) => expr.infer_type(declared_type, strict),
+                Nested(expr) => expr.infer_type_in(declared_type, strict, locals),
                 Match(table) => {
-                    stack.pop()?;
-                    table.result_type(declared_type, strict)
+                    let start = stack.len().checked_sub(table.arity)?;
+                    let ty = table.result_type(declared_type, strict, &stack[start..], locals);
+                    stack.truncate(start);
+                    ty
+                }
+                Scope(scope, _) => {
+                    let start = stack.len().checked_sub(scope.keep.len())?;
+                    let mut inner = SmallVec::<[Option<ExprType>; 8]>::from_slice(locals);
+                    inner.extend(
+                        stack
+                            .drain(start..)
+                            .zip(scope.keep.iter())
+                            .filter_map(|(ty, keep)| keep.then_some(ty)),
+                    );
+                    scope.result.or_else(|| {
+                        for (keep, value) in &scope.bindings {
+                            let ty = value.infer_type_in(declared_type, strict, &inner);
+                            if *keep {
+                                inner.push(ty);
+                            }
+                        }
+                        scope.tail.infer_type_in(declared_type, strict, &inner)
+                    })
                 }
                 JumpIfFalse(_) => {
                     stack.pop()?;
@@ -806,6 +1020,11 @@ impl CompiledExpr {
                         }
                     }
                 }
+                Scope(scope, _) if scope.deps.contains(&PathId::LOCALE_REV) => {
+                    for expr in Arc::make_mut(scope).expressions_mut() {
+                        expr.set_fallback(fallback);
+                    }
+                }
                 _ => {}
             }
         }
@@ -826,6 +1045,11 @@ impl CompiledExpr {
                     .fold(table.comparison_count().saturating_add(1), |cost, expr| {
                         cost.saturating_add(expr.op_count(path_cost))
                     }),
+                Scope(scope, _) => scope.pure_cost.unwrap_or_else(|| {
+                    scope.expressions().fold(1usize, |cost, expr| {
+                        cost.saturating_add(expr.op_count(path_cost))
+                    })
+                }),
                 _ => 1,
             })
         })
@@ -853,6 +1077,7 @@ impl CompiledExpr {
                     context: args.context.clone(),
                     has_plural: args.has_plural,
                     inline_count: args.inline_count,
+                    record_args: args.record_args,
                     range: args.range,
                 }),
                 fallback: fallback.clone(),
@@ -889,7 +1114,7 @@ impl CompiledExpr {
             self.evaluate_with_metrics(values, localizer, scratch, previous, (max_bytes, NodeMetrics::default()));
         pub(crate) fn evaluate_with_metrics(&self, values: ValueSlots<'_>, localizer: Option<&dyn Localizer>,
             scratch: &mut EvalScratch, previous: Option<&UiValue>, (max_bytes, metrics): (usize, NodeMetrics)) -> Result<UiValue, EvalError> = {
-            let value = scratch.eval(self, &EvalInputs { values, localizer, previous, max_bytes, metrics, scan: Cell::default() }, None);
+            let value = scratch.eval(self, &EvalInputs { values, localizer, previous, max_bytes, metrics, scan: Cell::default(), scan_limit: Cell::new(ScanCost::UNLIMITED) }, None);
             if value.is_err() { scratch.text.clear(); scratch.stack.clear(); scratch.payloads.clear(); }
             let value = value?;
             if value.as_str().is_some_and(|text| text.len() > max_bytes) { return Err(EvalError::StringLimit); }
@@ -926,15 +1151,28 @@ struct EvalInputs<'a> {
     max_bytes: usize,
     metrics: NodeMetrics,
     scan: Cell<ScanCost>,
+    scan_limit: Cell<ScanCost>,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct ScanCost {
     items: usize,
     bytes: usize,
 }
 
 impl ScanCost {
+    const UNLIMITED: Self = Self {
+        items: usize::MAX,
+        bytes: usize::MAX,
+    };
+
+    fn tightened(self, limits: Self) -> Self {
+        Self {
+            items: self.items.min(limits.items),
+            bytes: self.bytes.min(limits.bytes),
+        }
+    }
+
     fn charge(&self, items: usize, bytes: usize, limits: Self) -> Result<Self, EvalError> {
         let items = self
             .items
@@ -1029,7 +1267,22 @@ impl EvalScratch {
                 if let Some(host) = inputs.localizer {
                     let stack_base = self.stack.len();
                     self.run(operands, inputs)?;
-                    let values = &self.stack[stack_base..];
+                    let evaluated = &self.stack[stack_base..];
+                    let record_values: SmallVec<[UiValue; 4]>;
+                    let (values, extra) = if args.record_args {
+                        let (record, extra) =
+                            evaluated.split_first().ok_or(EvalError::InvalidOperand)?;
+                        let record = record.as_object().ok_or(EvalError::InvalidOperand)?;
+                        record_values = args
+                            .program
+                            .names
+                            .iter()
+                            .map(|name| record.get(name).cloned().ok_or(EvalError::InvalidOperand))
+                            .collect::<Result<_, _>>()?;
+                        (record_values.as_slice(), extra)
+                    } else {
+                        evaluated.split_at(args.program.names.len())
+                    };
                     if values.iter().any(|value| {
                         value
                             .as_str()
@@ -1038,7 +1291,6 @@ impl EvalScratch {
                         return Err(EvalError::StringLimit);
                     }
                     self.localized.clear();
-                    let (values, extra) = values.split_at(args.program.names.len());
                     let scalar_count = args.program.names.len() - args.inline_count;
                     let request = L10nRequest {
                         key,
@@ -1199,6 +1451,39 @@ impl EvalScratch {
             .ok_or(EvalError::InvalidOperand)
     }
 
+    fn scope(
+        &mut self,
+        scope: &ExpressionScope,
+        inputs: &EvalInputs<'_>,
+        limits: ScanCost,
+    ) -> Result<UiValue, EvalError> {
+        let base = self.payloads.len();
+        let start = self
+            .stack
+            .len()
+            .checked_sub(scope.keep.len())
+            .ok_or(EvalError::InvalidOperand)?;
+        for (value, keep) in self.stack.drain(start..).zip(scope.keep.iter()) {
+            if *keep {
+                self.payloads.push(value);
+            }
+        }
+        let before = inputs.scan_limit.get();
+        inputs.scan_limit.set(before.tightened(limits));
+        let result = (|| {
+            for (keep, expr) in &scope.bindings {
+                let value = self.eval(expr, inputs, None)?;
+                if *keep {
+                    self.payloads.push(value);
+                }
+            }
+            self.eval(&scope.tail, inputs, None)
+        })();
+        inputs.scan_limit.set(before);
+        self.payloads.truncate(base);
+        result
+    }
+
     fn run(&mut self, ops: &[ExprOp], inputs: &EvalInputs<'_>) -> Result<(), EvalError> {
         let mut cursor = 0;
         while let Some(op) = ops.get(cursor) {
@@ -1252,16 +1537,70 @@ impl EvalScratch {
                 ScopedNodeRef(target) => scoped_node_ref(target, inputs.max_bytes)?,
                 Nested(expr) => self.eval(expr, inputs, None)?,
                 Match(table) => {
-                    let scrutinee = self.stack.pop().ok_or(EvalError::InvalidOperand)?;
-                    let (branch, payload) = table.select(&scrutinee)?;
-                    if let Some(payload) = payload {
-                        self.payloads.push(payload.clone());
-                    }
+                    let start = self
+                        .stack
+                        .len()
+                        .checked_sub(table.arity)
+                        .ok_or(EvalError::InvalidOperand)?;
+                    let base = self.payloads.len();
+                    let branch = {
+                        let (branch, selection) = table.select(&self.stack[start..])?;
+                        self.payloads.extend(selection.values.into_iter().cloned());
+                        branch
+                    };
+                    self.stack.truncate(start);
                     let result = self.eval(branch, inputs, None);
-                    if payload.is_some() {
-                        self.payloads.pop();
-                    }
+                    self.payloads.truncate(base);
                     result?
+                }
+                Scope(scope, limits) => self.scope(scope, inputs, *limits)?,
+                ListSpread(items) => {
+                    let start = self.stack.len() - items.len();
+                    let mut result = Vec::new();
+                    for (value, spread) in self.stack.drain(start..).zip(items.iter()) {
+                        if *spread {
+                            let values = value.as_list().ok_or(EvalError::InvalidOperand)?;
+                            if result.len().saturating_add(values.len())
+                                > compiler::MAX_COLLECTION_ITEMS
+                            {
+                                return Err(EvalError::InvalidOperand);
+                            }
+                            result.extend_from_slice(values);
+                        } else {
+                            if result.len() == compiler::MAX_COLLECTION_ITEMS {
+                                return Err(EvalError::InvalidOperand);
+                            }
+                            result.push(value);
+                        }
+                    }
+                    UiValue::List(result.into())
+                }
+                RecordSpread(fields) => {
+                    let start = self.stack.len() - fields.len();
+                    let mut result = std::collections::BTreeMap::new();
+                    for (value, name) in self.stack.drain(start..).zip(fields.iter()) {
+                        if let Some(name) = name {
+                            result.insert(name.clone(), value);
+                        } else {
+                            let fields = value.as_object().ok_or(EvalError::InvalidOperand)?;
+                            for (key, value) in fields {
+                                result.insert(key.clone(), value.clone());
+                                if result.len() > compiler::MAX_COLLECTION_ITEMS {
+                                    return Err(EvalError::InvalidOperand);
+                                }
+                            }
+                        }
+                        if result.len() > compiler::MAX_COLLECTION_ITEMS {
+                            return Err(EvalError::InvalidOperand);
+                        }
+                    }
+                    UiValue::Object(Arc::new(result))
+                }
+                RichSpans => {
+                    let value = self.stack.pop().ok_or(EvalError::InvalidOperand)?;
+                    let values = value.as_list().ok_or(EvalError::InvalidOperand)?;
+                    crate::patch::rich_text::structured(inputs.localizer, values, inputs.max_bytes)?
+                        .ok_or(EvalError::InvalidOperand)?
                 }
                 RequireBool => match self.stack.pop() {
                     Some(value @ Bool(_)) => value,
@@ -1269,8 +1608,12 @@ impl EvalScratch {
                 },
                 IntrinsicCall(call) => {
                     let start = self.stack.len() - call.arity();
-                    let value =
-                        call.evaluate(&self.stack[start..], inputs.max_bytes, &inputs.scan)?;
+                    let value = call.evaluate(
+                        &self.stack[start..],
+                        inputs.max_bytes,
+                        &inputs.scan,
+                        inputs.scan_limit.get(),
+                    )?;
                     self.stack.truncate(start);
                     value
                 }

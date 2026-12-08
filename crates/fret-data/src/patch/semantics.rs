@@ -544,7 +544,13 @@ impl LinkIndex {
         value: Option<&UiValue>,
         in_scope: impl Fn(NodeId) -> bool,
     ) -> Option<NodeId> {
-        let name = match value? {
+        let value = value?;
+        if let Some((scope, name)) = self.lexical_target(value) {
+            return self
+                .resolve_lexical_target(tree, id, scope, name)
+                .filter(|target| in_scope(*target));
+        }
+        let name = match value {
             UiValue::Object(reference) => reference.get("@node-ref")?.as_str()?,
             value => value.as_str()?.strip_prefix('#')?,
         };

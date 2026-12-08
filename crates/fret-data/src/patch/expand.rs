@@ -7,7 +7,7 @@ use smallvec::SmallVec;
 use smol_str::{SmolStr, format_smolstr};
 
 use super::configuration::configuration_link;
-use super::events::{self, Handler, Operation};
+use super::events::{self, EmitPayload, Handler, MatchArm, Operation, PayloadBindings};
 use super::instances::{Definition, InstanceId, InstanceKey, Instances};
 use super::manifest::ManifestBody;
 use super::semantics::{SemanticProperty, VisualLink};
@@ -24,10 +24,12 @@ use super::{
 use crate::asset::{ModuleNames, binding_path};
 use crate::blueprint::{
     BlueprintEntry as Entry, BlueprintManifest, BlueprintNode as Node, Parsed as Result, PropExpr,
-    SourceSpan as Span, SpanCheck, UiBlueprint, commit_policy, fail, invalid, parameter_name,
-    path_head, typed_property, use_argument,
+    SourceSpan as Span, SpanCheck, UiBlueprint, call_root_property, commit_policy, fail, invalid,
+    parameter_name, path_head, typed_property, use_argument,
 };
-use crate::expr::{CompiledExpr as Expr, ExprOptions, ExprType, NodeRefEpoch, PathAccess};
+use crate::expr::{
+    CompiledExpr as Expr, ExprOptions, ExprType, NodeRefEpoch, PathAccess, PatternCase,
+};
 use crate::macros::accessors;
 use crate::motion;
 use crate::motion::Effect;
@@ -46,6 +48,7 @@ pub(super) mod value_outputs;
 mod virtual_loop;
 
 type TagSpec = Option<CustomTagSpec>;
+type HandlerLocals<'a> = SmallVec<[(&'a str, Expr); 4]>;
 
 struct PreparedElement {
     desired: Desired,
@@ -59,9 +62,36 @@ struct CompileScope<'a> {
     template_depth: Option<usize>,
     validate: bool,
     locals: SmallVec<[&'a str; 4]>,
+    captures: SmallVec<[usize; 4]>,
     kinds: FxHashMap<&'a str, ValueKind>,
     nullable: FxHashSet<&'a str>,
     loops: SmallVec<[(&'a str, &'a Node); 2]>,
+}
+
+impl<'a> CompileScope<'a> {
+    fn push_capture(&mut self, name: &'a str) {
+        self.captures.push(self.locals.len());
+        self.locals.push(name);
+    }
+
+    fn is_capture(&self, path: &str) -> bool {
+        let name = path_head(path);
+        self.locals
+            .iter()
+            .rposition(|local| *local == name)
+            .is_some_and(|index| self.captures.contains(&index))
+    }
+
+    fn capture(&mut self, name: &'a str, ty: Option<ExprType>) {
+        self.push_capture(name);
+        self.loops.retain(|(item, _)| *item != name);
+        self.kinds
+            .insert(name, ty.map_or(ValueKind::Null, |ty| ty.kind));
+        self.nullable.remove(name);
+        if ty.is_some_and(|ty| ty.nullable) {
+            self.nullable.insert(name);
+        }
+    }
 }
 
 pub(crate) fn extract_manifest(
@@ -377,7 +407,8 @@ impl CompiledModule {
                 "keymap" | "key-context" => {
                     program.keymaps.extend(super::keymap::parse_keymap(node)?)
                 }
-                "import" | "keyframes" | "@enum" | "@struct" | "@style-facts" => {}
+                "import" | "keyframes" | "@enum" | "@struct" | "@style-facts" | "@alias"
+                | "@const" | "@fn" => {}
                 _ => return Err(invalid(node.span, "unknown top-level declaration").into()),
             }
         }
@@ -457,7 +488,7 @@ impl CompiledModule {
     ) -> Checked<()> {
         if !matches!(
             node.tag.as_str(),
-            "import" | "@enum" | "@struct" | "@style-facts"
+            "import" | "@enum" | "@struct" | "@style-facts" | "@alias" | "@const" | "@fn"
         ) {
             let mut body = std::mem::take(&mut self.manifest.bodies[index]);
             if matches!(node.tag.as_str(), "keymap" | "key-context") {
@@ -494,8 +525,8 @@ impl CompiledModule {
                     "invalid or duplicate template parameter",
                 )?;
             }
-            validate_flow_keys(nodes)?;
         }
+        validate_flow_keys(nodes)?;
         let mut body = std::mem::take(&mut self.manifest.bodies[index]);
         body.signature(nodes, nodes.iter().any(forwards_rest))?;
         let mut scope = CompileScope {
@@ -611,8 +642,9 @@ impl CompiledModule {
                         options.max_filter_items = sandbox.policy.limits.max_for_items;
                         options.max_filter_bytes = sandbox.policy.limits.max_string_bytes;
                     }
-                    entry
-                        .compile_with_options(
+                    self.type_tables
+                        .compile_entry(
+                            entry,
                             |path| {
                                 if let Some(name) = path.strip_prefix("@prompt-action:") {
                                     if let Some(action) =
@@ -655,7 +687,7 @@ impl CompiledModule {
                             },
                             declared,
                             options,
-                            |scrutinee| self.type_tables.match_domain(entry.span, scrutinee),
+                            &scope.locals,
                         )?
                         .expect("expression syntax")
                 };
@@ -676,11 +708,16 @@ impl CompiledModule {
                 self.expressions.insert(key.clone(), expr);
             }
             if !rich_consumer {
-                let mut rich = false;
-                self.expressions[&key].visit_localizations(|call| rich |= call.inline_count != 0);
+                let expr = &self.expressions[&key];
+                entry.span.ensure(
+                    !expr.uses_structured_rich_text(),
+                    "structured rich text requires a rich_text consumer",
+                )?;
+                let mut inline = false;
+                expr.visit_localizations(|call| inline |= call.inline_count != 0);
                 entry
                     .span
-                    .ensure(!rich, "inline localization requires a rich_text consumer")?;
+                    .ensure(!inline, "inline localization requires a rich_text consumer")?;
             }
         }
         Ok(())
@@ -727,12 +764,19 @@ impl CompiledModule {
         writes: &mut FxHashSet<PathId>,
     ) -> Checked<()> {
         let local_count = scope.locals.len();
+        let capture_count = scope.captures.len();
         for op in operations {
             let check_reads = |program: &Self, entry: &Entry, writes: &FxHashSet<_>| {
                 entry.span.ensure(
-                    program
-                        .expression(entry)
-                        .is_none_or(|expr| expr.dependencies().all(|path| !writes.contains(&path))),
+                    program.expression(entry).is_none_or(|expr| {
+                        expr.dependencies().all(|path| {
+                            !writes.contains(&path)
+                                || program
+                                    .symbols
+                                    .resolve(path)
+                                    .is_some_and(|name| scope.is_capture(name))
+                        })
+                    }),
                     "handler reads a host path after writing it",
                 )
             };
@@ -742,20 +786,34 @@ impl CompiledModule {
                     self.compile_entry(value, scope)?;
                     check_reads(self, value, writes)?;
                     body.entry(self, source, value, &scope.locals, None)?;
-                    scope.locals.push(op.name()?);
+                    let name = op.name()?;
+                    if name != "_" {
+                        scope.push_capture(name);
+                    }
                 }
-                "event-if" => {
-                    let test = op.require_arg(0)?;
-                    self.compile_entry(test, scope)?;
-                    check_reads(self, test, writes)?;
-                    body.entry(self, source, test, &scope.locals, None)?;
+                "event-if" | "event-match" => {
+                    let is_match = op.tag == "event-match";
+                    let tests = if is_match {
+                        match_tests(op).collect::<SmallVec<[_; 8]>>()
+                    } else {
+                        smallvec::smallvec![op.require_arg(0)?]
+                    };
+                    for test in tests {
+                        self.compile_entry(test, scope)?;
+                        check_reads(self, test, writes)?;
+                        body.entry(self, source, test, &scope.locals, None)?;
+                    }
                     let original = writes.clone();
                     for branch in &op.children {
                         let mut selected = original.clone();
+                        let mut arm_scope = scope.clone();
+                        if is_match {
+                            self.compile_pattern_scope(branch, &mut arm_scope)?;
+                        }
                         self.compile_operations(
                             source,
                             body,
-                            scope,
+                            &mut arm_scope,
                             &branch.children,
                             &mut selected,
                         )?;
@@ -775,6 +833,9 @@ impl CompiledModule {
                     check_reads(self, value, writes)?;
                     if let Some(access) = access {
                         let name = self.symbols.resolve(access.base).unwrap_or_default();
+                        target
+                            .span
+                            .ensure(!scope.is_capture(name), "event capture is read-only")?;
                         let lexical = scope.kinds.contains_key(path_head(name))
                             || scope.locals.contains(&path_head(name));
                         let host = !lexical && self.externs.contains_key(name);
@@ -791,13 +852,17 @@ impl CompiledModule {
                     body.entry(self, source, value, &scope.locals, None)?;
                 }
                 "emit" => {
+                    let named = emit_fields(op).count();
+                    let arg = op.prop("arg");
                     op.span.ensure(
                         op.children.is_empty()
                             && op.args().count() == 1
-                            && op.entries.len() == 1 + usize::from(op.prop("arg").is_some()),
+                            && op.entries.len() == 1 + usize::from(arg.is_some()) + named
+                            && (named == 0 || arg.is_none()),
                         "emit takes an action and optional payload",
                     )?;
                     let action = op.require_arg(0)?;
+                    let forwards_event = template_event(action).is_some();
                     if scope.validate
                         && !self.actions.is_empty()
                         && let Some(name) = action.as_str()
@@ -807,6 +872,9 @@ impl CompiledModule {
                             .ensure(self.actions.contains(name), "action is not declared")?;
                     }
                     for entry in op.entries.iter() {
+                        if forwards_event && std::ptr::eq(entry, action) {
+                            continue;
+                        }
                         self.compile_entry(entry, scope)?;
                         check_reads(self, entry, writes)?;
                         body.entry(self, source, entry, &scope.locals, None)?;
@@ -815,7 +883,6 @@ impl CompiledModule {
                         .as_str()
                         .and_then(|name| self.action_signatures.get(name))
                     {
-                        let arg = op.prop("arg");
                         let accepts = |entry: &Entry| {
                             if let Some(literal) = super::validation::constant(self, entry) {
                                 return signature.accepts(Some(&literal));
@@ -840,16 +907,20 @@ impl CompiledModule {
                                 .is_none_or(|kind| signature.accepts_kind(kind))
                         };
                         op.span.ensure(
-                            signature.accepts_arity(arg.is_some()) && arg.is_none_or(accepts),
+                            signature.accepts_arity(arg.is_some() || named != 0)
+                                && arg.is_none_or(accepts),
                             "action payload does not match its signature",
                         )?;
                     }
-                    body.action_entry(self, source, action, &scope.locals)?;
+                    if !forwards_event {
+                        body.action_entry(self, source, action, &scope.locals)?;
+                    }
                 }
                 _ => return Err(invalid(op.span, "invalid event operation").into()),
             }
         }
         scope.locals.truncate(local_count);
+        scope.captures.truncate(capture_count);
         Ok(())
     }
 
@@ -862,23 +933,28 @@ impl CompiledModule {
         implicit_slot: bool,
     ) -> Checked<()> {
         let count = scope.locals.len();
+        let capture_count = scope.captures.len();
         let scopes = self.enter_compile_block(source, body, scope, nodes, depth)?;
         let lexical = scope.template_depth.is_some();
         for node in nodes {
             if lexical && matches!(node.tag.as_str(), "provide" | "consume")
-                || implicit_slot && (node.slot_input() || node.tag == "on")
+                || implicit_slot && (node.slot_input() || call_instance_child(node))
             {
                 continue;
             }
             self.compile_node(source, node, body, scope, depth)?;
             if node.tag == "let" {
-                scope.locals.push(node.name()?);
+                let name = node.name()?;
+                if name != "_" {
+                    scope.push_capture(name);
+                }
             }
         }
         for _ in 0..scopes {
             body.leave_action_scope();
         }
         scope.locals.truncate(count);
+        scope.captures.truncate(capture_count);
         Ok(())
     }
 
@@ -916,6 +992,14 @@ impl CompiledModule {
         scope: &mut CompileScope<'a>,
         depth: usize,
     ) -> Checked<()> {
+        let mut arm_scope;
+        let scope = if node.tag == "match-arm" {
+            arm_scope = scope.clone();
+            self.compile_pattern_scope(node, &mut arm_scope)?;
+            &mut arm_scope
+        } else {
+            scope
+        };
         if !self.compile_node_entries(source, node, body, scope, depth)? {
             return Ok(());
         }
@@ -935,6 +1019,21 @@ impl CompiledModule {
         }
         scope.locals.truncate(local_count);
         scope.loops.truncate(loop_count);
+        Ok(())
+    }
+
+    fn compile_pattern_scope<'a>(&self, arm: &'a Node, scope: &mut CompileScope<'a>) -> Result<()> {
+        let pattern = self
+            .type_tables
+            .pattern(arm.span)
+            .ok_or_else(|| invalid(arm.span, "unlinked match arm"))?;
+        for name in pattern_binders(arm) {
+            let ty = pattern
+                .bindings()
+                .iter()
+                .find_map(|binding| (binding.name == name).then_some(binding.ty));
+            scope.capture(name, ty);
+        }
         Ok(())
     }
 
@@ -981,24 +1080,26 @@ impl CompiledModule {
                 node.span,
             )?;
             node.span.ensure(
-                node.entries.len()
-                    == 1 + usize::from(node.flag("@pack-event"))
-                        + usize::from(node.prop("@event-binder").is_some())
-                    && !node.name()?.is_empty(),
-                "expected one event name",
+                node.args().count() == 1
+                    && !node.name()?.is_empty()
+                    && node.entries.iter().all(|entry| {
+                        entry.name.is_none()
+                            || matches!(entry.field(), "@event-binder" | "@pack-event")
+                            || entry.field().starts_with("@bind:")
+                    }),
+                "expected an event name and optional payload bindings",
             )?;
             let mut handler = scope.clone();
-            if let Some(binder) = node.text("@event-binder") {
-                handler.locals.push(binder);
-                if let Some(ty) = self.type_tables.get(node.span) {
+            for (field, binder) in event_binders(node) {
+                let ty = self.type_tables.get(node.span).and_then(|ty| match field {
+                    Some(field) => ty.field(field),
+                    None => Some(ty),
+                });
+                let ty = ty.and_then(|ty| {
                     let (kind, nullable) = ty.storage();
-                    if let Some(kind) = kind {
-                        handler.kinds.insert(binder, kind);
-                    }
-                    if nullable {
-                        handler.nullable.insert(binder);
-                    }
-                }
+                    Some(ExprType::new(kind?, nullable))
+                });
+                handler.capture(binder, ty);
             }
             self.compile_operations(
                 source,
@@ -1016,11 +1117,12 @@ impl CompiledModule {
         };
         self.anchors |= scope.template_depth.is_some() && node.prop("anchor").is_some();
         for entry in &*node.entries {
-            self.compile_entry_for(
-                entry,
-                scope,
-                node.tag == "rich_text" && entry.field() == "value",
-            )?;
+            let rich_consumer = node.tag == "rich_text" && entry.field() == "value"
+                || matches!(
+                    node.tag.as_str(),
+                    "let" | "computed" | "param" | "out" | "state" | "use"
+                );
+            self.compile_entry_for(entry, scope, rich_consumer)?;
         }
         body.node_entries(
             self,
@@ -1092,11 +1194,11 @@ impl CompiledModule {
         let slot_exports = self.slot_exports(source, callee)?;
         if scope.validate {
             self.validate_element(node)?;
-            validate_flow_keys(&node.children)?;
         }
+        validate_flow_keys(&node.children)?;
         let mut implicit = false;
         for child in &node.children {
-            if child.tag == "on" {
+            if call_instance_child(child) {
                 self.compile_node(source, child, body, scope, depth + 1)?;
                 continue;
             }
@@ -1150,18 +1252,15 @@ impl CompiledModule {
                     .and_then(Entry::as_str)
                     .ok_or_else(|| invalid(node.span, "missing virtual row name"))?
             };
-            scope.loops.push((item, node));
-            scope.locals.push(item);
+            if item != "_" {
+                scope.loops.push((item, node));
+                scope.locals.push(item);
+            }
             if let Some(index) = loop_index(node) {
                 scope.locals.push(index);
             }
         }
-        if let Some(name) = node.text("@pattern-binder") {
-            scope.locals.push(name);
-        }
-        if scope.validate {
-            validate_flow_keys(&node.children)?;
-        }
+        validate_flow_keys(&node.children)?;
         Ok(slot)
     }
 
@@ -1226,6 +1325,11 @@ impl CompiledModule {
         self.templates
             .insert(name.into(), Template::Compiled(index));
         Ok(())
+    }
+
+    fn template_input_seat(&self, name: &str) -> Option<&str> {
+        let index = self.templates.get(name)?.index()?;
+        self.source.declarations[index].text("@input-seat")
     }
 
     fn link_theme_references(&mut self, source: &UiBlueprint, names: &ModuleNames) -> Result<()> {
@@ -1332,6 +1436,8 @@ pub(super) struct Scope<'a> {
     slot_context: Option<&'a Context<'a>>,
     slot_sites: Option<&'a [Node]>,
     row: Option<RowScope<'a>>,
+    input_seat: Option<SmolStr>,
+    match_site: Option<&'a MatchSite<'a>>,
     virtual_viewport_site: Option<(Span, bool)>,
     slots: Option<(&'a Self, &'a [Node])>,
     forwarded: &'a [Forwarded<'a>],
@@ -1352,6 +1458,44 @@ pub(super) struct Scope<'a> {
     pack_handlers: &'a [(&'a Node, &'a Scope<'a>)],
     anchor_wrapper: bool,
     skip_named_slots: bool,
+}
+
+#[derive(Debug)]
+struct MatchSite<'a> {
+    authored: Option<&'a str>,
+    retained: Option<SmolStr>,
+    outer: Option<&'a Self>,
+    continuation: Option<MatchContinuation<'a>>,
+}
+
+#[derive(Debug)]
+struct MatchContinuation<'a> {
+    next: &'a Node,
+    group: SmolStr,
+    site: Option<SmolStr>,
+    axes: Option<SmolStr>,
+    discriminants: &'a [&'a PatternCase],
+}
+
+impl MatchContinuation<'_> {
+    fn extended_site(&self, node: &Node) -> Option<(SmolStr, Option<SmolStr>, Option<SmolStr>)> {
+        let Some(axes) = &self.axes else {
+            return Some((self.group.clone(), self.site.clone(), None));
+        };
+        let suffix = node.text("@derived-key")?.strip_prefix("match:")?;
+        let group_suffix = format_smolstr!("{axes:?}:None");
+        let group = self.group.strip_suffix(group_suffix.as_str())?;
+        let combined = format_smolstr!("{axes},{suffix}");
+        let site = self.site.as_ref().and_then(|site| {
+            let prefix = site.strip_suffix(axes.as_str())?;
+            Some(format_smolstr!("{prefix}{combined}"))
+        });
+        Some((
+            format_smolstr!("{group}{combined:?}:None"),
+            site,
+            Some(combined),
+        ))
+    }
 }
 
 type Forwarded<'a> = CallProperty<'a, DeclaringScope<'a>>;
@@ -1517,7 +1661,9 @@ impl<'a> Scope<'a> {
     fn parameter_slot(&self, name: &str) -> Option<(ParameterSupply, Option<ParameterRoute<'_>>)> {
         let owner = std::iter::successors(Some(self), |scope| scope.outer).find(|scope| {
             scope.locals.iter().any(|(key, _)| *key == name)
-                || scope.row.is_some_and(|row| row.item == name)
+                || scope
+                    .row
+                    .is_some_and(|row| row.item != "_" && row.item == name)
         })?;
         let supply = owner
             .parameters
@@ -1551,6 +1697,17 @@ impl<'a> Scope<'a> {
         self.at_component_root = scope.at_component_root;
     }
 
+    fn retained_site(&self, authored: &SmolStr) -> SmolStr {
+        std::iter::successors(self.match_site, |site| site.outer)
+            .find_map(|site| {
+                let suffix = authored.strip_prefix(site.authored?)?;
+                let retained = site.retained.as_deref()?;
+                (suffix.is_empty() || suffix.starts_with('/'))
+                    .then(|| format_smolstr!("{retained}{suffix}"))
+            })
+            .unwrap_or_else(|| authored.clone())
+    }
+
     accessors! {
         pub(super) fn for_theme(theme: ThemeScope) -> Self = Self { theme, ..Self::default() };
         fn child(&'a self, group: SmolStr) -> Self = Self {
@@ -1558,6 +1715,7 @@ impl<'a> Scope<'a> {
             slots: self.slots, positional: self.positional,
             link_scope: self.link_scope, instance: self.instance, local_instance: self.local_instance,
             rows: self.rows.clone(), context: self.context, slot_context: self.slot_context,
+            match_site: self.match_site, input_seat: self.input_seat.clone(),
             component: self.component, component_handle: self.component_handle, attachment_sites: self.attachment_sites, part_forwards: self.part_forwards, component_file: self.component_file,
             component_invocation: self.component_invocation, instance_styles: self.instance_styles,
             pack_handlers: self.pack_handlers,
@@ -1580,7 +1738,9 @@ impl<'a> Scope<'a> {
                 });
                 scope.locals.iter().filter_map(|(name, value)| Some((Local::Expr(value), suffix(*name)?)))
                     .min_by_key(|(_, fields)| fields.len())
-                    .or_else(|| scope.row.and_then(|row| Some((Local::Row(row), suffix(row.item)?))))
+                    .or_else(|| scope.row.filter(|row| row.item != "_").and_then(|row| {
+                        Some((Local::Row(row), suffix(row.item)?))
+                    }))
             })?;
             Some(value)
         };
@@ -1640,7 +1800,7 @@ impl<'program> Expansion<'program> {
         let previous = self.previous_instances?;
         let key = InstanceKey {
             parent: scope.instance?,
-            site: self.program.sites.as_ref()?.key(node)?.clone(),
+            site: scope.retained_site(self.program.sites.as_ref()?.key(node)?),
             rows: scope.rows.clone(),
         };
         Some(
@@ -1658,7 +1818,8 @@ impl<'program> Expansion<'program> {
                     .sites
                     .as_ref()
                     .and_then(|sites| sites.key(node));
-                format_smolstr!("theme:{}", key.expect("compiled lexical theme owner"))
+                let key = scope.retained_site(key.expect("compiled lexical theme owner"));
+                format_smolstr!("theme:{key}")
             },
         );
         let key = InstanceKey {
@@ -1910,6 +2071,7 @@ impl<'program> Expansion<'program> {
     ) -> Checked<Vec<Desired>> {
         let mut out = Vec::new();
         root.component = Some(template);
+        root.input_seat = self.program.template_input_seat(template).map(SmolStr::new);
         root.at_component_root = true;
         self.template_body(&root, nodes, &mut out, 1, None, pool)?;
         Self::validate_siblings(&out)?;
@@ -2004,6 +2166,17 @@ impl<'program> Expansion<'program> {
         }
         let mut error = None;
         let mut resolve = |name: &str| {
+            let routed;
+            let name = if let Some(role) = scope.input_seat.as_deref()
+                && let Some(field) = name
+                    .strip_prefix("$input.")
+                    .filter(|field| !field.contains('.'))
+            {
+                routed = format_smolstr!("$input.{role}.{field}");
+                routed.as_str()
+            } else {
+                name
+            };
             if let Some(reference) = name
                 .strip_prefix('&')
                 .filter(|reference| !reference.contains('.'))
@@ -2493,6 +2666,13 @@ impl<'program> Expansion<'program> {
             if !projected_content(node) || scope.skip_named_slots && node.slot_input() {
                 continue;
             }
+            let seated = node.text("@input-seat").map(|role| {
+                Box::new(Scope {
+                    input_seat: Some(role.into()),
+                    ..scope.clone()
+                })
+            });
+            let scope = seated.as_deref().unwrap_or(scope);
             if !self.select_branch(scope, node, depth, &mut branch)? {
                 continue;
             }
@@ -2516,7 +2696,9 @@ impl<'program> Expansion<'program> {
             let mut child = self.flow_scope(scope, node, &identity, row_key)?;
             let children = node.children.as_slice();
             match tag {
-                "match" => self.expand_match(scope, child, node, out, depth + 1),
+                "match" => self.visit_match(scope, child, node, |expansion, child, arm| {
+                    expansion.expand(child, &arm.children, out, depth + 1)
+                }),
                 "if" | "else-if" | "else" => self.expand(&child, children, out, depth + 1),
                 "for" => {
                     let source = program
@@ -2556,7 +2738,10 @@ impl<'program> Expansion<'program> {
             let scope = lexical.as_deref().unwrap_or(scope);
             self.bind(scope, node.require_arg(1)?)?.read_only()
         };
-        bindings.push((node.name()?, value));
+        let name = node.name()?;
+        if name != "_" {
+            bindings.push((name, value));
+        }
         Ok(())
     }
 
@@ -2613,40 +2798,90 @@ impl<'program> Expansion<'program> {
                 child.inherit_root_properties(scope);
             }
             "match" | "for" | "virtual-for" => child.inherit_root_properties(scope),
-            "use" => child.theme = self.theme_scope(&child, Some(node), &[])?,
+            "use" => child.theme = self.theme_scope(&child, Some(node), &node.children)?,
             _ => {}
         }
         Ok(child)
     }
 
     #[inline(never)]
-    fn expand_match(
+    fn visit_match(
         &mut self,
         scope: &Scope<'_>,
         child: Box<Scope<'_>>,
         node: &Node,
-        out: &mut Vec<Desired>,
-        depth: usize,
+        visit: impl FnOnce(&mut Self, &Scope<'_>, &Node) -> Checked<()>,
     ) -> Checked<()> {
-        let scrutinee = self.read(scope, node.require_arg(0)?)?;
-        let selected = node.children.iter().find_map(|arm| {
+        let snapshot = match_tests(node)
+            .map(|entry| self.read(scope, entry))
+            .collect::<Checked<SmallVec<[UiValue; 8]>>>()?;
+        let selected = match_arms(node).find_map(|arm| {
             let pattern = self.program.type_tables.pattern(arm.span)?;
-            Some((arm, pattern.binding(), pattern.select(&scrutinee)?))
+            Some((arm, pattern, pattern.select_product(&snapshot)?))
         });
-        let (arm, binder, selection) =
+        let (arm, pattern, selection) =
             selected.ok_or_else(|| invalid(node.span, "match did not select an arm"))?;
-        let bindings = binder
-            .zip(selection.payload)
-            .map(|((name, _), value)| (name, Expr::literal(value.clone())));
+        let bindings: HandlerLocals<'_> = pattern
+            .bindings()
+            .iter()
+            .zip(selection.values)
+            .map(|(binding, value)| (binding.name.as_str(), Expr::literal(value.clone())))
+            .collect();
         let mut child = child;
-        child.group = format_smolstr!(
-            "{}/case:{:?}:{:?}",
-            child.group,
-            arm.text("@site-key"),
-            selection.alternative
-        );
-        child.locals = bindings.as_slice();
-        self.expand(&child, &arm.children, out, depth)
+        child.theme = self.theme_scope(&child, Some(node), &node.children)?;
+        let sites = self
+            .program
+            .sites
+            .as_ref()
+            .and_then(|sites| Some((sites.key(node)?, sites.key(arm)?)));
+        let continued = scope
+            .match_site
+            .and_then(|site| site.continuation.as_ref())
+            .filter(|branch| std::ptr::eq(branch.next, node))
+            .and_then(|branch| branch.extended_site(node).map(|site| (branch, site)));
+        let mut discriminants = SmallVec::<[&PatternCase; 8]>::new();
+        let (group, site, axes) = if let Some((branch, site)) = continued {
+            discriminants.extend_from_slice(branch.discriminants);
+            site
+        } else {
+            (
+                child.group.clone(),
+                sites.map(|(node, _)| scope.retained_site(node)),
+                node.text("@derived-key").map(SmolStr::new),
+            )
+        };
+        discriminants.extend(selection.alternative.columns());
+        let arm_key = arm.text("@site-key");
+        let case = format_smolstr!("case:{arm_key:?}:{discriminants:?}");
+        child.group = format_smolstr!("{group}/{case}");
+        let retained = site.as_ref().map(|site| format_smolstr!("{site}/{case}"));
+        // A chain of matches with a single projected child has the same identity as its product.
+        let continuation = nested_match(arm)
+            .filter(|next| {
+                discriminants.len() + match_tests(next).count() <= 8
+                    && self
+                        .program
+                        .sites
+                        .as_ref()
+                        .is_none_or(|sites| sites.can_flatten_match(next))
+            })
+            .map(|next| MatchContinuation {
+                next,
+                group,
+                site,
+                axes,
+                discriminants: &discriminants,
+            });
+        let match_site = MatchSite {
+            authored: sites.map(|(_, arm)| arm.as_str()),
+            retained,
+            outer: scope.match_site,
+            continuation,
+        };
+        child.match_site = Some(&match_site);
+        child.locals = &bindings;
+        child.theme = self.theme_scope(&child, Some(arm), &arm.children)?;
+        visit(self, &child, arm)
     }
 
     #[inline(never)]
@@ -2807,6 +3042,7 @@ impl<'program> Expansion<'program> {
         let mut child = child;
         child.group = group;
         child.outer = Some(caller);
+        child.input_seat = caller.input_seat.clone();
         child.theme = caller.theme.clone();
         child.theme_links = None;
         child.instance = slot_instance;
@@ -2828,7 +3064,9 @@ impl<'program> Expansion<'program> {
         }
         child.skip_named_slots = slot.is_none();
         child.locals = &values;
-        child.theme = self.theme_scope(&child, slot, children)?;
+        // A call's tokens were installed on the call instance before implicit projection.
+        let theme_body = if slot.is_none() { &[] } else { children };
+        child.theme = self.theme_scope(&child, slot, theme_body)?;
         child.inherit_root_properties(scope);
         if node.flag("@slot-anchor") {
             node.span.ensure(
@@ -2903,7 +3141,7 @@ impl<'program> Expansion<'program> {
     fn expand_use(
         &mut self,
         caller: &Scope<'_>,
-        frame: Box<Scope<'_>>,
+        mut frame: Box<Scope<'_>>,
         call: &Node,
         out: &mut Vec<Desired>,
         depth: usize,
@@ -2911,6 +3149,9 @@ impl<'program> Expansion<'program> {
     ) -> Checked<()> {
         let name = self.program.template_name(call.span.file_id, call.name()?);
         let template = self.program.template(&name, call.span)?;
+        if let Some(role) = self.program.template_input_seat(&name) {
+            frame.input_seat = Some(role.into());
+        }
         let prepared = self.prepare_call(caller, call, &frame.theme, &name, template)?;
         let scope = prepared.scope(frame);
         self.template_body(&scope, template, out, depth, probe, None)
@@ -2971,7 +3212,13 @@ impl<'program> Expansion<'program> {
                     .map(|entry| (entry.field(), entry, authored)),
             );
             if pass_rest {
-                forwarded.extend_from_slice(caller.forwarded);
+                forwarded.extend(
+                    caller
+                        .forwarded
+                        .iter()
+                        .copied()
+                        .filter(|(_, entry, _)| !call_root_property(entry)),
+                );
             }
         }
         let properties = call_properties(call, authored, &[], None);
@@ -2999,8 +3246,21 @@ impl<'program> Expansion<'program> {
                 return Err(invalid(entry.span, format!("unknown argument `{name}`")).into());
             }
         }
-        if !forwarded.is_empty() {
+        if forwarded
+            .iter()
+            .any(|(_, entry, _)| !call_root_property(entry))
+        {
             call.span.ensure(rest, "template has no Props receiver")?;
+        }
+        forwarded.extend(call_root_properties(call, authored));
+        if caller.at_component_root {
+            forwarded.extend(
+                caller
+                    .forwarded
+                    .iter()
+                    .copied()
+                    .filter(|(_, entry, _)| call_root_property(entry)),
+            );
         }
         caller_classes.extend_from_slice(caller.caller_classes);
         let mut values = Vec::new();
@@ -3259,7 +3519,7 @@ impl<'program> Expansion<'program> {
                 locals: locals.as_slice(),
                 rows: chain,
                 row_key: stable.then_some(&value),
-                row: Some(RowScope {
+                row: (item != "_").then_some(RowScope {
                     item,
                     source: direct,
                     field: key,
@@ -3373,6 +3633,7 @@ impl<'program> Expansion<'program> {
             },
             component.forwarded,
             component.caller_classes,
+            component.at_component_root,
         );
         let anchor = if let Some((_, _, entry, declaring_scope)) =
             props.iter().find(|(name, ..)| *name == "anchor")
@@ -3509,6 +3770,7 @@ impl<'program> Expansion<'program> {
             },
             component.forwarded,
             component.caller_classes,
+            component.at_component_root,
         );
         for &(field, entry, owner) in component.command_context {
             let key = command_context_name(field);
@@ -4152,33 +4414,117 @@ impl<'program> Expansion<'program> {
     }
 
     fn bind_handler(&mut self, scope: &Scope<'_>, handler: &Node) -> Checked<Vec<Operation>> {
-        let Some(name) = handler.text("@event-binder") else {
+        let (values, bindings) = self.bind_event_locals(scope, handler, handler.span)?;
+        let Some(ty) = self.program.type_tables.get(handler.span) else {
+            handler
+                .span
+                .ensure(bindings.is_none(), "unlinked event payload")?;
             return self.bind_operations(scope, &handler.children);
         };
-        let ty = self
-            .program
-            .type_tables
-            .get(handler.span)
-            .ok_or_else(|| invalid(handler.span, "unlinked event payload"))?;
-        let instance = scope
-            .instance
-            .ok_or_else(|| invalid(handler.span, "event payload requires a component instance"))?;
-        let key = format_smolstr!("{}:{}:{name}", handler.span.file_id, handler.span.start);
-        let path = self.scoped_local(instance, "event-payload", &key, handler.span)?;
-        let values = [(name, Expr::Direct(path))];
-        let lexical = Scope {
-            outer: Some(scope),
-            locals: &values,
-            ..scope.clone()
-        };
+        let lexical = scope.with_bindings(&values);
         let mut ops = vec![Operation::Payload {
-            path,
+            bindings,
             ty,
             codec: self.program.type_tables.event_codec(handler.span),
             span: handler.span,
         }];
         ops.extend(self.bind_operations(&lexical, &handler.children)?);
         Ok(ops)
+    }
+
+    fn bind_event_locals<'h>(
+        &mut self,
+        scope: &Scope<'_>,
+        handler: &'h Node,
+        span: Span,
+    ) -> Checked<(HandlerLocals<'h>, Option<PayloadBindings>)> {
+        let mut locals = HandlerLocals::new();
+        let mut positional = None;
+        let mut fields = Vec::new();
+        for (field, name) in event_binders(handler) {
+            let instance = scope
+                .instance
+                .ok_or_else(|| invalid(span, "event payload requires a component instance"))?;
+            let key = format_smolstr!("{}:{}:{name}", span.file_id, span.start);
+            let path = self.scoped_local(instance, "event-payload", &key, span)?;
+            locals.push((name, Expr::Direct(path)));
+            if let Some(field) = field {
+                fields.push((field.into(), path));
+            } else {
+                positional = Some(PayloadBindings::Positional(path));
+            }
+        }
+        let bindings = if fields.is_empty() {
+            positional
+        } else {
+            Some(PayloadBindings::Fields(fields.into_boxed_slice()))
+        };
+        Ok((locals, bindings))
+    }
+
+    fn bind_emit_payload(&mut self, scope: &Scope<'_>, op: &Node) -> Checked<EmitPayload> {
+        if let Some(arg) = op.prop("arg") {
+            return Ok(EmitPayload::Positional(Box::new(self.bind(scope, arg)?)));
+        }
+        let fields = emit_fields(op)
+            .map(|(name, entry)| Ok((name.into(), self.bind(scope, entry)?)))
+            .collect::<Checked<Vec<_>>>()?;
+        if fields.is_empty() {
+            return Ok(EmitPayload::Absent);
+        }
+        let record = Expr::record(fields);
+        if self.program.sandbox.is_some() {
+            self.program.check_limit(
+                SandboxLimit::ExprOps,
+                record.op_count(&mut |_| 1),
+                op.span,
+            )?;
+        }
+        Ok(EmitPayload::NamedFields(Box::new(record)))
+    }
+
+    fn bind_match_operation(&mut self, scope: &Scope<'_>, op: &Node) -> Checked<Operation> {
+        let tests = match_tests(op)
+            .map(|entry| self.bind(scope, entry))
+            .collect::<Checked<Box<[_]>>>()?;
+        let mut arms = Vec::with_capacity(op.children.len());
+        for arm in &op.children {
+            let pattern = self
+                .program
+                .type_tables
+                .pattern(arm.span)
+                .ok_or_else(|| invalid(arm.span, "unlinked event match arm"))?
+                .clone();
+            let mut captures = Vec::with_capacity(pattern.bindings().len());
+            let operations = {
+                let mut locals = HandlerLocals::new();
+                for binding in pattern.bindings() {
+                    let name = binding.name.as_str();
+                    let instance = scope.instance.ok_or_else(|| {
+                        invalid(
+                            arm.span,
+                            "event match binding requires a component instance",
+                        )
+                    })?;
+                    let key = format_smolstr!("{}:{}:{name}", arm.span.file_id, arm.span.start);
+                    let path = self.scoped_local(instance, "handler-match", &key, arm.span)?;
+                    locals.push((name, Expr::Direct(path)));
+                    captures.push(path);
+                }
+                let lexical = scope.with_bindings(&locals);
+                self.bind_operations(&lexical, &arm.children)?
+            };
+            arms.push(MatchArm {
+                pattern,
+                captures: captures.into_boxed_slice(),
+                operations,
+            });
+        }
+        Ok(Operation::Match {
+            tests,
+            arms: arms.into_boxed_slice(),
+            span: op.span,
+        })
     }
 
     fn bind_operations(
@@ -4195,8 +4541,7 @@ impl<'program> Expansion<'program> {
                 ..scope.clone()
             };
             if op.tag == "emit"
-                && let PropExpr::Expression(action) = &op.require_arg(0)?.value
-                && let Some(event) = action.strip_prefix("self::")
+                && let Some(event) = template_event(op.require_arg(0)?)
             {
                 let component = scope
                     .component
@@ -4213,40 +4558,26 @@ impl<'program> Expansion<'program> {
                         .find(|node| node.tag == "on" && node.name().ok() == Some(event))
                         .map(|handler| (handler, caller))
                 });
-                let binder = handler.and_then(|(handler, _)| handler.text("@event-binder"));
-                let path = if let Some(binder) = binder {
-                    let instance = scope.instance.ok_or_else(|| {
-                        invalid(op.span, "event payload requires a component instance")
-                    })?;
-                    let key = format_smolstr!("{}:{}:{binder}", op.span.file_id, op.span.start);
-                    Some(self.scoped_local(instance, "event-payload", &key, op.span)?)
+                let (locals, bindings) = if let Some((handler, _)) = handler {
+                    self.bind_event_locals(scope, handler, op.span)?
                 } else {
-                    None
+                    (HandlerLocals::new(), None)
                 };
                 if let Some(ty) = self.program.type_tables.get(declaration.span) {
-                    let entry = op
-                        .prop("arg")
+                    let value = self
+                        .bind_emit_payload(&lexical, op)?
+                        .into_expression()
                         .ok_or_else(|| invalid(op.span, "template event requires a payload"))?;
-                    let value = self.bind(&lexical, entry)?;
                     bound.push(Operation::ForwardPayload {
-                        path,
+                        bindings,
                         ty,
                         value,
                         span: op.span,
                     });
                 }
                 if let Some((handler, caller)) = handler {
-                    if let Some((binder, path)) = binder.zip(path) {
-                        let payload = [(binder, Expr::Direct(path))];
-                        let handler_scope = Scope {
-                            outer: Some(caller),
-                            locals: &payload,
-                            ..caller.clone()
-                        };
-                        bound.extend(self.bind_operations(&handler_scope, &handler.children)?);
-                    } else {
-                        bound.extend(self.bind_operations(caller, &handler.children)?);
-                    }
+                    let handler_scope = caller.with_bindings(&locals);
+                    bound.extend(self.bind_operations(&handler_scope, &handler.children)?);
                 }
                 continue;
             }
@@ -4254,12 +4585,17 @@ impl<'program> Expansion<'program> {
                 "let" => {
                     let name = op.name()?;
                     let value = self.bind(&lexical, op.require_arg(1)?)?;
-                    let instance = scope.instance.ok_or_else(|| {
-                        invalid(op.span, "handler let requires a component instance")
-                    })?;
-                    let key = format_smolstr!("{}:{}:{name}", op.span.file_id, op.span.start);
-                    let path = self.scoped_local(instance, "handler-let", &key, op.span)?;
-                    bindings.push((name, Expr::Direct(path)));
+                    let path = if name == "_" {
+                        None
+                    } else {
+                        let instance = scope.instance.ok_or_else(|| {
+                            invalid(op.span, "handler let requires a component instance")
+                        })?;
+                        let key = format_smolstr!("{}:{}:{name}", op.span.file_id, op.span.start);
+                        let path = self.scoped_local(instance, "handler-let", &key, op.span)?;
+                        bindings.push((name, Expr::Direct(path)));
+                        Some(path)
+                    };
                     Operation::Let {
                         path,
                         value,
@@ -4292,15 +4628,19 @@ impl<'program> Expansion<'program> {
                     )?,
                     span: op.span,
                 },
-                _ => Operation::Emit {
-                    action: self.bind(&lexical, op.require_arg(0)?)?,
-                    arg: op
-                        .prop("arg")
-                        .map(|entry| self.bind(&lexical, entry).map(Box::new))
-                        .transpose()?,
-                    payload_type: self.program.type_tables.get(op.span),
-                    span: op.span,
-                },
+                "event-match" => self.bind_match_operation(&lexical, op)?,
+                "emit" => {
+                    let target = op.require_arg(0)?;
+                    Operation::Emit {
+                        action: self.bind(&lexical, target)?,
+                        dynamic: target.as_str().is_none()
+                            || target.annotation.as_deref() == Some("@emit-dynamic"),
+                        payload: self.bind_emit_payload(&lexical, op)?,
+                        payload_type: self.program.type_tables.get(op.span),
+                        span: op.span,
+                    }
+                }
+                _ => return Err(invalid(op.span, "invalid event operation").into()),
             };
             bound.push(result);
         }
@@ -4342,14 +4682,15 @@ impl<'program> Expansion<'program> {
         let (binder, action, span) = match block.as_slice() {
             [Operation::Emit { action, span, .. }] => (None, action, *span),
             [
-                Operation::Payload { path, .. },
+                Operation::Payload { bindings, .. },
                 Operation::Emit { action, span, .. },
-            ] => (Some(*path), action, *span),
+            ] => (bindings.as_ref(), action, *span),
             _ => return true,
         };
         if !self.store.reads_mount_input(action)
             && !action.dependencies().any(|path| {
-                Some(path) == binder || self.store.privacy(path) == Some(crate::PathPrivacy::Secret)
+                binder.is_some_and(|binder| binder.contains(path))
+                    || self.store.privacy(path) == Some(crate::PathPrivacy::Secret)
             })
         {
             self.watched.extend(action.dependencies());
@@ -4382,10 +4723,16 @@ impl<'program> Expansion<'program> {
             Ok(())
         };
         fn property(&mut self, scope: &Scope<'_>, name: &str, entry: &Entry, (tag, spec): (&str, TagSpec), fallback: Option<&str>, (binding, override_value): (bool, Option<Expr>)) -> Checked<PropertyValue> = {
-            if name == "@focus-unavailable" || super::configuration::focus_link(name)
-                && matches!(&entry.value, Literal(UiValue::Object(reference)) if reference.contains_key("@node-ref"))
+            if super::configuration::focus_link(name)
+                && let Literal(UiValue::Object(reference)) = &entry.value
+                && let Some(handle) = reference.get("@node-ref").and_then(UiValue::as_str)
             {
-                return Ok(PropertyValue::Literal(entry.literal().expect("static focus topology")));
+                let mut link = Expr::lexical_node_ref(scope.link_scope, handle);
+                link.scope_node_refs(&mut self.node_ref_epoch);
+                return Ok(PropertyValue::Literal(self.evaluate(&link, entry.span)?));
+            }
+            if name == "@focus-unavailable" {
+                return Ok(PropertyValue::Literal(entry.literal().expect("static focus policy")));
             }
             validate_authored_property(name, entry.span, spec)?;
             if let Asset(reference) = &entry.value {
@@ -4401,12 +4748,22 @@ impl<'program> Expansion<'program> {
             let schema = PropSchema::lookup(tag, name).kind;
             let schema_kind = schema.value_kind().or_else(|| matches!(name, "translate-z" | "perspective").then_some(ValueKind::Length));
             let custom_kind = spec.and_then(|spec| spec.kind(name));
+            let grid_tracks = crate::schema::grid_track_property(tag, name).is_some();
             let constant = if let Some(expr) = &override_value { expr.constant().cloned() }
                 else { self.program.expression(entry).and_then(Expr::constant).cloned().or_else(|| entry.literal()) };
             let value = if let Some(value) = constant {
-                value
+                if grid_tracks {
+                    crate::expr::encode_grid_tracks(&value, self.program.string_limit().unwrap_or(usize::MAX))
+                        .map_err(|error| invalid(entry.span, error.to_string()))?
+                } else {
+                    value
+                }
             } else {
                 let mut expr = match override_value { Some(expr) => expr, None => self.bind(scope, entry)? };
+                if grid_tracks {
+                    expr = expr.grid_tracks();
+                    self.program.check_limit(SandboxLimit::ExprOps, expr.op_count(&mut |_| 1), entry.span)?;
+                }
                 if SemanticProperty::RELATIONS.iter().any(|field| field.name() == name) {
                     expr.scope_node_refs(&mut self.node_ref_epoch);
                 }
@@ -4601,13 +4958,16 @@ pub(super) fn node_metadata(field: &str) -> bool {
                 | "@virtual-frozen-cols"
                 | "@attach-target"
                 | "@attach-route"
+                | "@input-seat"
         )
 }
 
 pub(super) fn forwards_rest(node: &Node) -> bool {
     node.entries.iter().any(is_rest_marker)
-        || matches!(node.tag.as_str(), "if" | "else-if" | "else" | "match")
-            && node.children.iter().any(forwards_rest)
+        || matches!(
+            node.tag.as_str(),
+            "if" | "else-if" | "else" | "match" | "match-arm"
+        ) && node.children.iter().any(forwards_rest)
 }
 
 pub(super) fn pack(entry: &Entry) -> bool {
@@ -4634,9 +4994,24 @@ pub(super) fn projected_content(node: &Node) -> bool {
             | "consume"
             | "on"
             | "tokens"
+            | "@root"
             | "@choreography"
             | "style"
     )
+}
+
+pub(super) fn nested_match(arm: &Node) -> Option<&Node> {
+    if arm.tag != "match-arm" || arm.text("@site-key").is_some() {
+        return None;
+    }
+    let mut projections = arm.children.iter().filter(|node| projected_content(node));
+    let next = projections.next()?;
+    (next.tag == "match" && next.text("@site-key").is_none() && projections.next().is_none())
+        .then_some(next)
+}
+
+pub(super) fn call_instance_child(node: &Node) -> bool {
+    matches!(node.tag.as_str(), "on" | "@root" | "style" | "tokens")
 }
 
 pub(super) fn slot_arguments(node: &Node) -> impl Iterator<Item = &Entry> {
@@ -4697,6 +5072,16 @@ pub(super) fn projected_slot<'a>(
 pub(super) type CallProperty<'a, T> = (&'a str, &'a Entry, T);
 pub(super) type PropertyWinner<'a, T> = (&'a str, bool, &'a Entry, T);
 
+pub(super) fn call_root_properties<'a, T: Copy + 'a>(
+    call: &'a Node,
+    scope: T,
+) -> impl Iterator<Item = CallProperty<'a, T>> {
+    call.entries
+        .iter()
+        .filter(|entry| call_root_property(entry))
+        .map(move |entry| (entry.field(), entry, scope))
+}
+
 // Preserve the authored field and scope of each winner. Tag-specific aliases are
 // resolved only when a forwarded argument reaches an element.
 pub(super) fn argument_winners<'a, T>(
@@ -4728,7 +5113,10 @@ pub(super) fn call_properties<'a, T: Copy + 'a>(
         Some((name, entry, scope))
     });
     let pass_rest = forwards_rest(node);
-    let rest = forwarded.iter().copied().filter(move |_| pass_rest);
+    let rest = forwarded
+        .iter()
+        .copied()
+        .filter(move |(_, entry, _)| pass_rest && !call_root_property(entry));
     let class = caller_class
         .filter(|_| pass_rest)
         .map(|(entry, scope)| ("class", entry, scope));
@@ -4740,13 +5128,18 @@ pub(super) fn element_declarations<'a, T: Copy>(
     scope: T,
     forwarded: &'a [CallProperty<'a, T>],
     caller_classes: &[(&'a Entry, T)],
+    at_root: bool,
 ) -> SmallVec<[PropertyWinner<'a, T>; 12]> {
     let inline = node
         .entries
         .iter()
         .map(|entry| (entry.field(), entry, scope));
-    let rest = forwarded.iter().copied().filter(|(name, ..)| {
-        forwards_rest(node) && (node.tag != "render-slot" || parameter_name(name) != "id")
+    let rest = forwarded.iter().copied().filter(|(name, entry, _)| {
+        if call_root_property(entry) {
+            at_root
+        } else {
+            forwards_rest(node) && (node.tag != "render-slot" || parameter_name(name) != "id")
+        }
     });
     let caller_classes = caller_classes
         .iter()
@@ -4797,5 +5190,50 @@ fn validate_flow_keys(nodes: &[Node]) -> Result<()> {
 }
 
 fn loop_index(node: &Node) -> Option<&str> {
-    node.text("@index")
+    node.text("@index").filter(|name| *name != "_")
+}
+
+pub(super) fn match_tests(node: &Node) -> impl Iterator<Item = &Entry> {
+    node.entries
+        .iter()
+        .filter(|entry| entry.field() == "test" || entry.name.is_none())
+}
+
+pub(super) fn match_arms(node: &Node) -> impl Iterator<Item = &Node> {
+    node.children.iter().filter(|arm| arm.tag == "match-arm")
+}
+
+pub(super) fn pattern_binders(arm: &Node) -> impl Iterator<Item = &str> {
+    arm.entries
+        .iter()
+        .filter(|entry| entry.field() == "@pattern-binder")
+        .filter_map(Entry::as_str)
+}
+
+pub(super) fn event_binders(node: &Node) -> impl Iterator<Item = (Option<&str>, &str)> {
+    let positional = node.text("@event-binder").map(|name| (None, name));
+    let fields = node.entries.iter().filter_map(|entry| {
+        let field = entry.field().strip_prefix("@bind:")?;
+        Some((Some(field), entry.as_str()?))
+    });
+    positional
+        .into_iter()
+        .chain(fields)
+        .filter(|(_, name)| *name != "_")
+}
+
+fn emit_fields(op: &Node) -> impl Iterator<Item = (&str, &Entry)> {
+    op.entries
+        .iter()
+        .filter_map(|entry| Some((entry.field().strip_prefix("@arg:")?, entry)))
+}
+
+fn template_event(target: &Entry) -> Option<&str> {
+    if target.annotation.as_deref() == Some("@emit-dynamic") {
+        return None;
+    }
+    let PropExpr::Expression(name) = &target.value else {
+        return None;
+    };
+    name.strip_prefix("self::")
 }

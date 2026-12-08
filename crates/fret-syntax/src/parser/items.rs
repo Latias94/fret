@@ -665,7 +665,7 @@ impl Parser<'_> {
 
     fn retained_node(&mut self) {
         self.node(K::Node, |p| {
-            p.path_ref();
+            p.path_ref(false);
             if p.kind() == K::Amp {
                 p.reference();
             }
