@@ -157,8 +157,8 @@ layer components {
         color: $(text.primary)
         font-size: $(font.size-sm)
         bg: $(surface.control)
-        inset-shadow-color: $(rim.highlight)
-        inset-shadow-spread: 1px
+        border-width: 1
+        border-color: $(border.subtle)
         radius: $(radius.xs)
     }
     style (.studio-palette-command:hover) {

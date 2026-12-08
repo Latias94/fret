@@ -675,7 +675,7 @@ template PIE {
     let swatch = node(&ui, "game-token-sample");
     let background = |ui: &FretTester, id| ui.tree.style(id).unwrap().background;
     let game_panel = Color::from_hex("#0B1420F5").unwrap();
-    let studio_dark = Color::from_hex("#19191B").unwrap();
+    let studio_dark = Color::from_hex("#1B1B1B").unwrap();
     assert_eq!(background(&ui, studio), studio_dark);
     assert_eq!(background(&ui, game), game_panel);
     assert_eq!(background(&ui, swatch), game_panel);

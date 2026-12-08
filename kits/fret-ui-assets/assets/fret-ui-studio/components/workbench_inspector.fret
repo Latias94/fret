@@ -133,8 +133,6 @@ layer components {
         width: 16px
         flex-shrink: 0
         bg: $(surface.control)
-        inset-shadow-color: $(rim.highlight)
-        inset-shadow-spread: 1px
         border-start-width: 2
         border-color: $(border.control)
         color: $(text.secondary)

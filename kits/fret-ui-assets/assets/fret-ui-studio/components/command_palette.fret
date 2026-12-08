@@ -113,8 +113,8 @@ layer components {
         radius: $(radius.sm)
         cursor: "pointer"
         bg: $(surface.control)
-        inset-shadow-color: $(rim.highlight)
-        inset-shadow-spread: 1px
+        border-width: 1
+        border-color: $(border.subtle)
         @transition(bg, 80ms, "ease-out")
     }
     style (.studio-palette-trigger:hover) {

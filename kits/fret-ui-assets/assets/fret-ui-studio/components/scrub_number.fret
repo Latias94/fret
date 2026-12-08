@@ -72,19 +72,23 @@ layer components {
         text-box-trim: "cap-alphabetic"
         color: $(text.secondary)
         bg: $(surface.control)
-        inset-shadow-color: $(rim.highlight)
-        inset-shadow-spread: 1px
         text-align: "center"
         vertical-align: "center"
         wrap: false
         @transition(bg, 80.0ms, "ease-out")
     }
-    style (.studio-scrub-handle:hover) {
-        bg: $(surface.hover)
-    }
     style (.studio-scrub-handle.compact) {
         hit-slop: 3px
         width: 18px
+    }
+    style (.studio-scrub-handle.joined) {
+        width: 15px
+        padding-start: $(space.xs)
+        bg: alpha($(surface.control), 0)
+        border-end-width: 0
+    }
+    style (.studio-scrub-handle:hover) {
+        bg: $(surface.hover)
     }
     style (.studio-scrub-handle[axis="x"]) {
         color: $(axis.x.ink)
@@ -222,7 +226,7 @@ export template ScrubNumber {
                 }
             }
             if (label != "") {
-                text &handle @part(handle) @class(compact, compact) @fact(axis, axis) {
+                text &handle @part(handle) @class(compact, compact) @class(joined, joined) @fact(axis, axis) {
                     key: "scrub-handle"
                     class: "studio-scrub-handle"
                     value: label

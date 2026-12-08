@@ -45,6 +45,9 @@
     export status.success-tint: Color = #E4F0E5
     export status.warning-tint: Color = #F4ECDD
     export status.danger-tint: Color = #F7E9E9
+    export signal.hdr.accent: Color = #1F6FEB
+    export signal.hdr.warning: Color = #D97706
+    export signal.hdr.clip: Color = #DC2626
     export axis.x.base: Color = #EF7676
     export axis.y.base: Color = #6FD078
     export axis.z.base: Color = #60A7FA
