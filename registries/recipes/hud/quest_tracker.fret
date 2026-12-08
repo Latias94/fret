@@ -137,7 +137,7 @@ export template QuestTracker {
                             width: 12px
                             height: 12px
                             stroke-width: 1.5
-                            color: #ade8d9
+                            color: $(hud.accent)
                             rotation: collapsed ? 0deg : 90deg
                             pointer-filter: "ignore-tree"
                         }

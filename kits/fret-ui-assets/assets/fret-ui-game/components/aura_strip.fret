@@ -1,0 +1,83 @@
+@fret(1)
+
+import "@fret-ui/game/tokens.fret"
+import "primitives.fret"
+
+style (.game-aura-strip) {
+    min-width: 0px
+    flex-wrap: "wrap"
+    gap: $(hud.space-xs) * $(view.scale)
+    pointer-filter: "ignore-tree"
+}
+style (.game-aura) {
+    max-width: 100%
+    min-width: 0px
+    flex-wrap: "wrap"
+    align-items: "center"
+    gap: $(hud.space-xs) * $(view.scale)
+    padding-y: $(hud.space-xs) * $(view.scale)
+    padding-x: $(hud.space-sm) * $(view.scale)
+    bg: $(env.reduced-transparency) == true ? $(hud.curtain) : $(hud.panel)
+    border-width: $(hud.outline-width)
+    radius: $(hud.radius)
+}
+style (.game-aura-stacks) {
+    padding-x: $(hud.space-xs) * $(view.scale)
+    bg: $(hud.band)
+    radius: 3px
+    font-family: $(hud.font)
+    font-size: $(hud.label-size) * $(view.scale)
+    font-variant-numeric: "tabular"
+}
+
+export enum AuraPolarity { Buff, Debuff }
+
+export struct AuraEffect {
+    id: RowKey
+    label: String
+    polarity: AuraPolarity = Buff
+    stacks: Int = 1
+    remaining_seconds: Number? = null
+}
+
+export template AuraStrip {
+    param effects: List<AuraEffect> = []
+    param label: String = "Active effects"
+    param buff_label: String = "Buff"
+    param debuff_label: String = "Debuff"
+    forward root: Props<Layout, Paint, A11y>
+
+    row &auras ...root export @part(root) {
+        class: "game-aura-strip"
+        role: "list"
+        aria-label: label
+        for aura in (effects) key (aura.id) {
+            let debuff = aura.polarity == Debuff
+            let ink = debuff ? $(signal.danger) : $(resource.health)
+            let stacks = aura.stacks ?? 1
+            let seconds = aura.remaining_seconds
+            row &badge {
+                key: aura.id
+                class: "game-aura"
+                border-color: ink
+                role: "listitem"
+                aria-label: f"{debuff ? debuff_label : buff_label}: {aura.label}"
+                HudLabel(label: debuff ? "−" : "+", budget: 1) {
+                    root { color: ink; font-weight: 700 }
+                }
+                HudLabel(label: aura.label)
+                if (stacks > 1) {
+                    text(f"×{stacks}") {
+                        class: "game-aura-stacks"
+                        color: ink
+                    }
+                }
+                if (seconds != null) {
+                    HudLabel(label: f"{max(0, seconds ?? 0):.1} s", budget: 10) {
+                        root { color: $(hud.muted); font-variant-numeric: "tabular" }
+                    }
+                }
+            }
+        }
+    }
+}

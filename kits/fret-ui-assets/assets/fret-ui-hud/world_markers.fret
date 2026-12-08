@@ -1,0 +1,58 @@
+@fret(1)
+
+import "@fret-ui/game/tokens.fret"
+
+const marker_slots: List<String> = ["0", "1", "2", "3", "4", "5", "6", "7"]
+
+style (.hud-world-markers) {
+    position: "absolute"
+    inset: 0px
+    width: 100%
+    height: 100%
+    pointer-filter: "ignore-tree"
+    clip-children: true
+}
+style (.hud-world-marker) {
+    position: "absolute"
+    inset-top: 0px
+    inset-left: 0px
+    width: 28px * $(view.scale)
+    height: 28px * $(view.scale)
+    translate-x: -14 * $(view.scale)
+    translate-y: -14 * $(view.scale)
+    align-items: "center"
+    justify-content: "center"
+    bg: $(env.reduced-transparency) == true ? $(hud.curtain) : $(hud.panel)
+    border-width: $(hud.outline-width)
+    border-color: $(faction.friendly)
+    radius: 14px * $(view.scale)
+    opacity: 0
+    [data-offscreen="true"] { border-color: $(hud.accent) }
+    [data-behind-camera="true"] { border-color: $(signal.warning) }
+    [data-occluded="true"] { border-style: "dashed" }
+}
+style (.hud-world-marker-icon) {
+    width: 16px * $(view.scale)
+    height: 16px * $(view.scale)
+    color: $(hud.ink)
+    stroke-width: 2
+}
+
+/// Project in pane-local pixels. Offscreen rotation starts from an arrow pointing right.
+export template WorldMarkerPool {
+    forward root: Props<Layout, Paint, A11y>
+
+    game_world_markers &markers ...root export @part(root) {
+        key: "hud-world-markers"
+        class: "hud-world-markers"
+        aria-hidden: true
+        for item in (marker_slots) key (item) {
+            box &marker @part(slot) {
+                key: f"hud-marker-{item}"
+                item-key: item
+                class: "hud-world-marker"
+                icon("M5 12 H19 M12 5 L19 12 L12 19") { class: "hud-world-marker-icon" }
+            }
+        }
+    }
+}
