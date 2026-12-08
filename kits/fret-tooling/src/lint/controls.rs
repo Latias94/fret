@@ -347,7 +347,7 @@ impl SkinLint<'_> {
             };
             if !guarded
                 && let Some(when_entry) = host.prop("@virtual-when")
-                && !literal_bool(Some(when_entry), false)
+                && !literal_bool(Some(when_entry), true)
             {
                 let span = loop_node
                     .prop("@virtual-adapter")
@@ -373,7 +373,7 @@ impl SkinLint<'_> {
             && let Some(host_entry) = host.prop("@virtual-adapter")
             && control
                 .prop("authored-results")
-                .is_none_or(|entry| !literal_bool(Some(entry), true))
+                .is_none_or(|entry| literal_bool(Some(entry), false))
         {
             self.warn(
                 host_entry.span,

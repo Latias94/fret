@@ -1272,11 +1272,31 @@ fn w133_virtual_collection_adapter_contract() {
         1,
     );
 
-    // 4. Virtual command_palette with authored-results enabled -> W133 = 0
+    // 4. Virtual command_palette with authored-results enabled (literal or expression) -> W133 = 0
+    count(
+        r#"template Main {
+    param virtualized: Bool = false
+    command_palette @virtual(adapter: "command-palette.options", when: virtualized) {
+        authored-results: virtualized
+        box @part(content) {
+            text_input @part(input) { aria-label: "Filter" }
+            if (virtualized) {
+                for item @virtual(adapter: "command-palette.options", capacity: 16) {
+                    button @part(option) { label: item.label }
+                }
+            }
+        }
+    }
+}"#,
+        "W133",
+        0,
+    );
+
+    // 5. Virtual command_palette with literal authored-results: false -> W133 = 1
     count(
         r#"template Main {
     command_palette @virtual(adapter: "command-palette.options") {
-        authored-results: true
+        authored-results: false
         box @part(content) {
             text_input @part(input) { aria-label: "Filter" }
             for item @virtual(adapter: "command-palette.options", capacity: 16) {
@@ -1286,6 +1306,6 @@ fn w133_virtual_collection_adapter_contract() {
     }
 }"#,
         "W133",
-        0,
+        1,
     );
 }
