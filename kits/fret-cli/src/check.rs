@@ -172,11 +172,17 @@ pub(super) fn inspect(
                 }
                 candidates.insert(uri.as_str(), blueprint);
             }
-            Ok(LoadOutcome::Pending { .. }) => diagnostics.push(Diagnostic::unresolved(
-                uri.as_str(),
-                "waiting for an imported asset",
-            )),
-            Err(error) => diagnostics.extend(assets.recover(&error, uri, tags)),
+            Ok(LoadOutcome::Pending { .. }) => {
+                diagnostics.push(Diagnostic::unresolved(
+                    uri.as_str(),
+                    "waiting for an imported asset",
+                ));
+                diagnostics.extend(assets.source_warnings());
+            }
+            Err(error) => {
+                diagnostics.extend(assets.recover(&error, uri, tags));
+                diagnostics.extend(assets.source_warnings());
+            }
         }
     }
     let mut schema = schema.then(|| ProjectSchema::new(tags));
@@ -216,6 +222,16 @@ pub(super) fn inspect(
             format!("unknown template `{entry}`"),
         ));
     }
+    // Match the scope of the explicit check, including every package in a directory check.
+    let target_packages: BTreeSet<_> = uris.iter().filter_map(AssetUri::package_id).collect();
+    diagnostics.retain(|item| {
+        item.severity == Severity::Error
+            || !item.uri.starts_with('@')
+            || AssetUri::new(&item.uri).ok().is_none_or(|uri| {
+                uri.package_id()
+                    .is_none_or(|package| target_packages.contains(package))
+            })
+    });
     diagnostics.sort_by(|a, b| {
         (&a.uri, a.span, a.severity, a.code, &a.message)
             .cmp(&(&b.uri, b.span, b.severity, b.code, &b.message))
@@ -265,9 +281,21 @@ fn syntax_diagnostics(uri: &str, bytes: &[u8], catalog: &DescriptorCatalog) -> V
     if index.parse().is_ok() {
         return Vec::new();
     }
+    convert_source_diagnostics(
+        &index,
+        bytes,
+        source_diagnostics(&index, catalog, &TagScope::default()),
+    )
+}
+
+fn convert_source_diagnostics(
+    index: &DocumentIndex,
+    bytes: &[u8],
+    diagnostics: Vec<SourceDiagnostic>,
+) -> Vec<Diagnostic> {
     // An oversized source gives the parser an empty snapshot for its limit diagnostic.
     let revision = (index.source().len() != bytes.len()).then(|| sha256(bytes));
-    source_diagnostics(&index, catalog, &TagScope::default())
+    diagnostics
         .into_iter()
         .map(|item| {
             let mut diagnostic = item.into_diagnostic();
@@ -292,6 +320,19 @@ struct SyntaxRecovery {
 }
 
 impl CheckAssets<'_> {
+    fn source_warnings(&self) -> impl Iterator<Item = Diagnostic> {
+        let sources = self
+            .fetched
+            .iter()
+            .filter_map(|(uri, status)| match status {
+                AssetStatus::Ready { bytes, .. } => Some((uri.as_str(), bytes.as_ref())),
+                _ => None,
+            });
+        inspect_sources(sources, self.package_roots())
+            .into_iter()
+            .filter(|item| item.severity == Severity::Warning)
+    }
+
     fn recover(
         &mut self,
         error: &BlueprintError,
@@ -376,27 +417,41 @@ pub(super) fn inspect_blueprint(
     provider: &mut dyn AssetProvider,
     tags: &[CustomTagSpec],
 ) -> (Option<std::sync::Arc<CompiledModule>>, Vec<Diagnostic>) {
+    let sources = blueprint.source_snapshots.iter().map(|snapshot| {
+        (
+            snapshot.uri().map_or("<source>", AssetUri::as_str),
+            snapshot.bytes(),
+        )
+    });
+    let mut diagnostics = inspect_sources(sources, provider.package_roots());
+    let (compiled, compiler) = check_blueprint(blueprint, provider, tags);
+    diagnostics.extend(distinct_compiler_diagnostics(&diagnostics, compiler));
+    (compiled, diagnostics)
+}
+
+fn inspect_sources<'a>(
+    sources: impl Iterator<Item = (&'a str, &'a [u8])>,
+    roots: &PackageRoots,
+) -> Vec<Diagnostic> {
     let catalog = standard_descriptor_catalog();
     let mut documents = BTreeMap::new();
-    for snapshot in &blueprint.source_snapshots {
-        if let Ok(text) = std::str::from_utf8(snapshot.bytes()) {
-            let uri = snapshot.uri().map_or("<source>", AssetUri::as_str);
+    for (uri, bytes) in sources {
+        if let Ok(text) = std::str::from_utf8(bytes) {
             documents
                 .entry(uri)
-                .or_insert_with(|| DocumentIndex::new(uri, text));
+                .or_insert_with(|| (DocumentIndex::new(uri, text), bytes));
         }
     }
     let projections: Vec<_> = documents
         .values()
-        .map(|index| {
+        .map(|(index, _)| {
             let uri = AssetUri::new(index.uri()).ok();
             let imports = index
                 .imports()
                 .iter()
                 .filter_map(|import| {
                     let uri = uri.as_ref()?;
-                    let target = provider
-                        .package_roots()
+                    let target = roots
                         .resolve_ref(uri, &AssetRef::new(&import.path).ok()?)
                         .ok()?;
                     Some((import.path.clone(), target.to_string()))
@@ -405,20 +460,15 @@ pub(super) fn inspect_blueprint(
             Projection { index, imports }
         })
         .collect();
-    let (compiled, compiler) = check_blueprint(blueprint, provider, tags);
     let mut diagnostics = Vec::new();
-    for projection in &projections {
+    for (projection, (_, bytes)) in projections.iter().zip(documents.values()) {
         let scope = TagScope::for_document(projection.index, &catalog, |path| {
             AssetUri::new(projection.imports.get(path)?).ok()
         });
-        diagnostics.extend(
-            projection_diagnostics(projection, &projections, &catalog, &scope)
-                .into_iter()
-                .map(SourceDiagnostic::into_diagnostic),
-        );
+        let items = projection_diagnostics(projection, &projections, &catalog, &scope);
+        diagnostics.extend(convert_source_diagnostics(projection.index, bytes, items));
     }
-    diagnostics.extend(distinct_compiler_diagnostics(&diagnostics, compiler));
-    (compiled, diagnostics)
+    diagnostics
 }
 
 fn fix(

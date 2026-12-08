@@ -116,7 +116,7 @@ fn skill_is_under_300_lines_and_cli_examples_preview_cleanly() {
 
     for (index, source) in examples.iter().enumerate() {
         let dir = tempfile::tempdir().unwrap();
-        let file = format!("example-{}.fret", index + 1);
+        let file = format!("example_{}.fret", index + 1);
         fs::write(dir.path().join(&file), source).unwrap();
         check(dir.path(), &file);
         let report = preview(dir.path(), &file);

@@ -269,11 +269,12 @@ pub fn minimal_skin(tag: &TagDescriptor) -> Result<String, SkinError> {
         write_parts(&mut output, tag, child_tag, &children, &part.id, 2)?;
     }
     output.push_str("    }\n}\n");
-    let index = super::semantic::DocumentIndex::new("generated-skin.fret", &output);
-    if let Some(diagnostic) =
-        super::diagnostics::source_diagnostics(&index, &catalog, &scope).first()
+    let index = super::semantic::DocumentIndex::new("generated_skin.fret", &output);
+    if let Some(diagnostic) = super::diagnostics::source_diagnostics(&index, &catalog, &scope)
+        .into_iter()
+        .find(|diagnostic| diagnostic.severity == crate::Severity::Error)
     {
-        return Err(SkinError::InvalidSource(diagnostic.message.clone()));
+        return Err(SkinError::InvalidSource(diagnostic.message));
     }
     let control = index
         .parse()
