@@ -1,27 +1,27 @@
 use std::{ops::Range, sync::Arc};
 
 use fret_base::{
-    BaseRuntime, CollectionItem, ControlId, RowKey, AUTOCOMPLETE_OPTIONS_ADAPTER,
-    COMBOBOX_OPTIONS_ADAPTER, COMMAND_PALETTE_OPTIONS_ADAPTER, CONTROL_TAGS,
+    AUTOCOMPLETE_OPTIONS_ADAPTER, BaseRuntime, COMBOBOX_OPTIONS_ADAPTER,
+    COMMAND_PALETTE_OPTIONS_ADAPTER, CONTROL_TAGS, CollectionItem, ControlId, RowKey,
     SELECT_OPTIONS_ADAPTER,
 };
 use fret_core::{
+    InputEvent, NavDirection, NodeId, UiTree,
     input::{KeyCode, KeyStroke},
     layout::{LayoutPass, ViewportMetrics},
-    InputEvent, NavDirection, NodeId, UiTree,
 };
 use fret_data::{
-    asset::{load_blueprint, AssetUri, LoadOutcome},
+    DataStore, SurfaceEnvironment, UiBlueprint, UiValue, ValueKey,
+    asset::{AssetUri, LoadOutcome, load_blueprint},
     patch::{
         EnvironmentScope, MountOptions, MountedBlueprint, VirtualAdapterError, VirtualAdapters,
         VirtualAxis, VirtualAxisSize, VirtualAxisWindow, VirtualItemKey, VirtualKeyOracle,
         VirtualRevision, VirtualWindowItem, VirtualWindowSnapshot,
     },
-    DataStore, SurfaceEnvironment, UiBlueprint, UiValue, ValueKey,
 };
 use fret_tooling::{
-    catalog::TagScope, check_blueprint, source_diagnostics, standard_descriptor_catalog,
-    DocumentIndex,
+    DocumentIndex, catalog::TagScope, check_blueprint, source_diagnostics,
+    standard_descriptor_catalog,
 };
 use fret_ui_assets::BuiltinAssetProvider;
 
@@ -303,18 +303,20 @@ fn app_collections_reveal_and_commit_a_key_outside_the_window() {
         let mut scene = Scene::new(&blueprint, true);
         let id = scene.control(specimen);
         assert_eq!(scene.virtual_rows(id), 4, "{}", specimen.adapter);
-        assert!(scene.base.set_collection_items_by_key(
-            &mut scene.tree,
-            id,
-            (0..ROW_COUNT)
-                .map(|index| {
-                    let mut item =
-                        CollectionItem::new_typed(RowKey::from(key(index)), label(index));
-                    item.disabled = index == 1;
-                    item
-                })
-                .collect(),
-        ));
+        assert!(
+            scene.base.set_collection_items_by_key(
+                &mut scene.tree,
+                id,
+                (0..ROW_COUNT)
+                    .map(|index| {
+                        let mut item =
+                            CollectionItem::new_typed(RowKey::from(key(index)), label(index));
+                        item.disabled = index == 1;
+                        item
+                    })
+                    .collect(),
+            )
+        );
 
         let owner = scene.open(specimen);
         let first = scene.active_row(owner);
@@ -372,16 +374,18 @@ fn app_collections_reveal_and_commit_a_key_outside_the_window() {
         assert_eq!(scene.selection(specimen), &before_reveal);
 
         let tail = target - 7..ROW_COUNT;
-        assert!(scene
-            .base
-            .stage_collection_window(
-                &scene.tree,
-                &mut scene.mount,
-                id,
-                specimen.adapter,
-                window(2, tail, &[0, 2]).with_persisted_keys([pin.clone()]),
-            )
-            .unwrap());
+        assert!(
+            scene
+                .base
+                .stage_collection_window(
+                    &scene.tree,
+                    &mut scene.mount,
+                    id,
+                    specimen.adapter,
+                    window(2, tail, &[0, 2]).with_persisted_keys([pin.clone()]),
+                )
+                .unwrap()
+        );
         scene.settle();
         let control = scene.base.state(id).unwrap().node();
         let snapshot = scene
@@ -398,9 +402,11 @@ fn app_collections_reveal_and_commit_a_key_outside_the_window() {
                 .unwrap(),
             Some((0, None))
         );
-        assert!(scene
-            .mount
-            .accepts_virtual_row_lease(&scene.tree, first_occupant));
+        assert!(
+            scene
+                .mount
+                .accepts_virtual_row_lease(&scene.tree, first_occupant)
+        );
         assert!((9..=10).contains(&scene.virtual_rows(id)));
         assert_eq!(
             scene

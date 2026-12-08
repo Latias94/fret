@@ -1,15 +1,15 @@
 use std::time::Duration;
 
 use fret_base::CONTROL_TAGS;
-use fret_core::{layout::ViewportMetrics, InputEvent, KeyCode, KeyStroke};
+use fret_core::{InputEvent, KeyCode, KeyStroke, layout::ViewportMetrics};
 use fret_data::{
-    asset::{load_blueprint, AssetUri, LoadOutcome},
     DataStore, SurfaceEnvironment,
+    asset::{AssetUri, LoadOutcome, load_blueprint},
 };
-use fret_test::{check_a11y_invariants, Finder, FretTester};
+use fret_test::{Finder, FretTester, check_a11y_invariants};
 use fret_tooling::{
-    catalog::TagScope, source_diagnostics, standard_descriptor_catalog, standard_tags,
-    DocumentIndex,
+    DocumentIndex, catalog::TagScope, source_diagnostics, standard_descriptor_catalog,
+    standard_tags,
 };
 use fret_ui_assets::BuiltinAssetProvider;
 
