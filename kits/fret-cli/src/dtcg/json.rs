@@ -659,14 +659,11 @@ mod tests {
             "\"\\u12\"",
         ] {
             assert!(
-                parse_str(bad).is_err(),
+                from_str(bad).is_err(),
                 "expected RFC 8259 unicode escape error for {bad}"
             );
         }
-        assert_eq!(parse_str("\"\\u0041\"").unwrap().as_str(), Some("A"));
-        assert_eq!(
-            parse_str("\"\\uD83D\\uDE00\"").unwrap().as_str(),
-            Some("😀")
-        );
+        assert_eq!(from_str("\"\\u0041\"").unwrap().as_str(), Some("A"));
+        assert_eq!(from_str("\"\\uD83D\\uDE00\"").unwrap().as_str(), Some("😀"));
     }
 }

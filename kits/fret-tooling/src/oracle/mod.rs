@@ -15,7 +15,7 @@ pub use contrast::{TextContrastInput, inspect_text_contrast};
 pub use geometry::inspect_geometry;
 pub use interactive::{
     InteractiveOverlayReplay, MixedChannelScrubObservation, PreferenceKind, PreferenceSnapshot,
-    inspect_drawlist_focus, inspect_interactive_preference_replay,
+    find_overlay_vertical_scroller, inspect_drawlist_focus, inspect_interactive_preference_replay,
     inspect_long_overlay_scrollability, inspect_mixed_channel_scrub,
     inspect_overlay_tail_reachability,
 };

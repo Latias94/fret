@@ -200,6 +200,15 @@ impl ControlState {
         self.controlled_value().draft.unwrap_or(&self.accepted)
     }
 
+    pub fn scrub_group(&self) -> Option<&str> {
+        match &self.behavior {
+            Behavior::DragNumber(number) if !number.scrub_group.is_empty() => {
+                Some(number.scrub_group.as_str())
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn projected_state(&self) -> PseudoState {
         let mut state = PseudoState::empty();
         state.set(PseudoState::INVALID, self.issue.is_some());

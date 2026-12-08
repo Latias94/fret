@@ -85,6 +85,8 @@ pub(super) struct PreviewOptions {
     pub resting_border: Option<String>,
     #[serde(skip)]
     pub probe_first_focus: bool,
+    #[serde(skip)]
+    pub check_interactive: bool,
 }
 
 impl Default for PreviewOptions {
@@ -106,6 +108,7 @@ impl Default for PreviewOptions {
             focus: None,
             resting_border: None,
             probe_first_focus: false,
+            check_interactive: false,
         }
     }
 }
@@ -964,6 +967,9 @@ fn render_entry(
             probe.runtime.tree.node_ids(),
             options.scale,
         );
+        let mut resting_paint = PaintCache::new();
+        let mut resting_draw = DrawList::new();
+        probe.extract_public(&mut resting_paint, &mut resting_draw);
         let focused = match probe.focus(options.focus.as_deref()) {
             Ok(focused) => focused,
             Err(error) => {
@@ -998,7 +1004,7 @@ fn render_entry(
             let mut finding = settled.wake;
             finding.repro = Some(repro.clone());
             report.record_oracle(finding);
-            focus_sample = Some((baseline, repro));
+            focus_sample = Some((baseline, resting_draw, repro));
         } else if options.focus.is_some() {
             report.oracle.cannot_satisfy(
                 vec!["keyboard_focus".into(), "focus_indicator".into()],
@@ -1014,18 +1020,30 @@ fn render_entry(
     if !skin_suite || focus_sample.is_some() {
         probe.extract_public(&mut public_paint, &mut public_draw);
     }
-    if let Some((baseline, repro)) = focus_sample
-        && let Some(mut finding) = oracle::inspect_focus(
+    if let Some((baseline, resting_draw, repro)) = focus_sample {
+        if let Some(mut finding) = oracle::inspect_focus(
             probe.runtime.tree,
             root,
             Rect::new(0.0, 0.0, width, height),
             &baseline,
             &public_paint,
             Color::TRANSPARENT,
-        )
-    {
-        finding.repro = Some(repro);
-        report.record_oracle(finding);
+        ) {
+            finding.repro = Some(repro.clone());
+            report.record_oracle(finding);
+        }
+        if let Some(mut finding) = oracle::inspect_drawlist_focus(
+            probe.runtime.tree,
+            root,
+            Rect::new(0.0, 0.0, width, height),
+            &resting_draw,
+            &public_draw,
+            &public_paint,
+            Color::TRANSPARENT,
+        ) {
+            finding.repro = Some(repro);
+            report.record_oracle(finding);
+        }
     }
     report.phases.mount = Status::Passed;
     if matches!(
@@ -1062,6 +1080,15 @@ fn render_entry(
         },
     );
     for finding in oracle::inspect_geometry(probe.runtime.tree, root, probe.base) {
+        report.record_oracle(finding);
+    }
+    for finding in oracle::inspect_long_overlay_scrollability(
+        probe.runtime.tree,
+        root,
+        probe.base,
+        Rect::new(0.0, 0.0, width, height),
+        2,
+    ) {
         report.record_oracle(finding);
     }
     if let RenderMode::Preview { unscaled, .. } = mode
@@ -1127,7 +1154,16 @@ fn render_entry(
         oracle::append_overlay(&mut public_draw, &marks, options.scale);
         report.overlay = Some(marks);
     }
-    let png = pixels::capture(report, surface, &mut public_draw, &text, options.png);
+    let png = pixels::capture(
+        report,
+        surface,
+        &mut public_draw,
+        probe.runtime.text,
+        options.png,
+    );
+    if patch_mount.is_none() && (options.check_interactive || options.audit) {
+        interaction::inspect_preview_oracles(report, &mut probe);
+    }
     if let Some(patch_mount) = patch_mount {
         *patch_mount = Some(PatchPreview {
             tree,
@@ -1248,6 +1284,7 @@ pub(super) fn run_with_defaults(
         let mut provider = files.into_provider()?;
         return crate::skin::check_suite(&mut *provider, &uri, &options, json);
     }
+    options.check_interactive = check;
     let baseline = if check {
         load_audit_baseline(&files, &uri)?
     } else {

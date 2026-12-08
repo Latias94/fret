@@ -100,14 +100,14 @@ impl<'a> SkinLint<'a> {
             .prop("height")
             .or_else(|| styles.definite_property("height"))
             .and_then(px_literal);
-        let Some(size) = (match (width, height) {
+        let Some(min_size) = (match (width, height) {
             (Some(w), Some(h)) => Some(w.min(h)),
             (Some(v), None) | (None, Some(v)) => Some(v),
             (None, None) => None,
         }) else {
             return;
         };
-        if !(size > 0.0 && size <= 16.0) {
+        if !min_size.is_finite() || min_size <= 0.0 || min_size > 16.0 {
             return;
         }
         let Some(stroke_entry) = node
@@ -119,25 +119,31 @@ impl<'a> SkinLint<'a> {
         let Some(stroke) = numeric_literal(stroke_entry) else {
             return;
         };
-        if !(stroke > 0.0) {
+        if !stroke.is_finite() || stroke <= 0.0 {
             return;
         }
-        let view_box = node
-            .prop("view-box")
-            .or_else(|| styles.definite_property("view-box"))
-            .and_then(|entry| entry.as_str())
-            .and_then(parse_view_box_extent)
-            .unwrap_or(24.0);
-        if !(view_box > 0.0) {
+        let Some((vb_w, vb_h)) = resolve_view_box(
+            node.prop("view-box")
+                .or_else(|| styles.definite_property("view-box")),
+        ) else {
+            return;
+        };
+        let scale = match (width, height) {
+            (Some(w), Some(h)) => (w / vb_w).min(h / vb_h),
+            (Some(w), None) => w / vb_w,
+            (None, Some(h)) => h / vb_h,
+            (None, None) => return,
+        };
+        if !scale.is_finite() || scale <= 0.0 {
             return;
         }
-        let physical = stroke * (size / view_box);
+        let physical = stroke * scale;
         if physical < 1.0 - 1e-6 {
             self.warn_once(self.warning(
                 stroke_entry.span,
                 "W129_SUBPIXEL_INLINE_ICON_STROKE",
                 format!(
-                    "inline icon at {size}px paints a {physical:.2}px stroke at 1x DPI without view-box compensation"
+                    "inline icon at {min_size}px paints a {physical:.2}px stroke at 1x DPI without view-box compensation"
                 ),
                 "route through `@fret-ui/icons` `Icon` (`stroke * 24 / size`), raise `stroke-width`, or set an explicit `view-box` matching the icon size",
             ));
@@ -165,7 +171,23 @@ fn numeric_literal(entry: &BlueprintEntry) -> Option<f64> {
         .filter(|value| value.is_finite())
 }
 
-fn parse_view_box_extent(raw: &str) -> Option<f64> {
+fn resolve_view_box(entry: Option<&BlueprintEntry>) -> Option<(f64, f64)> {
+    let Some(entry) = entry else {
+        return Some((24.0, 24.0));
+    };
+    match &entry.value {
+        PropExpr::Literal(UiValue::Null) => Some((24.0, 24.0)),
+        PropExpr::Literal(UiValue::Str(raw)) => parse_view_box_dimensions(raw),
+        PropExpr::Literal(UiValue::Vec4([_, _, width, height])) => {
+            let (w, h) = (f64::from(*width), f64::from(*height));
+            (w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0).then_some((w, h))
+        }
+        // Dynamic or unsupported view-box expressions stay unknown instead of assuming 24x24.
+        _ => None,
+    }
+}
+
+fn parse_view_box_dimensions(raw: &str) -> Option<(f64, f64)> {
     let values: Vec<f64> = raw
         .split(|ch: char| ch.is_ascii_whitespace() || ch == ',')
         .filter(|part| !part.is_empty())
@@ -175,7 +197,7 @@ fn parse_view_box_extent(raw: &str) -> Option<f64> {
         return None;
     };
     (width.is_finite() && height.is_finite() && *width > 0.0 && *height > 0.0)
-        .then_some(width.max(*height))
+        .then_some((*width, *height))
 }
 
 fn expression(node: &SyntaxNode) -> Option<SyntaxNode> {

@@ -977,3 +977,269 @@ fn an_unreachable_focus_target_exits_with_constraint_failure() {
     assert_eq!(report["oracle"]["verdict"], "fail");
     assert_eq!(phase(&report, "layout"), "passed");
 }
+
+#[test]
+fn preview_check_reports_drawlist_focus_mixed_scrub_long_overlay_and_preference_replay() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. FRT-RT-009 (drawlist-focus-indicator): missing focus indicator fails, visible ring passes.
+    let focus_path = dir.path().join("focus_ring.fret");
+    let no_ring = r#"@fret(1)
+template Main {
+    box {
+        width: 160px
+        height: 80px
+        bg: #121212
+        button("Save") {
+            key: "target"
+            width: 80px
+            height: 28px
+            bg: #262626
+            color: #ffffff
+        }
+    }
+}
+"#;
+    fs::write(&focus_path, no_ring).unwrap();
+    let failed_focus = preview(
+        &[
+            "--check",
+            focus_path.to_str().unwrap(),
+            "--size=160x80",
+            "--focus=target",
+        ],
+        false,
+    );
+    assert!(
+        failed_focus["oracle"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["rule_id"] == "drawlist-focus-indicator" && f["verdict"] == "fail"),
+        "{failed_focus}"
+    );
+    let with_ring = no_ring.replace(
+        "template Main {",
+        "style (button:focus-visible) { ring-width: 2; ring-offset: 1; ring-color: #ffffff }\ntemplate Main {",
+    );
+    fs::write(&focus_path, with_ring).unwrap();
+    let passed_focus = preview(
+        &[
+            "--check",
+            focus_path.to_str().unwrap(),
+            "--size=160x80",
+            "--focus=target",
+        ],
+        true,
+    );
+    assert!(
+        passed_focus["oracle"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["rule_id"] == "drawlist-focus-indicator" && f["verdict"] == "pass"),
+        "{passed_focus}"
+    );
+
+    // 2. FRT-RT-010 (mixed-channel-scrub): distinct scrub-group channels pass relative scrub;
+    // collapsing channels onto a shared absolute target fails.
+    let scrub_path = dir.path().join("scrub.fret");
+    let relative_scrub = r#"@fret(1)
+state x: Number = 10
+state y: Number = 25
+template Main {
+    col {
+        width: 200px
+        height: 120px
+        align-items: "start"
+        drag_number {
+            value <=> x
+            scrub-group: "pos"
+            flex-direction: "row"
+            box @part(handle) { width: 96px; height: 28px; bg: #262626 }
+            text_input @part(input) { width: 48px; height: 28px; aria-label: "X" }
+        }
+        drag_number {
+            value <=> y
+            scrub-group: "pos"
+            flex-direction: "row"
+            box @part(handle) { width: 96px; height: 28px; bg: #262626 }
+            text_input @part(input) { width: 48px; height: 28px; aria-label: "Y" }
+        }
+    }
+}
+"#;
+    fs::write(&scrub_path, relative_scrub).unwrap();
+    let scrub_pass = preview(
+        &["--check", scrub_path.to_str().unwrap(), "--size=200x120"],
+        true,
+    );
+    assert!(
+        scrub_pass["oracle"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["rule_id"] == "mixed-channel-scrub" && f["verdict"] == "pass"),
+        "{scrub_pass}"
+    );
+    let collapsed_scrub = r#"@fret(1)
+state x: Number = 10
+state y: Number = 25
+template Main {
+    col {
+        width: 200px
+        height: 120px
+        align-items: "start"
+        drag_number {
+            value: x
+            scrub-group: "pos"
+            on change(next) => { set x = next; set y = next }
+            flex-direction: "row"
+            box @part(handle) { width: 96px; height: 28px; bg: #262626 }
+            text_input @part(input) { width: 48px; height: 28px; aria-label: "X" }
+        }
+        drag_number {
+            value: y
+            scrub-group: "pos"
+            on change(next) => { set x = next; set y = next }
+            flex-direction: "row"
+            box @part(handle) { width: 96px; height: 28px; bg: #262626 }
+            text_input @part(input) { width: 48px; height: 28px; aria-label: "Y" }
+        }
+    }
+}
+"#;
+    fs::write(&scrub_path, collapsed_scrub).unwrap();
+    let scrub_fail = preview(
+        &["--check", scrub_path.to_str().unwrap(), "--size=200x120"],
+        false,
+    );
+    assert!(
+        scrub_fail["oracle"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["rule_id"] == "mixed-channel-scrub" && f["verdict"] == "fail"),
+        "{scrub_fail}"
+    );
+
+    // 3. FRT-RT-011 & FRT-RT-012: overflowing unscrollable overlay fails;
+    // constrained scrollable local select passes both long-overlay-scrollability and
+    // interactive-preference-replay (HighContrast + ReducedMotion + RTL).
+    let overlay_path = dir.path().join("overlay.fret");
+    let unscrollable = r#"@fret(1)
+template Main {
+    select {
+        open: true
+        button("Choose") @part(trigger) { width: 120px; height: 24px }
+        col @part(content) {
+            width: 140px
+            height: 240px
+            box @part(option) { item-key: "1"; width: 140px; height: 48px; flex-shrink: 0; text("One") }
+            box @part(option) { item-key: "2"; width: 140px; height: 48px; flex-shrink: 0; text("Two") }
+            box @part(option) { item-key: "3"; width: 140px; height: 48px; flex-shrink: 0; text("Three") }
+            box @part(option) { item-key: "4"; width: 140px; height: 48px; flex-shrink: 0; text("Four") }
+            box @part(option) { item-key: "5"; width: 140px; height: 48px; flex-shrink: 0; text("Five") }
+        }
+    }
+}
+"#;
+    fs::write(&overlay_path, unscrollable).unwrap();
+    let overlay_fail = preview(
+        &["--check", overlay_path.to_str().unwrap(), "--size=200x120"],
+        false,
+    );
+    assert!(
+        overlay_fail["oracle"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["rule_id"] == "long-overlay-scrollability" && f["verdict"] == "fail"),
+        "{overlay_fail}"
+    );
+
+    let interactive_select = r#"@fret(1)
+state open: Bool = false
+state choice: String = "1"
+template Main {
+    col {
+        width: 240px
+        height: 180px
+        select {
+            open <=> open
+            value <=> choice
+            button("Choose") @part(trigger) { width: 120px; height: 28px }
+            col @part(content) {
+                width: 140px
+                height: 84px
+                scroll-axis: "vertical"
+                clip-children: true
+                box @part(option) { item-key: "1"; width: 140px; height: 28px; flex-shrink: 0; text("One") }
+                box @part(option) { item-key: "2"; width: 140px; height: 28px; flex-shrink: 0; text("Two") }
+                box @part(option) { item-key: "3"; width: 140px; height: 28px; flex-shrink: 0; text("Three") }
+                box @part(option) { item-key: "4"; width: 140px; height: 28px; flex-shrink: 0; text("Four") }
+                box @part(option) { item-key: "5"; width: 140px; height: 28px; flex-shrink: 0; text("Five") }
+            }
+        }
+    }
+}
+"#;
+    fs::write(&overlay_path, interactive_select).unwrap();
+    let overlay_pass = preview(
+        &["--check", overlay_path.to_str().unwrap(), "--size=240x180"],
+        true,
+    );
+    let findings = overlay_pass["oracle"]["findings"].as_array().unwrap();
+    assert!(
+        findings
+            .iter()
+            .any(|f| f["rule_id"] == "long-overlay-scrollability" && f["verdict"] == "pass"),
+        "{overlay_pass}"
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|f| f["rule_id"] == "interactive-preference-replay" && f["verdict"] == "pass"),
+        "{overlay_pass}"
+    );
+
+    // 4. FRT-RT-012 negative case: overlay collapses out of viewport when RTL flips live.
+    let broken_rtl_overlay = r#"@fret(1)
+state open: Bool = false
+state choice: String = "1"
+style (.rtl-break) { height: 84px }
+style (.rtl-break:rtl) { height: 0px }
+template Main {
+    col {
+        width: 240px
+        height: 180px
+        select {
+            open <=> open
+            value <=> choice
+            button("Choose") @part(trigger) { width: 120px; height: 28px }
+            col @part(content) {
+                class: "rtl-break"
+                width: 140px
+                scroll-axis: "vertical"
+                clip-children: true
+                box @part(option) { item-key: "1"; width: 140px; height: 28px; flex-shrink: 0; text("One") }
+                box @part(option) { item-key: "2"; width: 140px; height: 28px; flex-shrink: 0; text("Two") }
+            }
+        }
+    }
+}
+"#;
+    fs::write(&overlay_path, broken_rtl_overlay).unwrap();
+    let rtl_fail = preview(
+        &["--check", overlay_path.to_str().unwrap(), "--size=240x180"],
+        false,
+    );
+    assert!(
+        rtl_fail["oracle"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["rule_id"] == "interactive-preference-replay" && f["verdict"] == "fail"),
+        "{rtl_fail}"
+    );
+}

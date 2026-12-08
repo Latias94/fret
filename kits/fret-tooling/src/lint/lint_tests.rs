@@ -715,4 +715,284 @@ fn small_inline_icon_requires_compensation_for_a_subpixel_stroke() {
             expected,
         );
     }
+    // Non-square view-box uses contain scaling min(w/vb_w, h/vb_h), and dynamic view-box stays unknown.
+    count(
+        r#"template Main { icon { path: "M0 4 H16"; width: 16px; height: 8px; stroke-width: 1.0; view-box: "0 0 16 8" } }"#,
+        "W129",
+        0,
+    );
+    count(
+        r#"template Main { icon { path: "M4 0 V16"; width: 8px; height: 16px; stroke-width: 1.0; view-box: "0 0 8 16" } }"#,
+        "W129",
+        0,
+    );
+    count(
+        r#"template Main { icon { path: "M0 4 H32"; width: 16px; height: 8px; stroke-width: 1.0; view-box: "0 0 32 8" } }"#,
+        "W129",
+        1,
+    );
+    count(
+        r#"extern vb: String
+template Main { icon { path: "M2 6 H10"; width: 12px; height: 12px; stroke-width: 1.0; view-box: vb } }"#,
+        "W129",
+        0,
+    );
+}
+
+#[test]
+fn linked_template_analysis_memoizes_acyclic_diamond_graphs() {
+    let mut source = String::from("@fret(1)\ntemplate L20 { box { width: 10px; height: 10px } }\n");
+    for level in (0..20).rev() {
+        let next = level + 1;
+        source.push_str(&format!(
+            "template L{level} {{ col {{ L{next}(); L{next}() }} }}\n"
+        ));
+    }
+    source.push_str("template Main { L0() }\n");
+    let blueprint = parse_blueprint(&source).expect("diamond fixture parses");
+    let (_, diagnostics) = check_blueprint(
+        &blueprint,
+        &mut MemoryAssetProvider::default(),
+        &standard_tags(),
+    );
+    assert!(
+        diagnostics.iter().all(|d| d.severity != Severity::Error),
+        "{diagnostics:?}"
+    );
+    let visits = super::linked::last_linked_template_visits();
+    assert!(
+        visits <= 64,
+        "expected memoized DAG visits <= 64, got {visits}"
+    );
+}
+
+#[test]
+fn linked_coalesce_spines_follow_left_to_right_supply_and_write_semantics() {
+    // 1. First omitted + second readonly true -> W125
+    count(
+        r#"template Sheet {
+    param inout outer: Bool? = null
+    param inout inner: Bool? = null
+    dialog {
+        open <=>? outer ?? inner
+        box @part(content) { text("Locked") }
+    }
+}
+template Main { Sheet(inner: true) }"#,
+        "W125",
+        1,
+    );
+    // 2. First omitted + second explicit null + third constant true -> W127
+    count(
+        r#"template Toggle {
+    param inout a: Bool? = null
+    param inout b: Bool? = null
+    param inout c: Bool? = null
+    switch {
+        value <=>? a ?? b ?? c
+        box @part(trigger)
+    }
+}
+template Main { Toggle(b: null, c: true) }"#,
+        "W127",
+        1,
+    );
+    // 3. First omitted + second two-way Int binding -> W126
+    let int_source = "@fret(1)\nstate count: Int = 4\n\
+template Scrub {\n\
+    param inout a: Number? = null\n\
+    param inout b: Number? = null\n\
+    state fallback: Number = 0\n\
+    drag_number { value <=>? a ?? b ?? fallback; text_input @part(input) }\n\
+}\n\
+template Main { Scrub(b <=> count) }";
+    let blueprint = parse_blueprint(int_source).unwrap();
+    let (_, diagnostics) = check_blueprint(
+        &blueprint,
+        &mut MemoryAssetProvider::default(),
+        &standard_tags(),
+    );
+    assert_eq!(
+        diagnostics
+            .iter()
+            .filter(|d| d.code.starts_with("W126"))
+            .count(),
+        1,
+        "{diagnostics:?}"
+    );
+    // 4. First explicit null + terminal local state fallback -> no false W126/W127
+    count(
+        r#"template Toggle {
+    param inout a: Bool? = null
+    state fallback: Bool = false
+    switch {
+        value <=>? a ?? fallback
+        box @part(trigger)
+    }
+}
+template Main { Toggle(a: null) }"#,
+        "W127",
+        0,
+    );
+    // 5. All omitted + terminal local state fallback -> W125 = 0
+    count(
+        r#"template Sheet {
+    param inout outer: Bool? = null
+    state fallback: Bool = true
+    dialog {
+        open <=>? outer ?? fallback
+        box @part(content) { text("Writable") }
+    }
+}
+template Main { Sheet() }"#,
+        "W125",
+        0,
+    );
+}
+
+#[test]
+fn linked_conditional_handlers_inspect_lowered_event_if_and_event_match() {
+    for (subscribed, expected) in [(false, 1), (true, 0)] {
+        let on_close = if subscribed {
+            "on close => emit close_modal()"
+        } else {
+            ""
+        };
+        count(
+            &format!(
+                r#"action close_modal() = "modal.close"
+template Sheet {{
+    param open: Bool = true
+    event close()
+    dialog {{
+        open: open
+        on dismiss => {{
+            if (true) {{
+                emit self::close()
+            }}
+        }}
+        box @part(content) {{ text("Dialog") }}
+    }}
+}}
+template Main {{ Sheet(open: true) {{ {on_close} }} }}"#
+            ),
+            "W125",
+            expected,
+        );
+        let on_req = if subscribed {
+            "on request(next) => emit apply(next)"
+        } else {
+            ""
+        };
+        count(
+            &format!(
+                r#"action apply(Bool) = "switch.apply"
+template Toggle {{
+    param checked: Bool = true
+    event request(Bool)
+    switch {{
+        value: checked
+        on change(next) => {{
+            match (next) {{
+                true => emit self::request(next)
+                _ => emit self::request(next)
+            }}
+        }}
+        box @part(trigger)
+    }}
+}}
+template Main {{ Toggle(checked: true) {{ {on_req} }} }}"#
+            ),
+            "W127",
+            expected,
+        );
+    }
+}
+
+#[test]
+fn normal_param_reads_use_omitted_defaults_and_child_content_keeps_lexical_frame() {
+    // Normal param read `open: shown` uses default `true` -> W125
+    count(
+        r#"template Sheet {
+    param shown: Bool = true
+    dialog {
+        open: shown
+        box @part(content) { text("Default open") }
+    }
+}
+template Main { Sheet() }"#,
+        "W125",
+        1,
+    );
+    // Normal param read `disabled: locked` / `read-only: locked` uses default `true` -> W127 = 0
+    for prop in ["disabled", "read-only"] {
+        count(
+            &format!(
+                r#"template Toggle {{
+    param locked: Bool = true
+    switch {{
+        value: true
+        {prop}: locked
+        box @part(trigger)
+    }}
+}}
+template Main {{ Toggle() }}"#
+            ),
+            "W127",
+            0,
+        );
+    }
+    // Child template supplying @part(content) resolves `emit self::close()` in its own lexical frame.
+    count(
+        r#"action close_modal() = "modal.close"
+template Panel {
+    event close()
+    box @part(content) {
+        on dismiss => emit self::close()
+        text("Inner")
+    }
+}
+template Sheet {
+    dialog {
+        open: true
+        Panel() { on close => emit close_modal() }
+    }
+}
+template Main { Sheet() }"#,
+        "W125",
+        0,
+    );
+    count(
+        r#"action close_modal() = "modal.close"
+template Panel {
+    event close()
+    box @part(content) {
+        on dismiss => emit self::close()
+        text("Inner")
+    }
+}
+template Sheet {
+    event close()
+    dialog {
+        open: true
+        Panel()
+    }
+}
+template Main { Sheet() { on close => emit close_modal() } }"#,
+        "W125",
+        1,
+    );
+    // W128 checks terminal leaf segment only (not intermediate namespace `hover`).
+    count(
+        r#"extern readonly help: Bool = "settings.hover.enabled"
+template Main { box { when: help } }"#,
+        "W128",
+        0,
+    );
+    count(
+        r#"extern readonly row_focus: Bool = "inspector.row.is_focused"
+template Main { box { when: row_focus } }"#,
+        "W128",
+        1,
+    );
 }

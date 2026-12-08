@@ -415,6 +415,11 @@ impl UiTree {
             .bounds(Rect::new(0.0, 0.0, bounds.width, bounds.height))
     }
 
+    /// Projects a node-local rectangle into surface coordinates, clipped to the camera's front half-space.
+    pub fn visual_rect(&self, id: NodeId, local: Rect) -> Option<Rect> {
+        self.world_space(id)?.bounds(local)
+    }
+
     pub(crate) fn child_clip_shape(&self, id: NodeId, bounds: Rect) -> Option<ClipBox> {
         let axes = self.styles.clip_axes(id);
         (axes != [false; 2]).then(|| self.padding_clip(id, bounds, axes))

@@ -3,11 +3,9 @@
 //! All checks inspect settled `UiTree`, `BaseRuntime`, `PaintCache`, `DrawList`, and
 //! caller-captured observations with zero wall-clock, filesystem, or GPU dependencies.
 
-use std::collections::VecDeque;
-
 use fret_base::{BaseRuntime, ControlKind, PartId};
 use fret_core::{NodeId, PseudoState, UiTree, paint::PaintCache, semantics::SemanticsFlags};
-use fret_render::{ClipShape, Color, DrawCmd, DrawList, Rect};
+use fret_render::{ClipPolygon, ClipShape, Color, DrawCmd, DrawList, Rect};
 
 use super::{
     CoverageLimit, Measurements, OracleFinding, OracleStatus, OracleVerdict,
@@ -20,8 +18,21 @@ const EPS: f32 = 1.0;
 #[derive(Debug, Clone, PartialEq)]
 struct FocusPaintBand {
     color: Color,
-    visible: Rect,
+    quad_rect: Rect,
+    strips: Vec<Rect>,
     inset: bool,
+    imprecise: bool,
+    occluded_translucent: bool,
+}
+
+impl FocusPaintBand {
+    fn visible(&self) -> Option<Rect> {
+        self.strips
+            .iter()
+            .copied()
+            .filter(|rect| rect.width > 0.0 && rect.height > 0.0)
+            .reduce(|a, b| a.bounding_union(b).unwrap_or(a))
+    }
 }
 
 /// `FRT-RT-009` (`drawlist-focus-indicator`): compares resting and focused `DrawList`s
@@ -74,30 +85,37 @@ pub fn inspect_drawlist_focus(
     let resting_bands = extract_paint_bands(resting, surface);
     let focused_bands = extract_paint_bands(focused, surface);
 
-    let mut best: Option<(NodeId, Rect, Option<f32>)> = None;
+    let mut best: Option<(NodeId, Rect, Option<f32>, bool)> = None;
     for band in &focused_bands {
+        let Some(visible) = band.visible() else {
+            continue;
+        };
         if resting_bands.iter().any(|rest| same_band(rest, band)) {
             continue;
         }
         let Some(&(owner, _)) = owners.iter().find(|&&(owner, owner_bounds)| {
-            let expanded = inflate_rect(owner_bounds, 16.0);
-            band.visible.intersection(expanded).is_some()
-                && paint_owner_matches(tree, paint, root, owner, band.visible)
+            quad_rect_matches_owner(band.quad_rect, owner_bounds)
+                && paint_owner_matches(tree, paint, root, owner, visible)
         }) else {
             continue;
         };
+        let uncertain = band.imprecise || band.occluded_translucent;
         let contrast = background(tree, owner, band.inset, backdrop)
             .map(|bg| contrast_ratio(over(band.color, bg), bg));
-        if best
-            .as_ref()
-            .is_none_or(|(_, _, current)| contrast > *current)
-        {
-            best = Some((owner, band.visible, contrast));
+        let replace = match &best {
+            None => true,
+            Some((_, _, current_contrast, current_uncertain)) => {
+                (!uncertain && *current_uncertain)
+                    || (uncertain == *current_uncertain && contrast > *current_contrast)
+            }
+        };
+        if replace {
+            best = Some((owner, visible, contrast, uncertain));
         }
     }
 
     let (verdict, status, message, measurements, coverage_limit) = match best {
-        Some((owner, visible, Some(ratio))) if ratio >= 3.0 => (
+        Some((owner, visible, Some(ratio), false)) if ratio >= 3.0 => (
             OracleVerdict::Pass,
             OracleStatus::Enforced,
             "Focused DrawList emits a visible, unclipped focus indicator meeting 3:1 contrast",
@@ -108,7 +126,18 @@ pub fn inspect_drawlist_focus(
             },
             None,
         ),
-        Some((owner, visible, Some(ratio))) => (
+        Some((owner, visible, Some(ratio), true)) if ratio >= 3.0 => (
+            OracleVerdict::NeedsReview,
+            OracleStatus::Measured,
+            "Focused DrawList emits a candidate focus stroke, but non-rectangular clipping or translucent occlusion prevented proving final pixel visibility",
+            Measurements::Focus {
+                indicator_node_id: Some(owner),
+                visible_bounds: Some(visible),
+                contrast: Some(ratio),
+            },
+            Some(CoverageLimit::UnknownPaintBackdrop),
+        ),
+        Some((owner, visible, Some(ratio), _)) => (
             OracleVerdict::Fail,
             OracleStatus::Enforced,
             "Focused DrawList indicator contrast is below 3:1 after compositing",
@@ -119,7 +148,7 @@ pub fn inspect_drawlist_focus(
             },
             None,
         ),
-        Some((owner, visible, None)) => (
+        Some((owner, visible, None, _)) => (
             OracleVerdict::NeedsReview,
             OracleStatus::Measured,
             "Focused DrawList emits visible focus paint, but backdrop contrast could not be resolved",
@@ -220,6 +249,8 @@ pub fn inspect_mixed_channel_scrub(
                     }
                 }
             }
+        } else if observation.expected_delta.is_some_and(|d| !d.is_finite()) {
+            guards.push("non_finite_delta".into());
         } else {
             let deltas: Vec<f64> = observation
                 .initial_values
@@ -227,21 +258,25 @@ pub fn inspect_mixed_channel_scrub(
                 .zip(&observation.edited_values)
                 .map(|(init, edit)| edit - init)
                 .collect();
-            let reference = observation.expected_delta.unwrap_or(deltas[0]);
-            let all_edited_equal = observation
-                .edited_values
-                .windows(2)
-                .all(|pair| (pair[0] - pair[1]).abs() <= tol);
-            if all_edited_equal {
-                guards.push("absolute_value_collapse".into());
-            }
-            if deltas.iter().any(|&d| (d - reference).abs() > tol) {
-                guards.push("relative_delta_mismatch".into());
-            }
-            if observation.expected_delta.is_none_or(|d| d.abs() > tol)
-                && deltas.iter().all(|&d| d.abs() <= tol)
-            {
-                guards.push("no_scrub_movement".into());
+            if !deltas.iter().all(|d| d.is_finite()) {
+                guards.push("non_finite_delta".into());
+            } else {
+                let reference = observation.expected_delta.unwrap_or(deltas[0]);
+                let all_edited_equal = observation
+                    .edited_values
+                    .windows(2)
+                    .all(|pair| (pair[0] - pair[1]).abs() <= tol);
+                if all_edited_equal {
+                    guards.push("absolute_value_collapse".into());
+                }
+                if deltas.iter().any(|&d| (d - reference).abs() > tol) {
+                    guards.push("relative_delta_mismatch".into());
+                }
+                if observation.expected_delta.is_none_or(|d| d.abs() > tol)
+                    && deltas.iter().all(|&d| d.abs() <= tol)
+                {
+                    guards.push("no_scrub_movement".into());
+                }
             }
         }
     }
@@ -318,7 +353,7 @@ pub fn inspect_long_overlay_scrollability(
         let items: Vec<NodeId> = control
             .parts()
             .iter()
-            .filter(|part| matches!(part.owner.part.0, "option" | "item"))
+            .filter(|part| matches!(part.owner.part.0, "option" | "item" | "entry"))
             .map(|part| part.node)
             .filter(|&item| !tree.pseudo_state(item).contains(PseudoState::DISABLED))
             .collect();
@@ -329,7 +364,10 @@ pub fn inspect_long_overlay_scrollability(
         let mut guards = Vec::new();
         let viewport_bottom = viewport.y + viewport.height;
         let content_bottom = content_bounds.y + content_bounds.height;
-        if content_bounds.height > viewport.height + EPS || content_bottom > viewport_bottom + EPS {
+        if content_bounds.height > viewport.height + EPS
+            || content_bounds.y < viewport.y - EPS
+            || content_bottom > viewport_bottom + EPS
+        {
             guards.push("unconstrained_overlay_height".into());
         }
 
@@ -337,13 +375,31 @@ pub fn inspect_long_overlay_scrollability(
             .iter()
             .filter_map(|&item| tree.visual_bounds(item))
             .reduce(|a, b| a.bounding_union(b).unwrap_or(a));
-        let scroller = find_vertical_scroller(tree, content);
+        let scroller = find_items_vertical_scroller(tree, content, &items);
+        let panel_clip = scroller
+            .and_then(|node| surface_scroll_viewport(tree, node))
+            .unwrap_or(content_bounds);
+        let panel_bottom = panel_clip.y + panel_clip.height;
+        let overflow_px = item_union.map_or(0.0, |union| {
+            let top_over = (panel_clip.y - union.y).max(0.0);
+            let bottom_over = (union.y + union.height - panel_bottom).max(0.0);
+            top_over + bottom_over
+        });
         let exceeds_panel = item_union.is_some_and(|union| {
-            union.height > content_bounds.height + EPS
+            union.height > panel_clip.height + EPS
+                || union.y < panel_clip.y - EPS
+                || union.y + union.height > panel_bottom + EPS
+                || union.y < viewport.y - EPS
                 || union.y + union.height > viewport_bottom + EPS
         });
-        if exceeds_panel && scroller.is_none() {
-            guards.push("missing_positive_scroll_range".into());
+        if exceeds_panel {
+            let sufficient = scroller.is_some_and(|node| {
+                let limit = tree.scroll_limit(node)[1];
+                limit.is_finite() && limit > 0.5 && limit + EPS >= overflow_px
+            });
+            if !sufficient {
+                guards.push("missing_positive_scroll_range".into());
+            }
         }
 
         let (verdict, message) = if guards.is_empty() {
@@ -391,10 +447,7 @@ pub fn inspect_overlay_tail_reachability(
         )
         .at(tree, last_item);
     };
-    let Some(scroll_clip) = tree
-        .scroll_viewport_rect(scroller)
-        .or_else(|| tree.visual_bounds(scroller))
-    else {
+    let Some(scroll_clip) = surface_scroll_viewport(tree, scroller) else {
         guards.push("missing_scroll_viewport".into());
         return OracleFinding::new(
             "long-overlay-scrollability",
@@ -490,6 +543,20 @@ pub fn inspect_interactive_preference_replay(
     }
     if replay.preference_checks.is_empty() {
         guards.push("missing_live_preference_checks".into());
+    } else {
+        for required in [
+            PreferenceKind::HighContrast,
+            PreferenceKind::ReducedMotion,
+            PreferenceKind::Rtl,
+        ] {
+            if !replay
+                .preference_checks
+                .iter()
+                .any(|check| check.preference == required)
+            {
+                guards.push(format!("missing_{}_preference_check", required.tag()));
+            }
+        }
     }
     for check in &replay.preference_checks {
         let prefix = check.preference.tag();
@@ -564,6 +631,14 @@ fn focus_owners(tree: &UiTree, target: NodeId, root: NodeId) -> impl Iterator<It
     })
 }
 
+fn quad_rect_matches_owner(quad: Rect, owner: Rect) -> bool {
+    const TOL: f32 = 2.0;
+    (quad.x - owner.x).abs() <= TOL
+        && (quad.y - owner.y).abs() <= TOL
+        && (quad.width - owner.width).abs() <= TOL
+        && (quad.height - owner.height).abs() <= TOL
+}
+
 fn paint_owner_matches(
     tree: &UiTree,
     paint: &PaintCache,
@@ -574,34 +649,56 @@ fn paint_owner_matches(
     let Some(records) = paint.inspect_paint_bounds(tree.id(), root) else {
         return true;
     };
-    let mut saw_owner = false;
+    let mut saw_any_record = false;
+    let mut matched = false;
     for (record_owner, footprint) in records {
+        saw_any_record = true;
         if record_owner != owner {
             continue;
         }
-        saw_owner = true;
-        if footprint.is_none_or(|rect| band.intersection(inflate_rect(rect, 16.0)).is_some()) {
-            return true;
+        if footprint.is_none_or(|rect| band.intersection(inflate_rect(rect, 4.0)).is_some()) {
+            matched = true;
+            break;
         }
     }
-    !saw_owner
+    if !saw_any_record {
+        return true;
+    }
+    matched
+}
+
+#[derive(Clone, Copy)]
+struct ActiveClip {
+    rect: Option<Rect>,
+    /// Safe inner region guaranteed inside any rounded clip; `None` if clip is a polygon or fully rounded.
+    safe_inner: Option<Rect>,
+    has_non_rect: bool,
 }
 
 fn extract_paint_bands(list: &DrawList, surface: Rect) -> Vec<FocusPaintBand> {
-    let mut out = Vec::new();
-    let mut clips: Vec<Option<Rect>> = vec![Some(surface)];
+    let mut out: Vec<FocusPaintBand> = Vec::new();
+    let mut clips: Vec<ActiveClip> = vec![ActiveClip {
+        rect: Some(surface),
+        safe_inner: Some(surface),
+        has_non_rect: false,
+    }];
     let mut transforms: Vec<[[f32; 4]; 4]> = vec![identity_matrix()];
     let mut layer_opacities: Vec<f32> = vec![1.0];
 
     for cmd in list.commands() {
         match *cmd {
             DrawCmd::PushClip(shape) => {
-                let current = clips.last().copied().flatten();
-                let next = current.and_then(|active| match shape {
-                    ClipShape::Box(clip_box) => {
+                let current = *clips.last().unwrap();
+                let matrix = *transforms.last().unwrap();
+                let next = match (current.rect, shape) {
+                    (None, _) => ActiveClip {
+                        rect: None,
+                        safe_inner: None,
+                        has_non_rect: current.has_non_rect,
+                    },
+                    (Some(active), ClipShape::Box(clip_box)) => {
                         let contour = clip_box.resolve(None);
-                        let transformed =
-                            transform_rect(*transforms.last().unwrap(), contour.bounds);
+                        let transformed = transform_rect(matrix, contour.bounds);
                         let (x, w) = if contour.axes[0] {
                             (transformed.x, transformed.width)
                         } else {
@@ -612,10 +709,48 @@ fn extract_paint_bands(list: &DrawList, surface: Rect) -> Vec<FocusPaintBand> {
                         } else {
                             (active.y, active.height)
                         };
-                        active.intersection(Rect::new(x, y, w, h))
+                        let box_rect = Rect::new(x, y, w, h);
+                        let intersected = active.intersection(box_rect);
+                        let max_r = contour.radii.into_iter().fold(0.0_f32, f32::max);
+                        let is_rounded = max_r > 0.0 && contour.axes == [true; 2];
+                        let safe_inner = if !is_rounded {
+                            current
+                                .safe_inner
+                                .and_then(|inner| inner.intersection(box_rect))
+                        } else {
+                            let local_safe = Rect::new(
+                                contour.bounds.x + max_r,
+                                contour.bounds.y + max_r,
+                                (contour.bounds.width - 2.0 * max_r).max(0.0),
+                                (contour.bounds.height - 2.0 * max_r).max(0.0),
+                            );
+                            let safe = transform_rect(matrix, local_safe);
+                            current
+                                .safe_inner
+                                .and_then(|inner| inner.intersection(safe))
+                        };
+                        ActiveClip {
+                            rect: intersected,
+                            safe_inner,
+                            has_non_rect: current.has_non_rect || is_rounded,
+                        }
                     }
-                    ClipShape::Polygon(_) => Some(active),
-                });
+                    (Some(active), ClipShape::Polygon(poly_id)) => {
+                        let poly_rect = list
+                            .clip_polygon(poly_id)
+                            .map(ClipPolygon::contour)
+                            .map(|contour| transform_rect(matrix, contour.bounds));
+                        let intersected = match poly_rect {
+                            Some(bounds) => active.intersection(bounds),
+                            None => Some(active),
+                        };
+                        ActiveClip {
+                            rect: intersected,
+                            safe_inner: None,
+                            has_non_rect: true,
+                        }
+                    }
+                };
                 clips.push(next);
             }
             DrawCmd::PopClip => {
@@ -645,75 +780,163 @@ fn extract_paint_bands(list: &DrawList, surface: Rect) -> Vec<FocusPaintBand> {
             }
             DrawCmd::SdfQuad {
                 bounds,
+                fill,
                 border_width,
                 paint,
                 opacity,
-                ..
             } => {
                 let eff_opacity = opacity.clamp(0.0, 1.0) * *layer_opacities.last().unwrap();
                 if eff_opacity <= 0.0 {
                     continue;
                 }
-                let rect = transform_rect(*transforms.last().unwrap(), bounds);
-                let active_clip = clips.last().copied().flatten();
+                let matrix = *transforms.last().unwrap();
+                let rect = transform_rect(matrix, bounds);
+                let active_clip_state = *clips.last().unwrap();
+                let active_clip = active_clip_state.rect;
+
+                // Apply paint-order occlusion from this quad's fill against all earlier bands.
+                let fill_alpha = fill.a * eff_opacity;
+                if fill_alpha > 0.0
+                    && let Some(clip) = active_clip
+                    && let Some(occluder) = rect.intersection(clip)
+                    && occluder.width > 0.0
+                    && occluder.height > 0.0
+                {
+                    if fill_alpha >= 0.99 {
+                        let r = paint.and_then(|id| list.quad_paint(id)).map_or(0.0, |p| {
+                            [
+                                p.corners.top_left,
+                                p.corners.top_right,
+                                p.corners.bottom_right,
+                                p.corners.bottom_left,
+                            ]
+                            .into_iter()
+                            .filter(|v| v.is_finite())
+                            .fold(0.0_f32, f32::max)
+                        });
+                        if r <= 0.0 {
+                            for earlier in &mut out {
+                                earlier.strips =
+                                    subtract_rect_from_strips(&earlier.strips, occluder);
+                            }
+                            out.retain(|band| !band.strips.is_empty());
+                        } else {
+                            let inner_occ = transform_rect(
+                                matrix,
+                                Rect::new(
+                                    bounds.x + r,
+                                    bounds.y + r,
+                                    (bounds.width - 2.0 * r).max(0.0),
+                                    (bounds.height - 2.0 * r).max(0.0),
+                                ),
+                            );
+                            if let Some(solid_core) = inner_occ.intersection(clip)
+                                && solid_core.width > 0.0
+                                && solid_core.height > 0.0
+                            {
+                                for earlier in &mut out {
+                                    earlier.strips =
+                                        subtract_rect_from_strips(&earlier.strips, solid_core);
+                                }
+                                out.retain(|band| !band.strips.is_empty());
+                            }
+                            for earlier in &mut out {
+                                if earlier
+                                    .strips
+                                    .iter()
+                                    .any(|s| s.intersection(occluder).is_some())
+                                {
+                                    earlier.occluded_translucent = true;
+                                }
+                            }
+                        }
+                    } else {
+                        for earlier in &mut out {
+                            if earlier
+                                .strips
+                                .iter()
+                                .any(|s| s.intersection(occluder).is_some())
+                            {
+                                earlier.occluded_translucent = true;
+                            }
+                        }
+                    }
+                }
+
                 let Some(paint_data) = paint.and_then(|id| list.quad_paint(id)) else {
                     continue;
                 };
+                let Some(clip) = active_clip else {
+                    continue;
+                };
 
-                // 1. Border bands (clipped by ancestor clips).
+                // 1. Border bands (constructed in local space before transform, then clipped).
                 let widths = border_width.sanitized().0;
-                if paint_data.border_color.a > 0.0
-                    && widths.iter().any(|&w| w > 0.0)
-                    && let Some(clip) = active_clip
-                {
-                    let inner = Rect::new(
-                        rect.x + widths[0],
-                        rect.y + widths[2],
-                        (rect.width - widths[0] - widths[1]).max(0.0),
-                        (rect.height - widths[2] - widths[3]).max(0.0),
+                if paint_data.border_color.a > 0.0 && widths.iter().any(|&w| w > 0.0) {
+                    let local_inner = Rect::new(
+                        bounds.x + widths[0],
+                        bounds.y + widths[2],
+                        (bounds.width - widths[0] - widths[1]).max(0.0),
+                        (bounds.height - widths[2] - widths[3]).max(0.0),
                     );
-                    if let Some(visible) = visible_frame_bands(rect, inner, clip) {
+                    let inner = transform_rect(matrix, local_inner);
+                    let strips = visible_frame_strips(rect, inner, clip);
+                    if !strips.is_empty() {
+                        let imprecise = active_clip_state.has_non_rect
+                            && !strips_proven_in_safe_clip(&strips, active_clip_state.safe_inner);
                         out.push(FocusPaintBand {
                             color: paint_data.border_color.modulate_alpha(eff_opacity),
-                            visible,
+                            quad_rect: rect,
+                            strips,
                             inset: true,
+                            imprecise,
+                            occluded_translucent: false,
                         });
                     }
                 }
 
-                // 2. Focus ring and inset shadows.
+                // 2. Focus ring and inset shadows (always bounded by active clip stack).
                 if let Some(dec) = paint_data.decoration.and_then(|id| list.decoration(id)) {
                     if dec.ring_width > 0.0 && dec.ring_color.a > 0.0 {
-                        let outer = inflate_rect(rect, dec.ring_offset + dec.ring_width);
-                        let inner = inflate_rect(rect, dec.ring_offset);
-                        // Outward rings bypass ancestor clip-children, bounded by surface.
-                        let ring_clip = if dec.ring_offset >= 0.0 {
-                            Some(surface)
-                        } else {
-                            active_clip
-                        };
-                        if let Some(clip) = ring_clip
-                            && let Some(visible) = visible_frame_bands(outer, inner, clip)
-                        {
+                        let local_outer = inflate_rect(bounds, dec.ring_offset + dec.ring_width);
+                        let local_inner = inflate_rect(bounds, dec.ring_offset);
+                        let outer = transform_rect(matrix, local_outer);
+                        let inner = transform_rect(matrix, local_inner);
+                        let strips = visible_frame_strips(outer, inner, clip);
+                        if !strips.is_empty() {
+                            let imprecise = active_clip_state.has_non_rect
+                                && !strips_proven_in_safe_clip(
+                                    &strips,
+                                    active_clip_state.safe_inner,
+                                );
                             out.push(FocusPaintBand {
                                 color: dec.ring_color.modulate_alpha(eff_opacity),
-                                visible,
+                                quad_rect: rect,
+                                strips,
                                 inset: dec.ring_offset < 0.0,
+                                imprecise,
+                                occluded_translucent: false,
                             });
                         }
                     }
-                    if let Some(clip) = active_clip {
-                        for shadow in dec.shadows.iter().filter(|s| s.inset && s.color.a > 0.0) {
-                            if shadow.spread > 0.0 || shadow.blur > 0.0 || shadow.offset != [0.0; 2]
-                            {
-                                if let Some(visible) = rect.intersection(clip) {
-                                    out.push(FocusPaintBand {
-                                        color: shadow.color.modulate_alpha(eff_opacity),
-                                        visible,
-                                        inset: true,
-                                    });
-                                }
-                            }
+                    for shadow in dec.shadows.iter().filter(|s| s.inset && s.color.a > 0.0) {
+                        if (shadow.spread > 0.0 || shadow.blur > 0.0 || shadow.offset != [0.0; 2])
+                            && let Some(visible) = rect.intersection(clip)
+                        {
+                            let strips = vec![visible];
+                            let imprecise = active_clip_state.has_non_rect
+                                && !strips_proven_in_safe_clip(
+                                    &strips,
+                                    active_clip_state.safe_inner,
+                                );
+                            out.push(FocusPaintBand {
+                                color: shadow.color.modulate_alpha(eff_opacity),
+                                quad_rect: rect,
+                                strips,
+                                inset: true,
+                                imprecise,
+                                occluded_translucent: false,
+                            });
                         }
                     }
                 }
@@ -724,20 +947,125 @@ fn extract_paint_bands(list: &DrawList, surface: Rect) -> Vec<FocusPaintBand> {
     out
 }
 
-fn find_vertical_scroller(tree: &UiTree, root: NodeId) -> Option<NodeId> {
-    let mut queue = VecDeque::from([root]);
-    while let Some(node) = queue.pop_front() {
-        let limit = tree.scroll_limit(node)[1];
-        if limit.is_finite() && limit > 0.5 {
-            return Some(node);
+fn strips_proven_in_safe_clip(strips: &[Rect], safe_inner: Option<Rect>) -> bool {
+    let Some(safe) = safe_inner else {
+        return false;
+    };
+    strips.iter().any(|strip| {
+        strip
+            .intersection(safe)
+            .is_some_and(|inside| inside.width > 0.5 && inside.height > 0.5)
+    })
+}
+
+fn subtract_rect_from_strips(strips: &[Rect], occluder: Rect) -> Vec<Rect> {
+    let mut next = Vec::with_capacity(strips.len());
+    for &strip in strips {
+        let Some(hit) = strip.intersection(occluder) else {
+            next.push(strip);
+            continue;
+        };
+        if hit.width <= 0.0 || hit.height <= 0.0 {
+            next.push(strip);
+            continue;
         }
-        queue.extend(tree.children(node).iter().copied());
+        let s_right = strip.x + strip.width;
+        let s_bottom = strip.y + strip.height;
+        let h_right = hit.x + hit.width;
+        let h_bottom = hit.y + hit.height;
+        // Top remainder
+        if hit.y > strip.y {
+            next.push(Rect::new(strip.x, strip.y, strip.width, hit.y - strip.y));
+        }
+        // Bottom remainder
+        if s_bottom > h_bottom {
+            next.push(Rect::new(
+                strip.x,
+                h_bottom,
+                strip.width,
+                s_bottom - h_bottom,
+            ));
+        }
+        // Left remainder
+        if hit.x > strip.x {
+            next.push(Rect::new(strip.x, hit.y, hit.x - strip.x, hit.height));
+        }
+        // Right remainder
+        if s_right > h_right {
+            next.push(Rect::new(h_right, hit.y, s_right - h_right, hit.height));
+        }
+    }
+    next.retain(|r| r.width > 0.25 && r.height > 0.25);
+    next
+}
+
+fn surface_scroll_viewport(tree: &UiTree, scroller: NodeId) -> Option<Rect> {
+    tree.scroll_viewport_rect(scroller)
+        .and_then(|local| tree.visual_rect(scroller, local))
+        .or_else(|| tree.visual_bounds(scroller))
+}
+
+fn is_ancestor_of(tree: &UiTree, ancestor: NodeId, mut node: NodeId) -> bool {
+    while let Some(parent) = tree.parent(node) {
+        if parent == ancestor {
+            return true;
+        }
+        node = parent;
+    }
+    false
+}
+
+/// Finds the deepest vertical scroll container within `content` that presents all `items`.
+pub fn find_overlay_vertical_scroller(
+    tree: &UiTree,
+    content: NodeId,
+    items: &[NodeId],
+) -> Option<NodeId> {
+    find_items_vertical_scroller(tree, content, items)
+}
+
+fn find_items_vertical_scroller(
+    tree: &UiTree,
+    content: NodeId,
+    items: &[NodeId],
+) -> Option<NodeId> {
+    let first = *items.first()?;
+    let mut current = tree.parent(first);
+    while let Some(candidate) = current {
+        let limit = tree.scroll_limit(candidate)[1];
+        if limit.is_finite()
+            && limit > 0.5
+            && items
+                .iter()
+                .all(|&item| item == candidate || is_ancestor_of(tree, candidate, item))
+        {
+            return Some(candidate);
+        }
+        if candidate == content {
+            break;
+        }
+        current = tree.parent(candidate);
+    }
+    let limit = tree.scroll_limit(content)[1];
+    if limit.is_finite()
+        && limit > 0.5
+        && items
+            .iter()
+            .all(|&item| item == content || is_ancestor_of(tree, content, item))
+    {
+        return Some(content);
     }
     None
 }
 
 fn same_band(a: &FocusPaintBand, b: &FocusPaintBand) -> bool {
-    a.inset == b.inset && close_color(a.color, b.color) && close_rect(a.visible, b.visible)
+    let (Some(av), Some(bv)) = (a.visible(), b.visible()) else {
+        return false;
+    };
+    a.inset == b.inset
+        && close_color(a.color, b.color)
+        && close_rect(a.quad_rect, b.quad_rect)
+        && close_rect(av, bv)
 }
 
 fn close_color(a: Color, b: Color) -> bool {
@@ -763,7 +1091,7 @@ fn inflate_rect(rect: Rect, pad: f32) -> Rect {
     )
 }
 
-fn visible_frame_bands(outer: Rect, inner: Rect, clip: Rect) -> Option<Rect> {
+fn visible_frame_strips(outer: Rect, inner: Rect, clip: Rect) -> Vec<Rect> {
     let right = outer.x + outer.width;
     let bottom = outer.y + outer.height;
     let inner_right = inner.x + inner.width;
@@ -787,7 +1115,8 @@ fn visible_frame_bands(outer: Rect, inner: Rect, clip: Rect) -> Option<Rect> {
     .into_iter()
     .filter(|band| band.width > 0.0 && band.height > 0.0)
     .filter_map(|band| band.intersection(clip))
-    .reduce(|a, b| a.bounding_union(b).unwrap_or(a))
+    .filter(|band| band.width > 0.0 && band.height > 0.0)
+    .collect()
 }
 
 fn identity_matrix() -> [[f32; 4]; 4] {
@@ -1123,5 +1452,461 @@ mod tests {
                 .iter()
                 .any(|g| g == "dismiss_exit_lost_focus_restore")
         );
+
+        // Missing ReducedMotion / Rtl (single or duplicated kind) must fail explicitly.
+        let single_kind = InteractiveOverlayReplay {
+            preference_checks: vec![PreferenceSnapshot {
+                preference: PreferenceKind::HighContrast,
+                overlay_still_open: true,
+                focus_inside_overlay: true,
+                visible_in_viewport: true,
+                wake: quiet_wake(),
+            }],
+            ..replay.clone()
+        };
+        let single_res = inspect_interactive_preference_replay(&single_kind, None, None);
+        assert_eq!(single_res.verdict, OracleVerdict::Fail);
+        let Measurements::Constraints { guards } = single_res.measurements else {
+            panic!("expected constraint measurements");
+        };
+        assert!(
+            guards
+                .iter()
+                .any(|g| g == "missing_reduced_motion_preference_check")
+        );
+        assert!(guards.iter().any(|g| g == "missing_rtl_preference_check"));
+
+        let duplicated_kind = InteractiveOverlayReplay {
+            preference_checks: vec![
+                single_kind.preference_checks[0].clone(),
+                single_kind.preference_checks[0].clone(),
+                single_kind.preference_checks[0].clone(),
+            ],
+            ..replay
+        };
+        let dup_res = inspect_interactive_preference_replay(&duplicated_kind, None, None);
+        assert_eq!(dup_res.verdict, OracleVerdict::Fail);
+    }
+
+    #[test]
+    fn drawlist_focus_clips_outward_ring_tracks_occlusion_transforms_and_rejects_sibling_borders() {
+        let mut tree = UiTree::new();
+        let root = tree.spawn(
+            NodeKind::Box,
+            NodeStyle::default().with(|s| {
+                s.width = Length::Px(300.0);
+                s.height = Length::Px(120.0);
+                s.background = Color::BLACK;
+            }),
+        );
+        let button = tree
+            .spawn_child(
+                root,
+                NodeKind::Box,
+                NodeStyle::default().with(|s| {
+                    s.width = Length::Px(80.0);
+                    s.height = Length::Px(32.0);
+                    s.background = Color::from_srgb8(24, 24, 28, 255);
+                    s.focus_mode = FocusMode::All;
+                }),
+            )
+            .unwrap();
+        let mut text = TextLayoutCache::new();
+        tree.layout(
+            LayoutPass::new(ViewportMetrics::new([300.0, 120.0])).with_text(&mut text, 1.0),
+        );
+        let tab = InputEvent::KeyDown {
+            stroke: KeyStroke::logical(KeyCode::Tab, Modifiers::default()),
+            repeat: false,
+        };
+        assert!(tree.dispatch(root, tab, Default::default()).consumed);
+        assert_eq!(tree.focused(), Some(button));
+        let surface = Rect::new(0.0, 0.0, 300.0, 120.0);
+        let paint = PaintCache::new();
+        let mut resting = DrawList::new();
+        resting.push_quad(
+            Rect::new(0.0, 0.0, 80.0, 32.0),
+            Color::from_srgb8(24, 24, 28, 255),
+            BorderWidths::default(),
+            1.0,
+            QuadPaint::default(),
+        );
+
+        // 1. Outward ring under disjoint clip -> Enforced Fail (must NOT fall back to surface).
+        let mut clipped_ring = DrawList::new();
+        clipped_ring.push(DrawCmd::PushClip(ClipShape::rect(Rect::new(
+            200.0, 80.0, 30.0, 30.0,
+        ))));
+        let ring = clipped_ring.push_decoration(&QuadDecoration {
+            ring_width: 2.0,
+            ring_offset: 2.0,
+            ring_color: Color::WHITE,
+            ..Default::default()
+        });
+        clipped_ring.push_quad(
+            Rect::new(0.0, 0.0, 80.0, 32.0),
+            Color::from_srgb8(24, 24, 28, 255),
+            BorderWidths::default(),
+            1.0,
+            QuadPaint {
+                border_color: Color::TRANSPARENT,
+                corners: Corners::all(0.0),
+                decoration: Some(ring),
+            },
+        );
+        clipped_ring.push(DrawCmd::PopClip);
+        let res = inspect_drawlist_focus(
+            &tree,
+            root,
+            surface,
+            &resting,
+            &clipped_ring,
+            &paint,
+            Color::BLACK,
+        )
+        .unwrap();
+        assert_eq!(res.verdict, OracleVerdict::Fail);
+        assert_eq!(res.status, OracleStatus::Enforced);
+
+        // 2. Adjacent sibling border next to unfocused-styled button -> Enforced Fail.
+        let mut sibling_border = resting.clone();
+        sibling_border.push_quad(
+            Rect::new(82.0, 0.0, 80.0, 32.0),
+            Color::from_srgb8(24, 24, 28, 255),
+            BorderWidths::all(2.0),
+            1.0,
+            QuadPaint {
+                border_color: Color::WHITE,
+                corners: Corners::all(0.0),
+                decoration: None,
+            },
+        );
+        let sib_res = inspect_drawlist_focus(
+            &tree,
+            root,
+            surface,
+            &resting,
+            &sibling_border,
+            &paint,
+            Color::BLACK,
+        )
+        .unwrap();
+        assert_eq!(sib_res.verdict, OracleVerdict::Fail);
+
+        // 3. Opaque later quad covering focus ring -> Enforced Fail.
+        let mut occluded = DrawList::new();
+        let ring = occluded.push_decoration(&QuadDecoration {
+            ring_width: 2.0,
+            ring_offset: 1.0,
+            ring_color: Color::WHITE,
+            ..Default::default()
+        });
+        occluded.push_quad(
+            Rect::new(0.0, 0.0, 80.0, 32.0),
+            Color::from_srgb8(24, 24, 28, 255),
+            BorderWidths::default(),
+            1.0,
+            QuadPaint {
+                border_color: Color::TRANSPARENT,
+                corners: Corners::all(0.0),
+                decoration: Some(ring),
+            },
+        );
+        occluded.push_quad(
+            Rect::new(-8.0, -8.0, 120.0, 60.0),
+            Color::BLACK,
+            BorderWidths::default(),
+            1.0,
+            QuadPaint::default(),
+        );
+        let occ_res = inspect_drawlist_focus(
+            &tree,
+            root,
+            surface,
+            &resting,
+            &occluded,
+            &paint,
+            Color::BLACK,
+        )
+        .unwrap();
+        assert_eq!(occ_res.verdict, OracleVerdict::Fail);
+
+        // 4. Translucent later quad over focus ring -> NeedsReview.
+        let mut translucent = DrawList::new();
+        let ring = translucent.push_decoration(&QuadDecoration {
+            ring_width: 2.0,
+            ring_offset: 1.0,
+            ring_color: Color::WHITE,
+            ..Default::default()
+        });
+        translucent.push_quad(
+            Rect::new(0.0, 0.0, 80.0, 32.0),
+            Color::from_srgb8(24, 24, 28, 255),
+            BorderWidths::default(),
+            1.0,
+            QuadPaint {
+                border_color: Color::TRANSPARENT,
+                corners: Corners::all(0.0),
+                decoration: Some(ring),
+            },
+        );
+        translucent.push_quad(
+            Rect::new(-8.0, -8.0, 120.0, 60.0),
+            Color::from_linear(0.0, 0.0, 0.0, 0.5),
+            BorderWidths::default(),
+            1.0,
+            QuadPaint::default(),
+        );
+        let trans_res = inspect_drawlist_focus(
+            &tree,
+            root,
+            surface,
+            &resting,
+            &translucent,
+            &paint,
+            Color::BLACK,
+        )
+        .unwrap();
+        assert_eq!(trans_res.verdict, OracleVerdict::NeedsReview);
+
+        // 5. Polygon clip over ring -> NeedsReview.
+        let mut poly_list = DrawList::new();
+        poly_list.push_clip_polygon(
+            ClipPolygon::new(&[[0.0, 0.0], [100.0, 0.0], [100.0, 50.0], [0.0, 50.0]]).unwrap(),
+        );
+        let ring = poly_list.push_decoration(&QuadDecoration {
+            ring_width: 2.0,
+            ring_offset: 1.0,
+            ring_color: Color::WHITE,
+            ..Default::default()
+        });
+        poly_list.push_quad(
+            Rect::new(0.0, 0.0, 80.0, 32.0),
+            Color::from_srgb8(24, 24, 28, 255),
+            BorderWidths::default(),
+            1.0,
+            QuadPaint {
+                border_color: Color::TRANSPARENT,
+                corners: Corners::all(0.0),
+                decoration: Some(ring),
+            },
+        );
+        poly_list.push(DrawCmd::PopClip);
+        let poly_res = inspect_drawlist_focus(
+            &tree,
+            root,
+            surface,
+            &resting,
+            &poly_list,
+            &paint,
+            Color::BLACK,
+        )
+        .unwrap();
+        assert_eq!(poly_res.verdict, OracleVerdict::NeedsReview);
+    }
+
+    #[test]
+    fn mixed_channel_scrub_rejects_non_finite_expected_delta() {
+        let finding = inspect_mixed_channel_scrub(
+            &MixedChannelScrubObservation {
+                initial_values: vec![10.0, 25.0],
+                edited_values: vec![11.0, 45.0],
+                expected_delta: Some(f64::NAN),
+                expected_scale: None,
+                tolerance: 1e-4,
+            },
+            None,
+            None,
+        );
+        assert_eq!(finding.verdict, OracleVerdict::Fail);
+        let Measurements::Constraints { guards } = finding.measurements else {
+            panic!("expected constraint measurements");
+        };
+        assert!(guards.iter().any(|g| g == "non_finite_delta"));
+    }
+
+    #[test]
+    fn real_translated_and_scaled_scroller_projects_scroll_viewport_to_surface_space() {
+        use fret_core::layout::{FlexDirection, Overflow};
+
+        let mut tree = UiTree::new();
+        let root = tree.spawn(
+            NodeKind::Box,
+            NodeStyle::default().with(|s| {
+                s.width = Length::Px(400.0);
+                s.height = Length::Px(500.0);
+                s.flex_direction = FlexDirection::Column;
+            }),
+        );
+        // Push scroller down to y = 200 and apply 1.5x scale transform.
+        let _spacer = tree
+            .spawn_child(
+                root,
+                NodeKind::Box,
+                NodeStyle::default().with(|s| {
+                    s.width = Length::Px(400.0);
+                    s.height = Length::Px(200.0);
+                }),
+            )
+            .unwrap();
+        let scroller = tree
+            .spawn_child(
+                root,
+                NodeKind::Box,
+                NodeStyle::default().with(|s| {
+                    s.width = Length::Px(160.0);
+                    s.height = Length::Px(80.0);
+                    s.flex_direction = FlexDirection::Column;
+                    s.overflow_y = Overflow::Scroll;
+                    s.clip_children = true;
+                }),
+            )
+            .unwrap();
+        let _ = tree
+            .node_mut(scroller)
+            .unwrap()
+            .set_transform(fret_core::Transform2d {
+                scale: [1.5, 1.5],
+                ..Default::default()
+            });
+        let mut tail = scroller;
+        for _ in 0..8 {
+            tail = tree
+                .spawn_child(
+                    scroller,
+                    NodeKind::Box,
+                    NodeStyle::default().with(|s| {
+                        s.width = Length::Px(160.0);
+                        s.height = Length::Px(24.0);
+                        s.flex_shrink = 0.0;
+                    }),
+                )
+                .unwrap();
+        }
+        let mut text = TextLayoutCache::new();
+        let vp = ViewportMetrics::new([400.0, 500.0]);
+        tree.layout(LayoutPass::new(vp).with_text(&mut text, 1.0));
+        let limit = tree.scroll_limit(scroller)[1];
+        assert!(
+            limit > 50.0,
+            "expected real vertical scroll range, got {limit}"
+        );
+
+        // Before scrolling, tail is below the scrollport -> Fail.
+        let before = inspect_overlay_tail_reachability(
+            &tree,
+            Rect::new(0.0, 0.0, 400.0, 500.0),
+            scroller,
+            tail,
+        );
+        assert_eq!(before.verdict, OracleVerdict::Fail);
+
+        // Scroll to bottom -> tail enters projected scrollport -> Pass.
+        assert!(tree.set_scroll_offset(scroller, [0.0, limit]));
+        tree.layout(LayoutPass::new(vp).with_text(&mut text, 1.0));
+        let after = inspect_overlay_tail_reachability(
+            &tree,
+            Rect::new(0.0, 0.0, 400.0, 500.0),
+            scroller,
+            tail,
+        );
+        assert_eq!(after.verdict, OracleVerdict::Pass, "{after:?}");
+    }
+
+    #[test]
+    fn long_overlay_scrollability_catches_top_overflow_internal_clip_and_unrelated_scroller() {
+        use fret_data::{DataStore, parse_blueprint};
+
+        let run = |source: &str, viewport: Rect| -> Vec<OracleFinding> {
+            let mut tree = UiTree::new();
+            let mut store = DataStore::new();
+            let mut base = BaseRuntime::default();
+            let mounted = base
+                .mount(
+                    &mut tree,
+                    &mut store,
+                    parse_blueprint(source).unwrap(),
+                    "Main",
+                    Default::default(),
+                )
+                .unwrap();
+            let mut text = TextLayoutCache::new();
+            tree.layout(
+                LayoutPass::new(ViewportMetrics::new([viewport.width, viewport.height]))
+                    .with_text(&mut text, 1.0),
+            );
+            inspect_long_overlay_scrollability(&tree, mounted.root(), &base, viewport, 2)
+        };
+
+        // 1. Internal panel clip without scroller inside a tall viewport.
+        let internal_clip = r#"@fret(1)
+template Main {
+    col {
+        box { width: 200px; height: 100px }
+        select {
+            open: true
+            button("Pick") @part(trigger) { width: 120px; height: 24px }
+            col @part(content) {
+                width: 160px
+                height: 100px
+                clip-children: true
+                box { height: 60px; flex-shrink: 0 }
+                box @part(option) { item-key: "a"; width: 160px; height: 40px; flex-shrink: 0; text("A") }
+                box @part(option) { item-key: "b"; width: 160px; height: 40px; flex-shrink: 0; text("B") }
+            }
+        }
+    }
+}"#;
+        let findings = run(internal_clip, Rect::new(0.0, 0.0, 400.0, 600.0));
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].verdict, OracleVerdict::Fail, "{findings:?}");
+
+        // 2. Unrelated scrollable help sidebar beside clipped static options.
+        let side_help = r#"@fret(1)
+template Main {
+    select {
+        open: true
+        button("Pick") @part(trigger) { width: 120px; height: 24px }
+        row @part(content) {
+            width: 240px
+            height: 80px
+            clip-children: true
+            col {
+                width: 100px
+                height: 80px
+                scroll-axis: "vertical"
+                box { height: 300px; flex-shrink: 0 }
+            }
+            col {
+                width: 140px
+                height: 80px
+                clip-children: true
+                box @part(option) { item-key: "a"; width: 140px; height: 60px; flex-shrink: 0; text("A") }
+                box @part(option) { item-key: "b"; width: 140px; height: 60px; flex-shrink: 0; text("B") }
+            }
+        }
+    }
+}"#;
+        let findings = run(side_help, Rect::new(0.0, 0.0, 400.0, 600.0));
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].verdict, OracleVerdict::Fail, "{findings:?}");
+
+        // 3. Panel overflowing above the viewport top edge (content.y < viewport.y).
+        let top_overflow = r#"@fret(1)
+template Main {
+    select {
+        open: true
+        button("Pick") @part(trigger) { width: 120px; height: 24px }
+        col @part(content) {
+            width: 160px
+            height: 80px
+            box @part(option) { item-key: "a"; width: 160px; height: 30px; flex-shrink: 0; text("A") }
+            box @part(option) { item-key: "b"; width: 160px; height: 30px; flex-shrink: 0; text("B") }
+        }
+    }
+}"#;
+        let findings = run(top_overflow, Rect::new(0.0, 60.0, 400.0, 300.0));
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].verdict, OracleVerdict::Fail, "{findings:?}");
     }
 }

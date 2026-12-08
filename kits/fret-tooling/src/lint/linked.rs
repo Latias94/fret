@@ -1,4 +1,6 @@
 use std::collections::HashSet;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use fret_data::{
     BlueprintEntry, BlueprintNode, PropExpr, SourceSpan, UiBlueprint, UiValue, ValueKind,
@@ -11,9 +13,18 @@ use fret_syntax::{
 };
 
 use super::{
-    SkinLint, descendants, literal_bool, not_rendered, parts::collect_parts, styles::identifier,
-    template_call, text,
+    SkinLint, descendants, literal_bool, not_rendered, styles::identifier, template_call, text,
 };
+
+const MAX_LINKED_TEMPLATE_VISITS: usize = 4096;
+
+#[cfg(test)]
+static LAST_TEMPLATE_VISITS: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn last_linked_template_visits() -> usize {
+    LAST_TEMPLATE_VISITS.load(Ordering::Relaxed)
+}
 
 const MODALS: &[&str] = &["dialog", "alert_dialog", "sheet", "drawer"];
 const FLOAT_WRITING_CONTROLS: &[&str] = &["slider", "drag_number"];
@@ -52,6 +63,39 @@ const TRANSIENT_VISUAL_SEGMENTS: &[&str] = &[
     "focus-visible",
 ];
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum ParamSummary {
+    Omitted,
+    Absent,
+    Writable { decl: SourceSpan, path: Vec<String> },
+    LiteralBool(bool),
+    LiteralNull,
+    LiteralConstant(SourceSpan),
+    UnresolvedParam,
+    ReadOnlyDynamic,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct TemplateVisitKey {
+    callee: SourceSpan,
+    params: Vec<ParamSummary>,
+    subscribed_events: Vec<String>,
+}
+
+struct LinkedWalkState {
+    visited: HashSet<TemplateVisitKey>,
+    visits: usize,
+}
+
+impl LinkedWalkState {
+    fn new() -> Self {
+        Self {
+            visited: HashSet::new(),
+            visits: 0,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct CallFrame<'a> {
     call: &'a BlueprintNode,
@@ -59,6 +103,7 @@ struct CallFrame<'a> {
     caller_owners: Vec<&'a BlueprintNode>,
 }
 
+#[derive(Clone)]
 enum PortResolution<'a> {
     Writable {
         decl: &'a BlueprintNode,
@@ -98,12 +143,22 @@ impl<'a> SkinLint<'a> {
 
         let mut owners = Vec::new();
         let mut stack = Vec::new();
+        let mut walk = LinkedWalkState::new();
         for root in entry_points {
             owners.clear();
             stack.clear();
             owners.push(root);
-            self.walk_linked(&root.children, tags, types, &mut owners, &mut stack);
+            self.walk_linked(
+                &root.children,
+                tags,
+                types,
+                &mut owners,
+                &mut stack,
+                &mut walk,
+            );
         }
+        #[cfg(test)]
+        LAST_TEMPLATE_VISITS.store(walk.visits, Ordering::Relaxed);
     }
 
     fn transient_visual_externs(&mut self, types: Option<&TypeGraph>) {
@@ -120,9 +175,12 @@ impl<'a> SkinLint<'a> {
             let Some(path) = path_entry.as_str() else {
                 continue;
             };
-            let has_transient = path.split(['.', '/']).any(|segment| {
-                TRANSIENT_VISUAL_SEGMENTS.contains(&segment.to_ascii_lowercase().as_str())
-            });
+            // Only flag paths whose terminal state segment denotes transient interaction visuals
+            // (so persistent domain preferences like `settings.hover.enabled` do not false-positive).
+            let terminal = path.rsplit(['.', '/']).next().unwrap_or(path);
+            let normalized = terminal.to_ascii_lowercase();
+            let leaf = normalized.strip_prefix("is_").unwrap_or(&normalized);
+            let has_transient = TRANSIENT_VISUAL_SEGMENTS.contains(&leaf);
             if has_transient {
                 self.warn_once(self.warning(
                     path_entry.span,
@@ -143,18 +201,30 @@ impl<'a> SkinLint<'a> {
         types: Option<&TypeGraph>,
         owners: &mut Vec<&'a BlueprintNode>,
         stack: &mut Vec<CallFrame<'a>>,
+        walk: &mut LinkedWalkState,
     ) {
         for node in nodes {
+            if walk.visits >= MAX_LINKED_TEMPLATE_VISITS {
+                return;
+            }
             if matches!(node.tag.as_str(), "style" | "on") || not_rendered(node) {
                 continue;
             }
             if let Some(callee) = template_call(self.blueprint, node) {
                 // Walk any inline children/slots authored on the callsite in caller scope.
                 owners.push(node);
-                self.walk_linked(&node.children, tags, types, owners, stack);
+                self.walk_linked(&node.children, tags, types, owners, stack, walk);
                 owners.pop();
 
-                if stack.len() < 32 && !stack.iter().any(|frame| frame.callee.span == callee.span) {
+                if stack.len() < 32
+                    && walk.visits < MAX_LINKED_TEMPLATE_VISITS
+                    && !stack.iter().any(|frame| frame.callee.span == callee.span)
+                {
+                    let key = build_visit_key(self.blueprint, node, callee, owners, stack);
+                    if !walk.visited.insert(key) {
+                        continue;
+                    }
+                    walk.visits += 1;
                     let caller_owners = owners.clone();
                     stack.push(CallFrame {
                         call: node,
@@ -162,7 +232,14 @@ impl<'a> SkinLint<'a> {
                         caller_owners,
                     });
                     let mut callee_owners = vec![callee];
-                    self.walk_linked(&callee.children, tags, types, &mut callee_owners, stack);
+                    self.walk_linked(
+                        &callee.children,
+                        tags,
+                        types,
+                        &mut callee_owners,
+                        stack,
+                        walk,
+                    );
                     stack.pop();
                 }
                 continue;
@@ -179,7 +256,7 @@ impl<'a> SkinLint<'a> {
             }
 
             owners.push(node);
-            self.walk_linked(&node.children, tags, types, owners, stack);
+            self.walk_linked(&node.children, tags, types, owners, stack, walk);
             owners.pop();
         }
     }
@@ -206,15 +283,30 @@ impl<'a> SkinLint<'a> {
             return;
         }
         let mut parts = Vec::new();
-        let complete = collect_parts(self.blueprint, &control.children, tags, &mut parts, 0);
+        let mut part_owners = owners.to_vec();
+        part_owners.push(control);
+        let mut part_stack = stack.to_vec();
+        let complete = collect_parts_with_frames(
+            self.blueprint,
+            &control.children,
+            tags,
+            &mut part_owners,
+            &mut part_stack,
+            &mut parts,
+            0,
+        );
         let contents: Vec<_> = parts
             .into_iter()
-            .filter(|part| text(part.prop("part")) == Some("content"))
+            .filter(|(part, _)| text(part.prop("part")) == Some("content"))
             .collect();
         if !complete && contents.is_empty() {
             return;
         }
-        if has_effective_handler(control, MODAL_EXIT_EVENTS, &contents, stack) {
+        if has_effective_handler(control, MODAL_EXIT_EVENTS, stack)
+            || contents.iter().any(|(part, frame_stack)| {
+                has_effective_handler(part, MODAL_EXIT_EVENTS, frame_stack)
+            })
+        {
             return;
         }
         let mut item = self.warning(
@@ -309,7 +401,7 @@ impl<'a> SkinLint<'a> {
         if !is_literal_constant || is_literal_null {
             return;
         }
-        if has_effective_handler(control, VALUE_REQUEST_EVENTS, &[], stack) {
+        if has_effective_handler(control, VALUE_REQUEST_EVENTS, stack) {
             return;
         }
         let mut item = self.warning(
@@ -387,6 +479,7 @@ fn resolve_write_expr<'a>(
                 param,
                 head,
                 writable_allowed && from_bind,
+                !from_bind,
             );
         }
         return PortResolution::ReadOnly {
@@ -427,36 +520,125 @@ fn resolve_forward_expr<'a>(
     let PropExpr::Expression(source) = &entry.value else {
         return resolve_readonly_expr(blueprint, entry, owners, stack);
     };
-    let spine = coalesce_leading_paths(source);
-    if let Some(first_path) = spine.first() {
-        let head = first_path[0];
-        if first_path.len() == 1
-            && let Some(param) = template_param(owners, head)
-        {
-            if let Some((frame, rest)) = stack.split_last() {
-                return resolve_caller_arg(blueprint, frame, rest, param, head, writable_allowed);
+    let branches = coalesce_branches(source);
+    if branches.is_empty() {
+        return resolve_readonly_expr(blueprint, entry, owners, stack);
+    }
+
+    let mut supplied_seen = false;
+    let mut null_entry: Option<&'a BlueprintEntry> = None;
+    for (index, branch) in branches.iter().enumerate() {
+        let is_terminal = index + 1 == branches.len();
+        if let Some(path) = parse_identifier_path(branch) {
+            let head = path[0];
+            if path.len() == 1
+                && let Some(param) = template_param(owners, head)
+            {
+                let Some((frame, rest)) = stack.split_last() else {
+                    return PortResolution::ReadOnly {
+                        entry,
+                        is_literal_false: false,
+                        is_literal_null: false,
+                        is_literal_constant: false,
+                        is_unresolved_param: true,
+                    };
+                };
+                // Per spec 3.2: `<=?>` skips Omitted params before the first supplied slot;
+                // once a supplied slot was seen (with a null value), ordinary `??` reads defaults.
+                let branch_writable = writable_allowed && !supplied_seen;
+                match resolve_caller_arg(
+                    blueprint,
+                    frame,
+                    rest,
+                    param,
+                    head,
+                    branch_writable,
+                    supplied_seen,
+                ) {
+                    PortResolution::Omitted | PortResolution::Absent => {
+                        continue;
+                    }
+                    writable @ PortResolution::Writable { .. } => {
+                        if !supplied_seen {
+                            return writable;
+                        }
+                        return PortResolution::ReadOnly {
+                            entry,
+                            is_literal_false: false,
+                            is_literal_null: false,
+                            is_literal_constant: false,
+                            is_unresolved_param: false,
+                        };
+                    }
+                    PortResolution::ReadOnly {
+                        entry: ro_entry,
+                        is_literal_null: true,
+                        ..
+                    } => {
+                        supplied_seen = true;
+                        null_entry.get_or_insert(ro_entry);
+                        continue;
+                    }
+                    other @ PortResolution::ReadOnly { .. } => {
+                        return other;
+                    }
+                }
+            }
+            if !supplied_seen
+                && is_terminal
+                && writable_allowed
+                && let Some(decl) = resolve_value_decl(blueprint, owners, entry.span.file_id, head)
+                && matches!(decl.tag.as_str(), "state" | "extern")
+            {
+                return PortResolution::Writable {
+                    decl,
+                    span: entry.span,
+                    path,
+                    owners: owners.to_vec(),
+                };
             }
             return PortResolution::ReadOnly {
                 entry,
                 is_literal_false: false,
                 is_literal_null: false,
                 is_literal_constant: false,
-                is_unresolved_param: true,
+                is_unresolved_param: false,
             };
         }
-        if writable_allowed
-            && let Some(decl) = resolve_value_decl(blueprint, owners, entry.span.file_id, head)
-            && matches!(decl.tag.as_str(), "state" | "extern")
-        {
-            return PortResolution::Writable {
-                decl,
-                span: entry.span,
-                path: first_path.clone(),
-                owners: owners.to_vec(),
+        if let Some((is_false, is_null, is_const)) = classify_expr_literal(branch) {
+            if is_null {
+                supplied_seen = true;
+                null_entry.get_or_insert(entry);
+                continue;
+            }
+            return PortResolution::ReadOnly {
+                entry,
+                is_literal_false: is_false,
+                is_literal_null: false,
+                is_literal_constant: is_const,
+                is_unresolved_param: false,
             };
         }
+        return PortResolution::ReadOnly {
+            entry,
+            is_literal_false: false,
+            is_literal_null: false,
+            is_literal_constant: false,
+            is_unresolved_param: false,
+        };
     }
-    resolve_readonly_expr(blueprint, entry, owners, stack)
+
+    if let Some(null_entry) = null_entry {
+        PortResolution::ReadOnly {
+            entry: null_entry,
+            is_literal_false: false,
+            is_literal_null: true,
+            is_literal_constant: true,
+            is_unresolved_param: false,
+        }
+    } else {
+        PortResolution::Omitted
+    }
 }
 
 fn resolve_readonly_expr<'a>(
@@ -470,7 +652,7 @@ fn resolve_readonly_expr<'a>(
         && let Some(param) = template_param(owners, path[0])
     {
         if let Some((frame, rest)) = stack.split_last() {
-            return resolve_caller_arg(blueprint, frame, rest, param, path[0], false);
+            return resolve_caller_arg(blueprint, frame, rest, param, path[0], false, true);
         }
         return PortResolution::ReadOnly {
             entry,
@@ -494,9 +676,10 @@ fn resolve_caller_arg<'a>(
     blueprint: &'a UiBlueprint,
     frame: &CallFrame<'a>,
     rest: &[CallFrame<'a>],
-    _param: &'a BlueprintNode,
+    param: &'a BlueprintNode,
     param_name: &str,
     writable_allowed: bool,
+    use_default_on_omit: bool,
 ) -> PortResolution<'a> {
     if frame.call.prop(&format!("bind:{param_name}")).is_some()
         || frame.call.prop(param_name).is_some()
@@ -509,6 +692,21 @@ fn resolve_caller_arg<'a>(
             rest,
             writable_allowed,
         );
+    }
+    if use_default_on_omit && let Some(default_entry) = param.arg(1) {
+        let callee_owners = [frame.callee];
+        let (is_literal_false, is_literal_null, is_literal_constant) =
+            classify_literal(&default_entry.value);
+        if is_literal_constant {
+            return PortResolution::ReadOnly {
+                entry: default_entry,
+                is_literal_false,
+                is_literal_null,
+                is_literal_constant,
+                is_unresolved_param: false,
+            };
+        }
+        return resolve_readonly_expr(blueprint, default_entry, &callee_owners, rest);
     }
     PortResolution::Omitted
 }
@@ -535,28 +733,20 @@ fn resolves_literal_bool<'a>(
     }
 }
 
-fn has_effective_handler(
-    node: &BlueprintNode,
-    events: &[&str],
-    parts: &[&BlueprintNode],
-    stack: &[CallFrame<'_>],
-) -> bool {
-    let targets = std::iter::once(node).chain(parts.iter().copied());
-    for target in targets {
-        for &event in events {
-            if target
-                .prop(&format!("on-{event}"))
-                .is_some_and(|entry| !matches!(entry.value, PropExpr::Literal(UiValue::Null)))
-            {
-                return true;
-            }
+fn has_effective_handler(target: &BlueprintNode, events: &[&str], stack: &[CallFrame<'_>]) -> bool {
+    for &event in events {
+        if target
+            .prop(&format!("on-{event}"))
+            .is_some_and(|entry| !matches!(entry.value, PropExpr::Literal(UiValue::Null)))
+        {
+            return true;
         }
-        for handler in target.children.iter().filter(|child| {
-            child.tag == "on" && text(child.arg(0)).is_some_and(|name| events.contains(&name))
-        }) {
-            if handler_body_is_effective(&handler.children, stack) {
-                return true;
-            }
+    }
+    for handler in target.children.iter().filter(|child| {
+        child.tag == "on" && text(child.arg(0)).is_some_and(|name| events.contains(&name))
+    }) {
+        if handler_body_is_effective(&handler.children, stack) {
+            return true;
         }
     }
     false
@@ -573,23 +763,155 @@ fn handler_body_is_effective(ops: &[BlueprintNode], stack: &[CallFrame<'_>]) -> 
                         // Standalone library template: emitting `self::event` is valid on its own.
                         return true;
                     };
-                    if has_effective_handler(frame.call, &[event_name], &[], rest) {
+                    if has_effective_handler(frame.call, &[event_name], rest) {
                         return true;
                     }
                 } else {
                     return true;
                 }
             }
-            "if" | "else-if" | "else" | "for" | "match" | "match-arm" => {
+            "set" | "write-intent" => return true,
+            "event-if" | "event-match" | "event-arm" | "if" | "else-if" | "else" | "for"
+            | "match" | "match-arm" => {
                 if handler_body_is_effective(&op.children, stack) {
                     return true;
                 }
             }
             "let" => {}
-            _ => return true,
+            _ => {}
         }
     }
     false
+}
+
+fn collect_parts_with_frames<'a>(
+    blueprint: &'a UiBlueprint,
+    nodes: &'a [BlueprintNode],
+    tags: &[CustomTagSpec],
+    owners: &mut Vec<&'a BlueprintNode>,
+    stack: &mut Vec<CallFrame<'a>>,
+    parts: &mut Vec<(&'a BlueprintNode, Vec<CallFrame<'a>>)>,
+    depth: usize,
+) -> bool {
+    if depth == 32 {
+        return false;
+    }
+    let mut complete = true;
+    for node in nodes {
+        if let Some(callee) = template_call(blueprint, node) {
+            if stack.len() < 32 && !stack.iter().any(|frame| frame.callee.span == callee.span) {
+                let caller_owners = owners.clone();
+                stack.push(CallFrame {
+                    call: node,
+                    callee,
+                    caller_owners,
+                });
+                let mut callee_owners = vec![callee];
+                complete &= collect_parts_with_frames(
+                    blueprint,
+                    &callee.children,
+                    tags,
+                    &mut callee_owners,
+                    stack,
+                    parts,
+                    depth + 1,
+                );
+                stack.pop();
+            } else {
+                complete = false;
+            }
+        } else if node.tag == "use" {
+            complete = false;
+        }
+        if node.tag == "slot" {
+            complete = false;
+        }
+        if tags
+            .iter()
+            .any(|tag| tag.tag == node.tag && !tag.parts().is_empty())
+        {
+            continue;
+        }
+        if node.prop("part").is_some() {
+            parts.push((node, stack.clone()));
+        }
+        owners.push(node);
+        complete &= collect_parts_with_frames(
+            blueprint,
+            &node.children,
+            tags,
+            owners,
+            stack,
+            parts,
+            depth + 1,
+        );
+        owners.pop();
+    }
+    complete
+}
+
+fn build_visit_key<'a>(
+    blueprint: &'a UiBlueprint,
+    call: &'a BlueprintNode,
+    callee: &'a BlueprintNode,
+    caller_owners: &[&'a BlueprintNode],
+    stack: &[CallFrame<'a>],
+) -> TemplateVisitKey {
+    let params = callee
+        .children
+        .iter()
+        .filter(|child| child.tag == "param")
+        .filter_map(|param| text(param.arg(0)))
+        .map(|name| {
+            if call.prop(&format!("bind:{name}")).is_none() && call.prop(name).is_none() {
+                return ParamSummary::Omitted;
+            }
+            match resolve_port(blueprint, call, name, caller_owners, stack, true) {
+                PortResolution::Writable { decl, path, .. } => ParamSummary::Writable {
+                    decl: decl.span,
+                    path: path.into_iter().map(str::to_owned).collect(),
+                },
+                PortResolution::ReadOnly {
+                    entry,
+                    is_literal_null: true,
+                    ..
+                } => {
+                    let _ = entry;
+                    ParamSummary::LiteralNull
+                }
+                PortResolution::ReadOnly {
+                    entry,
+                    is_literal_constant: true,
+                    ..
+                } => match entry.value {
+                    PropExpr::Literal(UiValue::Bool(b)) => ParamSummary::LiteralBool(b),
+                    _ => ParamSummary::LiteralConstant(entry.span),
+                },
+                PortResolution::ReadOnly {
+                    is_unresolved_param: true,
+                    ..
+                } => ParamSummary::UnresolvedParam,
+                PortResolution::ReadOnly { .. } => ParamSummary::ReadOnlyDynamic,
+                PortResolution::Omitted => ParamSummary::Omitted,
+                PortResolution::Absent => ParamSummary::Absent,
+            }
+        })
+        .collect();
+    let mut subscribed_events: Vec<String> = callee
+        .children
+        .iter()
+        .filter(|child| child.tag == "event")
+        .filter_map(|event| text(event.arg(0)))
+        .filter(|event_name| has_effective_handler(call, &[event_name], stack))
+        .map(str::to_owned)
+        .collect();
+    subscribed_events.sort_unstable();
+    subscribed_events.dedup();
+    TemplateVisitKey {
+        callee: callee.span,
+        params,
+        subscribed_events,
+    }
 }
 
 fn classify_literal(value: &PropExpr) -> (bool, bool, bool) {
@@ -601,10 +923,25 @@ fn classify_literal(value: &PropExpr) -> (bool, bool, bool) {
     }
 }
 
-fn simple_path(entry: &BlueprintEntry) -> Option<Vec<&str>> {
-    let (PropExpr::WriteTarget(raw) | PropExpr::Expression(raw)) = &entry.value else {
-        return None;
-    };
+fn classify_expr_literal(raw: &str) -> Option<(bool, bool, bool)> {
+    let trimmed = raw.trim();
+    match trimmed {
+        "false" => Some((true, false, true)),
+        "true" => Some((false, false, true)),
+        "null" => Some((false, true, true)),
+        _ => {
+            if (trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2)
+                || trimmed.parse::<f64>().is_ok()
+            {
+                Some((false, false, true))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn parse_identifier_path(raw: &str) -> Option<Vec<&str>> {
     let mut value = raw.trim();
     while let Some(inner) = value
         .strip_prefix('(')
@@ -612,11 +949,21 @@ fn simple_path(entry: &BlueprintEntry) -> Option<Vec<&str>> {
     {
         value = inner.trim();
     }
+    if matches!(value, "true" | "false" | "null") {
+        return None;
+    }
     let parts: Vec<_> = value.split('.').map(str::trim).collect();
     (!parts.is_empty() && parts.iter().all(|part| identifier(part))).then_some(parts)
 }
 
-fn coalesce_leading_paths(source: &str) -> Vec<Vec<&str>> {
+fn simple_path(entry: &BlueprintEntry) -> Option<Vec<&str>> {
+    let (PropExpr::WriteTarget(raw) | PropExpr::Expression(raw)) = &entry.value else {
+        return None;
+    };
+    parse_identifier_path(raw)
+}
+
+fn coalesce_branches(source: &str) -> Vec<&str> {
     let parsed = fret_syntax::parse_expr(source);
     if !parsed.is_ok() {
         return Vec::new();
@@ -633,9 +980,10 @@ fn coalesce_leading_paths(source: &str) -> Vec<Vec<&str>> {
     ranges
         .into_iter()
         .filter_map(|range| {
-            let slice = source.get(range.start as usize..range.end as usize)?.trim();
-            let parts: Vec<_> = slice.split('.').map(str::trim).collect();
-            (!parts.is_empty() && parts.iter().all(|part| identifier(part))).then_some(parts)
+            source
+                .get(range.start as usize..range.end as usize)
+                .map(str::trim)
+                .filter(|slice| !slice.is_empty())
         })
         .collect()
 }
