@@ -34,7 +34,7 @@ style (.app-empty-state-description) {
     color: $(text.secondary)
     font-family: $(font.ui)
     font-size: $(font.size-md)
-    line-height: 20px
+    line-height: "1.42857143x"
     text-align: "center"
 }
 style (.app-empty-state-actions) {

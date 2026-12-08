@@ -18,7 +18,7 @@ style (.app-tag-label) {
     font-family: $(font.ui)
     font-size: $(font.size-sm)
     font-weight: 500
-    line-height: 18px
+    line-height: "1.3846154x"
     wrap: false
 }
 export template Tag {

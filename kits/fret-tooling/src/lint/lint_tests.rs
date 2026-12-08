@@ -1528,3 +1528,81 @@ template Main {
         0,
     );
 }
+
+#[test]
+fn w143_fixed_px_line_height_with_scalable_rem_font_warns_while_relative_multipliers_pass() {
+    let count = |body: &str, expected: usize| {
+        let source = format!("@fret(1)\n{body}\n");
+        let blueprint = parse_blueprint(&source).unwrap();
+        let mut provider = MemoryAssetProvider::default();
+        let (compiled, diagnostics) = check_blueprint(&blueprint, &mut provider, &standard_tags());
+        assert!(compiled.is_some(), "{diagnostics:?}");
+        let hits: Vec<_> = diagnostics
+            .into_iter()
+            .filter(|issue| {
+                issue.code == "W143_FIXED_LINE_HEIGHT_WITH_SCALABLE_FONT"
+                    && issue.severity == Severity::Warning
+            })
+            .collect();
+        assert_eq!(hits.len(), expected, "{hits:?}\nsource:\n{source}");
+    };
+
+    // 1. Direct `rem` font-size + fixed `px` line-height in style -> W143 = 1.
+    count(
+        r#"style (.body) {
+    font-size: 1rem
+    line-height: 20px
+}
+template Main { text("Hello") { class: "body" } }"#,
+        1,
+    );
+
+    // 2. Tokenized `rem` font-size + fixed `px` line-height -> W143 = 1.
+    count(
+        r#"@tokens {
+    export font.size-md: Length = 0.875rem
+}
+style (.body) {
+    font-size: $(font.size-md)
+    line-height: 20px
+}
+template Main { text("Hello") { class: "body" } }"#,
+        1,
+    );
+
+    // 3. Relative multiplier `"1.428571x"` with `rem` font-size -> W143 = 0.
+    count(
+        r#"@tokens {
+    export font.size-md: Length = 0.875rem
+}
+style (.body) {
+    font-size: $(font.size-md)
+    line-height: "1.428571x"
+}
+template Main { text("Hello") { class: "body" } }"#,
+        0,
+    );
+
+    // 4. Fixed `px` font-size + fixed `px` line-height -> W143 = 0.
+    count(
+        r#"style (.hud) {
+    font-size: 14px
+    line-height: 18px
+}
+template Main { text("HP") { class: "hud" } }"#,
+        0,
+    );
+
+    // 5. Dynamic `max(22px, $(font.size-sm) * 1.5)` expression -> W143 = 0.
+    count(
+        r#"@tokens {
+    export font.size-sm: Length = 0.8125rem
+}
+style (.row) {
+    font-size: $(font.size-sm)
+    line-height: max(22px, $(font.size-sm) * 1.5)
+}
+template Main { text("Item") { class: "row" } }"#,
+        0,
+    );
+}

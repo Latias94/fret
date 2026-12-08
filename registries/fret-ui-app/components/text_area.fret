@@ -60,7 +60,7 @@ style (.app-text-area-editor) {
     placeholder-color: $(text.placeholder)
     font-family: $(font.ui)
     font-size: $(font.size-md)
-    line-height: 20px
+    line-height: "1.42857143x"
     vertical-align: "top"
     cursor: "text"
 }
@@ -77,7 +77,7 @@ style (.app-text-area-hint) {
     color: $(text.secondary)
     font-family: $(font.ui)
     font-size: $(font.size-sm)
-    line-height: 20px
+    line-height: "1.53846154x"
 }
 style (.app-text-area-hint.error) {
     color: $(status.danger)

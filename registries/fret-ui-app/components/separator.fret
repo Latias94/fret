@@ -27,7 +27,7 @@ style (.app-separator-label) {
     font-family: $(font.ui)
     font-size: $(font.size-sm)
     font-weight: 500
-    line-height: 20px
+    line-height: "1.53846154x"
 }
 export template Separator {
     param orientation: String = "horizontal"

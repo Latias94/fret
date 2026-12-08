@@ -97,7 +97,7 @@ layer components {
         color: $(text.primary)
         font-family: $(font.ui)
         font-size: $(font.size-sm)
-        line-height: 16px
+        line-height: "1.4545455x"
         text-box-trim: "cap-alphabetic"
     }
     style (.studio-console-search:focus-visible) {
@@ -186,7 +186,7 @@ layer components {
         min-width: 0px
         font-family: $(font.ui)
         font-size: $(font.size-sm)
-        line-height: 16px
+        line-height: "1.4545455x"
         color: $(text.secondary)
         white-space: "pre-wrap"
         overflow-wrap: "anywhere"

@@ -1375,6 +1375,136 @@ fn app_input_group_grows_to_fit_text_affixes_at_double_text_scale() {
 }
 
 #[test]
+fn avatar_scrub_handle_and_log_detail_scale_without_clipping_at_double_text_scale() {
+    // 1. @fret-ui/app Avatar scales with root rem so two-letter initials do not truncate at 2x text scale.
+    let mut app_ui = mount(
+        "app",
+        "dark",
+        r#"Avatar(label: "Ada Lovelace", initials: "AL")"#,
+        DataStore::new(),
+    );
+    settle(&mut app_ui);
+    let avatar = keyed(&app_ui, "avatar");
+    assert_eq!(visual(&app_ui, avatar).width, 32.0);
+    assert_eq!(visual(&app_ui, avatar).height, 32.0);
+
+    let mut viewport =
+        fret_core::layout::ViewportMetrics::new(SIZE.map(|dimension| dimension as f32));
+    viewport.root_font_size *= 2.0;
+    app_ui.set_viewport(viewport);
+    settle(&mut app_ui);
+
+    let scaled_avatar = visual(&app_ui, avatar);
+    assert_eq!(scaled_avatar.width, 64.0);
+    assert_eq!(scaled_avatar.height, 64.0);
+    let avatar_glyphs: Vec<_> = text_glyphs_with_clip(&app_ui).collect();
+    assert_glyph_text(
+        &app_ui,
+        &avatar_glyphs
+            .iter()
+            .map(|(_, glyph, _)| *glyph)
+            .collect::<Vec<_>>(),
+        "AL",
+    );
+    let mut outlines = ScaleContext::new();
+    for (_, glyph, clip) in avatar_glyphs {
+        let ink = glyph_outline(&app_ui, &mut outlines, glyph);
+        let clip = clip.expect("avatar initials sit inside clipped avatar");
+        assert!(contains_ink(clip, ink), "ink {ink:?}, clip {clip:?}");
+    }
+
+    // 2. @fret-ui/studio ScrubNumber handle and LogRow detail line-height scale proportionally at 2x text scale.
+    let mut store = DataStore::new();
+    let exposure = store.path("exposure");
+    assert!(store.set(exposure, 0.8_f64.into()));
+    let log_entry = store.path("log_entry");
+    assert!(store.set(
+        log_entry,
+        record([
+            ("id", text("row-1")),
+            ("time", text("09:41:02")),
+            ("level", text("info")),
+            ("message", text("Scene loaded")),
+            ("detail", text("First line\nSecond line")),
+        ]),
+    ));
+    let mut studio_ui = mount_fixture(
+        "studio",
+        format!(
+            r#"
+            @fret(1)
+
+            import "@fret-ui/studio/index.fret"
+            import "@fret-ui/studio/themes/dark.fret"
+            extern exposure: Number?
+            extern log_entry: LogEntry?
+            template Fixture {{
+                box &canvas {{
+                    key: "canvas"
+                    width: {}px
+                    height: {}px
+                    padding: 20px
+                    gap: 12px
+                    flex-direction: "column"
+                    align-items: "start"
+                    bg: $(surface.base)
+                    ScrubNumber(target <=> exposure, label: "EV", accessible_name: "Exposure") {{
+                        root {{ width: 220px }}
+                    }}
+                    LogRow(entry: log_entry) {{
+                        root {{ width: 420px }}
+                    }}
+                }}
+            }}
+            "#,
+            SIZE[0], SIZE[1]
+        ),
+        store,
+    );
+    settle(&mut studio_ui);
+    let handle_1x = visual(&studio_ui, keyed(&studio_ui, "scrub-handle"));
+    let detail_1x = visual(&studio_ui, keyed(&studio_ui, "detail"));
+    assert_eq!(handle_1x.width, 24.0);
+    assert_eq!(detail_1x.height, 32.0);
+
+    studio_ui.set_viewport(viewport);
+    settle(&mut studio_ui);
+    let handle_2x = visual(&studio_ui, keyed(&studio_ui, "scrub-handle"));
+    let detail_2x = visual(&studio_ui, keyed(&studio_ui, "detail"));
+    assert!(
+        handle_2x.width >= 48.0,
+        "scrub handle should scale with rem at 2x text scale: {handle_2x:?}"
+    );
+    assert!(
+        detail_2x.height >= 63.0,
+        "two-line detail line-height should scale from 32px to ~64px at 2x text scale: {detail_2x:?}"
+    );
+    let ev_glyphs: Vec<_> = text_glyphs_with_clip(&studio_ui)
+        .filter(|(_, glyph, _)| {
+            glyph.x >= handle_2x.x
+                && glyph.x <= handle_2x.x + handle_2x.width
+                && glyph.y >= handle_2x.y
+                && glyph.y <= handle_2x.y + handle_2x.height
+        })
+        .collect();
+    assert_glyph_text(
+        &studio_ui,
+        &ev_glyphs
+            .iter()
+            .map(|(_, glyph, _)| *glyph)
+            .collect::<Vec<_>>(),
+        "EV",
+    );
+    for (_, glyph, _) in ev_glyphs {
+        let ink = glyph_outline(&studio_ui, &mut outlines, glyph);
+        assert!(
+            contains_ink(handle_2x, ink),
+            "EV glyph ink {ink:?} must fit inside scrub handle {handle_2x:?}"
+        );
+    }
+}
+
+#[test]
 fn registered_disabled_commands_keep_disabled_ink_and_cursor_while_hovered() {
     for (registry, body) in [
         ("app", "CommandPalette(open <=> overlay_open)"),

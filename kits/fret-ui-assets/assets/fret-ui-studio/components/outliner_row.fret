@@ -73,7 +73,7 @@ style (.studio-outliner-label) {
     flex-grow: 1
     font-family: $(font.ui)
     font-size: $(font.size-md)
-    line-height: 20px
+    line-height: "1.6666667x"
     color: $(text.primary)
     text-box-trim: "cap-alphabetic"
     vertical-align: "center"
