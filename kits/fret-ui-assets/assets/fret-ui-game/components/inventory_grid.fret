@@ -6,6 +6,8 @@ import "../tokens.fret"
 
 style (.game-inv-slot) {
     position: "relative"
+    flex-direction: "column"
+    align-items: "stretch"
     min-width: 56px * $(view.scale)
     min-height: 56px * $(view.scale)
     padding: $(hud.space-xs) * $(view.scale)
@@ -40,6 +42,7 @@ style (.game-inv-label) {
     font-weight: 600
 }
 style (.game-inv-qty) {
+    align-self: "end"
     color: $(hud.muted)
     font-family: $(hud.font)
     font-size: $(hud.label-size) * $(view.scale)

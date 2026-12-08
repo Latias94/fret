@@ -1,7 +1,10 @@
 use std::time::Duration;
 
 use fret_base::CONTROL_TAGS;
-use fret_core::{InputEvent, KeyCode, KeyStroke, layout::ViewportMetrics};
+use fret_core::{
+    InputEvent, KeyCode, KeyStroke,
+    layout::{Direction, ViewportMetrics},
+};
 use fret_data::{
     DataStore, SurfaceEnvironment,
     asset::{AssetUri, LoadOutcome, load_blueprint},
@@ -260,4 +263,85 @@ fn hud_kit_suite_projected_telemetry_remains_painted_and_field_does_not_collapse
             "projected HUD node `{key}` must stay paint-eligible so GameHudMount projections draw"
         );
     }
+}
+
+#[test]
+fn cross_hotbar_preserves_physical_gamepad_ltr_geometry_in_rtl() {
+    let blueprint = load_story("@fret-ui/stories/game/hud_kit_suite.fret");
+    let mut ui = FretTester::mount_with_store(
+        blueprint,
+        "Story",
+        (1024.0, 816.0),
+        &standard_tags(),
+        DataStore::new(),
+    )
+    .expect("@fret-ui/hud kit suite story must mount");
+    ui.tree.set_root_language(Direction::Rtl, None);
+    ui.pump(Duration::from_millis(16)).unwrap();
+
+    let bounds_by_label = |label: &str| {
+        let node = ui
+            .mounted()
+            .unwrap()
+            .live_nodes()
+            .find(|&id| {
+                ui.tree
+                    .semantic_node(id)
+                    .is_some_and(|sem| sem.label.as_deref() == Some(label))
+            })
+            .unwrap_or_else(|| panic!("missing CrossHotbar node labelled `{label}`"));
+        ui.tree.bounds(node).expect("node bounds")
+    };
+
+    // Physical left trigger (LT) must stay left of right trigger (RT) even under RTL.
+    let lt = bounds_by_label("LT");
+    let rt = bounds_by_label("RT");
+    assert!(
+        lt.x < rt.x,
+        "LT trigger cluster must remain physically left of RT in RTL (lt={lt:?}, rt={rt:?})"
+    );
+
+    // Physical West face button (X / Ward) must stay left of East face button (B / Roll) under RTL.
+    let west = bounds_by_label("X, Ward");
+    let east = bounds_by_label("B, Roll");
+    assert!(
+        west.x < east.x,
+        "West face button must remain physically left of East face button in RTL (west={west:?}, east={east:?})"
+    );
+}
+
+#[test]
+fn inventory_slot_card_stacks_label_quantity_and_cooldown_vertically() {
+    let blueprint = load_story("@fret-ui/stories/game/tactical_hud.fret");
+    let mut ui = FretTester::mount_with_store(
+        blueprint,
+        "Story",
+        (960.0, 720.0),
+        &standard_tags(),
+        DataStore::new(),
+    )
+    .expect("tactical HUD story must mount");
+    ui.pump(Duration::from_millis(16)).unwrap();
+
+    let text_bounds = |needle: &str| {
+        let node = ui
+            .mounted()
+            .unwrap()
+            .live_nodes()
+            .find(|&id| {
+                matches!(
+                    ui.tree.kind(id),
+                    Some(fret_core::NodeKind::Text(text)) if text.as_str() == needle
+                )
+            })
+            .unwrap_or_else(|| panic!("missing text node `{needle}`"));
+        ui.tree.bounds(node).expect("text bounds")
+    };
+
+    let label = text_bounds("Medkit");
+    let qty = text_bounds("x3");
+    assert!(
+        qty.y >= label.y + label.height,
+        "InventorySlotCard must stack quantity below label vertically instead of squishing horizontally (label={label:?}, qty={qty:?})"
+    );
 }

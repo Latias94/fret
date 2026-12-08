@@ -76,6 +76,10 @@ impl NumberEditor {
             self.retired,
             "numeric edit reused a retired receipt key"
         );
+        let changed = self.draft.as_ref().is_none_or(|draft| draft.text != text);
+        if changed && matches!(self.issue, Some(Issue::Rejected)) {
+            self.issue = None;
+        }
         self.draft = Some(Draft {
             value,
             text,

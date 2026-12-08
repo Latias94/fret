@@ -147,7 +147,7 @@ layer components {
         width: 100%
         flex-wrap: "wrap"
         align-items: "center"
-        gap: $(space.xs)
+        gap: $(space.sm)
     }
     style (.studio-palette-command) {
         height: $(density.input)
