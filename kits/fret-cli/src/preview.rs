@@ -1,6 +1,7 @@
 mod fixture;
 mod inspect;
 mod interaction;
+mod metrics;
 mod pixels;
 mod probe;
 
@@ -36,13 +37,18 @@ use serde_json::Value;
 
 use crate::{CliResult, files::Sources, next, set_once, source_option, utf8};
 
-use self::{fixture::Fixture, inspect::NodeLocation, pixels::CpuReport};
+use self::{
+    fixture::Fixture,
+    inspect::NodeLocation,
+    metrics::{FrameWork, Metrics, WorkStage},
+    pixels::CpuReport,
+};
 
 pub(super) const USAGE: &str = "Usage: fret preview <source.fret> [--entry <template>] [--check] \
 [-o|--output|--out <preview.png>] [--format human|json] [--theme light|dark|high-contrast] \
 [--size <width>x<height>] [--scale <dpi-scale>] [--rtl] [--pseudo-l10n] [--data <mock.json>] \
 [--text-scale <factor>] [--focus <key>] [--resting-border <key>] \
-[--oracle] [--overlay <annotated.png>] \
+[--oracle] [--trace] [--overlay <annotated.png>] \
 [--backend cpu|gpu] [--root <dir>] [--package @org/pkg=<dir>]... [--builtin]";
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize)]
@@ -87,6 +93,9 @@ pub(super) struct PreviewOptions {
     pub probe_first_focus: bool,
     #[serde(skip)]
     pub check_interactive: bool,
+    /// Emit the same per-step work counts in human output as in the check report.
+    #[serde(skip)]
+    pub trace: bool,
 }
 
 impl Default for PreviewOptions {
@@ -109,6 +118,7 @@ impl Default for PreviewOptions {
             resting_border: None,
             probe_first_focus: false,
             check_interactive: false,
+            trace: false,
         }
     }
 }
@@ -126,6 +136,10 @@ pub(super) struct PreviewReport {
     backend: PreviewBackend,
     fixture: Fixture,
     oracle: OracleReport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    metrics: Option<Metrics>,
+    #[serde(skip)]
+    trace: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     overlay: Option<Vec<oracle::OverlayMark>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -255,6 +269,9 @@ impl PreviewReport {
             backend: options.backend,
             fixture: Fixture::new(options)?,
             oracle: OracleReport::default(),
+            metrics: (options.check_interactive || options.audit || options.trace)
+                .then(Metrics::default),
+            trace: options.trace,
             overlay: None,
             synthesis: None,
             phases: Phases::default(),
@@ -319,6 +336,38 @@ impl PreviewReport {
             .repro
             .get_or_insert_with(|| self.fixture.oracle_repro());
         self.oracle.push(finding);
+    }
+
+    fn record_work(&mut self, probe: &mut probe::PreviewProbe<'_>, stage: WorkStage) {
+        if let Some(metrics) = &mut self.metrics
+            && let Some(work) = &mut probe.work
+        {
+            work.flush(metrics, stage);
+        }
+    }
+
+    fn inspect_resting(&mut self, probe: &mut probe::PreviewProbe<'_>, public_draw: &DrawList) {
+        let Some(metrics) = &mut self.metrics else {
+            return;
+        };
+        let quads = oracle::inspect_resting_quads(public_draw, probe.input.scale_factor());
+        let glyphs = oracle::inspect_glyph_descenders(
+            probe.runtime.tree,
+            probe.input.root,
+            probe.runtime.text,
+            probe.runtime.draw_list,
+            probe.input.scale_factor(),
+        );
+        metrics.fs_simple_ratio = quads.ratio();
+        metrics.glyph_descender_self_clip =
+            (glyphs.sampled_glyphs > 0).then_some(if glyphs.findings.is_empty() {
+                OracleVerdict::Pass
+            } else {
+                OracleVerdict::Fail
+            });
+        for finding in quads.finding().into_iter().chain(glyphs.findings) {
+            self.record_oracle(finding);
+        }
     }
 
     fn fail(
@@ -493,6 +542,11 @@ impl PreviewReport {
         }
         if let Some(cpu) = &self.cpu {
             cpu.write_text(out)?;
+        }
+        if self.trace
+            && let Some(metrics) = &self.metrics
+        {
+            metrics.write_trace(out)?;
         }
         if let Some(overlay) = &self.overlay {
             for mark in overlay {
@@ -712,6 +766,7 @@ fn preview_candidate(
                             ..options.clone()
                         };
                         let mut control = PreviewReport::new(uri, &control_options)?;
+                        control.metrics = None;
                         control.entry.clone_from(&report.entry);
                         render_entry(
                             &mut control,
@@ -915,6 +970,10 @@ fn render_entry(
     };
 
     let mut text = fixture::text_cache();
+    let work = report
+        .metrics
+        .as_ref()
+        .map(|_| FrameWork::start(&mut tree, &mut text));
     let mut paint_cache = PaintCache::new();
     let skin_suite = matches!(mode, RenderMode::SkinSuite { .. });
     let mut draw_list = DrawList::new();
@@ -938,14 +997,18 @@ fn render_entry(
         base: &mut base,
         mounted: &mut mounted,
         input,
+        work,
     };
-    let settled = match probe.settle(warmup) {
+    let settled = probe.settle(warmup);
+    report.record_work(&mut probe, WorkStage::Resting);
+    let settled = match settled {
         Ok(samples) => samples,
         Err(error) => {
             report.blueprint_error(Phase::Mount, &error, tags);
             return Ok(None);
         }
     };
+    let mut renderer_warm = settled.idle.is_quiet();
     report.fixture.sampled_frames = settled.sampled_frames;
     report.record_oracle(settled.wake);
     if let Some(key) = &options.resting_border {
@@ -960,16 +1023,24 @@ fn render_entry(
             );
         }
     }
+    let probes_focus = options.focus.is_some() || options.probe_first_focus;
+    let mut public_paint = PaintCache::new();
+    let mut public_draw = DrawList::new();
+    let mut public_extracted = probes_focus || (report.metrics.is_some() && renderer_warm);
+    if public_extracted {
+        probe.extract_public(&mut public_paint, &mut public_draw);
+    }
+    if renderer_warm {
+        report.inspect_resting(&mut probe, &public_draw);
+    }
     let mut focus_sample = None;
-    if options.focus.is_some() || options.probe_first_focus {
+    if probes_focus {
         let baseline = oracle::FocusBaseline::capture_with_dpi(
             probe.runtime.tree,
             probe.runtime.tree.node_ids(),
             options.scale,
         );
-        let mut resting_paint = PaintCache::new();
-        let mut resting_draw = DrawList::new();
-        probe.extract_public(&mut resting_paint, &mut resting_draw);
+        public_extracted = false;
         let focused = match probe.focus(options.focus.as_deref()) {
             Ok(focused) => focused,
             Err(error) => {
@@ -977,14 +1048,22 @@ fn render_entry(
                 return Ok(None);
             }
         };
-        if focused {
-            let settled = match probe.settle(warmup) {
+        let focus_settlement = if focused || report.metrics.is_some() {
+            let settled = probe.settle(warmup);
+            report.record_work(&mut probe, WorkStage::Focus);
+            let settled = match settled {
                 Ok(samples) => samples,
                 Err(error) => {
                     report.blueprint_error(Phase::Mount, &error, tags);
                     return Ok(None);
                 }
             };
+            renderer_warm = settled.idle.is_quiet();
+            Some(settled)
+        } else {
+            None
+        };
+        if let Some(settled) = focus_settlement.filter(|_| focused) {
             report.fixture.sampled_frames = settled.sampled_frames;
             let tree = &*probe.runtime.tree;
             let key = tree
@@ -1004,7 +1083,7 @@ fn render_entry(
             let mut finding = settled.wake;
             finding.repro = Some(repro.clone());
             report.record_oracle(finding);
-            focus_sample = Some((baseline, resting_draw, repro));
+            focus_sample = Some((baseline, std::mem::take(&mut public_draw), repro));
         } else if options.focus.is_some() {
             report.oracle.cannot_satisfy(
                 vec!["keyboard_focus".into(), "focus_indicator".into()],
@@ -1012,12 +1091,10 @@ fn render_entry(
             );
         }
     }
-    let mut public_paint = PaintCache::new();
-    let mut public_draw = DrawList::new();
     if focus_sample.is_some() {
         public_paint.enable_damage_tracking();
     }
-    if !skin_suite || focus_sample.is_some() {
+    if !public_extracted && (!skin_suite || focus_sample.is_some()) {
         probe.extract_public(&mut public_paint, &mut public_draw);
     }
     if let Some((baseline, resting_draw, repro)) = focus_sample {
@@ -1142,6 +1219,7 @@ fn render_entry(
             target,
             updates,
         );
+        report.record_work(&mut probe, WorkStage::Interaction);
         report.limit(PIXEL_PHASE, "headless_suite", "rasterization", None);
         return Ok(None);
     }
@@ -1160,11 +1238,16 @@ fn render_entry(
         &mut public_draw,
         probe.runtime.text,
         options.png,
+        renderer_warm,
     );
     if patch_mount.is_none() && (options.check_interactive || options.audit) {
         interaction::inspect_preview_oracles(report, &mut probe);
+        report.record_work(&mut probe, WorkStage::Interaction);
     }
     if let Some(patch_mount) = patch_mount {
+        if probe.work.is_some() {
+            tree.set_observer(None);
+        }
         *patch_mount = Some(PatchPreview {
             tree,
             store,
@@ -1216,6 +1299,7 @@ pub(super) fn run_with_defaults(
                 options.audit = true;
             }
             Some("--oracle") => options.audit = true,
+            Some("--trace") => options.trace = true,
             Some("--data") => set_once(&mut data, PathBuf::from(value()?), "--data")?,
             Some("--check") => check = true,
             Some("--suite") if skin_check => {
@@ -1269,6 +1353,7 @@ pub(super) fn run_with_defaults(
     let input = input.ok_or(USAGE)?;
     options.data = data.as_deref().map(read_mock).transpose()?;
     options.png = output.is_some();
+    options.check_interactive = check;
     if options.overlay && matches!(options.backend, PreviewBackend::Gpu) {
         return Err("--overlay requires --backend cpu".into());
     }
@@ -1284,7 +1369,6 @@ pub(super) fn run_with_defaults(
         let mut provider = files.into_provider()?;
         return crate::skin::check_suite(&mut *provider, &uri, &options, json);
     }
-    options.check_interactive = check;
     let baseline = if check {
         load_audit_baseline(&files, &uri)?
     } else {

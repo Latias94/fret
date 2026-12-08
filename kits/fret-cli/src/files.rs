@@ -9,7 +9,7 @@ use fret_data::asset::{
     AssetBytes, AssetProvider, AssetStatus, AssetUri, CompositeAssetProvider, PackageRoots,
 };
 use fret_tooling::registry_lock::FRET_LOCK_FILE;
-use fret_ui_assets::BuiltinAssetProvider;
+use fret_ui_assets::{AssetKind, BuiltinAssetProvider};
 
 use super::CliResult;
 
@@ -383,6 +383,9 @@ impl AssetProvider for FilesProvider<'_> {
     fn package_roots(&self) -> &PackageRoots {
         self.0.package_roots()
     }
+    fn companion_palette_candidates(&self, package: &str) -> Vec<AssetUri> {
+        self.0.companion_palette_candidates(package)
+    }
     fn fetch(&mut self, uri: &str) -> AssetStatus {
         self.0.read(uri)
     }
@@ -396,6 +399,27 @@ impl AssetProvider for Files {
         &self.roots
     }
 
+    fn companion_palette_candidates(&self, package: &str) -> Vec<AssetUri> {
+        let mut candidates = self.disk_palette_candidates(package).unwrap_or_default();
+        if self.builtin {
+            let builtin = BuiltinAssetProvider::new();
+            let assets = builtin
+                .manifest()
+                .packages
+                .iter()
+                .find(|entry| entry.package_id == package)
+                .into_iter()
+                .flat_map(|entry| &entry.assets);
+            candidates.extend(
+                assets
+                    .filter(|asset| asset.kind == AssetKind::Blueprint)
+                    .filter_map(|asset| builtin.package_roots().resolve(&asset.uri).ok())
+                    .filter(|uri| uri.companion_palette_directory_scope() == Some(package)),
+            );
+        }
+        candidates
+    }
+
     fn fetch(&mut self, uri: &str) -> AssetStatus {
         self.read(uri)
     }
@@ -405,6 +429,31 @@ impl AssetProvider for Files {
 }
 
 impl Files {
+    fn disk_palette_candidates(&self, package: &str) -> Option<Vec<AssetUri>> {
+        let base = &self.packages.get(package)?.directory;
+        self.pinned_root().verify().ok()?;
+        base.verify().ok()?;
+        let directory = base.path().join("themes");
+        if !directory.symlink_metadata().ok()?.is_dir() {
+            return None;
+        }
+        let candidates = fs::read_dir(&directory)
+            .ok()?
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+            .filter_map(|entry| {
+                let name = entry.file_name();
+                self.roots
+                    .resolve(&format!("{package}/themes/{}", name.to_str()?))
+                    .ok()
+            })
+            .filter(|uri| uri.companion_palette_directory_scope() == Some(package))
+            .collect();
+        base.verify().ok()?;
+        self.pinned_root().verify().ok()?;
+        Some(candidates)
+    }
+
     fn read(&self, uri: &str) -> AssetStatus {
         let resolved = match self.roots.resolve(uri) {
             Ok(resolved) => resolved,

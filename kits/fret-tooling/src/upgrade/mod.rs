@@ -19,6 +19,7 @@ use thiserror::Error;
 
 use crate::{
     ByteSpan,
+    diagnostics::BlueprintChecks,
     overlay::ProjectionOverlay,
     registry_lock::{self, ProjectionLock, validate_relative_path},
     sha256,
@@ -590,7 +591,9 @@ fn check_candidate(
                 .iter()
                 .map(|dep| dep.uri.as_str().to_owned()),
         );
-        let (_, diagnostics) = crate::check_blueprint(&blueprint, &mut provider, tags);
+        let mut checks = BlueprintChecks::with_library_palettes();
+        let (_, mut diagnostics) = checks.check(&blueprint, &mut provider, tags);
+        diagnostics.extend(checks.finish());
         if let Some(error) = diagnostics
             .iter()
             .find(|item| item.severity == crate::Severity::Error)

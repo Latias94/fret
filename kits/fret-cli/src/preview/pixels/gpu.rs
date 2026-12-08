@@ -2,8 +2,12 @@ use std::{sync::mpsc, time::Duration};
 
 use fret_core::text::TextLayoutCache;
 use fret_render::{Color, ColorTransfer, DrawCmd, DrawList, Rect, UiSurface};
-use fret_wgpu::{BackdropSource, PassTargetKey, UiRenderPass, WgpuUiRenderer};
+use fret_tooling::oracle::warmed_upload_finding;
+use fret_wgpu::{
+    BackdropSource, FrameStats, PassTargetKey, UiPassState, UiRenderPass, WgpuUiRenderer,
+};
 
+use super::super::metrics::{GpuAdapter, WorkCounts, WorkStage};
 use super::{CliResult, PIXEL_PHASE, PreviewReport};
 
 const TARGET: PassTargetKey = PassTargetKey::new(wgpu::TextureFormat::Rgba8UnormSrgb);
@@ -13,10 +17,19 @@ pub(super) fn rasterize(
     surface: UiSurface,
     list: &mut DrawList,
     text: &TextLayoutCache,
+    settled: bool,
 ) -> CliResult<Vec<u8>> {
     skip_host_draws(report, list);
     let instance = wgpu::Instance::default();
     let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    if let Some(metrics) = &mut report.metrics {
+        let info = adapter.get_info();
+        metrics.gpu_adapter = Some(GpuAdapter {
+            name: info.name,
+            backend: format!("{:?}", info.backend),
+            device_type: format!("{:?}", info.device_type),
+        });
+    }
     let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
     let [width, height] = report.fixture.pixel_size;
     let row_bytes = width * 4;
@@ -48,29 +61,20 @@ pub(super) fn rasterize(
     let mut renderer = WgpuUiRenderer::new(&device, &adapter)?;
     let mut state = renderer.create_pass_state();
     state.set_glyph_display_transfer(ColorTransfer::Srgb);
-    renderer.prepare_with_resolver(&mut state, &queue, list, TARGET, surface, text)?;
+    let initial =
+        renderer.prepare_with_resolver(&mut state, &queue, list, TARGET, surface, text)?;
     let mut encoder = device.create_command_encoder(&Default::default());
-    renderer.prepare_layers(
-        &mut state,
-        &mut encoder,
-        [width, height],
-        BackdropSource::Clear(wgpu::Color::TRANSPARENT),
-    )?;
-    {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            ..Default::default()
-        });
-        renderer.render_screen(&state, &mut UiRenderPass::new(&mut pass, [width, height]))?;
-    }
+    record_frame(&renderer, &mut state, &mut encoder, &view, [width, height])?;
+    let warmed = if settled && report.metrics.is_some() {
+        queue.submit([encoder.finish()]);
+        let stats =
+            renderer.prepare_with_resolver(&mut state, &queue, list, TARGET, surface, text)?;
+        encoder = device.create_command_encoder(&Default::default());
+        record_frame(&renderer, &mut state, &mut encoder, &view, [width, height])?;
+        Some(stats)
+    } else {
+        None
+    };
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("Fret preview readback"),
         size: buffer_size,
@@ -111,6 +115,18 @@ pub(super) fn rasterize(
         .collect();
     drop(mapped);
     buffer.unmap();
+    if let Some(metrics) = &mut report.metrics {
+        metrics.push_work(WorkStage::Rasterize, render_work(initial));
+        if let Some(stats) = warmed {
+            let work = render_work(stats);
+            metrics.warmed_upload_bytes = work.uploaded_bytes;
+            metrics.push_work(WorkStage::WarmedRasterize, work);
+            report.record_oracle(warmed_upload_finding(
+                stats.instance_upload_bytes,
+                stats.atlas_upload_bytes,
+            ));
+        }
+    }
     for pixel in bytes.as_chunks_mut::<4>().0 {
         if (1..255).contains(&pixel[3]) {
             let color = Color::from_srgb8(pixel[0], pixel[1], pixel[2], pixel[3]);
@@ -119,6 +135,43 @@ pub(super) fn rasterize(
         }
     }
     Ok(bytes)
+}
+
+fn record_frame(
+    renderer: &WgpuUiRenderer,
+    state: &mut UiPassState,
+    encoder: &mut wgpu::CommandEncoder,
+    view: &wgpu::TextureView,
+    size: [u32; 2],
+) -> CliResult<()> {
+    renderer.prepare_layers(
+        state,
+        encoder,
+        size,
+        BackdropSource::Clear(wgpu::Color::TRANSPARENT),
+    )?;
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        ..Default::default()
+    });
+    renderer.render_screen(state, &mut UiRenderPass::new(&mut pass, size))?;
+    Ok(())
+}
+
+fn render_work(stats: FrameStats) -> WorkCounts {
+    WorkCounts {
+        draw_calls: Some(stats.draw_calls),
+        uploaded_bytes: Some(stats.instance_upload_bytes + stats.atlas_upload_bytes),
+        ..WorkCounts::default()
+    }
 }
 
 fn skip_host_draws(report: &mut PreviewReport, list: &mut DrawList) {

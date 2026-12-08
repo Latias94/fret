@@ -48,6 +48,7 @@ impl Parser<'_> {
             "state" => K::State,
             "computed" => K::Computed,
             "action" => K::Action,
+            "let" => K::Let,
             "layer" => K::LayerBlock,
             "keymap" => K::Keymap,
             _ if self.kind() == K::At => {
@@ -88,6 +89,7 @@ impl Parser<'_> {
             K::LayerBlock => p.layer(),
             K::Keymap => p.keymap(),
             K::Action => p.action(),
+            K::Let => p.pure_alias(),
             _ => p.value_declaration(kind),
         });
     }
@@ -270,6 +272,9 @@ impl Parser<'_> {
 
     fn style_item(&mut self) {
         match self.kind() {
+            K::Ident if self.at("let") && !self.property_head() => {
+                self.node(K::Let, Self::pure_alias);
+            }
             K::At => {
                 self.directive(Owner::Style, true);
             }
@@ -280,6 +285,15 @@ impl Parser<'_> {
             }),
             _ => self.property(),
         }
+    }
+
+    fn pure_alias(&mut self) {
+        self.bump();
+        self.ident(bindable);
+        if self.eat_cont(K::Colon) {
+            self.type_expr();
+        }
+        self.value_body(K::Let);
     }
 
     fn keymap(&mut self) {
@@ -576,6 +590,20 @@ impl Parser<'_> {
         if self.next() == K::ColonColon {
             self.retained_node();
             return true;
+        }
+        let head = self.word();
+        if matches!(
+            (head, self.next()),
+            ("import", K::String | K::Raw | K::LBrace)
+                | ("theme" | "extern" | "action" | "export", K::Ident)
+                | ("export", K::LParen)
+        ) {
+            self.error(
+                D::UnexpectedToken,
+                &format!("top-level declaration '{head}' cannot appear inside a template body"),
+            );
+            self.recover_line();
+            return false;
         }
         let kind = match self.word() {
             "param" if owner == Owner::Template => K::Param,
@@ -927,7 +955,25 @@ impl Parser<'_> {
     fn on(&mut self) {
         self.bump();
         self.node(K::EventKey, |p| {
+            let start = p.peek(0).range.start;
             p.ident(value);
+            if p.kind() == K::Minus && p.peek(0).range.start == p.previous {
+                while p.kind() == K::Minus
+                    && p.peek(0).range.start == p.previous
+                    && p.next() == K::Ident
+                    && p.adjacent_next()
+                {
+                    p.bump();
+                    p.ident(value);
+                }
+                if p.previous > start {
+                    p.error_at(
+                        D::InvalidIdentifier,
+                        TextRange::new(start, p.previous),
+                        "event names use snake_case; replace hyphens with underscores",
+                    );
+                }
+            }
         });
         if self.kind() == K::LParen {
             self.args(K::LParen, K::RParen, false, Self::bind_field);

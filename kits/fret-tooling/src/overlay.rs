@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use fret_data::asset::{AssetBytes, AssetProvider, AssetStatus, PackageRoots};
+use fret_data::asset::{AssetBytes, AssetProvider, AssetStatus, AssetUri, PackageRoots};
 
 use crate::Source;
 
@@ -27,6 +27,17 @@ impl AssetProvider for SourceOverlay<'_> {
         self.provider.supports_scheme(scheme)
     }
 
+    fn companion_palette_candidates(&self, package: &str) -> Vec<AssetUri> {
+        let mut candidates = self.provider.companion_palette_candidates(package);
+        candidates.extend(
+            self.sources
+                .keys()
+                .filter_map(|uri| self.package_roots().resolve(uri).ok())
+                .filter(|uri| uri.companion_palette_directory_scope() == Some(package)),
+        );
+        candidates
+    }
+
     fn fetch(&mut self, uri: &str) -> AssetStatus {
         if let Some(source) = self.sources.get(uri) {
             AssetStatus::Ready {
@@ -38,7 +49,7 @@ impl AssetProvider for SourceOverlay<'_> {
         }
     }
 
-    fn release(&mut self, uri: &fret_data::asset::AssetUri) {
+    fn release(&mut self, uri: &AssetUri) {
         if !self.sources.contains_key(uri.as_str()) {
             self.provider.release(uri);
         }
@@ -80,6 +91,20 @@ impl AssetProvider for ProjectionOverlay<'_, '_> {
             .is_some_and(|provider| provider.supports_scheme(scheme))
     }
 
+    fn companion_palette_candidates(&self, package: &str) -> Vec<AssetUri> {
+        if package == self.package {
+            self.files
+                .keys()
+                .filter_map(|path| self.roots.resolve(&format!("{package}/{path}")).ok())
+                .filter(|uri| uri.companion_palette_directory_scope() == Some(package))
+                .collect()
+        } else {
+            self.fallback.as_deref().map_or_else(Vec::new, |provider| {
+                provider.companion_palette_candidates(package)
+            })
+        }
+    }
+
     fn fetch(&mut self, uri: &str) -> AssetStatus {
         if let Some(path) = self.relative(uri) {
             return self.files.get(path).map_or(AssetStatus::NotFound, |bytes| {
@@ -94,7 +119,7 @@ impl AssetProvider for ProjectionOverlay<'_, '_> {
             .map_or(AssetStatus::NotFound, |provider| provider.fetch(uri))
     }
 
-    fn release(&mut self, uri: &fret_data::asset::AssetUri) {
+    fn release(&mut self, uri: &AssetUri) {
         if self.relative(uri.as_str()).is_none()
             && let Some(provider) = self.fallback.as_deref_mut()
         {

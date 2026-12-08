@@ -503,41 +503,54 @@ impl ModuleScope {
                 self.publish(binding, visibility);
             }
         } else {
-            for item in target
+            let bindings: Parsed<()> = target
                 .exported
                 .iter()
                 .filter(|item| exposed(item.visibility))
-            {
-                let visibility = reexport(item.visibility, edge.directive)?;
-                let mut binding = item.clone();
-                binding.spelling = if binding.symbol.kind == SymbolKind::Token {
-                    prefixed_token(edge.alias.as_deref(), &binding.spelling)
-                } else {
-                    prefixed(edge.alias.as_deref(), &binding.spelling)
-                };
-                self.bind(source, &binding, binding.symbol.span)?;
-                self.publish(binding, visibility);
-            }
-            if let Some(alias) = &edge.alias {
-                self.bind_alias(
-                    source,
-                    alias.clone(),
-                    edge.target,
-                    alias_span,
-                    edge.visibility,
-                )?;
-            }
-            for (name, &(owner, span, visibility)) in &target.aliases {
-                if exposed(visibility) {
+                .try_for_each(|item| {
+                    let visibility = reexport(item.visibility, edge.directive)?;
+                    let mut binding = item.clone();
+                    binding.spelling = if binding.symbol.kind == SymbolKind::Token {
+                        prefixed_token(edge.alias.as_deref(), &binding.spelling)
+                    } else {
+                        prefixed(edge.alias.as_deref(), &binding.spelling)
+                    };
+                    self.bind(source, &binding, binding.symbol.span)?;
+                    self.publish(binding, visibility);
+                    Ok(())
+                });
+            let aliases = (|| -> Parsed<()> {
+                if let Some(alias) = &edge.alias {
                     self.bind_alias(
                         source,
-                        prefixed(edge.alias.as_deref(), name),
-                        owner,
-                        span,
-                        visibility.min(edge.visibility),
+                        alias.clone(),
+                        edge.target,
+                        alias_span,
+                        edge.visibility,
                     )?;
                 }
+                for (name, &(owner, span, visibility)) in &target.aliases {
+                    if exposed(visibility) {
+                        self.bind_alias(
+                            source,
+                            prefixed(edge.alias.as_deref(), name),
+                            owner,
+                            span,
+                            visibility.min(edge.visibility),
+                        )?;
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(error) = bindings {
+                // Keep the symbol diagnostic and attach the import sites for alias fixes.
+                let mut error = source.attach_error_source(error);
+                if let Err(alias) = aliases {
+                    error.diagnostics.extend(alias.diagnostics);
+                }
+                return Err(error);
             }
+            aliases?;
         }
 
         // Selection restricts symbols independently of sheet activation. A public

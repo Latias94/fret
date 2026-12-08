@@ -11,11 +11,14 @@ use fret_data::{
 use fret_render::DrawList;
 use fret_tooling::oracle::{OracleFinding, WakeObservation, presents_public_text, wake_finding};
 
+use super::metrics::FrameWork;
+
 pub(super) struct PreviewProbe<'a> {
     pub(super) runtime: SurfaceFrame<'a>,
     pub(super) base: &'a mut BaseRuntime,
     pub(super) mounted: &'a mut MountedBlueprint,
     pub(super) input: SurfaceFrameInput,
+    pub(super) work: Option<FrameWork>,
 }
 
 pub(super) struct Settlement {
@@ -69,8 +72,14 @@ impl PreviewProbe<'_> {
             let fingerprint = draw.fingerprint();
             (paint, draw, fingerprint)
         });
+        if let Some(work) = &self.work {
+            work.begin_frame(self.runtime.text);
+        }
         let frame = Self::surface_runtime(&mut self.runtime, self.base)
             .step(self.input, [&mut *self.mounted])?;
+        if let Some(work) = &mut self.work {
+            work.end_frame(self.runtime.tree, self.runtime.text, frame.repainted);
+        }
         let repainted = frame.repainted
             && before.is_none_or(|(mut paint, mut draw, fingerprint)| {
                 self.extract_public(&mut paint, &mut draw);
@@ -245,6 +254,7 @@ template Main {
             base: &mut base,
             mounted: &mut mounted,
             input: SurfaceFrameInput::new(root, ViewportMetrics::new([240.0, 200.0]), 1.0, 0.016),
+            work: None,
         };
         probe.settle(3).unwrap();
         assert!(probe.focus(Some("trigger")).unwrap());
@@ -295,6 +305,7 @@ template Main {
             base: &mut BaseRuntime::default(),
             mounted: &mut mounted,
             input: SurfaceFrameInput::new(root, ViewportMetrics::new([100.0, 100.0]), 1.0, 0.016),
+            work: None,
         };
         probe.settle(3).unwrap();
         probe.runtime.tree.request_anim_frame(root);

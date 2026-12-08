@@ -130,6 +130,9 @@ test("the grammar scopes revision headers and finalized Fret constructs", () => 
         ["recover 0", "keyword.operator.fret", "recover"],
         ["out valid: Bool = true", "keyword.declaration.fret", "out"],
         ["let previous = current", "keyword.declaration.fret", "let"],
+        ["export(package) fn width() -> Length", "keyword.declaration.fret", "export(package) fn"],
+        ["let: 1", "entity.other.attribute-name.fret", "let"],
+        ["else-mode: \"wide\"", "entity.other.attribute-name.fret", "else-mode"],
         ["on", "keyword.control.fret", "on"],
         ["=> emit self::click()", "keyword.operator.fret", "=>"],
         ["<=>? content", "keyword.operator.fret", "<=>?"],
@@ -138,10 +141,25 @@ test("the grammar scopes revision headers and finalized Fret constructs", () => 
         ["root { opacity: 1 }", "keyword.declaration.fret", "root"],
         ["::part(footer)", "meta.selector.part.fret", "::part(footer)"],
         ["&ref::part(footer)", "meta.selector.part.fret", "&ref::part(footer)"],
+        ...["start", "end", "top-start", "top-end", "bottom-start", "bottom-end"].map((edge) => [
+            `radius-${edge}: 8px`, "entity.other.attribute-name.fret", `radius-${edge}`,
+        ]),
         ...["row", "col", "grid", "spacer"].map((tag) => [`${tag} {}`, "support.class.fret", tag]),
     ]) {
         const { pattern, result } = firstMatch(line);
         assert.equal(pattern.name, scope, line);
         assert.equal(result[0], lexeme, line);
     }
+});
+
+test("the editor recognizes a v1 header and shares the grammar's scope", () => {
+    const { languages: [language], grammars: [contribution] } = require("./package.json").contributes;
+    const firstLine = new RegExp(language.firstLine);
+    assert.ok(firstLine.test("\uFEFF@fret(1) // Fret module"));
+    assert.ok(firstLine.test("  @fret(1) /* Fret module */"));
+    assert.ok(!firstLine.test("@fret(1) template App {}"));
+    assert.ok(!firstLine.test("@fret(01)"));
+    assert.equal(contribution.language, language.id);
+    assert.equal(contribution.scopeName, grammar.scopeName);
+    assert.deepEqual(language.extensions, [".fret"]);
 });

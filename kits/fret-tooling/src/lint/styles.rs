@@ -1,7 +1,7 @@
 use fret_core::NodeStyle;
 use fret_data::{BlueprintEntry, BlueprintNode, PropExpr, SourceSpan, UiBlueprint};
 
-use crate::compiler_diagnostics::{Palettes, palette_package};
+use crate::compiler_diagnostics::{Palettes, palette_for};
 
 use super::{
     SkinLint,
@@ -473,7 +473,7 @@ fn inset_offset_axes(
             let Some(variants) = blueprint
                 .dependencies
                 .get(entry.span.file_id as usize)
-                .and_then(|dep| palettes.get(palette_package(&dep.uri)?))
+                .and_then(|dep| palette_for(&dep.uri, |scope| palettes.get(scope)))
             else {
                 return (false, false);
             };

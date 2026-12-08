@@ -1,5 +1,6 @@
 //! Strict lowering from the @fret(1) syntax tree into the shared blueprint compiler.
 
+mod aliases;
 mod body;
 mod material;
 mod output_cycles;
@@ -87,7 +88,10 @@ fn lower_document(parse: &fret_syntax::Parse, file_id: u32) -> Parsed<UiBlueprin
             .filter_map(|node| child(&node, K::Name).map(|name| compact(&name).into()))
             .collect(),
     };
-    for node in children(&root, K::ConstDecl) {
+    for node in root
+        .children()
+        .filter(|node| matches!(node.kind(), K::ConstDecl | K::Let))
+    {
         if let Some(value) = expressions(&node).next() {
             lower
                 .const_initializers
@@ -415,21 +419,20 @@ impl Lower {
         }
         self.validate_declaration_attachments(node)?;
         let mut declaration = match node.kind() {
-            K::TypeAlias | K::ConstDecl | K::FnDecl | K::ContextDecl => {
+            K::TypeAlias | K::ConstDecl | K::FnDecl | K::ContextDecl | K::Let => {
                 let name = if node.kind() == K::TypeAlias {
                     compact(&self.get(node, K::Name)?).into()
                 } else {
                     self.pure_value_name(node)?
                 };
-                let ty = self.get(node, K::TypeExpr)?;
-                let mut entries = vec![
-                    self.literal(node, None, name),
-                    self.literal(&ty, Some("@type"), compact(&ty)),
-                ];
+                let mut entries = vec![self.literal(node, None, name)];
+                if let Some(ty) = child(node, K::TypeExpr) {
+                    entries.push(self.literal(&ty, Some("@type"), compact(&ty)));
+                }
                 self.type_parameters(node, &mut entries);
                 let tag = match node.kind() {
                     K::TypeAlias => "@alias",
-                    K::ConstDecl => "@const",
+                    K::ConstDecl | K::Let => "@const",
                     K::ContextDecl => "@context",
                     _ => "@fn",
                 };

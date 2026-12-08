@@ -4,7 +4,7 @@ use std::{
 };
 
 use fret_data::{
-    BlueprintError, UiBlueprint,
+    BlueprintError, SandboxPolicy, UiBlueprint,
     asset::{
         AssetProvider, AssetRef, AssetStatus, AssetUri, LoadOutcome, PackageRoots, load_blueprint,
     },
@@ -55,6 +55,24 @@ pub(super) struct Options {
     pub deny_warnings: bool,
     pub schema_output: Option<Option<PathBuf>>,
     pub fix: bool,
+    pub sandbox: bool,
+    pub max_nodes: Option<usize>,
+    pub max_backdrop_blurs: Option<u32>,
+}
+
+impl Options {
+    fn policy(&self) -> Option<SandboxPolicy> {
+        self.sandbox.then(|| {
+            let mut policy = SandboxPolicy::default();
+            if let Some(value) = self.max_nodes {
+                policy.limits.max_nodes = value;
+            }
+            if let Some(value) = self.max_backdrop_blurs {
+                policy.limits.gpu.max_backdrop_blurs = value;
+            }
+            policy
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -93,13 +111,14 @@ pub(super) fn run(
             &options,
         )?
     } else {
-        inspect(
+        inspect_with_policy(
             &mut *provider,
             &uris,
             project,
             tags,
             entry,
             options.schema_output.is_some(),
+            options.policy().as_ref(),
         )?
     };
     let success = report.successful(options.deny_warnings);
@@ -143,6 +162,18 @@ pub(super) fn inspect(
     tags: &[CustomTagSpec],
     entry: Option<&str>,
     schema: bool,
+) -> CliResult<Report> {
+    inspect_with_policy(provider, uris, project, tags, entry, schema, None)
+}
+
+fn inspect_with_policy(
+    provider: &mut dyn AssetProvider,
+    uris: &[AssetUri],
+    project: bool,
+    tags: &[CustomTagSpec],
+    entry: Option<&str>,
+    schema: bool,
+    policy: Option<&SandboxPolicy>,
 ) -> CliResult<Report> {
     let mut candidates = BTreeMap::new();
     let mut imported = BTreeSet::new();
@@ -188,8 +219,17 @@ pub(super) fn inspect(
     }
     let mut schema = schema.then(|| ProjectSchema::new(tags));
     let mut entry_found = entry.is_none();
-    let mut checks = BlueprintChecks::default();
+    let mut checks = if entry.is_none() && policy.is_none() {
+        BlueprintChecks::with_library_palettes()
+    } else {
+        BlueprintChecks::default()
+    };
     for (uri, blueprint) in &candidates {
+        if let Some(policy) = policy {
+            diagnostics.extend(fret_tooling::sandbox::preflight(
+                blueprint, tags, policy, uri,
+            ));
+        }
         let (compiled, compiler) = checks.check(blueprint, provider, tags);
         diagnostics.extend(merge_source_diagnostics(
             blueprint,
@@ -217,6 +257,16 @@ pub(super) fn inspect(
         }
     }
     diagnostics.extend(checks.finish());
+    if !project && entry.is_none() {
+        for item in &mut diagnostics {
+            if item.message.starts_with("undefined token ")
+                || item.message.starts_with("token ") && item.message.contains("import visibility")
+            {
+                item.message
+                    .push_str("\nhelp: import a theme module or check via --entry");
+            }
+        }
+    }
     if !entry_found
         && !diagnostics
             .iter()
@@ -503,18 +553,20 @@ fn fix(
     let mut overlay = BTreeMap::<String, Source>::new();
     let mut applied = BTreeSet::new();
     let mut original_report = None;
+    let policy = options.policy();
     let report = loop {
         let mut provider = SourceOverlay {
             provider,
             sources: &overlay,
         };
-        let report = inspect(
+        let report = inspect_with_policy(
             &mut provider,
             uris,
             project,
             tags,
             entry,
             options.schema_output.is_some(),
+            policy.as_ref(),
         )?;
         let mut edits = BTreeMap::<_, Vec<_>>::new();
         for item in report.diagnostics.iter().filter(|item| {

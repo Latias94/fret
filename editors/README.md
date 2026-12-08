@@ -1,6 +1,6 @@
 # Fret editor support
 
-Both editors recognize `.fret` files, and VS Code highlights `@fret(1)` syntax. The optional language
+VS Code and Zed recognize `.fret` files and highlight `@fret(1)` syntax. The optional language
 server runs over stdio. Install `fret-lsp` separately and put it on the editor's `PATH`, or configure
 an absolute executable path in the editor's user settings.
 
@@ -11,6 +11,7 @@ as `fret fmt`.
 
 ## VS Code
 
+VS Code uses the bundled TextMate grammar for `source.fret`, with highlighting available on file open.
 With Node.js and the `code` CLI installed, run these commands from the repository:
 
 ```sh
@@ -34,8 +35,10 @@ settings, and run **Developer: Reload Window**. Omit `fret.lsp.path` to use `PAT
 
 ## Zed
 
-Install Rust with `rustup`. In Zed, run **zed: install dev extension** and select `editors/zed`.
-The extension registers `.fret` files with Zed and configures comments and bracket pairs.
+The extension bundles Fret's highlights, indentation, bracket and outline queries. The grammar
+revision in `zed/extension.toml` fetches generated C sources from the Fret grammar release tag.
+Once that revision is available, install Rust with `rustup`, then run **zed: install dev extension**
+and select `editors/zed`.
 [Zed extension prerequisites](https://zed.dev/docs/extensions/developing-extensions#developing-an-extension-locally)
 
 To enable the server, add `fret-lsp` to Fret's `language_servers`. Omit `binary` to resolve the
@@ -49,4 +52,54 @@ executable from `PATH`. On older Zed releases that auto-start the server, use
     "fret-lsp": { "binary": { "path": "/path/to/fret-lsp", "arguments": [] } }
   }
 }
+```
+
+To load local highlighting before the grammar revision is published, build the grammar with the
+Tree-sitter CLI and Emscripten in an absolute scratch directory. Open it in an isolated Zed profile.
+
+```sh
+scratch=/path/to/scratch
+grammar="$scratch/tree-sitter-fret"
+extension="$scratch/zed/extensions/installed/fret"
+mkdir -p "$scratch" "$extension/grammars"
+cp -R editors/tree-sitter-fret "$scratch/"
+cp -R editors/zed/extension.toml editors/zed/languages "$extension/"
+(cd "$grammar" && tree-sitter generate && tree-sitter build --wasm --output "$extension/grammars/fret.wasm")
+zed --user-data-dir "$scratch/zed" examples/hud.fret
+```
+
+## Tree-sitter
+
+The source grammar and editor queries live in [tree-sitter-fret](tree-sitter-fret/). The grammar
+supplies syntax trees for editors. `fret check` and `fret-lsp` validate types, imports and directive
+payloads. Use Tree-sitter CLI 0.25.10 or newer with Node.js and a C compiler. From the repository root,
+the following check generates the parser in scratch, runs the corpus and parses the Fret registries and
+examples.
+
+```sh
+python3 editors/tree-sitter-fret/test/verify.py --scratch "$scratch"
+node --test editors/vscode/extension.test.cjs
+```
+
+Generate the parser from the grammar directory in scratch to use it in other editors. Neovim can load
+the parser built by `tree-sitter build --output fret.so` from `parser/fret.so` on its runtime path.
+Place `highlights.scm`, `locals.scm` and `folds.scm` under `queries/fret/` on that path. Register the
+extension with `vim.filetype.add({ extension = { fret = "fret" } })` and start Tree-sitter with
+`vim.treesitter.start()` in the `fret` filetype handler.
+
+In Helix, point `[[grammar]]` at the generated grammar directory and associate `.fret` with it in
+`languages.toml`. Run `hx --grammar build` and place `highlights.scm`, `indents.scm` and `locals.scm`
+under `runtime/queries/fret/` in the Helix configuration directory.
+
+```toml
+[[grammar]]
+name = "fret"
+source = { path = "/path/to/scratch/tree-sitter-fret" }
+
+[[language]]
+name = "fret"
+scope = "source.fret"
+file-types = ["fret"]
+comment-token = "//"
+indent = { tab-width = 4, unit = "    " }
 ```

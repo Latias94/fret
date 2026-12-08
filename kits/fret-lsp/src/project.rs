@@ -14,8 +14,8 @@ use fret_data::{
     schema::{DescriptorCatalog, EngineRegistryPins, EngineSchemaManifest, TypeId},
 };
 use fret_tooling::{
-    Diagnostic, Severity, Source, check_blueprint, check_error,
-    diagnostics::{distinct_compiler_diagnostics, projection_diagnostics},
+    Diagnostic, Source, check_error,
+    diagnostics::{BlueprintChecks, distinct_compiler_diagnostics, projection_diagnostics},
     registry_lock::FRET_LOCK_FILE,
     semantic::Location,
     standard_tags,
@@ -44,7 +44,7 @@ pub(crate) struct Project {
     linked: BTreeMap<AssetUri, LinkedDocument>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct LinkedDocument {
     pub(crate) module: Arc<CompiledModule>,
     files: BTreeMap<AssetUri, Vec<u32>>,
@@ -103,6 +103,20 @@ impl Project {
             .iter()
             .flat_map(|uri| self.index.affected_by(uri))
             .collect();
+        let fragments: BTreeSet<_> = opened
+            .clone()
+            .map(|(_, _, uri)| uri)
+            .filter(|uri| self.index.is_style_fragment(uri))
+            .collect();
+        let mut context_changes = BTreeSet::new();
+        if !fragments.is_empty() {
+            context_changes.extend(
+                self.index
+                    .dependency_closure(&affected)
+                    .intersection(&fragments)
+                    .cloned(),
+            );
+        }
         let mut seeds = dirty.clone();
         if initial {
             seeds.extend(self.files.workspace_sources());
@@ -110,6 +124,15 @@ impl Project {
         }
         self.refresh_index(overlays, seeds);
         affected.extend(dirty.iter().flat_map(|uri| self.index.affected_by(uri)));
+        if !fragments.is_empty() {
+            context_changes.extend(
+                self.index
+                    .dependency_closure(&affected)
+                    .intersection(&fragments)
+                    .cloned(),
+            );
+        }
+        affected.extend(context_changes);
         self.linked.retain(|uri, _| !affected.contains(uri));
         (affected, dirty)
     }
@@ -162,6 +185,44 @@ impl Project {
         catalog: &DescriptorCatalog,
         manifest: Option<&EngineSchemaManifest>,
     ) -> (Vec<Issue>, BTreeSet<AssetUri>) {
+        if self.index.is_style_fragment(entry) {
+            let contexts = self.index.importing_entries(entry);
+            if !contexts.is_empty() {
+                self.linked.remove(entry);
+                let mut issues = Vec::new();
+                let mut dependencies = BTreeSet::new();
+                for context in contexts {
+                    let Some(root) = self.index.source(&context).cloned() else {
+                        continue;
+                    };
+                    let (diagnostics, traced) =
+                        self.inspect_root(&context, &root, overlays, catalog, manifest, false);
+                    dependencies.extend(traced);
+                    issues.extend(
+                        diagnostics
+                            .into_iter()
+                            .filter(|issue| issue.diagnostic.uri == entry.as_str()),
+                    );
+                    if let Some(linked) = self.linked.get(&context).cloned() {
+                        self.linked.entry(entry.clone()).or_insert(linked);
+                    }
+                }
+                sort_issues(&mut issues);
+                return (issues, dependencies);
+            }
+        }
+        self.inspect_root(entry, source, overlays, catalog, manifest, true)
+    }
+
+    fn inspect_root(
+        &mut self,
+        entry: &AssetUri,
+        source: &Source,
+        overlays: &Overlays<'_>,
+        catalog: &DescriptorCatalog,
+        manifest: Option<&EngineSchemaManifest>,
+        standalone: bool,
+    ) -> (Vec<Issue>, BTreeSet<AssetUri>) {
         self.linked.remove(entry);
         let mut diagnostics = Vec::new();
         let dependencies = self.index.dependencies(entry);
@@ -202,7 +263,13 @@ impl Project {
         let tags = standard_tags();
         let compiled = match load_blueprint(&mut provider, entry) {
             Ok(LoadOutcome::Ready(blueprint)) => {
-                let (module, mut diagnostics) = check_blueprint(&blueprint, &mut provider, &tags);
+                let mut checks = if standalone {
+                    BlueprintChecks::with_library_palettes()
+                } else {
+                    BlueprintChecks::default()
+                };
+                let (module, mut diagnostics) = checks.check(&blueprint, &mut provider, &tags);
+                diagnostics.extend(checks.finish());
                 let module = module.filter(|module| {
                     if let Some(expected) = manifest
                         && let Err(message) = check_manifest(module, expected)
@@ -236,21 +303,13 @@ impl Project {
             diagnostics.iter().map(|item| &item.diagnostic),
             compiled,
         );
-        for mut issue in compiler {
-            if issue.severity == Severity::Error {
-                // Source diagnostics own editor fixes for failed compilation.
-                issue.edits.clear();
-            }
+        for issue in compiler {
             diagnostics.push(Issue {
                 diagnostic: issue,
                 related: Vec::new(),
             });
         }
-        diagnostics.sort_by(|a, b| {
-            let (a, b) = (&a.diagnostic, &b.diagnostic);
-            (&a.uri, a.span, a.code, &a.message).cmp(&(&b.uri, b.span, b.code, &b.message))
-        });
-        diagnostics.dedup_by(|a, b| a.diagnostic == b.diagnostic && a.related == b.related);
+        sort_issues(&mut diagnostics);
         (diagnostics, provider.dependencies)
     }
 
@@ -301,6 +360,14 @@ impl Project {
     }
 }
 
+fn sort_issues(issues: &mut Vec<Issue>) {
+    issues.sort_by(|a, b| {
+        let (a, b) = (&a.diagnostic, &b.diagnostic);
+        (&a.uri, a.span, a.code, &a.message).cmp(&(&b.uri, b.span, b.code, &b.message))
+    });
+    issues.dedup_by(|a, b| a.diagnostic == b.diagnostic && a.related == b.related);
+}
+
 fn check_manifest(module: &CompiledModule, expected: &EngineSchemaManifest) -> Result<(), String> {
     let pins = EngineRegistryPins {
         intrinsics: expected.intrinsics.clone(),
@@ -334,6 +401,10 @@ struct Tracking<'a, 'open> {
 impl AssetProvider for Tracking<'_, '_> {
     fn package_roots(&self) -> &PackageRoots {
         self.files.package_roots()
+    }
+
+    fn companion_palette_candidates(&self, package: &str) -> Vec<AssetUri> {
+        self.files.companion_palette_candidates(package)
     }
 
     fn fetch(&mut self, uri: &str) -> AssetStatus {

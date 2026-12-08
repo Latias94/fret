@@ -6,8 +6,9 @@ use super::{
     AttributeValue, CascadeTier, Compound, IndexKey, Selector, class_bit, pseudo, runtime_attr,
 };
 use crate::blueprint::{BlueprintError, SourceSpan};
+use crate::lowering::types::{Members, Type};
 use crate::patch::{CompiledModule, canonical_property};
-use crate::schema::property_kind;
+use crate::schema::{PropType, property_kind};
 use crate::value::UiValue;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -175,21 +176,41 @@ impl Selector {
                         _ => true,
                     };
                     if !valid {
-                        return Err(BlueprintError::new(
-                            span,
-                            format!("selector value does not match style fact `{name}`"),
+                        let expected = expected.as_ref().expect("invalid selector comparison");
+                        let graph = program.type_graph();
+                        let ty = graph.nonnull(ty);
+                        let (variants, quoted) = match graph.nominal_type(ty) {
+                            Some((_, Members::Enum(cases))) => {
+                                (cases.iter().map(|(name, _)| name.as_str()).collect(), false)
+                            }
+                            _ => match graph.get_type(ty) {
+                                Some(Type::Union(values)) => {
+                                    (values.iter().map(SmolStr::as_str).collect(), true)
+                                }
+                                _ => (Vec::new(), false),
+                            },
+                        };
+                        return Err(selector_domain_error(
+                            program, span, tag, &name, expected, &variants, quoted,
                         ));
                     }
                     compound.facts.push((id, expected));
-                } else if runtime_attr(&name)
-                    || property_kind(tag, &name, &program.custom_tags).is_some()
-                {
-                    compound.attrs.push((name, expected));
                 } else {
-                    return Err(BlueprintError::new(
-                        span,
-                        format!("unknown selector attribute `{name}`"),
-                    ));
+                    let kind = property_kind(tag, &name, &program.custom_tags);
+                    if let (Some(PropType::Enum(values)), Some(value)) = (kind, expected.as_ref())
+                        && !attribute_label(value).is_some_and(|label| values.contains(&label))
+                    {
+                        return Err(selector_domain_error(
+                            program, span, tag, &name, value, values, false,
+                        ));
+                    }
+                    if kind.is_none() && !runtime_attr(&name) {
+                        return Err(BlueprintError::new(
+                            span,
+                            format!("unknown selector attribute `{name}`"),
+                        ));
+                    }
+                    compound.attrs.push((name, expected));
                 }
             }
             Ok(())
@@ -239,6 +260,135 @@ impl Selector {
         }
         Some(std::sync::Arc::new(first))
     }
+}
+
+fn attribute_label(value: &AttributeValue) -> Option<&str> {
+    match value {
+        AttributeValue::Label(label) => Some(label),
+        AttributeValue::Value(value) => value.as_str(),
+    }
+}
+
+fn selector_domain_error(
+    program: &CompiledModule,
+    span: SourceSpan,
+    tag: &str,
+    name: &str,
+    value: &AttributeValue,
+    variants: &[&str],
+    quoted: bool,
+) -> BlueprintError {
+    let span = selector_value_span(program, span, tag, name, value).unwrap_or(span);
+    let Some(label) = attribute_label(value).filter(|_| !variants.is_empty()) else {
+        return BlueprintError::new(
+            span,
+            format!("selector value does not match the domain of `{name}`"),
+        );
+    };
+    let mut message = format!("unknown selector variant `{label}` for `{name}`");
+    if let Some(candidate) = nearest_variant(label, variants) {
+        let replacement = if quoted {
+            format!("{candidate:?}")
+        } else {
+            candidate.to_owned()
+        };
+        message.push_str(&format!(". Did you mean {replacement}?"));
+    }
+    BlueprintError::new(span, message)
+}
+
+fn selector_value_span(
+    program: &CompiledModule,
+    span: SourceSpan,
+    tag: &str,
+    name: &str,
+    expected: &AttributeValue,
+) -> Option<SourceSpan> {
+    // Source navigation is only needed on rejection. The compiled selector carries no spans.
+    let span = program.type_graph().authored_span(span);
+    let mut pending = vec![program.documents().declarations.as_slice()];
+    let rule = loop {
+        let nodes = pending.pop()?;
+        if let Some(rule) = nodes
+            .iter()
+            .find(|node| node.tag == "style" && node.span == span)
+        {
+            break rule;
+        }
+        pending.extend(
+            nodes
+                .iter()
+                .filter(|node| !node.children.is_empty())
+                .map(|node| node.children.as_slice()),
+        );
+    };
+    for entry in rule
+        .entries
+        .iter()
+        .filter(|entry| entry.name.is_none() || entry.field() == "@predicates")
+    {
+        let Some(text) = entry.as_str() else { continue };
+        let parsed = fret_syntax::parse_selector(text);
+        let lower = Lower { origin: entry.span };
+        for attr in parsed
+            .root()
+            .descendants()
+            .filter(|node| node.kind() == Kind::Attribute)
+        {
+            if lower
+                .key(&attr)
+                .is_ok_and(|key| canonical_property(tag, &key) == name)
+                && lower
+                    .attribute_value(&attr)
+                    .is_ok_and(|value| value.as_ref() == Some(expected))
+                && let Some(value) = attr
+                    .children_with_tokens()
+                    .filter_map(|element| match element {
+                        SyntaxElement::Token(token) if !token.kind().is_trivia() => Some(token),
+                        _ => None,
+                    })
+                    .skip_while(|token| token.kind() != Kind::Eq)
+                    .nth(1)
+            {
+                let mut span = lower.error(value.range(), "").span;
+                if value.kind() == Kind::Minus {
+                    span.len = entry.span.start + attr.range().end as usize - span.start - 1;
+                }
+                return Some(span);
+            }
+        }
+    }
+    None
+}
+
+fn nearest_variant<'a>(label: &str, variants: &[&'a str]) -> Option<&'a str> {
+    let mut casing = variants
+        .iter()
+        .copied()
+        .filter(|value| value.eq_ignore_ascii_case(label));
+    if let Some(candidate) = casing.next() {
+        return casing.next().is_none().then_some(candidate);
+    }
+    let similar = |candidate: &&str| {
+        let (short, long) = if label.len() < candidate.len() {
+            (label, *candidate)
+        } else {
+            (*candidate, label)
+        };
+        let prefix = short
+            .bytes()
+            .zip(long.bytes())
+            .take_while(|(a, b)| a.eq_ignore_ascii_case(b))
+            .count();
+        long.len() - short.len() <= 1
+            && short
+                .get(prefix + usize::from(short.len() == long.len())..)
+                .unwrap_or_default()
+                .eq_ignore_ascii_case(long.get(prefix + 1..).unwrap_or_default())
+    };
+    let mut matches = variants.iter().copied().filter(similar);
+    let candidate = matches.next()?;
+    matches.next().is_none().then_some(candidate)
 }
 
 struct Lower {
