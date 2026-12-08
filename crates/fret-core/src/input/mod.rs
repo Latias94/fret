@@ -15,6 +15,7 @@ mod hover;
 mod keyboard;
 mod keymap;
 mod keys;
+mod pen;
 mod pointer;
 mod submenu;
 mod trace;
@@ -47,6 +48,7 @@ pub use keymap::{
     WhenCompileError, WhenExpr, WhenExprId, WhenOperand,
 };
 pub use keys::{KeyCode, PhysicalKey, ShortcutPlatform};
+pub use pen::{PenDynamics, PenInput, PenPhase, PenSample};
 pub use pointer::FocusOnPointer;
 pub use submenu::SafeCorridor;
 pub use trace::{
@@ -579,12 +581,13 @@ macro_rules! input_events {
                 })
             }
 
-            fn pointer(&self) -> Option<PointerInput> {
+            fn pointer(&self) -> Option<PointerInput<'_>> {
                 Some(match *self {
-                    $(Self::$event { id, point, $($arg),+ } => PointerInput { id, point, phase: PointerPhase::$phase($($arg),+) },)*
-                    Self::Pinch { pointer, position, delta, phase } => PointerInput { id: pointer, point: position, phase: PointerPhase::Pinch(delta, phase) },
-                    Self::Rotate { pointer, position, delta, phase } => PointerInput { id: pointer, point: position, phase: PointerPhase::Rotate(delta, phase) },
-                    Self::DoubleTap { pointer, position } => PointerInput { id: pointer, point: position, phase: PointerPhase::DoubleTap },
+                    $(Self::$event { id, point, $($arg),+ } => PointerInput { id, point, phase: PointerPhase::$phase($($arg),+), pen: None },)*
+                    Self::Pinch { pointer, position, delta, phase } => PointerInput { id: pointer, point: position, phase: PointerPhase::Pinch(delta, phase), pen: None },
+                    Self::Rotate { pointer, position, delta, phase } => PointerInput { id: pointer, point: position, phase: PointerPhase::Rotate(delta, phase), pen: None },
+                    Self::DoubleTap { pointer, position } => PointerInput { id: pointer, point: position, phase: PointerPhase::DoubleTap, pen: None },
+                    Self::Pen(ref pen) => PointerInput { id: PointerId::Pen(pen.id), point: pen.sample.point, phase: pen.phase.into(), pen: Some(pen) },
                     _ => return None,
                 })
             }
@@ -638,6 +641,8 @@ input_events! {
         /// Incremental rotation in degrees, positive counterclockwise.
         Rotate { pointer: PointerId, position: [f32; 2], delta: f32, phase: ScrollPhase },
         DoubleTap { pointer: PointerId, position: [f32; 2] },
+        /// Stylus down, move or up with optional analog channels and coalesced samples.
+        Pen(Arc<PenInput>),
         PointerLeave { id: PointerId },
         PointerCancel { id: PointerId },
         /// Cancels one world-routed physical scroll source while preserving its identity.
@@ -664,6 +669,14 @@ input_events! {
 }
 
 impl InputEvent {
+    /// Returns the stylus packet on events that opt into pen dynamics.
+    pub fn pen_input(&self) -> Option<&PenInput> {
+        match self {
+            Self::Pen(pen) => Some(pen),
+            _ => None,
+        }
+    }
+
     /// Returns a finite, nonzero scroll delta in the surface's logical pixels.
     pub fn scroll_delta(&self) -> Option<[f32; 2]> {
         let delta = match *self {
@@ -766,8 +779,6 @@ records! {
     #[derive(Clone, Copy)]
     struct ButtonPress { key: (PointerId, PointerButton), device: InputDeviceId, sequence: Option<PhysicalSequenceId>, state: ButtonState, surface: Option<NodeId> }
     #[derive(Clone, Copy)]
-    struct PointerInput { id: PointerId, point: [f32; 2], phase: PointerPhase }
-    #[derive(Clone, Copy)]
     struct PointerPosition { root: NodeId, id: PointerId, device: InputDeviceId, point: [f32; 2], filtered: bool, hit: Option<NodeId>, corridor: Option<submenu::HoverCorridor> }
     #[derive(Clone, Copy, PartialEq, Eq)]
     struct HoverKey { root: NodeId, device: InputDeviceId, id: PointerId }
@@ -811,6 +822,14 @@ records! {
         seat_generations: FxHashMap<SeatId, u64>,
         activation: Option<NodeId>, control_key: Option<NodeId>, navigation: Option<NavDirection>, pointer_lock: Option<bool>,
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PointerInput<'a> {
+    id: PointerId,
+    point: [f32; 2],
+    phase: PointerPhase,
+    pen: Option<&'a Arc<PenInput>>,
 }
 
 #[derive(Debug)]
@@ -1124,13 +1143,7 @@ impl UiTree {
             self.trigger_for_seat(source, event, source_kind, self.event_seat());
         #[must_use]
         pub fn trigger_for_seat(&mut self, source: NodeId, event: &EventKind, source_kind: ChangeSource, seat: SeatId) -> bool = {
-            let cleared = *event == EventKind::Click && seat == SeatId::PRIMARY
-                && self.clear_linked_text(source, source_kind);
-            self.queue_authored_event(source, event, source_kind, seat, None, None) || self.event_action(source, event).is_some_and(|action| {
-                let payload = self.input.nodes.get(source).and_then(|node| node.event_argument.as_deref()).cloned();
-                self.emit_trigger(source, action, payload, source_kind, seat);
-                true
-            }) || cleared
+            self.trigger_routed(source, event, source_kind, seat, None)
         };
         fn trigger_id(&mut self, source: NodeId, action: ActionId, source_kind: ChangeSource) -> () =
             self.emit_trigger(source, action, None, source_kind, self.event_seat());
@@ -1152,6 +1165,31 @@ impl UiTree {
             .rfind(|position| position.root == root && position.id == id).map(|position| position.point);
         fn pointer_point_for(&self, key: HoverKey) -> Option<[f32; 2]> = self.input.pointer_positions.iter()
             .find(|position| position.key() == key).map(|position| position.point);
+    }
+
+    fn trigger_routed(
+        &mut self,
+        source: NodeId,
+        event: &EventKind,
+        source_kind: ChangeSource,
+        seat: SeatId,
+        pen: Option<&Arc<PenInput>>,
+    ) -> bool {
+        let cleared = *event == EventKind::Click
+            && seat == SeatId::PRIMARY
+            && self.clear_linked_text(source, source_kind);
+        self.queue_routed_authored_event(source, event, source_kind, seat, pen)
+            || self.event_action(source, event).is_some_and(|action| {
+                let payload = self
+                    .input
+                    .nodes
+                    .get(source)
+                    .and_then(|node| node.event_argument.as_deref())
+                    .cloned();
+                self.emit_trigger(source, action, payload, source_kind, seat);
+                true
+            })
+            || cleared
     }
 
     pub fn emit_trigger(
@@ -1246,6 +1284,17 @@ impl UiTree {
         source_kind: ChangeSource,
         pointer_point: Option<[f32; 2]>,
     ) -> bool {
+        self.trigger_routed_context_menu(source, target, source_kind, pointer_point, None)
+    }
+
+    fn trigger_routed_context_menu(
+        &mut self,
+        source: NodeId,
+        target: NodeId,
+        source_kind: ChangeSource,
+        pointer_point: Option<[f32; 2]>,
+        pen: Option<&Arc<PenInput>>,
+    ) -> bool {
         if !self.has_node_event(source, &EventKind::ContextMenu) {
             return false;
         }
@@ -1275,10 +1324,16 @@ impl UiTree {
         if self.queue_authored_event(
             source,
             &EventKind::ContextMenu,
-            source_kind,
-            seat,
-            Some(point),
-            command_context.clone(),
+            AuthoredEventInput {
+                source_kind,
+                seat,
+                surface,
+                tx,
+                point: Some(point),
+                command_context: command_context.clone(),
+                payload: None,
+            },
+            pen,
         ) {
             return true;
         }
@@ -1441,8 +1496,6 @@ impl UiTree {
             successors(Some(target), move |&id| if id == root { None } else { self.route_parent(id) });
         fn route(&self, root: NodeId, target: NodeId, path: &mut InputPath) -> () =
             path.extend(self.routed_ancestors(root, target));
-        fn bubble(&mut self, path: &[NodeId], event: &EventKind, source: ChangeSource) -> bool =
-            path.iter().any(|&id| self.trigger(id, event, source));
         fn disabled_in(&self, path: &[NodeId]) -> Option<NodeId> =
             path.iter().copied().find(|&id| self.locally_disabled(id));
         pub(crate) fn interactive_viewport(&self, id: NodeId) -> bool =
@@ -1456,6 +1509,25 @@ impl UiTree {
             .find(|&id| self.owns_activation(id) || self.has_node_event(id, &EventKind::Click)
                 || self.has_node_event(id, &EventKind::DoubleClick));
     }
+
+    fn bubble<const TRACE: bool>(
+        &mut self,
+        path: &[NodeId],
+        event: &EventKind,
+        source: ChangeSource,
+        pen: Option<&Arc<PenInput>>,
+    ) -> bool {
+        let seat = self.event_seat();
+        let handler = path
+            .iter()
+            .copied()
+            .find(|&id| self.trigger_routed(id, event, source, seat, pen));
+        if TRACE && let Some(handler) = handler {
+            self.trace_handler(handler);
+        }
+        handler.is_some()
+    }
+
     fn activate(
         &mut self,
         root: NodeId,
@@ -1463,6 +1535,7 @@ impl UiTree {
         source: ChangeSource,
         seat: SeatId,
         point: [f32; 2],
+        pen: Option<&Arc<PenInput>>,
     ) -> bool {
         let owner = self.activation_owner(path);
         self.input.activation = owner.or(path.first().copied());
@@ -1475,7 +1548,8 @@ impl UiTree {
             .iter()
             .any(|&id| self.emit_cue(id, CueTrigger::Click, source, seat, point));
         owner.is_some_and(|id| {
-            self.trigger_for_seat(id, &EventKind::Click, source, seat) || self.owns_activation(id)
+            self.trigger_routed(id, &EventKind::Click, source, seat, pen)
+                || self.owns_activation(id)
         }) || cue
             || editing
     }
@@ -1663,25 +1737,25 @@ impl UiTree {
         let mut path = std::mem::take(&mut self.input.ancestor_path);
         path.clear();
         let pointer = event.pointer();
+        let has_pointer = pointer.is_some();
         let window_blurred = matches!(event, InputEvent::WindowFocus(false));
         let window_refocused =
             matches!(event, InputEvent::WindowFocus(true)) && !self.window_has_focus(root);
-        let pressed_pointer = match &event {
-            InputEvent::PointerDown { id, .. } => Some(*id),
-            _ => None,
-        };
+        let pressed_pointer = pointer.and_then(|pointer| {
+            matches!(pointer.phase, PointerPhase::Down(_)).then_some(pointer.id)
+        });
         let keyboard = matches!(event, InputEvent::KeyDown { .. });
         let previous_focus = self.focused_for_seat(seat);
-        let cancel_tooltip = event.scroll_delta().is_some()
+        let cancel_tooltip = pressed_pointer.is_some()
+            || event.scroll_delta().is_some()
             || matches!(
                 event,
-                InputEvent::PointerDown { .. }
-                    | InputEvent::ExternalFileHover { .. }
+                InputEvent::ExternalFileHover { .. }
                     | InputEvent::ExternalFileDrop { .. }
                     | InputEvent::KeyDown { .. }
                     | InputEvent::Cancel { .. }
             );
-        if matches!(event, InputEvent::PointerDown { .. }) {
+        if pressed_pointer.is_some() {
             self.finish_ime_key_sequence(root);
         }
         let mut response = if let Some(pointer) = pointer {
@@ -1789,7 +1863,7 @@ impl UiTree {
             if new_focus.is_some() {
                 let _ = self.tick_tooltips(root, 0.0);
             }
-        } else if !window_blurred && (pointer.is_some() || self.has_tooltip_work()) {
+        } else if !window_blurred && (has_pointer || self.has_tooltip_work()) {
             let _ = self.tick_tooltips(root, 0.0);
         }
         if primary {

@@ -7,6 +7,8 @@
 
 pub mod drivers;
 pub mod harness;
+#[cfg(feature = "cpu-golden")]
+pub mod pages;
 pub mod suites;
 
 mod accesskit;

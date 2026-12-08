@@ -437,7 +437,8 @@ impl UiTree {
 
     pub(crate) fn padding_clip(&self, id: NodeId, bounds: Rect, axes: [bool; 2]) -> ClipBox {
         let gutter = self.scrollbar_insets(id);
-        let mut border = self.styles.painted_border(id, self.layout.direction(id));
+        let direction = self.layout.direction(id);
+        let mut border = self.styles.painted_border(id, direction);
         for (border, gutter) in
             border
                 .0
@@ -446,7 +447,12 @@ impl UiTree {
         {
             *border += gutter;
         }
-        ClipBox::padding_box(bounds, self.styles.visual[id].corners, border, axes)
+        ClipBox::padding_box(
+            bounds,
+            self.styles.resolved_corners(id, direction),
+            border,
+            axes,
+        )
     }
 
     pub(crate) fn space_snap(&self, id: NodeId, world: TransformSpace) -> Option<PixelSnap> {

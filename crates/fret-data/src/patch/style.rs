@@ -1764,6 +1764,15 @@ pub(super) fn patch_style_binding(
         "box-shadow" | "shadow-offset" | "gradient" => {
             patch_quad_shorthand(tree, id, props, name, value)
         }
+        "radius" => patch_radius_shorthand(tree, id, props, value),
+        "radius-top-left"
+        | "radius-top-right"
+        | "radius-bottom-right"
+        | "radius-bottom-left"
+        | "radius-top-start"
+        | "radius-top-end"
+        | "radius-bottom-end"
+        | "radius-bottom-start" => patch_radius_corner(tree, id, props, name, value),
         "text-effect" => Some(text_effect::patch(tree, id, value)),
         _ => font_width_ratio(name, value).map(|ratio| {
             tree.node_mut(id)
@@ -1982,6 +1991,70 @@ pub(super) fn patch_quad_shorthand(
     Some(result.is_ok() && patched)
 }
 
+fn patch_radius_shorthand(
+    tree: &mut UiTree,
+    id: NodeId,
+    props: &[(SmolStr, UiValue)],
+    value: &UiValue,
+) -> Option<bool> {
+    if !props.iter().any(|(other, _)| other.starts_with("radius-")) {
+        return None;
+    }
+    let mut resolved = NodeStyle::default();
+    if !apply_node_style_property(&mut resolved, "radius", value) {
+        return Some(false);
+    }
+    for (other, other_value) in props {
+        if matches!(
+            other.as_str(),
+            "radius-top-left" | "radius-top-right" | "radius-bottom-right" | "radius-bottom-left"
+        ) {
+            let _ = apply_node_style_property(&mut resolved, other, other_value);
+        }
+    }
+    let Ok(mut node) = tree.node_mut(id) else {
+        return Some(false);
+    };
+    let mut patched = false;
+    let result = node.edit_style(|style| {
+        patched = style.corners != resolved.corners;
+        style.corners = resolved.corners;
+    });
+    Some(result.is_ok() && patched)
+}
+
+fn patch_radius_corner(
+    tree: &mut UiTree,
+    id: NodeId,
+    props: &[(SmolStr, UiValue)],
+    name: &str,
+    value: &UiValue,
+) -> Option<bool> {
+    if !props
+        .iter()
+        .any(|(other, _)| other.starts_with("radius-") && other != name)
+    {
+        return None;
+    }
+    let mut probe = NodeStyle::default();
+    if !apply_node_style_property(&mut probe, name, value) {
+        return Some(false);
+    }
+    let Ok(mut node) = tree.node_mut(id) else {
+        return Some(false);
+    };
+    let mut patched = false;
+    let result = node.edit_style(|style| {
+        let previous = (style.corners, style.logical_corners);
+        let wins = style.corner_physical_wins;
+        if apply_node_style_property(style, name, value) {
+            style.corner_physical_wins = wins;
+            patched = (style.corners, style.logical_corners) != previous;
+        }
+    });
+    Some(result.is_ok() && patched)
+}
+
 pub(super) fn refresh_node(
     tree: &mut UiTree,
     store: &mut DataStore,
@@ -2066,6 +2139,7 @@ fn refresh_node_with_origin(
     let mut effects = Effects::default();
     let mut edges_resolved = FxHashMap::default();
     let mut edge_order = [[0; 4]; 4];
+    let mut corner_order = [[0; 4]; 2];
     let max_bytes = node.max_string_bytes.unwrap_or(usize::MAX);
     let inputs = (max_bytes, store.layout_sample(tree.id(), id));
     let mut ordinary = SmallVec::<[_; 8]>::new();
@@ -2081,9 +2155,14 @@ fn refresh_node_with_origin(
         }
         if let PropertyValue::Declaration(_, effect) = prop {
             effects.apply(effect, |name| store.action_interner_mut().intern(name));
-        } else if name == "border-width" {
-            for (_, side, _) in edge_targets(name).expect("known border group").1 {
+        } else if matches!(name, "border-width" | "radius") {
+            for (_, side, _) in edge_targets(name).expect("known shorthand group").1 {
                 edges_resolved.remove(side);
+            }
+            if name == "radius" {
+                corner_order = [[0; 4]; 2];
+            } else {
+                edge_order[3] = [0; 4];
             }
             ordinary.retain(|(key, _, _)| *key != name);
             ordinary.push((name, prop, seed));
@@ -2099,7 +2178,7 @@ fn refresh_node_with_origin(
             let mut order = order;
             for (side_index, side, clear_physical) in targets {
                 let physical = side_index >= 4;
-                let default = if physical || group == "inset" || group == "border-width" {
+                let default = if physical || matches!(group, "inset" | "border-width" | "radius") {
                     Null
                 } else {
                     I64(0)
@@ -2109,7 +2188,20 @@ fn refresh_node_with_origin(
                     &incoming,
                     clear_physical,
                 );
-                if let Some(order) = order.as_mut()
+                if group == "radius" {
+                    let (row, slot) = match side_index {
+                        0 => (0, 0),
+                        1 => (0, 1),
+                        4 => (0, 2),
+                        5 => (0, 3),
+                        3 => (1, 0),
+                        2 => (1, 1),
+                        7 => (1, 2),
+                        6 => (1, 3),
+                        _ => unreachable!(),
+                    };
+                    corner_order[row][slot] = index + 1;
+                } else if let Some(order) = order.as_mut()
                     && let Some(edge) = [0, 1, 4, 5].iter().position(|&value| value == side_index)
                 {
                     order[edge] = index + 1;
@@ -2237,6 +2329,17 @@ fn refresh_node_with_origin(
         icon.reuse_mask(previous);
     }
     style.inline_edge_precedence = edge_order.map(InlineEdgePrecedence::from_order);
+    style.corner_physical_wins = corner_order.map(|[start, end, left, right]| {
+        let wins = [
+            start > 0 && left > start,
+            start > 0 && right > start,
+            end > 0 && left > end,
+            end > 0 && right > end,
+        ];
+        wins.into_iter()
+            .enumerate()
+            .fold(0u8, |bits, (bit, win)| bits | (u8::from(win) << bit))
+    });
     values[first_quad..].rotate_left(quad_count);
     values[..non_quad_count].sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
     effects.set_stagger(find_prop(&values, "animation-delay"));

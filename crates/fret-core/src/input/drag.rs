@@ -2075,7 +2075,7 @@ impl UiTree {
     pub(super) fn route_drag(
         &mut self,
         root: NodeId,
-        event: PointerInput,
+        event: PointerInput<'_>,
         filters: &InputFilters<'_, '_>,
     ) -> Option<InputResponse> {
         let (id, transfer) =

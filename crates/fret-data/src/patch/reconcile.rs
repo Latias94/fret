@@ -1587,8 +1587,8 @@ accessors! {
 accessors! {
     pub(crate) fn mount_internal(tree: &mut UiTree, store: &mut DataStore, source: Arc<UiBlueprint>,
         template: &str, mut options: MountOptions, custom_tags: &[CustomTagSpec], sandbox: Option<Sandbox>) -> Checked<MountedBlueprint> = {
-        if let Some(sandbox) = &sandbox { sandbox.validate_source(&source, custom_tags, None)?; }
-        let program = Arc::new(CompiledModule::lower(source, custom_tags, sandbox)?);
+        if let Some(sandbox) = &sandbox { sandbox.validate_source(&source, custom_tags, Some(template), None)?; }
+        let program = Arc::new(CompiledModule::lower(source, custom_tags, sandbox, Some(template))?);
         admission::verify_container_axes(&program, &program.source)?;
         if let Some(sandbox) = &program.sandbox { sandbox.validate_module(&program, store, template)?; }
         let virtual_adapters = options.virtual_adapters.take().unwrap_or_default();
@@ -1691,9 +1691,10 @@ impl MountedBlueprint {
         let sandbox = sandbox.or_else(|| self.sandbox().cloned());
         let tags = &self.program.custom_tags;
         if let Some(sandbox) = &sandbox {
-            sandbox.validate_source(source, tags, None)?;
+            sandbox.validate_source(source, tags, Some(&self.template), None)?;
         }
-        let program = CompiledModule::lower(Arc::clone(source), tags, sandbox)?;
+        let program =
+            CompiledModule::lower(Arc::clone(source), tags, sandbox, Some(&self.template))?;
         admission::verify_container_axes(&program, &program.source)?;
         program.check_entry_context(&self.template)?;
         if let Some(sandbox) = &program.sandbox {
@@ -1782,7 +1783,7 @@ impl UiBlueprint {
 
     pub fn compile(self, custom_tags: &[CustomTagSpec]) -> Result<Arc<CompiledModule>> {
         let source = Arc::new(self);
-        CompiledModule::lower(Arc::clone(&source), custom_tags, None)
+        CompiledModule::lower(Arc::clone(&source), custom_tags, None, None)
             .and_then(|program| {
                 admission::verify_container_axes(&program, &program.source)?;
                 Ok(Arc::new(program))

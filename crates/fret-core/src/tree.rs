@@ -937,8 +937,7 @@ impl UiTree {
         };
         pub(crate) fn set_corners(&mut self, id: NodeId, corners: Corners) -> Result<(), TreeError> = {
             self.links.get(id).ok_or(TreeError::MissingNode)?;
-            let visual = &mut self.styles.visual[id];
-            if update(&mut visual.corners, corners) { self.style_changed(id, PAINT_HIT, false, true); }
+            if self.styles.set_corners(id, corners) { self.style_changed(id, PAINT_HIT, false, true); }
             Ok(())
         };
         pub(crate) fn set_bounds(&mut self, id: NodeId, rect: Rect) -> () = {
@@ -2117,7 +2116,7 @@ impl UiTree {
                 region.nine_slice = None;
             }
             let paint = TexturePaint {
-                corners: self.styles.visual[id].corners,
+                corners: self.styles.resolved_corners(id, self.layout.direction(id)),
                 ..paint
             };
             return crate::paint::AtlasSpritePaint::new(region, bounds, fit, mirrored, paint)?

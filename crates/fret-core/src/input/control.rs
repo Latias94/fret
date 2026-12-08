@@ -1,6 +1,8 @@
 use bitflags::bitflags;
 
-use super::{InputPath, KeyCode, KeyStroke, NavDirection, ShortcutPlatform};
+use super::{
+    InputPath, KeyCode, KeyStroke, NavDirection, RoutingReason, ScrollDecision, ShortcutPlatform,
+};
 use crate::{NodeId, UiTree, layout::OverscrollBehavior};
 
 bitflags! {
@@ -153,7 +155,11 @@ impl UiTree {
         false
     }
 
-    pub(super) fn scroll_key(&mut self, path: &InputPath, stroke: &KeyStroke) -> bool {
+    pub(super) fn scroll_key<const TRACE: bool>(
+        &mut self,
+        path: &InputPath,
+        stroke: &KeyStroke,
+    ) -> bool {
         use KeyCode::{Arrow, End, Home, PageDown, PageUp, Space};
         use NavDirection::{Down, Left, Right, Up};
         if !matches!(
@@ -165,12 +171,7 @@ impl UiTree {
         }
         for &id in path {
             let limit = self.scroll_limit(id);
-            let [scrolls_x, scrolls_y] = self
-                .styles
-                .flags
-                .get(id)
-                .copied()
-                .map_or([false; 2], crate::tree::style::NodeFlags::scroll_axes);
+            let [scrolls_x, scrolls_y] = self.scroll_axes(id);
             let axis = match stroke.key {
                 Arrow(Left | Right) => 0,
                 Arrow(Up | Down) => 1,
@@ -179,11 +180,18 @@ impl UiTree {
                         && (scrolls_y && (limit[1] != 0.0 || !scrolls_x)),
                 ),
             };
-            let contains = [scrolls_x, scrolls_y][axis]
-                && self.styles.flags[id].overscroll_behavior == OverscrollBehavior::Contain;
-            if limit[axis] == 0.0 {
+            if ![scrolls_x, scrolls_y][axis] {
                 continue;
             }
+            let trace_axis =
+                |decision| std::array::from_fn(|index| (index == axis).then_some(decision));
+            if limit[axis] == 0.0 {
+                if TRACE {
+                    self.trace_scroll_candidate(id, id, trace_axis(ScrollDecision::Chained));
+                }
+                continue;
+            }
+            let contains = self.styles.flags[id].overscroll_behavior == OverscrollBehavior::Contain;
             let Some(bounds) = self.scroll_viewport_rect(id) else {
                 continue;
             };
@@ -212,7 +220,20 @@ impl UiTree {
                 }
             };
             offset[axis] = next;
-            if self.set_scroll_offset(id, offset) || contains {
+            let moved = self.set_scroll_offset(id, offset);
+            if TRACE {
+                let decision = if moved {
+                    self.trace_decision(RoutingReason::Scrolled, None, Some(id));
+                    ScrollDecision::Scrolled
+                } else if contains {
+                    self.trace_decision(RoutingReason::Contained, Some(id), Some(id));
+                    ScrollDecision::Contained
+                } else {
+                    ScrollDecision::Chained
+                };
+                self.trace_scroll_candidate(id, id, trace_axis(decision));
+            }
+            if moved || contains {
                 return true;
             }
         }

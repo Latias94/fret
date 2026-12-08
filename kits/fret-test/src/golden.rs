@@ -325,24 +325,42 @@ impl CpuGoldenRenderer {
     /// Captures at the tester's logical viewport and DPI using a full redraw.
     pub fn capture(&mut self, tester: &FretTester) -> Result<CpuCapture, GoldenError> {
         let (_, size @ [width, height]) = capture_viewport(tester)?;
-        let mut bytes = vec![0; image_len(size)?];
+        let mut image = RgbaImage {
+            size,
+            bytes: vec![0; image_len([width, height])?],
+        };
+        let stats = self.redraw(tester, &mut image, DamageRegion::FULL)?;
+        Ok(CpuCapture { image, stats })
+    }
+
+    /// Replays damage into an image previously captured for the same viewport and scale.
+    pub fn redraw(
+        &mut self,
+        tester: &FretTester,
+        image: &mut RgbaImage,
+        damage: DamageRegion,
+    ) -> Result<CpuFrameStats, GoldenError> {
+        let (_, size @ [width, height]) = capture_viewport(tester)?;
+        if image.size != size {
+            return Err(GoldenError::SizeMismatch {
+                expected: size,
+                actual: image.size,
+            });
+        }
         let stats = self.0.render(
             tester.draw_list(),
             CpuTarget {
-                pixels: &mut bytes,
+                pixels: &mut image.bytes,
                 width,
                 height,
                 stride: width as usize * 4,
                 format: CpuPixelFormat::Rgba8Srgb,
                 scale_factor: tester.scale_factor(),
             },
-            DamageRegion::FULL,
+            damage,
             &tester.text,
         )?;
-        Ok(CpuCapture {
-            image: RgbaImage { size, bytes },
-            stats,
-        })
+        Ok(stats)
     }
 }
 

@@ -3,7 +3,7 @@
 use smallvec::SmallVec;
 
 use super::{
-    DragEffect, DragKindId, InputDeviceId, PhysicalSequenceId, PointerButton, PointerId,
+    DragEffect, DragKindId, InputDeviceId, PenSample, PhysicalSequenceId, PointerButton, PointerId,
     drag::ActiveTransfer,
 };
 use crate::{NodeId, OccupantEpoch, OccupantId, SeatId};
@@ -231,10 +231,14 @@ impl SequenceSlot {
         self.sampled = true;
         if point.into_iter().all(f32::is_finite) {
             self.sequence.last = point;
-            let [x, y] = difference(self.sequence.down, point);
-            self.sequence.max_excursion = self.sequence.max_excursion.max(x.hypot(y));
+            self.observe_excursion(point);
         }
         self.sequence.time_ns = self.sequence.time_ns.max(time_ns);
+    }
+
+    fn observe_excursion(&mut self, point: [f32; 2]) {
+        let [x, y] = difference(self.sequence.down, point);
+        self.sequence.max_excursion = self.sequence.max_excursion.max(x.hypot(y));
     }
 
     fn register(
@@ -625,6 +629,18 @@ impl GestureArena {
             }
         }
         events
+    }
+
+    pub(super) fn note_excursion(&mut self, id: GestureId, samples: &[PenSample]) {
+        if !samples.is_empty()
+            && let Some(slot) = self.slot_mut(id).filter(|slot| slot.active())
+        {
+            for sample in samples {
+                if sample.point.into_iter().all(f32::is_finite) {
+                    slot.observe_excursion(sample.point);
+                }
+            }
+        }
     }
 
     /// Route coalesced points in timestamp order to preserve the furthest excursion.

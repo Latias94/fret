@@ -379,6 +379,10 @@ fn retired_authored_names_report_their_canonical_replacement() {
         ("isolation", "isolate-layer"),
         ("tabular-nums", "font-variant-numeric"),
         ("border-top-left-radius", "radius-top-left"),
+        ("border-start-start-radius", "radius-top-start"),
+        ("border-start-end-radius", "radius-top-end"),
+        ("border-end-end-radius", "radius-bottom-end"),
+        ("border-end-start-radius", "radius-bottom-start"),
     ] {
         for source in [
             format!("@fret(1)\ntemplate Main {{ box {{ {property}: null }} }}"),
@@ -844,4 +848,141 @@ fn authored_cursor_keeps_hidden_distinct_from_unset() {
     for (&node, (name, icon)) in authored.iter().zip(icons) {
         assert_eq!(tree.style(node).unwrap().cursor, Some(icon), "{name}");
     }
+}
+
+#[test]
+fn logical_corner_radii_resolve_with_direction_and_cascade_precedence() {
+    let source = parse_blueprint(
+        r#"
+        @fret(1)
+        extern dir: String
+        template Main {
+            box {
+                direction: dir
+                width: 120px
+                height: 160px
+                flex-direction: "column"
+                box &joined {
+                    key: "joined"
+                    width: 80px
+                    height: 40px
+                    bg: #224466
+                    radius: 2
+                    radius-start: 16
+                    radius-top-end: 6
+                }
+                box &mixed {
+                    key: "mixed"
+                    width: 80px
+                    height: 40px
+                    bg: #335577
+                    radius-top-start: 20
+                    radius-top-left: 5
+                    radius-bottom-left: 4
+                    radius-bottom-start: 14
+                }
+                box &cleared {
+                    key: "cleared"
+                    width: 80px
+                    height: 40px
+                    bg: #446688
+                    radius-start: 18
+                    radius: 7
+                }
+            }
+        }
+        "#,
+    )
+    .unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let dir = store.key::<SmolStr>("dir");
+    assert!(store.set_typed(dir, "ltr".into()));
+    let mut mounted = mount_blueprint(&mut tree, &mut store, source, "Main", None).unwrap();
+    let joined = tree.find_by_key(mounted.root(), "joined").unwrap();
+    let mixed = tree.find_by_key(mounted.root(), "mixed").unwrap();
+    let cleared = tree.find_by_key(mounted.root(), "cleared").unwrap();
+
+    let extract_corners = |tree: &mut UiTree, root: NodeId| {
+        tree.layout(LayoutPass::new(ViewportMetrics::new([200.0, 200.0])));
+        let mut list = DrawList::new();
+        fret_core::paint::extract_draw_list(
+            tree,
+            root,
+            &mut TextLayoutCache::new(),
+            &mut fret_core::paint::PaintCache::new(),
+            1.0,
+            &mut list,
+        );
+        list.commands()
+            .iter()
+            .filter_map(|command| match command {
+                DrawCmd::SdfQuad {
+                    paint: Some(paint), ..
+                } => Some(list.quad_paint(*paint).unwrap().corners),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let ltr = extract_corners(&mut tree, mounted.root());
+    assert_eq!(
+        ltr,
+        vec![
+            fret_render::Corners {
+                top_left: 16.0,
+                top_right: 6.0,
+                bottom_right: 2.0,
+                bottom_left: 16.0,
+            },
+            fret_render::Corners {
+                top_left: 5.0,
+                top_right: 0.0,
+                bottom_right: 0.0,
+                bottom_left: 14.0,
+            },
+            fret_render::Corners::all(7.0),
+        ]
+    );
+    let jb = tree.bounds(joined).unwrap();
+    assert_ne!(
+        tree.hit_test(mounted.root(), [jb.x + 1.0, jb.y + 1.0]),
+        Some(joined)
+    );
+    assert_eq!(
+        tree.hit_test(mounted.root(), [jb.x + 1.0, jb.y + 20.0]),
+        Some(joined)
+    );
+
+    assert!(store.set_typed(dir, "rtl".into()));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    let rtl = extract_corners(&mut tree, mounted.root());
+    assert_eq!(
+        rtl,
+        vec![
+            fret_render::Corners {
+                top_left: 6.0,
+                top_right: 16.0,
+                bottom_right: 16.0,
+                bottom_left: 2.0,
+            },
+            fret_render::Corners {
+                top_left: 5.0,
+                top_right: 20.0,
+                bottom_right: 14.0,
+                bottom_left: 4.0,
+            },
+            fret_render::Corners::all(7.0),
+        ]
+    );
+    let jb = tree.bounds(joined).unwrap();
+    assert_eq!(
+        tree.hit_test(mounted.root(), [jb.x + 3.0, jb.y + 3.0]),
+        Some(joined)
+    );
+    assert_ne!(
+        tree.hit_test(mounted.root(), [jb.x + jb.width - 1.0, jb.y + 1.0]),
+        Some(joined)
+    );
+    assert!(tree.style(mixed).is_some() && tree.style(cleared).is_some());
 }

@@ -120,7 +120,7 @@ impl UiTree {
         if !self.is_available(root) {
             return Err(GestureAdmissionError::Unavailable);
         }
-        let slop = self.gesture_slop(key.pointer);
+        let slop = self.tap_slop(key.pointer);
         self.input.arena.begin(key, seat, root, down, time_ns, slop)
     }
 
@@ -569,7 +569,7 @@ impl UiTree {
             (device, pointer, button),
             point,
             self.input_time_ns(),
-            self.gesture_slop(pointer),
+            self.tap_slop(pointer),
             sequence,
         ) else {
             return false;
@@ -590,7 +590,8 @@ impl UiTree {
                     spec: GestureSpec::Tap,
                     depth,
                     immediate: false,
-                    strict_tap: self.input.arena.strict_taps.get(press.owner) == Some(&occupant),
+                    strict_tap: matches!(pointer, PointerId::Pen(_))
+                        || self.input.arena.strict_taps.get(press.owner) == Some(&occupant),
                 },
             );
         }
@@ -842,7 +843,7 @@ impl UiTree {
         owner: NodeId,
         point: [f32; 2],
     ) -> Press {
-        let radius = self.gesture_slop(pointer);
+        let radius = self.tap_slop(pointer);
         let shifted = self.input_modifiers().shift;
         let gestures = &mut self.input.gestures;
         let count = take_by(&mut gestures.clicks, |click| {
@@ -875,7 +876,7 @@ impl UiTree {
     ) -> bool {
         if press.shifted
             || self.input_modifiers().shift
-            || distance(press.point, point) > self.gesture_slop(pointer)
+            || distance(press.point, point) > self.tap_slop(pointer)
         {
             return false;
         }

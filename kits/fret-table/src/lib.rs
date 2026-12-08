@@ -10,6 +10,7 @@ mod columns;
 mod headers;
 mod marquee;
 mod mount;
+mod row_geometry;
 mod rows;
 
 use std::{
@@ -17,7 +18,7 @@ use std::{
     ops::Range,
 };
 
-use fret_base::{ReadingAnchor, SizeModel, VirtualAxis};
+use fret_base::{SizeModel, VirtualAxis};
 use fret_core::{
     SeatId, UiValue,
     behaviors::{
@@ -37,11 +38,14 @@ pub use columns::{
 };
 pub use headers::{ColumnGroup, ColumnGroupChild, HeaderCell, HeaderKind, HeaderRow};
 pub use marquee::{MarqueeTarget, TableMarquee};
-pub use mount::{ColumnDropSlot, DATA_TABLE_TAG, MountedTable, TableNodeChange, Tables};
+pub use mount::{
+    ColumnDropSlot, DATA_TABLE_TAG, MountedTable, RowMeasurementToken, TableNodeChange, Tables,
+};
 pub use rows::{GroupValue, Row, SortColumn, SortDirection, TableRow, TableRowKey};
 
 use analytics::{PreparedFilter, aggregate};
 use columns::{Columns, variable_axis};
+use row_geometry::{MeasurementRevision, RowMeasurements, RowReading, row_size};
 use rows::{RawRows, RowOrder, RowProjection};
 
 pub type ColumnKey = RowKey;
@@ -113,7 +117,7 @@ pub struct TableWindow {
     pub header_groups: Vec<HeaderRow>,
     pub viewport: [f64; 2],
     pub content_size: [f64; 2],
-    /// Resolved `[x, y]` after clamping and end-anchor compensation.
+    /// Resolved `[x, y]` after clamping and any keyed or end-anchor compensation.
     pub scroll: [f64; 2],
     /// Add to the requested scroll position before presenting this window.
     pub scroll_delta: [f64; 2],
@@ -121,6 +125,7 @@ pub struct TableWindow {
     center_content: Range<f64>,
     sticky_groups: bool,
     sticky_inset: f64,
+    measurement_revision: Option<MeasurementRevision>,
     row_count: usize,
     column_count: usize,
 }
@@ -162,10 +167,12 @@ pub struct Table {
     row_height: f32,
     row_axis: Option<VirtualAxis>,
     rebuild_axis: bool,
-    row_scroll: Option<f64>,
+    row_axis_changed: bool,
+    row_reading: Option<RowReading>,
     variable_rows: bool,
     row_sizes: HashMap<RowKey, f32>,
-    pending_row_sizes: HashSet<RowKey>,
+    pending_row_sizes: HashSet<TableRowKey>,
+    row_measurements: RowMeasurements,
     selected_rows: SelectionCore<RowKey>,
     selected_cells: SelectionCore<CellKey>,
     row_selection_delta: SelectionDelta<RowKey>,
@@ -192,10 +199,12 @@ impl Default for Table {
             row_height: DEFAULT_ROW_HEIGHT,
             row_axis: None,
             rebuild_axis: true,
-            row_scroll: None,
+            row_axis_changed: false,
+            row_reading: None,
             variable_rows: false,
             row_sizes: HashMap::new(),
             pending_row_sizes: HashSet::new(),
+            row_measurements: RowMeasurements::default(),
             selected_rows: SelectionCore::default(),
             selected_cells: SelectionCore::default(),
             row_selection_delta: SelectionDelta::default(),
@@ -221,11 +230,12 @@ impl Table {
     pub fn set_rows(&mut self, rows: Vec<Row>) -> Result<(), TableError> {
         let raw = RawRows::new(rows)?;
         self.prepare_rows();
+        self.row_measurements.retain_unchanged_data(&self.raw, &raw);
         self.raw = raw;
         let raw = &self.raw;
         raw.retain_expansion_keys(&mut self.toggled);
         self.row_sizes.retain(|key, _| raw.get(key).is_some());
-        self.refresh_bindings();
+        self.binding_revision = self.binding_revision.wrapping_add(1);
         self.invalidate_focus_requests();
         self.invalidate_projection();
         self.rebuild_row_order(true);
@@ -239,6 +249,7 @@ impl Table {
     /// Requests an in-place bind refresh, for example after changing the skin palette.
     pub fn refresh_bindings(&mut self) {
         self.binding_revision = self.binding_revision.wrapping_add(1);
+        self.rebuild_axis |= self.row_measurements.invalidate_content();
     }
 
     fn invalidate_focus_requests(&mut self) {
@@ -251,6 +262,7 @@ impl Table {
         columns.retain_groups_from(&self.columns);
         self.prepare_rows();
         let previous = std::mem::replace(&mut self.columns, columns);
+        self.invalidate_row_measurements();
         self.geometry_changed(true);
         retain_selected_cells(
             &mut self.selected_cells,
@@ -279,6 +291,9 @@ impl Table {
 
     pub fn set_column_visible(&mut self, key: &str, visible: bool) -> bool {
         let changed = self.columns.set_visible(key, visible);
+        if changed {
+            self.invalidate_row_measurements();
+        }
         self.geometry_changed(changed);
         changed
     }
@@ -292,6 +307,9 @@ impl Table {
     /// Clamps a finite width to the column's bounds and reports whether it changed.
     pub fn set_column_size(&mut self, key: &str, size: f64) -> bool {
         let changed = self.columns.set_size(key, size);
+        if changed {
+            self.invalidate_row_measurements();
+        }
         self.geometry_changed(changed);
         changed
     }
@@ -365,7 +383,7 @@ impl Table {
         true
     }
 
-    /// Measures a data row or clears its override. Updates take effect on the next window.
+    /// Overrides a data row's height or clears the override. Updates take effect on the next window.
     pub fn resize_row(&mut self, key: &str, height: Option<f32>) -> bool {
         let Some(row) = self.raw.get(key) else {
             return false;
@@ -380,7 +398,8 @@ impl Table {
         } else {
             self.row_sizes.remove(key);
         }
-        self.pending_row_sizes.insert(row.key.clone());
+        self.pending_row_sizes
+            .insert(TableRowKey::Data(row.key.clone()));
         self.geometry_changed(true);
         true
     }
@@ -560,9 +579,10 @@ impl Table {
                 (&self.order, &self.columns),
             );
         }
-        if self.row_axis.is_some() && self.previous_order.is_none() {
+        if self.row_reading.is_some() && self.previous_order.is_none() {
             self.previous_order = Some(previous);
         }
+        self.row_measurements.projected_order_changed();
         self.rows_dirty = false;
         self.rebuild_axis = true;
     }
@@ -778,25 +798,19 @@ impl Table {
     }
 
     fn update_row_axis(&mut self) {
+        if !self.rebuild_axis && self.row_axis.is_some() && self.pending_row_sizes.is_empty() {
+            return;
+        }
+        self.row_axis_changed = true;
         let default_height = self.row_height;
-        let size =
-            |key: &str| f64::from(self.row_sizes.get(key).copied().unwrap_or(default_height));
-        if std::mem::take(&mut self.rebuild_axis)
-            || self.row_axis.is_none()
-            || (!self.pending_row_sizes.is_empty() && !self.variable_rows)
+        let overrides = &self.row_sizes;
+        let measurements = &self.row_measurements;
+        let size = |row: &TableRow| row_size(row, default_height, overrides, measurements);
+        if std::mem::take(&mut self.rebuild_axis) || self.row_axis.is_none() || !self.variable_rows
         {
-            self.variable_rows = !self.row_sizes.is_empty();
+            self.variable_rows = !overrides.is_empty() || measurements.has_sizes();
             self.row_axis = Some(if self.variable_rows {
-                variable_axis(
-                    self.order
-                        .rows
-                        .iter()
-                        .map(|row| match &row.key {
-                            TableRowKey::Data(key) => size(key),
-                            TableRowKey::Group { .. } => f64::from(default_height),
-                        })
-                        .collect(),
-                )
+                variable_axis(self.order.rows.iter().map(size).collect())
             } else {
                 VirtualAxis::new(
                     self.order.rows.len(),
@@ -809,73 +823,52 @@ impl Table {
         }
         let axis = self.row_axis.as_mut().expect("initialized row axis");
         for key in self.pending_row_sizes.drain() {
-            if let Some(&(index, _)) = self.order.positions.get(&key) {
-                axis.resize(index, size(&key));
+            if let Some(index) = self.order.index(&key) {
+                axis.resize(index, size(&self.order.rows[index]));
             }
-        }
-    }
-
-    fn prepare_row_axis_for_reveal(&mut self) {
-        if self.rebuild_axis || self.row_axis.is_none() || !self.pending_row_sizes.is_empty() {
-            // A reveal supplies its own scroll origin in the new projection.
-            self.previous_order = None;
-            self.update_row_axis();
         }
     }
 
     /// Plans both axes and computes sticky positions. Feed the resolved scroll back on the next frame.
     pub fn window(&mut self, request: WindowRequest<'_>) -> TableWindow {
+        self.plan_window(request, false)
+    }
+
+    /// Plans an explicit scroll against the latest geometry, even if the requested
+    /// offset equals the last resolved offset.
+    pub fn window_at(&mut self, request: WindowRequest<'_>) -> TableWindow {
+        self.plan_window(request, true)
+    }
+
+    fn plan_window(&mut self, request: WindowRequest<'_>, explicit_scroll: bool) -> TableWindow {
         self.prepare_rows();
         let viewport = request.viewport.map(|size| finite(size).max(0.0));
         let scroll = request.scroll.map(finite);
+        self.update_measurement_width(viewport[0]);
         let count = self.order.rows.len();
-        let previous_order = self.previous_order.take();
-        let anchor = previous_order.as_ref().and_then(|previous| {
-            let axis = self.row_axis.as_ref()?;
-            self.row_scroll.filter(|&last| {
-                (last - scroll[1]).abs() <= last.abs().max(1.0) * f64::from(f32::EPSILON)
-            })?;
-            let index = axis
-                .lookup(scroll[1].clamp(0.0, axis.scroll_limit(viewport[1])))
-                .min(previous.rows.len().checked_sub(1)?);
-            Some(ReadingAnchor::capture(
-                axis,
-                scroll[1],
-                viewport[1],
-                request.row_anchor,
-                index,
-                previous.rows[index].key.clone(),
-            ))
-        });
-        let old_frame = self
-            .row_axis
-            .as_ref()
-            .filter(|_| previous_order.is_none())
-            .map(|axis| axis.begin_frame(scroll[1], viewport[1], request.row_anchor));
         self.update_row_axis();
         let axis = self.row_axis.as_ref().expect("initialized row axis");
-        let default_height = self.row_height;
-        let frame = old_frame.unwrap_or_else(|| {
-            let y = anchor.as_ref().map_or(scroll[1], |anchor| {
-                let previous = previous_order
-                    .as_ref()
-                    .expect("captured from previous order");
-                let index = self.order.index(&anchor.key).or_else(|| {
-                    (1..previous.rows.len()).find_map(|distance| {
-                        previous
-                            .rows
-                            .get(anchor.index.saturating_add(distance))
-                            .and_then(|row| self.order.index(&row.key))
-                            .or_else(|| {
-                                let index = anchor.index.checked_sub(distance)?;
-                                self.order.index(&previous.rows[index].key)
-                            })
-                    })
-                });
-                anchor.restore(axis, viewport[1], index)
+        let axis_changed = std::mem::take(&mut self.row_axis_changed);
+        let previous_order = self.previous_order.take();
+        let y = self
+            .row_reading
+            .take()
+            .filter(|reading| !explicit_scroll && reading.matches_scroll(scroll[1]))
+            .map_or(scroll[1], |reading| {
+                if axis_changed {
+                    reading.restore(
+                        axis,
+                        &self.order,
+                        previous_order.as_ref(),
+                        viewport[1],
+                        request.row_anchor,
+                        request.sticky_groups,
+                    )
+                } else {
+                    reading.scroll
+                }
             });
-            axis.begin_frame(y, viewport[1], request.row_anchor)
-        });
+        let frame = axis.begin_frame(y, viewport[1], ScrollAnchor::Start);
         let pinned: Vec<_> = request
             .pinned_rows
             .iter()
@@ -887,7 +880,17 @@ impl Table {
             &[]
         };
         let row_plan = axis.plan(&frame, request.overscan[1], sticky_headers, &pinned);
-        self.row_scroll = Some(row_plan.scroll_offset);
+        let sticky_inset = row_plan.sticky.map_or(0.0, |header| {
+            let height = axis.prefix(header.index + 1) - axis.prefix(header.index);
+            (header.offset + height).clamp(0.0, viewport[1])
+        });
+        self.row_reading = RowReading::capture(
+            axis,
+            &self.order,
+            row_plan.scroll_offset,
+            viewport[1],
+            sticky_inset,
+        );
         let split_pins = row_plan
             .pinned_indices
             .partition_point(|&index| index < row_plan.window.start);
@@ -904,12 +907,12 @@ impl Table {
                     start = axis.prefix(index);
                 }
                 let row = &self.order.rows[index];
-                let height = match &row.key {
-                    TableRowKey::Data(key) => {
-                        f64::from(self.row_sizes.get(key).copied().unwrap_or(default_height))
-                    }
-                    TableRowKey::Group { .. } => f64::from(default_height),
-                };
+                let height = row_size(
+                    row,
+                    self.row_height,
+                    &self.row_sizes,
+                    &self.row_measurements,
+                );
                 let sticky = row_plan.sticky.filter(|header| header.index == index);
                 let visible = VisibleRow {
                     row: row.clone(),
@@ -941,9 +944,8 @@ impl Table {
             center_clip: columns.clip,
             center_content: columns.center_content,
             sticky_groups: request.sticky_groups,
-            sticky_inset: row_plan.sticky.map_or(0.0, |header| {
-                (header.offset + f64::from(default_height)).clamp(0.0, viewport[1])
-            }),
+            sticky_inset,
+            measurement_revision: self.measurement_revision(),
             row_count: count,
             column_count: columns.count,
         }

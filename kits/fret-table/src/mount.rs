@@ -1,7 +1,10 @@
 mod gestures;
+mod measurements;
 
 pub use gestures::ColumnDropSlot;
 use gestures::{PointerGesture, beyond_slop, edit_capture};
+use measurements::ResidentMeasurements;
+pub use measurements::RowMeasurementToken;
 
 use crate::{AutoFitRequest, ColumnOrderChange, marquee::MarqueeViewport};
 
@@ -18,7 +21,7 @@ use fret_core::{
         CollectionTopology, Interaction, ItemEligibility, NavDelegate, selection::LinearNavDelegate,
     },
     input::{DropZone, KeyCode, NavDirection, PointerCapture},
-    layout::{EdgeInsets, Length, Position},
+    layout::{EdgeInsets, Length, OverflowAnchor, Position},
     semantics::{
         Orientation, SemanticActionRequest, SemanticsActions, SemanticsFlags, SemanticsRole,
         SortDirection as SemanticSortDirection,
@@ -32,7 +35,8 @@ use fret_data::{
 
 use crate::{
     CellKey, ColumnKey, ColumnPin, DEFAULT_ROW_HEIGHT, RowKey, SelectionOp, SortDirection, Table,
-    TableRowKey, TableRowMove, TableWindow, VisibleColumn, VisibleRow, seed_anchor, selection_op,
+    TableRowKey, TableRowMove, TableWindow, VisibleColumn, VisibleRow, WindowRequest, finite,
+    row_geometry::leading_group_height, seed_anchor, selection_op,
 };
 
 const ROW_HEIGHT_PROP: &str = "row-height";
@@ -101,6 +105,8 @@ impl Tables {
                 table.cancel_pointer_gesture(tree);
                 table.last_resize_click = None;
                 table.auto_fit = None;
+                table.resident_measurements = None;
+                table.table.rebuild_axis |= table.table.row_measurements.invalidate_content();
                 table.table.geometry_changed(true);
                 let divider = table
                     .rollback_resize()
@@ -174,6 +180,11 @@ impl Tables {
                 }
             });
             table.clear_collection_semantics(tree, keep_role);
+            if table.disabled_core_anchor
+                && let Ok(mut node) = tree.node_mut(root)
+            {
+                let _ = node.edit_style(|style| style.overflow_anchor = OverflowAnchor::Auto);
+            }
         }
     }
 }
@@ -275,7 +286,7 @@ struct ReadyFocus {
     wait_for_layout: Option<u64>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 struct RevealViewport {
     scroll: [f64; 2],
     size: [f64; 2],
@@ -336,6 +347,8 @@ pub struct MountedTable {
     clips: HashMap<NodeId, [Option<NodeId>; 3]>,
     row_targets: SlotTargets<TableRowKey>,
     cell_targets: SlotTargets<CellKey>,
+    resident_measurements: Option<ResidentMeasurements>,
+    disabled_core_anchor: bool,
     focus: VirtualFocus<FocusRequest>,
     focus_ready: HashMap<SeatId, ReadyFocus>,
     focus_revision: u64,
@@ -372,6 +385,8 @@ impl MountedTable {
             clips: HashMap::new(),
             row_targets: HashMap::new(),
             cell_targets: HashMap::new(),
+            resident_measurements: None,
+            disabled_core_anchor: false,
             focus: VirtualFocus::default(),
             focus_ready: HashMap::new(),
             focus_revision: 0,
@@ -397,6 +412,53 @@ impl MountedTable {
 
     pub fn cell_node(&self, key: &CellKey) -> Option<NodeId> {
         self.cells.get(key)
+    }
+
+    /// Plans the next window using settled resident heights. A live navigation reveal
+    /// takes precedence over reading-anchor compensation. Feed `TableWindow::scroll`
+    /// back to the table's scroll owner and reconcile the returned window.
+    pub fn window(&mut self, tree: &UiTree, request: WindowRequest<'_>) -> TableWindow {
+        let explicit = self
+            .table
+            .row_reading
+            .as_ref()
+            .is_some_and(|reading| !reading.matches_scroll(finite(request.scroll[1])));
+        self.plan_window(tree, request, explicit)
+    }
+
+    /// Plans an explicit scroll, including a user gesture that resolves to the previous
+    /// offset. The user scroll supersedes any pending reveal and reading-anchor compensation.
+    pub fn window_at(&mut self, tree: &UiTree, request: WindowRequest<'_>) -> TableWindow {
+        self.plan_window(tree, request, true)
+    }
+
+    fn plan_window(
+        &mut self,
+        tree: &UiTree,
+        request: WindowRequest<'_>,
+        explicit: bool,
+    ) -> TableWindow {
+        let size = request.viewport.map(|size| finite(size).max(0.0));
+        self.table.update_measurement_width(size[0]);
+        self.measure_resident_rows(tree);
+        if explicit {
+            self.focus.retain(|request| !request.key.reveal);
+            self.validate_focus_requests(tree);
+            return self.table.window_at(request);
+        }
+        let viewport = RevealViewport {
+            scroll: request.scroll.map(finite),
+            size,
+            sticky_groups: request.sticky_groups,
+        };
+        if let Some(scroll) = self.take_scroll_offsets(Some(tree), Some(viewport)) {
+            let mut window = self.table.window_at(WindowRequest { scroll, ..request });
+            window.scroll_delta =
+                std::array::from_fn(|axis| window.scroll[axis] - viewport.scroll[axis]);
+            window
+        } else {
+            self.table.window(request)
+        }
     }
 
     /// Captures the current row binding for work deferred past reconciliation.
@@ -454,9 +516,14 @@ impl MountedTable {
         mut change: impl FnMut(&mut UiTree, TableNodeChange<'_>),
     ) -> Result<(), TreeError> {
         let root = self.root;
-        if tree.kind(root).is_none() {
-            return Err(TreeError::MissingNode);
+        let style = tree.style(root).ok_or(TreeError::MissingNode)?;
+        if style.overflow_anchor != OverflowAnchor::None {
+            // The resolved table offset already positions every pooled row.
+            tree.node_mut(root)?
+                .edit_style(|style| style.overflow_anchor = OverflowAnchor::None)?;
+            self.disabled_core_anchor = true;
         }
+        self.resident_measurements = None;
         self.validate_focus_requests(tree);
         let existing_focus: Vec<_> = self
             .focus
@@ -673,6 +740,7 @@ impl MountedTable {
         }
         self.stage_focus(tree, window, &existing_focus);
         self.commit_ready_focus(tree, false);
+        self.resident_measurements = ResidentMeasurements::for_window(window);
         Ok(())
     }
 
@@ -1412,25 +1480,30 @@ impl MountedTable {
     /// Takes a model-validated reveal offset for hosts that report focus and surface transitions.
     /// Use [`Self::take_scroll_request_in`] when the receiving tree is available.
     pub fn take_scroll_request(&mut self) -> Option<f64> {
-        self.take_scroll_offsets(None).map(|offsets| offsets[1])
+        self.take_scroll_offsets(None, None)
+            .map(|offsets| offsets[1])
     }
 
-    fn take_scroll_offsets(&mut self, tree: Option<&UiTree>) -> Option<[f64; 2]> {
+    fn take_scroll_offsets(
+        &mut self,
+        tree: Option<&UiTree>,
+        viewport_override: Option<RevealViewport>,
+    ) -> Option<[f64; 2]> {
         if let Some(tree) = tree {
             self.validate_focus_requests(tree);
         } else {
             self.validate_focus_model();
             self.retain_scroll_requests();
         }
-        let &RevealViewport {
+        let RevealViewport {
             scroll,
             size: viewport,
             sticky_groups,
-        } = self.reveal_viewport.as_ref()?;
+        } = viewport_override.or(self.reveal_viewport)?;
         if self.scroll_requests.is_empty() {
             return None;
         }
-        self.table.prepare_row_axis_for_reveal();
+        self.table.update_row_axis();
         let axis = self.table.row_axis.as_ref()?;
         while let Some((seat, _)) = self.scroll_requests.pop() {
             let request = self.focus.get(seat)?;
@@ -1438,16 +1511,8 @@ impl MountedTable {
             let index = self.table.order.index(&key)?;
             // Data rows reveal relative to the sticky header's trailing edge, even
             // when the currently visible header is being pushed out by the next one.
-            let inset = if sticky_groups
-                && self
-                    .table
-                    .order
-                    .groups
-                    .first()
-                    .is_some_and(|&first| first < index)
-                && matches!(key, TableRowKey::Data(_))
-            {
-                f64::from(self.table.row_height).min(viewport[1])
+            let inset = if sticky_groups && matches!(key, TableRowKey::Data(_)) {
+                leading_group_height(axis, &self.table.order, index).min(viewport[1])
             } else {
                 0.0
             };
@@ -1477,6 +1542,7 @@ impl MountedTable {
                         .reveal(&key.column, scroll[0], viewport[0])
                 }
             };
+            self.table.row_reading = None;
             return Some([x, y]);
         }
         None
@@ -1489,7 +1555,7 @@ impl MountedTable {
 
     /// Takes both reveal offsets for hosts with keyboard navigation between body cells.
     pub fn take_scroll_offsets_in(&mut self, tree: &UiTree) -> Option<[f64; 2]> {
-        self.take_scroll_offsets(Some(tree))
+        self.take_scroll_offsets(Some(tree), None)
     }
 
     /// Reports a focus ownership transition, including changes between input passes.
@@ -1604,7 +1670,7 @@ impl MountedTable {
                 let cell = self.cells.get(&key).ok_or(TreeError::MissingNode)?;
                 attach(tree, parent, cell)?;
                 cell_order[index].push((column.index, cell));
-                position(
+                position_slot(
                     tree,
                     cell,
                     [
@@ -1613,6 +1679,7 @@ impl MountedTable {
                         column.width,
                         row.height,
                     ],
+                    window.measurement_revision.is_some(),
                 )?;
             }
             for (clip, order) in clips.iter().zip(&mut cell_order) {
@@ -2109,6 +2176,7 @@ impl MountedTable {
         self.clips.clear();
         self.row_targets.clear();
         self.cell_targets.clear();
+        self.resident_measurements = None;
         self.focus.clear();
         self.focus_ready.clear();
         self.typeahead.clear();
@@ -2443,7 +2511,17 @@ fn clip_node(
 }
 
 fn position(tree: &mut UiTree, node: NodeId, rect: [f64; 4]) -> Result<(), TreeError> {
+    position_slot(tree, node, rect, false)
+}
+
+fn position_slot(
+    tree: &mut UiTree,
+    node: NodeId,
+    rect: [f64; 4],
+    natural_height: bool,
+) -> Result<(), TreeError> {
     let [left, top, width, height] = rect.map(|value| Length::Px(value as f32));
+    let height = if natural_height { Length::Auto } else { height };
     let style = tree.style(node).ok_or(TreeError::MissingNode)?;
     let inset = EdgeInsets {
         left: Some(left),

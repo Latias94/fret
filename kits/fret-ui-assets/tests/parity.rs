@@ -1288,3 +1288,111 @@ fn embedded_app_controls_mount_and_update_live() {
     ui.pump(Duration::ZERO).unwrap();
     assert!(ui.tree.kind(skeleton).is_none());
 }
+
+#[test]
+fn site_demos_mount_under_default_sandbox_limits() {
+    use std::num::NonZeroU32;
+    use std::path::Path;
+
+    use fret_data::{
+        BlueprintDraft, ColorScheme, GpuAdmissionLimits, GpuSurfaceBounds, MountId, SandboxLimits,
+        SandboxPolicy, SandboxTags, SurfaceEnvironment,
+        asset::{AssetUri, load_blueprint_with_policy},
+        patch::EnvironmentScope,
+    };
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root");
+    let demos = [
+        ("site/demos/playground/presets/dual-skin.fret", false),
+        ("site/demos/playground/presets/game-hud.fret", false),
+        ("site/demos/playground/presets/focus-draft.fret", false),
+        ("site/demos/playground/presets/backdrop-blur.fret", false),
+        ("site/demos/gallery/stories/app.fret", true),
+        ("site/demos/gallery/stories/studio.fret", true),
+    ];
+
+    for (rel, trusted) in demos {
+        let code = std::fs::read_to_string(repo_root.join(rel))
+            .unwrap_or_else(|error| panic!("read {rel}: {error}"));
+        let mut policy = SandboxPolicy::for_mount(MountId("mod.browser".into()));
+        assert_eq!(policy.limits.max_nodes, SandboxLimits::default().max_nodes);
+        assert_eq!(policy.limits.max_nodes, 4096);
+        policy.allowed_tags = policy.allowed_tags | SandboxTags::VIEWPORT | SandboxTags::CUSTOM;
+        policy.gpu_surface = Some(GpuSurfaceBounds {
+            attachment_extent: [2048, 2048],
+            max_scale: 2.0,
+            max_samples_per_pixel: NonZeroU32::MIN,
+        });
+        policy.limits.gpu = GpuAdmissionLimits {
+            max_backdrop_blurs: 4,
+            max_nesting_depth: 8,
+            ..GpuAdmissionLimits::default()
+        };
+        policy.allow_read("demo.shield_max");
+        policy.allow_read("demo.private_gauge");
+        policy.allow_read("demo.trace_top");
+        policy.allow_asset("demo.fret");
+        for prefix in [
+            "@fret-ui/app/components",
+            "@fret-ui/app/cues",
+            "@fret-ui/app/themes",
+            "@fret-ui/studio/components",
+            "@fret-ui/studio/cues",
+            "@fret-ui/studio/themes",
+        ] {
+            policy.allow_asset_prefix(prefix);
+        }
+        policy.allow_asset("@fret-ui/icons/index.fret");
+
+        let mut assets = overlay();
+        assets
+            .primary_mut()
+            .insert("demo.fret", AssetBytes::Shared(code.into_bytes().into()))
+            .unwrap();
+        let uri = AssetUri::new("demo.fret").unwrap();
+        let blueprint = match load_blueprint_with_policy(&mut assets, &uri, &policy)
+            .unwrap_or_else(|error| panic!("load {rel}: {error}"))
+        {
+            LoadOutcome::Ready(bp) => bp,
+            _ => panic!("expected synchronous load for {rel}"),
+        };
+
+        let preflight = fret_tooling::sandbox::preflight(&blueprint, &tags(), &policy, rel);
+        assert!(
+            preflight.is_empty(),
+            "{rel} failed static sandbox preflight under default 4096 limit: {preflight:#?}"
+        );
+
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let shield = store.path("demo.shield_max");
+        let _ = store.set(shield, 100i64.into());
+        let mut env = SurfaceEnvironment::new(ViewportMetrics::new([640.0, 480.0]), 1.0, 1.0);
+        env.color_scheme = Some(ColorScheme::Dark);
+        let mount_policy = if trusted {
+            SandboxPolicy::trusted()
+        } else {
+            policy.clone()
+        };
+        let mounted = BlueprintDraft::new(blueprint)
+            .mount_with_tags(
+                &mut tree,
+                &mut store,
+                "Demo",
+                MountOptions {
+                    namespace: (!trusted).then(|| MountId("mod.browser".into())),
+                    environment: EnvironmentScope::Initial(env),
+                    ..Default::default()
+                },
+                &mount_policy,
+                &tags(),
+            )
+            .unwrap_or_else(|issues| {
+                panic!("{rel} failed sandbox mount under default 4096 limit: {issues:#?}")
+            });
+        assert!(tree.kind(mounted.root()).is_some(), "{rel} root missing");
+    }
+}

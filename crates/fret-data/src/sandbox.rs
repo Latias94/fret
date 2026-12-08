@@ -2,7 +2,7 @@
 
 use crate::{
     BlueprintEntry, BlueprintError, BlueprintNode as Node, DataStore, MountId, PathOrigin,
-    PathPrivacy, PropExpr, SourceSpan as Span, UiBlueprint, UiValue,
+    PathPrivacy, PropExpr, SourceSpan as Span, SymbolKind, UiBlueprint, UiValue,
     asset::{AssetUri, PackageRoots, binding_uri, valid_scheme},
     blueprint::{SourceSpanWire, invalid, namespace_segment},
     expr::validate_expression_fragment,
@@ -583,14 +583,27 @@ impl Sandbox {
             self.policy.action_prompts.matching(name, '.').map(SmolStr::as_str)
         };
         pub(crate) fn validate_source(&self, source: &UiBlueprint, custom_tags: &[CustomTagSpec],
-            resolved: Option<&dyn Fn(&Node) -> bool>) -> Checked<()> = {
+            entry_template: Option<&str>, resolved: Option<&dyn Fn(&Node) -> bool>) -> Checked<()> = {
             let policy = &self.policy;
             let computed = source.declarations("computed").count();
             policy.limits.check(SandboxLimit::Computed, computed, Span::default())?;
-            Scan {
+            let reachable = entry_template.and_then(|entry| reachable_template_indices(source, entry));
+            let mut scan = Scan {
                 limits: policy.limits, tags: policy.allowed_tags, custom_tags, resolved,
                 nodes: 0, bindings: 0, styles: 0, keyframes: 0, attribute_owners: 0,
-            }.nodes(&source.declarations, 1, ScanScope::File)
+            };
+            for (index, node) in source.declarations.iter().enumerate() {
+                if node.tag == "template"
+                    && node.span.file_id != 0
+                    && reachable
+                        .as_ref()
+                        .is_some_and(|set| !set.contains(&index))
+                {
+                    continue;
+                }
+                scan.node(node, 1, ScanScope::File)?;
+            }
+            Ok(())
         };
         pub(crate) fn validate_module(&self, module: &CompiledModule, store: &DataStore, template: &str) -> Checked<()> = {
             let source = module.documents();
@@ -633,7 +646,139 @@ enum ScanScope {
     Layer,
     Timeline,
     Template,
+    /// Non-UI metadata declarations (`tokens`, `style` properties, `at` keyframe properties, `import`).
+    /// Still enforces `Depth`, `StringBytes`, `Bindings`, `StyleRules`, `Keyframes`, and `material`/`Texture` guards.
+    Metadata,
     Other,
+}
+
+fn reachable_template_indices(source: &UiBlueprint, entry: &str) -> Option<FxHashSet<usize>> {
+    let mut by_span = FxHashMap::default();
+    let mut by_qualified = FxHashMap::default();
+    let mut by_raw_name: FxHashMap<SmolStr, Vec<usize>> = FxHashMap::default();
+    for (index, node) in source.declarations.iter().enumerate() {
+        if node.tag != "template" {
+            continue;
+        }
+        by_span.insert(node.span, index);
+        if let Ok(qualified) = source.qualified(node) {
+            by_qualified.insert(SmolStr::from(qualified.as_ref()), index);
+        }
+        if let Ok(name) = node.name() {
+            by_raw_name
+                .entry(SmolStr::from(name))
+                .or_default()
+                .push(index);
+        }
+    }
+    let mut visible_cache: FxHashMap<u32, FxHashMap<SmolStr, Span>> = FxHashMap::default();
+    let mut resolve_visible = |file_id: u32, spelling: &str| -> Option<usize> {
+        let map = visible_cache.entry(file_id).or_insert_with(|| {
+            source
+                .visible_bindings(file_id)
+                .into_iter()
+                .filter(|binding| binding.kind == SymbolKind::Template)
+                .map(|binding| (SmolStr::from(binding.spelling), binding.declaration))
+                .collect()
+        });
+        map.get(spelling)
+            .and_then(|span| by_span.get(span).copied())
+    };
+
+    let mut queue = Vec::new();
+    let mut reachable = FxHashSet::default();
+    let enqueue = |index: usize, queue: &mut Vec<usize>, reachable: &mut FxHashSet<usize>| {
+        if reachable.insert(index) {
+            queue.push(index);
+        }
+    };
+
+    if let Some(index) = resolve_visible(0, entry) {
+        enqueue(index, &mut queue, &mut reachable);
+    }
+    if let Some(&index) = by_qualified.get(entry) {
+        enqueue(index, &mut queue, &mut reachable);
+    }
+    for (index, node) in source.declarations.iter().enumerate() {
+        if node.tag == "template" && node.span.file_id == 0 && node.name().ok() == Some(entry) {
+            enqueue(index, &mut queue, &mut reachable);
+        }
+    }
+    if queue.is_empty() {
+        return None;
+    }
+
+    while let Some(index) = queue.pop() {
+        let mut stack: Vec<&Node> = source.declarations[index].children.iter().collect();
+        while let Some(node) = stack.pop() {
+            let tag = node.tag.as_str();
+            if matches!(
+                tag,
+                "tokens"
+                    | "style"
+                    | "on"
+                    | "state"
+                    | "param"
+                    | "computed"
+                    | "out"
+                    | "let"
+                    | "event"
+                    | "@root"
+                    | "@choreography"
+                    | "@style-let"
+                    | "provide"
+                    | "consume"
+            ) {
+                continue;
+            }
+            if tag == "use" {
+                if let Ok(target) = node.name() {
+                    let base = target.split("::<").next().unwrap_or(target);
+                    if let Some(callee) = resolve_visible(node.span.file_id, base) {
+                        enqueue(callee, &mut queue, &mut reachable);
+                    }
+                    if let Some(indices) = by_raw_name.get(target) {
+                        for &callee in indices {
+                            enqueue(callee, &mut queue, &mut reachable);
+                        }
+                    }
+                }
+            } else if !is_flow(tag) && tag != "match-arm" {
+                let base = tag.split("::<").next().unwrap_or(tag);
+                if let Some(callee) = resolve_visible(node.span.file_id, base) {
+                    enqueue(callee, &mut queue, &mut reachable);
+                }
+                if let Some(indices) = by_raw_name.get(tag) {
+                    for &callee in indices {
+                        if source.declarations[callee].span.file_id == node.span.file_id
+                            || tag.starts_with("$spec$")
+                            || source.module_scope(node.span.file_id).is_none()
+                        {
+                            enqueue(callee, &mut queue, &mut reachable);
+                        }
+                    }
+                }
+            }
+            stack.extend(node.children.iter());
+        }
+    }
+    Some(reachable)
+}
+
+fn is_zero_ui_node_declaration(scope: ScanScope, tag: &str) -> bool {
+    use ScanScope::*;
+    matches!(
+        (scope, tag),
+        (Metadata, _)
+            | (
+                File,
+                "theme" | "layer" | "keyframes" | "tokens" | "style" | "import"
+            )
+            | (Theme, "layer" | "tokens" | "style" | "import")
+            | (Layer, "tokens" | "style")
+            | (Timeline, "at")
+            | (Template, "tokens" | "style")
+    )
 }
 
 struct Scan<'a> {
@@ -651,25 +796,34 @@ struct Scan<'a> {
 impl Scan<'_> {
     fn nodes(&mut self, nodes: &[Node], depth: usize, scope: ScanScope) -> Checked<()> {
         for node in nodes {
-            let span = node.span;
-            self.visit(1 + node.entries.len(), depth, span)?;
-            self.string(&node.tag, span)?;
-            if node
-                .entries
-                .iter()
-                .any(|entry| entry.field().starts_with("@fact:"))
-            {
-                self.attribute_owners += 1;
-                self.limits
-                    .check(SandboxLimit::AttributeOwners, self.attribute_owners, span)?;
-            }
-            let children = self.declaration(node, scope)?;
-            for entry in node.entries.iter() {
-                self.entry(entry, depth)?;
-            }
-            self.nodes(&node.children, depth + 1, children)?;
+            self.node(node, depth, scope)?;
         }
         Ok(())
+    }
+
+    fn node(&mut self, node: &Node, depth: usize, scope: ScanScope) -> Checked<()> {
+        let span = node.span;
+        let zero_ui = is_zero_ui_node_declaration(scope, node.tag.as_str());
+        if zero_ui {
+            self.limits.check(SandboxLimit::Depth, depth, span)?;
+        } else {
+            self.visit(1 + node.entries.len(), depth, span)?;
+        }
+        self.string(&node.tag, span)?;
+        if node
+            .entries
+            .iter()
+            .any(|entry| entry.field().starts_with("@fact:"))
+        {
+            self.attribute_owners += 1;
+            self.limits
+                .check(SandboxLimit::AttributeOwners, self.attribute_owners, span)?;
+        }
+        let children = self.declaration(node, scope)?;
+        for entry in node.entries.iter() {
+            self.entry(entry, depth)?;
+        }
+        self.nodes(&node.children, depth + 1, children)
     }
 
     fn declaration(&mut self, node: &Node, scope: ScanScope) -> Checked<ScanScope> {
@@ -681,7 +835,10 @@ impl Scan<'_> {
             (File | Theme, "layer") => Layer,
             (File, "keyframes") => Timeline,
             (File, "template") => Template,
-            (File | Theme | Layer | Template, "style") => {
+            (File | Theme | Layer | Template | Metadata, "tokens") | (File | Theme, "import") => {
+                Metadata
+            }
+            (File | Theme | Layer | Template | Metadata, "style") => {
                 self.styles += 1;
                 self.limits
                     .check(SandboxLimit::StyleRules, self.styles, span)?;
@@ -692,18 +849,19 @@ impl Scan<'_> {
                 {
                     self.tags.require_material(span)?;
                 }
-                Other
+                Metadata
             }
             (Timeline, "at") => {
                 self.keyframes += 1;
                 self.limits
                     .check(SandboxLimit::Keyframes, self.keyframes, span)?;
-                Other
+                Metadata
             }
+            (Metadata, _) => Metadata,
             (
                 Template,
-                "on" | "tokens" | "state" | "param" | "computed" | "out" | "let" | "event"
-                | "@root" | "@choreography",
+                "on" | "state" | "param" | "computed" | "out" | "let" | "event" | "@root"
+                | "@choreography",
             ) => Other,
             (Template, "match-arm") => Template,
             (Template, tag) => {

@@ -2163,8 +2163,12 @@ fn layout_surface(
             .iter()
             .any(|(&id, work)| work.external && scope.includes(&layout.nodes, id));
     let anchors = tree.capture_scroll_anchors(scope);
+    let direction_changed = previous.direction != tree.root_direction;
     let layout = &mut tree.layout;
-    tree.dirty_visuals |= viewport_changed;
+    if direction_changed {
+        layout.surface_mut(scope).dirty_visuals = true;
+    }
+    tree.dirty_visuals |= viewport_changed || direction_changed;
     let direction = tree.root_direction;
     let (mut resolved, cold) = layout.styles.checkout();
     if !cold && !viewport_changed && previous.direction == direction && layout.baseline_nodes == 0 {

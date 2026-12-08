@@ -6,13 +6,15 @@
 
 use std::{
     iter::successors,
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
 use fret_base::{BaseRuntime, UiSurfaceRuntime};
 use fret_core::{
-    InputEvent, InputResponse, NodeId, PointerButton, PointerId, SeatId, UiAction, UiTree,
+    FrameClockSample, InputEvent, InputResponse, NodeId, PointerButton, PointerId, SeatId,
+    UiAction, UiTree,
     input::{PointerPhase, UiCue},
     layout::{LayoutPass, ViewportMetrics},
     observe::{CoreFrameStats, SnapshotMode, UiObserver, UiSnapshot},
@@ -23,11 +25,15 @@ use fret_core::{
 use fret_data::{
     BlueprintError, DataStore, SurfaceEnvironment, UiBlueprint,
     frame::{ConfirmationRequest, PublishedBatch, SurfaceFrame, SurfaceFrameInput},
-    patch::{CustomTagSpec, EnvironmentScope, MountDelta, MountOptions, MountedBlueprint},
+    patch::{
+        CompiledModule, CustomTagSpec, EnvironmentScope, MountDelta, MountOptions, MountedBlueprint,
+    },
 };
 use fret_render::DrawList;
 use thiserror::Error;
 
+#[cfg(feature = "surface-audit")]
+mod driver;
 #[cfg(feature = "cpu-golden")]
 pub mod golden;
 #[cfg(feature = "surface-audit")]
@@ -35,16 +41,29 @@ mod invariants;
 mod layout_anomalies;
 #[cfg(feature = "surface-audit")]
 pub mod matrix;
+mod reports;
 mod semantics;
 #[cfg(any(feature = "stateful", all(test, feature = "surface-audit")))]
 pub mod stateful;
+#[cfg(feature = "cpu-golden")]
+mod tape;
 
+#[cfg(all(feature = "surface-audit", feature = "cpu-golden"))]
+pub use driver::SurfaceState;
+#[cfg(feature = "surface-audit")]
+pub use driver::{
+    CaptureId, CapturedInput, ElementToken, MotionSettlement, Role, Selector, SemanticAction,
+    SemanticLocator, SemanticValue, SurfaceElement, SurfaceTree,
+};
 #[cfg(feature = "surface-audit")]
 pub use invariants::{
     assert_mount_invariants, assert_retained_topology, assert_virtual_pool_bounds,
 };
 pub use layout_anomalies::{LayoutAnomaly, LayoutAnomalyKind};
+pub use reports::{Dt, FrameSteps, JUnitCase, WorkCounts, write_junit, write_junit_if_requested};
 pub use semantics::{Finder, check_a11y_invariants};
+#[cfg(feature = "cpu-golden")]
+pub use tape::{DeterministicTape, TapeDelta, TapeEntry, TapeError, TapeRecorder, TapeReplay};
 
 type MountReceiver<'a> = dyn FnMut(&mut UiTree, &DataStore, &MountedBlueprint, &MountDelta) + 'a;
 
@@ -70,6 +89,31 @@ pub enum TestError {
     Unsettled(usize),
     #[error("retained and freshly extracted draw lists differ")]
     StalePaint,
+    #[error("the capture expired or has already been used")]
+    StaleCapture,
+    #[error("surface capture epochs exhausted")]
+    CaptureExhausted,
+    #[error("the surface did not publish a full semantic projection")]
+    SemanticProjection,
+    #[error("invalid selector segment {0:?}")]
+    MalformedSelector(String),
+    #[error("{selector} matched {matches} elements, expected one\n{sample}")]
+    SelectorMatch {
+        selector: String,
+        matches: usize,
+        sample: String,
+    },
+    #[error("the exposed element rejected {0}")]
+    SemanticAction(&'static str),
+    #[error("input has invalid surface coordinates or deltas")]
+    InvalidInput,
+    #[error("layout snapshot differs at {0}")]
+    LayoutSnapshot(PathBuf),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[cfg(feature = "cpu-golden")]
+    #[error(transparent)]
+    Golden(#[from] golden::GoldenError),
     #[error("{metric} used {actual} with a limit of {limit}")]
     Budget {
         metric: &'static str,
@@ -118,6 +162,9 @@ pub struct FretTester {
     screen_overlay: bool,
     elapsed: Duration,
     input_time_origin: f64,
+    monotonic_origin: u64,
+    frame_epoch: u64,
+    step_phase: (Dt, u32),
     text: TextLayoutCache,
     anomaly_text: layout_anomalies::AnomalyText,
     reshape_sample: Option<ReshapeSample>,
@@ -129,6 +176,10 @@ pub struct FretTester {
     output: Output,
     force_extract: bool,
     framed_store_revision: u64,
+    #[cfg(feature = "surface-audit")]
+    capture: Option<driver::CaptureLease>,
+    #[cfg(feature = "surface-audit")]
+    capture_epoch: u64,
     #[cfg(feature = "surface-audit")]
     surface_audit: Option<Box<invariants::SurfaceAudit>>,
     #[cfg(any(feature = "stateful", all(test, feature = "surface-audit")))]
@@ -160,6 +211,8 @@ impl FretTester {
         let text = bundled_text_cache();
         let anomaly_text = layout_anomalies::AnomalyText::new(text.font_scope());
         let input_time_origin = tree.input_time();
+        let monotonic_origin = tree.frame_monotonic_ns();
+        let frame_epoch = tree.animation_frame_epoch().unwrap_or_default();
         let framed_store_revision = store.value_revision();
         Self {
             tree,
@@ -171,6 +224,9 @@ impl FretTester {
             screen_overlay: false,
             elapsed: Duration::ZERO,
             input_time_origin,
+            monotonic_origin,
+            frame_epoch,
+            step_phase: (Dt::Fixed(Duration::ZERO), 0),
             text,
             anomaly_text,
             reshape_sample: None,
@@ -182,6 +238,10 @@ impl FretTester {
             output: Output::default(),
             force_extract: true,
             framed_store_revision,
+            #[cfg(feature = "surface-audit")]
+            capture: None,
+            #[cfg(feature = "surface-audit")]
+            capture_epoch: 0,
             #[cfg(feature = "surface-audit")]
             surface_audit: None,
             #[cfg(any(feature = "stateful", all(test, feature = "surface-audit")))]
@@ -225,15 +285,7 @@ impl FretTester {
         store: DataStore,
         options: MountOptions,
     ) -> Result<Self, TestError> {
-        Self::mount_with_virtual_adapters(
-            blueprint,
-            template,
-            size,
-            tags,
-            store,
-            options,
-            fret_data::patch::VirtualAdapters::default(),
-        )
+        Self::mount_compiled(blueprint.compile(tags)?, template, size, store, options)
     }
 
     /// Mounts with explicit options and virtual window adapters, attaching `BaseRuntime`.
@@ -242,9 +294,21 @@ impl FretTester {
         template: &str,
         size: (f32, f32),
         tags: &[CustomTagSpec],
-        mut store: DataStore,
+        store: DataStore,
         mut options: MountOptions,
         adapters: fret_data::patch::VirtualAdapters,
+    ) -> Result<Self, TestError> {
+        options.virtual_adapters = Some(adapters);
+        Self::mount_compiled(blueprint.compile(tags)?, template, size, store, options)
+    }
+
+    /// Mounts the admitted executable used by compiled assets and the deterministic tape.
+    pub fn mount_compiled(
+        module: Arc<CompiledModule>,
+        template: &str,
+        size: (f32, f32),
+        mut store: DataStore,
+        mut options: MountOptions,
     ) -> Result<Self, TestError> {
         let viewport = ViewportMetrics::new(size.into());
         let mut tree = UiTree::new();
@@ -254,9 +318,7 @@ impl FretTester {
         }
         let track_changes = options.track_changes;
         options.track_changes = true;
-        let mounted = blueprint
-            .compile(tags)?
-            .mount_with_virtual_adapters(&mut tree, &mut store, template, options, adapters)?;
+        let mounted = module.mount(&mut tree, &mut store, template, options)?;
         let mut tester = Self::from_parts(tree, store, mounted.root(), viewport);
         tester
             .base
@@ -270,6 +332,7 @@ impl FretTester {
 
     /// Patches the mount in place and reconciles Base before returning.
     pub fn reload(&mut self, blueprint: UiBlueprint) -> Result<(), TestError> {
+        self.invalidate_capture();
         let mounted = self.mounted.as_mut().ok_or(TestError::Unmounted)?;
         let pending = &mut self.mount_delta;
         self.base.reload_with_mount_deltas(
@@ -308,6 +371,7 @@ impl FretTester {
             &mut MountedBlueprint,
         ) -> R,
     ) -> Result<R, TestError> {
+        self.invalidate_capture();
         let mount = self.mounted.as_mut().ok_or(TestError::Unmounted)?;
         Ok(configure(
             &mut self.tree,
@@ -543,6 +607,7 @@ impl FretTester {
     /// Dispatches through the normal input pipeline without routing or draining actions or cues.
     /// A later [`Self::take_output`] or [`Self::pump`] collects anything not drained by the caller.
     pub fn dispatch_raw(&mut self, event: InputEvent) -> InputResponse {
+        self.invalidate_capture();
         let mut response = self.base.dispatch(
             &mut self.tree,
             &mut self.store,
@@ -569,6 +634,7 @@ impl FretTester {
 
     /// Routes a controller-owned accessibility request and collects the resulting output.
     pub fn run_semantic_action(&mut self, request: SemanticActionRequest) -> bool {
+        self.invalidate_capture();
         let routed = self.base.dispatch_semantic_detailed(
             &mut self.tree,
             &mut self.store,
@@ -612,7 +678,12 @@ impl FretTester {
         steps: &[[f32; 2]],
         warn_if_missed: bool,
     ) -> Result<(), TestError> {
-        let mut point = self.gesture_point(finder, warn_if_missed)?;
+        let point = self.gesture_point(finder, warn_if_missed)?;
+        self.drag_at(point, steps);
+        Ok(())
+    }
+
+    fn drag_at(&mut self, mut point: [f32; 2], steps: &[[f32; 2]]) {
         let mouse = PointerId::Mouse;
         let button = PointerButton::Primary;
         self.dispatch(PointerPhase::Move([0.0, 0.0]).at(mouse, point));
@@ -622,7 +693,6 @@ impl FretTester {
             self.dispatch(PointerPhase::Move([dx, dy]).at(mouse, point));
         }
         self.dispatch(PointerPhase::Up(button).at(mouse, point));
-        Ok(())
     }
 
     fn gesture_point(&self, finder: &Finder<'_>, check: bool) -> Result<[f32; 2], TestError> {
@@ -726,16 +796,25 @@ impl FretTester {
         dt: Duration,
         receive: Option<&mut MountReceiver<'_>>,
     ) -> Result<Frame, TestError> {
+        self.invalidate_capture();
         self.anomaly_text.sync_fonts(&mut self.text);
         self.elapsed = self.elapsed.saturating_add(dt);
+        self.frame_epoch = self.frame_epoch.saturating_add(1);
         self.sync_input_clock();
+        let elapsed_ns = u64::try_from(self.elapsed.as_nanos()).unwrap_or(u64::MAX);
+        let clock = FrameClockSample {
+            frame_epoch: self.frame_epoch,
+            monotonic_ns: self.monotonic_origin.saturating_add(elapsed_ns),
+            dt_seconds: dt.as_secs_f32(),
+        };
         let mut input = SurfaceFrameInput::new(
             self.root,
             self.viewport,
             self.scale_factor,
             dt.as_secs_f32(),
         )
-        .for_surface(self.surface());
+        .for_surface(self.surface())
+        .with_clock(clock);
         input.force_extract = self.force_extract;
         let (mut runtime, mounted, pending) = self.surface_runtime();
         runtime.set_frame_metrics(input);
@@ -765,6 +844,13 @@ impl FretTester {
             repainted: result.repainted,
             motion_busy: result.motion_busy,
         })
+    }
+
+    fn invalidate_capture(&mut self) {
+        #[cfg(feature = "surface-audit")]
+        {
+            self.capture = None;
+        }
     }
 
     fn surface_runtime(
