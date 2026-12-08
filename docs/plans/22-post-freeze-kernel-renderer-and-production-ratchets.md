@@ -2,7 +2,7 @@
 
 - **Priority**: P1 (executes cleanly after the `@fret(1)` Pre-Freeze Cutover and Plan 20 Phase 1 WASM showcase so every optimization ships with clean before/after benchmarks)
 - **Status**: Planned ([execution index](README.md#plan-index-by-priority))
-- **Owning ADRs**: [ADR-0001](../adr/0001-hostless-runtime.md), [ADR-0006](../adr/0006-reactive-store.md), [ADR-0011](../adr/0011-virtualization.md), [ADR-0021](../adr/0021-shared-drawlist.md), [ADR-0022](../adr/0022-caller-owned-gpu-pass.md), [ADR-0023](../adr/0023-performance-budgets.md), [ADR-0024](../adr/0024-validated-tooling.md)
+- **Owning ADRs**: [ADR-0001](../adr/0001-hostless-runtime.md), [ADR-0006](../adr/0006-reactive-state.md), [ADR-0014](../adr/0014-keyed-virtualization.md), [ADR-0021](../adr/0021-shared-drawlist.md), [ADR-0022](../adr/0022-caller-owned-gpu-pass.md), [ADR-0023](../adr/0023-measured-cache-admission.md), [ADR-0024](../adr/0024-validated-tooling.md)
 - **Crates & Paths**: `crates/fret-core`, `crates/fret-data`, `crates/fret-wgpu`, `crates/fret-cpu`, `crates/fret-render`, `crates/fret-host`, `crates/fret-devtools`, `kits/fret-bindgen`, `kits/fret-tooling`, `kits/fret-test`, `kits/fret-cli`, `kits/fret-fluent`, `kits/fret-datetime`
 
 ---
