@@ -18,8 +18,8 @@ fn explicit_cpu_starts_without_a_gpu_instance() {
     };
     let mut host = HostSession::new(config, primary());
     host.ensure_gpu(None).unwrap();
-    assert!(host.instance.is_none());
-    assert!(host.gpu.is_none());
+    assert!(host.rendering.instance.is_none());
+    assert!(host.rendering.gpu.is_none());
     assert!(host.lost_gpu().is_none());
 
     #[cfg(not(feature = "backend-cpu"))]
@@ -40,19 +40,19 @@ fn hardware_preference_applies_to_owned_gpu_in_auto_mode() {
     let owned = HostSession::with_instance(
         config.clone(),
         primary(),
+        FontPolicy::BundledOnly,
         GpuOwnership::Owned(Default::default()),
-        None,
     );
     assert_eq!(owned.prefers_hardware_gpu(), cfg!(feature = "backend-cpu"));
 
     let shared = HostSession::with_instance(
         config,
         primary(),
+        FontPolicy::BundledOnly,
         GpuOwnership::External {
             requirements: Default::default(),
             startup: None,
         },
-        None,
     );
     assert!(!shared.prefers_hardware_gpu());
 }

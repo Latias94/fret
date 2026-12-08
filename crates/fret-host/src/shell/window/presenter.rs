@@ -1,16 +1,16 @@
 use fret_render::Color;
-#[cfg(feature = "backend-wgpu")]
-use fret_render::ColorTransfer;
-#[cfg(feature = "backend-wgpu")]
-use fret_wgpu::{UiPassState, WgpuUiRenderer};
 use winit::{dpi::PhysicalSize, event::SurfaceSizeWriter, window::Theme};
 
 use super::super::HostConfig;
 #[cfg(feature = "backend-wgpu")]
-use super::super::{HostError, SharedGpuContext, gpu::gpu_error};
+use super::super::SharedGpuContext;
 #[cfg(all(test, feature = "backend-wgpu"))]
 use super::SurfaceCoordinates;
 use super::{NativeWindow, window_seam::clamped_pixels};
+#[cfg(feature = "backend-wgpu")]
+use crate::surface::GpuOptions;
+#[cfg(feature = "backend-wgpu")]
+pub(in crate::session) use crate::surface::WindowGpu;
 use fret_core::{UiScalePolicy, UiScaleSnap};
 
 #[derive(Clone, Copy)]
@@ -18,6 +18,8 @@ pub(in crate::session) struct WindowOptions {
     pub(in crate::session) clear_color: Color,
     #[cfg(feature = "backend-wgpu")]
     pub(super) present_mode: wgpu::PresentMode,
+    #[cfg(feature = "backend-wgpu")]
+    pub(super) display_color: crate::surface::DisplayColor,
     #[cfg(feature = "backend-wgpu")]
     pub(super) transparent: bool,
     pub(in crate::session) theme: Option<Theme>,
@@ -34,6 +36,8 @@ impl From<&HostConfig> for WindowOptions {
             #[cfg(feature = "backend-wgpu")]
             present_mode: config.present_mode,
             #[cfg(feature = "backend-wgpu")]
+            display_color: config.display_color,
+            #[cfg(feature = "backend-wgpu")]
             transparent: config.transparent,
             theme: config.theme,
             #[cfg(feature = "devtools")]
@@ -45,138 +49,20 @@ impl From<&HostConfig> for WindowOptions {
 }
 
 #[cfg(feature = "backend-wgpu")]
-fn surface_config(
-    surface: &wgpu::Surface<'_>,
-    gpu: &SharedGpuContext,
-    size: PhysicalSize<u32>,
-    options: WindowOptions,
-) -> Result<wgpu::SurfaceConfiguration, HostError> {
-    let caps = surface.get_capabilities(&gpu.adapter);
-    config_from_capabilities(
-        &caps,
-        size,
-        gpu.device.limits().max_texture_dimension_2d,
-        options,
-    )
-    .ok_or_else(|| gpu_error("window surface unsupported by shared adapter"))
-}
-
-#[cfg(feature = "backend-wgpu")]
-fn config_from_capabilities(
-    caps: &wgpu::SurfaceCapabilities,
-    size: PhysicalSize<u32>,
-    limit: u32,
-    options: WindowOptions,
-) -> Option<wgpu::SurfaceConfiguration> {
-    use wgpu::{CompositeAlphaMode as Alpha, PresentMode};
-
-    let [width, height] = clamped_pixels(size, limit);
-    let format = caps
-        .formats
-        .iter()
-        .copied()
-        .find(|format| format.is_srgb())
-        .or_else(|| caps.formats.first().copied())?;
-    if caps.present_modes.is_empty() {
-        return None;
+impl WindowOptions {
+    pub(in crate::session) fn gpu(self) -> GpuOptions {
+        GpuOptions {
+            clear_color: self.clear_color,
+            present_mode: self.present_mode,
+            transparent: self.transparent,
+            color: self.display_color,
+        }
     }
-    let present_mode = match options.present_mode {
-        mode @ (PresentMode::AutoVsync | PresentMode::AutoNoVsync) => mode,
-        mode if caps.present_modes.contains(&mode) => mode,
-        _ => PresentMode::AutoVsync,
-    };
-    let alpha_mode = if options.transparent {
-        [Alpha::PreMultiplied, Alpha::Inherit, Alpha::PostMultiplied]
-            .into_iter()
-            .find(|mode| caps.alpha_modes.contains(mode))
-            .unwrap_or(Alpha::Auto)
-    } else {
-        Alpha::Auto
-    };
-    Some(wgpu::SurfaceConfiguration {
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        format,
-        color_space: wgpu::SurfaceColorSpace::Auto,
-        width: width.max(1),
-        height: height.max(1),
-        present_mode,
-        desired_maximum_frame_latency: 2,
-        alpha_mode,
-        view_formats: Vec::new(),
-    })
-}
-
-#[cfg(feature = "backend-wgpu")]
-fn window_clear(color: Color, format: wgpu::TextureFormat) -> wgpu::Color {
-    let encode = |channel: f32| {
-        let channel = f64::from(channel);
-        let encoded = if format.is_srgb() {
-            channel
-        } else {
-            let channel = channel.clamp(0.0, 1.0);
-            if channel <= 0.0031308 {
-                12.92 * channel
-            } else {
-                1.055 * channel.powf(1.0 / 2.4) - 0.055
-            }
-        };
-        encoded * f64::from(color.a)
-    };
-    wgpu::Color {
-        r: encode(color.r),
-        g: encode(color.g),
-        b: encode(color.b),
-        a: f64::from(color.a),
-    }
-}
-
-#[cfg(feature = "backend-wgpu")]
-fn native_pass(renderer: &WgpuUiRenderer, format: wgpu::TextureFormat) -> UiPassState {
-    let mut pass = renderer.create_pass_state();
-    pass.set_glyph_display_transfer(ColorTransfer::Srgb);
-    if !format.is_srgb() {
-        pass.set_target_encoding(ColorTransfer::Srgb);
-    }
-    pass
 }
 
 #[cfg(feature = "backend-wgpu")]
 fn configured_pixels(size: PhysicalSize<u32>, config: &wgpu::SurfaceConfiguration) -> [u32; 2] {
     [size.width.min(config.width), size.height.min(config.height)]
-}
-
-#[cfg(feature = "backend-wgpu")]
-pub(in crate::session) struct WindowGpu {
-    pub(in crate::session) pass: UiPassState,
-    pub(in crate::session) surface: wgpu::Surface<'static>,
-    pub(in crate::session) config: wgpu::SurfaceConfiguration,
-    pub(in crate::session) clear_color: wgpu::Color,
-}
-
-#[cfg(feature = "backend-wgpu")]
-impl WindowGpu {
-    pub(in crate::session) fn new(
-        surface: wgpu::Surface<'static>,
-        gpu: &SharedGpuContext,
-        size: PhysicalSize<u32>,
-        options: WindowOptions,
-    ) -> Result<Option<Self>, HostError> {
-        if gpu.errors.is_lost() {
-            return Ok(None);
-        }
-        let config = surface_config(&surface, gpu, size, options)?;
-        Ok(gpu.errors.if_live(|| {
-            surface.configure(&gpu.device, &config);
-            let pass = native_pass(&gpu.renderer, config.format);
-            let clear_color = window_clear(options.clear_color, config.format);
-            Self {
-                pass,
-                surface,
-                config,
-                clear_color,
-            }
-        }))
-    }
 }
 
 impl NativeWindow {

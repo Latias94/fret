@@ -12,11 +12,11 @@ use winit::{
 
 #[cfg(all(feature = "backend-cpu", feature = "backend-wgpu"))]
 use super::super::HostBackend;
-#[cfg(feature = "backend-cpu")]
-use super::super::SharedCpuContext;
 #[cfg(feature = "backend-wgpu")]
 use super::super::gpu::gpu_error;
 use super::super::{HostConfig, HostError, HostEvent, HostSession};
+#[cfg(feature = "backend-cpu")]
+use super::super::{SharedCpuContext, cpu::WindowCpu};
 #[cfg(feature = "backend-wgpu")]
 use super::WindowGpu;
 use super::{NativeWindow, WindowOptions, accessibility, live_window};
@@ -119,16 +119,15 @@ impl HostSession {
 
     #[cfg(feature = "backend-wgpu")]
     fn open_gpu_window(&mut self, window: &mut NativeWindow) -> Result<(), HostError> {
-        if let Some(instance) = &self.instance
+        if let Some(instance) = &self.rendering.instance
             && self.lost_gpu().is_none()
         {
-            let surface = instance
-                .create_surface(Arc::clone(&window.window))
-                .map_err(gpu_error)?;
+            let surface = crate::surface::create_surface(instance, Arc::clone(&window.window))?;
             self.ensure_gpu(Some(&surface))?;
             let size = window.inner_size;
-            if let Some(gpu) = &self.gpu
-                && let Some(graphics) = WindowGpu::new(surface, gpu, size, window.options)?
+            if let Some(gpu) = &self.rendering.gpu
+                && let Some(graphics) =
+                    WindowGpu::new(surface, gpu, size.into(), window.options.gpu())?
             {
                 window.install_gpu(graphics, size);
             }
@@ -146,7 +145,7 @@ impl HostSession {
         attributes: WindowAttributes,
         options: WindowOptions,
     ) -> Result<NativeWindow, HostError> {
-        if self.config.backend == HostBackend::Cpu || self.cpu.is_some() {
+        if self.config.backend == HostBackend::Cpu || self.rendering.cpu.is_some() {
             return self.open_cpu_window(event_loop, attributes, options);
         }
         let mut window = self.create_native_window(event_loop, attributes.clone(), options)?;
@@ -154,8 +153,8 @@ impl HostSession {
             Err(error) if self.windows.is_empty() && self.prefers_hardware_gpu() => {
                 // Release the GPU's window surface before initializing software presentation.
                 drop(window);
-                self.gpu = None;
-                self.instance = None;
+                self.rendering.gpu = None;
+                self.rendering.instance = None;
                 self.open_cpu_window(event_loop, attributes, options)
                     .map_err(|cpu| HostError::BackendStartup {
                         gpu: error.to_string(),
@@ -175,11 +174,15 @@ impl HostSession {
     ) -> Result<NativeWindow, HostError> {
         let mut window =
             self.create_native_window(event_loop, attributes.with_transparent(false), options)?;
-        let cpu = match &mut self.cpu {
-            Some(cpu) => cpu,
-            slot => slot.insert(SharedCpuContext::new(event_loop.owned_display_handle())?),
+        let display = match &mut self.cpu_display {
+            Some(display) => display,
+            slot => slot.insert(
+                softbuffer::Context::new(event_loop.owned_display_handle())
+                    .map_err(crate::CpuPresentError::from)?,
+            ),
         };
-        window.cpu = Some(cpu.create_window(Arc::clone(&window.window))?);
+        window.cpu = Some(WindowCpu::new(display, Arc::clone(&window.window))?);
+        self.rendering.cpu.get_or_insert_with(SharedCpuContext::new);
         Ok(window)
     }
 
@@ -195,7 +198,7 @@ impl HostSession {
             window.set_lock(LockOwner::None);
             let proxy = self.proxy.as_ref().expect("running host").clone();
             #[cfg(feature = "backend-wgpu")]
-            if let Some(gpu) = self.gpu.as_ref().filter(|gpu| !gpu.errors.is_lost()) {
+            if let Some(gpu) = self.rendering.gpu.as_ref().filter(|gpu| !gpu.errors.is_lost()) {
                 gpu.queue.on_submitted_work_done(move || {
                     let _ = proxy.send_event(HostEvent::GpuDrained(id));
                 });

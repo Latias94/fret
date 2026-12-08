@@ -586,6 +586,7 @@ pub(super) fn compose_pane(
     destination: &mut DrawList,
     source: &DrawList,
     pane: PanePlacement,
+    mut place_slot: impl FnMut(u32) -> u32,
 ) -> Result<(), HostError> {
     if source.font_scope() != destination.font_scope() && !source.glyphs().is_empty() {
         return Err(HostError::InvalidDockDrawList);
@@ -768,8 +769,11 @@ pub(super) fn compose_pane(
             | DrawCmd::PopClip
             | DrawCmd::PopTransform
             | DrawCmd::PopLayer
-            | DrawCmd::BackdropBlur { .. }
-            | DrawCmd::RenderSlot { .. } => destination.push(command.clone()),
+            | DrawCmd::BackdropBlur { .. } => destination.push(command.clone()),
+            DrawCmd::RenderSlot { id, bounds } => destination.push(DrawCmd::RenderSlot {
+                id: place_slot(id),
+                bounds,
+            }),
             _ => return Err(HostError::InvalidDockDrawList),
         }
     }
@@ -874,7 +878,7 @@ fn dock_composition_uses_the_content_origin_and_clip_at_native_scale() {
                         1.0,
                         QuadPaint::default(),
                     );
-                    compose_pane(list, &source, pane)
+                    compose_pane(list, &source, pane, |id| id)
                 },
             },
         )

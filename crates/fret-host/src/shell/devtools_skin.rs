@@ -9,7 +9,7 @@ use fret_render::{BorderWidths, ClipShape, Color, DrawCmd, DrawList, QuadPaint, 
 
 pub(crate) fn skin() -> Result<DevToolsSkin, BlueprintError> {
     let tags = [DevToolsParts::TAGS, CONTROL_TAGS].concat();
-    let module = parse_blueprint(include_str!("devtools.fret"))?.compile(&tags)?;
+    let module = parse_blueprint(include_str!("../session/devtools.fret"))?.compile(&tags)?;
     Ok(DevToolsSkin::new(
         module,
         "HostDevTools",

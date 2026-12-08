@@ -6,8 +6,6 @@ use fret_core::{NodeKind, NodeStyle, UiTree, behaviors::KeepLifecycle};
 
 use super::*;
 use crate::session::HostConfig;
-#[cfg(feature = "backend-wgpu")]
-use crate::session::gpu::GpuOwnership;
 use crate::{HostWindowId, SurfaceId};
 
 const PRIMARY: HostWindowId = HostWindowId::PRIMARY;
@@ -49,13 +47,10 @@ fn primary_close_plan_covers_hidden_tabs_and_contained_panes() {
     struct App;
     impl HostApp for App {}
 
-    let mut session = HostSession::with_instance(
+    let mut session = HostSession::new_with_fonts(
         HostConfig::default(),
         surface(),
-        #[cfg(feature = "backend-wgpu")]
-        GpuOwnership::Owned(Default::default()),
-        #[cfg(feature = "backend-wgpu")]
-        None,
+        crate::FontPolicy::BundledOnly,
     );
     layout(&mut session);
 

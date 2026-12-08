@@ -5,7 +5,7 @@ use super::super::Driver;
 use super::*;
 use crate::session::{
     HostApp, HostSession, LockOwner,
-    window::{PointerCaptureFallback, native_drop_target},
+    window::{PointerCaptureFallback, native_drop_target, supports_desktop_hit},
 };
 
 impl<A: HostApp> Driver<A> {
@@ -141,8 +141,12 @@ impl<A: HostApp> Driver<A> {
                     self.route_transfer_for(event_loop, press, event, hit);
                 }
             }
-            Some(MouseRoute::Cancel(press)) => self.cancel_native_press(event_loop, press),
-            None => {}
+            Some(MouseRoute::Cancel(press))
+                if !self.finish_native_dock_release(event_loop, press) =>
+            {
+                self.cancel_native_press(event_loop, press);
+            }
+            Some(MouseRoute::Cancel(_)) | None => {}
         }
     }
 
@@ -323,7 +327,11 @@ impl<A: HostApp> Driver<A> {
             } else if let Some((ui, _)) = self.session.surfaces.get_mut(&origin) {
                 let commands = crate::session::driver::drain_actions(
                     &mut self.app,
-                    &mut self.session.clipboard,
+                    (
+                        &mut self.session.clipboard,
+                        &mut self.session.on_action,
+                        &mut self.session.rendering.uploads,
+                    ),
                     (owner.unwrap_or(HostWindowId::PRIMARY), origin),
                     ui,
                     None,
@@ -355,17 +363,14 @@ impl HostSession {
         device: InputDeviceId,
     ) -> Option<(HostWindowId, PhysicalPosition<f64>)> {
         let observed = self.drag.native.cursor_window(device)?;
-        if self
-            .windows
-            .iter()
-            .all(|(&other, window)| other == id || window.retiring)
-        {
-            return self.observed_transfer_hit(observed, device);
+        if supports_desktop_hit(self.windows.get(&id)?.window.as_ref()) {
+            // Only the device owning the latest desktop pointer can use its z-order proof.
+            if !self.drag.native.has_cursor_from(observed, device) {
+                return None;
+            }
+            return native_drop_target(self, id);
         }
-        if self.drag.native.has_cursor_from(observed, device) {
-            return native_drop_target(self, id)
-                .or_else(|| self.observed_transfer_hit(observed, device));
-        }
+        // Surface-local compositors deliver the target window and client coordinates.
         self.observed_transfer_hit(observed, device)
     }
 

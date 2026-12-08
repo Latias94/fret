@@ -64,7 +64,7 @@ helpers enforce active modal and focus scopes, read-only edits, secret redaction
 guards. IME purpose covers normal, password, number, decimal, email, URL, phone, and search input.
 The native `winit` adapter maps the extra input hints to its normal purpose. For CJK/SEA dictionary
 segmentation, enable the opt-in `complex-scripts` feature on `fret-core` (or `fret-host`).
-[Host adapter](../crates/fret-host/src/session/mod.rs)
+[Host adapter](../crates/fret-host/src/shell/mod.rs)
 
 Send `InputEvent::PointerLeave { id }` when a cursor leaves a window or a 3D ray leaves a
 `WorldSpace3D` panel so `:hover` clears. For multiple controllers, pass a `SeatId` on `Navigate`,
@@ -239,6 +239,12 @@ restores the viewport, scissor, blend constant, and stencil reference declared o
 Subsequent Fret batches bind their own pipelines and draw state. When engine draws resume after
 Fret, rebind the engine pipeline, bindings, buffers, and any draw state they require.
 
+For a standalone host, `RenderSlots::bind_compositor_plane` routes a slot to
+`HostApp::compositor_layers`. The callback receives window-local physical coverage and the
+native window handle after presentation. An application can use that placement for an OS
+compositor plane with its own clip and stacking policy. An empty placement list clears the
+planes for that window. The same retained slot ID works with either host binding.
+
 Reserve one `TextureId` for each producer. Register a single-sample, filterable 2D view with
 `TEXTURE_BINDING` usage on the renderer's device. A view of a float32 texture requires
 `FLOAT32_FILTERABLE` for this sampling path. Render into a texture with `RENDER_ATTACHMENT`
@@ -269,6 +275,10 @@ a descriptor with hardware sRGB decoding and premultiplied alpha for bilinear an
 filtering. `owner` can hold an `Arc` to a native pool lease so prepared and submitted work keeps
 the backing allocation alive. A view already keeps its wgpu texture alive. Custom pool leases
 implement `Send + Sync` on every target.
+
+In the standalone host, `HostApp::purge_gpu_resources` releases application-owned GPU
+allocations on device loss or suspension. Retain the CPU sources and recreate the GPU
+resources in `HostApp::on_gpu_recovered`.
 When a producer resizes, call `update_external_texture`. A view or sampler replacement with the
 same alpha and transfer modes takes effect on every prepared draw with zero instance uploads.
 For tiled draws, set the texture sampler's U or V address mode to `Repeat` and extend the UVs

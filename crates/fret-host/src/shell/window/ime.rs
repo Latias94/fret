@@ -16,7 +16,9 @@ use super::super::{
 use super::{CaretClock, SurfaceCoordinates};
 use super::{NativeWindow, window_seam::PlatformWindowSeam};
 use crate::SurfaceId;
+use crate::{HostSessionDriver, PlatformEffect};
 
+/// Candidate rectangles sent to the platform use window logical pixels.
 #[derive(Debug, PartialEq)]
 pub(in crate::session) enum ImeUpdate {
     Enable([f64; 4]),
@@ -27,6 +29,29 @@ pub(in crate::session) enum ImeUpdate {
         cursor: usize,
         anchor: usize,
     },
+}
+
+#[derive(Clone, Copy)]
+struct ImeArea {
+    physical: [f32; 4],
+    dpi: f32,
+}
+
+impl ImeArea {
+    fn window_logical(self) -> [f64; 4] {
+        self.physical
+            .map(|pixel| f64::from(pixel) / f64::from(self.dpi))
+    }
+
+    fn needs_update(self, last: Self) -> bool {
+        // A fractional DPI conversion can make a one-pixel delta appear smaller.
+        self.dpi != last.dpi
+            || self
+                .physical
+                .into_iter()
+                .zip(last.physical)
+                .any(|(current, previous)| (current - previous).abs() >= 1.0)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -220,7 +245,7 @@ pub(super) struct ImeCache {
     occupant: Option<OccupantId>,
     ime_session_epoch: u64,
     draining: bool,
-    last_sent_ime_area: Option<[f64; 4]>,
+    last_sent_ime_area: Option<ImeArea>,
     surrounding: Option<SurroundingSnapshot>,
     escape: ImeEscape,
 }
@@ -256,15 +281,10 @@ impl ImeCache {
             query.cursor_area = mapping.physical_rect(query.cursor_area);
             query
         });
-        self.sync(query, f64::from(mapping.dpi()).recip(), send);
+        self.sync(query, mapping.dpi(), send);
     }
 
-    fn sync(
-        &mut self,
-        query: Option<ImeQuery>,
-        zoom: f64,
-        mut send: impl FnMut(ImeUpdate) -> bool,
-    ) {
+    fn sync(&mut self, query: Option<ImeQuery>, dpi: f32, mut send: impl FnMut(ImeUpdate) -> bool) {
         let Some(query) = query.filter(|query| query.purpose != ImePurpose::Password) else {
             self.events = ImeEventState::AwaitingEnable;
             self.escape.ending = None;
@@ -276,9 +296,10 @@ impl ImeCache {
             return;
         };
         let rect = query.cursor_area;
-        let mut area =
-            [rect.x, rect.y, rect.width, rect.height].map(|value| f64::from(value) * zoom);
-        area[3] = area[3].max(zoom);
+        let area = ImeArea {
+            physical: [rect.x, rect.y, rect.width, rect.height.max(1.0)],
+            dpi,
+        };
         let reopen = matches!(
             self.events,
             ImeEventState::Disabled {
@@ -287,7 +308,7 @@ impl ImeCache {
             }
         );
         if reopen || !self.last_ime_allowed {
-            if send(ImeUpdate::Enable(area)) {
+            if send(ImeUpdate::Enable(area.window_logical())) {
                 self.last_ime_allowed = true;
                 self.last_sent_ime_area = Some(area);
                 self.surrounding = None;
@@ -295,13 +316,23 @@ impl ImeCache {
                     *needs_reenable = false;
                 }
             }
-        } else if self.last_sent_ime_area.is_none_or(|last| {
-            last.into_iter()
-                .zip(area)
-                .any(|(before, after)| (before - after).abs() >= zoom)
-        }) && send(ImeUpdate::CursorArea(area))
+        } else if self
+            .last_sent_ime_area
+            .is_none_or(|last| area.needs_update(last))
         {
-            self.last_sent_ime_area = Some(area);
+            let effects = HostSessionDriver::platform_effects(
+                None,
+                Some(area.window_logical()),
+                false,
+                false,
+            );
+            for effect in effects {
+                if let PlatformEffect::SetImeCursorArea(rect) = effect
+                    && send(ImeUpdate::CursorArea(rect))
+                {
+                    self.last_sent_ime_area = Some(area);
+                }
+            }
         }
     }
 

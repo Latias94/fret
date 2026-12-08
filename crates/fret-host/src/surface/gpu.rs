@@ -8,21 +8,30 @@ use std::time::{Duration, Instant};
 use fret_render::{TextureId, UiSurface, UvRect};
 use fret_wgpu::{GammaParams, WgpuUiRenderer};
 
-use super::window::WindowGpu;
-use super::{HostApp, HostBackend, HostError, HostEvent, HostEventProxy, HostSession};
+use super::{GpuError, gpu_error};
 use crate::records;
 
-#[derive(Debug, Default)]
-struct DeviceStatus {
+type DeviceWake = dyn Fn(Arc<DeviceErrorState>, Arc<str>, bool) + Send + Sync;
+
+#[derive(Default)]
+pub(crate) struct DeviceStatus {
     latest: Option<Arc<str>>,
-    wake: Option<HostEventProxy>,
+    wake: Option<Arc<DeviceWake>>,
 }
 
 /// A per-device observer shared between the native host and an embedding engine.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct DeviceErrorState {
     lost: AtomicBool,
-    status: Mutex<DeviceStatus>,
+    pub(crate) status: Mutex<DeviceStatus>,
+}
+
+impl std::fmt::Debug for DeviceErrorState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceErrorState")
+            .field("lost", &self.is_lost())
+            .finish_non_exhaustive()
+    }
 }
 
 impl DeviceErrorState {
@@ -34,7 +43,7 @@ impl DeviceErrorState {
         self.lost.load(Ordering::Acquire)
     }
 
-    pub(super) fn if_live<T>(&self, operation: impl FnOnce() -> T) -> Option<T> {
+    pub(crate) fn if_live<T>(&self, operation: impl FnOnce() -> T) -> Option<T> {
         (!self.is_lost()).then(operation)
     }
 
@@ -59,31 +68,23 @@ impl DeviceErrorState {
         self.lost.store(lost, Ordering::Release);
         if let Some(wake) = status.wake.clone() {
             drop(status);
-            self.wake(&wake, error, lost);
+            wake(Arc::clone(self), error, lost);
         }
     }
 
-    fn attach(self: &Arc<Self>, wake: HostEventProxy) {
+    pub(crate) fn attach(self: &Arc<Self>, wake: Arc<DeviceWake>) {
         let mut status = self.lock_status();
         status.wake = Some(wake.clone());
         let pending = status.latest.clone();
         let lost = self.is_lost();
         drop(status);
         if let Some(error) = pending {
-            self.wake(&wake, error, lost);
+            wake(Arc::clone(self), error, lost);
         }
     }
 
     fn lock_status(&self) -> MutexGuard<'_, DeviceStatus> {
         self.status.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn wake(self: &Arc<Self>, wake: &HostEventProxy, error: Arc<str>, lost: bool) {
-        let _ = wake.send_event(HostEvent::GpuError {
-            device: Arc::clone(self),
-            error,
-            lost,
-        });
     }
 
     fn install(self: &Arc<Self>, device: &wgpu::Device) {
@@ -110,14 +111,14 @@ pub struct SharedGpuConfig {
     pub errors: Arc<DeviceErrorState>,
 }
 
-#[derive(Debug, Default)]
-pub(super) struct GpuRequirements {
+#[derive(Clone, Debug, Default)]
+pub(crate) struct GpuRequirements {
     features: wgpu::Features,
     limits: wgpu::Limits,
 }
 
 impl GpuRequirements {
-    fn validate(&self, device: &wgpu::Device) -> Result<(), HostError> {
+    pub(crate) fn validate(&self, device: &wgpu::Device) -> Result<(), GpuError> {
         if !device.features().contains(self.features) || !self.limits.check_limits(&device.limits())
         {
             return Err(gpu_error(
@@ -127,17 +128,24 @@ impl GpuRequirements {
         Ok(())
     }
 
-    fn descriptor(&self) -> wgpu::DeviceDescriptor<'static> {
+    fn descriptor(&self, backend: wgpu::Backend) -> wgpu::DeviceDescriptor<'static> {
+        let mut limits = self.limits.clone();
+        if backend == wgpu::Backend::Dx12 {
+            // DX12 allocates this descriptor heap up front. Fret does not need
+            // the default million live bindings on a standalone device.
+            limits.max_non_sampler_bindings = limits.max_non_sampler_bindings.min(65_536);
+        }
         wgpu::DeviceDescriptor {
             required_features: self.features,
-            required_limits: self.limits.clone(),
+            required_limits: limits,
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
             ..Default::default()
         }
     }
 }
 
 impl SharedGpuConfig {
-    fn requirements(&self) -> GpuRequirements {
+    pub(crate) fn requirements(&self) -> GpuRequirements {
         GpuRequirements {
             features: self.required_features,
             limits: self.required_limits.clone(),
@@ -146,7 +154,7 @@ impl SharedGpuConfig {
 }
 
 #[derive(Debug)]
-pub(super) enum GpuOwnership {
+pub(crate) enum GpuOwnership {
     Owned(GpuRequirements),
     External {
         requirements: GpuRequirements,
@@ -154,8 +162,14 @@ pub(super) enum GpuOwnership {
     },
 }
 
+impl Default for GpuOwnership {
+    fn default() -> Self {
+        Self::Owned(GpuRequirements::default())
+    }
+}
+
 impl GpuOwnership {
-    pub(super) fn external(config: SharedGpuConfig) -> Result<Self, HostError> {
+    pub(crate) fn external(config: SharedGpuConfig) -> Result<Self, GpuError> {
         let requirements = config.requirements();
         requirements.validate(&config.device)?;
         Ok(Self::External {
@@ -164,21 +178,39 @@ impl GpuOwnership {
         })
     }
 
-    pub(super) fn initial_instance(&self) -> wgpu::Instance {
+    pub(crate) fn initial_instance(&self) -> Option<wgpu::Instance> {
         match self {
-            Self::Owned(_) => wgpu::Instance::default(),
-            Self::External { startup, .. } => startup
-                .as_ref()
-                .expect("external startup GPU")
-                .instance
-                .clone(),
+            Self::Owned(_) => Some(wgpu::Instance::default()),
+            Self::External { startup, .. } => Some(startup.as_ref()?.instance.clone()),
         }
     }
 
-    fn startup_errors(&self) -> Option<&Arc<DeviceErrorState>> {
+    pub(crate) fn startup_errors(&self) -> Option<&Arc<DeviceErrorState>> {
         match self {
             Self::Owned(_) => None,
             Self::External { startup, .. } => Some(&startup.as_ref()?.errors),
+        }
+    }
+
+    pub(crate) fn retain_external_device(
+        &mut self,
+        instance: &wgpu::Instance,
+        gpu: &SharedGpuContext,
+    ) {
+        if let Self::External {
+            requirements,
+            startup,
+        } = self
+        {
+            *startup = Some(Box::new(SharedGpuConfig {
+                instance: instance.clone(),
+                adapter: gpu.adapter.clone(),
+                device: gpu.device.clone(),
+                queue: gpu.queue.clone(),
+                required_features: requirements.features,
+                required_limits: requirements.limits.clone(),
+                errors: Arc::clone(&gpu.errors),
+            }));
         }
     }
 }
@@ -189,15 +221,16 @@ pub struct SharedGpuContext {
     pub queue: wgpu::Queue,
     pub renderer: WgpuUiRenderer,
     pub errors: Arc<DeviceErrorState>,
-    pub(super) adapter: wgpu::Adapter,
-    pub(super) submissions: WindowSubmissions,
+    pub(crate) adapter: wgpu::Adapter,
+    pub(crate) submissions: WindowSubmissions,
+    pub(crate) textures: super::GpuTextureCache,
 }
 
 #[derive(Debug, Default)]
-pub(super) struct WindowSubmissions(u64);
+pub(crate) struct WindowSubmissions(u64);
 
 impl WindowSubmissions {
-    pub(super) fn submit(
+    pub(crate) fn submit(
         &mut self,
         queue: &wgpu::Queue,
         frame: wgpu::CommandBuffer,
@@ -215,35 +248,73 @@ impl Drop for SharedGpuContext {
 }
 
 impl SharedGpuContext {
-    fn request(
+    pub(crate) fn request(
         instance: &wgpu::Instance,
         surface: Option<&wgpu::Surface<'_>>,
         requirements: &GpuRequirements,
         prefer_hardware: bool,
-    ) -> Result<Self, HostError> {
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            compatible_surface: surface,
-            power_preference: if prefer_hardware {
-                wgpu::PowerPreference::LowPower
-            } else {
-                wgpu::PowerPreference::default()
-            },
-            ..Default::default()
-        }))
-        .map_err(gpu_error)?;
-        if prefer_hardware && adapter.get_info().device_type == wgpu::DeviceType::Cpu {
-            return Err(gpu_error("no compatible hardware adapter"));
+    ) -> Result<Self, GpuError> {
+        #[cfg(target_os = "windows")]
+        {
+            let mut adapters =
+                pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
+            adapters.sort_by_key(|adapter| {
+                let info = adapter.get_info();
+                let backend = match info.backend {
+                    wgpu::Backend::Dx12 => 0,
+                    wgpu::Backend::Vulkan => 1,
+                    _ => 2,
+                };
+                (is_software_adapter(&info), backend)
+            });
+            let mut error = gpu_error("no compatible graphics adapter");
+            for adapter in adapters {
+                if (prefer_hardware && is_software_adapter(&adapter.get_info()))
+                    || surface.is_some_and(|surface| !adapter.is_surface_supported(surface))
+                {
+                    continue;
+                }
+                match Self::request_device(adapter, requirements) {
+                    Ok(gpu) => return Ok(gpu),
+                    Err(failed) => error = failed,
+                }
+            }
+            Err(error)
         }
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&requirements.descriptor()))
+        #[cfg(not(target_os = "windows"))]
+        {
+            let adapter =
+                pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                    compatible_surface: surface,
+                    power_preference: if prefer_hardware {
+                        wgpu::PowerPreference::LowPower
+                    } else {
+                        wgpu::PowerPreference::default()
+                    },
+                    ..Default::default()
+                }))
                 .map_err(gpu_error)?;
+            if prefer_hardware && is_software_adapter(&adapter.get_info()) {
+                return Err(gpu_error("no compatible hardware adapter"));
+            }
+            Self::request_device(adapter, requirements)
+        }
+    }
+
+    fn request_device(
+        adapter: wgpu::Adapter,
+        requirements: &GpuRequirements,
+    ) -> Result<Self, GpuError> {
+        let descriptor = requirements.descriptor(adapter.get_info().backend);
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&descriptor)).map_err(gpu_error)?;
         let errors = Arc::new(DeviceErrorState::default());
         errors.install(&device);
         Self::from_device(adapter, device, queue, errors)?
             .ok_or_else(|| gpu_error("device lost before renderer initialization"))
     }
 
-    fn from_shared(config: &SharedGpuConfig) -> Result<Option<Self>, HostError> {
+    pub(crate) fn from_shared(config: &SharedGpuConfig) -> Result<Option<Self>, GpuError> {
         Self::from_device(
             config.adapter.clone(),
             config.device.clone(),
@@ -257,7 +328,7 @@ impl SharedGpuContext {
         device: wgpu::Device,
         queue: wgpu::Queue,
         errors: Arc<DeviceErrorState>,
-    ) -> Result<Option<Self>, HostError> {
+    ) -> Result<Option<Self>, GpuError> {
         let Some(mut renderer) = errors
             .if_live(|| WgpuUiRenderer::new(&device, &adapter))
             .transpose()
@@ -273,6 +344,7 @@ impl SharedGpuContext {
             adapter,
             errors,
             submissions: WindowSubmissions::default(),
+            textures: Default::default(),
         }))
     }
 
@@ -286,24 +358,43 @@ impl SharedGpuContext {
     }
 }
 
-const GPU_RECOVERY_ATTEMPTS: u8 = 4;
-const GPU_RETRY_DELAY: Duration = Duration::from_millis(250);
-const GPU_STABLE_PERIOD: Duration = Duration::from_secs(10);
+fn is_software_adapter(info: &wgpu::AdapterInfo) -> bool {
+    info.device_type == wgpu::DeviceType::Cpu || (info.vendor, info.device) == (0x1414, 0x008c)
+}
+
+#[cfg(test)]
+#[test]
+fn standalone_device_caps_the_dx12_heap_only() {
+    let requirements = GpuRequirements::default();
+    let dx12 = requirements.descriptor(wgpu::Backend::Dx12);
+    assert_eq!(dx12.required_limits.max_non_sampler_bindings, 65_536);
+    assert!(matches!(dx12.memory_hints, wgpu::MemoryHints::MemoryUsage));
+    assert_eq!(
+        requirements
+            .descriptor(wgpu::Backend::Vulkan)
+            .required_limits,
+        requirements.limits
+    );
+}
+
+pub(crate) const GPU_RECOVERY_ATTEMPTS: u8 = 4;
+pub(crate) const GPU_RETRY_DELAY: Duration = Duration::from_millis(250);
+pub(crate) const GPU_STABLE_PERIOD: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
-pub(super) struct GpuRecovery {
+pub(crate) struct GpuRecovery {
     pending: Option<(Arc<DeviceErrorState>, Instant)>,
     attempts: u8,
     recovered_at: Option<Instant>,
 }
 
 impl GpuRecovery {
-    pub(super) fn begin(
+    pub(crate) fn begin(
         &mut self,
         device: Arc<DeviceErrorState>,
         now: Instant,
         reason: &str,
-    ) -> Result<(), HostError> {
+    ) -> Result<(), GpuError> {
         if self
             .recovered_at
             .take()
@@ -314,12 +405,12 @@ impl GpuRecovery {
         self.schedule(device, now, reason)
     }
 
-    pub(super) fn schedule(
+    pub(crate) fn schedule(
         &mut self,
         device: Arc<DeviceErrorState>,
         now: Instant,
         reason: &str,
-    ) -> Result<(), HostError> {
+    ) -> Result<(), GpuError> {
         if self.attempts == GPU_RECOVERY_ATTEMPTS {
             return Err(gpu_error(format!(
                 "GPU recovery exhausted after {GPU_RECOVERY_ATTEMPTS} attempts: {reason}"
@@ -329,188 +420,18 @@ impl GpuRecovery {
         Ok(())
     }
 
-    pub(super) fn deadline(&self) -> Option<Instant> {
+    pub(crate) fn deadline(&self) -> Option<Instant> {
         self.pending.as_ref().map(|(_, at)| *at)
     }
 
-    pub(super) fn take_due(&mut self, now: Instant) -> Option<Arc<DeviceErrorState>> {
+    pub(crate) fn take_due(&mut self, now: Instant) -> Option<Arc<DeviceErrorState>> {
         let (device, _) = self.pending.take_if(|(_, at)| now >= *at)?;
         self.attempts += 1;
         Some(device)
     }
 
-    pub(super) fn recovered(&mut self, now: Instant) {
+    pub(crate) fn recovered(&mut self, now: Instant) {
         self.recovered_at = Some(now);
-    }
-}
-
-impl HostSession {
-    pub(super) fn prefers_hardware_gpu(&self) -> bool {
-        cfg!(feature = "backend-cpu")
-            && self.config.backend == HostBackend::Auto
-            && matches!(&self.gpu_ownership, GpuOwnership::Owned(_))
-    }
-
-    /// Evicts a host-owned vector layer and its texture registration. Remove UI references
-    /// to this ID before preparing that surface again.
-    #[cfg(feature = "vello")]
-    #[must_use]
-    pub fn remove_vello_layer(&mut self, texture: TextureId) -> bool {
-        if !self
-            .vectors
-            .as_mut()
-            .is_some_and(|layers| layers.remove(fret_wgpu::VelloLayerId(texture.0)))
-        {
-            return false;
-        }
-        if let Some(gpu) = &mut self.gpu {
-            let _ = gpu.renderer.unregister_external_texture(texture);
-        }
-        true
-    }
-
-    pub(super) fn ensure_gpu(
-        &mut self,
-        surface: Option<&wgpu::Surface<'_>>,
-    ) -> Result<(), HostError> {
-        let Some(instance) = &self.instance else {
-            return Ok(());
-        };
-        if self.gpu.is_some() || self.lost_gpu().is_some() {
-            return Ok(());
-        }
-        let prefer_hardware = self.prefers_hardware_gpu();
-        let gpu = match &mut self.gpu_ownership {
-            GpuOwnership::Owned(requirements) => {
-                SharedGpuContext::request(instance, surface, requirements, prefer_hardware)?
-            }
-            GpuOwnership::External { startup, .. } => {
-                let config = startup
-                    .as_ref()
-                    .ok_or_else(|| gpu_error("engine startup GPU is unavailable"))?;
-                let Some(gpu) = SharedGpuContext::from_shared(config)? else {
-                    return Ok(());
-                };
-                *startup = None;
-                gpu
-            }
-        };
-        self.install_gpu(gpu);
-        Ok(())
-    }
-
-    pub(super) fn lost_gpu(&self) -> Option<&Arc<DeviceErrorState>> {
-        self.gpu
-            .as_ref()
-            .map(|gpu| &gpu.errors)
-            .or_else(|| self.gpu_ownership.startup_errors())
-            .filter(|errors| errors.is_lost())
-    }
-
-    fn install_gpu(&mut self, gpu: SharedGpuContext) {
-        if let Some(wake) = self.proxy.clone() {
-            gpu.errors.attach(wake);
-        }
-        self.gpu = Some(gpu);
-    }
-
-    pub(super) fn recover_gpu(
-        &mut self,
-        app: &mut impl HostApp,
-        lost: &DeviceErrorState,
-    ) -> Result<(), HostError> {
-        self.recovery_observer = None;
-        // Release every swapchain and device-scoped resource before creating any replacement.
-        for window in self.windows.values_mut() {
-            window.gpu = None;
-        }
-        #[cfg(feature = "vello")]
-        {
-            self.vectors = None;
-        }
-        self.gpu = None;
-        self.instance = None;
-
-        let (instance, shared) = match &mut self.gpu_ownership {
-            GpuOwnership::Owned(_) => (wgpu::Instance::default(), None),
-            GpuOwnership::External {
-                requirements,
-                startup,
-            } => {
-                *startup = None;
-                let config = app
-                    .recover_shared_gpu(lost)
-                    .ok_or_else(|| gpu_error("engine replacement GPU is unavailable"))?;
-                if let Some(wake) = self.proxy.clone() {
-                    config.errors.attach(wake);
-                }
-                self.recovery_observer = Some(Arc::clone(&config.errors));
-                config.requirements().validate(&config.device)?;
-                requirements.validate(&config.device)?;
-                if config.errors.is_lost() {
-                    return Err(gpu_error("engine replacement device is already lost"));
-                }
-                (config.instance.clone(), Some(config))
-            }
-        };
-        let surfaces = self
-            .windows
-            .iter()
-            .filter(|(_, window)| !window.retiring)
-            .map(|(&id, window)| {
-                instance
-                    .create_surface(Arc::clone(&window.window))
-                    .map(|surface| (id, window.window.surface_size(), surface, window.options))
-                    .map_err(gpu_error)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut gpu = match (&self.gpu_ownership, &shared) {
-            (GpuOwnership::Owned(requirements), _) => SharedGpuContext::request(
-                &instance,
-                surfaces.first().map(|(_, _, surface, _)| surface),
-                requirements,
-                false,
-            )?,
-            (GpuOwnership::External { .. }, config) => config
-                .as_ref()
-                .map(SharedGpuContext::from_shared)
-                .transpose()?
-                .flatten()
-                .ok_or_else(|| gpu_error("engine replacement device is already lost"))?,
-        };
-        let windows = surfaces
-            .into_iter()
-            .map(|(id, size, surface, options)| {
-                let graphics = WindowGpu::new(surface, &gpu, size, options)?
-                    .ok_or_else(|| gpu_error("replacement GPU lost while configuring windows"))?;
-                Ok((id, size, graphics))
-            })
-            .collect::<Result<Vec<_>, HostError>>()?;
-        if gpu.errors.is_lost() {
-            return Err(gpu_error("replacement GPU lost before recovery completed"));
-        }
-        #[cfg(feature = "vello")]
-        let vectors = fret_wgpu::VelloLayerRenderer::new(&gpu.device, &gpu.queue);
-        app.on_gpu_recovered(&mut gpu);
-        if gpu.errors.is_lost() {
-            return Err(gpu_error(
-                "replacement GPU lost during rebuild of application resources",
-            ));
-        }
-        for (id, size, graphics) in windows {
-            self.windows
-                .get_mut(&id)
-                .expect("configured window")
-                .install_gpu(graphics, size);
-        }
-        self.instance = Some(instance);
-        #[cfg(feature = "vello")]
-        {
-            self.vectors = Some(vectors);
-        }
-        self.install_gpu(gpu);
-        self.recovery_observer = None;
-        Ok(())
     }
 }
 
@@ -539,7 +460,7 @@ impl<'a, 'r> VectorFrame<'a, 'r> {
         }
     }
 
-    pub(super) fn with_validation(
+    pub(crate) fn with_validation(
         mut self,
         device: &'a wgpu::Device,
         scope: &'a mut Option<wgpu::ErrorScopeGuard>,
@@ -581,11 +502,3 @@ impl<'a, 'r> VectorFrame<'a, 'r> {
         self.prepass.remove(fret_wgpu::VelloLayerId(texture.0))
     }
 }
-
-pub(super) fn gpu_error(error: impl std::fmt::Display) -> HostError {
-    HostError::Gpu(error.to_string())
-}
-
-#[cfg(test)]
-#[path = "../../tests/support/gpu_recovery.rs"]
-mod tests;

@@ -6,10 +6,31 @@ use fret_wgpu::{PassTargetKey, WgpuUiRenderer};
 use wgpu::TextureFormat::{Bgra8Unorm, Bgra8UnormSrgb, Rgba8Unorm, Rgba8UnormSrgb};
 use winit::dpi::PhysicalSize;
 
-use super::{
-    HostConfig, SurfaceCoordinates, WindowOptions, clamped_pixels, config_from_capabilities,
-    configured_pixels, native_pass, window_clear,
-};
+use super::{HostConfig, SurfaceCoordinates, WindowOptions, clamped_pixels, configured_pixels};
+
+fn config_from_capabilities(
+    caps: &wgpu::SurfaceCapabilities,
+    size: PhysicalSize<u32>,
+    limit: u32,
+    options: WindowOptions,
+) -> Option<wgpu::SurfaceConfiguration> {
+    crate::surface::config_from_capabilities(
+        caps,
+        size.into(),
+        limit,
+        options.gpu(),
+        &Default::default(),
+    )
+    .map(|(config, _)| config)
+}
+
+fn native_pass(renderer: &WgpuUiRenderer, format: wgpu::TextureFormat) -> fret_wgpu::UiPassState {
+    crate::surface::native_pass(renderer, format, false, 1.0)
+}
+
+fn window_clear(color: Color, format: wgpu::TextureFormat) -> wgpu::Color {
+    crate::surface::window_clear(color, format, false, 1.0)
+}
 
 fn capabilities(formats: Vec<wgpu::TextureFormat>) -> wgpu::SurfaceCapabilities {
     wgpu::SurfaceCapabilities {

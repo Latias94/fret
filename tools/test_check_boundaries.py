@@ -57,6 +57,8 @@ class BoundaryReportTests(unittest.TestCase):
 
             if manifest == "crates/fret-host/Cargo.toml":
                 manifest = "Cargo.toml"
+            elif Path(manifest).is_absolute() and "backend-cpu" in command:
+                manifest = "examples/settings-starter/Cargo.toml"
             members = self.workspaces.get(manifest, {"fret-settings-starter": set()})
             packages = [package(name, manifest) for name in members]
             result = {"packages": packages, "workspace_members": list(members)}
@@ -277,6 +279,30 @@ class BoundaryReportTests(unittest.TestCase):
         meta["resolve"]["nodes"][-1]["deps"] = [self.edge("naga", "build", alias="shader")]
         self.assertEqual(check(meta, "fret-host", {"fret-wgpu"}, {"wgpu", "naga"}), "fret-host -> helper -> naga")
 
+    def test_native_window_imports_are_confined_to_the_shell(self):
+        host = check_boundaries.ROOT / "crates/fret-host/src"
+        errors = []
+        check_boundaries.check_host_sources({
+            host / "driver_core/input.rs": "use ::r#winit::{event};",
+            host / "surface/gpu.rs": "#[cfg(test)] use winit_core::window::Window;",
+            host / "driver_core/clock.rs": 'const LABEL: &str = "winit"; // winit::Window',
+            host / "shell/input.rs": "use winit::event;",
+        }, errors)
+        self.assertEqual(len(errors), 2, errors)
+        self.assertIn("driver_core/input.rs:1", errors[0])
+        self.assertIn("surface/gpu.rs:1", errors[1])
+
+    def test_inner_host_layers_cannot_include_or_import_shell_implementations(self):
+        host = check_boundaries.ROOT / "crates/fret-host/src"
+        errors = []
+        check_boundaries.check_host_sources({
+            host / "surface/gpu.rs": "use crate::{session as platform, HostBackend};",
+            host / "driver_core/input.rs": '#[path = "../shell/input.rs"] mod platform;',
+            host / "shell/mod.rs": "use fret_core::{__private, UiTree};",
+            host / "shell/input.rs": 'include!("../../../../fret-core/src/lib.rs");',
+        }, errors)
+        self.assertEqual(len(errors), 4, errors)
+
     def test_cpu_host_and_starter_check_platform_filtered_normal_and_build_edges(self):
         starter = "examples/settings-starter/Cargo.toml"
         status, _, stderr, commands = self.report(resolved={
@@ -380,3 +406,7 @@ class BoundaryReportTests(unittest.TestCase):
         self.assertIn("WGSL manifest", stdout)
         self.assertIn("[FAILED]", stdout)
         self.assertIn("unregistered .wgsl files ['src/shaders/glyph.wgsl']", stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

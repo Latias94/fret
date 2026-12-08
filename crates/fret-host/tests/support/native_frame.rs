@@ -271,7 +271,7 @@ fn redraw_admits_one_batch_and_flushes_diagnostics_in_stage_order() {
     let epoch = ui.next_native_frame_epoch();
     let mut text = TextLayoutCache::new();
     let clock = super::RedrawActions {
-        clipboard: &mut ClipboardService::default(),
+        services: (&mut ClipboardService::default()).into(),
         commands: &mut Vec::new(),
     }
     .admit(
@@ -323,8 +323,9 @@ template Main { box { if (ready) { box { key: "ready" } } } }"#,
         .find_path(&app.0.namespace().qualify("ready"))
         .unwrap();
     let mut text = TextLayoutCache::new();
+    let mut clipboard = ClipboardService::default();
     let mut actions = super::RedrawActions {
-        clipboard: &mut ClipboardService::default(),
+        services: (&mut clipboard).into(),
         commands: &mut Vec::new(),
     };
     for update in [true, false] {
@@ -385,7 +386,7 @@ fn on_demand_redraw_keeps_toast_timers_running_until_expiration() {
         let mut input = input;
         input.delta_seconds = 0.001;
         let clock = super::RedrawActions {
-            clipboard: &mut crate::session::ClipboardService::default(),
+            services: (&mut crate::session::ClipboardService::default()).into(),
             commands: &mut Vec::new(),
         }
         .admit(SURFACE, ui, app, text, input, now)
@@ -393,7 +394,7 @@ fn on_demand_redraw_keeps_toast_timers_running_until_expiration() {
         ui.finish_app_frame(SURFACE, input, clock, text, app)
             .unwrap()
     };
-    let epoch = ui.shortcut_epoch;
+    let epoch = ui.clock.instant_at(Duration::ZERO).unwrap();
     step(
         &mut ui,
         &mut app,
@@ -410,7 +411,7 @@ fn on_demand_redraw_keeps_toast_timers_running_until_expiration() {
     let due = epoch + Duration::from_nanos(deadline);
     let before = due - Duration::from_nanos(1);
     let (mut later, mut later_app, _) = mount_controls(source);
-    later.shortcut_epoch = epoch + Duration::from_secs(1);
+    later.clock = crate::driver_core::SurfaceClock::new(epoch + Duration::from_secs(1));
     step(
         &mut later,
         &mut later_app,
@@ -553,7 +554,7 @@ fn cpu_presenter_repaints_an_unchanged_root_when_returning_to_it() {
         let mut input =
             SurfaceFrameInput::new(root, ViewportMetrics::new(size.map(|n| n as f32)), 1.0, 0.0);
         let clock = super::RedrawActions {
-            clipboard: &mut ClipboardService::default(),
+            services: (&mut ClipboardService::default()).into(),
             commands: &mut Vec::new(),
         }
         .admit(
@@ -1362,7 +1363,7 @@ mod live {
                     (&mut host.surfaces, app),
                     &mut host.text,
                     &mut super::super::RedrawActions {
-                        clipboard: &mut host.clipboard,
+                        services: (&mut host.clipboard).into(),
                         commands: &mut commands,
                     },
                     |_, _, _, _, _| Ok(Default::default()),
@@ -1667,8 +1668,6 @@ mod live {
 
 #[test]
 fn workspace_restore_rebinds_panes_and_keeps_the_default_layout_on_legacy_json() {
-    #[cfg(feature = "backend-wgpu")]
-    use crate::session::gpu::GpuOwnership;
     use crate::session::{HostConfig, HostSession};
     use dockspace::{DockLayout, DockNode, ItemId, ItemKeyMap};
     use fret_core::behaviors::KeepLifecycle;
@@ -1683,13 +1682,10 @@ fn workspace_restore_rebinds_panes_and_keeps_the_default_layout_on_legacy_json()
     }
 
     let session = || {
-        HostSession::with_instance(
+        HostSession::new_with_fonts(
             HostConfig::default(),
             surface(),
-            #[cfg(feature = "backend-wgpu")]
-            GpuOwnership::Owned(Default::default()),
-            #[cfg(feature = "backend-wgpu")]
-            None,
+            crate::FontPolicy::BundledOnly,
         )
     };
     let [old_preview, preview] = [SurfaceId(2), SurfaceId(42)];
@@ -1931,7 +1927,7 @@ fn idle_status_is_coalesced_per_window_without_a_gpu_submission() {
         eprintln!("Native GPU submission counter test requires a GPU adapter: {error}");
         return;
     }
-    let gpu = host.gpu.as_mut().unwrap();
+    let gpu = host.rendering.gpu.as_mut().unwrap();
     let encoder = gpu.device.create_command_encoder(&Default::default());
     let submission = gpu.submissions.submit(&gpu.queue, encoder.finish());
     gpu.device
@@ -1989,7 +1985,8 @@ fn f12_is_opt_in_and_closing_the_inspector_restores_the_application_observer() {
     }
 
     let (mut ui, mut app, input) = fixture();
-    let mut text = crate::session::native_fonts();
+    let mut text = TextLayoutCache::new();
+    text.register_font_bytes(ttf_noto_sans::REGULAR);
     let frames = Arc::new(AtomicUsize::new(0));
     let observer: Arc<dyn UiObserver> = Arc::new(Observer(frames.clone()));
     ui.tree.set_observer(Some(observer.clone()));
@@ -2091,7 +2088,8 @@ fn devtools_pick_is_clickable_above_a_modal() {
     };
 
     let (mut ui, mut app, input) = fixture();
-    let mut text = crate::session::native_fonts();
+    let mut text = TextLayoutCache::new();
+    text.register_font_bytes(ttf_noto_sans::REGULAR);
     let modal = ui
         .tree
         .spawn_child(ui.root, NodeKind::Box, NodeStyle::default())

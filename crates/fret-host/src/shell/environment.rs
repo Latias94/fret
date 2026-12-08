@@ -43,7 +43,7 @@ impl HostEnvironment {
     pub(super) fn native(window: &dyn Window, theme: Option<Theme>, cached: Option<&Self>) -> Self {
         let insets = window.safe_area();
         let dpi = window.scale_factor() as f32;
-        let mut environment = Self {
+        Self {
             theme: theme.or_else(|| window.theme()),
             locale: sys_locale::get_locale(),
             safe_area: Edges {
@@ -53,9 +53,21 @@ impl HostEnvironment {
                 bottom: insets.bottom as f32 / dpi,
             },
             ..Self::default()
-        };
-        environment.read_accessibility(window, cached);
-        environment
+        }
+        .with_native_preferences(theme, |environment| {
+            environment.read_accessibility(window, cached);
+        })
+    }
+
+    fn with_native_preferences(
+        mut self,
+        event_theme: Option<Theme>,
+        read: impl FnOnce(&mut Self),
+    ) -> Self {
+        read(&mut self);
+        // The event can arrive before a portal or cached preference reflects it.
+        self.theme = event_theme.or(self.theme);
+        self
     }
 
     pub(super) fn refresh(&mut self, mut observed: Self, theme: Option<Theme>) -> bool {
