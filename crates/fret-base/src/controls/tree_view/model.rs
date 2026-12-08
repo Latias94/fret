@@ -485,6 +485,34 @@ impl TreeView {
             .map(|&index| &self.model.entries[index].key)
     }
 
+    /// Returns visible row keys whose vertical content-space span intersects `[start_y, end_y]`,
+    /// including virtualized rows that are not currently mounted.
+    pub fn visible_keys_in_span(&self, start_y: f64, end_y: f64) -> Vec<&TextRowKey> {
+        if self.model.visible.is_empty() || !start_y.is_finite() || !end_y.is_finite() {
+            return Vec::new();
+        }
+        let lo = start_y.min(end_y).max(0.0);
+        let hi = start_y.max(end_y);
+        if hi <= 0.0 {
+            return Vec::new();
+        }
+        let Ok(axis) = self.axis() else {
+            return Vec::new();
+        };
+        let total = axis.total_size();
+        if lo >= total {
+            return Vec::new();
+        }
+        let clamped_hi = hi.min(total);
+        let extent = (clamped_hi - lo).max(f64::EPSILON);
+        let frame = axis.begin_frame(lo, extent, ScrollAnchor::Start);
+        let plan = axis.plan(&frame, 0, &[], &[]);
+        plan.visible
+            .filter_map(|index| self.model.visible.get(index))
+            .map(|&entry| &self.model.entries[entry].row.key)
+            .collect()
+    }
+
     /// Reads the logical row, including rows hidden by a collapsed branch or a filter.
     pub fn row(&self, key: &str) -> Option<&TreeRow> {
         Some(&self.model.get_address(key)?.row)

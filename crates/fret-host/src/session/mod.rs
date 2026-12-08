@@ -38,7 +38,7 @@ pub use gpu::VectorFrame;
 pub use gpu::{DeviceErrorState, SharedGpuConfig, SharedGpuContext};
 pub use key::{NativeKey, gamepad_button_key};
 pub use popup::NativePopup;
-pub use window::SurfaceCoordinates;
+pub use window::{ContinuousGrab, ContinuousGrabMode, CursorGrab, SurfaceCoordinates};
 pub use winit::icon::Icon;
 pub use winit::monitor::Fullscreen;
 pub use winit::window::{ResizeDirection, UserAttentionType, WindowLevel};

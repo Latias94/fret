@@ -19,6 +19,7 @@ use crate::a11y::{Accessibility, GraftTarget};
 use crate::{HostWindowId, SurfaceId, accessors, records};
 
 mod accessibility;
+pub(crate) mod continuous_grab;
 mod ime;
 mod lifecycle;
 mod native_drop;
@@ -26,6 +27,7 @@ mod pointer;
 mod presenter;
 mod window_seam;
 
+pub use continuous_grab::{ContinuousGrab, ContinuousGrabMode};
 use ime::ImeCache;
 pub(super) use ime::ImeSessionStamp;
 pub(super) use lifecycle::window_attributes;
@@ -40,8 +42,7 @@ pub(super) use pointer::{
 pub(super) use presenter::WindowGpu;
 pub(super) use presenter::WindowOptions;
 use window_seam::CaretClock;
-#[cfg(test)]
-pub(super) use window_seam::CursorGrab;
+pub use window_seam::CursorGrab;
 pub(super) use window_seam::PlatformWindowSeam;
 pub(super) use window_seam::PointerCaptureFallback;
 pub use window_seam::SurfaceCoordinates;
@@ -81,6 +82,7 @@ records! {
         lock_cursor_visible: bool,
         pub(super) scrub_mapping: Option<SurfaceMapping>,
         pub(super) scrub_press: Option<super::input::PhysicalPress>,
+        pub(super) continuous_grab: ContinuousGrab,
         pub(super) touches: TouchPositions,
         pub(super) files: FileDrag,
         pub(super) popup: Option<PopupWindow>,
@@ -127,6 +129,7 @@ impl NativeWindow {
                 lock_cursor_visible: true,
                 scrub_mapping: None,
                 scrub_press: None,
+                continuous_grab: ContinuousGrab::new(),
                 touches: TouchPositions::default(),
                 files: FileDrag::default(),
                 popup: None,
@@ -369,9 +372,46 @@ impl NativeWindow {
             self.scrub_mapping = None;
             self.scrub_press = None;
             self.lock_cursor_visible = true;
+            if self.continuous_grab.is_active() {
+                if let Some(restored) = self.continuous_grab.end(
+                    |mode| self.window.grab(mode),
+                    |pos| {
+                        self.window
+                            .warp_cursor(PhysicalPosition::new(pos[0], pos[1]))
+                    },
+                ) {
+                    self.cursor = Some(PhysicalPosition::new(restored[0], restored[1]));
+                }
+                self.lock = LockOwner::None;
+                self.window.cursor_visible(cursor != CursorIcon::None);
+                return true;
+            }
             return self
                 .window
                 .release_pointer_capture(&mut self.lock, cursor != CursorIcon::None);
+        }
+        if owner == LockOwner::FretWidget && self.lock == LockOwner::None {
+            let mode = self.continuous_grab.begin(
+                self.cursor.map(|pos| [pos.x, pos.y]),
+                self.coordinates.pixels.map(f64::from),
+                |mode| self.window.grab(mode),
+                |pos| {
+                    self.window
+                        .warp_cursor(PhysicalPosition::new(pos[0], pos[1]))
+                },
+            );
+            if mode != ContinuousGrabMode::Inactive {
+                let visible = !hide_widget_cursor;
+                self.lock = LockOwner::FretWidget;
+                self.lock_cursor_visible = visible;
+                self.window
+                    .cursor_visible(visible && cursor != CursorIcon::None);
+                if self.scrub_mapping.is_none() {
+                    self.scrub_mapping = Some(self.input_mapping());
+                }
+                return true;
+            }
+            return false;
         }
         let applied = apply_cursor_lock(
             &mut self.lock,

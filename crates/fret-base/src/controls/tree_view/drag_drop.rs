@@ -28,6 +28,34 @@ fn tree_drop_value(keys: &[RowKey], target: &RowKey, zone: DropZone) -> UiValue 
     ))
 }
 
+fn external_tree_drop_value(payload: &DragPayload, target: &RowKey, zone: DropZone) -> UiValue {
+    let zone = match zone {
+        DropZone::Inside => "inside",
+        DropZone::Before => "before",
+        DropZone::After => "after",
+    };
+    UiValue::Object(Arc::new(
+        [
+            ("external".into(), UiValue::Bool(true)),
+            ("kind".into(), UiValue::U64(u64::from(payload.kind.0))),
+            (
+                "handles".into(),
+                UiValue::List(payload.handles.iter().copied().map(UiValue::U64).collect()),
+            ),
+            (
+                "text".into(),
+                payload
+                    .text
+                    .as_ref()
+                    .map_or(UiValue::Null, |text| UiValue::from(text.as_str())),
+            ),
+            ("target".into(), target.to_value()),
+            ("zone".into(), UiValue::from(zone)),
+        ]
+        .into(),
+    ))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct DropHover {
     target: SlotToken,
@@ -153,56 +181,72 @@ impl TreeDragSample<'_> {
 
 impl Rows {
     pub(super) fn register_drag_rows(&mut self, tree: &mut UiTree, model: &Model) {
-        let Some(kind) = self.drag_kind else {
-            return;
-        };
-        let previous = std::mem::take(&mut self.draggable);
-        for (key, parts) in &self.live {
-            if model.get(key).is_some_and(|entry| !entry.row.disabled)
-                && let Some(token) = self.pool.slot_token(key)
-            {
-                if previous.get(&parts.item) != Some(&token) {
-                    let mut payload = DragPayload::new(kind, tree.semantics_id(parts.item));
-                    payload.text = key.as_str().map(Into::into);
-                    tree.set_drag_source(parts.item, Some(payload));
-                    let _ =
-                        tree.set_drag_preview(parts.item, Some(DragPreview::subtree(parts.item)));
+        if let Some(kind) = self.drag_kind {
+            let previous = std::mem::take(&mut self.draggable);
+            for (key, parts) in &self.live {
+                if model.get(key).is_some_and(|entry| !entry.row.disabled)
+                    && let Some(token) = self.pool.slot_token(key)
+                {
+                    if previous.get(&parts.item) != Some(&token) {
+                        let mut payload = DragPayload::new(kind, tree.semantics_id(parts.item));
+                        payload.text = key.as_str().map(Into::into);
+                        tree.set_drag_source(parts.item, Some(payload));
+                        let _ = tree
+                            .set_drag_preview(parts.item, Some(DragPreview::subtree(parts.item)));
+                    }
+                    self.draggable.insert(parts.item, token);
                 }
-                self.draggable.insert(parts.item, token);
             }
-        }
-        for node in previous
-            .into_keys()
-            .filter(|node| !self.draggable.contains_key(node))
-        {
-            tree.set_drag_source(node, None);
-            tree.set_drop_target(node, None);
+            for node in previous
+                .into_keys()
+                .filter(|node| !self.draggable.contains_key(node))
+            {
+                tree.set_drag_source(node, None);
+                tree.set_drop_target(node, None);
+            }
         }
         self.register_drop_targets(tree, model);
     }
 
     pub(super) fn register_drop_targets(&self, tree: &mut UiTree, model: &Model) {
-        let Some(kind) = self.drag_kind else {
+        if self.drag_kind.is_none() && self.external_drop_kinds.is_empty() {
             return;
-        };
-        let mut target = DropTarget::new(kind);
-        target.zones = DropZones::VerticalInset;
-        let mut targets = FxHashSet::default();
-        for drag in &self.drags {
-            let validation = self.drop_validation(tree, model, drag);
-            if let Some(validation) = &validation {
-                targets.extend(validation.targets.keys().copied());
-            }
-            *drag
-                .validation
-                .lock()
-                .unwrap_or_else(|error| error.into_inner()) = validation;
         }
-        for parts in self.live.values() {
-            tree.set_drop_target(
-                parts.item,
-                targets.contains(&parts.item).then(|| target.clone()),
-            );
+        let mut targets = FxHashSet::default();
+        if self.drag_kind.is_some() {
+            for drag in &self.drags {
+                let validation = self.drop_validation(tree, model, drag);
+                if let Some(validation) = &validation {
+                    targets.extend(validation.targets.keys().copied());
+                }
+                *drag
+                    .validation
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()) = validation;
+            }
+        }
+        for (key, parts) in &self.live {
+            let mut accepts = SmallVec::<[DragKindId; 2]>::new();
+            if let Some(kind) = self.drag_kind
+                && targets.contains(&parts.item)
+            {
+                accepts.push(kind);
+            }
+            if !self.external_drop_kinds.is_empty()
+                && model.get(key).is_some_and(|entry| !entry.row.disabled)
+            {
+                for &kind in &self.external_drop_kinds {
+                    if !accepts.contains(&kind) {
+                        accepts.push(kind);
+                    }
+                }
+            }
+            let target = (!accepts.is_empty()).then_some(DropTarget {
+                accepts,
+                zones: DropZones::VerticalInset,
+                allow_ui_descendant: false,
+            });
+            tree.set_drop_target(parts.item, target);
         }
     }
 
@@ -460,26 +504,41 @@ impl BaseRuntime {
             let view = self.tree_view(owner.control)?;
             (view.rows.as_ref()?.drag_kind == Some(payload.kind)).then_some(owner.control)
         };
+        let external_target_owner = |node| {
+            let owner = self.part_owner(node).filter(|owner| owner.part == ITEM)?;
+            let view = self.tree_view(owner.control)?;
+            let rows = view.rows.as_ref()?;
+            if !rows.external_drop_kinds.contains(&payload.kind) {
+                return None;
+            }
+            let key = rows.by_node.get(&node)?;
+            view.model
+                .get(key)
+                .is_some_and(|entry| !entry.row.disabled)
+                .then_some(owner.control)
+        };
         let from_view = source.and_then(tree_owner);
         let to_view = tree_owner(target);
-        if from_view.is_none() && to_view.is_none() {
-            return true;
+        if let Some((source, id)) = source.zip(to_view).filter(|(_, id)| from_view == Some(*id)) {
+            let Some(view) = self.tree_view(id) else {
+                return false;
+            };
+            let Some(drag) = view
+                .rows
+                .as_ref()
+                .and_then(|rows| rows.drag_for_payload(tree, source, payload))
+            else {
+                return false;
+            };
+            return drag.allows(tree, target, zone);
         }
-        let Some((source, id)) = source.zip(to_view).filter(|(_, id)| from_view == Some(*id))
-        else {
-            return false;
-        };
-        let Some(view) = self.tree_view(id) else {
-            return false;
-        };
-        let Some(drag) = view
-            .rows
-            .as_ref()
-            .and_then(|rows| rows.drag_for_payload(tree, source, payload))
-        else {
-            return false;
-        };
-        drag.allows(tree, target, zone)
+        if let Some(ext_id) = external_target_owner(target) {
+            // Allow external transfer drops (including cross-tree drops when accepted as external).
+            if from_view != Some(ext_id) {
+                return true;
+            }
+        }
+        from_view.is_none() && to_view.is_none()
     }
 
     pub(in crate::runtime) fn emit_tree_drop(
@@ -509,23 +568,37 @@ impl BaseRuntime {
             return;
         };
         let source_kind = *source_kind;
-        let drop = source.and_then(|source| {
-            let id = self.part_owner(*target)?.control;
+        let drop = (|| {
+            let owner = self
+                .part_owner(*target)
+                .filter(|owner| owner.part == ITEM)?;
+            let id = owner.control;
             let control = self.state(id)?;
             let view = self.tree_view(id)?;
             if !control.actions.contains_key(&("drop", control.root)) {
                 return None;
             }
-            let drag = view
-                .rows
-                .as_ref()?
-                .drag_for_payload(tree, source, payload)?;
-            if !drag.allows(tree, *target, *zone) {
-                return None;
-            }
+            let rows = view.rows.as_ref()?;
             let key = view.row_typed_key(*target)?;
-            Some((id, control.root, tree_drop_value(&drag.keys, key, *zone)))
-        });
+            if let Some(source) = *source
+                && let Some(drag) = rows.drag_for_payload(tree, source, payload)
+            {
+                if !drag.allows(tree, *target, *zone) {
+                    return None;
+                }
+                return Some((id, control.root, tree_drop_value(&drag.keys, key, *zone)));
+            }
+            if rows.external_drop_kinds.contains(&payload.kind)
+                && view.model.get(key).is_some_and(|entry| !entry.row.disabled)
+            {
+                return Some((
+                    id,
+                    control.root,
+                    external_tree_drop_value(payload, key, *zone),
+                ));
+            }
+            None
+        })();
         if let Some((id, root, value)) = drop {
             self.emit_control_action(
                 tree,
@@ -539,6 +612,79 @@ impl BaseRuntime {
                 "drop",
                 Some(value),
             );
+        }
+    }
+
+    pub(in crate::runtime) fn sync_tree_spring_loads(&mut self, tree: &mut UiTree, id: ControlId) {
+        let Some(control) = self.controls.get_mut(id) else {
+            return;
+        };
+        let Behavior::TreeView(view) = &mut control.behavior else {
+            return;
+        };
+        let Some(rows) = &mut view.rows else {
+            return;
+        };
+        let mut desired = FxHashMap::default();
+        if view.model.query.is_empty() {
+            for (key, parts) in &rows.live {
+                if let Some(entry) = view.model.get(key)
+                    && !entry.row.expanded
+                    && !entry.row.disabled
+                    && !entry.children.is_empty()
+                    && let Some(token) = rows.pool.slot_token(key)
+                {
+                    desired.insert(parts.item, token);
+                }
+            }
+        }
+        for (&node, &old_token) in &rows.spring_targets {
+            if desired.get(&node) != Some(&old_token) {
+                self.spring_loads.remove(&node);
+                tree.set_spring_load(node, None);
+            }
+        }
+        for (&node, &token) in &desired {
+            if rows.spring_targets.get(&node) != Some(&token) {
+                self.spring_loads.insert(node, id);
+                tree.set_spring_load(node, Some(fret_core::SpringLoad { dwell: AUTO_EXPAND }));
+            }
+        }
+        rows.spring_targets = desired;
+    }
+
+    pub(in crate::runtime) fn spring_expand_tree_row(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        id: ControlId,
+        event: fret_core::SpringLoadEvent,
+    ) {
+        if !event.target.is_live_in(tree) {
+            return;
+        }
+        let target_node = event.target.node;
+        let over_zone = tree
+            .active_transfer_drags()
+            .find(|transfer| transfer.session.identity() == event.drag_id)
+            .and_then(|transfer| transfer.over);
+        if let Some((node, zone)) = over_zone
+            && (node != target_node || zone != DropZone::Inside)
+        {
+            return;
+        }
+        let key = self.tree_view(id).and_then(|view| {
+            if !view.model.query.is_empty() {
+                return None;
+            }
+            let rows = view.rows.as_ref()?;
+            let key = rows.by_node.get(&target_node)?;
+            let entry = view.model.get(key)?;
+            (!entry.row.expanded && !entry.row.disabled && !entry.children.is_empty())
+                .then(|| key.clone())
+        });
+        if let Some(key) = key {
+            let _ = self.set_tree_row_expanded_by_key(tree, store, id, &key, true);
         }
     }
 
