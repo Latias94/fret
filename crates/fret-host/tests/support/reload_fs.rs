@@ -568,9 +568,9 @@ fn scoped_fs_overlay_reloads_a_sandboxed_import_with_injected_events() {
     let denied = "@org/pkg/secret.fret";
     let path = mounted.join("parts/panel.fret");
     let initial = br#"@fret(1)
-@tokens { title: "before" }"#;
+@tokens { export title: String = "before" }"#;
     let replacement = br#"@fret(1)
-@tokens { title: "after" }"#;
+@tokens { export title: String = "after" }"#;
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(&path, initial).unwrap();
     fs::write(mounted.join("secret.fret"), b"@fret(1)\ntemplate Secret {}").unwrap();
@@ -594,7 +594,7 @@ template Main { text &label { value: $(title) } }"#,
             entry,
             AssetBytes::Static(
                 br#"@fret(1)
-@tokens { title: "fallback" }"#,
+@tokens { export title: String = "fallback" }"#,
             ),
         )
         .unwrap();
@@ -626,7 +626,7 @@ template Main { text &label { value: $(title) } }"#,
         &path,
         br#"@fret(1)
 import "../secret.fret"
-@tokens { title: "denied" }"#,
+@tokens { export title: String = "denied" }"#,
     )
     .unwrap();
     report_save();

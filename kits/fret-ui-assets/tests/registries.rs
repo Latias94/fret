@@ -1554,6 +1554,15 @@ fn revision_with_content(
         import "{prefix}themes/{theme}.fret"{theme_alias}
         import "{prefix}gallery.fret"{alias}
         {extra_imports}
+        theme light {{
+            import "{prefix}themes/light.fret"{theme_alias}
+        }}
+        theme dark {{
+            import "{prefix}themes/dark.fret"{theme_alias}
+        }}
+        theme high_contrast {{
+            import "{prefix}themes/high-contrast.fret"{theme_alias}
+        }}
         template Fixture {{
             box &viewport {{
                 key: "viewport"
@@ -3525,6 +3534,7 @@ fn mount_studio_component(component: &str, body: &str, store: DataStore) -> Fret
             @fret(1)
 
             import "themes/dark.fret"
+            import "@fret-ui/icons/index.fret" as icons
             import "{component}.fret"
             import "components/context_menu.fret"
             action camera_reset() = "camera.reset"
