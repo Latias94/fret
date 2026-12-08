@@ -481,6 +481,7 @@ fn story_sources_are_executable_embedded_documents() {
             "@fret-ui/stories/game/tactical_hud.fret",
             "@fret-ui/stories/game/transition_curtain.fret",
             "@fret-ui/stories/hud/mission.fret",
+            "@fret-ui/stories/studio/canvas_workspace.fret",
             "@fret-ui/stories/studio/editors.fret",
             "@fret-ui/stories/studio/inspector_scale.fret",
             "@fret-ui/stories/studio/tools.fret",

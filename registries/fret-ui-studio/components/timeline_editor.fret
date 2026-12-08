@@ -1,0 +1,389 @@
+@fret(1)
+
+export struct TimelineTrackRow {
+    id: String
+    label: String
+    top: Length
+    height: Length
+    group: Bool
+    child: Bool
+    collapsed: Bool
+    muted: Bool
+    locked: Bool
+    selected: Bool
+}
+
+export struct TimelineRulerTick {
+    id: String
+    x: Length
+    major: Bool
+    label: String
+}
+
+export struct TimelineLoopRegion {
+    start: Number
+    end: Number
+    enabled: Bool
+    visible: Bool
+    start_x: Length
+    end_x: Length
+    start_handle: Bool
+    end_handle: Bool
+}
+
+struct TimelineModeChoice {
+    id: RowKey
+    label: String
+}
+
+const timeline_modes: List<TimelineModeChoice> = [
+    { id: "DopeSheet", label: "Dope Sheet" },
+    { id: "CurveEditor", label: "Curve" },
+    { id: "Split", label: "Split" },
+]
+
+layer components {
+    style (.studio-timeline) {
+        width: 100%
+        min-width: 0px
+        min-height: 0px
+        bg: $(surface.panel)
+        border-width: 1
+        border-color: $(border.separator)
+    }
+    style (.studio-timeline-transport) {
+        min-height: $(density.row)
+        flex-shrink: 0
+        align-items: "center"
+        flex-wrap: "wrap"
+        gap: $(space.sm)
+        padding-x: $(space.lg)
+        padding-y: $(space.xs)
+        border-bottom-width: 1
+        border-color: $(border.separator)
+    }
+    style (.studio-timeline-readout, .studio-timeline-cue, .studio-timeline-mode-label, .studio-timeline-heading, .studio-timeline-track) {
+        color: $(text.secondary)
+        font-family: $(font.ui)
+        font-size: $(font.size-sm)
+        text-box-trim: "cap-alphabetic"
+        vertical-align: "center"
+        text-overflow: "ellipsis"
+        wrap: false
+    }
+    style (.studio-timeline-readout, .studio-timeline-tick-label) {
+        font-family: $(font.mono)
+        font-variant-numeric: "tabular"
+        text-direction: "ltr"
+    }
+    style (.studio-timeline-readout, .studio-timeline-cue) {
+        height: $(density.input)
+        padding-x: $(space.sm)
+    }
+    style (.studio-timeline-readout.playhead) {
+        color: $(text.primary)
+        bg: $(surface.input)
+        border-width: 1
+        border-color: $(border.separator)
+        radius: $(radius.xs)
+    }
+    style (.studio-timeline-cue.enabled, .studio-timeline-readout.selected) {
+        color: $(accent.text)
+    }
+    style (.studio-timeline-mode-group) {
+        flex-shrink: 0
+    }
+    style (.studio-timeline-mode-track) {
+        gap: 1px
+        bg: $(border.control)
+        border-width: 1
+        border-color: $(border.control)
+        radius: $(radius.xs)
+        clip-children: true
+    }
+    style (.studio-timeline-mode) {
+        height: $(density.input) - 2
+        align-items: "center"
+        padding-x: $(space.md)
+        bg: $(surface.input)
+        cursor: "pointer"
+    }
+    style (.studio-timeline-mode:hover) {
+        bg: $(surface.hover)
+    }
+    style (.studio-timeline-mode:active) {
+        bg: $(surface.pressed)
+    }
+    style (.studio-timeline-mode:checked) {
+        bg: $(surface.control)
+        border-bottom-width: 1
+        border-color: $(accent.text)
+    }
+    style (.studio-timeline-mode:checked:hover) {
+        bg: $(surface.hover)
+    }
+    style (.studio-timeline-mode:checked:active) {
+        bg: $(surface.pressed)
+    }
+    style (.studio-timeline-mode:focus-visible, .studio-timeline-canvas:focus-visible) {
+        ring-width: 2
+        ring-offset: -2
+        ring-color: $(border.focus)
+    }
+    style (.studio-timeline-pane) {
+        width: 100%
+        min-width: 0px
+        min-height: 0px
+        flex-grow: 1
+        bg: $(surface.panel)
+    }
+    style (.studio-timeline-ruler-band) {
+        height: $(density.row)
+        flex-shrink: 0
+        bg: $(surface.section)
+        border-bottom-width: 1
+        border-color: $(border.separator)
+    }
+    style (.studio-timeline-heading, .studio-timeline-rail) {
+        flex-shrink: 0
+        border-end-width: 1
+        border-color: $(border.separator)
+    }
+    style (.studio-timeline-heading) {
+        font-weight: 600
+        padding-start: $(space.lg)
+    }
+    style (.studio-timeline-ruler, .studio-timeline-canvas) {
+        width: 0px
+        min-width: 0px
+        flex-grow: 1
+        clip-children: true
+    }
+    style (.studio-timeline-tick) {
+        position: "absolute"
+        inset-bottom: 0px
+        width: 1px
+        height: 4px
+        bg: $(border.default)
+    }
+    style (.studio-timeline-tick.major) {
+        height: 7px
+        bg: $(border.strong)
+    }
+    style (.studio-timeline-tick-label) {
+        position: "absolute"
+        inset-top: 0px
+        height: $(density.input) - 4
+        color: $(text.muted)
+        font-size: $(font.size-sm)
+        text-box-trim: "cap-alphabetic"
+        vertical-align: "center"
+        text-overflow: "ellipsis"
+        wrap: false
+    }
+    style (.studio-timeline-body) {
+        flex-grow: 1
+        min-height: 64px
+    }
+    style (.studio-timeline-rail) {
+        clip-children: true
+    }
+    style (.studio-timeline-track) {
+        position: "absolute"
+        inset-start: 0px
+        width: 100%
+        padding-end: $(space.sm)
+        border-bottom-width: 1
+        border-color: $(border.hairline)
+    }
+    style (.studio-timeline-track.group) {
+        font-weight: 600
+        color: $(text.primary)
+        bg: $(surface.section)
+    }
+    style (.studio-timeline-track.selected) {
+        color: $(text.primary)
+        bg: $(accent.subtle)
+        border-start-width: 1
+        border-color: $(accent.text)
+    }
+    style (.studio-timeline-canvas) {
+        bg: $(surface.input)
+        cursor: "crosshair"
+    }
+}
+
+template TimelineRuler {
+    param label: String
+    param track_width: Length
+    param ticks: List<TimelineRulerTick>
+
+    row {
+        class: "studio-timeline-ruler-band"
+        text(label) {
+            class: "studio-timeline-heading"
+            width: track_width
+        }
+        box {
+            class: "studio-timeline-ruler"
+            for tick in (ticks) key (tick.id) {
+                box @class(major, tick.major) {
+                    class: "studio-timeline-tick"
+                    inset-left: tick.x
+                }
+                if (tick.major && tick.label != "") {
+                    text(tick.label) {
+                        class: "studio-timeline-tick-label"
+                        inset-left: tick.x + 4px
+                        width: max(0px, min(76px, 100% - tick.x - 4px))
+                    }
+                }
+            }
+        }
+    }
+}
+
+export template DopeSheet {
+    param rows: List<TimelineTrackRow> = []
+    param ruler: List<TimelineRulerTick> = []
+    param track_width: Length = 112px
+    forward root: Props<Layout, Paint, A11y>
+
+    col ...root {
+        class: "studio-timeline-pane"
+        TimelineRuler(label: "Tracks", track_width: track_width, ticks: ruler)
+        row {
+            class: "studio-timeline-body"
+            box export @part(tracks) {
+                class: "studio-timeline-rail"
+                width: track_width
+                for track in (rows) key (track.id) {
+                    text(track.label) @class(group, track.group) @class(selected, track.selected) {
+                        class: "studio-timeline-track"
+                        inset-top: track.top
+                        height: track.height
+                        padding-start: track.child ? $(space.lg) * 2 : $(space.lg)
+                        color: track.muted || track.locked ? $(text.muted) : null
+                        aria-label: f"{track.label}{track.muted ? ", muted" : ""}{track.locked ? ", locked" : ""}{track.collapsed ? ", collapsed" : ""}"
+                    }
+                }
+            }
+            timeline_dope_sheet export @part(canvas) {
+                key: "timeline-dope-sheet"
+                class: "studio-timeline-canvas"
+                focusable: true
+                aria-label: "Keyframe tracks"
+                slot canvas
+            }
+        }
+    }
+}
+
+export template CurveEditor {
+    param ruler: List<TimelineRulerTick> = []
+    param track_width: Length = 112px
+    forward root: Props<Layout, Paint, A11y>
+
+    col ...root {
+        class: "studio-timeline-pane"
+        TimelineRuler(label: "Curves", track_width: track_width, ticks: ruler)
+        row {
+            class: "studio-timeline-body"
+            box export @part(channels) {
+                class: "studio-timeline-rail"
+                width: track_width
+                slot channels {
+                    text("Value") {
+                        class: "studio-timeline-track"
+                        inset-top: 0px
+                        height: $(density.row)
+                        padding-start: $(space.lg)
+                    }
+                }
+            }
+            timeline_curve_editor export @part(canvas) {
+                key: "timeline-curve-editor"
+                class: "studio-timeline-canvas"
+                focusable: true
+                aria-label: "Value curves"
+                slot canvas
+            }
+        }
+    }
+}
+
+export template TimelineEditor {
+    param mode: RowKey = "DopeSheet"
+    param playhead: Number = 0
+    param timecode: String? = null
+    param fps: Number = 24
+    param loop_region: TimelineLoopRegion? = null
+    param snap_enabled: Bool = false
+    param selection_count: Number = 0
+    param rows: List<TimelineTrackRow> = []
+    param ruler: List<TimelineRulerTick> = []
+    param track_width: Length = 112px
+    event mode_change(RowKey)
+    forward root: Props<Layout, Paint, A11y>
+
+    col ...root {
+        class: "studio-timeline"
+        row export @part(transport) {
+            class: "studio-timeline-transport"
+            text(timecode ?? f"Frame {round(playhead * fps):.0}") {
+                key: "timeline-playhead"
+                class: "studio-timeline-readout playhead"
+            }
+            text(fps == round(fps) ? f"{fps:.0} fps" : f"{fps:.2} fps") {
+                key: "timeline-fps"
+                class: "studio-timeline-readout"
+            }
+            radio_group {
+                class: "studio-timeline-mode-group"
+                aria-label: "Timeline view"
+                orientation: "horizontal"
+                value: mode
+                on change(next) => emit self::mode_change(next)
+                row {
+                    class: "studio-timeline-mode-track"
+                    for choice in (timeline_modes) key (choice.id) {
+                        box @part(item) {
+                            class: "studio-timeline-mode"
+                            item-key: choice.id
+                            aria-label: choice.label
+                            text(choice.label) {
+                                class: "studio-timeline-mode-label"
+                                pointer-filter: "ignore-tree"
+                            }
+                        }
+                    }
+                }
+            }
+            text(loop_region.enabled == true ? "Loop on" : "Loop off") @class(enabled, loop_region.enabled == true) {
+                key: "timeline-loop"
+                class: "studio-timeline-cue"
+            }
+            text(snap_enabled ? "Snap on" : "Snap off") @class(enabled, snap_enabled) {
+                key: "timeline-snap"
+                class: "studio-timeline-cue"
+            }
+            text(f"{selection_count:.0} selected") @class(selected, selection_count > 0) {
+                key: "timeline-selection"
+                class: "studio-timeline-readout"
+            }
+            slot actions
+        }
+        DopeSheet(rows: rows, ruler: ruler, track_width: track_width) export @part(dope-sheet = canvas) {
+            root { display: mode == "CurveEditor" ? "none" : "flex" }
+            slot canvas { slot dope-sheet }
+        }
+        CurveEditor(ruler: ruler, track_width: track_width) export @part(curve-editor = canvas) {
+            root {
+                display: mode == "DopeSheet" ? "none" : "flex"
+                border-top-width: mode == "Split" ? 1 : 0
+                border-color: $(border.separator)
+            }
+            slot canvas { slot curve-editor }
+        }
+    }
+}
