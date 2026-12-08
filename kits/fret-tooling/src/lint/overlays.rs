@@ -110,10 +110,10 @@ impl<'a> SkinLint<'a> {
                     .filter(|entry| literal_bool(Some(entry), true))
                 && control.prop("bind:open").is_none()
                 && !handles("dismiss")
-                && !handles("open-change")
+                && !handles("open_change")
             {
                 self.warn(open.span, "W108_OVERLAY_LIFECYCLE_TRAP", format!("`{tag}` uses read-only `open: true` without a dismissal handler"),
-                    "bind open with <=> or handle on dismiss / on open-change so the modal can be dismissed");
+                    "bind open with <=> or handle on dismiss / on open_change so the modal can be dismissed");
             }
             if let Some(request) = dismiss_request(control).or_else(|| {
                 control
@@ -203,7 +203,7 @@ impl<'a> SkinLint<'a> {
                 PropExpr::Literal(UiValue::Bool(false) | UiValue::Null)
             )
         }) && control.prop("bind:open").is_none()
-            && !has_handler(control, "open-change");
+            && !has_handler(control, "open_change");
         if !delegates && !read_only_open {
             return;
         }

@@ -1079,7 +1079,7 @@ fn rejects_invalid_selectors_themes_and_duplicate_state_paths() {
         ),
         (
             r#"@fret(1)
-template Main { box @theme(apply: "missing") }"#,
+template Main { box @theme(apply: missing) }"#,
             "unknown theme",
         ),
         (
@@ -1972,7 +1972,7 @@ fn themes_locale_and_transitions_update_only_their_cascade_targets() {
             box {
                 class: "accent active"
             }
-            box @theme(apply: "dark") {
+            box @theme(apply: dark) {
                 class: "accent"
             }
             box {
@@ -2561,7 +2561,7 @@ fn declarative_double_click_routes_a_trigger_to_the_authored_row() {
         action studio_open() = "studio.open"
         template Main {
             box &row {
-                on double-click => emit studio_open()
+                on double_click => emit studio_open()
                 width: 100px
                 height: 24px
                 text {
@@ -3579,8 +3579,8 @@ fn transferred_drag_completion_never_triggers_a_reloaded_sources_handler() {
             template Main {{
                 box {{
                     draggable: true; drag-kind: 17; drag-handle: 1
-                    on drag-end => emit ended()
-                    on drag-cancel => emit cancelled()
+                    on drag_end => emit ended()
+                    on drag_cancel => emit cancelled()
                 }}
             }}
         "#
@@ -3778,9 +3778,9 @@ fn authored_drag_props_mount_and_reconcile_bound_sources_targets_and_routes() {
                 drag-handle: drag.entities
                 drag-effect: "copy"
                 drag-preview: "#ghost"
-                on drag-start => emit studio_start()
-                on drag-end => emit studio_end()
-                on drag-cancel => emit studio_cancel()
+                on drag_start => emit studio_start()
+                on drag_end => emit studio_end()
+                on drag_cancel => emit studio_cancel()
                 box &ghost {
                     background: #304050
                 }
@@ -4251,7 +4251,7 @@ template Main {{
         value: label
     }}
     if (visible) {{
-        text @theme(apply: "alternate") {{
+        text @theme(apply: alternate) {{
             value: $(tone)
         }}
     }}

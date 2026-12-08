@@ -934,7 +934,7 @@ impl<'a> BindingUses<'a> {
                 let form = if field_shorthand {
                     BindingForm::NamedPatternField
                 } else if ty.is_none() && child(&case, K::Name).is_some() {
-                    // A bare lowercase name can be an enum case until the scrutinee is typed.
+                    // An unresolved type may get its case labels from a descriptor.
                     BindingForm::UnresolvedPattern
                 } else {
                     BindingForm::Local

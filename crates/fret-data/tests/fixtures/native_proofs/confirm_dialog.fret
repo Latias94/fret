@@ -84,7 +84,7 @@ export template AlertDialog {
     forward root: Props<Layout, Paint, A11y>
 
     alert_dialog &alert_dialog ...root { key: "alert_dialog";  open <=>? open;
-        on open-change(change) => emit on_open_change(change.value)
+        on open_change(change) => emit on_open_change(change.value)
         trigger-wrapper: has_slot("trigger")
         scrim-color: $(scrim.modal)
         scrim-blur: $(env.reduced-transparency) || $(env.high-contrast) ? 0px : $(overlay.blur)

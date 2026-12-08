@@ -243,7 +243,7 @@ template Wrapper {
 template Main { box {
     sheet { open <=> shown; box @part(content); }
     sheet { open: shown; box @part(content); }
-    sheet { open: true; on open-change => emit dismissed(); box @part(content); }
+    sheet { open: true; on open_change => emit dismissed(); box @part(content); }
     popover { request-dismiss: true; box @part(trigger); box @part(content); }
     Wrapper(request_dismiss: true);
     Wrapper(request_dismiss: true) { on dismiss => emit dismissed(); }

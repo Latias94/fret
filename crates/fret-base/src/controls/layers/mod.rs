@@ -45,7 +45,7 @@ const OPEN: ControlPortSpec = ControlPortSpec {
     name: "open",
     kind: PortKind::Bool,
     default_prop: Some("default-open"),
-    request_action: Some("open-change"),
+    request_action: Some("open_change"),
 };
 const OPEN_PORTS: &[ControlPortSpec] = &value_ports(OPEN);
 const ATTRS: &[&str] = &[

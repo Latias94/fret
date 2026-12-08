@@ -45,13 +45,13 @@ export template ShowcaseBar {
             class: "showcase-group"
             role: "navigation"
             aria-label: "Registry view"
-            Button &nav_app(test_id: "nav-app", size: sm, label: "App", selected: view == "app", variant: view == "app" ? ButtonVariant::secondary : ButtonVariant::ghost) {
+            Button &nav_app(test_id: "nav-app", size: Sm, label: "App", selected: view == "app", variant: view == "app" ? ButtonVariant::Secondary : ButtonVariant::Ghost) {
                 on activate => emit change_view("app")
             }
-            Button &nav_studio(test_id: "nav-studio", size: sm, label: "Studio", selected: view == "studio", variant: view == "studio" ? ButtonVariant::secondary : ButtonVariant::ghost) {
+            Button &nav_studio(test_id: "nav-studio", size: Sm, label: "Studio", selected: view == "studio", variant: view == "studio" ? ButtonVariant::Secondary : ButtonVariant::Ghost) {
                 on activate => emit change_view("studio")
             }
-            Button &nav_dual(test_id: "nav-dual", size: sm, label: "Dual", selected: view == "dual", variant: view == "dual" ? ButtonVariant::secondary : ButtonVariant::ghost) {
+            Button &nav_dual(test_id: "nav-dual", size: Sm, label: "Dual", selected: view == "dual", variant: view == "dual" ? ButtonVariant::Secondary : ButtonVariant::Ghost) {
                 on activate => emit change_view("dual")
             }
         }
@@ -65,16 +65,16 @@ export template ShowcaseBar {
             class: "showcase-group"
             role: "group"
             aria-label: "Appearance"
-            Button &dir_toggle(test_id: "dir-toggle", size: sm, label: $(locale.dir) == "rtl" ? "RTL" : "LTR", variant: ghost) {
+            Button &dir_toggle(test_id: "dir-toggle", size: Sm, label: $(locale.dir) == "rtl" ? "RTL" : "LTR", variant: Ghost) {
                 on activate => emit change_direction()
             }
-            Button &theme_dark(test_id: "theme-dark", size: sm, label: "Dark", variant: current_theme == "dark" ? ButtonVariant::secondary : ButtonVariant::ghost) {
+            Button &theme_dark(test_id: "theme-dark", size: Sm, label: "Dark", variant: current_theme == "dark" ? ButtonVariant::Secondary : ButtonVariant::Ghost) {
                 on activate => emit change_theme("dark")
             }
-            Button &theme_light(test_id: "theme-light", size: sm, label: "Light", variant: current_theme == "light" ? ButtonVariant::secondary : ButtonVariant::ghost) {
+            Button &theme_light(test_id: "theme-light", size: Sm, label: "Light", variant: current_theme == "light" ? ButtonVariant::Secondary : ButtonVariant::Ghost) {
                 on activate => emit change_theme("light")
             }
-            Button &theme_hc(test_id: "theme-hc", size: sm, label: "High contrast", variant: current_theme == "high-contrast" ? ButtonVariant::secondary : ButtonVariant::ghost) {
+            Button &theme_hc(test_id: "theme-hc", size: Sm, label: "High contrast", variant: current_theme == "high-contrast" ? ButtonVariant::Secondary : ButtonVariant::Ghost) {
                 on activate => emit change_theme("high-contrast")
             }
         }

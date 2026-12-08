@@ -1,9 +1,9 @@
 @fret(1)
 
 import "../tokens.fret"
-import "_primitives.fret"
+import "primitives.fret"
 
-export enum Faction { friendly, enemy, neutral, squad }
+export enum Faction { Friendly, Enemy, Neutral, Squad }
 
 export struct ScoreboardPlayer {
     id: RowKey
@@ -121,10 +121,10 @@ export template Scoreboard {
         }
         for team in (teams) key (team.id) {
             let ink = match (team.faction) {
-                friendly => $(faction.friendly),
-                enemy => $(faction.enemy),
-                neutral => $(faction.neutral),
-                squad => $(faction.squad),
+                Friendly => $(faction.friendly),
+                Enemy => $(faction.enemy),
+                Neutral => $(faction.neutral),
+                Squad => $(faction.squad),
             }
             col &team {
                 key: team.id

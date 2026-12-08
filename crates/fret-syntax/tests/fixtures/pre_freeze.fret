@@ -6,7 +6,7 @@ export(package) struct Field<T> @deprecated(note: "Use Choice instead",since:"1.
    label:String @deprecated(note: "Use name")
    value:T
 }
-enum Reply<T>{Idle, Pending(T), Ready(item:T,active:Bool), legacy(String) @deprecated(note: "Use Ready",since: "1.2")}
+enum Reply<T>{Idle, Pending(T), Ready(item:T,active:Bool), Legacy(String) @deprecated(note: "Use Ready",since: "1.2")}
 export type Choices<T>=List<Field<T>>
 type Mode="quiet" | /* keep this
     explanation */ "full"

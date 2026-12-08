@@ -17,6 +17,7 @@ pub use cst::*;
 pub use diagnostic::*;
 pub use kind::*;
 use parser::Entry;
+pub use parser::value as is_value_name;
 pub use source::*;
 pub use span::*;
 use std::sync::Arc;

@@ -744,7 +744,7 @@ template Main {
         AssetGrid(selection: picked, tile_width: 48, tile_height: 32, view_height: 48) {
             on select(key) => emit choice(key)
         }
-        AssetGrid(virtual: true, selection: picked, view_height: 48, content_height: 48) {
+        AssetGrid(virtualized: true, selection: picked, view_height: 48, content_height: 48) {
             on select(key) => emit choice(key)
             slot default {
                 row {

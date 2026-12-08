@@ -86,7 +86,7 @@ clears until the item returns. Keyboard movement still starts from its logical k
 
 ## Studio AssetGrid
 
-The default Studio `AssetGrid` branch uses `GridMounts`. The `virtual: true`
+The default Studio `AssetGrid` branch uses `GridMounts`. The `virtualized: true`
 branch uses a Base `listbox` (`assets-listbox`) as its single collection Tab stop.
 Both forward `multiple` and `selection`, and one-way callers can handle
 `AssetGrid`'s `select` request from keyboard or pointer input. Arrow keys move

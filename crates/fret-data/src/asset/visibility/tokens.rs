@@ -429,10 +429,7 @@ fn companion_imports(source: &UiBlueprint) -> FxHashMap<u32, (&str, bool)> {
 
 fn companion_root(uri: &AssetUri) -> Option<&str> {
     let (directory, name) = uri.as_str().rsplit_once('/')?;
-    if !matches!(
-        name,
-        "light.fret" | "dark.fret" | "high-contrast.fret" | "high_contrast.fret"
-    ) {
+    if !matches!(name, "light.fret" | "dark.fret" | "high_contrast.fret") {
         return None;
     }
     let root = if directory == "themes" {

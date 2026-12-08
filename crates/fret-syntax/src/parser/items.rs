@@ -158,8 +158,7 @@ impl Parser<'_> {
         self.attachments(Owner::Declaration);
         self.args(K::LBrace, K::RBrace, false, |p| {
             p.node(K::EnumCase, |p| {
-                // TODO(wave-4-cutover): Require type_name after migrating lowercase cases.
-                p.ident(id);
+                p.ident(type_name);
                 if p.kind() == K::LParen {
                     p.delimited(K::LParen, K::RParen, Self::payload_decl);
                 }
@@ -617,7 +616,7 @@ impl Parser<'_> {
             K::Slot => p.slot(),
             K::Provide => {
                 p.bump();
-                p.context_name();
+                p.name();
                 if p.eat_cont(K::Colon) {
                     p.expr(1);
                 } else if p.expect_cont(K::Bind) {
@@ -628,7 +627,7 @@ impl Parser<'_> {
             K::Consume => {
                 p.bump();
                 p.mode_modifier();
-                p.context_name();
+                p.name();
                 p.expect_word("as");
                 p.ident(bindable);
                 if p.eat_cont(K::Colon) {
@@ -644,15 +643,6 @@ impl Parser<'_> {
             _ => p.value_declaration(kind),
         });
         matches!(kind, K::MatchNode | K::ForNode | K::Slot)
-    }
-
-    fn context_name(&mut self) {
-        // TODO(wave-4-cutover): Require Name in both provide and consume.
-        if matches!(self.kind(), K::String | K::Raw) {
-            self.string();
-        } else {
-            self.name();
-        }
     }
 
     pub(super) fn property(&mut self) {
@@ -937,12 +927,7 @@ impl Parser<'_> {
     fn on(&mut self) {
         self.bump();
         self.node(K::EventKey, |p| {
-            // TODO(wave-4-cutover): Require value after migrating hyphenated event keys.
-            if p.next() == K::Minus && p.adjacent_next() {
-                p.key();
-            } else {
-                p.ident(value);
-            }
+            p.ident(value);
         });
         if self.kind() == K::LParen {
             self.args(K::LParen, K::RParen, false, Self::bind_field);

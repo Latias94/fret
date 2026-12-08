@@ -614,13 +614,13 @@ macro_rules! event_kinds {
 }
 
 event_kinds! {
-    Click => "click", DoubleClick => "double-click", PointerDown => "pointer-down", PointerUp => "pointer-up", PointerMove => "pointer-move",
-    PointerEnter => "pointer-enter", PointerLeave => "pointer-leave", Wheel => "wheel", ContextMenu => "context-menu",
-    Pinch => "pinch", Rotate => "rotate", DoubleTap => "double-tap",
-    KeyDown => "key-down", KeyUp => "key-up", Cancel => "cancel", Dismiss => "dismiss", Expand => "expand", Collapse => "collapse",
-    AnimationStart => "animation-start", AnimationCancel => "animation-cancel",
-    AnimationEnd => "animation-end", TransitionEnd => "transition-end",
-    DragStart => "drag-start", DragEnd => "drag-end", DragCancel => "drag-cancel", Drop => "drop",
+    Click => "click", DoubleClick => "double_click", PointerDown => "pointer_down", PointerUp => "pointer_up", PointerMove => "pointer_move",
+    PointerEnter => "pointer_enter", PointerLeave => "pointer_leave", Wheel => "wheel", ContextMenu => "context_menu",
+    Pinch => "pinch", Rotate => "rotate", DoubleTap => "double_tap",
+    KeyDown => "key_down", KeyUp => "key_up", Cancel => "cancel", Dismiss => "dismiss", Expand => "expand", Collapse => "collapse",
+    AnimationStart => "animation_start", AnimationCancel => "animation_cancel",
+    AnimationEnd => "animation_end", TransitionEnd => "transition_end",
+    DragStart => "drag_start", DragEnd => "drag_end", DragCancel => "drag_cancel", Drop => "drop",
     Submit => "submit",
 }
 

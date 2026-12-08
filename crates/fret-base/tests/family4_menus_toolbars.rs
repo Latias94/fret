@@ -430,8 +430,8 @@ impl Ui {
 
 fn controlled_bar_source() -> String {
     SOURCE
-        .replace("menu &first @part(entry) {", "menu &first @part(entry) { open: first_open; on open-change(open) => emit open_changed(open)")
-        .replace("menu &edit @part(entry) {", "menu &edit @part(entry) { open: edit_open ?? false; on open-change(open) => emit open_changed(open)")
+        .replace("menu &first @part(entry) {", "menu &first @part(entry) { open: first_open; on open_change(open) => emit open_changed(open)")
+        .replace("menu &edit @part(entry) {", "menu &edit @part(entry) { open: edit_open ?? false; on open_change(open) => emit open_changed(open)")
 }
 
 #[test]
@@ -1468,7 +1468,7 @@ fn tab_continues_past_the_bar_when_the_invoker_is_disabled_during_close() {
 
 #[test]
 fn right_click_replaces_an_in_flight_context_switch_and_dismisses_on_blank_space() {
-    let source = SOURCE.replace("context_menu &context {", "context_menu &context { open: first_open; on open-change(open) => emit open_changed(open)")
+    let source = SOURCE.replace("context_menu &context {", "context_menu &context { open: first_open; on open_change(open) => emit open_changed(open)")
         .replace("if (dial_visible) {", r#"
             context_menu {
                 height: 50px
@@ -1547,12 +1547,12 @@ fn blur_cancels_a_pending_pointer_open_receipt() {
 
 #[test]
 fn controlled_submenu_siblings_share_the_parent_presentation_intent() {
-    let source = SOURCE.replace("menu &second @part(entry) {", "menu &second @part(entry) { open: second_open; on open-change(open) => emit open_changed(open)")
+    let source = SOURCE.replace("menu &second @part(entry) {", "menu &second @part(entry) { open: second_open; on open_change(open) => emit open_changed(open)")
         .replace("menu_item_checkbox &check @part(entry) {", r#"
             menu &alternate @part(entry) {
                 key: "alternate"
                 open: edit_open ?? false
-                on open-change(open) => emit open_changed(open)
+                on open_change(open) => emit open_changed(open)
                 box @part(trigger) { key: "alternate_trigger"; width: 132px; height: 32px }
                 box @part(content) { key: "alternate_panel"; width: 132px; height: 32px }
             }
@@ -1577,7 +1577,7 @@ fn controlled_submenu_siblings_share_the_parent_presentation_intent() {
 
 #[test]
 fn filtered_submenu_hover_cannot_open_on_a_timer_or_a_late_receipt() {
-    let source = SOURCE.replace("menu &second @part(entry) {", "menu &second @part(entry) { open: second_open; on open-change(open) => emit open_changed(open)");
+    let source = SOURCE.replace("menu &second @part(entry) {", "menu &second @part(entry) { open: second_open; on open_change(open) => emit open_changed(open)");
     let mut ui = Ui::new(&source);
     ui.activate("first_trigger", SeatId::PRIMARY).unwrap();
     ui.pump(0);
@@ -1883,7 +1883,7 @@ fn diagonal_travel_to_export_keeps_the_submenu_open() {
 fn hover_close_respects_the_controlled_receipt_and_current_pointer() {
     let source = SOURCE.replace(
         "menu &second @part(entry) {",
-        "menu &second @part(entry) {\n                open: second_open\n                on open-change(open) => emit open_changed(open)",
+        "menu &second @part(entry) {\n                open: second_open\n                on open_change(open) => emit open_changed(open)",
     );
     for (veto, leave) in [(true, false), (false, false), (false, true)] {
         let mut ui = Ui::new(&source);
@@ -1927,7 +1927,7 @@ fn controlled_close_waits_for_all_three_receipts_and_rejects_a_stale_one() {
             source.replace(
                 &format!("menu &{name} @part(entry) {{"),
                 &format!(
-                    "menu &{name} @part(entry) {{\n                open: {name}_open\n                on open-change(open) => emit open_changed(open)"
+                    "menu &{name} @part(entry) {{\n                open: {name}_open\n                on open_change(open) => emit open_changed(open)"
                 ),
             )
         });
@@ -1984,7 +1984,7 @@ fn programmatic_parent_close_retires_children_and_invalidates_old_open_requests(
         if pending {
             source = source.replace(
                 "menu &third @part(entry) {",
-                "menu &third @part(entry) {\n                open: third_open\n                on open-change(open) => emit open_changed(open)",
+                "menu &third @part(entry) {\n                open: third_open\n                on open_change(open) => emit open_changed(open)",
             );
         }
         let mut ui = Ui::new(&source);
@@ -2057,11 +2057,11 @@ fn rejected_new_menubar_branch_does_not_restore_the_accepted_old_branch() {
     let source = SOURCE
         .replace(
             "menu &first @part(entry) {",
-            "menu &first @part(entry) {\n                open: first_open\n                on open-change(open) => emit open_changed(open)",
+            "menu &first @part(entry) {\n                open: first_open\n                on open_change(open) => emit open_changed(open)",
         )
         .replace(
             "menu &edit @part(entry) {",
-            "menu &edit @part(entry) {\n                open: edit_open ?? false\n                on open-change(open) => emit open_changed(open)",
+            "menu &edit @part(entry) {\n                open: edit_open ?? false\n                on open_change(open) => emit open_changed(open)",
         );
     let mut ui = Ui::new(&source);
     ui.set("edit_open", false);
@@ -2135,7 +2135,7 @@ fn menubar_typeahead_and_tab_repair_follow_nested_trigger_replacement() {
 fn controlled_hover_receipt_after_pointer_exit_cannot_open_or_take_focus() {
     let mut ui = Ui::new(&SOURCE.replace(
         "menu &third @part(entry) {",
-        "menu &third @part(entry) {\n                open: third_open\n                on open-change(open) => emit open_changed(open)",
+        "menu &third @part(entry) {\n                open: third_open\n                on open_change(open) => emit open_changed(open)",
     ));
     for name in ["first", "second"] {
         ui.activate(&format!("{name}_trigger"), SeatId::PRIMARY)
@@ -2159,7 +2159,7 @@ fn controlled_hover_receipt_after_pointer_exit_cannot_open_or_take_focus() {
 fn delayed_menubar_open_cannot_capture_a_finished_press() {
     let source = SOURCE.replace(
         "menu &first @part(entry) {",
-        "menu &first @part(entry) {\n                open: first_open\n                on open-change(open) => emit open_changed(open)",
+        "menu &first @part(entry) {\n                open: first_open\n                on open_change(open) => emit open_changed(open)",
     );
     for finish in [0, 1, 2] {
         let mut ui = Ui::new(&source);
@@ -2428,7 +2428,7 @@ fn keyboard_uses_current_rtl_panel_and_tab_leaves_the_bar() {
 fn tab_waits_for_menu_close_receipt_and_does_not_override_new_focus() {
     let source = SOURCE.replace(
         "menu &first @part(entry) {",
-        "menu &first @part(entry) {\n                open: first_open\n                on open-change(open) => emit open_changed(open)",
+        "menu &first @part(entry) {\n                open: first_open\n                on open_change(open) => emit open_changed(open)",
     ).replace(
         "box &disabled @part(item) {\n                        key: \"disabled\"\n                        aria-label: \"Recent duplicates\"\n                        disabled: true\n                        height: 32px\n                    }",
         "button &inside_a(\"Internal A\") { key: \"inside_a\"; height: 18px }\n                    button &inside_b(\"Internal B\") { key: \"inside_b\"; height: 18px }",
@@ -3096,7 +3096,7 @@ fn replay_panels(ops: &[PanelOp]) -> Result<(), &'static str> {
             source.replace(
                 &format!("menu &{name} @part(entry) {{"),
                 &format!(
-                    "menu &{name} @part(entry) {{\n                open: {name}_open\n                on open-change(open) => emit open_changed(open)"
+                    "menu &{name} @part(entry) {{\n                open: {name}_open\n                on open_change(open) => emit open_changed(open)"
                 ),
             )
         },

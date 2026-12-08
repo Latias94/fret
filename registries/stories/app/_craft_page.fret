@@ -128,7 +128,7 @@ export template CraftPage {
                 CardFrame &overlay_lab(title: t("Overlay lab", fallback: "Overlay lab")) {
                     box {
                         class: "app-gallery-tools"
-                        Button &draft_trigger(label: "Draft details", variant: outline, size: sm) {
+                        Button &draft_trigger(label: "Draft details", variant: Outline, size: Sm) {
                             on activate => set draft_open = !draft_open
                         }
                         Popover &draft_popover(
@@ -137,7 +137,7 @@ export template CraftPage {
                             title: "Live draft",
                             description: "Edits stay in this workspace until you export.",
                         ) @attach-to(&draft_trigger, route: context)
-                        Button &preview_help_trigger(label: "Preview help", variant: outline, size: sm)
+                        Button &preview_help_trigger(label: "Preview help", variant: Outline, size: Sm)
                         Tooltip &preview_help(
                             attached: true,
                             message: "Changes appear in the next preview.",
@@ -170,7 +170,7 @@ export template CraftPage {
                         ) {
                             Switch(label: "Embed metadata", checked <=> include_metadata)
                         }
-                        Button &profile_trigger(label: "Profile", variant: outline, size: sm)
+                        Button &profile_trigger(label: "Profile", variant: Outline, size: Sm)
                         HoverCard &profile_preview(
                             attached: true,
                             title: "Atlas workspace",
@@ -180,12 +180,12 @@ export template CraftPage {
                     Alert(
                         title: "Local preview",
                         description: "Exports use the current display profile.",
-                        tone: info,
+                        tone: Info,
                     )
                     Button(
                         label: "Send sample notification",
-                        size: sm,
-                        variant: outline,
+                        size: Sm,
+                        variant: Outline,
                     ) {
                         on activate => emit gallery_toast_preview()
                     }
@@ -211,29 +211,29 @@ export template CraftPage {
                             opacity: $(env.reduced-motion) == true ? (motion_target ?? 1) : (motion_progress ?? 1)
                             scale-x: $(env.reduced-motion) == true ? 1 : 0.97 + 0.03 * (motion_progress ?? 1)
                             scale-y: $(env.reduced-motion) == true ? 1 : 0.97 + 0.03 * (motion_progress ?? 1)
-                            Badge(label: "Preview ready", tone: success)
+                            Badge(label: "Preview ready", tone: Success)
                         }
                     }
                     box {
                         class: "app-gallery-tools"
                         Button(
                             label: motion_playing == true ? "Pause" : "Play",
-                            size: sm,
-                            variant: outline,
+                            size: Sm,
+                            variant: Outline,
                         ) {
                             on activate => emit gallery_motion_play()
                         }
                         Button(
                             label: "Reverse",
-                            size: sm,
-                            variant: outline,
+                            size: Sm,
+                            variant: Outline,
                         ) {
                             on activate => emit gallery_motion_reverse()
                         }
                         Button(
                             label: "Next frame",
-                            size: sm,
-                            variant: ghost,
+                            size: Sm,
+                            variant: Ghost,
                         ) {
                             on activate => emit gallery_motion_step()
                         }
@@ -242,36 +242,36 @@ export template CraftPage {
                         class: "app-gallery-tools"
                         Button(
                             label: "0 ms",
-                            size: xs,
-                            variant: ghost,
+                            size: Xs,
+                            variant: Ghost,
                         ) {
                             on activate => emit gallery_motion_sample("0")
                         }
                         Button(
                             label: "16 ms",
-                            size: xs,
-                            variant: ghost,
+                            size: Xs,
+                            variant: Ghost,
                         ) {
                             on activate => emit gallery_motion_sample("16")
                         }
                         Button(
                             label: "75 ms",
-                            size: xs,
-                            variant: ghost,
+                            size: Xs,
+                            variant: Ghost,
                         ) {
                             on activate => emit gallery_motion_sample("75")
                         }
                         Button(
                             label: "150 ms",
-                            size: xs,
-                            variant: ghost,
+                            size: Xs,
+                            variant: Ghost,
                         ) {
                             on activate => emit gallery_motion_sample("150")
                         }
                         Button(
                             label: "200 ms",
-                            size: xs,
-                            variant: ghost,
+                            size: Xs,
+                            variant: Ghost,
                         ) {
                             on activate => emit gallery_motion_sample("200")
                         }
@@ -294,27 +294,27 @@ template DensitySample {
         }
         box {
             class: "app-gallery-density-buttons"
-            Button(size: md, label: t("Solid", fallback: "Solid")) {
+            Button(size: Md, label: t("Solid", fallback: "Solid")) {
                 root { width: "100%" }
             }
             Button(
-                size: md,
+                size: Md,
                 label: t("Outline", fallback: "Outline"),
-                variant: outline,
+                variant: Outline,
             ) {
                 root { width: "100%" }
             }
             Button(
-                size: md,
+                size: Md,
                 label: t("Unavailable", fallback: "Unavailable"),
                 disabled: true,
             ) {
                 root { width: "100%" }
             }
             Button(
-                size: md,
+                size: Md,
                 label: t("Ghost", fallback: "Ghost"),
-                variant: ghost,
+                variant: Ghost,
                 disabled: true,
             ) {
                 root { width: "100%" }

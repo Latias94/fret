@@ -499,7 +499,7 @@ fn authored_context_layer_uses_the_trigger_point_and_modal_scrim_is_surface_size
                 label: "Context"
                 width: 80px
                 height: 24px
-                on context-menu => emit menu_open()
+                on context_menu => emit menu_open()
             }
             box &menu @anchor-to(&opener) {
                 key: "menu"
@@ -563,7 +563,7 @@ fn authored_context_layer_uses_the_trigger_point_and_modal_scrim_is_surface_size
                 label: "Context"
                 width: 80px
                 height: 24px
-                on context-menu => emit menu_open()
+                on context_menu => emit menu_open()
             }
             box &menu @anchor-to(&opener) {
                 key: "menu"

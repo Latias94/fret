@@ -178,6 +178,60 @@ fn bundled_files_are_exact_copies() {
 }
 
 #[test]
+fn typed_select_options_project_to_choice_items_within_the_app_package() {
+    let builtin = BuiltinAssetProvider::new();
+    let mut fixture = MemoryAssetProvider::new(builtin.package_roots().clone());
+    for (uri, source) in [
+        (
+            "@fret-ui/app/typed_choices.fret",
+            r#"@fret(1)
+import { ChoiceItem, SelectOption, choice_item } from "components/select.fret"
+export const option: SelectOption<Int> = { id: "balanced", label: "Balanced", value: 2 }
+export const choice: ChoiceItem = choice_item(option)
+"#,
+        ),
+        (
+            "fixture.fret",
+            r#"@fret(1)
+import { Select, SelectOption } from "@fret-ui/app/index.fret"
+import "@fret-ui/app/typed_choices.fret" as choices
+import "@fret-ui/app/themes/dark.fret"
+const option: SelectOption<Int> = choices::option
+template Main {
+    state quality: RowKey? = option.id
+    Select(value <=> quality, options: [choices::choice])
+    text(f"{option.value}:{option.disabled ? "disabled" : "enabled"}") { key: "option_value" }
+}
+"#,
+        ),
+        (
+            "external.fret",
+            r#"@fret(1)
+import { choice_item } from "@fret-ui/app/components/select.fret"
+template Main { box }
+"#,
+        ),
+    ] {
+        fixture
+            .insert(uri, AssetBytes::Static(source.as_bytes()))
+            .unwrap();
+    }
+    let mut assets = CompositeAssetProvider::new(fixture, builtin).unwrap();
+    let source = load(&mut assets, "fixture.fret").unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mount = source
+        .compile(&tags())
+        .unwrap()
+        .mount(&mut tree, &mut store, "Main", MountOptions::default())
+        .unwrap();
+    let node = tree.find_by_key(mount.root(), "option_value").unwrap();
+    assert_eq!(tree.kind(node), Some(&NodeKind::Text("2:enabled".into())));
+    let error = load(&mut assets, "external.fret").unwrap_err();
+    assert!(error.message.contains("package"), "{error}");
+}
+
+#[test]
 fn sha256_matches_known_vectors() {
     let vectors: &[(&[u8], &str)] = &[
         (
@@ -468,7 +522,7 @@ fn story_palettes_follow_the_host_environment_without_remounting() {
                 import "@fret-ui/{package}/themes/dark.fret"
             }}
             theme shell_high_contrast @theme(contrast: true) {{
-                import "@fret-ui/{package}/themes/high-contrast.fret"
+                import "@fret-ui/{package}/themes/high_contrast.fret"
             }}
             template Shell {{
                 box &shell {{

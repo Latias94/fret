@@ -40,7 +40,7 @@ const OPEN_PORT: ControlPortSpec = ControlPortSpec {
     phase: PortPhase::Presence,
     name: "open",
     default_prop: Some("default-open"),
-    request_action: Some("open-change"),
+    request_action: Some("open_change"),
     kind: PortKind::Bool,
 };
 const NUMBER_PORT: ControlPortSpec = ControlPortSpec::value(PortKind::Number);
@@ -117,7 +117,7 @@ const TAGS: &[CustomTagSpec] = &[
         ])
         .with_properties(OVERLAY_PROPERTIES)
         .with_control_metadata(&[OPEN_PORT], &[])
-        .with_value_events(&[("open-change", "Bool")]),
+        .with_value_events(&[("open_change", "Bool")]),
     CustomTagSpec::new("tooltip", &[])
         .with_parts(&[PartSpec::required("trigger"), PartSpec::required("content")])
         .with_properties(OVERLAY_PROPERTIES)

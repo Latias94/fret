@@ -23,10 +23,11 @@ fn mount(palette: &str, declarations: &str, body: &str, width: f32) -> FretTeste
     let builtin = BuiltinAssetProvider::new();
     let mut memory = MemoryAssetProvider::new(builtin.package_roots().clone());
     let uri = AssetUri::new("wave4b.fret").unwrap();
+    let palette_module = palette.replace('-', "_");
     let source = format!(
         r#"@fret(1)
 import "@fret-ui/app/index.fret"
-import "@fret-ui/app/themes/{palette}.fret"
+import "@fret-ui/app/themes/{palette_module}.fret"
 {declarations}
 export template Fixture {{
     col {{ width: {width}px; align-items: "stretch"; bg: $(surface.base); gap: 8px; padding: 8px; {body} }}

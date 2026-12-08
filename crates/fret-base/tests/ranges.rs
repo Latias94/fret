@@ -222,7 +222,7 @@ template Orrery {
                         test-id: "knurl"
                         width: 72px
                         height: 40px
-                        on context-menu => emit inspect_scale()
+                        on context_menu => emit inspect_scale()
                     }
                 }
             }

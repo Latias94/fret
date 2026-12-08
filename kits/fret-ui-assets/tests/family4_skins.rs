@@ -1142,7 +1142,7 @@ fn app_and_studio_long_menus_scroll_within_viewport_and_support_65_items_and_nes
         [
             ("id".into(), "h0".into()),
             ("label".into(), "Group".into()),
-            ("kind".into(), "heading".into()),
+            ("kind".into(), "Heading".into()),
         ]
         .into_iter()
         .collect(),
@@ -1151,7 +1151,7 @@ fn app_and_studio_long_menus_scroll_within_viewport_and_support_65_items_and_nes
         [
             ("id".into(), "r0".into()),
             ("label".into(), "Wireframe".into()),
-            ("kind".into(), "radio".into()),
+            ("kind".into(), "Radio".into()),
             ("group".into(), "shade".into()),
             ("checked".into(), true.into()),
         ]
@@ -1276,7 +1276,7 @@ fn app_and_studio_long_menus_scroll_within_viewport_and_support_65_items_and_nes
         "Studio menu must mount 65+ items without a 64-item cap"
     );
     let radio = find(&ui, SemanticsRole::MenuItemRadio, "Wireframe")
-        .expect("Studio kind: radio must create MenuItemRadio");
+        .expect("Studio kind: Radio must create MenuItemRadio");
     let has_filled_radio_dot = ui.mounted().unwrap().live_nodes().any(|node| {
         std::iter::successors(Some(node), |&n| ui.tree.parent(n)).any(|ancestor| ancestor == radio)
             && matches!(

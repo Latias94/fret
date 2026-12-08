@@ -4,7 +4,7 @@
 @story("game.tactical-hud")
 
 import "@fret-ui/game/tokens.fret" as game
-import "@fret-ui/game/components/_primitives.fret"
+import "@fret-ui/game/components/primitives.fret"
 import "@fret-ui/game/components/combat_vitals.fret"
 import "@fret-ui/game/components/death_recap.fret"
 import "@fret-ui/game/components/hud_safe_frame.fret"
@@ -15,14 +15,14 @@ import "@fret-ui/game/components/world_marker_pin.fret"
 
 state teams: List<ScoreboardTeam> = [
     {
-        id: "blue", label: "Relay crew", faction: friendly, affiliation: "Allies",
+        id: "blue", label: "Relay crew", faction: Friendly, affiliation: "Allies",
         players: [
             { id: "local", rank: 1, callsign: "Beacon", kills: 8, deaths: 2, assists: 4, ping_ms: 28 },
             { id: "echo", rank: 2, callsign: "Echo", kills: 5, deaths: 3, assists: 6, ping_ms: 36 },
         ],
     },
     {
-        id: "red", label: "North squad", faction: enemy, affiliation: "Opponents",
+        id: "red", label: "North squad", faction: Enemy, affiliation: "Opponents",
         players: [{ id: "rover", rank: 1, callsign: "Rover", kills: 6, deaths: 4, assists: 2, ping_ms: 31 }],
     },
 ]
@@ -34,7 +34,7 @@ export template Story {
         padding: 24px
         gap: 16px
         bg: $(game::hud.curtain)
-        ObjectiveBanner(title: "Secure the relay", urgency: urgent, progress: 0.65)
+        ObjectiveBanner(title: "Secure the relay", urgency: Urgent, progress: 0.65)
         row {
             gap: 16px
             align-items: "start"

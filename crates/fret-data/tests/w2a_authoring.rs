@@ -349,7 +349,7 @@ fn w2a_keyframes_interpolate_typed_values_and_restore_authored_bases() {
         @fret(1)
 
         style (.animated) {
-            @animation(track: "tilt", frames: "tilt", duration: 1000.0ms, curve: "linear")
+            @animation(track: "tilt", frames: tilt, duration: 1000.0ms, curve: "linear")
         }
         keyframes tilt {
             from {

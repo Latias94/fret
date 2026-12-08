@@ -25,7 +25,7 @@ use crate::asset::{ModuleNames, SymbolKind, binding_path};
 use crate::blueprint::{
     BlueprintEntry as Entry, BlueprintManifest, BlueprintNode as Node, Parsed as Result, PropExpr,
     SourceSpan as Span, SpanCheck, UiBlueprint, call_root_property, commit_policy, fail, invalid,
-    parameter_name, path_head, typed_property, use_argument,
+    need, parameter_name, path_head, typed_property, use_argument,
 };
 use crate::expr::{
     CompiledExpr as Expr, ExprOptions, ExprType, NodeRefEpoch, PathAccess, PatternCase,
@@ -997,10 +997,7 @@ impl CompiledModule {
         implicit_slot: bool,
     ) -> Checked<()> {
         let mut context_scope;
-        let scope = if nodes
-            .iter()
-            .any(|node| node.tag == "consume" && context_id(node).is_some())
-        {
+        let scope = if nodes.iter().any(|node| node.tag == "consume") {
             context_scope = Box::new(scope.clone());
             &mut *context_scope
         } else {
@@ -1045,10 +1042,7 @@ impl CompiledModule {
         let template_root = scope.template_depth == Some(depth);
         let aliases = scope.locals.len();
         if lexical {
-            for node in nodes
-                .iter()
-                .filter(|node| node.tag == "consume" && context_id(node).is_some())
-            {
+            for node in nodes.iter().filter(|node| node.tag == "consume") {
                 if let Some(entry) = node.prop("default") {
                     self.compile_entry(entry, scope)?;
                 }
@@ -1062,10 +1056,7 @@ impl CompiledModule {
                 .filter(|node| node.tag == "consume")
                 .enumerate()
             {
-                if context_id(node).is_some()
-                    && let (Some(name), Some(ty)) =
-                        (node.text("as"), self.type_tables.get(node.span))
-                {
+                if let (Some(name), Some(ty)) = (node.text("as"), self.type_tables.get(node.span)) {
                     let (kind, nullable) = ty.storage();
                     scope.kinds.insert(name, kind.unwrap_or(ValueKind::Null));
                     scope.loops.retain(|(item, _)| *item != name);
@@ -1089,8 +1080,7 @@ impl CompiledModule {
                 }
             }
         }
-        let providers =
-            lexical && body.enter_providers(self, source, nodes, &scope.locals, template_root)?;
+        let providers = lexical && body.enter_providers(self, source, nodes, &scope.locals)?;
         Ok(usize::from(consumers) + usize::from(providers))
     }
 
@@ -1546,8 +1536,6 @@ pub(super) struct Scope<'a> {
     locals: &'a [(&'a str, Expr)],
     outputs: &'a [(&'a str, PathId)],
     context: Option<&'a Context<'a>>,
-    nominal_context: Option<&'a Context<'a>>,
-    slot_context: Option<&'a Context<'a>>,
     slot_sites: Option<&'a [Node]>,
     row: Option<RowScope<'a>>,
     match_site: Option<&'a MatchSite<'a>>,
@@ -1725,29 +1713,12 @@ pub(super) enum StateDefaults {
 #[derive(Debug, Default)]
 struct Context<'a> {
     outer: Option<&'a Self>,
-    values: &'a [ContextValue<'a>],
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ContextKey<'a> {
-    Nominal(ContextId),
-    // TODO(wave-4-cutover): Remove legacy string context keys.
-    Legacy(&'a str),
-}
-
-impl<'a> ContextKey<'a> {
-    fn for_node(node: &'a Node) -> Result<Self> {
-        Ok(if let Some(id) = context_id(node) {
-            Self::Nominal(id)
-        } else {
-            Self::Legacy(node.name()?)
-        })
-    }
+    values: &'a [ContextValue],
 }
 
 #[derive(Clone, Copy, Debug)]
-struct ContextValue<'a> {
-    key: ContextKey<'a>,
+struct ContextValue {
+    id: ContextId,
     path: PathId,
     writer: Option<WriteRoute>,
 }
@@ -1759,9 +1730,9 @@ struct ContextBindings<'a> {
 }
 
 impl Context<'_> {
-    fn lookup(&self, key: ContextKey<'_>) -> Option<ContextValue<'_>> {
+    fn lookup(&self, id: ContextId) -> Option<ContextValue> {
         std::iter::successors(Some(self), |scope| scope.outer)
-            .find_map(|scope| scope.values.iter().rfind(|value| value.key == key).copied())
+            .find_map(|scope| scope.values.iter().rfind(|value| value.id == id).copied())
     }
 }
 
@@ -1857,7 +1828,7 @@ impl<'a> Scope<'a> {
             input_role: self.input_role,
             slots: self.slots, positional: self.positional,
             link_scope: self.link_scope, instance: self.instance, local_instance: self.local_instance,
-            rows: self.rows.clone(), context: self.context, nominal_context: self.nominal_context, slot_context: self.slot_context,
+            rows: self.rows.clone(), context: self.context,
             match_site: self.match_site,
             component: self.component, component_handle: self.component_handle, attachment_sites: self.attachment_sites, part_forwards: self.part_forwards, component_file: self.component_file,
             component_invocation: self.component_invocation, instance_styles: self.instance_styles,
@@ -2198,34 +2169,28 @@ impl<'program> Expansion<'program> {
         for node in nodes.iter().filter(|node| node.tag == "consume") {
             let name = node.name()?;
             let alias = node.text("as").unwrap_or(name);
-            let key = ContextKey::for_node(node)?;
-            let nominal = matches!(key, ContextKey::Nominal(_));
-            let context = if nominal {
-                scope.nominal_context
-            } else {
-                scope.context
-            };
-            let value = if let Some(provider) = context.and_then(|context| context.lookup(key)) {
+            let id = need(context_id(node), node.span, "missing linked context ID")?;
+            let value = if let Some(provider) = scope.context.and_then(|context| context.lookup(id))
+            {
                 if node.flag("inout-required") {
                     node.span.ensure(
-                        !nominal || provider.writer.is_some(),
+                        provider.writer.is_some(),
                         "required context provider is read-only",
                     )?;
                     self.check_write(provider.path, node.span)?;
                 }
                 let value = Expr::Direct(provider.path);
-                if node.flag("inout") && (!nominal || provider.writer.is_some()) {
-                    if let Some(writer) = provider.writer {
-                        bindings.routes.push((alias, writer));
-                    }
+                if node.flag("inout")
+                    && let Some(writer) = provider.writer
+                {
+                    bindings.routes.push((alias, writer));
                     value
                 } else {
                     value.read_only()
                 }
-            } else if nominal && let Some(fallback) = node.prop("default") {
+            } else if let Some(fallback) = node.prop("default") {
                 self.bind(scope, fallback)?.read_only()
-            } else if let ContextKey::Nominal(id) = key
-                && !node.flag("inout-required")
+            } else if !node.flag("inout-required")
                 && let Some(value) = self.program.type_tables.context_default(id)
             {
                 Expr::literal(value.clone())
@@ -2237,15 +2202,15 @@ impl<'program> Expansion<'program> {
         Ok(bindings)
     }
 
-    fn providers<'a>(
+    fn providers(
         &mut self,
         scope: &Scope<'_>,
-        nodes: &'a [Node],
-    ) -> Checked<SmallVec<[ContextValue<'a>; 2]>> {
+        nodes: &[Node],
+    ) -> Checked<SmallVec<[ContextValue; 2]>> {
         let mut values = SmallVec::new();
         for node in nodes.iter().filter(|node| node.tag == "provide") {
             let name = node.name()?;
-            let key = ContextKey::for_node(node)?;
+            let id = need(context_id(node), node.span, "missing linked context ID")?;
             let entry = node.require_arg(1)?;
             let (path, writer) = if node.flag("writable") {
                 let target = writable_provider(node)?;
@@ -2272,7 +2237,7 @@ impl<'program> Expansion<'program> {
                 self.queue_scoped_computed(path, expr, entry.span)?;
                 (path, None)
             };
-            values.push(ContextValue { key, path, writer });
+            values.push(ContextValue { id, path, writer });
         }
         Ok(values)
     }
@@ -2358,19 +2323,13 @@ impl<'program> Expansion<'program> {
             self.store.settle(None)?;
         }
         let values = self.providers(&body, nodes)?;
-        let exported = Context {
+        let context = Context {
             outer: body.context,
             values: &values,
         };
-        let nominal = Context {
-            outer: body.nominal_context,
-            values: &values,
-        };
         if !values.is_empty() {
-            body.context = Some(&exported);
-            body.nominal_context = Some(&nominal);
+            body.context = Some(&context);
         }
-        body.slot_context = body.context;
         if let Some(name) = probe {
             self.measure_projections(&body, nodes, name)
         } else {
@@ -2825,13 +2784,8 @@ impl<'program> Expansion<'program> {
             outer: local.context,
             values: &values,
         };
-        let nominal = Context {
-            outer: local.nominal_context,
-            values: &values,
-        };
         let mut lexical = Box::new(Scope {
             context: Some(&context),
-            nominal_context: Some(&nominal),
             skip_named_slots: scope.skip_named_slots,
             row_key: scope.row_key,
             ..*local
@@ -3295,14 +3249,12 @@ impl<'program> Expansion<'program> {
         out: &mut Vec<Desired>,
         depth: usize,
     ) -> Checked<()> {
-        let projected = scope.project_slot(node.name()?);
-        let is_projected = projected.is_some();
         let SlotContent {
             caller,
             children,
             slot,
             relays,
-        } = projected.unwrap_or(SlotContent {
+        } = scope.project_slot(node.name()?).unwrap_or(SlotContent {
             caller: scope,
             children: &node.children,
             slot: Some(node),
@@ -3331,12 +3283,6 @@ impl<'program> Expansion<'program> {
         child.component_file = caller.component_file;
         child.component_invocation = caller.component_invocation;
         child.component_event = caller.component_event;
-        child.context = if is_projected {
-            scope.slot_context
-        } else {
-            scope.context
-        };
-        child.slot_context = caller.slot_context;
         if values.is_empty() {
             child.link_scope = caller.link_scope;
         }

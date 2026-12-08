@@ -93,9 +93,7 @@ impl Parser<'_> {
 
     fn track(&mut self) {
         if self.eat_word("play") {
-            self.motion_reference(|p| {
-                p.string();
-            });
+            self.name();
         } else if self.eat_word("transition") {
             self.key();
         } else {

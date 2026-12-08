@@ -138,14 +138,14 @@ fn teams(callsign: &str, reverse: bool) -> UiValue {
             record([
                 ("id", "blue".into()),
                 ("label", "Blue team".into()),
-                ("faction", "friendly".into()),
+                ("faction", "Friendly".into()),
                 ("affiliation", "Friendly".into()),
                 ("players", UiValue::List(friendly.into())),
             ]),
             record([
                 ("id", "red".into()),
                 ("label", "Red team".into()),
-                ("faction", "enemy".into()),
+                ("faction", "Enemy".into()),
                 ("affiliation", "Enemy".into()),
                 (
                     "players",
@@ -185,7 +185,7 @@ fn game_store(title: &str) -> DataStore {
             .into(),
         ),
     );
-    set(&mut store, "urgency", "urgent");
+    set(&mut store, "urgency", "Urgent");
     set(&mut store, "progress", 0.35);
     set(&mut store, "covered", true);
     store
@@ -553,9 +553,9 @@ fn objective_status_and_damage_meters_publish_clamped_values() {
             .value
     };
     for (urgency, progress, status, value) in [
-        ("normal", -1.0, "In progress", 0.0),
-        ("urgent", 1.2, "Urgent", 100.0),
-        ("complete", 0.0, "Complete", 100.0),
+        ("Normal", -1.0, "In progress", 0.0),
+        ("Urgent", 1.2, "Urgent", 100.0),
+        ("Complete", 0.0, "Complete", 100.0),
     ] {
         set(&mut ui.store, "urgency", urgency);
         set(&mut ui.store, "progress", progress);
@@ -647,9 +647,9 @@ theme light @theme(palette: "light") {
     import "@fret-ui/studio/themes/light.fret" as studio
 }
 theme contrast @theme(contrast: true) {
-    import "@fret-ui/studio/themes/high-contrast.fret" as studio
-    import "@fret-ui/game/themes/high-contrast.fret" as hud
-    import "@fret-ui/game/themes/high-contrast.fret" as game
+    import "@fret-ui/studio/themes/high_contrast.fret" as studio
+    import "@fret-ui/game/themes/high_contrast.fret" as hud
+    import "@fret-ui/game/themes/high_contrast.fret" as game
 }
 template PIE {
     col {

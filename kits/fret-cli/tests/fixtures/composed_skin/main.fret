@@ -2,7 +2,7 @@
 
 import "cabinet.fret" as skin
 template BandSelector {
-    consume inout! "cabinet.band" as band: String
+    consume inout! skin::cabinet_band as band
     select &band_picker {
         key: "band_picker"
         value <=> band

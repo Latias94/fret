@@ -8,7 +8,7 @@ theme dark @theme(palette: "dark") {
     import "@fret-ui/studio/themes/dark.fret" as studio
 }
 theme high_contrast @theme(contrast: true) {
-    import "@fret-ui/studio/themes/high-contrast.fret" as studio
+    import "@fret-ui/studio/themes/high_contrast.fret" as studio
 }
 template Studio {
     box &studio_panel {
@@ -16,6 +16,6 @@ template Studio {
         height: 100vh
         flex-direction: "column"
         bg: $(studio::surface.frame)
-        studio::StatusBar &status(label: "Scene ready", metric: "16 ms", tone: "success")
+        studio::StatusBar &status(label: "Scene ready", metric: "16 ms", tone: Success)
     }
 }

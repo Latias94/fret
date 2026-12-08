@@ -923,7 +923,7 @@ fn compatible_tree_skin_reload_admits_all_resident_slots_with_the_parent() {
         )
         .replace(
             "host_slot &drawers @part(content)",
-            "row_host &drawers @part(content) @theme(apply: \"pooled\")",
+            "row_host &drawers @part(content) @theme(apply: pooled)",
         )
         + row_template_body();
     let candidate = source.replace("opacity: 1.0", "opacity: 1.0; isolate-layer: true");

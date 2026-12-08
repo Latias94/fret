@@ -397,9 +397,9 @@ fn drag(coverage: &mut Coverage) {
                 drag-handle: 51
                 drag-effect: "copy"
                 drag-preview: "#ghost"
-                on drag-start => emit started()
-                on drag-end => emit ended()
-                on drag-cancel => emit cancelled()
+                on drag_start => emit started()
+                on drag_end => emit ended()
+                on drag_cancel => emit cancelled()
                 width: 160px
                 height: 80px
                 box &ghost {

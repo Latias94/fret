@@ -31,6 +31,7 @@ fn mount(
         .trim_start()
         .strip_prefix("@fret(1)")
         .unwrap_or(imports);
+    let theme = theme.replace('-', "_");
     let source = format!(
         r#"
         @fret(1)
@@ -1384,10 +1385,10 @@ fn app_button_variants_press_immediately_and_keep_legible_affordances() {
             "#,
             r#"
             Button &solid(label: "Apply")
-            Button &secondary(label: "Secondary", variant: "secondary")
-            Button &outline(label: "Outline", variant: "outline")
-            Button &ghost(label: "Ghost", variant: "ghost", size: "lg")
-            Button &danger(label: "Delete", variant: "destructive")
+            Button &secondary(label: "Secondary", variant: Secondary)
+            Button &outline(label: "Outline", variant: Outline)
+            Button &ghost(label: "Ghost", variant: Ghost, size: Lg)
+            Button &danger(label: "Delete", variant: Destructive)
             "#,
             DataStore::new(),
         );

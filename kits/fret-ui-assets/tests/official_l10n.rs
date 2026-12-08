@@ -34,7 +34,7 @@ state selection: String = "scene"
 action rename(Object) = "scene.rename"
 
 template Main {
-    box @theme(apply: "dark") {
+    box @theme(apply: dark) {
         width: 400px
         flex-direction: "column"
         app::NumberField(label: field_label, value: samples)

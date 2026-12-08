@@ -321,7 +321,7 @@ fn delegated_dismiss_consumes_only_the_current_opening_and_blocks_the_backdrop_c
 fn rejected_bool_port_close_leaves_the_focus_and_opening_intact() {
     let source = DIALOG.replace(
         "open: shown",
-        "open: shown; on open-change(value) => emit request(value)",
+        "open: shown; on open_change(value) => emit request(value)",
     );
     let mut scene = Scene::new(&source);
     scene.external("shown", true);
@@ -1104,7 +1104,7 @@ extern expanded: Bool = "expanded"
 action request(Bool) = "request"
 template Main {
     collapsible { key: "fold"; open: expanded; reveal-duration: 0
-        on open-change(value) => emit request(value)
+        on open_change(value) => emit request(value)
         box @part(trigger) { key: "trigger" }
         box @part(content) { key: "content" }
     }

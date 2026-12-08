@@ -508,13 +508,13 @@ export template ContextMenu {
                 button @part(trigger) {
                     label: label
                     class: "app-button app-button-text app-button-variant-outline"
-                    on context-menu => {
+                    on context_menu => {
                         set context_open = true
                     }
                 }
             }
         }
-        on context-menu => {
+        on context_menu => {
             set context_open = true
         }
         scroll_view &context_menu_panel @part(content) {

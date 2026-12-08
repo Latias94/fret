@@ -54,8 +54,8 @@ export template Panel {
         "slot detail",
         "::part(caption)",
         "timeline::Scrubber [descriptor v3]",
-        "port visible <=> Bool on visibility-change default via default-visible using change",
-        "event visibility-change(Bool)",
+        "port visible <=> Bool on visibility_change default via default-visible using change",
+        "event visibility_change(Bool)",
         "@part(track) 1..1",
         "out scrubbing: Bool",
     ] {

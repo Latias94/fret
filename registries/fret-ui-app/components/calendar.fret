@@ -260,7 +260,7 @@ export template CalendarBody {
             }
             button @part(drill-up) {
                 class: "app-calendar-nav app-calendar-title"
-                width: "auto"
+                width: auto
                 aria-label: drill_up_label
                 text(view.label) { class: "app-calendar-title" }
             }

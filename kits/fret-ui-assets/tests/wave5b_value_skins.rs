@@ -22,10 +22,11 @@ use fret_ui_assets::BuiltinAssetProvider;
 const PALETTES: [&str; 3] = ["light", "dark", "high-contrast"];
 
 fn mount(palette: &str, declarations: &str, body: &str, store: DataStore) -> FretTester {
+    let palette_module = palette.replace('-', "_");
     let source = format!(
         r#"@fret(1)
 import "@fret-ui/app/index.fret"
-import "@fret-ui/app/themes/{palette}.fret"
+import "@fret-ui/app/themes/{palette_module}.fret"
 {declarations}
 template Fixture {{
     col {{
@@ -335,7 +336,7 @@ fn invalid_destructive_button_adds_a_contrasting_focus_border_inside_the_danger_
         let mut ui = mount(
             palette,
             "",
-            r#"Button(label: "Delete", variant: destructive, aria_invalid: true)"#,
+            r#"Button(label: "Delete", variant: Destructive, aria_invalid: true)"#,
             DataStore::new(),
         );
         let button = keyed(&ui, "button");
@@ -415,8 +416,8 @@ fn value_controls_draw_the_same_focus_edge_and_halo() {
             "#,
             r#"
             ButtonGroup {
-                Button(label: "Action", variant: outline)
-                Button(label: "Neighbor", variant: outline)
+                Button(label: "Action", variant: Outline)
+                Button(label: "Neighbor", variant: Outline)
             }
             Toggle(checked <=> checked)
             Switch(checked <=> checked)
@@ -619,7 +620,7 @@ fn loading_keeps_button_and_caption_geometry_and_suppresses_activation() {
         r#"extern pending: Bool
         action save() = "save""#,
         r#"
-        Button(label: "Save these changes", loading: pending, variant: outline) {
+        Button(label: "Save these changes", loading: pending, variant: Outline) {
             slot prefix { box { width: 12px; height: 12px; bg: #333 } }
             on activate => emit save()
         }

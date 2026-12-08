@@ -22,7 +22,7 @@ keyframes fade {
 }
 style (button) {
     bg: #114477
-    @animation(track: "fade", frames: "fade", duration: 1000.0ms, curve: "linear", fill: "both")
+    @animation(track: "fade", frames: fade, duration: 1000.0ms, curve: "linear", fill: "both")
 }
 template Hud {
     button {

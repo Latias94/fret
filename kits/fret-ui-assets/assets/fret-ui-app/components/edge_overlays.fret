@@ -53,7 +53,7 @@ style (.app-edge-panel[data-edge="top"], .app-edge-panel[data-edge="bottom"]) {
     height: min(384, $(env.vh))
 }
 style (.app-edge-panel.drawer[data-edge="top"], .app-edge-panel.drawer[data-edge="bottom"]) {
-    height: "auto"
+    height: auto
     max-height: min(520, $(env.vh))
 }
 style (.app-edge-panel[data-edge="right"]) {
@@ -160,7 +160,7 @@ export template Sheet {
         trigger-wrapper: has_slot("trigger")
         swipe: swipe
         open <=>? open
-        on open-change => emit self::open_change()
+        on open_change => emit self::open_change()
         scrim-color: $(scrim.modal)
         scrim-blur: ($(env.reduced-transparency) == true) || ($(env.high-contrast) == true) ? 0 : $(overlay.blur)
         if (has_slot("trigger")) {
@@ -200,7 +200,7 @@ export template Drawer {
         class: "app-edge-overlay"
         trigger-wrapper: has_slot("trigger")
         open <=>? open
-        on open-change => emit self::open_change()
+        on open_change => emit self::open_change()
         scrim-color: $(scrim.modal)
         scrim-blur: ($(env.reduced-transparency) == true) || ($(env.high-contrast) == true) ? 0 : $(overlay.blur)
         if (has_slot("trigger")) {

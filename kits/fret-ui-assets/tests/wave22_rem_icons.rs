@@ -52,7 +52,7 @@ fn mount(source: String, size: [f32; 2]) -> FretTester {
 fn official_font_tokens_scale_the_painted_component_text() {
     const VIEWPORT: [f32; 2] = [240.0, 768.0];
 
-    for palette in ["light", "dark", "high-contrast"] {
+    for palette in ["light", "dark", "high_contrast"] {
         let mut source = format!(
             r#"@fret(1)
 import "@fret-ui/app/components/button.fret" as app
@@ -63,7 +63,7 @@ theme fixture {{
     import "@fret-ui/studio/themes/{palette}.fret"
 }}
 template Fixture {{
-    col @theme(apply: "fixture") {{
+    col @theme(apply: fixture) {{
         app::Button(label: "H")
         InspectorSection(label: "H", default_expanded: false)
 "#

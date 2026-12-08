@@ -39,8 +39,8 @@ export template Pagination {
         Button &pagination_previous(
             part: "previous",
             label: previous_label,
-            variant: outline,
-            size: sm,
+            variant: Outline,
+            size: Sm,
             disabled: current_page <= 1,
         ) {
             on activate => {
@@ -61,8 +61,8 @@ export template Pagination {
         Button &pagination_next(
             part: "next",
             label: next_label,
-            variant: outline,
-            size: sm,
+            variant: Outline,
+            size: Sm,
             disabled: current_page >= last_page,
         ) {
             on activate => {

@@ -94,7 +94,7 @@ const VISIBILITY: ControlPortSpec = ControlPortSpec {
     kind: PortKind::Bool,
     phase: fret_data::schema::PortPhase::Presence,
     default_prop: None,
-    request_action: Some("open-change"),
+    request_action: Some("open_change"),
 };
 const OPTION_PART: ControlPartSpec = ControlPartSpec::new(OPTION.0, Count::ZeroOrMore);
 const GROUP_PART: ControlPartSpec = ControlPartSpec::new(GROUP.0, Count::ZeroOrMore);

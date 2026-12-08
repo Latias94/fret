@@ -20,19 +20,19 @@ keyframes outgoing { from { opacity: 1 } to { opacity: 0 } }
 keyframes incoming { from { opacity: 0 } to { opacity: 1 } }
 keyframes interruption { from { opacity: 1 } to { opacity: 0.25 } }
 style (.glow) {
-    @animation(track: "glow", frames: "glow", duration: 1000ms, curve: "linear", iterations: "infinite")
+    @animation(track: "glow", frames: glow, duration: 1000ms, curve: "linear", iterations: "infinite")
 }
 template Main {
     choreography flow(mode) {
         from First -> Second {
             handoff: wait-exit
-            &old { play "outgoing" duration: 200ms curve: "linear" phase: exit }
-            &new { play "incoming" duration: 400ms curve: "linear" }
+            &old { play outgoing duration: 200ms curve: "linear" phase: exit }
+            &new { play incoming duration: 400ms curve: "linear" }
             cue("motion/arrival") at 0ms
             cue("motion/late") at 350ms
         }
         from Second -> Third {
-            &new { play "interruption" duration: 200ms curve: "linear" }
+            &new { play interruption duration: 200ms curve: "linear" }
             cue("motion/interruption") at 0ms
         }
     }
@@ -186,7 +186,7 @@ fn wait_exit_releases_on_the_finite_clock_despite_authored_infinite_animation() 
 #[test]
 fn wait_exit_with_only_an_infinite_animation_opens_at_commit() {
     let source = SOURCE.replace(
-        r#"&old { play "outgoing" duration: 200ms curve: "linear" phase: exit }"#,
+        r#"&old { play outgoing duration: 200ms curve: "linear" phase: exit }"#,
         "",
     );
     let mut ui = Harness::new(&source);
@@ -463,10 +463,7 @@ fn reload_retires_playback_for_a_replaced_template_instance() {
 fn a_reopened_site_seeds_its_new_generation_from_the_retiring_pose() {
     let source = SOURCE
         .replace("from Second -> Third", "from Second -> First")
-        .replace(
-            "&new { play \"interruption\"",
-            "&old { play \"interruption\"",
-        );
+        .replace("&new { play interruption", "&old { play interruption");
     let mut ui = Harness::new(&source);
     ui.frame(1, 0.0);
     let old = ui.node("old");

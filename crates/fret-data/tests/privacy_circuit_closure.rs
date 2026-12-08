@@ -266,7 +266,7 @@ keyframes ping {
 template Main {
     box {
         key: "actor"
-        @animation(track: "ping", frames: "ping", duration: 1000ms, curve: "linear", restart: pulse)
+        @animation(track: "ping", frames: ping, duration: 1000ms, curve: "linear", restart: pulse)
     }
 }
 "#;
@@ -388,7 +388,7 @@ keyframes fade_out {
     to { opacity: 0.0 }
 }
 style (.panel) {
-    @animation(track: "exit", frames: "fade_out", duration: 200ms, curve: "linear", phase: "exit")
+    @animation(track: "exit", frames: fade_out, duration: 200ms, curve: "linear", phase: "exit")
 }
 template Main {
     if (hp_max > 0.0) {

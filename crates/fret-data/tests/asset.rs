@@ -1013,13 +1013,14 @@ fn aliased_compounds_share_their_context_and_appear_in_the_manifest() {
                 r#"
                 @fret(1)
 
+                context dialog_width: Int = 0
                 export template DialogRoot {
                     state width: Int = 64
-                    provide "dialog.width": width
+                    provide dialog_width: width
                     slot default
                 }
                 export template DialogTrigger {
-                    consume "dialog.width" as width: Value
+                    consume dialog_width as width
                     button {
                         value: "Open"
                         width: width
