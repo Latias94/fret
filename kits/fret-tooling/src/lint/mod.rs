@@ -6,6 +6,7 @@ mod icons;
 mod keyed;
 #[cfg(test)]
 mod lint_tests;
+mod naming;
 mod overlays;
 mod parts;
 mod styles;
@@ -20,6 +21,7 @@ use crate::{Diagnostic, RelatedSpan, compiler_diagnostics::Palettes};
 use self::cascade::StyleIndex;
 use self::parts::{template, template_call};
 
+pub(crate) use naming::{check as naming_lints, filename_warning};
 pub(crate) use parts::rejected_duplicate_parts;
 
 pub(crate) fn skin_contracts(

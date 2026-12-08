@@ -5,7 +5,7 @@ pub use crate::compiler_diagnostics::{
 };
 
 use fret_data::schema::{DescriptorCatalog, TagDescriptor};
-use fret_syntax::DiagnosticCode;
+use fret_syntax::{DiagnosticCode, TextRange};
 
 use super::catalog::TagScope;
 use super::semantic::{
@@ -25,6 +25,10 @@ pub enum SourceDiagnosticCode {
     UnknownOutput,
     InvalidBinding,
     InvalidDirectiveOwner,
+    NonStandardAcronym,
+    UnusedBinding,
+    NonSnakeModuleFilename,
+    RustKeywordCollision,
 }
 
 impl SourceDiagnosticCode {
@@ -69,6 +73,10 @@ impl SourceDiagnosticCode {
             Self::UnknownOutput => "descriptor.unknown-output",
             Self::InvalidBinding => "descriptor.invalid-binding",
             Self::InvalidDirectiveOwner => "descriptor.invalid-directive-owner",
+            Self::NonStandardAcronym => "non_standard_acronym",
+            Self::UnusedBinding => "unused_binding",
+            Self::NonSnakeModuleFilename => "non_snake_module_filename",
+            Self::RustKeywordCollision => "rust_keyword_collision",
         }
     }
 }
@@ -141,6 +149,17 @@ impl SourceDiagnostic {
             fixes: Vec::new(),
         }
     }
+
+    pub(crate) fn warning(
+        index: &DocumentIndex,
+        code: SourceDiagnosticCode,
+        range: TextRange,
+        message: String,
+    ) -> Option<Self> {
+        let mut diagnostic = Self::new(index, code, index.span(range)?, message);
+        diagnostic.severity = Severity::Warning;
+        Some(diagnostic)
+    }
 }
 
 /// Keep source diagnostics at precise editor sites and omit compiler reports at the same site.
@@ -162,9 +181,8 @@ pub fn distinct_compiler_diagnostics<'a>(
     compiler
 }
 
-/// Return syntax diagnostics on the original revision and descriptor checks on
-/// strict syntax. An absent descriptor may represent a template from another
-/// document; full import/semantic validation is supplied by compilation.
+/// Check the filename, syntax, descriptor sites and naming conventions in one document.
+/// Use [`projection_diagnostics`] when resolved import sources are available.
 pub fn source_diagnostics(
     index: &DocumentIndex,
     catalog: &DescriptorCatalog,
@@ -181,7 +199,7 @@ pub fn source_diagnostics(
     )
 }
 
-/// Check a document with its resolved physical import projections.
+/// Check a document and run source lints with its resolved physical import projections.
 pub fn projection_diagnostics(
     projection: &Projection<'_>,
     documents: &[Projection<'_>],
@@ -189,30 +207,27 @@ pub fn projection_diagnostics(
     scope: &TagScope,
 ) -> Vec<SourceDiagnostic> {
     let index = projection.index;
-    let mut diagnostics: Vec<_> = index
-        .parse()
-        .diagnostics()
-        .iter()
-        .filter_map(|syntax| {
-            let primary = index.span(syntax.range)?;
-            let mut diagnostic = SourceDiagnostic::new(
-                index,
-                SourceDiagnosticCode::Syntax(syntax.code),
-                primary,
-                syntax.message.clone(),
-            );
-            diagnostic.inferred = syntax.inferred;
-            diagnostic.related = syntax
-                .related
-                .iter()
-                .filter_map(|range| index.span(*range).map(|span| Location::new(index, span)))
-                .collect();
-            Some(diagnostic)
-        })
-        .collect();
+    let mut diagnostics: Vec<_> = crate::lint::filename_warning(index).into_iter().collect();
+    diagnostics.extend(index.parse().diagnostics().iter().filter_map(|syntax| {
+        let primary = index.span(syntax.range)?;
+        let mut diagnostic = SourceDiagnostic::new(
+            index,
+            SourceDiagnosticCode::Syntax(syntax.code),
+            primary,
+            syntax.message.clone(),
+        );
+        diagnostic.inferred = syntax.inferred;
+        diagnostic.related = syntax
+            .related
+            .iter()
+            .filter_map(|range| index.span(*range).map(|span| Location::new(index, span)))
+            .collect();
+        Some(diagnostic)
+    }));
     if !index.parse().is_ok() {
         return diagnostics;
     }
+    diagnostics.extend(crate::lint::naming_lints(projection, documents));
     for template in index
         .symbols()
         .iter()
