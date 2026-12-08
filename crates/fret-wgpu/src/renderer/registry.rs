@@ -124,6 +124,15 @@ impl WgpuUiRenderer {
         Ok(true)
     }
 
+    /// Signals an in-place texture write so the next prepare can refresh cached composites.
+    /// The registration, view and prepared instances keep their current bindings.
+    pub fn mark_texture_updated(&self, id: TextureId) -> bool {
+        self.textures.get(&id).is_some_and(|slot| {
+            slot.mark_updated();
+            true
+        })
+    }
+
     /// Removes the registry entry. Previously prepared states may still draw it.
     #[must_use]
     pub fn unregister_external_texture(&mut self, id: TextureId) -> bool {

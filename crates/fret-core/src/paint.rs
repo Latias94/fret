@@ -18,10 +18,12 @@ use crate::tree::{TreeId, style::VisualStyle};
 use crate::{NodeId, NodeKind, PseudoState, SurfaceMapping, UiTree};
 
 mod damage;
+mod focus_ring;
 mod isolation;
 mod sprites;
 mod text_runs;
 use damage::{PaintDamage, PaintKey};
+use focus_ring::FocusClip;
 use isolation::Footprints;
 pub(crate) use sprites::AtlasSpritePaint;
 pub use text_runs::{TextGlyphRun, inspect_text_runs};
@@ -64,9 +66,11 @@ enum Visit {
 #[derive(Debug, Default)]
 pub struct PaintCache {
     orders: FxHashMap<(TreeId, NodeId), PaintOrder>,
+    removals: FxHashMap<TreeId, crate::RemovalCursor>,
     previews: PreviewCache,
     stack: Vec<Visit>,
     scopes: Vec<PaintScope>,
+    focus_clips: Vec<FocusClip>,
     footprints: Footprints,
     damage: Option<Box<PaintDamage>>,
 }
@@ -74,6 +78,44 @@ pub struct PaintCache {
 impl PaintCache {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn prune_removed(&mut self, tree: &UiTree, requested: NodeId) {
+        let owner = tree.id();
+        if let Some(cursor) = self.removals.get_mut(&owner) {
+            if let Ok(removed) = tree.drain_removals(cursor) {
+                for node in removed.filter(|&node| node != requested) {
+                    let key = (owner, node);
+                    self.orders.remove(&key);
+                    if let Some(damage) = &mut self.damage {
+                        damage.forget_surface(key);
+                    }
+                }
+            } else {
+                // Preserve the requested root's old damage even if it has retired.
+                self.retain_surfaces(|(id, node)| {
+                    id != owner || node == requested || tree.kind(node).is_some()
+                });
+            }
+        } else {
+            let before = self.removals.len();
+            self.removals.retain(|_, cursor| cursor.is_live());
+            if self.removals.len() != before {
+                let removals = &self.removals;
+                self.orders.retain(|(id, _), _| removals.contains_key(id));
+                if let Some(damage) = &mut self.damage {
+                    damage.retain_surfaces(|(id, _)| removals.contains_key(&id));
+                }
+            }
+            self.removals.insert(owner, tree.removal_cursor());
+        }
+    }
+
+    fn retain_surfaces(&mut self, keep: impl Fn((TreeId, NodeId)) -> bool) {
+        self.orders.retain(|&key, _| keep(key));
+        if let Some(damage) = &mut self.damage {
+            damage.retain_surfaces(keep);
+        }
     }
 
     /// Enables damage tracking for subsequent extractions. Each tree and root starts with
@@ -161,6 +203,7 @@ struct PaintScope {
 struct PaintContext {
     opacity: f32,
     clip: Option<Rect>,
+    focus_clip_count: usize,
     world: TransformSpace,
     layout_origin: Option<[f32; 2]>,
 }
@@ -376,18 +419,21 @@ fn extract<const PUBLIC: bool>(
     out: &mut DrawList,
     mut hooks: ExtractionHooks<'_>,
 ) {
-    out.clear();
+    out.recycle_frame();
     let mapping = tree.surface_mapping(root);
     let scale_factor = mapping.map_or(scale_factor, SurfaceMapping::scale);
     text_cache.bind_tree(tree, scale_factor);
     out.set_font_scope(text_cache.font_scope());
+    paint_cache.prune_removed(tree, root);
     let PaintCache {
         orders,
         previews,
         stack,
         scopes,
+        focus_clips,
         footprints,
         damage,
+        ..
     } = paint_cache;
     let key = (tree.id(), root);
     if tree.kind(root).is_none() {
@@ -403,9 +449,12 @@ fn extract<const PUBLIC: bool>(
     previews.refresh(tree, root, stack);
     let mut remaining_previews = previews.active.iter();
     scopes.clear();
+    focus_clips.clear();
     footprints.clear();
     let root_font_size = tree.layout_font_size(root);
     let plain_snap = tree.clip_snap(root, Affine2d::IDENTITY);
+    let styles = &tree.styles;
+    let track_focus_clips = !styles.decorations.is_empty() && tree.focused_seats().next().is_some();
     let mapped_clip = mapping.and_then(|map| {
         let letterbox = map.letterbox_clip()?;
         let physical = map.physical_content_rect();
@@ -414,11 +463,17 @@ fn extract<const PUBLIC: bool>(
         );
         let shape = ClipBox::rect(letterbox);
         out.push(PushClip(ClipShape::Box(shape)));
-        Some(shape.resolve(plain_snap).coarse_bounds(Affine2d::IDENTITY))
+        let contour = shape.resolve(plain_snap);
+        if track_focus_clips {
+            focus_clips.push(FocusClip {
+                contour,
+                inverse: Some(TransformSpace::IDENTITY.homography()),
+            });
+        }
+        Some(contour.coarse_bounds(Affine2d::IDENTITY))
     });
     let has_transforms = tree.has_visual_transforms() || tree.has_paint_transforms();
     let plain_geometry = !has_transforms && hooks.overlay.is_none() && previews.active.is_empty();
-    let styles = &tree.styles;
     let has_clip_paths = !styles.clip_paths.is_empty();
     let has_color_matrices = !tree.color_matrices.is_empty();
     let has_quad_details = !(styles.border_widths.is_empty()
@@ -430,6 +485,7 @@ fn extract<const PUBLIC: bool>(
     let mut ctx = PaintContext {
         opacity: 1.0,
         clip: mapped_clip,
+        focus_clip_count: focus_clips.len(),
         world: TransformSpace::IDENTITY,
         layout_origin: None,
     };
@@ -438,6 +494,7 @@ fn extract<const PUBLIC: bool>(
     loop {
         while let Some(scope) = scopes.pop_if(|scope| scope.end == index) {
             ctx = scope.parent;
+            focus_clips.truncate(ctx.focus_clip_count);
             if scope.pops == [false; 6] && scope.overlay.is_none() {
                 continue;
             }
@@ -522,7 +579,8 @@ fn extract<const PUBLIC: bool>(
                 index = end;
                 continue;
             };
-            out.push(PushClip(ClipShape::Box(ClipBox::rect(viewport))));
+            let viewport_clip = ClipBox::rect(viewport);
+            out.push(PushClip(ClipShape::Box(viewport_clip)));
             out.push_transform(world.matrix());
             if let Some(clip) = panel_clip {
                 out.push(PushClip(ClipShape::Box(clip)));
@@ -533,12 +591,26 @@ fn extract<const PUBLIC: bool>(
                 parent: ctx,
                 overlay: None,
             });
+            if track_focus_clips {
+                focus_clips.push(FocusClip {
+                    contour: viewport_clip.resolve(plain_snap),
+                    inverse: Some(TransformSpace::IDENTITY.homography()),
+                });
+                ctx.focus_clip_count = focus_clips.len();
+            }
             scopes.push(PaintScope {
                 end,
                 pops: [false, panel_clip.is_some(), false, false, false, true],
                 parent: ctx,
                 overlay: None,
             });
+            if track_focus_clips && let Some(clip) = panel_clip {
+                focus_clips.push(FocusClip {
+                    contour: clip.resolve(tree.space_snap(root, world)),
+                    inverse: world.homography().inverse(),
+                });
+                ctx.focus_clip_count = focus_clips.len();
+            }
             ctx.world = world;
             ctx.clip = Some(ctx.clip.map_or(viewport, |clip| {
                 clip.intersection(viewport).unwrap_or_default()
@@ -591,11 +663,11 @@ fn extract<const PUBLIC: bool>(
                     && visual.border_width == 0.0
                     && visual.corners == Default::default()
                     && (!has_quad_details
-                        || !(styles.border_widths.contains_key(id)
-                            || styles.border_inline_widths.contains_key(id)
-                            || styles.paint_borders.contains_key(id)
-                            || styles.decorations.contains_key(id)
-                            || styles.backdrop_blurs.contains_key(id)))
+                        || !(styles.border_width_overrides(id).is_some()
+                            || styles.border_inline_widths(id).is_some()
+                            || styles.paint_border(id).is_some()
+                            || styles.decoration(id).is_some()
+                            || styles.backdrop_blur(id).is_some()))
                 {
                     if visual.background.a > 0.0 {
                         out.push(DrawCmd::SdfQuad {
@@ -641,21 +713,37 @@ fn extract<const PUBLIC: bool>(
             index = end;
             continue;
         }
-        let style = PaintStyle::new(tree, id);
+        let mut style = PaintStyle::new(tree, id);
         let mut child_clip = clips.then(|| tree.padding_clip(id, bounds, clip_axes));
         // The preview's outer transform already includes the source root's local transform.
         let local = (has_transforms && Some(id) != preview.map(|(subtree, _)| subtree))
             .then(|| tree.paint_space_for_bounds(id, bounds))
             .flatten();
         let world = local.map_or(ctx.world, |local| ctx.world.compose(local));
+        if !focus_clips.is_empty()
+            && let Some(decoration) = style.decoration
+            && tree
+                .pseudo_state(id)
+                .intersects(PseudoState::FOCUSED | PseudoState::FOCUS_VISIBLE_WITHIN)
+        {
+            style.ring_offset = focus_ring::inset_offset(
+                decoration,
+                bounds,
+                world,
+                tree.space_snap(root, world),
+                focus_clips,
+            );
+        }
         let translation = match world.affine().map(Affine2d::to_cols_array) {
             Some([1.0, 0.0, 0.0, 1.0, x, y]) => Some([x, y]),
             _ => None,
         };
         let active_clip = translation.and(ctx.clip);
         let mut descendant_clip = active_clip;
-        if let Some(shape) = child_clip.filter(|_| translation.is_some()) {
-            let contour = shape.resolve(tree.space_snap(root, world));
+        let child_contour = child_clip
+            .filter(|_| translation.is_some() || track_focus_clips)
+            .map(|shape| shape.resolve(tree.space_snap(root, world)));
+        if let Some(contour) = child_contour.filter(|_| translation.is_some()) {
             descendant_clip = world.contour_bounds(contour).and_then(|scissor| {
                 active_clip.map_or(Some(scissor), |clip| clip.intersection(scissor))
             });
@@ -791,6 +879,14 @@ fn extract<const PUBLIC: bool>(
         }
         if let Some(child_clip) = child_clip {
             out.push(PushClip(ClipShape::Box(child_clip)));
+            if track_focus_clips && let Some(contour) = child_contour {
+                // Keep the clip in its pre-scroll space so a descendant's world transform
+                // maps scroll content coordinates into this contour's coordinates.
+                focus_clips.push(FocusClip {
+                    contour,
+                    inverse: world.homography().inverse(),
+                });
+            }
         }
         if let Some(scroll) = scroll {
             out.push_transform(scroll.matrix());
@@ -820,6 +916,7 @@ fn extract<const PUBLIC: bool>(
             ctx = PaintContext {
                 opacity,
                 clip: descendant_clip,
+                focus_clip_count: focus_clips.len(),
                 world: child_world,
                 layout_origin,
             };
@@ -1044,6 +1141,7 @@ struct PaintStyle<'a> {
     visual: &'a VisualStyle,
     border: BorderWidths,
     decoration: Option<&'a QuadDecoration>,
+    ring_offset: Option<f32>,
     backdrop_blur: f32,
 }
 
@@ -1053,15 +1151,19 @@ impl<'a> PaintStyle<'a> {
         Self {
             visual: &styles.visual[id],
             border: styles.painted_border(id, tree.layout.direction(id)),
-            decoration: styles.decorations.get(id),
-            backdrop_blur: styles.backdrop_blurs.get(id).copied().unwrap_or_default(),
+            decoration: styles.decoration(id),
+            ring_offset: None,
+            backdrop_blur: styles.backdrop_blur(id).copied().unwrap_or_default(),
         }
     }
 
     fn quad_outsets(&self) -> (f32, Option<f32>) {
         self.decoration.map_or((0.0, None), |decoration| {
             quad_outsets(
-                [decoration.ring_width, decoration.ring_offset],
+                [
+                    decoration.ring_width,
+                    self.ring_offset.unwrap_or(decoration.ring_offset),
+                ],
                 decoration.ring_color.a,
                 &decoration.shadows,
             )
@@ -1158,7 +1260,15 @@ fn paint_node(
         });
     }
     if visible && paints_quad(style) {
-        let decoration = style.decoration.map(|data| out.push_decoration(data));
+        let decoration = style.decoration.map(|data| {
+            if let Some(offset) = style.ring_offset {
+                let mut view = data.as_view();
+                view.ring_offset = offset;
+                out.push_decoration_view(view)
+            } else {
+                out.push_decoration(data)
+            }
+        });
         out.push_quad(
             bounds,
             style.visual.background,

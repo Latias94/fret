@@ -382,32 +382,21 @@ pub(crate) fn clip_coverage(
                 0.0
             };
         }
-        // The transformed sharp-box shader measures finite differences of the active axes.
-        let signed_distance = |[x, y]: [f32; 2]| {
-            let Rect {
-                x: left,
-                y: top,
-                width,
-                height,
-            } = contour.bounds;
-            let wide = x - left;
-            let tall = y - top;
-            let dx = -wide.min(width - wide);
-            let dy = -tall.min(height - tall);
-            match contour.axes {
-                [true, true] => dx.max(dy),
-                [true, false] => dx,
-                _ => dy,
-            }
-        };
-        let distance = signed_distance(point);
-        let delta = pixel_to_local
-            .map(|[dx, dy]| signed_distance([point[0] + dx, point[1] + dy]) - distance);
-        return Edge {
-            distance,
-            aa: length(delta).max(MIN_AA),
-        }
-        .coverage(0.0);
+        let Rect {
+            x,
+            y,
+            width,
+            height,
+        } = contour.bounds;
+        let local = [point[0] - x, point[1] - y];
+        let size = [width, height];
+        return (0..2)
+            .filter(|&axis| contour.axes[axis])
+            .fold(1.0_f32, |coverage, axis| {
+                let distance = -local[axis].min(size[axis] - local[axis]);
+                let aa = length(pixel_to_local.map(|delta| delta[axis])).max(MIN_AA);
+                coverage.min(Edge { distance, aa }.coverage(0.0))
+            });
     }
     let shape = RoundBox::from_clip(contour);
     let coverage = shape

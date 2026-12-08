@@ -17,6 +17,139 @@ use super::{
 };
 
 #[test]
+fn sdr_ign_matches_cpu_on_quads_and_external_textures_and_skips_float_targets() {
+    use fret_cpu::{CpuPixelFormat, CpuTarget, CpuTexture, CpuUiRenderer};
+    use fret_render::{ColorTransfer, DamageRegion, QuadPaint, TextureId, font_resolver};
+    use fret_wgpu::{PassTargetKey, UiRenderPass};
+
+    let (adapter, device, queue) = headless_gpu();
+    let mut gpu = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    let mut state = gpu.create_pass_state();
+    let white = super::texture(
+        &device,
+        1,
+        1,
+        TARGET.color_format(),
+        wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+    );
+    super::put(&queue, &white, &[255; 4]);
+    let id = TextureId(1);
+    gpu.register_external_texture(id, super::texture_desc(&white))
+        .unwrap();
+    let mut cpu = CpuUiRenderer::new();
+    cpu.register_texture(id, CpuTexture::from_rgba8(1, 1, &[255; 4]).unwrap());
+
+    let mut list = DrawList::new();
+    let mid = 40.5 / 255.0;
+    let gray = Color::from_srgb(mid, mid, mid, 1.0);
+    let transparent = Color::from_linear(0.7, 0.8, 0.9, 0.0);
+    let columns = [8, 48, 88];
+    for (y, fill) in [(8.0, gray), (56.0, transparent)] {
+        let area = |x: u32| Rect::new(x as f32, y, 32.0, 32.0);
+        list.push(quad(area(columns[0]), fill));
+        list.push_quad(
+            area(columns[1]),
+            fill,
+            Default::default(),
+            1.0,
+            QuadPaint {
+                corners: Corners::all(5.0),
+                ..Default::default()
+            },
+        );
+        list.push(super::external(id.0, area(columns[2]), fill));
+    }
+    let mut cpu_pixels = vec![0; (SIDE * SIDE * 4) as usize];
+    cpu.render(
+        &list,
+        CpuTarget {
+            pixels: &mut cpu_pixels,
+            width: SIDE,
+            height: SIDE,
+            stride: (SIDE * 4) as usize,
+            format: CpuPixelFormat::Rgba8Srgb,
+            scale_factor: 1.0,
+        },
+        DamageRegion::FULL,
+        &font_resolver(|_| None),
+    )
+    .unwrap();
+    let cpu_pixels = cpu_pixels.as_chunks::<4>().0;
+
+    for format in [
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        wgpu::TextureFormat::Bgra8UnormSrgb,
+        wgpu::TextureFormat::Rgba8Unorm,
+        wgpu::TextureFormat::Bgra8Unorm,
+    ] {
+        let target = PassTargetKey::new(format);
+        state.set_target_encoding(ColorTransfer::Srgb);
+        gpu.prepare(&mut state, &queue, &list, target, SURFACE)
+            .unwrap();
+        let capture = || {
+            render_pixels(
+                &device,
+                &queue,
+                &gpu,
+                &state,
+                [projection()],
+                (target, None),
+            )
+        };
+        let pixels = capture();
+        assert_eq!(capture(), pixels);
+        for x0 in columns {
+            let mut low = 0;
+            let mut high = 0;
+            let mut matches_cpu = 0;
+            for y in 16..32 {
+                for x in x0 + 8..x0 + 24 {
+                    let actual = at(&pixels, x, y);
+                    let expected = at(cpu_pixels, x, y);
+                    assert!(
+                        matches!(actual, [40, 40, 40, 255] | [41, 41, 41, 255]),
+                        "{format:?} at ({x}, {y}): {actual:?}"
+                    );
+                    low += usize::from(actual[0] == 40);
+                    high += usize::from(actual[0] == 41);
+                    matches_cpu += usize::from(actual == expected);
+                    assert_eq!(at(&pixels, x, y + 48), [0; 4]);
+                    assert_eq!(at(cpu_pixels, x, y + 48), [0; 4]);
+                }
+            }
+            // Allow small variation at the rounding threshold in hardware sRGB conversion.
+            assert!(
+                low > 0 && high > 0 && matches_cpu >= 192,
+                "{format:?}, patch at x={x0}: {low} low, {high} high, {matches_cpu} CPU matches"
+            );
+        }
+    }
+
+    let target = TARGET.with_color_format(wgpu::TextureFormat::Rgba16Float);
+    state.set_target_encoding(ColorTransfer::Linear);
+    gpu.prepare(&mut state, &queue, &list, target, SURFACE)
+        .unwrap();
+    let mut encoder = device.create_command_encoder(&Default::default());
+    let readback = record_pixels(&device, &mut encoder, target, None, |pass| {
+        gpu.render_screen(&state, &mut UiRenderPass::new(pass, [SIDE; 2]))
+            .unwrap();
+    });
+    let pixels: Vec<[u16; 4]> = read_pixels(&device, queue.submit([encoder.finish()]), &readback);
+    let sample = |x, y| pixels[(x + y * SIDE) as usize];
+    let gray = sample(24, 24);
+    assert_ne!(gray[0], 0);
+    assert_eq!(gray[3], 0x3c00);
+    for x0 in columns {
+        for y in 16..32 {
+            for x in x0 + 8..x0 + 24 {
+                assert_eq!(sample(x, y), gray);
+                assert_eq!(sample(x, y + 48), [0; 4]);
+            }
+        }
+    }
+}
+
+#[test]
 fn quad_opacity_fades_opaque_fill_and_border_once() {
     let (adapter, device, queue) = headless_gpu();
     let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();

@@ -1,15 +1,19 @@
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 use allocation_counter::measure;
 use fret_core::layout::{EdgeInsets, FlexDirection, LayoutPass, Length, ViewportMetrics};
-use fret_core::{NodeId, NodeKind, NodeStyle, PointerFilter, UiTree};
+use fret_core::{NodeId, NodeKind, NodeStyle, PointerFilter, UiAction, UiTree};
 use fret_data::asset::{
     AssetBytes, AssetUri, LoadOutcome, MemoryAssetProvider, load_blueprint_with_sources,
 };
 use fret_data::patch::{MountOptions, patch_blueprint};
 use fret_data::{BlueprintNode, DataStore, SourceSpan, SourceStore, parse_blueprint};
-use fret_render::Color;
+use fret_render::{Color, DrawList};
 use fret_syntax::{TextEdit, TextRange, parse, reparse_incremental};
+use slotmap::Key;
+
+use fret_core::{paint::PaintCache, text::TextLayoutCache};
+use fret_data::frame::{SurfaceFrame, SurfaceFrameInput};
 
 const ROWS: usize = 99;
 const CELLS_PER_ROW: usize = 100;
@@ -77,8 +81,12 @@ struct RuntimeHeap {
     blueprint_span_bytes: usize,
     mounted_span_bytes: usize,
     mount_and_store_bytes: i64,
+    mounted_release_bytes: i64,
+    store_release_bytes: i64,
+    module_release_bytes: i64,
     tree_before_layout: i64,
     tree_after_layout: i64,
+    columns: BTreeMap<&'static str, i64>,
 }
 
 fn mounted_heap(source: String) -> RuntimeHeap {
@@ -132,18 +140,27 @@ fn mounted_heap(source: String) -> RuntimeHeap {
     });
     assert!(tree.bounds(root).is_some_and(|bounds| bounds.height > 0.0));
 
-    let tree_release = measure(|| drop(tree));
-    let tree_after_layout = -tree_release.bytes_current;
+    let mut columns = BTreeMap::new();
+    let mut tree_allocations = 0;
+    tree.release_heap_columns(|name, release| {
+        let column = measure(release);
+        tree_allocations -= column.count_current;
+        assert!(columns.insert(name, -column.bytes_current).is_none());
+    });
+    let tree_after_layout = columns.values().sum::<i64>();
     let tree_before_layout = tree_after_layout - layout.bytes_current;
-    let remaining_release = measure(|| drop((mounted, store, module)));
+    let mounted_release = measure(|| drop(mounted));
+    let store_release = measure(|| drop(store));
+    let module_release = measure(|| drop(module));
+    let other = [mounted_release, store_release, module_release];
     let retained = [lowered, compiled, mounted_heap, layout];
     assert_eq!(
         retained
             .iter()
             .map(|phase| phase.bytes_current)
             .sum::<i64>()
-            + tree_release.bytes_current
-            + remaining_release.bytes_current,
+            - tree_after_layout
+            + other.iter().map(|phase| phase.bytes_current).sum::<i64>(),
         0,
     );
     assert_eq!(
@@ -151,8 +168,8 @@ fn mounted_heap(source: String) -> RuntimeHeap {
             .iter()
             .map(|phase| phase.count_current)
             .sum::<i64>()
-            + tree_release.count_current
-            + remaining_release.count_current,
+            - tree_allocations
+            + other.iter().map(|phase| phase.count_current).sum::<i64>(),
         0,
     );
 
@@ -163,8 +180,12 @@ fn mounted_heap(source: String) -> RuntimeHeap {
         blueprint_span_bytes,
         mounted_span_bytes: mounted_span_count * size_of::<SourceSpan>(),
         mount_and_store_bytes: mounted_heap.bytes_current - tree_before_layout,
+        mounted_release_bytes: -mounted_release.bytes_current,
+        store_release_bytes: -store_release.bytes_current,
+        module_release_bytes: -module_release.bytes_current,
         tree_before_layout,
         tree_after_layout,
+        columns,
     }
 }
 
@@ -227,7 +248,213 @@ fn mounted_authored_tree_heap() {
         assert!(tree_before_layout <= 8_350_000, "{compact_heap:?}");
         assert!(tree_after_layout <= 8_600_000, "{compact_heap:?}");
     }
-    println!("{NODE_COUNT} mounted Fret nodes: {compact_heap:?}");
+    println!(
+        "{NODE_COUNT} mounted Fret nodes: UiTree {tree_before_layout} B before layout ({:.2} B/node), {tree_after_layout} B after layout ({:.2} B/node)",
+        tree_before_layout as f64 / NODE_COUNT as f64,
+        tree_after_layout as f64 / NODE_COUNT as f64,
+    );
+    println!(
+        "Full stack after layout: {} B (UiTree {tree_after_layout}, Mounted {}, DataStore {}, CompiledIr and source {})",
+        tree_after_layout
+            + compact_heap.mounted_release_bytes
+            + compact_heap.store_release_bytes
+            + compact_heap.module_release_bytes,
+        compact_heap.mounted_release_bytes,
+        compact_heap.store_release_bytes,
+        compact_heap.module_release_bytes,
+    );
+    for (column, bytes) in &compact_heap.columns {
+        println!("  {column:36} {bytes:>10} B");
+    }
+}
+
+#[test]
+fn one_hundred_mounts_reuse_tree_slots_and_bound_retained_heap() {
+    let module = parse_blueprint(
+        r#"@fret(1)
+        state value: String = "0.00 ms"
+        template Main { box { text { value: value; } text { value: "Second label"; } } }
+    "#,
+    )
+    .unwrap()
+    .compile(&[])
+    .unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut text = TextLayoutCache::new();
+    assert_eq!(
+        text.register_font_bytes(include_bytes!(
+            "../../../registries/fret-ui-app/fonts/InterVariable.ttf"
+        )),
+        1
+    );
+    let mut paint = PaintCache::new();
+    let mut draws = DrawList::new();
+    let mut old_root = None;
+    let mut slots = Vec::new();
+    let mut retained = 0;
+    let mut warm_bytes = 0;
+
+    for cycle in 0..100 {
+        let allocation = measure(|| {
+            let mut mounted = module
+                .mount(
+                    &mut tree,
+                    &mut store,
+                    "Main",
+                    MountOptions {
+                        namespace: Some(fret_data::MountId("heap-churn".into())),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let root = mounted.root();
+            assert_eq!(tree.len(), 4);
+            if let Some(retired) = old_root {
+                assert_ne!(root, retired);
+                assert!(tree.kind(retired).is_none());
+                assert!(tree.local_bounds(retired).is_none());
+                assert!(tree.authored_layout_direction(retired).is_none());
+                assert!(tree.dirty_flags(retired).is_empty());
+                assert!(tree.style(retired).is_none());
+            }
+            let mut current = tree
+                .node_ids()
+                .map(|id| id.data().as_ffi() as u32)
+                .collect::<Vec<_>>();
+            current.sort_unstable();
+            if cycle == 0 {
+                slots = current;
+            } else {
+                assert_eq!(current, slots);
+            }
+            SurfaceFrame {
+                tree: &mut tree,
+                store: &mut store,
+                text: &mut text,
+                paint_cache: &mut paint,
+                draw_list: &mut draws,
+            }
+            .step(
+                SurfaceFrameInput::new(root, ViewportMetrics::new([240.0, 100.0]), 1.0, 0.0),
+                [&mut mounted],
+                |_| {},
+            )
+            .unwrap();
+            assert!(!draws.glyphs().is_empty());
+            let path = store
+                .find_path(&mounted.namespace().qualify("value"))
+                .unwrap();
+            mounted.unmount(&mut tree, &mut store);
+            assert!(store.get(path).is_none());
+            assert!(tree.is_empty());
+            text.prune_removed(&tree);
+            draws.clear();
+            tree.clear_dirty();
+            old_root = Some(root);
+        });
+        retained += allocation.bytes_current;
+        if cycle == 9 {
+            warm_bytes = retained;
+        } else if cycle >= 10 {
+            assert!(
+                retained <= warm_bytes,
+                "cycle {cycle}: {warm_bytes} → {retained} B"
+            );
+        }
+    }
+    println!(
+        "100 mount/unmount cycles: {} reused UiTree slots, {warm_bytes} → {retained} retained bytes",
+        slots.len()
+    );
+}
+
+#[test]
+fn large_choreography_steps_publish_terminal_emits_once() {
+    let source = r#"@fret(1)
+        export enum Mode { First, Second }
+        state mode: Mode = First
+        action finished() = "finished"
+        keyframes appear {
+            from { opacity: 0 }
+            TERMINAL { opacity: 0.75; emit finished() }
+        }
+        template Main {
+            choreography flow(mode) {
+                from First -> Second {
+                    &target { play appear duration: 250ms curve: "linear" }
+                    cue("arrival") at 50ms
+                    cue("settled") at 250ms
+                }
+            }
+            box &target { key: "target"; opacity: 0.75; }
+        }
+    "#;
+    for (dt, offset) in [(5.0, "to"), (60.0, "100%")] {
+        let module = parse_blueprint(&source.replace("TERMINAL", offset))
+            .unwrap()
+            .compile(&[])
+            .unwrap();
+        let mut tree = UiTree::new();
+        tree.set_cue_capacity(8);
+        let mut store = DataStore::new();
+        let mut mounted = module
+            .mount(&mut tree, &mut store, "Main", MountOptions::default())
+            .unwrap();
+        let target = tree.find_by_key(mounted.root(), "target").unwrap();
+        let mode = store
+            .find_path(&mounted.namespace().qualify("mode"))
+            .unwrap();
+        assert!(store.set(mode, "Second".into()));
+        mounted.flush(&mut tree, &mut store).unwrap();
+        assert_eq!(tree.style(target).unwrap().opacity, 0.0);
+        let root = mounted.root();
+        let mut text = TextLayoutCache::new();
+        let mut paint = PaintCache::new();
+        let mut draws = DrawList::new();
+        let mut present = |tree: &mut UiTree, store: &mut DataStore, epoch| {
+            SurfaceFrame {
+                tree,
+                store,
+                text: &mut text,
+                paint_cache: &mut paint,
+                draw_list: &mut draws,
+            }
+            .finish(
+                SurfaceFrameInput::new(root, ViewportMetrics::new([100.0; 2]), 1.0, dt)
+                    .with_frame_epoch(epoch),
+                |input, tree, text| {
+                    input.layout(tree, text);
+                    None
+                },
+            )
+        };
+        present(&mut tree, &mut store, 1);
+        assert_eq!(tree.style(target).unwrap().opacity, 0.75);
+        assert!(
+            tree.drain_cues()
+                .map(|cue| cue.cue.0.to_string())
+                .eq(["arrival", "settled"])
+        );
+        let published = store.publish_frame(&mut tree, [&mut mounted]).unwrap();
+        let actions = published.into_actions().map(|action| {
+            let UiAction::Trigger { action, source, .. } = action else {
+                panic!("unexpected {action:?}")
+            };
+            assert_eq!(source, target);
+            store.action_interner().resolve(action).unwrap()
+        });
+        assert!(actions.eq(["finished"]));
+        assert!(!present(&mut tree, &mut store, 2).motion_busy);
+        assert!(
+            store
+                .publish_frame(&mut tree, [&mut mounted])
+                .unwrap()
+                .actions
+                .is_empty()
+        );
+        assert!(tree.drain_cues().next().is_none());
+    }
 }
 
 #[test]

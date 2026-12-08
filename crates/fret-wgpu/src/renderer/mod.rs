@@ -256,6 +256,7 @@ enum BatchResources {
 #[derive(Debug)]
 struct PreparedTexture {
     geometry_revision: u64,
+    content_revision: u64,
     // Collection can consult a texture before clipping its last draw. Only recorded
     // batches pin a binding, including its candidate provenance.
     binding: Option<Arc<TextureSlot>>,

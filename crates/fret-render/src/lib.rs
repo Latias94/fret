@@ -4,6 +4,8 @@
 //! All commands use surface-local logical coordinates (`+x` right, `+y` down).
 
 mod batching;
+#[doc(hidden)]
+pub mod capacity;
 mod clip;
 mod color_matrix;
 pub mod damage;

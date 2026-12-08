@@ -4,6 +4,7 @@ use std::{num::NonZeroU64, sync::Arc};
 
 use super::{FrameBuffers, Matrix, RenderError};
 use bytemuck::{Pod, Zeroable};
+use fret_render::capacity::{CapacityWindow, trim_target};
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
@@ -37,6 +38,15 @@ impl Globals {
             | (u32::from(tune_glyphs) << 3)
             | (u32::from(exact_glyph_grid) << 4)
     }
+
+    pub fn dither_flags(format: wgpu::TextureFormat) -> u32 {
+        use wgpu::TextureFormat::{Bgra8Unorm, Bgra8UnormSrgb, Rgba8Unorm, Rgba8UnormSrgb};
+        match format {
+            Rgba8Unorm | Bgra8Unorm => 1 << 5,
+            Rgba8UnormSrgb | Bgra8UnormSrgb => (1 << 5) | (1 << 6),
+            _ => 0,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -46,6 +56,9 @@ pub(super) struct Uniforms {
     slots: Vec<Slot>,
     scratch: Vec<u8>,
     transforms: Vec<Matrix>,
+    capacity: CapacityWindow<3>,
+    frame_bytes: usize,
+    frame_end: usize,
 }
 
 #[derive(Debug)]
@@ -70,7 +83,7 @@ impl UniformRange {
 }
 
 impl Uniforms {
-    pub fn update_geometry(&mut self, transforms: &[Matrix], storage_grew: bool) {
+    pub fn update_geometry(&mut self, transforms: &[Matrix], storage_resized: bool) {
         if self.transforms != transforms {
             self.transforms.clear();
             self.transforms.extend_from_slice(transforms);
@@ -78,8 +91,36 @@ impl Uniforms {
                 slot.globals = None;
             }
         }
-        if storage_grew {
+        if storage_resized {
             self.binding = None;
+        }
+    }
+
+    pub fn observe_prepare(&mut self, device: &wgpu::Device) {
+        let Some([transforms, scratch, extent]) = self.capacity.observe([
+            self.transforms.len(),
+            std::mem::take(&mut self.frame_bytes),
+            std::mem::take(&mut self.frame_end),
+        ]) else {
+            return;
+        };
+        if let Some(target) = trim_target(self.transforms.capacity(), transforms) {
+            self.transforms.shrink_to(target);
+        }
+        if let Some(target) = trim_target(self.scratch.capacity(), scratch) {
+            self.scratch.truncate(scratch);
+            self.scratch.shrink_to(target);
+        }
+        let current = self.buffer.as_ref().map_or(0, wgpu::Buffer::size);
+        if let Some(target) = trim_target(current as usize, extent) {
+            let size = (target as u64)
+                .next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT)
+                .min(current);
+            // Recorded passes retain their bindings even if this ring starts a new buffer.
+            self.buffer = (size != 0).then(|| uniform_buffer(device, size));
+            self.binding = None;
+            self.slots.clear();
+            self.slots.shrink_to(4);
         }
     }
 
@@ -110,12 +151,7 @@ impl Uniforms {
                 // Grow while earlier draws keep their old binding. If the device limit is
                 // reached, replace the full buffer and reuse its capacity from the beginning.
                 let size = (start + bytes).next_power_of_two().min(limit).max(current);
-                self.buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("Fret dynamic uniform ring"),
-                    size,
-                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                }));
+                self.buffer = Some(uniform_buffer(device, size));
                 self.binding = None;
                 self.slots.clear();
                 start = 0;
@@ -151,6 +187,8 @@ impl Uniforms {
         let binding = self
             .binding
             .get_or_insert_with(|| buffers.bind_group(device, layout, buffer));
+        self.frame_bytes = self.frame_bytes.max(bytes as usize);
+        self.frame_end = self.frame_end.max(slot.end as usize);
         Ok(UniformRange {
             binding: binding.clone(),
             pin: Arc::clone(&slot.pin),
@@ -172,6 +210,15 @@ impl Uniforms {
         }
         start
     }
+}
+
+fn uniform_buffer(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("Fret dynamic uniform ring"),
+        size,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
 }
 
 pub(super) fn binding_size() -> NonZeroU64 {

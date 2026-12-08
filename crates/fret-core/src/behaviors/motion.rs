@@ -20,7 +20,7 @@ use crate::{
         accessors, records,
         style::{
             ShadowField, ShadowProperty, ShadowValue, StyleColumns, edit_decoration, edit_shadow,
-            has_primary_shadow, primary_shadow, remove_primary_shadow,
+            has_primary_shadow, primary_shadow,
         },
     },
     value::update,
@@ -283,6 +283,44 @@ fn cubic_parameter(progress: f32, x1: f32, x2: f32) -> f32 {
         return 0.0;
     }
     let [x1, x2] = [x1, x2].map(|x| x.clamp(0.0, 1.0));
+    const CELL: f32 = 1.0 / 65536.0;
+    let estimate = || {
+        let mut t = progress;
+        for _ in 0..4 {
+            let u = 1.0 - t;
+            let slope = 3.0 * (u * u * x1 + 2.0 * u * t * (x2 - x1) + t * t * (1.0 - x2));
+            // In nearly flat regions, float rounding can span several cells of the search grid.
+            if slope <= 0.03 {
+                return None;
+            }
+            let step = (cubic_value(t, x1, x2) - progress) / slope;
+            t -= step;
+            if !(0.0..1.0).contains(&t) {
+                return None;
+            }
+            if step.abs() < CELL * 0.25 {
+                break;
+            }
+        }
+        // Check the original dyadic bracket to retain the exact legacy sample, including ties.
+        let edge = (t / CELL).round() * CELL;
+        let (lo, hi) = if cubic_value(edge, x1, x2) < progress {
+            (edge, edge + CELL)
+        } else {
+            (edge - CELL, edge)
+        };
+        (lo >= 0.0
+            && hi <= 1.0
+            && if hi == edge {
+                cubic_value(lo, x1, x2) < progress
+            } else {
+                cubic_value(hi, x1, x2) >= progress
+            })
+        .then_some(lo.midpoint(hi))
+    };
+    if let Some(t) = estimate() {
+        return t;
+    }
     let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
     for _ in 0..16 {
         let t = lo.midpoint(hi);
@@ -413,7 +451,10 @@ macro_rules! motion_properties {
             }
             fn retained(self, styles: &mut StyleColumns, id: NodeId) -> Option<Channel<'_>> {
                 match self {
-                    $(Self::$color => Some(Channel::Color(&mut styles.visual.get_mut(id)?.$rgb)),)*
+                    $(Self::$color => {
+                        styles.flags.get(id)?;
+                        Some(Channel::Color(&mut styles.visual[id].$rgb))
+                    },)*
                     Self::Opacity => Some(Channel::Number(&mut styles.flags.get_mut(id)?.opacity)),
                     _ => Some(Channel::Shadow(ShadowStorage::Retained(styles, id), self.shadow()?)),
                 }
@@ -1651,11 +1692,7 @@ impl UiTree {
     }
 
     fn remove_shadow_entry(&mut self, id: NodeId, inset: bool) -> bool {
-        let mut slot = self.styles.decorations.remove(id);
-        let removed = remove_primary_shadow(&mut slot, inset);
-        if let Some(decoration) = slot {
-            self.styles.decorations.insert(id, decoration);
-        }
+        let removed = self.styles.remove_primary_shadow(id, inset);
         if removed {
             self.mark_dirty(id, DirtyFlags::PAINT);
         }
@@ -2773,6 +2810,88 @@ mod tests {
                 _ => panic!("unexpected action {action:?}"),
             })
             .collect()
+    }
+
+    #[test]
+    fn newton_and_bisection_select_the_same_dyadic_samples() {
+        use super::{cubic_parameter, cubic_value};
+
+        for x1 in [-1.0_f32, 0.0, 0.0001, 0.25, 0.42, 0.9, 0.9999, 1.0, 2.0] {
+            for x2 in [-1.0_f32, 0.0, 0.0001, 0.25, 0.58, 0.9, 0.9999, 1.0, 2.0] {
+                let [a, b] = [x1, x2].map(|x| x.clamp(0.0, 1.0));
+                for sample in 1..4096 {
+                    let progress = sample as f32 / 4096.0;
+                    let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
+                    for _ in 0..16 {
+                        let t = lo.midpoint(hi);
+                        if cubic_value(t, a, b) < progress {
+                            lo = t;
+                        } else {
+                            hi = t;
+                        }
+                    }
+                    assert_eq!(cubic_parameter(progress, x1, x2), lo.midpoint(hi));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn large_steps_settle_finite_timelines_and_springs_at_the_exact_target() {
+        for dt in [5.0, 60.0] {
+            let mut tree = UiTree::new();
+            let finite = tree.spawn(NodeKind::Box, NodeStyle::default());
+            let spring = tree.spawn(NodeKind::Box, NodeStyle::default());
+            let (terminal, animation_end, transition_end) = (ActionId(1), ActionId(2), ActionId(3));
+            tree.set_event_actions(finite, &[(EventKind::AnimationEnd, animation_end)]);
+            tree.set_event_actions(spring, &[(EventKind::TransitionEnd, transition_end)]);
+            tree.set_animation(
+                finite,
+                Some(Animation {
+                    fill: super::AnimationFill::Forwards,
+                    markers: vec![AnimationMarker {
+                        offset: 1.0,
+                        event: MarkerEvent::Emit(terminal),
+                    }],
+                    ..slide()
+                }),
+            );
+            tree.set_transitions(
+                spring,
+                &[(
+                    MotionProperty::Opacity,
+                    TransitionSpec {
+                        duration: 0.25,
+                        curve: Curve::Spring {
+                            response: 0.25,
+                            damping: 0.7,
+                        },
+                    },
+                )],
+            );
+            tree.node_mut(spring).unwrap().set_opacity(0.25).unwrap();
+
+            let _ = tree.tick_animations(dt);
+            let actions = triggers(&mut tree);
+            assert_eq!(actions.len(), 3, "dt={dt}");
+            assert!(actions.contains(&transition_end));
+            assert!(
+                actions
+                    .iter()
+                    .copied()
+                    .filter(|&a| a != transition_end)
+                    .eq([terminal, animation_end])
+            );
+            assert_eq!(
+                tree.motion_sample(finite, MotionProperty::TranslateX)
+                    .unwrap()[0],
+                16.0
+            );
+            assert_eq!(tree.style(spring).unwrap().opacity, 0.25);
+            assert!(!tree.has_active_animations());
+            let _ = tree.tick_animations(dt);
+            assert!(triggers(&mut tree).is_empty());
+        }
     }
 
     #[test]

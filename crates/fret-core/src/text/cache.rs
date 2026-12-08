@@ -1,7 +1,9 @@
 mod entries;
 mod fallback;
 mod features;
+mod numeric;
 mod run_paint;
+mod short;
 pub use fallback::CjkLocale;
 
 use std::{
@@ -17,6 +19,7 @@ use fret_render::{
     Rect,
 };
 use icu_properties::{CodePointMapData, props::Script};
+use numeric::{NumericLine, NumericProfiles};
 use parley::fontique::{Collection, CollectionOptions, SourceCache, Synthesis};
 use parley::layout::GlyphRun;
 use parley::setting::Tag;
@@ -28,6 +31,7 @@ use parley::{
 };
 use run_paint::{GlyphPaint, GlyphRunPaint};
 use rustc_hash::{FxHashMap, FxHasher};
+use short::ShortLayouts;
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 
@@ -61,6 +65,12 @@ enum ShapePurpose {
     Display,
     Edit,
     Placeholder,
+}
+
+#[derive(Clone, Copy)]
+struct PrepareUse {
+    shared: bool,
+    numeric_width: Option<AvailableSpace>,
 }
 
 const DEFAULT_LAYOUT_BUDGET: usize = 8 * 1024 * 1024;
@@ -121,6 +131,7 @@ records! {
     #[derive(Default)]
     struct CachedTextLayout {
         font_rev: Option<u64>, text: String, style: TextStyle, layout: Arc<TextLayout>,
+        numeric: Option<NumericLine>, canonical_width: Option<f32>,
         presentation: TextPresentation, map: Option<Arc<DisplayMap>>, text_x: [f32; 2],
         rich: Option<Arc<RichText>>, runs: Vec<GlyphRunPaint>, ellipsis: Option<Arc<TextLayout>>,
         content_widths: Option<ContentWidths>,
@@ -149,15 +160,29 @@ struct RevealGroup {
 impl CachedTextLayout {
     accessors! {
         fn matches(&self, text: &str, style: ResolvedTextStyle<'_>, scale: f32, font_rev: u64) -> bool =
-            self.font_rev == Some(font_rev) && self.layout.scale() == scale
+            self.font_rev == Some(font_rev) && self.scale() == scale
                 && self.style.font_size == Length::Px(style.font_size)
                 && self.style.resolved(style.font_size) == style && self.text == text;
         fn width_key(&self, width: Option<f32>, scale: f32) -> WidthKey = {
-            let depends_on_width = self.style().wraps() || self.style.alignment != Alignment::Start
-                || self.layout.is_rtl() || self.style.text_overflow.is_ellipsis();
-            width.map(|width| width * scale).filter(|width| depends_on_width && width.is_finite())
+            let depends_on_width = self.numeric.is_none()
+                && (self.style().wraps() || self.style.alignment != Alignment::Start
+                    || self.layout.is_rtl() || self.style.text_overflow.is_ellipsis());
+            width.map(|width| width * scale).filter(|&width| depends_on_width && width.is_finite()
+                && self.canonical_width.is_none_or(|canonical| width < canonical))
                 .map(|width| width.max(0.0).to_bits())
         };
+    }
+
+    fn scale(&self) -> f32 {
+        self.numeric
+            .map_or_else(|| self.layout.scale(), |line| line.scale)
+    }
+
+    fn height(&self) -> f32 {
+        self.numeric.map_or_else(
+            || self.layout.height() / self.layout.scale(),
+            |line| line.height,
+        )
     }
 
     fn style(&self) -> ResolvedTextStyle<'_> {
@@ -201,6 +226,12 @@ impl CachedTextLayout {
     }
 
     fn block(&self, editing: bool) -> TextBlock {
+        if let Some(line) = self.numeric {
+            return line
+                .measured
+                .first_line
+                .map_or_else(TextBlock::default, |first| first.block);
+        }
         if let Some(line) = self.editor_line(&self.layout) {
             return line.block;
         }
@@ -372,7 +403,7 @@ impl MeasuredText {
 }
 
 #[derive(PartialEq, Eq, Hash)]
-struct EllipsisKey {
+struct FontStyleKey {
     family: SmolStr,
     locale: Option<SmolStr>,
     size: u32,
@@ -395,7 +426,7 @@ struct EllipsisKey {
     direction: TextDirection,
 }
 
-impl EllipsisKey {
+impl FontStyleKey {
     fn new(style: ResolvedTextStyle<'_>, scale: f32) -> Self {
         Self {
             family: style.font_family.clone(),
@@ -454,12 +485,14 @@ struct TextShaper {
     font_db_rev: u64,
     by_face: FxHashMap<u64, SmallVec<[u32; 1]>>,
     instances: Vec<GlyphFont>,
-    ellipses: FxHashMap<EllipsisKey, Weak<TextLayout>>,
+    numeric_profiles: NumericProfiles,
+    short_layouts: ShortLayouts,
+    ellipses: FxHashMap<FontStyleKey, Weak<TextLayout>>,
     next_ellipsis_gc: usize,
 }
 
 impl TextShaper {
-    fn new(system_fonts: bool) -> Self {
+    fn new(system_fonts: bool, short_layouts: ShortLayouts) -> Self {
         let mut collection = Collection::new(CollectionOptions {
             shared: false,
             system_fonts,
@@ -481,6 +514,8 @@ impl TextShaper {
             reshapes: None,
             by_face: FxHashMap::default(),
             instances: Vec::new(),
+            numeric_profiles: NumericProfiles::default(),
+            short_layouts,
             ellipses: FxHashMap::default(),
             next_ellipsis_gc: 64,
         }
@@ -492,6 +527,8 @@ impl TextShaper {
             .checked_add(1)
             .expect("font revisions exhausted");
         self.ellipses = FxHashMap::default();
+        self.numeric_profiles.clear();
+        self.short_layouts.clear();
         self.editor_reference.clear();
         self.next_ellipsis_gc = 64;
     }
@@ -691,7 +728,7 @@ impl TextShaper {
         }
         let style = entry.style();
         let scale = layout.scale();
-        let ellipsis_key = EllipsisKey::new(style, scale);
+        let ellipsis_key = FontStyleKey::new(style, scale);
         if let Some(ellipsis) = self.ellipses.get(&ellipsis_key).and_then(Weak::upgrade) {
             entry.ellipsis = Some(ellipsis);
             return;
@@ -716,7 +753,7 @@ impl TextShaper {
         entry: &mut CachedTextLayout,
         content: TextContent<'_>,
         (style, scale): (ResolvedTextStyle<'_>, f32),
-        presentation: TextPresentation,
+        (presentation, usage): (TextPresentation, PrepareUse),
         isolates: impl FnOnce() -> Option<&'a IsolateSpans>,
     ) -> bool {
         let style = presentation.shaping_style(style);
@@ -731,6 +768,13 @@ impl TextShaper {
         } else {
             full_text
         };
+        let plain_public = usage.shared && rich.is_none() && presentation.reveal_allowed();
+        let numeric_width = usage.numeric_width.filter(|_| {
+            plain_public
+                && presentation == TextPresentation::default()
+                && style.visible_chars.is_none()
+                && style.visible_ratio.is_none()
+        });
         let presentation = presentation.shaping_key();
         let (style, scale) = style.normalized(scale);
         let same_rich = match (entry.rich.as_ref(), rich) {
@@ -741,6 +785,9 @@ impl TextShaper {
         if (same_rich || presentation.mask.is_some())
             && entry.presentation == presentation
             && entry.matches(text, style, scale, self.font_db_rev)
+            && entry
+                .numeric
+                .is_none_or(|line| numeric_width.is_some_and(|width| line.fits(style, width)))
         {
             return false;
         }
@@ -781,11 +828,9 @@ impl TextShaper {
             }
         }
         .map(Arc::new);
-        let source = text;
-        let text = map.as_ref().map_or(text, |map| map.text());
         let rich = rich.filter(|_| !presentation.is_masked());
         let style_changed = entry.font_rev != Some(self.font_db_rev)
-            || entry.layout.scale() != scale
+            || entry.scale() != scale
             || entry.style() != style;
         if style_changed {
             entry.ellipsis = None;
@@ -795,35 +840,10 @@ impl TextShaper {
         } else if style_changed || entry.editor_line.is_none() {
             entry.editor_line = self.measure_editor_reference(style, scale, presentation);
         }
-        self.record_reshape(key);
-        if let Some(layout) = Arc::get_mut(&mut entry.layout) {
-            self.build(
-                layout,
-                text,
-                rich.map(Arc::as_ref),
-                map.as_deref(),
-                style,
-                scale,
-            );
-            entry.layout_bytes = entry.layout_bytes.max(layout_bytes(layout));
-        } else {
-            let mut layout = TextLayout::new();
-            self.build(
-                &mut layout,
-                text,
-                rich.map(Arc::as_ref),
-                map.as_deref(),
-                style,
-                scale,
-            );
-            entry.layout_bytes = layout_bytes(&layout);
-            entry.layout = Arc::new(layout);
-        }
         entry.font_rev = Some(self.font_db_rev);
         entry.presentation = presentation;
-        entry.map = map;
         entry.rich = rich.cloned();
-        source.clone_into(&mut entry.text);
+        text.clone_into(&mut entry.text);
         entry.style = style.to_cached();
         entry.content_widths = None;
         entry.intrinsic_sizes = [None; 2];
@@ -832,7 +852,75 @@ impl TextShaper {
         entry.glyph_key = None;
         entry.has_reveal_groups = false;
         entry.probe = None;
+        entry.canonical_width = None;
+        entry.map = map;
+        entry.numeric = numeric_width
+            .filter(|_| entry.map.is_none())
+            .and_then(|width| {
+                self.prepare_numeric(key, text, style, scale, width, &mut entry.glyphs)
+            });
+        if let Some(line) = entry.numeric {
+            // A numeric entry must not keep the previous content's shape attached to it.
+            if entry.layout.text_len() != 0 {
+                if let Some(layout) = Arc::get_mut(&mut entry.layout) {
+                    layout.clear();
+                } else {
+                    entry.layout = Arc::default();
+                    entry.layout_bytes = 0;
+                }
+            }
+            entry.line_width = Some(None);
+            entry.text_x = [0.0, line.measured.size.0];
+            entry.cap_trim = line.trim;
+            entry.glyph_key = Some((None, false));
+            entry.runs.clear();
+            entry.reveal_groups.clear();
+            entry.ellipsis = None;
+            return true;
+        }
+        let short = (plain_public && entry.map.is_none())
+            .then(|| self.short_layouts.slot(text, style, scale))
+            .flatten();
+        if let Some(layout) =
+            short.and_then(|slot| self.short_layouts.get(slot, text, style, scale))
+        {
+            entry.layout_bytes = layout_bytes(&layout);
+            entry.layout = layout;
+            self.set_canonical_width(entry);
+            return true;
+        }
+
+        self.record_reshape(key);
+        if Arc::get_mut(&mut entry.layout).is_none() {
+            entry.layout = Arc::default();
+            entry.layout_bytes = 0;
+        }
+        let layout = Arc::get_mut(&mut entry.layout).expect("exclusive layout");
+        self.build(
+            layout,
+            entry.map.as_deref().map_or(text, DisplayMap::text),
+            rich.map(Arc::as_ref),
+            entry.map.as_deref(),
+            style,
+            scale,
+        );
+        entry.layout_bytes = entry.layout_bytes.max(layout_bytes(layout));
+        if let Some(slot) = short {
+            layout.break_all_lines(None);
+            if layout.len() == 1 {
+                self.set_canonical_width(entry);
+                self.short_layouts.insert(slot, text, style, &entry.layout);
+            }
+        }
         true
+    }
+
+    fn set_canonical_width(&mut self, entry: &mut CachedTextLayout) {
+        if !entry.layout.is_rtl() && entry.style.alignment == Alignment::Start {
+            entry.canonical_width = Some(entry.layout.full_width());
+        }
+        let trim = self.layout_trim(entry, &entry.layout);
+        entry.set_line_width(None, trim);
     }
 
     fn build(
@@ -989,6 +1077,9 @@ impl TextShaper {
     }
 
     fn measure(&mut self, entry: &mut CachedTextLayout, available: AvailableSpace) -> MeasuredText {
+        if let Some(line) = entry.numeric {
+            return line.measured;
+        }
         let scale = entry.layout.scale();
         let limit = entry.style.max_lines;
         let editor_line = entry.editor_line;
@@ -1122,9 +1213,11 @@ impl TextLayoutCache {
 
     fn with_fonts(system_fonts: bool, bytes: usize) -> Self {
         let placeholder_bytes = (bytes / 16).min(MAX_PLACEHOLDER_BUDGET);
+        let short_layouts = ShortLayouts::new(bytes / 16);
+        let entry_bytes = bytes - placeholder_bytes - short_layouts.budget();
         Self {
-            shaper: TextShaper::new(system_fonts),
-            entries: LayoutEntries::new(bytes - placeholder_bytes),
+            shaper: TextShaper::new(system_fonts, short_layouts),
+            entries: LayoutEntries::new(entry_bytes),
             placeholders: LayoutEntries::new(placeholder_bytes),
             trees: FxHashMap::default(),
             font_namespace: fret_render::next_font_namespace(),
@@ -1138,7 +1231,18 @@ impl TextLayoutCache {
             input.scale = scale;
             self.prune_removed(tree);
         } else {
-            self.trees.retain(|_, input| input.removals.is_live());
+            if self.trees.values().any(|input| !input.removals.is_live()) {
+                let live = |(owner, _)| {
+                    self.trees
+                        .get(&owner)
+                        .is_none_or(|input| input.removals.is_live())
+                };
+                self.entries.retain(live);
+                self.placeholders.retain(live);
+                self.trees.retain(|_, input| input.removals.is_live());
+            }
+            self.entries.discard_transient();
+            self.placeholders.discard_transient();
             self.trees.insert(
                 id,
                 TreeTextInput {
@@ -1152,6 +1256,8 @@ impl TextLayoutCache {
 
     /// Releases cached layouts for nodes retired in this tree since the previous frame.
     pub fn prune_removed(&mut self, tree: &UiTree) {
+        self.entries.discard_transient();
+        self.placeholders.discard_transient();
         let owner = tree.id();
         if let Some(input) = self.trees.get_mut(&owner)
             && let Ok(removed) = tree.drain_removals(&mut input.removals)
@@ -1274,6 +1380,9 @@ impl TextLayoutCache {
         let scale = tree
             .text_raster_scale(id)
             .unwrap_or_else(|| self.trees.get(&key.0).map_or(1.0, |input| input.scale));
+        if !self.trees.contains_key(&key.0) {
+            self.bind_tree(tree, scale);
+        }
         let (bounds, style) = tree.text_layout_inputs(id);
         let entry = self.entries.begin(key);
         self.shaper.prepare(
@@ -1281,7 +1390,13 @@ impl TextLayoutCache {
             entry,
             content,
             (style, scale),
-            tree.text_presentation(id),
+            (
+                tree.text_presentation(id),
+                PrepareUse {
+                    shared: true,
+                    numeric_width: None,
+                },
+            ),
             || self.trees.get(&key.0)?.isolates.get(&key.1),
         );
         let width = entry.width_key(Some(bounds.width), entry.layout.scale());
@@ -1609,10 +1724,12 @@ impl TextLayoutCache {
             &self, key: (TreeId, NodeId), text: &str, style: ResolvedTextStyle<'_>, max_width: Option<f32>, scale: f32,
         ) -> Option<&[PositionedGlyph]> = {
             let entry = self.entries.get(key)?;
-            let width = entry.width_key(max_width, entry.layout.scale());
             let (style, scale) = style.normalized(scale);
+            let available = max_width.map_or(AvailableSpace::MaxContent, AvailableSpace::Definite);
+            let width = entry.width_key(max_width, entry.scale());
             (entry.glyph_key == Some((width, false)) && entry.rich.is_none()
                 && entry.presentation == TextPresentation::default()
+                && entry.numeric.is_none_or(|line| line.fits(style, available))
                 && entry.matches(text, style, scale, self.shaper.font_db_rev)).then_some(&entry.glyphs)
         };
         /// Returns the visual-order glyphs for a node at `max_width` in logical pixels.
@@ -1642,11 +1759,12 @@ impl TextLayoutCache {
             self.entries.get((tree.id(), id)).filter(|entry| {
                 entry.presentation == presentation && entry.matches(value, style, scale, self.font_db_rev())
                     && entry.line_width == Some(entry.width_key(Some(bounds.width), scale))
+                    && entry.numeric.is_none_or(|line| line.fits(style, AvailableSpace::Definite(bounds.width)))
             }).is_none_or(|entry| {
                 let edit = tree.text_edit(id);
                 let align = tree.text_alignment(id, edit, tree.authored_semantics(id));
                 let origin = entry.origin(align, bounds, [0.0; 2], snap, edit.is_some());
-                origin[1] + offset[1] + entry.layout.height() / scale + margin > clip.y
+                origin[1] + offset[1] + entry.height() + margin > clip.y
             })
         };
     }
@@ -1686,14 +1804,24 @@ impl TextLayoutCache {
             &mut self.entries
         };
         let entry = entries.begin(key);
-        self.shaper
-            .prepare(key, entry, content, (style, scale), presentation, || {
+        let usage = PrepareUse {
+            shared: !placeholder,
+            numeric_width: (!placeholder).then_some(available_width),
+        };
+        self.shaper.prepare(
+            key,
+            entry,
+            content,
+            (style, scale),
+            (presentation, usage),
+            || {
                 if placeholder {
                     None
                 } else {
                     self.trees.get(&key.0)?.isolates.get(&key.1)
                 }
-            });
+            },
+        );
         let size = self.shaper.measure(entry, available_width);
         entries.finish(key);
         entries.discard_transient();
@@ -1763,16 +1891,26 @@ impl TextLayoutCache {
             &mut self.entries
         };
         let entry = entries.begin(key);
-        let reshaped =
-            self.shaper
-                .prepare(key, entry, content, (style, scale), presentation, || {
-                    if placeholder {
-                        None
-                    } else {
-                        self.trees.get(&key.0)?.isolates.get(&key.1)
-                    }
-                });
-        let scale = entry.layout.scale();
+        let usage = PrepareUse {
+            shared: purpose == ShapePurpose::Display,
+            numeric_width: (purpose == ShapePurpose::Display && !track_reveal)
+                .then(|| max_width.map_or(AvailableSpace::MaxContent, AvailableSpace::Definite)),
+        };
+        let reshaped = self.shaper.prepare(
+            key,
+            entry,
+            content,
+            (style, scale),
+            (presentation, usage),
+            || {
+                if placeholder {
+                    None
+                } else {
+                    self.trees.get(&key.0)?.isolates.get(&key.1)
+                }
+            },
+        );
+        let scale = entry.scale();
         let width = entry.width_key(max_width, scale);
         let preserve_text = purpose == ShapePurpose::Edit
             && (entry.style.max_lines.is_some() || entry.style.text_overflow.is_ellipsis());
@@ -2151,11 +2289,13 @@ fn text_clip_axes(
 ) -> ([bool; 2], bool, bool) {
     let mut axes = tree.styles.clip_axes(id);
     let editor_line = entry.editor_line(&entry.layout);
-    let scale = entry.layout.scale();
-    let horizontal_overflow =
-        entry.ellipsis.is_some() || entry.layout.full_width() / scale > bounds.width;
+    let scale = entry.scale();
+    let full_width = entry
+        .numeric
+        .map_or_else(|| entry.layout.full_width(), |line| line.advance);
+    let horizontal_overflow = entry.ellipsis.is_some() || full_width / scale > bounds.width;
     let untrimmed_height =
-        editor_line.map_or_else(|| entry.layout.height(), |line| line.untrimmed_height) / scale;
+        editor_line.map_or_else(|| entry.height(), |line| line.untrimmed_height / scale);
     let trimmed = editor_line.map_or(entry.cap_trim.is_some(), |line| {
         line.block.height < untrimmed_height
     });
@@ -2175,7 +2315,7 @@ fn text_clip_axes(
         && overflow
         && (style.max_lines.is_some()
             || (!style.wraps() || style.text_overflow.is_ellipsis())
-                && line_count(&entry.layout, None) == 1)
+                && (entry.numeric.is_some() || line_count(&entry.layout, None) == 1))
     {
         axes = [true, !trimmed || vertical_overflow];
     }
@@ -2729,6 +2869,53 @@ mod tests {
         cache.prune_removed(&first);
         assert!(cache.entries.get((first.id(), left)).is_none());
         assert!(cache.entries.get((second.id(), right)).is_some());
+    }
+
+    #[test]
+    fn binding_a_new_tree_releases_retired_private_text_and_placeholders() {
+        use crate::semantics::{SemanticsFlags, SemanticsNode};
+        use fret_render::GlyphRunSource;
+
+        let mut cache = TextLayoutCache::new();
+        assert_eq!(cache.register_font_bytes(font_test_data::AHEM), 1);
+        let mut paint = PaintCache::new();
+        let mut draw = DrawList::new();
+        let mut tree = UiTree::new();
+        let field = tree.spawn(NodeKind::Text("".into()), NodeStyle::default());
+        let key = (tree.id(), field);
+        tree.set_text_input(field, Some(Default::default()));
+        assert!(tree.set_text_placeholder(field, Some("Private hint".into())));
+        tree.node_mut(field)
+            .unwrap()
+            .set_semantics(Some(SemanticsNode::default().with(|node| {
+                node.flags = SemanticsFlags::SECRET;
+            })))
+            .unwrap();
+        tree.set_bounds(field, Rect::new(0.0, 0.0, 220.0, 40.0));
+        extract_draw_list(&tree, field, &mut cache, &mut paint, 1.0, &mut draw);
+        assert!(draw.commands().iter().any(|command| matches!(
+            command,
+            DrawCmd::GlyphRun {
+                source: GlyphRunSource::PrivateText { .. },
+                ..
+            }
+        )));
+        let hint = Arc::downgrade(&cache.placeholders.get(key).unwrap().layout);
+
+        tree.set_text_authoritative(field, "Retired draft").unwrap();
+        extract_draw_list(&tree, field, &mut cache, &mut paint, 1.0, &mut draw);
+        let draft = Arc::downgrade(&cache.entries.get(key).unwrap().layout);
+        drop(tree);
+        let mut new_tree = UiTree::new();
+        let public = new_tree.spawn(NodeKind::Text("Public label".into()), NodeStyle::default());
+        assert_eq!(public, field);
+        new_tree.set_bounds(public, Rect::new(0.0, 0.0, 220.0, 40.0));
+        extract_draw_list(&new_tree, public, &mut cache, &mut paint, 1.0, &mut draw);
+        assert!(hint.upgrade().is_none());
+        assert!(draft.upgrade().is_none());
+        assert!(cache.placeholders.get(key).is_none());
+        assert!(cache.entries.get(key).is_none());
+        assert!(!cache.trees.contains_key(&key.0));
     }
 
     #[test]

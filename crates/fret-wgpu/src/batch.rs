@@ -1,11 +1,12 @@
 //! Overlap-aware ordering of primitives using a capacity-retaining bounds tree.
 
 use fret_render::{BatchBreakCounts, BatchBreakReason, Rect};
+use rustc_hash::FxHashMap;
 
 const MAX_CHILDREN: usize = 12;
 const MIN_CHILDREN: usize = MAX_CHILDREN.div_ceil(2);
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct Bounds {
     pub min: [f32; 2],
     pub max: [f32; 2],
@@ -15,6 +16,10 @@ impl Bounds {
     const EMPTY: Self = Self {
         min: [0.0; 2],
         max: [0.0; 2],
+    };
+    pub(crate) const UNBOUNDED: Self = Self {
+        min: [f32::NEG_INFINITY; 2],
+        max: [f32::INFINITY; 2],
     };
 
     pub fn from_rect(r: Rect) -> Self {
@@ -54,6 +59,13 @@ impl Bounds {
             && other.min[0] < self.max[0]
             && self.min[1] < other.max[1]
             && other.min[1] < self.max[1]
+    }
+
+    pub(crate) fn contains(self, other: Self) -> bool {
+        self.min[0] <= other.min[0]
+            && self.min[1] <= other.min[1]
+            && self.max[0] >= other.max[0]
+            && self.max[1] >= other.max[1]
     }
 
     pub(crate) fn union(self, other: Self) -> Self {
@@ -111,6 +123,7 @@ impl Bounds {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Pipeline {
+    SimpleQuad,
     Quad,
     Sprite(u32),
     Glyph(u32),
@@ -144,7 +157,31 @@ pub struct BatchBreak {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Key {
     order: u32,
+    transform: usize,
+    scissor: u32,
     pipeline: Pipeline,
+}
+
+impl Key {
+    fn after(mut self, prior: Option<Self>) -> Self {
+        if let Some(prior) = prior {
+            self.order = prior.order;
+            self.order += u32::from(self < prior);
+        }
+        self
+    }
+
+    fn boundary_reason(self, next: Self) -> BatchBreakReason {
+        if self.transform == next.transform && self.scissor != next.scissor {
+            BatchBreakReason::HardwareScissor
+        } else if self.order != next.order {
+            BatchBreakReason::OverlapOrder
+        } else if self.transform != next.transform {
+            BatchBreakReason::TransformChange
+        } else {
+            self.pipeline.binding_change(next.pipeline)
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -197,6 +234,8 @@ struct BoundsTree {
     root: Option<u32>,
     max_leaf: u32,
     search: Vec<u32>,
+    baseline: Option<Key>,
+    baseline_bounds: Bounds,
 }
 
 impl BoundsTree {
@@ -204,20 +243,25 @@ impl BoundsTree {
         self.nodes.clear();
         self.root = None;
         self.search.clear();
+        self.baseline = None;
     }
 
     fn max_overlap(&mut self, bounds: Bounds) -> Option<Key> {
-        let root = self.root?;
+        let mut best = self
+            .baseline
+            .filter(|_| bounds.overlaps(self.baseline_bounds));
+        let Some(root) = self.root else {
+            return best;
+        };
         let max = &self.nodes[self.max_leaf as usize];
         if bounds.overlaps(max.bounds) {
-            return Some(max.max_key);
+            return best.max(Some(max.max_key));
         }
         if !bounds.overlaps(self.nodes[root as usize].bounds) {
-            return None;
+            return best;
         }
         self.search.clear();
         self.search.push(root);
-        let mut best = None;
         while let Some(index) = self.search.pop() {
             let node = &self.nodes[index as usize];
             if best.is_some_and(|best| node.max_key <= best) {
@@ -243,14 +287,25 @@ impl BoundsTree {
         index
     }
 
-    fn insert(&mut self, bounds: Bounds, pipeline: Pipeline) -> Key {
+    fn insert(&mut self, bounds: Bounds, key: Key, opaque_cover: bool) -> Key {
         if bounds.is_empty() {
-            return Key { order: 0, pipeline };
+            return key;
         }
-        let order = self.max_overlap(bounds).map_or(0, |prior| {
-            prior.order + u32::from(prior.pipeline > pipeline)
-        });
-        let key = Key { order, pipeline };
+        if opaque_cover {
+            let root = self.root.map(|index| &self.nodes[index as usize]);
+            if root.is_none_or(|root| bounds.contains(root.bounds))
+                && (self.baseline.is_none() || bounds.contains(self.baseline_bounds))
+            {
+                let key = key.after(self.baseline.max(root.map(|root| root.max_key)));
+                // Every buried leaf overlaps the cover and has a key at most the cover's.
+                // The spatial bound and key replace all leaves for future queries.
+                self.clear();
+                self.baseline = Some(key);
+                self.baseline_bounds = bounds;
+                return key;
+            }
+        }
+        let key = key.after(self.max_overlap(bounds));
         let leaf = self.push_node(Node {
             bounds,
             max_key: key,
@@ -416,6 +471,8 @@ pub(crate) struct BatchKey {
     pub scissor: Option<[u32; 4]>,
     pub vertex_count: u32,
     pub barrier: bool,
+    pub non_planar_transform: bool,
+    pub opaque_cover: bool,
 }
 
 impl BatchKey {
@@ -430,20 +487,36 @@ impl BatchKey {
                 pipeline,
                 Pipeline::Backdrop(_) | Pipeline::Layer(_) | Pipeline::RenderSlot(_)
             ),
+            non_planar_transform: false,
+            opaque_cover: false,
         }
     }
 
     fn segment_break(self, next: Self) -> Option<BatchBreakReason> {
-        use BatchBreakReason::{Barrier, HardwareScissor, TransformChange};
-
         if self.barrier || next.barrier || self.scope != next.scope {
-            Some(Barrier)
-        } else if self.transform != next.transform {
-            Some(TransformChange)
-        } else if self.scissor != next.scissor {
-            Some(HardwareScissor)
+            Some(BatchBreakReason::Barrier)
+        } else if self.transform != next.transform
+            && (self.non_planar_transform || next.non_planar_transform)
+        {
+            Some(BatchBreakReason::TransformChange)
         } else {
             None
+        }
+    }
+
+    fn same_draw_state(self, next: Self) -> bool {
+        self.transform == next.transform
+            && self.scissor == next.scissor
+            && self.pipeline == next.pipeline
+            && self.vertex_count == next.vertex_count
+    }
+
+    fn ordering_key(self, scissor: u32) -> Key {
+        Key {
+            order: 0,
+            transform: self.transform,
+            scissor,
+            pipeline: self.pipeline,
         }
     }
 }
@@ -460,9 +533,11 @@ pub(crate) struct Batch {
 #[derive(Debug, Default)]
 pub(crate) struct Batcher {
     items: Vec<Item>,
+    trace_bounds: Vec<(u32, Bounds)>,
     len: usize,
     changed: bool,
     tree: BoundsTree,
+    scissors: FxHashMap<[u32; 4], u32>,
     keys: Vec<(Key, u32)>,
     pub permutation: Vec<u32>,
     pub batches: Vec<Batch>,
@@ -472,6 +547,7 @@ pub(crate) struct Batcher {
 impl Batcher {
     pub fn invalidate(&mut self) {
         self.items.clear();
+        self.trace_bounds.clear();
         self.permutation.clear();
         self.batches.clear();
         self.breaks = BatchBreakCounts::default();
@@ -480,6 +556,7 @@ impl Batcher {
     pub fn begin(&mut self) {
         self.len = 0;
         self.changed = false;
+        self.trace_bounds.clear();
     }
 
     #[inline]
@@ -501,6 +578,13 @@ impl Batcher {
             self.changed = true;
         }
         self.len += 1;
+    }
+
+    pub fn push_with_visible_bounds(&mut self, key: BatchKey, ordering: Bounds, visible: Bounds) {
+        if ordering != visible {
+            self.trace_bounds.push((self.len as u32, visible));
+        }
+        self.push(key, ordering);
     }
 
     pub fn finish(&mut self) {
@@ -533,21 +617,27 @@ impl Batcher {
         let items = &self.items[start..end];
         let first = items[0].key;
         let batch_start = self.permutation.len() as u32;
-        if items.iter().all(|item| item.key.pipeline == first.pipeline) {
+        if items.iter().all(|item| first.same_draw_state(item.key)) {
             self.permutation.extend(start as u32..end as u32);
             self.start_batch(first, batch_start, reason);
             return;
         }
 
         self.tree.clear();
+        self.scissors.clear();
         self.keys.clear();
-        self.keys
-            .extend(items.iter().enumerate().map(|(offset, item)| {
-                (
-                    self.tree.insert(item.bounds, item.key.pipeline),
-                    (start + offset) as u32,
-                )
-            }));
+        for (offset, item) in items.iter().enumerate() {
+            let scissor = item.key.scissor.map_or(0, |rect| {
+                let next = self.scissors.len() as u32 + 1;
+                *self.scissors.entry(rect).or_insert(next)
+            });
+            let key = self.tree.insert(
+                item.bounds,
+                item.key.ordering_key(scissor),
+                item.key.opaque_cover,
+            );
+            self.keys.push((key, (start + offset) as u32));
+        }
         // Original indices break equal-key ties in paint order.
         self.keys.sort_unstable();
         for offset in 0..self.keys.len() {
@@ -556,7 +646,7 @@ impl Batcher {
             let start = self.permutation.len() as u32;
             self.permutation.push(index);
             if let Some(last) = self.batches.last_mut()
-                && last.key.pipeline == key.pipeline
+                && last.key.same_draw_state(key)
                 && last.end > batch_start
             {
                 last.end += 1;
@@ -564,12 +654,7 @@ impl Batcher {
                 let reason = if offset == 0 {
                     reason
                 } else {
-                    let previous = self.keys[offset - 1].0;
-                    Some(if previous.order != order.order {
-                        BatchBreakReason::OverlapOrder
-                    } else {
-                        previous.pipeline.binding_change(key.pipeline)
-                    })
+                    Some(self.keys[offset - 1].0.boundary_reason(order))
                 };
                 self.start_batch(key, start, reason);
             }
@@ -593,7 +678,13 @@ impl Batcher {
             let reason = batch.reason?;
             let bounds = self.permutation[batch.start as usize..batch.end as usize]
                 .iter()
-                .map(|&index| self.items[index as usize].bounds)
+                .map(|&index| {
+                    self.trace_bounds
+                        .binary_search_by_key(&index, |(index, _)| *index)
+                        .map_or(self.items[index as usize].bounds, |entry| {
+                            self.trace_bounds[entry].1
+                        })
+                })
                 .reduce(Bounds::union)?;
             Some(BatchBreak {
                 instance_start: batch.start,
@@ -615,6 +706,12 @@ mod tests {
 
     fn bounds(x: f32) -> Bounds {
         Bounds::from_rect(Rect::new(x, 0.0, 8.0, 8.0))
+    }
+
+    impl BoundsTree {
+        fn insert_pipeline(&mut self, bounds: Bounds, pipeline: Pipeline) -> Key {
+            self.insert(bounds, BatchKey::quad(pipeline, 0).ordering_key(0), false)
+        }
     }
 
     #[test]
@@ -745,6 +842,139 @@ mod tests {
     }
 
     #[test]
+    fn planar_rows_coalesce_transforms_scissors_and_simple_quads() {
+        const ROWS: usize = 32;
+        let first = BatchKey::quad(Pipeline::SimpleQuad, 0);
+        let transformed = BatchKey::quad(Pipeline::Quad, 1);
+        let material = BatchKey::quad(Pipeline::Custom(1), 0);
+        let left_scissor = BatchKey {
+            scissor: Some([0, 0, 256, 8]),
+            ..material
+        };
+        let right_scissor = BatchKey {
+            scissor: Some([0, 8, 256, 8]),
+            ..material
+        };
+        let states = [first, transformed, left_scissor, right_scissor];
+        let items = (0..ROWS).flat_map(|row| {
+            states.into_iter().enumerate().map(move |(i, key)| {
+                let bounds = Bounds::from_rect(Rect::new(
+                    row as f32 * 8.0,
+                    if i % 2 == 0 { 0.0 } else { 8.0 },
+                    8.0,
+                    8.0,
+                ));
+                Item { key, bounds }
+            })
+        });
+        // Every adjacent pair changed transform or scissor in the old segmenter.
+        let old_draws = 1 + items
+            .clone()
+            .zip(items.clone().skip(1))
+            .filter(|(a, b)| a.key.transform != b.key.transform || a.key.scissor != b.key.scissor)
+            .count();
+        let mut batcher = Batcher::default();
+        for item in items {
+            batcher.push(item.key, item.bounds);
+        }
+        batcher.finish();
+
+        assert_eq!((old_draws, batcher.batches.len()), (128, 4));
+        assert_eq!(
+            batcher
+                .batches
+                .iter()
+                .map(|batch| batch.key)
+                .collect::<Vec<_>>(),
+            [first, left_scissor, right_scissor, transformed]
+        );
+        let mut ranks = [0; ROWS * 4];
+        for (rank, &index) in batcher.permutation.iter().enumerate() {
+            ranks[index as usize] = rank;
+        }
+        for row in 0..ROWS {
+            assert!(ranks[row * 4] < ranks[row * 4 + 2]);
+            assert!(ranks[row * 4 + 1] < ranks[row * 4 + 3]);
+        }
+        assert_eq!(batcher.breaks.count(BatchBreakReason::Barrier), 0);
+        assert_eq!(batcher.breaks.count(BatchBreakReason::HardwareScissor), 2);
+    }
+
+    #[test]
+    fn coplanar_transforms_sort_but_changes_to_3d_planes_keep_segments() {
+        let flat = BatchKey::quad(Pipeline::SimpleQuad, 0);
+        let moved = BatchKey::quad(Pipeline::Quad, 1);
+        let mut batcher = Batcher::default();
+        for (non_planar_transform, expected) in [(false, 2), (true, 3), (false, 2)] {
+            batcher.begin();
+            batcher.push(flat, bounds(0.0));
+            batcher.push(
+                BatchKey {
+                    non_planar_transform,
+                    ..moved
+                },
+                bounds(16.0),
+            );
+            batcher.push(flat, bounds(32.0));
+            batcher.finish();
+            assert_eq!(batcher.batches.len(), expected);
+            if expected == 3 {
+                assert_eq!(batcher.permutation, [0, 1, 2]);
+                assert_eq!(batcher.breaks.count(BatchBreakReason::TransformChange), 2);
+            } else {
+                assert_eq!(batcher.permutation, [0, 2, 1]);
+            }
+        }
+    }
+
+    #[test]
+    fn opaque_cover_replaces_tree_queries_without_changing_order_keys() {
+        let mut tree = BoundsTree::default();
+        let mut reference = BoundsTree::default();
+        let mut insert = |tree: &mut BoundsTree, bounds, pipeline, cover| {
+            let key = BatchKey::quad(pipeline, 0).ordering_key(0);
+            let expected = reference.insert(bounds, key, false);
+            let actual = tree.insert(bounds, key, cover);
+            assert_eq!(actual, expected);
+            actual
+        };
+        for index in 0..256 {
+            insert(
+                &mut tree,
+                bounds(index as f32 * 4.0),
+                Pipeline::Glyph(0),
+                false,
+            );
+        }
+        let capacity = tree.nodes.capacity();
+        assert!(tree.nodes.len() > 256);
+
+        let full = Bounds::from_rect(Rect::new(0.0, 0.0, 1030.0, 8.0));
+        let cover = insert(&mut tree, full, Pipeline::SimpleQuad, true);
+        assert_eq!(cover.order, 1);
+        assert_eq!(tree.baseline, Some(cover));
+        assert_eq!(tree.nodes.len(), 0);
+        assert_eq!(tree.nodes.capacity(), capacity);
+        assert_eq!(tree.max_overlap(bounds(1029.0)), Some(cover));
+        assert_eq!(tree.max_overlap(bounds(1030.0)), None);
+
+        let disjoint = insert(&mut tree, bounds(1032.0), Pipeline::Quad, false);
+        assert_eq!(disjoint.order, 0);
+        let partial = insert(&mut tree, full, Pipeline::Quad, true);
+        assert_eq!(partial.order, 1);
+        assert_eq!(tree.baseline, Some(cover));
+        assert_eq!(tree.max_overlap(bounds(16.0)), Some(partial));
+        let expanded = full.union(bounds(1032.0));
+        let cover = insert(&mut tree, expanded, Pipeline::SimpleQuad, true);
+        assert_eq!(cover.order, 2);
+        assert_eq!(tree.baseline, Some(cover));
+        assert_eq!(tree.nodes.len(), 0);
+
+        tree.clear();
+        assert_eq!(tree.max_overlap(full), None);
+    }
+
+    #[test]
     fn malformed_and_degenerate_bounds_have_no_coverage() {
         let cover = bounds(0.0);
         for empty in [
@@ -761,9 +991,9 @@ mod tests {
             assert_eq!(cover.union(empty), cover);
 
             let mut tree = BoundsTree::default();
-            tree.insert(empty, Pipeline::Glyph(0));
-            assert_eq!(tree.insert(cover, Pipeline::Sprite(0)).order, 0);
-            assert_eq!(tree.insert(empty, Pipeline::Quad).order, 0);
+            tree.insert_pipeline(empty, Pipeline::Glyph(0));
+            assert_eq!(tree.insert_pipeline(cover, Pipeline::Sprite(0)).order, 0);
+            assert_eq!(tree.insert_pipeline(empty, Pipeline::Quad).order, 0);
             assert_eq!(tree.nodes.len(), 1);
         }
     }
@@ -791,8 +1021,8 @@ mod tests {
         assert_eq!(wide.enlargement(taller), 1.0);
 
         let mut tree = BoundsTree::default();
-        tree.insert(overflowed, Pipeline::Glyph(0));
-        assert_eq!(tree.insert(cover, Pipeline::Quad).order, 1);
+        tree.insert_pipeline(overflowed, Pipeline::Glyph(0));
+        assert_eq!(tree.insert_pipeline(cover, Pipeline::Quad).order, 1);
     }
 
     #[test]
@@ -813,7 +1043,7 @@ mod tests {
             } else {
                 Pipeline::Quad
             };
-            let key = tree.insert(concentric(size), pipeline);
+            let key = tree.insert_pipeline(concentric(size), pipeline);
             assert_eq!(key.order, index.div_ceil(2));
             inserted.push((size, key));
         };
@@ -851,16 +1081,13 @@ mod tests {
     fn overlap_search_does_not_enqueue_disjoint_children() {
         let mut tree = BoundsTree::default();
         for index in 0..MAX_CHILDREN {
-            tree.insert(bounds(index as f32 * 16.0), Pipeline::Quad);
+            tree.insert_pipeline(bounds(index as f32 * 16.0), Pipeline::Quad);
         }
         tree.search = Vec::with_capacity(1);
         let capacity = tree.search.capacity();
         assert_eq!(
             tree.max_overlap(bounds(0.0)),
-            Some(Key {
-                order: 0,
-                pipeline: Pipeline::Quad,
-            })
+            Some(BatchKey::quad(Pipeline::Quad, 0).ordering_key(0))
         );
         assert_eq!(tree.search.capacity(), capacity);
     }

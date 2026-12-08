@@ -72,7 +72,18 @@ impl PaintDamage {
             for record in previous.records {
                 record.bounds.add_to(&mut self.region);
             }
+        } else {
+            // Another surface's extraction may have pruned this retired root.
+            self.region = DamageRegion::FULL;
         }
+    }
+
+    pub(super) fn forget_surface(&mut self, key: (TreeId, NodeId)) {
+        self.surfaces.remove(&key);
+    }
+
+    pub(super) fn retain_surfaces(&mut self, keep: impl Fn((TreeId, NodeId)) -> bool) {
+        self.surfaces.retain(|&key, _| keep(key));
     }
 
     pub(super) fn finish(
