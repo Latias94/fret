@@ -1,7 +1,7 @@
 use fret_base::{BaseRuntime, UiSurfaceRuntime};
 use fret_core::{
-    ClipboardIntent, FocusMode, FrameClockSample, InputEvent, KeyCode, KeyStroke, NodeId, NodeKind,
-    NodeStyle, SurfaceMapping, UiTree,
+    ClipboardIntent, FocusMode, FrameClockSample, KeyCode, KeyStroke, NodeId, NodeKind, NodeStyle,
+    SurfaceMapping, UiTree,
     input::ShortcutPlatform,
     layout::{Length, ViewportMetrics},
     paint::PaintCache,
@@ -53,7 +53,7 @@ fn animated_keyboard_and_rotation_reflow_and_reveal_an_active_preedit() {
 @fret(1)
 template Tablet {
     box {
-        width: 100%; height: 100%; scroll-axis: "vertical"; flex-direction: "column";
+        width: 100vw; height: 100vh; scroll-axis: "vertical"; flex-direction: "column";
         box { height: 250px; flex-shrink: 0 }
         text_input {
             width: 100%; height: 36px; flex-shrink: 0; value: "Draft";

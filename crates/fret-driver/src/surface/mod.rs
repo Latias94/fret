@@ -165,7 +165,7 @@ impl SurfaceRuntime {
         };
         let config = replacement
             .as_ref()
-            .or_else(|| match &self.gpu_ownership {
+            .or(match &self.gpu_ownership {
                 GpuOwnership::External { startup, .. } => startup.as_deref(),
                 GpuOwnership::Owned(_) => None,
             })

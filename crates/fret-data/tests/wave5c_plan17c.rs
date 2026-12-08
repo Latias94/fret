@@ -84,17 +84,23 @@ fn mobile_properties_validate_enum_values_in_existing_grammar() {
             fret_core::text::EnterKeyHint::AUTHORED_NAMES,
         ),
     ] {
-        let compile = |value| {
-            parse_blueprint(&format!(
+        let mount_value = |value| {
+            let module = parse_blueprint(&format!(
                 "@fret(1)\ntemplate Main {{ {tag} {{ {property}: \"{value}\" }} }}"
             ))
             .unwrap()
-            .compile(&[])
+            .compile(&[])?;
+            module.mount(
+                &mut UiTree::new(),
+                &mut DataStore::new(),
+                "Main",
+                Default::default(),
+            )
         };
         for &value in values {
-            assert!(compile(value).is_ok(), "{property} = {value}");
+            assert!(mount_value(value).is_ok(), "{property} = {value}");
         }
-        assert!(compile("invalid").is_err(), "{property}");
+        assert!(mount_value("invalid").is_err(), "{property}");
     }
 }
 
@@ -325,6 +331,8 @@ fn scroll_fixture(policy: TouchAction) -> (UiTree, fret_core::NodeId, fret_core:
     let scroller = tree.spawn(
         NodeKind::Box,
         NodeStyle::default().with(|style| {
+            style.width = Length::Px(100.0);
+            style.height = Length::Px(100.0);
             style.overflow_x = Overflow::Scroll;
             style.overflow_y = Overflow::Scroll;
         }),

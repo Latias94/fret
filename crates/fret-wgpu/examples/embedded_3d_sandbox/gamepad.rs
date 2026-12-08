@@ -134,8 +134,12 @@ impl Gamepads {
 pub(super) fn rumble_strength(haptic: HapticKind) -> f64 {
     match haptic {
         HapticKind::None => 0.0,
+        HapticKind::Selection => 0.2,
         HapticKind::Light => 0.3,
+        HapticKind::Success => 0.45,
         HapticKind::Medium => 0.55,
+        HapticKind::Warning => 0.65,
+        HapticKind::Error => 0.85,
         HapticKind::Heavy => 0.9,
     }
 }

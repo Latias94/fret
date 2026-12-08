@@ -1633,8 +1633,8 @@ pub(super) fn valid_authored_value(name: &str, value: &UiValue) -> bool {
             value.as_bool().is_some()
         }
         "placeholder" | "test-id" | "aria-live" | "vertical-align" => value.as_str().is_some(),
-        "pointer-filter" | "scroll-axis" | "box-shadow" | "gradient" | "shadow-blur"
-        | "inset-shadow-blur" | "blend-mode" | "clip-path" => {
+        "pointer-filter" | "touch-action" | "scroll-axis" | "box-shadow" | "gradient"
+        | "shadow-blur" | "inset-shadow-blur" | "blend-mode" | "clip-path" => {
             apply_node_style_property(&mut NodeStyle::default(), name, value)
         }
         "font-features"

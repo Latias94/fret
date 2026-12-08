@@ -316,7 +316,7 @@ impl ImeProxy {
                 | KeyCode::NumpadDecimal
         );
         if self.editor.is_some() && printable && !stroke.modifiers.ctrl && !stroke.modifiers.meta
-            || [b'c', b'x', b'v']
+            || (*b"cxv")
                 .into_iter()
                 .any(|key| stroke.primary_letter_for(shortcuts, key))
         {
