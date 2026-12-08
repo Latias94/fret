@@ -1,6 +1,6 @@
 //! High-iteration deterministic stateful oracle fuzzing campaign.
 //!
-//! Blasts 256 pseudo-random 64-byte `UiOp` programs (sharded across 8 parallel tests for
+//! Blasts 512 pseudo-random 64-byte `UiOp` programs (sharded across 16 parallel tests for
 //! multicore CI speed) through the full stateful surface oracle (live AccessKit consumer tree,
 //! clean-cache Taffy layout equivalence, edit lease / transaction lifecycle, virtual row/tree
 //! anchors, multi-seat storms, IME preedit/replacement, overlays, and hot reload), shrinking any
@@ -104,6 +104,44 @@ fn pinned_seed_154_blurred_commit_rejection_retires_reopened_draft_and_keeps_iss
     ]);
 }
 
+/// Pinned ddmin regression from Seed 257 (33 -> 4 ops): multi-seat storms while a numeric draft
+/// is active and an overlay anchor detaches must keep the primary draft consistent.
+#[test]
+fn pinned_seed_257_seat_storm_with_detached_anchor_and_active_number_draft() {
+    let _ = run_ops(&[
+        UiOp::TypeNumber(105),
+        UiOp::OpenLayer {
+            hide_when_detached: false,
+            autofocus: false,
+        },
+        UiOp::DetachAnchor,
+        UiOp::SeatStorm(152),
+    ]);
+}
+
+/// Pinned ddmin regression from Seed 270 (33 -> 5 ops): deleting the active virtual TreeView row
+/// after inline rename commits must repair active-descendant focus cleanly to the nearest surviving
+/// neighbor row instead of leaving a stale handle or jumping to an unmounted row 0.
+#[test]
+fn pinned_seed_270_deleting_active_tree_row_after_rename_repairs_active_descendant() {
+    let _ = run_ops(&[
+        UiOp::RenameRow(185),
+        UiOp::ImeCommit,
+        UiOp::TreeChange {
+            at: 212,
+            insert: true,
+        },
+        UiOp::TreeChange {
+            at: 69,
+            insert: false,
+        },
+        UiOp::TreeChange {
+            at: 41,
+            insert: false,
+        },
+    ]);
+}
+
 #[test]
 fn stateful_fuzz_shard_0() {
     run_shard(0);
@@ -135,4 +173,36 @@ fn stateful_fuzz_shard_6() {
 #[test]
 fn stateful_fuzz_shard_7() {
     run_shard(7);
+}
+#[test]
+fn stateful_fuzz_shard_8() {
+    run_shard(8);
+}
+#[test]
+fn stateful_fuzz_shard_9() {
+    run_shard(9);
+}
+#[test]
+fn stateful_fuzz_shard_10() {
+    run_shard(10);
+}
+#[test]
+fn stateful_fuzz_shard_11() {
+    run_shard(11);
+}
+#[test]
+fn stateful_fuzz_shard_12() {
+    run_shard(12);
+}
+#[test]
+fn stateful_fuzz_shard_13() {
+    run_shard(13);
+}
+#[test]
+fn stateful_fuzz_shard_14() {
+    run_shard(14);
+}
+#[test]
+fn stateful_fuzz_shard_15() {
+    run_shard(15);
 }
