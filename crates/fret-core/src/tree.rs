@@ -2,6 +2,7 @@
 
 use std::{
     iter::successors,
+    ops::{Index, IndexMut},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -15,7 +16,7 @@ use fret_render::{
     map_sprite_local_to_uv,
 };
 use rustc_hash::FxHashSet;
-use slotmap::{SecondaryMap, SlotMap, SparseSecondaryMap, new_key_type};
+use slotmap::{Key, SecondaryMap, SlotMap, SparseSecondaryMap, new_key_type};
 use smallvec::SmallVec;
 use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
@@ -393,6 +394,152 @@ records! {
 
 type NodeMap<T> = SecondaryMap<NodeId, T>;
 
+/// A dense column written on each insertion into `links`. Callers validate generations
+/// against the owning slot map before looking up an ID received from outside the tree.
+#[derive(Debug)]
+pub(crate) struct DenseColumn<T>(Vec<T>);
+
+impl<T> Default for DenseColumn<T> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<T> DenseColumn<T> {
+    pub(crate) fn get(&self, id: NodeId) -> Option<&T> {
+        self.0.get(slot_index(id))
+    }
+
+    pub(crate) fn get_mut(&mut self, id: NodeId) -> Option<&mut T> {
+        self.0.get_mut(slot_index(id))
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &T> {
+        self.0.iter()
+    }
+
+    pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        self.0.iter_mut()
+    }
+}
+
+impl<T: Copy> DenseColumn<T> {
+    pub(crate) fn insert(&mut self, id: NodeId, value: T) {
+        self.insert_with_fill(id, value, value);
+    }
+
+    pub(crate) fn insert_with_fill(&mut self, id: NodeId, value: T, fill: T) {
+        let index = slot_index(id);
+        if index >= self.0.len() {
+            let capacity = self.0.capacity();
+            if index >= capacity {
+                let next = (capacity + (capacity / 4).max(8)).max(index + 1);
+                self.0.reserve_exact(next - self.0.len());
+            }
+            self.0.resize(index + 1, fill);
+        }
+        self.0[index] = value;
+    }
+}
+
+impl<T> Index<NodeId> for DenseColumn<T> {
+    type Output = T;
+
+    fn index(&self, id: NodeId) -> &T {
+        &self.0[slot_index(id)]
+    }
+}
+
+impl<T> IndexMut<NodeId> for DenseColumn<T> {
+    fn index_mut(&mut self, id: NodeId) -> &mut T {
+        &mut self.0[slot_index(id)]
+    }
+}
+
+fn slot_index(id: NodeId) -> usize {
+    id.data().as_ffi() as u32 as usize
+}
+
+/// Boxes have no payload. Other kinds are packed by row, with a slot-indexed
+/// lookup that is allocated only when the tree first stores a payload.
+#[derive(Debug, Default)]
+pub(crate) struct KindColumn {
+    indices: DenseColumn<u32>,
+    payloads: Vec<(NodeId, NodeKind)>,
+}
+
+impl KindColumn {
+    fn row(&self, id: NodeId) -> Option<usize> {
+        let row = *self.indices.get(id)? as usize;
+        let (owner, _) = self.payloads.get(row)?;
+        (*owner == id).then_some(row)
+    }
+
+    pub(crate) fn get(&self, id: NodeId) -> Option<&NodeKind> {
+        Some(&self.payloads[self.row(id)?].1)
+    }
+
+    pub(crate) fn get_mut(&mut self, id: NodeId) -> Option<&mut NodeKind> {
+        let row = self.row(id)?;
+        Some(&mut self.payloads[row].1)
+    }
+
+    fn insert_payload(&mut self, id: NodeId, kind: NodeKind) {
+        debug_assert!(!matches!(kind, NodeKind::Box));
+        let row = u32::try_from(self.payloads.len()).expect("node kind column exhausted");
+        self.indices.insert_with_fill(id, row, u32::MAX);
+        self.payloads.push((id, kind));
+    }
+
+    fn remove(&mut self, id: NodeId) {
+        if let Some(row) = self.row(id) {
+            self.indices[id] = u32::MAX;
+            self.payloads.swap_remove(row);
+            if let Some((moved, _)) = self.payloads.get(row) {
+                self.indices[*moved] = row as u32;
+            }
+        }
+    }
+
+    fn edit<R>(&mut self, id: NodeId, edit: impl FnOnce(&mut NodeKind) -> R) -> R {
+        if let Some(kind) = self.get_mut(id) {
+            let result = edit(kind);
+            if matches!(kind, NodeKind::Box) {
+                self.remove(id);
+            }
+            return result;
+        }
+        let mut kind = NodeKind::Box;
+        let result = edit(&mut kind);
+        if !matches!(kind, NodeKind::Box) {
+            self.insert_payload(id, kind);
+        }
+        result
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (NodeId, &NodeKind)> {
+        self.payloads.iter().map(|(id, kind)| (*id, kind))
+    }
+}
+
+impl Index<NodeId> for KindColumn {
+    type Output = NodeKind;
+
+    fn index(&self, id: NodeId) -> &NodeKind {
+        self.get(id).unwrap_or(&NodeKind::Box)
+    }
+}
+
+pub(crate) fn release_column<T>(
+    record: &mut dyn FnMut(&'static str, &mut dyn FnMut()),
+    name: &'static str,
+    column: T,
+) {
+    let mut column = Some(column);
+    record(name, &mut || drop(column.take()));
+}
+
 macro_rules! accessors {
     ($($(#[$doc:meta])* $vis:vis fn $name:ident$(<$generic:ident>)?($($args:tt)*) -> $out:ty = $body:expr;)*) => {
         $($(#[$doc])* $vis fn $name$(<$generic>)?($($args)*) -> $out { $body })*
@@ -420,6 +567,7 @@ macro_rules! tree_columns {
             $(=> $get:ident -> $out:ty $([$($method:ident),+])?)?,)* }
         sets { $($set_vis:vis $set:ident,)* }
         fields { $($field_vis:vis $field:ident: $ty:ty,)* }
+        groups { $($group_vis:vis $group:ident: $group_ty:ty,)* }
     ) => {
         #[derive(Debug)]
         pub struct UiTree {
@@ -427,6 +575,7 @@ macro_rules! tree_columns {
             $($map_vis $map: $value,)*
             $($set_vis $set: FxHashSet<NodeId>,)*
             $($field_vis $field: $ty,)*
+            $($group_vis $group: $group_ty,)*
         }
         impl Default for UiTree {
             fn default() -> Self {
@@ -435,14 +584,27 @@ macro_rules! tree_columns {
                     $($map: Default::default(),)*
                     $($set: Default::default(),)*
                     $($field: Default::default(),)*
+                    $($group: Default::default(),)*
                 }
             }
         }
         impl UiTree {
             $($(pub fn $get(&self, id: NodeId) -> $out { self.$map.get(id)$($(.$method())+)? })?)*
             fn clear_columns(&mut self, id: NodeId) {
+                self.styles.remove(id);
                 $(self.$map.remove(id);)*
                 $(self.$set.remove(&id);)*
+            }
+
+            /// Drains an owned tree one column at a time for allocator diagnostics. Call `release`
+            /// inside the allocation sample for each column. Shared allocations are charged when
+            /// the final retained owner is released.
+            #[doc(hidden)]
+            pub fn release_heap_columns(self, mut record: impl FnMut(&'static str, &mut dyn FnMut())) {
+                $(release_column(&mut record, stringify!($map), self.$map);)*
+                $(release_column(&mut record, stringify!($set), self.$set);)*
+                $(release_column(&mut record, stringify!($field), self.$field);)*
+                $(self.$group.release_heap_columns(&mut record);)*
             }
         }
     };
@@ -450,8 +612,7 @@ macro_rules! tree_columns {
 
 tree_columns! {
     maps {
-        pub(crate) kinds: NodeMap<NodeKind> => kind -> Option<&NodeKind>,
-        pub(crate) styles: StyleColumns,
+        pub(crate) kinds: KindColumn,
         keys: SparseSecondaryMap<NodeId, SmolStr>,
         child_lists: SparseSecondaryMap<NodeId, SmallVec<[NodeId; 4]>>,
         pub(crate) text_styles: SparseSecondaryMap<NodeId, TextStyle> => text_style -> Option<&TextStyle>,
@@ -488,12 +649,10 @@ tree_columns! {
     sets { pub(crate) pseudo_dirty, pub(crate) state_attr_dirty, pub(crate) finished_editing, pub(crate) text_effect_nodes, anim_frame_requests, }
     fields {
         pub(crate) links: SlotMap<NodeId, NodeLinks>,
-        dirty: NodeMap<(Dirty, usize)>,
+        dirty: DenseColumn<(Dirty, u32)>,
         dirty_queue: Vec<NodeId>,
         pub(crate) state_attr_names: crate::state::StateAttrNames,
         pub(crate) visual_links: crate::state::VisualLinks,
-        pub(crate) layout: LayoutState,
-        pub(crate) spatial: SpatialCache,
         paint_order_revision: u64,
         pub(crate) root_direction: Direction,
         pub(crate) root_locale: Option<SmolStr>,
@@ -513,6 +672,11 @@ tree_columns! {
         pub(crate) a11y_changes: A11yChanges,
         pub(crate) occupants: OccupantTable,
         pub(crate) dirty_visuals: bool,
+    }
+    groups {
+        pub(crate) styles: StyleColumns,
+        pub(crate) layout: LayoutState,
+        pub(crate) spatial: SpatialCache,
     }
 }
 
@@ -628,7 +792,7 @@ impl UiTree {
         pub fn layout_roots(&self) -> impl Iterator<Item = NodeId> + '_ = self.layout.root_ids();
         /// Returns the authored layout direction before inheritance.
         pub fn authored_layout_direction(&self, id: NodeId) -> Option<LayoutDirection> =
-            self.styles.layout.get(id).map(|style| style.direction);
+            self.links.contains_key(id).then(|| self.styles.layout[id].direction);
         pub fn key(&self, id: NodeId) -> Option<&str> = self.keys.get(id).map(SmolStr::as_str);
         /// Copies an authored style value from the retained columns.
         pub fn style(&self, id: NodeId) -> Option<NodeStyle> = {
@@ -639,7 +803,8 @@ impl UiTree {
         pub fn root_direction(&self) -> Direction = self.root_direction;
         pub fn root_locale(&self) -> Option<&str> = self.root_locale.as_deref();
         pub fn dirty_nodes(&self) -> &[NodeId] = &self.dirty_queue;
-        pub fn dirty_flags(&self, id: NodeId) -> DirtyFlags = self.dirty.get(id).map_or(Dirty::empty(), |entry| entry.0);
+        pub fn dirty_flags(&self, id: NodeId) -> DirtyFlags =
+            if self.links.contains_key(id) { self.dirty[id].0 } else { DirtyFlags::default() };
         /// Reports whether the draw list needs rebuilding since the last `clear_dirty`.
         pub fn has_dirty_visuals(&self) -> bool = self.dirty_visuals || !self.state_attr_dirty.is_empty();
         pub(crate) fn mark_semantics(&mut self, id: NodeId) -> () =
@@ -733,7 +898,8 @@ impl UiTree {
         };
         /// Sets the number of vertices emitted by a custom material. Zero skips the draw.
         pub(crate) fn set_custom_vertex_count(&mut self, id: NodeId, count: u32) -> Result<(), TreeError> = {
-            let NodeKind::Custom { vertex_count, .. } = self.kinds.get_mut(id).ok_or(TreeError::MissingNode)? else {
+            self.links.get(id).ok_or(TreeError::MissingNode)?;
+            let Some(NodeKind::Custom { vertex_count, .. }) = self.kinds.get_mut(id) else {
                 return Err(TreeError::NotCustomMaterial);
             };
             if update(vertex_count, count) { self.mark_dirty(id, Dirty::PAINT); }
@@ -761,7 +927,8 @@ impl UiTree {
         pub(crate) fn set_opacity(&mut self, id: NodeId, opacity: f32) -> Result<(), TreeError> =
             self.set_paint_property(id, "opacity", UiValue::F64(0.0_f32.max(opacity).min(1.0) as f64));
         pub(crate) fn set_border(&mut self, id: NodeId, width: f32, color: Color) -> Result<(), TreeError> = {
-            let visual = self.styles.visual.get_mut(id).ok_or(TreeError::MissingNode)?;
+            self.links.get(id).ok_or(TreeError::MissingNode)?;
+            let visual = &mut self.styles.visual[id];
             if update(&mut visual.border_width, width.max(0.0)) {
                 self.invalidate(id, STYLE_LAYOUT, InvalidationCause::Property);
                 self.invalidate_pointer_geometry();
@@ -769,7 +936,8 @@ impl UiTree {
             self.set_paint_property(id, "border-color", UiValue::Color(color))
         };
         pub(crate) fn set_corners(&mut self, id: NodeId, corners: Corners) -> Result<(), TreeError> = {
-            let visual = self.styles.visual.get_mut(id).ok_or(TreeError::MissingNode)?;
+            self.links.get(id).ok_or(TreeError::MissingNode)?;
+            let visual = &mut self.styles.visual[id];
             if update(&mut visual.corners, corners) { self.style_changed(id, PAINT_HIT, false, true); }
             Ok(())
         };
@@ -792,14 +960,21 @@ impl UiTree {
         self.insert_node(None, kind, style)
     }
 
+    pub fn kind(&self, id: NodeId) -> Option<&NodeKind> {
+        self.links.get(id)?;
+        Some(&self.kinds[id])
+    }
+
     fn insert_node(&mut self, parent: Option<NodeId>, kind: NodeKind, style: NodeStyle) -> NodeId {
         let id = self.links.insert(NodeLinks { parent });
-        self.kinds.insert(id, kind);
+        self.dirty.insert(id, (DirtyFlags::empty(), 0));
+        if !matches!(kind, NodeKind::Box) {
+            self.kinds.insert_payload(id, kind);
+        }
         self.styles.insert(id, style);
         self.spatial.insert(id);
         self.layout.spawn(id, parent);
         self.sync_sticky_node(id);
-        self.dirty.insert(id, (DirtyFlags::empty(), 0));
         self.update_focus_candidate(id);
         self.track_observation(|stats| stats.spawned += 1);
         self.invalidate(id, DirtyFlags::ALL, InvalidationCause::Topology);
@@ -964,11 +1139,10 @@ impl UiTree {
             }
             self.track_observation(|stats| stats.removed += 1);
             self.links.remove(curr);
-            if let Some((flags, index)) = self.dirty.remove(curr)
-                && !flags.is_empty()
-            {
-                self.dirty_queue.swap_remove(index);
-                if let Some(&moved) = self.dirty_queue.get(index) {
+            let (flags, index) = self.dirty[curr];
+            if !flags.is_empty() {
+                self.dirty_queue.swap_remove(index as usize);
+                if let Some(&moved) = self.dirty_queue.get(index as usize) {
                     self.dirty[moved].1 = index;
                 }
             }
@@ -976,7 +1150,9 @@ impl UiTree {
         self.invalidate_affines();
     }
     pub(crate) fn reparent_layer_layout(&mut self, id: NodeId, parent: Option<NodeId>) {
-        let bounds = self.bounds(id).unwrap_or_default();
+        let Some(bounds) = self.bounds(id) else {
+            return;
+        };
         self.layout.reparent(id, parent);
         self.spatial.write(id, self.relative_bounds(id, bounds));
         self.invalidate_affines();
@@ -1110,7 +1286,7 @@ impl UiTree {
         {
             return self.set_text_authoritative(id, text);
         }
-        let NodeKind::Text(current) = &mut self.kinds[id] else {
+        let Some(NodeKind::Text(current)) = self.kinds.get_mut(id) else {
             unreachable!()
         };
         if update(current, text) {
@@ -1149,12 +1325,17 @@ impl UiTree {
         id: NodeId,
         edit: impl FnOnce(&mut NodeKind) -> Option<bool>,
     ) -> Result<Option<bool>, TreeError> {
-        let kind = self.kinds.get_mut(id).ok_or(TreeError::MissingNode)?;
-        let was_text = kind.text_content().is_some();
-        let was_sprite = matches!(kind, NodeKind::Sprite { .. });
-        let was_viewport = matches!(kind, NodeKind::Viewport { .. });
-        let changed = edit(kind);
+        self.links.get(id).ok_or(TreeError::MissingNode)?;
+        let (was_text, was_sprite, was_viewport, changed) = self.kinds.edit(id, |kind| {
+            (
+                kind.text_content().is_some(),
+                matches!(kind, NodeKind::Sprite { .. }),
+                matches!(kind, NodeKind::Viewport { .. }),
+                edit(kind),
+            )
+        });
         if changed == Some(true) {
+            let kind = &self.kinds[id];
             let is_text = kind.text_content().is_some();
             let is_sprite = matches!(kind, NodeKind::Sprite { .. });
             let is_viewport = matches!(kind, NodeKind::Viewport { .. });
@@ -1495,9 +1676,10 @@ impl UiTree {
         !flags.is_empty()
     }
     pub(crate) fn invalidate(&mut self, id: NodeId, flags: DirtyFlags, cause: InvalidationCause) {
-        if let Some((entry, index)) = self.dirty.get_mut(id).filter(|_| !flags.is_empty()) {
+        if !flags.is_empty() && self.links.contains_key(id) {
+            let (entry, index) = &mut self.dirty[id];
             if entry.is_empty() {
-                *index = self.dirty_queue.len();
+                *index = self.dirty_queue.len() as u32;
                 self.dirty_queue.push(id);
             }
             entry.insert(flags);
@@ -1801,10 +1983,8 @@ impl UiTree {
 
     /// Changes how the viewport image fits its box. Returns whether its fit changed.
     pub fn set_viewport_fit(&mut self, id: NodeId, fit: TextureFit) -> Result<bool, TreeError> {
-        let Some(kind) = self.kinds.get_mut(id) else {
-            return Err(TreeError::MissingNode);
-        };
-        let NodeKind::Viewport { fit: current, .. } = kind else {
+        self.links.get(id).ok_or(TreeError::MissingNode)?;
+        let Some(NodeKind::Viewport { fit: current, .. }) = self.kinds.get_mut(id) else {
             return Err(TreeError::NotViewport);
         };
         let changed = update(current, fit);

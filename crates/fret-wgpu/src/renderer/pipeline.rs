@@ -4,7 +4,14 @@ use super::{PassTargetKey, WgpuUiRenderer, primitive_shader::PRIMITIVE_SHADER_PR
 use fret_render::glyph::{GLYPH_MATH_WGSL, glyph_mask_wgsl};
 use fret_render::{BlendMode, FRAME_SHADER_PRELUDE};
 
-pub(super) type PipelineSet = [wgpu::RenderPipeline; 4];
+#[derive(Debug)]
+pub(super) struct PipelineSet {
+    pub(super) simple_quad: wgpu::RenderPipeline,
+    pub(super) quad: wgpu::RenderPipeline,
+    pub(super) sprite: wgpu::RenderPipeline,
+    pub(super) glyph: wgpu::RenderPipeline,
+    pub(super) external: wgpu::RenderPipeline,
+}
 
 const COLOR_MATRIX_CONSTANTS: &[(&str, f64)] = &[("FRET_COLOR_MATRIX", 1.0)];
 
@@ -63,22 +70,31 @@ impl BuiltinShaders {
     }
 
     pub(super) fn pipelines(&self, device: &wgpu::Device, target: PassTargetKey) -> PipelineSet {
-        std::array::from_fn(|index| {
+        let create = |index: usize, label, entry| {
             let (module, layout) = &self.shaders[index];
             pipeline(
                 device,
                 layout,
                 module,
-                Self::SOURCES[index].0,
+                label,
                 target,
                 "vs_main",
                 (
-                    "fs_main",
+                    entry,
                     Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
                     false,
                 ),
             )
-        })
+        };
+        let [quad, sprite, glyph, external] =
+            std::array::from_fn(|index| create(index, Self::SOURCES[index].0, "fs_main"));
+        PipelineSet {
+            simple_quad: create(0, "Fret simple quad", "fs_simple"),
+            quad,
+            sprite,
+            glyph,
+            external,
+        }
     }
 
     pub(super) fn external_shader(&self) -> &wgpu::ShaderModule {
@@ -356,6 +372,11 @@ fn fs_main(input: FretVertex) -> @location(0) vec4<f32> {
     );
     for (index, (name, _)) in BuiltinShaders::SOURCES.into_iter().enumerate() {
         let (module, info) = validate(name, &BuiltinShaders::source(index));
+        if index == 0 {
+            assert!(module.entry_points.iter().any(|point| {
+                point.stage == ShaderStage::Fragment && point.name == "fs_simple"
+            }));
+        }
         if index == 3 {
             let constants = COLOR_MATRIX_CONSTANTS
                 .iter()

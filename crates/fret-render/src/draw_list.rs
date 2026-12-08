@@ -245,6 +245,7 @@ pub struct DrawList {
     id: u64,
     revision_base: u64,
     font_scope: FontScope,
+    capacity_window: crate::capacity::CapacityWindow<12>,
 }
 
 /// Identifies the font cache and its current database revision.
@@ -295,6 +296,7 @@ impl Clone for DrawList {
             id: next_id(&DRAW_LIST_IDS),
             revision_base: self.revision_base,
             font_scope: self.font_scope,
+            capacity_window: Default::default(),
         }
     }
 }
@@ -321,6 +323,7 @@ impl DrawList {
             id: next_id(&DRAW_LIST_IDS),
             revision_base: 0,
             font_scope: FontScope::new(next_font_namespace(), 0),
+            capacity_window: Default::default(),
         }
     }
 
@@ -360,7 +363,11 @@ impl DrawList {
 
     /// Stores optional paint data outside the flat commands, retaining capacity between frames.
     pub fn push_decoration(&mut self, decoration: &QuadDecoration) -> QuadDecorationId {
-        let view = decoration.as_view();
+        self.push_decoration_view(decoration.as_view())
+    }
+
+    /// Stores a borrowed decoration, allowing extraction to project paint-only overrides.
+    pub fn push_decoration_view(&mut self, view: QuadDecorationView<'_>) -> QuadDecorationId {
         let record = QuadDecorationRecord {
             ring_width: view.ring_width,
             ring_offset: view.ring_offset,
@@ -642,6 +649,39 @@ impl DrawList {
         self.clip_polygons.clear();
         self.material_bytes.clear();
         self.transforms.clear();
+    }
+
+    /// Starts a new extraction, retaining the previous frames' capacity high-water marks.
+    /// Oversized buffers are reclaimed after a full window of smaller extractions.
+    pub fn recycle_frame(&mut self) {
+        macro_rules! recycle {
+            ($($column:ident),+ $(,)?) => {{
+                let peak = self.capacity_window.observe([$(self.$column.len()),+]);
+                self.clear();
+                if let Some(peak) = peak {
+                    let mut peak = peak.into_iter();
+                    $(if let Some(target) = crate::capacity::trim_target(
+                        self.$column.capacity(), peak.next().unwrap(),
+                    ) {
+                        self.$column.shrink_to(target);
+                    })+
+                }
+            }};
+        }
+        recycle!(
+            commands,
+            glyphs,
+            icons,
+            decorations,
+            box_shadows,
+            gradient_stops,
+            color_matrices,
+            quad_paint,
+            texture_paint,
+            clip_polygons,
+            material_bytes,
+            transforms
+        );
     }
 
     /// Hashes commands and their referenced side-table contents, including exact float bits.
@@ -1046,6 +1086,31 @@ mod tests {
         relocated.glyphs_mut()[2] = glyph;
         relocated.set_font_scope(FontScope::new(original.font_scope().namespace, 1));
         assert_ne!(hash(&original), hash(&relocated));
+    }
+
+    #[test]
+    fn recycling_trims_oversized_columns_after_the_recent_peak_expires() {
+        let mut list = DrawList::with_capacity(4096, 4096);
+        let font_scope = list.font_scope();
+        for frame in 0..600 {
+            let count = if frame == 0 { 4096 } else { 16 };
+            for _ in 0..count {
+                list.push_quad(
+                    Rect::new(0.0, 0.0, 1.0, 1.0),
+                    Color::WHITE,
+                    Default::default(),
+                    1.0,
+                    Default::default(),
+                );
+            }
+            list.recycle_frame();
+            if frame == 299 {
+                assert_eq!(list.commands.capacity(), 4096);
+            }
+        }
+        assert_eq!(list.commands.capacity(), 20);
+        assert_eq!(list.glyphs.capacity(), 0);
+        assert_eq!(list.font_scope(), font_scope);
     }
 
     #[test]

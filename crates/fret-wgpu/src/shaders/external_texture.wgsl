@@ -172,14 +172,14 @@ fn layer_sample(input: FretVertex, refs: vec4<u32>) -> vec4<f32> {
 
 @fragment
 fn fs_main(input: FretVertex) -> @location(0) vec4<f32> {
-    return external_color(input);
+    return fret_dither_sdr(external_color(input), input.position.xy);
 }
 
 @fragment
 fn fs_darken(input: FretVertex) -> @location(0) vec4<f32> {
     let color = external_color(input);
     if color.a == 0.0 { discard; }
-    return color;
+    return fret_dither_sdr(color, input.position.xy);
 }
 
 @fragment

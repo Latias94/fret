@@ -46,6 +46,132 @@ fn register(cache: &mut TextLayoutCache, name: &str, bytes: &'static [u8]) -> (F
     (families[0].0, id)
 }
 
+#[test]
+fn text_and_text_input_render_the_same_fallback_color_emoji_and_advance() {
+    use fret_core::{
+        FocusMode, UiValue, Utf16Range,
+        layout::{LayoutPass, Length, ViewportMetrics},
+        paint::{PaintCache, extract_draw_list},
+        text::TextVerticalAlign,
+    };
+    use fret_render::{
+        Affine2d, DrawCmd, DrawList, FontResolver, GlyphRunSource, UiSurface,
+        raster::{GlyphRaster, GlyphRasterizer, MAX_MASK_EXTENT},
+    };
+    use swash::scale::image::{Content, Image};
+
+    let mut cache = TextLayoutCache::new();
+    let (_, latin) = register(&mut cache, "Primary", ttf_noto_sans::REGULAR);
+    let (emoji_family, emoji) = register(&mut cache, "Color Emoji", font_test_data::CBDT);
+    cache
+        .font_collection_mut()
+        .set_generic_families(GenericFamily::Emoji, [emoji_family].into_iter());
+
+    let mut rasterizer = GlyphRasterizer::default();
+    for scale in [1.0, 1.5, 2.0] {
+        let mut snapshot = |editing| {
+            let mut tree = UiTree::new();
+            let node = tree.spawn(
+                NodeKind::Text("A😀B".into()),
+                NodeStyle::default().with(|style| {
+                    style.width = Length::Px(160.0);
+                    style.height = Length::Px(64.0);
+                    style.focus_mode = FocusMode::All;
+                }),
+            );
+            if editing {
+                tree.set_text_input(node, Some(Default::default()));
+            }
+            let mut style = tree.node_mut(node).unwrap();
+            assert!(style.apply_property("font-family", &UiValue::Str("Primary".into())));
+            assert!(style.apply_property("font-size", &UiValue::I64(32)));
+            assert!(style.apply_property("text-box-trim", &UiValue::Str("none".into())));
+            assert!(tree.set_text_vertical_align(node, Some(TextVerticalAlign::Top)));
+            tree.layout(
+                LayoutPass::new(ViewportMetrics::new([160.0, 64.0]))
+                    .with_text(&mut cache, scale)
+                    .for_surface(UiSurface::ScreenOverlay {
+                        width: 160.0,
+                        height: 64.0,
+                        scale_factor: scale,
+                    }),
+            );
+            if editing {
+                assert!(tree.set_focus_in(node, node));
+            }
+
+            let mut draws = DrawList::new();
+            extract_draw_list(
+                &tree,
+                node,
+                &mut cache,
+                &mut PaintCache::new(),
+                scale,
+                &mut draws,
+            );
+            let [a, smile, b] = draws.glyphs() else {
+                panic!("expected one glyph for each grapheme");
+            };
+            for (glyph, face) in [(a, latin), (smile, emoji), (b, latin)] {
+                assert_ne!(glyph.key.glyph_id, 0);
+                assert_eq!(cache.font(glyph.key.font_id).unwrap().face.data.id(), face);
+            }
+            assert!(draws.commands().iter().any(|command| matches!(
+                command,
+                DrawCmd::GlyphRun {
+                    source: GlyphRunSource::Text { start, count },
+                    tint_color_glyphs: false,
+                    ..
+                } if *start <= 1 && 1 < start + count
+            )));
+            let placement = GlyphRaster::screen(scale, Affine2d::IDENTITY)
+                .unwrap()
+                .placement(*smile, 0.0)
+                .unwrap();
+            let mut image = Image::new();
+            let bitmap = rasterizer
+                .scale(
+                    cache.font_scope(),
+                    cache.resolve_font(smile.key.font_id).unwrap(),
+                    placement.variant,
+                    MAX_MASK_EXTENT,
+                )
+                .unwrap()
+                .render_into(&mut image)
+                .unwrap();
+            assert_eq!(image.content, Content::Color);
+            assert!(
+                image
+                    .data
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|rgba| rgba[3] > 0 && rgba[0] != rgba[2])
+            );
+
+            let advance = if editing {
+                let mut caret = |unit| {
+                    tree.bounds_for_range_utf16(node, Utf16Range::new(unit, unit), &mut cache)
+                        .unwrap()
+                        .x
+                };
+                caret(3) - caret(1)
+            } else {
+                b.x - smile.x
+            };
+            assert!(advance > 0.0);
+            (smile.key, smile.x - a.x, advance, bitmap.bounds, image.data)
+        };
+        let label = snapshot(false);
+        let field = snapshot(true);
+        assert_eq!(
+            (label.0, label.1, label.3, label.4),
+            (field.0, field.1, field.3, field.4)
+        );
+        assert!((label.2 - field.2).abs() < 1.0 / scale);
+    }
+}
+
 fn text_node() -> (TreeId, NodeId) {
     let mut tree = UiTree::new();
     (

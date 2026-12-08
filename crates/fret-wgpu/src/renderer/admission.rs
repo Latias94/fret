@@ -1,4 +1,7 @@
-use super::{BackdropState, Geometry, PreparedPass, RenderError, layers::PixelRegion};
+use fret_render::{BlendMode, DrawCmd, DrawList};
+
+use super::layers::PixelRegion;
+use super::{BackdropState, Geometry, LayerState, PreparedPass, RenderError, bucket_extent};
 
 /// Per-pass limits for Fret-owned compositing attachments. The host owns quotas shared
 /// across mounts, pass states, submissions and its own render targets.
@@ -106,6 +109,109 @@ impl AttachmentBudget {
         self.samples = total;
         Ok(())
     }
+}
+
+/// Proves admission without extracting geometry when command and attachment upper bounds fit.
+pub(super) fn needs_compositing_preflight(
+    list: &DrawList,
+    pass: &PreparedPass,
+    retained_layers: Option<&LayerState>,
+    retained_backdrop: bool,
+) -> bool {
+    let limits = pass.signature.admission;
+    let max_extent = pass.max_texture_dimension;
+    let surface_fits = pass.pixel_extent.into_iter().all(|side| side <= max_extent);
+    let mut clip_depth = 0_u64;
+    let mut layer_depth = 0_u64;
+    let mut layers = 0_u64;
+    let mut blurs = 0_u64;
+    let clip_limit = u64::from(limits.max_clip_paths);
+    for command in list.commands() {
+        match *command {
+            DrawCmd::PushClip(_) => {
+                clip_depth += 1;
+                if clip_depth > clip_limit {
+                    return true;
+                }
+            }
+            DrawCmd::PopClip => clip_depth = clip_depth.saturating_sub(1),
+            DrawCmd::PushLayer {
+                opacity,
+                blend_mode,
+                ..
+            } => {
+                layers += 1;
+                layer_depth += 1;
+                if layers > u64::from(limits.max_isolated_layers)
+                    || layer_depth > u64::from(limits.max_nesting_depth)
+                    || (!surface_fits && (opacity > 0.0 || blend_mode == BlendMode::DstIn))
+                {
+                    return true;
+                }
+            }
+            DrawCmd::PopLayer => layer_depth = layer_depth.saturating_sub(1),
+            DrawCmd::BackdropBlur {
+                radius,
+                opacity,
+                corners,
+                ..
+            } if !pass.signature.world_space
+                && radius.is_finite()
+                && radius > 0.0
+                && opacity > 0.0 =>
+            {
+                blurs += 1;
+                let physical_radius = f64::from(radius) * f64::from(pass.signature.scale);
+                if !surface_fits
+                    || blurs > u64::from(limits.max_backdrop_blurs)
+                    || physical_radius.ceil() as u64 > u64::from(limits.max_blur_radius)
+                    || (clip_depth == clip_limit && corners != Default::default())
+                {
+                    return true;
+                }
+            }
+            DrawCmd::Sprite { paint, .. } | DrawCmd::ExternalTexture { paint, .. }
+                if clip_depth == clip_limit
+                    && paint
+                        .and_then(|id| list.texture_paint(id))
+                        .is_some_and(|paint| paint.corners != Default::default()) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+
+    if layers == 0 && blurs == 0 {
+        return false;
+    }
+    let limit = max_extent;
+    let extent = bucket_extent(pass.pixel_extent, None, limit);
+    let mut upper_extent = [extent.width, extent.height];
+    if retained_backdrop && blurs != 0 {
+        upper_extent = [limit; 2];
+    } else if layers != 0
+        && let Some(retained) = retained_layers
+    {
+        for layer in retained.textures.iter().flatten() {
+            let extent = layer.view.texture().size();
+            upper_extent[0] = upper_extent[0].max(extent.width.min(limit));
+            upper_extent[1] = upper_extent[1].max(extent.height.min(limit));
+        }
+    }
+    // A blur can keep one root scene and three copies per scene-backed layer.
+    // Each capture uses up to u32::BITS levels (its stride is 1 << reductions)
+    // and two filter attachments. Bound all of them at the largest extent.
+    let copies = if blurs == 0 {
+        layers
+    } else {
+        1 + 3 * layers + blurs * u64::from(u32::BITS + 2)
+    };
+    u32::try_from(copies).ok().is_none_or(|copies| {
+        AttachmentBudget::new(limits, limit)
+            .reserve(upper_extent, copies)
+            .is_err()
+    })
 }
 
 pub(super) fn admit_attachments(

@@ -4,13 +4,19 @@ use std::{
     any::Any,
     borrow::Cow,
     num::NonZeroU64,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
-use fret_render::{AlphaMode, ColorTransfer};
+use fret_render::{
+    AlphaMode, ColorTransfer,
+    capacity::{CapacityWindow, trim_target},
+};
 
 use super::{
-    RenderError,
+    RenderError, UiPassState,
     clip::GpuClip,
     instances::MaterialInstance,
     uniforms::{Globals, binding_size},
@@ -47,6 +53,10 @@ pub(super) fn frame_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
 pub(super) struct FrameBuffers {
     pub instances: wgpu::Buffer,
     pub clips: wgpu::Buffer,
+    window: CapacityWindow<2>,
+    usage: [usize; 2],
+    trim_peak: Option<[usize; 2]>,
+    retained: CapacityWindow<12>,
 }
 
 impl FrameBuffers {
@@ -58,6 +68,16 @@ impl FrameBuffers {
                 "Fret instances",
             ),
             clips: storage_buffer(device, size_of::<GpuClip>() as u64, "Fret clips"),
+            window: CapacityWindow::default(),
+            usage: [0; 2],
+            trim_peak: None,
+            retained: CapacityWindow::default(),
+        }
+    }
+
+    pub fn observe_reuse(&mut self) {
+        if let Some(peak) = self.window.observe(self.usage) {
+            self.trim_peak = Some(peak);
         }
     }
 
@@ -68,17 +88,48 @@ impl FrameBuffers {
         clip_bytes: u64,
         limit: u64,
     ) -> bool {
-        let mut grew = false;
-        for (buffer, bytes, label) in [
-            (&mut self.instances, instance_bytes, "Fret instances"),
-            (&mut self.clips, clip_bytes, "Fret clips"),
-        ] {
-            if bytes > buffer.size() {
-                *buffer = storage_buffer(device, bytes.next_power_of_two().min(limit), label);
-                grew = true;
+        self.usage = [instance_bytes as usize, clip_bytes as usize];
+        self.observe_reuse();
+        // Reclaim storage when publishing new data. A prepare-signature hit can keep
+        // its existing buffers and bind groups without recollecting or uploading.
+        let trim_peak = self.trim_peak.take();
+        let mut resized = false;
+        for (index, (buffer, bytes, minimum, label)) in [
+            (
+                &mut self.instances,
+                instance_bytes,
+                size_of::<MaterialInstance>(),
+                "Fret instances",
+            ),
+            (
+                &mut self.clips,
+                clip_bytes,
+                size_of::<GpuClip>(),
+                "Fret clips",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let current = buffer.size();
+            let capacity = if bytes > current {
+                bytes.next_power_of_two().min(limit)
+            } else if let Some(target) = trim_peak.and_then(|peak| {
+                trim_target(
+                    current as usize,
+                    peak[index].max(bytes as usize).max(minimum),
+                )
+            }) {
+                (target.next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT as usize) as u64).min(current)
+            } else {
+                current
+            };
+            if capacity != current {
+                *buffer = storage_buffer(device, capacity, label);
+                resized = true;
             }
         }
-        grew
+        resized
     }
 
     pub fn bind_group(
@@ -112,6 +163,40 @@ impl FrameBuffers {
     }
 }
 
+impl UiPassState {
+    pub(super) fn observe_retained_capacity(&mut self, device: &wgpu::Device) {
+        let geometry = &mut self.geometry;
+        macro_rules! observe {
+            ($($column:expr),+ $(,)?) => {
+                if let Some(peak) = self.frame_buffers.retained.observe([$($column.len()),+]) {
+                    let mut peak = peak.into_iter();
+                    $(if let Some(target) = trim_target($column.capacity(), peak.next().unwrap()) {
+                        $column.shrink_to(target);
+                    })+
+                }
+            };
+        }
+        observe!(
+            self.resources,
+            geometry.clips,
+            geometry.clip_records,
+            geometry.polygon_planes,
+            geometry.transform_stack,
+            geometry.transforms,
+            geometry.transform_ids,
+            geometry.backdrops,
+            geometry.render_slots,
+            geometry.gpu_clips,
+            self.revisions.textures,
+            self.revisions.materials,
+        );
+        self.uniforms
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .observe_prepare(device);
+    }
+}
+
 fn storage_buffer(device: &wgpu::Device, size: u64, label: &str) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
@@ -119,6 +204,97 @@ fn storage_buffer(device: &wgpu::Device, size: u64, label: &str) -> wgpu::Buffer
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     })
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod retained_capacity_tests {
+    use super::*;
+    use crate::{PassTargetKey, WgpuUiRenderer};
+    use fret_core::{
+        NodeKind, NodeStyle, UiTree,
+        paint::{PaintCache, extract_draw_list},
+        text::TextLayoutCache,
+    };
+    use fret_render::{Color, DrawList, Rect, UiSurface};
+
+    #[test]
+    fn repeated_subtree_mounts_reuse_small_pass_storage_after_a_large_frame() {
+        let (adapter, device, queue) = super::super::noop_device();
+        let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+        let target = PassTargetKey::new(wgpu::TextureFormat::Rgba8Unorm);
+        renderer
+            .pipelines
+            .insert(target, renderer.shaders.pipelines(&device, target));
+        let mut pass = renderer.create_pass_state();
+        let surface = UiSurface::Offscreen {
+            width: 128.0,
+            height: 128.0,
+            scale_factor: 1.0,
+        };
+        let mut list = DrawList::new();
+        for index in 0..1024 {
+            list.push_quad(
+                Rect::new(
+                    (index % 32) as f32 * 4.0,
+                    (index / 32) as f32 * 4.0,
+                    4.0,
+                    4.0,
+                ),
+                Color::WHITE,
+                Default::default(),
+                1.0,
+                Default::default(),
+            );
+        }
+        let large = renderer
+            .prepare(&mut pass, &queue, &list, target, surface)
+            .unwrap();
+        let oversized = pass.frame_buffers.instances.size();
+        assert!(oversized >= large.instance_upload_bytes - size_of::<GpuClip>() as u64);
+        let mut tree = UiTree::new();
+        let mut text = TextLayoutCache::new();
+        let mut paint = PaintCache::new();
+        let mut first_small = None;
+        let mut trimmed = None;
+        for cycle in 0..100 {
+            let root = tree.spawn(
+                NodeKind::Box,
+                NodeStyle::default().with(|style| style.background = Color::WHITE),
+            );
+            let _ = tree
+                .node_mut(root)
+                .unwrap()
+                .set_bounds(Rect::new(0.0, 0.0, 8.0, 8.0));
+            extract_draw_list(&tree, root, &mut text, &mut paint, 1.0, &mut list);
+            let updated = renderer
+                .prepare(&mut pass, &queue, &list, target, surface)
+                .unwrap();
+            assert_eq!(updated.draw_calls, 1);
+            let small = *first_small.get_or_insert(updated.instance_upload_bytes);
+            assert_eq!(updated.instance_upload_bytes, small);
+            for _ in 0..6 {
+                assert_eq!(
+                    renderer
+                        .prepare(&mut pass, &queue, &list, target, surface)
+                        .unwrap()
+                        .instance_upload_bytes,
+                    0
+                );
+            }
+            let capacity = pass.frame_buffers.instances.size();
+            if cycle >= 86 {
+                assert!(capacity < oversized / 32);
+                assert_eq!(capacity, *trimmed.get_or_insert(capacity));
+            }
+            assert!(tree.remove_subtree(root));
+            text.prune_removed(&tree);
+            queue.submit([]);
+        }
+        println!(
+            "GPU instance buffer: {oversized} B after spike, {} B after 100 mount/drop cycles",
+            trimmed.unwrap()
+        );
+    }
 }
 
 pub(super) fn texture_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
@@ -436,6 +612,7 @@ pub(super) struct TextureBinding {
 pub(super) struct TextureSlot {
     pub geometry_revision: u64,
     pub flags: u32,
+    content_revision: AtomicU64,
     binding: SlotBinding,
 }
 
@@ -460,6 +637,7 @@ impl TextureSlot {
         Self {
             geometry_revision,
             flags,
+            content_revision: AtomicU64::new(0),
             binding: SlotBinding::Published(Arc::new(Mutex::new(binding))),
         }
     }
@@ -468,8 +646,17 @@ impl TextureSlot {
         Self {
             geometry_revision,
             flags,
+            content_revision: AtomicU64::new(0),
             binding: SlotBinding::Candidate(Mutex::new(CandidateBinding::Pending(binding))),
         }
+    }
+
+    pub(super) fn mark_updated(&self) {
+        self.content_revision.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn content_revision(&self) -> u64 {
+        self.content_revision.load(Ordering::Relaxed)
     }
 
     fn published_binding(&self) -> Option<PublishedBinding> {

@@ -16,8 +16,8 @@ use crate::layout::{
 };
 
 use super::{
-    CursorIcon, Dirty, FocusMode, NodeId, NodeMap, PAINT_A11Y, PAINT_HIT, PointerFilter,
-    STYLE_LAYOUT, UiTree, UiValue, update, update_sparse,
+    CursorIcon, DenseColumn, Dirty, FocusMode, NodeId, NodeMap, PAINT_A11Y, PAINT_HIT,
+    PointerFilter, STYLE_LAYOUT, UiTree, UiValue, release_column, update, update_sparse,
 };
 
 mod decoration;
@@ -102,10 +102,22 @@ impl ClipPath {
 
 // Each property declares its default, invalidation and storage once. NodeStyle is an authored
 // value. The runtime updates the corresponding retained column directly.
+macro_rules! store_cold {
+    ($self:ident, $id:ident, $column:ident, $value:expr) => {
+        update_cold(
+            &mut $self.presence_bits[$id],
+            Cold::$column,
+            &mut $self.$column,
+            $id,
+            $value,
+        )
+    };
+}
+
 macro_rules! style_columns {
     ($value:ident, $length:ident;
      flags { $($(#[$bdoc:meta])* $bfield:ident: $bit:ident [$bdirty:expr] => $bname:literal $(|| $bderived:ident)?,)+ }
-     dense { $($column:ident: $row:ident $([ $bits:ident ])? {
+     dense { $($column:ident: $row:ident as $storage:ident $([ $bits:ident ])? {
         $($(#[$doc:meta])* $field:ident: $ty:ty [$dirty:expr] = $default:expr
             $(=> $name:pat => $read:expr)?,)+
      })+ }
@@ -160,9 +172,15 @@ macro_rules! style_columns {
             })+
         }
 
+        #[allow(non_camel_case_types)]
+        #[derive(Clone, Copy)]
+        #[repr(u8)]
+        enum Cold { $($scolumn,)+ $($ocolumn,)+ grid, calcs, cursors }
+
         #[derive(Debug, Default)]
         pub(crate) struct StyleColumns {
-            $(pub(crate) $column: NodeMap<$row>,)+
+            $(pub(crate) $column: $storage<$row>,)+
+            presence_bits: DenseColumn<u64>,
             $(pub(crate) $scolumn: Column<$sty>,)+
             $(pub(crate) $ocolumn: Column<$oty>,)+
             pub(crate) grid: Column<GridStyle>,
@@ -222,42 +240,63 @@ macro_rules! style_columns {
         }
 
         impl StyleColumns {
+            $(pub(crate) fn $sfield(&self, id: NodeId) -> Option<&$sty> {
+                self.get_cold(Cold::$scolumn, &self.$scolumn, id)
+            })+
+
+            $(pub(crate) fn $ofield(&self, id: NodeId) -> Option<&$oty> {
+                self.get_cold(Cold::$ocolumn, &self.$ocolumn, id)
+            })+
+
+            pub(crate) fn release_heap_columns(self, record: &mut dyn FnMut(&'static str, &mut dyn FnMut())) {
+                $(release_column(record, concat!("styles.", stringify!($column)), self.$column);)+
+                $(release_column(record, concat!("styles.", stringify!($scolumn)), self.$scolumn);)+
+                $(release_column(record, concat!("styles.", stringify!($ocolumn)), self.$ocolumn);)+
+                release_column(record, "styles.presence_bits", self.presence_bits);
+                release_column(record, "styles.grid", self.grid);
+                release_column(record, "styles.calcs", self.calcs);
+                release_column(record, "styles.cursors", self.cursors);
+            }
+
             pub(crate) fn box_clip_path(&self, id: NodeId) -> Option<&ClipPath> {
                 (self.flags[id].display != Display::Contents)
-                    .then(|| self.clip_paths.get(id))
+                    .then(|| self.clip_path(id))
                     .flatten()
             }
 
             pub(super) fn insert(&mut self, id: NodeId, style: NodeStyle) {
                 $(self.$column.insert(id, $row { $($bits: NodeBits::empty(),)? $($field: style.$field,)+ });)+
+                self.presence_bits.insert(id, 0);
                 self.write_bits(id, &style);
                 self.write_cold(id, style);
             }
 
             pub(super) fn remove(&mut self, id: NodeId) {
-                $(self.$column.remove(id);)+
-                $(self.$scolumn.remove(id);)+
-                $(self.$ocolumn.remove(id);)+
-                self.grid.remove(id);
-                self.calcs.remove(id);
-                self.cursors.remove(id);
+                let bits = std::mem::take(&mut self.presence_bits[id]);
+                $(if Cold::$scolumn.present(bits) { self.$scolumn.remove(id); })+
+                $(if Cold::$ocolumn.present(bits) { self.$ocolumn.remove(id); })+
+                if Cold::grid.present(bits) { self.grid.remove(id); }
+                if Cold::calcs.present(bits) { self.calcs.remove(id); }
+                if Cold::cursors.present(bits) { self.cursors.remove(id); }
+                self.flags.remove(id);
             }
 
             pub(super) fn snapshot(&self, id: NodeId) -> Option<NodeStyle> {
-                $(let $column = self.$column.get(id)?;)+
-                let grid = self.grid.get(id);
+                self.flags.get(id)?;
+                $(let $column = &self.$column[id];)+
+                let grid = self.grid_style(id);
                 Some(NodeStyle {
                     focus_mode: self.flags[id].focus_mode(),
                     $($bfield: self.flags[id].bits.contains(NodeBits::$bit),)+
                     $($($field: $column.$field,)+)+
-                    $($sfield: self.$scolumn.get(id).copied().unwrap_or_else(|| $sdefault),)+
-                    $($ofield: self.$ocolumn.get(id).cloned(),)+
+                    $($sfield: self.$sfield(id).copied().unwrap_or_else(|| $sdefault),)+
+                    $($ofield: self.$ofield(id).cloned(),)+
                     grid_template_rows: grid.map_or_else(Vec::new, |grid| grid.grid_template_rows.clone()),
                     grid_template_columns: grid.map_or_else(Vec::new, |grid| grid.grid_template_columns.clone()),
                     grid_auto_rows: grid.map_or_else(Vec::new, |grid| grid.grid_auto_rows.clone()),
                     grid_auto_columns: grid.map_or_else(Vec::new, |grid| grid.grid_auto_columns.clone()),
                     cursor: self.authored_cursor(id),
-                    calcs: self.calcs.get(id).cloned().unwrap_or_default(),
+                    calcs: self.calc_lengths(id).cloned().unwrap_or_default(),
                 })
             }
 
@@ -283,8 +322,8 @@ macro_rules! style_columns {
             fn write_cold(&mut self, id: NodeId, style: NodeStyle) -> Dirty {
                 let mut flags = Dirty::empty();
                 let style = style.normalized();
-                $(if set_nondefault(&mut self.$scolumn, id, style.$sfield, $sdefault) { flags |= $sdirty; })+
-                $(if update_sparse(&mut self.$ocolumn, id, style.$ofield) { flags |= $odirty; })+
+                $(if store_cold!(self, id, $scolumn, (style.$sfield != $sdefault).then_some(style.$sfield)) { flags |= $sdirty; })+
+                $(if store_cold!(self, id, $ocolumn, style.$ofield) { flags |= $odirty; })+
                 self.flags[id].bits.set(NodeBits::SCROLL_DISABLED, style.scroll_mode == ScrollMode::Never);
                 let grid = GridStyle {
                     grid_template_rows: style.grid_template_rows,
@@ -292,7 +331,7 @@ macro_rules! style_columns {
                     grid_auto_rows: style.grid_auto_rows,
                     grid_auto_columns: style.grid_auto_columns,
                 };
-                if update_sparse(&mut self.grid, id, (!grid.is_empty()).then_some(grid)) {
+                if store_cold!(self, id, grid, (!grid.is_empty()).then_some(grid)) {
                     flags |= STYLE_LAYOUT;
                 }
                 if self.store_calcs(id, style.calcs) { flags |= STYLE_LAYOUT; }
@@ -301,7 +340,10 @@ macro_rules! style_columns {
             }
 
             pub(super) fn apply_property(&mut self, id: NodeId, name: &str, $value: &UiValue) -> Option<Dirty> {
-                let mut calcs = self.calcs.remove(id).unwrap_or_default();
+                let mut calcs = if Cold::calcs.present(self.presence_bits[id]) {
+                    self.presence_bits[id] &= !Cold::calcs.mask();
+                    self.calcs.remove(id).unwrap_or_default()
+                } else { CalcLengths::default() };
                 let dirty = self.apply_style_property(id, name, $value, &mut calcs);
                 self.store_calcs(id, calcs);
                 dirty
@@ -319,8 +361,11 @@ macro_rules! style_columns {
                         (changed, $bdirty)
                     },)+
                     $($($($name => (update(&mut self.$column[id].$field, if *$value == UiValue::Null { $default } else { $read }), $dirty),)?)*)+
-                    $($($sname => (set_nondefault(&mut self.$scolumn, id, if *$value == UiValue::Null { $sdefault } else { $sread }, $sdefault), $sdirty),)?) +
-                    $($($oname => (update_sparse(&mut self.$ocolumn, id, if *$value == UiValue::Null { None } else { $oread }), $odirty),)?) +
+                    $($($sname => {
+                        let value = if *$value == UiValue::Null { $sdefault } else { $sread };
+                        (store_cold!(self, id, $scolumn, (value != $sdefault).then_some(value)), $sdirty)
+                    },)?) +
+                    $($($oname => (store_cold!(self, id, $ocolumn, if *$value == UiValue::Null { None } else { $oread }), $odirty),)?) +
                     "cursor" => (self.set_authored_cursor(id, read_cursor($value)?), Dirty::HIT),
                     "grid-template-rows" | "grid-template-columns" => (
                         self.edit_grid(id, |grid| Some(update(if name == "grid-template-rows" {
@@ -345,32 +390,34 @@ macro_rules! style_columns {
                         (update(&mut row.overflow_x, overflow) | update(&mut row.overflow_y, overflow), Dirty::ALL)
                     }
                     _ => if let Some(side) = border_width_side(name) {
-                        let mut next = self.border_widths.get(id).copied().unwrap_or_default();
+                        let mut next = self.border_width_overrides(id).copied().unwrap_or_default();
                         next[side] = optional_pixels($value)?;
-                        (set_nondefault(&mut self.border_widths, id, next, [None; 4]), STYLE_LAYOUT)
+                        (store_cold!(self, id, border_widths, (next != [None; 4]).then_some(next)), STYLE_LAYOUT)
                     } else if let Some(side) = border_inline_side(name) {
-                        let mut next = self.border_inline_widths.get(id).copied().unwrap_or_default();
+                        let mut next = self.border_inline_widths(id).copied().unwrap_or_default();
                         next[side] = optional_pixels($value)?;
-                        (set_nondefault(&mut self.border_inline_widths, id, next, [None; 2]), STYLE_LAYOUT)
+                        (store_cold!(self, id, border_inline_widths, (next != [None; 2]).then_some(next)), STYLE_LAYOUT)
                     } else if let Some(corner) = corner_field(name) {
                         (update(corner(&mut self.visual[id].corners), optional_pixels($value)?.unwrap_or_default()), PAINT_HIT)
                     } else if let Some(edit) = DecorationEdit::parse(name, $value) {
                         (self.edit_decoration(id, |decoration| edit.apply(decoration))?, Dirty::PAINT)
                     } else {
                         let (edge, side) = edge_property(name)?;
-                        let (column, default, dirty) = match edge {
-                            LayoutEdge::Inset => (&mut self.inset, EdgeInsets::default(), STYLE_LAYOUT),
-                            LayoutEdge::Padding => (&mut self.padding, EdgeInsets::ZERO, STYLE_LAYOUT),
-                            LayoutEdge::Margin => (&mut self.margin, EdgeInsets::ZERO, STYLE_LAYOUT),
-                            LayoutEdge::ScrollPadding => (&mut self.scroll_paddings, EdgeInsets::ZERO, Dirty::HIT),
-                            LayoutEdge::ScrollMargin => (&mut self.scroll_margins, EdgeInsets::ZERO, Dirty::HIT),
+                        let (bit, column, default, dirty) = match edge {
+                            LayoutEdge::Inset => (Cold::inset, &mut self.inset, EdgeInsets::default(), STYLE_LAYOUT),
+                            LayoutEdge::Padding => (Cold::padding, &mut self.padding, EdgeInsets::ZERO, STYLE_LAYOUT),
+                            LayoutEdge::Margin => (Cold::margin, &mut self.margin, EdgeInsets::ZERO, STYLE_LAYOUT),
+                            LayoutEdge::ScrollPadding => (Cold::scroll_paddings, &mut self.scroll_paddings, EdgeInsets::ZERO, Dirty::HIT),
+                            LayoutEdge::ScrollMargin => (Cold::scroll_margins, &mut self.scroll_margins, EdgeInsets::ZERO, Dirty::HIT),
                         };
-                        let next = read_edge(column.get(id).copied().unwrap_or(default), side, $length()?, *$value == UiValue::Null)?;
-                        (set_nondefault(column, id, next, default), dirty)
+                        let bits = &mut self.presence_bits[id];
+                        let old = if bit.present(*bits) { column[id] } else { default };
+                        let next = read_edge(old, side, $length()?, *$value == UiValue::Null)?;
+                        (update_cold(bits, bit, column, id, (next != default).then_some(next)), dirty)
                     },
                 };
                 if name == "scroll-mode" {
-                    let disabled = self.scroll_modes.get(id) == Some(&ScrollMode::Never);
+                    let disabled = self.scroll_mode(id) == Some(&ScrollMode::Never);
                     self.flags[id].bits.set(NodeBits::SCROLL_DISABLED, disabled);
                 }
                 Some(if changed { flags } else { Dirty::empty() })
@@ -417,8 +464,31 @@ struct NodeCursor {
     interaction: Option<CursorIcon>,
 }
 
-fn set_nondefault<T: PartialEq>(column: &mut Column<T>, id: NodeId, value: T, default: T) -> bool {
-    update_sparse(column, id, (value != default).then_some(value))
+impl Cold {
+    fn mask(self) -> u64 {
+        1 << self as u8
+    }
+
+    fn present(self, bits: u64) -> bool {
+        bits & self.mask() != 0
+    }
+}
+
+fn update_cold<T: PartialEq>(
+    bits: &mut u64,
+    bit: Cold,
+    column: &mut Column<T>,
+    id: NodeId,
+    value: Option<T>,
+) -> bool {
+    if value.is_some() {
+        *bits |= bit.mask();
+    } else if bit.present(*bits) {
+        *bits &= !bit.mask();
+    } else {
+        return false;
+    }
+    update_sparse(column, id, value)
 }
 
 fn read_focus_mode(value: &UiValue) -> Option<FocusMode> {
@@ -445,7 +515,7 @@ style_columns! {
         stop_scroll: STOP_SCROLL [Dirty::HIT] => "stop-scroll",
     }
     dense {
-      flags: NodeFlags [bits] {
+      flags: NodeFlags as NodeMap [bits] {
         display: Display [Dirty::ALL] = Display::default() => "display" =>
             parse_enum!(v, Display, "none" => None, "flex" => Flex, "grid" => Grid, "contents" => Contents),
         overflow_x: Overflow [Dirty::ALL] = Overflow::Visible => "overflow-x" => read_overflow(v)?,
@@ -470,7 +540,7 @@ style_columns! {
                 "additive" => Additive, "darken" => Darken, "lighten" => Lighten,
                 "subtract" => Subtract, "dst-in" => DstIn),
       }
-      layout: LayoutStyle {
+      layout: LayoutStyle as DenseColumn {
         width: Length [STYLE_LAYOUT] = Length::Auto => "width" => read_length()?,
         height: Length [STYLE_LAYOUT] = Length::Auto => "height" => read_length()?,
         min_width: Length [STYLE_LAYOUT] = Length::Auto => "min-width" => read_length()?,
@@ -498,7 +568,7 @@ style_columns! {
             parse_enum!(v, Position, "relative" => Relative, "absolute" => Absolute, "sticky" => Sticky),
         gap: Length [STYLE_LAYOUT] = Length::Px(0.0) => "gap" => read_length()?,
       }
-      visual: VisualStyle {
+      visual: VisualStyle as DenseColumn {
         background: Color [Dirty::PAINT] = Color::TRANSPARENT => "background" | "bg" => typed_value!(v, Color)?,
         border_color: Color [Dirty::PAINT] = Color::TRANSPARENT => "border-color" => typed_value!(v, Color)?,
         text_color: Color [Dirty::PAINT] = Color::BLACK => "color" | "text-color" => typed_value!(v, Color)?,
@@ -717,15 +787,31 @@ pub(super) struct StyleKeys {
 }
 
 impl StyleColumns {
+    fn get_cold<'a, T>(&self, bit: Cold, column: &'a Column<T>, id: NodeId) -> Option<&'a T> {
+        bit.present(*self.presence_bits.get(id)?)
+            .then(|| column.get(id))
+            .flatten()
+    }
+
+    pub(crate) fn calc_lengths(&self, id: NodeId) -> Option<&CalcLengths> {
+        self.get_cold(Cold::calcs, &self.calcs, id)
+    }
+
+    pub(crate) fn grid_style(&self, id: NodeId) -> Option<&GridStyle> {
+        self.get_cold(Cold::grid, &self.grid, id)
+    }
+
     pub(crate) fn edit_decoration(
         &mut self,
         id: NodeId,
         edit: impl FnOnce(&mut QuadDecoration) -> Option<bool>,
     ) -> Option<bool> {
-        if let Some(decoration) = self.decorations.get_mut(id) {
+        if Cold::decorations.present(self.presence_bits[id]) {
+            let decoration = &mut self.decorations[id];
             let changed = edit(decoration)?;
             if changed && *decoration == QuadDecoration::default() {
                 self.decorations.remove(id);
+                self.presence_bits[id] &= !Cold::decorations.mask();
             }
             return Some(changed);
         }
@@ -733,8 +819,23 @@ impl StyleColumns {
         let changed = edit(&mut decoration)?;
         if changed {
             self.decorations.insert(id, decoration);
+            self.presence_bits[id] |= Cold::decorations.mask();
         }
         Some(changed)
+    }
+
+    pub(crate) fn remove_primary_shadow(&mut self, id: NodeId, inset: bool) -> bool {
+        if !Cold::decorations.present(self.presence_bits[id]) {
+            return false;
+        }
+        let mut slot = self.decorations.remove(id);
+        let removed = remove_primary_shadow(&mut slot, inset);
+        if let Some(decoration) = slot {
+            self.decorations.insert(id, decoration);
+        } else {
+            self.presence_bits[id] &= !Cold::decorations.mask();
+        }
+        removed
     }
 
     pub(super) fn keys(&self, id: NodeId, direction: Direction) -> StyleKeys {
@@ -745,25 +846,33 @@ impl StyleColumns {
                 flags.pointer_filter,
                 self.visual[id].corners,
                 self.painted_border(id, direction),
-                self.hit_slops.get(id).copied().unwrap_or(EdgeInsets::ZERO),
+                self.hit_slop(id).copied().unwrap_or(EdgeInsets::ZERO),
                 self.authored_cursor(id),
             ),
         }
     }
 
     pub(crate) fn authored_cursor(&self, id: NodeId) -> Option<CursorIcon> {
-        self.cursors.get(id)?.authored
+        self.get_cold(Cold::cursors, &self.cursors, id)?.authored
     }
 
     pub(crate) fn cursor(&self, id: NodeId) -> Option<CursorIcon> {
-        let cursor = self.cursors.get(id)?;
+        let cursor = self.get_cold(Cold::cursors, &self.cursors, id)?;
         cursor.interaction.or(cursor.authored)
     }
 
     fn set_authored_cursor(&mut self, id: NodeId, cursor: Option<CursorIcon>) -> bool {
-        let mut row = self.cursors.get(id).copied().unwrap_or_default();
+        let mut row = self
+            .get_cold(Cold::cursors, &self.cursors, id)
+            .copied()
+            .unwrap_or_default();
         row.authored = cursor;
-        set_nondefault(&mut self.cursors, id, row, NodeCursor::default())
+        store_cold!(
+            self,
+            id,
+            cursors,
+            (row != NodeCursor::default()).then_some(row)
+        )
     }
 
     pub(crate) fn set_interaction_cursor(
@@ -771,14 +880,21 @@ impl StyleColumns {
         id: NodeId,
         cursor: Option<CursorIcon>,
     ) -> bool {
-        let mut row = self.cursors.get(id).copied().unwrap_or_default();
+        let mut row = self
+            .get_cold(Cold::cursors, &self.cursors, id)
+            .copied()
+            .unwrap_or_default();
         row.interaction = cursor;
-        set_nondefault(&mut self.cursors, id, row, NodeCursor::default())
+        store_cold!(
+            self,
+            id,
+            cursors,
+            (row != NodeCursor::default()).then_some(row)
+        )
     }
 
     pub(crate) fn painted_border(&self, id: NodeId, direction: Direction) -> BorderWidths {
-        self.paint_borders
-            .get(id)
+        self.paint_border(id)
             .copied()
             .unwrap_or_else(|| self.layout_border(id, direction))
     }
@@ -788,10 +904,12 @@ impl StyleColumns {
         id: NodeId,
         edit: impl FnOnce(&mut GridStyle) -> Option<bool>,
     ) -> Option<bool> {
-        if let Some(grid) = self.grid.get_mut(id) {
+        if Cold::grid.present(self.presence_bits[id]) {
+            let grid = &mut self.grid[id];
             let changed = edit(grid)?;
             if changed && grid.is_empty() {
                 self.grid.remove(id);
+                self.presence_bits[id] &= !Cold::grid.mask();
             }
             return Some(changed);
         }
@@ -799,14 +917,15 @@ impl StyleColumns {
         let changed = edit(&mut grid)?;
         if changed {
             self.grid.insert(id, grid);
+            self.presence_bits[id] |= Cold::grid.mask();
         }
         Some(changed)
     }
 
     pub(crate) fn reveal(&self, id: NodeId) -> [Option<f32>; 2] {
         [
-            self.reveal_widths.get(id).copied(),
-            self.reveal_heights.get(id).copied(),
+            self.reveal_width(id).copied(),
+            self.reveal_height(id).copied(),
         ]
     }
 
@@ -818,13 +937,13 @@ impl StyleColumns {
         let [x, y] = flags.clip_axes();
         let gutters = x != y
             && matches!(
-                self.scroll_modes.get(id),
+                self.scroll_mode(id),
                 Some(ScrollMode::Always | ScrollMode::Reserve)
             );
         let [scroll_x, scroll_y] = flags.scroll_axes();
         [
-            x || gutters && scroll_y || self.reveal_widths.contains_key(id),
-            y || gutters && scroll_x || self.reveal_heights.contains_key(id),
+            x || gutters && scroll_y || Cold::reveal_widths.present(self.presence_bits[id]),
+            y || gutters && scroll_x || Cold::reveal_heights.present(self.presence_bits[id]),
         ]
     }
 
@@ -877,7 +996,7 @@ impl StyleColumns {
                 .flatten()
                 .for_each(&mut add);
             }
-            if let Some(grid) = self.grid.get(id) {
+            if let Some(grid) = self.grid_style(id) {
                 grid.grid_template_rows
                     .iter()
                     .chain(&grid.grid_template_columns)
@@ -889,7 +1008,7 @@ impl StyleColumns {
             }
             calcs.retain(&used);
         }
-        update_sparse(&mut self.calcs, id, (!calcs.is_empty()).then_some(calcs))
+        store_cold!(self, id, calcs, (!calcs.is_empty()).then_some(calcs))
     }
 }
 

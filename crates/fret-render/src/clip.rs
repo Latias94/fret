@@ -424,6 +424,35 @@ impl<'a> ClipContour<'a> {
         (x && self.bounds.width <= 0.0) || (y && self.bounds.height <= 0.0)
     }
 
+    /// Returns the box between the corner ellipses, inset by a local AA margin.
+    #[must_use]
+    pub fn safe_inner_rect(self, margin: f32) -> Option<Rect> {
+        if self.polygon.is_some() || self.axes != [true; 2] || self.is_empty() {
+            return None;
+        }
+        let inner = |contour: Self| {
+            let bounds = contour.bounds;
+            let (rx, ry) = if contour.elliptical {
+                let (rx, ry) = padding_radii(contour.radii, contour.insets);
+                let scale = padding_scale(bounds, rx, ry);
+                (rx.map(|r| r * scale), ry.map(|r| r * scale))
+            } else {
+                (contour.radii, contour.radii)
+            };
+            let left = bounds.x + rx[0].max(rx[3]) + margin;
+            let right = bounds.x + bounds.width - rx[1].max(rx[2]) - margin;
+            let top = bounds.y + ry[0].max(ry[1]) + margin;
+            let bottom = bounds.y + bounds.height - ry[2].max(ry[3]) - margin;
+            (left < right && top < bottom).then(|| Rect::new(left, top, right - left, bottom - top))
+        };
+        let bounds = inner(self)?;
+        if let Some(outer) = self.outer_boundary() {
+            bounds.intersection(inner(outer)?)
+        } else {
+            Some(bounds)
+        }
+    }
+
     /// Conservative surface bounds. Re-expand an open local axis before testing each world axis.
     #[must_use]
     #[inline]
@@ -770,5 +799,24 @@ mod tests {
 
         let squeezed = resolve([31.0, 0.0, 0.0, 4.0], 20.0);
         assert_eq!(squeezed.outer_boundary().unwrap().bounds, bounds);
+    }
+
+    #[test]
+    fn safe_inner_rect_uses_the_resolved_elliptical_radii() {
+        let contour = ClipBox::padding_box(
+            Rect::new(0.0, 0.0, 64.0, 48.0),
+            Corners::all(10.0),
+            BorderWidths([6.0, 2.0, 4.0, 1.0]),
+            [true; 2],
+        )
+        .resolve(None);
+        assert!(contour.is_elliptical());
+        assert_eq!(
+            contour.safe_inner_rect(1.0),
+            Some(Rect::new(11.0, 11.0, 42.0, 26.0))
+        );
+
+        let circle = ClipBox::new(Rect::new(0.0, 0.0, 16.0, 16.0), Corners::all(8.0));
+        assert_eq!(circle.resolve(None).safe_inner_rect(1.0), None);
     }
 }

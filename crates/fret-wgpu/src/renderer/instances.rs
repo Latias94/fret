@@ -121,7 +121,7 @@ const _: () = {
 impl Pipeline {
     fn words(self) -> u32 {
         let bytes = match self {
-            Self::Quad => size_of::<QuadInstance>(),
+            Self::SimpleQuad | Self::Quad => size_of::<QuadInstance>(),
             Self::Glyph(_) | Self::PrivateGlyph(_) => size_of::<GlyphInstance>(),
             Self::Sprite(_) | Self::External(_) | Self::Backdrop(_) | Self::Layer(_) => {
                 size_of::<ImageInstance>()
@@ -286,7 +286,7 @@ mod tests {
         let mut batcher = Batcher::default();
         batcher.begin();
         for (count, row, pipeline) in [
-            (10_000, 0.0, Pipeline::Quad),
+            (10_000, 0.0, Pipeline::SimpleQuad),
             (2_000, 2.0, Pipeline::Glyph(0)),
         ] {
             for index in 0..count {

@@ -552,13 +552,13 @@ template Test {
     assert!(!ui.reshape_tracking_overflowed());
 
     ui.track_text_reshapes(1);
-    for label in ["first", "second"] {
+    for (label, value) in [("first", "Different 1"), ("second", "Different 2")] {
         let id = ui.tree.find_by_key(ui.root(), label).unwrap();
         assert!(
             ui.tree
                 .node_mut(id)
                 .unwrap()
-                .apply_property("value", &"Different".into())
+                .apply_property("value", &value.into())
         );
     }
     ui.pump(Duration::ZERO).unwrap();
