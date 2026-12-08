@@ -407,10 +407,13 @@ impl BaseRuntime {
                     self.collection(id).is_some_and(|collection| {
                         collection.editor_owner(&self.controls[id]) == Some(target)
                             && (collection.open.presented
-                                && collection.active.is_some()
-                                && (collection.kind == ControlKind::Autocomplete
-                                    && collection.explicit_highlight
-                                    || collection.kind == ControlKind::Combobox)
+                                && (collection
+                                    .pending_focus_index_for_seat(input.tree, input.event.seat())
+                                    .is_some()
+                                    || collection.active.is_some()
+                                        && (collection.kind == ControlKind::Autocomplete
+                                            && collection.explicit_highlight
+                                            || collection.kind == ControlKind::Combobox))
                                 || collection.multi_combobox()
                                     && !collection.loading
                                     && !collection.filter_query.is_empty()
@@ -722,6 +725,12 @@ impl BaseRuntime {
             let Some(collection) = self.collection(id) else {
                 return false;
             };
+            if collection
+                .pending_focus_index_for_seat(input.tree, seat)
+                .is_some()
+            {
+                return true;
+            }
             let index =
                 collection.current_index(input.tree, self.controls[id].accepted_value(), seat);
             if collection.multi_combobox()

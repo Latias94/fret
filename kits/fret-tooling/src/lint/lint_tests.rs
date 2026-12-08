@@ -1217,3 +1217,75 @@ template Main {
         0,
     );
 }
+
+#[test]
+fn w133_virtual_collection_adapter_contract() {
+    // 1. Conditional @virtual(..., when: ...) viewport with unguarded `for ... @virtual` -> W133
+    count(
+        r#"template Main {
+    param virtualized: Bool = false
+    select @virtual(adapter: "select.options", when: virtualized) {
+        button @part(trigger) { label: "Pick" }
+        box @part(content) {
+            for item @virtual(adapter: "select.options", capacity: 16) {
+                box @part(option) { text(item.label) }
+            }
+        }
+    }
+}"#,
+        "W133",
+        1,
+    );
+
+    // 2. Conditional @virtual(..., when: ...) viewport with guarded `if (virtualized) { for ... @virtual }` -> W133 = 0
+    count(
+        r#"template Main {
+    param virtualized: Bool = false
+    select @virtual(adapter: "select.options", when: virtualized) {
+        button @part(trigger) { label: "Pick" }
+        box @part(content) {
+            if (virtualized) {
+                for item @virtual(adapter: "select.options", capacity: 16) {
+                    box @part(option) { text(item.label) }
+                }
+            }
+        }
+    }
+}"#,
+        "W133",
+        0,
+    );
+
+    // 3. Virtual command_palette omitting authored-results -> W133
+    count(
+        r#"template Main {
+    command_palette @virtual(adapter: "command-palette.options") {
+        box @part(content) {
+            text_input @part(input) { aria-label: "Filter" }
+            for item @virtual(adapter: "command-palette.options", capacity: 16) {
+                button @part(option) { label: item.label }
+            }
+        }
+    }
+}"#,
+        "W133",
+        1,
+    );
+
+    // 4. Virtual command_palette with authored-results enabled -> W133 = 0
+    count(
+        r#"template Main {
+    command_palette @virtual(adapter: "command-palette.options") {
+        authored-results: true
+        box @part(content) {
+            text_input @part(input) { aria-label: "Filter" }
+            for item @virtual(adapter: "command-palette.options", capacity: 16) {
+                button @part(option) { label: item.label }
+            }
+        }
+    }
+}"#,
+        "W133",
+        0,
+    );
+}

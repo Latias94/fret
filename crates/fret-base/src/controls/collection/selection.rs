@@ -290,7 +290,7 @@ impl Collection {
             return !self.multi_combobox()
                 || tree.can_interact_for_seat(surface, seat, node, Interaction::Edit);
         }
-        if self.editable() && !self.authored_palette {
+        if !self.external && self.editable() && !self.authored_palette {
             return self.parts.input.is_some_and(|editor| {
                 tree.can_interact_for_seat(surface, seat, editor, Interaction::Edit)
             });

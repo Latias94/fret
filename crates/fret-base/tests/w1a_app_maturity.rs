@@ -518,6 +518,95 @@ fn virtual_portal_combobox_keeps_highlight_and_commits_the_key_during_remote_sea
 }
 
 #[test]
+fn virtual_combobox_blocks_enter_until_pending_reveal_mounts() {
+    let (base, tree, store, mount) = mount_virtual(
+        r#"
+        @fret(1)
+        template Main {
+            box { width: 320px; height: 240px
+                combobox { key: "combo"; default-value: null;
+                    text_input @part(input) { key: "editor"; width: 160px; height: 28px }
+                    test_viewport @part(content) @virtual(adapter: "test.rows") { key: "popup"; width: 160px; height: 96px
+                        for row @virtual(adapter: "test.rows", capacity: 2) {
+                            box @part(option) { item-key: row; width: 120px; height: 32px }
+                        }
+                    }
+                }
+            }
+        }
+    "#,
+        || vec![viewport(AdapterTopology::Fixed, 2)],
+    );
+    let mut ui = Scene {
+        base,
+        tree,
+        store,
+        mount,
+        epoch: 0,
+    };
+    let id = ui.base.control(ui.node("combo")).unwrap();
+    let root = ui.root();
+    assert!(
+        ui.base.set_collection_items_by_key(
+            &mut ui.tree,
+            id,
+            [7_u64, 8, 9]
+                .into_iter()
+                .map(|key| CollectionItem::new_typed(key, key.to_string()))
+                .collect()
+        )
+    );
+    ui.layout();
+    let hit = ui.point("editor");
+    ui.press(PointerId::Mouse, hit);
+    ui.release(PointerId::Mouse, hit);
+    assert!(ui.base.focus_collection_item_by_key(
+        &mut ui.tree,
+        root,
+        id,
+        &9_u64.into(),
+        SeatId::PRIMARY
+    ));
+    assert_eq!(
+        ui.base
+            .collection(id)
+            .unwrap()
+            .pending_focus_index(&ui.tree),
+        Some(2)
+    );
+    // Enter must wait while key 9 is still offscreen and unmounted.
+    ui.key(KeyCode::Enter);
+    assert_eq!(ui.base.state(id).unwrap().accepted_value(), &UiValue::Null);
+    assert!(
+        ui.base
+            .stage_collection_window(
+                &ui.tree,
+                &mut ui.mount,
+                id,
+                "test.rows",
+                window(2, 2..3, 0..3)
+            )
+            .unwrap()
+    );
+    ui.base
+        .flush(&mut ui.tree, &mut ui.store, &mut ui.mount)
+        .unwrap();
+    ui.layout();
+    assert_eq!(
+        ui.base
+            .collection(id)
+            .unwrap()
+            .pending_focus_index(&ui.tree),
+        None
+    );
+    ui.key(KeyCode::Enter);
+    assert_eq!(
+        ui.base.state(id).unwrap().accepted_value(),
+        &UiValue::U64(9)
+    );
+}
+
+#[test]
 fn carousel_controls_swipe_and_deadline_pause() {
     let mut ui = Scene::new(
         r#"
