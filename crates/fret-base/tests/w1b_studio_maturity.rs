@@ -214,7 +214,8 @@ template Main {
             stroke: KeyStroke::logical(
                 KeyCode::Character("a".into()),
                 Modifiers {
-                    ctrl: true,
+                    ctrl: !cfg!(target_os = "macos"),
+                    meta: cfg!(target_os = "macos"),
                     ..Default::default()
                 },
             ),
