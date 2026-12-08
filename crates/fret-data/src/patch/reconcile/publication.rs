@@ -1,11 +1,40 @@
 use super::controller::RetainedCandidatePaths;
 use super::*;
+use crate::patch::events::StagedActions;
 
 #[derive(Default)]
 struct MountBatch {
     metrics: Option<crate::frame::SurfaceFrameInput>,
     drain_actions: bool,
     replacement: Option<(MountToken, Arc<CompiledModule>)>,
+    allow_direct: bool,
+}
+
+impl PreparedApply {
+    fn layout_only() -> Self {
+        Self {
+            replacement: None,
+            container_sites: None,
+            themes: None,
+            spans: None,
+            prior: None,
+            derived: 0,
+            notifications: FxHashMap::default(),
+            closing_layers: SmallVec::new(),
+            plan: ApplyPlan::Reconcile(PreparedReconcile {
+                reset_state: false,
+                initial: false,
+                initial_parent: None,
+                interaction_limits: None,
+                preflight_presence: false,
+                desired: None,
+                keymap: None,
+                retained: GpuAdmissionBudget::default(),
+                definitions: None,
+                tokens: None,
+            }),
+        }
+    }
 }
 
 impl DataStore {
@@ -46,7 +75,17 @@ impl DataStore {
         metrics: Option<crate::frame::SurfaceFrameInput>,
         drain_actions: bool,
     ) -> Result<crate::frame::PublishedBatch> {
-        self.publish_mounts_with(tree, mounts, metrics, drain_actions, &mut ())
+        self.publish_mount_batch(
+            tree,
+            mounts,
+            MountBatch {
+                metrics,
+                drain_actions,
+                allow_direct: true,
+                ..Default::default()
+            },
+            &mut (),
+        )
     }
 
     #[doc(hidden)]
@@ -150,10 +189,42 @@ impl DataStore {
         self.retire_local_edit_occupants(tree);
         self.release_delivered_projections(tree);
         let mut store = self.begin_publication();
+        if batch.allow_direct
+            && !mounts.is_empty()
+            && batch
+                .metrics
+                .is_none_or(|input| store.surface_metrics_unchanged(tree, input))
+            && mounts
+                .iter()
+                .all(|mount| mount.can_flush_layout_directly(tree, &store))
+            && store.can_publish_layout_directly(tree, None, true)
+        {
+            store.start_atomic_publish([]);
+            let actions = store.stage_frame_actions(tree, !batch.drain_actions);
+            store.hold_staged_action_projections(
+                tree,
+                actions.actions.iter().map(|item| &item.action),
+            );
+            tree.consume_published_input(actions.consumed.0, actions.consumed.1);
+            store.sync_tree_language(tree);
+            for mount in &mut mounts {
+                mount.flush_changes(tree, &mut store, 0);
+            }
+            store.flush(tree);
+            if batch.metrics.is_none() && store.settle_focus_requests(tree, None) {
+                for mount in &mut mounts {
+                    mount.refresh_selectors(tree, &mut store);
+                }
+            }
+            let id = store.finish_publication(tree);
+            drop(store);
+            return Ok(self.deliver_mount_batch(tree, id, batch.drain_actions, actions));
+        }
         let staged = store.prepare_mount(MountToken::default(), |store| {
             if let Some(input) = batch.metrics {
                 input.publish_metrics(tree, store);
             }
+            store.stage_ingress();
             let actions = store.stage_frame_actions(tree, !batch.drain_actions);
             store.settle_on(None, Some(tree))?;
             Ok(actions)
@@ -244,8 +315,18 @@ impl DataStore {
         }
         let id = store.finish_publication(tree);
         drop(store);
+        Ok(self.deliver_mount_batch(tree, id, batch.drain_actions, actions))
+    }
+
+    fn deliver_mount_batch(
+        &mut self,
+        tree: &mut UiTree,
+        id: crate::patch::PublishBatchId,
+        drain_actions: bool,
+        mut actions: StagedActions,
+    ) -> crate::frame::PublishedBatch {
         self.retire_local_edit_occupants(tree);
-        let (actions, confirmations, settlements) = if batch.drain_actions {
+        let (actions, confirmations, settlements) = if drain_actions {
             if let Some(mut deferred) = self.deferred_frame_actions.remove(&tree.id()) {
                 deferred.append(actions);
                 actions = deferred;
@@ -263,12 +344,12 @@ impl DataStore {
             (Vec::new(), Vec::new(), settlements)
         };
         self.remember_local_receipts(tree, &settlements);
-        Ok(crate::frame::PublishedBatch {
+        crate::frame::PublishedBatch {
             id,
             actions,
             confirmations,
             settlements,
-        })
+        }
     }
 
     fn prepare_mounts(
@@ -352,8 +433,17 @@ impl DataStore {
         let writes = FxHashSet::default();
         let force_reconcile = controllers.pending(tree, self, mount);
         let revision = self.staged_revision();
-        let mut result = mount
-            .prepare_apply(
+        let applied = if batch.replacement.is_none()
+            && !force_reconcile
+            && themes.is_none()
+            && mount.can_flush_layout_directly(tree, self)
+            && self.can_publish_layout_directly(tree, Some(mount.token), false)
+        {
+            // Controllers still stage outputs, validate admission, and commit in the
+            // enclosing batch. The retained mount has no journaled changes of its own.
+            Ok(PreparedApply::layout_only())
+        } else {
+            mount.prepare_apply(
                 tree,
                 self,
                 program.map(|program| (Arc::clone(program), &writes)),
@@ -365,11 +455,12 @@ impl DataStore {
                     previous_candidate,
                 },
             )
-            .map_err(|error| {
-                program
-                    .map_or_else(|| mount.source(), |program| &program.source)
-                    .attach_error_source(error.into())
-            });
+        };
+        let mut result = applied.map_err(|error| {
+            program
+                .map_or_else(|| mount.source(), |program| &program.source)
+                .attach_error_source(error.into())
+        });
         let output_revision = self.staged_revision();
         let mut controller_inputs = FxHashSet::default();
         if let Ok(prepared) = &mut result

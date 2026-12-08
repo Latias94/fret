@@ -1,10 +1,26 @@
 //! Fine-grained reactive [`DataStore`] (`ADR-0006`).
 
+mod attribution;
+mod columns;
+mod compat;
+mod computed;
 mod diagnostics;
+mod direct;
+mod format;
+mod ingress;
 mod snapshot;
 
+pub use attribution::{WriteAttribution, WriteSource};
+pub(crate) use columns::ValueColumns;
 pub use diagnostics::{BindingSubscriber, InspectedValue, InspectionWriteError, PathInspection};
+pub use ingress::StoreIngressQueue;
 pub use snapshot::DataSnapshot;
+
+use attribution::{AttributionUndo, Attributions};
+use columns::SavedValue;
+use computed::{DependentList, RankedWork};
+use format::BufferedFormat;
+use ingress::Ingress;
 
 use crate::{
     SourceSpan,
@@ -13,7 +29,10 @@ use crate::{
         MaterialResolution,
     },
     environment::{NAMES as SURFACE_ENV_NAMES, SurfaceEnvironment},
-    expr::{CompiledExpr as Expr, EvalError, EvalScratch, NodeMetrics, PathAccess, VectorChannel},
+    expr::{
+        CompiledExpr as Expr, EvalError, EvalFault, EvalScratch, NodeMetrics, PathAccess,
+        VectorChannel,
+    },
     frame::{ConfirmationRequest, PublishedAction, SettlementOutcome},
     i18n::Localizer,
     macros::{accessors, data_records},
@@ -26,8 +45,9 @@ use crate::{
         INPUT_DEVICE_PATH, MountId, PathId, PathInterner, PathKey, PathOrigin,
         PathOrigin::{Asset, Host, Local, Token},
         PathPrivacy, REDUCED_MOTION_PATH, UiValue, UiValueCodec, ValueKey, ValueKind, ValueSlots,
-        is_asset_path, is_system_token, replace_row_field, row_field, row_key, token_path,
-        unique_row_index, value_at, value_is_finite, values_equal,
+        borrow_stored_scalar, borrow_stored_text, is_asset_path, is_system_token,
+        replace_row_field, row_field, row_key, token_path, unique_row_index, value_at,
+        value_is_finite, values_equal,
     },
 };
 use UiValue::{Bool, I64, Null, Str};
@@ -45,8 +65,7 @@ use slotmap::{SlotMap, SparseSecondaryMap, new_key_type};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 use std::{
-    cmp::Reverse,
-    collections::{BTreeMap, BinaryHeap},
+    collections::BTreeMap,
     fmt,
     iter::successors,
     mem,
@@ -85,6 +104,27 @@ pub(crate) struct LocalKind {
 impl LocalKind {
     pub(crate) fn accepts(self, kind: ValueKind) -> bool {
         kind == self.kind || self.nullable && kind == ValueKind::Null
+    }
+}
+
+impl PathState {
+    pub(crate) fn check_read_fault(&self) -> Result<(), EvalError> {
+        match self.fault {
+            Some(fault) if self.secret.is_none() => Err(EvalError::Arithmetic(fault)),
+            _ => Ok(()),
+        }
+    }
+
+    fn can_buffer_format(&self) -> bool {
+        use crate::lowering::types::Type;
+
+        self.secret.is_none()
+            && self.local_type.as_ref().is_none_or(|ty| {
+                matches!(
+                    ty.graph.get_type(ty.graph.nonnull(ty.id)),
+                    Some(Type::Scalar(_, ValueKind::Str) | Type::Value | Type::RowKey)
+                ) && ty.accepts_kind(ValueKind::Str)
+            })
     }
 }
 
@@ -153,6 +193,7 @@ struct MountRuntime {
     watched_rows: FxHashSet<PathId>,
     projected: FxHashSet<PathId>,
     next_projections: FxHashSet<PathId>,
+    schema: Option<Box<compat::MountSchema>>,
 }
 
 #[derive(Debug, Default)]
@@ -208,9 +249,12 @@ data_records! {
     [Default] struct NodeSubscriptions {
         bindings: SmallVec<[BindingId; 2]>, owner: MountToken, max_string_bytes: Option<usize>,
     }
-    [PartialEq] pub(crate) struct Computed { pub expr: Expr, pub max_string_bytes: usize, pub span: SourceSpan, pub authored: bool }
+    [PartialEq] pub(crate) struct Computed {
+        pub expr: Expr, pub max_string_bytes: usize, pub span: SourceSpan, pub authored: bool,
+        buffered: Option<BufferedFormat>,
+    }
     [Clone, Default] pub(crate) struct PathState {
-        computed: Option<Arc<Computed>>, revision: u64, rank: u32, origin: PathOrigin,
+        computed: Option<Arc<Computed>>, revision: u64, rank_index: u32, origin: PathOrigin,
         initialized: bool, queued: bool, secret: Option<UiValue>, extern_refs: Option<(Extern, u32)>, local_kind: Option<LocalKind>, local_type: Option<crate::lowering::types::LinkedType>,
         state_default: Option<Arc<Expr>>, state_edited: bool, input_generation: u64, pub(crate) fault: Option<crate::expr::EvalFault>,
     }
@@ -241,17 +285,28 @@ data_records! {
         system_locale: Option<(Direction, SmolStr)>,
     }
 }
-type Dependents = SmallVec<[PathId; 2]>;
-type Topology = (FxHashSet<PathId>, FxHashMap<PathId, Dependents>);
-type Work = BinaryHeap<Reverse<(u32, PathId)>>;
+type Topology = FxHashMap<PathId, DependentList>;
+type ProjectionUpdates = SmallVec<[(PathId, UiValue, PathId); 4]>;
+
+enum DerivedValue {
+    Value(UiValue),
+    Formatted,
+}
+
+#[derive(Default)]
+struct ParkedReaders {
+    work: SmallVec<[PathId; 4]>,
+    seen: FxHashSet<PathId>,
+}
+
 #[derive(Default)]
 struct StoreState {
     interner: PathInterner,
     actions: ActionInterner,
-    values: Vec<UiValue>,
+    values: ValueColumns,
     paths: Vec<PathState>,
     topology: Topology,
-    derived_work: Work,
+    derived_work: RankedWork,
     localizer: Option<Box<dyn Localizer>>,
     environment: Environment,
     projections: FxHashMap<PathId, RowProjection>,
@@ -327,9 +382,9 @@ struct Journal {
     temporary_cursor: u32,
     added: SmallVec<[PathId; 4]>,
     actions: usize,
-    touched: FxHashMap<PathId, (PathState, UiValue)>,
-    topology: Option<Topology>,
-    work: Work,
+    touched: FxHashMap<PathId, (PathState, SavedValue)>,
+    topology: Option<(Topology, RankedWork)>,
+    attributions: AttributionUndo,
     environment: Environment,
     projected: FxHashSet<PathId>,
     input_registered: bool,
@@ -608,6 +663,7 @@ impl TreeSubscriptions {
 impl Computed {
     accessors! {
         pub(crate) fn new(expr: Expr, limit: Option<usize>, span: SourceSpan) -> Self = Self {
+            buffered: BufferedFormat::compile(&expr),
             expr, max_string_bytes: limit.unwrap_or(usize::MAX),
             span: limit.map_or(SourceSpan::default(), |_| span),
             authored: false,
@@ -730,7 +786,7 @@ impl Subscriptions {
         &mut self,
         path: PathId,
         old: Option<&UiValue>,
-        value: &UiValue,
+        values: ValueSlots<'_>,
         include: impl Fn(MountToken) -> bool,
     ) {
         let Some(readers) = self.paths.get(&path) else {
@@ -745,7 +801,7 @@ impl Subscriptions {
             return;
         }
         let before = old.and_then(|value| ValueKey::selector_key(value).ok());
-        let after = ValueKey::selector_key(value).ok();
+        let after = ValueKey::selector_key(value_at(values, path)).ok();
         if before != after {
             for key in [before, after].into_iter().flatten() {
                 for &(id, _) in readers.selectors.get(&key).into_iter().flatten() {
@@ -796,7 +852,7 @@ impl Subscriptions {
             } else if binding.previous.is_none() { binding.enqueue(id, &mut self.work, Forced); }
         };
         fn insert(&mut self, node: NodeId, owner: MountToken, (prop, expr, seed): BindingInput, values: ValueSlots<'_>, (is_presence, privacy_generation, effect): (bool, u64, Option<BindingEffect>)) -> Option<BindingId> = {
-            expr.dependencies().all(|path| values.get(path).is_some()).then_some(())?;
+            expr.dependencies().all(|path| values.contains(path)).then_some(())?;
             let id = self.bindings.insert(Binding {
                 node,
                 prop,
@@ -978,7 +1034,11 @@ pub struct DataStore {
     retiring_projections: FxHashMap<TreeId, FxHashSet<PathId>>,
     pub(crate) events: FxHashMap<(TreeId, NodeId), RegisteredEvents>,
     scratch: EvalScratch,
-    projection_work: SmallVec<[(PathId, UiValue); 4]>,
+    formatted: String,
+    parked_readers: ParkedReaders,
+    projection_work: ProjectionUpdates,
+    ingress: Option<Ingress>,
+    attributions: Option<Attributions>,
     journal: Option<Journal>,
     publication: Option<MountPublication>,
     batch: Option<PublicationBatch>,
@@ -994,7 +1054,8 @@ impl Default for DataStore {
     accessors! {
         fn default() -> Self = Self {
             id: StoreId(next_id()), value_revision: 0, privacy_generation: 0, evaluation_faults: EvaluationFaultCounts::default(), trees: FxHashMap::default(), surface_env: BTreeMap::new(), surface_removals: FxHashMap::default(), scratch: EvalScratch::default(),
-            projection_work: SmallVec::new(), journal: None, publication: None, batch: None, choreography_wakes: FxHashMap::default(), retired_deltas: FxHashMap::default(), mounts: FxHashMap::default(), watches: FxHashMap::default(),
+            formatted: String::new(), parked_readers: ParkedReaders::default(), projection_work: SmallVec::new(), ingress: None, attributions: None,
+            journal: None, publication: None, batch: None, choreography_wakes: FxHashMap::default(), retired_deltas: FxHashMap::default(), mounts: FxHashMap::default(), watches: FxHashMap::default(),
             row_watches: FxHashMap::default(), dropped_mounts: Arc::default(), local_edits: FxHashMap::default(),
             retiring_projections: FxHashMap::default(), events: FxHashMap::default(),
             published_begins: FxHashMap::default(), confirmation_decisions: Vec::new(),
@@ -1004,7 +1065,7 @@ impl Default for DataStore {
             materials: Default::default(), material_sources: FxHashMap::default(), material_paint_revisions: FxHashMap::default(),
             gpu_device_limits: None, gpu_surface_limits: FxHashMap::default(),
             state: StoreState {
-                values: vec![I64(0)], environment: Environment { locale_revision: Some(None), ..Environment::default() },
+                values: ValueColumns::with_locale(), environment: Environment { locale_revision: Some(None), ..Environment::default() },
                 paths: vec![PathState { origin: Token, initialized: true, ..PathState::default() }],
                 ..StoreState::default()
             },
@@ -1142,6 +1203,9 @@ impl DataStore {
         for mount in batch.new_mounts {
             self.remove_mount(mount);
         }
+        if let Some(ingress) = &mut self.ingress {
+            ingress.finish(batch.stage == PublicationStage::PhaseBAtomicPublish);
+        }
         Some(batch.id)
     }
 
@@ -1220,9 +1284,10 @@ impl DataStore {
         Some(receipts.swap_remove(index))
     }
 
-    /// Whether the next publication has actions, confirmation decisions, or retired edits to release.
+    /// Whether the next publication has input, ingress writes, or receipts to release.
     pub fn has_pending_publication(&self, tree: &UiTree) -> bool {
         tree.has_input_output()
+            || self.has_pending_ingress()
             || self.deferred_frame_actions.contains_key(&tree.id())
             || self
                 .confirmation_decisions
@@ -1235,6 +1300,9 @@ impl DataStore {
 
     fn end_publication(&mut self, tree: &mut UiTree, committed: bool) -> PublishBatchId {
         let batch = self.batch.take().expect("active frame publication");
+        if let Some(ingress) = &mut self.ingress {
+            ingress.finish(committed);
+        }
         tree.record_diagnostic(FrameDiagnosticRecord::PublicationBatch {
             batch_id: batch.id.0,
             committed,
@@ -1483,14 +1551,14 @@ impl DataStore {
                 self.notify(path, Some(&old), changed);
                 continue;
             }
-            let value = value_at(self.state.value_slots(), path);
+            let values = self.state.value_slots();
             self.trees.retain(|&id, subs| {
                 if !subs.removed.is_live() {
                     return false;
                 }
                 if id == tree {
                     subs.subs
-                        .changed_for(path, Some(&old), value, |token| token != owner);
+                        .changed_for(path, Some(&old), values, |token| token != owner);
                 } else {
                     subs.subs.changed(path, Some(&old));
                 }
@@ -1938,7 +2006,7 @@ impl DataStore {
         }
         if !self.set_source(path, value) && changed {
             self.state.paths[index].revision = self.state.paths[index].revision.wrapping_add(1);
-            let old = self.state.values[index].clone();
+            let old = self.state.values.owned(index);
             self.value_changed(path, Some(&old), None);
         }
     }
@@ -2172,10 +2240,7 @@ impl DataStore {
         if let Some(published) = self.take_surface_environment(tree, surface) {
             for path in published.paths {
                 self.reset_source(path);
-                self.state.topology.1.remove(&path);
-                let index = self.state.interner.remove(path, true);
-                self.state.paths[index] = PathState::default();
-                self.state.values[index] = Null;
+                self.remove_path_slot(path);
             }
         }
     }
@@ -2234,7 +2299,7 @@ impl DataStore {
         match (privacy, slot.secret.as_ref()) {
             (PathPrivacy::Secret, None) => {
                 self.touch(path);
-                let value = self.state.values[index].clone();
+                let value = self.state.values.owned(index);
                 if !self.write(path, Null) {
                     let slot = &mut self.state.paths[index];
                     slot.revision = slot.revision.wrapping_add(1);
@@ -2316,12 +2381,12 @@ impl DataStore {
         /// Reads the value through the trusted host API.
         pub fn get(&self, path: PathId) -> Option<&UiValue> = {
             let index = self.state.interner.index(path)?;
-            self.state.paths[index].secret.as_ref().or(Some(&self.state.values[index]))
+            Some(self.state.paths[index].secret.as_ref().unwrap_or_else(|| &self.state.values[index]))
         };
         /// Reads a path through the same privacy boundary as a declarative binding.
         pub fn public_value(&self, path: PathId) -> Option<&UiValue> = {
             let index = self.state.interner.index(path)?;
-            self.state.paths[index].secret.is_none().then_some(&self.state.values[index])
+            self.state.paths[index].secret.is_none().then(|| &self.state.values[index])
         };
         pub fn privacy(&self, path: PathId) -> Option<PathPrivacy> = Some(match self.slot(path)?.secret {
             Some(_) => PathPrivacy::Secret, None => PathPrivacy::Public,
@@ -2384,10 +2449,28 @@ impl DataStore {
             }
             Ok(self.key(path))
         };
-        pub fn get_typed<T: UiValueCodec>(&self, key: PathKey<T>) -> Option<T> = self.get(key.id()).and_then(T::decode);
+        pub fn get_typed<T: UiValueCodec>(&self, key: PathKey<T>) -> Option<T> = {
+            let index = self.state.interner.index(key.id())?;
+            if let Some(secret) = &self.state.paths[index].secret { return T::decode(secret); }
+            if let Some(value) = self.state.values.unboxed(index) { return T::decode(&value); }
+            T::decode(&self.state.values[index])
+        };
         /// Reads through a typed key without cloning or allocating an owned value.
-        pub fn get_typed_ref<T: UiValueCodec>(&self, key: PathKey<T>) -> Option<T::Borrowed<'_>> =
-            self.get(key.id()).and_then(T::borrow);
+        pub fn get_typed_ref<T: UiValueCodec>(&self, key: PathKey<T>) -> Option<T::Borrowed<'_>> = {
+            let index = self.state.interner.index(key.id())?;
+            if let Some(secret) = &self.state.paths[index].secret { return T::borrow(secret); }
+            let values = &self.state.values;
+            if let Some(value) = values.unboxed(index) { return borrow_stored_scalar::<T>(value); }
+            match values.text(index) {
+                Some(text) => borrow_stored_text::<T>(text),
+                None => T::borrow(&values[index]),
+            }
+        };
+        /// A recoverable fault on a public path, independent of the last successful value.
+        pub fn path_fault(&self, path: PathId) -> Option<EvalFault> = {
+            let fault = self.slot(path)?.fault?;
+            (!self.is_diagnostic_redacted(path)).then_some(fault)
+        };
         #[must_use]
         pub fn set_typed<T: UiValueCodec>(&mut self, key: PathKey<T>, value: T) -> bool =
             value.encode().is_some_and(|value| self.set(key.id(), value));
@@ -2402,7 +2485,8 @@ impl DataStore {
             slot.initialized = false;
             slot.state_default = None;
             slot.state_edited = false;
-            self.write(path, Null);
+            let cleared = slot.fault.take().is_some() && slot.secret.is_none();
+            if !self.write(path, Null) && cleared { self.value_changed(path, None, None); }
         };
         pub(crate) fn set_local_kind(&mut self, path: PathId, kind: Option<LocalKind>) -> () = {
             let Some(index) = self.state.interner.index(path) else { return; };
@@ -2419,8 +2503,13 @@ impl DataStore {
                 codec.decode(value).is_some_and(|decoded| self.accepts_value(path, &decoded))
             } else { self.accepts_value(path, value) };
         pub(crate) fn path_kind(&self, path: PathId) -> Option<ValueKind> = {
-            self.slot(path)?.declared_kind()
-                .or_else(|| self.public_value(path).map(ValueKind::from).filter(|kind| *kind != ValueKind::Null))
+            let index = self.state.interner.index(path)?;
+            let slot = &self.state.paths[index];
+            slot.declared_kind().or_else(|| {
+                if slot.secret.is_some() { return None; }
+                let kind = self.state.values.kind(index);
+                (kind != ValueKind::Null).then_some(kind)
+            })
         };
         pub(crate) fn register_extern(&mut self, name: &str, contract: Extern) -> Result<PathId, StoreError> = {
             let path = self.path(name);
@@ -2520,7 +2609,7 @@ impl DataStore {
             self.state.values.push(value);
             self.state.paths.push(slot);
         } else {
-            self.state.values[index] = value;
+            self.state.values.replace(index, value);
             self.state.paths[index] = slot;
         }
         if let Some(journal) = &mut self.journal {
@@ -2618,7 +2707,9 @@ impl DataStore {
             } else {
                 continue;
             };
-            if !values_equal(value_at(state.value_slots(), path), &value) {
+            if !values_equal(value_at(state.value_slots(), path), &value)
+                || slot.is_some_and(|slot| slot.fault.is_some())
+            {
                 overlay.insert(path, value);
             }
         }
@@ -2731,7 +2822,8 @@ impl DataStore {
                 .interner
                 .index(path)
                 .expect("validated event path");
-            changed |= self.publish_source(path, index, value);
+            let cause = self.source_write_attribution(path, None);
+            changed |= self.publish_source(path, index, value, cause);
         }
         changed
     }
@@ -2993,13 +3085,25 @@ impl DataStore {
         self.retire_local_path(path);
         self.reset_source(path);
         self.state.forget_projection(path);
-        self.state.topology.1.remove(&path);
-        let index = self.state.interner.remove(path, true);
-        self.state.paths[index] = PathState::default();
-        self.state.values[index] = Null;
+        self.remove_path_slot(path);
     }
 
-    fn set_row_field(&mut self, mut path: PathId, mut value: UiValue) -> bool {
+    fn remove_path_slot(&mut self, path: PathId) {
+        self.state.topology.remove(&path);
+        let index = self.state.interner.remove(path, true);
+        self.state.paths[index] = PathState::default();
+        self.state.values.replace(index, Null);
+        if let Some(attributions) = &mut self.attributions {
+            attributions.remove(path);
+        }
+    }
+
+    fn set_row_field(
+        &mut self,
+        mut path: PathId,
+        mut value: UiValue,
+        source: Option<(WriteSource, Option<TransactionId>)>,
+    ) -> bool {
         if !self.is_writable(path) || !value_is_finite(&value) {
             return false;
         }
@@ -3038,12 +3142,13 @@ impl DataStore {
             let slot = self.state.interner.index(list).expect("live row list");
             self.touch(list);
             self.mark_state_edited(list, slot);
-            let UiValue::List(rows) = &mut self.state.values[slot] else {
+            let Some(UiValue::List(rows)) = self.state.values.dynamic_mut(slot) else {
                 return false;
             };
             Arc::make_mut(rows)[index] = edited;
             self.state.paths[slot].revision = self.state.paths[slot].revision.wrapping_add(1);
-            self.value_changed(list, None, (!rekeyed).then_some(index));
+            let cause = self.source_write_attribution(list, source);
+            self.value_changed_from(list, None, (!rekeyed).then_some(index), cause);
             return true;
         }
     }
@@ -3051,7 +3156,8 @@ impl DataStore {
     accessors! {
     /// Updates a source and reports whether its value changed. Rejects non-finite numeric values.
     #[must_use]
-    pub fn set(&mut self, mut path: PathId, mut value: UiValue) -> bool = {
+    pub fn set(&mut self, path: PathId, value: UiValue) -> bool = self.set_from(path, value, None);
+    fn set_from(&mut self, mut path: PathId, mut value: UiValue, source: Option<(WriteSource, Option<TransactionId>)>) -> bool = {
         self.reap_dropped_mounts();
         while let Some((base, channel)) = self.vector_projection(path) {
             if !self.writable_slot(path) { return false; }
@@ -3062,8 +3168,8 @@ impl DataStore {
             path = base;
             value = merged;
         }
-        if self.state.projections.contains_key(&path) { return self.set_row_field(path, value); }
-        let changed = self.set_source(path, value);
+        if self.state.projections.contains_key(&path) { return self.set_row_field(path, value, source); }
+        let changed = self.set_source_from(path, value, source);
         if changed && !self.surface_env.is_empty() && self.state.interner.resolve(path).is_none()
             && let Some((&key, _)) = self.surface_env.iter().find(|(_, entry)| entry.paths.contains(&path))
         {
@@ -3074,7 +3180,8 @@ impl DataStore {
         }
         changed
     };
-    fn set_source(&mut self, path: PathId, value: UiValue) -> bool = {
+    fn set_source(&mut self, path: PathId, value: UiValue) -> bool = self.set_source_from(path, value, None);
+    fn set_source_from(&mut self, path: PathId, value: UiValue, source: Option<(WriteSource, Option<TransactionId>)>) -> bool = {
         let Some(index) = self.state.interner.index(path) else { return false; };
         let value = if let Some(codec) = self.extern_codec(path) && value != Null {
             let Some(decoded) = codec.decode(&value) else { return false; };
@@ -3082,16 +3189,41 @@ impl DataStore {
         } else { value };
         if !self.accepts_value(path, &value) || path == PathId::LOCALE_REV
             || self.state.paths[index].computed.is_some() || !value_is_finite(&value) { return false; }
-        self.publish_source(path, index, value)
+        let cause = self.source_write_attribution(path, source);
+        self.publish_source(path, index, value, cause)
     }; }
 
-    fn publish_source(&mut self, path: PathId, index: usize, value: UiValue) -> bool {
+    fn source_write_attribution(
+        &self,
+        path: PathId,
+        source: Option<(WriteSource, Option<TransactionId>)>,
+    ) -> Option<WriteAttribution> {
+        self.attributions.as_ref()?;
+        let (source, transaction) = source.unwrap_or_else(|| {
+            let source = match self.origin(path) {
+                Some(Host) => WriteSource::Host,
+                Some(Local) => WriteSource::Local,
+                _ => WriteSource::Runtime,
+            };
+            (source, None)
+        });
+        let epoch = self.batch.as_ref().map(|batch| batch.id);
+        Some(WriteAttribution::new(source, path, epoch, transaction))
+    }
+
+    fn publish_source(
+        &mut self,
+        path: PathId,
+        index: usize,
+        value: UiValue,
+        cause: Option<WriteAttribution>,
+    ) -> bool {
         self.mark_state_edited(path, index);
         if !self.state.paths[index].initialized {
             self.touch(path);
             self.state.paths[index].initialized = true;
         }
-        self.write(path, value)
+        self.write_from(path, value, cause)
     }
 
     fn mark_state_edited(&mut self, path: PathId, index: usize) {
@@ -3138,27 +3270,27 @@ impl DataStore {
                 self.slot(dep).ok_or(StoreError::InvalidPath(dep))?;
             }
 
-            let expressions: FxHashMap<_, _> = self.state.topology.0.iter().chain(changes.keys())
+            let expressions: FxHashMap<_, _> = self.state.derived_work.paths().iter().chain(changes.keys())
                 .filter_map(|&path| {
                     let expr = changes.get(&path).map_or(self.slot(path)?.computed.as_deref(), Option::as_ref)?;
                     Some((path, expr))
                 }).collect();
-            let mut dependents = FxHashMap::<_, Dependents>::default();
-            let mut graph = FxHashMap::<_, Dependents>::default();
+            let mut dependents = FxHashMap::<_, DependentList>::default();
+            let mut graph = FxHashMap::<_, SmallVec<[PathId; 2]>>::default();
             let mut ranks = FxHashMap::default();
             let mut ready = Vec::new();
             for (&path, computed) in &expressions {
-                let mut remaining = 0;
+                let mut remaining = 0_usize;
                 for dep in computed.expr.dependencies() {
                     if self.slot(dep).is_none() { continue; }
-                    dependents.entry(dep).or_default().push(path);
+                    dependents.entry(dep).or_default().insert(path);
                     let source = self.state.row_source_path(dep);
                     if expressions.contains_key(&source) {
                         graph.entry(source).or_default().push(path);
                         remaining += 1;
                     }
                 }
-                ranks.insert(path, (1, remaining));
+                ranks.insert(path, (1_usize, remaining));
                 if remaining == 0 { ready.push(path); }
             }
             let mut visited = 0;
@@ -3178,28 +3310,34 @@ impl DataStore {
                 let new = replacement.as_ref().map(|computed| &computed.expr);
                 (old != new).then_some(path)
             }).collect();
-            let topology = (expressions.keys().copied().collect(), dependents);
-            let old = mem::replace(&mut self.state.topology, topology);
-            if let Some(journal) = &mut self.journal { journal.topology.get_or_insert(old); }
-            self.state.derived_work.clear();
-            for (path, (rank, _)) in ranks {
+            let mut order: Vec<_> = ranks.into_iter().map(|(path, (rank, _))| (rank, path)).collect();
+            order.sort_unstable();
+            let paths: Vec<_> = order.into_iter().map(|(_, path)| path).collect();
+            let work = RankedWork::new(paths, |index_in_rank, path| {
                 self.touch(path);
                 let index = self.state.interner.index(path).expect("live computed path");
                 let slot = &mut self.state.paths[index];
-                slot.rank = rank;
+                slot.rank_index = index_in_rank as u32;
                 if let Some(computed) = changes.remove(&path).flatten() {
                     slot.computed = Some(Arc::new(computed));
                     slot.queued = true;
                 }
-                if slot.queued { self.state.derived_work.push(Reverse((rank, path))); }
-            }
+                slot.queued
+            });
+            let old = (
+                mem::replace(&mut self.state.topology, dependents),
+                mem::replace(&mut self.state.derived_work, work),
+            );
+            if let Some(journal) = &mut self.journal { journal.topology.get_or_insert(old); }
             for path in changes.into_keys() {
                 self.reset_source(path);
                 let index = self.state.interner.index(path).expect("live computed path");
                 let slot = &mut self.state.paths[index];
                 slot.computed = None;
                 slot.queued = false;
-                slot.fault = None;
+                if let Some(attributions) = &mut self.attributions {
+                    attributions.take_pending(path, self.privacy_generation, self.journal.as_mut().map(|journal| &mut journal.attributions));
+                }
             }
             // The new graph cannot account for values cached under the old dependencies.
             self.clear_derived_cache(changed_paths);
@@ -3263,6 +3401,7 @@ impl DataStore {
                         if !journal.added.is_empty() || !journal.touched.is_empty() || journal.input_registered
                             || !journal.projected.is_empty() || !journal.surface_updates.is_empty()
                             || !journal.local_edits.is_empty() || journal.actions != self.state.actions.checkpoint()
+                            || !journal.attributions.is_empty()
                             || journal.evaluation_faults != self.evaluation_faults
                             || journal.environment.locale_revision != self.state.environment.locale_revision
                             || journal.topology.is_some()
@@ -3292,8 +3431,8 @@ impl DataStore {
                     .and_modify(|(_, changed)| *changed |= rows_changed)
                     .or_insert_with(|| (old.cloned().unwrap_or(Null), rows_changed));
                 if let Some(readers) = self.trees.get_mut(&tree) {
-                    let value = value_at(self.state.value_slots(), path);
-                    readers.subs.changed_for(path, old, value, |token| token == owner);
+                    let values = self.state.value_slots();
+                    readers.subs.changed_for(path, old, values, |token| token == owner);
                 }
                 self.notify_watches(path, rows_changed, |token| token == owner);
                 return;
@@ -3403,10 +3542,10 @@ impl DataStore {
             temporary_cursor: state.interner.temporary_cursor(),
             added: SmallVec::new(),
             actions: state.actions.checkpoint(),
-            work: state.derived_work.clone(),
             environment: state.environment.clone(),
             touched: FxHashMap::default(),
             topology: None,
+            attributions: FxHashMap::default(),
             projected: FxHashSet::default(),
             input_registered: false,
             surfaces: SmallVec::new(),
@@ -3445,6 +3584,9 @@ impl DataStore {
             for (address, before) in checkpoint.local_edits {
                 parent.local_edits.entry(address).or_insert(before);
             }
+            for (path, before) in checkpoint.attributions {
+                parent.attributions.entry(path).or_insert(before);
+            }
         } else {
             for (path, (old, changed)) in self.checkpoint_notifications(&checkpoint) {
                 self.notify(path, Some(&old), changed);
@@ -3458,15 +3600,12 @@ impl DataStore {
             .touched
             .iter()
             .filter_map(|(&path, (before, old))| {
-                let changed = !values_equal(value_at(self.state.value_slots(), path), old)
-                    || self
-                        .slot(path)
-                        .is_some_and(|slot| slot.fault != before.fault);
+                let current = self.slot(path);
+                let changed = !self.state.value_equals(path, &old.value)
+                    || current.is_some_and(|slot| slot.fault != before.fault);
                 (changed
-                    || self
-                        .slot(path)
-                        .is_some_and(|slot| slot.input_generation != before.input_generation))
-                .then(|| (path, (old.clone(), changed)))
+                    || current.is_some_and(|slot| slot.input_generation != before.input_generation))
+                .then(|| (path, (old.value.clone(), changed)))
             })
             .collect()
     }
@@ -3492,6 +3631,7 @@ impl DataStore {
     }
 
     fn rollback_checkpoint(&mut self, journal: Journal) {
+        self.rollback_mount_schema(&journal);
         if journal.input_registered {
             self.mounts
                 .get_mut(&journal.mount)
@@ -3514,7 +3654,7 @@ impl DataStore {
         self.value_revision = journal.value_revision;
         self.privacy_generation = journal.privacy_generation;
         self.evaluation_faults = journal.evaluation_faults;
-        journal.rollback(&mut self.state);
+        journal.rollback(&mut self.state, self.attributions.as_mut());
     }
 
     /// Reads only queued presence and part bindings before publication begins.
@@ -3542,10 +3682,15 @@ impl DataStore {
         );
         let values = self.state.value_slots();
         let mut select = |path, before| {
+            let Some(readers) = subs
+                .paths
+                .get(&path)
+                .filter(|readers| !readers.selectors.is_empty())
+            else {
+                return;
+            };
             let after = ValueKey::selector_key(value_at(values, path)).ok();
-            if before != after
-                && let Some(readers) = subs.paths.get(&path)
-            {
+            if before != after {
                 work.extend([before, after].into_iter().flatten().flat_map(|key| {
                     readers
                         .selectors
@@ -3566,14 +3711,14 @@ impl DataStore {
         }
         if let Some(journal) = &self.journal {
             for (&path, (old_state, old)) in &journal.touched {
-                if values_equal(value_at(values, path), old)
-                    && self
-                        .slot(path)
-                        .is_none_or(|slot| slot.revision == old_state.revision)
+                if self.state.value_equals(path, &old.value)
+                    && self.slot(path).is_none_or(|slot| {
+                        slot.revision == old_state.revision && slot.fault == old_state.fault
+                    })
                 {
                     continue;
                 }
-                select(path, ValueKey::selector_key(old).ok());
+                select(path, ValueKey::selector_key(&old.value).ok());
             }
             for &path in journal.touched.keys() {
                 if let Some(readers) = subs.paths.get(&path) {
@@ -3747,11 +3892,11 @@ impl DataStore {
         self.staged_paths_since(0).any(watched)
             || self.journal.as_ref().is_some_and(|journal| {
                 journal.touched.iter().any(|(&path, (before, old))| {
-                    (!values_equal(value_at(self.state.value_slots(), path), old)
-                        || self
-                            .slot(path)
-                            .is_some_and(|slot| slot.fault != before.fault))
-                        && watched(path)
+                    watched(path)
+                        && (!self.state.value_equals(path, &old.value)
+                            || self
+                                .slot(path)
+                                .is_some_and(|slot| slot.fault != before.fault))
                 })
             })
     }
@@ -4032,50 +4177,84 @@ impl DataStore {
         }
     }
 
+    pub(crate) fn settle_on(
+        &mut self,
+        validate: Option<&FxHashSet<PathId>>,
+        tree: Option<&UiTree>,
+    ) -> Checked<usize> {
+        let mut count = 0;
+        let mut next = 0;
+        while let Some((bit, path)) = self.state.derived_work.next(next) {
+            next = bit + 1;
+            if tree.is_some_and(|tree| self.only_parked_readers(tree, path)) {
+                continue;
+            }
+            self.touch(path);
+            self.state.derived_work.set(bit, false);
+            let index = self.state.interner.index(path).expect("live computed path");
+            self.state.paths[index].queued = false;
+            let state = &self.state;
+            let slot = &state.paths[index];
+            let computed = slot.computed.as_ref().expect("queued expression");
+            let (span, max_bytes, authored) =
+                (computed.span, computed.max_string_bytes, computed.authored);
+            let value = if let Some(format) = &computed.buffered
+                && slot.can_buffer_format()
+            {
+                format
+                    .write(state.value_slots(), &mut self.formatted, max_bytes)
+                    .map(|()| DerivedValue::Formatted)
+            } else {
+                let previous = state.values.text(index).map(|_| &state.values[index]);
+                state
+                    .eval(&computed.expr, &mut self.scratch, previous, max_bytes)
+                    .map(DerivedValue::Value)
+            };
+            match value {
+                Ok(DerivedValue::Value(ref value))
+                    if self.state.paths[index]
+                        .local_type
+                        .as_ref()
+                        .is_some_and(|ty| !ty.accepts(value)) =>
+                {
+                    if validate.is_some_and(|paths| paths.contains(&path)) {
+                        return Err(crate::blueprint::invalid(
+                            span,
+                            "computed value does not match its linked type",
+                        )
+                        .into());
+                    }
+                }
+                Ok(DerivedValue::Value(ref value)) if !value_is_finite(value) => {}
+                Ok(value) => {
+                    let cause = self.take_computed_cause(path);
+                    let slot = &mut self.state.paths[index];
+                    let cleared = slot.fault.take().is_some() && slot.secret.is_none();
+                    slot.initialized = true;
+                    let changed = match value {
+                        DerivedValue::Value(value) => self.write_from(path, value, cause),
+                        DerivedValue::Formatted => self.write_formatted(path, index, cause),
+                    };
+                    if cleared && !changed {
+                        self.value_changed_from(path, None, None, cause);
+                    }
+                }
+                Err(EvalError::Arithmetic(fault)) if authored => {
+                    self.set_path_fault(path, Some(fault));
+                }
+                Err(error) if validate.is_some_and(|paths| paths.contains(&path)) => {
+                    return Err(eval_issue(error, max_bytes, span));
+                }
+                // Reactive host updates keep the last successful result and retry on the next change.
+                Err(_) => {}
+            }
+            count += 1;
+        }
+        Ok(count)
+    }
+
     accessors! {
         pub(crate) fn settle(&mut self, validate: Option<&FxHashSet<PathId>>) -> Checked<usize> = self.settle_on(validate, None);
-        pub(crate) fn settle_on(&mut self, validate: Option<&FxHashSet<PathId>>, tree: Option<&UiTree>) -> Checked<usize> = {
-            let mut count = 0;
-            let mut deferred = SmallVec::<[_; 4]>::new();
-            while let Some(Reverse((rank, path))) = self.state.derived_work.pop() {
-                if tree.is_some_and(|tree| self.only_parked_readers(tree, path)) {
-                    deferred.push(Reverse((rank, path)));
-                    continue;
-                }
-                self.touch(path);
-                let idx = self.state.interner.index(path).expect("live computed path");
-                let state = &mut self.state;
-                state.paths[idx].queued = false;
-                let computed = state.paths[idx].computed.as_ref().expect("queued expression");
-                let previous = Some(&state.values[idx]);
-                let value = state.eval(&computed.expr, &mut self.scratch, previous, computed.max_string_bytes);
-                match value {
-                    Ok(value) if state.paths[idx].local_type.as_ref().is_some_and(|ty| !ty.accepts(&value)) => {
-                        if validate.is_some_and(|paths| paths.contains(&path)) {
-                            return Err(crate::blueprint::invalid(computed.span, "computed value does not match its linked type").into());
-                        }
-                    }
-                    Ok(value) if value_is_finite(&value) => {
-                        let cleared = self.state.paths[idx].fault.take().is_some();
-                        self.state.paths[idx].initialized = true;
-                        if !self.write(path, value) && cleared { self.value_changed(path, None, None); }
-                    }
-                    Err(EvalError::Arithmetic(fault)) if computed.authored => {
-                        if self.state.paths[idx].fault.replace(fault) != Some(fault) {
-                            self.value_changed(path, None, None);
-                        }
-                    }
-                    Err(error) if validate.is_some_and(|paths| paths.contains(&path)) => {
-                        return Err(eval_issue(error, computed.max_string_bytes, computed.span));
-                    }
-                    // Reactive host updates keep the last successful result and retry on the next change.
-                    Ok(_) | Err(_) => {}
-                }
-                count += 1;
-            }
-            self.state.derived_work.extend(deferred);
-            Ok(count)
-        };
         pub(crate) fn flush_bindings(&mut self, tree: &mut UiTree, derived_evaluated: usize, owner: Option<MountToken>) -> (FlushStats, bool) = {
             self.flush_binding_phase(tree, derived_evaluated, owner, BindingPhase::Values)
         };
@@ -4621,7 +4800,11 @@ impl DataStore {
         if !self.can_set_value(path, &merged) {
             return (phase == EditPhase::Commit).then_some(Rejected);
         }
-        let changed = self.set(path, merged.clone());
+        let changed = self.set_from(
+            path,
+            merged.clone(),
+            Some((WriteSource::Local, Some(owner.tx))),
+        );
         let settled = changed || self.public_value(path) == Some(&merged);
         if let Some(active) = active
             && let (Some(current), Some(revision)) = (read(self), self.revision(version_path))
@@ -4734,6 +4917,7 @@ impl DataStore {
                 watched_rows: FxHashSet::default(),
                 projected: FxHashSet::default(),
                 next_projections: FxHashSet::default(),
+                schema: None,
             },
         );
         if let Some(batch) = &mut self.batch
@@ -4756,10 +4940,7 @@ impl DataStore {
         {
             self.retire_local_path(path);
             self.reset_source(path);
-            self.state.topology.1.remove(&path);
-            let index = self.state.interner.remove(path, true);
-            self.state.paths[index] = PathState::default();
-            self.state.values[index] = Null;
+            self.remove_path_slot(path);
         }
     }
 
@@ -4804,10 +4985,7 @@ impl DataStore {
         for path in mount.owned_paths {
             self.retire_local_path(path);
             self.reset_source(path);
-            self.state.topology.1.remove(&path);
-            let index = self.state.interner.remove(path, true);
-            self.state.paths[index] = PathState::default();
-            self.state.values[index] = Null;
+            self.remove_path_slot(path);
         }
         Some(mount.changes)
     }
@@ -4858,21 +5036,84 @@ impl DataStore {
     }
 
     fn write(&mut self, path: PathId, value: UiValue) -> bool {
+        self.write_from(path, value, None)
+    }
+
+    fn write_from(
+        &mut self,
+        path: PathId,
+        value: UiValue,
+        cause: Option<WriteAttribution>,
+    ) -> bool {
         match self.replace_value(path, value) {
-            Some(Some(old)) => self.value_changed(path, Some(&old), None),
+            Some(Some(old)) => self.value_changed_from(path, Some(&old), None, cause),
             Some(None) => {}
             None => return false,
         }
         true
     }
 
+    fn write_formatted(
+        &mut self,
+        path: PathId,
+        index: usize,
+        cause: Option<WriteAttribution>,
+    ) -> bool {
+        if self.state.values.text(index) == Some(self.formatted.as_str()) {
+            return false;
+        }
+        let old = self
+            .trees
+            .values()
+            .any(|tree| {
+                tree.subs
+                    .paths
+                    .get(&path)
+                    .is_some_and(|readers| !readers.selectors.is_empty())
+            })
+            .then(|| self.state.values.owned(index));
+        self.state.values.set_text(index, &self.formatted);
+        let slot = &mut self.state.paths[index];
+        slot.revision = slot.revision.wrapping_add(1);
+        self.value_changed_from(path, old.as_ref(), None, cause);
+        true
+    }
+
+    /// Sets the recoverable read state independently of the last successful value.
+    pub(crate) fn set_path_fault(&mut self, path: PathId, fault: Option<EvalFault>) -> bool {
+        let Some(index) = self.state.interner.index(path) else {
+            return false;
+        };
+        let cause = self.take_computed_cause(path);
+        if self.state.paths[index].fault == fault {
+            return false;
+        }
+        self.touch(path);
+        let slot = &mut self.state.paths[index];
+        slot.fault = fault;
+        if slot.secret.is_none() {
+            self.value_changed_from(path, None, None, cause);
+        }
+        true
+    }
+
+    fn take_computed_cause(&mut self, path: PathId) -> Option<WriteAttribution> {
+        self.attributions.as_mut()?.take_pending(
+            path,
+            self.privacy_generation,
+            self.journal
+                .as_mut()
+                .map(|journal| &mut journal.attributions),
+        )
+    }
+
     // Only public changes propagate to projections and readers.
     fn replace_value(&mut self, path: PathId, value: UiValue) -> Option<Option<UiValue>> {
         let idx = self.state.interner.index(path)?;
         let slot = &self.state.paths[idx];
-        if values_equal(
-            slot.secret.as_ref().unwrap_or(&self.state.values[idx]),
-            &value,
+        if slot.secret.as_ref().map_or_else(
+            || self.state.values.equals(idx, &value),
+            |secret| values_equal(secret, &value),
         ) {
             return None;
         }
@@ -4884,17 +5125,15 @@ impl DataStore {
             self.value_revision = self.value_revision.wrapping_add(1);
             return Some(None);
         }
-        Some(Some(mem::replace(&mut self.state.values[idx], value)))
+        Some(Some(self.state.values.replace(idx, value)))
     }
 
     fn path_dependents(&self, path: PathId) -> impl Iterator<Item = PathId> + '_ {
         self.state
             .topology
-            .1
             .get(&path)
             .into_iter()
-            .flatten()
-            .copied()
+            .flat_map(DependentList::iter)
             .chain(
                 self.state
                     .channel_readers
@@ -4929,17 +5168,43 @@ impl DataStore {
             let slot = &mut self.state.paths[index];
             if !slot.queued {
                 slot.queued = true;
-                self.state.derived_work.push(Reverse((slot.rank, path)));
+                self.state.derived_work.set(slot.rank_index as usize, true);
             }
         }
     }
 
     fn value_changed(&mut self, path: PathId, old: Option<&UiValue>, row_index: Option<usize>) {
+        self.value_changed_from(path, old, row_index, None);
+    }
+
+    fn value_changed_from(
+        &mut self,
+        path: PathId,
+        old: Option<&UiValue>,
+        row_index: Option<usize>,
+        cause: Option<WriteAttribution>,
+    ) {
+        let cause = cause.or_else(|| {
+            self.attributions.as_ref()?;
+            let epoch = self.batch.as_ref().map(|batch| batch.id);
+            Some(WriteAttribution::new(
+                WriteSource::Runtime,
+                path,
+                epoch,
+                None,
+            ))
+        });
         let mut pending = mem::take(&mut self.projection_work);
-        self.enqueue_value_change(path, old, row_index, &mut pending);
-        while let Some((path, value)) = pending.pop() {
+        self.enqueue_value_change(path, old, row_index, cause, &mut pending);
+        while let Some((path, value, parent)) = pending.pop() {
             if let Some(Some(old)) = self.replace_value(path, value) {
-                self.enqueue_value_change(path, Some(&old), None, &mut pending);
+                self.enqueue_value_change(
+                    path,
+                    Some(&old),
+                    None,
+                    cause.map(|cause| cause.through(parent)),
+                    &mut pending,
+                );
             }
         }
         self.projection_work = pending;
@@ -4950,38 +5215,70 @@ impl DataStore {
         path: PathId,
         old: Option<&UiValue>,
         row_index: Option<usize>,
-        pending: &mut SmallVec<[(PathId, UiValue); 4]>,
+        cause: Option<WriteAttribution>,
+        pending: &mut ProjectionUpdates,
     ) {
         self.value_revision = self.value_revision.wrapping_add(1);
         if self.journal.is_none() {
             self.notify(path, old, row_index.is_none());
         }
         let state = &mut self.state;
-        for &next in state.topology.1.get(&path).into_iter().flatten() {
+        let mut attributions = self.attributions.as_mut().zip(cause);
+        if let Some((attributions, cause)) = &mut attributions {
+            cause.revision =
+                state.paths[state.interner.index(path).expect("changed path")].revision;
+            attributions.record(
+                path,
+                (self.privacy_generation, *cause),
+                self.journal
+                    .as_mut()
+                    .map(|journal| &mut journal.attributions),
+            );
+        }
+        for next in state
+            .topology
+            .get(&path)
+            .into_iter()
+            .flat_map(DependentList::iter)
+        {
             let idx = state.interner.index(next).expect("live computed reader");
+            if let Some((attributions, cause)) = &mut attributions {
+                attributions.queue(
+                    next,
+                    (self.privacy_generation, cause.through(path)),
+                    self.journal
+                        .as_mut()
+                        .map(|journal| &mut journal.attributions),
+                );
+            }
             if !state.paths[idx].queued {
                 if let Some(journal) = &mut self.journal {
                     journal.save(state, next);
                 }
                 let slot = &mut state.paths[idx];
                 slot.queued = true;
-                state.derived_work.push(Reverse((slot.rank, next)));
+                state.derived_work.set(slot.rank_index as usize, true);
             }
         }
-        pending.extend(self.state.projected_values(path, row_index));
+        pending.extend(
+            self.state
+                .projected_values(path, row_index)
+                .into_iter()
+                .map(|(id, value)| (id, value, path)),
+        );
         if let Some(readers) = self.state.channel_readers.get(&path) {
             let value = value_at(self.state.value_slots(), path);
             pending.extend(
                 readers
                     .iter()
-                    .map(|(&(channel, _), &id)| (id, channel.project(value).unwrap_or(Null))),
+                    .map(|(&(channel, _), &id)| (id, channel.project(value).unwrap_or(Null), path)),
             );
         }
     }
 }
 
 impl DataStore {
-    fn only_parked_readers(&self, tree: &UiTree, path: PathId) -> bool {
+    fn only_parked_readers(&mut self, tree: &UiTree, path: PathId) -> bool {
         if self
             .slot(path)
             .and_then(|slot| slot.computed.as_ref())
@@ -4989,8 +5286,10 @@ impl DataStore {
         {
             return false;
         }
-        let mut work = SmallVec::<[_; 4]>::from_slice(&[path]);
-        let mut seen = FxHashSet::default();
+        let ParkedReaders { work, seen } = &mut self.parked_readers;
+        work.clear();
+        work.push(path);
+        seen.clear();
         let mut parked = false;
         while let Some(path) = work.pop() {
             if !seen.insert(path) {
@@ -5021,10 +5320,18 @@ impl DataStore {
                     parked = true;
                 }
             }
-            for &reader in self.state.topology.1.get(&path).into_iter().flatten() {
+            for reader in self
+                .state
+                .topology
+                .get(&path)
+                .into_iter()
+                .flat_map(DependentList::iter)
+            {
                 if self
-                    .slot(reader)
-                    .and_then(|slot| slot.computed.as_ref())
+                    .state
+                    .interner
+                    .index(reader)
+                    .and_then(|index| self.state.paths[index].computed.as_ref())
                     .is_some_and(|computed| !computed.authored)
                 {
                     return false;
@@ -5153,25 +5460,34 @@ fn replace_watches(
 }
 
 impl Journal {
-    fn rollback(self, state: &mut StoreState) {
+    fn rollback(self, state: &mut StoreState, attributions: Option<&mut Attributions>) {
         for path in self.added.into_iter().rev() {
             let index = state.interner.index(path).expect("new path");
             state.forget_projection(path);
             state.interner.remove(path, index < self.paths);
             if index < self.paths {
                 state.paths[index] = PathState::default();
-                state.values[index] = Null;
+                state.values.replace(index, Null);
             }
         }
         state.paths.truncate(self.paths);
         state.values.truncate(self.paths);
         state.interner.truncate(self.paths - 1);
         state.actions.rollback(self.actions);
+        if let Some((topology, work)) = self.topology {
+            state.topology = topology;
+            state.derived_work = work;
+        }
         let mut restore_rows = SmallVec::<[_; 4]>::new();
         for (path, (slot, value)) in self.touched {
             let index = state.interner.index(path).expect("existing path");
+            if slot.computed.is_some() {
+                state
+                    .derived_work
+                    .set(slot.rank_index as usize, slot.queued);
+            }
             state.paths[index] = slot;
-            state.values[index] = value;
+            state.values.restore(index, value);
             if state.rows.contains_key(&path) {
                 restore_rows.push(path);
             }
@@ -5183,10 +5499,9 @@ impl Journal {
                 refresh_row_indices(rows, field, fields);
             }
         }
-        if let Some(topology) = self.topology {
-            state.topology = topology;
+        if let Some(attributions) = attributions {
+            attributions.rollback(self.attributions);
         }
-        state.derived_work = self.work;
         state.environment = self.environment;
     }
 
@@ -5195,11 +5510,18 @@ impl Journal {
         if index < self.paths && !PathInterner::temporary_since(path, self.temporary_cursor) {
             self.touched
                 .entry(path)
-                .or_insert_with(|| (state.paths[index].clone(), state.values[index].clone()));
+                .or_insert_with(|| (state.paths[index].clone(), state.values.save(index)));
         }
     }
 }
 impl StoreState {
+    fn value_equals(&self, path: PathId, value: &UiValue) -> bool {
+        match self.interner.index(path) {
+            Some(index) => self.values.equals(index, value),
+            None => *value == Null,
+        }
+    }
+
     fn is_redacted(&self, path: PathId) -> bool {
         let mut pending = SmallVec::<[PathId; 8]>::from_slice(&[path]);
         let mut visited = FxHashSet::default();
@@ -5416,12 +5738,19 @@ impl StoreState {
     accessors! {
         fn value_slots(&self) -> ValueSlots<'_> = ValueSlots::interned(&self.interner, &self.values, &self.paths);
         fn eval(&self, expr: &Expr, scratch: &mut EvalScratch, previous: Option<&UiValue>, max_bytes: usize) -> Result<UiValue, EvalError> =
-            expr.evaluate_limited(self.value_slots(), self.localizer.as_deref(), scratch, previous, max_bytes);
+            match expr {
+                Expr::Direct(path) => {
+                    let value = self.value_slots().read_owned(*path)?;
+                    if value.as_str().is_some_and(|text| text.len() > max_bytes) { return Err(EvalError::StringLimit); }
+                    Ok(value)
+                }
+                _ => expr.evaluate_limited(self.value_slots(), self.localizer.as_deref(), scratch, previous, max_bytes),
+            };
         fn eval_binding(&self, expr: &BindingExpr, scratch: &mut EvalScratch, previous: Option<&UiValue>, (max_bytes, metrics): (usize, NodeMetrics)) -> Result<UiValue, EvalError> = match expr {
             BindingExpr::Direct(path) => {
-                let value = self.value_slots().read(*path)?;
+                let value = self.value_slots().read_owned(*path)?;
                 if !value.strings_fit(max_bytes) { return Err(EvalError::StringLimit); }
-                Ok(value.clone())
+                Ok(value)
             }
             BindingExpr::Expr(expr) => expr.evaluate_with_metrics(self.value_slots(), self.localizer.as_deref(), scratch, previous, (max_bytes, metrics)),
         };
@@ -5476,7 +5805,7 @@ fn collect_row_fields(
 }
 
 impl Extern {
-    fn accepts_value(&self, value: &UiValue) -> bool {
+    pub(crate) fn accepts_value(&self, value: &UiValue) -> bool {
         self.linked.as_ref().map_or_else(
             || self.kind == value.into() || self.nullable && *value == Null,
             |linked| linked.accepts(value),

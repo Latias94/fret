@@ -7,20 +7,66 @@ const PADDING_BOX_CLIP_FLAG: u32 = 2u;
 @vertex
 fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> FretVertex {
     let word = instance * 4u;
+    let refs = fret_instances[word + 3u];
+    if refs.w != 0u {
+        return scroll_vertex(vertex, word, refs);
+    }
     let style = fret_float_word(word + 2u);
     let flags = bitcast<u32>(style.y);
     var pad = style.w;
     if (flags & OUTSET_AA_FLAG) != 0u {
         pad += 1.5 / max(fret_globals.scale_factor, 0.00001);
     }
-    let base = fret_vertex_from_bounds(vertex, word, fret_float_word(word), vec2<f32>(pad));
+    let bounds = fret_float_word(word);
+    let base = fret_vertex_from_bounds(vertex, word, bounds, vec2<f32>(pad));
     if (flags & PROJECTED_AA_FLAG) != 0u {
-        return pad_projected_vertex(base);
+        return pad_projected_vertex(base, bounds.zw);
     }
     return base;
 }
 
-fn pad_projected_vertex(base: FretVertex) -> FretVertex {
+fn scroll_bounds(word: u32, offset: vec4<f32>) -> vec4<f32> {
+    let edges = fret_float_word(word);
+    let remainder = fret_float_word(fret_aux_record(fret_instances[word + 2u].x));
+    let shift = offset.xyxy;
+    let sum = edges + shift;
+    // Recover the roundoff from adding the high parts before testing the half-pixel edge.
+    let added = sum - edges;
+    let error = (edges - (sum - added)) + (shift - added);
+    let whole = floor(sum);
+    let snapped = whole + select(vec4<f32>(0.0), vec4<f32>(1.0),
+                                 error + (remainder + offset.zwzw) >= whole + 0.5 - sum);
+    return vec4<f32>(snapped.xy, max(vec2<f32>(1.0), snapped.zw - snapped.xy))
+        / fret_globals.scale_factor;
+}
+
+fn scroll_vertex(vertex: u32, word: u32, refs: vec4<u32>) -> FretVertex {
+    let offset = fret_float_word(fret_aux_record(refs.w));
+    let bounds = scroll_bounds(word, offset);
+    let projected = any(offset != vec4<f32>(0.0));
+    let pad = select(vec2<f32>(0.0), projected_max_pad(bounds.zw), projected);
+    var clip_rect = fret_viewport_clip();
+    if refs.x != 0u {
+        clip_rect = fret_clips[refs.x - 1u].rect;
+    }
+    if any(bounds.xy + bounds.zw + pad <= clip_rect.xy)
+        || any(bounds.xy - pad >= clip_rect.zw) {
+        let zero = vec2<f32>(0.0);
+        let point = vec4<f32>(zero, 0.0, 1.0);
+        return FretVertex(point, zero, zero, point, word);
+    }
+    let base = fret_vertex_from_bounds(vertex, word, bounds, vec2<f32>(0.0));
+    if projected {
+        return pad_projected_vertex(base, bounds.zw);
+    }
+    return base;
+}
+
+fn projected_max_pad(size: vec2<f32>) -> vec2<f32> {
+    return clamp(size * 0.25, vec2<f32>(1.0), vec2<f32>(32.0));
+}
+
+fn pad_projected_vertex(base: FretVertex, size: vec2<f32>) -> FretVertex {
     let w = base.position.w;
     if w <= 0.0 || base.surface_position.w <= FRET_MIN_SURFACE_W { return base; }
     let axis_x = fret_globals.view_proj * fret_globals.local_transform[0];
@@ -39,8 +85,7 @@ fn pad_projected_vertex(base: FretVertex) -> FretVertex {
     let factor = 1.0 - dot(step, vec2<f32>(axis_x.w, axis_y.w));
     if !(factor > 0.0) { return base; }
     // Bound local fringe growth when the UI plane is nearly edge-on.
-    let size = fret_float_word(base.instance).zw;
-    let max_pad = max(vec2<f32>(1.0), min(size * 0.25, vec2<f32>(32.0)));
+    let max_pad = projected_max_pad(size);
     let point = base.point + clamp(step * (w / factor), -max_pad, max_pad);
     let surface = fret_globals.local_transform * vec4<f32>(point, 0.0, 1.0);
     let position = fret_globals.view_proj * surface;
@@ -261,9 +306,15 @@ fn fs_simple(input: FretVertex) -> @location(0) vec4<f32> {
 @fragment
 fn fs_main(input: FretVertex) -> @location(0) vec4<f32> {
     let word = input.instance;
-    let bounds = fret_float_word(word);
+    var bounds = fret_float_word(word);
     let style = fret_float_word(word + 2u);
     let refs = fret_instances[word + 3u];
+    var simple_scroll = false;
+    if refs.w != 0u {
+        let offset = fret_float_word(fret_aux_record(refs.w));
+        bounds = scroll_bounds(word, offset);
+        simple_scroll = refs.y == 0u && all(offset == vec4<f32>(0.0));
+    }
     let flags = bitcast<u32>(style.y);
     let size = bounds.zw;
     let half_size = size * 0.5;
@@ -275,6 +326,9 @@ fn fs_main(input: FretVertex) -> @location(0) vec4<f32> {
     let has_ring = (flags & RING_FLAG) != 0u;
     if clip == 0.0 && !has_ring { discard; }
     var fill = fret_premultiply(fret_float_word(word + 1u));
+    if simple_scroll {
+        return fret_dither_sdr(fret_target_color(fill * (clip * style.z)), input.position.xy);
+    }
     var border = vec4<f32>(0.0);
     var radii = vec4<f32>(0.0);
     var widths = vec4<f32>(0.0);

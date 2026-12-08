@@ -1,6 +1,7 @@
 //! Interned paths, typed handles, and value keys for reactive bindings.
 
 use crate::macros::{accessors, data_records};
+use crate::store::{PathState, ValueColumns};
 use fret_core::layout::Length;
 pub use fret_core::value::{PathId, UiValue};
 use fret_render::{Color, TextureId};
@@ -47,32 +48,32 @@ accessors! {
 
 #[derive(Clone, Copy)]
 pub(crate) struct ValueSlots<'a> {
-    values: &'a [UiValue],
-    interner: Option<&'a PathInterner>,
+    values: SlotValues<'a>,
     staged: Option<&'a FxHashMap<PathId, UiValue>>,
-    slots: Option<&'a [crate::store::PathState]>,
+}
+
+#[derive(Clone, Copy)]
+enum SlotValues<'a> {
+    Dense(&'a [UiValue]),
+    Interned(&'a PathInterner, &'a ValueColumns, &'a [PathState]),
 }
 
 impl<'a> ValueSlots<'a> {
     pub(crate) fn dense(values: &'a [UiValue]) -> Self {
         Self {
-            values,
-            interner: None,
+            values: SlotValues::Dense(values),
             staged: None,
-            slots: None,
         }
     }
 
     pub(crate) fn interned(
         interner: &'a PathInterner,
-        values: &'a [UiValue],
-        slots: &'a [crate::store::PathState],
+        values: &'a ValueColumns,
+        slots: &'a [PathState],
     ) -> Self {
         Self {
-            values,
-            interner: Some(interner),
+            values: SlotValues::Interned(interner, values, slots),
             staged: None,
-            slots: Some(slots),
         }
     }
 
@@ -80,11 +81,18 @@ impl<'a> ValueSlots<'a> {
         if let Some(value) = self.staged.and_then(|staged| staged.get(&path)) {
             return Some(value);
         }
-        let index = match self.interner {
-            Some(interner) => interner.index(path)?,
-            None => path.0 as usize,
-        };
-        self.values.get(index)
+        match self.values {
+            SlotValues::Dense(values) => values.get(path.0 as usize),
+            SlotValues::Interned(interner, values, _) => values.get(interner.index(path)?),
+        }
+    }
+
+    pub(crate) fn contains(self, path: PathId) -> bool {
+        self.staged.is_some_and(|staged| staged.contains_key(&path))
+            || match self.values {
+                SlotValues::Dense(values) => (path.0 as usize) < values.len(),
+                SlotValues::Interned(interner, _, _) => interner.index(path).is_some(),
+            }
     }
 
     pub(crate) fn with_staged(mut self, staged: &'a FxHashMap<PathId, UiValue>) -> Self {
@@ -96,14 +104,48 @@ impl<'a> ValueSlots<'a> {
         if let Some(value) = self.staged.and_then(|staged| staged.get(&path)) {
             return Ok(value);
         }
-        if let Some(fault) = self
-            .interner
-            .and_then(|interner| interner.index(path))
-            .and_then(|index| self.slots?.get(index)?.fault)
-        {
-            return Err(crate::expr::EvalError::Arithmetic(fault));
+        Ok(match self.values {
+            SlotValues::Dense(values) => values.get(path.0 as usize).unwrap_or(&UiValue::Null),
+            SlotValues::Interned(interner, values, paths) => {
+                let Some(index) = interner.index(path) else {
+                    return Ok(&UiValue::Null);
+                };
+                paths[index].check_read_fault()?;
+                &values[index]
+            }
+        })
+    }
+
+    pub(crate) fn read_owned(self, path: PathId) -> Result<UiValue, crate::expr::EvalError> {
+        if let Some(value) = self.staged.and_then(|staged| staged.get(&path)) {
+            return Ok(value.clone());
         }
-        Ok(value_at(self, path))
+        Ok(match self.values {
+            SlotValues::Dense(values) => values.get(path.0 as usize).cloned().unwrap_or_default(),
+            SlotValues::Interned(interner, values, paths) => {
+                let Some(index) = interner.index(path) else {
+                    return Ok(UiValue::Null);
+                };
+                paths[index].check_read_fault()?;
+                values.owned(index)
+            }
+        })
+    }
+
+    pub(crate) fn read_text(self, path: PathId) -> Result<Option<&'a str>, crate::expr::EvalError> {
+        if let Some(value) = self.staged.and_then(|staged| staged.get(&path)) {
+            return Ok(value.as_str());
+        }
+        Ok(match self.values {
+            SlotValues::Dense(values) => values.get(path.0 as usize).and_then(UiValue::as_str),
+            SlotValues::Interned(interner, values, paths) => {
+                let Some(index) = interner.index(path) else {
+                    return Ok(None);
+                };
+                paths[index].check_read_fault()?;
+                values.text(index)
+            }
+        })
     }
 }
 
@@ -267,36 +309,32 @@ pub(crate) fn valid_layout_length(value: &UiValue, allow_auto: bool) -> bool {
 }
 
 pub(crate) fn value_is_finite(value: &UiValue) -> bool {
+    if !matches!(value, UiValue::List(_) | UiValue::Object(_)) {
+        return finite_leaf(value);
+    }
     let mut pending = smallvec::SmallVec::<[_; 8]>::new();
     pending.push(value);
     while let Some(value) = pending.pop() {
-        let valid = match value {
-            UiValue::F64(value) => value.is_finite(),
-            UiValue::Vec2(value) => value.iter().all(|channel| channel.is_finite()),
-            UiValue::Vec3(value) => value.iter().all(|channel| channel.is_finite()),
-            UiValue::Vec4(value) => value.iter().all(|channel| channel.is_finite()),
-            UiValue::Color(value) => value.to_array().into_iter().all(f32::is_finite),
-            UiValue::Length(value) => length_payload(*value).1.is_finite(),
-            UiValue::List(values) => {
-                pending.extend(values.iter());
-                true
-            }
-            UiValue::Object(fields) => {
-                pending.extend(fields.values());
-                true
-            }
-            UiValue::Null
-            | UiValue::Bool(_)
-            | UiValue::I64(_)
-            | UiValue::U64(_)
-            | UiValue::Str(_)
-            | UiValue::Texture(_) => true,
-        };
-        if !valid {
-            return false;
+        match value {
+            UiValue::List(values) => pending.extend(values.iter()),
+            UiValue::Object(fields) => pending.extend(fields.values()),
+            value if !finite_leaf(value) => return false,
+            _ => {}
         }
     }
     true
+}
+
+fn finite_leaf(value: &UiValue) -> bool {
+    match value {
+        UiValue::F64(value) => value.is_finite(),
+        UiValue::Vec2(value) => value.iter().all(|channel| channel.is_finite()),
+        UiValue::Vec3(value) => value.iter().all(|channel| channel.is_finite()),
+        UiValue::Vec4(value) => value.iter().all(|channel| channel.is_finite()),
+        UiValue::Color(value) => value.to_array().into_iter().all(f32::is_finite),
+        UiValue::Length(value) => length_payload(*value).1.is_finite(),
+        _ => true,
+    }
 }
 
 pub(crate) fn values_equal(left: &UiValue, right: &UiValue) -> bool {
@@ -429,7 +467,23 @@ value_kinds!(
     Str => "string" | "str", Texture => "texture", List => "list", Object => "object",
 );
 mod private {
-    pub trait Sealed {}
+    use super::{UiValue, UiValueCodec};
+
+    pub trait Sealed {
+        fn borrow_text(_: &str) -> Option<<Self as UiValueCodec>::Borrowed<'_>>
+        where
+            Self: UiValueCodec,
+        {
+            None
+        }
+
+        fn borrow_scalar<'a>(_: UiValue) -> Option<<Self as UiValueCodec>::Borrowed<'a>>
+        where
+            Self: UiValueCodec,
+        {
+            None
+        }
+    }
 }
 
 /// Converts a supported Rust type to and from its canonical value variant.
@@ -442,10 +496,21 @@ pub trait UiValueCodec: private::Sealed + Sized {
     fn decode(value: &UiValue) -> Option<Self>;
     fn borrow(value: &UiValue) -> Option<Self::Borrowed<'_>>;
 }
+
+pub(crate) fn borrow_stored_text<T: UiValueCodec>(text: &str) -> Option<T::Borrowed<'_>> {
+    T::borrow_text(text)
+}
+
+pub(crate) fn borrow_stored_scalar<'a, T: UiValueCodec>(value: UiValue) -> Option<T::Borrowed<'a>> {
+    T::borrow_scalar(value)
+}
+
 macro_rules! codec {
     ($ty:ty, $variant:ident, $owned:ident => $encode:expr, $inner:ident => $decode:expr,
-        $lifetime:lifetime, $borrowed:ty => $project:expr) => {
-        impl private::Sealed for $ty {}
+        $lifetime:lifetime, $borrowed:ty => $project:expr $(, $stored:item)?) => {
+        impl private::Sealed for $ty {
+            $($stored)?
+        }
         impl UiValueCodec for $ty {
             const KIND: ValueKind = ValueKind::$variant;
             type Borrowed<$lifetime> = $borrowed;
@@ -468,10 +533,23 @@ macro_rules! codec {
         }
     };
     ($ty:ty, $variant:ident, $owned:ident => $encode:expr, $inner:ident => $decode:expr) => {
-        codec!($ty, $variant, $owned => $encode, $inner => $decode, 'a, $ty => $decode);
+        codec!($ty, $variant, $owned => $encode, $inner => $decode, 'a, $ty => $decode,
+            fn borrow_scalar<'a>(value: UiValue) -> Option<<Self as UiValueCodec>::Borrowed<'a>> {
+                <Self as UiValueCodec>::decode(&value)
+            }
+        );
     };
     ($($ty:ty => $variant:ident),+ $(,)?) => {
         $(codec!($ty, $variant, value => value, value => Some(*value));)+
+    };
+}
+macro_rules! text_codec {
+    ($ty:ty, $owned:ident => $encode:expr, $inner:ident => $decode:expr) => {
+        codec!($ty, Str, $owned => $encode, $inner => $decode, 'a, &'a str => Some($inner.as_ref()),
+            fn borrow_text(text: &str) -> Option<<Self as UiValueCodec>::Borrowed<'_>> {
+                Some(text)
+            }
+        );
     };
 }
 codec!(bool => Bool, i64 => I64, f64 => F64, [f32; 2] => Vec2, [f32; 3] => Vec3, [f32; 4] => Vec4);
@@ -481,12 +559,9 @@ codec!(f32, F64, value => f64::from(value), value => {
     let narrowed = *value as f32;
     (!value.is_finite() || narrowed.is_finite()).then_some(narrowed)
 });
-codec!(Arc<str>, Str, value => value, value => Some(Arc::clone(value)),
-    'a, &'a str => Some(value.as_ref()));
-codec!(SmolStr, Str, value => Arc::from(value), value => Some(SmolStr::from(Arc::clone(value))),
-    'a, &'a str => Some(value.as_ref()));
-codec!(String, Str, value => Arc::from(value), value => Some(value.to_string()),
-    'a, &'a str => Some(value.as_ref()));
+text_codec!(Arc<str>, value => value, value => Some(Arc::clone(value)));
+text_codec!(SmolStr, value => Arc::from(value), value => Some(SmolStr::from(Arc::clone(value))));
+text_codec!(String, value => Arc::from(value), value => Some(value.to_string()));
 codec!(u32, I64, value => i64::from(value), value => u32::try_from(*value).ok());
 codec!(Arc<[UiValue]>, List, value => value, value => Some(Arc::clone(value)),
     'a, &'a [UiValue] => Some(value.as_ref()));
@@ -497,7 +572,11 @@ pub type UiObject = std::collections::BTreeMap<SmolStr, UiValue>;
 codec!(Arc<UiObject>, Object, value => value, value => Some(Arc::clone(value)),
     'a, &'a UiObject => Some(value.as_ref()));
 
-impl private::Sealed for Option<Arc<str>> {}
+impl private::Sealed for Option<Arc<str>> {
+    fn borrow_text(text: &str) -> Option<<Self as UiValueCodec>::Borrowed<'_>> {
+        Some(Some(text))
+    }
+}
 impl UiValueCodec for Option<Arc<str>> {
     const KIND: ValueKind = ValueKind::Str;
     type Borrowed<'a> = Option<&'a str>;

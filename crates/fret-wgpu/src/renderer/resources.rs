@@ -18,7 +18,7 @@ use fret_render::{
 use super::{
     RenderError, UiPassState,
     clip::GpuClip,
-    instances::MaterialInstance,
+    instances::{MaterialInstance, ScrollGroup, UploadCache},
     uniforms::{Globals, binding_size},
 };
 
@@ -53,10 +53,12 @@ pub(super) fn frame_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
 pub(super) struct FrameBuffers {
     pub instances: wgpu::Buffer,
     pub clips: wgpu::Buffer,
+    pub uploads: UploadCache,
+    pub scroll_groups: Vec<ScrollGroup>,
     window: CapacityWindow<2>,
     usage: [usize; 2],
     trim_peak: Option<[usize; 2]>,
-    retained: CapacityWindow<12>,
+    retained: CapacityWindow<13>,
 }
 
 impl FrameBuffers {
@@ -68,6 +70,8 @@ impl FrameBuffers {
                 "Fret instances",
             ),
             clips: storage_buffer(device, size_of::<GpuClip>() as u64, "Fret clips"),
+            uploads: UploadCache::default(),
+            scroll_groups: Vec::new(),
             window: CapacityWindow::default(),
             usage: [0; 2],
             trim_peak: None,
@@ -87,13 +91,13 @@ impl FrameBuffers {
         instance_bytes: u64,
         clip_bytes: u64,
         limit: u64,
-    ) -> bool {
+    ) -> [bool; 2] {
         self.usage = [instance_bytes as usize, clip_bytes as usize];
         self.observe_reuse();
         // Reclaim storage when publishing new data. A prepare-signature hit can keep
         // its existing buffers and bind groups without recollecting or uploading.
         let trim_peak = self.trim_peak.take();
-        let mut resized = false;
+        let mut resized = [false; 2];
         for (index, (buffer, bytes, minimum, label)) in [
             (
                 &mut self.instances,
@@ -126,7 +130,7 @@ impl FrameBuffers {
             };
             if capacity != current {
                 *buffer = storage_buffer(device, capacity, label);
-                resized = true;
+                resized[index] = true;
             }
         }
         resized
@@ -189,7 +193,9 @@ impl UiPassState {
             geometry.gpu_clips,
             self.revisions.textures,
             self.revisions.materials,
+            self.frame_buffers.scroll_groups,
         );
+        self.frame_buffers.uploads.observe();
         self.uniforms
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner)

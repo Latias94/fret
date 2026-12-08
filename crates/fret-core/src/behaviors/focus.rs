@@ -7,11 +7,12 @@ use smol_str::SmolStr;
 
 use super::{
     LayerKind, rect_axes,
-    scope::{ScopeKind, ScopePolicy},
+    scope::{ScopeId, ScopeKind, ScopePolicy},
 };
 use crate::tree::style::NodeFlags;
 use crate::{
-    ActionId, ActiveInputDevice, FocusMode, NodeId, OccupantId, PseudoState, SeatId, UiTree,
+    ActionId, ActiveInputDevice, FocusMode, NavDirection, NodeId, OccupantId, PseudoState, SeatId,
+    UiTree,
     input::{ChangeSource, CueTrigger, KeyStroke},
     layout::Display,
     semantics::SemanticsRole,
@@ -65,6 +66,8 @@ records! {
         seats: FocusSeats, candidates: FxHashSet<NodeId>, autofocus: FxHashSet<NodeId>, rules: FxHashMap<NodeId, FocusRules>,
         logical_items: FxHashMap<NodeId, LogicalFocusItem>,
         logical_cursors: FxHashMap<NodeId, LogicalFocusCursors>,
+        logical_targets: FxHashMap<NodeId, SmallVec<[(LogicalFocusStep, LogicalFocusTarget); 1]>>,
+        logical_requests: FxHashMap<SeatId, LogicalFocusRequest>,
         restores: SmallVec<[LogicalFocusRestore; 1]>,
         space_press: Option<SpacePress>,
     }
@@ -84,6 +87,39 @@ struct LogicalFocusItem {
     owner: OccupantId,
     occupant: OccupantId,
     row: LogicalFocusRow,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LogicalFocusStep {
+    Tab(FocusDirection),
+    Spatial(NavDirection),
+}
+
+#[derive(Debug)]
+struct LogicalFocusTarget {
+    source: OccupantId,
+    owner: OccupantId,
+    key: SmolStr,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct LogicalFocusOrigin {
+    surface: OccupantId,
+    surface_scope: ScopeId,
+    seat_generation: u64,
+    focus_revision: u64,
+    focus: OccupantId,
+    owner: OccupantId,
+    focus_opening: Option<ScopeId>,
+    owner_opening: Option<ScopeId>,
+    trap: Option<(NodeId, Option<ScopeId>)>,
+}
+
+#[derive(Debug)]
+struct LogicalFocusRequest {
+    id: u64,
+    key: SmolStr,
+    origin: LogicalFocusOrigin,
 }
 
 #[derive(Debug, Clone)]
@@ -142,6 +178,11 @@ impl FocusState {
     pub(crate) fn retire_occupant(&mut self, node: NodeId) {
         self.logical_items.remove(&node);
         self.logical_cursors.remove(&node);
+        self.logical_targets.remove(&node);
+        self.logical_requests.retain(|_, request| {
+            let origin = &request.origin;
+            origin.owner.node != node && origin.surface.node != node && origin.focus.node != node
+        });
         self.restores
             .retain(|request| request.owner != node && request.surface != node);
         self.seats.retire_occupant(node);
@@ -336,6 +377,212 @@ impl UiTree {
 
     pub fn clear_logical_focus_item(&mut self, node: NodeId) {
         self.focus.logical_items.remove(&node);
+    }
+
+    /// Sets the logical row to reveal when Tab reaches this focused occupant and direction.
+    /// The target contains the collection owner and stable row key. `None` clears the link.
+    pub fn set_logical_tab_target(
+        &mut self,
+        from: NodeId,
+        direction: FocusDirection,
+        target: Option<(NodeId, SmolStr)>,
+    ) {
+        self.set_logical_focus_target(from, LogicalFocusStep::Tab(direction), target);
+    }
+
+    /// Sets a logical target for a keyboard arrow or gamepad direction. Explicit spatial
+    /// links and radio-group navigation take priority. `None` clears the link.
+    pub fn set_logical_nav_target(
+        &mut self,
+        from: NodeId,
+        direction: NavDirection,
+        target: Option<(NodeId, SmolStr)>,
+    ) {
+        self.set_logical_focus_target(from, LogicalFocusStep::Spatial(direction), target);
+    }
+
+    fn set_logical_focus_target(
+        &mut self,
+        from: NodeId,
+        step: LogicalFocusStep,
+        target: Option<(NodeId, SmolStr)>,
+    ) {
+        let target = target.and_then(|(owner, key)| {
+            Some(LogicalFocusTarget {
+                source: self.occupant_id(from)?,
+                owner: self.occupant_id(owner)?,
+                key,
+            })
+        });
+        if let Some(target) = target {
+            let links = self.focus.logical_targets.entry(from).or_default();
+            if let Some((_, previous)) = links.iter_mut().find(|(candidate, _)| *candidate == step)
+            {
+                *previous = target;
+            } else {
+                links.push((step, target));
+            }
+        } else if let Some(links) = self.focus.logical_targets.get_mut(&from) {
+            links.retain(|(candidate, _)| *candidate != step);
+            if links.is_empty() {
+                self.focus.logical_targets.remove(&from);
+            }
+        }
+    }
+
+    /// Requests a logical row without moving focus. Keep the initiating focus live while
+    /// revealing the row, then pass the bound occupant to [`Self::complete_logical_focus`].
+    /// A new request supersedes the previous request for this seat.
+    pub fn request_logical_focus(
+        &mut self,
+        surface: NodeId,
+        seat: SeatId,
+        owner: NodeId,
+        key: SmolStr,
+    ) -> Option<u64> {
+        let origin = self.logical_focus_origin(surface, seat, owner)?;
+        let id = crate::tree::next_identity();
+        self.cancel_nav_continuation(surface, seat);
+        self.focus
+            .logical_requests
+            .insert(seat, LogicalFocusRequest { id, key, origin });
+        self.request_anim_frame(surface);
+        Some(id)
+    }
+
+    /// Returns the live request ID and row key for the collection to reveal.
+    pub fn pending_logical_focus(
+        &self,
+        surface: NodeId,
+        seat: SeatId,
+        owner: NodeId,
+    ) -> Option<(u64, &str)> {
+        let request = self.focus.logical_requests.get(&seat)?;
+        (self.logical_focus_origin(surface, seat, owner).as_ref() == Some(&request.origin))
+            .then_some((request.id, request.key.as_str()))
+    }
+
+    /// Withdraws this reveal, for example when the collection removes the requested key.
+    pub fn cancel_logical_focus(&mut self, surface: NodeId, seat: SeatId, request: u64) -> bool {
+        if self
+            .focus
+            .logical_requests
+            .get(&seat)
+            .is_some_and(|pending| pending.id == request && pending.origin.surface.node == surface)
+        {
+            self.focus.logical_requests.remove(&seat);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Completes the reveal after binding the row with [`Self::set_logical_focus_item`] or
+    /// [`Self::set_logical_focus_row`] and laying out its surface. A successful completion
+    /// consumes the request. A live request can be retried after the row is ready.
+    pub fn complete_logical_focus(
+        &mut self,
+        surface: NodeId,
+        seat: SeatId,
+        request: u64,
+        occupant: OccupantId,
+    ) -> bool {
+        let Some(pending) = self
+            .focus
+            .logical_requests
+            .get(&seat)
+            .filter(|pending| pending.id == request && pending.origin.surface.node == surface)
+        else {
+            return false;
+        };
+        let owner = pending.origin.owner;
+        if self
+            .logical_focus_origin(surface, seat, owner.node)
+            .as_ref()
+            != Some(&pending.origin)
+        {
+            self.focus.logical_requests.remove(&seat);
+            return false;
+        }
+        if !self.logical_focus_item(occupant.node).is_some_and(|item| {
+            item.occupant == occupant && item.owner == owner && item.row.key == pending.key
+        }) || !self.is_within(occupant.node, owner.node)
+            || self.bounds(occupant.node).is_none()
+            || !self.has_settled_surface_layout(surface)
+        {
+            return false;
+        }
+        if self.navigate_focus_for_seat(surface, seat, occupant.node) {
+            self.focus.logical_requests.remove(&seat);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn logical_focus_origin(
+        &self,
+        surface: NodeId,
+        seat: SeatId,
+        owner: NodeId,
+    ) -> Option<LogicalFocusOrigin> {
+        let focus = self.focused_for_seat(seat)?;
+        if self.focus_surface(seat) != Some(surface)
+            || !self.window_has_focus(surface)
+            || !self.can_navigate_input_to(surface, seat, focus)
+            || !self.can_navigate_input_to(surface, seat, owner)
+        {
+            return None;
+        }
+        let opening = |node| self.routed_layer_scope(surface, node).map(|scope| scope.id);
+        Some(LogicalFocusOrigin {
+            surface: self.occupant_id(surface)?,
+            surface_scope: self.live_scope_at(surface, ScopeKind::Surface)?.id,
+            seat_generation: self.input_seat_generation(seat),
+            focus_revision: self.focus_revision_for_seat(seat),
+            focus: self.occupant_id(focus)?,
+            owner: self.occupant_id(owner)?,
+            focus_opening: opening(focus),
+            owner_opening: opening(owner),
+            trap: self.focus_trap(surface, seat).map(|node| {
+                let scope = self
+                    .live_scope_at(node, ScopeKind::FocusScope)
+                    .map(|scope| scope.id)
+                    .or_else(|| opening(node));
+                (node, scope)
+            }),
+        })
+    }
+
+    fn request_linked_logical_focus(
+        &mut self,
+        root: NodeId,
+        seat: SeatId,
+        from: NodeId,
+        step: LogicalFocusStep,
+        allowed: impl FnOnce(&Self, NodeId) -> bool,
+    ) -> bool {
+        let Some((_, target)) = self
+            .focus
+            .logical_targets
+            .get(&from)
+            .and_then(|links| links.iter().find(|(candidate, _)| *candidate == step))
+        else {
+            return false;
+        };
+        let owner = target.owner.node;
+        if self.focused_for_seat(seat) != Some(from)
+            || !target.source.is_live_in(self)
+            || !target.owner.is_live_in(self)
+            || !allowed(self, owner)
+        {
+            return false;
+        }
+        self.pending_logical_focus(root, seat, owner)
+            .is_some_and(|(_, key)| key == target.key.as_str())
+            || self
+                .request_logical_focus(root, seat, owner, target.key.clone())
+                .is_some()
     }
 
     pub fn set_logical_focus_cursors(
@@ -734,6 +981,12 @@ impl UiTree {
     }
 
     pub(crate) fn sync_focus_surface(&mut self, root: NodeId, seat: SeatId) {
+        // Dispatch synchronizes the seat before reactivating an inactive window.
+        if !self.focus.logical_requests.is_empty() && !self.window_has_focus(root) {
+            let mut requests = std::mem::take(&mut self.focus.logical_requests);
+            requests.retain(|_, request| self.window_has_focus(request.origin.surface.node));
+            self.focus.logical_requests = requests;
+        }
         if let Some(id) = self.focused_for_seat(seat)
             && self.focus_surface(seat) != Some(root)
             && (self.is_within(id, root) || self.layers.surface(self.routed_root(id)) == Some(root))
@@ -741,6 +994,7 @@ impl UiTree {
             let focus = self.focus.seats.get_mut(seat);
             focus.surface = Some(root);
             focus.manifold = None;
+            self.focus.logical_requests.remove(&seat);
         }
     }
 
@@ -876,7 +1130,7 @@ impl UiTree {
         let editor = id.is_some_and(|id| self.is_text_input(id));
         let focus = self.focus.seats.get_mut(seat);
         let old = std::mem::replace(&mut focus.target, id);
-        focus.surface = live_root.then_some(root);
+        let surface_changed = crate::value::update(&mut focus.surface, live_root.then_some(root));
         focus.cause = cause;
         let was_visible = focus.visible;
         let visible = id.is_some()
@@ -896,6 +1150,9 @@ impl UiTree {
             self.focus
                 .continuations
                 .retain(|&(_, owner), _| owner != seat);
+        }
+        if changed || surface_changed || id.is_none() || cause != FocusCause::Navigated {
+            self.focus.logical_requests.remove(&seat);
         }
         if changed || matches!(cause, FocusCause::Programmatic | FocusCause::Accessibility) {
             focus.revision = focus.revision.wrapping_add(1);
@@ -1145,7 +1402,11 @@ impl UiTree {
     /// Advances one seat's sequential focus within its live tab boundary.
     pub fn tab_focus_for_seat(&mut self, root: NodeId, seat: SeatId, backwards: bool) -> bool {
         let focused = self.focused_for_seat(seat);
-        let eligible = |id| self.can_navigate_input_to(root, seat, id);
+        let step = LogicalFocusStep::Tab(if backwards {
+            FocusDirection::Backward
+        } else {
+            FocusDirection::Forward
+        });
         let anchored = focused.filter(|_| !backwards).and_then(|opener| {
             self.interactive_layers(root).rfind(|layer| {
                 layer.kind == LayerKind::Popover
@@ -1156,17 +1417,27 @@ impl UiTree {
             })
         });
         if let Some(popup) = anchored
-            && let Some(next) = self.tab_candidate(popup.root, None, false, false, seat, &eligible)
+            && let Some(next) = self.tab_candidate(popup.root, None, false, false, seat, &|id| {
+                self.can_navigate_input_to(root, seat, id)
+            })
         {
-            return self.navigate_to(root, seat, Some(next));
+            return self.navigate_focus_for_seat(root, seat, next);
         }
         let mut current = focused;
         let mut popup = self.top_popover(root, current);
         while let Some(panel) = popup {
+            if let Some(from) = current
+                && self.request_linked_logical_focus(root, seat, from, step, |tree, owner| {
+                    tree.is_within(owner, panel)
+                })
+            {
+                return true;
+            }
+            let eligible = |id| self.can_navigate_input_to(root, seat, id);
             if let Some(next) =
                 self.tab_candidate(panel, current, backwards, false, seat, &eligible)
             {
-                return self.navigate_to(root, seat, Some(next));
+                return self.navigate_focus_for_seat(root, seat, next);
             }
             let anchor = self.layer_logical_opener(panel).map(|opener| opener.node);
             current = self
@@ -1179,7 +1450,7 @@ impl UiTree {
                 && let Some(target) =
                     self.resolve_focus_for(opener, FocusCause::Navigated, &eligible)
             {
-                return self.navigate_to(root, seat, Some(target));
+                return self.navigate_focus_for_seat(root, seat, target);
             }
             popup = current
                 .filter(|&id| !self.is_within(id, panel))
@@ -1193,8 +1464,16 @@ impl UiTree {
         );
         let scope = trap.unwrap_or(root);
         let current = current.filter(|&id| self.is_within(id, scope));
+        if let Some(from) = current
+            && self.request_linked_logical_focus(root, seat, from, step, |tree, owner| {
+                tree.is_within(owner, scope)
+            })
+        {
+            return true;
+        }
+        let eligible = |id| self.can_navigate_input_to(root, seat, id);
         let next = self.tab_candidate(scope, current, backwards, trap.is_some(), seat, &eligible);
-        self.navigate_to(root, seat, next) || trap.is_some()
+        next.is_some_and(|id| self.navigate_focus_for_seat(root, seat, id)) || trap.is_some()
     }
     /// Advances sequential focus relative to a live position such as a roving group root.
     pub fn tab_focus_from(&mut self, root: NodeId, anchor: NodeId, backwards: bool) -> bool {
@@ -1205,7 +1484,7 @@ impl UiTree {
         }
         let eligible = |id| self.can_navigate_input_to(root, seat, id);
         let next = self.tab_candidate(scope, Some(anchor), backwards, trap, seat, &eligible);
-        self.navigate_to(root, seat, next) || trap
+        next.is_some_and(|id| self.navigate_focus_for_seat(root, seat, id)) || trap
     }
 
     fn nearest_focus(
@@ -1600,11 +1879,54 @@ impl UiTree {
             .or_else(|| (self.is_modal_container(scope) && eligible(scope)).then_some(scope))
     }
     fn navigate_to(&mut self, root: NodeId, seat: SeatId, next: Option<NodeId>) -> bool {
+        // Spatial navigation calls this after explicit links, viewport and radio handling.
+        // A combobox option step and a continuation outside input dispatch use `next` directly.
+        if !self.focus.logical_targets.is_empty()
+            && self.current_input_seat() == Some(seat)
+            && let Some(direction) = self.input_navigation()
+            && let Some(from) = self.focused_for_seat(seat)
+            && self.request_linked_logical_focus(
+                root,
+                seat,
+                from,
+                LogicalFocusStep::Spatial(direction),
+                |tree, owner| tree.logical_direction_allows(root, seat, from, owner, direction),
+            )
+        {
+            return true;
+        }
         next.is_some_and(|id| self.navigate_focus_for_seat(root, seat, id))
     }
 
+    fn logical_direction_allows(
+        &self,
+        root: NodeId,
+        seat: SeatId,
+        from: NodeId,
+        owner: NodeId,
+        direction: NavDirection,
+    ) -> bool {
+        let axis = match direction {
+            NavDirection::Left | NavDirection::Right => NavTrap::HORIZONTAL,
+            NavDirection::Up | NavDirection::Down => NavTrap::VERTICAL,
+            _ => NavTrap::all(),
+        };
+        let scope = self.focus_trap(root, seat).unwrap_or_else(|| {
+            self.routed_layer_scope(root, from)
+                .map_or(root, |layer| layer.node)
+        });
+        self.scope_contains(scope, owner)
+            && self
+                .ancestors(from)
+                .take_while(|&node| node != scope)
+                .all(|node| {
+                    !self.focus_scope_policy(node).dir_nav.intersects(axis)
+                        || self.is_within(owner, node)
+                })
+    }
+
     pub(super) fn can_navigate_input_to(&self, root: NodeId, seat: SeatId, id: NodeId) -> bool {
-        self.input_route_policy(root, id).allows_ui()
+        self.input_route_policy_for_seat(root, seat, id).allows_ui()
             && self.can_interact_for_seat(root, seat, id, Interaction::Focus)
     }
 
@@ -1732,7 +2054,11 @@ impl UiTree {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{InputEvent, KeyCode, Modifiers, NodeKind, NodeStyle, behaviors::Layer};
+    use crate::{
+        InputEvent, KeyCode, Modifiers, NodeKind, NodeStyle,
+        behaviors::Layer,
+        layout::{FlexDirection, LayoutPass, Length, RootSizing, ViewportMetrics},
+    };
 
     fn focusable(tree: &mut UiTree, parent: NodeId) -> NodeId {
         tree.spawn_child(
@@ -1741,6 +2067,212 @@ mod tests {
             NodeStyle::default().with(|style| style.focus_mode = FocusMode::All),
         )
         .unwrap()
+    }
+
+    fn tab(shift: bool) -> InputEvent {
+        InputEvent::KeyDown {
+            stroke: KeyStroke::logical(
+                KeyCode::Tab,
+                Modifiers {
+                    shift,
+                    ..Default::default()
+                },
+            ),
+            repeat: false,
+        }
+    }
+
+    fn layout_focus_surface(tree: &mut UiTree, surface: NodeId) {
+        tree.layout(
+            LayoutPass::new(ViewportMetrics::new([160.0, 120.0]))
+                .for_root(surface, RootSizing::Surface),
+        );
+    }
+
+    #[test]
+    fn tab_reveals_logical_rows_in_both_directions_and_waits_for_layout() {
+        let mut tree = UiTree::new();
+        let surface = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let from = focusable(&mut tree, surface);
+        let next = focusable(&mut tree, surface);
+        let seat = SeatId::PRIMARY;
+        layout_focus_surface(&mut tree, surface);
+
+        for (shift, direction, key) in [
+            (false, FocusDirection::Forward, "after"),
+            (true, FocusDirection::Backward, "before"),
+        ] {
+            assert!(tree.set_focus_in(surface, from));
+            tree.set_logical_tab_target(from, direction, Some((surface, key.into())));
+            let revision = tree.focus_revision_for_seat(seat);
+            assert!(
+                tree.dispatch(surface, tab(shift), Default::default())
+                    .consumed
+            );
+            assert_eq!(tree.focused(), Some(from));
+            assert_eq!(tree.focus_revision_for_seat(seat), revision);
+            let (request, pending_key) =
+                tree.pending_logical_focus(surface, seat, surface).unwrap();
+            assert_eq!(pending_key, key);
+
+            let row = focusable(&mut tree, surface);
+            let occupant = tree.occupant_id(row).unwrap();
+            tree.set_logical_focus_item(row, surface, key.into(), 0);
+            assert!(!tree.complete_logical_focus(surface, seat, request, occupant));
+            layout_focus_surface(&mut tree, surface);
+            assert!(tree.complete_logical_focus(surface, seat, request, occupant));
+            assert_eq!(tree.focused(), Some(row));
+            assert_eq!(tree.focus_cause(), FocusCause::Navigated);
+            assert!(tree.pending_logical_focus(surface, seat, surface).is_none());
+            assert!(!tree.complete_logical_focus(surface, seat, request, occupant));
+        }
+
+        assert!(tree.set_focus_in(surface, from));
+        tree.set_logical_tab_target(from, FocusDirection::Forward, None);
+        assert!(
+            tree.dispatch(surface, tab(false), Default::default())
+                .consumed
+        );
+        assert_eq!(tree.focused(), Some(next));
+    }
+
+    #[test]
+    fn gamepad_reveal_uses_its_seat_and_respects_explicit_spatial_links() {
+        let mut tree = UiTree::new();
+        let surface = tree.spawn(
+            NodeKind::Box,
+            NodeStyle::default().with(|style| style.flex_direction = FlexDirection::Column),
+        );
+        let from = focusable(&mut tree, surface);
+        let next = focusable(&mut tree, surface);
+        for node in [from, next] {
+            tree.style_mut(node, |style| style.height = Length::Px(20.0))
+                .unwrap();
+        }
+        layout_focus_surface(&mut tree, surface);
+        let seat = SeatId(1);
+        let down = || InputEvent::Navigate {
+            seat,
+            direction: NavDirection::Down,
+            device: ActiveInputDevice::Gamepad,
+        };
+        assert!(tree.set_focus_for_seat(surface, seat, from));
+        assert!(tree.set_focus_in(surface, next));
+        tree.set_logical_nav_target(from, NavDirection::Down, Some((surface, "latent".into())));
+
+        for (link, expected) in [(NavTarget::Block, from), (NavTarget::Node(next), next)] {
+            assert!(tree.set_focus_for_seat(surface, seat, from));
+            tree.set_nav_neighbors(
+                from,
+                Some(NavNeighbors {
+                    down: link,
+                    ..Default::default()
+                }),
+            );
+            assert!(tree.dispatch(surface, down(), Default::default()).consumed);
+            assert_eq!(tree.focused_for_seat(seat), Some(expected));
+            assert!(tree.pending_logical_focus(surface, seat, surface).is_none());
+        }
+
+        tree.set_nav_neighbors(from, None);
+        assert!(tree.set_focus_for_seat(surface, seat, from));
+        assert!(tree.dispatch(surface, down(), Default::default()).consumed);
+        let (request, key) = tree.pending_logical_focus(surface, seat, surface).unwrap();
+        assert_eq!(key, "latent");
+        assert_eq!(tree.focused_for_seat(seat), Some(from));
+        assert!(
+            tree.pending_logical_focus(surface, SeatId::PRIMARY, surface)
+                .is_none()
+        );
+        assert!(tree.dispatch(surface, down(), Default::default()).consumed);
+        assert_eq!(
+            tree.pending_logical_focus(surface, seat, surface),
+            Some((request, "latent"))
+        );
+
+        let row = focusable(&mut tree, surface);
+        tree.set_logical_focus_item(row, surface, "latent".into(), 2);
+        layout_focus_surface(&mut tree, surface);
+        let occupant = tree.occupant_id(row).unwrap();
+        assert!(!tree.complete_logical_focus(surface, SeatId::PRIMARY, request, occupant));
+        assert!(tree.complete_logical_focus(surface, seat, request, occupant));
+        assert_eq!(tree.focused_for_seat(seat), Some(row));
+        assert_eq!(tree.focused(), Some(next));
+    }
+
+    #[test]
+    fn logical_completion_requires_the_latest_request_and_live_key_binding() {
+        let mut tree = UiTree::new();
+        let surface = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let seat = SeatId::PRIMARY;
+        let from = focusable(&mut tree, surface);
+        let row = focusable(&mut tree, surface);
+        let old = tree.occupant_id(row).unwrap();
+        assert!(tree.set_focus_in(surface, from));
+        tree.set_logical_focus_item(row, surface, "row".into(), 1);
+        let first = tree
+            .request_logical_focus(surface, seat, surface, "row".into())
+            .unwrap();
+        let request = tree
+            .request_logical_focus(surface, seat, surface, "row".into())
+            .unwrap();
+        assert_ne!(request, first);
+        layout_focus_surface(&mut tree, surface);
+        assert!(!tree.complete_logical_focus(surface, seat, first, old));
+
+        assert!(tree.retire_occupant(row).is_some());
+        let current = tree.occupant_id(row).unwrap();
+        tree.set_logical_focus_item(row, surface, "different".into(), 1);
+        layout_focus_surface(&mut tree, surface);
+        assert!(!tree.complete_logical_focus(surface, seat, request, current));
+        tree.set_logical_focus_item(row, surface, "row".into(), 1);
+        assert!(!tree.complete_logical_focus(surface, seat, request, old));
+        assert_eq!(tree.focused(), Some(from));
+        assert!(tree.complete_logical_focus(surface, seat, request, current));
+    }
+
+    #[test]
+    fn logical_reveals_end_with_focus_seat_or_window_lifetime() {
+        let mut tree = UiTree::new();
+        let surface = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let from = focusable(&mut tree, surface);
+        let row = focusable(&mut tree, surface);
+        let seat = SeatId(1);
+        let primary = SeatId::PRIMARY;
+        tree.set_logical_focus_item(row, surface, "row".into(), 1);
+        layout_focus_surface(&mut tree, surface);
+        let occupant = tree.occupant_id(row).unwrap();
+        assert!(tree.set_focus_in(surface, from));
+        assert!(tree.set_focus_for_seat(surface, seat, from));
+        let request = |tree: &mut UiTree, seat| {
+            tree.request_logical_focus(surface, seat, surface, "row".into())
+                .unwrap()
+        };
+        let keyboard = request(&mut tree, primary);
+        let gamepad = request(&mut tree, seat);
+
+        assert!(tree.set_focus_in(surface, from));
+        assert!(!tree.complete_logical_focus(surface, primary, keyboard, occupant));
+        assert_eq!(
+            tree.pending_logical_focus(surface, seat, surface),
+            Some((gamepad, "row"))
+        );
+        tree.retire_input_seat(seat);
+        assert!(tree.set_focus_for_seat(surface, seat, from));
+        assert!(!tree.complete_logical_focus(surface, seat, gamepad, occupant));
+
+        let keyboard = request(&mut tree, primary);
+        let gamepad = request(&mut tree, seat);
+        let _ = tree.dispatch(surface, InputEvent::WindowFocus(false), Default::default());
+        assert!(
+            tree.pending_logical_focus(surface, primary, surface)
+                .is_none()
+        );
+        let _ = tree.dispatch(surface, InputEvent::WindowFocus(true), Default::default());
+        assert_eq!(tree.focused(), Some(from));
+        assert_eq!(tree.focused_for_seat(seat), Some(from));
+        assert!(!tree.complete_logical_focus(surface, primary, keyboard, occupant));
+        assert!(!tree.complete_logical_focus(surface, seat, gamepad, occupant));
     }
 
     #[test]
@@ -1764,6 +2296,11 @@ mod tests {
         )
         .unwrap();
         assert!(tree.set_focus_for_seat(surface, SeatId(1), next));
+        tree.set_logical_tab_target(
+            opener,
+            FocusDirection::Forward,
+            Some((modal, "latent".into())),
+        );
 
         for (shift, expected) in [
             (false, first),
@@ -1778,18 +2315,15 @@ mod tests {
             (false, opener),
             (false, first),
         ] {
-            let tab = InputEvent::KeyDown {
-                stroke: KeyStroke::logical(
-                    KeyCode::Tab,
-                    Modifiers {
-                        shift,
-                        ..Default::default()
-                    },
-                ),
-                repeat: false,
-            };
-            assert!(tree.dispatch(surface, tab, Default::default()).consumed);
+            assert!(
+                tree.dispatch(surface, tab(shift), Default::default())
+                    .consumed
+            );
             assert_eq!(tree.focused(), Some(expected));
+            assert!(
+                tree.pending_logical_focus(surface, SeatId::PRIMARY, modal)
+                    .is_none()
+            );
             assert_eq!(tree.focused_for_seat(SeatId(1)), Some(next));
             assert!(!tree.can_interact_in(surface, background, Interaction::Focus));
         }

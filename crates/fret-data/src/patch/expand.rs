@@ -61,6 +61,69 @@ struct PreparedElement {
     part_outputs: Vec<(PathId, crate::schema::OutputDescriptor, Option<String>)>,
 }
 
+/// Columns for a repeated, store-independent subtree in authored preorder.
+/// The source already carries the topology. Each retained node still gets its
+/// own identity, style state and cascade subscriptions.
+#[derive(Default)]
+struct RowArchetype<'a> {
+    nodes: Vec<RowArchetypeNode>,
+    properties: Vec<Property>,
+    cascades: Vec<RowCascade<'a>>,
+}
+
+struct RowArchetypeNode {
+    ordinal: usize,
+    properties: std::ops::Range<usize>,
+    cascades: std::ops::Range<usize>,
+    style: NodeStyleState,
+    text_selectable: bool,
+}
+
+struct RowCascade<'a> {
+    rule: &'a Rule,
+    selector: Arc<super::style::Selector>,
+    properties: std::ops::Range<usize>,
+}
+
+fn row_archetype_property(name: &str) -> bool {
+    matches!(
+        name,
+        "class"
+            | "value"
+            | "color"
+            | "background"
+            | "text-color"
+            | "font-size"
+            | "font-weight"
+            | "width"
+            | "height"
+            | "min-width"
+            | "min-height"
+            | "max-width"
+            | "max-height"
+            | "flex-direction"
+            | "align-items"
+            | "justify-content"
+            | "gap"
+            | "padding"
+            | "margin"
+    )
+}
+
+fn row_archetype_nodes(nodes: &[Node], remaining: &mut usize) -> bool {
+    nodes.iter().all(|node| {
+        if *remaining == 0 || !matches!(node.tag.as_str(), "box" | "text") {
+            return false;
+        }
+        *remaining -= 1;
+        node.entries.iter().all(|entry| {
+            (row_archetype_property(entry.field())
+                || matches!(entry.field(), "@derived-key" | "@site-key"))
+                && matches!(entry.value, Literal(_))
+        }) && row_archetype_nodes(&node.children, remaining)
+    })
+}
+
 #[derive(Clone, Default)]
 struct CompileScope<'a> {
     template_depth: Option<usize>,
@@ -479,6 +542,7 @@ impl CompiledModule {
             program.compile_template(name, Span::default(), 1)?;
         }
         program.compile_virtual_sites()?;
+        program.has_compositing = has_compositing(&source.declarations);
         for ((file, alias), name) in &program.named_templates {
             if *file != 0 {
                 continue;
@@ -1524,6 +1588,35 @@ impl CompiledModule {
     }
 }
 
+fn has_compositing(nodes: &[Node]) -> bool {
+    let can_isolate = |name: &str| {
+        matches!(
+            name,
+            "opacity"
+                | "isolate-layer"
+                | "isolation"
+                | "blend-mode"
+                | "filter"
+                | "color-matrix"
+                | "backdrop-blur"
+                | "backdrop-saturation"
+                | "clip-path"
+                | "layer"
+                | "@animation"
+                | "@exit"
+        )
+    };
+    nodes.iter().any(|node| {
+        can_isolate(&node.tag)
+            || node.tag == "@transition" && node.arg(0).and_then(Entry::as_str) == Some("opacity")
+            || node.entries.iter().any(|entry| {
+                let field = entry.field().trim_start_matches("bind:");
+                can_isolate(field) || field.starts_with("@transition:opacity")
+            })
+            || has_compositing(&node.children)
+    })
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct Scope<'a> {
     outer: Option<&'a Self>,
@@ -2482,6 +2575,23 @@ impl<'program> Expansion<'program> {
             let (path, origin) = program
                 .source
                 .path_name(file, name, |p| program.local.contains(p));
+            if origin == PathOrigin::Host
+                && let Some(value) = self.store.admitted_extern(&path)
+            {
+                if let Some(sandbox) = sandbox
+                    && let Err(issue) = sandbox.access_in(
+                        self.store,
+                        self.namespace,
+                        &path,
+                        origin,
+                        false,
+                        entry.span,
+                    )
+                {
+                    error.get_or_insert(issue);
+                }
+                return value;
+            }
             let global =
                 matches!(origin, PathOrigin::Host | PathOrigin::Asset) || is_system_token(name);
             let resolved = if origin == PathOrigin::Token && !global {
@@ -2675,6 +2785,7 @@ impl<'program> Expansion<'program> {
             } else {
                 for &id in &previous.externs { self.store.release_extern(id); }
                 for (name, (contract, span)) in &program.externs {
+                    if self.store.substitutes_missing_extern(name) { continue; }
                     let id = self.store.register_extern(name, contract.clone()).map_err(|_| invalid(*span, format!("incompatible extern `{name}`")))?;
                     next.externs.push(id);
                 }
@@ -2735,6 +2846,9 @@ impl<'program> Expansion<'program> {
             let expr = self.bind(scope, entry)?;
             entry.span.ensure(expr.dependencies().all(|path| !self.store.is_diagnostic_redacted(path)),
                 "secret expression cannot control public topology or effects")?;
+            if let Some(Bool(value)) = expr.constant() {
+                return Ok(Bool(*value));
+            }
             self.watched.extend(expr.dependencies());
             self.evaluate(&expr, entry.span)
         };
@@ -3697,9 +3811,206 @@ impl<'program> Expansion<'program> {
         depth: usize,
         stable: bool,
     ) -> Checked<()> {
+        let mut rows_seen = 0;
+        let mut archetype = None;
         self.visit_rows(scope, node, stable, |expansion, row| {
+            rows_seen += 1;
+            if rows_seen == 2 && row.theme == scope.theme {
+                archetype = expansion.bake_row_archetype(row, &node.children)?;
+            }
+            if let Some(rom) = &archetype
+                && row.theme == scope.theme
+            {
+                return expansion.expand_row_archetype(row, &node.children, rom, &mut 0, out);
+            }
             expansion.expand(row, &node.children, out, depth)
         })
+    }
+
+    fn bake_row_archetype(
+        &mut self,
+        scope: &Scope<'_>,
+        nodes: &[Node],
+    ) -> Checked<Option<RowArchetype<'program>>> {
+        let program = self.program;
+        if program.sandbox.is_some()
+            || program.anchors
+            || program.style_anchors
+            || !program.choreography.is_empty()
+            || program.custom_tag("box").is_some()
+            || program.custom_tag("text").is_some()
+            || !scope.attachment_sites.is_empty()
+            || !scope.instance_styles.is_empty()
+            || !scope.forwarded.is_empty()
+            || !scope.caller_classes.is_empty()
+            || !scope.command_context.is_empty()
+            || !scope.pack_handlers.is_empty()
+            || scope.component_event.is_some()
+            || self.measuring_output.is_some()
+            || !row_archetype_nodes(nodes, &mut 32)
+            || !program
+                .rules(
+                    self.themes
+                        .iter()
+                        .map(SmolStr::as_str)
+                        .chain(scope.theme.names()),
+                )
+                .all(|rule| {
+                    rule.tokens.is_empty()
+                        && rule.properties.iter().all(|(decl, effect)| {
+                            effect.is_none()
+                                && row_archetype_property(&decl.tag)
+                                && decl
+                                    .arg(0)
+                                    .is_some_and(|entry| matches!(entry.value, Literal(_)))
+                        })
+                })
+        {
+            return Ok(None);
+        }
+        let mut rom = RowArchetype::default();
+        self.bake_row_columns(scope, nodes, &mut rom)?;
+        Ok(Some(rom))
+    }
+
+    fn bake_row_columns(
+        &mut self,
+        scope: &Scope<'_>,
+        nodes: &[Node],
+        rom: &mut RowArchetype<'program>,
+    ) -> Checked<()> {
+        let mut ordinals = FxHashMap::<&str, usize>::default();
+        for node in nodes {
+            let ordinal = ordinals.entry(&node.tag).or_default();
+            let (identity, _) = self.child_identity(scope, nodes, node, None, *ordinal)?;
+            let child = self.element_scope(scope, node)?;
+            let prepared = self
+                .prepare_element(&child, scope, node, identity)?
+                .desired
+                .node;
+            let start = rom.properties.len();
+            rom.properties.extend(prepared.props);
+            let properties = start..rom.properties.len();
+            let start = rom.cascades.len();
+            for (_, rule, selector) in self.program.matching_style_rules(
+                &node.tag,
+                node.span.file_id,
+                &prepared.style,
+                self.themes,
+            ) {
+                let rule_start = rom.properties.len();
+                for (decl, _) in &rule.properties {
+                    let (property, runtime) =
+                        super::style::rule_property(&node.tag, None, &decl.tag);
+                    let value = self.property(
+                        &child,
+                        property,
+                        decl.require_arg(0)?,
+                        (&node.tag, None),
+                        decl.text("fallback"),
+                        (false, None),
+                    )?;
+                    rom.properties
+                        .push(Property(runtime.into(), value, Some(decl.span)));
+                }
+                rom.cascades.push(RowCascade {
+                    rule,
+                    selector,
+                    properties: rule_start..rom.properties.len(),
+                });
+            }
+            rom.nodes.push(RowArchetypeNode {
+                ordinal: *ordinal,
+                properties,
+                cascades: start..rom.cascades.len(),
+                style: prepared.style,
+                text_selectable: prepared.text_selectable,
+            });
+            *ordinal += 1;
+            self.bake_row_columns(&child, &node.children, rom)?;
+        }
+        Ok(())
+    }
+
+    fn expand_row_archetype(
+        &mut self,
+        scope: &Scope<'_>,
+        nodes: &[Node],
+        rom: &RowArchetype<'_>,
+        index: &mut usize,
+        out: &mut Vec<Desired>,
+    ) -> Checked<()> {
+        let row_key = scope.row_key.filter(|_| nodes.len() == 1);
+        for node in nodes {
+            self.visit(node.span)?;
+            let baked = &rom.nodes[*index];
+            *index += 1;
+            let (identity, public_key) =
+                self.child_identity(scope, nodes, node, row_key, baked.ordinal)?;
+            let mut rules = StyleRules::default();
+            for cascade in &rom.cascades[baked.cascades.clone()] {
+                let start = rules.props.len();
+                rules
+                    .props
+                    .extend_from_slice(&rom.properties[cascade.properties.clone()]);
+                rules.track(
+                    start,
+                    cascade.rule,
+                    Arc::clone(&cascade.selector),
+                    &node.tag,
+                    &baked.style,
+                    None,
+                );
+            }
+            rules.finish(&mut []);
+            let mut children = Vec::with_capacity(node.children.len());
+            if !node.children.is_empty() {
+                let child = scope.boxed_child(SmolStr::default());
+                self.expand_row_archetype(&child, &node.children, rom, index, &mut children)?;
+            }
+            out.push(Desired {
+                node: MountedNode {
+                    identity,
+                    owner: scope.instance.filter(|&id| Some(id) != self.root_owner),
+                    tag: node.tag.clone(),
+                    span: node.span,
+                    props: rom.properties[baked.properties.clone()].to_vec(),
+                    rules,
+                    input_role: scope.input_role.map(Into::into),
+                    focus_request: None,
+                    style: baked.style.clone(),
+                    forced: None,
+                    active: Vec::new(),
+                    effects: None,
+                    text_edit: None,
+                    text_selectable: baked.text_selectable,
+                    max_string_bytes: None,
+                    writes: WriteBindings::new(),
+                    host_container: false,
+                    button_container: false,
+                    presence: None,
+                    controller_outputs: Box::new([]),
+                },
+                seeds: Vec::new(),
+                children,
+                positional: scope.positional && node.authored_id().is_none(),
+                conditional_children: false,
+                controller_children_mounted: None,
+                publication_anchor: Default::default(),
+                link_scope: scope.link_scope,
+                public_key,
+                has_links: false,
+                visual: None,
+                attachment_endpoint: None,
+                portal_endpoint: None,
+                handlers: None,
+                instance: scope.local_instance,
+                virtual_viewport: None,
+                virtual_row: None,
+                choreography_site: None,
+            });
+        }
+        Ok(())
     }
 
     fn visit_rows(

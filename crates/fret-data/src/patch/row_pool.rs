@@ -1,11 +1,16 @@
-use std::{fmt, hash::Hash, iter::successors, sync::Arc};
+use std::{
+    fmt,
+    hash::{BuildHasher, Hash},
+    iter::successors,
+    sync::Arc,
+};
 
 use fret_core::{
     NodeId, OccupantEpoch, OccupantId, TreeError, TreeId, UiAction, UiTree,
     input::SurfaceOrigin,
     layout::{Display, FlexDirection, RootSizing},
 };
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 use thiserror::Error;
@@ -360,6 +365,7 @@ pub enum VirtualRowPoolError {
 struct Slot<K> {
     mount: MountedBlueprint,
     current_key: Option<K>,
+    template: usize,
     epoch: OccupantEpoch,
     fields: Box<[PathId]>,
     defaults: Box<[RowDefault]>,
@@ -442,6 +448,50 @@ struct Owner {
     container: NodeId,
 }
 
+/// A fixed-topology template and its independent resident slot budget.
+#[derive(Debug)]
+pub struct RowPoolTemplate {
+    name: SmolStr,
+    capacity: usize,
+    fields: Box<[SmolStr]>,
+}
+
+impl RowPoolTemplate {
+    pub fn new(
+        template: impl Into<SmolStr>,
+        capacity: usize,
+        fields: impl IntoIterator<Item = impl Into<SmolStr>>,
+    ) -> Self {
+        Self {
+            name: template.into(),
+            capacity,
+            fields: fields.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct WindowPartition {
+    count: usize,
+    free: SmallVec<[usize; 32]>,
+}
+
+#[derive(Debug, Default)]
+struct WindowScratch {
+    partitions: SmallVec<[WindowPartition; 1]>,
+    retained: SmallVec<[bool; 32]>,
+    seen: FxHashMap<u64, usize>,
+    assignments: SmallVec<[(usize, bool); 32]>,
+}
+
+struct WindowRow<'values, K> {
+    key: K,
+    template: usize,
+    values: &'values [UiValue],
+    survivor: Option<usize>,
+    same_hash: Option<usize>,
+}
+
 /// Retains a bounded window of template mounts for one container and store.
 /// Row data uses fixed local paths. Use property bindings to vary presentation without
 /// changing the template's topology. Call [`Self::unmount`] before discarding the pool.
@@ -449,8 +499,8 @@ struct Owner {
 pub struct VirtualRowPool<K> {
     id: u64,
     module: Arc<CompiledModule>,
-    template: SmolStr,
-    fields: Box<[SmolStr]>,
+    templates: SmallVec<[RowPoolTemplate; 1]>,
+    template_indices: FxHashMap<SmolStr, usize>,
     capacity: usize,
     axis: FlexDirection,
     surface: Option<NodeId>,
@@ -459,12 +509,14 @@ pub struct VirtualRowPool<K> {
     slots: Vec<Slot<K>>,
     live: FxHashMap<K, usize>,
     roots: FxHashMap<NodeId, usize>,
+    window_scratch: WindowScratch,
     flush_plans: Vec<(usize, PreparedPoolSlot)>,
 }
 
 #[derive(Debug)]
 struct NewPoolSlot<K> {
     key: Option<K>,
+    template: usize,
     mount: MountedBlueprint,
     fields: Box<[PathId]>,
     defaults: Box<[RowDefault]>,
@@ -560,11 +612,56 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
         capacity: usize,
         fields: impl IntoIterator<Item = impl Into<SmolStr>>,
     ) -> Self {
+        Self::with_templates(
+            module,
+            smallvec::smallvec![RowPoolTemplate::new(template, capacity, fields)],
+            FxHashMap::default(),
+            capacity,
+        )
+    }
+
+    /// Registers templates from one compiled module, each with its own physical slots.
+    /// Template names also serve as partition keys. The first template is the default
+    /// for callers using the single-template window methods.
+    pub fn new_heterogeneous(
+        module: Arc<CompiledModule>,
+        templates: impl IntoIterator<Item = RowPoolTemplate>,
+    ) -> Result<Self, VirtualRowPoolError> {
+        let templates: SmallVec<[_; 1]> = templates.into_iter().collect();
+        if templates.is_empty() {
+            return Err(VirtualRowPoolError::IncompatibleTemplate);
+        }
+        let mut indices = FxHashMap::default();
+        let mut capacity = 0usize;
+        for (index, template) in templates.iter().enumerate() {
+            if indices.insert(template.name.clone(), index).is_some() {
+                return Err(BlueprintError::new(
+                    SourceSpan::default(),
+                    format!(
+                        "row template `{}` is already registered in this pool",
+                        template.name
+                    ),
+                )
+                .into());
+            }
+            capacity = capacity
+                .checked_add(template.capacity)
+                .ok_or(VirtualRowPoolError::Capacity(usize::MAX))?;
+        }
+        Ok(Self::with_templates(module, templates, indices, capacity))
+    }
+
+    fn with_templates(
+        module: Arc<CompiledModule>,
+        templates: SmallVec<[RowPoolTemplate; 1]>,
+        template_indices: FxHashMap<SmolStr, usize>,
+        capacity: usize,
+    ) -> Self {
         Self {
             id: next_id(),
             module,
-            template: template.into(),
-            fields: fields.into_iter().map(Into::into).collect(),
+            templates,
+            template_indices,
             capacity,
             axis: FlexDirection::Column,
             surface: None,
@@ -573,6 +670,7 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
             slots: Vec::new(),
             live: FxHashMap::default(),
             roots: FxHashMap::default(),
+            window_scratch: WindowScratch::default(),
             flush_plans: Vec::new(),
         }
     }
@@ -644,11 +742,15 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
 
     /// Resolves one of the row fields supplied at construction.
     pub fn row_path(&self, key: &K, name: &str) -> Option<PathId> {
-        let field = self.fields.iter().position(|field| field == name)?;
-        Some(self.row_field_paths(key)?[field])
+        let slot = &self.slots[*self.live.get(key)?];
+        let field = self.templates[slot.template]
+            .fields
+            .iter()
+            .position(|field| field == name)?;
+        Some(slot.fields[field])
     }
 
-    /// Returns a live row's field paths in the order passed to [`Self::new`].
+    /// Returns a live row's field paths in its template's registration order.
     pub fn row_field_paths(&self, key: &K) -> Option<&[PathId]> {
         Some(&self.slots[*self.live.get(key)?].fields)
     }
@@ -657,7 +759,8 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
     #[doc(hidden)]
     pub fn accepts_field_value(&self, store: &DataStore, index: usize, value: &UiValue) -> bool {
         self.slots
-            .first()
+            .iter()
+            .find(|slot| slot.template == 0)
             .and_then(|slot| slot.fields.get(index))
             .is_none_or(|&path| store.can_set_value(path, value))
     }
@@ -710,7 +813,7 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
         let Some(slot) = self.guarded_slot(tree, store, token) else {
             return Ok(false);
         };
-        self.validate_values(store, &slot.fields, values)?;
+        self.validate_values(store, slot, values)?;
         Ok(write_fields(store, &slot.fields, values))
     }
 
@@ -831,7 +934,13 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
         container: NodeId,
         rows: impl IntoIterator<Item = (K, &'values [UiValue])>,
     ) -> Result<(), VirtualRowPoolError> {
-        self.reconcile_window(tree, store, container, rows, false)
+        self.reconcile_window(
+            tree,
+            store,
+            container,
+            rows.into_iter().map(|(key, values)| (key, None, values)),
+            false,
+        )
     }
 
     /// Publishes a window and refreshes the configured model fields of surviving rows.
@@ -843,7 +952,51 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
         container: NodeId,
         rows: impl IntoIterator<Item = (K, &'values [UiValue])>,
     ) -> Result<(), VirtualRowPoolError> {
-        self.reconcile_window(tree, store, container, rows, true)
+        self.reconcile_window(
+            tree,
+            store,
+            container,
+            rows.into_iter().map(|(key, values)| (key, None, values)),
+            true,
+        )
+    }
+
+    /// Publishes rows in display order, selecting a registered template for each key.
+    /// A key may occur only once, regardless of template. Changing its template retires
+    /// the old occupant and initializes the key from the destination template's defaults.
+    pub fn reconcile_templated<'values>(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        container: NodeId,
+        rows: impl IntoIterator<Item = (K, &'values str, &'values [UiValue])>,
+    ) -> Result<(), VirtualRowPoolError> {
+        self.reconcile_window(
+            tree,
+            store,
+            container,
+            rows.into_iter()
+                .map(|(key, template, values)| (key, Some(template), values)),
+            false,
+        )
+    }
+
+    /// Like [`Self::reconcile_templated`], also refreshes model fields of surviving rows.
+    pub fn reconcile_templated_authoritative<'values>(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        container: NodeId,
+        rows: impl IntoIterator<Item = (K, &'values str, &'values [UiValue])>,
+    ) -> Result<(), VirtualRowPoolError> {
+        self.reconcile_window(
+            tree,
+            store,
+            container,
+            rows.into_iter()
+                .map(|(key, template, values)| (key, Some(template), values)),
+            true,
+        )
     }
 
     fn reconcile_window<'values>(
@@ -851,18 +1004,25 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
         tree: &mut UiTree,
         store: &mut DataStore,
         container: NodeId,
-        rows: impl IntoIterator<Item = (K, &'values [UiValue])>,
+        rows: impl IntoIterator<Item = (K, Option<&'values str>, &'values [UiValue])>,
         authoritative: bool,
     ) -> Result<(), VirtualRowPoolError> {
         let mut store = store.begin_publication();
-        let staged = self
-            .prepare_window(tree, &mut store, container, rows, authoritative)
-            .and_then(|prepared| {
-                store
-                    .validate_gpu_reservations()
-                    .map_err(BlueprintError::from)?;
-                Ok(prepared)
-            });
+        let mut scratch = std::mem::take(&mut self.window_scratch);
+        let staged = self.prepare_window_inner(
+            (tree, &mut store),
+            container,
+            rows,
+            authoritative,
+            &mut scratch,
+        );
+        self.window_scratch = scratch;
+        let staged = staged.and_then(|prepared| {
+            store
+                .validate_gpu_reservations()
+                .map_err(BlueprintError::from)?;
+            Ok(prepared)
+        });
         let prepared = match staged {
             Ok(prepared) => prepared,
             Err(error) => {
@@ -889,6 +1049,23 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
         rows: impl IntoIterator<Item = (K, &'values [UiValue])>,
         authoritative: bool,
     ) -> Result<PreparedRowWindow<K>, VirtualRowPoolError> {
+        self.prepare_window_inner(
+            (tree, store),
+            container,
+            rows.into_iter().map(|(key, values)| (key, None, values)),
+            authoritative,
+            &mut WindowScratch::default(),
+        )
+    }
+
+    fn prepare_window_inner<'values>(
+        &self,
+        (tree, store): (&mut UiTree, &mut DataStore),
+        container: NodeId,
+        rows: impl IntoIterator<Item = (K, Option<&'values str>, &'values [UiValue])>,
+        authoritative: bool,
+        scratch: &mut WindowScratch,
+    ) -> Result<PreparedRowWindow<K>, VirtualRowPoolError> {
         let Some((batch, PublicationStage::PhaseAStaging)) = store.publication_stage() else {
             return Err(VirtualRowPoolError::PublicationStage);
         };
@@ -898,66 +1075,112 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
             container,
         };
         self.check_owner(tree, store, owner)?;
-        let mut window = SmallVec::<[_; 32]>::new();
-        for (key, values) in rows {
+        let resident = self.slots.len();
+        scratch.retained.clear();
+        scratch.retained.resize(resident, false);
+        scratch.seen.clear();
+        scratch.assignments.clear();
+        scratch
+            .partitions
+            .resize_with(self.templates.len(), Default::default);
+        for partition in &mut scratch.partitions {
+            partition.count = 0;
+            partition.free.clear();
+        }
+
+        let mut window = SmallVec::<[WindowRow<'_, K>; 32]>::new();
+        for (key, name, values) in rows {
             if window.len() == self.capacity {
                 return Err(VirtualRowPoolError::Capacity(self.capacity));
             }
-            if values.len() != self.fields.len() {
-                return Err(VirtualRowPoolError::ValueCount(self.fields.len()));
+            let template = match name {
+                Some(name) if self.templates[0].name != name => {
+                    *self.template_indices.get(name).ok_or_else(|| {
+                        BlueprintError::new(
+                            SourceSpan::default(),
+                            format!("row template `{name}` is not registered in this pool"),
+                        )
+                    })?
+                }
+                _ => 0,
+            };
+            let spec = &self.templates[template];
+            let partition = &mut scratch.partitions[template];
+            if partition.count == spec.capacity {
+                return Err(VirtualRowPoolError::Capacity(spec.capacity));
             }
-            window.push((key, values));
-        }
-        let wanted: FxHashSet<_> = window.iter().map(|(key, _)| key).collect();
-        if wanted.len() != window.len() {
-            return Err(VirtualRowPoolError::DuplicateKey);
+            if values.len() != spec.fields.len() {
+                return Err(VirtualRowPoolError::ValueCount(spec.fields.len()));
+            }
+            let same_hash = scratch
+                .seen
+                .insert(FxBuildHasher.hash_one(&key), window.len());
+            if successors(same_hash, |&index| window[index].same_hash)
+                .any(|index| window[index].key == key)
+            {
+                return Err(VirtualRowPoolError::DuplicateKey);
+            }
+            let survivor = self
+                .live
+                .get(&key)
+                .copied()
+                .filter(|&index| self.slots[index].template == template);
+            if let Some(index) = survivor {
+                scratch.retained[index] = true;
+            }
+            partition.count += 1;
+            window.push(WindowRow {
+                key,
+                template,
+                values,
+                survivor,
+                same_hash,
+            });
         }
 
-        let mut available = SmallVec::<[_; 32]>::new();
         let mut retiring = SmallVec::<[_; 32]>::new();
-        for (index, slot) in self.slots.iter().enumerate() {
-            if slot
-                .current_key
-                .as_ref()
-                .is_none_or(|key| !wanted.contains(key))
-            {
-                available.push(index);
+        for (index, slot) in self.slots.iter().enumerate().rev() {
+            if !scratch.retained[index] {
+                scratch.partitions[slot.template].free.push(index);
                 if slot.current_key.is_some() {
                     retiring.push(index);
                 }
             }
         }
-        let mut available = available.into_iter();
-        let mut assignments = SmallVec::<[_; 32]>::new();
-        let resident = self.slots.len();
+        retiring.reverse();
         let mut next_slot = resident;
-        for (key, values) in &window {
-            let (index, rebind) = self.live.get(key).map_or_else(
-                || {
-                    let index = available.next().unwrap_or_else(|| {
+        for row in &window {
+            let index = row.survivor.unwrap_or_else(|| {
+                scratch.partitions[row.template]
+                    .free
+                    .pop()
+                    .unwrap_or_else(|| {
                         let fresh = next_slot;
                         next_slot += 1;
                         fresh
-                    });
-                    (index, true)
-                },
-                |&index| (index, false),
-            );
+                    })
+            });
             if index < resident {
-                self.validate_values(store, &self.slots[index].fields, values)?;
+                self.validate_values(store, &self.slots[index], row.values)?;
+                scratch.retained[index] = true;
             }
-            assignments.push((index, rebind));
+            scratch.assignments.push((index, row.survivor.is_none()));
         }
-        let parked: SmallVec<[usize; 32]> = available.collect();
+        let parked: SmallVec<[usize; 32]> = scratch
+            .retained
+            .iter()
+            .enumerate()
+            .filter_map(|(index, &assigned)| (!assigned).then_some(index))
+            .collect();
         store
             .prepare_mount(MountToken::default(), |store| {
-                for (&(index, rebind), (_, values)) in assignments.iter().zip(&window) {
+                for (&(index, rebind), row) in scratch.assignments.iter().zip(&window) {
                     if index < resident {
                         let slot = &self.slots[index];
                         if rebind {
-                            slot.write(store, values);
+                            slot.write(store, row.values);
                         } else if authoritative {
-                            write_fields(store, &slot.fields, values);
+                            write_fields(store, &slot.fields, row.values);
                         }
                     }
                 }
@@ -968,7 +1191,13 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
             })
             .map_err(BlueprintError::from)?;
         let mut changes = SmallVec::with_capacity(window.len());
-        for ((index, rebind), (key, values)) in assignments.into_iter().zip(window) {
+        for (&(index, rebind), row) in scratch.assignments.iter().zip(window) {
+            let WindowRow {
+                key,
+                template,
+                values,
+                ..
+            } = row;
             let change = if index < resident {
                 let slot = &self.slots[index];
                 let plan =
@@ -976,6 +1205,7 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
                         .prepare_pool_update(tree, store, slot.current_key.is_none())?;
                 (SlotChange::Existing { key, index, rebind }, plan)
             } else {
+                let spec = &self.templates[template];
                 let surface = self
                     .surface
                     .unwrap_or_else(|| presenting_surface(tree, container));
@@ -983,16 +1213,17 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
                     tree,
                     store,
                     Arc::clone(&self.module),
-                    &self.template,
+                    &spec.name,
                     surface,
                     &self.themes,
                 )?;
-                let mut seed = InitialRowSeed::new(&self.fields, values);
+                let mut seed = InitialRowSeed::new(&spec.fields, values);
                 let (plan, defaults) =
                     mount.prepare_pool_slot(tree, store, Some(container), None, &mut seed)?;
                 (
                     SlotChange::New(Box::new(NewPoolSlot {
                         key: Some(key),
+                        template,
                         mount,
                         fields: seed.fields.into_boxed_slice(),
                         defaults,
@@ -1145,25 +1376,26 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
             used_fallback: false,
         };
         let mut keys = FxHashSet::default();
+        let template = &self.templates[0];
         for (key, values, fallback) in rows {
-            if prepared.slots.len() == self.capacity {
-                return Err(VirtualRowPoolError::Capacity(self.capacity));
+            if prepared.slots.len() == template.capacity {
+                return Err(VirtualRowPoolError::Capacity(template.capacity));
             }
             if key.as_ref().is_some_and(|key| !keys.insert(key.clone())) {
                 return Err(VirtualRowPoolError::DuplicateKey);
             }
-            if values.len() != self.fields.len() {
-                return Err(VirtualRowPoolError::ValueCount(self.fields.len()));
+            if values.len() != template.fields.len() {
+                return Err(VirtualRowPoolError::ValueCount(template.fields.len()));
             }
             let mount = MountedBlueprint::init_pool_slot(
                 tree,
                 store,
                 Arc::clone(&self.module),
-                &self.template,
+                &template.name,
                 surface,
                 &prepared.themes,
             )?;
-            let mut seed = InitialRowSeed::new(&self.fields, values);
+            let mut seed = InitialRowSeed::new(&template.fields, values);
             seed.fallback = fallback;
             let (plan, defaults) =
                 mount.prepare_pool_slot(tree, store, None, Some(rtl), &mut seed)?;
@@ -1172,6 +1404,7 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
             prepared.slots.push((
                 NewPoolSlot {
                     key,
+                    template: 0,
                     mount,
                     fields: seed.fields.into_boxed_slice(),
                     defaults,
@@ -1226,6 +1459,7 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
     ) -> usize {
         let NewPoolSlot {
             key,
+            template,
             mut mount,
             fields,
             defaults,
@@ -1248,6 +1482,7 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
             fields,
             defaults,
             current_key: key,
+            template,
             epoch: tree.occupant_epoch(root).expect("fresh pool occupant"),
         });
         index
@@ -1472,13 +1707,15 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
     fn validate_values(
         &self,
         store: &DataStore,
-        paths: &[PathId],
+        slot: &Slot<K>,
         values: &[UiValue],
     ) -> Result<(), VirtualRowPoolError> {
+        let paths = &slot.fields;
         if values.len() != paths.len() {
             return Err(VirtualRowPoolError::ValueCount(paths.len()));
         }
-        for ((&path, value), name) in paths.iter().zip(values).zip(&self.fields) {
+        let fields = &self.templates[slot.template].fields;
+        for ((&path, value), name) in paths.iter().zip(values).zip(fields) {
             if !store.is_writable(path) || !store.can_set_value(path, value) {
                 return Err(VirtualRowPoolError::InvalidValue(name.clone()));
             }

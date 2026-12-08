@@ -10,6 +10,7 @@ use fret_data::{
 
 use crate::{
     Attributes, BindingManifest, BindingPayload, Error, RustEdition, default_identifier,
+    symbol_index::{Offsets, Origin},
     type_identifier, unique,
 };
 
@@ -67,7 +68,9 @@ pub(super) struct Codecs<'a> {
     enum_payloads: BTreeMap<String, BTreeMap<String, BindingPayload>>,
     codecs: HashMap<TypeId, Codec>,
     code: String,
+    offsets: Offsets,
     hidden: String,
+    hidden_offsets: Offsets,
     nullable_impls: BTreeSet<(String, String)>,
     nullable_parameter: bool,
     erased_alias: bool,
@@ -125,7 +128,9 @@ impl<'a> Codecs<'a> {
             enum_payloads: BTreeMap::new(),
             codecs: HashMap::new(),
             code: String::new(),
+            offsets: Vec::new(),
             hidden: String::new(),
+            hidden_offsets: Vec::new(),
             nullable_impls: BTreeSet::new(),
             nullable_parameter: false,
             erased_alias: false,
@@ -281,12 +286,12 @@ impl<'a> Codecs<'a> {
             self.code,
             "\n#[allow(dead_code)]\nfn {encode_name}(value: {ty}) -> {OPTION}<{VALUE}> {{"
         );
-        indent(&mut self.code, encode);
+        indent(&mut self.code, encode, &mut self.offsets, Vec::new());
         let _ = writeln!(
             self.code,
             "}}\n\n#[allow(dead_code)]\nfn {decode_name}(value: &{VALUE}) -> {OPTION}<{ty}> {{"
         );
-        indent(&mut self.code, decode);
+        indent(&mut self.code, decode, &mut self.offsets, Vec::new());
         self.code.push_str("}\n");
         codec
     }
@@ -321,7 +326,7 @@ impl<'a> Codecs<'a> {
         Ok(())
     }
 
-    pub fn finish(mut self) -> String {
+    pub fn finish(mut self) -> (String, Offsets) {
         if self.action_ref {
             self.code.push_str(ACTION_REF);
         }
@@ -344,10 +349,15 @@ impl<'a> Codecs<'a> {
         }
         if !self.hidden.is_empty() {
             self.code.push_str("\n#[doc(hidden)]\npub mod __fret_types {\n    #[allow(unused_imports)]\n    use super::*;\n");
-            indent(&mut self.code, &self.hidden);
+            indent(
+                &mut self.code,
+                &self.hidden,
+                &mut self.offsets,
+                self.hidden_offsets,
+            );
             self.code.push_str("}\n");
         }
-        self.code
+        (self.code, self.offsets)
     }
 
     fn scalar(&mut self, kind: ValueKind) -> (String, String, String) {
@@ -482,6 +492,7 @@ impl<T> __FretNullable for {OPTION}<T> where Self: {BOUNDS} {{ type Repr = Self;
         };
         let marker = definition.is_some_and(|index| !self.unused_parameters(index).is_empty());
         let mut declaration = String::new();
+        let declaration_offset;
         let mut manifests = None;
         let (encode, decode, signature) = match members.clone() {
             Members::Enum(cases) => {
@@ -500,7 +511,8 @@ impl<T> __FretNullable for {OPTION}<T> where Self: {BOUNDS} {{ type Repr = Self;
                 let mut strings = String::new();
                 let mut objects = String::new();
                 let mut signature = format!("enum {ident}");
-                declare(&mut declaration, "enum", &ident, self.blueprint, node);
+                declaration_offset =
+                    declare(&mut declaration, "enum", &ident, self.blueprint, node);
                 let mut variants = BTreeMap::new();
                 for (name, variant, payload, member) in cases {
                     attributes(&mut declaration, self.blueprint, member, "    ");
@@ -613,7 +625,8 @@ impl<T> __FretNullable for {OPTION}<T> where Self: {BOUNDS} {{ type Repr = Self;
                 }
                 let _ = writeln!(decode, "::core::option::Option::Some({base} {{");
                 let mut signature = format!("struct {ident}");
-                declare(&mut declaration, "struct", &ident, self.blueprint, node);
+                declaration_offset =
+                    declare(&mut declaration, "struct", &ident, self.blueprint, node);
                 for (name, field, codec, required) in fields {
                     attributes(
                         &mut declaration,
@@ -671,7 +684,8 @@ impl<T> __FretNullable for {OPTION}<T> where Self: {BOUNDS} {{ type Repr = Self;
                         Ok((name, variant, self.codec(id)?))
                     })
                     .collect::<Result<Vec<_>, Error>>()?;
-                declare(&mut declaration, "enum", &ident, self.blueprint, node);
+                declaration_offset =
+                    declare(&mut declaration, "enum", &ident, self.blueprint, node);
                 for (name, variant, payload) in cases {
                     let _ = writeln!(declaration, "    {variant}({}),", payload.rust);
                     let _ = write!(signature, " {name:?}={variant}({})", payload.signature);
@@ -694,7 +708,13 @@ impl<T> __FretNullable for {OPTION}<T> where Self: {BOUNDS} {{ type Repr = Self;
         };
         if instance.is_none() && runtime.is_none() {
             if let Some(index) = definition {
-                self.publish_definition(index, &declaration, &signature, manifests);
+                self.publish_definition(
+                    index,
+                    &declaration,
+                    declaration_offset,
+                    &signature,
+                    manifests,
+                );
             } else {
                 self.code.push_str(&declaration);
                 self.nullable_impls.insert((String::new(), rust.clone()));
@@ -811,10 +831,13 @@ fn declare(
     rust: &str,
     blueprint: &UiBlueprint,
     node: Option<&BlueprintNode>,
-) {
+) -> usize {
     out.push('\n');
     attributes(out, blueprint, node, "");
-    let _ = writeln!(out, "{DERIVES}pub {kind} {rust} {{");
+    out.push_str(DERIVES);
+    let offset = out.len();
+    let _ = writeln!(out, "pub {kind} {rust} {{");
+    offset
 }
 
 fn child_named<'a>(node: Option<&'a BlueprintNode>, name: &str) -> Option<&'a BlueprintNode> {
@@ -895,14 +918,22 @@ fn scalar(kind: ValueKind) -> (String, String, String) {
     (ty.to_owned(), encode, decode)
 }
 
-fn indent(out: &mut String, source: &str) {
-    for line in source.lines() {
+fn indent(out: &mut String, source: &str, offsets: &mut Offsets, hidden_offsets: Offsets) {
+    let mut hidden = hidden_offsets.into_iter().peekable();
+    let mut start = 0;
+    for raw_line in source.split_inclusive('\n') {
+        while let Some((_, origin, symbol)) = hidden.next_if(|(offset, ..)| *offset == start) {
+            offsets.push((out.len(), origin, symbol));
+        }
+        start += raw_line.len();
+        let line = raw_line.lines().next().unwrap_or_default();
         if line.is_empty() {
             out.push('\n');
         } else {
             let _ = writeln!(out, "    {}", line.trim_end());
         }
     }
+    debug_assert!(hidden.next().is_none());
 }
 
 const DYNAMIC: &str = r#"

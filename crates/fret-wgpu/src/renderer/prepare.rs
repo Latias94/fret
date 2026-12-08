@@ -6,16 +6,25 @@ use std::{
     sync::{Arc, PoisonError},
 };
 
-use super::resources::FrameBuffers;
 use crate::batch::BatchBreak;
 use fret_render::{
-    BlendMode, DrawList, FontResolver, MaterialId, TextureId, UiSurface, font_resolver,
+    BlendMode, DrawCmd, DrawList, FontResolver, MaterialId, Rect, TextureId, UiSurface,
+    font_resolver,
 };
 
 use super::{
-    BatchResources, FrameStats, Geometry, PassTargetKey, Pipeline, PrepareSignature, PreparedPass,
-    RenderError, ResourceRevisions, UiPassState, WgpuUiRenderer,
+    BatchKey, BatchResources, Bounds, ClipState, FrameStats, Geometry, IDENTITY, Matrix,
+    PassTargetKey, Pipeline, PrepareSignature, PreparedPass, RenderError, ResourceRevisions,
+    UiPassState, WgpuUiRenderer,
+    instances::{
+        QuadInstance, SCROLL_OVERSCAN, ScrollGroup, incremental_upload, split_scroll_pixels,
+    },
+    quad_style,
+    resources::FrameBuffers,
+    snap::screen_snap,
 };
+
+type ScrollOffsets<'a> = &'a [(usize, [f32; 2])];
 
 /// Reusable staging resources owned by the caller.
 /// Finish the belt before submitting the encoder and recall it after submission.
@@ -80,20 +89,49 @@ impl WgpuUiRenderer {
         surface: UiSurface,
         fonts: &impl FontResolver,
     ) -> Result<FrameStats, RenderError> {
+        self.prepare_queued(state, queue, (draw_list, &[]), (target, surface), fonts)
+    }
+
+    /// Prepares the overscanned stream from scroll-aware paint extraction for `render_screen`.
+    /// Each offset gives the command index of an anchored `PushTransform` and its current
+    /// logical translation. Use ordinary prepare for a visible fallback stream.
+    pub fn prepare_with_scroll_offsets(
+        &mut self,
+        state: &mut UiPassState,
+        queue: &wgpu::Queue,
+        (list, offsets): (&DrawList, &[(usize, [f32; 2])]),
+        target: PassTargetKey,
+        surface: UiSurface,
+    ) -> Result<FrameStats, RenderError> {
+        self.prepare_queued(
+            state,
+            queue,
+            (list, offsets),
+            (target, surface),
+            &font_resolver(|_| None),
+        )
+    }
+
+    fn prepare_queued(
+        &mut self,
+        state: &mut UiPassState,
+        queue: &wgpu::Queue,
+        source: (&DrawList, ScrollOffsets<'_>),
+        target: (PassTargetKey, UiSurface),
+        fonts: &impl FontResolver,
+    ) -> Result<FrameStats, RenderError> {
         self.prepare_frame(
             state,
             queue,
-            draw_list,
-            (target, surface),
+            source,
+            target,
             fonts,
-            |buffers, size, geometry, clips| {
+            |buffer, offset, bytes| {
+                let size = NonZeroU64::new(bytes.len() as u64).expect("nonempty upload range");
                 let mut upload = queue
-                    .write_buffer_with(&buffers.instances, 0, size)
+                    .write_buffer_with(buffer, offset, size)
                     .ok_or(RenderError::InstanceUploadFailed)?;
-                write_instances(upload.slice(..), geometry);
-                if !clips.is_empty() {
-                    queue.write_buffer(&buffers.clips, 0, clips);
-                }
+                upload.slice(..).copy_from_slice(bytes);
                 Ok(())
             },
         )
@@ -124,27 +162,49 @@ impl WgpuUiRenderer {
         fonts: &impl FontResolver,
         upload: InstanceUpload<'_>,
     ) -> Result<StagingUploadToken<'state>, RenderError> {
+        self.prepare_staged(state, (draw_list, &[]), (target, surface), fonts, upload)
+    }
+
+    /// Records a scroll-aware frame's uploads into the caller's staging encoder.
+    /// Submit and acknowledge the encoder as for [`Self::prepare_with_staging`].
+    pub fn prepare_scroll_with_staging<'state>(
+        &mut self,
+        state: &'state mut UiPassState,
+        (list, offsets): (&DrawList, &[(usize, [f32; 2])]),
+        target: PassTargetKey,
+        surface: UiSurface,
+        upload: InstanceUpload<'_>,
+    ) -> Result<StagingUploadToken<'state>, RenderError> {
+        self.prepare_staged(
+            state,
+            (list, offsets),
+            (target, surface),
+            &font_resolver(|_| None),
+            upload,
+        )
+    }
+
+    fn prepare_staged<'state>(
+        &mut self,
+        state: &'state mut UiPassState,
+        source: (&DrawList, ScrollOffsets<'_>),
+        target: (PassTargetKey, UiSurface),
+        fonts: &impl FontResolver,
+        upload: InstanceUpload<'_>,
+    ) -> Result<StagingUploadToken<'state>, RenderError> {
         let stats = self.prepare_frame(
             state,
             upload.queue,
-            draw_list,
-            (target, surface),
+            source,
+            target,
             fonts,
-            |buffers, size, geometry, clips| {
-                {
-                    let mut view =
-                        upload
-                            .belt
-                            .write_buffer(upload.encoder, &buffers.instances, 0, size);
-                    write_instances(view.slice(..), geometry);
-                }
-                if let Some(size) = NonZeroU64::new(clips.len() as u64) {
-                    let mut view =
-                        upload
-                            .belt
-                            .write_buffer(upload.encoder, &buffers.clips, 0, size);
-                    view.slice(..).copy_from_slice(clips);
-                }
+            |buffer, offset, bytes| {
+                let size = NonZeroU64::new(bytes.len() as u64).expect("nonempty upload range");
+                upload
+                    .belt
+                    .write_buffer(upload.encoder, buffer, offset, size)
+                    .slice(..)
+                    .copy_from_slice(bytes);
                 Ok(())
             },
         )?;
@@ -158,10 +218,10 @@ impl WgpuUiRenderer {
         &mut self,
         state: &mut UiPassState,
         queue: &wgpu::Queue,
-        list: &DrawList,
+        (list, offsets): (&DrawList, ScrollOffsets<'_>),
         (target, surface): (PassTargetKey, UiSurface),
         fonts: &impl FontResolver,
-        upload: impl FnOnce(&FrameBuffers, NonZeroU64, &Geometry, &[u8]) -> Result<(), RenderError>,
+        mut upload: impl FnMut(&wgpu::Buffer, u64, &[u8]) -> Result<(), RenderError>,
     ) -> Result<FrameStats, RenderError> {
         if !Arc::ptr_eq(&state.renderer_id, &self.id) {
             return Err(RenderError::ForeignPassState);
@@ -201,15 +261,37 @@ impl WgpuUiRenderer {
             state.glyph_pins = Arc::default();
             return Err(RenderError::InvalidSurface);
         }
-        if let Some(frame) = state.prepared.as_mut().filter(|frame| {
+        if signature.world_space && !offsets.is_empty() {
+            return Err(RenderError::UnsupportedDrawCommand);
+        }
+        if state.prepared.as_ref().is_some_and(|frame| {
             !frame.awaiting_staging_submission
                 && !frame.unresolved_font
                 && frame.queue == *queue
                 && frame.signature == signature
                 && (!frame.consulted_atlas || frame.atlas_revision == atlas_revision)
                 && self.resources_current(&state.revisions)
+                && scroll_groups_match(&state.frame_buffers.scroll_groups, offsets)
         }) {
-            frame.surface = surface;
+            let uploaded = if offsets.is_empty() {
+                Ok(0)
+            } else {
+                upload_scroll_offsets(
+                    &mut state.frame_buffers,
+                    state.geometry.instances.extra_start(),
+                    offsets,
+                    signature.scale,
+                    &mut upload,
+                )
+            };
+            let uploaded = match uploaded {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    state.prepared = None;
+                    return Err(error);
+                }
+            };
+            state.prepared.as_mut().expect("reusable frame").surface = surface;
             if self.refresh_texture_bindings(&mut state.revisions) {
                 if let Some(layers) = &mut state.layers {
                     layers.ready = false;
@@ -218,7 +300,7 @@ impl WgpuUiRenderer {
                     backdrop.invalidate();
                 }
             }
-            state.last_stats.instance_upload_bytes = 0;
+            state.last_stats.instance_upload_bytes = uploaded;
             state.last_stats.atlas_rasterizations = 0;
             state.last_stats.atlas_upload_bytes = 0;
             state.frame_buffers.observe_reuse();
@@ -241,7 +323,25 @@ impl WgpuUiRenderer {
                 .max_texture_dimension_2d
                 .min(signature.admission.max_attachment_dimension),
         };
-        let admitted = self.preflight_compositing(state, list, &mut pass)?;
+        let previous = state.prepared.as_ref().is_some_and(|frame| {
+            !frame.awaiting_staging_submission
+                && !frame.unresolved_font
+                && frame.queue == *queue
+                && frame.signature.draw_list.id == signature.draw_list.id
+                && frame.signature.draw_list.font_scope == signature.draw_list.font_scope
+                && frame.signature.logical_size == signature.logical_size
+                && frame.signature.scale == signature.scale
+                && frame.signature.world_space == signature.world_space
+                && frame.signature.admission == signature.admission
+                && frame.signature.target == signature.target
+                && (!frame.consulted_atlas || frame.atlas_revision == atlas_revision)
+                && self.resources_current(&state.revisions)
+        });
+        let admitted = if offsets.is_empty() {
+            self.preflight_compositing(state, list, &mut pass)?
+        } else {
+            None
+        };
         state.prepared = None;
         state.last_stats = FrameStats::default();
         state.resources.clear();
@@ -279,22 +379,26 @@ impl WgpuUiRenderer {
             source
         };
         let geometry = &mut state.geometry;
-        let mut stats = if let Some(stats) = admitted {
-            stats
-        } else {
-            self.collect(
+        let groups = &mut state.frame_buffers.scroll_groups;
+        groups.clear();
+        let mut stats = match admitted {
+            Some(stats) => Ok(stats),
+            None if !offsets.is_empty() => {
+                geometry.collect_scroll_quads(list, &pass, groups, offsets)
+            }
+            None => self.collect(
                 geometry,
                 list,
                 (&mut pass, state.layers.as_deref()),
                 &mut state.revisions,
                 &resolve,
                 Some(pins),
-            )
-            .inspect_err(|_| {
-                geometry.batcher.invalidate();
-                pins.clear();
-            })?
-        };
+            ),
+        }
+        .inspect_err(|_| {
+            geometry.batcher.invalidate();
+            pins.clear();
+        })?;
         if !self.capabilities.backdrop && !geometry.backdrops.is_empty() {
             geometry.batcher.invalidate();
             pins.clear();
@@ -313,29 +417,43 @@ impl WgpuUiRenderer {
         geometry.batcher.finish();
         stats.draw_calls = geometry.batcher.batches.len() as u32;
         stats.batch_breaks = geometry.batcher.breaks;
-        let size = geometry.instances.pack(&geometry.batcher.batches);
-        let clips = bytemuck::cast_slice(&geometry.gpu_clips);
         let limits = self.device.limits();
         let limit = limits
             .max_buffer_size
-            .min(limits.max_storage_buffer_binding_size);
-        if size > limit || clips.len() as u64 > limit {
+            .min(limits.max_storage_buffer_binding_size)
+            .min(usize::MAX as u64);
+        let buffers = &mut state.frame_buffers;
+        let size = geometry.instances.pack_for_upload(
+            &geometry.batcher,
+            previous.then_some(&buffers.uploads),
+            limit,
+        );
+        let clips = bytemuck::cast_slice(&geometry.gpu_clips);
+        let clip_bytes = std::mem::size_of_val(geometry.gpu_clips.as_slice()) as u64;
+        if size > limit || clip_bytes > limit {
             pins.clear();
             return Err(RenderError::InstanceBufferFull);
         }
-        let storage_grew = state
-            .frame_buffers
-            .grow(&self.device, size, clips.len() as u64, limit);
+        let [instances_resized, clips_resized] =
+            buffers.grow(&self.device, size, clip_bytes, limit);
         state
             .uniforms
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner)
-            .update_geometry(&geometry.transforms, storage_grew);
-        if let Some(size) = NonZeroU64::new(size) {
-            upload(&state.frame_buffers, size, geometry, clips).inspect_err(|_| pins.clear())?;
-        }
+            .update_geometry(&geometry.transforms, instances_resized || clips_resized);
+        let incremental = previous && incremental_upload(size);
+        geometry.instances.stage(
+            &geometry.batcher,
+            &mut buffers.uploads,
+            incremental && !instances_resized,
+        );
+        buffers
+            .uploads
+            .clips
+            .stage(clips, incremental && !clips_resized);
+        stats.instance_upload_bytes =
+            upload_ranges(buffers, &mut upload).inspect_err(|_| pins.clear())?;
         pass.unresolved_font = unresolved_font.get();
-        stats.instance_upload_bytes = size + clips.len() as u64;
         stats.atlas_rasterizations = self.atlas.rasterizations;
         stats.atlas_upload_bytes = self.atlas.flush(queue);
         if let Some(atlas) = self.private_atlas.as_mut() {
@@ -571,12 +689,321 @@ impl WgpuUiRenderer {
     }
 }
 
-fn write_instances(target: wgpu::WriteOnly<'_, [u8]>, geometry: &Geometry) {
-    geometry.instances.write(
-        target,
-        &geometry.batcher.batches,
-        &geometry.batcher.permutation,
-    );
+fn upload_ranges(
+    buffers: &FrameBuffers,
+    upload: &mut impl FnMut(&wgpu::Buffer, u64, &[u8]) -> Result<(), RenderError>,
+) -> Result<u64, RenderError> {
+    let mut size = 0;
+    for (buffer, data) in [
+        (&buffers.instances, &buffers.uploads.instances),
+        (&buffers.clips, &buffers.uploads.clips),
+    ] {
+        for (offset, bytes) in data.writes() {
+            upload(buffer, offset, bytes)?;
+            size += bytes.len() as u64;
+        }
+    }
+    Ok(size)
+}
+
+fn scroll_groups_match(groups: &[ScrollGroup], offsets: ScrollOffsets<'_>) -> bool {
+    groups.len() == offsets.len()
+        && groups
+            .iter()
+            .zip(offsets)
+            .all(|(group, (command, _))| group.command == *command)
+}
+
+fn upload_scroll_offsets(
+    buffers: &mut FrameBuffers,
+    start: u32,
+    offsets: ScrollOffsets<'_>,
+    scale: f32,
+    upload: &mut impl FnMut(&wgpu::Buffer, u64, &[u8]) -> Result<(), RenderError>,
+) -> Result<u64, RenderError> {
+    let data = &mut buffers.uploads;
+    data.instances
+        .update_scroll_offsets(start, &buffers.scroll_groups, offsets, scale)?;
+    data.clips.dirty.clear();
+    upload_ranges(buffers, upload)
+}
+
+impl Geometry {
+    // Regular collection culls and elides clips at one pose. A moving quad needs its
+    // entire swept clip intersection for ordering and a stationary GPU clip handle.
+    fn collect_scroll_quads(
+        &mut self,
+        list: &DrawList,
+        pass: &PreparedPass,
+        groups: &mut Vec<ScrollGroup>,
+        offsets: ScrollOffsets<'_>,
+    ) -> Result<FrameStats, RenderError> {
+        self.batcher.begin();
+        self.instances.clear();
+        self.instances.reserve_scroll_offsets(offsets.len());
+        self.gpu_clips.clear();
+        self.clips.clear();
+        self.clip_records.clear();
+        self.polygon_planes.clear();
+        self.transforms.clear();
+        self.transforms.push(IDENTITY);
+        self.transform_ids.clear();
+        self.transform_stack.clear();
+        self.layers.clear();
+        self.backdrops.clear();
+        self.render_slots.clear();
+        let (width, height) = pass.signature.logical_size;
+        let scale = pass.signature.scale;
+        let mut clip = ClipState::new(Bounds::from_rect(Rect::new(0.0, 0.0, width, height)));
+        let mut transform = 0;
+        let mut group_depth = None;
+        let mut stats = FrameStats::default();
+        for (index, cmd) in list.commands().iter().enumerate() {
+            let next = offsets.get(groups.len()).filter(|entry| entry.0 == index);
+            if next.is_some() && !matches!(cmd, DrawCmd::PushTransform(_)) {
+                return Err(RenderError::InvalidDrawPayload);
+            }
+            let matrix = self.transforms[transform];
+            let snap = screen_snap(scale, matrix);
+            match *cmd {
+                DrawCmd::PushTransform(id) if group_depth.is_none() => {
+                    let anchor =
+                        translation(*list.transform(id).ok_or(RenderError::InvalidDrawPayload)?)
+                            .ok_or(RenderError::UnsupportedDrawCommand)?;
+                    let parent = [matrix[3][0], matrix[3][1]];
+                    if let Some(&(_, offset)) = next {
+                        let group = ScrollGroup {
+                            command: index,
+                            parent,
+                            anchor,
+                        };
+                        let word = group
+                            .offset_word(offset, scale)
+                            .ok_or(RenderError::InvalidDrawPayload)?;
+                        self.instances.set_scroll_offset(groups.len(), word);
+                        groups.push(group);
+                        group_depth = Some(self.transform_stack.len() + 1);
+                    }
+                    let mut world = IDENTITY;
+                    world[3][0] = parent[0] + anchor[0];
+                    world[3][1] = parent[1] + anchor[1];
+                    if !world[3].into_iter().all(f32::is_finite) {
+                        return Err(RenderError::InvalidDrawPayload);
+                    }
+                    self.transform_stack.push(transform);
+                    transform = if world == IDENTITY {
+                        0
+                    } else {
+                        let key = bytemuck::cast::<Matrix, [u32; 16]>(world);
+                        *self.transform_ids.entry(key).or_insert_with(|| {
+                            let id = self.transforms.len();
+                            self.transforms.push(world);
+                            id
+                        })
+                    };
+                }
+                DrawCmd::PopTransform => {
+                    if group_depth == Some(self.transform_stack.len()) {
+                        group_depth = None;
+                    }
+                    transform = self
+                        .transform_stack
+                        .pop()
+                        .ok_or(RenderError::UnbalancedDrawList)?;
+                }
+                DrawCmd::PushClip(clip_shape) if group_depth.is_none() => {
+                    self.clips.push(clip);
+                    clip = self.clip_shape(
+                        clip,
+                        list.resolve_clip(clip_shape, snap)
+                            .ok_or(RenderError::InvalidDrawPayload)?,
+                        transform,
+                        Some(scale),
+                        pass.signature.admission.max_clip_paths,
+                    )?;
+                    stats.clip_changes += 1;
+                }
+                DrawCmd::PopClip if group_depth.is_none() => {
+                    clip = self.clips.pop().ok_or(RenderError::UnbalancedDrawList)?;
+                    stats.clip_changes += 1;
+                }
+                DrawCmd::SdfQuad {
+                    bounds,
+                    fill,
+                    border_width,
+                    paint,
+                    opacity,
+                } => {
+                    let paint = paint
+                        .map(|id| {
+                            list.quad_paint(id)
+                                .copied()
+                                .ok_or(RenderError::InvalidDrawPayload)
+                        })
+                        .transpose()?
+                        .unwrap_or_default();
+                    if paint.decoration.is_some() {
+                        return Err(RenderError::UnsupportedDrawCommand);
+                    }
+                    let moving = group_depth.is_some();
+                    let snapped = snap.map_or(bounds, |snap| snap.rect(bounds));
+                    let border_width = snap.map_or(border_width, |snap| snap.border(border_width));
+                    let style = quad_style::pack_quad_style(
+                        paint.border_color,
+                        border_width,
+                        paint.corners,
+                        opacity,
+                        None,
+                        snap,
+                        moving || transform != 0,
+                    );
+                    let swept = |bounds: Bounds, margin: [f32; 2]| {
+                        Bounds {
+                            min: std::array::from_fn(|axis| {
+                                bounds.min[axis] + matrix[3][axis] - margin[axis]
+                            }),
+                            max: std::array::from_fn(|axis| {
+                                bounds.max[axis] + matrix[3][axis] + margin[axis]
+                            }),
+                        }
+                        .intersection(clip.rect)
+                    };
+                    let Some(local) = style.padded_bounds(snapped, scale, &matrix) else {
+                        continue;
+                    };
+                    let overscan = if moving {
+                        (SCROLL_OVERSCAN + 2.0) / scale
+                    } else {
+                        0.0
+                    };
+                    let visible = swept(local, [overscan; 2]);
+                    if visible.is_empty() {
+                        continue;
+                    }
+                    let ordering = if moving || transform != 0 {
+                        swept(
+                            Bounds::from_rect(snapped),
+                            [snapped.width, snapped.height]
+                                .map(|size| overscan + (size * 0.25).clamp(1.0, 32.0)),
+                        )
+                    } else {
+                        visible
+                    };
+                    let simple = quad_style::plain_quad_style(1.0)[1].to_bits();
+                    let pipeline = if style.effects[1].to_bits() & simple != 0 {
+                        Pipeline::SimpleQuad
+                    } else {
+                        Pipeline::Quad
+                    };
+                    let mut effects = style.effects;
+                    let (bounds, group, clip) = if moving {
+                        let edges = [
+                            bounds.x,
+                            bounds.y,
+                            bounds.x + bounds.width,
+                            bounds.y + bounds.height,
+                        ];
+                        let (high, low) = split_scroll_pixels(edges, scale);
+                        if !high.into_iter().all(f32::is_finite) {
+                            return Err(RenderError::InvalidDrawPayload);
+                        }
+                        effects[0] = f32::from_bits(self.instances.extra(&low));
+                        (
+                            bytemuck::cast(high),
+                            groups.len() as u32,
+                            self.materialize_clip(clip.chain),
+                        )
+                    } else {
+                        (snapped, 0, self.materialize_clip_for_bounds(clip, ordering))
+                    };
+                    let contour = style
+                        .contour
+                        .as_ref()
+                        .map_or(0, |record| self.instances.extra(record));
+                    let key = BatchKey::quad(pipeline, if moving { 0 } else { transform });
+                    self.batcher
+                        .push_with_visible_bounds(key, ordering, visible);
+                    self.instances.push(&QuadInstance {
+                        bounds,
+                        fill: fill.to_array(),
+                        effects,
+                        meta: [clip, contour, 0, group],
+                    });
+                    stats.quad_instances += 1;
+                }
+                _ => return Err(RenderError::UnsupportedDrawCommand),
+            }
+        }
+        if !self.clips.is_empty() || !self.transform_stack.is_empty() {
+            return Err(RenderError::UnbalancedDrawList);
+        }
+        if groups.len() != offsets.len() {
+            return Err(RenderError::InvalidDrawPayload);
+        }
+        Ok(stats)
+    }
+}
+
+fn translation(matrix: Matrix) -> Option<[f32; 2]> {
+    (matrix[..3] == IDENTITY[..3]
+        && matrix[3][2..] == IDENTITY[3][2..]
+        && matrix[3].into_iter().all(f32::is_finite))
+    .then_some([matrix[3][0], matrix[3][1]])
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn scroll_uploads_only_changed_groups_inside_overscan() {
+    let (adapter, device, queue) = super::noop_device();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    let target = PassTargetKey::new(wgpu::TextureFormat::Rgba8Unorm);
+    renderer
+        .pipelines
+        .insert(target, renderer.shaders.pipelines(&device, target));
+    let mut state = renderer.create_pass_state();
+    let surface = UiSurface::Offscreen {
+        width: 128.0,
+        height: 128.0,
+        scale_factor: 1.0,
+    };
+    let mut list = DrawList::new();
+    for left in [8.0, 64.0] {
+        list.push_transform(IDENTITY);
+        list.push_quad(
+            Rect::new(left, 191.5, 30.0, 18.0),
+            fret_render::Color::WHITE,
+            Default::default(),
+            1.0,
+            Default::default(),
+        );
+        list.push(DrawCmd::PopTransform);
+    }
+    for (first, second, expected_bytes) in [
+        (0.0, 0.0, 192),
+        (-16.125, 0.0, 16),
+        (-256.0, -22.5, 32),
+        (-256.0, -22.5, 0),
+    ] {
+        let offsets = [(0, [0.0, first]), (3, [0.0, second])];
+        let stats = renderer
+            .prepare_with_scroll_offsets(&mut state, &queue, (&list, &offsets), target, surface)
+            .unwrap();
+        assert_eq!(stats.quad_instances, 2);
+        assert_eq!(stats.instance_upload_bytes, expected_bytes);
+        assert_eq!(stats.atlas_rasterizations, 0);
+        queue.submit([]);
+    }
+    let outside = [(0, [0.0, -256.5]), (3, [0.0, -22.5])];
+    assert!(matches!(
+        renderer.prepare_with_scroll_offsets(
+            &mut state,
+            &queue,
+            (&list, &outside),
+            target,
+            surface
+        ),
+        Err(RenderError::InvalidDrawPayload)
+    ));
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

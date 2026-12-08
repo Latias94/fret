@@ -1,8 +1,20 @@
 //! Span-free executable records and the independently checked `.fretb` container.
+//!
+//! FRETB2 stores the length-prefixed proof, the engine manifest SHA-256 pin, the
+//! length-prefixed directory, and the declaration frames in site order. Directory
+//! entries give each frame's offset (relative to the frame section), length, and
+//! template name (empty for other declarations). A frame starts with its own length
+//! and name followed by typed IR. Framing words are little-endian u32s and names
+//! are UTF-8 with a variable-length byte count.
+//!
+//! A `.fretsym` payload binds the asset header fields and records one little-endian
+//! `(file_id, start, len)` triple of u32s per site, starting at site zero.
 
 use std::{
+    borrow::Borrow,
     collections::{BTreeMap, BTreeSet, VecDeque},
-    sync::Arc,
+    ops::Range,
+    sync::{Arc, LazyLock},
 };
 
 use serde::{Deserialize, Serialize};
@@ -22,10 +34,17 @@ use crate::{
     schema::{EngineRegistryPins, EngineSchemaManifest, resolve_property_effects, sha256},
 };
 
-const MAGIC: &[u8; 8] = b"FRETB\0\r\n";
-const CONTAINER_VERSION: u32 = 1;
+const LEGACY_MAGIC: &[u8; 8] = b"FRETB\0\r\n";
+const MAGIC: &[u8; 8] = b"FRETB2\r\n";
+const SYMBOL_MAGIC: &[u8; 8] = b"FRETSYM\0";
+const LEGACY_VERSION: u32 = 1;
+const CONTAINER_VERSION: u32 = 2;
+const SYMBOL_VERSION: u32 = 1;
 const IR_SCHEMA: u32 = 4;
-const HEADER_BYTES: usize = 8 + 4 + 4 + 4 + 64;
+const DIGEST_BYTES: usize = 64;
+const HEADER_BYTES: usize = 20 + DIGEST_BYTES;
+const SYMBOL_BINDING_BYTES: usize = HEADER_BYTES - 8;
+const SYMBOL_RECORD_BYTES: usize = 12;
 const MAX_PAYLOAD: usize = 8 * 1024 * 1024;
 type Route = (u32, SmolStr, SmolStr, Option<VectorChannel>);
 type ActionTypes<'a> = BTreeMap<&'a str, Option<LinkedType>>;
@@ -33,7 +52,7 @@ type PathTypes<'a> = BTreeMap<&'a str, LinkedType>;
 type SlotExports<'a> = BTreeMap<&'a str, Option<LinkedType>>;
 type SlotSignature<'a> = BTreeMap<&'a str, SlotExports<'a>>;
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum FretbError {
     #[error("invalid .fretb container")]
     Container,
@@ -61,6 +80,55 @@ impl DebugMap {
     pub fn source_span(&self, site: u32) -> Option<SourceSpan> {
         self.locations.get(site as usize).copied()
     }
+
+    /// Emits a detached `.fretsym` map associated with the supplied shipping asset.
+    /// Pass the asset emitted from the IR that was returned with this map.
+    pub fn to_fretsym(&self, fretb: &[u8]) -> Result<Vec<u8>, FretbError> {
+        asset_payload(fretb)?;
+        if self.locations.len() > (MAX_PAYLOAD - SYMBOL_BINDING_BYTES) / SYMBOL_RECORD_BYTES {
+            return Err(FretbError::Container);
+        }
+        let mut payload =
+            Vec::with_capacity(SYMBOL_BINDING_BYTES + self.locations.len() * SYMBOL_RECORD_BYTES);
+        payload.extend_from_slice(&fretb[8..HEADER_BYTES]);
+        for span in &self.locations {
+            let start = u32::try_from(span.start).map_err(|_| FretbError::Container)?;
+            let len = u32::try_from(span.len).map_err(|_| FretbError::Container)?;
+            start.checked_add(len).ok_or(FretbError::Container)?;
+            payload.extend(span.file_id.to_le_bytes());
+            payload.extend(start.to_le_bytes());
+            payload.extend(len.to_le_bytes());
+        }
+        container(SYMBOL_MAGIC, SYMBOL_VERSION, &payload)
+    }
+
+    /// Reads a detached symbol map and verifies its association with the shipping asset.
+    pub fn from_fretsym(bytes: &[u8], fretb: &[u8]) -> Result<Self, FretbError> {
+        asset_payload(fretb)?;
+        let payload = checked_payload(bytes, SYMBOL_MAGIC, SYMBOL_VERSION)?;
+        let (asset, records) = payload
+            .split_at_checked(SYMBOL_BINDING_BYTES)
+            .ok_or(FretbError::Container)?;
+        if asset != &fretb[8..HEADER_BYTES] {
+            return Err(FretbError::Digest);
+        }
+        let (records, trailing) = records.as_chunks::<SYMBOL_RECORD_BYTES>();
+        if !trailing.is_empty() {
+            return Err(FretbError::Container);
+        }
+        let locations = records
+            .iter()
+            .map(|record| -> Result<SourceSpan, FretbError> {
+                let mut record = binary::Input::new(record);
+                let file_id = record.word()?;
+                let start = record.word()?;
+                let len = record.word()?;
+                start.checked_add(len).ok_or(FretbError::Container)?;
+                Ok(source_span(file_id, start as usize, len as usize))
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Self { locations })
+    }
 }
 
 /// Portable executable UI declarations. The wire representation contains no source locations.
@@ -78,6 +146,23 @@ struct ExecutableNode {
     children: Vec<ExecutableNode>,
     exported: bool,
     has_block: bool,
+}
+
+impl ExecutableNode {
+    fn template_name(&self) -> Result<&str, FretbError> {
+        if self.tag != "template" {
+            return Ok("");
+        }
+        self.entries
+            .iter()
+            .find(|entry| entry.name.is_none())
+            .and_then(|entry| match &entry.value {
+                Operand::Literal(value) => value.as_str(),
+                _ => None,
+            })
+            .filter(|name| !name.is_empty())
+            .ok_or(FretbError::Container)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -125,6 +210,196 @@ struct Proof {
     expression_ops: usize,
     max_event_ops: usize,
     depth: usize,
+}
+
+/// The indexed name and absolute byte span of a FRETB2 template record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FretbTemplate<'a> {
+    name: &'a str,
+    byte_span: Range<usize>,
+}
+
+impl<'a> FretbTemplate<'a> {
+    pub fn name(&self) -> &'a str {
+        self.name
+    }
+
+    /// Returns the half-open range of the frame in the original `.fretb` bytes.
+    pub fn byte_span(&self) -> Range<usize> {
+        self.byte_span.clone()
+    }
+}
+
+/// A borrowed FRETB2 archive with checked framing and an index for lazy inspection.
+/// Executable admission is performed by [`Self::load`].
+#[derive(Debug)]
+pub struct FretbArchive<'a> {
+    manifest_pin: &'a [u8],
+    proof: &'a [u8],
+    records: Vec<DeclarationRecord<'a>>,
+    templates: BTreeMap<&'a str, (FretbTemplate<'a>, usize)>,
+}
+
+#[derive(Debug)]
+struct DeclarationRecord<'a> {
+    name: &'a str,
+    bytes: &'a [u8],
+}
+
+impl<'a> FretbArchive<'a> {
+    /// Checks the whole payload digest, upfront proof encoding and every TOC span.
+    pub fn open(bytes: &'a [u8]) -> Result<Self, FretbError> {
+        let (version, payload) = asset_payload(bytes)?;
+        if version != CONTAINER_VERSION {
+            return Err(FretbError::Schema);
+        }
+        Self::from_payload(payload)
+    }
+
+    fn from_payload(payload: &'a [u8]) -> Result<Self, FretbError> {
+        let mut header = binary::Input::new(payload);
+        let proof = header.section()?;
+        let _: Proof = binary::decode(proof, &mut binary::Budget::default())?;
+        let manifest_pin = header.take(DIGEST_BYTES)?;
+        let mut toc = binary::Input::new(header.section()?);
+        let records_start = HEADER_BYTES + payload.len() - header.remaining().len();
+        let record_area = header.remaining();
+        let mut records = Vec::new();
+        let mut templates = BTreeMap::new();
+        let mut next = 0;
+        let max_records = SandboxPolicy::trusted().limits.max_nodes;
+        while !toc.remaining().is_empty() {
+            if records.len() == max_records {
+                return Err(FretbError::Container);
+            }
+            let start = toc.word()? as usize;
+            let len = toc.word()? as usize;
+            let name = toc.text()?;
+            let end = start.checked_add(len).ok_or(FretbError::Container)?;
+            if start != next {
+                return Err(FretbError::Container);
+            }
+            let span = record_area.get(start..end).ok_or(FretbError::Container)?;
+            let mut frame = binary::Input::new(span);
+            if frame.word()? as usize != len || frame.text()? != name {
+                return Err(FretbError::Container);
+            }
+            let bytes = frame.remaining();
+            let is_template = binary::Input::new(bytes).text()? == "template";
+            let has_name = !name.is_empty();
+            if is_template != has_name {
+                return Err(FretbError::Container);
+            }
+            if is_template {
+                let item = FretbTemplate {
+                    name,
+                    byte_span: records_start + start..records_start + end,
+                };
+                if templates.insert(name, (item, records.len())).is_some() {
+                    return Err(FretbError::Container);
+                }
+            }
+            records.push(DeclarationRecord { name, bytes });
+            next = end;
+        }
+        if next != record_area.len() {
+            return Err(FretbError::Container);
+        }
+        Ok(Self {
+            manifest_pin,
+            proof,
+            records,
+            templates,
+        })
+    }
+
+    /// Lists named template records, including internal specializations, in name order.
+    pub fn templates(&self) -> impl Iterator<Item = &FretbTemplate<'a>> {
+        self.templates.values().map(|(template, _)| template)
+    }
+
+    /// Decodes one declaration for inspection and checks its name against the index.
+    /// Module dependencies, proof and grants are checked on executable load.
+    pub fn decode_template(&self, name: &str) -> Result<Option<CompiledIr>, FretbError> {
+        let Some((_, index)) = self.templates.get(name) else {
+            return Ok(None);
+        };
+        let node = self.records[*index].decode(&mut binary::Budget::default())?;
+        Ok(Some(CompiledIr {
+            declarations: vec![node],
+        }))
+    }
+
+    /// Loads a mountable module if `name` is an entry template. Returns `None` for
+    /// absent names and internal templates. Present entries use the full admission
+    /// path in [`Self::load`]. Use [`Self::entry_loader`] to share admission across
+    /// multiple entry requests.
+    pub fn load_entry(
+        &self,
+        name: &str,
+        manifest: &EngineSchemaManifest,
+        tags: &[CustomTagSpec],
+        policy: &SandboxPolicy,
+        namespace: Option<&MountId>,
+    ) -> Result<Option<Arc<CompiledModule>>, FretbError> {
+        self.entry_loader(manifest, tags, policy, namespace)(name)
+    }
+
+    /// Creates an entry loader bound to one host manifest, registration set,
+    /// grant policy and namespace. The first indexed name triggers full module
+    /// admission. Later requests reuse its result. Mount the returned module with
+    /// the requested entry name to expand that screen on demand.
+    pub fn entry_loader<'host>(
+        &'host self,
+        manifest: &'host EngineSchemaManifest,
+        tags: &'host [CustomTagSpec],
+        policy: &'host SandboxPolicy,
+        namespace: Option<&'host MountId>,
+    ) -> impl Fn(&str) -> Result<Option<Arc<CompiledModule>>, FretbError> + 'host {
+        let admitted = LazyLock::new(move || self.load(manifest, tags, policy, namespace));
+        move |name: &str| {
+            if !self.templates.contains_key(name) {
+                return Ok(None);
+            }
+            let program = LazyLock::force(&admitted).as_ref().map_err(Clone::clone)?;
+            Ok(program.is_entry_template(name).then(|| Arc::clone(program)))
+        }
+    }
+
+    /// Decodes declarations one frame at a time, recomputes the module-wide proof,
+    /// and lowers and checks grants for every entry before publishing the module.
+    /// Reuse the returned module to mount screens on demand under the same admission
+    /// policy. Each [`CompiledModule::mount`] expands only the selected entry and its
+    /// active children.
+    pub fn load(
+        &self,
+        manifest: &EngineSchemaManifest,
+        tags: &[CustomTagSpec],
+        policy: &SandboxPolicy,
+        namespace: Option<&MountId>,
+    ) -> Result<Arc<CompiledModule>, FretbError> {
+        check_manifest(manifest, tags)?;
+        if self.manifest_pin != manifest.digest().as_bytes() {
+            return Err(FretbError::Manifest);
+        }
+        let mut budget = binary::Budget::default();
+        let declarations = self.records.iter().map(|record| record.decode(&mut budget));
+        let (blueprint, seed, proof) = verify_declarations(declarations, tags, policy)?;
+        if binary::encode(&proof)?.as_slice() != self.proof {
+            return Err(FretbError::Proof);
+        }
+        lower_verified(blueprint, seed, tags, policy, namespace)
+    }
+}
+
+impl DeclarationRecord<'_> {
+    fn decode(&self, budget: &mut binary::Budget) -> Result<ExecutableNode, FretbError> {
+        let node: ExecutableNode = binary::decode(self.bytes, budget)?;
+        if node.template_name()? != self.name {
+            return Err(FretbError::Container);
+        }
+        Ok(node)
+    }
 }
 
 impl CompiledModule {
@@ -232,8 +507,43 @@ impl CompiledModule {
 }
 
 impl CompiledIr {
-    /// Emits a container with the host's pinned engine manifest and recomputed proofs.
+    /// Emits FRETB2 with the host's pinned engine manifest and recomputed proofs.
     pub fn to_fretb(
+        &self,
+        manifest: &EngineSchemaManifest,
+        tags: &[CustomTagSpec],
+    ) -> Result<Vec<u8>, FretbError> {
+        check_manifest(manifest, tags)?;
+        let (_, _, proof) = self.verify(tags, &SandboxPolicy::trusted())?;
+        let mut toc = Vec::new();
+        let mut records = Vec::new();
+        let mut budget = binary::Budget::default();
+        for node in &self.declarations {
+            let name = node.template_name()?;
+            let start = records.len();
+            records.extend([0; 4]);
+            binary::write_text(&mut records, name);
+            binary::encode_into(&mut records, node, &mut budget)?;
+            let len = records.len() - start;
+            let len = (len as u32).to_le_bytes();
+            records[start..start + 4].copy_from_slice(&len);
+            toc.extend((start as u32).to_le_bytes());
+            toc.extend(len);
+            binary::write_text(&mut toc, name);
+        }
+        let proof = binary::encode(&proof)?;
+        let mut payload = Vec::new();
+        payload.extend((proof.len() as u32).to_le_bytes());
+        payload.extend(proof);
+        payload.extend_from_slice(manifest.digest().as_bytes());
+        payload.extend((toc.len() as u32).to_le_bytes());
+        payload.extend(toc);
+        payload.extend(records);
+        container(MAGIC, CONTAINER_VERSION, &payload)
+    }
+
+    /// Emits the legacy FRETB1 JSON container for consumers pinned to that format.
+    pub fn to_fretb_v1(
         &self,
         manifest: &EngineSchemaManifest,
         tags: &[CustomTagSpec],
@@ -245,20 +555,8 @@ impl CompiledIr {
             executable: self,
             proof,
         })
-        .map_err(invalid)?
-        .into_bytes();
-        let len = u32::try_from(payload.len()).map_err(|_| FretbError::Container)?;
-        if payload.len() > MAX_PAYLOAD {
-            return Err(FretbError::Container);
-        }
-        let mut bytes = Vec::with_capacity(HEADER_BYTES + payload.len());
-        bytes.extend(MAGIC);
-        bytes.extend(CONTAINER_VERSION.to_le_bytes());
-        bytes.extend(IR_SCHEMA.to_le_bytes());
-        bytes.extend(len.to_le_bytes());
-        bytes.extend(sha256::digest(&payload).bytes());
-        bytes.extend(payload);
-        Ok(bytes)
+        .map_err(invalid)?;
+        container(LEGACY_MAGIC, LEGACY_VERSION, payload.as_bytes())
     }
 
     /// Verifies the executable and every derived table under the supplied host policy.
@@ -269,20 +567,9 @@ impl CompiledIr {
         policy: &SandboxPolicy,
         namespace: Option<&MountId>,
     ) -> Result<Arc<CompiledModule>, FretbError> {
-        if bytes.len() < HEADER_BYTES || !bytes.starts_with(MAGIC) {
-            return Err(FretbError::Container);
-        }
-        let word =
-            |start| u32::from_le_bytes(bytes[start..start + 4].try_into().expect("in header"));
-        if word(8) != CONTAINER_VERSION || word(12) != IR_SCHEMA {
-            return Err(FretbError::Schema);
-        }
-        let payload = &bytes[HEADER_BYTES..];
-        if payload.len() > MAX_PAYLOAD || payload.len() != word(16) as usize {
-            return Err(FretbError::Container);
-        }
-        if bytes[20..HEADER_BYTES] != *sha256::digest(payload).as_bytes() {
-            return Err(FretbError::Digest);
+        let (version, payload) = asset_payload(bytes)?;
+        if version == CONTAINER_VERSION {
+            return FretbArchive::from_payload(payload)?.load(manifest, tags, policy, namespace);
         }
         check_manifest(manifest, tags)?;
         let text = std::str::from_utf8(payload).map_err(invalid)?;
@@ -297,28 +584,7 @@ impl CompiledIr {
         if wire.proof != proof {
             return Err(FretbError::Proof);
         }
-        let sandbox = Sandbox::new(policy, namespace).map_err(invalid)?;
-        let program =
-            CompiledModule::lower_linked(Arc::new(blueprint), None, tags, sandbox, None, seed)
-                .map_err(invalid)?;
-        if let Some(error) = super::validation::validate_properties(&program)
-            .into_iter()
-            .next()
-        {
-            return Err(invalid(error));
-        }
-        if let Some(sandbox) = &program.sandbox {
-            let empty_store = crate::DataStore::new();
-            for template in program.source.declarations("template") {
-                let name = template.name().map_err(invalid)?;
-                if program.is_entry_template(name) {
-                    sandbox
-                        .validate_module(&program, &empty_store, name)
-                        .map_err(invalid)?;
-                }
-            }
-        }
-        Ok(Arc::new(program))
+        lower_verified(blueprint, seed, tags, policy, namespace)
     }
 
     fn verify(
@@ -326,32 +592,118 @@ impl CompiledIr {
         tags: &[CustomTagSpec],
         policy: &SandboxPolicy,
     ) -> Result<(UiBlueprint, CompiledModule, Proof), FretbError> {
-        let mut verifier = Verifier {
-            tags,
-            policy,
-            seed: CompiledModule {
-                portable_expressions: true,
-                custom_tags: tags.to_vec(),
-                ..Default::default()
-            },
-            proof: Proof::default(),
-            site: 0,
-        };
-        let mut blueprint = UiBlueprint::default();
-        for node in &self.declarations {
-            blueprint
-                .declarations
-                .push(verifier.node(node, Context::Document, 1)?);
-        }
-        verifier.seed.type_tables =
-            crate::lowering::types::portable_link(&blueprint, tags).map_err(invalid)?;
-        verifier.validate_dataflow(&blueprint)?;
-        for template in blueprint.declarations("template") {
-            verify_focus_references(&template.children, &BTreeSet::new())?;
-        }
-        super::admission::verify_container_axes(&verifier.seed, &blueprint).map_err(invalid)?;
-        Ok((blueprint, verifier.seed, verifier.proof))
+        verify_declarations(self.declarations.iter().map(Ok), tags, policy)
     }
+}
+
+fn lower_verified(
+    blueprint: UiBlueprint,
+    seed: CompiledModule,
+    tags: &[CustomTagSpec],
+    policy: &SandboxPolicy,
+    namespace: Option<&MountId>,
+) -> Result<Arc<CompiledModule>, FretbError> {
+    let sandbox = Sandbox::new(policy, namespace).map_err(invalid)?;
+    let program =
+        CompiledModule::lower_linked(Arc::new(blueprint), None, tags, sandbox, None, seed)
+            .map_err(invalid)?;
+    if let Some(error) = super::validation::validate_properties(&program)
+        .into_iter()
+        .next()
+    {
+        return Err(invalid(error));
+    }
+    if let Some(sandbox) = &program.sandbox {
+        let empty_store = crate::DataStore::new();
+        for template in program.source.declarations("template") {
+            let name = template.name().map_err(invalid)?;
+            if program.is_entry_template(name) {
+                sandbox
+                    .validate_module(&program, &empty_store, name)
+                    .map_err(invalid)?;
+            }
+        }
+    }
+    Ok(Arc::new(program))
+}
+
+fn verify_declarations<N: Borrow<ExecutableNode>>(
+    declarations: impl IntoIterator<Item = Result<N, FretbError>>,
+    tags: &[CustomTagSpec],
+    policy: &SandboxPolicy,
+) -> Result<(UiBlueprint, CompiledModule, Proof), FretbError> {
+    let mut verifier = Verifier {
+        tags,
+        policy,
+        seed: CompiledModule {
+            portable_expressions: true,
+            custom_tags: tags.to_vec(),
+            ..Default::default()
+        },
+        proof: Proof::default(),
+        site: 0,
+    };
+    let mut blueprint = UiBlueprint::default();
+    for node in declarations {
+        blueprint
+            .declarations
+            .push(verifier.node(node?.borrow(), Context::Document, 1)?);
+    }
+    verifier.seed.type_tables =
+        crate::lowering::types::portable_link(&blueprint, tags).map_err(invalid)?;
+    verifier.validate_dataflow(&blueprint)?;
+    for template in blueprint.declarations("template") {
+        verify_focus_references(&template.children, &BTreeSet::new())?;
+    }
+    super::admission::verify_container_axes(&verifier.seed, &blueprint).map_err(invalid)?;
+    Ok((blueprint, verifier.seed, verifier.proof))
+}
+
+fn container(magic: &[u8; 8], version: u32, payload: &[u8]) -> Result<Vec<u8>, FretbError> {
+    if payload.len() > MAX_PAYLOAD {
+        return Err(FretbError::Container);
+    }
+    let mut bytes = Vec::with_capacity(HEADER_BYTES + payload.len());
+    bytes.extend(magic);
+    bytes.extend(version.to_le_bytes());
+    bytes.extend(IR_SCHEMA.to_le_bytes());
+    bytes.extend((payload.len() as u32).to_le_bytes());
+    bytes.extend(sha256::digest(payload).bytes());
+    bytes.extend(payload);
+    Ok(bytes)
+}
+
+fn checked_payload<'a>(
+    bytes: &'a [u8],
+    magic: &[u8; 8],
+    version: u32,
+) -> Result<&'a [u8], FretbError> {
+    if bytes.len() < HEADER_BYTES || !bytes.starts_with(magic) {
+        return Err(FretbError::Container);
+    }
+    let mut header = binary::Input::new(&bytes[8..]);
+    if header.word()? != version || header.word()? != IR_SCHEMA {
+        return Err(FretbError::Schema);
+    }
+    let len = header.word()? as usize;
+    let digest = header.take(DIGEST_BYTES)?;
+    let payload = header.remaining();
+    if len != payload.len() || len > MAX_PAYLOAD {
+        return Err(FretbError::Container);
+    }
+    if digest != sha256::digest(payload).as_bytes() {
+        return Err(FretbError::Digest);
+    }
+    Ok(payload)
+}
+
+fn asset_payload(bytes: &[u8]) -> Result<(u32, &[u8]), FretbError> {
+    let (magic, version) = if bytes.starts_with(MAGIC) {
+        (MAGIC, CONTAINER_VERSION)
+    } else {
+        (LEGACY_MAGIC, LEGACY_VERSION)
+    };
+    checked_payload(bytes, magic, version).map(|payload| (version, payload))
 }
 
 fn check_manifest(
@@ -1750,6 +2102,709 @@ fn type_accepts(expected: ExprType, actual: ExprType) -> bool {
         || expected.kind == actual.kind && (expected.nullable || !actual.nullable)
 }
 
+mod binary {
+    //! Positional encoding of the IR schema's Serde fields and enum indices.
+    //! Use a new schema version if field or variant order changes.
+    //! Integers use unsigned LEB128 with zigzag encoding for signed values. Floats
+    //! use finite IEEE bits in little-endian order. Variable collections carry an
+    //! item count, and maps use ordered UTF-8 keys. Each collection item consumes
+    //! at least one byte in this schema.
+
+    use serde::{Deserialize, Serialize, de, ser};
+
+    use super::{FretbError, MAX_PAYLOAD};
+
+    const MAX_DEPTH: usize = 128;
+    const MAX_ITEMS: usize = MAX_PAYLOAD / 8;
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("invalid FRETB2 record")]
+    pub(super) struct Error;
+
+    impl ser::Error for Error {
+        fn custom<T: std::fmt::Display>(_: T) -> Self {
+            Self
+        }
+    }
+
+    impl de::Error for Error {
+        fn custom<T: std::fmt::Display>(_: T) -> Self {
+            Self
+        }
+    }
+
+    impl From<Error> for FretbError {
+        fn from(_: Error) -> Self {
+            Self::Container
+        }
+    }
+
+    type Result<T> = std::result::Result<T, Error>;
+
+    pub(super) struct Budget(usize);
+
+    impl Default for Budget {
+        fn default() -> Self {
+            Self(MAX_ITEMS)
+        }
+    }
+
+    impl Budget {
+        fn spend(&mut self, count: usize) -> Result<()> {
+            self.0 = self.0.checked_sub(count).ok_or(Error)?;
+            Ok(())
+        }
+    }
+
+    pub(super) struct Input<'de>(&'de [u8]);
+
+    impl<'de> Input<'de> {
+        pub(super) fn new(bytes: &'de [u8]) -> Self {
+            Self(bytes)
+        }
+
+        pub(super) fn remaining(&self) -> &'de [u8] {
+            self.0
+        }
+
+        pub(super) fn take(&mut self, len: usize) -> Result<&'de [u8]> {
+            let (prefix, remaining) = self.0.split_at_checked(len).ok_or(Error)?;
+            self.0 = remaining;
+            Ok(prefix)
+        }
+
+        fn fixed<const N: usize>(&mut self) -> Result<[u8; N]> {
+            self.take(N)?.try_into().map_err(|_| Error)
+        }
+
+        pub(super) fn word(&mut self) -> Result<u32> {
+            Ok(u32::from_le_bytes(self.fixed()?))
+        }
+
+        pub(super) fn section(&mut self) -> Result<&'de [u8]> {
+            let len = self.word()? as usize;
+            self.take(len)
+        }
+
+        fn uint(&mut self) -> Result<u64> {
+            let mut value = 0;
+            for shift in (0..=63).step_by(7) {
+                let [byte] = self.fixed()?;
+                if shift == 63 && byte > 1 {
+                    return Err(Error);
+                }
+                value |= u64::from(byte & 0x7f) << shift;
+                if byte < 0x80 {
+                    return if shift == 0 || byte != 0 {
+                        Ok(value)
+                    } else {
+                        Err(Error)
+                    };
+                }
+            }
+            Err(Error)
+        }
+
+        fn len(&mut self) -> Result<usize> {
+            let len = usize::try_from(self.uint()?).map_err(|_| Error)?;
+            if len > self.0.len() {
+                return Err(Error);
+            }
+            Ok(len)
+        }
+
+        pub(super) fn text(&mut self) -> Result<&'de str> {
+            let len = self.len()?;
+            std::str::from_utf8(self.take(len)?).map_err(|_| Error)
+        }
+    }
+
+    fn write_uint(out: &mut Vec<u8>, mut value: u64) {
+        while value >= 0x80 {
+            out.push(value as u8 | 0x80);
+            value >>= 7;
+        }
+        out.push(value as u8);
+    }
+
+    pub(super) fn write_text(out: &mut Vec<u8>, text: &str) {
+        write_uint(out, text.len() as u64);
+        out.extend_from_slice(text.as_bytes());
+    }
+
+    pub(super) fn encode(value: &impl Serialize) -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        encode_into(&mut bytes, value, &mut Budget::default())?;
+        Ok(bytes)
+    }
+
+    pub(super) fn encode_into(
+        bytes: &mut Vec<u8>,
+        value: &impl Serialize,
+        budget: &mut Budget,
+    ) -> Result<()> {
+        value.serialize(Encoder {
+            bytes,
+            budget,
+            depth: 0,
+        })?;
+        if bytes.len() > MAX_PAYLOAD {
+            return Err(Error);
+        }
+        Ok(())
+    }
+
+    pub(super) fn decode<'de, T: Deserialize<'de>>(
+        bytes: &'de [u8],
+        budget: &mut Budget,
+    ) -> Result<T> {
+        let mut input = Input::new(bytes);
+        let value = T::deserialize(Decoder {
+            input: &mut input,
+            budget,
+            depth: 0,
+        })?;
+        if !input.remaining().is_empty() {
+            return Err(Error);
+        }
+        Ok(value)
+    }
+
+    struct Encoder<'a> {
+        bytes: &'a mut Vec<u8>,
+        budget: &'a mut Budget,
+        depth: usize,
+    }
+
+    impl Encoder<'_> {
+        fn value<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
+            if self.depth == MAX_DEPTH {
+                return Err(Error);
+            }
+            value.serialize(Encoder {
+                bytes: self.bytes,
+                budget: self.budget,
+                depth: self.depth + 1,
+            })
+        }
+    }
+
+    macro_rules! encode_ints {
+        ($($method:ident($kind:ty) => $wide:ident),+ $(,)?) => {
+            $(fn $method(self, value: $kind) -> Result<()> {
+                self.$wide(value.into())
+            })+
+        };
+    }
+
+    impl ser::Serializer for Encoder<'_> {
+        type Ok = ();
+        type Error = Error;
+        type SerializeSeq = Self;
+        type SerializeTuple = Self;
+        type SerializeTupleStruct = Self;
+        type SerializeTupleVariant = Self;
+        type SerializeMap = Self;
+        type SerializeStruct = Self;
+        type SerializeStructVariant = Self;
+
+        encode_ints! {
+            serialize_u8(u8) => serialize_u64,
+            serialize_u16(u16) => serialize_u64,
+            serialize_u32(u32) => serialize_u64,
+            serialize_i8(i8) => serialize_i64,
+            serialize_i16(i16) => serialize_i64,
+            serialize_i32(i32) => serialize_i64,
+        }
+
+        fn serialize_u64(self, value: u64) -> Result<()> {
+            write_uint(self.bytes, value);
+            Ok(())
+        }
+
+        fn serialize_i64(self, value: i64) -> Result<()> {
+            self.serialize_u64(((value << 1) ^ (value >> 63)) as u64)
+        }
+
+        fn serialize_f32(self, value: f32) -> Result<()> {
+            if !value.is_finite() {
+                return Err(Error);
+            }
+            self.bytes.extend(value.to_le_bytes());
+            Ok(())
+        }
+
+        fn serialize_f64(self, value: f64) -> Result<()> {
+            if !value.is_finite() {
+                return Err(Error);
+            }
+            self.bytes.extend(value.to_le_bytes());
+            Ok(())
+        }
+
+        fn serialize_bool(self, value: bool) -> Result<()> {
+            self.bytes.push(u8::from(value));
+            Ok(())
+        }
+
+        fn serialize_char(self, value: char) -> Result<()> {
+            self.serialize_str(value.encode_utf8(&mut [0; 4]))
+        }
+
+        fn serialize_str(self, value: &str) -> Result<()> {
+            self.serialize_bytes(value.as_bytes())
+        }
+
+        fn serialize_bytes(self, value: &[u8]) -> Result<()> {
+            if value.len() > MAX_PAYLOAD.saturating_sub(self.bytes.len()) {
+                return Err(Error);
+            }
+            write_uint(self.bytes, value.len() as u64);
+            self.bytes.extend_from_slice(value);
+            Ok(())
+        }
+
+        fn serialize_none(self) -> Result<()> {
+            self.serialize_bool(false)
+        }
+
+        fn serialize_some<T: Serialize + ?Sized>(mut self, value: &T) -> Result<()> {
+            self.bytes.push(1);
+            self.value(value)
+        }
+
+        fn serialize_unit(self) -> Result<()> {
+            Ok(())
+        }
+
+        fn serialize_unit_struct(self, _: &'static str) -> Result<()> {
+            self.serialize_unit()
+        }
+
+        fn serialize_unit_variant(
+            self,
+            _: &'static str,
+            index: u32,
+            _: &'static str,
+        ) -> Result<()> {
+            self.serialize_u32(index)
+        }
+
+        fn serialize_newtype_struct<T: Serialize + ?Sized>(
+            mut self,
+            _: &'static str,
+            value: &T,
+        ) -> Result<()> {
+            self.value(value)
+        }
+
+        fn serialize_newtype_variant<T: Serialize + ?Sized>(
+            mut self,
+            _: &'static str,
+            index: u32,
+            _: &'static str,
+            value: &T,
+        ) -> Result<()> {
+            write_uint(self.bytes, index.into());
+            self.value(value)
+        }
+
+        fn serialize_seq(self, len: Option<usize>) -> Result<Self> {
+            let len = len.ok_or(Error)?;
+            self.budget.spend(len)?;
+            write_uint(self.bytes, len as u64);
+            Ok(self)
+        }
+
+        fn serialize_tuple(self, _: usize) -> Result<Self> {
+            Ok(self)
+        }
+
+        fn serialize_tuple_struct(self, _: &'static str, len: usize) -> Result<Self> {
+            self.serialize_tuple(len)
+        }
+
+        fn serialize_tuple_variant(
+            self,
+            _: &'static str,
+            index: u32,
+            _: &'static str,
+            len: usize,
+        ) -> Result<Self> {
+            write_uint(self.bytes, index.into());
+            self.serialize_tuple(len)
+        }
+
+        fn serialize_map(self, len: Option<usize>) -> Result<Self> {
+            self.serialize_seq(len)
+        }
+
+        fn serialize_struct(self, _: &'static str, len: usize) -> Result<Self> {
+            self.serialize_tuple(len)
+        }
+
+        fn serialize_struct_variant(
+            self,
+            name: &'static str,
+            index: u32,
+            variant: &'static str,
+            len: usize,
+        ) -> Result<Self> {
+            self.serialize_tuple_variant(name, index, variant, len)
+        }
+
+        fn is_human_readable(&self) -> bool {
+            false
+        }
+    }
+
+    macro_rules! fields {
+        ($($trait:ident::$method:ident $([$name:ty])?),+ $(,)?) => {
+            $(impl ser::$trait for Encoder<'_> {
+                type Ok = ();
+                type Error = Error;
+
+                fn $method<T: Serialize + ?Sized>(&mut self, $(_: $name,)? value: &T) -> Result<()> {
+                    self.value(value)
+                }
+
+                fn end(self) -> Result<()> {
+                    Ok(())
+                }
+            })+
+        };
+    }
+
+    fields! {
+        SerializeSeq::serialize_element,
+        SerializeTuple::serialize_element,
+        SerializeTupleStruct::serialize_field,
+        SerializeTupleVariant::serialize_field,
+        SerializeStruct::serialize_field[&'static str],
+        SerializeStructVariant::serialize_field[&'static str],
+    }
+
+    impl ser::SerializeMap for Encoder<'_> {
+        type Ok = ();
+        type Error = Error;
+
+        fn serialize_key<T: Serialize + ?Sized>(&mut self, key: &T) -> Result<()> {
+            self.value(key)
+        }
+
+        fn serialize_value<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
+            self.value(value)
+        }
+
+        fn end(self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    struct Decoder<'a, 'de> {
+        input: &'a mut Input<'de>,
+        budget: &'a mut Budget,
+        depth: usize,
+    }
+
+    impl<'de> Decoder<'_, 'de> {
+        fn child(&mut self) -> Result<Decoder<'_, 'de>> {
+            if self.depth == MAX_DEPTH {
+                return Err(Error);
+            }
+            Ok(Decoder {
+                input: self.input,
+                budget: self.budget,
+                depth: self.depth + 1,
+            })
+        }
+
+        fn count(&mut self) -> Result<usize> {
+            let len = self.input.len()?;
+            self.budget.spend(len)?;
+            Ok(len)
+        }
+    }
+
+    macro_rules! decode_ints {
+        ($($method:ident => $wide:ident),+ $(,)?) => {
+            $(fn $method<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+                self.$wide(visitor)
+            })+
+        };
+    }
+
+    impl<'de> de::Deserializer<'de> for Decoder<'_, 'de> {
+        type Error = Error;
+
+        decode_ints! {
+            deserialize_u8 => deserialize_u64,
+            deserialize_u16 => deserialize_u64,
+            deserialize_u32 => deserialize_u64,
+            deserialize_i8 => deserialize_i64,
+            deserialize_i16 => deserialize_i64,
+            deserialize_i32 => deserialize_i64,
+        }
+
+        fn deserialize_any<V: de::Visitor<'de>>(self, _: V) -> Result<V::Value> {
+            Err(Error)
+        }
+
+        serde::forward_to_deserialize_any! { identifier ignored_any }
+
+        fn deserialize_u64<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+            visitor.visit_u64(self.input.uint()?)
+        }
+
+        fn deserialize_i64<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+            let value = self.input.uint()?;
+            visitor.visit_i64((value >> 1) as i64 ^ -((value & 1) as i64))
+        }
+
+        fn deserialize_f32<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+            let value = f32::from_le_bytes(self.input.fixed()?);
+            if !value.is_finite() {
+                return Err(Error);
+            }
+            visitor.visit_f32(value)
+        }
+
+        fn deserialize_f64<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+            let value = f64::from_le_bytes(self.input.fixed()?);
+            if !value.is_finite() {
+                return Err(Error);
+            }
+            visitor.visit_f64(value)
+        }
+
+        fn deserialize_bool<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+            match self.input.fixed()? {
+                [0] => visitor.visit_bool(false),
+                [1] => visitor.visit_bool(true),
+                _ => Err(Error),
+            }
+        }
+
+        fn deserialize_char<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+            let mut chars = self.input.text()?.chars();
+            match (chars.next(), chars.next()) {
+                (Some(value), None) => visitor.visit_char(value),
+                _ => Err(Error),
+            }
+        }
+
+        fn deserialize_str<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+            visitor.visit_borrowed_str(self.input.text()?)
+        }
+
+        fn deserialize_string<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+            self.deserialize_str(visitor)
+        }
+
+        fn deserialize_bytes<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+            let len = self.input.len()?;
+            visitor.visit_borrowed_bytes(self.input.take(len)?)
+        }
+
+        fn deserialize_byte_buf<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+            self.deserialize_bytes(visitor)
+        }
+
+        fn deserialize_option<V: de::Visitor<'de>>(mut self, visitor: V) -> Result<V::Value> {
+            match self.input.fixed()? {
+                [0] => visitor.visit_none(),
+                [1] => visitor.visit_some(self.child()?),
+                _ => Err(Error),
+            }
+        }
+
+        fn deserialize_unit<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+            visitor.visit_unit()
+        }
+
+        fn deserialize_unit_struct<V: de::Visitor<'de>>(
+            self,
+            _: &'static str,
+            visitor: V,
+        ) -> Result<V::Value> {
+            self.deserialize_unit(visitor)
+        }
+
+        fn deserialize_newtype_struct<V: de::Visitor<'de>>(
+            mut self,
+            _: &'static str,
+            visitor: V,
+        ) -> Result<V::Value> {
+            visitor.visit_newtype_struct(self.child()?)
+        }
+
+        fn deserialize_seq<V: de::Visitor<'de>>(mut self, visitor: V) -> Result<V::Value> {
+            let len = self.count()?;
+            self.deserialize_tuple(len, visitor)
+        }
+
+        fn deserialize_tuple<V: de::Visitor<'de>>(
+            self,
+            len: usize,
+            visitor: V,
+        ) -> Result<V::Value> {
+            let mut fields = Fields {
+                decoder: self,
+                left: len,
+                previous_key: None,
+            };
+            let value = visitor.visit_seq(&mut fields)?;
+            if fields.left != 0 {
+                return Err(Error);
+            }
+            Ok(value)
+        }
+
+        fn deserialize_tuple_struct<V: de::Visitor<'de>>(
+            self,
+            _: &'static str,
+            len: usize,
+            visitor: V,
+        ) -> Result<V::Value> {
+            self.deserialize_tuple(len, visitor)
+        }
+
+        fn deserialize_map<V: de::Visitor<'de>>(mut self, visitor: V) -> Result<V::Value> {
+            let len = self.count()?;
+            let mut fields = Fields {
+                decoder: self,
+                left: len,
+                previous_key: None,
+            };
+            let value = visitor.visit_map(&mut fields)?;
+            if fields.left != 0 {
+                return Err(Error);
+            }
+            Ok(value)
+        }
+
+        fn deserialize_struct<V: de::Visitor<'de>>(
+            self,
+            _: &'static str,
+            fields: &'static [&'static str],
+            visitor: V,
+        ) -> Result<V::Value> {
+            self.deserialize_tuple(fields.len(), visitor)
+        }
+
+        fn deserialize_enum<V: de::Visitor<'de>>(
+            self,
+            _: &'static str,
+            variants: &'static [&'static str],
+            visitor: V,
+        ) -> Result<V::Value> {
+            let index = u32::try_from(self.input.uint()?).map_err(|_| Error)?;
+            if index as usize >= variants.len() {
+                return Err(Error);
+            }
+            visitor.visit_enum(Variant {
+                decoder: self,
+                index,
+            })
+        }
+
+        fn is_human_readable(&self) -> bool {
+            false
+        }
+    }
+
+    struct Fields<'a, 'de> {
+        decoder: Decoder<'a, 'de>,
+        left: usize,
+        previous_key: Option<&'de str>,
+    }
+
+    impl<'de> de::SeqAccess<'de> for Fields<'_, 'de> {
+        type Error = Error;
+
+        fn next_element_seed<T: de::DeserializeSeed<'de>>(
+            &mut self,
+            seed: T,
+        ) -> Result<Option<T::Value>> {
+            if self.left == 0 {
+                return Ok(None);
+            }
+            self.left -= 1;
+            seed.deserialize(self.decoder.child()?).map(Some)
+        }
+    }
+
+    impl<'de> de::MapAccess<'de> for Fields<'_, 'de> {
+        type Error = Error;
+
+        fn next_key_seed<K: de::DeserializeSeed<'de>>(
+            &mut self,
+            seed: K,
+        ) -> Result<Option<K::Value>> {
+            if self.left == 0 {
+                return Ok(None);
+            }
+            self.left -= 1;
+            let key = self.decoder.input.text()?;
+            if self.previous_key.is_some_and(|previous| previous >= key) {
+                return Err(Error);
+            }
+            self.previous_key = Some(key);
+            seed.deserialize(de::value::BorrowedStrDeserializer::new(key))
+                .map(Some)
+        }
+
+        fn next_value_seed<V: de::DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value> {
+            seed.deserialize(self.decoder.child()?)
+        }
+    }
+
+    struct Variant<'a, 'de> {
+        decoder: Decoder<'a, 'de>,
+        index: u32,
+    }
+
+    impl<'a, 'de> de::EnumAccess<'de> for Variant<'a, 'de> {
+        type Error = Error;
+        type Variant = Decoder<'a, 'de>;
+
+        fn variant_seed<V: de::DeserializeSeed<'de>>(
+            self,
+            seed: V,
+        ) -> Result<(V::Value, Self::Variant)> {
+            let index = seed.deserialize(de::value::U32Deserializer::new(self.index))?;
+            Ok((index, self.decoder))
+        }
+    }
+
+    impl<'de> de::VariantAccess<'de> for Decoder<'_, 'de> {
+        type Error = Error;
+
+        fn unit_variant(self) -> Result<()> {
+            Ok(())
+        }
+
+        fn newtype_variant_seed<T: de::DeserializeSeed<'de>>(
+            mut self,
+            seed: T,
+        ) -> Result<T::Value> {
+            seed.deserialize(self.child()?)
+        }
+
+        fn tuple_variant<V: de::Visitor<'de>>(self, len: usize, visitor: V) -> Result<V::Value> {
+            de::Deserializer::deserialize_tuple(self, len, visitor)
+        }
+
+        fn struct_variant<V: de::Visitor<'de>>(
+            self,
+            fields: &'static [&'static str],
+            visitor: V,
+        ) -> Result<V::Value> {
+            self.tuple_variant(fields.len(), visitor)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1791,11 +2846,320 @@ template Main {
             serde_json::from_slice(&bytes[HEADER_BYTES..]).unwrap();
         edit(&mut payload);
         let payload = serde_json::to_vec(&payload).unwrap();
-        let mut bytes = bytes[..HEADER_BYTES].to_vec();
-        bytes[16..20].copy_from_slice(&(payload.len() as u32).to_le_bytes());
-        bytes[20..HEADER_BYTES].copy_from_slice(sha256::digest(&payload).as_bytes());
-        bytes.extend(payload);
-        bytes
+        container(LEGACY_MAGIC, LEGACY_VERSION, &payload).unwrap()
+    }
+
+    fn screens(count: usize, buttons: usize) -> (CompiledIr, DebugMap, EngineSchemaManifest) {
+        use std::fmt::Write as _;
+
+        let mut source = String::from("@fret(1)\nextern count: Int\naction apply(Int)\n");
+        for screen in 0..count {
+            writeln!(source, "template Screen{screen} {{ box {{").unwrap();
+            for button in 0..buttons {
+                writeln!(source, "button {{ key: \"step{button}\"; value: f\"Step {{count}}\"; width: 120px; on click => emit apply(count + 1); }}").unwrap();
+            }
+            source.push_str("} }\n");
+        }
+        let module = parse_blueprint(&source).unwrap().compile(&[]).unwrap();
+        let (ir, debug) = module.compiled_ir().unwrap();
+        (ir, debug, manifest(&module))
+    }
+
+    #[test]
+    fn compact_binary_ships_multiple_screens_and_decodes_the_named_span() {
+        let (ir, _, manifest) = screens(8, 10);
+        let bytes = ir.to_fretb(&manifest, &[]).unwrap();
+        let legacy = ir.to_fretb_v1(&manifest, &[]).unwrap();
+        assert!(bytes.starts_with(MAGIC));
+        assert_eq!(bytes, ir.to_fretb(&manifest, &[]).unwrap());
+        assert!(
+            bytes.len() * 2 < legacy.len(),
+            "FRETB2: {} B, FRETB1: {} B",
+            bytes.len(),
+            legacy.len()
+        );
+        let archive = FretbArchive::open(&bytes).unwrap();
+        let indexed = archive.templates().collect::<Vec<_>>();
+        assert_eq!(indexed.len(), 8);
+        let mut end = HEADER_BYTES;
+        for (screen, template) in indexed.into_iter().enumerate() {
+            let name = format!("Screen{screen}");
+            assert_eq!(template.name(), name);
+            let span = template.byte_span();
+            assert!(span.start >= end && !span.is_empty());
+            end = span.end;
+            let mut record = binary::Input::new(bytes.get(span).unwrap());
+            assert_eq!(
+                record.word().unwrap() as usize,
+                record.remaining().len() + 4
+            );
+            assert_eq!(record.text().unwrap(), name);
+            let decoded = archive.decode_template(&name).unwrap().unwrap();
+            assert_eq!(
+                decoded.declarations,
+                ir.declarations[screen + 2..screen + 3]
+            );
+        }
+        assert_eq!(end, bytes.len());
+        assert_eq!(archive.decode_template("missing").unwrap(), None);
+        for bytes in [&bytes, &legacy] {
+            let program =
+                CompiledIr::load_fretb(bytes, &manifest, &[], &SandboxPolicy::trusted(), None)
+                    .unwrap();
+            assert!(program.is_entry_template("Screen7"));
+        }
+    }
+
+    #[test]
+    fn inspection_defers_template_bodies_and_execution_checks_every_template() {
+        let (ir, _, manifest) = screens(2, 1);
+        let bytes = ir.to_fretb(&manifest, &[]).unwrap();
+        let archive = FretbArchive::open(&bytes).unwrap();
+        let mut pinned_wrong = manifest.clone();
+        pinned_wrong.reflection = "1".repeat(64);
+        assert!(matches!(
+            archive.load_entry(
+                "Screen0",
+                &pinned_wrong,
+                &[],
+                &SandboxPolicy::trusted(),
+                None
+            ),
+            Err(FretbError::Manifest)
+        ));
+
+        let last = archive.templates().last().unwrap().byte_span().end - 1;
+        let mut corrupt = bytes;
+        corrupt[last] = 2;
+        assert!(matches!(
+            FretbArchive::open(&corrupt),
+            Err(FretbError::Digest)
+        ));
+        let rehashed = container(MAGIC, CONTAINER_VERSION, &corrupt[HEADER_BYTES..]).unwrap();
+        let archive = FretbArchive::open(&rehashed).unwrap();
+        assert!(archive.decode_template("Screen0").unwrap().is_some());
+        assert!(matches!(
+            archive.decode_template("Screen1"),
+            Err(FretbError::Container)
+        ));
+        assert!(matches!(
+            archive.load_entry("Screen0", &manifest, &[], &SandboxPolicy::trusted(), None),
+            Err(FretbError::Container)
+        ));
+    }
+
+    #[test]
+    fn selected_entry_load_checks_all_grants_and_supports_mounts_on_demand() {
+        let module = parse_blueprint(
+            r#"@fret(1)
+action apply(Int)
+template First { box { key: "safe" } }
+template Second { button { key: "restricted"; on click => emit apply(1); } }
+"#,
+        )
+        .unwrap()
+        .compile(&[])
+        .unwrap();
+        let manifest = manifest(&module);
+        let (ir, _) = module.compiled_ir().unwrap();
+        let bytes = ir.to_fretb(&manifest, &[]).unwrap();
+        let archive = FretbArchive::open(&bytes).unwrap();
+        let namespace = MountId("mod.screens".into());
+        let restricted = SandboxPolicy::for_mount(namespace.clone());
+        let denied = archive.entry_loader(&manifest, &[], &restricted, Some(&namespace));
+        assert!(denied("missing").unwrap().is_none());
+        assert!(
+            matches!(denied("First"), Err(FretbError::Invalid(message)) if message.contains("action is not allowed"))
+        );
+        let mut policy = restricted.clone();
+        policy.allow_action(
+            namespace.qualify("apply"),
+            crate::ActionPermission::default(),
+        );
+        let load = archive.entry_loader(&manifest, &[], &policy, Some(&namespace));
+        let program = load("First").unwrap().unwrap();
+        assert!(Arc::ptr_eq(&program, &load("Second").unwrap().unwrap()));
+        assert!(matches!(denied("First"), Err(FretbError::Invalid(_))));
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        assert!(
+            program
+                .mount(&mut tree, &mut store, "First", MountOptions::default())
+                .is_err()
+        );
+        assert!(tree.is_empty());
+        for (entry, key, other_key) in [
+            ("First", "safe", "restricted"),
+            ("Second", "restricted", "safe"),
+        ] {
+            let mut tree = UiTree::new();
+            let mut store = DataStore::new();
+            let mount = program
+                .mount(
+                    &mut tree,
+                    &mut store,
+                    entry,
+                    MountOptions {
+                        namespace: Some(namespace.clone()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert!(Arc::ptr_eq(&program, mount.module()));
+            assert!(tree.find_by_key(mount.root(), key).is_some());
+            assert!(tree.find_by_key(mount.root(), other_key).is_none());
+        }
+    }
+
+    #[test]
+    fn rehashed_binary_proof_is_independently_rebuilt() {
+        let (module, manifest) = fixture();
+        let (ir, _) = module.compiled_ir().unwrap();
+        let bytes = ir.to_fretb(&manifest, &[]).unwrap();
+        let payload = &bytes[HEADER_BYTES..];
+        let mut header = binary::Input::new(payload);
+        let wire = header.section().unwrap();
+        assert!(!wire.is_empty());
+        let rest = header.remaining();
+        let mut proof: Proof = binary::decode(wire, &mut binary::Budget::default()).unwrap();
+        assert!(proof.expression_ops > 0);
+        proof.expression_ops -= 1;
+        let rebuild = |proof: &[u8]| {
+            let mut changed = Vec::new();
+            changed.extend((proof.len() as u32).to_le_bytes());
+            changed.extend_from_slice(proof);
+            changed.extend_from_slice(rest);
+            container(MAGIC, CONTAINER_VERSION, &changed).unwrap()
+        };
+        let malformed = rebuild(&wire[..wire.len() - 1]);
+        assert!(matches!(
+            FretbArchive::open(&malformed),
+            Err(FretbError::Container)
+        ));
+        let forged = rebuild(&binary::encode(&proof).unwrap());
+        let archive = FretbArchive::open(&forged).unwrap();
+        assert!(archive.decode_template("Main").unwrap().is_some());
+        assert!(matches!(
+            archive.load_entry("Main", &manifest, &[], &SandboxPolicy::trusted(), None),
+            Err(FretbError::Proof)
+        ));
+    }
+
+    #[test]
+    fn rehashed_table_must_cover_the_record_frames_exactly() {
+        let (ir, _, manifest) = screens(2, 1);
+        let bytes = ir.to_fretb(&manifest, &[]).unwrap();
+        let payload = &bytes[HEADER_BYTES..];
+        let mut header = binary::Input::new(payload);
+        header.section().unwrap();
+        header.take(DIGEST_BYTES).unwrap();
+        let toc = header.section().unwrap();
+        let start = payload.len() - header.remaining().len() - toc.len();
+        let mut entries = binary::Input::new(toc);
+        for _ in 0..2 {
+            entries.word().unwrap();
+            entries.word().unwrap();
+            assert!(entries.text().unwrap().is_empty());
+        }
+        let first_template = start + toc.len() - entries.remaining().len();
+        let template_offset = entries.word().unwrap() as usize;
+        let template_size = entries.word().unwrap() as usize;
+        assert_eq!(entries.text().unwrap(), "Screen0");
+
+        for (offset, replacement) in [
+            (start, 1),
+            (first_template, template_offset as u32 - 1),
+            (first_template + 4, 0),
+            (first_template + 4, template_size as u32 - 1),
+            (first_template + 4, u32::MAX),
+        ] {
+            let mut changed = payload.to_vec();
+            changed[offset..offset + 4].copy_from_slice(&replacement.to_le_bytes());
+            let rehashed = container(MAGIC, CONTAINER_VERSION, &changed).unwrap();
+            assert!(matches!(
+                FretbArchive::open(&rehashed),
+                Err(FretbError::Container)
+            ));
+        }
+        let index_name_end = first_template + 8 + "Screen0".len();
+        let frame_start = payload.len() - header.remaining().len() + template_offset;
+        let frame_name_end = frame_start + 4 + "Screen0".len();
+        let mut wrong_name = payload.to_vec();
+        wrong_name[index_name_end] = b'1';
+        let rehashed = container(MAGIC, CONTAINER_VERSION, &wrong_name).unwrap();
+        assert!(matches!(
+            FretbArchive::open(&rehashed),
+            Err(FretbError::Container)
+        ));
+        wrong_name[frame_name_end] = b'1';
+        let duplicate = container(MAGIC, CONTAINER_VERSION, &wrong_name).unwrap();
+        assert!(matches!(
+            FretbArchive::open(&duplicate),
+            Err(FretbError::Container)
+        ));
+        let mut trailing = payload.to_vec();
+        trailing.push(0);
+        for changed in [&payload[..payload.len() - 1], trailing.as_slice()] {
+            let rehashed = container(MAGIC, CONTAINER_VERSION, changed).unwrap();
+            assert!(matches!(
+                FretbArchive::open(&rehashed),
+                Err(FretbError::Container)
+            ));
+        }
+    }
+
+    #[test]
+    fn fretsym_round_trips_sites_and_checks_asset_and_span_bounds() {
+        let (module, manifest) = fixture();
+        let (ir, debug) = module.compiled_ir().unwrap();
+        let bytes = ir.to_fretb(&manifest, &[]).unwrap();
+        let sidecar = debug.to_fretsym(&bytes).unwrap();
+        let read = |sidecar: &[u8]| DebugMap::from_fretsym(sidecar, &bytes);
+        let decoded = read(&sidecar).unwrap();
+        assert!(sidecar.starts_with(SYMBOL_MAGIC));
+        assert_eq!(decoded, debug);
+        assert_eq!(decoded.source_span(0), debug.source_span(0));
+        assert!(decoded.source_span(u32::MAX).is_none());
+        let program =
+            CompiledIr::load_fretb(&bytes, &manifest, &[], &SandboxPolicy::trusted(), None)
+                .unwrap();
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let count = store.path("count");
+        assert!(store.set(count, 9_i64.into()));
+        let mount = program
+            .mount(&mut tree, &mut store, "Main", MountOptions::default())
+            .unwrap();
+        let node = tree.find_by_key(mount.root(), "apply").unwrap();
+        let site = mount.source_span(node).unwrap().start as u32;
+        let authored_button = module
+            .documents()
+            .declarations("template")
+            .next()
+            .unwrap()
+            .children[0]
+            .span;
+        assert_eq!(decoded.source_span(site), Some(authored_button));
+
+        let mut other_manifest = manifest.clone();
+        other_manifest.reflection = "1".repeat(64);
+        let other_asset = ir.to_fretb(&other_manifest, &[]).unwrap();
+        assert_eq!(bytes.len(), other_asset.len());
+        assert!(matches!(
+            DebugMap::from_fretsym(&sidecar, &other_asset),
+            Err(FretbError::Digest)
+        ));
+
+        let mut corrupt = sidecar;
+        let first_start = HEADER_BYTES + SYMBOL_BINDING_BYTES + 4;
+        corrupt[first_start..first_start + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(read(&corrupt), Err(FretbError::Digest)));
+        let payload = &corrupt[HEADER_BYTES..];
+        let rehashed = container(SYMBOL_MAGIC, SYMBOL_VERSION, payload).unwrap();
+        assert!(matches!(read(&rehashed), Err(FretbError::Container)));
+        let truncated =
+            container(SYMBOL_MAGIC, SYMBOL_VERSION, &payload[..payload.len() - 1]).unwrap();
+        assert!(matches!(read(&truncated), Err(FretbError::Container)));
     }
 
     #[test]
@@ -1814,12 +3178,8 @@ template Main {
         .unwrap()
         .compile(&[])
         .unwrap();
-        let bytes = module
-            .compiled_ir()
-            .unwrap()
-            .0
-            .to_fretb(&manifest, &[])
-            .unwrap();
+        let (ir, _) = module.compiled_ir().unwrap();
+        let bytes = ir.to_fretb(&manifest, &[]).unwrap();
         let load = |bytes: &[u8]| {
             CompiledIr::load_fretb(bytes, &manifest, &[], &SandboxPolicy::trusted(), None)
         };
@@ -1840,8 +3200,9 @@ template Main {
             Some(&fret_core::NodeKind::Text("180".into()))
         );
 
+        let legacy = ir.to_fretb_v1(&manifest, &[]).unwrap();
         for strip_annotation in [false, true] {
-            let tampered = change_payload(&bytes, |payload| {
+            let tampered = change_payload(&legacy, |payload| {
                 let entries = payload["executable"]["declarations"][0]["children"][0]["entries"]
                     .as_array_mut()
                     .unwrap();
@@ -1883,7 +3244,7 @@ template Main {
             .compiled_ir()
             .unwrap()
             .0
-            .to_fretb(&manifest, &tags)
+            .to_fretb_v1(&manifest, &tags)
             .unwrap();
         for (property, value) in [("scroll-mode", "auto"), ("aspect-ratio", "2 / 1")] {
             let changed = change_payload(&bytes, |payload| {
@@ -1947,12 +3308,8 @@ template Main {
     #[test]
     fn recomputed_digest_cannot_authorize_tampered_tables_or_secret_reads() {
         let (module, manifest) = fixture();
-        let bytes = module
-            .compiled_ir()
-            .unwrap()
-            .0
-            .to_fretb(&manifest, &[])
-            .unwrap();
+        let (ir, _) = module.compiled_ir().unwrap();
+        let bytes = ir.to_fretb_v1(&manifest, &[]).unwrap();
         let load = |bytes: &[u8]| {
             CompiledIr::load_fretb(bytes, &manifest, &[], &SandboxPolicy::trusted(), None)
         };
@@ -2004,6 +3361,10 @@ template Main {
         let decoded =
             <[UiValue; 4]>::deserialize(crate::schema::canonical_json::parse_json(&wire).unwrap())
                 .unwrap();
+        assert_eq!(decoded, values);
+        let encoded = binary::encode(&values).unwrap();
+        let decoded =
+            binary::decode::<[UiValue; 4]>(&encoded, &mut binary::Budget::default()).unwrap();
         assert_eq!(decoded, values);
     }
 
@@ -2072,21 +3433,20 @@ template Main {
 extern point: Vec2
 template Main { button { on click => emit write_intent(point.x, 3.0); } }
 "#;
-        let bytes = parse_blueprint(source)
+        let (ir, _) = parse_blueprint(source)
             .unwrap()
             .compile(&[])
             .unwrap()
             .compiled_ir()
-            .unwrap()
-            .0
-            .to_fretb(&manifest, &[])
             .unwrap();
+        let bytes = ir.to_fretb(&manifest, &[]).unwrap();
         let load = |bytes: &[u8]| {
             CompiledIr::load_fretb(bytes, &manifest, &[], &SandboxPolicy::trusted(), None)
         };
         assert!(load(&bytes).is_ok());
+        let legacy = ir.to_fretb_v1(&manifest, &[]).unwrap();
         let change_channel = |channel| {
-            change_payload(&bytes, |payload| {
+            change_payload(&legacy, |payload| {
                 let target = &mut payload["executable"]["declarations"][1]["children"][0]["children"]
                     [0]["children"][0]["entries"][0]["value"]["Target"][1]["Stack"][1]["Channel"];
                 assert_eq!(*target, "X");

@@ -73,6 +73,7 @@ pub struct PaintCache {
     focus_clips: Vec<FocusClip>,
     footprints: Footprints,
     damage: Option<Box<PaintDamage>>,
+    scroll: Option<Box<ScrollPaint>>,
 }
 
 impl PaintCache {
@@ -132,6 +133,83 @@ impl PaintCache {
         self.damage
             .as_ref()
             .map_or(DamageRegion::FULL, |state| state.region())
+    }
+}
+
+const SCROLL_OVERSCAN: f32 = 256.0;
+
+/// The host's invalidation for a scroll-aware paint frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollPaintUpdate {
+    /// The scene, paint resources or layout may have changed.
+    Rebuild,
+    /// Only the visual scroll offsets changed since the preceding extraction.
+    /// Include layout, virtual-window changes, paint animations, hover and host paint
+    /// invalidations in `Rebuild`, even when they occurred during a scroll gesture.
+    OffsetsOnly,
+}
+
+/// The selected draw stream for this frame. Pass the fields of `Scroll` to the
+/// renderer's scroll-aware prepare entry point. `Visible` is an ordinary draw list
+/// and supports all shared render backends and compositing features.
+#[derive(Debug, Clone, Copy)]
+pub enum ScrollDrawList<'a> {
+    Visible(&'a DrawList),
+    Scroll {
+        list: &'a DrawList,
+        /// Command indices of scroll transforms and their current logical translations.
+        offsets: &'a [(usize, [f32; 2])],
+    },
+}
+
+#[derive(Debug, Default)]
+struct ScrollPaint {
+    groups: Vec<ScrollGroup>,
+    offsets: Vec<(usize, [f32; 2])>,
+    signature: Option<ScrollPaintSignature>,
+    unsupported: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ScrollPaintSignature {
+    tree: TreeId,
+    root: NodeId,
+    surface: fret_render::UiSurface,
+    mapping: Option<SurfaceMapping>,
+    list: fret_render::DrawListCacheKey,
+    order: u64,
+    layout: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ScrollGroup {
+    node: NodeId,
+    anchor: [f32; 2],
+    axes: [bool; 2],
+}
+
+impl ScrollPaint {
+    fn update_offsets(&mut self, tree: &UiTree, scale: f32) -> bool {
+        for (group, (_, translation)) in self.groups.iter().zip(&mut self.offsets) {
+            let offset = tree.visual_scroll_offset(group.node);
+            if (0..2).any(|axis| {
+                let delta = (offset[axis] - group.anchor[axis]) * scale;
+                !delta.is_finite()
+                    || delta.abs() > SCROLL_OVERSCAN
+                    || (!group.axes[axis] && offset[axis] != 0.0)
+            }) {
+                return false;
+            }
+            *translation = offset.map(|value| -value);
+        }
+        true
+    }
+
+    fn draw_list<'a>(&'a self, list: &'a DrawList) -> ScrollDrawList<'a> {
+        ScrollDrawList::Scroll {
+            list,
+            offsets: &self.offsets,
+        }
     }
 }
 
@@ -206,6 +284,7 @@ struct PaintContext {
     focus_clip_count: usize,
     world: TransformSpace,
     layout_origin: Option<[f32; 2]>,
+    scroll_group: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -362,6 +441,81 @@ pub fn extract_draw_list_unobserved(
     );
 }
 
+/// Extracts a reusable overscanned stream for static, non-virtual 2D scroll views.
+/// The caller owns invalidation and supplies `OffsetsOnly` after a scroll-only update.
+/// Within 256 physical pixels of the quantized anchor, only group offsets are sampled.
+/// The fast path supports translated boxes with fills, borders and rounded corners.
+/// Streams with glyphs, textures, decorations, compositing or nontranslation
+/// transforms use ordinary visible extraction.
+/// Use ordinary extraction for host paint overlays or CPU presentation. A caller switching
+/// from `Scroll` to the ordinary path must extract a fresh visible list before presenting.
+pub fn extract_scroll_draw_list<'a>(
+    tree: &UiTree,
+    root: NodeId,
+    text_cache: &mut TextLayoutCache,
+    paint_cache: &'a mut PaintCache,
+    surface: fret_render::UiSurface,
+    out: &'a mut DrawList,
+    update: ScrollPaintUpdate,
+) -> ScrollDrawList<'a> {
+    let mut scroll = paint_cache.scroll.take().unwrap_or_default();
+    let mapping = tree.surface_mapping(root);
+    let scale = mapping.map_or(surface.scale_factor(), SurfaceMapping::scale);
+    let signature = |list: &DrawList| ScrollPaintSignature {
+        tree: tree.id(),
+        root,
+        surface,
+        mapping,
+        list: list.cache_key(),
+        order: tree.paint_order_revision(),
+        layout: tree.settled_layout_revision(),
+    };
+    if update == ScrollPaintUpdate::OffsetsOnly
+        && paint_cache.damage.is_none()
+        && scroll.signature == Some(signature(out))
+        && out.font_scope() == text_cache.font_scope()
+        && scroll.update_offsets(tree, scale)
+    {
+        return paint_cache.scroll.insert(scroll).draw_list(out);
+    }
+    scroll.signature = None;
+    scroll.groups.clear();
+    scroll.offsets.clear();
+    let (width, height) = surface.logical_size();
+    scroll.unsupported = paint_cache.damage.is_some()
+        || matches!(surface, fret_render::UiSurface::WorldSpace3D { .. })
+        || scale != surface.scale_factor()
+        || ![scale, width * scale, height * scale]
+            .into_iter()
+            .all(|value| value > 0.0 && value.is_finite())
+        || tree.has_sticky_nodes()
+        || tree.surface_layers(root).any(|layer| layer.root != root);
+    if !scroll.unsupported {
+        // Discover support from the same traversal as paint extraction.
+        extract_impl::<false>(
+            tree,
+            root,
+            text_cache,
+            paint_cache,
+            scale,
+            out,
+            ExtractionHooks::default(),
+            Some(&mut scroll),
+        );
+        if !scroll.unsupported && scroll.groups.is_empty() {
+            paint_cache.scroll = Some(scroll);
+            return ScrollDrawList::Visible(out);
+        }
+        if !scroll.unsupported && scroll.update_offsets(tree, scale) {
+            scroll.signature = Some(signature(out));
+            return paint_cache.scroll.insert(scroll).draw_list(out);
+        }
+    }
+    extract_draw_list_unobserved(tree, root, text_cache, paint_cache, scale, out);
+    paint_cache.scroll = Some(scroll);
+    ScrollDrawList::Visible(out)
+}
+
 /// Extracts a public capture of the laid-out surface. Omits secret text, including
 /// masking glyphs, placeholders, selections, and carets, while retaining editor chrome.
 /// Use a separate paint cache and draw list from the live surface.
@@ -417,7 +571,33 @@ fn extract<const PUBLIC: bool>(
     paint_cache: &mut PaintCache,
     scale_factor: f32,
     out: &mut DrawList,
+    hooks: ExtractionHooks<'_>,
+) {
+    if let Some(scroll) = &mut paint_cache.scroll {
+        scroll.signature = None;
+    }
+    extract_impl::<PUBLIC>(
+        tree,
+        root,
+        text_cache,
+        paint_cache,
+        scale_factor,
+        out,
+        hooks,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_impl<const PUBLIC: bool>(
+    tree: &UiTree,
+    root: NodeId,
+    text_cache: &mut TextLayoutCache,
+    paint_cache: &mut PaintCache,
+    scale_factor: f32,
+    out: &mut DrawList,
     mut hooks: ExtractionHooks<'_>,
+    mut scroll_paint: Option<&mut ScrollPaint>,
 ) {
     out.recycle_frame();
     let mapping = tree.surface_mapping(root);
@@ -447,6 +627,12 @@ fn extract<const PUBLIC: bool>(
     order.refresh(tree, root, stack, true);
     let mut order = order.nodes.as_slice();
     previews.refresh(tree, root, stack);
+    if let Some(scroll) = &mut scroll_paint
+        && !previews.active.is_empty()
+    {
+        scroll.unsupported = true;
+        return;
+    }
     let mut remaining_previews = previews.active.iter();
     scopes.clear();
     focus_clips.clear();
@@ -473,7 +659,10 @@ fn extract<const PUBLIC: bool>(
         Some(contour.coarse_bounds(Affine2d::IDENTITY))
     });
     let has_transforms = tree.has_visual_transforms() || tree.has_paint_transforms();
-    let plain_geometry = !has_transforms && hooks.overlay.is_none() && previews.active.is_empty();
+    let plain_geometry = scroll_paint.is_none()
+        && !has_transforms
+        && hooks.overlay.is_none()
+        && previews.active.is_empty();
     let has_clip_paths = !styles.clip_paths.is_empty();
     let has_color_matrices = !tree.color_matrices.is_empty();
     let has_quad_details = !(styles.border_widths.is_empty()
@@ -489,6 +678,7 @@ fn extract<const PUBLIC: bool>(
         focus_clip_count: focus_clips.len(),
         world: TransformSpace::IDENTITY,
         layout_origin: None,
+        scroll_group: false,
     };
     let mut index = 0;
     let mut preview = None;
@@ -570,6 +760,10 @@ fn extract<const PUBLIC: bool>(
             damage.mark(PaintKey::Scrim(id), out);
         }
         if preview.is_none() && tree.portal_host(id).is_some() {
+            if let Some(scroll) = &mut scroll_paint {
+                scroll.unsupported = true;
+                return;
+            }
             let Some((world, panel_clip)) =
                 tree.portal_space(id).filter(|_| tree.portal_is_live(id))
             else {
@@ -637,6 +831,11 @@ fn extract<const PUBLIC: bool>(
         let color_matrix = has_color_matrices.then(|| tree.color_matrix(id)).flatten();
         let text_allowed = !PUBLIC || !tree.text_presentation(id).is_masked();
         let text_start = hooks.text_start(out);
+        let scroll_axes = if scroll_paint.is_some() {
+            flags.scroll_axes()
+        } else {
+            [false; 2]
+        };
         if plain_geometry
             && ctx.world == TransformSpace::IDENTITY
             && !clips
@@ -755,16 +954,24 @@ fn extract<const PUBLIC: bool>(
             }
         }
         let branch = index < end;
-        let scroll = (has_transforms && branch)
+        let mut scroll = (has_transforms && branch)
             .then(|| tree.visual_scroll_offset(id))
             .filter(|v| *v != [0.0; 2])
             .map(|v| TransformSpace::Affine(Affine2d::translation(v.map(|v| -v))));
         let offset = translation.unwrap_or_default();
-        let child_world = scroll.map_or(world, |scroll| world.compose(scroll));
+        let mut child_world = scroll.map_or(world, |scroll| world.compose(scroll));
         let paints_overlay =
             overlay_bounds(hooks.overlay.as_deref(), id, bounds).is_some_and(|rect| {
                 active_clip.is_none_or(|clip| clip.intersection(rect.translated(offset)).is_some())
             });
+        if let Some(state) = scroll_paint.as_deref_mut()
+            && branch
+            && opacity < 1.0
+        {
+            // As new descendants enter the clip, overlap can create an isolation layer.
+            state.unsupported = true;
+            return;
+        }
         let isolated = flags.isolation == Isolation::Isolate
             || flags.blend_mode != BlendMode::SrcOver
             || color_matrix.is_some()
@@ -778,6 +985,62 @@ fn extract<const PUBLIC: bool>(
                         (has_transforms, hooks.overlay.as_deref()),
                         [(active_clip, world), (descendant_clip, child_world)],
                     ));
+
+        if let Some(state) = scroll_paint.as_deref_mut()
+            && (isolated
+                || paints_backdrop(tree, id, style.backdrop_blur)
+                || style.decoration.is_some()
+                || path.is_some()
+                || translation.is_none()
+                || !matches!(tree.kinds[id], NodeKind::Box)
+                || (ctx.scroll_group && (local.is_some() || clips || scroll.is_some())))
+        {
+            state.unsupported = true;
+            return;
+        }
+        let mut group = None;
+        if let Some(state) = scroll_paint.as_deref_mut()
+            && branch
+            && scroll_axes != [false; 2]
+        {
+            let (Some(shift), Some(real_clip)) = (translation, descendant_clip) else {
+                state.unsupported = true;
+                return;
+            };
+            if ctx.scroll_group || child_clip.is_none() {
+                state.unsupported = true;
+                return;
+            }
+            let visual = tree.visual_scroll_offset(id);
+            let anchor = std::array::from_fn(|axis| {
+                if scroll_axes[axis] {
+                    (visual[axis] * scale_factor / SCROLL_OVERSCAN).round() * SCROLL_OVERSCAN
+                        / scale_factor
+                } else {
+                    0.0
+                }
+            });
+            let pad = (SCROLL_OVERSCAN + 2.0) / scale_factor;
+            let insets = BorderWidths([
+                if scroll_axes[0] { pad } else { 0.0 },
+                if scroll_axes[0] { pad } else { 0.0 },
+                if scroll_axes[1] { pad } else { 0.0 },
+                if scroll_axes[1] { pad } else { 0.0 },
+            ]);
+            let anchor_transform = Affine2d::translation(anchor.map(|value| -value));
+            scroll = Some(TransformSpace::Affine(anchor_transform));
+            child_world = world.compose(TransformSpace::Affine(anchor_transform));
+            descendant_clip = Some(real_clip.outset(insets, 0.0));
+            if !shift.into_iter().chain(anchor).all(f32::is_finite) || !pad.is_finite() {
+                state.unsupported = true;
+                return;
+            }
+            group = Some(ScrollGroup {
+                node: id,
+                anchor,
+                axes: scroll_axes,
+            });
+        }
 
         if let Some(local) = local {
             out.push_transform(local.matrix());
@@ -891,6 +1154,12 @@ fn extract<const PUBLIC: bool>(
             }
         }
         if let Some(scroll) = scroll {
+            if let Some((state, group)) = scroll_paint.as_deref_mut().zip(group) {
+                state.groups.push(group);
+                state
+                    .offsets
+                    .push((out.commands().len(), group.anchor.map(|value| -value)));
+            }
             out.push_transform(scroll.matrix());
         }
         let pops = [
@@ -921,6 +1190,7 @@ fn extract<const PUBLIC: bool>(
                 focus_clip_count: focus_clips.len(),
                 world: child_world,
                 layout_origin,
+                scroll_group: ctx.scroll_group || group.is_some(),
             };
         }
     }
