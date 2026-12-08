@@ -1977,3 +1977,48 @@ fn unaliased_theme_palette_supplies_aliased_companion_components() {
         assert_eq!(tree.style(panel).unwrap().opacity, 0.25);
     }
 }
+
+#[test]
+fn projected_entry_theme_supplies_companion_story_tokens() {
+    let program = load(
+        "main.fret",
+        &[
+            (
+                "main.fret",
+                "@fret(1)\n\
+                 import \"@fret-ui/stories/app/page.fret\" as app\n\
+                 theme dark { import \"@fret-ui/app/themes/dark.fret\" as app }\n\
+                 theme light { import \"@fret-ui/app/themes/light.fret\" as app }\n\
+                 template Main { app::Page; }",
+            ),
+            (
+                "@fret-ui/app/themes/dark.fret",
+                "@fret(1)\n@tokens { export shade: Number = 0.25 }",
+            ),
+            (
+                "@fret-ui/app/themes/light.fret",
+                "@fret(1)\n@tokens { export shade: Number = 0.75 }",
+            ),
+            (
+                "@fret-ui/stories/app/page.fret",
+                "@fret(1)\nexport template Page { box { key: \"page\"; opacity: $(shade) } }",
+            ),
+        ],
+    )
+    .and_then(|source| source.compile(&[]))
+    .unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut mount = program
+        .mount(&mut tree, &mut store, "Main", Default::default())
+        .unwrap();
+    mount
+        .set_themes(&mut tree, &mut store, ["dark".into()])
+        .unwrap();
+    let page = tree.find_by_key(mount.root(), "page").unwrap();
+    assert_eq!(tree.style(page).unwrap().opacity, 0.25);
+    mount
+        .set_themes(&mut tree, &mut store, ["light".into()])
+        .unwrap();
+    assert_eq!(tree.style(page).unwrap().opacity, 0.75);
+}

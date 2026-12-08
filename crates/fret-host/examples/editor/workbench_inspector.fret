@@ -2,6 +2,7 @@
 
 import "@fret-ui/studio/components/property_row.fret"
 import "@fret-ui/studio/components/workbench_color_picker.fret"
+import "@fret-ui/studio/themes/dark.fret"
 import "@fret-ui/app/components/select.fret" as app
 import "@fret-ui/icons/index.fret" as icons
 
@@ -299,9 +300,9 @@ template InspectorNumber {
                 }
             }
         } else {
-            text &handle @part(handle) {
+            text &handle @part(handle) @class(x, lower(handle) == "x") @class(y, lower(handle) == "y") @class(z, lower(handle) == "z") @class(w, lower(handle) == "w") {
                 key: "handle"
-                class: f"workbench-handle {lower(handle)}"
+                class: "workbench-handle"
                 value: handle
             }
         }

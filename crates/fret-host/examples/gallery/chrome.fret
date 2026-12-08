@@ -1,6 +1,9 @@
 @fret(1)
 
 import "@fret-ui/app/components/button.fret" as app
+theme chrome_app {
+    import "@fret-ui/app/themes/light.fret" as app
+}
 extern readonly status: String? = "showcase.status"
 extern readonly current_theme: String? = "showcase.theme"
 action change_view(String) = "showcase.view"

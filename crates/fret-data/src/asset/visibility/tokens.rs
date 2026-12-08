@@ -228,14 +228,17 @@ impl TokenLinks {
                         });
                 let entry_theme = entry_themes.contains(&theme.span);
                 if file != owner && (companion || entry_theme) {
-                    // An unprojected palette can supply the package's public roles to
-                    // components imported under their own aliases.
-                    if companion && entry_theme && dependency.namespace.is_empty() {
-                        PaletteChoice {
+                    // Projected entry themes supply companion stories in the same
+                    // projection, and unprojected themes also supply aliased components.
+                    if companion && entry_theme {
+                        let choice = PaletteChoice {
                             priority: PalettePriority::Theme,
                             path: Some(path.clone()),
+                        };
+                        choice.insert(&mut links.companions.projections, key.clone());
+                        if dependency.namespace.is_empty() {
+                            choice.insert(&mut links.companions.roles, key.clone());
                         }
-                        .insert(&mut links.companions.roles, key.clone());
                     }
                     insert_unique(&mut links.package_palettes, key, path);
                 }
