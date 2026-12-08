@@ -53,8 +53,10 @@ pub use runtime::{
     ControlledPort, SemanticDispatch,
 };
 pub use spec::{
-    ControlKind, ControlMetadata, ControlPartSpec, ControlPortSpec, ControlSpec, PartCardinality,
-    PartId, PartPlacement, PortKind, PortPhase, ProjectionSpec, VIRTUAL_ROW_RESET,
+    AUTOCOMPLETE_OPTIONS_ADAPTER, COMBOBOX_OPTIONS_ADAPTER, COMMAND_PALETTE_OPTIONS_ADAPTER,
+    ControlKind, ControlMetadata, ControlPartSpec, ControlPortSpec, ControlSpec,
+    LISTBOX_OPTIONS_ADAPTER, PartCardinality, PartId, PartPlacement, PortKind, PortPhase,
+    ProjectionSpec, SELECT_OPTIONS_ADAPTER, VIRTUAL_ROW_RESET,
 };
 pub use step::{ControlReadView, EditOrigin, EditProposal, EffectOp, StepOutput};
 pub use surface::UiSurfaceRuntime;

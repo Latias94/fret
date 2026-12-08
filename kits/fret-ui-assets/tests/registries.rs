@@ -64,6 +64,9 @@ fn tags() -> Vec<CustomTagSpec> {
             fret_inspector::asset::ASSET_PICKER_TAG,
         ])
         .chain(fret_devtools::DevToolsParts::TAGS.iter().copied())
+        .chain(fret_game::mount::GAME_TAGS.iter().copied())
+        .chain([fret_graph::GRAPH_CANVAS_TAG])
+        .chain(fret_timeline::TIMELINE_TAGS.iter().copied())
         .collect()
 }
 

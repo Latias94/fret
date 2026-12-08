@@ -33,7 +33,7 @@ const PACKAGES: &[Package] = &[
     Package {
         id: "@fret-ui/hud",
         directory: "fret-ui-hud",
-        required_kits: &["fret-base"],
+        required_kits: &["fret-base", "fret-game"],
     },
     Package {
         id: "@fret-ui/icons",
@@ -47,15 +47,25 @@ const PACKAGES: &[Package] = &[
             "fret-base",
             "fret-datetime",
             "fret-devtools",
+            "fret-game",
+            "fret-graph",
             "fret-grid",
             "fret-inspector",
             "fret-table",
+            "fret-timeline",
         ],
     },
     Package {
         id: "@fret-ui/studio",
         directory: "fret-ui-studio",
-        required_kits: &["fret-base", "fret-grid", "fret-inspector"],
+        required_kits: &[
+            "fret-base",
+            "fret-graph",
+            "fret-grid",
+            "fret-inspector",
+            "fret-table",
+            "fret-timeline",
+        ],
     },
 ];
 
