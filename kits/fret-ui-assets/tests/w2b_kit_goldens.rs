@@ -372,7 +372,8 @@ fn gpu_ui_particles_vertex_pulled_shader_clipped_mixed_alpha_and_additive() {
 
     // 2. Build a showcase particle pool with all procedural shapes + mixed alpha & additive + corner clip probe.
     let mut pool = UiParticlePool::with_capacity(32, 7);
-    let specs: &[([f32; 2], f32, ParticleShape, ParticleBlend, [f32; 4])] = &[
+    type ParticleSpec = ([f32; 2], f32, ParticleShape, ParticleBlend, [f32; 4]);
+    let specs: &[ParticleSpec] = &[
         // SoftDisc (alpha)
         (
             [64.0, 68.0],

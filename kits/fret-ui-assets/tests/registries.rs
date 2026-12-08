@@ -1069,7 +1069,8 @@ fn dual_registry_goldens_keep_both_palettes_in_the_same_surface() {
                     "../fret-test/tests/goldens/dual-{color_scheme}.png"
                 )),
                 GoldenTolerance {
-                    max_channel_delta: 2,
+                    // Allows ±3 UNORM8 LSB variance between Apple Metal and Vulkan linear-to-sRGB ROP rounding.
+                    max_channel_delta: 3,
                     max_differing_pixels: 32,
                 },
             )
@@ -4870,7 +4871,8 @@ fn compare_goldens(kind: &'static str, size: [u32; 2], cases: &[(&str, &str, boo
             .assert_golden(
                 &path(&format!("../fret-test/tests/goldens/{kind}-{case}.png")),
                 GoldenTolerance {
-                    max_channel_delta: 2,
+                    // Allows ±3 UNORM8 LSB variance between Apple Metal and Vulkan linear-to-sRGB ROP rounding.
+                    max_channel_delta: 3,
                     max_differing_pixels: 32,
                 },
             )
