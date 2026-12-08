@@ -37,6 +37,23 @@ impl MemoryAssetProvider {
     pub fn remove(&mut self, uri: &str) -> Result<bool, InvalidAssetUri> {
         Ok(self.assets.remove(&self.roots.resolve(uri)?).is_some())
     }
+
+    #[cfg(feature = "atlas")]
+    pub(crate) fn publish_verified_patch<'uri>(
+        &mut self,
+        changed: Vec<(AssetUri, AssetBytes)>,
+        removed: impl Iterator<Item = &'uri AssetUri>,
+    ) -> Option<()> {
+        let revision = self.revision.checked_add(changed.len() as u64)?;
+        for ((uri, bytes), previous) in changed.into_iter().zip(self.revision..revision) {
+            self.assets.insert(uri, (bytes, previous + 1));
+        }
+        for uri in removed {
+            self.assets.remove(uri);
+        }
+        self.revision = revision;
+        Some(())
+    }
 }
 
 impl AssetProvider for MemoryAssetProvider {

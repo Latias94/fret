@@ -53,6 +53,10 @@ pub use input::{
     ValueEdit, WhenCompileError, WhenExpr, WhenExprId, WhenOperand, WorldPointerRouter,
     WorldPointerTarget, WorldUiFace, WorldUiHit, WorldUiPanel, WorldUiQuad, WriteBinding,
 };
+pub use input::{
+    AlphaHitMask, AlphaMaskHitFilter, ExternalDropHandoff, ExternalDropOutcome, OverlayHostScope,
+    PointerVerdict,
+};
 pub use removals::{RemovalCursor, RemovalLagged};
 pub use resource::{
     AtlasRegion, MaterialPaintLease, ResourceStatus, TextureResolution, TextureResource,

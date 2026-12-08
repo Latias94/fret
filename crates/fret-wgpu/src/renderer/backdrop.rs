@@ -8,7 +8,9 @@ use rustc_hash::FxHashMap;
 use wgpu::{LoadOp, TextureUsages as Usage};
 
 use super::admission::AttachmentBudget;
-use super::layers::{LayerPass, PixelRegion, RecordTarget, attachment_extent, attachment_texture};
+use super::layers::{
+    LayerPass, PixelRegion, RecordTarget, attachment_extent, attachment_texture, texture_bytes,
+};
 use super::pipeline::{LayerBlendPipelines, pipeline};
 use super::record::screen_projection;
 use super::{
@@ -78,6 +80,7 @@ impl BackdropDraw {
             region: self.capture_region(target.pixels, scale),
             format: target.key.color_format(),
             decode_srgb: target.encoding() == 2,
+            white: target.white_scale(),
             sigma: self.sigma,
             reductions: self.reductions,
             saturation: self.saturation,
@@ -121,6 +124,29 @@ impl BackdropDraw {
             budget.reserve([extent.width, extent.height], 1)?;
         }
         budget.reserve([extent.width, extent.height], 2)
+    }
+
+    pub(super) fn filter_work(
+        self,
+        pixels: PixelRegion,
+        scale: f32,
+        composite_samples: u64,
+        (retained, id, limit): (Option<&BackdropState>, usize, u32),
+    ) -> (u64, u64) {
+        let mut size = self.capture_region(pixels, scale).size;
+        let area = |[width, height]: [u32; 2]| u64::from(width) * u64::from(height);
+        let mut backing = capture_extent(size, retained, id, limit);
+        let mut work = area(size).saturating_mul(2 + composite_samples);
+        for _ in 0..self.reductions {
+            size = size.map(|side| side.div_ceil(2));
+            backing = reduced_extent(backing);
+            work = work.saturating_add(area([backing.width, backing.height]) + area(size) * 5);
+        }
+        let reads_writes = 2 * (3.0 * self.sigma).ceil() as u64 + 2;
+        work = work.saturating_add(
+            2 * (area([backing.width, backing.height]) + area(size) * reads_writes),
+        );
+        (u64::from(self.reductions) + 2, work)
     }
 }
 
@@ -187,6 +213,7 @@ struct CaptureKey {
     region: PixelRegion,
     format: wgpu::TextureFormat,
     decode_srgb: bool,
+    white: f32,
     sigma: f32,
     reductions: u32,
     saturation: f32,
@@ -333,6 +360,7 @@ impl Capture {
                         [1.0, 0.0]
                     },
                     decode_srgb: u32::from(index == 0 && key.decode_srgb),
+                    white: key.white,
                     sigma: key.sigma,
                     extent,
                     ..FilterParams::default()
@@ -353,6 +381,7 @@ impl Capture {
                 offset: key.region.origin.map(|value| value as f32),
                 step: [(1 << key.reductions) as f32; 2],
                 decode_srgb: u32::from(key.decode_srgb),
+                white: key.white,
                 saturation: key.saturation,
                 extent: key.region.size,
                 ..FilterParams::default()
@@ -528,6 +557,25 @@ impl BackdropState {
         self.active_count
     }
 
+    pub(super) fn attachment_bytes(&self) -> u64 {
+        self.scratch
+            .as_ref()
+            .map_or(0, |view| texture_bytes(view.texture()))
+            + self
+                .captures
+                .iter()
+                .flatten()
+                .map(|capture| {
+                    texture_bytes(&capture.sharp)
+                        + capture
+                            .passes
+                            .iter()
+                            .map(|pass| texture_bytes(pass.view.texture()))
+                            .sum::<u64>()
+                })
+                .sum::<u64>()
+    }
+
     pub(super) fn binding(&self, index: usize) -> &FilterBinding {
         self.captures[index]
             .as_ref()
@@ -544,7 +592,7 @@ impl BackdropState {
         id: usize,
         draw: BackdropDraw,
         (target, scale, max_dimension): (RecordTarget, f32, u32),
-    ) {
+    ) -> ([u32; 2], u32) {
         let key = draw.capture(target, scale);
         let bucket = capture_extent(key.region.size, Some(self), id, max_dimension);
         let slot = &mut self.captures[id];
@@ -562,6 +610,7 @@ impl BackdropState {
             key,
             &mut self.prepass_pins,
         );
+        (key.region.size, key.reductions + 2)
     }
 
     pub(super) fn seed(
@@ -1036,13 +1085,10 @@ impl WgpuUiRenderer {
         source: BackdropSource<'_>,
     ) -> Result<(), RenderError> {
         let frame = state.prepared.as_ref().expect("prepared backdrop");
-        let key = frame.signature.target.backdrop_prefix();
         let projection = screen_projection(frame.signature.logical_size, frame.signature.target);
-        let target = RecordTarget {
-            key,
-            scissor,
-            ..RecordTarget::root(state, frame, size, projection)
-        };
+        let mut target = RecordTarget::root(state, frame, size, projection);
+        target.key = frame.signature.target.backdrop_prefix();
+        target.scissor = scissor;
         let backdrop = state.backdrop.as_mut().expect("backdrop state");
         {
             let mut recycled = backdrop
@@ -1056,6 +1102,9 @@ impl WgpuUiRenderer {
         let (view, load) = if backdrop.reads_root {
             let (view, load) =
                 self.capture_root_scene(encoder, &mut backdrop.scratch, target, source);
+            if matches!(source, BackdropSource::Copy(_)) {
+                state.last_stats.backdrop_copy(view.texture(), size);
+            }
             (Some(view), load)
         } else {
             backdrop.scratch = None;

@@ -1,7 +1,66 @@
 use fret_render::{BlendMode, DrawCmd, DrawList};
+use std::num::NonZeroU32;
+
+use crate::atlas::{GlyphAtlas, GlyphAtlasBudget};
 
 use super::layers::PixelRegion;
-use super::{BackdropState, Geometry, LayerState, PreparedPass, RenderError, bucket_extent};
+use super::{
+    BackdropState, Geometry, LayerState, PreparedPass, RenderError, WgpuUiRenderer, bucket_extent,
+};
+
+/// Per-preparation GPU work and glyph residency budget for one restricted mount.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SandboxRenderQuota {
+    /// Physical pixel samples processed by draws, offscreen writes, copies and filter taps.
+    pub max_pixel_flux: u64,
+    /// Total number of offscreen passes, including backdrop filtering and replay.
+    pub max_offscreen_passes: u32,
+    /// Number of backdrop reduction and filter passes.
+    pub max_filter_passes: u32,
+    pub glyph_atlas: GlyphAtlasBudget,
+    pub max_new_glyphs_per_frame: NonZeroU32,
+    pub max_glyph_evictions_per_frame: u32,
+}
+
+impl Default for SandboxRenderQuota {
+    fn default() -> Self {
+        Self {
+            max_pixel_flux: 32 * 1024 * 1024,
+            max_offscreen_passes: 12,
+            max_filter_passes: 8,
+            glyph_atlas: GlyphAtlasBudget {
+                max_pages: 4,
+                max_bytes: 4 * 1024 * 1024,
+            },
+            max_new_glyphs_per_frame: NonZeroU32::new(64).unwrap(),
+            max_glyph_evictions_per_frame: 2,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct SandboxPass {
+    pub quota: SandboxRenderQuota,
+    pub public: GlyphAtlas,
+    pub private: Option<Box<GlyphAtlas>>,
+}
+
+impl SandboxPass {
+    pub fn new(renderer: &WgpuUiRenderer, quota: SandboxRenderQuota) -> Self {
+        let mut public = renderer.empty_glyph_atlas();
+        public.set_budget(quota.glyph_atlas);
+        public.max_new_glyphs = quota.max_new_glyphs_per_frame.get();
+        public.max_evictions = quota.max_glyph_evictions_per_frame;
+        public.max_page_extent = 512;
+        public.append_pages = Some([None; 3]);
+        Self {
+            quota,
+            public,
+            private: None,
+        }
+    }
+}
 
 /// Per-pass limits for Fret-owned compositing attachments. The host owns quotas shared
 /// across mounts, pass states, submissions and its own render targets.
@@ -53,6 +112,9 @@ pub enum GpuAdmissionResource {
     OffscreenSamples,
     AttachmentDimension,
     AttachmentSamples,
+    SandboxPixelFlux,
+    SandboxOffscreenPasses,
+    SandboxFilterPasses,
 }
 
 impl GpuAdmissionResource {
@@ -255,4 +317,76 @@ pub(super) fn admit_attachments(
         budget.reserve(root.size, 1)?;
     }
     Ok(())
+}
+
+pub(super) fn admit_sandbox(
+    geometry: &Geometry,
+    pass: &PreparedPass,
+    quota: SandboxRenderQuota,
+    retained: Option<&BackdropState>,
+) -> Result<(), RenderError> {
+    let area = |[width, height]: [u32; 2]| u64::from(width) * u64::from(height);
+    let mut prefix_passes = 0_u64;
+    let mut filter_passes = 0_u64;
+    let scene_replay = if geometry.backdrops.is_empty() { 1 } else { 2 };
+    let samples = u64::from(pass.signature.target.sample_count());
+    let root = PixelRegion::attachment(pass.pixel_extent);
+    let mut flux = geometry
+        .sandbox_flux
+        .unwrap_or_default()
+        .saturating_mul(scene_replay);
+    let mut reads_root = false;
+    for layer in &geometry.layers.draws {
+        if let (Some(extent), Some(pixels)) = (layer.backing, layer.pixels) {
+            let scene = layer.uses_parent_scene();
+            reads_root |= scene && layer.parent == 0;
+            let passes = if scene { 4 } else { 1 };
+            prefix_passes += passes;
+            let clears_and_copies = if scene { 6 } else { 1 };
+            let composite = if pass.signature.world_space {
+                root.size
+            } else {
+                pixels.size
+            };
+            let composites =
+                if scene || matches!(layer.blend_mode, BlendMode::Multiply | BlendMode::Screen) {
+                    2
+                } else {
+                    1
+                };
+            flux = flux.saturating_add(
+                area([extent.width, extent.height]).saturating_mul(clears_and_copies),
+            );
+            flux = flux.saturating_add(
+                area(composite).saturating_mul(samples * composites * scene_replay),
+            );
+        }
+    }
+    for (id, &draw) in geometry.backdrops.iter().enumerate() {
+        let pixels = if let Some(scope) = draw.scope.checked_sub(1) {
+            let Some(pixels) = geometry.layers.draws[scope as usize].pixels else {
+                continue;
+            };
+            pixels
+        } else {
+            reads_root = true;
+            root
+        };
+        let (passes, filter_flux) = draw.filter_work(
+            pixels,
+            pass.signature.scale,
+            samples * scene_replay,
+            (retained, id, pass.max_texture_dimension),
+        );
+        prefix_passes += 1;
+        filter_passes += passes;
+        flux = flux.saturating_add(filter_flux);
+    }
+    if reads_root {
+        flux = flux.saturating_add(area(root.size).saturating_mul(2));
+    }
+    GpuAdmissionResource::SandboxFilterPasses.check(filter_passes, quota.max_filter_passes)?;
+    GpuAdmissionResource::SandboxOffscreenPasses
+        .check(prefix_passes + filter_passes, quota.max_offscreen_passes)?;
+    GpuAdmissionResource::SandboxPixelFlux.check(flux, quota.max_pixel_flux)
 }

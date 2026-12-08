@@ -10,6 +10,8 @@ pub struct SurfaceMapping {
     logical_safe_insets: [f32; 4],
     dpi: f32,
     scale: f32,
+    sdr_white_scale: f32,
+    hdr_headroom: f32,
 }
 
 impl SurfaceMapping {
@@ -57,7 +59,29 @@ impl SurfaceMapping {
             ],
             dpi: valid_scale(dpi),
             scale,
+            sdr_white_scale: 1.0,
+            hdr_headroom: 1.0,
         }
+    }
+
+    /// Sets linear attachment units per SDR white and the peak relative to SDR white.
+    #[must_use]
+    pub fn with_hdr_calibration(mut self, sdr_white_scale: f32, hdr_headroom: f32) -> Self {
+        if sdr_white_scale.is_normal() && sdr_white_scale > 0.0 {
+            self.sdr_white_scale = sdr_white_scale;
+        }
+        if hdr_headroom.is_finite() && hdr_headroom >= 1.0 {
+            self.hdr_headroom = hdr_headroom;
+        }
+        self
+    }
+
+    pub fn sdr_white_scale(self) -> f32 {
+        self.sdr_white_scale
+    }
+
+    pub fn hdr_headroom(self) -> f32 {
+        self.hdr_headroom
     }
 
     pub fn logical_size(self) -> [f32; 2] {

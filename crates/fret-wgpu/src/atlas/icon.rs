@@ -1,6 +1,6 @@
 use fret_render::{Icon, Rect, raster::IconRasterSize};
 
-use super::{GlyphAtlas, GlyphMaskKind, GlyphPagePin, PADDING, Tile};
+use super::{GlyphAtlas, GlyphMaskKind, GlyphPagePin, PADDING, Tile, page::PageKind};
 use crate::renderer::RenderError;
 
 impl GlyphAtlas {
@@ -13,7 +13,8 @@ impl GlyphAtlas {
         visible: impl FnOnce(Rect) -> bool,
     ) -> Result<Option<Tile>, RenderError> {
         let mask_kind = GlyphMaskKind::LinearIcon;
-        let extent = self.page_extent(device, mask_kind);
+        let kind = PageKind::Coverage;
+        let extent = self.page_extent(device, kind);
         let Some(size) = IconRasterSize::new(
             icon,
             raster_bounds,
@@ -32,11 +33,16 @@ impl GlyphAtlas {
         let tile = match self.icons.get(&key).copied() {
             Some(tile) => tile,
             None => {
-                self.rasterizations += 1;
+                if !self.request_raster() {
+                    return Ok(None);
+                }
                 if !self.icon_rasterizer.render(icon, size, &mut self.scratch) {
                     return Ok(None);
                 }
-                let tile = self.store_image(device, extent, mask_kind, Rect::default())?;
+                let stored = self.store_image(device, extent, kind, mask_kind, Rect::default());
+                let Some(tile) = self.defer_when_full(stored.map(Some))? else {
+                    return Ok(None);
+                };
                 self.icons.insert(key, tile);
                 tile
             }

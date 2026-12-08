@@ -3,6 +3,7 @@ const FRET_TUNE_GLYPH_COVERAGE: u32 = 8u;
 const FRET_EXACT_GLYPH_GRID: u32 = 16u;
 
 @group(1) @binding(0) var atlas: texture_2d<f32>;
+@group(1) @binding(0) var distance_atlas: texture_2d_array<f32>;
 @group(1) @binding(1) var atlas_sampler: sampler;
 
 @vertex
@@ -70,5 +71,23 @@ fn fs_main(input: FretVertex) -> @location(0) vec4<f32> {
     }
     if coverage == 0.0 { return vec4<f32>(0.0); }
     let alpha = color.a * coverage * clip;
+    return fret_target_color(vec4<f32>(color.rgb * alpha, alpha));
+}
+
+@fragment
+fn fs_distance(input: FretVertex) -> @location(0) vec4<f32> {
+    let word = input.instance;
+    let refs = fret_instances[word + 2u];
+    let low = vec2<f32>(vec2<u32>(refs.y & 0xffffu, refs.y >> 16u));
+    let high = vec2<f32>(vec2<u32>(refs.z & 0xffffu, refs.z >> 16u));
+    let pos = clamp(mix(low, high, input.unit), low + 0.5, high - 0.5);
+    let uv = pos / vec2<f32>(textureDimensions(distance_atlas));
+    let field = textureSampleLevel(distance_atlas, atlas_sampler, uv, i32(refs.w >> 16u), 0.0).r;
+    let aa = max(fwidth(field), 1.0 / 255.0);
+    let mask = saturate((field - 128.0 / 255.0) / aa + 0.5);
+    let clip = fret_clip_coverage(input, refs.x);
+    if clip == 0.0 || mask == 0.0 { discard; }
+    let color = fret_float_word(word + 1u);
+    let alpha = color.a * glyph_coverage(mask, color.rgb, refs.w) * clip;
     return fret_target_color(vec4<f32>(color.rgb * alpha, alpha));
 }

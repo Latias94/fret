@@ -11,7 +11,8 @@ use super::instances::{
     GlyphInstance, ImageInstance, MaterialInstance, QuadInstance, unit_opacity,
 };
 use super::snap::{
-    glyph_raster, icon_raster_bounds, material_scissor, screen_snap, visible_projected_bounds,
+    glyph_distance, glyph_raster, icon_raster_bounds, material_scissor, screen_snap,
+    visible_projected_bounds,
 };
 use super::{
     BackdropDraw, BatchKey, Bounds, ClipState, FrameStats, Geometry, GpuAdmissionResource,
@@ -19,6 +20,11 @@ use super::{
     RenderSlotEntry, ResourceRevisions, WgpuUiRenderer, affine_xy, mul, quad_style,
     transformed_bounds,
 };
+
+pub(super) type GlyphCollection<'a> = (
+    &'a mut Vec<GlyphPagePin>,
+    Option<&'a mut super::admission::SandboxPass>,
+);
 use crate::TextureSamplerDesc;
 use crate::atlas::{GlyphAtlas, GlyphAtlasBudget, GlyphPagePin};
 
@@ -88,7 +94,7 @@ impl WgpuUiRenderer {
         (pass, previous_layers): (&mut PreparedPass, Option<&LayerState>),
         revisions: &mut ResourceRevisions,
         fonts: &impl Fn(u32) -> Option<FontSource<'a>>,
-        mut pins: Option<&mut Vec<GlyphPagePin>>,
+        mut glyph_collection: Option<GlyphCollection<'_>>,
     ) -> Result<FrameStats, RenderError> {
         let (width, height) = pass.signature.logical_size;
         let scale = pass.signature.scale;
@@ -107,17 +113,24 @@ impl WgpuUiRenderer {
         geometry.layers.clear();
         geometry.backdrops.clear();
         geometry.render_slots.clear();
+        geometry.sandbox_flux = pass.signature.sandbox.map(|_| 0);
+        geometry.sandbox_scale = scale;
+        geometry.sandbox_samples = pass.signature.target.sample_count();
+        let surface_bounds = Bounds::from_rect(Rect::new(0.0, 0.0, width, height));
+        geometry.sandbox_world_bounds = pass.signature.world_space.then_some(surface_bounds);
         let font_scope = list.font_scope();
         let mut transform = 0;
-        let surface_clip = ClipState::new(Bounds::from_rect(Rect::new(0.0, 0.0, width, height)));
+        let surface_clip = ClipState::new(surface_bounds);
         let mut clip = surface_clip;
         let world_space = pass.signature.world_space;
         let depthless = pass.signature.target.depth_format().is_none();
         let screen_scale = (!world_space).then_some(scale);
         let mut raster = glyph_raster(scale, IDENTITY, world_space);
+        let mut distance = glyph_distance(IDENTITY, world_space);
         let scope_snap = |matrix| screen_scale.and_then(|scale| screen_snap(scale, matrix));
         let mut snap = scope_snap(IDENTITY);
         for cmd in list.commands() {
+            geometry.check_sandbox_flux(pass)?;
             let hidden = geometry.layers.is_hidden();
             // Hidden scopes still validate clip and transform nesting.
             if hidden
@@ -361,7 +374,7 @@ impl WgpuUiRenderer {
                     {
                         continue;
                     }
-                    let Some(pins) = pins.as_deref_mut() else {
+                    let Some((pins, sandbox)) = glyph_collection.as_mut() else {
                         // A glyph might overhang its pen. Its visible bounds cannot
                         // exceed the current clip, regardless of the font resolver.
                         if geometry.layers.scope() != 0 {
@@ -401,7 +414,12 @@ impl WgpuUiRenderer {
                                 |_, clip| GlyphInstance {
                                     bounds: tile.bounds,
                                     color,
-                                    meta: [clip, tile.texels[0], tile.texels[1], mask.bits()],
+                                    meta: [
+                                        clip,
+                                        tile.texels[0],
+                                        tile.texels[1],
+                                        mask.bits() | (tile.array_layer << 16),
+                                    ],
                                 },
                             );
                             stats.glyph_instances += 1;
@@ -409,24 +427,42 @@ impl WgpuUiRenderer {
                     };
                     match source {
                         GlyphSource::Text(glyphs, private) => {
+                            let (public_atlas, private_atlas, restricted) =
+                                if let Some(sandbox) = sandbox {
+                                    (&mut sandbox.public, &mut sandbox.private, true)
+                                } else {
+                                    (&mut self.atlas, &mut self.private_atlas, false)
+                                };
                             let atlas = if private {
-                                self.private_atlas
+                                private_atlas
                                     .get_or_insert_with(|| {
                                         let linear = &self.samplers[&TextureSamplerDesc::LINEAR];
-                                        let mut atlas =
-                                            GlyphAtlas::new(&self.textures_layout, linear);
+                                        let mut atlas = GlyphAtlas::new(
+                                            &self.textures_layout,
+                                            &self.sdf_layout,
+                                            linear,
+                                        );
                                         atlas.set_budget(GlyphAtlasBudget {
-                                            max_pages: 4,
-                                            max_bytes: 4 * 1024 * 1024,
+                                            max_pages: if restricted { 1 } else { 4 },
+                                            max_bytes: if restricted {
+                                                256 * 1024
+                                            } else {
+                                                4 * 1024 * 1024
+                                            },
                                         });
+                                        if restricted {
+                                            atlas.max_evictions = 0;
+                                            atlas.max_new_glyphs = 16;
+                                        }
                                         atlas.begin_frame();
                                         Box::new(atlas)
                                     })
                                     .as_mut()
                             } else {
-                                &mut self.atlas
+                                public_atlas
                             };
                             for &glyph in glyphs {
+                                geometry.check_sandbox_flux(pass)?;
                                 let glyph = fret_render::PositionedGlyph {
                                     x: glyph.x + offset[0],
                                     y: glyph.y + offset[1],
@@ -436,7 +472,7 @@ impl WgpuUiRenderer {
                                 let tile = atlas.tile(
                                     &self.device,
                                     (font_scope, glyph, stroke_width),
-                                    raster,
+                                    (raster, distance),
                                     fonts,
                                     pins,
                                     |bounds| {
@@ -451,7 +487,10 @@ impl WgpuUiRenderer {
                             let icon_bounds =
                                 icon_raster_bounds(icon.fit_rect(bounds), snap, raster);
                             let mut clipped = None;
-                            let tile = self.atlas.icon_tile(
+                            let atlas = sandbox
+                                .as_mut()
+                                .map_or(&mut self.atlas, |sandbox| &mut sandbox.public);
+                            let tile = atlas.icon_tile(
                                 &self.device,
                                 icon,
                                 icon_bounds,
@@ -472,6 +511,9 @@ impl WgpuUiRenderer {
                     opacity,
                     vertex_count,
                 } => {
+                    if pass.signature.sandbox.is_some() {
+                        return Err(RenderError::SandboxHostDraw);
+                    }
                     let target =
                         self.batch_target(pass.signature.target, geometry.layers.scope())?;
                     let registered = self
@@ -574,6 +616,7 @@ impl WgpuUiRenderer {
                         let world = mul(geometry.transforms[transform], *local);
                         transform = geometry.intern_transform(world);
                         raster = glyph_raster(scale, world, world_space);
+                        distance = glyph_distance(world, world_space);
                         snap = scope_snap(world);
                     }
                 }
@@ -592,6 +635,7 @@ impl WgpuUiRenderer {
                     if !hidden {
                         let world = geometry.transforms[transform];
                         raster = glyph_raster(scale, world, world_space);
+                        distance = glyph_distance(world, world_space);
                         snap = scope_snap(world);
                     }
                 }
@@ -609,6 +653,9 @@ impl WgpuUiRenderer {
                     geometry.pop_layer()?;
                 }
                 DrawCmd::RenderSlot { id, bounds } => {
+                    if pass.signature.sandbox.is_some() {
+                        return Err(RenderError::SandboxHostDraw);
+                    }
                     geometry.push_render_slot(id, bounds, clip, transform, world_space)?;
                 }
                 _ => return Err(RenderError::UnsupportedDrawCommand),
@@ -649,6 +696,13 @@ impl WgpuUiRenderer {
 }
 
 impl Geometry {
+    fn check_sandbox_flux(&self, pass: &PreparedPass) -> Result<(), RenderError> {
+        if let (Some(flux), Some(quota)) = (self.sandbox_flux, pass.signature.sandbox) {
+            GpuAdmissionResource::SandboxPixelFlux.check(flux, quota.max_pixel_flux)?;
+        }
+        Ok(())
+    }
+
     fn push_render_slot(
         &mut self,
         id: u32,
@@ -813,6 +867,24 @@ impl Geometry {
         ordering: Option<Bounds>,
         make: impl FnOnce(&mut Self, u32) -> T,
     ) {
+        if let Some(flux) = &mut self.sandbox_flux {
+            let bounds = self.sandbox_world_bounds.unwrap_or(visible);
+            let scale = f64::from(self.sandbox_scale);
+            let [x, y] = bounds
+                .min
+                .map(|edge| (f64::from(edge) * scale).floor() as u32);
+            let [right, bottom] = bounds
+                .max
+                .map(|edge| (f64::from(edge) * scale).ceil() as u32);
+            let [width, height] = [right.saturating_sub(x), bottom.saturating_sub(y)];
+            if self.sandbox_world_bounds.is_none() {
+                key.scissor = Some([x, y, width, height]);
+            }
+            *flux = flux.saturating_add(
+                (u64::from(width) * u64::from(height))
+                    .saturating_mul(u64::from(self.sandbox_samples)),
+            );
+        }
         let scope = self.layers.scope();
         if scope != 0 {
             self.emit_pending_layer_composites();

@@ -106,6 +106,21 @@ pointer.route(phase, physical_xy, ray, nearest_mesh_t, &panels, |target, event| 
 
 Compute `nearest_mesh_t` with the same ray origin and direction used for panel picking. The router tries the HUD first, then finite panel hits in increasing `t` until a surface consumes the press. Scene geometry wins equal-depth ties. A panel owner receives `PointerId::Ray(ray_id)` and logical positions on its current infinite plane, including positions outside the panel. A parallel ray cancels that gesture once. Forward platform capture loss and window blur to `pointer.cancel(dispatch)`. Call `pointer.remove_surface(target, dispatch)` before destroying a presented surface so its controllers receive the terminal event. On the web, call `setPointerCapture` for scene presses as well as UI presses and route `lostpointercapture` to the same cancel path.
 
+Set `tree.set_overlay_host_scope(panel_root, OverlayHostScope::WorldSpace3D)` on each diegetic
+surface before opening its overlays. The panel is the placement and input boundary for its menus.
+Call `WorldUiPanel::project_occlusion` with the host's ray and scene distance to update
+`[data-occluded="true"]`. Create a hit filter with
+`AlphaMaskHitFilter::new(node, &mask).with_uv(local_to_uv)` and pass it through `DispatchOptions` for
+mapped HUD samples or panel rays. Use the same fitted rectangle and texture UVs as painting.
+Transparent pixels let the router continue to the scene.
+
+Read `pointer.pointer_verdict()` after routing. `HoverPassive` means UI received unpressed hover.
+`CapturedInteractive` means UI owns pressed motion, and `PassThrough` lets the scene handle it.
+A scene-owned camera orbit keeps its ownership across HUD bars until the gesture ends. When a
+detached inventory drag crosses into the scene, use `DragSession::into_external_drop`. Raycast
+and validate the scene destination at release, then call `finish(Commit)` or `finish(Cancel)`.
+Apply the world drop only when `finish` returns `Commit`. Dropping the handoff cancels its lease.
+
 The sandbox uses a right-handed infinite Reverse-Z projection with near depth `1`, a `Depth32Float` attachment cleared to `0`, and `GreaterEqual` for both the opaque cube and the world panel. It prepares the preview's isolated HUD layer after the scene has rendered. The browser probe reads from the presented canvas and that frame's depth texture. [Sandbox](../crates/fret-wgpu/examples/embedded_3d_sandbox.rs) | [DPR 1 and 2 acceptance](../examples/verify_embedded_3d_sandbox.py)
 [Input ADR](adr/0018-unified-input-routing.md) | [Host-Settled Edits ADR](adr/0011-host-settled-edits.md)
 
@@ -177,7 +192,10 @@ multiple windows share a model.
    more surfaces through it. Call `renderer.render_screen(&pass_state, &mut ui_pass)` for an
    overlay or offscreen surface. Use `render_with_projection` with the camera view-projection
    for `WorldSpace3D`. Use `UiSurface::world_raster_scale` to quantize projected physical pixels
-   per logical pixel. Re-extract text when the raster scale changes. Pass the actual physical
+   per logical pixel. Re-extract text when the raster scale changes. Rotated, nonuniformly scaled
+   and large zoomed outlines reuse distance fields across transforms. World-space outlines share
+   fields at the same raster scale. Upright small text and color glyphs sample the bitmap atlas.
+   Pass the actual physical
    attachment size and apply `with_scissor`
    if the caller has set a smaller scissor. Drop the wrapper before resuming engine draws. Submit
    the layer and UI commands before preparing the same pass state again.
@@ -201,12 +219,42 @@ Record the scene and every texture producer before the consumer UI pass. Load an
 color attachment for an overlay. For world-space UI, use the scene depth attachment and a compatible
 target key so opaque scene geometry can occlude the panel.
 
+### Reverse-Z and post-upscaler world panels
+
+For Reverse-Z, use the engine's reversed projection for the scene and `render_with_projection`.
+Clear the scene `Depth32Float` attachment to `0.0` and use `GreaterEqual` in the scene and Fret
+pipelines. In a later pass, load the scene depth and leave UI depth writes disabled for translucent
+panels. Enable writes explicitly if subsequent draws should test against the panel's depth.
+
+```rust,ignore
+let panel_target = PassTargetKey::new(scene_color_format)
+    .with_depth_format(wgpu::TextureFormat::Depth32Float)
+    .with_depth_compare(wgpu::CompareFunction::GreaterEqual);
+```
+
+For sharp world UI after a temporal upscaler, draw the scene, finish upscaling its color, and
+provide output-resolution depth in the same Reverse-Z convention. The host can render a separate
+depth prepass or reproject scene depth using the upscaler's visibility policy. Color and depth
+attachments must agree in extent and sample count. Use the unjittered output camera projection to
+record `WorldSpace3D` over the resulting color and depth. Supply that camera's ray and nearest
+scene distance to the pointer router for interactive occlusion. Draw screen HUD chrome afterward.
+
+### HDR calibration and frame costs
+
 For standard SDR HUDs and editor chrome over an HDR scene, composite the UI after scene
 tonemapping onto the final LDR swapchain (`Bgra8UnormSrgb` or `Rgba8UnormSrgb`). This preserves
-UI colors and contrast through ACES or AgX and scene bloom. For UI drawn into a linear HDR pass
-(`Rgba16Float`, `Rgb10a2Unorm`, or `Rgba32Float`), set `UiPassState::set_hdr_white_scale` to
-match the engine's SDR paper white. Blending UI into a float32 color attachment requires
-`FLOAT32_BLENDABLE`. Sampling a viewport texture has its own format and feature requirements.
+UI contrast after ACES or AgX and scene bloom. For linear HDR output such as Windows scRGB or
+macOS EDR, use `Rgba16Float` and inject the output calibration with
+`pass_state.set_surface_calibration(mapping.with_hdr_calibration(white_scale, headroom))`.
+`white_scale` is the number of linear attachment units at SDR paper white. `headroom` is the
+display peak divided by paper white. For example, a scRGB host with 80 nits per linear unit,
+160 nits paper white and a 640 nits peak supplies `(2.0, 4.0)`. The host configures the color space
+and HDR presentation. Author UI white as linear `1.0`, and have custom material shaders call
+`fret_target_color` to apply the pass white scale to their premultiplied output. Materials own the
+range of their emissive outputs. With calibration enabled, external texture and backdrop sampling
+compress highlights toward the display peak and converge to SDR on an SDR attachment. The same
+calibration applies when switching targets. Blending into `Rgba32Float` requires
+`FLOAT32_BLENDABLE`. Sampling float32 viewport textures requires `FLOAT32_FILTERABLE`.
 Call `UiPassState::set_glyph_display_transfer(ColorTransfer::Srgb)` when linear-light UI blending
 is presented through an sRGB display curve. The main pass and isolated layers use the same edge
 weights. When the main pass blends in software sRGB, both use the gamma- and contrast-adjusted
@@ -223,6 +271,21 @@ submission index. Recall the belt after submission. Then record the UI pass in a
 submit it on the same queue. On WebGPU (`wasm32`), use `TextLayoutCache::register_font_bytes` to
 register a bundled font. Instrument incremental work with `CoreFrameStats`, `UiSnapshot`, and
 renderer `FrameStats` before adding a cache.
+
+`UiPassState::last_stats` after the prepass reports the encoded layer and filter passes, copied
+backdrop bytes, and peak offscreen attachment bytes owned by the state. Use these counters to
+evaluate cropped isolated targets on tile-based GPUs. The optional `prepare_layers_cached` skips
+one offscreen pass for a single eligible quad layer on a whole-prepare hit and reuses its existing
+attachment. Record the main pass with `LayerPrepass::state()`, submit its encoder, and pass the
+submission index to `LayerPrepass::submitted`. A dropped recording is retried. Compare against
+`prepare_layers` for both warmed redraws and changes in layout or target.
+
+`set_max_new_glyphs_per_frame` limits new public rasters per preparation. The renderer retries
+deferred tiles on the next preparation even when the draw list is unchanged. Use `prewarm_glyphs`
+during load for common HUD text, using the draw list's font scope and glyph raster settings. Render a
+restricted mount through its own draw list and `create_sandbox_pass_state(quota)`. Reuse one state
+per mount so the pixel, offscreen and glyph budgets cover the entire mount. The host budgets work
+across mounts and controls texture and material registration.
 [Performance rules](adr/0023-measured-cache-admission.md)
 
 ## Zero-copy texture producers and consumers
@@ -238,6 +301,16 @@ the active UI pass. The callback binds its own pipeline and draw resources. On r
 restores the viewport, scissor, blend constant, and stencil reference declared on `UiRenderPass`.
 Subsequent Fret batches bind their own pipelines and draw state. When engine draws resume after
 Fret, rebind the engine pipeline, bindings, buffers, and any draw state they require.
+
+An inline slot runs only in the root pass. A slot in an isolated layer fails with
+`RenderError::RenderSlotInIsolatedLayer`. The slot uses the root pass's available color and depth
+attachments and supplies its own compatible pipeline. Backdrop prefix replay uses a single-sample,
+depthless intermediate and skips slot draws. To blur 3D content under a frosted panel, resolve
+the 3D pass to a `COPY_SRC` texture and pass it as `BackdropSource::Copy`. For inline composition,
+split the host pass at the 3D draw, resolve the resulting color, then use that resolve as the
+backdrop source for the foreground UI pass. Load the same scene contents into the foreground target.
+GPU blur uses Karis luminance weighting on highlights above SDR white during reduction and
+Gaussian filtering, preserving ordinary SDR blur weights.
 
 For a standalone host, `RenderSlots::bind_compositor_plane` routes a slot to
 `HostApp::compositor_layers`. The callback receives window-local physical coverage and the
@@ -392,6 +465,21 @@ viewport, `MountedBlueprint::asset_uri` returns the winning declared texture ref
 can poll the provider, load the bytes, and register the resulting texture before publishing
 `TextureResolution::Ready(id)` through `DataStore::set_texture_resolution`. Publish `Loading` or
 `Error` to display the authored fallback. The regular mounted frame flush applies the result.
+
+Enable the `fret-data` `atlas` feature for `ResourceMap` and the LiveOps provider. Use
+`compressed_texture` for a BC7 or ASTC `asset://` sprite and `nine_patch_texture` for
+`ninepatch://` caps. Load and register the descriptor's page once, choose a compression format
+the device enables, and bind the region with `AtlasTextureDescriptor::bind_region`. The
+descriptor validates the current occupant, URI, and resolution to guard against a stale async
+completion. Use the same authored sprite size and region through `Loading` and `Ready`. For
+`rt://` and `scene://`, publish the registered ID with `DataStore::set_render_target_resolution`.
+
+Create a `LiveOpsManifest` from normalized URI and SHA-256 pairs for the `.fret` sources, Fluent
+catalogs, and atlas payloads in a release. Diff it from `LiveOpsAssetProvider::manifest()` and give
+the resulting plan and any `AssetProvider` for fetched bytes to `apply_patch`. Revisions for
+unchanged assets stay stable. Hash mismatches, pending reads and stale plans leave the active
+bundle intact. After a successful patch, drive blueprint reload, localization and sprite updates
+through their usual host paths.
 
 | Family | Slots |
 | --- | --- |

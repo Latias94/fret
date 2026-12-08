@@ -72,6 +72,7 @@ pub(super) struct RecordTarget {
     pub(super) pixels: PixelRegion,
     pub(super) scissor: [u32; 4],
     pub(super) hdr_white_scale: f32,
+    hdr_headroom: Option<f32>,
     pub(super) target_encoding: ColorTransfer,
     pub(super) is_layer: bool,
     pub(super) coverage_only: bool,
@@ -93,6 +94,7 @@ impl RecordTarget {
             pixels: PixelRegion::attachment(size),
             scissor: full_scissor(size),
             hdr_white_scale: state.hdr_white_scale,
+            hdr_headroom: state.hdr_headroom,
             target_encoding: state.target_encoding,
             is_layer: false,
             coverage_only: false,
@@ -111,6 +113,7 @@ impl RecordTarget {
             pixels,
             scissor: full_scissor(pixels.size),
             hdr_white_scale: 1.0,
+            hdr_headroom: None,
             target_encoding: ColorTransfer::Linear,
             is_layer: true,
             coverage_only: false,
@@ -139,6 +142,21 @@ impl RecordTarget {
         } else {
             1.0
         }
+    }
+
+    pub(super) fn headroom(self) -> Option<f32> {
+        self.hdr_headroom.map(|headroom| {
+            if self.encoding() == 0
+                && matches!(
+                    self.key.color_format(),
+                    wgpu::TextureFormat::Rgba16Float | wgpu::TextureFormat::Rgba32Float
+                )
+            {
+                headroom
+            } else {
+                1.0
+            }
+        })
     }
 }
 
@@ -575,12 +593,16 @@ pub(super) struct LayerCoverage {
 pub(super) struct LayerState {
     pub(super) textures: Vec<Option<LayerTexture>>,
     pub(super) ready: bool,
+    cacheable: bool,
+    confirmed: Option<[u32; 2]>,
 }
 
 impl LayerState {
-    pub(super) fn resize(&mut self, count: usize) {
+    pub(super) fn resize(&mut self, count: usize, cacheable: bool) {
         self.textures.resize_with(count, || None);
         self.ready = false;
+        self.cacheable = cacheable;
+        self.confirmed = None;
     }
 
     pub(super) fn retire_replaced(&mut self, draws: &[LayerDraw]) {
@@ -605,6 +627,45 @@ impl LayerState {
     }
 }
 
+/// A recorded layer prepass. Submit its encoder, then confirm the submission.
+/// Dropping an unconfirmed recording makes the next cached prepass encode it again.
+#[must_use = "submit the prepass encoder and confirm its submission"]
+#[derive(Debug)]
+pub struct LayerPrepass<'state> {
+    state: &'state mut UiPassState,
+    candidate: Option<[u32; 2]>,
+    recorded: bool,
+}
+
+impl LayerPrepass<'_> {
+    /// The state to use for recording UI in the same encoder or in submission order.
+    pub fn state(&self) -> &UiPassState {
+        self.state
+    }
+
+    pub fn submitted(mut self, _submission: &wgpu::SubmissionIndex) {
+        if let Some(extent) = self.candidate
+            && let Some(layers) = &mut self.state.layers
+        {
+            layers.confirmed = Some(extent);
+        }
+        self.recorded = false;
+    }
+}
+
+impl Drop for LayerPrepass<'_> {
+    fn drop(&mut self) {
+        if self.recorded {
+            if let Some(layers) = &mut self.state.layers {
+                layers.ready = false;
+            }
+            if let Some(backdrop) = &mut self.state.backdrop {
+                backdrop.invalidate();
+            }
+        }
+    }
+}
+
 fn scene_mask_parent(layer: &LayerDraw, draws: &[LayerDraw]) -> Option<usize> {
     (layer.blend_mode == BlendMode::DstIn)
         .then(|| layer.parent.checked_sub(1).map(|parent| parent as usize))
@@ -617,9 +678,69 @@ impl UiPassState {
         self.layers = None;
         self.backdrop = None;
     }
+
+    fn offscreen_attachment_bytes(&self) -> u64 {
+        let layers = self.layers.as_ref().map_or(0, |layers| {
+            layers
+                .textures
+                .iter()
+                .flatten()
+                .map(|layer| {
+                    let color = texture_bytes(layer.view.texture());
+                    color
+                        + layer.coverage.as_ref().map_or(0, |coverage| {
+                            texture_bytes(coverage.view.texture())
+                                + texture_bytes(coverage.seed.texture())
+                        })
+                })
+                .sum()
+        });
+        layers
+            + self
+                .backdrop
+                .as_ref()
+                .map_or(0, |backdrop| backdrop.attachment_bytes())
+    }
 }
 
 impl WgpuUiRenderer {
+    /// Opts in to retaining a single top-level built-in quad layer across whole-prepare hits.
+    /// Measure the baseline with [`Self::prepare_layers`] before choosing this path.
+    pub fn prepare_layers_cached<'state>(
+        &self,
+        state: &'state mut UiPassState,
+        encoder: &mut wgpu::CommandEncoder,
+        attachment_size: [u32; 2],
+        source: BackdropSource<'_>,
+    ) -> Result<LayerPrepass<'state>, RenderError> {
+        self.check_recording_state(state)?;
+        let candidate = state
+            .layers
+            .as_ref()
+            .filter(|layers| layers.cacheable)
+            .map(|_| attachment_size);
+        let reused = candidate.is_some()
+            && state
+                .prepared
+                .as_ref()
+                .is_some_and(|frame| frame.whole_prepare_hit)
+            && state
+                .layers
+                .as_ref()
+                .is_some_and(|layers| layers.ready && layers.confirmed == candidate);
+        if reused {
+            state.last_stats.reset_prepasses();
+            state.last_stats.peak_offscreen_attachment_bytes = state.offscreen_attachment_bytes();
+        } else {
+            self.prepare_layers(state, encoder, attachment_size, source)?;
+        }
+        Ok(LayerPrepass {
+            state,
+            candidate,
+            recorded: !reused,
+        })
+    }
+
     /// Records isolated-layer and optional backdrop pre-passes before the main UI pass.
     /// Supply the main attachment's physical size and submit the pre-pass and UI in order.
     /// This uses the full attachment and scissor. For a narrower backdrop scissor, use
@@ -666,13 +787,20 @@ impl WgpuUiRenderer {
         source: BackdropSource<'_>,
     ) -> Result<(), RenderError> {
         self.check_recording_state(state)?;
-        if state.layers.is_none() && state.backdrop.is_none() {
-            return Ok(());
-        }
         let Some(frame) = &state.prepared else {
             return Ok(());
         };
+        if frame.signature.sandbox.is_some()
+            && (attachment_size != frame.pixel_extent || viewport != full_viewport(attachment_size))
+        {
+            return Err(RenderError::SandboxProjection);
+        }
+        state.last_stats.reset_prepasses();
+        if state.layers.is_none() && state.backdrop.is_none() {
+            return Ok(());
+        }
         self.validate_attachment_size(attachment_size)?;
+        let resident_before = state.offscreen_attachment_bytes();
         if let Some(backdrop) = &mut state.backdrop {
             validate_backdrop_viewport(attachment_size, viewport, scissor)?;
             validate_backdrop_extent(attachment_size, frame.viewport_size)?;
@@ -687,9 +815,12 @@ impl WgpuUiRenderer {
         let layer_target = self.isolated_layer_target();
         if let Some(layers) = &mut state.layers {
             layers.ready = false;
+            layers.confirmed = None;
             self.prepare_layer_textures(&state.geometry.layers.draws, layers, layer_target)?;
         }
+        let mut layer_passes = 0;
         self.for_each_layer_pass(state, |view, target, batches| {
+            layer_passes += 1;
             self.record_capture_pass(
                 state,
                 encoder,
@@ -699,12 +830,15 @@ impl WgpuUiRenderer {
                 batches,
             )
         })?;
+        state.last_stats.layer_pass_count = layer_passes;
         if state.backdrop.is_some() {
             self.prepare_root_backdrop(state, encoder, attachment_size, scissor, source)?;
         }
         if let Some(layers) = &mut state.layers {
             layers.ready = true;
         }
+        state.last_stats.peak_offscreen_attachment_bytes =
+            resident_before.max(state.offscreen_attachment_bytes());
         Ok(())
     }
 
@@ -884,6 +1018,7 @@ impl WgpuUiRenderer {
                         LoadOp::Clear(Color::TRANSPARENT),
                         state.geometry.layers.draws[id].batches.clone(),
                     )?;
+                    state.last_stats.layer_pass_count += 1;
                 }
                 scope = parent;
                 continue;
@@ -893,7 +1028,7 @@ impl WgpuUiRenderer {
             match state.resources[index] {
                 BatchResources::Backdrop(id) => {
                     self.record_scope_prefix(state, encoder, &mut scope, index)?;
-                    state.backdrop.as_mut().expect("backdrop state").capture(
+                    let (size, filters) = state.backdrop.as_mut().expect("backdrop state").capture(
                         self,
                         encoder,
                         (scope.view().texture(), &queue),
@@ -901,6 +1036,8 @@ impl WgpuUiRenderer {
                         state.geometry.backdrops[id],
                         (scope.target, scale, max_dimension),
                     );
+                    state.last_stats.backdrop_copy(scope.view().texture(), size);
+                    state.last_stats.filter_pass_count += filters;
                 }
                 BatchResources::Layer(id) => {
                     let layer = &state.geometry.layers.draws[id];
@@ -922,8 +1059,12 @@ impl WgpuUiRenderer {
                         LoadOp::Clear(Color::TRANSPARENT),
                         layer.batches.clone(),
                     );
-                    if let Some(mask) = &texture.coverage {
+                    if texture.coverage.is_some() {
                         self.record_scope_prefix(state, encoder, &mut scope, index)?;
+                        let mask = state.layers.as_ref().expect("isolated layers").textures[id]
+                            .as_ref()
+                            .and_then(|texture| texture.coverage.as_ref())
+                            .expect("scene-backed layer coverage");
                         state.backdrop.as_mut().expect("backdrop state").seed(
                             self,
                             encoder,
@@ -936,6 +1077,10 @@ impl WgpuUiRenderer {
                             mask.seed.texture().as_image_copy(),
                             attachment_extent(pixels.size),
                         );
+                        state
+                            .last_stats
+                            .backdrop_copy(child.view().texture(), pixels.size);
+                        state.last_stats.layer_pass_count += 1;
                         child.load = LoadOp::Load;
                         child.target.scene_underlay = true;
                     }
@@ -950,7 +1095,7 @@ impl WgpuUiRenderer {
 
     fn record_scope_prefix(
         &self,
-        state: &UiPassState,
+        state: &mut UiPassState,
         encoder: &mut wgpu::CommandEncoder,
         scope: &mut LayerPass,
         end: usize,
@@ -963,6 +1108,7 @@ impl WgpuUiRenderer {
             scope.load,
             scope.start..end,
         )?;
+        state.last_stats.layer_pass_count += 1;
         scope.start = end;
         scope.load = LoadOp::Load;
         Ok(())
@@ -1167,10 +1313,11 @@ mod prepass_tests {
         let mut state = renderer.create_pass_state();
         let mut list = DrawList::new();
         layer(&mut list, 32.0, |_| {});
-        let admitted = renderer
+        renderer
             .prepare(&mut state, &queue, &list, target, surface(128.0))
             .unwrap();
         submit(&renderer, &mut state, &queue);
+        let admitted = state.last_stats();
         let texture = state.layers.as_ref().unwrap().textures[0]
             .as_ref()
             .unwrap()
@@ -1427,6 +1574,12 @@ pub(super) fn attachment_extent([width, height]: [u32; 2]) -> wgpu::Extent3d {
         height,
         depth_or_array_layers: 1,
     }
+}
+
+pub(super) fn texture_bytes(texture: &wgpu::Texture) -> u64 {
+    u64::from(texture.width())
+        * u64::from(texture.height())
+        * u64::from(texture.format().block_copy_size(None).unwrap_or(0))
 }
 
 pub(super) fn attachment_texture(

@@ -40,11 +40,23 @@ fn fs_scene_copy(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f3
     return vec4<f32>(texel.rgb / blur_params.white, texel.a);
 }
 
+fn karis_weight(color: vec4<f32>) -> f32 {
+    let scale = max(color.a * blur_params.white, 1e-6);
+    let luma = max(0.0, dot(color.rgb / scale, vec3<f32>(0.2126, 0.7152, 0.0722)));
+    return mix(1.0, 1.0 / (1.0 + luma), smoothstep(1.0, 2.0, luma));
+}
+
 @fragment
 fn fs_reduce(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let pixel = vec2<i32>(position.xy) * 2;
-    return 0.25 * (load_linear(pixel) + load_linear(pixel + vec2<i32>(1, 0))
-        + load_linear(pixel + vec2<i32>(0, 1)) + load_linear(pixel + vec2<i32>(1, 1)));
+    let top_left = load_linear(pixel);
+    let top_right = load_linear(pixel + vec2<i32>(1, 0));
+    let bottom_left = load_linear(pixel + vec2<i32>(0, 1));
+    let bottom_right = load_linear(pixel + vec2<i32>(1, 1));
+    let weights = vec4<f32>(karis_weight(top_left), karis_weight(top_right),
+                            karis_weight(bottom_left), karis_weight(bottom_right));
+    return (top_left * weights.x + top_right * weights.y
+          + bottom_left * weights.z + bottom_right * weights.w) / dot(weights, vec4<f32>(1.0));
 }
 
 @fragment
@@ -56,11 +68,31 @@ fn fs_gaussian(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32>
     var weights = 0.0;
     for (var i = -radius; i <= radius; i += 1) {
         let x = f32(i) / blur_params.sigma;
-        let weight = exp(-0.5 * x * x);
-        sum += weight * load_linear(pixel + i * axis);
+        let sample = load_linear(pixel + i * axis);
+        let weight = exp(-0.5 * x * x) * karis_weight(sample);
+        sum += weight * sample;
         weights += weight;
     }
     return sum / weights;
+}
+
+fn converge_highlights(color: vec4<f32>, white: f32) -> vec4<f32> {
+    let hdr_headroom = bitcast<f32>(fret_globals.flags & 0xffffff00u);
+    if hdr_headroom == 0.0 || color.a <= 0.0 { return color; }
+    let rgb = color.rgb / (color.a * white);
+    let peak = max(rgb.r, max(rgb.g, rgb.b));
+    let excess = max(0.0, peak - 1.0);
+    let span = hdr_headroom - 1.0;
+    let shoulder = 1.0 + (excess / max(span + excess, 1e-6)) * span;
+    var mapped = rgb * min(1.0, shoulder / max(peak, 1e-6));
+    if hdr_headroom == 1.0 {
+        let low = min(mapped.r, min(mapped.g, mapped.b));
+        let luma = saturate(dot(mapped, vec3<f32>(0.2126, 0.7152, 0.0722)));
+        if low < 0.0 {
+            mapped = mix(vec3<f32>(luma), mapped, luma / max(luma - low, 1e-6));
+        }
+    }
+    return vec4<f32>(mapped * (white * color.a), color.a);
 }
 
 fn backdrop_coverage(input: FretVertex) -> f32 {
@@ -81,9 +113,9 @@ fn filtered_backdrop(pixel: vec2<f32>) -> vec4<f32> {
     let sample_pixel = clamp(pixel / stride, vec2<f32>(0.5), ceil(vec2<f32>(blur_params.extent) / stride) - 0.5);
     let uv = sample_pixel / vec2<f32>(textureDimensions(filtered_image));
     let color = textureSampleLevel(filtered_image, image_sampler, uv, 0.0);
-    if blur_params.saturation == 1.0 { return color; }
     let luma = dot(color.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
-    return vec4<f32>(mix(vec3<f32>(luma), color.rgb, blur_params.saturation), color.a);
+    let saturated = vec4<f32>(mix(vec3<f32>(luma), color.rgb, blur_params.saturation), color.a);
+    return converge_highlights(saturated, blur_params.white);
 }
 
 fn backdrop_target_color(color: vec4<f32>) -> vec4<f32> {
@@ -159,7 +191,8 @@ fn external_color(input: FretVertex) -> vec4<f32> {
     let texel = layer_sample(input, refs);
     let coverage = fret_clip_coverage(input, refs.x);
     if coverage == 0.0 { discard; }
-    return fret_sampled_color(texel, fret_float_word(word + 1u), refs.y) * coverage;
+    let color = fret_sampled_linear(texel, fret_float_word(word + 1u), refs.y);
+    return fret_target_color(converge_highlights(color, 1.0)) * coverage;
 }
 
 fn layer_sample(input: FretVertex, refs: vec4<u32>) -> vec4<f32> {

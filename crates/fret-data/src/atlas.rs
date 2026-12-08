@@ -1,15 +1,24 @@
-//! Hostless `tex-packer` import and renderer-independent cooked atlas metadata.
+//! Hostless `tex-packer` import, texture descriptors, and verified LiveOps bundles.
+
+#[path = "asset/live_ops.rs"]
+mod live_ops;
 
 use std::collections::{BTreeMap, btree_map::Entry};
 use std::fmt;
 use std::marker::PhantomData;
 
+use fret_core::{AtlasRegion, OccupantId, TreeError, UiTree};
 use fret_render::{Affine2d, NineSliceInsets, Rect, UvRect};
 use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
 
-use crate::asset::{AssetRef, AssetUri};
+use crate::asset::{AssetRef, AssetUri, TextureResolution};
+
+pub use live_ops::{
+    LiveOpsAssetProvider, LiveOpsEntry, LiveOpsManifest, LiveOpsManifestError, ManifestPatchError,
+    ManifestPatchPlan,
+};
 
 const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PAGES: usize = u16::MAX as usize + 1;
@@ -153,6 +162,91 @@ impl AtlasSprite {
     pub fn is_trimmed(self) -> bool {
         self.trim_offset != [0, 0] || self.visible_size() != self.source_size
     }
+
+    fn region(self, page_size: [u32; 2]) -> AtlasRegion {
+        AtlasRegion {
+            uv: self.frame.uv(page_size),
+            source_size: self.source_size,
+            trim_offset: self.trim_offset,
+            visible_size: self.visible_size(),
+            rotated: self.rotated,
+            nine_slice: self.slice.map(|slice| slice.insets(self.rotated)),
+        }
+    }
+}
+
+/// Block compression of a page. The host selects the transfer and alpha modes at registration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AtlasCompression {
+    Bc7,
+    Astc { block: [u32; 2] },
+}
+
+impl AtlasCompression {
+    fn validated_block(self) -> Option<[u32; 2]> {
+        match self {
+            Self::Bc7 => Some([4, 4]),
+            Self::Astc { block } => matches!(
+                block,
+                [4, 4]
+                    | [5, 4 | 5]
+                    | [6, 5 | 6]
+                    | [8, 5 | 6 | 8]
+                    | [10, 5 | 6 | 8 | 10]
+                    | [12, 10 | 12]
+            )
+            .then_some(block),
+        }
+    }
+}
+
+/// Connects one authored texture URI to a region on a caller-owned atlas page.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AtlasTextureDescriptor<'asset> {
+    uri: &'asset AssetUri,
+    page: &'asset AtlasPage,
+    region: AtlasRegion,
+    compression: Option<AtlasCompression>,
+}
+
+impl<'asset> AtlasTextureDescriptor<'asset> {
+    pub fn uri(&self) -> &'asset AssetUri {
+        self.uri
+    }
+
+    pub fn page(&self) -> &'asset AtlasPage {
+        self.page
+    }
+
+    pub fn region(&self) -> AtlasRegion {
+        self.region
+    }
+
+    /// Compression required by [`ResourceMap::compressed_texture`]. A nine-patch can
+    /// use any page format selected by the host.
+    pub fn compression(&self) -> Option<AtlasCompression> {
+        self.compression
+    }
+
+    /// Applies paint metadata while the captured occupant, asset URI, and expected
+    /// resolution are current. Bind `Loading` metadata ahead of the first page, or bind
+    /// `Ready(page)` after publishing and flushing [`crate::DataStore::set_texture_resolution`].
+    /// The host pairs metadata with its current request and registered page.
+    pub fn bind_region(
+        &self,
+        tree: &mut UiTree,
+        sprite: OccupantId,
+        expected: TextureResolution,
+    ) -> Result<bool, TreeError> {
+        let Some(resource) = tree
+            .texture_resource(sprite.node)
+            .copied()
+            .filter(|resource| resource.resolution == Some(expected))
+        else {
+            return Ok(false);
+        };
+        tree.publish_sprite_atlas(sprite, Some(self.uri.as_str()), resource, self.region)
+    }
 }
 
 /// Placement for a sprite draw, with the page index left for the caller to resolve.
@@ -259,12 +353,78 @@ impl ResourceMap {
             .map(|(name, sprite)| (name.as_str(), *sprite))
     }
 
+    /// Produces an `asset://` binding to a BC7 or ASTC page. The cooked page extent
+    /// includes any block padding. Individual sprite UVs can fall inside a block.
+    pub fn compressed_texture<'asset>(
+        &'asset self,
+        uri: &'asset AssetUri,
+        key: &str,
+        compression: AtlasCompression,
+    ) -> Result<AtlasTextureDescriptor<'asset>, AtlasError> {
+        let mut descriptor = self.texture_descriptor(uri, key, "asset")?;
+        let [block_width, block_height] = compression
+            .validated_block()
+            .ok_or_else(|| AtlasError::Invalid("invalid ASTC block extent".into()))?;
+        let [width, height] = descriptor.page.size;
+        if !width.is_multiple_of(block_width) || !height.is_multiple_of(block_height) {
+            return Err(AtlasError::Invalid(format!(
+                "page `{}` is not aligned to {block_width}x{block_height} compression blocks",
+                descriptor.page.image,
+            )));
+        }
+        descriptor.compression = Some(compression);
+        Ok(descriptor)
+    }
+
+    /// Produces a `ninepatch://` binding using validated nine-slice caps from an atlas.
+    /// Represent a standalone nine-patch image as a single full-page sprite.
+    pub fn nine_patch_texture<'asset>(
+        &'asset self,
+        uri: &'asset AssetUri,
+        key: &str,
+    ) -> Result<AtlasTextureDescriptor<'asset>, AtlasError> {
+        let descriptor = self.texture_descriptor(uri, key, "ninepatch")?;
+        if !matches!(
+            self.sprite(key).and_then(|sprite| sprite.slice),
+            Some(AtlasSlice::Nine { .. })
+        ) {
+            return Err(AtlasError::Invalid(format!(
+                "sprite `{key}` has no nine-slice caps"
+            )));
+        }
+        Ok(descriptor)
+    }
+
+    fn texture_descriptor<'asset>(
+        &'asset self,
+        uri: &'asset AssetUri,
+        key: &str,
+        scheme: &str,
+    ) -> Result<AtlasTextureDescriptor<'asset>, AtlasError> {
+        if uri.scheme() != Some(scheme) {
+            return Err(AtlasError::Invalid(format!(
+                "`{uri}` must use `{scheme}://`"
+            )));
+        }
+        let sprite = self
+            .sprite(key)
+            .ok_or_else(|| AtlasError::Invalid(format!("unknown sprite `{key}`")))?;
+        let page = &self.pages[usize::from(sprite.page)];
+        Ok(AtlasTextureDescriptor {
+            uri,
+            page,
+            region: sprite.region(page.size),
+            compression: None,
+        })
+    }
+
     /// Places the visible pixels within `destination`, the bounds of the original source image.
     /// Draw using the returned bounds, UVs and insets under `transform`, with the caller's
     /// registered texture for `page`.
     pub fn placement(&self, key: &str, destination: Rect) -> Option<AtlasPlacement> {
         let sprite = self.sprite(key)?;
         let page = self.pages.get(usize::from(sprite.page))?;
+        let region = sprite.region(page.size);
         let mut bounds = destination;
         if sprite.is_trimmed() {
             let [width, height] = sprite.visible_size();
@@ -294,8 +454,8 @@ impl ResourceMap {
             page: sprite.page,
             bounds,
             transform,
-            uv: sprite.frame.uv(page.size),
-            nine_slice: sprite.slice.map(|slice| slice.insets(sprite.rotated)),
+            uv: region.uv,
+            nine_slice: region.nine_slice,
         })
     }
 }

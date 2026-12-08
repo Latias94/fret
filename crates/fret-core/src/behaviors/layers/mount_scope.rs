@@ -185,6 +185,7 @@ impl UiTree {
 
     pub(crate) fn forget_mount_interaction_scope(&mut self, root: NodeId) {
         self.layers.mounts.remove(&root);
+        self.layers.world_overlay_hosts.remove(&root);
         self.scope_tree.unregister(root, ScopeKind::Mount);
     }
 

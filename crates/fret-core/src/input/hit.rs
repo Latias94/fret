@@ -6,8 +6,34 @@ use crate::{
 use fret_render::Rect;
 use smallvec::SmallVec;
 
+pub use fret_render::AlphaHitMask;
+
 /// Refines a node's shape in coordinates relative to its untransformed top-left corner.
 pub type HitFilter<'a> = dyn Fn(NodeId, [f32; 2]) -> bool + 'a;
+
+/// Samples one node's artwork while leaving other hit candidates eligible.
+#[derive(Debug, Clone, Copy)]
+pub struct AlphaMaskHitFilter<'a> {
+    node: NodeId,
+    mask: &'a AlphaHitMask,
+}
+
+impl<'a> AlphaMaskHitFilter<'a> {
+    pub fn new(node: NodeId, mask: &'a AlphaHitMask) -> Self {
+        Self { node, mask }
+    }
+
+    /// Adapts a node-local point to the artwork's UV. Return `None` for areas outside
+    /// the painted texture. Capture the texture geometry before mutable dispatch.
+    pub fn with_uv(
+        self,
+        local_to_uv: impl Fn([f32; 2]) -> Option<[f32; 2]> + 'a,
+    ) -> impl Fn(NodeId, [f32; 2]) -> bool + 'a {
+        move |node, local| {
+            node != self.node || local_to_uv(local).is_some_and(|uv| self.mask.hit_uv(uv))
+        }
+    }
+}
 
 enum Hit {
     Body,
@@ -115,6 +141,7 @@ impl UiTree {
         visit: &impl Fn(),
     ) -> (Option<NodeId>, Option<NodeId>) {
         if !point.into_iter().all(f32::is_finite)
+            || !self.overlay_host_contains(root, point)
             || self.surface_mapping(root).is_some_and(|mapping| {
                 mapping.has_letterbox() && !mapping.contains_logical_point(point)
             })
@@ -160,7 +187,7 @@ impl UiTree {
         let mut menu_group = None;
         for layer in self.surface_layers(root).rev() {
             if !self.portal_is_live(layer.root)
-                || self.portal_host(layer.root).is_some_and(|_| {
+                || self.portal_parent(layer.root).is_some_and(|_| {
                     !self.portal_contains_point(layer.root, point)
                         || !INSPECT
                             && modal
@@ -525,4 +552,123 @@ fn rounded_hit(corners: fret_render::Corners, [width, height]: [f32; 2], [x, y]:
     let dx = (x.abs() - half_width + radius).max(0.0) / radius;
     let dy = (y.abs() - half_height + radius).max(0.0) / radius;
     dx * dx + dy * dy <= 1.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        ActionId, DispatchOptions, NodeKind, NodeStyle, PointerButton, PointerId, Ray3,
+        SurfaceMapping, UiAction, WorldPointerRouter, WorldPointerTarget, WorldUiPanel,
+        WorldUiQuad, input::PointerPhase,
+    };
+    use fret_render::{TextureFit, TextureId, UvRect, map_sprite_local_to_uv};
+
+    #[test]
+    fn alpha_mask_passes_transparent_hud_clicks_and_panel_rays_to_scene() {
+        use WorldPointerTarget::{Hud, Panel, Scene};
+
+        let mask = AlphaHitMask::from_alpha8(4, 1, &[255, 0, 255, 0], 128).unwrap();
+        let atlas_region = UvRect {
+            u0: 0.25,
+            v0: 0.0,
+            u1: 0.75,
+            v1: 1.0,
+        };
+        let bounds = Rect::new(0.0, 0.0, 80.0, 80.0);
+        for world in [false, true] {
+            let mut tree = UiTree::new();
+            let sprite = tree.spawn(
+                NodeKind::Sprite {
+                    texture: TextureId(1),
+                    uv: atlas_region,
+                    nine_slice: None,
+                },
+                NodeStyle::default(),
+            );
+            tree.set_bounds(sprite, bounds);
+            tree.set_click_action(sprite, Some(ActionId(1)));
+            let filter = AlphaMaskHitFilter::new(sprite, &mask).with_uv(|point| {
+                map_sprite_local_to_uv(
+                    point,
+                    bounds,
+                    atlas_region,
+                    TextureFit::Fill,
+                    [4.0, 1.0],
+                    Default::default(),
+                    false,
+                )
+            });
+            let options = DispatchOptions {
+                hit_filter: Some(&filter),
+                ..Default::default()
+            };
+            let mapping = SurfaceMapping::new(
+                [160.0; 2],
+                Rect::new(0.0, 0.0, 160.0, 160.0),
+                2.0,
+                2.0,
+                [0.0; 4],
+            );
+            let panels = [WorldUiPanel {
+                id: (),
+                quad: WorldUiQuad {
+                    origin: [0.0; 3],
+                    right: [1.0, 0.0, 0.0],
+                    down: [0.0, -1.0, 0.0],
+                    width_px: 80.0,
+                    height_px: 80.0,
+                    pixels_per_unit: 80.0,
+                },
+                cull: None,
+            }];
+            let mut router = WorldPointerRouter::new(PointerId::Mouse, 1);
+            let sprite_target = if world { Panel(()) } else { Hud };
+            for (x, expected) in [(20.0, Scene), (60.0, sprite_target)] {
+                let ray = Ray3 {
+                    origin: [(x - 40.0) / 80.0, 0.0, 1.0],
+                    dir: [0.0, 0.0, -1.0],
+                };
+                for phase in [
+                    PointerPhase::Down(PointerButton::Primary),
+                    PointerPhase::Up(PointerButton::Primary),
+                ] {
+                    assert_eq!(
+                        router.route(
+                            phase,
+                            [2.0 * x, 80.0],
+                            ray,
+                            None,
+                            if world { &panels } else { &[] },
+                            |target, event| match target {
+                                Hud if !world =>
+                                    tree.dispatch_mapped_surface_pointer(
+                                        sprite, mapping, event, options
+                                    )
+                                    .consumed,
+                                Panel(()) =>
+                                    tree.dispatch_surface_pointer(sprite, event, options)
+                                        .consumed,
+                                _ => false,
+                            }
+                        ),
+                        Some(expected),
+                    );
+                }
+                let clicks = tree
+                    .drain_actions()
+                    .filter(|action| {
+                        matches!(
+                            action,
+                            UiAction::Trigger {
+                                action: ActionId(1),
+                                ..
+                            }
+                        )
+                    })
+                    .count();
+                assert_eq!(clicks, usize::from(expected == sprite_target));
+            }
+        }
+    }
 }
