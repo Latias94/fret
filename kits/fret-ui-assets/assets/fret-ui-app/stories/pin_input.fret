@@ -3,13 +3,13 @@
 import "../components/pin_input.fret"
 import "../themes/light.fret"
 
-theme light {
+export theme light {
     import "../themes/light.fret"
 }
-theme dark {
+export theme dark {
     import "../themes/dark.fret"
 }
-theme high_contrast {
+export theme high_contrast {
     import "../themes/high-contrast.fret"
 }
 

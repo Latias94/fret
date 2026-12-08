@@ -1054,6 +1054,7 @@ fn app_and_studio_long_menus_scroll_within_viewport_and_support_65_items_and_nes
     import "@fret-ui/app/components/menu.fret" as app_skin
     import "@fret-ui/studio/components/context_menu.fret" as studio_skin
     import "@fret-ui/app/themes/dark.fret"
+    import "@fret-ui/studio/themes/dark.fret" as studio_theme
     extern app_items: List<app_skin::MenuItem>
     extern studio_items: List<studio_skin::MenuEntry>
     template Main {

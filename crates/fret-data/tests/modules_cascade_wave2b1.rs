@@ -2022,3 +2022,48 @@ fn projected_entry_theme_supplies_companion_story_tokens() {
         .unwrap();
     assert_eq!(tree.style(page).unwrap().opacity, 0.75);
 }
+
+#[test]
+fn copied_local_companion_theme_supplies_aliased_subtree_components() {
+    let program = load(
+        "ui/stories/index.fret",
+        &[
+            (
+                "ui/stories/index.fret",
+                "@fret(1)\nimport \"coexistence.fret\" as coexistence\ntemplate Main { coexistence::Story; }",
+            ),
+            (
+                "ui/stories/coexistence.fret",
+                "@fret(1)\n\
+                 import \"../app/components/field.fret\" as app\n\
+                 export theme dark { import \"../app/themes/dark.fret\" as app }\n\
+                 export theme light { import \"../app/themes/light.fret\" as app }\n\
+                 export template Story { app::Field; }",
+            ),
+            (
+                "ui/app/themes/dark.fret",
+                "@fret(1)\n@tokens { export shade: Number = 0.25 }",
+            ),
+            (
+                "ui/app/themes/light.fret",
+                "@fret(1)\n@tokens { export shade: Number = 0.75 }",
+            ),
+            (
+                "ui/app/components/field.fret",
+                "@fret(1)\nexport template Field { box { key: \"field\"; opacity: $(shade) } }",
+            ),
+        ],
+    )
+    .and_then(|source| source.compile(&[]))
+    .unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut mount = program
+        .mount(&mut tree, &mut store, "Main", Default::default())
+        .unwrap();
+    mount
+        .set_themes(&mut tree, &mut store, ["coexistence::dark".into()])
+        .unwrap();
+    let field = tree.find_by_key(mount.root(), "field").unwrap();
+    assert_eq!(tree.style(field).unwrap().opacity, 0.25);
+}

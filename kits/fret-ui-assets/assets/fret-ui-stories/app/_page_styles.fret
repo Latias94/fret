@@ -1,5 +1,7 @@
 @fret(1)
 
+export import "@fret-ui/app/themes/light.fret"
+
 layer base {
     export style (.app-gallery-page) {
         width: 100%

@@ -55,8 +55,8 @@ The host supplies frame time, input, and platform services, and settles domain e
 | Optional shell | [`fret-host`](../crates/fret-host) | `winit` event loop behind a platform window seam, independent windows and popups, primary-window docking, `accesskit_xplat` accessibility, clipboard, and hot reload. | [ADR-0001](adr/0001-hostless-runtime.md) |
 
 Companion workspaces build on the root runtime:
-- **`kits/`**: Optional vertical UI shells (`fret-table`, `fret-grid`, `fret-fluent`, `fret-ui-assets`), a hostless `fret-dockspace` bridge for dockspace measurement, painting, and committed pane routing, and authoring/verification tooling (`fret-tooling`, `fret-cli`, `fret-lsp`, `fret-bindgen`, `fret-derive`, `fret-test`). The optional `fret-host` shell also uses the bridge. [Companion kits](../kits/README.md) | [ADR-0002](adr/0002-capability-placement.md) | [ADR-0024](adr/0024-validated-tooling.md)
-- **`registries/`**: Open `.fret` source asset packages (`@fret-ui/app`, `@fret-ui/studio`, `@fret-ui/icons`). [Registries](../registries/README.md) | [ADR-0025](adr/0025-source-registries.md)
+- **`kits/`**: Optional vertical UI shells (`fret-table`, `fret-grid`, `fret-datetime`, `fret-graph`, `fret-timeline`, `fret-game`, `fret-fluent`, `fret-ui-assets`), a hostless `fret-dockspace` bridge for dockspace measurement, painting, and committed pane routing, and authoring/verification tooling (`fret-tooling`, `fret-cli`, `fret-lsp`, `fret-bindgen`, `fret-derive`, `fret-test`). The optional `fret-host` shell also uses the bridge. [Companion kits](../kits/README.md) | [ADR-0002](adr/0002-capability-placement.md) | [ADR-0024](adr/0024-validated-tooling.md)
+- **`registries/`**: Open `.fret` source asset packages (`@fret-ui/app`, `@fret-ui/studio`, `@fret-ui/game`, `@fret-ui/icons`). [Registries](../registries/README.md) | [ADR-0025](adr/0025-source-registries.md)
 - **`fuzz/`**: Stateful oracle fuzzing and pinned regression corpus. [ADR-0013](adr/0013-retained-lifecycle.md)
 
 ## Presentation Modes

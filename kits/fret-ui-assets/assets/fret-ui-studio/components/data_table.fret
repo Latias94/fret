@@ -24,6 +24,7 @@ layer components {
         width: 100%
         min-width: 0px
         flex-direction: "column"
+        flex-shrink: 0
         clip-children: true
         bg: $(surface.panel)
         border-width: 1

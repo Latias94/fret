@@ -680,11 +680,25 @@ impl UiBlueprint {
         local
             .map(SmolStr::as_str)
             .or_else(|| {
-                self.token_links
-                    .package_palettes
-                    .get(&palette_key(self, file, projected.as_ref().into()))
-                    .and_then(Option::as_ref)
-                    .map(SmolStr::as_str)
+                if uri.package_id().is_none() && uri.scheme().is_none() {
+                    let projected: SmolStr = projected.as_ref().into();
+                    std::iter::successors(Some(uri.as_str()), |path| {
+                        (!path.is_empty()).then(|| path.rsplit_once('/').map_or("", |(dir, _)| dir))
+                    })
+                    .find_map(|dir| {
+                        self.token_links
+                            .package_palettes
+                            .get(&(dir.into(), projected.clone()))
+                            .and_then(Option::as_ref)
+                            .map(SmolStr::as_str)
+                    })
+                } else {
+                    self.token_links
+                        .package_palettes
+                        .get(&palette_key(self, file, projected.as_ref().into()))
+                        .and_then(Option::as_ref)
+                        .map(SmolStr::as_str)
+                }
             })
             .or_else(|| self.token_links.companions.resolve(uri, &projected, name))
             .or_else(|| {

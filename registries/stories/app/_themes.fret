@@ -1,7 +1,7 @@
 @fret(1)
 
 // Supply default tokens before the catalog selects a palette.
-import "@fret-ui/app/themes/light.fret"
+export import "@fret-ui/app/themes/light.fret"
 
 export theme light {
     import "@fret-ui/app/themes/light.fret"
