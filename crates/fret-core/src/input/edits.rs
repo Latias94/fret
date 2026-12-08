@@ -4,7 +4,7 @@ use std::sync::{
 };
 
 use super::{
-    ChangeReason, ChangeSource, CommandContext, EditMode, EditPhase, EventKind, SeatId,
+    ChangeReason, ChangeSource, CommandContext, EditMode, EditPhase, EventKind, PenInput, SeatId,
     SurfaceOrigin, TransactionId, UiAction,
 };
 use crate::{CoreEditProposal, NodeId, OccupantId, PathId, UiTree, UiValue, value::VectorChannel};
@@ -29,6 +29,7 @@ pub struct AuthoredEvent {
     pub command_context: Option<Arc<CommandContext>>,
     pub entity: u64,
     pub transition_epoch: Option<u64>,
+    pen: Option<Arc<PenInput>>,
     input_stamp: Option<InputStamp>,
     edit: Option<CoreEditProposal>,
     dependency: Option<EditDependencyStamp>,
@@ -56,8 +57,9 @@ impl EditDependencyStamp {
     }
 }
 
-enum AuthoredEventMetadata {
+enum AuthoredEventMetadata<'a> {
     None,
+    Pen(&'a Arc<PenInput>),
     Edit(CoreEditProposal),
     AfterEdit(EditReceiptDependency),
 }
@@ -169,6 +171,11 @@ impl AuthoredInputRoute {
 }
 
 impl AuthoredEvent {
+    /// Stylus data attached to the pointer event that reached this handler.
+    pub fn pen_input(&self) -> Option<&PenInput> {
+        self.pen.as_deref()
+    }
+
     pub fn source_occupant(&self) -> OccupantId {
         self.source_occupant
     }
@@ -851,20 +858,19 @@ impl UiTree {
             .map(|(_, id)| *id)
     }
 
-    pub(super) fn queue_authored_event(
+    pub(super) fn queue_routed_authored_event(
         &mut self,
         source: NodeId,
         event: &EventKind,
         source_kind: ChangeSource,
         seat: SeatId,
-        point: Option<[f32; 2]>,
-        command_context: Option<Arc<CommandContext>>,
+        pen: Option<&Arc<PenInput>>,
     ) -> bool {
         let Some(handler) = self.authored_handler(source, event) else {
             return false;
         };
         let (surface, tx) = self.trigger_origin(source);
-        self.queue_scoped_authored_event(
+        self.enqueue_authored_event(
             source,
             source,
             event,
@@ -874,10 +880,31 @@ impl UiTree {
                 seat,
                 surface,
                 tx,
-                point,
-                command_context,
+                point: None,
+                command_context: None,
                 payload: None,
             },
+            pen.map_or(AuthoredEventMetadata::None, AuthoredEventMetadata::Pen),
+        )
+    }
+
+    pub(super) fn queue_authored_event(
+        &mut self,
+        source: NodeId,
+        event: &EventKind,
+        input: AuthoredEventInput,
+        pen: Option<&Arc<PenInput>>,
+    ) -> bool {
+        let Some(handler) = self.authored_handler(source, event) else {
+            return false;
+        };
+        self.enqueue_authored_event(
+            source,
+            source,
+            event,
+            handler,
+            input,
+            pen.map_or(AuthoredEventMetadata::None, AuthoredEventMetadata::Pen),
         )
     }
 
@@ -948,7 +975,7 @@ impl UiTree {
         event: &EventKind,
         handler: u64,
         input: AuthoredEventInput,
-        metadata: AuthoredEventMetadata,
+        metadata: AuthoredEventMetadata<'_>,
     ) -> bool {
         if self.authored_handler(source, event) != Some(handler)
             || input.surface.tree != self.id()
@@ -969,6 +996,7 @@ impl UiTree {
         let surface_occupant = self.occupant_id(input.surface.root);
         let mut edit = None;
         let mut dependency = None;
+        let mut pen = None;
         if let AuthoredEventMetadata::Edit(mut proposal) = metadata {
             let owner = *proposal.occupant.get_or_insert(origin_occupant);
             let masked_editor =
@@ -998,6 +1026,8 @@ impl UiTree {
                 seat: input.seat,
                 seat_generation: self.input_seat_generation(input.seat),
             });
+        } else if let AuthoredEventMetadata::Pen(input) = metadata {
+            pen = Some(Arc::clone(input));
         }
         let input_stamp = self
             .input
@@ -1036,6 +1066,7 @@ impl UiTree {
                 entity,
                 command_context,
                 transition_epoch: None,
+                pen,
                 input_stamp,
                 edit,
                 dependency,

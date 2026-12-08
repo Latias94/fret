@@ -8,7 +8,8 @@ use smallvec::{SmallVec, smallvec};
 use super::commands::InvocationArgs;
 use super::{
     ActionId, ChangeSource, CommandAvailability, CommandContext, CommandRegistry, CommandRoute,
-    ContextDomain, ContextTag, HitFilter, InputPath, KeyStroke, SeatId, ShortcutPlatform,
+    ContextDomain, ContextTag, HitFilter, InputPath, KeyStroke, RoutingReason, SeatId,
+    ShortcutPlatform,
 };
 use crate::{
     NodeId, RoutingVerdict, UiTree, UiValue, behaviors::scope::ScopeKind, tree::next_identity,
@@ -847,7 +848,7 @@ impl UiTree {
         probe
     }
 
-    pub(super) fn dispatch_keymap(
+    pub(super) fn dispatch_keymap<const TRACE: bool>(
         &mut self,
         surface: NodeId,
         focus: Option<NodeId>,
@@ -910,19 +911,30 @@ impl UiTree {
                 });
             if let Some(index) = index {
                 let pending = &self.input.keymap.pending[index];
+                let target = (pending.context.target(), pending.context.route());
                 if !self.pending_chord_is_live(pending) {
                     self.input.keymap.pending.remove(index);
                     self.request_anim_frame(surface);
                     self.input.shortcut_availability =
                         Some(CommandAvailability::Disabled { reason: None });
-                    return Some(RoutingVerdict::Command);
+                    return Some(self.trace_keymap_route::<TRACE>(
+                        surface,
+                        target,
+                        RoutingVerdict::Command,
+                    ));
                 }
                 if repeat {
-                    return pending
+                    let matched = pending
                         .strokes
                         .last()
-                        .is_some_and(|last| last.matches(stroke))
-                        .then_some(RoutingVerdict::ChordPrefix);
+                        .is_some_and(|last| last.matches(stroke));
+                    return matched.then(|| {
+                        self.trace_keymap_route::<TRACE>(
+                            surface,
+                            target,
+                            RoutingVerdict::ChordPrefix,
+                        )
+                    });
                 }
                 let mut pending = self.input.keymap.pending.remove(index);
                 self.request_anim_frame(surface);
@@ -934,17 +946,22 @@ impl UiTree {
                     pending.candidates = probe.longer;
                     pending.deadline = self.input.keymap.now().saturating_add(CHORD_TIMEOUT);
                     self.input.keymap.pending.insert(index, pending);
-                    return Some(RoutingVerdict::ChordPrefix);
+                    return Some(self.trace_keymap_route::<TRACE>(
+                        surface,
+                        target,
+                        RoutingVerdict::ChordPrefix,
+                    ));
                 }
                 if probe.matched() {
-                    return Some(self.finish_shortcut(probe, &pending.context, stroke));
+                    let verdict = self.finish_shortcut(probe, &pending.context, stroke);
+                    return Some(self.trace_keymap_route::<TRACE>(surface, target, verdict));
                 }
             }
         }
         if let Some(context) = hover {
             let probe = self.probe_keymap(&context, None, stroke, repeat, editing);
             if probe.matched() {
-                return Some(self.claim_shortcut(probe, context, stroke));
+                return Some(self.claim_shortcut::<TRACE>(probe, context, stroke));
             }
         }
         let context = focus_context.unwrap_or_else(|| {
@@ -953,20 +970,48 @@ impl UiTree {
         let probe = self.probe_keymap(&context, None, stroke, repeat, editing);
         probe
             .matched()
-            .then(|| self.claim_shortcut(probe, context, stroke))
+            .then(|| self.claim_shortcut::<TRACE>(probe, context, stroke))
     }
 
-    fn claim_shortcut(
+    fn trace_keymap_route<const TRACE: bool>(
+        &mut self,
+        surface: NodeId,
+        (target, route): (NodeId, CommandRoute),
+        verdict: RoutingVerdict,
+    ) -> RoutingVerdict {
+        if TRACE {
+            if route == CommandRoute::Hover {
+                self.trace_hit_path(surface, Some(target));
+            }
+            if self
+                .input
+                .shortcut_availability
+                .as_ref()
+                .is_some_and(|state| *state != CommandAvailability::Enabled)
+            {
+                self.trace_decision(RoutingReason::Ineligible, Some(target), Some(target));
+            } else {
+                self.trace_decision(RoutingReason::Routed, None, Some(target));
+            }
+        }
+        verdict
+    }
+
+    fn claim_shortcut<const TRACE: bool>(
         &mut self,
         probe: ShortcutProbe,
         context: CommandContext,
         stroke: &KeyStroke,
     ) -> RoutingVerdict {
+        let surface = context.surface;
+        let target = (context.target(), context.route());
         if probe.longer.is_empty() {
-            return self.finish_shortcut(probe, &context, stroke);
+            let verdict = self.finish_shortcut(probe, &context, stroke);
+            return self.trace_keymap_route::<TRACE>(surface, target, verdict);
         }
         let Ok(timer) = self.reserve_mount_timer(context.target) else {
-            return self.finish_shortcut(probe, &context, stroke);
+            let verdict = self.finish_shortcut(probe, &context, stroke);
+            return self.trace_keymap_route::<TRACE>(surface, target, verdict);
         };
         self.discard_key_chords(|_, pending| {
             pending.context.seat == context.seat && pending.context.domain() == context.domain()
@@ -980,7 +1025,7 @@ impl UiTree {
             deadline: self.input.keymap.now().saturating_add(CHORD_TIMEOUT),
             candidates: probe.longer,
         });
-        RoutingVerdict::ChordPrefix
+        self.trace_keymap_route::<TRACE>(surface, target, RoutingVerdict::ChordPrefix)
     }
 
     fn finish_shortcut(
@@ -1208,7 +1253,14 @@ mod tests {
                     || tree.focused_for_seat(seat) == Some(target)
             );
             tree.with_input_origin(surface, seat, |tree| {
-                tree.dispatch_keymap(surface, Some(target), target, &stroke(code), false, None)
+                tree.dispatch_keymap::<false>(
+                    surface,
+                    Some(target),
+                    target,
+                    &stroke(code),
+                    false,
+                    None,
+                )
             })
         };
         let first = SeatId::PRIMARY;

@@ -302,20 +302,21 @@ impl UiTree {
         dispatch.active = previous;
         if let Some(entry) = dispatch.entry(index) {
             entry.final_target = entry.final_target.or(response.target);
-            entry.outcome = if response.consumed
+            let handled = response.consumed || entry.outcome == RoutingOutcome::Handled;
+            entry.outcome = if handled
                 && entry.blocked_by.is_some()
                 && !matches!(
                     entry.reason,
                     RoutingReason::WheelHandler | RoutingReason::Scrolled
                 ) {
                 RoutingOutcome::Blocked
-            } else if response.consumed {
+            } else if handled {
                 RoutingOutcome::Handled
             } else {
                 RoutingOutcome::Passed
             };
             if entry.reason == RoutingReason::NoTarget && entry.final_target.is_some() {
-                entry.reason = if response.consumed {
+                entry.reason = if handled {
                     RoutingReason::Routed
                 } else {
                     RoutingReason::NoHandler
@@ -366,6 +367,21 @@ impl UiTree {
         }
     }
 
+    pub(super) fn trace_path(&mut self, path: &[NodeId]) {
+        if let Some(entry) = self.active_routing_entry() {
+            entry.hit_target = path.first().copied();
+            entry.hit_path.clear();
+            entry.hit_path.extend_from_slice(path);
+        }
+    }
+
+    pub(super) fn trace_handler(&mut self, target: NodeId) {
+        if let Some(entry) = self.active_routing_entry() {
+            entry.final_target = Some(target);
+            entry.outcome = RoutingOutcome::Handled;
+        }
+    }
+
     pub(crate) fn trace_decision(
         &mut self,
         reason: RoutingReason,
@@ -387,6 +403,9 @@ impl UiTree {
         scroll_target: NodeId,
         axes: [Option<ScrollDecision>; 2],
     ) {
+        if self.input.trace_dispatch.active.is_none() {
+            return;
+        }
         let scroll_limit = self.scroll_limit(scroll_target);
         let overscroll_behavior = self.styles.flags[scroll_target].overscroll_behavior;
         if let Some(entry) = self.active_routing_entry() {
@@ -431,6 +450,11 @@ impl UiTree {
         let final_target = self.focused_for_seat(seat);
         let mut entry = RoutingTraceEntry::new(RoutingEvent::Focus(cause), surface, seat);
         entry.hit_target = requested;
+        if let Some(requested) = requested {
+            entry
+                .hit_path
+                .extend(self.routed_ancestors(surface, requested));
+        }
         entry.final_target = final_target;
         if let Some((reason, id)) = block {
             entry.reason = reason;

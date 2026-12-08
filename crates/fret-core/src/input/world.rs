@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use fret_render::UiSurface;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -177,37 +179,45 @@ impl UiTree {
         if let InputEvent::KeyedScrollCancel { sample, .. } = &mut sample.event {
             sample.point = mapping.logical_point(sample.point);
         }
-        let Some(pointer) = sample.event.pointer() else {
+        let Some((id, phase, physical_point)) = sample
+            .event
+            .pointer()
+            .map(|pointer| (pointer.id, pointer.phase, pointer.point))
+        else {
             return self.dispatch_classified_surface_pointer(root, sample.event, options);
         };
-        let owned = match pointer.phase {
+        let owned = match phase {
             PointerPhase::Move(_) | PointerPhase::Up(_) => self.input.buttons.iter().any(|press| {
                 press.device == InputDeviceId::DEFAULT
-                    && press.key.0 == pointer.id
+                    && press.key.0 == id
                     && press.surface == Some(root)
             }),
             PointerPhase::Down(PointerButton::Secondary) => {
-                self.capture(pointer.id)
+                self.capture(id)
                     .is_some_and(|capture| capture.surface == root)
                     || self
-                        .legacy_transfer(pointer.id)
+                        .legacy_transfer(id)
                         .is_some_and(|(_, transfer)| transfer.root == root)
             }
             PointerPhase::TrackpadScroll(_, _, ScrollPhase::Ended | ScrollPhase::Cancelled) => true,
             _ => false,
         };
         let point = if owned {
-            mapping.logical_point(pointer.point)
-        } else if let Some(point) = mapping.hit_point(pointer.point) {
+            mapping.logical_point(physical_point)
+        } else if let Some(point) = mapping.hit_point(physical_point) {
             point
         } else {
-            if matches!(pointer.phase, PointerPhase::Move(_)) {
-                self.forget_pointer_in(root, pointer.id);
+            if matches!(phase, PointerPhase::Move(_)) {
+                self.forget_pointer_in(root, id);
             }
             self.start_number_wheel_dispatch();
             return self.finish_input_dispatch(root, sample.event.seat(), InputResponse::default());
         };
-        let phase = match pointer.phase {
+        if let InputEvent::Pen(pen) = &mut sample.event {
+            Arc::make_mut(pen).map_surface(mapping, point);
+            return self.dispatch_classified_surface_pointer(root, sample.event, options);
+        }
+        let phase = match phase {
             PointerPhase::Move(delta) => PointerPhase::Move(delta.map(|px| px / mapping.scale())),
             PointerPhase::Wheel(delta, modifiers) => {
                 PointerPhase::Wheel(delta.map(|px| px / mapping.scale()), modifiers)
@@ -217,7 +227,7 @@ impl UiTree {
             }
             other => other,
         };
-        self.dispatch_classified_surface_pointer(root, phase.at(pointer.id, point), options)
+        self.dispatch_classified_surface_pointer(root, phase.at(id, point), options)
     }
 
     /// Dispatch on one candidate surface during HUD/world/scene arbitration. A surface that
@@ -250,8 +260,8 @@ impl UiTree {
         event: InputEvent,
         options: DispatchOptions<'_>,
     ) -> InputResponse {
-        let pointer = event.pointer();
-        let hover = match pointer.map(|pointer| pointer.phase) {
+        let pointer = event.pointer().map(|pointer| (pointer.id, pointer.phase));
+        let hover = match pointer.map(|(_, phase)| phase) {
             Some(
                 PointerPhase::Move(_)
                 | PointerPhase::Down(PointerButton::Primary)
@@ -261,21 +271,21 @@ impl UiTree {
         };
         let response = self.dispatch_classified_input(root, event, options, hover);
         if !response.consumed
-            && let Some(pointer) = pointer
+            && let Some((id, phase)) = pointer
         {
-            if let PointerPhase::Down(button) = pointer.phase {
+            if let PointerPhase::Down(button) = phase {
                 self.input.buttons.retain(|press| {
                     press.device != InputDeviceId::DEFAULT
-                        || press.key != (pointer.id, button)
+                        || press.key != (id, button)
                         || press.surface != Some(root)
                 });
-                self.clear_outside_press(root, pointer.id, button);
+                self.clear_outside_press(root, id, button);
             }
             if matches!(
-                pointer.phase,
+                phase,
                 PointerPhase::Move(_) | PointerPhase::Down(PointerButton::Primary)
             ) {
-                self.forget_pointer_in(root, pointer.id);
+                self.forget_pointer_in(root, id);
             }
         }
         response

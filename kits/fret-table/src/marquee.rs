@@ -149,7 +149,7 @@ impl Table {
             return false;
         }
         self.prepare_rows();
-        self.prepare_row_axis_for_reveal();
+        self.update_row_axis();
         let rows = overlapping(
             self.row_axis.as_ref().expect("initialized row axis"),
             interval(marquee, 1),

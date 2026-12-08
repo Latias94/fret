@@ -468,7 +468,8 @@ impl DragNumber {
             return (self.allow_empty || *accepted == UiValue::Null)
                 .then(|| EditProposal::absolute(UiValue::Null, phase, reason));
         }
-        let text = text.strip_suffix(self.unit.as_str()).unwrap_or(text).trim();
+        let unit = self.unit.as_str();
+        let text = text.strip_suffix(unit).unwrap_or(text).trim();
         let mixed = *accepted == UiValue::Null;
         let (operator, expression) = if let Some(rest) = text.strip_prefix("+=") {
             (Some(b'+'), rest)
@@ -485,8 +486,8 @@ impl DragNumber {
         } else if let Some(rest) = text.strip_prefix('/') {
             (Some(b'/'), rest)
         } else if self.relative
-            && mixed
             && let Some(rest) = text.strip_prefix('+')
+            && (mixed || rest.starts_with(char::is_whitespace))
         {
             (Some(b'+'), rest)
         } else if self.relative
@@ -497,11 +498,14 @@ impl DragNumber {
         } else {
             (None, text)
         };
-        let mut arithmetic = Arithmetic(expression);
-        let operand = arithmetic.sum(0)?;
-        if !arithmetic.0.trim().is_empty() {
-            return None;
-        }
+        // Keep arithmetic precedence when the authored unit overlaps math syntax.
+        let operand = Arithmetic::evaluate(expression, "").or_else(|| {
+            if unit.is_empty() {
+                None
+            } else {
+                Arithmetic::evaluate(expression, unit)
+            }
+        })?;
         let Some(operator) = operator else {
             return self
                 .in_domain(operand)
@@ -912,9 +916,18 @@ pub(crate) fn step_factor(modifiers: Modifiers) -> f64 {
     }
 }
 
-struct Arithmetic<'a>(&'a str);
+struct Arithmetic<'a> {
+    rest: &'a str,
+    unit: &'a str,
+}
 
-impl Arithmetic<'_> {
+impl<'a> Arithmetic<'a> {
+    fn evaluate(rest: &'a str, unit: &'a str) -> Option<f64> {
+        let mut arithmetic = Self { rest, unit };
+        let value = arithmetic.sum(0)?;
+        arithmetic.rest.trim().is_empty().then_some(value)
+    }
+
     fn sum(&mut self, depth: u8) -> Option<f64> {
         let mut value = self.product(depth)?;
         loop {
@@ -963,15 +976,22 @@ impl Arithmetic<'_> {
             let value = self.sum(depth + 1)?;
             self.consume(')').then_some(value)?
         } else {
-            self.number()?
+            let value = self.number()?;
+            if !self.unit.is_empty()
+                && let Some(rest) = self.rest.trim_start().strip_prefix(self.unit)
+                && rest.trim_start().starts_with(['+', '-', '*', '/', ')'])
+            {
+                self.rest = rest;
+            }
+            value
         };
         Some(value * sign)
     }
 
     fn consume(&mut self, token: char) -> bool {
-        self.0 = self.0.trim_start();
-        if let Some(rest) = self.0.strip_prefix(token) {
-            self.0 = rest;
+        self.rest = self.rest.trim_start();
+        if let Some(rest) = self.rest.strip_prefix(token) {
+            self.rest = rest;
             true
         } else {
             false
@@ -980,34 +1000,37 @@ impl Arithmetic<'_> {
 
     fn number(&mut self) -> Option<f64> {
         if self
-            .0
+            .rest
             .get(..2)
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("pi"))
         {
-            self.0 = &self.0[2..];
+            self.rest = &self.rest[2..];
             return Some(std::f64::consts::PI);
         }
         let mantissa = self
-            .0
+            .rest
             .bytes()
             .take_while(|byte| byte.is_ascii_digit() || *byte == b'.')
             .count();
         let mut end = mantissa;
-        let bytes = self.0.as_bytes();
+        let bytes = self.rest.as_bytes();
         if matches!(bytes.get(end), Some(b'e' | b'E')) {
-            end += 1;
-            end += usize::from(matches!(bytes.get(end), Some(b'+' | b'-')));
-            end += bytes[end..]
+            let mut exponent = end + 1;
+            exponent += usize::from(matches!(bytes.get(exponent), Some(b'+' | b'-')));
+            let digits = bytes[exponent..]
                 .iter()
                 .take_while(|byte| byte.is_ascii_digit())
                 .count();
+            if digits > 0 {
+                end = exponent + digits;
+            }
         }
-        let (number, rest) = self.0.split_at(end);
+        let (number, rest) = self.rest.split_at(end);
         let value = number
             .parse::<f64>()
             .ok()
             .filter(|value| value.is_finite())?;
-        self.0 = rest;
+        self.rest = rest;
         Some(value)
     }
 }
