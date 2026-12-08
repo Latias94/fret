@@ -9,8 +9,8 @@ use std::{
 use fret_base::{NodePool, NodeSlotToken, VirtualFocus, VirtualFocusRequest};
 use fret_core::{
     DragEffect, DragPreview, DragPreviewContent, FocusMode, NavDirection, NodeId, NodeKind,
-    NodeStyle, OccupantId, PointerFilter, PointerId, PseudoState, SeatId, TreeError, TreeId,
-    UiAction, UiTree,
+    NodeStyle, OccupantId, PointerFilter, PointerId, PseudoState, SeatId, SpringLoad,
+    SpringLoadEvent, TreeError, TreeId, UiAction, UiTree,
     behaviors::{Interaction, SelectionMode},
     input::{ControlKeys, DragKindId, DragPayload, DragSession, DropTarget, DropZone, DropZones},
     layout::{EdgeInsets, Length, Position},
@@ -39,6 +39,7 @@ pub(crate) struct Slots {
     pub(super) selection_presses: HashMap<PointerId, OccupantId>,
     drag_mapper: Option<DragPayloadMapper>,
     payloads: HashMap<NodeId, Option<DragPayload>>,
+    spring_targets: HashMap<GridSlot, SpringLoad>,
     focus: VirtualFocus<RowKey>,
     focus_revealed: Option<u64>,
     focus_ready: Option<ReadyFocus>,
@@ -118,6 +119,7 @@ impl Default for Slots {
             selection_presses: HashMap::new(),
             drag_mapper: None,
             payloads: HashMap::new(),
+            spring_targets: HashMap::new(),
             focus: VirtualFocus::default(),
             focus_revealed: None,
             focus_ready: None,
@@ -198,6 +200,42 @@ impl Grid {
     /// Restores the grid's default item payloads at the next `sync_nodes`.
     pub fn clear_drag_payload_mapper(&mut self) {
         self.slots.drag_mapper = None;
+    }
+
+    /// Configures an item or category header to activate on transfer hover. The setting
+    /// follows the model key across virtualization and takes effect on the next node sync.
+    pub fn set_spring_load(&mut self, slot: GridSlot, config: Option<SpringLoad>) -> bool {
+        let Some(config) = config else {
+            return self.slots.spring_targets.remove(&slot).is_some();
+        };
+        let exists = match &slot {
+            GridSlot::Item(key) => self.item(key).is_some(),
+            GridSlot::Header(key) => self.category(key).is_some(),
+            GridSlot::Empty(_) => false,
+        };
+        if !exists {
+            return false;
+        }
+        self.slots.spring_targets.insert(slot, config);
+        true
+    }
+
+    /// Takes a ready dwell for this grid after Core advances its injected clock. The
+    /// host can expand the category or open the item while the transfer remains active.
+    pub fn take_spring_load(&self, tree: &mut UiTree) -> Option<(GridSlot, SpringLoadEvent)> {
+        self.slot_parent_in(tree)?;
+        let event = tree.take_spring_load_matching(|event| {
+            self.slots
+                .targets
+                .get(&event.target.node)
+                .is_some_and(|resident| {
+                    resident.token.occupant() == event.target
+                        && self.slots.spring_targets.contains_key(&resident.tile.slot)
+                })
+        })?;
+        let resident = self.slots.targets.get(&event.target.node)?;
+        self.slots.resident_occupant(tree, resident)?;
+        Some((resident.tile.slot.clone(), event))
     }
 
     pub(crate) fn slot_nodes(&self) -> impl Iterator<Item = NodeId> + '_ {
@@ -420,7 +458,8 @@ impl Grid {
         self.slots.focus.cancel(seat);
     }
 
-    pub(super) fn reset_sessions(&mut self) {
+    pub(super) fn reset_sessions(&mut self, tree: &mut UiTree) {
+        self.reset_marquee_drag(tree);
         self.slots.focus.clear();
         self.slots.focus_revealed = None;
         self.slots.focus_ready = None;
@@ -447,6 +486,7 @@ impl Grid {
             .retain(|request| self.slots.parent == Some(owner) && request.is_current(tree, parent));
         self.prune_focus();
         self.reveal_pending_focus(tree);
+        self.refresh_marquee(tree);
         let focused_before = self
             .slots
             .focus
@@ -553,6 +593,7 @@ impl Grid {
                         previous,
                     } if *previous != Some(*key) => {
                         self.slots.payloads.remove(node);
+                        tree.set_spring_load(*node, None);
                         let item = matches!(&key.slot, GridSlot::Item(_));
                         if let GridSlot::Item(key) = &key.slot {
                             self.sync_slot_drag(tree, *node, key, true, group_payload.as_ref());
@@ -669,9 +710,7 @@ impl Grid {
             if let GridSlot::Item(key) = &tile.slot {
                 self.sync_slot_drag(tree, node, key, false, group_payload.as_ref());
             }
-            let selected =
-                matches!(&tile.slot, GridSlot::Item(key) if self.selected().contains(key));
-            tree.set_pseudo_state(node, PseudoState::SELECTED, selected);
+            tree.set_spring_load(node, self.slots.spring_targets.get(&tile.slot).copied());
             let token = self
                 .slots
                 .pool
@@ -685,6 +724,9 @@ impl Grid {
                     generation: slot_key.generation,
                 },
             );
+            let selected =
+                matches!(&tile.slot, GridSlot::Item(key) if self.marquee_selected(tree, key));
+            tree.set_pseudo_state(node, PseudoState::SELECTED, selected);
         }
         if let Some((_, row_node)) = current_row {
             order_children(tree, row_node, &mut row_order)?;
@@ -920,7 +962,7 @@ impl Grid {
         self.slots.tree = None;
         self.slots.targets.clear();
         self.slots.payloads.clear();
-        self.reset_sessions();
+        self.reset_sessions(tree);
     }
 
     pub(super) fn publish_collection_semantics(&mut self, tree: &mut UiTree, parent: NodeId) {
@@ -974,7 +1016,7 @@ impl Grid {
                 tree.set_pseudo_state(
                     occupant.node,
                     PseudoState::SELECTED,
-                    self.selected().contains(key),
+                    self.marquee_selected(tree, key),
                 );
             }
         }
@@ -1734,7 +1776,7 @@ fn publish_semantics(
         .unwrap_or_default();
 }
 
-fn set_slot_geometry(
+pub(super) fn set_slot_geometry(
     tree: &mut UiTree,
     node: NodeId,
     rect: crate::GridRect,

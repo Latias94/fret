@@ -514,9 +514,9 @@ fn selection_uses_dispatched_clicks_and_arrows_without_realizing_the_range() {
         let down = PointerPhase::Down(PointerButton::Primary).at(PointerId::Mouse, point);
         let up = PointerPhase::Up(PointerButton::Primary).at(PointerId::Mouse, point);
         let mut response = tree.dispatch(root, down.clone(), Default::default());
-        assert!(!grid.handle_selection_input(&tree, &down, &mut response));
+        assert!(!grid.handle_selection_input(&mut tree, &down, &mut response));
         let mut response = tree.dispatch(root, up.clone(), Default::default());
-        assert!(grid.handle_selection_input(&tree, &up, &mut response));
+        assert!(grid.handle_selection_input(&mut tree, &up, &mut response));
     };
     click(&mut grid, [5.0, 5.0], Modifiers::default());
     click(&mut grid, [45.0, 5.0], Modifiers::PRIMARY);
@@ -535,7 +535,7 @@ fn selection_uses_dispatched_clicks_and_arrows_without_realizing_the_range() {
     };
     let mut response = tree.dispatch(root, arrow.clone(), Default::default());
     assert_eq!(tree.input_control_key(), Some(root));
-    assert!(grid.handle_selection_input(&tree, &arrow, &mut response));
+    assert!(grid.handle_selection_input(&mut tree, &arrow, &mut response));
     assert_selected(&grid, &["2", "3", "4"]);
     assert_eq!(grid.scroll_offset(), [0.0, 20.0]);
     assert!(grid.node(&GridSlot::Item("4".into())).is_none());

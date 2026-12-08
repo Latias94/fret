@@ -546,16 +546,20 @@ impl Grid {
     /// releases so selection can validate the pressed occupant. Sync to publish the active item.
     pub fn handle_selection_input(
         &mut self,
-        tree: &UiTree,
+        tree: &mut UiTree,
         event: &InputEvent,
         response: &mut InputResponse,
     ) -> bool {
-        !self.selection.bound && self.route_selection_input(tree, event, response)
+        let handled = !self.selection.bound && self.route_selection_input(tree, event, response);
+        if handled && let Some(parent) = self.slot_parent_in(tree) {
+            self.publish_selection(tree, parent);
+        }
+        handled
     }
 
     pub(super) fn route_selection_input(
         &mut self,
-        tree: &UiTree,
+        tree: &mut UiTree,
         event: &InputEvent,
         response: &mut InputResponse,
     ) -> bool {
@@ -563,6 +567,9 @@ impl Grid {
             return false;
         };
         let seat = event.seat();
+        if let Some(handled) = self.route_marquee(tree, parent, event, response) {
+            return handled;
+        }
         if let InputEvent::PointerUp {
             id,
             button: PointerButton::Primary,
@@ -746,7 +753,8 @@ impl Grid {
                 } else {
                     Modifiers::default()
                 };
-                self.move_for_seat(Some(tree), seat, *direction, modifiers);
+                response.consumed = self.navigate_grid(tree, parent, seat, *direction, modifiers);
+                return response.consumed;
             }
             InputEvent::TextCommit(_) => {
                 return self.handle_typeahead(tree, event, response, parent);
@@ -869,7 +877,8 @@ impl Grid {
         let items = self.items(tree, seat);
         let current = self
             .selection_cursor_for_seat(seat)
-            .or_else(|| self.selected().cursor(seat)?.range_head.as_ref());
+            .or_else(|| self.selected().cursor(seat)?.range_head.as_ref())
+            .filter(|key| self.locations.contains_key(*key));
         let key = match current {
             Some(current) => match items.neighbor(current, direction, &mut desired) {
                 Some(next) => next,
@@ -885,6 +894,40 @@ impl Grid {
             None => items.edge(false)?.clone(),
         };
         self.move_to_item(tree, seat, key, modifiers, desired)
+    }
+
+    fn navigate_grid(
+        &mut self,
+        tree: &mut UiTree,
+        parent: NodeId,
+        seat: SeatId,
+        direction: NavDirection,
+        modifiers: Modifiers,
+    ) -> bool {
+        let surface = tree.interaction_root(parent);
+        let focused_item = tree
+            .focused_for_seat(seat)
+            .and_then(|node| self.item_at_node(tree, parent, node))
+            .and_then(|occupant| self.resident_item(tree, occupant.node))
+            .filter(|key| self.selection_cursor_for_seat(seat) != Some(key))
+            .cloned();
+        if let Some(key) = focused_item {
+            self.set_cursor_for_seat(seat, key);
+        }
+        let before = self.scroll;
+        let moved = self
+            .move_for_seat(Some(tree), seat, direction, modifiers)
+            .is_some();
+        if moved || before != self.scroll {
+            // The grid owns directional focus. Its visible active descendant follows the
+            // cursor once sync realizes the target, even when focus started in a cell.
+            if tree.focused_for_seat(seat) != Some(parent) {
+                let _ = tree.navigate_focus_for_seat(surface, seat, parent);
+            }
+            tree.request_anim_frame(surface);
+            return true;
+        }
+        tree.continue_nav_at_boundary(surface, seat, parent, direction)
     }
 
     fn move_page(&mut self, tree: &UiTree, seat: SeatId, down: bool, modifiers: Modifiers) {
@@ -972,31 +1015,59 @@ impl Grid {
         true
     }
 
-    /// Selects items intersecting a content-space rectangle and immediately commits the selection.
-    /// Add `scroll_offset()` to viewport-local pointer coordinates to include scrolling.
-    pub fn select_marquee(&mut self, start: [f64; 2], end: [f64; 2], additive: bool) {
-        if self.selection.bound {
-            return;
-        }
+    /// Commits a standalone content-space marquee. Mounted selection ports use
+    /// [`crate::GridMounts::select_marquee`]. Returns whether the rectangle was handled.
+    pub fn select_marquee(&mut self, start: [f64; 2], end: [f64; 2], additive: bool) -> bool {
+        !self.selection.bound && self.commit_marquee(None, SeatId::PRIMARY, start, end, additive)
+    }
+
+    pub(super) fn commit_marquee(
+        &mut self,
+        tree: Option<&UiTree>,
+        seat: SeatId,
+        start: [f64; 2],
+        end: [f64; 2],
+        additive: bool,
+    ) -> bool {
         let Some(bands) = self.marquee_bands(start, end) else {
-            return;
+            return false;
         };
-        if !additive {
-            self.clear_selection();
+        let items = self.items(tree, seat);
+        let limit = if self.selected().mode() == SelectionMode::Single {
+            1
+        } else {
+            usize::MAX
+        };
+        let mut keys: Vec<_> = items
+            .marquee(bands)
+            .filter(|key| items.eligibility(key).is_selectable())
+            .take(limit)
+            .cloned()
+            .collect();
+        let endpoint = keys.last().cloned();
+        if additive {
+            if limit == 1 && !self.selected().is_empty() {
+                return true;
+            }
+            keys.extend(self.selected().iter().cloned());
         }
-        let seat = SeatId::PRIMARY;
-        self.apply_marquee(None, seat, bands);
-        self.finish_marquee(seat);
-        if let Some(last) = self.selection.delta.added.last().cloned() {
-            self.selection.core.set_cursor(
-                seat,
-                SeatSelectionCursor {
-                    anchor: Some(last.clone()),
-                    range_head: Some(last.clone()),
-                },
-            );
-            self.set_cursor_for_seat(seat, last);
+        self.selection.marquees.clear();
+        self.selection
+            .core
+            .select_all(&SelectionKeys(&keys), &mut self.selection.delta);
+        self.set_selection_anchor(
+            seat,
+            SeatSelectionCursor {
+                anchor: endpoint.clone(),
+                range_head: endpoint.clone(),
+            },
+        );
+        if let Some(key) = endpoint {
+            self.set_cursor_for_seat(seat, key);
+        } else if !additive {
+            self.selection.active.remove(&seat);
         }
+        true
     }
 
     /// Previews an additive marquee for `seat`. An empty rectangle retracts the preview.
@@ -1037,7 +1108,26 @@ impl Grid {
         );
     }
 
-    fn marquee_bands(&self, start: [f64; 2], end: [f64; 2]) -> Option<[Range<usize>; 2]> {
+    pub(super) fn single_marquee_key(
+        &self,
+        tree: &UiTree,
+        bands: [Range<usize>; 2],
+    ) -> Option<RowKey> {
+        if self.selected().mode() != SelectionMode::Single {
+            return None;
+        }
+        let items = self.items(Some(tree), SeatId::PRIMARY);
+        items
+            .marquee(bands)
+            .find(|key| items.eligibility(key).is_selectable())
+            .cloned()
+    }
+
+    pub(super) fn marquee_bands(
+        &self,
+        start: [f64; 2],
+        end: [f64; 2],
+    ) -> Option<[Range<usize>; 2]> {
         start.into_iter().chain(end).all(f64::is_finite).then(|| {
             std::array::from_fn(|axis| {
                 self.geometry.axes[axis]

@@ -388,3 +388,134 @@ fn changing_multiple_retires_the_pending_write_and_limits_host_readback() {
         UiAction::SetPath { phase: EditPhase::Commit, mode: EditMode::Absolute(UiValue::U64(7)), .. }
     )));
 }
+
+#[test]
+fn bound_marquee_commits_offscreen_keys_and_settles_host_readback() {
+    let mut fixture = MountedGrid::new(
+        "multiple: true\nselection <=> picked\noverscan: 0",
+        UiValue::List([UiValue::I64(7)].into()),
+    );
+    let items = (0..12)
+        .map(|key| GridItem {
+            key: RowKey::Int(key),
+            value: UiValue::I64(key),
+        })
+        .collect();
+    let grid = fixture.grids.get_mut(fixture.node).unwrap();
+    grid.set_sections(vec![GridSection {
+        items,
+        ..Default::default()
+    }])
+    .unwrap();
+    grid.sync_nodes(&mut fixture.tree, fixture.node, &[], |_, _| {})
+        .unwrap();
+    assert!(grid.node(&GridSlot::Item(RowKey::Int(9))).is_none());
+
+    let expected = UiValue::List([1, 4, 7, 10].map(UiValue::I64).into());
+    assert!(fixture.grids.select_marquee(
+        &mut fixture.tree,
+        &mut fixture.store,
+        fixture.node,
+        [40.0, 0.0],
+        [80.0, 96.0],
+        false,
+    ));
+    let selected = fixture.grids.get(fixture.node).unwrap().selected();
+    assert!(selected.contains(&RowKey::Int(7)));
+    assert_eq!(selected.len(), 1);
+    let actions = fixture.publish();
+    let [begin, commit] = actions.as_slice() else {
+        panic!("expected one selection transaction: {actions:?}")
+    };
+    let key = fixture.grids.selection_edit_key(&commit.action).unwrap();
+    for (event, expected_phase, value) in [
+        (
+            begin,
+            EditPhase::Begin,
+            UiValue::List([UiValue::I64(7)].into()),
+        ),
+        (commit, EditPhase::Commit, expected.clone()),
+    ] {
+        assert!(
+            matches!(event.action, UiAction::SetPath { source, path, phase, mode: EditMode::Absolute(ref next), tx, .. }
+            if source == fixture.node && path == fixture.picked && phase == expected_phase && *next == value && tx.0 == key.tx)
+        );
+    }
+    fixture.update(expected.clone());
+    assert!(fixture.grids.acknowledge_selection_write(
+        &mut fixture.tree,
+        fixture.node,
+        key,
+        WriteOutcome::Accepted {
+            canonical: expected,
+            revision: fixture.store.revision(fixture.picked).unwrap()
+        },
+    ));
+    let selected = fixture.grids.get(fixture.node).unwrap().selected();
+    assert_eq!(selected.len(), 4);
+    assert!(
+        [1, 4, 7, 10]
+            .iter()
+            .all(|key| selected.contains(&RowKey::Int(*key)))
+    );
+    assert_eq!(
+        selected.cursor(SeatId::PRIMARY).unwrap().range_head,
+        Some(RowKey::Int(10))
+    );
+}
+
+#[test]
+fn bound_pointer_marquee_cancels_without_a_host_write() {
+    use fret_core::PseudoState;
+
+    for cancel in [
+        InputEvent::KeyDown {
+            stroke: KeyStroke::logical(KeyCode::Escape, Modifiers::default()),
+            repeat: false,
+        },
+        InputEvent::PointerCancel {
+            id: PointerId::Mouse,
+        },
+    ] {
+        let mut fixture = MountedGrid::new(
+            "multiple: true\nselection <=> picked",
+            UiValue::List([UiValue::I64(7)].into()),
+        );
+        let grid = fixture.grids.get_mut(fixture.node).unwrap();
+        grid.set_drag_payload_mapper(|_| None);
+        grid.sync_nodes(&mut fixture.tree, fixture.node, &[], |_, _| {})
+            .unwrap();
+        fixture
+            .tree
+            .layout(LayoutPass::new(ViewportMetrics::new([120.0, 24.0])));
+        let target = fixture
+            .grids
+            .get(fixture.node)
+            .unwrap()
+            .node(&GridSlot::Item(RowKey::from("7")))
+            .unwrap();
+        assert!(
+            !fixture
+                .send(PointerPhase::Down(PointerButton::Primary).at(PointerId::Mouse, [42.0, 2.0]))
+        );
+        assert!(fixture.send(PointerPhase::Move([40.0, 20.0]).at(PointerId::Mouse, [82.0, 22.0])));
+        assert!(
+            fixture
+                .tree
+                .pseudo_state(target)
+                .contains(PseudoState::SELECTED)
+        );
+        assert!(fixture.publish().is_empty());
+        assert!(fixture.send(cancel));
+        assert!(fixture.tree.pointer_capture(PointerId::Mouse).is_none());
+        assert!(
+            !fixture
+                .tree
+                .pseudo_state(target)
+                .contains(PseudoState::SELECTED)
+        );
+        fixture.send(PointerPhase::Up(PointerButton::Primary).at(PointerId::Mouse, [82.0, 22.0]));
+        assert!(fixture.publish().is_empty());
+        fixture.assert_selection(&[RowKey::Int(7)]);
+    }
+}
