@@ -127,6 +127,8 @@ template AppRegisteredCommand {
 export template CommandPalette {
     param inout query: String? = null
     param items: List<CommandItem>? = null
+    /// Use the host-supplied command-palette.options window and collection model.
+    param virtualized: Bool = false
     param inout open: Bool = false
     param presentation: String = "modal"
     param title: String = "Command palette"
@@ -144,13 +146,13 @@ export template CommandPalette {
     @tokens {
         command-palette.matches: filter_contains(items, "label", query ?? local_query)
     }
-    command_palette &command_palette @part(root) ...root {
+    command_palette &command_palette @part(root) @virtual(adapter: "command-palette.options", when: virtualized) ...root {
         class: "app-command-palette"
         open <=>? open
         query: query
         presentation: presentation
         placement-inset: $(space.xl)
-        authored-results: items != null || has_slot("results")
+        authored-results: virtualized || items != null || has_slot("results")
         scrim-color: $(scrim.modal)
         backdrop-blur: presentation != "embedded" && ($(env.high-contrast) != true) && ($(env.reduced-transparency) != true) ? $(overlay.blur) : 0
         if (presentation != "embedded" || has_slot("trigger")) {
@@ -218,7 +220,7 @@ export template CommandPalette {
                 class: "app-command-results"
                 max-height: results_height
                 overscroll-behavior: "contain"
-                if (!has_slot("results") || items != null) {
+                if (virtualized || !has_slot("results") || items != null) {
                     text &command_palette_empty @part(empty) {
                         class: "app-command-empty"
                         role: "status"
@@ -226,11 +228,8 @@ export template CommandPalette {
                         value: empty_label
                     }
                 }
-                slot results(
-                    search_query: query ?? local_query,
-                    matches: $(command-palette.matches),
-                ) {
-                    for item in (items) key (item.id) {
+                if (virtualized) {
+                    for item @virtual(adapter: "command-palette.options", capacity: 64) {
                         button &command_palette_item @part(option) {
                             key: "command_palette_item"
                             item-key: item.id
@@ -250,13 +249,39 @@ export template CommandPalette {
                             }
                         }
                     }
-                    if (items == null) {
-                        AppRegisteredCommand &command_slot_1()
-                        AppRegisteredCommand &command_slot_2()
-                        AppRegisteredCommand &command_slot_3()
-                        AppRegisteredCommand &command_slot_4()
-                        AppRegisteredCommand &command_slot_5()
-                        AppRegisteredCommand &command_slot_6()
+                } else {
+                    slot results(
+                        search_query: query ?? local_query,
+                        matches: $(command-palette.matches),
+                    ) {
+                        for item in (items) key (item.id) {
+                            button &command_palette_item @part(option) {
+                                key: "command_palette_item"
+                                item-key: item.id
+                                class: "app-command-result"
+                                aria-label: item.label
+                                disabled: item.disabled == true
+                                on click => emit self::select(item.id)
+                                text &command_palette_item_label @part(option-label) {
+                                    class: "app-command-result-label"
+                                    value: item.label
+                                }
+                                if (item.shortcut != null && item.shortcut != "") {
+                                    text &command_palette_item_shortcut {
+                                        class: "app-command-result-shortcut"
+                                        value: item.shortcut
+                                    }
+                                }
+                            }
+                        }
+                        if (items == null) {
+                            AppRegisteredCommand &command_slot_1()
+                            AppRegisteredCommand &command_slot_2()
+                            AppRegisteredCommand &command_slot_3()
+                            AppRegisteredCommand &command_slot_4()
+                            AppRegisteredCommand &command_slot_5()
+                            AppRegisteredCommand &command_slot_6()
+                        }
                     }
                 }
             }

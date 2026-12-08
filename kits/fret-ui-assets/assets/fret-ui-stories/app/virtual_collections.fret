@@ -1,0 +1,61 @@
+// fret-story {"schema": 1, "id": "app.virtual_collections", "title": "Windowed option lists", "symbols": ["Combobox", "Autocomplete", "Select", "CommandPalette"], "viewport": [480, 420]}
+@fret(1)
+
+@story("app.virtual_collections")
+
+import "@fret-ui/app/components/combobox.fret"
+import "@fret-ui/app/components/command_palette.fret"
+import "@fret-ui/app/components/select.fret"
+import "_themes.fret"
+
+// Enable this host path when all four option adapters and their collection models are supplied.
+extern readonly windowed: Bool? = "virtual_collections.enabled"
+
+state project: RowKey? = null
+state search: RowKey = ""
+state workspace: RowKey? = null
+state palette_open: Bool = false
+state command: RowKey? = null
+
+export template Story {
+    let use_window = windowed ?? false
+    let choices: List<ChoiceItem> = [
+        { id: "design", label: "Design" },
+        { id: "archive", label: "Archive", disabled: true },
+        { id: "research", label: "Research" },
+    ]
+    col {
+        width: 100vw
+        min-height: 100vh
+        padding: 24px
+        gap: 16px
+        bg: $(surface.base)
+        Combobox(label: "Project", items: use_window ? [] : choices, value <=> project, virtualized: use_window)
+        Autocomplete(label: "Find a project", items: use_window ? [] : choices, value <=> search, virtualized: use_window)
+        Select(label: "Workspace", options: use_window ? [] : choices, value <=> workspace, virtualized: use_window)
+        CommandPalette(
+            trigger_label: "Open project commands",
+            open <=> palette_open,
+            virtualized: use_window,
+            items: use_window ? null : [
+                { id: "design", label: "Open design", shortcut: "Ctrl+D" },
+                { id: "archive", label: "Open archive", disabled: true },
+                { id: "research", label: "Open research", shortcut: "Ctrl+R" },
+            ],
+        ) {
+            on open => set palette_open = true
+            on dismiss => set palette_open = false
+            on select(key) => {
+                set command = key
+                set palette_open = false
+            }
+        }
+        if (command != null) {
+            text(f"Last command: {command}") {
+                color: $(text.primary)
+                font-family: $(font.ui)
+                font-size: $(font.size-md)
+            }
+        }
+    }
+}
