@@ -41,6 +41,7 @@ state query: String = ""
 export template Story {
     col {
         width: 100%
+        min-height: 100%
         padding: 16px
         gap: 10px
         bg: $(surface.frame)
@@ -73,7 +74,9 @@ export template Story {
         WorkbenchOutliner(query <=> query)
         tree_view @part(tree) {
             aria-label: "Scene row examples"
-            box @part(content) {
+            col @part(content) {
+                width: 100%
+                gap: 2px
                 OutlinerRow(label: "Scene")
                 TreeOutlinerRow
                 WorkbenchOutlinerRow

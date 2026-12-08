@@ -226,15 +226,16 @@ impl DateFieldState {
         } else {
             digits.magnitude
         };
-        let update = if (min..=max).contains(&value) {
+        let valid = (min..=max).contains(&value);
+        let update = if valid {
             self.apply_segment(segment, Some(value), digits.original_day, false)
         } else {
             PickerUpdate::handled()
         };
         let width = if segment == DateSegment::Year { 4 } else { 2 };
-        if digits.count == width || digits.magnitude > max / 10 {
+        if valid && (digits.count == width || digits.magnitude > max / 10) {
             self.move_segment(true);
-        } else {
+        } else if digits.count < width {
             self.digits = Some(digits);
         }
         update

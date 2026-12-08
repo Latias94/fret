@@ -30,6 +30,7 @@ state commands: List<CommandItem> = [
 export template Story {
     col {
         width: 100%
+        min-height: 100%
         padding: 16px
         gap: 10px
         bg: $(surface.frame)
@@ -87,7 +88,7 @@ export template Story {
             font-family: $(font.ui)
         }
         SplitPanel {
-            root { height: 120px }
+            root { height: 140px; flex-shrink: 0 }
             slot first {
                 CanvasEditors
             }

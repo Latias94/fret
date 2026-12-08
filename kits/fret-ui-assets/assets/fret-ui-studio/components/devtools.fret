@@ -53,7 +53,7 @@ layer components {
         flex-shrink: 0
         flex-wrap: "wrap"
         align-items: "center"
-        gap: $(space.xs)
+        gap: $(space.sm)
         padding: $(space.sm)
     }
     style (.studio-devtools-button) {

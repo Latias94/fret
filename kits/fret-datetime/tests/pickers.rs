@@ -600,3 +600,37 @@ fn composite_coordinates_three_editors_in_one_civil_transaction() {
     assert_eq!(state.displayed(), Some(value));
     assert_eq!(state.validation(), None);
 }
+
+#[test]
+fn typing_zero_zero_on_month_or_day_stays_on_segment_and_resets_digits() {
+    use fret_datetime::{DateFieldOptions, DateFieldState, DateSegment};
+
+    let mut field = DateFieldState::new(None, date(15), DateFieldOptions::default()).unwrap();
+    field.set_active_segment(DateSegment::Month);
+
+    // Typing `0` then `0` is out of `1..=12`, so the field must keep focus on Month and reset digits.
+    assert!(field.input_digit(0).handled);
+    assert_eq!(field.active_segment(), DateSegment::Month);
+    assert!(field.input_digit(0).handled);
+    assert_eq!(
+        field.active_segment(),
+        DateSegment::Month,
+        "invalid `00` must not silently advance away from Month"
+    );
+    assert_eq!(field.segment_value(DateSegment::Month).value, None);
+
+    // Subsequent valid entry (`0` then `9`) should immediately succeed and advance to Day.
+    assert!(field.input_digit(0).handled);
+    assert!(field.input_digit(9).handled);
+    assert_eq!(field.segment_value(DateSegment::Month).value, Some(9));
+    assert_eq!(field.active_segment(), DateSegment::Day);
+
+    // Same guard on Day (`1..=30` for September): `00` stays on Day, then `28` commits and stays on last segment.
+    assert!(field.input_digit(0).handled);
+    assert!(field.input_digit(0).handled);
+    assert_eq!(field.active_segment(), DateSegment::Day);
+    assert_eq!(field.segment_value(DateSegment::Day).value, None);
+    assert!(field.input_digit(2).handled);
+    assert!(field.input_digit(8).handled);
+    assert_eq!(field.segment_value(DateSegment::Day).value, Some(28));
+}
