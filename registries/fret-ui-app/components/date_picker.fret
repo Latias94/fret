@@ -85,20 +85,7 @@ export template DatePicker {
     event dismiss()
     forward root: Props<Layout, Paint, A11y>
 
-    popover &date_popup ...root {
-        class: "app-date-picker"
-        open: view.open
-        delegate-open: true
-        delegate-dismiss: true
-        trigger-wrapper: true
-        side: "bottom"
-        align: "start"
-        placement-gap: 4px
-        placement-margin: 4px
-        box @part(trigger) {
-            width: 100%
-            focusable: false
-            date_picker {
+    date_picker ...root {
         class: "app-date-picker"
         text(label) {
             class: "app-field-label"
@@ -138,13 +125,17 @@ export template DatePicker {
                 selectable: true
             }
         }
-            }
-        }
-        box @part(content) export @part(dialog) {
+        box @part(dialog) export @part(dialog) @anchor-to(&date_field) {
             class: "app-overlay-surface app-overlay-motion app-date-picker-dialog"
             role: "dialog"
             aria-label: dialog_label
+            layer: "popover"
+            placement: "below-start"
             placement-size: "fit-available-main fit-available-cross"
+            hide-when-detached: true
+            dismiss-on-escape: true
+            dismiss-on-backdrop: true
+            open: view.open
             on dismiss => emit self::dismiss()
             scroll_view {
                 class: "app-date-picker-scroll"

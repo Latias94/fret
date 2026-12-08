@@ -110,11 +110,18 @@ style (.app-calendar-weekday) {
     overflow-wrap: "anywhere"
     selectable: false
 }
+style (.app-calendar-grid-scroll) {
+    width: 100%
+    flex-shrink: 0
+    min-width: 0px
+    max-height: 24rem
+}
 style (.app-calendar-grid) {
+    width: 100%
+    flex-direction: "column"
     flex-shrink: 0
     min-width: 0px
     gap: $(space.hairline) * 2
-    max-height: 24rem
     radius: $(radius.sm)
     :focus-visible {
         ring-width: 2
@@ -224,7 +231,7 @@ export template Calendar {
     calendar &calendar @class(embedded, embedded) ...root {
         class: "app-calendar"
         CalendarBody(view: view, previous_year_label: previous_year_label, previous_month_label: previous_month_label, next_month_label: next_month_label, next_year_label: next_year_label, drill_up_label: drill_up_label) {
-            export @part(grid = grid, styles: [layout, paint])
+            export @part(grid = grid, styles: [paint])
         }
     }
 }
@@ -279,19 +286,23 @@ export template CalendarBody {
             }
         }
         }
-        scroll_view @part(grid) export @part(grid) {
+        scroll_view {
             scroll-axis: "vertical"
-            class: "app-calendar-grid"
-            for week in (view.rows) key (week.key) @bounded(max: 72) {
-                grid @part(week) {
-                    class: "app-calendar-week"
-                    item-key: week.key
-                    grid-template-columns: len(view.weekdays) > 0 ? "repeat(7, minmax(0, 1fr))" : "repeat(4, minmax(0, 1fr))"
-                    for day in (week.cells) key (day.date) @bounded(max: 7) {
-                        text(day.day) @part(day) {
-                            class: "app-calendar-day"
-                            item-key: day.date
-                            grid-column: day.column + 1
+            focusable: false
+            class: "app-calendar-grid-scroll"
+            col @part(grid) export @part(grid) {
+                class: "app-calendar-grid"
+                for week in (view.rows) key (week.key) @bounded(max: 72) {
+                    grid @part(week) {
+                        class: "app-calendar-week"
+                        item-key: week.key
+                        grid-template-columns: len(view.weekdays) > 0 ? "repeat(7, minmax(0, 1fr))" : "repeat(4, minmax(0, 1fr))"
+                        for day in (week.cells) key (day.date) @bounded(max: 7) {
+                            text(day.day) @part(day) {
+                                class: "app-calendar-day"
+                                item-key: day.date
+                                grid-column: day.column + 1
+                            }
                         }
                     }
                 }
