@@ -1690,6 +1690,16 @@ impl UiTree {
             || !layout.pending.is_empty() && layout.has_pending(&LayoutScope::new(self, root))
     }
 
+    /// Whether the presenting surface has published geometry and has no pending layout work.
+    pub fn has_settled_surface_layout(&self, surface: NodeId) -> bool {
+        self.kind(surface).is_some()
+            && self.layout_view(surface).is_some()
+            && (self.layout.pending.is_empty()
+                || !self
+                    .layout
+                    .has_pending(&LayoutScope::new(self, Some(surface))))
+    }
+
     /// Reveals the current row after placement has fit this opening to the viewport.
     pub fn reveal_after_layout(&mut self, layer: NodeId, row: NodeId) {
         if self.is_within(row, layer)

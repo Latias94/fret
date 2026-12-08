@@ -49,7 +49,7 @@ mod material {
                         || self
                             .timelines
                             .iter()
-                            .filter_map(|slot| slot.timeline.as_ref())
+                            .filter_map(super::AnimationSlot::playing)
                             .chain(self.exit.as_ref())
                             .any(|timeline| {
                                 timeline.animation.tracks.iter().any(|track| {
@@ -147,17 +147,27 @@ records! {
         animation: Arc<Animation>, elapsed: f64, sampled: Option<(f32, bool)>, markers: MarkerCursor,
         occupant: Option<OccupantId>,
         resume_from: Option<ResumeSamples>,
-        origin: (ChangeSource, SeatId), started: bool, settled: bool, rate: f32, paused: bool,
-        hold_delay: bool,
+        origin: MotionOrigin, started: bool, settled: bool, rate: f32, paused: bool,
+        hold_delay: bool, awaiting_placement: bool,
+    }
+    #[derive(Clone, Copy)]
+    struct MotionOrigin {
+        source: ChangeSource, seat: SeatId, seat_generation: u64,
     }
     #[derive()]
     struct EntranceAnimation {
-        animation: Arc<Animation>, pending_origin: Option<(ChangeSource, SeatId)>,
+        animation: Arc<Animation>, pending_origin: Option<MotionOrigin>,
         resume: bool,
     }
     #[derive()]
+    enum AnimationRegistration {
+        Ordinary,
+        Entrance(EntranceAnimation),
+        Restart,
+    }
+    #[derive()]
     struct AnimationSlot {
-        name: Option<SmolStr>, timeline: Option<Timeline>, entrance: Option<EntranceAnimation>,
+        name: Option<SmolStr>, timeline: Option<Timeline>, registration: AnimationRegistration,
     }
     #[derive()]
     struct AnimatedChannel {
@@ -643,6 +653,10 @@ impl Animation {
         self.iteration_count() * f64::from(self.duration)
     }
 
+    fn snaps(&self, reduced: bool) -> bool {
+        reduced && !self.essential && self.total().is_finite()
+    }
+
     fn normalized_time(&self, elapsed: f64) -> f64 {
         if elapsed >= self.total() {
             self.iteration_count()
@@ -673,10 +687,24 @@ impl AnimationDirection {
     }
 }
 
+impl MotionOrigin {
+    fn new(tree: &UiTree, source: ChangeSource, seat: SeatId) -> Self {
+        Self {
+            source,
+            seat,
+            seat_generation: tree.input_seat_generation(seat),
+        }
+    }
+
+    fn is_current(self, tree: &UiTree) -> bool {
+        tree.input_seat_generation(self.seat) == self.seat_generation
+    }
+}
+
 impl Timeline {
     fn new(
         animation: Arc<Animation>,
-        origin: (ChangeSource, SeatId),
+        origin: MotionOrigin,
         resume_from: Option<ResumeSamples>,
         occupant: Option<OccupantId>,
     ) -> Self {
@@ -694,11 +722,12 @@ impl Timeline {
             rate: 1.0,
             paused: false,
             hold_delay: false,
+            awaiting_placement: false,
         }
     }
 
     fn snaps(&self, reduced: bool) -> bool {
-        reduced && !self.animation.essential && self.animation.total().is_finite()
+        self.animation.snaps(reduced)
     }
 
     fn repeats_forever(&self) -> bool {
@@ -720,12 +749,17 @@ impl Timeline {
                 || !self.held(reduced) && !self.paused && self.rate != 0.0)
     }
 
+    fn has_interruption_sample(&self, reduced: bool) -> bool {
+        !self.settled
+            && self.sampled.is_some()
+            && (0.0..self.animation.total()).contains(&self.elapsed)
+            && !self.held(reduced)
+            && !self.animation.tracks.is_empty()
+    }
+
     fn event(&self, tree: &mut UiTree, id: NodeId, event: EventKind) {
-        if self.occupant.is_some_and(|owner| !owner.is_live_in(tree)) {
-            return;
-        }
-        let (source_kind, seat) = self.origin;
-        let _ = tree.trigger_for_seat(id, &event, source_kind, seat);
+        let MotionOrigin { source, seat, .. } = self.origin;
+        let _ = tree.trigger_for_seat(id, &event, source, seat);
         let cue = match event {
             EventKind::AnimationStart if !self.snaps(tree.motion.reduced) => {
                 crate::CueTrigger::AnimationStart
@@ -733,7 +767,23 @@ impl Timeline {
             EventKind::AnimationCancel => crate::CueTrigger::AnimationCancel,
             _ => return,
         };
-        let _ = tree.emit_cue(id, cue, source_kind, seat, tree.center(id));
+        let _ = tree.emit_cue(id, cue, source, seat, tree.center(id));
+    }
+
+    fn cancel(&self, tree: &mut UiTree, id: NodeId, surface: Option<NodeId>) {
+        if self.awaiting_placement
+            || !self.origin.is_current(tree)
+            || self.occupant.is_some_and(|owner| !owner.is_live_in(tree))
+        {
+            return;
+        }
+        if let Some(surface) = surface {
+            tree.with_input_origin(surface, self.origin.seat, |tree| {
+                self.event(tree, id, EventKind::AnimationCancel);
+            });
+        } else {
+            self.event(tree, id, EventKind::AnimationCancel);
+        }
     }
 
     fn tick(
@@ -759,6 +809,7 @@ impl Timeline {
         let snap = self.snaps(tree.motion.reduced) || self.markers.snapping();
         let advance = !held && !self.paused && self.rate != 0.0;
         let had_pending_markers = self.markers.pending();
+        let origin_current = self.origin.is_current(tree);
         if snap {
             self.elapsed = if reopening { 0.0 } else { total };
         } else if advance {
@@ -771,21 +822,29 @@ impl Timeline {
         }
         if !self.started && !held && (advance || snap) && self.elapsed >= 0.0 {
             self.started = true;
-            self.event(tree, id, EventKind::AnimationStart);
+            if origin_current {
+                self.event(tree, id, EventKind::AnimationStart);
+            }
         }
-        if self.started && !reopening {
+        if !origin_current && had_pending_markers {
+            // A retired seat can no longer consume blocked markers.
+            self.markers
+                .reposition(self.elapsed, &self.animation, reverse);
+        }
+        if origin_current && self.started && !reopening {
+            let origin = (self.origin.source, self.origin.seat);
             if !snap {
                 self.animation.queue_markers(
                     tree,
                     id,
-                    self.origin,
+                    origin,
                     self.elapsed,
                     &mut self.markers,
                     budget,
                 );
             } else {
                 self.animation
-                    .queue_snap_emits(tree, id, self.origin, &mut self.markers, budget);
+                    .queue_snap_emits(tree, id, origin, &mut self.markers, budget);
             }
         }
         let reached_edge = snap
@@ -797,13 +856,13 @@ impl Timeline {
                 };
         self.settled = reached_edge && !self.markers.pending();
         let changed = self.update_sample(tree.motion.reduced, exit, reached_edge);
-        if self.settled && !reopening {
+        if self.settled && !reopening && origin_current {
             if exit && let Some(epoch) = tree.transition_epoch(id) {
                 tree.trigger_transition_completion(
                     id,
                     &EventKind::AnimationEnd,
-                    self.origin.0,
-                    self.origin.1,
+                    self.origin.source,
+                    self.origin.seat,
                     epoch,
                 );
             } else {
@@ -882,6 +941,32 @@ impl Timeline {
     }
 }
 
+impl AnimationSlot {
+    fn has_playback(&self) -> bool {
+        self.timeline.is_some() || matches!(self.registration, AnimationRegistration::Entrance(_))
+    }
+
+    fn playing(&self) -> Option<&Timeline> {
+        self.timeline
+            .as_ref()
+            .filter(|timeline| !timeline.awaiting_placement)
+    }
+
+    fn playing_mut(&mut self) -> Option<&mut Timeline> {
+        self.timeline
+            .as_mut()
+            .filter(|timeline| !timeline.awaiting_placement)
+    }
+
+    fn awaiting_placement(&self) -> bool {
+        self.timeline
+            .as_ref()
+            .is_some_and(|timeline| timeline.awaiting_placement)
+            || matches!(&self.registration, AnimationRegistration::Entrance(entrance)
+                if entrance.pending_origin.is_some())
+    }
+}
+
 impl AnimationPlayer {
     fn index(&self, name: Option<&str>) -> Option<usize> {
         self.timelines
@@ -897,7 +982,7 @@ impl AnimationPlayer {
         let mut painted = None;
         self.timelines
             .iter()
-            .filter_map(|slot| slot.timeline.as_ref())
+            .filter_map(AnimationSlot::playing)
             .chain(self.exit.as_ref())
             .filter(move |timeline| {
                 timeline.needs_tick(tree.motion.reduced)
@@ -906,7 +991,7 @@ impl AnimationPlayer {
     }
 
     fn has_timeline(&self) -> bool {
-        self.timelines.iter().any(|slot| slot.timeline.is_some())
+        self.timelines.iter().any(|slot| slot.playing().is_some())
             || self.exit.as_ref().is_some_and(|exit| !exit.settled)
     }
 
@@ -947,7 +1032,7 @@ impl AnimationPlayer {
         let first = self.marker_next;
         for offset in 0..count {
             let index = (first + offset) % count;
-            if let Some(timeline) = &mut self.timelines[index].timeline
+            if let Some(timeline) = self.timelines[index].playing_mut()
                 && timeline.paint_eligible(tree, id, &mut painted)
             {
                 let saturated = budget.saturated();
@@ -970,6 +1055,7 @@ impl AnimationPlayer {
 
     fn compose(&mut self, tree: &mut UiTree, id: NodeId, transitions: &[TransitionTrack]) -> bool {
         let mut fills = SmallVec::<[(MotionProperty, Sample); 4]>::new();
+        let mut has_playback = false;
         for slot in &mut self.timelines {
             if slot
                 .timeline
@@ -979,9 +1065,13 @@ impl AnimationPlayer {
             {
                 timeline.samples(|property, sample| fills.push((property, sample)));
             }
+            has_playback |= slot.has_playback();
         }
-        self.timelines
-            .retain(|slot| slot.timeline.is_some() || slot.entrance.is_some());
+        // A restart keeps its priority while another slot on the node can still play.
+        self.timelines.retain(|slot| {
+            slot.has_playback()
+                || has_playback && matches!(slot.registration, AnimationRegistration::Restart)
+        });
         let channels = &mut self.animation.tracks;
         for channel in channels.iter_mut() {
             channel.next = None;
@@ -1019,11 +1109,7 @@ impl AnimationPlayer {
         if let Some(exit) = self.exit.as_ref().filter(|exit| exit.rate < 0.0) {
             exit.samples(&mut compose);
         }
-        for timeline in self
-            .timelines
-            .iter()
-            .filter_map(|slot| slot.timeline.as_ref())
-        {
+        for timeline in self.timelines.iter().filter_map(AnimationSlot::playing) {
             timeline.samples(&mut compose);
         }
         if let Some(exit) = self.exit.as_ref().filter(|exit| exit.rate >= 0.0) {
@@ -1603,7 +1689,23 @@ impl UiTree {
         source_kind: ChangeSource,
         seat: SeatId,
     ) {
-        self.replace_animation(id, track, animation, (source_kind, seat), false);
+        let origin = MotionOrigin::new(self, source_kind, seat);
+        self.replace_animation(id, track, animation, origin, false, false);
+    }
+
+    /// Starts a one-shot playback in the existing track slot, even for identical keyframes.
+    /// With `deferred`, playback waits for placement with the supplied seat and its generation.
+    pub fn restart_animation_track(
+        &mut self,
+        id: NodeId,
+        name: Option<&str>,
+        animation: Animation,
+        source: ChangeSource,
+        seat: SeatId,
+        deferred: bool,
+    ) {
+        let origin = MotionOrigin::new(self, source, seat);
+        self.replace_animation(id, name, Some(animation), origin, deferred, true);
     }
 
     /// Queues an entrance timeline until the overlay's first placement is ready.
@@ -1626,7 +1728,8 @@ impl UiTree {
         source_kind: ChangeSource,
         seat: SeatId,
     ) {
-        self.replace_animation(id, track, Some(animation), (source_kind, seat), true);
+        let origin = MotionOrigin::new(self, source_kind, seat);
+        self.replace_animation(id, track, Some(animation), origin, true, false);
     }
 
     /// Captures the input that opened a layer with an already queued entrance timeline.
@@ -1636,6 +1739,7 @@ impl UiTree {
         source_kind: ChangeSource,
         seat: SeatId,
     ) {
+        let origin = MotionOrigin::new(self, source_kind, seat);
         if let Some(player) = self
             .motion
             .nodes
@@ -1643,18 +1747,16 @@ impl UiTree {
             .and_then(|node| node.player.as_mut())
         {
             for slot in &mut player.timelines {
-                if let Some(pending) = slot
-                    .entrance
-                    .as_mut()
-                    .and_then(|entrance| entrance.pending_origin.as_mut())
+                if let AnimationRegistration::Entrance(entrance) = &mut slot.registration
+                    && let Some(pending) = &mut entrance.pending_origin
                 {
-                    *pending = (source_kind, seat);
+                    *pending = origin;
                 }
             }
         }
     }
 
-    /// Starts the queued entrance timelines at the settled layer position.
+    /// Starts the queued entrance and restart timelines at the settled layer position.
     pub fn start_deferred_animation(&mut self, id: NodeId) {
         let Some(occupant) = self.occupant_id(id) else {
             return;
@@ -1666,20 +1768,26 @@ impl UiTree {
                 .get(&id)
                 .and_then(|node| node.player.as_ref())
                 .is_some_and(|player| {
-                    player.timelines.iter().any(|slot| {
-                        slot.entrance
-                            .as_ref()
-                            .is_some_and(|entrance| entrance.pending_origin.is_some())
-                    })
+                    player
+                        .timelines
+                        .iter()
+                        .any(AnimationSlot::awaiting_placement)
                 })
         {
             return;
         }
         self.with_node_motion(id, |tree, node| {
-            let player = node.player.as_mut().expect("queued entrance");
+            let player = node.player.as_mut().expect("queued placement animation");
             let mut budget = MarkerBudget::default();
             for slot in &mut player.timelines {
-                let Some(entrance) = &mut slot.entrance else {
+                if let Some(timeline) = &mut slot.timeline
+                    && timeline.awaiting_placement
+                {
+                    timeline.awaiting_placement = false;
+                    timeline.tick(tree, id, 0.0, false, &mut budget);
+                    continue;
+                }
+                let AnimationRegistration::Entrance(entrance) = &mut slot.registration else {
                     continue;
                 };
                 let Some(origin) = entrance.pending_origin.take() else {
@@ -1706,8 +1814,9 @@ impl UiTree {
         id: NodeId,
         name: Option<&str>,
         animation: Option<Animation>,
-        origin: (ChangeSource, SeatId),
+        origin: MotionOrigin,
         deferred: bool,
+        restarting: bool,
     ) {
         let Some(occupant) = self.occupant_id(id) else {
             return;
@@ -1716,6 +1825,9 @@ impl UiTree {
             return;
         }
         let animation = animation.filter(Animation::valid);
+        if restarting && animation.is_none() {
+            return;
+        }
         let player = self
             .motion
             .nodes
@@ -1731,50 +1843,72 @@ impl UiTree {
                 player.timelines.push(AnimationSlot {
                     name: name.map(SmolStr::new),
                     timeline: None,
-                    entrance: None,
+                    registration: AnimationRegistration::Ordinary,
                 });
                 player.timelines.len() - 1
             });
             let slot = &mut player.timelines[index];
-            if let Some(animation) = &animation {
+            let entrance = match &slot.registration {
+                AnimationRegistration::Entrance(entrance) => Some(entrance),
+                _ => None,
+            };
+            if !restarting
+                && !matches!(slot.registration, AnimationRegistration::Restart)
+                && let Some(animation) = &animation
+            {
                 if slot
                     .timeline
                     .as_ref()
                     .is_some_and(|timeline| timeline.animation.as_ref() == animation)
-                    && (!deferred || slot.entrance.is_some())
+                    && (!deferred || entrance.is_some())
                 {
                     return;
                 }
-                if slot.entrance.as_ref().is_some_and(|entrance| {
-                    entrance.pending_origin.is_some() && entrance.animation.as_ref() == animation
-                }) && deferred
+                if deferred
+                    && entrance.is_some_and(|entrance| {
+                        entrance.pending_origin.is_some()
+                            && entrance.animation.as_ref() == animation
+                    })
                 {
                     return;
                 }
             }
+            let pending_resume = entrance.is_some_and(|entrance| entrance.resume);
+            let remember = deferred || entrance.is_some() || tree.layers.is_layer_root(id);
+            let interrupted = slot.playing().filter(|timeline| {
+                restarting && timeline.has_interruption_sample(tree.reduced_motion())
+            });
+            let resume_from = animation.as_ref().and_then(|animation| {
+                if let Some(previous) = interrupted
+                    && !animation.snaps(tree.reduced_motion())
+                {
+                    let samples = tree.live_animation_samples(id, &previous.animation);
+                    return (!samples.is_empty()).then_some(samples);
+                }
+                (!restarting && pending_resume && !deferred)
+                    .then(|| tree.live_animation_samples(id, animation))
+            });
             if let Some(timeline) = slot.timeline.take() {
-                timeline.event(tree, id, EventKind::AnimationCancel);
+                timeline.cancel(tree, id, None);
             }
-            let pending_resume = slot
-                .entrance
-                .as_ref()
-                .is_some_and(|entrance| entrance.resume);
-            let remember = deferred || slot.entrance.is_some() || tree.layers.is_layer_root(id);
             let animation = animation.map(Arc::new);
-            slot.entrance =
-                animation
-                    .as_ref()
-                    .filter(|_| remember)
-                    .map(|animation| EntranceAnimation {
-                        animation: Arc::clone(animation),
-                        pending_origin: deferred.then_some(origin),
-                        resume: pending_resume,
-                    });
-            if let Some(animation) = animation.filter(|_| !deferred) {
-                let resume_from =
-                    pending_resume.then(|| tree.live_animation_samples(id, &animation));
+            slot.registration = match &animation {
+                Some(_) if restarting => AnimationRegistration::Restart,
+                Some(animation) if remember => AnimationRegistration::Entrance(EntranceAnimation {
+                    animation: Arc::clone(animation),
+                    pending_origin: deferred.then_some(origin),
+                    resume: pending_resume,
+                }),
+                _ => AnimationRegistration::Ordinary,
+            };
+            if let Some(animation) = animation.filter(|_| restarting || !deferred) {
+                let hold_delay = restarting && (deferred || resume_from.is_some());
                 let mut timeline = Timeline::new(animation, origin, resume_from, Some(occupant));
-                timeline.tick(tree, id, 0.0, false, &mut MarkerBudget::default());
+                timeline.awaiting_placement = deferred;
+                timeline.hold_delay = hold_delay;
+                if !deferred {
+                    timeline.tick(tree, id, 0.0, false, &mut MarkerBudget::default());
+                }
                 slot.timeline = Some(timeline);
             }
             node.update_player(tree, id);
@@ -1949,7 +2083,7 @@ impl UiTree {
         let Some(index) = player.index(track) else {
             return false;
         };
-        let Some(timeline) = &mut player.timelines[index].timeline else {
+        let Some(timeline) = player.timelines[index].playing_mut() else {
             return false;
         };
         control(timeline);
@@ -2015,27 +2149,23 @@ impl UiTree {
         if !self.motion.nodes.contains_key(&id) {
             return;
         }
+        let origin = MotionOrigin::new(self, ChangeSource::Programmatic, SeatId::PRIMARY);
         self.with_node_motion(id, |tree, node| {
             if let Some(player) = &mut node.player {
                 for slot in &mut player.timelines {
-                    if let Some(entrance) = &mut slot.entrance {
-                        entrance.pending_origin =
-                            Some((ChangeSource::Programmatic, SeatId::PRIMARY));
+                    if let AnimationRegistration::Entrance(entrance) = &mut slot.registration {
+                        entrance.pending_origin = Some(origin);
                         entrance.resume = false;
                     }
                     if let Some(timeline) = slot.timeline.take() {
-                        tree.with_input_origin(surface, timeline.origin.1, |tree| {
-                            timeline.event(tree, id, EventKind::AnimationCancel);
-                        });
+                        timeline.cancel(tree, id, Some(surface));
                     }
                 }
                 if let Some(exit) = player.exit.take()
                     && !exit.settled
                     && exit.rate >= 0.0
                 {
-                    tree.with_input_origin(surface, exit.origin.1, |tree| {
-                        exit.event(tree, id, EventKind::AnimationCancel);
-                    });
+                    exit.cancel(tree, id, Some(surface));
                 }
             }
             node.exit_phase = None;
@@ -2163,6 +2293,7 @@ impl UiTree {
             self.set_pseudo_state(id, PseudoState::STARTING, false);
         }
         self.set_pseudo_state(id, flags, true);
+        let origin = MotionOrigin::new(self, source_kind, seat);
         let running = self.with_node_motion(id, |tree, node| {
             for track in &mut node.transitions {
                 track.retained_for_reopen = track.running.is_some();
@@ -2174,7 +2305,7 @@ impl UiTree {
                         .as_ref()
                         .is_some_and(|player| !player.animation.tracks.is_empty());
                 let resume_from = from_live.then(|| tree.live_animation_samples(id, &animation));
-                let mut exit = Timeline::new(animation, (source_kind, seat), resume_from, None);
+                let mut exit = Timeline::new(animation, origin, resume_from, None);
                 exit.tick(tree, id, 0.0, true, &mut MarkerBudget::default());
                 node.player.get_or_insert_with(Box::default).exit =
                     (!exit.settled || waits_for_styles).then_some(exit);
@@ -2182,7 +2313,7 @@ impl UiTree {
             if let Some(player) = &mut node.player {
                 for slot in &mut player.timelines {
                     if let Some(timeline) = slot.timeline.take() {
-                        timeline.event(tree, id, EventKind::AnimationCancel);
+                        timeline.cancel(tree, id, None);
                     }
                 }
             }
@@ -2239,7 +2370,8 @@ impl UiTree {
             return;
         }
         let retained_layer = self.layers.contains(id);
-        let origin = self.cue_origin();
+        let (source, seat) = self.cue_origin();
+        let origin = MotionOrigin::new(self, source, seat);
         self.with_node_motion(id, |tree, node| {
             node.exit_phase = None;
             if let Some(occupant) = tree.occupant_id(id) {
@@ -2255,12 +2387,12 @@ impl UiTree {
                 && let Some(mut exit) = player.exit.take()
             {
                 if !exit.settled {
-                    exit.event(tree, id, EventKind::AnimationCancel);
+                    exit.cancel(tree, id, None);
                 }
                 let resume = exit.sampled.is_some();
                 if retained_layer {
                     for slot in &mut player.timelines {
-                        if let Some(entrance) = &mut slot.entrance {
+                        if let AnimationRegistration::Entrance(entrance) = &mut slot.registration {
                             entrance.pending_origin.get_or_insert(origin);
                             entrance.resume = resume && entrance.animation.delay == 0.0;
                         }

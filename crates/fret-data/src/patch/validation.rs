@@ -1056,6 +1056,17 @@ impl<'a> SourceValidation<'a> {
                 "command-context requires exactly one concrete root",
             )?;
         }
+        if let Some(request) = call.prop(crate::motion::FOCUS_REQUEST) {
+            let scope = PartScope::default();
+            let bounds = self.root_bounds(
+                &self.source.declarations[index].children,
+                PartScope::callee(call, &scope),
+            )?;
+            request.span.ensure(
+                bounds == (1, 1),
+                "focus request requires exactly one concrete root",
+            )?;
+        }
         if call
             .children
             .iter()

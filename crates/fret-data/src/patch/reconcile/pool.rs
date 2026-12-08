@@ -413,4 +413,15 @@ impl MountedBlueprint {
         }
         self.reap_frame_exits(tree, store, true);
     }
+
+    pub(in crate::patch) fn rebase_pool_effects(&mut self, store: &mut DataStore) {
+        for (id, node) in &mut self.nodes {
+            if store.rebase_effect_bindings(self.tree, id) {
+                if let Some(effects) = &mut node.effects {
+                    effects.reset_restart_observations();
+                }
+                store.mount_changes_mut(self.token).queue_motion(id, false);
+            }
+        }
+    }
 }

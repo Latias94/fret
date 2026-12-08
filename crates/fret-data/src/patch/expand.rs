@@ -3599,6 +3599,7 @@ impl<'program> Expansion<'program> {
                         decl.entries.clone()
                     };
                     let effect = effect.resolve(|entry| self.read(scope, entry))?;
+                    let effect = effect.bind_inputs(|entry| self.bind_effect(scope, entry))?;
                     PropertyValue::Declaration(entries, effect)
                 }
                 None => self.property(
@@ -3617,6 +3618,19 @@ impl<'program> Expansion<'program> {
         }
         styles.track(start, rule, selector, tag, state, runtime);
         Ok(())
+    }
+
+    fn bind_effect(&mut self, scope: &Scope<'_>, entry: &Entry) -> Checked<BindingExpr> {
+        let expr = self.bind(scope, entry)?;
+        entry.span.ensure(
+            expr.dependencies()
+                .all(|path| !self.store.is_diagnostic_redacted(path)),
+            "secret expression cannot control public topology or effects",
+        )?;
+        if expr.constant().is_none() {
+            self.count_binding(entry.span)?;
+        }
+        Ok(expr.into())
     }
 
     fn opener_reference(
@@ -3838,7 +3852,16 @@ impl<'program> Expansion<'program> {
         let passes_parameters = !component.bound_parameters.is_empty() && forwards_rest(node);
         let mut child_values = SmallVec::<[_; 1]>::new();
         let mut visual = None;
+        let mut focus_request = None;
         for (prop, binding, entry, declaring_scope) in effective {
+            if prop == motion::FOCUS_REQUEST {
+                focus_request = Some(Box::new(crate::store::EffectRead {
+                    name: prop.into(),
+                    expr: self.bind_effect(declaring_scope.scope, entry)?,
+                    effect: crate::store::BindingEffect::Focus(scope.input_role.map(Into::into)),
+                }));
+                continue;
+            }
             if prop.starts_with("@fact:") {
                 let expr = self.bind(declaring_scope.scope, entry)?;
                 let value = match expr.constant() {
@@ -4313,6 +4336,7 @@ impl<'program> Expansion<'program> {
                 owner: scope.instance.filter(|&id| Some(id) != self.root_owner),
                 tag: node.tag.clone(),
                 input_role: scope.input_role.map(Into::into),
+                focus_request,
                 span: node.span,
                 props,
                 rules,
@@ -4982,6 +5006,7 @@ pub(super) fn node_metadata(field: &str) -> bool {
                 | "@type"
                 | "@index"
                 | "@pattern"
+                | motion::FOCUS_REQUEST
         )
         || matches!(
             field,

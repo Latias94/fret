@@ -2,11 +2,12 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    sync::Arc,
     time::Duration,
 };
 
 use fret_core::{
-    NodeId, PseudoState, TreeId, UiTree,
+    NodeId, OccupantId, PseudoState, TreeId, UiTree,
     behaviors::{MarkerEvent, MotionProperty},
 };
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -14,15 +15,17 @@ use slotmap::SparseSecondaryMap;
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 
-use crate::blueprint::{SpanCheck, invalid};
+use crate::blueprint::{SpanCheck, invalid, need};
 use crate::motion::choreography::{
     Candidate, Channel, Event, Generation, Limits, Origin, Phase, Pose, Prepared, Program, Runtime,
     Targets,
 };
-use crate::motion::{AuthoredMarkerEvent, Keyframes, keyframe_value};
+use crate::motion::{AuthoredMarkerEvent, FINITE_EXIT_SECONDS, Keyframes, keyframe_value};
 use crate::sandbox::{Checked, SandboxLimit};
 use crate::store::{MountToken, next_id};
-use crate::{BlueprintEntry as Entry, BlueprintNode as Node, SourceSpan as Span, UiValue};
+use crate::{
+    BlueprintEntry as Entry, BlueprintNode as Node, PropExpr, SourceSpan as Span, UiValue,
+};
 
 use super::{
     CompiledModule, Desired, InstanceId, MountedNode, Property, PropertyValue,
@@ -30,15 +33,43 @@ use super::{
     theme_scope::ThemeScope,
 };
 
-const EXIT_LIMIT: Duration = Duration::from_secs(10);
+const EXIT_LIMIT: Duration = Duration::from_secs(FINITE_EXIT_SECONDS);
 const EDGE_SLOTS: usize = 16_384;
 const TRACKS: usize = 4_096;
 const MARKERS: usize = 4_096;
 
 #[derive(Debug, Default)]
 pub(super) struct Compiled {
-    programs: FxHashMap<Span, Program>,
+    programs: FxHashMap<Span, Arc<Declaration>>,
     sites: FxHashSet<SmolStr>,
+}
+
+#[derive(Debug)]
+struct Declaration {
+    name: SmolStr,
+    template: SmolStr,
+    template_file: u32,
+    enum_name: SmolStr,
+    observe: PropExpr,
+    program: Program,
+    // Shared provenance for declaration owners and keyframe token references.
+    source: Arc<crate::UiBlueprint>,
+}
+
+impl Declaration {
+    fn same_observation(&self, next: &Self) -> bool {
+        self.template == next.template
+            && self.template_uri() == next.template_uri()
+            && self.enum_name == next.enum_name
+            && self.observe == next.observe
+    }
+
+    fn template_uri(&self) -> Option<&crate::asset::AssetUri> {
+        self.source
+            .dependencies
+            .get(self.template_file as usize)
+            .map(|file| &file.uri)
+    }
 }
 
 impl Compiled {
@@ -64,6 +95,7 @@ impl Compiled {
             if declarations.clone().next().is_none() {
                 continue;
             }
+            let owner = SmolStr::new(module.source.qualified(template)?);
             let targets = Targets::index(&template.children, |node| {
                 let proved = match node.tag.as_str() {
                     "if" | "else-if" | "else" | "match" => sites.is_structurally_keyed(node),
@@ -75,19 +107,15 @@ impl Compiled {
             let mut names = FxHashSet::default();
             let mut writers = BTreeSet::new();
             for declaration in declarations {
-                declaration.span.ensure(
-                    names.insert(declaration.name()?),
-                    "duplicate choreography name",
+                let name = declaration.name()?;
+                declaration
+                    .span
+                    .ensure(names.insert(name), "duplicate choreography name")?;
+                let domain = need(
+                    module.type_tables.choreography_domain(declaration.span),
+                    declaration.span,
+                    "choreography requires a non-null unit-only enum",
                 )?;
-                let domain = module
-                    .type_tables
-                    .choreography_domain(declaration.span)
-                    .ok_or_else(|| {
-                        invalid(
-                            declaration.span,
-                            "choreography requires a non-null unit-only enum",
-                        )
-                    })?;
                 let program = Program::link(
                     declaration,
                     &domain,
@@ -97,6 +125,12 @@ impl Compiled {
                     limits,
                     |handle| targets.get(handle),
                 )?;
+                let crate::expr::MatchDomain::Enum {
+                    name: enum_name, ..
+                } = domain
+                else {
+                    unreachable!("linked choreography enum");
+                };
                 limits = program.remaining(limits);
                 for (site, property) in program.writers().collect::<BTreeSet<_>>() {
                     declaration.span.ensure(
@@ -105,7 +139,22 @@ impl Compiled {
                     )?;
                 }
                 result.sites.extend(program.targets().cloned());
-                result.programs.insert(declaration.span, program);
+                result.programs.insert(
+                    declaration.span,
+                    Arc::new(Declaration {
+                        name: name.into(),
+                        template: owner.clone(),
+                        template_file: template.span.file_id,
+                        enum_name,
+                        observe: declaration
+                            .prop("observe")
+                            .expect("linked observation")
+                            .value
+                            .clone(),
+                        program,
+                        source: Arc::clone(&module.source),
+                    }),
+                );
             }
         }
         Ok(result)
@@ -134,8 +183,8 @@ pub(super) struct Site {
     path: SmolStr,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct Observer(InstanceId, Span);
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Observer(InstanceId, SmolStr);
 
 pub(super) struct Observation {
     pub instance: InstanceId,
@@ -151,14 +200,19 @@ struct Occupant {
 
 #[derive(Default)]
 pub(crate) struct Mount {
-    players: FxHashMap<Observer, Runtime>,
+    players: FxHashMap<Observer, Player>,
     active: Vec<Observer>,
     live: FxHashMap<Site, Occupant>,
     outgoing: FxHashMap<Site, Generation>,
-    nodes: FxHashMap<Generation, NodeId>,
+    nodes: FxHashMap<Generation, OccupantId>,
     exits: FxHashMap<(Observer, Generation), NodeId>,
     roots: FxHashMap<NodeId, usize>,
     released: Vec<NodeId>,
+}
+
+struct Player {
+    declaration: Arc<Declaration>,
+    runtime: Runtime,
 }
 
 #[derive(Default)]
@@ -235,12 +289,19 @@ impl Store {
 
 #[derive(Debug)]
 pub(super) struct Plan {
-    prepared: Vec<(Observer, Prepared)>,
+    prepared: Vec<PreparedPlayer>,
     live: FxHashMap<Site, Occupant>,
     exits: FxHashMap<(Observer, Generation), NodeId>,
     outgoing: FxHashMap<Site, Generation>,
     pub retiring_roots: FxHashSet<NodeId>,
-    reset: bool,
+    reuse_on_reload: Option<FxHashSet<Observer>>,
+}
+
+#[derive(Debug)]
+struct PreparedPlayer {
+    key: Observer,
+    declaration: Arc<Declaration>,
+    observation: Prepared,
 }
 
 impl Plan {
@@ -259,7 +320,7 @@ impl Mount {
         root: NodeId,
         mounted: &SparseSecondaryMap<NodeId, MountedNode>,
         desired: &[Desired],
-        reset: bool,
+        reloading: bool,
     ) -> Checked<Option<Plan>> {
         if expansion.choreography.is_empty() && self.players.is_empty() {
             return Ok(None);
@@ -304,29 +365,52 @@ impl Mount {
         let mut prepared = Vec::new();
         let mut exits = FxHashMap::default();
         let mut retiring_roots = FxHashSet::default();
+        let mut reuse_on_reload = reloading.then(FxHashSet::default);
+        let mut carried_exits = 0;
         for observation in std::mem::take(&mut candidate.expansion.choreography) {
-            let key = Observer(observation.instance, observation.declaration);
-            let player = if reset {
-                &empty
-            } else {
-                self.players.get(&key).unwrap_or(&empty)
-            };
+            let declaration = Arc::clone(&program.choreography.programs[&observation.declaration]);
+            let key = Observer(observation.instance, declaration.name.clone());
+            let previous = self.players.get(&key).filter(|player| {
+                !reloading
+                    || player.declaration.same_observation(&declaration)
+                        && player.runtime.survives_reload(
+                            (&player.declaration.program, &player.declaration.source),
+                            (&declaration.program, &declaration.source),
+                        )
+            });
+            let runtime = previous.map_or(&empty, |player| &player.runtime);
             candidate.instance = Some(observation.instance);
-            let next = player.prepare(
-                &program.choreography.programs[&observation.declaration],
+            let next = runtime.prepare(
+                &declaration.program,
                 &observation.value,
                 EXIT_LIMIT,
                 &mut candidate,
             )?;
+            if let Some(reuse) = &mut reuse_on_reload
+                && previous.is_some()
+            {
+                reuse.insert(key.clone());
+                if !next.changes_state() {
+                    carried_exits += runtime.exit_count();
+                }
+            }
             for generation in next.retiring() {
                 let root = candidate.old[&generation].2;
-                exits.insert((key, generation), root);
+                exits.insert((key.clone(), generation), root);
                 retiring_roots.insert(root);
             }
-            prepared.push((key, next));
+            prepared.push(PreparedPlayer {
+                key,
+                declaration,
+                observation: next,
+            });
         }
-        program.check_limit(SandboxLimit::Timers, exits.len(), Span::default())?;
-        let leased: FxHashSet<_> = exits.keys().map(|&(_, generation)| generation).collect();
+        program.check_limit(
+            SandboxLimit::Timers,
+            exits.len() + carried_exits,
+            Span::default(),
+        )?;
+        let leased: FxHashSet<_> = exits.keys().map(|(_, generation)| *generation).collect();
         candidate
             .outgoing
             .retain(|_, generation| leased.contains(generation));
@@ -336,7 +420,7 @@ impl Mount {
             exits,
             outgoing: candidate.outgoing,
             retiring_roots,
-            reset,
+            reuse_on_reload,
         }))
     }
 
@@ -362,40 +446,78 @@ impl Mount {
             }
         }
         self.outgoing.extend(plan.outgoing);
-        self.live = plan.live;
-        for target in self.live.values() {
-            self.nodes.insert(target.generation, target.node);
-        }
         let mut players = std::mem::take(&mut self.players);
         let mut output = Output {
             tree,
             actions,
             privacy_generation,
-            nodes: &self.nodes,
+            nodes: &mut self.nodes,
             exits: &mut self.exits,
             roots: &mut self.roots,
             released: &mut self.released,
         };
-        if plan.reset {
-            // Retire every old writer before any new playback takes the same channel.
-            for (key, player) in players.drain() {
-                player.retire(|event| output.apply(key, event));
+        if let Some(reuse) = plan.reuse_on_reload {
+            // Release obsolete writers before the accepted plans can claim their channels.
+            for (key, mut player) in players.extract_if(|key, _| !reuse.contains(key)) {
+                player.runtime.cancel(|event| output.apply(&key, event));
+            }
+            let retained: FxHashSet<_> = plan
+                .live
+                .values()
+                .filter_map(|target| {
+                    let previous = output.nodes.get(&target.generation)?;
+                    (previous.node == target.node && previous.is_live_in(output.tree))
+                        .then_some(target.generation)
+                })
+                .collect();
+            for (key, player) in &mut players {
+                // Check the reconciled occupant before reusing a generation's old schedule.
+                let valid = player.runtime.bound_generations().all(|generation| {
+                    retained.contains(&generation)
+                        || output.exits.contains_key(&(key.clone(), generation))
+                            && output
+                                .nodes
+                                .get(&generation)
+                                .is_some_and(|target| target.is_live_in(output.tree))
+                });
+                if !valid {
+                    player.runtime.cancel(|event| output.apply(key, event));
+                }
+            }
+        }
+        self.live = plan.live;
+        for target in self.live.values() {
+            if let Some(node) = output.tree.occupant_id(target.node) {
+                output.nodes.insert(target.generation, node);
             }
         }
         self.active.clear();
-        for (key, prepared) in plan.prepared {
-            let mut player = players.remove(&key).unwrap_or_default();
-            let accepted = player.commit(prepared, now, origin, reduced, |event| {
-                output.apply(key, event)
-            });
+        for PreparedPlayer {
+            key,
+            declaration,
+            observation,
+        } in plan.prepared
+        {
+            let mut player = Player {
+                declaration,
+                runtime: players
+                    .remove(&key)
+                    .map(|player| player.runtime)
+                    .unwrap_or_default(),
+            };
+            let accepted = player
+                .runtime
+                .commit(observation, now, origin, reduced, |event| {
+                    output.apply(&key, event)
+                });
             debug_assert!(accepted, "prepared against the published observation");
-            if player.busy() {
-                self.active.push(key);
+            if player.runtime.busy() {
+                self.active.push(key.clone());
             }
             self.players.insert(key, player);
         }
-        for (key, player) in players {
-            player.retire(|event| output.apply(key, event));
+        for (key, mut player) in players {
+            player.runtime.cancel(|event| output.apply(&key, event));
         }
         self.prune_generations();
         if !self.active.is_empty() {
@@ -415,7 +537,7 @@ impl Mount {
             tree,
             actions,
             privacy_generation,
-            nodes: &self.nodes,
+            nodes: &mut self.nodes,
             exits: &mut self.exits,
             roots: &mut self.roots,
             released: &mut self.released,
@@ -426,7 +548,8 @@ impl Mount {
             self.players
                 .get_mut(key)
                 .expect("active choreography")
-                .advance(now, reduced, |event| output.apply(*key, event))
+                .runtime
+                .advance(now, reduced, |event| output.apply(key, event))
         });
         if self.active.len() != was_active || output.exits.len() != exits {
             self.prune_generations();
@@ -442,7 +565,7 @@ impl Mount {
             .chain(
                 self.active
                     .iter()
-                    .flat_map(|key| self.players[key].generations()),
+                    .flat_map(|key| self.players[key].runtime.generations()),
             )
             .collect();
         self.nodes
@@ -618,7 +741,7 @@ struct Output<'a> {
     tree: &'a mut UiTree,
     actions: &'a mut fret_core::input::ActionInterner,
     privacy_generation: u64,
-    nodes: &'a FxHashMap<Generation, NodeId>,
+    nodes: &'a mut FxHashMap<Generation, OccupantId>,
     exits: &'a mut FxHashMap<(Observer, Generation), NodeId>,
     roots: &'a mut FxHashMap<NodeId, usize>,
     released: &'a mut Vec<NodeId>,
@@ -629,7 +752,7 @@ fn default_pose(property: MotionProperty) -> Pose {
 }
 
 impl Output<'_> {
-    fn apply(&mut self, observer: Observer, event: Event<'_>) -> bool {
+    fn apply(&mut self, observer: &Observer, event: Event<'_>) -> bool {
         match event {
             Event::Paint {
                 generation,
@@ -637,9 +760,9 @@ impl Output<'_> {
                 pose,
                 ..
             } => {
-                if let Some(&node) = self.nodes.get(&generation) {
+                if let Some(node) = self.nodes.get(&generation) {
                     self.tree
-                        .set_motion_sample(node, property, Some(pose.lanes()));
+                        .set_motion_sample(node.node, property, Some(pose.lanes()));
                 }
             }
             Event::Release {
@@ -648,8 +771,12 @@ impl Output<'_> {
                 phase: Phase::Enter,
                 ..
             } => {
-                if let Some(&node) = self.nodes.get(&generation) {
-                    self.tree.set_motion_sample(node, property, None);
+                if let Some(node) = self
+                    .nodes
+                    .get(&generation)
+                    .filter(|node| node.is_live_in(self.tree))
+                {
+                    self.tree.set_motion_sample(node.node, property, None);
                 }
             }
             Event::Marker {
@@ -662,7 +789,7 @@ impl Output<'_> {
                     return true;
                 }
                 let node = target
-                    .and_then(|target| self.nodes.get(&target).copied())
+                    .and_then(|target| self.nodes.get(&target).map(|node| node.node))
                     .unwrap_or(origin.node);
                 let marker = match event {
                     AuthoredMarkerEvent::Cue(cue) => MarkerEvent::Cue(cue.clone()),
@@ -673,7 +800,7 @@ impl Output<'_> {
                     .emit_motion_marker(node, (origin.source, origin.seat), &marker);
             }
             Event::ReleaseExit { generation, .. } => {
-                let Some(root) = self.exits.remove(&(observer, generation)) else {
+                let Some(root) = self.exits.remove(&(observer.clone(), generation)) else {
                     return true;
                 };
                 let count = self.roots.get_mut(&root).expect("retiring root");

@@ -265,6 +265,15 @@ impl Lower {
                     let mut unavailable = None;
                     for field in children(&item, K::FocusEntry) {
                         let name = compact(&self.get(&field, K::SurfaceKey)?);
+                        if name == "request" {
+                            let value = need(
+                                expressions(&field).next(),
+                                self.at(&field),
+                                "missing focus request expression",
+                            )?;
+                            entries.push(self.value(&value, Some(crate::motion::FOCUS_REQUEST))?);
+                            continue;
+                        }
                         if name == "unavailable" {
                             unavailable =
                                 tokens(&field).last().map(|token| token.text().to_owned());

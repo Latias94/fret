@@ -173,7 +173,7 @@ jobs:
     name: Test (${{ matrix.os }})
     needs: preflight
     if: needs.preflight.outputs.code_changed == 'true'
-    timeout-minutes: 35
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:

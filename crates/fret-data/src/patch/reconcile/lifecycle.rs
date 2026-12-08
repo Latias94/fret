@@ -23,6 +23,9 @@ impl MountedBlueprint {
         let themes = self.next_theme_stack(&self.program, store, &self.theme_overrides);
         let stats = self.apply(tree, store, None, themes, ApplyMode::Update, Some(settle))?;
         self.reap_frame_exits(tree, store, true);
+        if store.settle_focus_requests(tree, Some(tree.interaction_root(self.root))) {
+            self.refresh_selectors(tree, store);
+        }
         Ok(stats)
     }
 

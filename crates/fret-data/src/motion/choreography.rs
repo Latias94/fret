@@ -14,7 +14,7 @@ mod runtime;
 pub(crate) mod syntax;
 pub(crate) use runtime::{Candidate, Channel, Event, Generation, Origin, Pose, Prepared, Runtime};
 
-const MAX_AUTHORED_TIME: Duration = Duration::from_secs(60);
+const MAX_AUTHORED_TIME: Duration = Duration::from_secs(FINITE_MOTION_SECONDS);
 
 pub(crate) fn cue_dependencies<'a>(
     source: &'a UiBlueprint,
@@ -140,13 +140,12 @@ impl Targets {
     }
 }
 
-/// Case names index a dense matrix of exact edges and one wildcard column.
+/// Case names index the resolved transition matrix, with the diagonal omitted.
 /// An edge ID indexes parallel columns and slices of shared track/marker storage.
 #[derive(Debug)]
 pub(crate) struct Program {
     cases: FxHashMap<SmolStr, usize>,
-    exact: Box<[Option<NonZeroU32>]>,
-    wildcard: Box<[Option<NonZeroU32>]>,
+    edges: Box<[Option<NonZeroU32>]>,
     handoffs: Vec<Handoff>,
     edge_tracks: Vec<Range<usize>>,
     edge_markers: Vec<Range<usize>>,
@@ -158,7 +157,7 @@ pub(crate) struct Program {
 impl Program {
     pub(crate) fn remaining(&self, limits: Limits) -> Limits {
         Limits {
-            edge_slots: limits.edge_slots - self.exact.len() - self.wildcard.len(),
+            edge_slots: limits.edge_slots - self.edges.len() - 2 * self.cases.len(),
             tracks: limits.tracks - self.tracks.len(),
             markers: limits.markers - self.markers.len(),
         }
@@ -203,24 +202,27 @@ impl Program {
             "choreography requires a unit-only enum",
         )?;
         let count = cases.len();
-        let exact_slots = count
-            .checked_mul(count)
+        let edge_slots = count
+            .checked_mul(count - 1)
             .filter(|slots| {
-                slots
-                    .checked_add(count)
+                count
+                    .checked_mul(2)
+                    .and_then(|wildcards| slots.checked_add(wildcards))
                     .is_some_and(|slots| slots <= limits.edge_slots)
             })
             .ok_or_else(|| invalid(span, "choreography edge table limit exceeded"))?;
-        let cases: FxHashMap<_, _> = cases
+        let case_indices: FxHashMap<_, _> = cases
             .iter()
             .enumerate()
             .map(|(index, case)| (case.name.clone(), index))
             .collect();
-        span.ensure(cases.len() == count, "duplicate choreography enum case")?;
+        span.ensure(
+            case_indices.len() == count,
+            "duplicate choreography enum case",
+        )?;
         let mut program = Self {
-            cases,
-            exact: vec![None; exact_slots].into(),
-            wildcard: vec![None; count].into(),
+            cases: case_indices,
+            edges: vec![None; edge_slots].into(),
             handoffs: Vec::new(),
             edge_tracks: Vec::new(),
             edge_markers: Vec::new(),
@@ -228,46 +230,53 @@ impl Program {
             markers: Vec::new(),
             span,
         };
+        let mut exits = vec![None; count];
+        let mut entries = vec![None; count];
         for edge in &declaration.children {
-            let from = edge
-                .prop("from")
-                .ok_or_else(|| invalid(edge.span, "missing edge source"))?;
-            let to = edge
-                .prop("to")
-                .ok_or_else(|| invalid(edge.span, "missing edge destination"))?;
-            let index = |entry: &Entry| {
-                let label = entry.require_text("expected enum case")?;
-                let label = if let Some((qualifier, label)) = label.rsplit_once("::") {
-                    entry.span.ensure(
-                        qualifier == name
-                            || source.canonical_name(entry.span.file_id, qualifier)
-                                == name.as_str(),
-                        "edge case belongs to a different enum",
-                    )?;
-                    label
-                } else {
-                    label
-                };
-                entry.need(
-                    program.cases.get(label).copied(),
-                    "unknown choreography enum case",
-                )
-            };
-            let to = index(to)?;
-            let slot = if from.as_str() == Some("*") {
-                &mut program.wildcard[to]
-            } else {
-                let from = index(from)?;
-                &mut program.exact[from * count + to]
-            };
-            edge.span
-                .ensure(slot.is_none(), "duplicate choreography edge")?;
+            let from = program.edge_states(source, edge, name, "from")?;
+            let to = program.edge_states(source, edge, name, "to")?;
             let id = u32::try_from(program.handoffs.len())
                 .ok()
                 .and_then(|index| index.checked_add(1))
                 .and_then(NonZeroU32::new)
                 .ok_or_else(|| invalid(edge.span, "choreography edge ID limit exceeded"))?;
-            *slot = Some(id);
+            match (from, to) {
+                (None, None) => {
+                    return Err(invalid(edge.span, "`from * -> *` is not allowed").into());
+                }
+                (Some(from), None) => {
+                    for index in from {
+                        edge.span.ensure(
+                            exits[index].replace(id).is_none(),
+                            "duplicate choreography exit edge",
+                        )?;
+                    }
+                }
+                (None, Some(to)) => {
+                    for index in to {
+                        edge.span.ensure(
+                            entries[index].replace(id).is_none(),
+                            "duplicate choreography entry edge",
+                        )?;
+                    }
+                }
+                (Some(from), Some(to)) => {
+                    let mut covered = false;
+                    for from in from {
+                        for &to in &to {
+                            if let Some(slot) = edge_slot(count, from, to) {
+                                edge.span.ensure(
+                                    program.edges[slot].replace(id).is_none(),
+                                    "duplicate choreography edge",
+                                )?;
+                                covered = true;
+                            }
+                        }
+                    }
+                    edge.span
+                        .ensure(covered, "edge has no non-self transitions")?;
+                }
+            }
             let handoff = match edge.text("handoff") {
                 None => Handoff::Immediate,
                 Some("wait-exit") => Handoff::WaitExit,
@@ -378,13 +387,78 @@ impl Program {
             program.edge_tracks.push(tracks..program.tracks.len());
             program.edge_markers.push(markers..program.markers.len());
         }
+        for (from, exit) in exits.into_iter().enumerate() {
+            for (to, &entry) in entries.iter().enumerate() {
+                let Some(slot) = edge_slot(count, from, to) else {
+                    continue;
+                };
+                if program.edges[slot].is_some() {
+                    continue;
+                }
+                if exit.is_some() && entry.is_some() {
+                    let from = &cases[from].name;
+                    let to = &cases[to].name;
+                    return Err(invalid(
+                        span,
+                        format!("ambiguous choreography edge for {from} -> {to}. Add an explicit `from {from} -> {to}` edge"),
+                    ).into());
+                }
+                program.edges[slot] = exit.or(entry);
+            }
+        }
         Ok(program)
     }
 
+    fn edge_states(
+        &self,
+        source: &UiBlueprint,
+        edge: &Node,
+        enum_name: &str,
+        side: &str,
+    ) -> Result<Option<SmallVec<[usize; 4]>>> {
+        let mut entries = edge.entries.iter().filter(|entry| entry.field() == side);
+        let first = need(
+            entries.next(),
+            edge.span,
+            "missing choreography edge states",
+        )?;
+        if first.as_str() == Some("*") {
+            first.span.ensure(
+                entries.next().is_none(),
+                "wildcard must be the only edge state",
+            )?;
+            return Ok(None);
+        }
+        let mut states = SmallVec::new();
+        let mut seen = FxHashSet::default();
+        for entry in std::iter::once(first).chain(entries) {
+            for label in entry.require_text("expected enum case")?.split('|') {
+                let label = if let Some((qualifier, label)) = label.rsplit_once("::") {
+                    entry.span.ensure(
+                        qualifier == enum_name
+                            || source.canonical_name(entry.span.file_id, qualifier) == enum_name,
+                        "edge case belongs to a different enum",
+                    )?;
+                    label
+                } else {
+                    label
+                };
+                let index = entry.need(
+                    self.cases.get(label).copied(),
+                    "unknown choreography enum case",
+                )?;
+                entry
+                    .span
+                    .ensure(seen.insert(index), "duplicate state in choreography edge")?;
+                states.push(index);
+            }
+        }
+        Ok(Some(states))
+    }
+
     fn edge(&self, from: usize, to: usize) -> Option<usize> {
-        self.exact[from * self.wildcard.len() + to]
-            .or(self.wildcard[to])
-            .map(|id| (id.get() - 1) as usize)
+        let slot = edge_slot(self.cases.len(), from, to)?;
+        self.edges[slot].map(|id| (id.get() - 1) as usize)
     }
 
     /// Checks ownership of this declaration's cue assets and assigns their source order.
@@ -406,6 +480,10 @@ impl Program {
         self.markers.push(marker);
         Ok(())
     }
+}
+
+fn edge_slot(count: usize, from: usize, to: usize) -> Option<usize> {
+    (from != to).then(|| from * (count - 1) + to - usize::from(to > from))
 }
 
 impl TrackKind {
