@@ -32,10 +32,11 @@ impl<const N: usize> CapacityWindow<N> {
     }
 }
 
-/// Leaves 25% headroom when capacity significantly exceeds the window's peak
-/// (above both standard 2x vector-growth headroom and a small steady-state floor).
+/// Leaves 25% headroom when capacity is at least 4x the window's peak
+/// (and above a small steady-state floor), preventing allocator thrashing
+/// on warmed HUD frames while still reclaiming large transient spikes.
 #[doc(hidden)]
 pub fn trim_target(capacity: usize, peak: usize) -> Option<usize> {
-    let threshold = peak.saturating_mul(2).max(256);
+    let threshold = peak.saturating_mul(4).max(1024);
     (capacity > threshold).then(|| peak.saturating_add(peak.div_ceil(4)))
 }
