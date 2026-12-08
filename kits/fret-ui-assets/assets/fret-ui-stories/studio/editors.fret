@@ -1,4 +1,4 @@
-// fret-story {"schema": 1, "id": "studio.editors", "title": "Studio asset and property editors", "symbols": ["AssetPickerPopover", "AssetPickerRow", "ColorPickerPopover", "ColorPickerPalette", "WorkbenchColorPicker", "PropertyGroup", "PropertyInspector", "PreviewInspector", "PreviewAssetRow", "WorkbenchOutliner", "OutlinerRow", "TreeOutlinerRow", "WorkbenchOutlinerRow"], "viewport": [720, 760]}
+// fret-story {"schema": 1, "id": "studio.editors", "title": "Studio asset and property editors", "symbols": ["AssetPickerPopover", "AssetPickerRow", "ColorPickerPopover", "ColorPickerPalette", "WorkbenchColorPicker", "PropertyGroup", "PropertyInspector", "PreviewInspector", "PreviewAssetRow", "WorkbenchOutliner", "OutlinerRow", "TreeOutlinerRow", "WorkbenchOutlinerRow", "DataTable"], "viewport": [720, 820]}
 @fret(1)
 
 @story("studio.editors")
@@ -54,5 +54,10 @@ export template Story {
                 WorkbenchOutlinerRow
             }
         }
+        DataTable(
+            label: "Scene stats",
+            columns: [{ id: "name", label: "Object" }, { id: "tris", label: "Tris" }],
+            rows: [{ id: "hero", cells: [{ id: "name", label: "HeroMesh" }, { id: "tris", label: "42,180" }] }],
+        )
     }
 }

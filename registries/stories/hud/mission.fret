@@ -1,4 +1,4 @@
-// fret-story {"schema": 1, "id": "hud.mission", "title": "Mission HUD", "symbols": ["Hotbar", "DialogBox", "QuestTracker", "RadialWheel"], "viewport": [720, 760]}
+// fret-story {"schema": 1, "id": "hud.mission", "title": "Mission HUD", "symbols": ["Hotbar", "DialogBox", "QuestTracker", "RadialWheel", "HoldAction", "InventoryTransfer", "KeybindCapture", "TypewriterDialog"], "viewport": [720, 920]}
 @fret(1)
 
 @story("hud.mission")
@@ -13,8 +13,14 @@ state wheel_items: List<RadialItem> = [
     { id: "scanner", label: "Scanner" },
     { id: "beacon", label: "Beacon" },
 ]
+state transfer_slots: List<TransferSlotItem> = [
+    { id: "medkit", label: "Medkit" },
+    { id: "empty", label: "Empty" },
+]
 state replies: List<DialogChoice> = [{ id: "ready", label: "Ready" }, { id: "wait", label: "Wait" }]
 action activate(RowKey) = "mission.activate"
+action confirm_hold() = "mission.confirm_hold"
+action rebind_key(String) = "mission.rebind_key"
 
 export template Story {
     col {
@@ -32,6 +38,10 @@ export template Story {
         ) {
             on choose(key) => emit activate(key)
         }
+        TypewriterDialog(
+            speaker: "Command",
+            line: "Signal lock acquired.",
+        )
         QuestTracker(
             quests: [
                 {
@@ -43,6 +53,13 @@ export template Story {
         )
         RadialWheel(items: wheel_items) {
             on select(key) => emit activate(key)
+        }
+        HoldAction(label: "Hold to Extract") {
+            on press => emit confirm_hold()
+        }
+        InventoryTransfer(slots: transfer_slots, label: "Field Pack")
+        KeybindCapture(action_label: "Interact", binding: "Key(E)") {
+            on change(next) => emit rebind_key(next)
         }
     }
 }

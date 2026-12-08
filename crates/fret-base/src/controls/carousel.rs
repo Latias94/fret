@@ -52,6 +52,7 @@ pub(crate) const SPEC: ControlSpec = ControlSpec {
         PAGE.value_properties()[0],
         PAGE.value_properties()[1],
         PropSpec::new("orientation", PropType::Enum(&["horizontal", "vertical"])),
+        PropSpec::new("wrap", PropType::Bool),
         PropSpec::new("loop", PropType::Bool),
         PropSpec::new("slides-per-page", PropType::Scalar),
         PropSpec::new("autoplay", PropType::Scalar),
@@ -116,7 +117,10 @@ impl Carousel {
     pub(crate) fn configure(&mut self, prop: impl Fn(&str) -> UiValue) {
         self.orientation = orientation(&prop("orientation"), Orientation::Horizontal);
         self.per_page = positive(&prop("slides-per-page"));
-        self.looping = prop("loop").as_bool().unwrap_or(false);
+        self.looping = prop("wrap")
+            .as_bool()
+            .or_else(|| prop("loop").as_bool())
+            .unwrap_or(false);
         let autoplay = duration_prop(&prop("autoplay"), 0);
         if autoplay != self.autoplay {
             self.deadline = None;

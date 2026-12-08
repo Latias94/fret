@@ -135,7 +135,8 @@ fn quick_reference_matches_the_live_schema() {
             "--schema-json",
         ],
     );
-    let (_, reference) = SKILL.split_once("## Schema quick reference\n").unwrap();
+    let skill = SKILL.replace("\r\n", "\n");
+    let (_, reference) = skill.split_once("## Schema quick reference\n").unwrap();
     let (reference, _) = reference.split_once("\n## ").unwrap();
     let (_, version) = reference.split_once("schema version `").unwrap();
     let (version, _) = version.split_once('`').unwrap();

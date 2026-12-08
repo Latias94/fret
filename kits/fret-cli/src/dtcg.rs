@@ -8,6 +8,7 @@
 
 mod fret;
 mod group;
+mod json;
 mod reference;
 mod value;
 
@@ -17,18 +18,16 @@ use fret_data::{
     asset::{AssetProvider, AssetUri, LoadOutcome, load_blueprint},
     parse_blueprint,
 };
-use serde_json::{Map, Value};
 use thiserror::Error;
 
+use json::{Object, Value};
 use value::Kind;
-
-type Object = Map<String, Value>;
 
 /// A malformed document or a token that cannot be represented by this converter.
 #[derive(Debug, Error)]
 pub enum Error {
-    #[error(transparent)]
-    Json(#[from] serde_json::Error),
+    #[error("invalid JSON: {0}")]
+    Json(String),
     #[error(transparent)]
     Blueprint(#[from] fret_data::BlueprintError),
     #[error("{path}: {message}")]
@@ -41,7 +40,7 @@ pub enum Error {
 /// Whole-token references remain live aliases. Component references use their
 /// resolved value in Fret and retain their pointer for DTCG export.
 pub fn dtcg_to_fret(source: &str, theme: Option<&str>) -> Result<String, Error> {
-    let json = serde_json::from_str(source)?;
+    let json = json::from_str(source).map_err(Error::Json)?;
     let mut document = Document::default();
     document.read_group(group::expand(&json)?.as_ref(), "")?;
     document.validate()?;
@@ -83,7 +82,7 @@ fn export(document: Document) -> Result<String, Error> {
     document.validate()?;
     let json = document.to_json()?;
     reference::compile(&document, &json)?;
-    let mut output = serde_json::to_string_pretty(&json)?;
+    let mut output = json::to_string_pretty(&json);
     output.push('\n');
     Ok(output)
 }
@@ -120,7 +119,7 @@ impl Document {
                 Some((value.clone(), false))
             } else {
                 item.get("$ref")
-                    .map(|pointer| (serde_json::json!({ "$ref": pointer }), true))
+                    .map(|pointer| (json::obj([("$ref", pointer.clone())]), true))
             };
             if let Some((value, pointer_property)) = token {
                 let properties = item

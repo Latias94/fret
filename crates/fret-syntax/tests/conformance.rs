@@ -1,7 +1,10 @@
 use fret_syntax::*;
 const SPEC: &str = include_str!("../../../docs/fret-language-spec.md");
-fn proof_section() -> &'static str {
-    SPEC.split_once("## 5. Normative examples\n")
+fn spec_lf() -> String {
+    SPEC.replace("\r\n", "\n")
+}
+fn proof_section(spec: &str) -> &str {
+    spec.split_once("## 5. Normative examples\n")
         .unwrap()
         .1
         .split_once("## 6.")
@@ -10,7 +13,8 @@ fn proof_section() -> &'static str {
 }
 #[test]
 fn components() {
-    let section = proof_section();
+    let spec = spec_lf();
+    let section = proof_section(&spec);
     let mut blocks = section.split("\n```fret\n");
     let mut prefix = blocks.next().unwrap();
     let mut count = 0;
@@ -27,14 +31,15 @@ fn components() {
 }
 #[test]
 fn document_hygiene() {
-    assert!(SPEC.starts_with("# The `.fret` language specification\n"));
-    assert!(!SPEC.contains('\u{00b7}'));
+    let spec = spec_lf();
+    assert!(spec.starts_with("# The `.fret` language specification\n"));
+    assert!(!spec.contains('\u{00b7}'));
     let word_or_dot = |c: char| c.is_alphanumeric() || c == '_' || c == '.';
     for revision in ["1.0", "0.x", "0.X"] {
-        for (offset, _) in SPEC.match_indices(revision) {
+        for (offset, _) in spec.match_indices(revision) {
             assert!(
-                SPEC[..offset].chars().next_back().is_some_and(word_or_dot)
-                    || SPEC[offset + revision.len()..]
+                spec[..offset].chars().next_back().is_some_and(word_or_dot)
+                    || spec[offset + revision.len()..]
                         .chars()
                         .next()
                         .is_some_and(word_or_dot),
@@ -42,7 +47,7 @@ fn document_hygiene() {
             );
         }
     }
-    for line in proof_section().lines() {
+    for line in proof_section(&spec).lines() {
         for (_, remainder) in line.match_indices("&\"").map(|(i, _)| (i, &line[i + 2..])) {
             assert!(
                 !remainder
@@ -377,8 +382,8 @@ fn expression_shapes() {
 fn match_node_patterns_use_soft_lines_through_the_arrow() {
     use ast::{AstNode, MatchNode};
 
-    let source = include_str!("fixtures/multiline_match_node.fret");
-    for source in [source.to_owned(), source.replace('\n', "\r\n")] {
+    let source = include_str!("fixtures/multiline_match_node.fret").replace("\r\n", "\n");
+    for source in [source.clone(), source.replace('\n', "\r\n")] {
         let parsed = parse(&source);
         assert_leaves(&parsed, &source);
         assert!(parsed.is_ok(), "{:?}", parsed.diagnostics());

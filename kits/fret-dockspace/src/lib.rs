@@ -18,4 +18,4 @@ pub use input::{
 pub use measure::{FretSurfaceMeasurer, TabTextNodes};
 pub use paint::{DockPainter, FretSurfaceVisitor, paint_display_list};
 pub use pane::PanePlacement;
-pub use workspace::{WorkspaceError, WorkspaceManager};
+pub use workspace::{WorkspaceError, WorkspaceManager, capture_layout};

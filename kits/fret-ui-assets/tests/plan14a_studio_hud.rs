@@ -1910,9 +1910,24 @@ fn carousel_defaults_null_then_clamps_async_shrinks_without_rewriting_the_page()
     assert_page(&ui, "East", "1 / 4");
     let next = labelled(&ui, "Next slide");
     click(&mut ui, next);
-    let [write] = ui.take_output().actions.try_into().unwrap();
+    let actions = ui.take_output().actions;
+    let commits: Vec<_> = actions
+        .iter()
+        .filter(|action| {
+            matches!(
+                action,
+                UiAction::SetPath {
+                    phase: EditPhase::Commit,
+                    ..
+                }
+            )
+        })
+        .collect();
+    let [write] = commits.as_slice() else {
+        panic!("expected one carousel commit action, got {actions:?}");
+    };
     assert!(
-        matches!(write, UiAction::SetPath { path, mode: EditMode::Absolute(ref value), .. } if path == page && value.as_i64() == Some(2) || path == page && value.as_f64() == Some(2.0))
+        matches!(write, UiAction::SetPath { path, mode: EditMode::Absolute(value), .. } if *path == page && (value.as_i64() == Some(2) || value.as_f64() == Some(2.0)))
     );
     assert!(ui.store.set(page, 2.into()));
     pump(&mut ui);

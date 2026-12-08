@@ -3,7 +3,7 @@ use std::{
     rc::Rc,
 };
 
-use serde_json::Value;
+use super::json::{self, Value};
 
 use super::reference::{MAX_REFERENCE_DEPTH, Pointer, Reference, curly_path};
 use super::{Error, Object, invalid, join, object, validate_name, validate_path};
@@ -242,7 +242,7 @@ fn copy_group(
     }
     let mut group = group.clone();
     if let Some(kind) = kind {
-        group.entry("$type").or_insert(kind);
+        group.entry("$type".to_owned()).or_insert(kind);
     }
     Ok(group)
 }
@@ -325,14 +325,16 @@ fn preserve_types(group: &mut Object, inherited: Option<&Value>) -> Result<(), E
             let reference = if let Some(value) = child.get("$value") {
                 Reference::read(value, name)?
             } else {
-                Reference::read(&serde_json::json!({ "$ref": child["$ref"] }), name)?
+                Reference::read(&json::obj([("$ref", child["$ref"].clone())]), name)?
             };
             if matches!(reference, Some(Reference::Token(_)))
                 || matches!(reference, Some(Reference::Pointer(pointer)) if pointer.token_path().is_some())
             {
                 continue;
             }
-            child.entry("$type").or_insert_with(|| kind.clone());
+            child
+                .entry("$type".to_owned())
+                .or_insert_with(|| kind.clone());
         } else {
             preserve_types(child, Some(kind))?;
         }

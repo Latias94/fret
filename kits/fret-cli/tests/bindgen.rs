@@ -36,7 +36,7 @@ fn cli_output_matches_generated_fixture() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(output.stdout, GENERATED.as_bytes());
+    assert_eq!(output.stdout, GENERATED.replace("\r\n", "\n").as_bytes());
 }
 
 #[test]

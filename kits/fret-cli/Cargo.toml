@@ -36,7 +36,7 @@ fret-bindgen = { version = "0.2.0", path = "../fret-bindgen" }
 fret-data.workspace = true
 fret-ui-assets.workspace = true
 serde.workspace = true
-serde_json = { workspace = true, features = ["arbitrary_precision"] }
+serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

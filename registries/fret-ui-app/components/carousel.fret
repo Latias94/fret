@@ -1,5 +1,7 @@
 @fret(1)
 
+import "button.fret"
+
 export struct CarouselSlide {
     id: RowKey
     label: String
@@ -49,11 +51,11 @@ export template Carousel {
     param slides: List<CarouselSlide> = []
     param inout! page: Int
     param label: String = "Carousel"
-    param previous_label: String = "Previous page"
-    param next_label: String = "Next page"
+    param previous_label: String = "Previous slide"
+    param next_label: String = "Next slide"
     param disabled: Bool = false
     param vertical: Bool = false
-    param loop: Bool = false
+    param wrap: Bool = false
     param slides_per_page: Int = 1
     param autoplay: Number = 0
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
@@ -66,15 +68,15 @@ export template Carousel {
         disabled: disabled
         page <=> page
         orientation: vertical ? "vertical" : "horizontal"
-        loop: loop
+        wrap: wrap
         slides-per-page: per_page
         autoplay: autoplay
         box {
             class: "app-carousel-slides"
             flex-direction: vertical ? "column" : "row"
-            for slide in (slides) key (slide.id) {
+            for slide, index in (slides) key (slide.id) {
                 box @part(slide) {
-                    key: "slide"
+                    key: (index >= (current_page - 1) * per_page && index < current_page * per_page) ? "slide" : f"slide_{index}"
                     class: "app-carousel-slide"
                     aria-label: slide.label
                     slot content(slide: slide) {
@@ -86,18 +88,26 @@ export template Carousel {
         row {
             class: "app-carousel-controls"
             button @part(previous) {
-                class: "app-button app-button-text app-button-variant-outline app-button-size-sm"
+                class: "app-button app-button-variant-outline app-button-size-sm"
                 key: "carousel_previous"
-                label: previous_label
+                aria-label: previous_label
+                text(previous_label) {
+                    class: "app-button-text app-button-variant-outline app-button-size-sm"
+                }
             }
             text(f"{current_page:.0} / {page_count:.0}") {
                 key: "pagination_page"
                 class: "app-carousel-reading"
+                role: "status"
+                aria-live: "polite"
             }
             button @part(next) {
-                class: "app-button app-button-text app-button-variant-outline app-button-size-sm"
+                class: "app-button app-button-variant-outline app-button-size-sm"
                 key: "carousel_next"
-                label: next_label
+                aria-label: next_label
+                text(next_label) {
+                    class: "app-button-text app-button-variant-outline app-button-size-sm"
+                }
             }
             for slide, index in (slides) key (slide.id) {
                 if (index % per_page == 0) {

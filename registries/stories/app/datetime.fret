@@ -1,10 +1,12 @@
-// fret-story {"schema": 1, "id": "app.datetime", "title": "Schedule a visit", "symbols": ["Calendar", "DatePicker", "TimePicker"], "viewport": [768, 440]}
+// fret-story {"schema": 1, "id": "app.datetime", "title": "Schedule a visit", "symbols": ["Calendar", "CalendarBody", "DateField", "DateSegments", "DatePicker", "DateTimePicker", "TimePicker", "TimeSegments"], "viewport": [768, 560]}
 @fret(1)
 
 @story("app.datetime")
 
 import "@fret-ui/app/components/calendar.fret"
+import "@fret-ui/app/components/date_field.fret"
 import "@fret-ui/app/components/date_picker.fret"
+import "@fret-ui/app/components/date_time_picker.fret"
 import "@fret-ui/app/components/time_picker.fret"
 import "@fret-ui/app/components/toggle.fret"
 import "_themes.fret"
@@ -85,6 +87,18 @@ computed sample_time: TimePickerView = {
     ],
 }
 
+computed sample_date_field: DateFieldView = {
+    value: "2026-02-14",
+    separator: "-",
+    segments: [
+        { key: "year", text: "2026", value: 2026, min: 1, max: 9999, step: 1, active: true },
+        { key: "month", text: "02", value: 2, min: 1, max: 12, step: 1, active: false },
+        { key: "day", text: "14", value: 14, min: 1, max: 28, step: 1, active: false },
+    ],
+    invalid: false,
+    error: null,
+}
+
 state show_slots: Bool = false
 
 export template Story {
@@ -120,6 +134,19 @@ export template Story {
                 ) {
                     on dismiss => emit dismiss_date()
                 }
+                DateField(view: sample_date_field, label: "Appointment date")
+                DateTimePicker(
+                    view: {
+                        value: "2026-02-14T09:30:00",
+                        draft: null,
+                        date: sample_date_field,
+                        time: time_view ?? sample_time,
+                        calendar: popup_view ?? sample_month,
+                        invalid: false,
+                        error: null,
+                    },
+                    label: "Visit date and time",
+                )
                 TimePicker(view: time_view ?? sample_time, label: "Visit time", show_slots: show_slots) {
                     on select_slot(time) => emit choose_time(time)
                 }

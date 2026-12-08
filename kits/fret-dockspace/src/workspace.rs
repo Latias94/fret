@@ -1,29 +1,34 @@
 //! Pane maximize/zoom toggling and named workspace layout presets for `dockspace`.
+//!
+//! Presets are captured directly from `dockspace`'s typed read-only product view
+//! (`DockspaceView` -> `DockspaceLayout`), avoiding JSON serialization overhead
+//! and keeping `fret-dockspace` independent of `dockspace`'s optional `serde` feature.
 
 use std::{collections::BTreeMap, fmt};
 
 use dockspace::{
-    model::{ItemId, SurfaceId},
-    runtime::{
-        DockspaceRuntimeError, DockspaceSession,
-        persistence::{
-            DockspaceDocumentId, DockspacePersistenceError, PreparedDockspaceDocumentRestore,
-        },
+    host::LogicalHost,
+    model::{
+        DockspaceContainedLayout, DockspaceLayout, DockspaceLayoutError, DockspaceNode,
+        DockspaceNodeView, DockspaceRootLayout, DockspaceRootView, DockspaceSurfaceLayout,
+        DockspaceTabView, DockspaceView, ItemId, SurfaceId,
     },
+    policy::DockPolicy,
+    runtime::{DockspaceRuntimeError, DockspaceSession},
 };
 
 /// Errors produced when saving/applying workspace presets or toggling pane maximize.
 #[derive(Debug)]
 pub enum WorkspaceError {
     Runtime(DockspaceRuntimeError),
-    Persistence(DockspacePersistenceError),
+    Layout(DockspaceLayoutError),
 }
 
 impl fmt::Display for WorkspaceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Runtime(err) => err.fmt(f),
-            Self::Persistence(err) => err.fmt(f),
+            Self::Layout(err) => err.fmt(f),
         }
     }
 }
@@ -32,7 +37,7 @@ impl std::error::Error for WorkspaceError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Runtime(err) => Some(err),
-            Self::Persistence(err) => Some(err),
+            Self::Layout(err) => Some(err),
         }
     }
 }
@@ -43,9 +48,9 @@ impl From<DockspaceRuntimeError> for WorkspaceError {
     }
 }
 
-impl From<DockspacePersistenceError> for WorkspaceError {
-    fn from(value: DockspacePersistenceError) -> Self {
-        Self::Persistence(value)
+impl From<DockspaceLayoutError> for WorkspaceError {
+    fn from(value: DockspaceLayoutError) -> Self {
+        Self::Layout(value)
     }
 }
 
@@ -56,11 +61,119 @@ struct MaximizedState {
     hidden_siblings: Vec<ItemId>,
 }
 
+/// Captures a complete, validated [`DockspaceLayout`] snapshot from a live [`DockspaceView`],
+/// preserving surfaces, main & contained floating roots, N-ary splits and weights, grids and
+/// shares, tab selections, layout titles, central anchors, and hidden items.
+pub fn capture_layout(view: DockspaceView<'_>) -> Result<DockspaceLayout, WorkspaceError> {
+    let mut surfaces = Vec::new();
+    for surface in view.surfaces() {
+        let mut surface_layout = if let Some(main_root) = surface.main_root() {
+            DockspaceSurfaceLayout::new(surface.id(), capture_root(main_root)?)
+        } else {
+            DockspaceSurfaceLayout::rootless(surface.id())
+        };
+        for floating in surface.contained() {
+            if let Some(root) = floating.root() {
+                surface_layout = surface_layout.with_contained(DockspaceContainedLayout::new(
+                    floating.id(),
+                    capture_root(root)?,
+                    floating.rect(),
+                ));
+            }
+        }
+        surfaces.push(surface_layout);
+    }
+    let layout = if surfaces.is_empty() {
+        DockspaceLayout::empty()
+    } else {
+        DockspaceLayout::new(surfaces)?
+    };
+    let hidden: Vec<ItemId> = view.hidden_items().collect();
+    if hidden.is_empty() {
+        Ok(layout)
+    } else {
+        Ok(layout.with_hidden_items(hidden)?)
+    }
+}
+
+fn capture_root(root: DockspaceRootView<'_>) -> Result<DockspaceRootLayout, WorkspaceError> {
+    let content = root
+        .content()
+        .ok_or(DockspaceLayoutError::InvalidTopology)?;
+    let node = capture_node(content)?;
+    Ok(DockspaceRootLayout::new(root.id(), node).allocation(root.allocation()))
+}
+
+fn capture_node(node: DockspaceNodeView<'_>) -> Result<DockspaceNode, WorkspaceError> {
+    let built = if let Some(item) = node.item() {
+        DockspaceNode::pane(item)
+    } else if let Some(tabs) = node.tabs() {
+        let tab_keys = tabs.tabs();
+        let selected_index = tabs
+            .selected()
+            .and_then(|sel| tab_keys.iter().position(|&key| key == sel));
+        let all_items = tabs
+            .children()
+            .all(|child| matches!(child, DockspaceTabView::Item(_)));
+        if all_items {
+            let items: Vec<ItemId> = tabs
+                .children()
+                .filter_map(|child| match child {
+                    DockspaceTabView::Item(id) => Some(id),
+                    DockspaceTabView::Layout(_) => None,
+                })
+                .collect();
+            let selected_item = selected_index.and_then(|idx| items.get(idx).copied());
+            if tabs.is_central() {
+                DockspaceNode::central_tabs_with_selection(items, selected_item)?
+            } else {
+                DockspaceNode::tabs_with_selection(items, selected_item)?
+            }
+        } else {
+            let mut children = Vec::with_capacity(tab_keys.len());
+            for child in tabs.children() {
+                match child {
+                    DockspaceTabView::Item(id) => children.push(DockspaceNode::pane(id)),
+                    DockspaceTabView::Layout(sub) => children.push(capture_node(sub)?),
+                }
+            }
+            if tabs.is_central() {
+                DockspaceNode::central_composed_tabs_with_selection(children, selected_index)?
+            } else {
+                DockspaceNode::composed_tabs_with_selection(children, selected_index)?
+            }
+        }
+    } else if let Some(split) = node.split() {
+        let mut children = Vec::with_capacity(split.child_count());
+        for (child, weight) in split.children().zip(split.weights()) {
+            children.push((capture_node(child)?, weight));
+        }
+        DockspaceNode::split(split.axis(), children)?
+    } else if let Some(grid) = node.grid() {
+        let mut children = Vec::with_capacity(grid.child_count());
+        for child in grid.children() {
+            children.push(capture_node(child)?);
+        }
+        if let Some(shares) = grid.shares().cloned() {
+            DockspaceNode::grid_with_shares(grid.shape(), children, shares)?
+        } else {
+            DockspaceNode::grid(grid.shape(), children)?
+        }
+    } else {
+        return Err(DockspaceLayoutError::InvalidTopology.into());
+    };
+    Ok(if let Some(title) = node.layout_title() {
+        built.named(title)
+    } else {
+        built
+    })
+}
+
 /// Hostless manager for pane maximize/zoom toggling and named workspace layout presets.
 #[derive(Debug, Default, Clone)]
 pub struct WorkspaceManager {
     maximized: Option<MaximizedState>,
-    presets: BTreeMap<String, Vec<u8>>,
+    presets: BTreeMap<String, DockspaceLayout>,
 }
 
 impl WorkspaceManager {
@@ -169,20 +282,20 @@ impl WorkspaceManager {
         Ok(true)
     }
 
-    /// Captures the live dockspace document JSON under `name` (e.g. `"Default"`, `"Animation"`, `"Lookdev"`).
+    /// Captures the live dockspace layout under `name` (e.g. `"Default"`, `"Animation"`, `"Lookdev"`).
     pub fn save_preset(
         &mut self,
         name: impl Into<String>,
-        dock: &mut DockspaceSession,
+        dock: &DockspaceSession,
     ) -> Result<(), WorkspaceError> {
-        let json = dock.save_document_json()?;
-        self.presets.insert(name.into(), json);
+        let layout = capture_layout(dock.view())?;
+        self.presets.insert(name.into(), layout);
         Ok(())
     }
 
-    /// Registers raw dockspace document JSON bytes under `name`.
-    pub fn register_preset_json(&mut self, name: impl Into<String>, json: Vec<u8>) {
-        self.presets.insert(name.into(), json);
+    /// Registers an authored [`DockspaceLayout`] under `name`.
+    pub fn register_preset(&mut self, name: impl Into<String>, layout: DockspaceLayout) {
+        self.presets.insert(name.into(), layout);
     }
 
     /// Lists registered workspace preset names in deterministic alphabetical order.
@@ -190,44 +303,43 @@ impl WorkspaceManager {
         self.presets.keys().map(String::as_str)
     }
 
-    /// Returns the stored document JSON bytes for `name`, if registered.
-    pub fn preset_json(&self, name: &str) -> Option<&[u8]> {
-        self.presets.get(name).map(Vec::as_slice)
+    /// Returns the stored [`DockspaceLayout`] for `name`, if registered.
+    pub fn preset(&self, name: &str) -> Option<&DockspaceLayout> {
+        self.presets.get(name)
     }
 
-    /// Removes a named workspace preset and returns its JSON bytes if present.
-    pub fn remove_preset(&mut self, name: &str) -> Option<Vec<u8>> {
+    /// Removes a named workspace preset and returns its layout if present.
+    pub fn remove_preset(&mut self, name: &str) -> Option<DockspaceLayout> {
         self.presets.remove(name)
     }
 
-    /// Prepares a named preset for rollbackable restoration against `dock`.
-    pub fn prepare_preset(
-        &self,
-        name: &str,
-        dock: &DockspaceSession,
-        recognize_external_item: impl Fn(DockspaceDocumentId, &str) -> bool,
-    ) -> Result<Option<PreparedDockspaceDocumentRestore>, WorkspaceError> {
-        let Some(bytes) = self.presets.get(name) else {
-            return Ok(None);
-        };
-        let prepared = dock.prepare_document_restore_json(bytes, recognize_external_item)?;
-        Ok(Some(prepared))
-    }
-
-    /// Restores a named workspace preset onto `dock` in one rollbackable document-restore frame.
+    /// Builds a fresh [`DockspaceSession`] from a named preset under `policy`.
     /// Clears any active pane maximize state on success.
-    pub fn apply_preset(
+    pub fn build_preset_session(
         &mut self,
         name: &str,
-        dock: &mut DockspaceSession,
-        recognize_external_item: impl Fn(DockspaceDocumentId, &str) -> bool,
+        policy: DockPolicy,
+    ) -> Result<Option<DockspaceSession>, WorkspaceError> {
+        let Some(layout) = self.presets.get(name).cloned() else {
+            return Ok(None);
+        };
+        let session = DockspaceSession::from_layout(layout, policy)?;
+        self.maximized = None;
+        Ok(Some(session))
+    }
+
+    /// Replaces `host`'s active layout with the named workspace preset under `policy`.
+    /// Clears any active pane maximize state on success.
+    pub fn apply_preset_to_host(
+        &mut self,
+        name: &str,
+        host: &mut LogicalHost,
+        policy: DockPolicy,
     ) -> Result<bool, WorkspaceError> {
-        let Some(prepared) = self.prepare_preset(name, dock, recognize_external_item)? else {
+        let Some(session) = self.build_preset_session(name, policy)? else {
             return Ok(false);
         };
-        let frame = dock.begin_document_restore_frame(&prepared)?;
-        let _ = frame.commit()?;
-        self.maximized = None;
+        *host = LogicalHost::new(session)?;
         Ok(true)
     }
 }

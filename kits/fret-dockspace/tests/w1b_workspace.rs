@@ -10,11 +10,7 @@ use fret_dockspace::{
             DockspaceSurfaceLayout, ItemId, RootId, SurfaceId,
         },
         policy::DockPolicy,
-        runtime::{
-            DockspaceSession,
-            paint::SurfacePresentationResult,
-            persistence::{DockspaceDocumentBootstrap, DockspaceDocumentId},
-        },
+        runtime::paint::SurfacePresentationResult,
     },
 };
 
@@ -22,14 +18,9 @@ const SURFACE: SurfaceId = SurfaceId::new(1);
 const INSPECTOR: ItemId = ItemId::new(1);
 const OUTLINER: ItemId = ItemId::new(2);
 const VIEWPORT: ItemId = ItemId::new(3);
+const TIMELINE: ItemId = ItemId::new(4);
 
-fn make_persistent_host() -> (LogicalHost, ItemId, ItemId, ItemId, ItemId) {
-    let mut bootstrap =
-        DockspaceDocumentBootstrap::new(DockspaceDocumentId::from_name("w1b-workspace"));
-    let inspector = bootstrap.ensure_item("inspector").unwrap();
-    let outliner = bootstrap.ensure_item("outliner").unwrap();
-    let viewport = bootstrap.ensure_item("viewport").unwrap();
-    let timeline = bootstrap.ensure_item("timeline").unwrap();
+fn make_studio_host() -> LogicalHost {
     let layout = DockspaceLayout::new([DockspaceSurfaceLayout::new(
         SURFACE,
         DockspaceRootLayout::new(
@@ -37,13 +28,13 @@ fn make_persistent_host() -> (LogicalHost, ItemId, ItemId, ItemId, ItemId) {
             DockspaceNode::split(
                 DockspaceAxis::Horizontal,
                 [
-                    (DockspaceNode::tabs([inspector, outliner]), 0.35),
+                    (DockspaceNode::tabs([INSPECTOR, OUTLINER]), 0.35),
                     (
                         DockspaceNode::split(
                             DockspaceAxis::Vertical,
                             [
-                                (DockspaceNode::pane(viewport), 0.7),
-                                (DockspaceNode::pane(timeline), 0.3),
+                                (DockspaceNode::pane(VIEWPORT), 0.7),
+                                (DockspaceNode::pane(TIMELINE), 0.3),
                             ],
                         )
                         .unwrap(),
@@ -55,15 +46,7 @@ fn make_persistent_host() -> (LogicalHost, ItemId, ItemId, ItemId, ItemId) {
         ),
     )])
     .unwrap();
-    let session =
-        DockspaceSession::from_persistent_layout(layout, DockPolicy::default(), bootstrap).unwrap();
-    (
-        LogicalHost::new(session).unwrap(),
-        inspector,
-        outliner,
-        viewport,
-        timeline,
-    )
+    LogicalHost::from_layout(layout, DockPolicy::default()).unwrap()
 }
 
 fn present(host: &mut LogicalHost) -> PresentedPaneMap {
@@ -146,36 +129,34 @@ fn tab_spring_load_switches_unselected_tab_after_dwell_and_fires_once() {
 
 #[test]
 fn workspace_manager_toggles_pane_maximize_and_switches_named_presets() {
-    let (mut host, inspector, outliner, viewport, timeline) = make_persistent_host();
+    let mut host = make_studio_host();
     let mut workspace = WorkspaceManager::new();
 
     // Save "Default" workspace preset.
-    workspace
-        .save_preset("Default", host.session_mut())
-        .unwrap();
+    workspace.save_preset("Default", host.session()).unwrap();
     let initial = present(&mut host);
-    let viewport_before = initial.placement(viewport).expect("viewport visible");
-    assert!(initial.placement(timeline).is_some());
-    assert!(initial.placement(inspector).is_some());
+    let viewport_before = initial.placement(VIEWPORT).expect("viewport visible");
+    assert!(initial.placement(TIMELINE).is_some());
+    assert!(initial.placement(INSPECTOR).is_some());
 
     // Maximize viewport pane: hides sibling panes and expands viewport to full surface.
     assert_eq!(
         workspace
-            .toggle_maximize(host.session_mut(), SURFACE, viewport)
+            .toggle_maximize(host.session_mut(), SURFACE, VIEWPORT)
             .unwrap(),
-        Some(viewport)
+        Some(VIEWPORT)
     );
-    assert!(workspace.is_maximized(viewport));
+    assert!(workspace.is_maximized(VIEWPORT));
     let zoomed = present(&mut host);
-    let viewport_zoomed = zoomed.placement(viewport).expect("maximized viewport");
+    let viewport_zoomed = zoomed.placement(VIEWPORT).expect("maximized viewport");
     assert!(viewport_zoomed.layout_bounds.width > viewport_before.layout_bounds.width);
     assert!(viewport_zoomed.layout_bounds.height > viewport_before.layout_bounds.height);
-    assert!(zoomed.placement(timeline).is_none());
-    assert!(zoomed.placement(inspector).is_none());
+    assert!(zoomed.placement(TIMELINE).is_none());
+    assert!(zoomed.placement(INSPECTOR).is_none());
 
     // Save "FocusViewport" preset while zoomed.
     workspace
-        .save_preset("FocusViewport", host.session_mut())
+        .save_preset("FocusViewport", host.session())
         .unwrap();
     assert_eq!(
         workspace.preset_names().collect::<Vec<_>>(),
@@ -185,34 +166,34 @@ fn workspace_manager_toggles_pane_maximize_and_switches_named_presets() {
     // Toggle maximize off restores sibling visibility & split layout.
     assert_eq!(
         workspace
-            .toggle_maximize(host.session_mut(), SURFACE, viewport)
+            .toggle_maximize(host.session_mut(), SURFACE, VIEWPORT)
             .unwrap(),
         None
     );
-    assert!(!workspace.is_maximized(viewport));
+    assert!(!workspace.is_maximized(VIEWPORT));
     let restored = present(&mut host);
-    assert!(restored.placement(timeline).is_some());
-    assert!(restored.placement(inspector).is_some());
-    assert!(restored.placement(viewport).is_some());
-    let _ = outliner;
+    assert!(restored.placement(TIMELINE).is_some());
+    assert!(restored.placement(INSPECTOR).is_some());
+    assert!(restored.placement(VIEWPORT).is_some());
 
     // Switch to saved "FocusViewport" preset, then back to "Default".
     assert!(
         workspace
-            .apply_preset("FocusViewport", host.session_mut(), |_, _| true)
+            .apply_preset_to_host("FocusViewport", &mut host, DockPolicy::default())
             .unwrap()
     );
     let focus_map = present(&mut host);
-    assert!(focus_map.placement(viewport).is_some());
-    assert!(focus_map.placement(timeline).is_none());
+    assert!(focus_map.placement(VIEWPORT).is_some());
+    assert!(focus_map.placement(TIMELINE).is_none());
+    assert!(focus_map.placement(INSPECTOR).is_none());
 
     assert!(
         workspace
-            .apply_preset("Default", host.session_mut(), |_, _| true)
+            .apply_preset_to_host("Default", &mut host, DockPolicy::default())
             .unwrap()
     );
     let default_map = present(&mut host);
-    assert!(default_map.placement(viewport).is_some());
-    assert!(default_map.placement(timeline).is_some());
-    assert!(default_map.placement(inspector).is_some());
+    assert!(default_map.placement(VIEWPORT).is_some());
+    assert!(default_map.placement(TIMELINE).is_some());
+    assert!(default_map.placement(INSPECTOR).is_some());
 }
