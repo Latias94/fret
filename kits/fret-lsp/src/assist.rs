@@ -10,7 +10,7 @@ use fret_syntax::{SyntaxKind as K, SyntaxNode};
 use fret_tooling::{
     ByteSpan,
     catalog::{TagScope, canonical_descriptor_property},
-    semantic::{CompletionKind, DocumentIndex, SymbolKind},
+    semantic::{CompletionKind, DocumentIndex, SymbolKind, SymbolSite, deprecation, documentation},
 };
 use tower_lsp_server::ls_types::CompletionItemKind as Item;
 
@@ -18,8 +18,8 @@ use crate::{
     index::Index,
     project::LinkedDocument,
     syntax::{
-        ancestors, bytes, child, contains, context, declaration_name, has_export, identifiers,
-        name, spelling, tokens,
+        ancestors, bytes, child, contains, context, declaration_name, identifiers, name, spelling,
+        tokens,
     },
 };
 
@@ -28,6 +28,8 @@ pub(crate) struct Candidate {
     pub(crate) detail: String,
     pub(crate) kind: Item,
     pub(crate) suffix: &'static str,
+    pub(crate) documentation: Option<String>,
+    pub(crate) deprecated: bool,
 }
 
 impl Candidate {
@@ -37,7 +39,28 @@ impl Candidate {
             detail: detail.into(),
             kind,
             suffix: "",
+            documentation: None,
+            deprecated: false,
         }
+    }
+
+    fn symbol(label: String, site: SymbolSite<'_>) -> Option<Self> {
+        let node = site.syntax()?;
+        let kind = completion_kind(CompletionKind::Symbol(site.symbol().kind));
+        Some(Self::new(label, kind, signature(&node)).with_metadata(&node))
+    }
+
+    fn with_metadata(mut self, node: &SyntaxNode) -> Self {
+        self.documentation = documentation(node);
+        if let Some(deprecation) = deprecation(node) {
+            self.deprecated = true;
+            let note = deprecation.markdown();
+            self.documentation = Some(
+                self.documentation
+                    .map_or_else(|| note.clone(), |docs| format!("{note}\n\n{docs}")),
+            );
+        }
+        self
     }
 }
 
@@ -56,31 +79,66 @@ pub(crate) struct Assist<'a> {
 }
 
 impl Assist<'_> {
-    fn visible(&self, byte: usize, kinds: &[K]) -> Vec<(String, Declaration<'_>)> {
-        std::iter::once((None, self.document))
-            .chain(self.index.visible_imports(self.uri, byte))
-            .flat_map(|(alias, document)| {
-                document
-                    .parse()
-                    .root()
-                    .children()
-                    .filter_map(move |node| {
-                        if !kinds.contains(&node.kind())
-                            || (document.uri() != self.document.uri() && !has_export(&node))
-                        {
-                            return None;
-                        }
-                        let (name, _) = declaration_name(&node)?;
-                        let name = if let Some(alias) = &alias {
-                            format!("{alias}::{name}")
-                        } else {
-                            name
-                        };
-                        Some((name, Declaration { document, node }))
-                    })
-                    .collect::<Vec<_>>()
+    fn symbols(
+        &self,
+        byte: usize,
+        kinds: impl Fn(SymbolKind) -> bool,
+    ) -> Vec<(String, SymbolSite<'_>)> {
+        let mut local = self
+            .document
+            .symbols()
+            .iter()
+            .enumerate()
+            .filter(|(_, symbol)| {
+                kinds(symbol.kind) && symbol.scope.start <= byte && byte <= symbol.scope.end
             })
+            .map(|(id, symbol)| {
+                (
+                    symbol.name.clone(),
+                    SymbolSite {
+                        index: self.document,
+                        id,
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        local.sort_by_key(|(_, site)| site.symbol().scope.end - site.symbol().scope.start);
+        local.extend(
+            self.index
+                .imported_symbols(self.uri, byte)
+                .into_iter()
+                .filter(|item| kinds(item.declaration.symbol().kind))
+                .map(|item| (item.spelling, item.declaration)),
+        );
+        local
+    }
+
+    fn choices(&self, byte: usize, kinds: impl Fn(SymbolKind) -> bool) -> Vec<Candidate> {
+        self.symbols(byte, kinds)
+            .into_iter()
+            .filter_map(|(label, site)| Candidate::symbol(label, site))
             .collect()
+    }
+
+    fn visible(&self, byte: usize, kinds: &[K]) -> Vec<(String, Declaration<'_>)> {
+        self.symbols(byte, |kind| match kind {
+            SymbolKind::Template => kinds.contains(&K::Template),
+            SymbolKind::Enum => kinds.contains(&K::Enum),
+            SymbolKind::Record => kinds.contains(&K::Struct),
+            SymbolKind::Action => kinds.contains(&K::Action),
+            _ => false,
+        })
+        .into_iter()
+        .filter_map(|(name, site)| {
+            Some((
+                name,
+                Declaration {
+                    document: site.index,
+                    node: site.syntax()?,
+                },
+            ))
+        })
+        .collect()
     }
 
     fn find(&self, byte: usize, kinds: &[K], name: &str) -> Option<Declaration<'_>> {
@@ -123,7 +181,8 @@ impl Assist<'_> {
                         K::Param => Item::FIELD,
                         _ => Item::REFERENCE,
                     };
-                    let mut choice = Candidate::new(label, kind, signature(node));
+                    let mut choice =
+                        Candidate::new(label, kind, signature(node)).with_metadata(node);
                     if node.kind() == K::Param {
                         choice.suffix = if tokens(node).any(|token| token.kind() == K::Bang) {
                             " <=> "
@@ -244,32 +303,7 @@ impl Assist<'_> {
                 .map(|name| Candidate::new(name, Item::KEYWORD, "Directive"))
                 .into();
         }
-        let node = context(self.document, byte);
-        if ancestors(&node).any(|node| node.kind() == K::TypeExpr) {
-            return self
-                .visible(byte, &[K::Enum, K::Struct])
-                .into_iter()
-                .map(|(name, declaration)| {
-                    let kind = if declaration.node.kind() == K::Enum {
-                        Item::ENUM
-                    } else {
-                        Item::STRUCT
-                    };
-                    Candidate::new(name, kind, signature(&declaration.node))
-                })
-                .collect();
-        }
-        self.visible(byte, &[K::Template])
-            .into_iter()
-            .filter(|(_, declaration)| declaration.document.uri() != self.document.uri())
-            .map(|(name, declaration)| {
-                Candidate::new(
-                    name,
-                    Item::CLASS,
-                    format!("Template from {}", declaration.document.uri()),
-                )
-            })
-            .collect()
+        self.choices(byte, |kind| kind != SymbolKind::SelectiveAlias)
     }
 
     pub(crate) fn completions(
@@ -280,6 +314,59 @@ impl Assist<'_> {
         let root = context(self.document, byte);
         let ctx = |kind| ancestors(&root).find(|node| node.kind() == kind);
         let text = self.document.source();
+        if let Some(list) = ctx(K::ImportList) {
+            let choices = list
+                .parent()
+                .and_then(|import| {
+                    tokens(import).find(|token| matches!(token.kind(), K::String | K::Raw))
+                })
+                .into_iter()
+                .flat_map(|path| self.index.import_candidates(self.uri, bytes(path.range())))
+                .filter_map(|item| Candidate::symbol(item.spelling, item.declaration))
+                .collect();
+            return Some((replace, choices));
+        }
+        if ctx(K::TypeExpr).is_some() {
+            return Some((replace, self.choices(byte, SymbolKind::is_type)));
+        }
+        if let Some(site) = ctx(K::Provide).or_else(|| ctx(K::Consume)) {
+            let in_context_name = !tokens(site).any(|token| {
+                token.range().end as usize <= replace.start
+                    && (token.text() == "as" || matches!(token.kind(), K::Colon | K::Bind))
+            });
+            if in_context_name {
+                return Some((
+                    replace,
+                    self.choices(byte, |kind| kind == SymbolKind::Context),
+                ));
+            }
+        }
+        if let Some(track) = ctx(K::Track)
+            && tokens(track)
+                .next()
+                .is_some_and(|token| token.text() == "play")
+            && !track
+                .children()
+                .any(|node| node.kind() == K::TrackField && node.range().start as usize <= byte)
+        {
+            return Some((
+                replace,
+                self.choices(byte, |kind| kind == SymbolKind::Keyframes),
+            ));
+        }
+        if let Some(directive) = ctx(K::DirectiveAttachment).or_else(|| ctx(K::StandaloneLeaf))
+            && let Some(key) = child(directive, K::SurfaceKey)
+        {
+            let field = ctx(K::DirectiveField).and_then(|node| child(node, K::SurfaceKey));
+            let kind = match (spelling(&key).0, field.as_ref().map(|key| spelling(key).0)) {
+                ("animation" | "exit", Some("frames") | None) => Some(SymbolKind::Keyframes),
+                ("theme", Some("apply")) => Some(SymbolKind::Theme),
+                _ => None,
+            };
+            if let Some(kind) = kind.filter(|_| byte >= key.range().end as usize) {
+                return Some((replace, self.choices(byte, |symbol| symbol == kind)));
+            }
+        }
         if let Some(query) = ctx(K::Query) {
             let range = argument(query, K::QueryOpen, K::RParen, byte)?;
             return Some((range, self.query_tokens(byte)));
@@ -389,7 +476,8 @@ impl Assist<'_> {
                         label,
                         Item::FIELD,
                         self.detail(declaration.document, &field),
-                    );
+                    )
+                    .with_metadata(&field);
                     choice.suffix = ": ";
                     Some(choice)
                 })
@@ -426,7 +514,8 @@ impl Assist<'_> {
                         || label.clone(),
                         |qualifier| format!("{qualifier}::{label}"),
                     );
-                    let mut choice = Candidate::new(label, Item::ENUM_MEMBER, detail);
+                    let mut choice =
+                        Candidate::new(label, Item::ENUM_MEMBER, detail).with_metadata(&case);
                     if payload.is_some() && !text[replace.end..].starts_with('(') {
                         choice.suffix = "()";
                     }
@@ -435,43 +524,17 @@ impl Assist<'_> {
                 .collect();
             return Some((replace, candidates));
         }
+        if ctx(K::NameExpr).is_some() || ctx(K::CallExpr).is_some() {
+            return Some((
+                replace,
+                self.choices(byte, |kind| kind.is_value() || kind == SymbolKind::Function),
+            ));
+        }
         None
     }
 
     fn query_tokens(&self, byte: usize) -> Vec<Candidate> {
-        std::iter::once((None, self.document))
-            .chain(self.index.visible_imports(self.uri, byte))
-            .flat_map(|(alias, document)| {
-                document
-                    .parse()
-                    .root()
-                    .descendants()
-                    .filter_map(move |node| {
-                        let local = document.uri() == self.document.uri();
-                        if !matches!(node.kind(), K::TokenDefinition | K::TokenExport)
-                            || (!local && node.kind() != K::TokenExport)
-                        {
-                            return None;
-                        }
-                        let block =
-                            ancestors(&node).find(|node| node.kind() == K::StandaloneBlock)?;
-                        let owner = block.parent()?;
-                        if (local && !contains(owner, byte))
-                            || (!local && owner.kind() != K::Module && !has_export(owner))
-                        {
-                            return None;
-                        }
-                        let (name, _) = declaration_name(&node)?;
-                        let label = if let Some(alias) = &alias {
-                            format!("{alias}::{name}")
-                        } else {
-                            name
-                        };
-                        Some(Candidate::new(label, Item::CONSTANT, signature(&node)))
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .collect()
+        self.choices(byte, |kind| kind == SymbolKind::Token)
     }
 
     fn record_type(&self, record: &SyntaxNode, byte: usize) -> Option<Declaration<'_>> {
@@ -568,20 +631,23 @@ impl Assist<'_> {
                 }
             }
             if site.kind() == K::Name
-                && let Some((owner, member)) = spelling(site).0.rsplit_once("::")
+                && let Some(member) = identifiers(site).last()
+                && hits(bytes(member.range()), byte)
+                && let Some((owner, _)) = spelling(site).0.rsplit_once("::")
                 && let Some(declaration) = self.find(byte, &[K::Enum], owner)
                 && let Some(case) = declaration
                     .node
                     .children()
                     .filter(|node| node.kind() == K::EnumCase)
-                    .find(|node| declaration_name(node).is_some_and(|(name, _)| name == member))
+                    .find(|node| {
+                        declaration_name(node).is_some_and(|(name, _)| name == member.text())
+                    })
             {
-                let (_, span) = spelling(site);
                 let mut detail = self.detail(declaration.document, &case);
-                if let Some(ty) = self.nominal_member(&declaration, member) {
+                if let Some(ty) = self.nominal_member(&declaration, member.text()) {
                     let _ = write!(detail, "\nPayload type: {ty}");
                 }
-                return Some((span, detail));
+                return Some((bytes(member.range()), detail));
             }
             if matches!(site.kind(), K::Property | K::Actual)
                 && let Some(owner) = self.owner(site)
@@ -625,42 +691,25 @@ impl Assist<'_> {
                     return Some((range, detail));
                 }
             }
-            if matches!(
-                site.kind(),
-                K::Enum
-                    | K::EnumCase
-                    | K::Struct
-                    | K::Field
-                    | K::StyleFact
-                    | K::Param
-                    | K::Event
-                    | K::Slot
-                    | K::Out
-                    | K::Let
-                    | K::State
-                    | K::Computed
-                    | K::Extern
-                    | K::Action
-                    | K::TokenExport
-                    | K::TokenDefinition
-            ) && let Some((_, span)) = declaration_name(site)
-                && hits(span, byte)
-            {
-                return Some((span, self.detail(self.document, site)));
-            }
         }
-        let reference = self
-            .document
-            .references()
-            .iter()
-            .find(|site| hits(site.span.bytes, byte))?;
+        let (_, span) = self.index.site(self.uri, byte)?;
         let location = self.index.symbol_at(self.uri, byte)?;
         let target = self.index.semantic(&location.uri)?;
-        let node = context(target, location.span.start);
-        let declaration = ancestors(&node)
-            .find(|node| declaration_name(node).is_some_and(|(_, span)| span == location.span))?;
-        (declaration.kind() != K::Template)
-            .then(|| (reference.span.bytes, self.detail(target, declaration)))
+        let (id, symbol) = target
+            .symbols()
+            .iter()
+            .enumerate()
+            .find(|(_, symbol)| symbol.span.bytes == location.span)?;
+        let site = SymbolSite { index: target, id };
+        let node = site.syntax()?;
+        Some((
+            span,
+            if symbol.kind == SymbolKind::TypeParameter {
+                format!("Type parameter `{}`", symbol.name)
+            } else {
+                self.detail(target, &node)
+            },
+        ))
     }
 
     fn type_at(&self, document: &DocumentIndex, node: &SyntaxNode) -> Option<(&TypeGraph, TypeId)> {
@@ -670,11 +719,17 @@ impl Assist<'_> {
     }
 
     fn detail(&self, document: &DocumentIndex, node: &SyntaxNode) -> String {
-        let mut detail = declaration_detail(document, node);
+        let mut detail = declaration_detail(node);
         if let Some((graph, id)) = self.type_at(document, node)
             && let Some(ty) = type_label(graph, id)
         {
             let _ = write!(detail, "\nResolved type: {ty}");
+        }
+        if let Some(deprecation) = deprecation(node) {
+            let _ = write!(detail, "\n\n{}", deprecation.markdown());
+        }
+        if let Some(docs) = documentation(node) {
+            let _ = write!(detail, "\n\n{docs}");
         }
         detail
     }
@@ -776,7 +831,10 @@ fn type_label(graph: &TypeGraph, ty: TypeId) -> Option<String> {
 fn signature(node: &SyntaxNode) -> String {
     let text = spelling(node).0.trim_end_matches([';', ',']).trim_end();
     if let Some(body) = tokens(node).find(|token| token.kind() == K::LBrace)
-        && matches!(node.kind(), K::Enum | K::Struct | K::Slot | K::Template)
+        && matches!(
+            node.kind(),
+            K::Enum | K::Struct | K::Slot | K::Template | K::Theme | K::Keyframes
+        )
     {
         return node.text()[..(body.range().start - node.range().start) as usize]
             .trim()
@@ -785,22 +843,16 @@ fn signature(node: &SyntaxNode) -> String {
     text.to_owned()
 }
 
-fn declaration_detail(document: &DocumentIndex, node: &SyntaxNode) -> String {
-    let kind = format!("{:?}", node.kind());
+fn declaration_detail(node: &SyntaxNode) -> String {
+    let kind = match node.kind() {
+        K::ContextDecl => "Context".into(),
+        K::FnDecl => "Function".into(),
+        K::ConstDecl => "Constant".into(),
+        K::TypeAlias => "Type alias".into(),
+        kind => format!("{kind:?}"),
+    };
     let name = declaration_name(node).map_or_else(String::new, |(name, _)| name);
-    let mut detail = format!("{kind} {name}\n{}", signature(node));
-    let start = spelling(node).1.start;
-    let docs = document.source()[..start]
-        .trim_end_matches([' ', '\t'])
-        .lines()
-        .rev()
-        .take_while(|line| line.trim_start().starts_with("///"))
-        .map(|line| line.trim_start().trim_start_matches("///").trim_start())
-        .collect::<Vec<_>>();
-    for line in docs.into_iter().rev() {
-        let _ = write!(detail, "\n{line}");
-    }
-    detail
+    format!("{kind} {name}\n\n```fret\n{}\n```", signature(node))
 }
 
 fn argument(node: &SyntaxNode, open: K, close: K, byte: usize) -> Option<ByteSpan> {
@@ -845,7 +897,17 @@ pub(crate) fn completion_kind(kind: CompletionKind) -> Item {
         CompletionKind::Property => Item::PROPERTY,
         CompletionKind::Port | CompletionKind::Part | CompletionKind::Output => Item::FIELD,
         CompletionKind::Event => Item::EVENT,
-        CompletionKind::Symbol(SymbolKind::Template) => Item::CLASS,
-        CompletionKind::Symbol(_) => Item::VARIABLE,
+        CompletionKind::Symbol(kind) => match kind {
+            SymbolKind::Template => Item::CLASS,
+            SymbolKind::Function | SymbolKind::Action => Item::FUNCTION,
+            SymbolKind::Enum => Item::ENUM,
+            SymbolKind::EnumCase => Item::ENUM_MEMBER,
+            SymbolKind::Record => Item::STRUCT,
+            SymbolKind::TypeParameter => Item::TYPE_PARAMETER,
+            SymbolKind::TypeAlias => Item::CLASS,
+            SymbolKind::Constant | SymbolKind::Token => Item::CONSTANT,
+            SymbolKind::Theme | SymbolKind::Keyframes => Item::REFERENCE,
+            _ => Item::VARIABLE,
+        },
     }
 }

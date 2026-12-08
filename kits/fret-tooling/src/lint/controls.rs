@@ -7,8 +7,10 @@ use crate::Diagnostic;
 
 use super::{
     SkinLint,
-    accessibility::{explicit_interaction, interactive_button, supplies_numeric_actions},
-    cascade::StyleIndex,
+    accessibility::{
+        ResizeCursors, explicit_interaction, interactive_button, supplies_numeric_actions,
+    },
+    cascade::{NodeStyles, StyleIndex},
     descendants, has_part, literal_bool,
     overlays::{POPUP_COLLECTIONS, is_overlay},
     parts::collect_parts,
@@ -20,6 +22,7 @@ pub(super) fn check_controls<'a>(
     lint: &mut SkinLint<'a>,
     index: &StyleIndex<'a>,
     tags: &[CustomTagSpec],
+    resize_cursors: &mut ResizeCursors<'a>,
 ) -> Vec<Diagnostic> {
     let blueprint = lint.blueprint;
     let uri = lint.uri;
@@ -53,10 +56,12 @@ pub(super) fn check_controls<'a>(
                 && local.definite_property("aria-orientation").is_some()
                 && explicit_interaction(control, &local))
         {
-            lint.resize_cursor(
+            resize_cursors.observe(
+                lint,
                 control,
                 &local,
                 text(local.definite_property("aria-orientation")),
+                resize_axis(&local, "aria-orientation", Some("horizontal")),
             );
         }
         lint.multiline_enter(control);
@@ -155,10 +160,16 @@ pub(super) fn check_controls<'a>(
             }
             if projection.role == Role::Splitter {
                 let orientation = index.for_node(control);
-                lint.resize_cursor(
+                resize_cursors.observe(
+                    lint,
                     part,
                     &local,
                     text(orientation.definite_property("orientation")),
+                    resize_axis(
+                        &orientation,
+                        "orientation",
+                        (control.tag == "split_pane").then_some("horizontal"),
+                    ),
                 );
             }
             if supplies_numeric_actions(&control.tag)
@@ -310,6 +321,20 @@ impl SkinLint<'_> {
                 "set step to a positive number",
             );
         }
+    }
+}
+
+fn resize_axis<'a>(
+    styles: &NodeStyles<'a, '_>,
+    property: &str,
+    default: Option<&'a str>,
+) -> Option<&'a str> {
+    if let Some(entry) = styles.definite_property(property) {
+        entry.as_str()
+    } else if styles.could_supply(property, |_| true) {
+        None
+    } else {
+        default
     }
 }
 

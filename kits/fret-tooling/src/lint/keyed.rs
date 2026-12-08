@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use fret_data::{
     BlueprintEntry, BlueprintNode, PropExpr, SourceSpan, UiBlueprint, UiValue, ValueKind,
     patch::CustomTagSpec,
@@ -12,6 +14,7 @@ pub(super) struct NarrowedBinding<'a> {
     pub(super) binding: &'a BlueprintEntry,
     pub(super) kind: &'a str,
     pub(super) key: Option<SourceSpan>,
+    pub(super) literal_keys: Vec<(SourceSpan, String)>,
 }
 
 pub(super) fn narrowed_bindings<'a>(
@@ -93,13 +96,16 @@ pub(super) fn narrowed_bindings<'a>(
                 }) else {
                     continue;
                 };
-                let key = needs_key
-                    .then(|| {
-                        let mut owners = owners.to_vec();
-                        owners.push(control);
-                        numeric_key(&control.children, &mut owners, spec, tags, types)
-                    })
-                    .flatten();
+                let mut keys = Vec::new();
+                if needs_key {
+                    let mut owners = owners.to_vec();
+                    owners.push(control);
+                    part_keys(&control.children, &mut owners, spec, tags, types, &mut keys);
+                }
+                let key = keys
+                    .iter()
+                    .filter(|key| key.numeric)
+                    .find_map(|key| key.entry.map(|entry| entry.span));
                 if !needs_key || key.is_some() {
                     hits.push(NarrowedBinding {
                         declaration,
@@ -107,6 +113,7 @@ pub(super) fn narrowed_bindings<'a>(
                         binding,
                         kind,
                         key,
+                        literal_keys: literal_replacements(&keys).unwrap_or_default(),
                     });
                 }
             }
@@ -206,39 +213,76 @@ fn declared_value<'a>(owners: &[&'a BlueprintNode], name: &str) -> Option<&'a Bl
     }
 }
 
-fn numeric_key<'a>(
+#[derive(Default)]
+struct ItemKey<'a> {
+    entry: Option<&'a BlueprintEntry>,
+    numeric: bool,
+}
+
+fn part_keys<'a>(
     nodes: &'a [BlueprintNode],
     owners: &mut Vec<&'a BlueprintNode>,
     spec: &CustomTagSpec,
     tags: &[CustomTagSpec],
     types: Option<&TypeGraph>,
-) -> Option<SourceSpan> {
+    keys: &mut Vec<ItemKey<'a>>,
+) {
     for node in nodes {
-        if matches!(node.tag.as_str(), "style" | "on" | "use")
+        if matches!(node.tag.as_str(), "style" | "on")
             || tags
                 .iter()
                 .any(|spec| spec.tag == node.tag && !spec.parts().is_empty())
         {
             continue;
         }
+        let part = node.prop("part");
+        if matches!(node.tag.as_str(), "use" | "slot" | "for" | "virtual-for")
+            || part.is_some_and(|part| part.as_str().is_none())
+        {
+            // These can supply additional items or instantiate a key more than once.
+            keys.push(ItemKey::default());
+        }
+        if node.tag == "use" {
+            continue;
+        }
         if spec
             .control_metadata()
             .keyed_parts
             .iter()
-            .any(|part| text(node.prop("part")) == Some(part.0))
-            && let Some(key) = node.prop("item-key")
-            && key_can_be_numeric(key, owners, types)
+            .any(|keyed_part| text(part) == Some(keyed_part.0))
         {
-            return Some(key.span);
+            let item_key = node.prop("item-key").filter(|key| {
+                !matches!(key.value, PropExpr::Literal(ref value) if !matches!(value, UiValue::Str(_) | UiValue::I64(_) | UiValue::U64(_)))
+            });
+            keys.push(ItemKey {
+                entry: item_key.or_else(|| node.prop("key")),
+                numeric: item_key.is_some_and(|key| key_can_be_numeric(key, owners, types)),
+            });
         }
         owners.push(node);
-        let hit = numeric_key(&node.children, owners, spec, tags, types);
+        part_keys(&node.children, owners, spec, tags, types, keys);
         owners.pop();
-        if hit.is_some() {
-            return hit;
+    }
+}
+
+fn literal_replacements(keys: &[ItemKey<'_>]) -> Option<Vec<(SourceSpan, String)>> {
+    let mut unique = BTreeSet::new();
+    let mut replacements = Vec::new();
+    for &ItemKey { entry, numeric } in keys {
+        let key = entry?;
+        let value = match key.value {
+            PropExpr::Literal(UiValue::I64(value)) => value.to_string(),
+            PropExpr::Literal(UiValue::U64(value)) => value.to_string(),
+            _ => key.as_str()?.to_owned(),
+        };
+        if !unique.insert(value.clone()) {
+            return None;
+        }
+        if numeric {
+            replacements.push((key.span, value));
         }
     }
-    None
+    Some(replacements)
 }
 
 fn key_can_be_numeric(

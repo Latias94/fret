@@ -1,7 +1,8 @@
 //! Stable diagnostics over a Fret source revision and its descriptor projection.
 
 pub use crate::compiler_diagnostics::{
-    Applicability, Diagnostic, RelatedSpan, Severity, apply_fixes, check_blueprint, check_error,
+    Applicability, BlueprintChecks, Diagnostic, DiagnosticTag, RelatedSpan, Severity, apply_fixes,
+    check_blueprint, check_error,
 };
 
 use fret_data::schema::{DescriptorCatalog, TagDescriptor};
@@ -167,17 +168,32 @@ pub fn distinct_compiler_diagnostics<'a>(
     source: impl IntoIterator<Item = &'a Diagnostic>,
     mut compiler: Vec<Diagnostic>,
 ) -> Vec<Diagnostic> {
+    let key = |severity, code| {
+        if severity == Severity::Error {
+            ""
+        } else {
+            code
+        }
+    };
     let sites: std::collections::BTreeSet<_> = source
         .into_iter()
-        .map(|diagnostic| {
+        .map(|item| {
             (
-                diagnostic.uri.as_str(),
-                diagnostic.span,
-                diagnostic.severity,
+                item.uri.as_str(),
+                item.span,
+                item.severity,
+                key(item.severity, item.code),
             )
         })
         .collect();
-    compiler.retain(|item| !sites.contains(&(item.uri.as_str(), item.span, item.severity)));
+    compiler.retain(|item| {
+        !sites.contains(&(
+            item.uri.as_str(),
+            item.span,
+            item.severity,
+            key(item.severity, item.code),
+        ))
+    });
     compiler
 }
 

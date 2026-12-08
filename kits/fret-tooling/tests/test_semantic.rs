@@ -303,6 +303,87 @@ fn rename_export_across_alias_projections_and_reject_disagreement() {
 }
 
 #[test]
+fn package_only_symbols_follow_same_package_edges_and_selective_imports() {
+    let library = DocumentIndex::new(
+        "@example/ui/library.fret",
+        "@fret(1)\nexport(package) type Restricted = String\nexport type Public = String\nexport type Omitted = String\n",
+    );
+    let barrel = DocumentIndex::new(
+        "@example/ui/barrel.fret",
+        "@fret(1)\nexport(package) import { Restricted as Internal } from \"library.fret\"\nexport import { Public } from \"library.fret\"\n",
+    );
+    let inside = DocumentIndex::new(
+        "@example/ui/main.fret",
+        "@fret(1)\nimport \"barrel.fret\" as ui\n",
+    );
+    let outside = DocumentIndex::new(
+        "@example/other/main.fret",
+        "@fret(1)\nimport \"@example/ui/barrel.fret\" as ui\n",
+    );
+    let resolve = |_: &DocumentIndex, path: &str| match path {
+        "barrel.fret" | "@example/ui/barrel.fret" => Some(&barrel),
+        "library.fret" => Some(&library),
+        _ => None,
+    };
+    for (document, expected) in [
+        (&inside, vec!["ui::Internal", "ui::Public"]),
+        (&outside, vec!["ui::Public"]),
+    ] {
+        let visible = document.imported_symbols(document.source().len(), resolve);
+        assert_eq!(
+            visible
+                .iter()
+                .map(|symbol| symbol.spelling.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn selective_reexports_check_uniqueness_after_admitting_package_symbols() {
+    let library = DocumentIndex::new(
+        "@example/ui/library.fret",
+        "@fret(1)\nexport(package) const restricted: Int = 1\n",
+    );
+    let aliases = DocumentIndex::new(
+        "@example/ui/aliases.fret",
+        "@fret(1)\nexport(package) import { restricted as shared } from \"library.fret\"\nexport theme shared {}\n",
+    );
+    let barrel = DocumentIndex::new(
+        "@example/ui/barrel.fret",
+        "@fret(1)\nexport import { shared as leaked } from \"aliases.fret\"\n",
+    );
+    let outside = DocumentIndex::new(
+        "@example/other/main.fret",
+        "@fret(1)\nimport \"@example/ui/barrel.fret\"\nimport { shared } from \"@example/ui/aliases.fret\"\n",
+    );
+    let resolve = |_: &DocumentIndex, path: &str| match path {
+        "library.fret" => Some(&library),
+        "aliases.fret" | "@example/ui/aliases.fret" => Some(&aliases),
+        "@example/ui/barrel.fret" => Some(&barrel),
+        _ => None,
+    };
+
+    let edge = &barrel.imports()[0];
+    assert!(
+        barrel
+            .import_candidates(edge.span.bytes, resolve)
+            .is_empty()
+    );
+    assert!(
+        barrel
+            .imported_item(edge.selection.as_ref().unwrap()[0].span.bytes, resolve)
+            .is_none()
+    );
+
+    let visible = outside.imported_symbols(outside.source().len(), resolve);
+    assert_eq!(visible.len(), 1, "{visible:?}");
+    assert_eq!(visible[0].spelling, "shared");
+    assert_eq!(visible[0].declaration.symbol().kind, SymbolKind::Theme);
+}
+
+#[test]
 fn rename_public_part_preserves_private_mapping_and_forwarding_alias() {
     let library = DocumentIndex::new(
         "card.fret",
@@ -441,6 +522,107 @@ template Main {
             .apply(&plan.revision, &plan.edits)
             .unwrap();
         assert_eq!(changed.text(), expected);
+    }
+}
+
+#[test]
+fn rename_updates_static_counts_and_nested_theme_applications() {
+    use fret_data::{
+        asset::{AssetBytes, AssetUri, LoadOutcome, MemoryAssetProvider, load_blueprint},
+        patch::CustomTagSpec,
+        schema::{AdapterDescriptor, AdapterTopology, TagDescriptor},
+    };
+
+    fn grid_descriptor() -> TagDescriptor {
+        let mut descriptor =
+            CustomTagSpec::new("audit_grid", &[]).descriptor("audit", 1, "audit.grid");
+        descriptor.adapters.push(AdapterDescriptor {
+            id: "audit-cells".into(),
+            viewport: "root".into(),
+            topology: AdapterTopology::Fixed,
+            capacity: 16,
+            dimensions: 2,
+            row_type: None,
+            cell_type: Some("Int".into()),
+            writable_fields: Default::default(),
+            reset: "audit.reset".into(),
+            lease: "audit.lease".into(),
+        });
+        descriptor
+    }
+
+    let definitions = "@fret(1)\nexport const maximum: u64 = 4u64\nexport theme base {}\n";
+    let source = r#"@fret(1)
+import "definitions.fret" as lib
+import { maximum, base } from "definitions.fret"
+template Main {
+    param maximum: Int = 1
+    box @theme(apply: [base, ...[...[lib::base, "base"]]]) {
+        for row in ([1, 2]) key (row) @bounded(max: maximum) { text(f"{row}") }
+        for _ @virtual(adapter: "data-table", capacity: lib::maximum) { text("Row") }
+        for _ @virtual(adapter: "audit-cells", rows: maximum, cols: lib::maximum) { text("Cell") }
+        text(f"{maximum}")
+    }
+}
+"#;
+    let library = DocumentIndex::new("definitions.fret", definitions);
+    let main = DocumentIndex::new("main.fret", source);
+    let projections = [
+        projection(&library),
+        Projection {
+            index: &main,
+            imports: BTreeMap::from([("definitions.fret".into(), "definitions.fret".into())]),
+        },
+    ];
+    let tags = [
+        fret_table::DATA_TABLE_TAG,
+        CustomTagSpec::new("audit_grid", &[]).with_authoring_descriptor(grid_descriptor),
+    ];
+    for (old, new, expected) in [
+        (
+            "maximum",
+            "limit",
+            source
+                .replace("import { maximum", "import { limit")
+                .replace("max: maximum", "max: limit")
+                .replace("rows: maximum", "rows: limit")
+                .replace("lib::maximum", "lib::limit"),
+        ),
+        ("base", "foundation", source.replace("base", "foundation")),
+    ] {
+        let plans = plan_rename(
+            &projections,
+            library.uri(),
+            library.revision(),
+            at(&library, old),
+            new,
+        )
+        .unwrap();
+        assert_eq!(plans.len(), 2, "{plans:?}");
+        let mut provider = MemoryAssetProvider::default();
+        for (index, expected) in [(&main, expected), (&library, definitions.replace(old, new))] {
+            let plan = plans
+                .iter()
+                .find(|plan| plan.document == index.uri())
+                .unwrap();
+            let renamed = Source::new(index.uri(), index.source())
+                .apply(&plan.revision, &plan.edits)
+                .unwrap();
+            assert_eq!(renamed.text(), expected);
+            provider
+                .insert(
+                    index.uri(),
+                    AssetBytes::Shared(renamed.text().as_bytes().into()),
+                )
+                .unwrap();
+        }
+        let LoadOutcome::Ready(blueprint) =
+            load_blueprint(&mut provider, &AssetUri::new(main.uri()).unwrap()).unwrap()
+        else {
+            panic!("renamed workspace did not load");
+        };
+        let compiled = blueprint.compile(&tags).unwrap();
+        compiled.manifest("Main").unwrap();
     }
 }
 

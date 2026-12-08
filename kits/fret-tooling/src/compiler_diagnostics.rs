@@ -13,6 +13,7 @@ use fret_data::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::lint::SkinChecks;
 use crate::{ByteSpan, EditError, Source, TextEdit, sha256};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -22,7 +23,13 @@ pub enum Severity {
     Warning,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DiagnosticTag {
+    Deprecated,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct RelatedSpan {
     pub uri: String,
     pub span: ByteSpan,
@@ -57,6 +64,8 @@ pub enum Applicability {
 pub struct Diagnostic {
     pub severity: Severity,
     pub code: &'static str,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<DiagnosticTag>,
     pub uri: String,
     pub version: Option<String>,
     pub span: ByteSpan,
@@ -78,6 +87,23 @@ pub struct Diagnostic {
 }
 
 impl Diagnostic {
+    pub fn deprecated_usage(uri: &str, version: &str, span: ByteSpan, message: String) -> Self {
+        let mut diagnostic = Self::new(
+            uri,
+            Some(version.to_owned()),
+            span,
+            message,
+            Severity::Warning,
+        );
+        diagnostic.mark_deprecated();
+        diagnostic
+    }
+
+    fn mark_deprecated(&mut self) {
+        self.code = "W002_DEPRECATED";
+        self.tags.push(DiagnosticTag::Deprecated);
+    }
+
     /// One line with one-based Unicode scalar coordinates. Control characters are removed.
     pub fn compact(&self) -> String {
         let one_line = |value: &str| {
@@ -135,6 +161,7 @@ impl Diagnostic {
         Self {
             severity,
             code: "E000_COMPILER",
+            tags: Vec::new(),
             uri: uri.into(),
             version,
             span,
@@ -245,26 +272,33 @@ fn adapt(
     error
         .diagnostics
         .iter()
-        .map(|diagnostic| {
-            let source = diagnostic.source().bytes();
-            let mut result = Diagnostic::new(
-                diagnostic.uri.as_deref().unwrap_or(uri),
-                Some(sha256(source)),
-                diagnostic.span.into(),
-                diagnostic.message.clone(),
-                severity,
-            );
-            result.line = diagnostic.line;
-            result.column = diagnostic.column;
-            result.snippet = Some(diagnostic.snippet.to_string());
-            let text = std::str::from_utf8(source).ok();
-            let subject = text
-                .and_then(|text| text.get(result.span.start..result.span.end))
-                .unwrap_or_default();
-            classify(&mut result, subject, diagnostic.suggestion.as_deref(), tags);
-            result
-        })
+        .map(|diagnostic| adapt_source(diagnostic, uri, tags, severity))
         .collect()
+}
+
+fn adapt_source(
+    diagnostic: &fret_data::Diagnostic,
+    uri: &str,
+    tags: &[CustomTagSpec],
+    severity: Severity,
+) -> Diagnostic {
+    let source = diagnostic.source().bytes();
+    let mut result = Diagnostic::new(
+        diagnostic.uri.as_deref().unwrap_or(uri),
+        Some(sha256(source)),
+        diagnostic.span.into(),
+        diagnostic.message.clone(),
+        severity,
+    );
+    result.line = diagnostic.line;
+    result.column = diagnostic.column;
+    result.snippet = Some(diagnostic.snippet.to_string());
+    let subject = std::str::from_utf8(source)
+        .ok()
+        .and_then(|text| text.get(result.span.start..result.span.end))
+        .unwrap_or_default();
+    classify(&mut result, subject, diagnostic.suggestion.as_deref(), tags);
+    result
 }
 
 fn classify(
@@ -278,7 +312,18 @@ fn classify(
     let first = names.next().unwrap_or_default();
     let second = names.next().unwrap_or_default();
     if result.severity == Severity::Warning {
-        result.code = "W001_ANALYSIS";
+        // TypeGraph currently carries diagnostic text and source provenance.
+        let deprecated = message
+            .strip_prefix('`')
+            .and_then(|message| message.split_once("` is deprecated"))
+            .is_some_and(|(_, tail)| {
+                tail.is_empty() || tail.starts_with(':') || tail.starts_with(" since ")
+            });
+        if deprecated {
+            result.mark_deprecated();
+        } else {
+            result.code = "W001_ANALYSIS";
+        }
     } else if message.starts_with("invalid style selector") && disallowed_selector(first) {
         result.code = "E031_DISALLOWED_CSS_COMBINATOR";
         result.fix = Some("for O(1) styling, pass a value with `provide`/`consume`, project `:checked` or `data-*` on the styled node, or target a semantic `::part(name)` from the control's `ControlSpec`. Use an authored node for `::before` or `::after`".into());
@@ -501,6 +546,10 @@ pub fn apply_fixes(source: &Source, diagnostics: &[Diagnostic]) -> Result<Source
         }
         edits.extend_from_slice(&diagnostic.edits);
     }
+    edits.sort_unstable_by(|a, b| {
+        (a.start, a.end, &a.replacement).cmp(&(b.start, b.end, &b.replacement))
+    });
+    edits.dedup();
     source.apply(source.version(), &edits)
 }
 
@@ -510,12 +559,47 @@ pub fn check_blueprint(
     provider: &mut dyn AssetProvider,
     tags: &[CustomTagSpec],
 ) -> (Option<Arc<CompiledModule>>, Vec<Diagnostic>) {
+    let mut checks = BlueprintChecks::default();
+    let (compiled, mut diagnostics) = checks.check(blueprint, provider, tags);
+    diagnostics.extend(checks.finish());
+    (compiled, diagnostics)
+}
+
+/// Checks linked entry points that may project the same authored nodes.
+#[derive(Debug, Default)]
+pub struct BlueprintChecks<'a> {
+    skins: SkinChecks<'a>,
+}
+
+impl<'a> BlueprintChecks<'a> {
+    /// Checks one entry point and defers diagnostics that depend on its projections.
+    pub fn check(
+        &mut self,
+        blueprint: &'a UiBlueprint,
+        provider: &mut dyn AssetProvider,
+        tags: &[CustomTagSpec],
+    ) -> (Option<Arc<CompiledModule>>, Vec<Diagnostic>) {
+        check_blueprint_diagnostics(blueprint, provider, tags, &mut self.skins)
+    }
+
+    /// Emits deferred diagnostics after all entry points have been checked.
+    pub fn finish(self) -> Vec<Diagnostic> {
+        self.skins.diagnostics()
+    }
+}
+
+fn check_blueprint_diagnostics<'a>(
+    blueprint: &'a UiBlueprint,
+    provider: &mut dyn AssetProvider,
+    tags: &[CustomTagSpec],
+    skins: &mut SkinChecks<'a>,
+) -> (Option<Arc<CompiledModule>>, Vec<Diagnostic>) {
     let uri = blueprint
         .source_snapshot(0)
         .and_then(|source| source.uri())
         .map_or("<source>", |uri| uri.as_str());
-    let skin_contracts = |palettes: &Palettes, types| {
-        let mut diagnostics = crate::lint::skin_contracts(blueprint, uri, tags, palettes, types);
+    let mut skin_contracts = |palettes: &Palettes, types| {
+        let mut diagnostics = skins.check(blueprint, uri, tags, palettes, types);
         pin_related_sources(blueprint, &mut diagnostics);
         diagnostics
     };
@@ -542,11 +626,29 @@ pub fn check_blueprint(
             .flat_map(|error| check_error(error, uri, tags)),
     );
     diagnostics.extend(
+        compiled
+            .type_graph()
+            .warnings()
+            .iter()
+            .map(|warning| adapt_source(warning, uri, tags, Severity::Warning)),
+    );
+    diagnostics.extend(
         analysis
             .warnings
             .iter()
             .flat_map(|error| adapt(error, uri, tags, Severity::Warning)),
     );
+    let mut warnings = BTreeSet::new();
+    diagnostics.retain(|item| {
+        item.severity != Severity::Warning
+            || warnings.insert((
+                item.uri.clone(),
+                item.span,
+                item.code,
+                item.message.clone(),
+                item.related_spans.clone(),
+            ))
+    });
     (Some(compiled), diagnostics)
 }
 

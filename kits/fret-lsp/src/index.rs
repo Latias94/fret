@@ -1,20 +1,20 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write as _,
+};
 
 use fret_data::{
     asset::{AssetRef, AssetUri, PackageRoots},
     schema::DescriptorCatalog,
 };
-use fret_syntax::SyntaxKind as K;
 use fret_tooling::{
-    ByteSpan, Source,
+    ByteSpan, Diagnostic, Source,
     catalog::TagScope,
     semantic::{
-        DocumentIndex, Projection, Reference, ReferenceKind as Ref, Symbol as Declaration,
-        SymbolKind as Symbol,
+        DocumentIndex, ImportedSymbol, Projection, Reference, ReferenceKind as Ref,
+        SymbolKind as Symbol, SymbolSite,
     },
 };
-
-use crate::syntax::{ancestors, context};
 
 #[derive(Debug)]
 struct Document {
@@ -168,17 +168,24 @@ impl Index {
             })
     }
 
-    pub(crate) fn visible_imports(
+    fn imported_document(&self, from: &DocumentIndex, path: &str) -> Option<&DocumentIndex> {
+        let from = self.roots.resolve(from.uri()).ok()?;
+        self.semantic(&self.resolve(&from, path)?)
+    }
+
+    pub(crate) fn imported_symbols(&self, uri: &AssetUri, byte: usize) -> Vec<ImportedSymbol<'_>> {
+        self.semantic(uri).map_or_else(Vec::new, |index| {
+            index.imported_symbols(byte, |from, path| self.imported_document(from, path))
+        })
+    }
+
+    pub(crate) fn import_candidates(
         &self,
         uri: &AssetUri,
-        byte: usize,
-    ) -> Vec<(Option<String>, &DocumentIndex)> {
-        let Some(root) = self.semantic(uri) else {
-            return Vec::new();
-        };
-        root.visible_imports(byte, |from, path| {
-            let from = self.roots.resolve(from.uri()).ok()?;
-            self.semantic(&self.resolve(&from, path)?)
+        path: ByteSpan,
+    ) -> Vec<ImportedSymbol<'_>> {
+        self.semantic(uri).map_or_else(Vec::new, |index| {
+            index.import_candidates(path, |from, path| self.imported_document(from, path))
         })
     }
 
@@ -242,12 +249,15 @@ impl Index {
         let Some(target) = self.symbol_at(uri, byte) else {
             return Vec::new();
         };
-        if let Some(alias) = doc.index.symbols().iter().find(|symbol| {
-            target.uri == *uri
-                && symbol.kind == Symbol::ImportAlias
-                && symbol.span.bytes == target.span
-        }) {
-            return doc
+        let Some(owner) = self.documents.get(&target.uri) else {
+            return Vec::new();
+        };
+        if let Some(alias) =
+            owner.index.symbols().iter().find(|symbol| {
+                symbol.kind == Symbol::ImportAlias && symbol.span.bytes == target.span
+            })
+        {
+            return owner
                 .imports
                 .iter()
                 .find(|(_, span)| hits(alias.declaration.bytes, span.start))
@@ -264,11 +274,63 @@ impl Index {
         byte: usize,
         declaration: bool,
     ) -> Vec<Location> {
-        let Some(target) = self.symbol_at(uri, byte) else {
+        self.symbol_references(uri, byte, declaration, true)
+    }
+
+    pub(crate) fn rename_documents(&self, uri: &AssetUri, byte: usize) -> BTreeSet<AssetUri> {
+        self.symbol_references(uri, byte, true, false)
+            .into_iter()
+            .map(|location| location.uri)
+            .collect()
+    }
+
+    pub(crate) fn recovered_deprecations(&self, uri: &AssetUri) -> Vec<Diagnostic> {
+        let Some(index) = self.semantic(uri) else {
+            return Vec::new();
+        };
+        index
+            .references()
+            .iter()
+            .filter_map(|reference| {
+                if matches!(reference.kind, Ref::ImportItem | Ref::ImportAlias) {
+                    return None;
+                }
+                let (target, _) = index
+                    .resolve_reference(reference, |from, path| self.imported_document(from, path))
+                    .ok()??;
+                if target.index.parse().is_ok() {
+                    return None;
+                }
+                let deprecated = target.symbol().deprecation.as_ref()?;
+                let mut message = format!("`{}` is deprecated", reference.name);
+                if let Some(since) = &deprecated.since {
+                    let _ = write!(message, " since {since}");
+                }
+                if let Some(note) = &deprecated.note {
+                    let _ = write!(message, ": {note}");
+                }
+                Some(Diagnostic::deprecated_usage(
+                    index.uri(),
+                    index.revision(),
+                    reference.span.bytes,
+                    message,
+                ))
+            })
+            .collect()
+    }
+
+    fn symbol_references(
+        &self,
+        uri: &AssetUri,
+        byte: usize,
+        include_declaration: bool,
+        follow_aliases: bool,
+    ) -> Vec<Location> {
+        let Some(target) = self.symbol_at_site(uri, byte, follow_aliases) else {
             return Vec::new();
         };
         let mut result = Vec::new();
-        if declaration {
+        if include_declaration {
             result.push(target.clone());
         }
         for (uri, doc) in &self.documents {
@@ -277,22 +339,51 @@ impl Index {
                     .references()
                     .iter()
                     .filter(|reference| {
-                        self.resolve_symbol(uri, reference).as_ref() == Some(&target)
+                        self.resolve_symbol(uri, reference, follow_aliases).as_ref()
+                            == Some(&target)
                     })
                     .map(|reference| location(uri, reference.span.bytes)),
             );
+            if follow_aliases {
+                result.extend(doc.index.symbols().iter().filter_map(|symbol| {
+                    if symbol.kind != Symbol::SelectiveAlias {
+                        return None;
+                    }
+                    let imported = doc.index.imported_item(symbol.span.bytes, |from, path| {
+                        self.imported_document(from, path)
+                    })?;
+                    (self.symbol_location(imported.declaration)? == target)
+                        .then(|| location(uri, symbol.span.bytes))
+                }));
+            }
         }
         result
     }
 
     pub(crate) fn symbol_at(&self, uri: &AssetUri, byte: usize) -> Option<Location> {
+        self.symbol_at_site(uri, byte, true)
+    }
+
+    fn symbol_at_site(
+        &self,
+        uri: &AssetUri,
+        byte: usize,
+        follow_aliases: bool,
+    ) -> Option<Location> {
         let index = self.semantic(uri)?;
         if let Some(symbol) = index
             .symbols()
             .iter()
             .find(|symbol| hits(symbol.span.bytes, byte))
         {
-            return Some(location(uri, symbol.span.bytes));
+            return if follow_aliases && symbol.kind == Symbol::SelectiveAlias {
+                let item = index.imported_item(symbol.span.bytes, |from, path| {
+                    self.imported_document(from, path)
+                })?;
+                self.symbol_location(item.declaration)
+            } else {
+                Some(location(uri, symbol.span.bytes))
+            };
         }
         self.resolve_symbol(
             uri,
@@ -300,10 +391,16 @@ impl Index {
                 .references()
                 .iter()
                 .find(|reference| hits(reference.span.bytes, byte))?,
+            follow_aliases,
         )
     }
 
-    fn resolve_symbol(&self, uri: &AssetUri, reference: &Reference) -> Option<Location> {
+    fn resolve_symbol(
+        &self,
+        uri: &AssetUri,
+        reference: &Reference,
+        follow_aliases: bool,
+    ) -> Option<Location> {
         let doc = self.semantic(uri)?;
         let byte = reference.span.bytes.start;
         if reference.kind == Ref::Param {
@@ -321,7 +418,7 @@ impl Index {
                     Some((item.span.bytes.end - item.span.bytes.start, tag))
                 })
                 .min_by_key(|(width, _)| *width)?;
-            let target = self.resolve_symbol(uri, invocation)?;
+            let target = self.resolve_symbol(uri, invocation, true)?;
             let index = self.semantic(&target.uri)?;
             let template = index.symbols().iter().find(|symbol| {
                 symbol.kind == Symbol::Template && symbol.span.bytes == target.span
@@ -337,47 +434,17 @@ impl Index {
                 .is_none()
                 .then(|| location(&target.uri, param.span.bytes));
         }
-        let matches = |symbol: &&Declaration| {
-            symbol.name == reference.name && matches_role(reference.kind, symbol.kind)
-        };
-        if reference.qualifier.is_none() {
-            let mut candidates = doc
-                .symbols()
-                .iter()
-                .filter(matches)
-                .filter(|symbol| hits(symbol.scope, byte));
-            if let Some(first) = candidates.next() {
-                let (best, unique) = candidates.fold((first, true), |(best, unique), next| {
-                    let width = |symbol: &Declaration| symbol.scope.end - symbol.scope.start;
-                    match width(next).cmp(&width(best)) {
-                        std::cmp::Ordering::Less => (next, true),
-                        std::cmp::Ordering::Equal => (best, false),
-                        std::cmp::Ordering::Greater => (best, unique),
-                    }
-                });
-                return unique.then(|| location(uri, best.span.bytes));
-            }
-        }
-        let mut result = None;
-        for (qualifier, index) in self.visible_imports(uri, byte) {
-            if qualifier != reference.qualifier {
-                continue;
-            }
-            let target = self.roots.resolve(index.uri()).ok()?;
-            for symbol in index
-                .symbols()
-                .iter()
-                .filter(matches)
-                .filter(|symbol| is_exported(index, symbol))
-            {
-                let next = location(&target, symbol.span.bytes);
-                if result.as_ref().is_some_and(|previous| previous != &next) {
-                    return None;
-                }
-                result = Some(next);
-            }
-        }
-        result
+        let (declaration, binding) = doc
+            .resolve_reference(reference, |from, path| self.imported_document(from, path))
+            .ok()??;
+        self.symbol_location(if follow_aliases { declaration } else { binding })
+    }
+
+    fn symbol_location(&self, site: SymbolSite<'_>) -> Option<Location> {
+        Some(location(
+            &self.roots.resolve(site.index.uri()).ok()?,
+            site.symbol().span.bytes,
+        ))
     }
 }
 
@@ -390,36 +457,4 @@ fn location(uri: &AssetUri, span: ByteSpan) -> Location {
 
 fn hits(span: ByteSpan, byte: usize) -> bool {
     span.start <= byte && byte <= span.end
-}
-
-fn is_exported(index: &DocumentIndex, symbol: &Declaration) -> bool {
-    if symbol.kind != Symbol::Token {
-        return symbol.exported;
-    }
-    let node = context(index, symbol.span.bytes.start);
-    ancestors(&node).any(|node| node.kind() == K::TokenExport)
-}
-
-fn matches_role(reference: Ref, symbol: Symbol) -> bool {
-    let value = matches!(
-        symbol,
-        Symbol::Param
-            | Symbol::State
-            | Symbol::Computed
-            | Symbol::Extern
-            | Symbol::Local
-            | Symbol::SlotBinding
-    );
-    match reference {
-        Ref::ImportAlias => symbol == Symbol::ImportAlias,
-        Ref::Node | Ref::Selector => symbol == Symbol::Template,
-        Ref::Value | Ref::Write => value,
-        Ref::Call | Ref::Action => value || symbol == Symbol::Action,
-        Ref::Handle => symbol == Symbol::Handle,
-        Ref::Token => symbol == Symbol::Token,
-        Ref::Type => matches!(symbol, Symbol::Enum | Symbol::Record),
-        Ref::Theme => symbol == Symbol::Theme,
-        Ref::Keyframes => symbol == Symbol::Keyframes,
-        Ref::Param | Ref::PublicPart | Ref::PartExport => false,
-    }
 }

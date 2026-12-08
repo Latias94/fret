@@ -428,6 +428,7 @@ fn flat_atoms(node: &SyntaxNode) -> Option<Vec<Atom>> {
     Some(atoms)
 }
 
+#[derive(Debug)]
 pub(super) struct Rule<'a> {
     pub(super) node: &'a BlueprintNode,
     selectors: Vec<Selector>,
@@ -480,6 +481,7 @@ fn rules(nodes: &[BlueprintNode]) -> Vec<Rule<'_>> {
         .collect()
 }
 
+#[derive(Debug)]
 pub(super) struct StyleIndex<'a> {
     shared: Vec<Rule<'a>>,
     themed: Vec<Vec<Rule<'a>>>,
@@ -502,6 +504,10 @@ impl<'a> StyleIndex<'a> {
         std::iter::once(&self.shared)
             .chain(&self.themed)
             .flat_map(|rules| collisions(rules, None, &self.nodes))
+    }
+
+    pub(super) fn nodes(&self) -> impl Iterator<Item = &'a BlueprintNode> + '_ {
+        self.nodes.iter().copied()
     }
 
     pub(super) fn for_node(&self, node: &'a BlueprintNode) -> NodeStyles<'a, '_> {
@@ -581,6 +587,14 @@ impl<'a> NodeStyles<'a, '_> {
         if let Some(fixed) = fixed_property(self.node, name) {
             return predicate(fixed);
         }
+        self.could_style(name, predicate)
+    }
+
+    pub(super) fn could_style(
+        &self,
+        name: &str,
+        predicate: impl Fn(&BlueprintEntry) -> bool,
+    ) -> bool {
         self.matching(|rule| rule.property(name))
             .any(|(_, _, entry, _)| predicate(entry))
     }

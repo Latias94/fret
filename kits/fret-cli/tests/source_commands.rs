@@ -155,6 +155,262 @@ fn check(root: &Path, args: &[&str]) -> (i32, Vec<Value>) {
     (output.status.code().unwrap(), diagnostics)
 }
 
+#[test]
+fn check_publishes_the_five_machine_fixes_and_rechecks_the_result() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("main.fret");
+    let source = r#"@fret(1)
+template Main {
+    let unused = 2
+    state selected: List<String> = []
+    row {
+        select {
+            button @part(trigger) { label: "Choose" }
+            scroll_view @part(content) { height: 120px }
+        }
+        split_pane { box @part(first); box @part(second); box @part(handle) }
+        icon { path: "M0 0 H10"; mirror-rtl: true; rotation: $(locale.dir) == "rtl" ? 180deg : 0deg }
+        checkbox_group { value <=> selected; text("One") @part(item) { item-key: 1 } }
+    }
+}
+"#;
+    fs::write(&path, source).unwrap();
+    let (status, diagnostics) = check(root.path(), &["main.fret"]);
+    assert_eq!(status, 1, "{diagnostics:?}");
+    assert!(diagnostics.iter().any(|item| {
+        item["severity"] == "error"
+            && item["message"]
+                .as_str()
+                .is_some_and(|text| text.contains("`item-key`"))
+    }));
+    for code in [
+        "unused_binding",
+        "W105_FIXED_POPUP_SCROLL_HEIGHT",
+        "W114_SPLITTER_MISSING_RESIZE_CURSOR",
+        "W120_DUPLICATE_RTL_ICON_FLIP",
+        "W116_KEYED_PART_VALUE_TYPE_MISMATCH",
+    ] {
+        let item = diagnostics
+            .iter()
+            .find(|item| item["code"] == code)
+            .unwrap_or_else(|| panic!("{code}: {diagnostics:?}"));
+        assert_eq!(item["applicability"], "machine_applicable", "{item}");
+    }
+    let (status, diagnostics) = check(root.path(), &["main.fret", "--fix", "--deny-warnings"]);
+    assert_eq!(status, 0, "{diagnostics:?}");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let fixed = fs::read_to_string(path).unwrap();
+    for text in [
+        "let _unused",
+        "max-height: 120px",
+        "cursor: \"ew-resize\"",
+        "item-key: \"1\"",
+        "mirror-rtl: true",
+    ] {
+        assert!(fixed.contains(text), "{fixed}");
+    }
+    assert!(!fixed.contains("rotation:"));
+    assert_eq!(
+        check(root.path(), &["main.fret", "--deny-warnings"]),
+        (0, Vec::new())
+    );
+}
+
+#[test]
+fn check_fix_preserves_lowercase_cases_in_matches_on_function_results() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("main.fret");
+    let source = r#"@fret(1)
+enum Status { ready, done }
+fn status() -> Status = Status::ready
+fn code() -> Int = match (status()) { ready => 1, done => 2 }
+template Main { text(f"{code()}") }
+"#;
+    fs::write(&path, source).unwrap();
+    let (status, diagnostics) = check(root.path(), &["main.fret", "--fix"]);
+    assert_eq!(status, 0, "{diagnostics:?}");
+    assert!(diagnostics.iter().all(|item| item["edits"] == json!([])));
+    assert_eq!(fs::read_to_string(path).unwrap(), source);
+}
+
+#[test]
+fn check_fix_preserves_a_shared_splitter_handle_with_different_axes() {
+    let root = tempfile::tempdir().unwrap();
+    let handle_path = root.path().join("handle.fret");
+    let handle = "@fret(1)\nexport template Grip { box @part(handle) { cursor: \"ew-resize\" } }\n";
+    let entry = |panes: &str| {
+        format!(
+            r#"@fret(1)
+import "handle.fret"
+template Main {{ row {{ {panes} }} }}
+"#
+        )
+    };
+    let pane = |axis| {
+        format!(
+            r#"split_pane {{ orientation: "{axis}"; box @part(first); box @part(second); Grip }}"#
+        )
+    };
+    let horizontal = pane("horizontal");
+    let vertical = pane("vertical");
+    fs::write(&handle_path, handle).unwrap();
+    let path = root.path().join("main.fret");
+    let unchanged = |target| {
+        let (status, diagnostics) = check(root.path(), &[target, "--fix"]);
+        assert_eq!(status, 0, "{diagnostics:?}");
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(diagnostics[0]["uri"], "handle.fret");
+        assert_eq!(
+            diagnostics[0]["code"],
+            "W114_SPLITTER_MISSING_RESIZE_CURSOR"
+        );
+        assert_eq!(diagnostics[0]["edits"], json!([]));
+        assert_eq!(fs::read_to_string(&handle_path).unwrap(), handle);
+    };
+    fs::write(&path, entry(&format!("{horizontal}; {vertical}"))).unwrap();
+    unchanged("main.fret");
+
+    fs::write(&path, entry(&horizontal)).unwrap();
+    fs::write(root.path().join("vertical.fret"), entry(&vertical)).unwrap();
+    unchanged(".");
+
+    fs::write(&path, entry(&vertical)).unwrap();
+    assert_eq!(
+        check(root.path(), &[".", "--fix", "--deny-warnings"]),
+        (0, Vec::new())
+    );
+    assert_eq!(
+        fs::read_to_string(handle_path).unwrap(),
+        handle.replace("ew-resize", "ns-resize")
+    );
+}
+
+#[test]
+fn check_fix_keeps_inline_values_when_another_entry_supplies_fallback_styles() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("library.fret");
+    let library = r#"@fret(1)
+export template Glyph {
+    icon { class: "glyph"; path: "M0 0 H10"; mirror-rtl: true; rotation: $(locale.dir) == "rtl" ? 180deg : 0deg }
+}
+export template Popup {
+    select {
+        button @part(trigger) { label: "Choose" }
+        scroll_view @part(content) { class: "results"; height: 120px }
+    }
+}
+"#;
+    fs::write(&path, library).unwrap();
+    let entry = "@fret(1)\nimport \"library.fret\"\ntemplate Main { row { Glyph; Popup } }\n";
+    fs::write(root.path().join("plain.fret"), entry).unwrap();
+    fs::write(
+        root.path().join("styled.fret"),
+        format!(
+            "{entry}export style (.glyph) {{ direction: \"ltr\"; rotation: 90deg }}\nexport style (.results) {{ height: 90px }}\n"
+        ),
+    )
+    .unwrap();
+    let (status, diagnostics) = check(root.path(), &[".", "--fix"]);
+    assert_eq!(status, 0, "{diagnostics:?}");
+    assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
+    for code in [
+        "W105_FIXED_POPUP_SCROLL_HEIGHT",
+        "W120_DUPLICATE_RTL_ICON_FLIP",
+    ] {
+        let item = diagnostics
+            .iter()
+            .find(|item| item["code"] == code)
+            .unwrap();
+        assert_eq!(item["uri"], "library.fret");
+        assert_eq!(item["edits"], json!([]));
+    }
+    assert_eq!(fs::read_to_string(path).unwrap(), library);
+}
+
+#[test]
+fn check_fix_inserts_a_cursor_and_removes_rotation_at_the_start_of_an_icon() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("main.fret");
+    let source = r#"@fret(1)
+template Main {
+    icon {rotation: $(locale.dir) == "rtl" ? 180deg : 0deg;
+        path: "M0 0 H10"; mirror-rtl: true; role: "separator"; aria-orientation: "vertical"; focusable: true
+    }
+}
+"#;
+    fs::write(&path, source).unwrap();
+    let (status, diagnostics) = check(root.path(), &["main.fret"]);
+    assert_eq!(status, 0, "{diagnostics:?}");
+    for code in [
+        "W114_SPLITTER_MISSING_RESIZE_CURSOR",
+        "W120_DUPLICATE_RTL_ICON_FLIP",
+    ] {
+        assert!(
+            diagnostics
+                .iter()
+                .any(|item| item["code"] == code && item["applicability"] == "machine_applicable"),
+            "{diagnostics:?}"
+        );
+    }
+
+    assert_eq!(
+        check(root.path(), &["main.fret", "--fix", "--deny-warnings"]),
+        (0, Vec::new())
+    );
+    let fixed = fs::read_to_string(path).unwrap();
+    assert!(fixed.contains("icon { cursor: \"ns-resize\";"), "{fixed}");
+    assert!(!fixed.contains("rotation:"), "{fixed}");
+}
+
+#[test]
+fn check_and_mcp_share_deprecation_warnings_from_imported_sources() {
+    use std::{io::Write, process::Stdio};
+
+    let root = tempfile::tempdir().unwrap();
+    let shared = "@fret(1)\nexport const old: Int = 1 @deprecated(note: \"Use the new value\")\nexport template View { text(f\"🐈 {old}\") }\n";
+    fs::write(root.path().join("shared.fret"), shared).unwrap();
+    fs::write(root.path().join("main.fret"), "@fret(1)\nimport \"shared.fret\" as a\nimport \"shared.fret\" as b\ntemplate Main { a::View; b::View }\n").unwrap();
+    let (status, diagnostics) = check(root.path(), &["main.fret", "--deny-warnings"]);
+    assert_eq!(status, 1, "{diagnostics:?}");
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    let warning = &diagnostics[0];
+    let start = shared.find("{old}").unwrap() + 1;
+    assert_eq!(warning["uri"], "shared.fret");
+    // The compiler's expression span extends through the format string closer.
+    assert_eq!(
+        warning["span"],
+        serde_json::json!({"start": start, "end": start + "old}\"".len()})
+    );
+    assert_eq!(warning["code"], "W002_DEPRECATED");
+    assert_eq!(warning["severity"], "warning");
+    assert_eq!(warning["tags"], serde_json::json!(["deprecated"]));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_fret"))
+        .current_dir(root.path())
+        .args(["mcp", "--workspace", "."])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(
+        child.stdin.take().unwrap(),
+        "{}",
+        serde_json::json!({
+            "jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{
+                "name":"check", "arguments":{"path":"main.fret", "deny_warnings":true}
+            }
+        })
+    )
+    .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        response["result"]["structuredContent"]["diagnostics"],
+        serde_json::json!(diagnostics),
+        "{response}"
+    );
+}
+
 fn naming_warnings(uri: &str, source: &str) -> Vec<Value> {
     let index = DocumentIndex::new(uri, source);
     source_diagnostics(&index, &standard_descriptor_catalog(), &TagScope::default())
