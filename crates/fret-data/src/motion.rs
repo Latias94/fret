@@ -7,6 +7,7 @@ use crate::blueprint::{
 };
 use crate::macros::{accessors, data_records};
 use crate::sandbox::{Checked, Sandbox};
+use crate::store::{BindingEffect, BindingExpr, DataStore, EffectRead};
 use crate::value::UiValue::{self, Bool, Color, F64, I64, Null};
 use MotionProperty::*;
 use PropExpr::{Asset, Literal};
@@ -29,6 +30,10 @@ use smol_str::SmolStr;
 use std::{collections::BTreeMap, num::NonZeroU32, sync::Arc};
 
 pub(crate) mod choreography;
+
+pub(crate) const FOCUS_REQUEST: &str = "@focus-request";
+const FINITE_MOTION_SECONDS: u64 = 60;
+pub(crate) const FINITE_EXIT_SECONDS: u64 = 10;
 
 pub(crate) struct Keyframes {
     names: ModuleNames,
@@ -128,6 +133,46 @@ pub(crate) struct Timeline {
     animation: Arc<Animation>,
     tokens: Option<Arc<[AuthoredTrack]>>,
     markers: Arc<[AuthoredMarker]>,
+    delay: Option<MotionInput>,
+    restart: Option<MotionInput>,
+    delay_limit_ms: f64,
+    delay_ms: f64,
+    restart_value: Option<UiValue>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum MotionInput {
+    Authored(Arc<Entry>),
+    Bound(Arc<EffectRead>),
+}
+
+impl MotionInput {
+    fn bind(
+        &mut self,
+        name: SmolStr,
+        effect: BindingEffect,
+        read: &mut impl FnMut(&Entry) -> Checked<BindingExpr>,
+    ) -> Checked<()> {
+        if let Self::Authored(entry) = self {
+            *self = Self::Bound(Arc::new(EffectRead {
+                name,
+                expr: read(entry)?,
+                effect,
+            }));
+        }
+        Ok(())
+    }
+
+    fn binding(&self) -> Option<&EffectRead> {
+        match self {
+            Self::Bound(read) => Some(read),
+            Self::Authored(_) => None,
+        }
+    }
+}
+
+pub(crate) fn impulse_fired(previous: Option<&UiValue>, next: Option<&UiValue>) -> bool {
+    matches!((previous, next), (Some(previous), Some(next)) if *next != Null && previous != next)
 }
 
 impl Timeline {
@@ -158,6 +203,11 @@ impl Timeline {
             animation: Arc::new(animation),
             tokens: uses_tokens.then(|| keyframes.tracks.clone()),
             markers: keyframes.markers.clone(),
+            delay: None,
+            restart: None,
+            delay_limit_ms: 0.0,
+            delay_ms: 0.0,
+            restart_value: None,
         })
     }
 
@@ -402,7 +452,25 @@ fn parse_marker(
     Ok(Some((event, node.require_arg(0)?.span)))
 }
 
-type Animations = Vec<(Option<SmolStr>, Arc<Animation>)>;
+#[derive(Debug, PartialEq)]
+struct AnimationTrack {
+    name: Option<SmolStr>,
+    animation: Arc<Animation>,
+    restart: Option<RestartObservation>,
+    delay_ms: f64,
+    delay_limit_ms: f64,
+}
+
+#[derive(Debug, PartialEq)]
+struct RestartObservation {
+    last_observed: Option<UiValue>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlaybackKey<'a> {
+    Animation(Option<&'a SmolStr>),
+    Exit,
+}
 
 data_records! {
     [Clone, PartialEq] pub(crate) enum Effect {
@@ -417,8 +485,8 @@ impl Effect {
             let cue = tag.starts_with("cue-");
             let params: &[&str] = match tag {
                 "transition" => &["duration", "curve"],
-                "animation" => &["duration", "delay", "curve", "fill", "iterations", "direction", "essential", "track"],
-                "exit" => &["duration", "delay", "curve", "fill", "iterations", "direction", "essential"],
+                "animation" => &["duration", "delay", "curve", "fill", "iterations", "direction", "essential", "track", "restart"],
+                "exit" => &["duration", "delay", "curve", "fill", "iterations", "direction", "essential", "restart"],
                 "layout-transition" => &["duration", "curve"],
                 _ if cue => &["haptic", "param"],
                 _ => return Ok(None),
@@ -454,8 +522,8 @@ impl Effect {
                 return Ok(Some(if tag == "exit" { Self::Exit(None) } else { Self::Animation(track, None) }));
             }
             let tracks = keyframes.resolve(source, first)?;
-            let TransitionSpec { duration, curve } = timing(node)?;
-            let delay = node.prop("delay").map_or(Ok(0.0), |entry| entry.need(number(entry), "expected a finite delay in seconds or ms").map(|ms| ms / 1000.0))?;
+            let (duration_ms, curve) = timing_ms(node, 1)?;
+            let duration = (duration_ms / 1000.0) as f32;
             let fill = node.prop("fill").map_or(Ok(AnimationFill::None), |entry| Ok(match entry.as_str() {
                 Some("none") => AnimationFill::None, Some("forwards") => AnimationFill::Forwards,
                 Some("backwards") => AnimationFill::Backwards, Some("both") => AnimationFill::Both,
@@ -470,10 +538,24 @@ impl Effect {
             node.span.ensure(tag != "exit" || iterations != AnimationIterations::Infinite, "exit animations must be finite")?;
             node.span.ensure(duration > 0.0 || iterations != AnimationIterations::Infinite,
                 "infinite animation requires a positive duration")?;
-            let timeline = Timeline::new(Animation {
-                duration, delay, curve, fill, iterations, direction,
+            let restart = node.prop("restart").map(|entry| -> Result<_> {
+                entry.span.ensure(tag != "exit", "animation restart is forbidden in exit phase")?;
+                entry.span.ensure(iterations != AnimationIterations::Infinite, "animation restart requires finite iterations")?;
+                Ok(MotionInput::Authored(Arc::new(entry.clone())))
+            }).transpose()?;
+            let mut timeline = Timeline::new(Animation {
+                duration, delay: 0.0, curve, fill, iterations, direction,
                 essential: flag(node.prop("essential"))?, tracks: Vec::new(), markers: Vec::new(),
             }, tracks)?;
+            let ceiling_ms = if tag == "exit" { FINITE_EXIT_SECONDS } else { FINITE_MOTION_SECONDS } as f64 * 1000.0;
+            let playback_ms = match iterations {
+                AnimationIterations::Count(count) => duration_ms * f64::from(count.get()),
+                AnimationIterations::Infinite => 0.0,
+            };
+            node.span.ensure(playback_ms <= ceiling_ms, "animation playback exceeds the finite motion limit")?;
+            timeline.delay_limit_ms = ceiling_ms - playback_ms;
+            timeline.delay = node.prop("delay").map(|entry| MotionInput::Authored(Arc::new(entry.clone())));
+            timeline.restart = restart;
             Ok(Some(if tag == "exit" { Self::Exit(Some(timeline)) } else { Self::Animation(track, Some(timeline)) }))
         };
         pub(crate) fn inline(source: &UiBlueprint, node: &Node, name: &str, entry: &Entry) -> Result<Option<Self>> = match name {
@@ -489,27 +571,99 @@ impl Effect {
         };
     }
 
-    pub(crate) fn resolve<E: From<crate::BlueprintError>>(
+    pub(crate) fn resolve(
         &self,
-        read: impl FnMut(&Entry) -> std::result::Result<UiValue, E>,
-    ) -> std::result::Result<Self, E> {
+        mut read: impl FnMut(&Entry) -> Checked<UiValue>,
+    ) -> Checked<Self> {
         let (Self::Animation(_, Some(timeline)) | Self::Exit(Some(timeline))) = self else {
             return Ok(self.clone());
         };
-        let Some(tracks) = &timeline.tokens else {
-            return Ok(self.clone());
-        };
-        let mut animation = (*timeline.animation).clone();
-        animation.tracks = resolve_tracks(tracks, read)?;
-        let timeline = Some(Timeline {
-            animation: Arc::new(animation),
-            tokens: None,
-            markers: timeline.markers.clone(),
-        });
+        let mut timeline = timeline.clone();
+        if let Some(tracks) = timeline.tokens.take() {
+            Arc::make_mut(&mut timeline.animation).tracks = resolve_tracks(&tracks, &mut read)?;
+        }
+        let timeline = Some(timeline);
         Ok(match self {
             Self::Animation(track, _) => Self::Animation(track.clone(), timeline),
             _ => Self::Exit(timeline),
         })
+    }
+
+    pub(crate) fn bind_inputs(
+        mut self,
+        mut read: impl FnMut(&Entry) -> Checked<BindingExpr>,
+    ) -> Checked<Self> {
+        let (track, exit, timeline) = match &mut self {
+            Self::Animation(name, Some(timeline)) => {
+                (name.as_deref().unwrap_or(""), false, timeline)
+            }
+            Self::Exit(Some(timeline)) => ("", true, timeline),
+            _ => return Ok(self),
+        };
+        if let Some(restart) = &mut timeline.restart {
+            restart.bind(
+                format!("@motion:restart:{track}").into(),
+                BindingEffect::Restart,
+                &mut read,
+            )?;
+        }
+        let name = if exit {
+            "@motion:exit-delay".into()
+        } else {
+            format!("@motion:delay:{track}").into()
+        };
+        if let Some(delay) = &mut timeline.delay {
+            delay.bind(
+                name,
+                BindingEffect::Delay(timeline.delay_limit_ms),
+                &mut read,
+            )?;
+        }
+        Ok(self)
+    }
+
+    pub(crate) fn playback_key(&self) -> Option<PlaybackKey<'_>> {
+        match self {
+            Self::Animation(name, _) => Some(PlaybackKey::Animation(name.as_ref())),
+            Self::Exit(_) => Some(PlaybackKey::Exit),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn inputs(&self) -> impl Iterator<Item = &EffectRead> {
+        let timeline = match self {
+            Self::Animation(_, Some(timeline)) | Self::Exit(Some(timeline)) => Some(timeline),
+            _ => None,
+        };
+        timeline.into_iter().flat_map(|timeline| {
+            [&timeline.delay, &timeline.restart]
+                .into_iter()
+                .filter_map(|input| input.as_ref()?.binding())
+        })
+    }
+
+    pub(crate) fn sample_inputs(
+        &mut self,
+        tree: &UiTree,
+        store: &mut DataStore,
+        node: NodeId,
+        max_bytes: usize,
+    ) {
+        let timeline = match self {
+            Self::Animation(_, Some(timeline)) | Self::Exit(Some(timeline)) => timeline,
+            _ => return,
+        };
+        if let Some(read) = timeline.delay.as_ref().and_then(MotionInput::binding) {
+            timeline.delay_ms = store
+                .motion_binding_value(tree, node, read, max_bytes)
+                .and_then(UiValue::as_f64)
+                .unwrap_or_default();
+        }
+        if let Some(read) = timeline.restart.as_ref().and_then(MotionInput::binding) {
+            timeline.restart_value = store
+                .motion_binding_value(tree, node, read, max_bytes)
+                .cloned();
+        }
     }
     fn cue(source: &UiBlueprint, node: &Node, name: &str, entry: &Entry) -> Result<Self> {
         let &(_, trigger) = CUES
@@ -610,14 +764,22 @@ accessors! {
     });
     fn timing(node: &Node) -> Result<TransitionSpec> = timing_at(node, 1);
     fn timing_at(node: &Node, skip: usize) -> Result<TransitionSpec> = {
+        let (ms, curve) = timing_ms(node, skip)?;
+        Ok(TransitionSpec { duration: (ms / 1000.0) as f32, curve })
+    };
+    fn timing_ms(node: &Node, skip: usize) -> Result<(f64, Curve)> = {
         let mut args = node.args().skip(skip);
         let duration = need(node.prop("duration").or_else(|| args.next()), node.span, "expected a motion duration")?;
-        let ms = number(duration).filter(|ms| *ms >= 0.0);
-        let duration = duration.need(ms, "expected a finite, non-negative duration")? / 1000.0;
+        let ms = match duration.value {
+            Literal(I64(ms)) => Some(ms as f64),
+            Literal(F64(ms)) => Some(ms),
+            _ => None,
+        };
+        let ms = duration.need(ms.filter(|ms| (0.0..=f64::from(f32::MAX)).contains(ms)), "expected a finite, non-negative duration")?;
         let curve = node.prop("curve").or_else(|| args.next()).map_or(Ok(Linear), |entry| {
             entry.need(easing(entry, args), "invalid motion curve or parameters")
         })?;
-        Ok(TransitionSpec { duration, curve })
+        Ok((ms, curve))
     };
 }
 fn parse_iterations(entry: &Entry) -> Result<AnimationIterations> {
@@ -666,7 +828,7 @@ data_records! {
     [Default, PartialEq] pub(crate) struct Effects {
         transitions: SmallVec<[(MotionProperty, TransitionSpec); 2]>,
         cues: SmallVec<[(CueTrigger, Option<CueSpec>); 2]>,
-        animations: Animations, stagger: f32,
+        animations: Vec<AnimationTrack>, stagger: f64,
         pub(crate) exit: Option<Arc<Animation>>, pub(crate) layout: Option<TransitionSpec>,
     }
 }
@@ -685,16 +847,27 @@ impl Effects {
                 }
             }
             Effect::Animation(track, timeline) => {
-                self.animations.retain(|(name, _)| name != track);
+                self.animations.retain(|animation| animation.name != *track);
                 if let Some(timeline) = timeline {
-                    self.animations
-                        .push((track.clone(), timeline.resolve_markers(intern)));
+                    self.animations.push(AnimationTrack {
+                        name: track.clone(),
+                        animation: timeline.resolve_markers(intern),
+                        restart: timeline.restart.as_ref().map(|_| RestartObservation {
+                            last_observed: timeline.restart_value.clone(),
+                        }),
+                        delay_ms: timeline.delay_ms,
+                        delay_limit_ms: timeline.delay_limit_ms,
+                    });
                 }
             }
             Effect::Exit(timeline) => {
-                self.exit = timeline
-                    .as_ref()
-                    .map(|timeline| timeline.resolve_markers(intern));
+                self.exit = timeline.as_ref().map(|timeline| {
+                    let mut animation = timeline.resolve_markers(intern);
+                    if timeline.delay_ms != 0.0 {
+                        Arc::make_mut(&mut animation).delay = (timeline.delay_ms / 1000.0) as f32;
+                    }
+                    animation
+                });
             }
             Effect::Layout(spec) => self.layout = *spec,
         }
@@ -712,7 +885,14 @@ impl Effects {
         };
         pub(crate) fn animates(&self, property: MotionProperty) -> bool = animates(&self.animations, property);
         pub(crate) fn has_animations(&self) -> bool = !self.animations.is_empty();
-        pub(crate) fn same_animations(&self, old: &Self) -> bool = self.animations == old.animations && self.stagger == old.stagger;
+        pub(crate) fn same_animations(&self, old: &Self) -> bool = self.stagger == old.stagger
+            && self.animations == old.animations;
+    }
+
+    fn track(&self, name: Option<&SmolStr>) -> Option<&AnimationTrack> {
+        self.animations
+            .iter()
+            .find(|track| track.name.as_ref() == name)
     }
 
     pub(crate) fn set_stagger(&mut self, delay: Option<&UiValue>) -> bool {
@@ -723,6 +903,27 @@ impl Effects {
         std::mem::replace(&mut self.stagger, next) != next
     }
 
+    pub(crate) fn stagger_matches(&self, delay: Option<&UiValue>) -> bool {
+        !self.has_animations()
+            || self.stagger == delay.and_then(animation_delay).unwrap_or_default()
+    }
+
+    pub(crate) fn invalid_staggers(
+        &self,
+    ) -> impl Iterator<Item = (Option<SmolStr>, f64, f64, f64)> + '_ {
+        self.animations.iter().filter_map(|track| {
+            let combined = track.delay_ms + self.stagger;
+            (!(0.0..=track.delay_limit_ms).contains(&combined)).then(|| {
+                (
+                    track.name.clone(),
+                    track.delay_ms,
+                    self.stagger,
+                    track.delay_limit_ms,
+                )
+            })
+        })
+    }
+
     pub(crate) fn remove_replaced_animations(
         &self,
         tree: &mut UiTree,
@@ -730,14 +931,34 @@ impl Effects {
         old: &Self,
         (source, seat): (fret_core::ChangeSource, fret_core::SeatId),
     ) {
-        for (track, timeline) in &old.animations {
-            if !self
-                .animations
-                .iter()
-                .any(|(name, animation)| name == track && animation == timeline)
-            {
-                tree.set_animation_track_for_seat(id, track.as_deref(), None, source, seat);
+        for previous in &old.animations {
+            if !self.track(previous.name.as_ref()).is_some_and(|next| {
+                next.restart.is_some() == previous.restart.is_some()
+                    && next.animation == previous.animation
+            }) {
+                tree.set_animation_track_for_seat(id, previous.name.as_deref(), None, source, seat);
             }
+        }
+    }
+
+    pub(crate) fn cancel_restart_animations(&self, tree: &mut UiTree, id: NodeId) {
+        let (source, seat) = tree.motion_origin();
+        for track in self
+            .animations
+            .iter()
+            .filter(|track| track.restart.is_some())
+        {
+            tree.set_animation_track_for_seat(id, track.name.as_deref(), None, source, seat);
+        }
+    }
+
+    pub(crate) fn reset_restart_observations(&mut self) {
+        for observation in self
+            .animations
+            .iter_mut()
+            .filter_map(|track| track.restart.as_mut())
+        {
+            observation.last_observed = None;
         }
     }
 
@@ -747,32 +968,50 @@ impl Effects {
         id: NodeId,
         old: Option<&Self>,
         deferred: bool,
-        (source, seat): (fret_core::ChangeSource, fret_core::SeatId),
+        origin: (fret_core::ChangeSource, fret_core::SeatId),
     ) {
-        for (track, timeline) in &self.animations {
-            if old.is_some_and(|old| {
-                self.stagger == old.stagger
-                    && old
-                        .animations
-                        .iter()
-                        .any(|(name, animation)| name == track && animation == timeline)
-            }) {
+        let (source, seat) = if origin
+            == (
+                fret_core::ChangeSource::Programmatic,
+                fret_core::SeatId::PRIMARY,
+            ) {
+            tree.motion_origin()
+        } else {
+            origin
+        };
+        for track in &self.animations {
+            let previous = old.and_then(|old| old.track(track.name.as_ref()));
+            let restart = track.restart.is_some();
+            let play = if restart {
+                impulse_fired(
+                    previous.and_then(AnimationTrack::observed_restart),
+                    track.observed_restart(),
+                )
+            } else {
+                previous.is_none_or(|previous| {
+                    previous.restart.is_some()
+                        || previous.animation != track.animation
+                        || previous.delay_ms != track.delay_ms
+                }) || old.is_some_and(|old| self.stagger != old.stagger)
+            };
+            if !play {
                 continue;
             }
-            let mut animation = (**timeline).clone();
-            animation.delay = (f64::from(animation.delay) + f64::from(self.stagger))
-                .clamp(f64::from(f32::MIN), f64::from(f32::MAX))
-                as f32;
-            if deferred {
-                tree.defer_animation_track(id, track.as_deref(), animation, source, seat);
+            let mut animation = (*track.animation).clone();
+            let combined = track.delay_ms + self.stagger;
+            let delay_ms = if (0.0..=track.delay_limit_ms).contains(&combined) {
+                combined
             } else {
-                tree.set_animation_track_for_seat(
-                    id,
-                    track.as_deref(),
-                    Some(animation),
-                    source,
-                    seat,
-                );
+                track.delay_ms
+            };
+            animation.delay = (delay_ms / 1000.0) as f32;
+            let track = track.name.as_deref();
+            if restart {
+                tree.restart_animation_track(id, track, animation, source, seat, deferred);
+            } else if deferred {
+                tree.defer_animation_track(id, track, animation, source, seat);
+            } else {
+                tree.set_animation_track_for_seat(id, track, Some(animation), source, seat);
             }
         }
     }
@@ -796,16 +1035,23 @@ impl Effects {
             .find_map(|(kind, cue)| (*kind == trigger).then_some(cue))
     }
 }
-fn animates(animations: &[(Option<SmolStr>, Arc<Animation>)], property: MotionProperty) -> bool {
-    animations.iter().any(|(_, animation)| {
-        animation
+
+impl AnimationTrack {
+    fn observed_restart(&self) -> Option<&UiValue> {
+        self.restart.as_ref()?.last_observed.as_ref()
+    }
+}
+fn animates(animations: &[AnimationTrack], property: MotionProperty) -> bool {
+    animations.iter().any(|track| {
+        track
+            .animation
             .tracks
             .iter()
             .any(|track| track.property() == property)
     })
 }
 
-pub(crate) fn animation_delay(value: &UiValue) -> Option<f32> {
+pub(crate) fn animation_delay(value: &UiValue) -> Option<f64> {
     let ms = match value {
         I64(value) => *value as f64,
         F64(value) => *value,
@@ -816,6 +1062,5 @@ pub(crate) fn animation_delay(value: &UiValue) -> Option<f32> {
         Null => 0.0,
         _ => return None,
     };
-    let seconds = (ms / 1000.0) as f32;
-    seconds.is_finite().then_some(seconds)
+    ms.is_finite().then_some(ms)
 }

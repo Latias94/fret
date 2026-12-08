@@ -129,6 +129,10 @@ pub(crate) struct Prepared {
 }
 
 impl Prepared {
+    pub(crate) fn changes_state(&self) -> bool {
+        self.transition.is_some()
+    }
+
     /// Old generations whose frozen paint can be reserved during preflight.
     pub(crate) fn retiring(&self) -> impl Iterator<Item = Generation> + '_ {
         self.transition
@@ -142,9 +146,11 @@ struct Scheduled {
     tracks: Vec<Running>,
     markers: VecDeque<PendingMarker>,
     exits: Vec<(Generation, Duration)>,
+    enters: Vec<Generation>,
 }
 
 struct Playback {
+    from: SmolStr,
     start: Duration,
     origin: Origin,
     schedule: Scheduled,
@@ -190,15 +196,54 @@ impl Runtime {
         self.active.is_some()
     }
 
-    pub(crate) fn generations(&self) -> impl Iterator<Item = Generation> + '_ {
+    pub(crate) fn bound_generations(&self) -> impl Iterator<Item = Generation> + '_ {
         self.active.iter().flat_map(|active| {
             let schedule = &active.schedule;
             schedule
-                .tracks
+                .enters
                 .iter()
-                .map(|track| track.generation)
-                .chain(schedule.markers.iter().filter_map(|marker| marker.target))
+                .copied()
                 .chain(schedule.exits.iter().map(|&(generation, _)| generation))
+        })
+    }
+
+    pub(crate) fn generations(&self) -> impl Iterator<Item = Generation> + '_ {
+        // A cue waiting for queue capacity can outlive its exit's paint lease.
+        self.bound_generations()
+            .chain(self.active.iter().flat_map(|active| {
+                active
+                    .schedule
+                    .markers
+                    .iter()
+                    .filter_map(|marker| marker.target)
+            }))
+    }
+
+    pub(crate) fn exit_count(&self) -> usize {
+        self.active
+            .as_ref()
+            .map_or(0, |active| active.schedule.exits.len())
+    }
+
+    pub(crate) fn survives_reload(
+        &self,
+        (previous, previous_source): (&Program, &UiBlueprint),
+        (next, next_source): (&Program, &UiBlueprint),
+    ) -> bool {
+        let Some(to) = self.previous.as_deref() else {
+            return true;
+        };
+        if !next.cases.contains_key(to) {
+            return false;
+        }
+        self.active.as_ref().is_none_or(|active| {
+            let from = &active.from;
+            previous
+                .edge_for_cases(from, to)
+                .zip(next.edge_for_cases(from, to))
+                .is_some_and(|(old, new)| {
+                    previous.same_edge((old, previous_source), next, (new, next_source))
+                })
         })
     }
 
@@ -255,7 +300,7 @@ impl Runtime {
             return false;
         }
         let now = self.monotonic(now);
-        self.previous = Some(prepared.next);
+        let previous = self.previous.replace(prepared.next);
         let Some(mut schedule) = prepared.transition else {
             return true;
         };
@@ -311,6 +356,7 @@ impl Runtime {
         }
         self.epoch += 1;
         self.active = Some(Playback {
+            from: previous.expect("a transition has a previous observation"),
             start: now,
             origin,
             schedule,
@@ -383,9 +429,9 @@ impl Runtime {
         pending
     }
 
-    /// Drops the instance's visual leases and all unpublished outputs.
-    pub(crate) fn retire(self, mut emit: impl FnMut(Event<'_>) -> bool) {
-        if let Some(active) = self.active {
+    /// Releases the active epoch's visual leases and discards its unpublished outputs.
+    pub(crate) fn cancel(&mut self, mut emit: impl FnMut(Event<'_>) -> bool) {
+        if let Some(active) = self.active.take() {
             for track in active.schedule.tracks {
                 track.release(self.epoch, &mut emit);
             }
@@ -405,6 +451,46 @@ impl Runtime {
 }
 
 impl Program {
+    fn edge_for_cases(&self, from: &str, to: &str) -> Option<usize> {
+        self.edge(*self.cases.get(from)?, *self.cases.get(to)?)
+    }
+
+    fn same_edge(
+        &self,
+        (edge, source): (usize, &UiBlueprint),
+        next: &Self,
+        (next_edge, next_source): (usize, &UiBlueprint),
+    ) -> bool {
+        match (self.handoffs[edge], next.handoffs[next_edge]) {
+            (Handoff::Immediate, Handoff::Immediate) | (Handoff::WaitExit, Handoff::WaitExit) => {}
+            (Handoff::Overlap(old), Handoff::Overlap(new)) if old == new => {}
+            _ => return false,
+        }
+        let old_tracks = &self.edge_tracks[edge];
+        let new_tracks = &next.edge_tracks[next_edge];
+        let tracks = &self.tracks[old_tracks.clone()];
+        let next_tracks = &next.tracks[new_tracks.clone()];
+        if tracks.len() != next_tracks.len()
+            || !tracks
+                .iter()
+                .zip(next_tracks)
+                .all(|(old, new)| old.same_definition(new, source, next_source))
+        {
+            return false;
+        }
+        // Track indices and marker IDs are program-wide. Compare links and order within the edge.
+        let markers = &self.markers[self.edge_markers[edge].clone()];
+        let next_markers = &next.markers[next.edge_markers[next_edge].clone()];
+        markers.len() == next_markers.len()
+            && markers.iter().zip(next_markers).all(|(old, new)| {
+                old.track.map(|index| index - old_tracks.start)
+                    == new.track.map(|index| index - new_tracks.start)
+                    && old.at == new.at
+                    && old.event == new.event
+                    && old.terminal == new.terminal
+            })
+    }
+
     fn schedule(
         &self,
         edge: usize,
@@ -579,6 +665,10 @@ impl Program {
             tracks,
             markers: markers.into(),
             exits: exits.into_iter().collect(),
+            enters: generations
+                .into_iter()
+                .filter_map(|(generation, phase)| (phase == Phase::Enter).then_some(generation))
+                .collect(),
         })
     }
 
@@ -588,6 +678,40 @@ impl Program {
             self.span,
             "choreography time exceeds the supported range",
         )?)
+    }
+}
+
+impl Track {
+    fn same_definition(
+        &self,
+        next: &Self,
+        source: &UiBlueprint,
+        next_source: &UiBlueprint,
+    ) -> bool {
+        self.site == next.site
+            && self.phase == next.phase
+            && self.at == next.at
+            && self.duration == next.duration
+            && self.curve == next.curve
+            && match (&self.kind, &next.kind) {
+                (TrackKind::Play(old), TrackKind::Play(new)) => {
+                    old == new
+                        && old.iter().zip(new.iter()).all(|(old, new)| {
+                            old.frames
+                                .iter()
+                                .zip(&new.frames)
+                                .all(|((_, old), (_, new))| {
+                                    let PropExpr::Token(path) = &old.value else {
+                                        return true;
+                                    };
+                                    source.canonical_token(old.span.file_id, path)
+                                        == next_source.canonical_token(new.span.file_id, path)
+                                })
+                        })
+                }
+                (TrackKind::Transition(old), TrackKind::Transition(new)) => old == new,
+                _ => false,
+            }
     }
 }
 

@@ -235,6 +235,13 @@ impl DataStore {
             }
         }
         store.flush(tree);
+        if batch.metrics.is_none() && store.settle_focus_requests(tree, None) {
+            for mount in &mut mounts {
+                if !mount.retired && store.mount_changes(mount.token).is_some() {
+                    mount.refresh_selectors(tree, &mut store);
+                }
+            }
+        }
         let id = store.finish_publication(tree);
         drop(store);
         self.retire_local_edit_occupants(tree);

@@ -104,8 +104,64 @@ fn refresh_node(
     initialize: bool,
     seeds: &mut [Option<UiValue>],
 ) {
-    style::refresh_node(tree, store, id, node, mount, initialize, seeds);
-    if !tree.is_exiting_subtree(id) {
+    refresh_node_with_effects(
+        tree,
+        store,
+        id,
+        node,
+        mount,
+        (initialize, initialize, None),
+        seeds,
+    );
+}
+
+fn refresh_node_with_effects(
+    tree: &mut UiTree,
+    store: &mut DataStore,
+    id: NodeId,
+    node: &mut MountedNode,
+    mount: (MountToken, &CompiledModule),
+    (initialize, rebase, input_origin): (bool, bool, Option<(fret_core::ChangeSource, SeatId)>),
+    seeds: &mut [Option<UiValue>],
+) {
+    let frozen = tree.is_exiting_subtree(id);
+    let (source, event_seat) = input_origin.unwrap_or_else(|| tree.motion_origin());
+    let routed = store.effect_seat(tree, mount.0, node.input_role.as_deref());
+    let default_origin = input_origin.is_none()
+        && (source, event_seat) == (fret_core::ChangeSource::Programmatic, SeatId::PRIMARY);
+    let seat = if default_origin {
+        routed.unwrap_or(event_seat)
+    } else {
+        event_seat
+    };
+    let origin = (source, seat);
+    let mut previous_faults = SmallVec::<[_; 2]>::new();
+    if !frozen {
+        if let Some(effects) = &mut node.effects {
+            previous_faults.extend(effects.invalid_staggers());
+            if initialize && rebase {
+                effects.cancel_restart_animations(tree, id);
+            }
+            if rebase || routed.is_none() && default_origin {
+                effects.reset_restart_observations();
+            }
+        }
+        node.sample_effects(tree, store, id, mount.0, rebase);
+    }
+    tree.with_cue_origin(origin, |tree| {
+        if input_origin.is_some() {
+            style::refresh_node_for_input(tree, store, id, node, mount, origin);
+        } else {
+            style::refresh_node(tree, store, id, node, mount, initialize, seeds);
+        }
+    });
+    if !frozen {
+        if let Some(effects) = &node.effects {
+            let faults = effects
+                .invalid_staggers()
+                .filter(|fault| !previous_faults.contains(fault));
+            store.record_animation_delay_faults(faults.count() as u64);
+        }
         sync_texture_resource(tree, store, id, node, mount.0);
     }
 }
@@ -123,6 +179,39 @@ data_records! {
 }
 
 impl MountedNode {
+    fn sample_effects(
+        &mut self,
+        tree: &UiTree,
+        store: &mut DataStore,
+        id: NodeId,
+        mount: MountToken,
+        rebase: bool,
+    ) {
+        let mut keys = SmallVec::<[_; 2]>::new();
+        let mut winners = SmallVec::<[_; 2]>::new();
+        let mut reads = SmallVec::<[_; 2]>::new();
+        reads.extend(self.focus_request.as_deref().cloned());
+        for (index, Property(_, value, _)) in self.rules.props.iter().enumerate().rev() {
+            if self.rules.applies(index)
+                && let PropertyValue::Declaration(_, effect) = value
+                && let Some(key) = effect.playback_key()
+                && !keys.contains(&key)
+            {
+                keys.push(key);
+                winners.push(index);
+                reads.extend(effect.inputs().cloned());
+            }
+        }
+        drop(keys);
+        store.replace_effect_bindings(tree, id, reads, (mount, self.max_string_bytes), rebase);
+        let max_bytes = self.max_string_bytes.unwrap_or(usize::MAX);
+        for index in winners {
+            if let PropertyValue::Declaration(_, effect) = &mut self.rules.props[index].1 {
+                effect.sample_inputs(tree, store, id, max_bytes);
+            }
+        }
+    }
+
     fn transparent_reload_container(&self) -> bool {
         self.identity.ordinal.is_some()
             && self.tag == "box"
@@ -196,6 +285,7 @@ data_records! { [Default] pub(crate) struct MountChanges {
     parts_changed: FxHashSet<NodeId>, reordered: FxHashSet<NodeId>,
     dirty_parents: FxHashSet<NodeId>,
     sessions_reset: FxHashSet<NodeId>, track_changes: bool, configuration: FxHashMap<NodeId, bool>,
+    motion_dirty: FxHashSet<NodeId>,
     selector_attrs: Arc<FxHashSet<SmolStr>>, rtl_rules: bool, live_binding_parts: Box<[&'static str]>,
     subtree_bindings: FxHashMap<NodeId, SubtreeBindings>,
     presence_changed: SmallVec<[NodeId; 4]>, presence: FxHashMap<NodeId, super::PresenceProperties>,
@@ -288,6 +378,11 @@ impl MountChanges {
         }
         patch_style_binding(tree, id, self.props(id), prop, value)
     }
+    pub(crate) fn queue_motion(&mut self, id: NodeId, layout_feedback: bool) {
+        self.motion_dirty.insert(id);
+        self.queue_configuration_from(id, layout_feedback);
+    }
+
     pub(super) fn replace(&mut self, id: NodeId, values: ActiveProps, effects_changed: bool) {
         self.changed(id);
         let old = self.props(id);
@@ -385,6 +480,7 @@ impl MountChanges {
             self.dirty_parents.remove(&id);
             self.semantics.remove(&id);
             self.configuration.remove(&id);
+            self.motion_dirty.remove(&id);
             self.subtree_bindings.remove(&id);
             if self.track_changes {
                 self.sessions_reset.remove(&id);

@@ -872,6 +872,7 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
         };
         store.start_atomic_publish(prepared.closing_layers());
         self.publish_window(tree, &mut store, prepared);
+        store.settle_focus_requests(tree, Some(tree.interaction_root(container)));
         store.finish_publication(tree);
         drop(store);
         tree.flush_observer_invalidations();
@@ -1073,6 +1074,7 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
                     if rebind {
                         set_visible(tree, slot.mount.root(), true)
                             .expect("validated resident pool root");
+                        slot.mount.rebase_pool_effects(store);
                     }
                     slot.mount.publish_pool_slot(tree, store, plan);
                     if rebind {
@@ -1529,6 +1531,9 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
             self.slots[index]
                 .mount
                 .publish_pool_slot(tree, &mut store, plan);
+        }
+        if let Some(owner) = self.owner {
+            store.settle_focus_requests(tree, Some(tree.interaction_root(owner.container)));
         }
         store.finish_publication(tree);
         drop(store);

@@ -1,4 +1,5 @@
 use super::*;
+use crate::motion::choreography::syntax::keyframes_reference;
 use rustc_hash::FxHashSet;
 
 impl Lower {
@@ -268,14 +269,20 @@ impl Lower {
                 let mut phase = None;
                 for field in children(&payload, K::DirectiveField) {
                     let name = self.field_name(&field)?;
-                    let mut entry = self.field_entry(&field, &name)?;
                     match name.as_str() {
-                        "phase" => phase = entry.as_str().map(SmolStr::new),
-                        "frames" => {
-                            entry.name = None;
-                            entries.insert(0, entry);
+                        "phase" => {
+                            phase = self.field_entry(&field, &name)?.as_str().map(SmolStr::new);
                         }
-                        _ => entries.push(entry),
+                        "frames" => entries.insert(0, keyframes_reference(&field, self.file_id)?),
+                        "delay" => {
+                            let expr = need(
+                                expressions(&field).next(),
+                                self.at(&field),
+                                "missing animation delay",
+                            )?;
+                            entries.push(self.value_with_unit(&expr, Some(&name))?);
+                        }
+                        _ => entries.push(self.field_entry(&field, &name)?),
                     }
                 }
                 match phase.as_deref() {

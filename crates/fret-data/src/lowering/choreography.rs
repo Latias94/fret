@@ -1,7 +1,7 @@
 //! CST lowering for template choreography declarations.
 
 use fret_syntax::{
-    SyntaxElement, SyntaxKind as K, SyntaxNode, SyntaxToken,
+    SyntaxElement, SyntaxKind as K, SyntaxNode, SyntaxToken, TextRange,
     ast::{AstNode, Expr},
 };
 
@@ -27,6 +27,29 @@ pub(crate) fn lower(
     Ok(lower.node(node, "@choreography", entries, edges))
 }
 
+pub(crate) fn keyframes_reference(node: &SyntaxNode, file_id: u32) -> Parsed<Entry> {
+    let (name, name_span) = if let Some(name) = children(node, K::Name).next() {
+        (compact(&name), span(file_id, name.range()))
+    } else {
+        // TODO(wave-4-cutover): Remove quoted keyframes references.
+        let token = need(
+            tokens(node).find(|token| matches!(token.kind(), K::String | K::Raw)),
+            span(file_id, node.range()),
+            "missing keyframes name",
+        )?;
+        let token_span = span(file_id, token.range());
+        let name = crate::expr::decode_string(&token)
+            .map_err(|error| invalid(token_span, error.to_string()))?;
+        (name, token_span)
+    };
+    Ok(Entry {
+        name: None,
+        value: PropExpr::Literal(name.into()),
+        annotation: None,
+        span: name_span,
+    })
+}
+
 struct Lower<F> {
     file_id: u32,
     value: F,
@@ -34,21 +57,15 @@ struct Lower<F> {
 
 impl<F: Fn(&SyntaxNode, Option<&str>) -> Parsed<Entry>> Lower<F> {
     fn edge(&self, node: &SyntaxNode) -> Parsed<Node> {
-        let mut names = children(node, K::Name);
-        let from = if tokens(node).any(|token| token.kind() == K::Star) {
-            "*".into()
-        } else {
-            compact(&need(names.next(), self.at(node), "missing edge source")?)
-        };
-        let to = compact(&need(
-            names.next(),
-            self.at(node),
-            "missing edge destination",
-        )?);
-        let mut entries = vec![
-            self.literal(node, Some("from"), from),
-            self.literal(node, Some("to"), to),
-        ];
+        let mut elements = node.children_with_tokens();
+        let from = self.edge_side(
+            node,
+            "from",
+            elements
+                .by_ref()
+                .take_while(|element| element.kind() != K::ThinArrow),
+        )?;
+        let mut entries = vec![from, self.edge_side(node, "to", elements)?];
         if let Some(handoff) = children(node, K::Handoff).next() {
             let mode = self.get(&handoff, K::SurfaceKey)?;
             entries.push(self.literal(&mode, Some("handoff"), compact(&mode)));
@@ -73,25 +90,49 @@ impl<F: Fn(&SyntaxNode, Option<&str>) -> Parsed<Entry>> Lower<F> {
         Ok(self.node(node, "@edge", entries, items))
     }
 
+    fn edge_side(
+        &self,
+        node: &SyntaxNode,
+        side: &str,
+        elements: impl Iterator<Item = SyntaxElement>,
+    ) -> Parsed<Entry> {
+        let mut states = elements.filter_map(|element| match element {
+            SyntaxElement::Node(name) if name.kind() == K::Name => {
+                Some((compact(&name), name.range()))
+            }
+            SyntaxElement::Token(token) if token.kind() == K::Star => {
+                Some((String::from("*"), token.range()))
+            }
+            _ => None,
+        });
+        let (mut packed, mut range) = need(
+            states.next(),
+            self.at(node),
+            "missing choreography edge states",
+        )?;
+        // `|` separates labels and cannot occur inside a qualified name.
+        for (label, label_range) in states {
+            packed.push('|');
+            packed.push_str(&label);
+            range.end = label_range.end;
+        }
+        Ok(Entry {
+            span: span(self.file_id, range),
+            ..self.literal(node, Some(side), packed)
+        })
+    }
+
     fn track(&self, node: &SyntaxNode, handle: &str) -> Parsed<Node> {
         let operation = self.token(node, K::Ident, 0)?;
-        let name = match operation.text() {
-            "play" => {
-                let token = need(
-                    tokens(node).find(|token| matches!(token.kind(), K::String | K::Raw)),
-                    self.at(node),
-                    "missing keyframes name",
-                )?;
-                crate::expr::decode_string(&token)
-                    .map_err(|error| invalid(self.at(node), error.to_string()))?
+        let reference = match operation.text() {
+            "play" => keyframes_reference(node, self.file_id)?,
+            "transition" => {
+                let property = self.get(node, K::SurfaceKey)?;
+                self.literal(&property, None, compact(&property))
             }
-            "transition" => compact(&self.get(node, K::SurfaceKey)?),
             _ => return Err(invalid(self.at(node), "expected play or transition")),
         };
-        let mut entries = vec![
-            self.literal(node, None, name),
-            self.literal(node, Some("target"), handle),
-        ];
+        let mut entries = vec![reference, self.literal(node, Some("target"), handle)];
         for field in children(node, K::TrackField) {
             let name = self.token(&field, K::Ident, 0)?;
             let expression = self.expr(&field, 0)?;
@@ -133,12 +174,7 @@ impl<F: Fn(&SyntaxNode, Option<&str>) -> Parsed<Entry>> Lower<F> {
     }
 
     fn at(&self, node: &SyntaxNode) -> SourceSpan {
-        let range = node.range();
-        SourceSpan {
-            file_id: self.file_id,
-            start: range.start as usize,
-            len: (range.end - range.start) as usize,
-        }
+        span(self.file_id, node.range())
     }
 
     fn literal(&self, syntax: &SyntaxNode, name: Option<&str>, value: impl Into<UiValue>) -> Entry {
@@ -189,6 +225,14 @@ impl<F: Fn(&SyntaxNode, Option<&str>) -> Parsed<Entry>> Lower<F> {
             self.at(node),
             "missing choreography expression",
         )
+    }
+}
+
+fn span(file_id: u32, range: TextRange) -> SourceSpan {
+    SourceSpan {
+        file_id,
+        start: range.start as usize,
+        len: range.len() as usize,
     }
 }
 
