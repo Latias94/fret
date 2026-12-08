@@ -1,0 +1,50 @@
+@fret(1)
+
+import "@fret-ui/game/tokens.fret"
+
+@layer(components)
+
+style (.hud-hold-btn) {
+    min-width: 120px * $(view.scale)
+    min-height: 40px * $(view.scale)
+    padding-start: $(hud.space-md) * $(view.scale)
+    padding-end: $(hud.space-md) * $(view.scale)
+    justify-content: "center"
+    align-items: "center"
+    bg: $(hud.panel)
+    border-width: $(hud.outline-width)
+    border-color: $(hud.outline)
+    radius: $(hud.radius)
+    color: $(hud.ink)
+    cursor: "pointer"
+}
+style (.hud-hold-btn:focus-visible) {
+    ring-width: $(hud.focus-width)
+    ring-color: $(hud.accent)
+    ring-offset: 1
+}
+style (.hud-hold-btn[data-state="holding"]) {
+    bg: $(hud.band)
+    border-color: $(hud.accent)
+}
+
+export template HoldAction {
+    param label: String = "Hold to Confirm"
+    param hold_ms: Int = 600
+    param decay_rate: Number = 1.5
+    param hold_key: String? = null
+    event press()
+    forward root: Props<Layout, Paint, A11y>
+    hold_button &hold ...root export @part(root) {
+        hold-ms: hold_ms
+        decay-rate: decay_rate
+        hold-key: hold_key
+        on press => emit self::press()
+        box @part(trigger) {
+            key: "hold-trigger"
+            class: "hud-hold-btn"
+            aria-label: label
+            text(label) { pointer-filter: "ignore-tree" }
+        }
+    }
+}

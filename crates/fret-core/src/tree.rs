@@ -1094,12 +1094,14 @@ impl UiTree {
             });
             align == Some(AlignItems::BASELINE)
         });
+        let hides_axis =
+            |axis| axis == Overflow::Hidden || (axis == Overflow::Visible && flags.clip_children());
         if !matches!(kind, NodeKind::Text(old) if single_line(old))
             || !single_line(&text)
             || !fixed(layout.width)
             || !fixed(layout.height)
-            || flags.overflow_x != Overflow::Hidden
-            || flags.overflow_y != Overflow::Hidden
+            || !hides_axis(flags.overflow_x)
+            || !hides_axis(flags.overflow_y)
             || style.wrap && !matches!(style.white_space, WhiteSpace::NoWrap | WhiteSpace::Pre)
             || baseline
             || self.text_edits.contains_key(id)

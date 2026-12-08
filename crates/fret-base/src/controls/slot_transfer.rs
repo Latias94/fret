@@ -1,49 +1,564 @@
-use std::time::Duration;
+//! Unified inventory/hotbar `slot_transfer` controller supporting mouse drag-drop and
+//! gamepad/keyboard pick-move-swap-cancel in a single headless state machine.
 
-use fret_core::{PseudoState, UiTree, semantics::SemanticsRole};
-use fret_data::DataStore;
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
+
+use fret_core::{
+    ChangeSource, FocusMode, InputEvent, NodeId, PointerId, PseudoState as P, SeatId, UiTree,
+    behaviors::Interaction,
+    input::{ControlKeys, KeyCode, NavDirection, PointerButton},
+    semantics::SemanticsRole as R,
+};
+use fret_data::{
+    DataStore, UiValue,
+    schema::{PropSpec, PropType},
+};
+use smol_str::SmolStr;
 
 use crate::{
     BaseRuntime, ControlId, ControlKind, ControlPartSpec, ControlProjector, ControlSpec,
-    ControlState, PartCardinality,
+    ControlState, EditOrigin, PartCardinality, PartId,
+    controls::Behavior,
     projector::Projection,
-    registry::{project, schema_parts},
+    registry::{action_port, project, schema_parts},
     runtime::RoutedInput,
 };
 
-const PARTS: [ControlPartSpec; 1] = [ControlPartSpec::new("slot", PartCardinality::ZeroOrMore)];
+const SLOT: PartId = PartId("slot");
+const PARTS: [ControlPartSpec; 1] = [ControlPartSpec::new(SLOT.0, PartCardinality::ZeroOrMore)];
+const ROOT_OUTPUTS: &[&str] = &["data-state", "data-transfer-active"];
+const SLOT_OUTPUTS: &[&str] = &["data-picked", "data-drop-target"];
 
 pub(crate) const SPEC: ControlSpec = ControlSpec {
     parts: &PARTS,
     schema_parts: &schema_parts(PARTS),
-    projections: &[project(
-        None,
-        SemanticsRole::Group,
-        PseudoState::empty(),
-        &[],
-    )],
+    ports: &[
+        action_port("transfer"),
+        action_port("pickup"),
+        action_port("cancel"),
+    ],
+    keyed_parts: &[SLOT],
+    properties: &[
+        PropSpec::new("enabled", PropType::Bool),
+        PropSpec::new("wrap", PropType::Bool),
+    ],
+    projections: &[
+        project(None, R::Group, P::empty(), ROOT_OUTPUTS),
+        project(Some(SLOT), R::Button, P::empty(), SLOT_OUTPUTS),
+    ],
+    visual_outputs: ROOT_OUTPUTS,
+    metadata: crate::spec::TagMetadata::RESETTABLE,
     ..ControlSpec::leaf("slot_transfer", ControlKind::SlotTransfer)
 };
 
-#[derive(Debug, Default)]
-pub(crate) struct SlotTransfer;
+#[derive(Debug, Clone)]
+struct ActivePick {
+    surface: NodeId,
+    seat: SeatId,
+    source_node: NodeId,
+    source_key: SmolStr,
+    pointer: Option<PointerId>,
+    hover_node: Option<NodeId>,
+}
+
+#[derive(Debug)]
+pub(crate) struct SlotTransfer {
+    enabled: bool,
+    wrap: bool,
+    active: Option<ActivePick>,
+}
+
+impl Default for SlotTransfer {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            wrap: true,
+            active: None,
+        }
+    }
+}
 
 impl SlotTransfer {
+    pub(crate) fn configure(&mut self, prop: impl Fn(&str) -> UiValue) {
+        self.enabled = prop("enabled").as_bool().unwrap_or(true);
+        self.wrap = prop("wrap").as_bool().unwrap_or(true);
+        if !self.enabled {
+            self.active = None;
+        }
+    }
+
+    pub(crate) fn default_value(&self) -> UiValue {
+        UiValue::Null
+    }
+
+    pub(crate) fn accepts(&self, value: &UiValue) -> bool {
+        matches!(value, UiValue::Null)
+    }
+
     pub(crate) fn project(
         &self,
         projector: &ControlProjector,
         tree: &mut UiTree,
         control: &ControlState,
     ) {
-        projector.project(tree, &SPEC, control.root, None, Projection::default());
+        let transfer_active = self.active.is_some();
+        let mut root_proj = Projection {
+            state: Some(if transfer_active { "active" } else { "idle" }),
+            ..Projection::default()
+        };
+        if transfer_active {
+            root_proj.attr("data-transfer-active", "true");
+        }
+        projector.project(tree, &SPEC, control.root, None, root_proj);
+
+        for binding in &control.parts {
+            if binding.owner.part != SLOT {
+                continue;
+            }
+            let node = binding.node;
+            let picked = self
+                .active
+                .as_ref()
+                .is_some_and(|pick| pick.source_node == node);
+            let drop_target = self
+                .active
+                .as_ref()
+                .is_some_and(|pick| pick.hover_node == Some(node) && pick.source_node != node);
+            let mut slot_proj = Projection::default();
+            if picked {
+                slot_proj.attr("data-picked", "true");
+            }
+            if drop_target {
+                slot_proj.attr("data-drop-target", "true");
+            }
+            projector.project(tree, &SPEC, node, Some(SLOT), slot_proj);
+            tree.set_control_focus_mode(node, Some(FocusMode::All));
+            tree.set_control_keys(
+                node,
+                ControlKeys::HORIZONTAL
+                    .union(ControlKeys::VERTICAL)
+                    .union(ControlKeys::SPACE)
+                    .union(ControlKeys::ENTER),
+            );
+        }
+    }
+
+    fn slot_nodes(control: &ControlState) -> Vec<(NodeId, SmolStr)> {
+        control
+            .parts
+            .iter()
+            .filter(|binding| binding.owner.part == SLOT)
+            .filter_map(|binding| {
+                let key = control.part_key(binding.node)?;
+                Some((binding.node, SmolStr::new(key)))
+            })
+            .collect()
+    }
+
+    fn find_slot_ancestor(
+        tree: &UiTree,
+        control: &ControlState,
+        node: NodeId,
+    ) -> Option<(NodeId, SmolStr)> {
+        std::iter::successors(Some(node), |&current| tree.parent(current))
+            .take_while(|&current| current != control.root)
+            .find_map(|current| {
+                control
+                    .parts
+                    .iter()
+                    .find(|binding| binding.owner.part == SLOT && binding.node == current)
+                    .and_then(|binding| {
+                        Some((binding.node, SmolStr::new(control.part_key(binding.node)?)))
+                    })
+            })
+    }
+
+    fn cancel_active(
+        runtime: &mut BaseRuntime,
+        tree: &mut UiTree,
+        id: ControlId,
+        source: ChangeSource,
+    ) -> bool {
+        let cancelled = {
+            let Behavior::SlotTransfer(st) = &mut runtime.controls[id].behavior else {
+                return false;
+            };
+            st.active.take()
+        };
+        let Some(pick) = cancelled else {
+            return false;
+        };
+        let _ = runtime.emit_control_action(
+            tree,
+            id,
+            EditOrigin {
+                target: pick.source_node,
+                surface: pick.surface,
+                seat: pick.seat,
+                source,
+            },
+            "cancel",
+            Some(UiValue::Str(pick.source_key.as_str().into())),
+        );
+        runtime.project(tree, id);
+        true
+    }
+
+    fn commit_transfer(
+        runtime: &mut BaseRuntime,
+        tree: &mut UiTree,
+        id: ControlId,
+        pick: ActivePick,
+        dest_node: NodeId,
+        dest_key: SmolStr,
+        source: ChangeSource,
+    ) {
+        let mut map = BTreeMap::new();
+        map.insert(
+            SmolStr::new_inline("from"),
+            UiValue::Str(pick.source_key.as_str().into()),
+        );
+        map.insert(
+            SmolStr::new_inline("to"),
+            UiValue::Str(dest_key.as_str().into()),
+        );
+        let _ = runtime.emit_control_action(
+            tree,
+            id,
+            EditOrigin {
+                target: dest_node,
+                surface: pick.surface,
+                seat: pick.seat,
+                source,
+            },
+            "transfer",
+            Some(UiValue::Object(Arc::new(map))),
+        );
+        runtime.project(tree, id);
     }
 
     pub(in crate::runtime) fn route(
-        _runtime: &mut BaseRuntime,
-        _id: ControlId,
-        _input: &mut RoutedInput<'_>,
+        runtime: &mut BaseRuntime,
+        id: ControlId,
+        input: &mut RoutedInput<'_>,
     ) -> bool {
-        false
+        let (enabled, wrap) = {
+            let Behavior::SlotTransfer(st) = &runtime.controls[id].behavior else {
+                return false;
+            };
+            (st.enabled, st.wrap)
+        };
+        if !enabled {
+            return false;
+        }
+        let seat = input.event.seat();
+        let surface = input.surface;
+        match input.event {
+            InputEvent::WindowFocus(false) => {
+                Self::cancel_active(runtime, input.tree, id, ChangeSource::Programmatic)
+            }
+            InputEvent::Cancel { device, .. } => {
+                Self::cancel_active(runtime, input.tree, id, device.source())
+            }
+            InputEvent::KeyDown {
+                stroke,
+                repeat: false,
+            } if stroke.key == KeyCode::Escape => {
+                Self::cancel_active(runtime, input.tree, id, ChangeSource::Keyboard)
+            }
+            InputEvent::PointerCancel { .. } => {
+                Self::cancel_active(runtime, input.tree, id, ChangeSource::Mouse)
+            }
+            InputEvent::PointerDown {
+                id: pointer,
+                button: PointerButton::Primary,
+                ..
+            } => {
+                let Some(hit) = input.target else {
+                    return false;
+                };
+                let Some((slot_node, slot_key)) =
+                    Self::find_slot_ancestor(input.tree, &runtime.controls[id], hit)
+                else {
+                    return false;
+                };
+                if !input.tree.can_interact_for_seat(
+                    surface,
+                    seat,
+                    slot_node,
+                    Interaction::Activate,
+                ) {
+                    return false;
+                }
+                let _ = input.tree.set_focus_for_seat(surface, seat, slot_node);
+                if let Behavior::SlotTransfer(st) = &mut runtime.controls[id].behavior {
+                    st.active = Some(ActivePick {
+                        surface,
+                        seat,
+                        source_node: slot_node,
+                        source_key: slot_key.clone(),
+                        pointer: Some(*pointer),
+                        hover_node: Some(slot_node),
+                    });
+                }
+                let _ = runtime.emit_control_action(
+                    input.tree,
+                    id,
+                    EditOrigin {
+                        target: slot_node,
+                        surface,
+                        seat,
+                        source: pointer.source(),
+                    },
+                    "pickup",
+                    Some(UiValue::Str(slot_key.as_str().into())),
+                );
+                runtime.project(input.tree, id);
+                true
+            }
+            InputEvent::PointerMove {
+                id: pointer, point, ..
+            } => {
+                let matching_pointer = matches!(
+                    &runtime.controls[id].behavior,
+                    Behavior::SlotTransfer(st)
+                        if st.active.as_ref().is_some_and(|pick| pick.pointer == Some(*pointer))
+                );
+                if !matching_pointer {
+                    return false;
+                }
+                let hovered = input
+                    .tree
+                    .hit_test_with(surface, *point, input.hit_filter)
+                    .and_then(|node| {
+                        Self::find_slot_ancestor(input.tree, &runtime.controls[id], node)
+                    })
+                    .map(|(node, _)| node);
+                let changed = if let Behavior::SlotTransfer(st) = &mut runtime.controls[id].behavior
+                    && let Some(pick) = &mut st.active
+                {
+                    let diff = pick.hover_node != hovered;
+                    pick.hover_node = hovered;
+                    diff
+                } else {
+                    false
+                };
+                if changed {
+                    runtime.project(input.tree, id);
+                }
+                true
+            }
+            InputEvent::PointerUp {
+                id: pointer,
+                button: PointerButton::Primary,
+                point,
+                ..
+            } => {
+                let active_pick = {
+                    let Behavior::SlotTransfer(st) = &mut runtime.controls[id].behavior else {
+                        return false;
+                    };
+                    if st
+                        .active
+                        .as_ref()
+                        .is_some_and(|pick| pick.pointer == Some(*pointer))
+                    {
+                        st.active.take()
+                    } else {
+                        None
+                    }
+                };
+                let Some(pick) = active_pick else {
+                    return false;
+                };
+                let dest = input
+                    .tree
+                    .hit_test_with(surface, *point, input.hit_filter)
+                    .or(input.target)
+                    .and_then(|node| {
+                        Self::find_slot_ancestor(input.tree, &runtime.controls[id], node)
+                    });
+                if let Some((dest_node, dest_key)) = dest
+                    && dest_node != pick.source_node
+                {
+                    Self::commit_transfer(
+                        runtime,
+                        input.tree,
+                        id,
+                        pick,
+                        dest_node,
+                        dest_key,
+                        pointer.source(),
+                    );
+                } else {
+                    let _ = runtime.emit_control_action(
+                        input.tree,
+                        id,
+                        EditOrigin {
+                            target: pick.source_node,
+                            surface,
+                            seat,
+                            source: pointer.source(),
+                        },
+                        "cancel",
+                        Some(UiValue::Str(pick.source_key.as_str().into())),
+                    );
+                    runtime.project(input.tree, id);
+                }
+                true
+            }
+            InputEvent::Confirm { device, .. } => {
+                let source = device.source();
+                Self::confirm_keyboard_or_gamepad(runtime, input.tree, id, surface, seat, source)
+            }
+            InputEvent::KeyDown {
+                stroke,
+                repeat: false,
+            } if matches!(stroke.key, KeyCode::Enter | KeyCode::Space)
+                && !stroke.modifiers.shortcut() =>
+            {
+                Self::confirm_keyboard_or_gamepad(
+                    runtime,
+                    input.tree,
+                    id,
+                    surface,
+                    seat,
+                    ChangeSource::Keyboard,
+                )
+            }
+            InputEvent::Navigate { direction, .. } => {
+                Self::step_focus(runtime, input.tree, id, surface, seat, *direction, wrap)
+            }
+            InputEvent::KeyDown { stroke, .. } => match stroke.key {
+                KeyCode::Arrow(direction) => {
+                    Self::step_focus(runtime, input.tree, id, surface, seat, direction, wrap)
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn confirm_keyboard_or_gamepad(
+        runtime: &mut BaseRuntime,
+        tree: &mut UiTree,
+        id: ControlId,
+        surface: NodeId,
+        seat: SeatId,
+        source: ChangeSource,
+    ) -> bool {
+        let Some(focused) = tree.focused_for_seat(seat) else {
+            return false;
+        };
+        let Some((slot_node, slot_key)) =
+            Self::find_slot_ancestor(tree, &runtime.controls[id], focused)
+        else {
+            return false;
+        };
+        let existing = {
+            let Behavior::SlotTransfer(st) = &mut runtime.controls[id].behavior else {
+                return false;
+            };
+            st.active.take()
+        };
+        if let Some(pick) = existing {
+            if pick.source_node == slot_node {
+                let _ = runtime.emit_control_action(
+                    tree,
+                    id,
+                    EditOrigin {
+                        target: pick.source_node,
+                        surface,
+                        seat,
+                        source,
+                    },
+                    "cancel",
+                    Some(UiValue::Str(pick.source_key.as_str().into())),
+                );
+                runtime.project(tree, id);
+            } else {
+                Self::commit_transfer(runtime, tree, id, pick, slot_node, slot_key, source);
+            }
+            return true;
+        }
+        if let Behavior::SlotTransfer(st) = &mut runtime.controls[id].behavior {
+            st.active = Some(ActivePick {
+                surface,
+                seat,
+                source_node: slot_node,
+                source_key: slot_key.clone(),
+                pointer: None,
+                hover_node: Some(slot_node),
+            });
+        }
+        let _ = runtime.emit_control_action(
+            tree,
+            id,
+            EditOrigin {
+                target: slot_node,
+                surface,
+                seat,
+                source,
+            },
+            "pickup",
+            Some(UiValue::Str(slot_key.as_str().into())),
+        );
+        runtime.project(tree, id);
+        true
+    }
+
+    fn step_focus(
+        runtime: &mut BaseRuntime,
+        tree: &mut UiTree,
+        id: ControlId,
+        surface: NodeId,
+        seat: SeatId,
+        direction: NavDirection,
+        wrap: bool,
+    ) -> bool {
+        let slots = Self::slot_nodes(&runtime.controls[id]);
+        if slots.is_empty() {
+            return false;
+        }
+        let current = tree
+            .focused_for_seat(seat)
+            .and_then(|node| slots.iter().position(|(slot, _)| *slot == node));
+        let Some(index) = current else {
+            return false;
+        };
+        let next_index = match direction {
+            NavDirection::Right | NavDirection::Down => {
+                if index + 1 < slots.len() {
+                    Some(index + 1)
+                } else if wrap {
+                    Some(0)
+                } else {
+                    None
+                }
+            }
+            NavDirection::Left | NavDirection::Up => {
+                if index > 0 {
+                    Some(index - 1)
+                } else if wrap {
+                    Some(slots.len() - 1)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        let Some(next_index) = next_index else {
+            return false;
+        };
+        let next_node = slots[next_index].0;
+        let _ = tree.set_focus_for_seat(surface, seat, next_node);
+        if let Behavior::SlotTransfer(st) = &mut runtime.controls[id].behavior
+            && let Some(pick) = &mut st.active
+        {
+            pick.hover_node = Some(next_node);
+        }
+        runtime.project(tree, id);
+        true
     }
 
     pub(crate) fn advance(
@@ -53,5 +568,15 @@ impl SlotTransfer {
         _id: ControlId,
         _elapsed: Duration,
     ) {
+    }
+}
+
+impl BaseRuntime {
+    /// Returns the currently picked slot key if a `slot_transfer` control is mid-transfer.
+    pub fn slot_transfer_picked_key(&self, id: ControlId) -> Option<&str> {
+        match &self.controls.get(id)?.behavior {
+            Behavior::SlotTransfer(st) => st.active.as_ref().map(|pick| pick.source_key.as_str()),
+            _ => None,
+        }
     }
 }

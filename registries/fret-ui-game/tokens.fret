@@ -2,6 +2,8 @@
 
 @tokens {
     export view.scale: Number = 1.0
+    export view.title-inset: Length = 0%
+    export view.action-inset: Length = 0%
 
     export hud.panel: Color = #0B1420F5
     export hud.band: Color = #172735
@@ -12,9 +14,13 @@
     export hud.muted: Color = #C5D3DE
     export hud.scrim: Color = #040A129E
     export hud.outline: Color = #9DB3C5
+    export hud.accent: Color = #ADE8D9
     export hud.halo: Color = #02050DEC
     export hud.outline-width: Number = 1.0
+    export hud.radius: Length = 8px
     export hud.halo-blur: Number = 8.0
+    export hud.focus-width: Number = 2.0
+    export hud.disabled-opacity: Number = 0.65
 
     export hud.font: String = "Inter, Noto Sans, system-ui, sans-serif"
     export hud.label-size: Length = 0.875rem

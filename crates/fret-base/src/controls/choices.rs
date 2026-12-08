@@ -6,8 +6,9 @@ use fret_core::{
     SelectionDelta, UiTree,
     behaviors::{FocusScope, Interaction, SelectionMode},
     input::{
-        ArenaCandidateId, CandidateState, ControlKeys, CueTrigger, DragAxis, GestureCollector,
-        GestureId, GestureRegistration, GestureSpec, NavDirection, OwnerStamp, SequencePhase,
+        ArenaCandidateId, CandidateState, ControlKeys, CueTrigger, DragAxis, GamepadAxis,
+        GestureCollector, GestureId, GestureRegistration, GestureSpec, NavDirection, OwnerStamp,
+        SequencePhase,
     },
     semantics::{Orientation, SemanticsRole as Role},
 };
@@ -132,6 +133,8 @@ pub(crate) const HOLD_BUTTON: ControlSpec = ControlSpec {
         LOADING,
         PropSpec::new("hold-ms", PropType::Scalar),
         PropSpec::new("cancel-threshold", PropType::Scalar),
+        PropSpec::new("decay-rate", PropType::Scalar),
+        PropSpec::new("hold-key", PropType::Text),
     ],
     projections: &[
         project(None, Role::Box, P::empty(), HOLD_STATUS),
@@ -290,7 +293,33 @@ pub(crate) struct Choices {
     press_binding: PressBinding,
     hold_duration: Duration,
     cancel_threshold: f32,
+    decay_rate: f32,
+    hold_binding: Option<HoldBinding>,
     hold: Option<Hold>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoldBinding {
+    Char(char),
+    Trigger(GamepadAxis),
+}
+
+impl HoldBinding {
+    fn parse(text: &str) -> Option<Self> {
+        let trimmed = text.trim();
+        if trimmed.eq_ignore_ascii_case("l2") {
+            return Some(Self::Trigger(GamepadAxis::L2));
+        }
+        if trimmed.eq_ignore_ascii_case("r2") {
+            return Some(Self::Trigger(GamepadAxis::R2));
+        }
+        let mut chars = trimmed.chars();
+        let ch = chars.next()?;
+        if chars.next().is_some() {
+            return None;
+        }
+        Some(Self::Char(ch.to_ascii_lowercase()))
+    }
 }
 
 #[derive(Debug, Default)]
@@ -314,6 +343,7 @@ struct Hold {
     input: HoldInput,
     duration: Duration,
     elapsed: Duration,
+    decaying: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -325,6 +355,7 @@ enum HoldInput {
         started_ns: u64,
     },
     Key(HoldKey),
+    GamepadTrigger(GamepadAxis),
     Confirm,
 }
 
@@ -367,6 +398,7 @@ enum HoldKey {
     NumpadEnter,
     Space,
     GamepadSouth,
+    Char(char),
 }
 
 impl HoldKey {
@@ -377,6 +409,17 @@ impl HoldKey {
             KeyCode::Space => Self::Space,
             KeyCode::GamepadSouth => Self::GamepadSouth,
             _ => return None,
+        })
+    }
+
+    fn from_key_with_binding(key: &KeyCode, binding: Option<HoldBinding>) -> Option<Self> {
+        Self::from_key(key).or_else(|| match (key, binding) {
+            (KeyCode::Character(text), Some(HoldBinding::Char(expected))) => {
+                let mut chars = text.chars();
+                let ch = chars.next()?.to_ascii_lowercase();
+                (chars.next().is_none() && ch == expected).then_some(Self::Char(expected))
+            }
+            _ => None,
         })
     }
 }
@@ -396,8 +439,11 @@ impl Hold {
             && tree.window_has_focus(self.surface)
             && tree.input_route_policy(self.surface, self.target) != InputRoutePolicy::EngineOnly
             && tree.can_interact_for_seat(self.surface, self.seat, self.target, Interaction::Edit)
-            && (!self.focused || tree.focused_for_seat(self.seat) == Some(self.target))
+            && (!self.focused
+                || self.decaying
+                || tree.focused_for_seat(self.seat) == Some(self.target))
             && match self.input {
+                HoldInput::Pointer { .. } if self.decaying => true,
                 HoldInput::Pointer {
                     gesture, candidate, ..
                 } => {
@@ -415,11 +461,34 @@ impl Hold {
                         Some(CandidateState::Pending | CandidateState::Claimed)
                     )
                 }
-                HoldInput::Key(_) | HoldInput::Confirm => true,
+                HoldInput::Key(_) | HoldInput::GamepadTrigger(_) | HoldInput::Confirm => true,
             }
     }
 
-    fn cancelled_by(self, tree: &UiTree, event: &InputEvent) -> bool {
+    fn released_early_by(self, event: &InputEvent, binding: Option<HoldBinding>) -> bool {
+        if event.seat() != self.seat || self.decaying {
+            return false;
+        }
+        match (event, self.input) {
+            (InputEvent::KeyUp { stroke }, HoldInput::Key(key)) => {
+                HoldKey::from_key_with_binding(&stroke.key, binding) == Some(key)
+            }
+            (InputEvent::GamepadAxis { axis, value, .. }, HoldInput::GamepadTrigger(held_axis)) => {
+                *axis == held_axis && *value < 0.25
+            }
+            (
+                InputEvent::PointerUp {
+                    id,
+                    button: PointerButton::Primary,
+                    ..
+                },
+                HoldInput::Pointer { id: held, .. },
+            ) => *id == held,
+            _ => false,
+        }
+    }
+
+    fn cancelled_by(self, tree: &UiTree, event: &InputEvent, binding: Option<HoldBinding>) -> bool {
         if event.seat() != self.seat {
             return false;
         }
@@ -431,14 +500,17 @@ impl Hold {
             }
             (InputEvent::Cancel { seat, .. }, _) => *seat == self.seat,
             (InputEvent::KeyUp { stroke }, HoldInput::Key(key)) => {
-                HoldKey::from_key(&stroke.key) == Some(key)
+                HoldKey::from_key_with_binding(&stroke.key, binding) == Some(key)
+            }
+            (InputEvent::GamepadAxis { axis, value, .. }, HoldInput::GamepadTrigger(held_axis)) => {
+                *axis == held_axis && *value < 0.25
             }
             (
                 InputEvent::PointerLeave { id } | InputEvent::PointerCancel { id },
                 HoldInput::Pointer { id: held, .. },
             ) => *id == held,
             (InputEvent::PointerMove { id, point, .. }, HoldInput::Pointer { id: held, .. })
-                if *id == held =>
+                if *id == held && !self.decaying =>
             {
                 tree.hit_test(self.surface, *point)
                     .is_none_or(|hit| !within(tree, hit, self.target))
@@ -466,6 +538,8 @@ impl Choices {
             press_binding: PressBinding::default(),
             hold_duration: Duration::from_millis(600),
             cancel_threshold: 12.0,
+            decay_rate: 0.0,
+            hold_binding: None,
             hold: None,
         }
     }
@@ -499,6 +573,11 @@ impl Choices {
                 .map(|value| value as f32)
                 .filter(|value| value.is_finite() && *value >= 0.0)
                 .unwrap_or(12.0);
+            self.decay_rate = scalar("decay-rate")
+                .map(|value| value as f32)
+                .filter(|value| value.is_finite() && *value >= 0.0)
+                .unwrap_or(0.0);
+            self.hold_binding = prop("hold-key").as_str().and_then(HoldBinding::parse);
         }
     }
 
@@ -1430,6 +1509,7 @@ impl BaseRuntime {
                 self.retire_button_space(tree, press.control);
             }
         }
+        let mut decaying: SmallVec<[ControlId; 2]> = SmallVec::new();
         let cancelled: SmallVec<[_; 2]> = self
             .timed
             .iter()
@@ -1446,12 +1526,32 @@ impl BaseRuntime {
                     && input
                         .before
                         .is_some_and(|focus| !tree.same_interaction_mount(focus, control.root));
-                let explicit =
-                    !outside_mount && hold.is_some_and(|hold| hold.cancelled_by(tree, event));
+                if !outside_mount
+                    && choices.decay_rate > 0.0
+                    && let Some(hold) = hold
+                    && hold.elapsed < hold.duration
+                    && hold.released_early_by(event, choices.hold_binding)
+                {
+                    consumed_cancel = true;
+                    decaying.push(id);
+                    return false;
+                }
+                let explicit = !outside_mount
+                    && hold
+                        .is_some_and(|hold| hold.cancelled_by(tree, event, choices.hold_binding));
                 consumed_cancel |= explicit;
                 explicit || hold.is_some_and(|hold| !hold.live(tree, control))
             })
             .collect();
+        for &id in &decaying {
+            if let Behavior::Choices(choices) = &mut self.controls[id].behavior
+                && let Some(hold) = &mut choices.hold
+            {
+                hold.decaying = true;
+                tree.request_anim_frame(hold.target);
+            }
+            self.project(tree, id);
+        }
         for &id in &cancelled {
             self.end_hold(tree, id);
             self.project(tree, id);
@@ -1706,6 +1806,7 @@ impl BaseRuntime {
                     },
                     duration,
                     elapsed: Duration::ZERO,
+                    decaying: false,
                 };
                 if let Behavior::Choices(choices) = &mut self.controls[id].behavior {
                     choices.hold = Some(hold);
@@ -1821,12 +1922,46 @@ impl BaseRuntime {
                 stroke,
                 repeat: false,
             } if !stroke.modifiers.shortcut() => {
-                let Some((key, target)) = HoldKey::from_key(&stroke.key)
-                    .zip(tree.input_control_key().or(tree.input_activation()))
-                else {
+                let target = tree
+                    .input_control_key()
+                    .or_else(|| tree.input_activation())
+                    .or_else(|| tree.focused_for_seat(event.seat()));
+                let Some(target) = target else {
                     return false;
                 };
-                (target, key)
+                let Some((id, _)) = self.target(tree, target) else {
+                    return false;
+                };
+                let binding = match &self.controls[id].behavior {
+                    Behavior::Choices(choices) => choices.hold_binding,
+                    _ => None,
+                };
+                let Some(key) = HoldKey::from_key_with_binding(&stroke.key, binding) else {
+                    return false;
+                };
+                (target, HoldInput::Key(key))
+            }
+            InputEvent::GamepadAxis {
+                seat,
+                axis: axis @ (GamepadAxis::L2 | GamepadAxis::R2),
+                value,
+            } if *value >= 0.5 => {
+                let Some(target) = tree.focused_for_seat(*seat) else {
+                    return false;
+                };
+                let Some((id, _)) = self.target(tree, target) else {
+                    return false;
+                };
+                let matches_binding = matches!(
+                    &self.controls[id].behavior,
+                    Behavior::Choices(choices)
+                        if choices.kind == ControlKind::HoldButton
+                            && choices.hold_binding == Some(HoldBinding::Trigger(*axis))
+                );
+                if !matches_binding {
+                    return false;
+                }
+                (target, HoldInput::GamepadTrigger(*axis))
             }
             _ => return false,
         };
@@ -1838,9 +1973,13 @@ impl BaseRuntime {
             return false;
         };
         let seat = event.seat();
+        let resumed_elapsed = choices
+            .hold
+            .filter(|hold| hold.decaying && hold.seat == seat && hold.target == target)
+            .map(|hold| hold.elapsed);
         if choices.kind != ControlKind::HoldButton
             || choices.loading
-            || choices.hold.is_some()
+            || (choices.hold.is_some() && resumed_elapsed.is_none())
             || control.part(TRIGGER) != Some(target)
             || !tree.window_has_focus(surface)
             || !tree.can_interact_for_seat(surface, seat, target, Interaction::Edit)
@@ -1861,9 +2000,10 @@ impl BaseRuntime {
             action,
             binding_version: choices.press_binding.version,
             focused: tree.focused_for_seat(seat) == Some(target),
-            input: HoldInput::Key(key),
+            input: key,
             duration: choices.hold_duration,
-            elapsed: Duration::ZERO,
+            elapsed: resumed_elapsed.unwrap_or(Duration::ZERO),
+            decaying: false,
         };
         self.begin_hold(tree, id, hold);
         true
@@ -1936,6 +2076,7 @@ impl BaseRuntime {
             input: HoldInput::Confirm,
             duration: choices.hold_duration,
             elapsed: Duration::ZERO,
+            decaying: false,
         };
         self.begin_hold(tree, id, hold);
         (true, None)
@@ -2064,6 +2205,28 @@ impl BaseRuntime {
             self.end_hold(tree, id);
             return;
         };
+        let decay_rate = choices.decay_rate;
+        if hold.decaying {
+            if !hold.live(tree, control) || decay_rate <= 0.0 {
+                self.end_hold(tree, id);
+                self.project(tree, id);
+                return;
+            }
+            let step = elapsed.min(Duration::from_millis(50));
+            let delta = Duration::try_from_secs_f64(step.as_secs_f64() * f64::from(decay_rate))
+                .unwrap_or(step);
+            hold.elapsed = hold.elapsed.saturating_sub(delta);
+            if hold.elapsed.is_zero() {
+                self.end_hold(tree, id);
+            } else {
+                if let Behavior::Choices(choices) = &mut self.controls[id].behavior {
+                    choices.hold = Some(hold);
+                }
+                tree.request_anim_frame(hold.target);
+            }
+            self.project(tree, id);
+            return;
+        }
         if matches!(hold.input, HoldInput::Pointer { .. }) && hold.live(tree, control) {
             self.advance_pointer_hold(tree, id, hold, elapsed);
             return;

@@ -6,6 +6,10 @@ export import "components/pause_menu_shell.fret"
 export import "components/death_recap.fret"
 export import "components/objective_banner.fret"
 export import "components/transition_curtain.fret"
+export import "components/hud_safe_frame.fret"
+export import "components/combat_vitals.fret"
+export import "components/inventory_grid.fret"
+export import "components/world_marker_pin.fret"
 
 // Apply a viewing-distance layer by name, e.g. @theme(apply: "game::tv")
 // after importing this index as game. Game defaults to desktop sizing.
