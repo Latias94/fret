@@ -502,6 +502,38 @@ pub struct PositionedGlyph {
     pub y: f32,
 }
 
+/// Per-glyph linear RGBA scales. Alpha applies to every pass sharing the glyph slice.
+/// RGB applies to the fill so an authored shadow or stroke retains its own ink.
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+#[repr(C)]
+pub struct GlyphModulation {
+    pub color_scale: [f32; 4],
+}
+
+impl GlyphModulation {
+    pub const IDENTITY: Self = Self {
+        color_scale: [1.0; 4],
+    };
+
+    pub fn apply(self, color: Color, fill: bool) -> Color {
+        let [red, green, blue, alpha] = self.color_scale;
+        let color = color.modulate_alpha(alpha);
+        if fill {
+            Color::from_linear(color.r * red, color.g * green, color.b * blue, color.a)
+        } else {
+            color
+        }
+    }
+}
+
+impl Default for GlyphModulation {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+const _: () = assert!(size_of::<GlyphModulation>() == 16);
+
 #[cfg(test)]
 mod tests {
     use super::{Color, Rect};

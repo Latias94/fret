@@ -1,13 +1,18 @@
 use std::{collections::BinaryHeap, ops::Range};
 
-use fret_render::{Color, DrawList, GlyphRunSource, PositionedGlyph, Rect};
-use parley::{Affinity, RangedBuilder, StyleProperty, layout::GlyphRun};
+use fret_render::{Color, DrawList, GlyphModulation, GlyphRunSource, PositionedGlyph, Rect};
+use parley::{
+    Affinity, FontFeature, FontFeatures, FontVariation, FontVariations, RangedBuilder,
+    StyleProperty, layout::GlyphRun, setting::Tag,
+};
 use smallvec::SmallVec;
 
 use crate::text::{
     Brush, ResolvedTextStyle, RichText, TextDecoration, TextDecorationLine, TextEffect,
-    effect::EffectSample, geometry::DisplayMap, paint_mark, positive_or,
+    TextModifierUnit, effect::EffectSample, geometry::DisplayMap, paint_mark, positive_or,
 };
+
+use super::RevealGroup;
 
 pub(super) fn push_default_decoration(
     builder: &mut RangedBuilder<'_, Brush>,
@@ -78,6 +83,27 @@ pub(super) fn push_spans(
         }
         if let Some(weight) = span.weight {
             builder.push(weight, range.clone());
+        }
+        if let Some(variations) = &span.font_variations {
+            let settings: SmallVec<[FontVariation; 2]> = variations
+                .iter()
+                .filter(|(_, value)| value.is_finite())
+                .map(|(tag, value)| FontVariation::new(Tag::new(tag), *value))
+                .collect();
+            builder.push(
+                StyleProperty::FontVariations(FontVariations::from(settings.as_slice())),
+                range.clone(),
+            );
+        }
+        if let Some(features) = &span.font_features {
+            let settings: SmallVec<[FontFeature; 2]> = features
+                .iter()
+                .map(|(tag, value)| FontFeature::new(Tag::new(tag), *value))
+                .collect();
+            builder.push(
+                StyleProperty::FontFeatures(FontFeatures::from(settings.as_slice())),
+                range.clone(),
+            );
         }
         if span.underline {
             builder.push(StyleProperty::Underline(true), range.clone());
@@ -291,6 +317,7 @@ pub(super) struct GlyphPaint<'a> {
     pub(super) style: ResolvedTextStyle<'a>,
     pub(super) opacity: f32,
     pub(super) effect: Option<EffectSample>,
+    pub(super) modifier_groups: &'a [RevealGroup],
     pub(super) private: bool,
 }
 
@@ -302,42 +329,9 @@ impl GlyphPaint<'_> {
         range: Range<usize>,
         fill: Color,
     ) {
-        let run = &glyphs[range.clone()];
-        let Some(effect) = self.effect else {
-            self.paint_run(out, run, fill, self.opacity, None);
+        if range.is_empty() {
             return;
-        };
-        match effect.effect {
-            TextEffect::Wave { .. } | TextEffect::Shake { .. } | TextEffect::Jitter { .. } => {
-                self.paint_run(out, run, fill, self.opacity, Some((effect, range.start)));
-            }
-            TextEffect::Pulse { .. } => {
-                let (fill, alpha) = effect.ink(range.start, glyphs.len(), fill);
-                self.paint_run(out, run, fill, self.opacity * alpha, None);
-            }
-            TextEffect::Fade { .. } | TextEffect::Rainbow { .. } => {
-                for index in range {
-                    let (fill, alpha) = effect.ink(index, glyphs.len(), fill);
-                    self.paint_run(
-                        out,
-                        &glyphs[index..=index],
-                        fill,
-                        self.opacity * alpha,
-                        None,
-                    );
-                }
-            }
         }
-    }
-
-    fn paint_run(
-        &self,
-        out: &mut DrawList,
-        glyphs: &[PositionedGlyph],
-        fill: Color,
-        opacity: f32,
-        positions: Option<(EffectSample, usize)>,
-    ) {
         let shadow = self
             .style
             .shadow
@@ -345,28 +339,64 @@ impl GlyphPaint<'_> {
         let stroke = self.style.stroke.filter(|stroke| {
             stroke.color.a > 0.0 && stroke.width.is_finite() && stroke.width > 0.0
         });
-        let fill = fill.modulate_alpha(opacity);
-        if glyphs.is_empty()
-            || opacity <= 0.0
-            || (fill.a <= 0.0 && shadow.is_none() && stroke.is_none())
-        {
+        let (base, alpha) = self.effect.map_or((fill, 1.0), |effect| {
+            effect.run_ink(&range, glyphs.len(), fill)
+        });
+        let opacity = self.opacity * alpha;
+        let ink = base.modulate_alpha(opacity);
+        if opacity <= 0.0 || (ink.a <= 0.0 && shadow.is_none() && stroke.is_none()) {
             return;
         }
-        let source = if let Some((effect, index)) = positions {
-            let start = out.glyphs().len() as u32;
-            for (ordinal, glyph) in glyphs.iter().enumerate() {
-                let [dx, dy] = effect.offset(index + ordinal);
-                out.append_glyphs_at(
-                    std::slice::from_ref(glyph),
-                    [self.origin[0] + dx, self.origin[1] + dy],
-                );
-            }
-            GlyphRunSource::Text {
-                start,
-                count: glyphs.len() as u32,
-            }
+        let run = &glyphs[range.clone()];
+        let modifier = self.style.text_modifier_range.filter(|_| !self.private);
+        let effect = self
+            .effect
+            .filter(|effect| !matches!(effect.effect, TextEffect::Pulse { .. }));
+        let source = if effect.is_none() && modifier.is_none() {
+            out.append_glyphs_at(run, self.origin)
         } else {
-            out.append_glyphs_at(glyphs, self.origin)
+            let mut groups = &self.modifier_groups[self
+                .modifier_groups
+                .partition_point(|group| group.glyphs.end <= range.start)..];
+            out.append_modulated_glyphs_at(run, self.origin, |ordinal| {
+                let index = range.start + ordinal;
+                let mut sample = GlyphModulation::IDENTITY;
+                if let Some(effect) = effect {
+                    let (ink, glyph_alpha) = effect.ink(index, glyphs.len(), fill);
+                    if matches!(effect.effect, TextEffect::Rainbow { .. }) {
+                        sample.color_scale[..3].copy_from_slice(&[
+                            ink.r / base.r,
+                            ink.g / base.g,
+                            ink.b / base.b,
+                        ]);
+                    }
+                    sample.color_scale[3] = glyph_alpha / alpha;
+                }
+                if let Some(modifier) = modifier {
+                    while groups
+                        .first()
+                        .is_some_and(|group| group.glyphs.end <= index)
+                    {
+                        groups = &groups[1..];
+                    }
+                    let position = if self.modifier_groups.is_empty() {
+                        match modifier.unit {
+                            TextModifierUnit::Char => (index as f32 + 0.5) / glyphs.len() as f32,
+                            TextModifierUnit::Line | TextModifierUnit::Word => 0.5,
+                        }
+                    } else {
+                        groups
+                            .first()
+                            .filter(|group| group.glyphs.contains(&index))
+                            .map_or(f32::NAN, |group| group.modifier_position)
+                    };
+                    sample.color_scale[3] *= modifier.alpha(position);
+                }
+                (
+                    effect.map_or([0.0; 2], |effect| effect.offset(index)),
+                    sample,
+                )
+            })
         };
         let source = match source {
             GlyphRunSource::Text { start, count } if self.private => {
@@ -385,8 +415,8 @@ impl GlyphPaint<'_> {
                 stroke.width,
             );
         }
-        if fill.a > 0.0 {
-            out.push_glyph_pass(source, fill, [0.0; 2], 0.0);
+        if ink.a > 0.0 {
+            out.push_glyph_pass(source, ink, [0.0; 2], 0.0);
         }
     }
 }

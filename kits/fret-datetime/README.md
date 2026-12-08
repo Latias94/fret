@@ -2,7 +2,15 @@
 
 Hostless Gregorian calendar, date picker, and time picker controllers for Fret. The kit uses
 `jiff` civil dates and times with default features disabled. The host supplies the initial month,
-optional `today`, locale labels, and the skin.
+optional `today`, and the skin.
+
+`CalendarLocaleLabels::for_locale` supplies CLDR weekday, month, era and meridiem labels.
+Use `CalendarOptions::for_locale` to start the grid on the locale's weekday. Both accept a
+case-insensitive primary language and fall back to `en-US`. The default `all-locales` feature
+includes `en-US`, `zh-CN`, `ja-JP`, `de-DE`, `fr-FR`, `es-ES`, and `ar-EG`. Set
+`default-features = false` for `en-US` alone and add features such as `locale-ja-jp` as needed.
+The calendar data is a generated projection of the CLDR 48.0.0 tables in `fret-fluent`.
+[Data license](LICENSE-UNICODE)
 
 ## Controllers
 

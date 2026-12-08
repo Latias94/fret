@@ -1,4 +1,4 @@
-use std::mem;
+use std::{mem, time::Duration};
 
 use fret_render::Rect;
 use rustc_hash::FxHashMap;
@@ -16,10 +16,141 @@ use crate::{
 };
 
 const DECAY: f32 = 7.5;
+const FLING_STOP_SPEED: f32 = 8.0;
 const SPRING: f32 = 19.0;
+const WHEEL_GLIDE_SPRING: f64 = 24.0;
 const MAX_OVERSHOOT: f32 = 36.0;
 const WHEEL_IDLE_SECONDS: f32 = 0.12;
 const PHASED_WHEEL_IDLE_SECONDS: f32 = 2.0;
+const PREWARM_WINDOW: usize = 128;
+
+/// Projects exponential fling decay down to the runtime's stop speed (8 px/s),
+/// then returns the nearest finite detent. Detents must be within the caller's
+/// scroll range. Exact ties select the smaller detent.
+pub fn project_fling_snap_target(
+    offset: f32,
+    velocity: f32,
+    decay: f32,
+    detents: &[f32],
+) -> Option<f32> {
+    if !offset.is_finite() || !velocity.is_finite() || !decay.is_finite() || decay <= 0.0 {
+        return None;
+    }
+    let velocity = f64::from(velocity);
+    let travel = (velocity.abs() - f64::from(FLING_STOP_SPEED))
+        .max(0.0)
+        .copysign(velocity);
+    let projected = f64::from(offset) + travel / f64::from(decay);
+    detents
+        .iter()
+        .copied()
+        .filter(|detent| detent.is_finite())
+        .min_by(|left, right| {
+            let order = left.total_cmp(right);
+            let midpoint = f64::from(*left).midpoint(f64::from(*right));
+            if projected > midpoint {
+                order.reverse()
+            } else {
+                order
+            }
+        })
+}
+
+#[derive(Debug, Clone)]
+struct TimingWindow {
+    times: [Duration; PREWARM_WINDOW],
+    next: usize,
+    len: usize,
+    p99: Duration,
+}
+
+impl Default for TimingWindow {
+    fn default() -> Self {
+        Self {
+            times: [Duration::ZERO; PREWARM_WINDOW],
+            next: 0,
+            len: 0,
+            p99: Duration::ZERO,
+        }
+    }
+}
+
+impl TimingWindow {
+    fn record(&mut self, time: Duration) {
+        self.times[self.next] = time;
+        self.next = (self.next + 1) % PREWARM_WINDOW;
+        self.len = (self.len + 1).min(PREWARM_WINDOW);
+        let mut ordered = self.times;
+        let rank = (self.len * 99).div_ceil(100) - 1;
+        self.p99 = *ordered[..self.len].select_nth_unstable(rank).1;
+    }
+}
+
+/// A host-driven admission budget for optional, disposable overscan preparation.
+/// Keeps rolling p99 frame and prewarm costs over 128 samples. The host reports
+/// complete frame costs and missed presentation counts, and measures each
+/// speculative work item before publishing it. Work should be split into bounded
+/// items that can be discarded without touching visible retained state.
+#[derive(Debug, Clone)]
+pub struct OverscanPrewarmBudget {
+    frame_budget: Duration,
+    frames: TimingWindow,
+    work: TimingWindow,
+    misses: [u32; PREWARM_WINDOW],
+    missed_frames: u64,
+}
+
+impl OverscanPrewarmBudget {
+    pub fn new(frame_budget: Duration) -> Self {
+        Self {
+            frame_budget,
+            frames: TimingWindow::default(),
+            work: TimingWindow::default(),
+            misses: [0; PREWARM_WINDOW],
+            missed_frames: 0,
+        }
+    }
+
+    /// Records a completed frame and its missed presentations in the rolling window.
+    pub fn record_frame(&mut self, elapsed: Duration, missed_frames: u32) {
+        let index = self.frames.next;
+        self.missed_frames -= u64::from(self.misses[index]);
+        self.misses[index] = missed_frames.max(u32::from(elapsed > self.frame_budget));
+        self.missed_frames += u64::from(self.misses[index]);
+        self.frames.record(elapsed);
+    }
+
+    pub fn p99_frame_time(&self) -> Duration {
+        self.frames.p99
+    }
+
+    pub fn p99_work_time(&self) -> Duration {
+        self.work.p99
+    }
+
+    pub fn missed_frames(&self) -> u64 {
+        self.missed_frames
+    }
+
+    /// Tests the remaining budget against both the caller's estimate and the
+    /// measured p99 cost. Pass elapsed frame time including earlier prewarming.
+    pub fn can_prewarm(&self, elapsed: Duration, estimated_work: Duration) -> bool {
+        self.frames.len != 0
+            && self.missed_frames == 0
+            && elapsed
+                .max(self.frames.p99)
+                .saturating_add(estimated_work.max(self.work.p99))
+                < self.frame_budget
+    }
+
+    /// Records actual work, returning the staged value only while budget remains.
+    /// `elapsed` is the frame time just before this work item started.
+    pub fn finish_prewarm<T>(&mut self, elapsed: Duration, work: Duration, staged: T) -> Option<T> {
+        let admitted = self.can_prewarm(elapsed, work);
+        self.work.record(work);
+        admitted.then_some(staged)
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 struct Rebound {
@@ -42,6 +173,7 @@ struct AxisMotion {
     velocity: f32,
     overshoot: f32,
     rebound: Option<Rebound>,
+    wheel_target: Option<f32>,
     held: bool,
 }
 
@@ -59,7 +191,7 @@ impl AxisMotion {
     }
 
     fn active(self) -> bool {
-        self.held || self.velocity != 0.0 || self.rebound.is_some()
+        self.held || self.velocity != 0.0 || self.rebound.is_some() || self.wheel_target.is_some()
     }
 
     fn tick_rebound(&mut self, dt: f32) {
@@ -70,6 +202,30 @@ impl AxisMotion {
                 self.overshoot = 0.0;
                 self.rebound = None;
             }
+        }
+    }
+
+    fn tick_wheel_glide(&mut self, target: f32, offset: f32, limit: f32, dt: f32) -> f32 {
+        let target = target.clamp(limit.min(0.0), limit.max(0.0));
+        let spring = WHEEL_GLIDE_SPRING;
+        let error = f64::from(offset) - f64::from(target);
+        let velocity = f64::from(self.velocity);
+        let dt = f64::from(dt);
+        let rate = velocity + spring * error;
+        let decay = (-spring * dt).exp();
+        let displacement = (error + rate * dt) * decay;
+        let velocity = ((velocity - spring * rate * dt) * decay) as f32;
+        let next = (f64::from(target) + displacement) as f32;
+        let clamped = next.clamp(limit.min(0.0), limit.max(0.0));
+        if (displacement.abs() < 0.01 && velocity.abs() < 0.1)
+            || clamped == target && next != clamped
+        {
+            *self = Self::default();
+            target
+        } else {
+            self.wheel_target = Some(target);
+            self.velocity = if next == clamped { velocity } else { 0.0 };
+            clamped
         }
     }
 }
@@ -137,13 +293,14 @@ enum AxisOwner {
     Session(ScrollOwner),
     Edge(EdgeScrollOwner),
     Controller(NodeId),
+    Wheel(NodeId),
 }
 
 impl AxisOwner {
     fn session(self) -> Option<ScrollOwner> {
         match self {
             Self::Session(owner) => Some(owner),
-            Self::Edge(_) | Self::Controller(_) => None,
+            Self::Edge(_) | Self::Controller(_) | Self::Wheel(_) => None,
         }
     }
 
@@ -151,7 +308,7 @@ impl AxisOwner {
         match self {
             Self::Session(owner) => owner.root,
             Self::Edge(owner) => owner.root,
-            Self::Controller(root) => root,
+            Self::Controller(root) | Self::Wheel(root) => root,
         }
     }
 }
@@ -321,6 +478,7 @@ pub(crate) struct ScrollMotion {
     tracks: FxHashMap<NodeId, ScrollTrack>,
     resting: FxHashMap<NodeId, ScrollTrack>,
     wheel_targets: SparseSecondaryMap<NodeId, NodeId>,
+    wheel_glides: SparseSecondaryMap<NodeId, ()>,
     sessions: FxHashMap<ScrollOwner, ScrollSession>,
     sample: Option<ScrollSample>,
     legacy_device: InputDeviceId,
@@ -665,6 +823,7 @@ impl UiTree {
 
     pub(crate) fn remove_wheel_scroll_target(&mut self, part: NodeId) {
         self.scroll_motion.wheel_targets.remove(part);
+        self.scroll_motion.wheel_glides.remove(part);
     }
 
     pub(crate) fn wheel_scroll_target(&self, part: NodeId) -> NodeId {
@@ -695,6 +854,27 @@ impl UiTree {
                 .flags
                 .get(target)
                 .is_some_and(|style| style.scrolls())
+    }
+
+    /// Enables caller-clocked discrete wheel animation for this viewport. Native
+    /// trackpad samples, touch pans, and programmatic scroll writes stay direct.
+    /// Disabling glide settles an active wheel target immediately.
+    pub fn set_wheel_glide(&mut self, id: NodeId, enabled: bool) {
+        if enabled && self.kind(id).is_some() {
+            self.scroll_motion.wheel_glides.insert(id, ());
+        } else if self.scroll_motion.wheel_glides.remove(id).is_some()
+            && let Some(track) = self.scroll_motion.tracks.get(&id)
+        {
+            let mut offset = self.scroll_offset(id);
+            let axes = track.axes.map(|axis| axis.wheel_target.is_some());
+            for (offset, axis) in offset.iter_mut().zip(track.axes) {
+                if let Some(target) = axis.wheel_target {
+                    *offset = target;
+                }
+            }
+            self.stop_scroll_axes(id, axes);
+            self.write_scroll(id, offset, self.scroll_limit(id));
+        }
     }
 
     /// Returns the scroll offset at the far edge of each axis, signed from its layout origin.
@@ -831,18 +1011,36 @@ impl UiTree {
             });
             return self.write_scroll(id, sum, limit);
         }
-        self.step_scroll(id, delta).0
+        self.step_scroll_immediate(id, delta).0
+    }
+
+    /// Compensates for a signed extent inserted before the visible content.
+    /// Call after publishing the new scroll range, with node-based overflow
+    /// anchoring disabled when the caller owns the keyed content anchor.
+    #[must_use]
+    pub fn compensate_prepend(&mut self, id: NodeId, delta: [f32; 2]) -> bool {
+        self.measured_scroll_limit(id).is_some() && self.write_anchored_scroll(id, delta)
     }
 
     pub(super) fn write_anchored_scroll(&mut self, id: NodeId, delta: [f32; 2]) -> bool {
-        let delta = std::array::from_fn(|axis| {
-            if self.scroll_write_lease(id, axis as u8).is_none() {
-                delta[axis]
-            } else {
-                0.0
+        let limit = self.scroll_limit(id);
+        let before = self.scroll_offset(id);
+        let mut offset = before;
+        for axis in 0..2 {
+            let wheel = self.wheel_glide_target(id, axis);
+            if wheel.is_none() && self.scroll_write_lease(id, axis as u8).is_some() {
+                continue;
             }
-        });
-        self.step_scroll(id, delta).0
+            let next = axis_step(limit[axis], before[axis], 0.0, delta[axis], false).offset;
+            offset[axis] = next;
+            if let Some(target) = wheel
+                && let Some(track) = self.scroll_motion.tracks.get_mut(&id)
+            {
+                let target = axis_step(limit[axis], target, 0.0, next - before[axis], false).offset;
+                track.axes[axis].wheel_target = Some(target);
+            }
+        }
+        self.write_scroll(id, offset, limit)
     }
 
     pub(crate) fn stop_scroll_motion(&mut self, id: NodeId) -> bool {
@@ -871,9 +1069,20 @@ impl UiTree {
         self.scroll_geometry_changed(id, changed)
     }
 
-    /// Applies an instantaneous write, preempting motion on the requested axes.
+    /// Applies a discrete wheel write, reserving its destination immediately.
     /// Returns motion, per-axis residual, and which axes contained their residual.
     pub(crate) fn step_scroll(
+        &mut self,
+        id: NodeId,
+        delta: [f32; 2],
+    ) -> (bool, [f32; 2], [bool; 2]) {
+        if self.scroll_motion.wheel_glides.contains_key(id) && !self.reduced_motion() {
+            return self.wheel_glide(id, delta);
+        }
+        self.step_scroll_immediate(id, delta)
+    }
+
+    fn step_scroll_immediate(
         &mut self,
         id: NodeId,
         delta: [f32; 2],
@@ -897,6 +1106,58 @@ impl UiTree {
             }),
             contained,
         )
+    }
+
+    fn wheel_glide_target(&self, id: NodeId, axis: usize) -> Option<f32> {
+        let motion = self.scroll_motion.tracks.get(&id)?.axes[axis];
+        let target = motion.wheel_target?;
+        (self.occupant_epoch(id)? == motion.lease?.owner.occupant).then_some(target)
+    }
+
+    fn wheel_glide(&mut self, id: NodeId, delta: [f32; 2]) -> (bool, [f32; 2], [bool; 2]) {
+        let limit = self.scroll_limit(id);
+        let offset = self.scroll_offset(id);
+        let contain = self.styles.flags[id].overscroll_behavior == OverscrollBehavior::Contain;
+        let root = self.interaction_root(id);
+        let mut residual = [0.0; 2];
+        let mut contained = [false; 2];
+        let mut changed = false;
+        let mut visual_changed = false;
+        for axis in 0..2 {
+            let existing = self.wheel_glide_target(id, axis);
+            let target = existing
+                .unwrap_or(offset[axis])
+                .clamp(limit[axis].min(0.0), limit[axis].max(0.0));
+            let step = axis_step(limit[axis], target, 0.0, delta[axis], contain);
+            contained[axis] = step.contains && step.residual != 0.0;
+            residual[axis] = if contained[axis] { 0.0 } else { step.residual };
+            if step.offset == target {
+                continue;
+            }
+            let motion = if existing.is_some() {
+                self.scroll_motion.tracks[&id].axes[axis]
+            } else {
+                self.scroll_motion.generation = self.scroll_motion.generation.wrapping_add(1);
+                let Some(lease) = self.new_scroll_lease(id, axis, self.scroll_motion.generation)
+                else {
+                    continue;
+                };
+                AxisMotion {
+                    lease: Some(lease),
+                    owner: Some(AxisOwner::Wheel(root)),
+                    ..Default::default()
+                }
+            };
+            let next = &mut self.scroll_motion.tracks.entry(id).or_default().axes[axis];
+            visual_changed |= next.overshoot != 0.0;
+            *next = AxisMotion {
+                wheel_target: Some(step.offset),
+                ..motion
+            };
+            changed = true;
+        }
+        self.scroll_geometry_changed(id, visual_changed);
+        (changed || visual_changed, residual, contained)
     }
 
     pub(crate) fn can_chain_edge_scroll(
@@ -1023,8 +1284,11 @@ impl UiTree {
     }
 
     pub(crate) fn scroll_can_move(&self, id: NodeId, axis: usize, delta: f32) -> bool {
-        let offset = self.scroll_offset(id)[axis];
         let limit = self.scroll_limit(id)[axis];
+        let offset = self
+            .wheel_glide_target(id, axis)
+            .unwrap_or_else(|| self.scroll_offset(id)[axis])
+            .clamp(limit.min(0.0), limit.max(0.0));
         axis_step(limit, offset, 0.0, delta, false).offset != offset
     }
 
@@ -1220,8 +1484,11 @@ impl UiTree {
         while let Some(node) = ancestor {
             if self.valid_smooth_wheel_target(root, node) {
                 let local = self.scroll_local_delta(node, point, delta);
-                if (0..2).any(|axis| self.scroll_can_move(node, axis, local[axis]))
-                    || self.scroll_contains(node, local)
+                let steps = self.scroll_steps(node, local, None);
+                if steps
+                    .iter()
+                    .zip(self.scroll_offset(node))
+                    .any(|(step, offset)| step.offset != offset || step.contains)
                 {
                     return true;
                 }
@@ -1936,6 +2203,16 @@ impl UiTree {
                     *axis = AxisMotion::default();
                     continue;
                 }
+                if let Some(target) = axis.wheel_target {
+                    if reduced {
+                        offset[index] = target;
+                        *axis = AxisMotion::default();
+                    } else {
+                        offset[index] =
+                            axis.tick_wheel_glide(target, offset[index], limit[index], dt);
+                    }
+                    continue;
+                }
                 if reduced {
                     axis.velocity = 0.0;
                     axis.overshoot = 0.0;
@@ -2104,10 +2381,11 @@ impl UiTree {
         while let Some(id) = ancestor {
             if self.valid_smooth_wheel_target(root, id) {
                 let mut local = self.scroll_local_delta(id, Some(point), velocity);
-                let contained = self.contained_scroll_axes(id, local);
+                let steps = self.scroll_steps(id, local, None);
+                let offset = self.scroll_offset(id);
                 for axis in 0..2 {
                     if self.scroll_write_lease(id, axis as u8).is_some()
-                        || !contained[axis] && !self.scroll_can_move(id, axis, local[axis])
+                        || !steps[axis].contains && steps[axis].offset == offset[axis]
                     {
                         local[axis] = 0.0;
                     }
@@ -2216,7 +2494,7 @@ fn tick_fling_axis(
         return (offset, None);
     }
     let speed = axis.velocity.abs();
-    let active_dt = dt.min((speed / 8.0).ln().max(0.0) / DECAY);
+    let active_dt = dt.min((speed / FLING_STOP_SPEED).ln().max(0.0) / DECAY);
     let delta = axis.velocity * -(-DECAY * active_dt).exp_m1() / DECAY;
     let step = axis_step(limit, offset, 0.0, delta, false);
     if step.residual != 0.0 {
@@ -2247,7 +2525,7 @@ mod tests {
     use crate::{
         CaptureIntercept, CaptureRule, InputEvent, NodeKind, NodeStyle, PointerButton,
         behaviors::{Layer, LayerKind},
-        layout::{LayoutPass, Length, Overflow, ViewportMetrics},
+        layout::{FlexDirection, LayoutPass, Length, Overflow, ViewportMetrics},
     };
 
     fn sized(width: f32, height: f32) -> NodeStyle {
@@ -2303,6 +2581,211 @@ mod tests {
                 time_ns,
             },
         )
+    }
+
+    fn wheel(tree: &mut UiTree, root: NodeId, delta: f32) -> bool {
+        tree.dispatch(
+            root,
+            PointerPhase::Wheel([0.0, delta], Modifiers::default()).at(PointerId::Mouse, [20.0; 2]),
+            Default::default(),
+        )
+        .consumed
+    }
+
+    #[test]
+    fn wheel_glide_retargets_without_resetting_velocity() {
+        let (mut tree, root) = page();
+        layout(&mut tree);
+        tree.set_wheel_glide(root, true);
+        assert!(wheel(&mut tree, root, 80.0));
+        assert_eq!(tree.scroll_offset(root)[1], 0.0);
+        assert!(tree.tick_scroll_motion(0.025));
+        let before = tree.scroll_offset(root)[1];
+        let motion = tree.scroll_motion.tracks[&root].axes[1];
+        assert!(before > 0.0 && before < 80.0);
+        assert!(motion.velocity > 0.0);
+
+        assert!(wheel(&mut tree, root, 60.0));
+        assert!(wheel(&mut tree, root, -30.0));
+        let next = tree.scroll_motion.tracks[&root].axes[1];
+        assert_eq!(next.velocity, motion.velocity);
+        assert_eq!(next.lease, motion.lease);
+        assert_eq!(tree.scroll_offset(root)[1], before);
+        let _ = tree.tick_scroll_motion(1.0);
+        assert_eq!(tree.scroll_offset(root)[1], 110.0);
+        assert!(tree.scroll_write_lease(root, 1).is_none());
+        assert!(!tree.scroll_motion.running());
+    }
+
+    #[test]
+    fn wheel_glide_partitions_ticks_and_settles_when_motion_is_reduced() {
+        let sample = |steps: &[f32]| {
+            let (mut tree, root) = page();
+            layout(&mut tree);
+            tree.set_wheel_glide(root, true);
+            assert!(wheel(&mut tree, root, 90.0));
+            for &dt in steps {
+                let _ = tree.tick_scroll_motion(dt);
+            }
+            let sampled = tree.scroll_offset(root)[1];
+            tree.set_reduced_motion(true);
+            assert_eq!(tree.scroll_offset(root)[1], 90.0);
+            assert!(!tree.scroll_motion.running());
+            sampled
+        };
+        assert!((sample(&[0.032]) - sample(&[0.008; 4])).abs() < 0.0001);
+    }
+
+    #[test]
+    fn wheel_glide_chains_only_unreserved_distance() {
+        for overscroll_behavior in [OverscrollBehavior::Auto, OverscrollBehavior::Contain] {
+            let (mut tree, root) = page();
+            let inner = tree
+                .spawn_child(
+                    tree.children(root)[0],
+                    NodeKind::Box,
+                    NodeStyle {
+                        overflow_y: Overflow::Scroll,
+                        overscroll_behavior,
+                        ..sized(80.0, 60.0)
+                    },
+                )
+                .unwrap();
+            tree.spawn_child(inner, NodeKind::Box, sized(80.0, 90.0))
+                .unwrap();
+            layout(&mut tree);
+            tree.set_wheel_glide(inner, true);
+            assert!(wheel(&mut tree, root, 20.0));
+            assert!(wheel(&mut tree, root, 20.0));
+            let _ = tree.tick_scroll_motion(1.0);
+            assert_eq!(tree.scroll_offset(inner)[1], 30.0);
+            assert_eq!(
+                tree.scroll_offset(root)[1],
+                if overscroll_behavior == OverscrollBehavior::Contain {
+                    0.0
+                } else {
+                    10.0
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn prepend_compensation_translates_the_active_glide() {
+        let mut tree = UiTree::new();
+        let root = tree.spawn(
+            NodeKind::Box,
+            NodeStyle {
+                flex_direction: FlexDirection::Column,
+                overflow_y: Overflow::Scroll,
+                overflow_anchor: crate::layout::OverflowAnchor::None,
+                ..sized(100.0, 100.0)
+            },
+        );
+        let anchor = tree
+            .spawn_child(root, NodeKind::Box, sized(100.0, 300.0))
+            .unwrap();
+        layout(&mut tree);
+        assert!(tree.set_scroll_offset(root, [0.0, 60.0]));
+        tree.set_wheel_glide(root, true);
+        assert!(wheel(&mut tree, root, 40.0));
+        let _ = tree.tick_scroll_motion(0.03);
+        let before = tree.paint_bounds(anchor).unwrap();
+        let motion = tree.scroll_motion.tracks[&root].axes[1];
+        let prepend = tree
+            .spawn_child(root, NodeKind::Box, sized(100.0, 30.0))
+            .unwrap();
+        tree.reorder_children(root, &[prepend, anchor]).unwrap();
+        layout(&mut tree);
+        assert!(tree.compensate_prepend(root, [0.0, 30.0]));
+        let after = tree.paint_bounds(anchor).unwrap();
+        assert!(
+            (after.y - before.y).abs() < 0.0001,
+            "{before:?} -> {after:?}"
+        );
+        assert_eq!(
+            tree.scroll_motion.tracks[&root].axes[1].velocity,
+            motion.velocity
+        );
+        assert_eq!(tree.scroll_write_lease(root, 1), motion.lease);
+        let _ = tree.tick_scroll_motion(1.0);
+        assert_eq!(tree.scroll_offset(root)[1], 130.0);
+    }
+
+    #[test]
+    fn fling_projection_uses_the_analytic_terminal_position_and_exact_detents() {
+        let detents = [150.0, 0.0, 100.0, 50.0];
+        assert_eq!(
+            project_fling_snap_target(40.0, 480.0, DECAY, &detents),
+            Some(100.0)
+        );
+        assert_eq!(
+            project_fling_snap_target(40.0, -480.0, DECAY, &detents),
+            Some(0.0)
+        );
+        assert_eq!(
+            project_fling_snap_target(74.75, 8.0, DECAY, &detents),
+            Some(50.0)
+        );
+        assert_eq!(
+            project_fling_snap_target(75.0, 0.0, DECAY, &detents),
+            Some(50.0)
+        );
+        assert_eq!(
+            project_fling_snap_target(-70.0, -480.0, DECAY, &[-100.0, -150.0]),
+            Some(-150.0)
+        );
+        assert_eq!(project_fling_snap_target(40.0, 480.0, 0.0, &detents), None);
+        assert_eq!(project_fling_snap_target(40.0, 480.0, DECAY, &[]), None);
+        assert_eq!(
+            project_fling_snap_target(40.0, f32::MAX, f32::MIN_POSITIVE, &detents),
+            Some(150.0)
+        );
+    }
+
+    #[test]
+    fn prewarm_budget_discards_overruns_and_pauses_after_missed_frames() {
+        use std::{cell::Cell, time::Duration};
+
+        struct Staged<'a>(&'a Cell<bool>);
+        impl Drop for Staged<'_> {
+            fn drop(&mut self) {
+                self.0.set(true);
+            }
+        }
+
+        let ms = Duration::from_millis;
+        let mut budget = OverscanPrewarmBudget::new(ms(10));
+        assert!(!budget.can_prewarm(ms(1), ms(1)));
+        for _ in 0..128 {
+            budget.record_frame(ms(5), 0);
+        }
+        assert_eq!(budget.p99_frame_time(), ms(5));
+        assert!(budget.can_prewarm(ms(4), ms(2)));
+        assert_eq!(budget.finish_prewarm(ms(4), ms(2), 7), Some(7));
+        assert_eq!(budget.p99_work_time(), ms(2));
+        assert!(!budget.can_prewarm(ms(9), ms(1)));
+        let dropped = Cell::new(false);
+        assert!(
+            budget
+                .finish_prewarm(ms(8), ms(3), Staged(&dropped))
+                .is_none()
+        );
+        assert!(dropped.get());
+        assert_eq!(budget.p99_work_time(), ms(3));
+        budget.record_frame(ms(5), 1);
+        assert_eq!(budget.missed_frames(), 1);
+        assert!(!budget.can_prewarm(ms(1), ms(1)));
+        for _ in 0..128 {
+            budget.record_frame(ms(5), 0);
+        }
+        assert_eq!(budget.missed_frames(), 0);
+        assert!(budget.can_prewarm(ms(1), ms(1)));
+        budget.record_frame(ms(9), 0);
+        assert_eq!(budget.p99_frame_time(), ms(5));
+        budget.record_frame(ms(9), 0);
+        assert_eq!(budget.p99_frame_time(), ms(9));
+        assert!(!budget.can_prewarm(ms(1), ms(1)));
     }
 
     #[test]

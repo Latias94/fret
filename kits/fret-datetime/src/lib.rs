@@ -1,6 +1,6 @@
 //! Hostless Gregorian civil-date calendar, date picker, and time picker controllers for Fret.
 //!
-//! Callers supply the current civil date, locale labels, and the Fret skin.
+//! Callers supply the current civil date and the Fret skin.
 
 #![forbid(unsafe_code)]
 
@@ -13,6 +13,7 @@ pub mod mount;
 pub mod semantics;
 pub mod time_picker;
 
+mod calendar_data;
 mod edit;
 
 pub use calendar::{

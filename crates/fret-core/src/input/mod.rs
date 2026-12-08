@@ -273,6 +273,8 @@ records! {
     pub struct UiCue {
         pub source: NodeId, pub trigger: CueTrigger, pub cue: CueId, pub haptic: HapticKind,
         pub source_kind: ChangeSource, pub seat: SeatId, pub screen_pos: [f32; 2], pub param: Option<f32>,
+        /// Real seconds from the start of the host frame. Immediate cues use zero.
+        pub subframe_offset_s: f32,
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -353,7 +355,13 @@ impl UiCue {
         seat: SeatId,
         screen_pos: [f32; 2],
         spec: &CueSpec,
+        subframe_offset_s: f32,
     ) -> Self {
+        let subframe_offset_s = if subframe_offset_s.is_finite() {
+            subframe_offset_s.max(0.0)
+        } else {
+            0.0
+        };
         Self {
             source,
             trigger,
@@ -363,6 +371,7 @@ impl UiCue {
             seat,
             screen_pos,
             param: spec.param,
+            subframe_offset_s,
         }
     }
 }
@@ -1061,14 +1070,14 @@ impl UiTree {
             let cue = self.input.nodes.get(source).and_then(|node| node.cues.iter().find(|(kind, _)| *kind == trigger));
             let Some((_, cue)) = cue else { return false };
             if self.input.cues.len() < self.input.cue_capacity {
-                self.input.cues.push(UiCue::with_spec(source, trigger, source_kind, seat, screen_pos, cue));
+                self.input.cues.push(UiCue::with_spec(source, trigger, source_kind, seat, screen_pos, cue, 0.0));
             }
             true
         };
-        pub(crate) fn try_emit_cue_spec(&mut self, source: NodeId, trigger: CueTrigger, source_kind: ChangeSource,
-            seat: SeatId, screen_pos: [f32; 2], cue: &CueSpec) -> bool = {
+        pub(crate) fn try_emit_cue_spec(&mut self, source: NodeId, trigger: CueTrigger, (source_kind, seat): (ChangeSource, SeatId),
+            screen_pos: [f32; 2], cue: &CueSpec, subframe_offset_s: f32) -> bool = {
             if self.input.cues.len() < self.input.cue_capacity {
-                self.input.cues.push(UiCue::with_spec(source, trigger, source_kind, seat, screen_pos, cue));
+                self.input.cues.push(UiCue::with_spec(source, trigger, source_kind, seat, screen_pos, cue, subframe_offset_s));
                 return true;
             }
             self.input.cue_capacity == 0

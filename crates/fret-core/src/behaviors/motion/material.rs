@@ -98,7 +98,7 @@ impl MaterialParam {
         value
     }
 
-    fn channel_mask(self) -> u16 {
+    pub(super) fn channel_mask(self) -> u16 {
         ((1 << self.components) - 1) << (self.offset / 4)
     }
 

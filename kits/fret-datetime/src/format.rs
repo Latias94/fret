@@ -1,9 +1,9 @@
-//! Civil input formats and labels supplied by the host.
+//! Civil input formats and calendar labels.
 
 use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
 
-use crate::{Date, DateRange, Time, Weekday};
+use crate::{Date, DateRange, Time, Weekday, calendar_data::CalendarData};
 
 const RANGE_SEPARATOR: &str = " – ";
 
@@ -239,45 +239,32 @@ pub struct CalendarLocaleLabels {
     pub months: [SmolStr; 12],
     pub am: SmolStr,
     pub pm: SmolStr,
+    /// Gregorian era abbreviations in BCE, CE order.
+    pub eras: [SmolStr; 2],
+    pub first_day_of_week: Weekday,
 }
 
 impl Default for CalendarLocaleLabels {
     fn default() -> Self {
-        Self {
-            weekdays_short: ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
-                .map(SmolStr::new_static),
-            weekdays_full: [
-                "Monday",
-                "Tuesday",
-                "Wednesday",
-                "Thursday",
-                "Friday",
-                "Saturday",
-                "Sunday",
-            ]
-            .map(SmolStr::new_static),
-            months: [
-                "January",
-                "February",
-                "March",
-                "April",
-                "May",
-                "June",
-                "July",
-                "August",
-                "September",
-                "October",
-                "November",
-                "December",
-            ]
-            .map(SmolStr::new_static),
-            am: SmolStr::new_static("AM"),
-            pm: SmolStr::new_static("PM"),
-        }
+        Self::for_locale("en-US")
     }
 }
 
 impl CalendarLocaleLabels {
+    /// Looks up Gregorian labels for the locale's primary language, with `en-US` fallback.
+    pub fn for_locale(locale: &str) -> Self {
+        let data = CalendarData::for_locale(locale);
+        Self {
+            weekdays_short: data.weekdays_short.map(SmolStr::new_static),
+            weekdays_full: data.weekdays_full.map(SmolStr::new_static),
+            months: data.months.map(SmolStr::new_static),
+            am: SmolStr::new_static(data.am),
+            pm: SmolStr::new_static(data.pm),
+            eras: data.eras.map(SmolStr::new_static),
+            first_day_of_week: Weekday::Monday.wrapping_add(i32::from(data.first_day_of_week)),
+        }
+    }
+
     pub fn weekday_short(&self, weekday: Weekday) -> &str {
         &self.weekdays_short[weekday.to_monday_zero_offset() as usize]
     }
@@ -292,6 +279,11 @@ impl CalendarLocaleLabels {
 
     pub fn meridiem(&self, pm: bool) -> &str {
         if pm { &self.pm } else { &self.am }
+    }
+
+    /// Era abbreviation for an astronomical year, where year zero is 1 BCE.
+    pub fn era(&self, year: i16) -> &str {
+        &self.eras[usize::from(year > 0)]
     }
 
     pub fn month_label(&self, date: Date) -> SmolStr {

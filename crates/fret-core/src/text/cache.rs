@@ -2,11 +2,13 @@ mod entries;
 mod fallback;
 mod features;
 mod numeric;
+mod prompts;
 mod run_paint;
 mod short;
 pub use fallback::CjkLocale;
 
 use std::{
+    collections::VecDeque,
     fmt,
     hash::{Hash, Hasher},
     ops::Range,
@@ -29,17 +31,19 @@ use parley::{
     FontWidth, LayoutContext, PositionedLayoutItem, RangedBuilder, Run, StyleProperty,
     TextWrapMode,
 };
+use prompts::{KeycapLabel, paint_inline_prompts};
 use run_paint::{GlyphPaint, GlyphRunPaint};
 use rustc_hash::{FxHashMap, FxHasher};
 use short::ShortLayouts;
 use smallvec::SmallVec;
 use smol_str::SmolStr;
+use unicode_segmentation::UnicodeSegmentation;
 
 use super::{
     Alignment, Blob, Brush, FirstLine, FontData, FontFeatureSettings, FontStyle, GenericFamily,
-    LineHeight, ResolvedTextStyle, RichText, SemanticTextRun, TextBlock, TextBoxTrim, TextContent,
-    TextDecorationLine, TextDirection, TextLayout, TextPresentation, TextStyle, TextVerticalAlign,
-    VisibleCharsMode,
+    LineHeight, ResolvedTextStyle, RichSpan, RichSpanHit, RichText, RichToken, SemanticTextRun,
+    TextBlock, TextBoxTrim, TextContent, TextDecorationLine, TextDirection, TextLayout,
+    TextModifierUnit, TextPresentation, TextStyle, TextVerticalAlign, VisibleCharsMode,
     bidi::BidiMap,
     geometry::{DisplayMap, EditGeometry, EditorView, MaskMap},
     logical_rect, positive_or,
@@ -139,6 +143,7 @@ records! {
         editor_line: Option<EditorLine>,
         glyph_key: Option<(WidthKey, bool)>, glyphs: Vec<PositionedGlyph>,
         reveal_groups: Vec<RevealGroup>, has_reveal_groups: bool,
+        modifier_unit: Option<TextModifierUnit>,
         probe: Option<ProbeLayout>, layout_bytes: usize,
     }
 }
@@ -155,6 +160,7 @@ struct RevealGroup {
     glyphs: Range<usize>,
     source_end: usize,
     x: Range<f32>,
+    modifier_position: f32,
 }
 
 impl CachedTextLayout {
@@ -276,12 +282,72 @@ impl CachedTextLayout {
         self.origin(align, content, scroll, tree.text_snap(id), edit.is_some())
     }
 
+    fn inline_rects(
+        &self,
+        editing: bool,
+        reveal: Option<usize>,
+    ) -> impl Iterator<Item = (u64, Rect)> + '_ {
+        let scale = self.layout.scale();
+        let limit = self.style.max_lines.filter(|_| !editing);
+        let marker = self
+            .ellipsis
+            .as_deref()
+            .filter(|_| !editing)
+            .map(TextLayout::width);
+        let width = self.line_width.flatten().map(f32::from_bits);
+        display_lines(
+            &self.layout,
+            (&self.text, self.map.as_deref()),
+            limit,
+            width,
+            marker,
+            self.style.text_overflow,
+        )
+        .flat_map(move |(line, cut)| {
+            line.items().filter_map(move |item| {
+                let PositionedLayoutItem::InlineBox(slot) = item else {
+                    return None;
+                };
+                if let Some(limit) = reveal
+                    && self
+                        .rich
+                        .as_ref()?
+                        .inline_boxes
+                        .iter()
+                        .find(|authored| authored.id == slot.id)?
+                        .index
+                        >= limit
+                {
+                    return None;
+                }
+                let x = cut.as_ref().map_or(Some(slot.x), |cut| cut.box_x(&slot))?;
+                Some((
+                    slot.id,
+                    Rect::new(
+                        x / scale,
+                        slot.y / scale,
+                        slot.width / scale,
+                        slot.height / scale,
+                    ),
+                ))
+            })
+        })
+    }
+
     fn estimated_bytes(&self) -> usize {
         let rich = self.rich.as_ref().map_or(0, |rich| {
             size_of::<RichText>()
                 + rich.text.len()
                 + rich.spans.capacity() * size_of::<super::TextSpan>()
                 + rich.inline_boxes.capacity() * size_of::<super::InlineBox>()
+                + rich
+                    .spans
+                    .iter()
+                    .map(|span| {
+                        span.font_features.as_ref().map_or(0, spilled_bytes)
+                            + span.font_variations.as_ref().map_or(0, spilled_bytes)
+                    })
+                    .sum::<usize>()
         });
         self.layout_bytes
             .saturating_mul(1 + usize::from(self.probe.is_some()))
@@ -488,6 +554,7 @@ struct TextShaper {
     numeric_profiles: NumericProfiles,
     short_layouts: ShortLayouts,
     ellipses: FxHashMap<FontStyleKey, Weak<TextLayout>>,
+    keycaps: VecDeque<KeycapLabel>,
     next_ellipsis_gc: usize,
 }
 
@@ -517,6 +584,7 @@ impl TextShaper {
             numeric_profiles: NumericProfiles::default(),
             short_layouts,
             ellipses: FxHashMap::default(),
+            keycaps: VecDeque::new(),
             next_ellipsis_gc: 64,
         }
     }
@@ -530,6 +598,7 @@ impl TextShaper {
         self.numeric_profiles.clear();
         self.short_layouts.clear();
         self.editor_reference.clear();
+        self.keycaps.clear();
         self.next_ellipsis_gc = 64;
     }
 
@@ -851,6 +920,7 @@ impl TextShaper {
         entry.cap_trim = None;
         entry.glyph_key = None;
         entry.has_reveal_groups = false;
+        entry.modifier_unit = None;
         entry.probe = None;
         entry.canonical_width = None;
         entry.map = map;
@@ -938,11 +1008,37 @@ impl TextShaper {
             .then(|| self.primary_family(style))
             .flatten();
         let scope_features = primary.is_some();
+        let optical_cap_height = rich
+            .filter(|rich| rich.inline_boxes.iter().any(|slot| slot.baseline.is_none()))
+            .map(|_| {
+                let primary = primary
+                    .as_ref()
+                    .map(|(font, _)| font.clone())
+                    .or_else(|| self.primary_family(style).map(|(font, _)| font));
+                let ratio = primary.and_then(|font| {
+                    let face = swash::FontRef::from_index(font.blob.as_ref(), font.index as usize)?;
+                    let settings = style
+                        .font_variations
+                        .iter()
+                        .map(|&(tag, value)| (u32::from_be_bytes(tag), value));
+                    let coords: SmallVec<[i16; 8]> =
+                        face.variations().normalized_coords(settings).collect();
+                    let metrics = face.metrics(&coords);
+                    Some(metrics.cap_height / f32::from(metrics.units_per_em))
+                });
+                style.font_size * positive_or(ratio.unwrap_or_default(), FALLBACK_CAP_HEIGHT_RATIO)
+            });
         let mut excluded = features::Exclusions::new();
         loop {
             let mut builder = self.builder(text, style, scale);
             settings.apply(&mut builder, scope_features, &excluded);
-            Self::build_layout(builder, layout, (text, rich, map), style, scale);
+            Self::build_layout(
+                builder,
+                layout,
+                (text, rich, map),
+                (style, scale),
+                optical_cap_height,
+            );
             let Some(primary) = primary.take() else { break };
             layout.break_all_lines(None);
             excluded = features::fallback_ranges(layout, &primary, &mut self.fonts.source_cache);
@@ -956,13 +1052,19 @@ impl TextShaper {
         mut builder: RangedBuilder<'_, Brush>,
         layout: &mut TextLayout,
         (text, rich, map): (&str, Option<&RichText>, Option<&DisplayMap>),
-        style: ResolvedTextStyle<'_>,
-        scale: f32,
+        (style, scale): (ResolvedTextStyle<'_>, f32),
+        optical_cap_height: Option<f32>,
     ) {
         if let Some(direction) = map.and_then(DisplayMap::base_direction) {
             builder.set_base_direction(direction);
         }
         if let Some(rich) = rich {
+            if rich.text.contains(RichToken::JOINER) {
+                builder.set_line_break_override(Some(&|context| {
+                    (context.before == RichToken::JOINER || context.after == RichToken::JOINER)
+                        .then_some(false)
+                }));
+            }
             run_paint::push_spans(&mut builder, rich, map, text.len(), style.decoration);
             let mut inserted = SmallVec::<[usize; 4]>::new();
             for slot in &rich.inline_boxes {
@@ -977,6 +1079,11 @@ impl TextShaper {
                 if valid && !inserted.contains(&slot.index) {
                     inserted.push(slot.index);
                     let mut slot = slot.clone();
+                    if let Some(cap_height) = optical_cap_height
+                        && slot.baseline.is_none()
+                    {
+                        slot.baseline = Some(0.5 * (slot.height + cap_height));
+                    }
                     if let Some(map) = map {
                         slot.index = map.display_byte(slot.index, parley::Affinity::Downstream);
                     }
@@ -1561,60 +1668,14 @@ impl TextLayoutCache {
             .filter(|(entry, _)| entry.rich.is_some())
             .into_iter()
             .flat_map(move |(entry, _)| {
-                let scale = entry.layout.scale();
                 let top_trim = entry.block(preserve_text).top_trim;
-                let limit = if preserve_text {
-                    None
-                } else {
-                    entry.style.max_lines
-                };
-                let marker = if preserve_text {
-                    None
-                } else {
-                    entry.ellipsis.as_deref().map(TextLayout::width)
-                };
-                let width = entry.line_width.flatten().map(f32::from_bits);
-                display_lines(
-                    &entry.layout,
-                    (&entry.text, entry.map.as_deref()),
-                    limit,
-                    width,
-                    marker,
-                    entry.style.text_overflow,
-                )
-                .flat_map(move |(line, cut)| {
-                    line.items().filter_map(move |item| {
-                        let PositionedLayoutItem::InlineBox(slot) = item else {
-                            return None;
-                        };
-                        if let Some(limit) = reveal
-                            && entry
-                                .rich
-                                .as_ref()?
-                                .inline_boxes
-                                .iter()
-                                .find(|authored| authored.id == slot.id)?
-                                .index
-                                >= limit
-                        {
-                            return None;
-                        }
-                        let x = cut.as_ref().map_or(Some(slot.x), |cut| cut.box_x(&slot))?;
-                        Some((
-                            slot.id,
-                            Rect::new(
-                                x / scale,
-                                slot.y / scale - top_trim,
-                                slot.width / scale,
-                                slot.height / scale,
-                            ),
-                        ))
-                    })
-                })
+                entry
+                    .inline_rects(preserve_text, reveal)
+                    .map(move |(slot, rect)| (slot, rect.translated([0.0, -top_trim])))
             })
     }
 
-    fn link_at(&mut self, tree: &UiTree, id: NodeId, local_point: [f32; 2]) -> Option<SmolStr> {
+    fn link_at(&mut self, tree: &UiTree, id: NodeId, local_point: [f32; 2]) -> Option<RichSpanHit> {
         let result = (|| {
             if !tree.has_painted_text_branch(id) {
                 return None;
@@ -1660,34 +1721,45 @@ impl TextLayoutCache {
                 if y < metrics.block_min_coord || y >= metrics.block_max_coord {
                     continue;
                 }
-                let x = match cut.as_ref() {
-                    Some(cut) => cut
-                        .parts
-                        .iter()
-                        .map(|part| x - part.dx)
-                        .zip(&cut.parts)
-                        .find_map(|(x, part)| part.inline.contains(&x).then_some(x))?,
-                    None => x,
+                let (x, shift) = match cut.as_ref() {
+                    Some(cut) => cut.parts.iter().find_map(|part| {
+                        part.inline
+                            .contains(&(x - part.dx))
+                            .then_some((x - part.dx, part.dx))
+                    })?,
+                    None => (x, 0.0),
                 };
+                let (cluster, _) = Cluster::from_point_exact(&entry.layout, x, y)?;
+                let start = cluster.visual_offset()?;
+                if !(start..start + cluster.advance()).contains(&x) {
+                    return None;
+                }
                 if let Some(limit) = reveal
-                    && !visual_groups(line).any(|group| {
-                        group.x.contains(&x)
-                            && entry
-                                .map
-                                .as_ref()
-                                .map_or(group.text.end, |map| map.source_end(group.text.end))
-                                <= limit
-                    })
+                    && entry.map.as_ref().map_or(cluster.text_range().end, |map| {
+                        map.source_end(cluster.text_range().end)
+                    }) > limit
                 {
                     return None;
                 }
-                let (cluster, _) = Cluster::from_point_exact(&entry.layout, x, y)?;
                 let byte = cluster.text_range().start;
                 let byte = entry.map.as_ref().map_or(byte, |map| map.source_byte(byte));
                 return rich.spans.iter().rev().find_map(|span| {
-                    (span.range.contains(&byte) && rich.text.get(span.range.clone()).is_some())
-                        .then(|| span.link_id.clone())
-                        .flatten()
+                    let link_id = span.link_id.as_ref()?;
+                    if !span.range.contains(&byte) || rich.text.get(span.range.clone()).is_none() {
+                        return None;
+                    }
+                    Some(RichSpanHit {
+                        span: RichSpan {
+                            range: span.range.clone(),
+                            link_id: link_id.clone(),
+                        },
+                        bounds: Rect::new(
+                            origin_x - outer.x + (start + shift) / scale,
+                            origin_y - outer.y + metrics.block_min_coord / scale,
+                            cluster.advance() / scale,
+                            (metrics.block_max_coord - metrics.block_min_coord) / scale,
+                        ),
+                    })
                 });
             }
             None
@@ -1911,12 +1983,19 @@ impl TextLayoutCache {
             },
         );
         let scale = entry.scale();
+        let modifier_unit = style
+            .text_modifier_range
+            .map(|modifier| modifier.unit)
+            .filter(|_| !presentation.is_masked());
         let width = entry.width_key(max_width, scale);
         let preserve_text = purpose == ShapePurpose::Edit
             && (entry.style.max_lines.is_some() || entry.style.text_overflow.is_ellipsis());
         let glyph_key = (width, preserve_text);
-        let reuse_glyphs =
-            entry.glyph_key == Some(glyph_key) && (!track_reveal || entry.has_reveal_groups);
+        let track_groups = track_reveal || modifier_unit.is_some();
+        let reuse_glyphs = entry.glyph_key == Some(glyph_key)
+            && (entry.numeric.is_some()
+                || (!track_groups || entry.has_reveal_groups)
+                    && entry.modifier_unit == modifier_unit);
         if !reshaped && entry.line_width == Some(width) && reuse_glyphs {
             return entries.finish_reused(key);
         }
@@ -1933,90 +2012,103 @@ impl TextLayoutCache {
         let decoration = entry.style.decoration;
         let styled = entry.rich.is_some() || !decoration.line.is_empty();
         let editor_line = entry.editor_line(&entry.layout);
-        let mut append =
-            |glyph_run: GlyphRun<'_, Brush>,
-             range: Range<usize>,
-             [dx, dy]: [f32; 2],
-             block: [f32; 2],
-             (groups, prior, marker_source): (&[VisualGroup], usize, Option<usize>)| {
-                let run = glyph_run.run();
-                let font_id = self.shaper.intern(run);
-                let size_px_q4 = (run.font_size() * 16.0).round() as u16;
-                let start = entry.glyphs.len();
-                let mut glyphs = glyph_run.positioned_glyphs();
-                let skipped = glyphs
-                    .by_ref()
-                    .take(range.start)
-                    .map(|glyph| glyph.advance)
-                    .sum::<f32>();
-                let mut advance = 0.0;
-                entry.glyphs.extend(glyphs.take(range.len()).map(|glyph| {
-                    advance += glyph.advance;
-                    PositionedGlyph {
-                        key: GlyphKey {
-                            font_id,
-                            glyph_id: u16::try_from(glyph.id).unwrap_or(0),
-                            size_px_q4,
-                        },
-                        x: (glyph.x + dx) / scale,
-                        y: (glyph.y + dy) / scale,
-                    }
-                }));
-                let x = glyph_run.offset() + skipped + dx;
-                if track_reveal && start != entry.glyphs.len() {
-                    if let Some(marker_source) = marker_source {
+        let units = ModifierUnits::new(modifier_unit, &entry.text, entry.layout.lines().count());
+        let mut append = |glyph_run: GlyphRun<'_, Brush>,
+                          range: Range<usize>,
+                          [dx, dy]: [f32; 2],
+                          block: [f32; 2],
+                          (groups, prior, marker_source, line): (
+            &[VisualGroup],
+            usize,
+            Option<usize>,
+            usize,
+        )| {
+            let run = glyph_run.run();
+            let font_id = self.shaper.intern(run);
+            let size_px_q4 = (run.font_size() * 16.0).round() as u16;
+            let start = entry.glyphs.len();
+            let mut glyphs = glyph_run.positioned_glyphs();
+            let skipped = glyphs
+                .by_ref()
+                .take(range.start)
+                .map(|glyph| glyph.advance)
+                .sum::<f32>();
+            let mut advance = 0.0;
+            entry.glyphs.extend(glyphs.take(range.len()).map(|glyph| {
+                advance += glyph.advance;
+                PositionedGlyph {
+                    key: GlyphKey {
+                        font_id,
+                        glyph_id: u16::try_from(glyph.id).unwrap_or(0),
+                        size_px_q4,
+                    },
+                    x: (glyph.x + dx) / scale,
+                    y: (glyph.y + dy) / scale,
+                }
+            }));
+            let x = glyph_run.offset() + skipped + dx;
+            if track_groups && start != entry.glyphs.len() {
+                if let Some(marker_source) = marker_source {
+                    entry.reveal_groups.push(RevealGroup {
+                        glyphs: start..entry.glyphs.len(),
+                        source_end: marker_source,
+                        x: x / scale..(x + advance) / scale,
+                        modifier_position: units.position(marker_source.saturating_sub(1), line),
+                    });
+                } else {
+                    let first = prior + range.start;
+                    let end = first + entry.glyphs.len() - start;
+                    let index = groups.partition_point(|group| group.glyphs.end <= first);
+                    for group in groups[index..]
+                        .iter()
+                        .take_while(|group| group.glyphs.start < end)
+                    {
+                        let source_start = entry
+                            .map
+                            .as_ref()
+                            .map_or(group.text.start, |map| map.source_byte(group.text.start));
                         entry.reveal_groups.push(RevealGroup {
-                            glyphs: start..entry.glyphs.len(),
-                            source_end: marker_source,
-                            x: x / scale..(x + advance) / scale,
+                            glyphs: start + group.glyphs.start.saturating_sub(first)
+                                ..start + group.glyphs.end.min(end) - first,
+                            source_end: entry
+                                .map
+                                .as_ref()
+                                .map_or(group.text.end, |map| map.source_end(group.text.end)),
+                            x: (group.x.start + dx) / scale..(group.x.end + dx) / scale,
+                            modifier_position: units.position(source_start, line),
                         });
-                    } else {
-                        let first = prior + range.start;
-                        let end = first + entry.glyphs.len() - start;
-                        let index = groups.partition_point(|group| group.glyphs.end <= first);
-                        for group in groups[index..]
-                            .iter()
-                            .take_while(|group| group.glyphs.start < end)
-                        {
-                            entry.reveal_groups.push(RevealGroup {
-                                glyphs: start + group.glyphs.start.saturating_sub(first)
-                                    ..start + group.glyphs.end.min(end) - first,
-                                source_end: entry
-                                    .map
-                                    .as_ref()
-                                    .map_or(group.text.end, |map| map.source_end(group.text.end)),
-                                x: (group.x.start + dx) / scale..(group.x.end + dx) / scale,
-                            });
-                        }
                     }
                 }
-                if styled && start != entry.glyphs.len() {
-                    entry.runs.push(GlyphRunPaint::new(
-                        &glyph_run,
-                        start..entry.glyphs.len(),
-                        x,
-                        advance,
-                        (dy, block[0], block[1]),
-                        scale,
-                        decoration,
-                    ));
-                }
-            };
+            }
+            if styled && start != entry.glyphs.len() {
+                entry.runs.push(GlyphRunPaint::new(
+                    &glyph_run,
+                    start..entry.glyphs.len(),
+                    x,
+                    advance,
+                    (dy, block[0], block[1]),
+                    scale,
+                    decoration,
+                ));
+            }
+        };
         let (limit, ellipsis) = if preserve_text {
             (None, None)
         } else {
             (entry.style.max_lines, entry.ellipsis.as_deref())
         };
         let mut groups = SmallVec::<[VisualGroup; 32]>::new();
-        for (line, cut) in display_lines(
+        for (line_index, (line, cut)) in display_lines(
             &entry.layout,
             (&entry.text, entry.map.as_deref()),
             limit,
             width.map(f32::from_bits),
             ellipsis.map(TextLayout::width),
             entry.style.text_overflow,
-        ) {
-            if track_reveal {
+        )
+        .enumerate()
+        {
+            if track_groups {
                 groups.clear();
                 groups.extend(visual_groups(line).filter(|group| !group.glyphs.is_empty()));
             }
@@ -2049,7 +2141,13 @@ impl TextLayoutCache {
                     if index == 1
                         && let Some((run, range, offset)) = marker.clone()
                     {
-                        append(run, range, offset, block, (&[], 0, Some(marker_source)));
+                        append(
+                            run,
+                            range,
+                            offset,
+                            block,
+                            (&[], 0, Some(marker_source), line_index),
+                        );
                     }
                     if part.glyphs.is_empty() {
                         continue;
@@ -2062,7 +2160,13 @@ impl TextLayoutCache {
                         let count = run.glyphs().count();
                         let range = part.glyph_range(prior, count);
                         if !range.is_empty() {
-                            append(run, range, [part.dx, dy], block, (&groups, prior, None));
+                            append(
+                                run,
+                                range,
+                                [part.dx, dy],
+                                block,
+                                (&groups, prior, None, line_index),
+                            );
                         }
                         prior += count;
                     }
@@ -2071,19 +2175,26 @@ impl TextLayoutCache {
                 let mut prior = 0;
                 for item in line.items() {
                     if let PositionedLayoutItem::GlyphRun(run) = item {
-                        let count = if track_reveal {
+                        let count = if track_groups {
                             run.glyphs().count()
                         } else {
                             0
                         };
-                        append(run, 0..usize::MAX, [0.0, dy], block, (&groups, prior, None));
+                        append(
+                            run,
+                            0..usize::MAX,
+                            [0.0, dy],
+                            block,
+                            (&groups, prior, None, line_index),
+                        );
                         prior += count;
                     }
                 }
             }
         }
         entry.glyph_key = Some(glyph_key);
-        entry.has_reveal_groups = track_reveal;
+        entry.has_reveal_groups = track_groups;
+        entry.modifier_unit = modifier_unit;
         entries.finish(key)
     }
 
@@ -2131,13 +2242,19 @@ impl TextLayoutCache {
         );
         let (axes, clip_y, edit_overflow) =
             text_clip_axes(tree, id, bounds, (style, presentation), entry);
-        if edit.is_none() && axes == [false; 2] && entry.runs.is_empty() && reveal.is_none() {
+        if edit.is_none()
+            && axes == [false; 2]
+            && entry.runs.is_empty()
+            && reveal.is_none()
+            && style.inline_token_paints.is_empty()
+        {
             let origin = entry.origin(align, bounds, [0.0; 2], snap, false);
             GlyphPaint {
                 origin,
                 style,
                 opacity,
                 effect,
+                modifier_groups: &entry.reveal_groups,
                 private: presentation.is_masked(),
             }
             .paint(out, &entry.glyphs, 0..entry.glyphs.len(), fill);
@@ -2207,11 +2324,26 @@ impl TextLayoutCache {
                 style,
                 opacity,
                 effect,
+                modifier_groups: &entry.reveal_groups,
                 private: presentation.is_masked(),
             },
             fill,
             reveal,
         );
+        if !style.inline_token_paints.is_empty()
+            && !presentation.is_masked()
+            && let Some(entry) = self.entries.just_finished((tree.id(), id))
+        {
+            paint_inline_prompts(
+                &mut self.shaper,
+                entry,
+                out,
+                style,
+                origin,
+                opacity,
+                (edit.is_some(), reveal),
+            );
+        }
         if let Some(hint) = placeholder {
             let hint = self.shape(
                 (tree.id(), id),
@@ -2236,6 +2368,7 @@ impl TextLayoutCache {
                     style,
                     opacity: hint_opacity,
                     effect,
+                    modifier_groups: &hint.reveal_groups,
                     private: presentation.is_masked(),
                 },
                 hint_fill,
@@ -2254,6 +2387,48 @@ impl TextLayoutCache {
     }
 }
 
+struct ModifierUnits {
+    ranges: SmallVec<[Range<usize>; 32]>,
+    lines: Option<usize>,
+}
+
+impl ModifierUnits {
+    fn new(unit: Option<TextModifierUnit>, text: &str, line_count: usize) -> Self {
+        let mut ranges = SmallVec::new();
+        match unit {
+            Some(TextModifierUnit::Char) => ranges.extend(
+                text.grapheme_indices(true)
+                    .map(|(byte, cluster)| byte..byte + cluster.len()),
+            ),
+            Some(TextModifierUnit::Word) => ranges.extend(
+                text.unicode_word_indices()
+                    .map(|(byte, word)| byte..byte + word.len()),
+            ),
+            _ => {}
+        }
+        Self {
+            ranges,
+            lines: (unit == Some(TextModifierUnit::Line)).then_some(line_count),
+        }
+    }
+
+    fn position(&self, byte: usize, line: usize) -> f32 {
+        if let Some(count) = self.lines {
+            return (line as f32 + 0.5) / count.max(1) as f32;
+        }
+        let unit = self.ranges.partition_point(|range| range.end <= byte);
+        if self
+            .ranges
+            .get(unit)
+            .is_some_and(|range| range.contains(&byte))
+        {
+            (unit as f32 + 0.5) / self.ranges.len() as f32
+        } else {
+            f32::NAN
+        }
+    }
+}
+
 impl UiTree {
     /// Returns the topmost link span covering a point relative to the node's layout box.
     ///
@@ -2264,7 +2439,18 @@ impl UiTree {
         local_point: [f32; 2],
         cache: &mut TextLayoutCache,
     ) -> Option<SmolStr> {
-        cache.link_at(self, id, local_point)
+        self.hit_test_rich_span(id, local_point, cache)
+            .map(|hit| hit.span.link_id)
+    }
+
+    /// Hits a shaped glossary span in the node's logical coordinates before its visual transform.
+    pub fn hit_test_rich_span(
+        &self,
+        id: NodeId,
+        point: [f32; 2],
+        cache: &mut TextLayoutCache,
+    ) -> Option<RichSpanHit> {
+        cache.link_at(self, id, point)
     }
 }
 

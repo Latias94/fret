@@ -1,6 +1,6 @@
 use fret_render::{
-    Affine2d, ClipContour, DrawCmd, DrawList, GlyphRunSource, Homography2d, PixelSnap,
-    PositionedGlyph, Rect,
+    Affine2d, ClipContour, DrawCmd, DrawList, GlyphModulation, GlyphRunSource, Homography2d,
+    PixelSnap, PositionedGlyph, Rect,
 };
 
 use super::{ExtractionHooks, PaintCache, extract};
@@ -98,7 +98,8 @@ pub fn inspect_text_runs(
             }
             DrawCmd::GlyphRun {
                 source:
-                    GlyphRunSource::Text { start, count } | GlyphRunSource::PrivateText { start, count },
+                    source @ (GlyphRunSource::Text { start, count }
+                    | GlyphRunSource::PrivateText { start, count }),
                 color,
                 offset,
                 stroke_width,
@@ -109,6 +110,7 @@ pub fn inspect_text_runs(
                     *node,
                     TextGlyphRun {
                         glyphs: &draw.glyphs()[start..start + count as usize],
+                        modulations: draw.glyph_modulations(source),
                         offset,
                         stroke_width,
                         world,
@@ -127,6 +129,8 @@ pub fn inspect_text_runs(
 #[derive(Debug)]
 pub struct TextGlyphRun<'a> {
     pub glyphs: &'a [PositionedGlyph],
+    /// Paint scales in glyph order when the frame uses per-glyph modulation.
+    pub modulations: Option<&'a [GlyphModulation]>,
     pub offset: [f32; 2],
     pub stroke_width: f32,
     world: TransformSpace,

@@ -30,9 +30,9 @@ pub use clip::{
 pub use color_matrix::ColorMatrix;
 pub use damage::{DamageHistory, DamageRegion};
 pub use draw_list::{
-    ClipPolygonId, ColorMatrixId, DrawCmd, DrawList, DrawListCacheKey, FontScope, GlyphRunSource,
-    MaterialPayload, QuadDecorationId, QuadPaint, QuadPaintId, TexturePaint, TexturePaintId,
-    TransformId, next_font_namespace,
+    ClipPolygonId, ColorMatrixId, DrawCmd, DrawList, DrawListCacheKey, FontScope, GlyphModulation,
+    GlyphRunSource, MaterialPayload, QuadDecorationId, QuadPaint, QuadPaintId, TexturePaint,
+    TexturePaintId, TransformId, next_font_namespace,
 };
 pub use font::{FontResolver, FontSource, font_resolver};
 pub use homography::Homography2d;
