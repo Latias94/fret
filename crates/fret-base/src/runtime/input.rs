@@ -741,6 +741,11 @@ impl BaseRuntime {
             return None;
         }
         self.retire_stale_edits(tree);
+        if let Some(response) = super::input_capture::InputCapture::intercept_pre_dispatch(
+            self, tree, store, surface, event,
+        ) {
+            return Some(response);
+        }
         if matches!(
             event,
             InputEvent::TextCommit(_) | InputEvent::ImePreedit { .. }
@@ -850,13 +855,19 @@ impl BaseRuntime {
                 && let Some(id) = self.part_owner(node).map(|owner| owner.control)
             {
                 self.sync_collection_editor_text(tree, id, node);
+                if self.number_input(node).is_some() {
+                    self.project(tree, id);
+                }
             }
             return;
         }
         let gamepad_axis_for_ui = matches!(event, InputEvent::GamepadAxis { .. })
             && tree.window_has_focus(surface)
-            && tree.input_route_policy(surface, snapshot.focus.unwrap_or(surface))
-                != InputRoutePolicy::EngineOnly;
+            && tree.input_route_policy_for_seat(
+                surface,
+                event.seat(),
+                snapshot.focus.unwrap_or(surface),
+            ) != InputRoutePolicy::EngineOnly;
         let control_owned = match response.verdict {
             InputRoutingVerdict::ControlDefault | InputRoutingVerdict::ConsumedByUi => true,
             InputRoutingVerdict::PassToEngine if gamepad_axis_for_ui => true,
@@ -1005,14 +1016,6 @@ impl BaseRuntime {
             pointer_device,
             cleanup_only: false,
         };
-        if super::input_capture::InputCapture::intercept_armed(self, &mut input) {
-            response.consumed = true;
-            if response.verdict == InputRoutingVerdict::PassToEngine {
-                response.verdict = InputRoutingVerdict::ControlDefault;
-            }
-            self.settle_logical_focus(tree);
-            return;
-        }
         let text_edit = self.route_text_field(&mut input, pin_paste);
         input.confirmed_field_edit |= text_edit;
         let collection_first = self.collection_enter_precedes_form(&input);
@@ -1160,6 +1163,7 @@ impl BaseRuntime {
         };
         self.cleanup_range_drags(&mut input);
         let mut consumed = self.cleanup_choices(&mut input);
+        consumed |= super::slot_transfer::SlotTransfer::cleanup(self, &mut input);
         self.cleanup_tab_presses(&mut input);
         if matches!(
             event,
@@ -1331,6 +1335,36 @@ impl BaseRuntime {
                 };
             }
             match (request.action, self.controls[id].spec.kind) {
+                (SemanticsActions::ACTIVATE, ControlKind::Typewriter) => {
+                    let handled = super::typewriter::Typewriter::activate_semantic(
+                        self, tree, id, surface, target, seat,
+                    );
+                    return SemanticDispatch {
+                        handled,
+                        edit_key: None,
+                        consumed_activate: handled,
+                    };
+                }
+                (SemanticsActions::ACTIVATE, ControlKind::InputCapture) => {
+                    let handled = super::input_capture::InputCapture::arm_semantic(
+                        self, tree, id, surface, seat,
+                    );
+                    return SemanticDispatch {
+                        handled,
+                        edit_key: None,
+                        consumed_activate: handled,
+                    };
+                }
+                (SemanticsActions::ACTIVATE, ControlKind::SlotTransfer) => {
+                    let handled = super::slot_transfer::SlotTransfer::activate_semantic(
+                        self, tree, id, surface, target, seat,
+                    );
+                    return SemanticDispatch {
+                        handled,
+                        edit_key: None,
+                        consumed_activate: handled,
+                    };
+                }
                 (SemanticsActions::ACTIVATE, ControlKind::HoldButton) => {
                     let (handled, edit_key) = self.confirm_hold(
                         tree,

@@ -15,7 +15,7 @@ style (.app-search-input:disabled) {
 style (.app-search-editor) {
     width: 0px
     min-width: 0px
-    height: 100%
+    align-self: "stretch"
     flex-grow: 1
     color: $(text.primary)
     font-family: $(font.ui)

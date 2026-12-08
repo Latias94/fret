@@ -2,6 +2,7 @@
 
 import "@fret-ui/studio/components/property_row.fret"
 import "@fret-ui/studio/components/workbench_color_picker.fret"
+import "@fret-ui/studio/themes/dark.fret"
 import "@fret-ui/app/components/select.fret" as app
 import "@fret-ui/icons/index.fret" as icons
 

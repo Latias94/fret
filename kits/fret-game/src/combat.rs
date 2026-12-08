@@ -581,15 +581,19 @@ impl DamageNumberPool {
 
     pub fn project(&self, slot: usize) -> Option<DamageNumberProjection> {
         let number = self.slots.get(slot)?.as_ref()?;
-        let alpha = number.remaining / number.motion.duration;
+        let alpha = f64::from(number.remaining) / f64::from(number.motion.duration);
         let progress = 1.0 - alpha;
-        let arc = number.motion.arc_height * (4.0 * progress * alpha);
-        let [x, y] = number.motion.drift;
-        let [ax, ay] = number.anchor;
+        let arc = f64::from(number.motion.arc_height) * (4.0 * progress * alpha);
+        let [x, y] = number.motion.drift.map(f64::from);
+        let [ax, ay] = number.anchor.map(f64::from);
+        let limit = f64::from(f32::MAX);
         Some(DamageNumberProjection {
             event: number.event,
-            offset: [ax + x * progress, (ay + y * progress - arc).max(-f32::MAX)],
-            alpha,
+            offset: [
+                (ax + x * progress).clamp(-limit, limit) as f32,
+                (ay + y * progress - arc).clamp(-limit, limit) as f32,
+            ],
+            alpha: alpha as f32,
         })
     }
 }

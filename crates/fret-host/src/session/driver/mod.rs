@@ -102,7 +102,7 @@ impl HostSession {
             .filter(|&surface| dock.placement(surface).is_some() && self.surface_has_modal(surface))
             .or_else(|| {
                 frame
-                    .panes
+                    .surface
                     .panes()
                     .iter()
                     .map(|pane| dock.surface(pane.item))
@@ -639,26 +639,24 @@ impl<A: HostApp> Driver<A> {
         &mut self,
         event_loop: &dyn ActiveEventLoop,
     ) -> Result<(), HostError> {
-        let Some(dock) = &self.session.dock else {
+        let Some(dock) = &mut self.session.dock else {
             return Ok(());
         };
-        let plans: Vec<_> = dock
-            .host
-            .session()
-            .pending_content_close_plans()
+        let plans: Vec<_> = std::mem::take(&mut dock.pending_closes)
+            .into_iter()
             .filter_map(|plan| {
                 if self
                     .session
                     .deferred_pane_close
                     .values()
-                    .any(|(_, pending)| pending.request() == plan.request())
+                    .any(|(_, pending)| pending.request_id == plan.request_id)
                 {
                     return None;
                 }
                 let surfaces = plan
-                    .items()
+                    .pending_items
                     .iter()
-                    .map(|item| dock.surface(item.item()))
+                    .map(|entry| dock.surface(entry.item))
                     .collect();
                 Some((plan, surfaces))
             })
@@ -891,7 +889,7 @@ impl<A: HostApp> Driver<A> {
                             if !dock
                                 .presented
                                 .as_ref()
-                                .is_some_and(|frame| frame.panes.matches(dock.host.session()))
+                                .is_some_and(|frame| frame.surface.matches(&dock.dock))
                             {
                                 return;
                             }
@@ -920,7 +918,6 @@ impl<A: HostApp> Driver<A> {
                                 let previous = self.session.active_document_context();
                                 self.change_dock_focus(event_loop, Some(surface));
                                 self.publish_document_change(previous);
-                                self.report_dock_focus();
                             }
                             let host = &mut self.session;
                             if host.windows[&id].active == Some(surface) {

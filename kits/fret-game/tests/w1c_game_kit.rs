@@ -378,6 +378,125 @@ fn per_seat_activatable_stack_gates_cancel_on_dismiss_attempt_and_isolates_seats
 }
 
 #[test]
+fn per_seat_activatable_stack_routes_real_core_dispatch_verdicts_independently() {
+    use fret_core::{FocusMode, InputRoutingVerdict, NavDirection};
+
+    let mut tree = UiTree::new();
+    let hud = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let p1_menu = tree
+        .spawn_child(
+            hud,
+            NodeKind::Box,
+            NodeStyle::default().with(|s| s.focus_mode = FocusMode::All),
+        )
+        .unwrap();
+    let p2_menu = tree
+        .spawn_child(
+            hud,
+            NodeKind::Box,
+            NodeStyle::default().with(|s| s.focus_mode = FocusMode::All),
+        )
+        .unwrap();
+
+    let p1 = SeatId::PRIMARY;
+    let p2 = SeatId(1);
+    let p3 = SeatId(2);
+    let mut stack = ActivatableStack::new(&mut tree, hud, InputRoutePolicy::GAME_ONLY).unwrap();
+
+    // Seat 1 stays GAME_ONLY while Seat 2 pushes UI_ONLY on the same HUD.
+    stack
+        .push_for_seat(&mut tree, p2, p2_menu, InputRoutePolicy::UI_ONLY)
+        .unwrap();
+    assert!(tree.set_focus_for_seat(hud, p2, p2_menu));
+
+    let p1_resp = tree.dispatch(
+        hud,
+        InputEvent::Navigate {
+            direction: NavDirection::Down,
+            device: ActiveInputDevice::Gamepad,
+            seat: p1,
+        },
+        Default::default(),
+    );
+    let p2_resp = tree.dispatch(
+        hud,
+        InputEvent::Navigate {
+            direction: NavDirection::Down,
+            device: ActiveInputDevice::Gamepad,
+            seat: p2,
+        },
+        Default::default(),
+    );
+    assert_eq!(p1_resp.verdict, InputRoutingVerdict::PassToEngine);
+    assert_ne!(
+        p2_resp.verdict,
+        InputRoutingVerdict::PassToEngine,
+        "secondary seat with UI_ONLY layer must route to UI in Core dispatch"
+    );
+
+    // Reverse: Seat 1 pushes UI_ONLY while Seat 2 pops back to GAME_ONLY and Seat 3 never touched stack.
+    stack
+        .push_for_seat(&mut tree, p1, p1_menu, InputRoutePolicy::UI_ONLY)
+        .unwrap();
+    assert!(tree.set_focus_for_seat(hud, p1, p1_menu));
+    assert_eq!(stack.pop_for_seat(&mut tree, p2).unwrap(), Some(p2_menu));
+
+    let p1_ui = tree.dispatch(
+        hud,
+        InputEvent::Navigate {
+            direction: NavDirection::Up,
+            device: ActiveInputDevice::Gamepad,
+            seat: p1,
+        },
+        Default::default(),
+    );
+    let p2_game = tree.dispatch(
+        hud,
+        InputEvent::Navigate {
+            direction: NavDirection::Up,
+            device: ActiveInputDevice::Gamepad,
+            seat: p2,
+        },
+        Default::default(),
+    );
+    let p3_game = tree.dispatch(
+        hud,
+        InputEvent::Navigate {
+            direction: NavDirection::Up,
+            device: ActiveInputDevice::Gamepad,
+            seat: p3,
+        },
+        Default::default(),
+    );
+    assert_ne!(p1_ui.verdict, InputRoutingVerdict::PassToEngine);
+    assert_eq!(
+        p2_game.verdict,
+        InputRoutingVerdict::PassToEngine,
+        "primary seat UI_ONLY must not override secondary seat GAME_ONLY"
+    );
+    assert_eq!(
+        p3_game.verdict,
+        InputRoutingVerdict::PassToEngine,
+        "primary seat UI_ONLY must not override untouched seat inheriting HUD base GAME_ONLY"
+    );
+    let scope = tree
+        .scope_tree()
+        .scope_for(hud, fret_core::ScopeKind::ActiveStack)
+        .unwrap();
+    assert_eq!(
+        tree.scope_record(scope).unwrap().policy.input_route_policy,
+        fret_core::InputRoutePolicy::UiOnly
+    );
+    assert_eq!(
+        tree.scope_record_for_seat(scope, p3)
+            .unwrap()
+            .policy
+            .input_route_policy,
+        fret_core::InputRoutePolicy::EngineOnly
+    );
+}
+
+#[test]
 fn dialog_box_apply_to_tree_uses_after_shaping_visible_chars_without_relayout() {
     let mut tree = UiTree::new();
     let root = tree.spawn(
@@ -464,7 +583,7 @@ fn split_screen_tv_overscan_and_material_recipes_satisfy_contracts() {
     );
     assert_eq!(SplitScreenPreset::Horizontal2P.pane(vp, 2), None);
 
-    assert_eq!(GAME_MATERIAL_RECIPES.len(), 3);
+    assert_eq!(GAME_MATERIAL_RECIPES.len(), 4);
     let gauge = SegmentedGaugeParams {
         fill: 0.75,
         segments: 10.0,
@@ -496,4 +615,322 @@ fn split_screen_tv_overscan_and_material_recipes_satisfy_contracts() {
     }
     .to_payload();
     assert_eq!(sweep.len, 48);
+
+    // Non-finite material parameters (NaN, +Inf, -Inf) must sanitize cleanly without panicking.
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let s = RadialSweepParams {
+            progress: bad,
+            start_angle_rad: bad,
+            inner_radius: bad,
+            outer_radius: bad,
+            active_color: [bad; 4],
+            track_color: [bad; 4],
+        }
+        .to_payload();
+        let inner = f32::from_le_bytes(s.bytes[8..12].try_into().unwrap());
+        let outer = f32::from_le_bytes(s.bytes[12..16].try_into().unwrap());
+        assert!(inner.is_finite() && outer.is_finite() && inner < outer && outer <= 0.5);
+
+        let g = SegmentedGaugeParams {
+            fill: bad,
+            segments: bad,
+            gap: bad,
+            ghost: bad,
+            fill_color: [bad; 4],
+            track_color: [bad; 4],
+            ghost_color: [bad; 4],
+        }
+        .to_payload();
+        let segs = f32::from_le_bytes(g.bytes[4..8].try_into().unwrap());
+        assert!(segs.is_finite() && segs >= 1.0);
+
+        let r = MaskedReticleParams {
+            spread: bad,
+            thickness: bad,
+            hit_flash: bad,
+            inner_mask: bad,
+            reticle_color: [bad; 4],
+            hit_color: [bad; 4],
+        }
+        .to_payload();
+        let spread = f32::from_le_bytes(r.bytes[0..4].try_into().unwrap());
+        assert!(spread.is_finite() && (0.02..=0.45).contains(&spread));
+    }
+}
+
+#[test]
+fn damage_pool_extreme_anchor_and_drift_stay_finite() {
+    let mut pool = DamageNumberPool::new(1);
+    let motion = DamageNumberMotion {
+        duration: 1.0,
+        drift: [f32::MAX, f32::MAX],
+        arc_height: 0.0,
+    };
+    let slot = pool
+        .spawn_at(
+            DamageNumberEvent {
+                amount: 42.0,
+                critical: false,
+            },
+            motion,
+            [f32::MAX, f32::MAX],
+        )
+        .unwrap();
+    pool.tick(0.5);
+    let projected = pool.project(slot).unwrap();
+    assert!(projected.offset[0].is_finite());
+    assert!(projected.offset[1].is_finite());
+}
+
+#[test]
+fn dialog_box_advances_on_extended_grapheme_clusters_matching_core() {
+    let mut dialog = DialogBox::new("e\u{0301}X", 10.0).unwrap();
+    assert_eq!(dialog.total_chars(), 2);
+    assert!(dialog.tick(0.1));
+    assert_eq!(dialog.visible_chars(), 1);
+    assert_eq!(dialog.visible_text(), "e\u{0301}");
+    assert!(!dialog.is_complete());
+    assert!(dialog.tick(0.1));
+    assert_eq!(dialog.visible_chars(), 2);
+    assert_eq!(dialog.visible_text(), "e\u{0301}X");
+    assert!(dialog.is_complete());
+
+    // ZWJ family emoji + punctuation is 2 grapheme clusters.
+    dialog.set_line("👨\u{200d}👩\u{200d}👧\u{200d}👦!");
+    assert_eq!(dialog.total_chars(), 2);
+    assert!(dialog.tick(0.1));
+    assert_eq!(dialog.visible_chars(), 1);
+    assert!(!dialog.is_complete());
+    assert!(dialog.tick(0.1));
+    assert_eq!(dialog.visible_chars(), 2);
+    assert!(dialog.is_complete());
+}
+
+#[test]
+fn shared_chat_overlay_preserves_other_seat_pointer_filter_and_ticks_once() {
+    use fret_core::PointerFilter;
+    use fret_game::chat::{ChatOverlay, ChatTiming};
+
+    let mut tree = UiTree::new();
+    let hud = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let chat_root = tree
+        .spawn_child(hud, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    let p1 = SeatId::PRIMARY;
+    let p2 = SeatId(1);
+    let mut stack = ActivatableStack::new(&mut tree, hud, InputRoutePolicy::GAME_ONLY).unwrap();
+    let mut chat = ChatOverlay::new(
+        &mut tree,
+        &stack,
+        chat_root,
+        ChatTiming {
+            hold_seconds: 1.0,
+            fade_in_seconds: 0.0,
+            fade_out_seconds: 1.0,
+        },
+    )
+    .unwrap();
+    assert!(
+        chat.set_open_for_seat(&mut tree, &mut stack, p1, true)
+            .unwrap()
+    );
+    assert!(
+        chat.set_open_for_seat(&mut tree, &mut stack, p2, true)
+            .unwrap()
+    );
+    assert_eq!(
+        tree.style(chat_root).unwrap().pointer_filter,
+        PointerFilter::Pass
+    );
+
+    // Closing seat 2 must keep chat_root interactive for seat 1 and stay visible!
+    assert!(
+        chat.set_open_for_seat(&mut tree, &mut stack, p2, false)
+            .unwrap()
+    );
+    assert_eq!(
+        tree.style(chat_root).unwrap().pointer_filter,
+        PointerFilter::Pass,
+        "closing seat 2 must not disable pointer hits for seat 1 on shared chat root"
+    );
+    chat.tick(&stack, 0.5);
+    assert_eq!(chat.project_for_seat(&stack, p1).opacity, 1.0);
+    assert!(chat.project_for_seat(&stack, p1).open);
+    assert!(!chat.project_for_seat(&stack, p2).open);
+
+    // Closing seat 1 now disables pointer hits and begins fade-out once per frame.
+    assert!(
+        chat.set_open_for_seat(&mut tree, &mut stack, p1, false)
+            .unwrap()
+    );
+    assert_eq!(
+        tree.style(chat_root).unwrap().pointer_filter,
+        PointerFilter::IgnoreTree
+    );
+    chat.tick(&stack, 0.5);
+    assert!((chat.project(&stack).opacity - 0.5).abs() < 1e-4);
+}
+
+#[test]
+fn activatable_stack_detach_restores_seat_default_scope_and_cancel_only_resolves_escape() {
+    use fret_core::FocusMode;
+    use fret_core::behaviors::DismissReason;
+
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let prev_pane = tree
+        .spawn_child(root, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    let hud = tree
+        .spawn_child(root, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    let panel = tree
+        .spawn_child(hud, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    let popup = tree
+        .spawn_child(panel, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    let outside = tree
+        .spawn_child(hud, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+
+    // Host had a previous default scope before the HUD stack attached.
+    assert!(tree.set_seat_default_scope(SeatId::PRIMARY, Some(prev_pane)));
+    let mut stack = ActivatableStack::new(&mut tree, hud, InputRoutePolicy::GAME_ONLY).unwrap();
+    stack
+        .push(&mut tree, panel, InputRoutePolicy::UI_ONLY)
+        .unwrap();
+    assert_eq!(tree.seat_default_scope(SeatId::PRIMARY), Some(panel));
+
+    // Open a managed popover that queues a FocusOutside dismiss attempt (NOT Escape).
+    tree.open_layer(
+        hud,
+        Layer::new(popup, LayerKind::Popover).with(|layer| {
+            layer.dismiss_on_escape = true;
+            layer.dismiss_on_focus_outside = true;
+            layer.managed_dismissal = true;
+        }),
+    )
+    .unwrap();
+    let _ = tree
+        .node_mut(popup)
+        .unwrap()
+        .edit_style(|s| s.focus_mode = FocusMode::All);
+    let _ = tree
+        .node_mut(outside)
+        .unwrap()
+        .edit_style(|s| s.focus_mode = FocusMode::All);
+    assert!(tree.set_focus_in(hud, popup));
+    assert!(tree.set_focus_in(hud, outside));
+
+    // Cancel must NOT swallow the unrelated FocusOutside attempt; it pops the stack instead.
+    let outcome = stack.handle_cancel(&mut tree, SeatId::PRIMARY).unwrap();
+    assert_eq!(outcome, CancelOutcome::Popped(Some(panel)));
+    let remaining: Vec<_> = tree.drain_dismiss_attempts().collect();
+    assert!(
+        remaining
+            .iter()
+            .any(|attempt| attempt.reason == DismissReason::FocusOutside),
+        "FocusOutside attempt must remain for the host to resolve independently"
+    );
+
+    // Detaching restores the host's previous default scope.
+    stack.detach(&mut tree).unwrap();
+    assert_eq!(tree.seat_default_scope(SeatId::PRIMARY), Some(prev_pane));
+}
+
+#[test]
+fn hud_mount_detach_clears_state_attrs_skips_nested_tags_and_handles_utf8_truncation() {
+    let source = r#"@fret(1)
+    template Main {
+        col {
+            width: 640px; height: 480px
+            game_damage_numbers {
+                key: "dmg"
+                width: 200px; height: 60px
+                box @part(slot) {
+                    key: "d0"; item-key: "0"; width: 120px; height: 24px
+                    button { key: "nested"; text("KeepButton") { key: "btn_txt" } }
+                    text("0") { key: "val_txt" }
+                }
+            }
+            game_combat_feed {
+                key: "feed"
+                width: 300px; height: 40px
+                text("old") @part(slot) { key: "f0"; item-key: "0"; width: 280px; height: 22px; clip-children: true; white-space: "nowrap" }
+            }
+        }
+    }
+    "#;
+    let mut tags = fret_base::CONTROL_TAGS.to_vec();
+    tags.extend_from_slice(GAME_TAGS);
+    let mut ui = FretTester::mount_with_options(
+        parse_blueprint(source).unwrap(),
+        "Main",
+        (640.0, 480.0),
+        &tags,
+        DataStore::new(),
+        MountOptions {
+            track_changes: true,
+            ..MountOptions::default()
+        },
+    )
+    .unwrap();
+    ui.pump(Duration::ZERO).unwrap();
+
+    let dmg_node = ui.tree.find_by_key(ui.root(), "dmg").unwrap();
+    let feed_node = ui.tree.find_by_key(ui.root(), "feed").unwrap();
+    let mut dmg_mount = ui
+        .with_mount(|tree, store, _, mounted| GameHudMount::attach(tree, store, mounted, dmg_node))
+        .unwrap()
+        .unwrap();
+    let feed_mount = ui
+        .with_mount(|tree, store, _, mounted| GameHudMount::attach(tree, store, mounted, feed_node))
+        .unwrap()
+        .unwrap();
+
+    let mut pool = DamageNumberPool::new(1);
+    pool.spawn(
+        DamageNumberEvent {
+            amount: 555.0,
+            critical: true,
+        },
+        DamageNumberMotion {
+            duration: 1.0,
+            drift: [0.0, 0.0],
+            arc_height: 0.0,
+        },
+    )
+    .unwrap();
+    assert!(dmg_mount.project_damage(&mut ui.tree, &pool));
+
+    let d0 = ui.tree.find_by_key(ui.root(), "d0").unwrap();
+    let btn_txt = ui.tree.find_by_key(ui.root(), "btn_txt").unwrap();
+    let val_txt = ui.tree.find_by_key(ui.root(), "val_txt").unwrap();
+    assert_eq!(
+        ui.tree.kind(btn_txt),
+        Some(&NodeKind::Text("KeepButton".into()))
+    );
+    assert_eq!(ui.tree.kind(val_txt), Some(&NodeKind::Text("555!".into())));
+    assert_eq!(ui.tree.state_attr(d0, "data-critical"), Some("true"));
+
+    // Detaching MUST clear controller-owned data-critical on reused node d0!
+    dmg_mount.detach(&mut ui.tree);
+    assert_eq!(ui.tree.state_attr(d0, "data-critical"), None);
+
+    // Combat feed mid-UTF-8 truncation must trim cleanly to valid UTF-8 prefix instead of keeping stale text.
+    let mut feed = CombatFeed::new(1, 1);
+    assert!(feed.record(FeedLane::Regular, 1u32, "好".repeat(30), 1, 5.0));
+    assert!(
+        feed_mount.project_combat_feed(&mut ui.tree, &feed, FeedLane::Regular, |e, buf| {
+            let bytes = e.payload.as_bytes();
+            let n = bytes.len().min(buf.len()); // 64 splits a 3-byte UTF-8 CJK character!
+            buf[..n].copy_from_slice(&bytes[..n]);
+            n
+        })
+    );
+    let f0 = ui.tree.find_by_key(ui.root(), "f0").unwrap();
+    // 64 bytes of 3-byte "好" -> 21 complete chars (63 bytes), NOT stale "old"!
+    let expected = "好".repeat(21);
+    assert_eq!(ui.tree.kind(f0), Some(&NodeKind::Text(expected.into())));
 }

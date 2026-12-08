@@ -2,11 +2,10 @@
 
 use std::time::{Duration, Instant};
 
-use dockspace::host::{LogicalPaintOutcome, SurfaceDisplayList};
-use dockspace::runtime::{DockspaceFocusTarget, DockspacePaneFocusObservation};
 use fret_core::text::TextLayoutCache;
 use fret_core::{FrameClockSample, InputResponse};
 use fret_data::frame::{SurfaceFrameInput, SurfaceFrameResult};
+use fret_dockspace::SolvedSurface;
 #[cfg(feature = "backend-cpu")]
 use fret_render::DamageRegion;
 use fret_render::DrawList;
@@ -14,7 +13,7 @@ use fret_render::DrawList;
 use fret_wgpu::{FrameStats, PassTargetKey};
 use winit::event_loop::ActiveEventLoop;
 
-use super::super::docking::{DOCK_SURFACE, DockContainer};
+use super::super::docking::DockContainer;
 #[cfg(feature = "vello")]
 use super::super::gpu::VectorFrame;
 use super::super::window::{NativeWindow, live_window};
@@ -90,7 +89,7 @@ impl RedrawActions<'_> {
 
 fn compose_dock<A: HostApp>(
     dock: &mut DockContainer,
-    display: &SurfaceDisplayList,
+    surface: &SolvedSurface,
     window: &mut NativeWindow,
     (surfaces, app): (&mut Surfaces, &mut A),
     text: &mut TextLayoutCache,
@@ -119,12 +118,13 @@ fn compose_dock<A: HostApp>(
     let palette =
         DockPalette::from_environment(window.environment.theme, window.environment.high_contrast);
     let result = compose_surface(&mut list, mapping, |list| {
-        fret_dockspace::paint_display_list(
-            display,
+        fret_dockspace::paint_surface(
+            surface,
             &mut Painter {
                 list,
                 text,
                 titles: &mut titles,
+                strips: surface.strips(),
                 scale: mapping.scale(),
                 palette,
                 pane: |pane: fret_dockspace::PanePlacement,
@@ -986,7 +986,7 @@ impl<A: HostApp> Driver<A> {
         render: impl FnOnce(
             &mut super::super::HostSession,
             &mut A,
-            &SurfaceDisplayList,
+            &SolvedSurface,
         ) -> Result<Option<(PresentedFrame, Vec<SurfaceId>)>, HostError>,
     ) -> Result<(), HostError> {
         let id = HostWindowId::PRIMARY;
@@ -998,38 +998,18 @@ impl<A: HostApp> Driver<A> {
             .ok_or(HostError::WindowUnavailable(id))?;
         let mapping = window.coordinates.mapping();
         let dock = host.dock.as_mut().ok_or(HostError::Dock)?;
-        let LogicalPaintOutcome::Ready {
-            payload,
-            presentation,
-            ..
-        } = dock.prepare(
+        let solved = dock.prepare(
             &self.app,
             &mut host.text,
             mapping.logical_size(),
             mapping.scale(),
-        )?
-        else {
-            window.request_redraw();
-            return Ok(());
-        };
-        let result = render(host, &mut self.app, &payload);
-        let dock = host.dock.as_mut().ok_or(HostError::Dock)?;
-        let (accepted, repaint) = dock.publish(
-            &payload,
-            presentation,
-            mapping,
-            matches!(result, Ok(Some(_))),
         )?;
-        if repaint {
-            self.request_dock_redraw();
-        }
+        let result = render(host, &mut self.app, &solved);
         let Some((stats, siblings)) = result? else {
             return Ok(());
         };
-        if !accepted {
-            self.request_dock_redraw();
-            return Ok(());
-        }
+        let dock = self.session.dock.as_mut().ok_or(HostError::Dock)?;
+        dock.commit_presentation(solved.clone(), mapping);
         self.session
             .windows
             .get_mut(&id)
@@ -1041,16 +1021,14 @@ impl<A: HostApp> Driver<A> {
             .get_mut(&id)
             .expect("presented dock window")
             .reveal_on_present();
-        self.app.dock_presented(id, &payload);
+        self.app.dock_presented(id, &solved);
         let dock = self.session.dock.as_mut().expect("presented dock");
         for surface in std::mem::take(&mut dock.closing) {
             let dock = self.session.dock.as_mut().expect("presented dock");
             let item = dock.item(surface);
-            if !dock.host.view().is_item_open(item) {
-                dock.titles.remove(
-                    &mut self.session.text,
-                    dockspace::model::TabKey::for_item(item),
-                );
+            if !dock.is_item_open(item) {
+                dock.titles
+                    .remove(&mut self.session.text, dockspace::TabKey::Item(item));
                 self.cancel_pane_captures(event_loop, surface);
                 self.destroy_surface(event_loop, surface);
             }
@@ -1068,59 +1046,26 @@ impl<A: HostApp> Driver<A> {
         let modal_pane = self.session.dock_modal_pane();
         let host = &mut self.session;
         let dock = host.dock.as_mut().ok_or(HostError::Dock)?;
-        let request = dock.host.pane_focus_request(DOCK_SURFACE)?;
         let window = &host.windows[&id];
         let previous = window.active;
-        let window_focused = window.has_focus();
-        let held_gap = previous.filter(|&surface| dock.is_source_gap(surface));
-        let requested = request.map(|request| request.target());
-        let requested_pane = match requested {
-            Some(DockspaceFocusTarget::Pane(item)) => Some(dock.surface(item)),
-            _ => None,
-        };
-        if requested == Some(DockspaceFocusTarget::Workspace) {
-            dock.workspace_focus = true;
-        }
+        let requested_pane = dock.pending_focus.take().map(|item| dock.surface(item));
         let available = |surface| dock.placement(surface).is_some();
         let active = if modal_pane.is_some() {
             modal_pane
-        } else if dock.workspace_focus && !requested_pane.is_some_and(available) {
-            None
         } else {
             requested_pane
                 .filter(|&surface| available(surface))
-                .or(held_gap)
                 .or(previous.filter(|&surface| available(surface)))
                 .or_else(|| {
                     dock.presented
                         .as_ref()?
-                        .panes
+                        .surface
                         .panes()
                         .first()
                         .map(|pane| dock.surface(pane.item))
                 })
         };
-        let observed = requested == Some(DockspaceFocusTarget::Workspace) && active.is_none()
-            || requested_pane.is_some_and(|surface| Some(surface) == active && available(surface));
         self.change_dock_focus(event_loop, active);
-        if let Some(request) = request {
-            let host = &mut self.session;
-            let dock = host.dock.as_mut().ok_or(HostError::Dock)?;
-            let observation = if !observed {
-                DockspacePaneFocusObservation::Unavailable
-            } else if window_focused {
-                DockspacePaneFocusObservation::Focused
-            } else {
-                DockspacePaneFocusObservation::NotFocused
-            };
-            let report = dock
-                .host
-                .submit_pane_focus_observation(request.prepare_observation(observation))?;
-            if report.repaint_surfaces().contains(&DOCK_SURFACE) {
-                self.request_dock_redraw();
-            }
-        }
-        self.report_dock_focus();
         Ok(())
     }
 
@@ -1131,11 +1076,6 @@ impl<A: HostApp> Driver<A> {
     ) {
         let id = HostWindowId::PRIMARY;
         let host = &mut self.session;
-        if target.is_some()
-            && let Some(dock) = &mut host.dock
-        {
-            dock.workspace_focus = false;
-        }
         let placement = target.and_then(|surface| host.dock.as_ref()?.placement(surface));
         let Some(window) = live_window(&mut host.windows, id) else {
             return;
@@ -1161,32 +1101,6 @@ impl<A: HostApp> Driver<A> {
         }
     }
 
-    pub(super) fn report_dock_focus(&mut self) {
-        use dockspace::runtime::DockspaceHostFocus;
-        let id = HostWindowId::PRIMARY;
-        let host = &mut self.session;
-        let (Some(dock), Some(window)) = (&mut host.dock, host.windows.get(&id)) else {
-            return;
-        };
-        if dock.presented.is_none() {
-            return;
-        }
-        let focus = if window.has_focus() {
-            window
-                .active
-                .map_or(DockspaceHostFocus::Workspace, |surface| {
-                    DockspaceHostFocus::Pane(dock.item(surface))
-                })
-        } else {
-            DockspaceHostFocus::None
-        };
-        match dock.report_focus(focus) {
-            Ok(true) => self.request_dock_redraw(),
-            Ok(false) => {}
-            Err(error) => self.app.on_error(id, &error.to_string()),
-        }
-    }
-
     pub(super) fn publish_dock_accessibility(&mut self) {
         let host = &mut self.session;
         let (Some(dock), Some(window)) =
@@ -1198,14 +1112,14 @@ impl<A: HostApp> Driver<A> {
             || !dock
                 .presented
                 .as_ref()
-                .is_some_and(|frame| frame.panes.matches(dock.host.session()))
+                .is_some_and(|frame| frame.surface.matches(&dock.dock))
         {
             return;
         }
         let panes: Vec<_> = dock
             .presented
             .iter()
-            .flat_map(|frame| frame.panes.panes())
+            .flat_map(|frame| frame.surface.panes())
             .map(|&pane| (dock.surface(pane.item), pane))
             .collect();
         dock.a11y.publish(
@@ -1371,6 +1285,13 @@ impl<A: HostApp> Driver<A> {
         let now = Instant::now();
         self.retire_blocked_scrolls(event_loop, now);
         self.expire_dock_scroll(event_loop, now);
+        if let Some(dock) = &mut self.session.dock
+            && dock
+                .input
+                .poll_timers(&mut dock.dock, dock.input_clock.elapsed())
+        {
+            self.request_dock_redraw();
+        }
         // A popup can gain focus in the same event batch that its owner loses it.
         // Use native focus here even if the app intercepted the focus event.
         if std::mem::take(&mut self.check_popup_lifetimes) {
@@ -1459,11 +1380,17 @@ impl<A: HostApp> Driver<A> {
                 .native
                 .instant_at(dock.scroll.deadline_ns()?)
         });
+        let dock_timer = self.session.dock.as_ref().and_then(|dock| {
+            dock.dock
+                .next_timer_deadline()
+                .map(|due| dock.input_clock + due)
+        });
         let mut deadline = interval
             .map(|ms| now + Duration::from_millis(ms))
             .into_iter()
             .chain(gpu_retry)
             .chain(dock_scroll)
+            .chain(dock_timer)
             .chain(self.session.shutdown_deadline)
             .min();
         let modal = self.session.modal_input_lock();
@@ -1499,7 +1426,10 @@ impl<A: HostApp> Driver<A> {
             let (timer_due, timer_deadline) = if id == HostWindowId::PRIMARY
                 && let Some(dock) = &host.dock
             {
-                let visible = dock.presented.iter().flat_map(|frame| frame.panes.panes());
+                let visible = dock
+                    .presented
+                    .iter()
+                    .flat_map(|frame| frame.surface.panes());
                 control_timer_redraw(
                     visible.filter_map(|pane| surface(dock.surface(pane.item))),
                     now,

@@ -989,9 +989,9 @@ fn dark_and_light_switch_in_one_window_without_density_or_focus_bleed() {
     );
     let frame = tester.tree.parent(project).unwrap();
     for (color_scheme, app_rgb, studio_rgb) in [
-        ("dark", [34, 34, 34], [25, 25, 27]),
+        ("dark", [34, 34, 34], [27, 27, 27]),
         ("light", [255, 255, 255], [223, 223, 227]),
-        ("dark", [34, 34, 34], [25, 25, 27]),
+        ("dark", [34, 34, 34], [27, 27, 27]),
     ] {
         let _ = tester.store.set(scheme, text(color_scheme));
         tester.tree.set_focus(Some(project));
@@ -1069,7 +1069,8 @@ fn dual_registry_goldens_keep_both_palettes_in_the_same_surface() {
                     "../fret-test/tests/goldens/dual-{color_scheme}.png"
                 )),
                 GoldenTolerance {
-                    max_channel_delta: 2,
+                    // Allows ±3 UNORM8 LSB variance between Apple Metal and Vulkan linear-to-sRGB ROP rounding.
+                    max_channel_delta: 3,
                     max_differing_pixels: 32,
                 },
             )
@@ -1304,7 +1305,7 @@ fn catalogs_parse_every_file_and_include_the_canonical_tokens() {
         (
             "studio",
             STUDIO_FILES.as_slice(),
-            ["light", "dark", "high_contrast"].as_slice(),
+            ["light", "dark", "slate_dark", "high_contrast"].as_slice(),
         ),
     ] {
         let mut pack = Pack::read(kind);
@@ -1324,7 +1325,7 @@ fn catalogs_parse_every_file_and_include_the_canonical_tokens() {
             let blueprint =
                 parse_blueprint(source).unwrap_or_else(|error| panic!("{kind}/{file}: {error}"));
             if file == "themes/density.fret" {
-                assert_eq!(blueprint.declarations.len(), 2);
+                assert_eq!(blueprint.declarations.len(), 3);
                 assert!(
                     blueprint
                         .declarations
@@ -4870,7 +4871,8 @@ fn compare_goldens(kind: &'static str, size: [u32; 2], cases: &[(&str, &str, boo
             .assert_golden(
                 &path(&format!("../fret-test/tests/goldens/{kind}-{case}.png")),
                 GoldenTolerance {
-                    max_channel_delta: 2,
+                    // Allows ±3 UNORM8 LSB variance between Apple Metal and Vulkan linear-to-sRGB ROP rounding.
+                    max_channel_delta: 3,
                     max_differing_pixels: 32,
                 },
             )

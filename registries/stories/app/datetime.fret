@@ -119,13 +119,19 @@ export template Story {
             gap: $(space.xl)
             flex-wrap: "wrap"
             align-items: "start"
-            Calendar(view: calendar_view ?? sample_month) {
-                root { width: min(100%, 352px) }
+            col {
+                width: min(100%, 352px)
+                min-width: 0px
+                gap: $(space.md)
+                Calendar(view: calendar_view ?? sample_month) {
+                    root { width: 100% }
+                }
+                DateField(view: sample_date_field, label: "Appointment date")
             }
             col {
                 width: min(100%, 320px)
                 min-width: 0px
-                gap: $(space.lg)
+                gap: $(space.md)
                 DatePicker(
                     view: date_view ?? { open: false, draft: "", invalid: false, error: null, value: null },
                     calendar_view: popup_view ?? sample_month,
@@ -134,7 +140,10 @@ export template Story {
                 ) {
                     on dismiss => emit dismiss_date()
                 }
-                DateField(view: sample_date_field, label: "Appointment date")
+                TimePicker(view: time_view ?? sample_time, label: "Visit time", show_slots: show_slots) {
+                    on select_slot(time) => emit choose_time(time)
+                }
+                Toggle(checked <=> show_slots, label: "Suggested times")
                 DateTimePicker(
                     view: {
                         value: "2026-02-14T09:30:00",
@@ -147,10 +156,6 @@ export template Story {
                     },
                     label: "Visit date and time",
                 )
-                TimePicker(view: time_view ?? sample_time, label: "Visit time", show_slots: show_slots) {
-                    on select_slot(time) => emit choose_time(time)
-                }
-                Toggle(checked <=> show_slots, label: "Suggested times")
             }
         }
     }

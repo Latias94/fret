@@ -19,3 +19,12 @@ export theme comfortable {
         density.status: 24
     }
 }
+export theme touch {
+    @tokens {
+        density.row: 32
+        density.input: 30
+        density.section: 34
+        density.chrome: 36
+        density.status: 28
+    }
+}

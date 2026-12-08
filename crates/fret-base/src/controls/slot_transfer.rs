@@ -131,6 +131,7 @@ impl SlotTransfer {
             if drop_target {
                 slot_proj.attr("data-drop-target", "true");
             }
+            slot_proj.semantics.actions = crate::projector::activatable(self.enabled);
             projector.project(tree, &SPEC, node, Some(SLOT), slot_proj);
             tree.set_control_focus_mode(node, Some(FocusMode::All));
             tree.set_control_keys(
@@ -202,6 +203,48 @@ impl SlotTransfer {
         );
         runtime.project(tree, id);
         true
+    }
+
+    pub(in crate::runtime) fn cleanup(
+        runtime: &mut BaseRuntime,
+        input: &mut RoutedInput<'_>,
+    ) -> bool {
+        let source = match input.event {
+            InputEvent::WindowFocus(false) => ChangeSource::Programmatic,
+            InputEvent::Cancel { device, .. } => device.source(),
+            InputEvent::PointerCancel { id, .. } => id.source(),
+            InputEvent::KeyDown {
+                stroke,
+                repeat: false,
+            } if stroke.key == KeyCode::Escape => ChangeSource::Keyboard,
+            _ => return false,
+        };
+        let ids: smallvec::SmallVec<[ControlId; 2]> = runtime
+            .controls
+            .iter()
+            .filter_map(|(id, control)| match &control.behavior {
+                Behavior::SlotTransfer(st)
+                    if st.active.as_ref().is_some_and(|pick| {
+                        pick.surface == input.surface
+                            && match input.event {
+                                InputEvent::WindowFocus(false) => true,
+                                InputEvent::PointerCancel { id: pointer, .. } => {
+                                    pick.pointer == Some(*pointer)
+                                }
+                                _ => pick.seat == input.event.seat(),
+                            }
+                    }) =>
+                {
+                    Some(id)
+                }
+                _ => None,
+            })
+            .collect();
+        let mut cancelled = false;
+        for id in ids {
+            cancelled |= Self::cancel_active(runtime, input.tree, id, source);
+        }
+        cancelled
     }
 
     fn commit_transfer(
@@ -437,6 +480,36 @@ impl SlotTransfer {
             },
             _ => false,
         }
+    }
+
+    pub(in crate::runtime) fn activate_semantic(
+        runtime: &mut BaseRuntime,
+        tree: &mut UiTree,
+        id: ControlId,
+        surface: NodeId,
+        target: NodeId,
+        seat: SeatId,
+    ) -> bool {
+        let enabled = matches!(
+            runtime.controls.get(id).map(|c| &c.behavior),
+            Some(Behavior::SlotTransfer(st)) if st.enabled
+        );
+        if !enabled {
+            return false;
+        }
+        let Some((slot_node, _)) = Self::find_slot_ancestor(tree, &runtime.controls[id], target)
+        else {
+            return false;
+        };
+        let _ = tree.set_focus_for_seat(surface, seat, slot_node);
+        Self::confirm_keyboard_or_gamepad(
+            runtime,
+            tree,
+            id,
+            surface,
+            seat,
+            ChangeSource::Programmatic,
+        )
     }
 
     fn confirm_keyboard_or_gamepad(

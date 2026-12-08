@@ -83,7 +83,7 @@ use self::window::{NativeWindow, Windows, live_window};
 use crate::a11y::{Accessibility, ActionResult};
 use crate::{HostWindowId, SurfaceId, accessors, records};
 use docking::DockContainer;
-use dockspace::host::{PointerClearance, SurfaceDisplayList};
+pub use fret_dockspace::{PointerClearance, SolvedSurface};
 
 records! {
     #[derive(Debug, Clone)]
@@ -203,11 +203,7 @@ records! {
         #[error("a dock pane produced an incompatible or invalid draw list")]
         InvalidDockDrawList,
         #[error(transparent)]
-        DockRuntime(#[from] dockspace::runtime::DockspaceRuntimeError),
-        #[error(transparent)]
-        DockPersistence(#[from] dockspace::runtime::persistence::DockspacePersistenceError),
-        #[error(transparent)]
-        DockPresentation(#[from] dockspace::host::LogicalPresentationError),
+        DockEngine(#[from] dockspace::DockError),
     }
 }
 
@@ -1148,8 +1144,8 @@ pub trait HostApp {
         fn cpu_presented(&mut self, _surface: SurfaceId, _window: HostWindowId, _stats: fret_cpu::CpuFrameStats)
             -> Vec<HostCommand> = Vec::new();
         fn on_close(&mut self, _plan: &ClosePlan, _reason: CloseReason) -> CloseDecision = CloseDecision::Allow;
-        /// Receives the ordered dock display list after native presentation.
-        fn dock_presented(&mut self, _window: HostWindowId, _list: &SurfaceDisplayList) -> () = ();
+        /// Receives the solved dock surface after native presentation.
+        fn dock_presented(&mut self, _window: HostWindowId, _surface: &SolvedSurface) -> () = ();
         fn pane_title(&self, _surface: SurfaceId) -> Option<&str> = None;
         /// Classifies application surfaces when they first enter or are restored into the workspace.
         fn surface_role(&self, _surface: SurfaceId) -> SurfaceRole = SurfaceRole::Document;
@@ -1171,7 +1167,7 @@ records! {
         dock: Option<Box<DockContainer>>, drag: MouseDrag, mouse_motion: MouseMotionBatch,
         modal_lock_window_id: Option<HostWindowId>,
         documents: Vec<ActiveDocumentPane>, next_close: u64,
-        deferred_pane_close: HashMap<u64, (ClosePlan, dockspace::runtime::close::DockspaceClosePlan)>,
+        deferred_pane_close: HashMap<u64, (ClosePlan, dockspace::ClosePlan)>,
         pane_close_during_exit: HashMap<u64, (ClosePlan, CloseDecision)>,
         clipboard: ClipboardService,
         #[cfg(target_os = "linux")]
@@ -1269,11 +1265,9 @@ impl HostSession {
             self.windows.get(&document.window).is_some_and(|window| {
                 !window.retiring
                     && if document.window == HostWindowId::PRIMARY && self.dock.is_some() {
-                        self.dock.as_ref().is_some_and(|dock| {
-                            dock.placement(document.surface).is_some()
-                                || window.active == Some(document.surface)
-                                    && dock.is_source_gap(document.surface)
-                        })
+                        self.dock
+                            .as_ref()
+                            .is_some_and(|dock| dock.placement(document.surface).is_some())
                     } else {
                         window.active == Some(document.surface)
                     }

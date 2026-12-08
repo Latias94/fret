@@ -432,7 +432,7 @@ fn single_tree_pie_preserves_lexical_themes_and_updates_live_accesskit() {
     ui.pump(Duration::ZERO).unwrap();
     let background = |ui: &FretTester, node| ui.tree.style(node).unwrap().background;
     let game_panel = Color::from_hex("#0B1420F5").unwrap();
-    assert_eq!(background(&ui, studio), Color::from_hex("#19191B").unwrap());
+    assert_eq!(background(&ui, studio), Color::from_hex("#1B1B1B").unwrap());
     assert_eq!(background(&ui, objective), game_panel);
     let width = ui.tree.bounds(objective).unwrap().width;
 

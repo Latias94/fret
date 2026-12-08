@@ -389,7 +389,7 @@ impl crate::session::driver::Driver<()> {
     ) {
         use crate::session::{HostApp, HostCommand, driver::Driver};
         use crate::{HostWindowId, SurfaceId};
-        use dockspace::model::{DockspaceLayout, DockspaceNode, ItemId};
+        use dockspace::{DockLayout, DockNode, ItemId};
         use fret_core::{
             CommitPolicy, PathId, UiScalePolicy, WriteBinding, behaviors::KeepLifecycle,
         };
@@ -463,13 +463,10 @@ impl crate::session::driver::Driver<()> {
         );
         assert!(session.add_tab(OTHER, editor().0, KeepLifecycle::Keep));
         session
-            .set_dockspace(
-                DockspaceLayout::single(DockspaceNode::tabs([
-                    ItemId::new(DOCUMENT.0),
-                    ItemId::new(OTHER.0),
-                ]))
-                .unwrap(),
-            )
+            .set_dockspace(DockLayout::single(DockNode::tabs([
+                ItemId::new(DOCUMENT.0),
+                ItemId::new(OTHER.0),
+            ])))
             .unwrap();
         let mut driver = Driver::open_native_test_window(session, App, events, proxy);
         driver.native_test_event(events, PRIMARY, WindowEvent::RedrawRequested);

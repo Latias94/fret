@@ -1,4 +1,4 @@
-use dockspace::host::PointerClearance;
+use fret_dockspace::PointerClearance;
 use winit::event_loop::{ActiveEventLoop, DeviceEvents};
 
 use super::super::Driver;
@@ -404,7 +404,7 @@ impl HostSession {
         pub(in crate::session::driver) fn cancel_active_drag(&mut self, event_loop: &dyn ActiveEventLoop, drag: ActiveDrag) -> Option<(HostWindowId, SurfaceId, InputResponse)> {
             let id = drag.window;
             let surface = drag.surface;
-            if self.drag.is_empty() && self.dock.as_ref().is_none_or(|dock| dock.active_manipulations().next().is_none()) {
+            if self.drag.is_empty() && self.dock.as_ref().is_none_or(|dock| !dock.has_active_manipulation()) {
                 event_loop.listen_device_events(DeviceEvents::WhenFocused);
             }
             let window_input = self.windows.get(&id).and_then(|window| {

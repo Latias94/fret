@@ -138,7 +138,7 @@ impl PaintParts {
             let carrier = tree
                 .occupant_id(node)
                 .ok_or(HudMountError::InvalidSlot(node))?;
-            let text = find_slot_text(tree, node).and_then(|text| tree.occupant_id(text));
+            let text = find_slot_text(tree, mounted, node).and_then(|text| tree.occupant_id(text));
             slots.push(SlotPart {
                 index,
                 carrier,
@@ -166,28 +166,65 @@ impl PaintParts {
         }
     }
 
-    fn release(&self, tree: &mut UiTree, next: Option<&Self>) {
+    fn release(&self, tree: &mut UiTree, channel: fret_core::AttrChannel, next: Option<&Self>) {
         let faded = matches!(self, Self::Slots(_));
         self.visit(|part| {
             if !next.is_some_and(|next| next.contains(part)) {
                 paint(tree, part, Affine2d::IDENTITY, faded.then_some(1.0));
+                if part.is_live_in(tree) {
+                    tree.clear_state_attr_channel(part.node, channel);
+                }
             }
         });
     }
 }
 
-fn find_slot_text(tree: &UiTree, root: NodeId) -> Option<NodeId> {
+fn find_slot_text(tree: &UiTree, mounted: &MountedBlueprint, root: NodeId) -> Option<NodeId> {
     if matches!(tree.kind(root), Some(NodeKind::Text(_))) {
         return Some(root);
     }
     let mut stack: SmallVec<[NodeId; 8]> = tree.children(root).iter().rev().copied().collect();
     while let Some(node) = stack.pop() {
+        // Stop at nested controls, host boundaries, and focusable interactive subtrees so a slot
+        // carrier never overwrites an embedded button or nested widget's label text.
+        if mounted
+            .tag(node)
+            .is_some_and(|tag| !is_slot_layout_tag(tag))
+        {
+            continue;
+        }
+        if tree
+            .style(node)
+            .is_some_and(|style| style.focus_mode != fret_core::FocusMode::None)
+        {
+            continue;
+        }
         if matches!(tree.kind(node), Some(NodeKind::Text(_))) {
             return Some(node);
         }
         stack.extend(tree.children(node).iter().rev().copied());
     }
     None
+}
+
+fn is_slot_layout_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "box" | "row" | "col" | "stack" | "text" | "spacer" | "grid"
+    )
+}
+
+fn is_descendant_of(tree: &UiTree, mut node: NodeId, ancestor: NodeId) -> bool {
+    if node == ancestor {
+        return true;
+    }
+    while let Some(parent) = tree.parent(node) {
+        if parent == ancestor {
+            return true;
+        }
+        node = parent;
+    }
+    false
 }
 
 /// Projection binding for one instance of a tag in [`GAME_TAGS`]. The host owns the controller.
@@ -273,7 +310,9 @@ impl GameHudMount {
             return Ok(());
         };
         let rebound = self.parts.sync(tree, mounted, delta, &self.projector);
+        let slot_text_changed = self.slots_need_refresh(tree, delta);
         if rebound
+            || slot_text_changed
             || root != self.root
             || self.paint_parts.is_none()
             || delta
@@ -283,8 +322,9 @@ impl GameHudMount {
         {
             self.root = root;
             let next = PaintParts::read(tree, store, mounted, &self.parts, self.spec);
+            let channel = self.projector.channel();
             if let Some(old) = self.paint_parts.take() {
-                old.release(tree, next.as_ref().ok());
+                old.release(tree, channel, next.as_ref().ok());
             }
             self.paint_parts = Some(next?);
         }
@@ -294,11 +334,32 @@ impl GameHudMount {
     /// Releases these controller-owned projections, including any parts still in the tree.
     pub fn detach(&mut self, tree: &mut UiTree) {
         if self.root.tree == tree.id() {
+            let channel = self.projector.channel();
             if let Some(parts) = self.paint_parts.take() {
-                parts.release(tree, None);
+                parts.release(tree, channel, None);
             }
             self.parts.clear(tree, &self.projector);
         }
+    }
+
+    fn slots_need_refresh(&self, tree: &UiTree, delta: &MountDelta) -> bool {
+        let Some(PaintParts::Slots(slots)) = self.paint_parts.as_ref() else {
+            return false;
+        };
+        if slots
+            .iter()
+            .any(|slot| slot.text.is_some_and(|text| !text.is_live_in(tree)))
+        {
+            return true;
+        }
+        delta
+            .spawned
+            .iter()
+            .chain(&delta.dirty_parents)
+            .chain(&delta.reordered)
+            .chain(&delta.parts_changed)
+            .copied()
+            .any(|node| is_descendant_of(tree, node, self.root.node))
     }
 
     /// Samples after the initial layout (or a resize) so the paint carriers have their extents.
@@ -446,8 +507,11 @@ impl GameHudMount {
 
     /// Projects a rolling `CombatFeed` lane into pre-pooled fixed-box text rows without relayout.
     ///
-    /// `format_entry` writes the row text into a caller-supplied stack buffer (returning `&str`)
-    /// so steady-state updates allocate zero bytes on the heap.
+    /// `format_entry` writes UTF-8 bytes into a caller-supplied 64-byte stack buffer and returns
+    /// the byte count. Rows up to 23 bytes store inline in `SmolStr` with zero heap allocations;
+    /// longer rows (`24..=64` bytes) allocate heap storage only when a slot's text changes.
+    /// If the formatted slice splits a multi-byte UTF-8 character, it is trimmed to the longest
+    /// valid UTF-8 prefix (or cleared to `""` if no valid prefix exists).
     pub fn project_combat_feed<K, T>(
         &self,
         tree: &mut UiTree,
@@ -462,8 +526,6 @@ impl GameHudMount {
             return false;
         };
         let channel = self.projector.channel();
-        let entries = feed.entries(lane);
-        let entry_count = entries.len();
         for slot in slots {
             if let Some(entry) = feed.entries(lane).nth(slot.index) {
                 paint(tree, slot.carrier, Affine2d::IDENTITY, Some(1.0));
@@ -482,19 +544,22 @@ impl GameHudMount {
                 {
                     let mut buf = [0u8; 64];
                     let len = format_entry(entry, &mut buf).min(buf.len());
-                    if let Ok(formatted) = std::str::from_utf8(&buf[..len]) {
-                        let unchanged = matches!(
-                            tree.kind(text.node),
-                            Some(NodeKind::Text(current)) if current.as_str() == formatted
-                        );
-                        if !unchanged {
-                            let value = if formatted.len() <= 23 {
-                                SmolStr::new_inline(formatted)
-                            } else {
-                                SmolStr::new(formatted)
-                            };
-                            let _ = tree.set_text_decorative_fixed(text.node, value);
-                        }
+                    let valid_len = match std::str::from_utf8(&buf[..len]) {
+                        Ok(_) => len,
+                        Err(err) => err.valid_up_to(),
+                    };
+                    let formatted = std::str::from_utf8(&buf[..valid_len]).unwrap_or("");
+                    let unchanged = matches!(
+                        tree.kind(text.node),
+                        Some(NodeKind::Text(current)) if current.as_str() == formatted
+                    );
+                    if !unchanged {
+                        let value = if formatted.len() <= 23 {
+                            SmolStr::new_inline(formatted)
+                        } else {
+                            SmolStr::new(formatted)
+                        };
+                        let _ = tree.set_text_decorative_fixed(text.node, value);
                     }
                 }
             } else {
@@ -511,7 +576,6 @@ impl GameHudMount {
                 }
             }
         }
-        let _ = entry_count;
         true
     }
 

@@ -1,21 +1,23 @@
-//! Bridges dockspace's logical surfaces to retained Fret panes.
+//! Bridges `dockspace` v0.3.0 and `dockspace_chrome` to retained Fret panes.
 //!
-//! The caller owns frame time, pane runtimes, rendering, and presentation receipts.
+//! The caller owns frame time, pane runtimes, rendering, and native window lifecycle.
 #![forbid(unsafe_code)]
 
 pub use dockspace;
+pub use dockspace_chrome;
 
 pub mod input;
 pub mod measure;
 pub mod paint;
 pub mod pane;
+pub mod surface;
 pub mod workspace;
 
 pub use input::{
-    PaneCapture, PointerRoute, PresentedPaneMap, PresentedTab, TabSpringLoad, activate_tab,
-    pane_hit, raises_contained, route_pointer,
+    DockInputController, DockInputOutcome, PaneCapture, PointerRoute, TabSpringLoad, activate_tab,
 };
-pub use measure::{FretSurfaceMeasurer, TabTextNodes};
-pub use paint::{DockPainter, FretSurfaceVisitor, paint_display_list};
-pub use pane::PanePlacement;
-pub use workspace::{WorkspaceError, WorkspaceManager, capture_layout};
+pub use measure::{StaticMetrics, TabLabelMeasurer, TabTextNodes};
+pub use paint::{DockPainter, paint_surface};
+pub use pane::{PanePlacement, PointerClearance};
+pub use surface::{DockChromeState, PresentedTab, SolvedOpenPopup, SolvedSurface, SurfaceHit};
+pub use workspace::{WorkspaceError, WorkspaceManager};

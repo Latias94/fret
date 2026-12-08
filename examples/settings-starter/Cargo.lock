@@ -422,19 +422,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
-name = "blake3"
-version = "1.8.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "68fe79e887dd9b3d00ffb29973ff39df3d99b81e6fefbde49636989bd56264d6"
-dependencies = [
- "arrayvec",
- "cc",
- "cfg-if",
- "constant_time_eq",
- "cpufeatures",
-]
-
-[[package]]
 name = "block2"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -601,24 +588,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "constant_time_eq"
-version = "0.6.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "144e7f1de087984240b7816d47f698b414979faa6f40839c5b86d6bd47db57b7"
-dependencies = [
- "rustversion",
-]
-
-[[package]]
-name = "cpufeatures"
-version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5ca28b0ae3115b884660db4118d803791fd6756b6e88f39c0f3f7859060d7566"
-dependencies = [
- "libc",
-]
-
-[[package]]
 name = "crc32fast"
 version = "1.5.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -686,15 +655,20 @@ dependencies = [
 
 [[package]]
 name = "dockspace"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9923ec4399abd225eb4ef636d7905f3dac23ff3f05b1d030a6fdc58696d219f3"
+version = "0.3.0"
+source = "git+https://github.com/Latias94/dockspace.git?branch=main#5f0fb58f1c5e8c8b43d5c531a2d3173fde1997ba"
 dependencies = [
- "blake3",
  "serde",
  "serde_json",
- "slotmap",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "dockspace_chrome"
+version = "0.3.0"
+source = "git+https://github.com/Latias94/dockspace.git?branch=main#5f0fb58f1c5e8c8b43d5c531a2d3173fde1997ba"
+dependencies = [
+ "dockspace",
 ]
 
 [[package]]
@@ -980,6 +954,7 @@ name = "fret-dockspace"
 version = "0.2.0"
 dependencies = [
  "dockspace",
+ "dockspace_chrome",
  "fret-base",
  "fret-core",
  "fret-data",

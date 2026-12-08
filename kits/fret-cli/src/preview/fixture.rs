@@ -183,16 +183,43 @@ impl Fixture {
         Ok(())
     }
 
+    pub(super) fn rtl(&self) -> bool {
+        self.rtl
+    }
+
     pub(super) fn install_locale(&self, tree: &mut UiTree, store: &mut DataStore) -> Localizations {
-        let direction = if self.rtl {
-            Direction::Rtl
-        } else {
-            Direction::Ltr
+        self.install_locale_with(tree, store, self.rtl, 0)
+    }
+
+    pub(super) fn set_live_rtl(
+        &self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        rtl: bool,
+        revision: u64,
+    ) {
+        let _ = self.install_locale_with(tree, store, rtl, revision);
+    }
+
+    fn install_locale_with(
+        &self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        rtl: bool,
+        revision: u64,
+    ) -> Localizations {
+        let direction = if rtl { Direction::Rtl } else { Direction::Ltr };
+        let locale = match (rtl, self.pseudo_l10n) {
+            (false, false) => "en-US",
+            (true, false) => "ar",
+            (false, true) => "en-XA",
+            (true, true) => "ar-XB",
         };
-        tree.set_root_language(direction, Some(self.locale.into()));
+        tree.set_root_language(direction, Some(locale.into()));
         let lookups = Localizations::default();
         let localizer = FixtureLocalizer {
-            locale: self.locale,
+            revision,
+            locale,
             direction,
             pseudo: self.pseudo_l10n,
             lookups: Arc::clone(&lookups),
@@ -231,6 +258,7 @@ pub(super) fn text_cache() -> TextLayoutCache {
 pub(super) type Localizations = Arc<Mutex<BTreeSet<String>>>;
 
 struct FixtureLocalizer {
+    revision: u64,
     locale: &'static str,
     direction: Direction,
     pseudo: bool,
@@ -239,7 +267,7 @@ struct FixtureLocalizer {
 
 impl Localizer for FixtureLocalizer {
     fn revision(&self) -> u64 {
-        0
+        self.revision
     }
 
     fn locale(&self) -> &str {

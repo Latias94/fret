@@ -554,9 +554,9 @@ impl crate::session::driver::Driver<()> {
         proxy: &crate::session::HostEventProxy,
     ) {
         use crate::session::driver::Driver;
-        use dockspace::host::PointerClearance;
-        use dockspace::model::{DockspaceAxis, DockspaceLayout, DockspaceNode, ItemId};
+        use dockspace::{Axis, DockLayout, DockNode, ItemId};
         use fret_core::{InputEvent, behaviors::PlacementTarget, layout::Length};
+        use fret_dockspace::PointerClearance;
         use winit::event::{ElementState, WindowEvent};
 
         const PRIMARY: HostWindowId = HostWindowId::PRIMARY;
@@ -621,14 +621,12 @@ impl crate::session::driver::Driver<()> {
             .set_drop_target(receiver.root, Some(DropTarget::new(KIND)));
         let mut session = Driver::<App>::native_test_session(origin);
         assert!(session.add_tab(RECEIVER, receiver, KeepLifecycle::Keep));
-        let split = DockspaceNode::equal_split(
-            DockspaceAxis::Horizontal,
-            [ORIGIN, RECEIVER].map(|surface| DockspaceNode::pane(ItemId::new(surface.0))),
+        let split = DockNode::equal_split(
+            Axis::Horizontal,
+            [ORIGIN, RECEIVER].map(|surface| DockNode::pane(ItemId::new(surface.0))),
         )
         .unwrap();
-        session
-            .set_dockspace(DockspaceLayout::single(split).unwrap())
-            .unwrap();
+        session.set_dockspace(DockLayout::single(split)).unwrap();
         let mut driver = Driver::open_native_test_window(session, App::default(), events, proxy);
         driver.native_test_event(events, PRIMARY, WindowEvent::RedrawRequested);
         let pane_origin = |surface| {
@@ -775,9 +773,9 @@ impl crate::session::driver::Driver<()> {
         proxy: &crate::session::HostEventProxy,
     ) {
         use crate::session::{driver::Driver, key::NativeKey};
-        use dockspace::host::{DEFAULT_MOUSE_POINTER, SurfaceDisplayList};
-        use dockspace::model::{DockspaceLayout, DockspaceNode, ItemId};
+        use dockspace::{DockLayout, DockNode, ItemId};
         use fret_core::{ActionId, InputEvent, KeyCode};
+        use fret_dockspace::SolvedSurface;
         use winit::event::{ElementState, WindowEvent};
         use winit::keyboard::{Key, NamedKey};
 
@@ -792,17 +790,12 @@ impl crate::session::driver::Driver<()> {
             clicks: usize,
         }
         impl HostApp for App {
-            fn dock_presented(&mut self, _: HostWindowId, frame: &SurfaceDisplayList) {
+            fn dock_presented(&mut self, _: HostWindowId, frame: &SolvedSurface) {
                 self.tab_point = frame
                     .tabs()
+                    .iter()
                     .find(|tab| tab.item == Some(ItemId::new(ORIGIN.0)))
-                    .map(|tab| {
-                        let rect = tab.visible_bounds;
-                        [
-                            (rect.x() + 8.0) as f32,
-                            (rect.y() + rect.height() * 0.5) as f32,
-                        ]
-                    });
+                    .map(|tab| [tab.bounds.x + 8.0, tab.bounds.y + tab.bounds.height * 0.5]);
             }
 
             fn intercept_input(
@@ -853,13 +846,10 @@ impl crate::session::driver::Driver<()> {
         let mut session = Driver::<App>::native_test_session(origin);
         assert!(session.add_tab(RECEIVER, surface(), KeepLifecycle::Keep));
         session
-            .set_dockspace(
-                DockspaceLayout::single(DockspaceNode::tabs([
-                    ItemId::new(ORIGIN.0),
-                    ItemId::new(RECEIVER.0),
-                ]))
-                .unwrap(),
-            )
+            .set_dockspace(DockLayout::single(DockNode::tabs([
+                ItemId::new(ORIGIN.0),
+                ItemId::new(RECEIVER.0),
+            ])))
             .unwrap();
         let mut driver = Driver::open_native_test_window(session, App::default(), events, proxy);
         driver.native_test_event(events, PRIMARY, WindowEvent::RedrawRequested);
@@ -881,8 +871,7 @@ impl crate::session::driver::Driver<()> {
                 .dock
                 .as_ref()
                 .unwrap()
-                .host
-                .has_active_manipulation(DEFAULT_MOUSE_POINTER)
+                .has_active_manipulation()
         };
         assert!(
             dragging(&driver),

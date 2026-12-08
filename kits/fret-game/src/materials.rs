@@ -28,16 +28,17 @@ impl MaterialUniforms {
     }
 }
 
-/// Uniform slot descriptor matching `.fret` `material-param.<type>.<offset>` bindings.
+/// Uniform slot descriptor for `.fret` material properties and binary payloads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MaterialUniformSlot {
     pub name: &'static str,
+    /// Empty for binary slots written by the host.
     pub fret_property: &'static str,
     pub byte_offset: u8,
     pub byte_len: u8,
 }
 
-/// Host-registerable custom material recipe with its aligned uniform table and WGSL fragment source.
+/// Host-registerable custom material recipe with its aligned uniform table and WGSL source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GameMaterialRecipe {
     pub id: &'static str,
@@ -68,10 +69,15 @@ pub struct SegmentedGaugeParams {
 impl SegmentedGaugeParams {
     pub fn to_payload(self) -> MaterialUniforms {
         let mut bytes = [0u8; 64];
-        write_f32(&mut bytes, 0, self.fill.clamp(0.0, 1.0));
-        write_f32(&mut bytes, 4, self.segments.max(1.0));
-        write_f32(&mut bytes, 8, self.gap.clamp(0.0, 0.5));
-        write_f32(&mut bytes, 12, self.ghost.clamp(0.0, 1.0));
+        write_f32(&mut bytes, 0, finite_clamp(self.fill, 0.0, 0.0, 1.0));
+        let segments = if self.segments.is_finite() {
+            self.segments.max(1.0)
+        } else {
+            1.0
+        };
+        write_f32(&mut bytes, 4, segments);
+        write_f32(&mut bytes, 8, finite_clamp(self.gap, 0.0, 0.0, 0.5));
+        write_f32(&mut bytes, 12, finite_clamp(self.ghost, 0.0, 0.0, 1.0));
         write_vec4(&mut bytes, 16, self.fill_color);
         write_vec4(&mut bytes, 32, self.track_color);
         write_vec4(&mut bytes, 48, self.ghost_color);
@@ -99,10 +105,18 @@ pub struct MaskedReticleParams {
 impl MaskedReticleParams {
     pub fn to_payload(self) -> MaterialUniforms {
         let mut bytes = [0u8; 64];
-        write_f32(&mut bytes, 0, self.spread.clamp(0.02, 0.45));
-        write_f32(&mut bytes, 4, self.thickness.clamp(0.002, 0.1));
-        write_f32(&mut bytes, 8, self.hit_flash.clamp(0.0, 1.0));
-        write_f32(&mut bytes, 12, self.inner_mask.clamp(0.0, 0.45));
+        write_f32(&mut bytes, 0, finite_clamp(self.spread, 0.02, 0.02, 0.45));
+        write_f32(
+            &mut bytes,
+            4,
+            finite_clamp(self.thickness, 0.002, 0.002, 0.1),
+        );
+        write_f32(&mut bytes, 8, finite_clamp(self.hit_flash, 0.0, 0.0, 1.0));
+        write_f32(
+            &mut bytes,
+            12,
+            finite_clamp(self.inner_mask, 0.0, 0.0, 0.45),
+        );
         write_vec4(&mut bytes, 16, self.reticle_color);
         write_vec4(&mut bytes, 32, self.hit_color);
         MaterialUniforms { bytes, len: 48 }
@@ -129,9 +143,9 @@ pub struct RadialSweepParams {
 impl RadialSweepParams {
     pub fn to_payload(self) -> MaterialUniforms {
         let mut bytes = [0u8; 64];
-        let inner = self.inner_radius.clamp(0.0, 0.49);
-        let outer = self.outer_radius.clamp(inner + 0.01, 0.5);
-        write_f32(&mut bytes, 0, self.progress.clamp(0.0, 1.0));
+        let inner = finite_clamp(self.inner_radius, 0.0, 0.0, 0.49);
+        let outer = finite_clamp(self.outer_radius, 0.5, inner + 0.01, 0.5);
+        write_f32(&mut bytes, 0, finite_clamp(self.progress, 0.0, 0.0, 1.0));
         write_f32(&mut bytes, 4, self.start_angle_rad);
         write_f32(&mut bytes, 8, inner);
         write_f32(&mut bytes, 12, outer);
@@ -353,9 +367,83 @@ fn fret_radial_sweep(uv: vec2<f32>, params: RadialSweep) -> vec4<f32> {
 "#,
 };
 
+/// The 16-byte vertex-pulling payload for [`UI_PARTICLES`].
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct UiParticlesParams {
+    /// Index of the first 64-byte particle in the bound storage buffer.
+    pub base_particle: u32,
+    pub particle_count: u32,
+    /// Optional additional edge fade for soft discs in normalized radius units.
+    pub softness: f32,
+    /// Host time in seconds available to shader extensions. Flipbooks use particle age.
+    pub time: f32,
+}
+
+impl UiParticlesParams {
+    pub fn to_payload(self) -> MaterialUniforms {
+        let mut bytes = [0; 64];
+        bytes[0..4].copy_from_slice(&self.base_particle.to_le_bytes());
+        bytes[4..8].copy_from_slice(&self.particle_count.to_le_bytes());
+        write_f32(&mut bytes, 8, self.softness.clamp(0.0, 1.0));
+        write_f32(&mut bytes, 12, self.time);
+        MaterialUniforms { bytes, len: 16 }
+    }
+}
+
+pub const UI_PARTICLES_PARAMS: &[MaterialUniformSlot] = &[
+    MaterialUniformSlot {
+        name: "base_particle",
+        fret_property: "",
+        byte_offset: 0,
+        byte_len: 4,
+    },
+    MaterialUniformSlot {
+        name: "particle_count",
+        fret_property: "",
+        byte_offset: 4,
+        byte_len: 4,
+    },
+    MaterialUniformSlot {
+        name: "softness",
+        fret_property: "material-param.float.8",
+        byte_offset: 8,
+        byte_len: 4,
+    },
+    MaterialUniformSlot {
+        name: "time",
+        fret_property: "material-param.float.12",
+        byte_offset: 12,
+        byte_len: 4,
+    },
+];
+
+/// Vertex-pulled UI particles with mixed alpha and additive blending.
+///
+/// Prefix `wgsl` with [`fret_render::QUAD_SHADER_PRELUDE`]. Register `vs_main`
+/// and `fs_main` as a shader-clipped, nonbatchable triangle list with premultiplied
+/// alpha blending. Bind the [`crate::particles::ParticleGpuInstance`] stream as
+/// read-only vertex storage at group 1, binding 0. `fs_main` draws flipbooks as
+/// tinted quads. Select `fs_atlas` to sample flipbook frames from a premultiplied
+/// color texture and sampler at group 2, bindings 0 and 1. Use a texture view that
+/// supplies linear RGB, such as an sRGB view for an sRGB atlas.
+///
+/// For a software renderer, use [`crate::particles::UiParticlePool::emit_draw_list`].
+pub const UI_PARTICLES: GameMaterialRecipe = GameMaterialRecipe {
+    id: "fret.game.ui_particles",
+    payload_bytes: 16,
+    uniforms: UI_PARTICLES_PARAMS,
+    wgsl: include_str!("particles/ui_particles.wgsl"),
+};
+
 /// All optional stylized game HUD material recipes.
 pub const GAME_MATERIAL_RECIPES: &[GameMaterialRecipe] =
-    &[SEGMENTED_GAUGE, MASKED_RETICLE, RADIAL_SWEEP];
+    &[SEGMENTED_GAUGE, MASKED_RETICLE, RADIAL_SWEEP, UI_PARTICLES];
+
+#[inline]
+fn finite_clamp(value: f32, default: f32, min: f32, max: f32) -> f32 {
+    let value = if value.is_finite() { value } else { default };
+    value.clamp(min, max)
+}
 
 fn write_f32(dst: &mut [u8; 64], offset: usize, value: f32) {
     let bits = if value.is_finite() { value } else { 0.0 }.to_le_bytes();

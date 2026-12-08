@@ -12,15 +12,19 @@ use fret_render::{Color, linear_srgb_to_oklab, oklab_to_linear_srgb};
 use fret_test::FretTester;
 use fret_ui_assets::BuiltinAssetProvider;
 
-const PALETTES: [&str; 3] = ["dark", "light", "high_contrast"];
+const PALETTES: [&str; 4] = ["dark", "slate_dark", "light", "high_contrast"];
 const SURFACES: [&str; 10] = [
     "viewport", "track", "frame", "input", "panel", "section", "control", "hover", "pressed",
     "overlay",
 ];
-const SURFACE_COLORS: [[&str; 10]; 3] = [
+const SURFACE_COLORS: [[&str; 10]; 4] = [
     [
-        "#111112", "#151517", "#19191B", "#1C1C1F", "#232326", "#2A2A2E", "#333338", "#3C3C42",
-        "#2D2D32", "#2C2C30",
+        "#111111", "#141414", "#1B1B1B", "#171717", "#212121", "#272727", "#2E2E2E", "#383838",
+        "#292929", "#303030",
+    ],
+    [
+        "#111112", "#141416", "#1B1B1E", "#171719", "#212125", "#27272B", "#2E2E33", "#38383D",
+        "#29292E", "#303035",
     ],
     [
         "#D4D4D8", "#E4E4E8", "#DFDFE3", "#FFFFFF", "#ECECEF", "#F4F4F6", "#FFFFFF", "#E2E2E7",
@@ -123,8 +127,31 @@ fn studio_palette_keeps_the_calibrated_surfaces_typography_and_density() {
             assert_eq!(color, Color::from_hex(hex).unwrap(), "{theme}/{surface}");
             if theme == "dark" {
                 let [_, a, b] = oklab(color);
-                let ceiling = if surface == "hover" { 0.0103 } else { 0.009 };
+                assert!(
+                    a.hypot(b) <= 0.0005,
+                    "Studio Neutral Dark surface.{surface} must be strictly achromatic (C=0), got {}",
+                    a.hypot(b)
+                );
+            } else if theme == "slate_dark" {
+                let [_, a, b] = oklab(color);
+                let ceiling = if surface == "hover" { 0.011 } else { 0.010 };
                 assert!(a.hypot(b) <= ceiling, "{theme}/{surface}");
+            }
+        }
+        if matches!(theme, "dark" | "slate_dark") {
+            let ramp = [
+                "viewport", "track", "input", "frame", "panel", "section", "pressed", "control",
+                "overlay", "hover",
+            ];
+            for pair in ramp.windows(2) {
+                let lo = luminance(paint(&format!("surface.{}", pair[0])));
+                let hi = luminance(paint(&format!("surface.{}", pair[1])));
+                assert!(
+                    lo < hi,
+                    "{theme}: expected surface.{} ({lo:.5}) < surface.{} ({hi:.5})",
+                    pair[0],
+                    pair[1]
+                );
             }
         }
         for (alias, role) in [
@@ -228,7 +255,8 @@ fn studio_ink_and_affordances_keep_contrast_on_their_workbench_surfaces() {
             );
         }
         let (separator, rim) = match theme {
-            "dark" => ("#3A3A40", "#FFFFFF0F"),
+            "dark" => ("#393939", "#FFFFFF0F"),
+            "slate_dark" => ("#393940", "#FFFFFF0F"),
             "light" => ("#CDCDD6", "#FFFFFFCC"),
             _ => ("#767686", "#FFFFFF29"),
         };
@@ -239,7 +267,11 @@ fn studio_ink_and_affordances_keep_contrast_on_their_workbench_surfaces() {
         assert_eq!(paint("rim.highlight"), Color::from_hex(rim).unwrap());
         if theme == "dark" {
             let ratio = contrast(paint("border.separator"), paint("surface.panel"));
-            assert!((1.38..=1.40).contains(&ratio));
+            assert!((1.38..=1.41).contains(&ratio), "got {ratio:.3}");
+        }
+        for signal in ["accent", "warning", "clip"] {
+            let color = paint(&format!("signal.hdr.{signal}"));
+            assert_eq!(color.a, 1.0, "{theme}/signal.hdr.{signal}");
         }
         for surface in [
             "surface.input",
@@ -256,7 +288,11 @@ fn studio_ink_and_affordances_keep_contrast_on_their_workbench_surfaces() {
         check(
             "accent.text",
             "accent.subtle",
-            if theme == "dark" { 7.0 } else { 4.5 },
+            if matches!(theme, "dark" | "slate_dark") {
+                7.0
+            } else {
+                4.5
+            },
         );
         let on_accent = paint("text.on-accent");
         let accent = paint("accent.primary");
@@ -307,5 +343,32 @@ fn studio_ink_and_affordances_keep_contrast_on_their_workbench_surfaces() {
                 check(&format!("keyframe.{role}"), surface, 4.5);
             }
         }
+    }
+}
+
+#[test]
+fn studio_touch_density_layer_scales_all_workbench_rows_to_touch_targets() {
+    let mut ui = mount(
+        r#"@fret(1)
+        import "@fret-ui/studio/themes/dark.fret"
+        import "@fret-ui/studio/themes/density.fret"
+        template Fixture { box { bg: $(surface.panel) } }"#
+            .into(),
+    );
+    ui.with_mount(|tree, store, _, mount| mount.set_themes(tree, store, ["touch".into()]))
+        .unwrap()
+        .unwrap();
+    for (name, size) in [
+        ("row", 32),
+        ("input", 30),
+        ("section", 34),
+        ("chrome", 36),
+        ("status", 28),
+    ] {
+        assert_eq!(
+            token(&ui, &format!("density.{name}")).as_i64(),
+            Some(size),
+            "touch/density.{name}"
+        );
     }
 }

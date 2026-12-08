@@ -1,7 +1,6 @@
-use dockspace::geometry::LogicalRect;
-use dockspace::model::{
-    DockspaceContainedLayout, DockspaceLayout, DockspaceNode, DockspaceRootLayout,
-    DockspaceSurfaceLayout, FloatingPresentationId, ItemId, RootId, SurfaceId as DockSurfaceId,
+use dockspace::{
+    DockLayout, DockNode, DockRoot, DockSurface, FloatingId, FloatingSpec, ItemId, LogicalRect,
+    RootId, SurfaceId as DockSurfaceId,
 };
 use fret_core::{NodeKind, NodeStyle, UiTree, behaviors::KeepLifecycle};
 
@@ -28,19 +27,16 @@ fn layout(session: &mut HostSession) {
     }
     session
         .set_dockspace(
-            DockspaceLayout::new([DockspaceSurfaceLayout::new(
+            DockLayout::new([DockSurface::new(
                 DockSurfaceId::new(1),
-                DockspaceRootLayout::new(
+                DockRoot::new(
                     RootId::new(1),
-                    DockspaceNode::tabs([ItemId::new(DOCUMENT.0), ItemId::new(INACTIVE.0)]),
+                    DockNode::tabs([ItemId::new(DOCUMENT.0), ItemId::new(INACTIVE.0)]),
                 ),
             )
-            .with_contained(DockspaceContainedLayout::new(
-                FloatingPresentationId::new(1),
-                DockspaceRootLayout::new(
-                    RootId::new(2),
-                    DockspaceNode::pane(ItemId::new(FLOATING.0)),
-                ),
+            .with_floating(FloatingSpec::new(
+                FloatingId::new(1),
+                DockRoot::new(RootId::new(2), DockNode::pane(ItemId::new(FLOATING.0))),
                 LogicalRect::new(80.0, 60.0, 300.0, 200.0).unwrap(),
             ))])
             .unwrap(),

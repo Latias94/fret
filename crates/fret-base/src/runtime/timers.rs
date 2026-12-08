@@ -136,6 +136,10 @@ impl TimedControls {
         self.slots.remove(id);
     }
 
+    pub(super) fn contains(&self, id: &ControlId) -> bool {
+        self.slots.contains_key(id)
+    }
+
     pub(super) fn iter(&self) -> impl Iterator<Item = &ControlId> {
         self.slots.keys()
     }

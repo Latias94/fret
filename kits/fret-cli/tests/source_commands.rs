@@ -538,8 +538,8 @@ fn exports_all_coexistence_dark_tokens_with_builtin_assets() {
         .filter(|(name, _)| name.as_str() != "icons")
         .map(|(_, group)| count(group))
         .sum();
-    assert_eq!(palette, 81);
-    assert_eq!(studio["scrub"]["fill"]["$value"]["hex"], "#272f3b");
+    assert_eq!(palette, 84);
+    assert_eq!(studio["scrub"]["fill"]["$value"]["hex"], "#252f3e");
     assert_eq!(studio["axis"]["x"]["base"]["$value"]["hex"], "#ef7676");
     assert_eq!(studio["axis"]["x"]["ink"]["$value"]["hex"], "#fe8786");
     let icon_catalog: serde_json::Value = serde_json::from_str(&fret(&[

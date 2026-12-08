@@ -4,8 +4,6 @@ import "icon_button.fret"
 layer components {
     style (.studio-toggle-button) {
         bg: $(surface.control)
-        inset-shadow-color: $(rim.highlight)
-        inset-shadow-spread: 1px
         border-color: $(border.control)
     }
     style (.studio-toggle-button:checked:not(:disabled)) {

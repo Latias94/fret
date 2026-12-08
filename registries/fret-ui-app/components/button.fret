@@ -174,6 +174,11 @@ export style (.app-button:focus-visible:not(:disabled)) {
     ring-color: ($(env.high-contrast) == true || $(border.strong) == $(text.primary)) ? $(border.focus) : alpha($(border.focus), 0.24)
     @transition(border-color, 0.0ms, "linear")
 }
+export style (.app-button:is([variant=Solid], .app-button-variant-solid, [variant=Destructive], .app-button-variant-destructive):focus-visible:not(:disabled, :invalid, .invalid)) {
+    ring-width: 2
+    ring-offset: 2
+    ring-color: $(border.focus)
+}
 style (.app-hold-button[data-state="holding"]:not([data-progress="0"], :focus-visible)) {
     border-color: $(border.focus)
 }

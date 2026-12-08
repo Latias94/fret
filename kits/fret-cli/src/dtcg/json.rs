@@ -574,9 +574,22 @@ impl<'a> Parser<'a> {
         if self.pos + 4 > self.bytes.len() {
             return Err("truncated \\u escape".into());
         }
-        let slice = &self.src[self.pos..self.pos + 4];
-        let val =
-            u16::from_str_radix(slice, 16).map_err(|_| format!("invalid hex escape {slice:?}"))?;
+        let mut val = 0u16;
+        for i in 0..4 {
+            let byte = self.bytes[self.pos + i];
+            let digit = match byte {
+                b'0'..=b'9' => (byte - b'0') as u16,
+                b'a'..=b'f' => (byte - b'a' + 10) as u16,
+                b'A'..=b'F' => (byte - b'A' + 10) as u16,
+                _ => {
+                    return Err(format!(
+                        "invalid hex escape byte 0x{byte:02x} at offset {}",
+                        self.pos + i
+                    ));
+                }
+            };
+            val = (val << 4) | digit;
+        }
         self.pos += 4;
         Ok(val)
     }
@@ -629,4 +642,28 @@ fn is_valid_json_number(s: &str) -> bool {
         depth: 0,
     };
     parser.parse_number().is_ok() && parser.pos == parser.bytes.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_unicode_escapes_return_errors_without_panicking() {
+        for bad in [
+            "\"\\u000é\"",
+            "\"\\u+123\"",
+            "\"\\u-123\"",
+            "\"\\uD83D\\u000é\"",
+            "\"\\uD83D\\u+123\"",
+            "\"\\u12\"",
+        ] {
+            assert!(
+                from_str(bad).is_err(),
+                "expected RFC 8259 unicode escape error for {bad}"
+            );
+        }
+        assert_eq!(from_str("\"\\u0041\"").unwrap().as_str(), Some("A"));
+        assert_eq!(from_str("\"\\uD83D\\uDE00\"").unwrap().as_str(), Some("😀"));
+    }
 }

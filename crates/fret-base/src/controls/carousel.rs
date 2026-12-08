@@ -209,7 +209,8 @@ impl Carousel {
         let mut slide = 0;
         let mut dot = 0;
         let mut fallback = None;
-        let mut hiding_focus = false;
+        let mut hidden_focus_seats: smallvec::SmallVec<[fret_core::SeatId; 2]> =
+            smallvec::SmallVec::new();
         for part in &control.parts {
             let node = part.node;
             let part = part.owner.part;
@@ -218,7 +219,15 @@ impl Carousel {
                 SLIDE => {
                     let active = slide / self.per_page + 1 == page;
                     slide += 1;
-                    hiding_focus |= !active && tree.pseudo_state(node).contains(P::FOCUS_WITHIN);
+                    if !active {
+                        for (seat, focused) in tree.focused_seats() {
+                            if crate::runtime::within(tree, focused, node)
+                                && !hidden_focus_seats.contains(&seat)
+                            {
+                                hidden_focus_seats.push(seat);
+                            }
+                        }
+                    }
                     tree.set_control_hidden(node, !active);
                     projection.active = active;
                     projection.attr("aria-roledescription", "slide");
@@ -244,7 +253,15 @@ impl Carousel {
                     let enabled = current && control.writable()
                         || self.destination(control, movement).is_some();
                     let hidden = part == DOT && dot > pages;
-                    hiding_focus |= hidden && tree.pseudo_state(node).contains(P::FOCUS_WITHIN);
+                    if hidden {
+                        for (seat, focused) in tree.focused_seats() {
+                            if crate::runtime::within(tree, focused, node)
+                                && !hidden_focus_seats.contains(&seat)
+                            {
+                                hidden_focus_seats.push(seat);
+                            }
+                        }
+                    }
                     tree.set_control_hidden(node, hidden);
                     activation(tree, node, FocusMode::All, keys);
                     projection.pseudo.set(P::DISABLED, !enabled);
@@ -261,8 +278,13 @@ impl Carousel {
             }
             projector.project(tree, &SPEC, node, Some(part), projection);
         }
-        if hiding_focus && let Some(node) = fallback {
-            tree.set_focus(Some(node));
+        if !hidden_focus_seats.is_empty()
+            && let Some(target) = fallback
+        {
+            let surface = tree.interaction_root(control.root);
+            for seat in hidden_focus_seats {
+                let _ = tree.set_focus_for_seat(surface, seat, target);
+            }
         }
         let old_page = self.last_page.swap(page, Ordering::Relaxed);
         if old_page != usize::MAX && old_page != page && page > 0 && !rotating {

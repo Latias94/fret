@@ -3,12 +3,8 @@ use fret_core::{
     text::{ResolvedTextStyle, TextLayoutCache, TextStyle},
 };
 use fret_dockspace::{
-    FretSurfaceMeasurer, TabTextNodes,
-    dockspace::{
-        geometry::LogicalRect,
-        host::SurfaceMetrics,
-        model::{ItemId, TabKey, TabLabel},
-    },
+    TabLabelMeasurer, TabTextNodes,
+    dockspace::{ItemId, TabKey, TabMemberInfo},
 };
 
 #[test]
@@ -22,26 +18,29 @@ fn title_style_font_revision_and_scale_reshape_the_same_node() {
     text.track_reshapes(8);
     let mut nodes = TabTextNodes::new();
     let item = ItemId::new(1);
-    let label = TabLabel::Item(item);
-    let key = TabKey::for_item(item);
-    let metrics = SurfaceMetrics::new(LogicalRect::new(0.0, 0.0, 400.0, 300.0).unwrap());
+    let member = TabMemberInfo {
+        key: TabKey::Item(item),
+        item: Some(item),
+        layout_title: None,
+        visible: true,
+        selected: true,
+    };
     let authored = TextStyle::default().with(|style| style.font_family = "Fira Mono".into());
     let style = authored.resolve(Direction::Ltr, None, 16.0);
     nodes.set_title(item, "Tab");
     let (width, first_glyph) = {
-        let mut measurer = FretSurfaceMeasurer::new(&mut text, &mut nodes, style, 1.0, metrics);
-        let width = measurer.tab_width(key, label);
+        let mut measurer = TabLabelMeasurer::new(&mut text, &mut nodes, style, 1.0);
+        let width = measurer.tab_width(&member);
         assert!(width > 0.0);
-        assert_eq!(measurer.tab_width(key, label), width);
-        (width, measurer.glyphs(key, label)[0].key)
+        assert_eq!(measurer.tab_width(&member), width);
+        (width, measurer.glyphs(&member)[0].key)
     };
     let reshape_keys = text.drain_reshapes().0.collect::<Vec<_>>();
     assert_eq!(reshape_keys.len(), 1);
     let node_key = reshape_keys[0];
 
     nodes.set_title(item, "A longer tab title");
-    let wider =
-        FretSurfaceMeasurer::new(&mut text, &mut nodes, style, 1.0, metrics).tab_width(key, label);
+    let wider = TabLabelMeasurer::new(&mut text, &mut nodes, style, 1.0).tab_width(&member);
     assert!(wider > width);
     assert_eq!(text.drain_reshapes().0.collect::<Vec<_>>(), [node_key]);
 
@@ -49,25 +48,20 @@ fn title_style_font_revision_and_scale_reshape_the_same_node() {
         font_size: 24.0,
         ..style
     };
-    assert!(
-        FretSurfaceMeasurer::new(&mut text, &mut nodes, large, 1.0, metrics).tab_width(key, label)
-            > wider
-    );
+    assert!(TabLabelMeasurer::new(&mut text, &mut nodes, large, 1.0).tab_width(&member) > wider);
     assert_eq!(text.drain_reshapes().0.collect::<Vec<_>>(), [node_key]);
 
     let _ = text.font_collection_mut();
-    FretSurfaceMeasurer::new(&mut text, &mut nodes, large, 1.0, metrics).tab_width(key, label);
+    TabLabelMeasurer::new(&mut text, &mut nodes, large, 1.0).tab_width(&member);
     assert_eq!(text.drain_reshapes().0.collect::<Vec<_>>(), [node_key]);
 
-    let scaled = FretSurfaceMeasurer::new(&mut text, &mut nodes, large, 2.0, metrics)
-        .glyphs(key, label)[0]
-        .key;
+    let scaled = TabLabelMeasurer::new(&mut text, &mut nodes, large, 2.0).glyphs(&member)[0].key;
     assert!(scaled.size_px_q4 > first_glyph.size_px_q4);
     assert_eq!(text.drain_reshapes().0.collect::<Vec<_>>(), [node_key]);
 
-    nodes.remove(&mut text, key);
+    nodes.remove(&mut text, member.key);
     nodes.set_title(item, "Tab");
-    FretSurfaceMeasurer::new(&mut text, &mut nodes, style, 1.0, metrics).tab_width(key, label);
+    TabLabelMeasurer::new(&mut text, &mut nodes, style, 1.0).tab_width(&member);
     let new_keys = text.drain_reshapes().0.collect::<Vec<_>>();
     assert_eq!(new_keys.len(), 1);
     assert_eq!(new_keys[0].0, node_key.0);

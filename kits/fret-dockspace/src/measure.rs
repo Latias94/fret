@@ -1,20 +1,34 @@
-//! Stable title nodes shared by tab measurement and glyph extraction.
+//! Stable title nodes shared by tab measurement and glyph extraction, plus default pane metrics.
 
 use std::collections::HashMap;
 
-use dockspace::{
-    geometry::{LogicalRect, PaneSizing},
-    host::{SurfaceMeasurer, SurfaceMetrics},
-    model::{ItemId, SurfaceId, TabKey, TabLabel},
-    policy::TabBarVisibility,
-    runtime::paint::{DockspaceVisualId, SurfaceMeasurementAnswer, TabStripMetrics},
-};
+use dockspace::{ItemId, LayoutMetrics, LogicalSize, PaneSizing, TabKey, TabMemberInfo};
 use fret_core::{
     NodeId, NodeKind, TreeId, UiTree,
     layout::AvailableSpace,
     text::{ResolvedTextStyle, TextLayoutCache},
 };
 use fret_render::PositionedGlyph;
+
+/// Static [`LayoutMetrics`] applying a uniform [`PaneSizing`] across all panes.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StaticMetrics {
+    pub pane_sizing: PaneSizing,
+}
+
+impl StaticMetrics {
+    pub const fn with_min_pane_size(size: LogicalSize) -> Self {
+        Self {
+            pane_sizing: PaneSizing::from_minimum(size),
+        }
+    }
+}
+
+impl LayoutMetrics for StaticMetrics {
+    fn pane_sizing(&self, _item: ItemId) -> PaneSizing {
+        self.pane_sizing
+    }
+}
 
 /// Retain one registry for a dockspace layout across frames, including hidden tabs.
 /// A private tree keeps title cache keys separate from application nodes.
@@ -39,9 +53,17 @@ impl TabTextNodes {
         }
     }
 
+    /// Resolves the display title for a `dockspace` [`TabMemberInfo`].
+    pub fn title<'a>(&'a self, member: &'a TabMemberInfo) -> &'a str {
+        match member.key {
+            TabKey::Item(item) => self.titles.get(&item).map_or("", String::as_str),
+            TabKey::Layout(_) => member.layout_title.as_deref().unwrap_or("Layout"),
+        }
+    }
+
     /// Retires a permanently removed tab and releases its retained shaping entry.
     pub fn remove(&mut self, text: &mut TextLayoutCache, key: TabKey) {
-        if let Some(item) = key.item() {
+        if let TabKey::Item(item) = key {
             self.titles.remove(&item);
         }
         if let Some(node) = self.nodes.remove(&key) {
@@ -59,56 +81,61 @@ impl TabTextNodes {
         *self = Self::default();
     }
 
-    fn label<'label>(
-        &'label mut self,
+    fn resolve_key<'a>(
+        &'a mut self,
         key: TabKey,
-        label: TabLabel<'label>,
-    ) -> ((TreeId, NodeId), &'label str) {
+        fallback_title: &'a str,
+    ) -> ((TreeId, NodeId), &'a str) {
         let node = *self.nodes.entry(key).or_insert_with(|| {
             let node = self.tree.spawn(NodeKind::Box, Default::default());
             self.tree.clear_dirty();
             node
         });
-        let title = match label {
-            TabLabel::Item(item) => self.titles.get(&item).map_or("", String::as_str),
-            TabLabel::Layout { title } => title,
+        let title = match key {
+            TabKey::Item(item) => self
+                .titles
+                .get(&item)
+                .map_or(fallback_title, String::as_str),
+            TabKey::Layout(_) => fallback_title,
         };
         ((self.tree.id(), node), title)
     }
 }
 
-/// Measures tab content in logical pixels. `SurfaceMetrics` supplies pane and chrome sizing.
-/// `TextLayoutCache` invalidates the stable node's entry on title, shaping style, font database
-/// revision, and raster-scale changes.
+/// Measures tab labels in logical pixels and reuses the exact same retained shaping entries
+/// when extracting positioned glyphs during paint.
 #[derive(Debug)]
-pub struct FretSurfaceMeasurer<'a> {
+pub struct TabLabelMeasurer<'a> {
     text: &'a mut TextLayoutCache,
     nodes: &'a mut TabTextNodes,
     style: ResolvedTextStyle<'a>,
     scale: f32,
-    metrics: SurfaceMetrics,
 }
 
-impl<'a> FretSurfaceMeasurer<'a> {
+impl<'a> TabLabelMeasurer<'a> {
     pub fn new(
         text: &'a mut TextLayoutCache,
         nodes: &'a mut TabTextNodes,
         style: ResolvedTextStyle<'a>,
         scale: f32,
-        metrics: SurfaceMetrics,
     ) -> Self {
         Self {
             text,
             nodes,
             style,
             scale,
-            metrics,
         }
     }
 
-    /// Returns the max-content title width, without tab padding or controls.
-    pub fn tab_width(&mut self, key: TabKey, label: TabLabel<'_>) -> f64 {
-        let (node, title) = self.nodes.label(key, label);
+    /// Returns the max-content title width for `member`, without tab padding or controls.
+    pub fn tab_width(&mut self, member: &TabMemberInfo) -> f64 {
+        let fallback = member.layout_title.as_deref().unwrap_or("");
+        self.key_width(member.key, fallback)
+    }
+
+    /// Returns the max-content title width for an arbitrary `TabKey` and fallback title.
+    pub fn key_width(&mut self, key: TabKey, fallback_title: &str) -> f64 {
+        let (node, title) = self.nodes.resolve_key(key, fallback_title);
         let (width, _) = self.text.measure_intrinsic(
             node,
             title,
@@ -119,53 +146,30 @@ impl<'a> FretSurfaceMeasurer<'a> {
         f64::from(width)
     }
 
-    /// Reuses the title's shaping entry for paint. Positions are relative to the text origin;
-    /// the painter applies the displayed tab's text bounds and visible clip.
-    pub fn glyphs(&mut self, key: TabKey, label: TabLabel<'_>) -> &[PositionedGlyph] {
-        self.glyphs_with_width(key, label, None)
+    /// Reuses the title's shaping entry for paint.
+    pub fn glyphs(&mut self, member: &TabMemberInfo) -> &[PositionedGlyph] {
+        self.glyphs_with_width(member, None)
     }
 
     /// Shapes the same title for a constrained allocation, for example to render an ellipsis.
     pub fn glyphs_with_width(
         &mut self,
-        key: TabKey,
-        label: TabLabel<'_>,
+        member: &TabMemberInfo,
         max_width: Option<f32>,
     ) -> &[PositionedGlyph] {
-        let (node, title) = self.nodes.label(key, label);
+        let fallback = member.layout_title.as_deref().unwrap_or("");
+        self.key_glyphs_with_width(member.key, fallback, max_width)
+    }
+
+    /// Shapes glyphs by `TabKey` and fallback title.
+    pub fn key_glyphs_with_width(
+        &mut self,
+        key: TabKey,
+        fallback_title: &str,
+        max_width: Option<f32>,
+    ) -> &[PositionedGlyph] {
+        let (node, title) = self.nodes.resolve_key(key, fallback_title);
         self.text
             .shape_glyph_runs(node, title, self.style, max_width, self.scale)
-    }
-}
-
-impl SurfaceMeasurer for FretSurfaceMeasurer<'_> {
-    fn dock_bounds(&mut self, _surface: SurfaceId) -> LogicalRect {
-        self.metrics.bounds()
-    }
-
-    fn popup_bounds(&mut self, _surface: SurfaceId) -> LogicalRect {
-        self.metrics.popup_bounds()
-    }
-
-    fn pane_sizing(&mut self, visual: DockspaceVisualId, item: Option<ItemId>) -> PaneSizing {
-        self.metrics.pane_sizing(visual, item)
-    }
-
-    fn tab_intrinsic(
-        &mut self,
-        _visual: DockspaceVisualId,
-        _bar: DockspaceVisualId,
-        key: TabKey,
-        label: TabLabel<'_>,
-    ) -> SurfaceMeasurementAnswer {
-        SurfaceMeasurementAnswer::TabIntrinsic(self.tab_width(key, label))
-    }
-
-    fn tab_strip(
-        &mut self,
-        visual: DockspaceVisualId,
-        visibility: TabBarVisibility,
-    ) -> TabStripMetrics {
-        self.metrics.tab_strip(visual, visibility)
     }
 }

@@ -56,6 +56,7 @@ export template Story {
         }
         DataTable(
             label: "Scene stats",
+            viewport_height: 28,
             columns: [{ id: "name", label: "Object" }, { id: "tris", label: "Tris" }],
             rows: [{ id: "hero", cells: [{ id: "name", label: "HeroMesh" }, { id: "tris", label: "42,180" }] }],
         )

@@ -1190,7 +1190,7 @@ mod live {
         HostBackend, HostCommand, HostConfig, HostEvent, HostEventProxy, HostSession,
     };
     use accesskit::{Action, ActionRequest};
-    use dockspace::model::{DockspaceAxis, DockspaceLayout, DockspaceNode, ItemId};
+    use dockspace::{Axis, DockLayout, DockNode, ItemId};
     use fret_core::{ActionId, UiAction, UiScalePolicy, behaviors::KeepLifecycle};
     use winit::application::ApplicationHandler;
     use winit::dpi::PhysicalPosition;
@@ -1371,6 +1371,7 @@ mod live {
                 composed = Some(
                     display
                         .panes()
+                        .iter()
                         .map(|pane| dock.surface(pane.item))
                         .collect(),
                 );
@@ -1410,7 +1411,7 @@ mod live {
             }
         }
 
-        fn dock_presented(&mut self, _: HostWindowId, _: &dockspace::host::SurfaceDisplayList) {
+        fn dock_presented(&mut self, _: HostWindowId, _: &fret_dockspace::SolvedSurface) {
             self.presentations += 1;
         }
 
@@ -1441,14 +1442,12 @@ mod live {
 
         let mut session = Driver::<App>::native_test_session(button());
         assert!(session.add_tab(SIBLING, button(), KeepLifecycle::Keep));
-        let layout = DockspaceNode::equal_split(
-            DockspaceAxis::Horizontal,
-            [SURFACE, SIBLING].map(|surface| DockspaceNode::pane(ItemId::new(surface.0))),
+        let layout = DockNode::equal_split(
+            Axis::Horizontal,
+            [SURFACE, SIBLING].map(|surface| DockNode::pane(ItemId::new(surface.0))),
         )
         .unwrap();
-        session
-            .set_dockspace(DockspaceLayout::single(layout).unwrap())
-            .unwrap();
+        session.set_dockspace(DockLayout::single(layout)).unwrap();
         let mut driver = Driver::open_native_test_window(session, App::default(), events, proxy);
         driver.native_test_event(events, PRIMARY, WindowEvent::RedrawRequested);
         driver.native_test_event(events, PRIMARY, WindowEvent::Focused(true));
@@ -1576,19 +1575,13 @@ mod live {
         let [document, sibling, utility] =
             [SURFACE, SIBLING, UTILITY].map(|surface| ItemId::new(surface.0));
         session
-            .set_dockspace(
-                DockspaceLayout::single(
-                    DockspaceNode::equal_split(
-                        DockspaceAxis::Horizontal,
-                        [
-                            DockspaceNode::tabs([document, sibling]),
-                            DockspaceNode::pane(utility),
-                        ],
-                    )
-                    .unwrap(),
+            .set_dockspace(DockLayout::single(
+                DockNode::equal_split(
+                    Axis::Horizontal,
+                    [DockNode::tabs([document, sibling]), DockNode::pane(utility)],
                 )
                 .unwrap(),
-            )
+            ))
             .unwrap();
         let mut driver = Driver::open_native_test_window(session, App::default(), events, proxy);
         access_event(&mut driver, events, InitialTreeRequested);
@@ -1677,9 +1670,7 @@ fn workspace_restore_rebinds_panes_and_keeps_the_default_layout_on_legacy_json()
     #[cfg(feature = "backend-wgpu")]
     use crate::session::gpu::GpuOwnership;
     use crate::session::{HostConfig, HostSession};
-    use dockspace::host::LogicalPaintOutcome;
-    use dockspace::model::{DockspaceLayout, DockspaceNode, ItemId};
-    use dockspace::runtime::persistence::{DockspaceDocumentBootstrap, DockspaceDocumentId};
+    use dockspace::{DockLayout, DockNode, ItemId, ItemKeyMap};
     use fret_core::behaviors::KeepLifecycle;
 
     struct App;
@@ -1705,28 +1696,25 @@ fn workspace_restore_rebinds_panes_and_keeps_the_default_layout_on_legacy_json()
     let mut original = session();
     assert!(original.add_tab(old_preview, surface(), KeepLifecycle::Keep));
     let document = || {
-        let mut bootstrap =
-            DockspaceDocumentBootstrap::new(DockspaceDocumentId::from_name("test-editor"));
-        let editor_item = bootstrap.ensure_item("editor").unwrap();
-        let preview_item = bootstrap.ensure_item("preview").unwrap();
-        let tabs =
-            DockspaceNode::tabs_with_selection([editor_item, preview_item], Some(preview_item))
-                .unwrap();
-        let layout = DockspaceLayout::single(tabs).unwrap();
-        (bootstrap, layout, editor_item, preview_item)
+        let mut keys = ItemKeyMap::new();
+        let editor_item = keys.ensure_item("editor");
+        let preview_item = keys.ensure_item("preview");
+        let tabs = DockNode::tabs([editor_item, preview_item]).with_selected(1);
+        let layout = DockLayout::single(tabs);
+        (keys, layout, editor_item, preview_item)
     };
-    let (bootstrap, layout, editor_item, preview_item) = document();
+    let (keys, layout, editor_item, preview_item) = document();
     assert_eq!(preview_item.get(), old_preview.0);
     assert!(
         original
-            .set_dockspace_document(layout, bootstrap, [(editor_item, SURFACE)])
+            .set_dockspace_document(layout, keys, [(editor_item, SURFACE)])
             .is_err()
     );
-    let (bootstrap, layout, editor_item, preview_item) = document();
+    let (keys, layout, editor_item, preview_item) = document();
     original
         .set_dockspace_document(
             layout,
-            bootstrap,
+            keys,
             [(editor_item, SURFACE), (preview_item, old_preview)],
         )
         .unwrap();
@@ -1736,9 +1724,7 @@ fn workspace_restore_rebinds_panes_and_keeps_the_default_layout_on_legacy_json()
     assert!(restored.add_tab(old_preview, surface(), KeepLifecycle::Keep));
     assert!(restored.add_tab(preview, surface(), KeepLifecycle::Keep));
     restored
-        .set_dockspace(
-            DockspaceLayout::single(DockspaceNode::pane(ItemId::new(SURFACE.0))).unwrap(),
-        )
+        .set_dockspace(DockLayout::single(DockNode::pane(ItemId::new(SURFACE.0))))
         .unwrap();
     let lookup = |key: &str| match key {
         "editor" => Some(SURFACE),
@@ -1765,22 +1751,11 @@ fn workspace_restore_rebinds_panes_and_keeps_the_default_layout_on_legacy_json()
     restored.restore_dockspace_document(&saved, lookup).unwrap();
 
     let dock = restored.dock.as_mut().unwrap();
-    let LogicalPaintOutcome::Ready {
-        payload,
-        presentation,
-        ..
-    } = dock
+    let solved = dock
         .prepare(&App, &mut restored.text, [800.0, 600.0], 1.0)
-        .unwrap()
-    else {
-        panic!("restored workspace should be paintable")
-    };
+        .unwrap();
     let mapping = crate::session::SurfaceCoordinates::new([800, 600], 1.0, 1.0).mapping();
-    assert!(
-        dock.publish(&payload, presentation, mapping, true)
-            .unwrap()
-            .0
-    );
+    dock.commit_presentation(solved, mapping);
     assert_eq!(dock.open_surfaces(), [SURFACE, preview]);
     assert!(dock.placement(preview).is_some());
     assert!(dock.placement(old_preview).is_none());

@@ -133,8 +133,6 @@ layer components {
         width: 16px
         flex-shrink: 0
         bg: $(surface.control)
-        inset-shadow-color: $(rim.highlight)
-        inset-shadow-spread: 1px
         border-start-width: 2
         border-color: $(border.control)
         color: $(text.secondary)
@@ -410,7 +408,7 @@ template WorkbenchInspector {
                     path: "M6 3h12m-9 0v6l-3 3v2h12v-2l-3-3V3m-3 11v7"
                     width: 13px
                     height: 13px
-                    stroke-width: 1.6
+                    stroke-width: 2
                     color: pinned ? $(accent.text) : $(text.secondary)
                     pointer-filter: "ignore-tree"
                 }

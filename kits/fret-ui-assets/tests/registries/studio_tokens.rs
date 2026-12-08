@@ -44,6 +44,9 @@ pub(super) const STUDIO_EXTRA_TOKENS: &[&str] = &[
     "radius.xs",
     "picker.marker-light",
     "picker.marker-dark",
+    "signal.hdr.accent",
+    "signal.hdr.warning",
+    "signal.hdr.clip",
 ];
 
 #[test]
@@ -208,7 +211,7 @@ fn studio_chrome_and_density_layers_resolve_in_the_registry_namespace() {
         }
     }
     let frame = ui.tree.style(keyed(&ui, "menu_bar")).unwrap().background;
-    assert_eq!(frame, Color::from_hex("#19191B").unwrap());
+    assert_eq!(frame, Color::from_hex("#1B1B1B").unwrap());
     let outer = ui.tree.style(keyed(&ui, "outer")).unwrap().background;
     assert_eq!(outer, Color::from_hex("#CCCCCC").unwrap());
     assert_ne!(frame, outer);

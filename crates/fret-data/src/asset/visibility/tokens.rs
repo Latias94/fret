@@ -320,14 +320,17 @@ impl TokenLinks {
                         });
                 let entry_theme = entry_themes.contains(&theme.span);
                 if file != owner && (companion || entry_theme) {
-                    // An unprojected palette can supply the package's public roles to
-                    // components imported under their own aliases.
-                    if companion && entry_theme && dependency.namespace.is_empty() {
-                        PaletteChoice {
+                    // Projected entry themes supply companion stories in the same
+                    // projection, and unprojected themes also supply aliased components.
+                    if companion && entry_theme {
+                        let choice = PaletteChoice {
                             priority: PalettePriority::Theme,
                             path: Some(path.clone()),
+                        };
+                        choice.insert(&mut links.companions.projections, key.clone());
+                        if dependency.namespace.is_empty() {
+                            choice.insert(&mut links.companions.roles, key.clone());
                         }
-                        .insert(&mut links.companions.roles, key.clone());
                     }
                     insert_unique(&mut links.package_palettes, key, path);
                 }
@@ -429,7 +432,10 @@ fn companion_imports(source: &UiBlueprint) -> FxHashMap<u32, (&str, bool)> {
 
 fn companion_root(uri: &AssetUri) -> Option<&str> {
     let (directory, name) = uri.as_str().rsplit_once('/')?;
-    if !matches!(name, "light.fret" | "dark.fret" | "high_contrast.fret") {
+    if !matches!(
+        name,
+        "light.fret" | "dark.fret" | "slate_dark.fret" | "high_contrast.fret"
+    ) {
         return None;
     }
     let root = if directory == "themes" {
@@ -717,11 +723,25 @@ impl UiBlueprint {
         local
             .map(SmolStr::as_str)
             .or_else(|| {
-                self.token_links
-                    .package_palettes
-                    .get(&palette_key(self, file, projected.as_ref().into()))
-                    .and_then(Option::as_ref)
-                    .map(SmolStr::as_str)
+                if uri.package_id().is_none() && uri.scheme().is_none() {
+                    let projected: SmolStr = projected.as_ref().into();
+                    std::iter::successors(Some(uri.as_str()), |path| {
+                        (!path.is_empty()).then(|| path.rsplit_once('/').map_or("", |(dir, _)| dir))
+                    })
+                    .find_map(|dir| {
+                        self.token_links
+                            .package_palettes
+                            .get(&(dir.into(), projected.clone()))
+                            .and_then(Option::as_ref)
+                            .map(SmolStr::as_str)
+                    })
+                } else {
+                    self.token_links
+                        .package_palettes
+                        .get(&palette_key(self, file, projected.as_ref().into()))
+                        .and_then(Option::as_ref)
+                        .map(SmolStr::as_str)
+                }
             })
             .or_else(|| self.token_links.companions.resolve(uri, &projected, name))
             .or_else(|| {

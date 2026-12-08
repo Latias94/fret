@@ -202,3 +202,67 @@ fn gesture_storms_settle_each_edit_once_and_retire_stale_leases() {
     assert_eq!(observed.edit_cancels, 2);
     assert_eq!(observed.retired_edit_occupants, 2);
 }
+
+#[test]
+fn seat_storms_preserve_four_seat_isolation_and_disconnects() {
+    let (_, observed) = stateful_ui(include_bytes!("../corpus/stateful_ui/seat-storms"));
+    assert_eq!(observed.seat_storms, 6, "{observed:?}");
+    assert!(observed.seat_disconnects >= 4, "{observed:?}");
+}
+
+#[test]
+fn mid_drag_reload_and_escape_cancel_cleanly_roll_back_leases() {
+    let (_, observed) = stateful_ui(include_bytes!("../corpus/stateful_ui/drag-reload-escape"));
+    assert_eq!(observed.drag_reload_escapes, 4, "{observed:?}");
+    assert_eq!(observed.edit_begins, 4, "{observed:?}");
+    assert_eq!(observed.edit_commits, 0, "{observed:?}");
+    assert_eq!(observed.edit_cancels, 4, "{observed:?}");
+}
+
+#[test]
+fn virtual_filter_cycles_preserve_scroll_anchor_and_pins() {
+    let (_, observed) = stateful_ui(include_bytes!("../corpus/stateful_ui/virtual-filter-cycle"));
+    assert_eq!(observed.virtual_filter_cycles, 3, "{observed:?}");
+    assert!(observed.offscreen_list_pin, "{observed:?}");
+}
+
+#[test]
+fn live_preference_toggles_preserve_open_overlay_invariants() {
+    let (_, observed) = stateful_ui(include_bytes!(
+        "../corpus/stateful_ui/preferences-mid-overlay"
+    ));
+    assert_eq!(observed.preference_toggles, 4, "{observed:?}");
+    assert_eq!(observed.preference_toggles_with_overlay, 4, "{observed:?}");
+    assert_eq!(observed.overlay_anchor_retirements, 1, "{observed:?}");
+}
+
+#[test]
+fn ime_preedit_survives_external_replacement_and_recovers_on_cancel() {
+    let (_, observed) = stateful_ui(include_bytes!("../corpus/stateful_ui/ime-external-replace"));
+    assert_eq!(observed.ime_external_replaces, 2, "{observed:?}");
+    assert_eq!(observed.immediate_receipts, 1, "{observed:?}");
+}
+
+#[test]
+fn accesskit_roundtrips_drive_focus_and_numeric_settlement() {
+    assert_eq!(stateful_ui(&[43, 0]).1.accesskit_actions, 1, "prefix 1");
+    assert_eq!(
+        stateful_ui(&[43, 0, 43, 2]).1.accesskit_actions,
+        2,
+        "prefix 2"
+    );
+    assert_eq!(
+        stateful_ui(&[43, 0, 43, 2, 43, 3]).1.accesskit_actions,
+        3,
+        "prefix 3"
+    );
+    assert_eq!(
+        stateful_ui(&[43, 0, 43, 2, 43, 3, 43, 4])
+            .1
+            .accesskit_actions,
+        4,
+        "prefix 4"
+    );
+    let (_, observed) = stateful_ui(include_bytes!("../corpus/stateful_ui/accesskit-roundtrip"));
+    assert_eq!(observed.accesskit_actions, 5, "{observed:?}");
+}

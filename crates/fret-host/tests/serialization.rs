@@ -31,112 +31,112 @@ fn render_values_round_trip_with_named_geometry_and_material_identity() {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod docking {
-    use dockspace::geometry::LogicalRect;
-    use dockspace::host::{LogicalHost, LogicalPaintOutcome, SurfaceMetrics};
-    use dockspace::model::{
-        DockspaceAxis, DockspaceLayout, DockspaceNode, DockspaceRootLayout, DockspaceSurfaceLayout,
-        RootId, SurfaceId,
+    use dockspace::{
+        Axis, DefaultMetrics, DockDocument, DockError, DockLayout, DockNode, DockPolicy, DockRoot,
+        DockSurface, Dockspace, DragSource, ExternalKey, ItemKeyMap, LayoutDirection, LogicalRect,
+        RootId, SurfaceId, TabKey, UnknownKeyPolicy,
     };
-    use dockspace::policy::DockPolicy;
-    use dockspace::runtime::persistence::{
-        DockspaceDocumentBootstrap, DockspaceDocumentId, DockspacePersistenceErrorKind,
-    };
-    use dockspace::runtime::{DockspaceSession, paint::SurfacePresentationResult};
 
     const PRIMARY: SurfaceId = SurfaceId::new(1);
 
     #[test]
     fn document_json_restores_selected_tabs_and_contained_panes_by_external_key() {
-        let document = DockspaceDocumentId::from_name("fret-host-test-workspace");
-        let mut bootstrap = DockspaceDocumentBootstrap::new(document);
-        let editor = bootstrap.ensure_item("editor").unwrap();
-        let preview = bootstrap.ensure_item("preview").unwrap();
-        let inspector = bootstrap.ensure_item("inspector").unwrap();
-        let output = bootstrap.ensure_item("output").unwrap();
-        let layout = DockspaceLayout::new([DockspaceSurfaceLayout::new(
+        let mut keys = ItemKeyMap::new();
+        let editor = keys.ensure_item("editor");
+        let preview = keys.ensure_item("preview");
+        let inspector = keys.ensure_item("inspector");
+        let output = keys.ensure_item("output");
+        let layout = DockLayout::new([DockSurface::new(
             PRIMARY,
-            DockspaceRootLayout::new(
+            DockRoot::new(
                 RootId::new(1),
-                DockspaceNode::split(
-                    DockspaceAxis::Horizontal,
+                DockNode::split(
+                    Axis::Horizontal,
                     [
-                        (
-                            DockspaceNode::tabs_with_selection([editor, preview], Some(preview))
-                                .unwrap(),
-                            3.0,
-                        ),
-                        (DockspaceNode::tabs([inspector, output]), 1.0),
+                        (DockNode::tabs([editor, preview]).with_selected(1), 3.0),
+                        (DockNode::tabs([inspector, output]), 1.0),
                     ],
                 )
                 .unwrap(),
             ),
         )])
         .unwrap();
-        let mut policy = DockPolicy::default();
-        policy.set_allow_contained_floating(true);
-        let session =
-            DockspaceSession::from_persistent_layout(layout, policy.clone(), bootstrap).unwrap();
-        let mut host = LogicalHost::new(session).unwrap();
-        let mut metrics = SurfaceMetrics::new(LogicalRect::new(0.0, 0.0, 900.0, 600.0).unwrap());
-        let LogicalPaintOutcome::Ready { presentation, .. } =
-            host.paint_display_list(PRIMARY, &mut metrics).unwrap()
-        else {
-            panic!("initial logical workspace should be paintable")
+        let policy = DockPolicy {
+            allow_contained_floating: true,
+            allow_multiview: false,
+            ..DockPolicy::default()
         };
-        host.finish_presentation(presentation, SurfacePresentationResult::Presented)
+        let mut dock = Dockspace::from_layout(layout, policy.clone()).unwrap();
+        let bounds = LogicalRect::new(0.0, 0.0, 900.0, 600.0).unwrap();
+        let loc = dock.item_location(output).unwrap();
+        dock.float_source(
+            DragSource::Tab {
+                tabs: loc.node,
+                key: TabKey::Item(output),
+            },
+            PRIMARY,
+            LogicalRect::new(120.0, 80.0, 320.0, 220.0).unwrap(),
+            None,
+        )
+        .unwrap();
+        let json = dock
+            .save_document(&keys, Some(1))
+            .unwrap()
+            .to_json_pretty()
             .unwrap();
-        let mut frame = host.session_mut().begin_host_frame().unwrap();
-        frame.float_item_current(output, PRIMARY).unwrap();
-        frame.commit().unwrap();
-        let json = host.session_mut().save_document_json().unwrap();
 
-        let recognized = |id, key: &str| {
-            id == document && matches!(key, "editor" | "preview" | "inspector" | "output")
-        };
-        let restored = DockspaceSession::from_document_json(&json, policy, recognized).unwrap();
-        for (key, item) in [
-            ("editor", editor),
-            ("preview", preview),
-            ("inspector", inspector),
-            ("output", output),
+        let doc = DockDocument::from_json(&json).unwrap();
+        assert_eq!(doc.app_version, Some(1));
+        let mut restored_keys = ItemKeyMap::new();
+        let (restored_layout, report) = doc
+            .into_layout_with_policy(&mut restored_keys, UnknownKeyPolicy::KeepVisible, |key| {
+                matches!(key.as_str(), "editor" | "preview" | "inspector" | "output")
+            })
+            .unwrap();
+        assert!(report.unknown_keys.is_empty());
+        let restored_editor = restored_keys.id_of(&ExternalKey::from("editor")).unwrap();
+        let restored_preview = restored_keys.id_of(&ExternalKey::from("preview")).unwrap();
+        let restored_inspector = restored_keys
+            .id_of(&ExternalKey::from("inspector"))
+            .unwrap();
+        let restored_output = restored_keys.id_of(&ExternalKey::from("output")).unwrap();
+        for (name, id) in [
+            ("editor", restored_editor),
+            ("preview", restored_preview),
+            ("inspector", restored_inspector),
+            ("output", restored_output),
         ] {
-            assert_eq!(restored.item_id_for_external_key(key), Some(item));
-            assert_eq!(restored.external_key_for_item(item), Some(key));
+            assert_eq!(
+                restored_keys.key_of(id).map(ExternalKey::as_str),
+                Some(name)
+            );
         }
-        assert_eq!(restored.next_document_generation(), Some(1));
 
-        let mut restored = LogicalHost::new(restored).unwrap();
-        let LogicalPaintOutcome::Ready {
-            payload,
-            presentation,
-            ..
-        } = restored.paint_display_list(PRIMARY, &mut metrics).unwrap()
-        else {
-            panic!("restored logical workspace should be paintable")
-        };
-        assert_eq!(
-            payload.panes().map(|pane| pane.item).collect::<Vec<_>>(),
-            [preview, inspector, output]
-        );
-        assert_eq!(payload.contained_frames().count(), 1);
-        assert_eq!(payload.splitters().count(), 1);
-        restored
-            .finish_presentation(presentation, SurfacePresentationResult::Presented)
+        let restored = Dockspace::from_layout(restored_layout, policy).unwrap();
+        let solved = restored
+            .solve(PRIMARY, bounds, LayoutDirection::Ltr, &DefaultMetrics)
             .unwrap();
+        assert_eq!(
+            solved.all_panes().map(|pane| pane.item).collect::<Vec<_>>(),
+            [restored_preview, restored_inspector, restored_output]
+        );
+        assert_eq!(solved.contained.len(), 1);
+        assert_eq!(solved.all_splitters().count(), 1);
     }
 
     #[test]
-    fn future_workspace_version_is_a_typed_restore_error() {
-        let future = format!("[{}, {{}}]", u32::MAX);
-        let error = DockspaceSession::from_document_json(
-            future.as_bytes(),
-            DockPolicy::default(),
-            |_, _| panic!("unsupported documents should be rejected before key recognition"),
-        )
-        .expect_err("future documents must be rejected");
-        assert_eq!(
-            error.kind(),
-            DockspacePersistenceErrorKind::UnsupportedVersion
+    fn future_workspace_version_is_rejected_before_key_recognition() {
+        let future = format!(r#"{{"schema_version":{},"surfaces":[]}}"#, u32::MAX);
+        let doc = DockDocument::from_json(&future).unwrap();
+        let mut keys = ItemKeyMap::new();
+        let error = doc
+            .into_layout(&mut keys, |_| {
+                panic!("unsupported documents should be rejected before key recognition")
+            })
+            .expect_err("future documents must be rejected");
+        assert!(
+            matches!(error, DockError::Persistence(ref msg) if msg.contains("schema version")),
+            "expected schema version persistence error, got {error:?}"
         );
     }
 }

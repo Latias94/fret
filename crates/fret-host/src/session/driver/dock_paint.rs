@@ -1,11 +1,12 @@
-use dockspace::geometry::LogicalRect;
-use dockspace::host::{
-    OwnedDropAffordanceTarget, OwnedRootKind, SurfaceDisplayStep, SurfaceMetrics,
+use std::collections::BTreeMap;
+
+use dockspace::{
+    DropZone, LogicalRect, NodeId, SolvedEdgeDock, SolvedFloating, SolvedOverlay, SolvedSplitter,
+    SolvedTabs, SurfaceId, TabMemberInfo,
 };
-use dockspace::model::{SurfaceId, TabLabel};
-use dockspace::runtime::paint::{DockspaceDropDirection, DockspaceDropEligibility};
 use fret_core::text::TextLayoutCache;
-use fret_dockspace::{DockPainter, FretSurfaceMeasurer, PanePlacement, TabTextNodes};
+use fret_dockspace::dockspace_chrome::SolvedTabStrip;
+use fret_dockspace::{DockPainter, PanePlacement, SolvedOpenPopup, TabLabelMeasurer, TabTextNodes};
 use fret_render::{
     BorderWidths, BoxShadow, ClipShape, Color, Corners, DrawCmd, DrawList, GlyphRunSource,
     Gradient, GradientView, QuadDecoration, QuadPaint, Rect, SurfaceMapping,
@@ -113,6 +114,7 @@ pub(super) struct Painter<'a, F> {
     pub(super) list: &'a mut DrawList,
     pub(super) text: &'a mut TextLayoutCache,
     pub(super) titles: &'a mut TabTextNodes,
+    pub(super) strips: &'a BTreeMap<NodeId, SolvedTabStrip>,
     pub(super) scale: f32,
     pub(super) palette: DockPalette,
     pub(super) pane: F,
@@ -151,7 +153,7 @@ const GUIDE_CUE_EDGE_FRACTION: f32 = 0.38;
 const GUIDE_DISABLED_FILL_OPACITY: f32 = 0.35;
 const GUIDE_DISABLED_CUE_OPACITY: f32 = 0.5;
 
-fn describe_guide_cue(direction: DockspaceDropDirection, button: Rect) -> (Rect, Rect) {
+fn describe_guide_cue(zone: DropZone, button: Rect) -> (Rect, Rect) {
     let pane = shrink_rect(button, GUIDE_CUE_INSET);
     let inner = shrink_rect(pane, 2.0);
     let width = (inner.width * GUIDE_CUE_EDGE_FRACTION)
@@ -160,8 +162,8 @@ fn describe_guide_cue(direction: DockspaceDropDirection, button: Rect) -> (Rect,
     let height = (inner.height * GUIDE_CUE_EDGE_FRACTION)
         .max(1.0)
         .min(inner.height);
-    let emphasis = match direction {
-        DockspaceDropDirection::Center => {
+    let emphasis = match zone {
+        DropZone::Center => {
             let cw = inner.width * 0.62;
             let ch = inner.height * 0.62;
             Rect::new(
@@ -171,12 +173,10 @@ fn describe_guide_cue(direction: DockspaceDropDirection, button: Rect) -> (Rect,
                 ch,
             )
         }
-        DockspaceDropDirection::Left => Rect::new(inner.x, inner.y, width, inner.height),
-        DockspaceDropDirection::Right => {
-            Rect::new(inner.x + inner.width - width, inner.y, width, inner.height)
-        }
-        DockspaceDropDirection::Top => Rect::new(inner.x, inner.y, inner.width, height),
-        DockspaceDropDirection::Bottom => Rect::new(
+        DropZone::Left => Rect::new(inner.x, inner.y, width, inner.height),
+        DropZone::Right => Rect::new(inner.x + inner.width - width, inner.y, width, inner.height),
+        DropZone::Top => Rect::new(inner.x, inner.y, inner.width, height),
+        DropZone::Bottom => Rect::new(
             inner.x,
             inner.y + inner.height - height,
             inner.width,
@@ -204,6 +204,20 @@ impl<F> Painter<'_, F> {
         );
     }
 
+    fn fill_framed(&mut self, bounds: LogicalRect, color: Color, border: Color) {
+        self.list.push_quad(
+            rect(bounds),
+            color,
+            BorderWidths::all(1.0),
+            1.0,
+            QuadPaint {
+                border_color: border,
+                corners: Corners::all(4.0),
+                decoration: None,
+            },
+        );
+    }
+
     fn fill_preview(&mut self, bounds: LogicalRect) {
         self.list.push_quad(
             rect(bounds),
@@ -218,24 +232,14 @@ impl<F> Painter<'_, F> {
         );
     }
 
-    fn drop_guide_target(&mut self, target: &OwnedDropAffordanceTarget) {
-        self.paint_drop_guide_button(
-            target.direction,
-            target.draw_bounds,
-            target.is_active,
-            target.eligibility,
-        );
-    }
-
     fn paint_drop_guide_button(
         &mut self,
-        direction: DockspaceDropDirection,
+        zone: DropZone,
         draw_bounds: LogicalRect,
         active: bool,
-        eligibility: DockspaceDropEligibility,
+        eligible: bool,
     ) {
         let button = rect(draw_bounds);
-        let eligible = eligibility == DockspaceDropEligibility::Eligible;
         let base_fill = if active {
             self.palette.guide_active_fill
         } else {
@@ -292,7 +296,7 @@ impl<F> Painter<'_, F> {
             },
         );
 
-        let (cue_rect, emphasis_rect) = describe_guide_cue(direction, button);
+        let (cue_rect, emphasis_rect) = describe_guide_cue(zone, button);
         self.list.push_quad(
             cue_rect,
             Color::TRANSPARENT,
@@ -317,22 +321,11 @@ impl<F> Painter<'_, F> {
         );
     }
 
-    fn label(
-        &mut self,
-        key: dockspace::model::TabKey,
-        label: TabLabel<'_>,
-        bounds: LogicalRect,
-        clip: LogicalRect,
-    ) {
-        let mut measurer = FretSurfaceMeasurer::new(
-            self.text,
-            self.titles,
-            chrome_text_style(),
-            self.scale,
-            SurfaceMetrics::new(bounds),
-        );
+    fn label(&mut self, member: &TabMemberInfo, bounds: LogicalRect, clip: LogicalRect) {
+        let mut measurer =
+            TabLabelMeasurer::new(self.text, self.titles, chrome_text_style(), self.scale);
         let bounds = rect(bounds);
-        let glyphs = measurer.glyphs_with_width(key, label, Some(bounds.width));
+        let glyphs = measurer.glyphs_with_width(member, Some(bounds.width));
         self.list
             .push(DrawCmd::PushClip(ClipShape::rect(rect(clip))));
         self.list.push_glyph_run_at(
@@ -362,100 +355,164 @@ where
 {
     type Error = HostError;
 
-    fn paint_step(
+    fn paint_edge_dock(
         &mut self,
-        surface: SurfaceId,
-        step: &SurfaceDisplayStep,
+        _surface: SurfaceId,
+        dock: &SolvedEdgeDock,
     ) -> Result<(), HostError> {
-        use SurfaceDisplayStep::*;
-        use dockspace::runtime::paint::TabStripControlKind;
+        let bounds = if dock.open {
+            dock.bounds
+        } else {
+            dock.collapsed_strip_bounds.unwrap_or(dock.bounds)
+        };
+        self.fill(bounds, self.palette.chrome);
+        Ok(())
+    }
+
+    fn paint_floating_frame(
+        &mut self,
+        _surface: SurfaceId,
+        floating: &SolvedFloating,
+    ) -> Result<(), HostError> {
+        self.fill_framed(
+            floating.outer_bounds,
+            self.palette.chrome,
+            if floating.is_frontmost {
+                self.palette.guide_active_border
+            } else {
+                self.palette.guide_border
+            },
+        );
+        self.fill(
+            floating.title_bounds,
+            if floating.is_frontmost {
+                self.palette.selected
+            } else {
+                self.palette.chrome
+            },
+        );
+        Ok(())
+    }
+
+    fn paint_tabs_chrome(
+        &mut self,
+        _surface: SurfaceId,
+        tabs: &SolvedTabs,
+        strip: Option<&SolvedTabStrip>,
+    ) -> Result<(), HostError> {
         let palette = self.palette;
-        match step {
-            Tabs(tabs) => self.fill(tabs.clip, palette.chrome),
-            TabBar(bar) => self.fill(bar.bounds, palette.chrome),
-            Tab(tab) => {
-                if tab.selected {
-                    self.fill(tab.visible_bounds, palette.selected);
-                }
-                self.label(
-                    tab.key,
-                    tab.label.as_borrowed(),
-                    tab.text_layout_bounds,
-                    tab.text_bounds,
-                );
-                if let Some(close) = tab.close_visual_bounds {
-                    self.control(close, &CLOSE);
-                }
+        self.fill(tabs.bounds, palette.chrome);
+        let Some(strip) = strip else {
+            return Ok(());
+        };
+        self.fill(strip.header_bounds, palette.chrome);
+        for tab in &strip.tabs {
+            if tab.selected {
+                self.fill(tab.visible_bounds, palette.selected);
             }
-            Splitter(split) => self.fill(split.draw_bounds, palette.chrome),
-            TabStripControl(control) => {
-                self.fill(
-                    control.bounds,
-                    if control.menu_open {
-                        palette.selected
-                    } else {
-                        palette.chrome
-                    },
-                );
-                let icon = match control.kind {
-                    TabStripControlKind::ScrollBackward => &LEFT,
-                    TabStripControlKind::ScrollForward => &RIGHT,
-                    _ => &MENU,
-                };
-                self.control(control.bounds, icon);
+            if let Some(member) = tabs.members.iter().find(|m| m.key == tab.key) {
+                self.label(member, tab.text_bounds, tab.text_bounds);
             }
-            ContainedControls { frame, .. } => {
-                self.fill(
-                    frame.title_bounds,
-                    if frame.is_frontmost {
-                        palette.selected
-                    } else {
-                        palette.chrome
-                    },
-                );
-                if let Some(close) = frame.close_bounds {
-                    self.control(close, &CLOSE);
-                }
+            if let Some(close) = tab.close_bounds {
+                self.control(close, &CLOSE);
             }
-            RootBegin { root, paint } if !paint.is_source_gap() => {
-                if let OwnedRootKind::Contained(frame) = &root.kind {
-                    self.fill(frame.outer_bounds, palette.chrome);
-                }
-            }
-            PresentationMenuAnchor(anchor) => self.control(anchor.bounds, &MENU),
-            PopupMenu(menu) => {
-                self.fill(menu.bounds, palette.chrome);
-                for row in &menu.rows {
-                    if let Some(clip) = row.interaction_bounds {
-                        if row.selected || row.focused {
-                            self.fill(clip, palette.selected);
-                        }
-                        self.label(row.key, row.label.as_borrowed(), row.bounds, clip);
-                    }
-                }
-            }
-            DragPreview(preview) if !preview.is_layout_projected => {
-                if let Some((owner, bounds)) = preview.logical_rect()
-                    && owner == surface
-                {
-                    self.fill_preview(bounds);
-                }
-            }
-            ContainedTransformPreview(preview) if !preview.is_layout_projected => {
-                self.fill_preview(preview.rect)
-            }
-            DropGuide(guide) => {
-                for target in guide.active_targets() {
-                    self.drop_guide_target(target);
-                }
-            }
-            _ => {}
         }
+        if let Some(bounds) = strip.scroll_backward {
+            self.fill(bounds, palette.chrome);
+            self.control(bounds, &LEFT);
+        }
+        if let Some(bounds) = strip.scroll_forward {
+            self.fill(bounds, palette.chrome);
+            self.control(bounds, &RIGHT);
+        }
+        if let Some(bounds) = strip.overflow_menu {
+            self.fill(bounds, palette.chrome);
+            self.control(bounds, &MENU);
+        }
+        Ok(())
+    }
+
+    fn paint_splitter(
+        &mut self,
+        _surface: SurfaceId,
+        splitter: &SolvedSplitter,
+    ) -> Result<(), HostError> {
+        self.fill(splitter.draw_bounds, self.palette.chrome);
         Ok(())
     }
 
     fn paint_pane(&mut self, placement: PanePlacement) -> Result<(), HostError> {
         (self.pane)(placement, self.list, self.text)
+    }
+
+    fn paint_overlay(
+        &mut self,
+        _surface: SurfaceId,
+        overlay: &SolvedOverlay,
+    ) -> Result<(), HostError> {
+        if let Some(preview) = overlay.drop_preview {
+            self.fill_preview(preview);
+        }
+        if let Some(floating) = overlay.floating_preview {
+            self.fill_preview(floating);
+        }
+        if let Some(gap) = overlay.tab_gap {
+            let marker_x = self
+                .strips
+                .get(&gap.tabs_node)
+                .and_then(|strip| {
+                    strip
+                        .tabs
+                        .iter()
+                        .find(|tab| tab.ordinal == gap.index)
+                        .map(|tab| tab.visible_bounds.x())
+                        .or_else(|| strip.tabs.last().map(|tab| tab.visible_bounds.max().x()))
+                })
+                .unwrap_or_else(|| gap.header_bounds.x());
+            let clamped_x = marker_x.clamp(
+                gap.header_bounds.x(),
+                (gap.header_bounds.max().x() - 2.0).max(gap.header_bounds.x()),
+            );
+            if let Ok(bar) = LogicalRect::new(
+                clamped_x,
+                gap.header_bounds.y() + 2.0,
+                2.0,
+                (gap.header_bounds.height() - 4.0).max(2.0),
+            ) {
+                self.fill(bar, self.palette.preview_border);
+            }
+        }
+        for cluster in &overlay.guide_clusters {
+            for button in &cluster.buttons {
+                self.paint_drop_guide_button(
+                    button.zone,
+                    button.bounds,
+                    button.active,
+                    button.enabled,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn paint_popup(
+        &mut self,
+        _surface: SurfaceId,
+        popup: &SolvedOpenPopup,
+    ) -> Result<(), HostError> {
+        let palette = self.palette;
+        self.fill_framed(popup.menu.bounds, palette.chrome, palette.guide_border);
+        for row in &popup.menu.rows {
+            if let Some(clip) = row.visible_bounds {
+                if row.selected {
+                    self.fill(clip, palette.selected);
+                }
+                if let Some(member) = popup.members.iter().find(|m| m.key == row.key) {
+                    self.label(member, row.bounds, clip);
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -724,30 +781,22 @@ pub(super) fn compose_pane(
 #[cfg(all(test, feature = "backend-cpu"))]
 #[test]
 fn dock_composition_uses_the_content_origin_and_clip_at_native_scale() {
-    use dockspace::{
-        host::{LogicalHost, LogicalPaintOutcome},
-        model::{DockspaceAxis, DockspaceLayout, DockspaceNode, ItemId},
-        policy::DockPolicy,
-        runtime::paint::SurfacePresentationResult,
-    };
+    use dockspace::{Axis, DockLayout, DockNode, DockPolicy, Dockspace, ItemId, LayoutDirection};
     use fret_core::{UiScalePolicy, UiScaleSnap};
     use fret_cpu::{CpuTarget, CpuUiRenderer};
+    use fret_dockspace::{DockChromeState, StaticMetrics};
     use fret_render::DamageRegion;
 
     let surface = SurfaceId::new(1);
     let [scene, console, preview] = [1, 2, 3].map(ItemId::new);
-    let layout = DockspaceLayout::single(
-        DockspaceNode::equal_split(
-            DockspaceAxis::Horizontal,
-            [
-                DockspaceNode::tabs([scene, preview]),
-                DockspaceNode::pane(console),
-            ],
+    let layout = DockLayout::single(
+        DockNode::equal_split(
+            Axis::Horizontal,
+            [DockNode::tabs([scene, preview]), DockNode::pane(console)],
         )
         .unwrap(),
-    )
-    .unwrap();
-    let mut host = LogicalHost::from_layout(layout, DockPolicy::default()).unwrap();
+    );
+    let dock = Dockspace::from_layout(layout, DockPolicy::default()).unwrap();
     let size = [640, 480];
     let mapping = UiScalePolicy::ContainAspect {
         reference: [320.0, 180.0],
@@ -760,22 +809,29 @@ fn dock_composition_uses_the_content_origin_and_clip_at_native_scale() {
         Default::default(),
     );
     let [width, height] = mapping.logical_size();
-    let mut metrics =
-        SurfaceMetrics::new(LogicalRect::new(0.0, 0.0, width.into(), height.into()).unwrap());
-    let LogicalPaintOutcome::Ready {
-        payload,
-        presentation,
-        ..
-    } = host.paint_display_list(surface, &mut metrics).unwrap()
-    else {
-        panic!("dock layout should be ready to compose");
-    };
+    let bounds = LogicalRect::new(0.0, 0.0, width.into(), height.into()).unwrap();
     let mut text = TextLayoutCache::new();
     text.register_font_bytes(ttf_noto_sans::REGULAR);
     let mut titles = TabTextNodes::new();
     for (item, title) in [(scene, "Scene"), (console, "Console"), (preview, "Preview")] {
         titles.set_title(item, title);
     }
+    let mut chrome = DockChromeState::new();
+    let metrics = StaticMetrics::default();
+    let solved = {
+        let mut measurer =
+            TabLabelMeasurer::new(&mut text, &mut titles, chrome_text_style(), mapping.scale());
+        chrome
+            .solve(
+                &dock,
+                surface,
+                bounds,
+                LayoutDirection::Ltr,
+                &metrics,
+                &mut measurer,
+            )
+            .unwrap()
+    };
     let mut list = DrawList::new();
     list.set_font_scope(text.font_scope());
     let pane_ink = |item| {
@@ -794,12 +850,13 @@ fn dock_composition_uses_the_content_origin_and_clip_at_native_scale() {
             1.0,
             QuadPaint::default(),
         );
-        fret_dockspace::paint_display_list(
-            &payload,
+        fret_dockspace::paint_surface(
+            &solved,
             &mut Painter {
                 list,
                 text: &mut text,
                 titles: &mut titles,
+                strips: solved.strips(),
                 scale: mapping.scale(),
                 palette: DockPalette::dark(),
                 pane: |pane: PanePlacement, list: &mut DrawList, _: &mut TextLayoutCache| {
@@ -823,8 +880,6 @@ fn dock_composition_uses_the_content_origin_and_clip_at_native_scale() {
         )
     })
     .unwrap();
-    host.finish_presentation(presentation, SurfacePresentationResult::Presented)
-        .unwrap();
     let [width, height] = size;
     let stride = width as usize * 4;
     let mut pixels = vec![0; stride * height as usize];
@@ -856,8 +911,7 @@ fn dock_composition_uses_the_content_origin_and_clip_at_native_scale() {
         [12, 16, 20, 255]
     );
     assert_ne!(pixel(10, content.y as u32), [12, 16, 20, 255]);
-    for pane in payload.panes() {
-        let pane = PanePlacement::from_owned(surface, pane);
+    for &pane in solved.panes() {
         let point = [pane.layout_bounds.x + 20.0, pane.layout_bounds.y + 20.0];
         let [x, y] = mapping.physical_point(point);
         let [red, green, blue] = pane_ink(pane.item);
@@ -880,6 +934,7 @@ fn drop_guide_renders_five_way_directional_cues_in_dark_and_light() {
     let mut list = DrawList::new();
     let mut text = TextLayoutCache::new();
     let mut titles = TabTextNodes::new();
+    let strips = BTreeMap::new();
 
     // Left half: Dark theme backdrop + 5-way compass (Center active).
     // Right half: Light theme backdrop + 5-way compass (Right active, Bottom rejected).
@@ -901,62 +956,54 @@ fn drop_guide_renders_five_way_directional_cues_in_dark_and_light() {
     let compass = |ox: f64, oy: f64| {
         [
             (
-                DockspaceDropDirection::Top,
+                DropZone::Top,
                 LogicalRect::new(ox + 40.0, oy, 32.0, 32.0).unwrap(),
             ),
             (
-                DockspaceDropDirection::Left,
+                DropZone::Left,
                 LogicalRect::new(ox, oy + 40.0, 32.0, 32.0).unwrap(),
             ),
             (
-                DockspaceDropDirection::Center,
+                DropZone::Center,
                 LogicalRect::new(ox + 40.0, oy + 40.0, 32.0, 32.0).unwrap(),
             ),
             (
-                DockspaceDropDirection::Right,
+                DropZone::Right,
                 LogicalRect::new(ox + 80.0, oy + 40.0, 32.0, 32.0).unwrap(),
             ),
             (
-                DockspaceDropDirection::Bottom,
+                DropZone::Bottom,
                 LogicalRect::new(ox + 40.0, oy + 80.0, 32.0, 32.0).unwrap(),
             ),
         ]
     };
 
     for (palette, ox, active_dir, rejected_dir) in [
-        (
-            DockPalette::dark(),
-            24.0,
-            DockspaceDropDirection::Center,
-            None,
-        ),
+        (DockPalette::dark(), 24.0, DropZone::Center, None),
         (
             DockPalette::light(),
             184.0,
-            DockspaceDropDirection::Right,
-            Some(DockspaceDropDirection::Bottom),
+            DropZone::Right,
+            Some(DropZone::Bottom),
         ),
     ] {
         let mut painter = Painter {
             list: &mut list,
             text: &mut text,
             titles: &mut titles,
+            strips: &strips,
             scale: 1.0,
             palette,
             pane: |_: PanePlacement, _: &mut DrawList, _: &mut TextLayoutCache| {
                 Ok::<(), HostError>(())
             },
         };
-        for (direction, draw_bounds) in compass(ox, 24.0) {
+        for (zone, draw_bounds) in compass(ox, 24.0) {
             painter.paint_drop_guide_button(
-                direction,
+                zone,
                 draw_bounds,
-                direction == active_dir,
-                if Some(direction) == rejected_dir {
-                    DockspaceDropEligibility::Rejected
-                } else {
-                    DockspaceDropEligibility::Eligible
-                },
+                zone == active_dir,
+                Some(zone) != rejected_dir,
             );
         }
     }
@@ -983,31 +1030,26 @@ fn drop_guide_renders_five_way_directional_cues_in_dark_and_light() {
         let i = y as usize * stride + x as usize * 4;
         pixels[i..i + 4].try_into().unwrap()
     };
-    // Dark Left button at (24, 64, 32, 32): left strip (x=33, y=80) is cue ink, right interior (x=47, y=80) is card fill.
     assert_ne!(
         pixel(33, 80),
         pixel(47, 80),
         "Left compass button must paint left directional cue"
     );
-    // Dark Right button at (104, 64, 32, 32): right strip (x=127, y=80) is cue ink, left interior (x=113, y=80) is card fill.
     assert_ne!(
         pixel(127, 80),
         pixel(113, 80),
         "Right compass button must paint right directional cue"
     );
-    // Dark Top button at (64, 24, 32, 32): top strip (x=80, y=33) is cue ink, bottom interior (x=80, y=47) is card fill.
     assert_ne!(
         pixel(80, 33),
         pixel(80, 47),
         "Top compass button must paint top directional cue"
     );
-    // Dark Bottom button at (64, 104, 32, 32): bottom strip (x=80, y=127) is cue ink, top interior (x=80, y=113) is card fill.
     assert_ne!(
         pixel(80, 127),
         pixel(80, 113),
         "Bottom compass button must paint bottom directional cue"
     );
-    // Light theme chrome must be noticeably lighter than dark theme chrome.
     assert!(pixel(165, 5)[0] > 200 && pixel(5, 5)[0] < 80);
 
     if let Some(path) = std::env::var_os("FRET_COMPASS_PNG") {

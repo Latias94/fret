@@ -200,6 +200,15 @@ impl ControlState {
         self.controlled_value().draft.unwrap_or(&self.accepted)
     }
 
+    pub fn scrub_group(&self) -> Option<&str> {
+        match &self.behavior {
+            Behavior::DragNumber(number) if !number.scrub_group.is_empty() => {
+                Some(number.scrub_group.as_str())
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn projected_state(&self) -> PseudoState {
         let mut state = PseudoState::empty();
         state.set(PseudoState::INVALID, self.issue.is_some());
@@ -267,6 +276,7 @@ pub struct BaseRuntime {
     tab_close_presses: FxHashMap<(NodeId, PointerContact), tabs::MiddleTabPress>,
     radials: FxHashMap<PointerContact, ControlId>,
     radial_aims: FxHashMap<(NodeId, SeatId), SmallVec<[ControlId; 1]>>,
+    armed_captures: FxHashMap<(NodeId, SeatId), ControlId>,
     menu_bar_presses: FxHashMap<(NodeId, PointerContact), menus::MenuBarPress>,
     menu_pointer_focus: Option<menus::MenuPointerFocus>,
     delegated_menu_closes: Vec<menus::MenuSwitch>,
@@ -1012,6 +1022,9 @@ impl BaseRuntime {
         if self.controls[id].spec.kind == crate::ControlKind::RadialMenu {
             self.radials.retain(|_, owner| *owner != id);
         }
+        if matches!(self.controls[id].behavior, Behavior::InputCapture(_)) {
+            self.armed_captures.retain(|_, owner| *owner != id);
+        }
         if matches!(self.controls[id].behavior, Behavior::Tabs(_)) {
             self.tabs_count -= 1;
             self.tab_close_presses
@@ -1166,6 +1179,7 @@ impl BaseRuntime {
                     }
                     carousel::Carousel::sync_timer(self, tree, id);
                 }
+                Behavior::Typewriter(_) => typewriter::Typewriter::sync_timer(self, tree, id),
                 _ => {}
             }
         }
@@ -1357,7 +1371,7 @@ pub(crate) fn authored_order(
     path
 }
 
-fn within(tree: &UiTree, node: NodeId, root: NodeId) -> bool {
+pub(crate) fn within(tree: &UiTree, node: NodeId, root: NodeId) -> bool {
     std::iter::successors(Some(node), |&node| tree.parent(node)).any(|node| node == root)
 }
 

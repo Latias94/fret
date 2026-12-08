@@ -21,6 +21,7 @@ pub(super) struct PreviewProbe<'a> {
 pub(super) struct Settlement {
     pub sampled_frames: u32,
     pub wake: OracleFinding,
+    pub idle: WakeObservation,
 }
 
 impl PreviewProbe<'_> {
@@ -104,6 +105,7 @@ impl PreviewProbe<'_> {
                 {
                     return Ok(Settlement {
                         sampled_frames: frame - warmup,
+                        idle: current.clone(),
                         wake: wake_finding(active, &previous, current),
                     });
                 }

@@ -628,3 +628,332 @@ fn input_capture_rebinds_chords_and_cancels_without_leaking() {
         } if s.as_ref() == "Ctrl+Key(R)"
     )));
 }
+
+#[test]
+fn input_capture_intercepts_before_core_shortcuts_invalidates_on_blur_and_clears_all_seats() {
+    let source = r#"@fret(1)
+    extern bind_a: String = "settings.bind_a"
+    extern bind_b: String = "settings.bind_b"
+    action save() = "editor.save"
+    action cancel_a()
+    action cancel_b()
+    keymap {
+        @shortcut("Ctrl+S", save)
+    }
+    template Main {
+        col {
+            input_capture {
+                key: "cap_a"
+                value <=> bind_a
+                on cancel => emit cancel_a()
+                button @part(trigger) { key: "trig_a"; width: 100px; height: 32px }
+            }
+            input_capture {
+                key: "cap_b"
+                value <=> bind_b
+                on cancel => emit cancel_b()
+                button @part(trigger) { key: "trig_b"; width: 100px; height: 32px }
+            }
+            button { key: "other"; width: 100px; height: 32px }
+        }
+    }
+    "#;
+    let (mut tree, mut store, mut mounted, mut runtime) = mount_base(source);
+    let root = mounted.root();
+    let cap_a = control_id(&tree, &runtime, root, "cap_a");
+    let cap_b = control_id(&tree, &runtime, root, "cap_b");
+    let trig_a = tree.find_by_key(root, "trig_a").unwrap();
+    let trig_b = tree.find_by_key(root, "trig_b").unwrap();
+    let other = tree.find_by_key(root, "other").unwrap();
+
+    let save_stroke = KeyStroke {
+        key: KeyCode::Character("s".into()),
+        modifiers: Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        },
+        physical_key: None,
+    };
+
+    assert!(tree.set_focus_for_seat(root, SeatId::PRIMARY, trig_a));
+    send(
+        &mut runtime,
+        &mut tree,
+        &mut store,
+        root,
+        InputEvent::Confirm {
+            device: ActiveInputDevice::Keyboard,
+            seat: SeatId::PRIMARY,
+        },
+    );
+    assert!(runtime.input_capture_is_armed(cap_a));
+
+    let resp = send(
+        &mut runtime,
+        &mut tree,
+        &mut store,
+        root,
+        InputEvent::KeyDown {
+            stroke: save_stroke,
+            repeat: false,
+        },
+    );
+    assert!(resp.consumed);
+    assert!(!runtime.input_capture_is_armed(cap_a));
+    let actions = store
+        .publish_frame(&mut tree, [&mut mounted])
+        .unwrap()
+        .actions;
+    assert!(actions.iter().any(|action| matches!(
+        &action.action,
+        UiAction::SetPath {
+            mode: fret_core::EditMode::Absolute(UiValue::Str(s)),
+            ..
+        } if s.as_ref() == "Ctrl+Key(S)"
+    )));
+    assert!(
+        !actions.iter().any(|action| matches!(
+            &action.action,
+            UiAction::Trigger { action: id, .. }
+                if store.action_interner().resolve(*id) == Some("editor.save")
+        )),
+        "armed InputCapture must intercept BEFORE Core shortcuts can fire"
+    );
+
+    // Moving focus away programmatically invalidates the armed capture so the next key does NOT rebind A.
+    assert!(tree.set_focus_for_seat(root, SeatId::PRIMARY, trig_a));
+    send(
+        &mut runtime,
+        &mut tree,
+        &mut store,
+        root,
+        InputEvent::Confirm {
+            device: ActiveInputDevice::Keyboard,
+            seat: SeatId::PRIMARY,
+        },
+    );
+    assert!(runtime.input_capture_is_armed(cap_a));
+    assert!(tree.set_focus_for_seat(root, SeatId::PRIMARY, other));
+    let _ = send(
+        &mut runtime,
+        &mut tree,
+        &mut store,
+        root,
+        InputEvent::KeyDown {
+            stroke: KeyStroke::logical(KeyCode::Character("x".into()), Modifiers::default()),
+            repeat: false,
+        },
+    );
+    assert!(!runtime.input_capture_is_armed(cap_a));
+    let actions = store
+        .publish_frame(&mut tree, [&mut mounted])
+        .unwrap()
+        .actions;
+    assert!(
+        !actions
+            .iter()
+            .any(|action| matches!(&action.action, UiAction::SetPath { .. })),
+        "key after focus moved away must not commit a binding to A"
+    );
+
+    // Multi-seat WindowFocus(false) must disarm ALL armed captures on that surface.
+    let p2 = SeatId(1);
+    assert!(tree.set_focus_for_seat(root, SeatId::PRIMARY, trig_a));
+    assert!(tree.set_focus_for_seat(root, p2, trig_b));
+    send(
+        &mut runtime,
+        &mut tree,
+        &mut store,
+        root,
+        InputEvent::Confirm {
+            device: ActiveInputDevice::Gamepad,
+            seat: SeatId::PRIMARY,
+        },
+    );
+    send(
+        &mut runtime,
+        &mut tree,
+        &mut store,
+        root,
+        InputEvent::Confirm {
+            device: ActiveInputDevice::Gamepad,
+            seat: p2,
+        },
+    );
+    assert!(runtime.input_capture_is_armed(cap_a));
+    assert!(runtime.input_capture_is_armed(cap_b));
+
+    let _ = send(
+        &mut runtime,
+        &mut tree,
+        &mut store,
+        root,
+        InputEvent::WindowFocus(false),
+    );
+    assert!(!runtime.input_capture_is_armed(cap_a));
+    assert!(!runtime.input_capture_is_armed(cap_b));
+}
+
+#[test]
+fn typewriter_auto_schedules_on_mount_clears_explicit_empty_and_aligns_graphemes() {
+    let source = r#"@fret(1)
+    extern line: String = "dlg.line"
+    extern paused: Bool = "dlg.paused"
+    template Main {
+        typewriter {
+            key: "tw"
+            text: line
+            paused: paused
+            speed: 10
+            text("initial") @part(text) { key: "tw_text"; width: 120px }
+        }
+    }
+    "#;
+    let program = parse_blueprint(source)
+        .unwrap()
+        .compile(CONTROL_TAGS)
+        .unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let line_path = store.path("dlg.line");
+    let paused_path = store.path("dlg.paused");
+    let _ = store.set(line_path, "e\u{0301}X".into());
+    let _ = store.set(paused_path, false.into());
+    let mut mounted = program
+        .mount(
+            &mut tree,
+            &mut store,
+            "Main",
+            MountOptions {
+                track_changes: true,
+                ..MountOptions::default()
+            },
+        )
+        .unwrap();
+    let mut runtime = BaseRuntime::default();
+    runtime.attach(&mut tree, &mut store, &mounted).unwrap();
+    let root = mounted.root();
+    let tw_id = control_id(&tree, &runtime, root, "tw");
+    let tw_text = tree.find_by_key(root, "tw_text").unwrap();
+
+    // Regular mount WITHOUT arm_typewriter must already schedule a wake deadline!
+    assert!(
+        matches!(
+            tree.surface_wake_demand(root, 0).demand,
+            fret_core::WakeDemand::OneShotDeadline { .. }
+        ),
+        "mounted typewriter with non-empty text must schedule an initial wake demand automatically"
+    );
+    assert_eq!(
+        tree.text_style(tw_text).and_then(|s| s.visible_chars),
+        Some(0)
+    );
+
+    // Advance 1 grapheme cluster ("e\u{0301}") at 10 chars/sec (100ms).
+    runtime.advance(&mut tree, &mut store, 1, Duration::from_millis(100));
+    assert_eq!(runtime.typewriter_visible_chars(tw_id), Some(1));
+    assert_eq!(
+        tree.text_style(tw_text).and_then(|s| s.visible_chars),
+        Some(1)
+    );
+
+    // Advance second grapheme ("X") -> completes cleanly at 2 graphemes (not 3 scalars!).
+    runtime.advance(&mut tree, &mut store, 2, Duration::from_millis(100));
+    assert_eq!(runtime.typewriter_visible_chars(tw_id), Some(2));
+    assert_eq!(tree.text_style(tw_text).and_then(|s| s.visible_chars), None);
+
+    // Explicitly setting text to "" must clear the owned text node instead of leaving old line.
+    let _ = store.set(line_path, "".into());
+    runtime
+        .flush_with_mount_deltas(&mut tree, &mut store, &mut mounted, |_, _, _, _| {})
+        .unwrap();
+    assert_eq!(tree.kind(tw_text), Some(&NodeKind::Text("".into())));
+
+    // Setting new line while paused does not schedule; unpausing auto-schedules.
+    let _ = store.set(paused_path, true.into());
+    let _ = store.set(line_path, "Go".into());
+    runtime
+        .flush_with_mount_deltas(&mut tree, &mut store, &mut mounted, |_, _, _, _| {})
+        .unwrap();
+    runtime.advance(&mut tree, &mut store, 3, Duration::from_millis(500));
+    assert_eq!(runtime.typewriter_visible_chars(tw_id), Some(0));
+
+    let _ = store.set(paused_path, false.into());
+    runtime
+        .flush_with_mount_deltas(&mut tree, &mut store, &mut mounted, |_, _, _, _| {})
+        .unwrap();
+    runtime.advance(&mut tree, &mut store, 4, Duration::from_millis(100));
+    assert_eq!(runtime.typewriter_visible_chars(tw_id), Some(1));
+}
+
+#[test]
+fn carousel_hiding_secondary_seat_slide_restores_only_that_seat_and_preserves_primary_focus() {
+    let source = r#"@fret(1)
+    extern page: Int = "car.page"
+    template Main {
+        col {
+            button { key: "primary_btn"; width: 80px; height: 24px }
+            carousel {
+                key: "car"
+                page <=> page
+                box @part(slide) {
+                    key: "s1"
+                    button { key: "s1_btn"; width: 80px; height: 24px }
+                }
+                box @part(slide) {
+                    key: "s2"
+                    button { key: "s2_btn"; width: 80px; height: 24px }
+                }
+                button @part(dot) { key: "d1"; width: 20px; height: 20px }
+                button @part(dot) { key: "d2"; width: 20px; height: 20px }
+            }
+        }
+    }
+    "#;
+    let program = parse_blueprint(source)
+        .unwrap()
+        .compile(CONTROL_TAGS)
+        .unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let page_path = store.path("car.page");
+    let _ = store.set(page_path, 1i64.into());
+    let mut mounted = program
+        .mount(
+            &mut tree,
+            &mut store,
+            "Main",
+            MountOptions {
+                track_changes: true,
+                ..MountOptions::default()
+            },
+        )
+        .unwrap();
+    let mut runtime = BaseRuntime::default();
+    runtime.attach(&mut tree, &mut store, &mounted).unwrap();
+    let root = mounted.root();
+    let primary_btn = tree.find_by_key(root, "primary_btn").unwrap();
+    let s1_btn = tree.find_by_key(root, "s1_btn").unwrap();
+    let d2 = tree.find_by_key(root, "d2").unwrap();
+    let p2 = SeatId(1);
+
+    assert!(tree.set_focus_for_seat(root, SeatId::PRIMARY, primary_btn));
+    assert!(tree.set_focus_for_seat(root, p2, s1_btn));
+
+    // Switch carousel to page 2 -> slide 1 hides.
+    let _ = store.set(page_path, 2i64.into());
+    runtime
+        .flush_with_mount_deltas(&mut tree, &mut store, &mut mounted, |_, _, _, _| {})
+        .unwrap();
+
+    assert_eq!(
+        tree.focused_for_seat(SeatId::PRIMARY),
+        Some(primary_btn),
+        "hiding a slide focused by seat 2 must NEVER steal primary seat focus"
+    );
+    assert_eq!(
+        tree.focused_for_seat(p2),
+        Some(d2),
+        "seat 2 focus inside hidden slide must restore to active dot"
+    );
+}

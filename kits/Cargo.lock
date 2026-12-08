@@ -293,12 +293,18 @@ dependencies = [
 
 [[package]]
 name = "dockspace"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9923ec4399abd225eb4ef636d7905f3dac23ff3f05b1d030a6fdc58696d219f3"
+version = "0.3.0"
+source = "git+https://github.com/Latias94/dockspace.git?branch=main#5f0fb58f1c5e8c8b43d5c531a2d3173fde1997ba"
 dependencies = [
- "slotmap",
  "thiserror",
+]
+
+[[package]]
+name = "dockspace_chrome"
+version = "0.3.0"
+source = "git+https://github.com/Latias94/dockspace.git?branch=main#5f0fb58f1c5e8c8b43d5c531a2d3173fde1997ba"
+dependencies = [
+ "dockspace",
 ]
 
 [[package]]
@@ -611,6 +617,7 @@ name = "fret-dockspace"
 version = "0.2.0"
 dependencies = [
  "dockspace",
+ "dockspace_chrome",
  "fret-base",
  "fret-core",
  "fret-data",

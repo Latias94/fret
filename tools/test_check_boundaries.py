@@ -134,6 +134,27 @@ class BoundaryReportTests(unittest.TestCase):
                 self.assertEqual(status, 1)
                 self.assertIn("third-party/fret-host/Cargo.toml: dockspace", stderr)
 
+    def test_upstream_dockspace_chrome_companion_may_depend_on_dockspace(self):
+        status, _, stderr, _ = self.report(
+            dependencies={
+                "fret-dockspace": [
+                    {"name": "dockspace", "kind": None},
+                    {"name": "dockspace_chrome", "kind": None},
+                ],
+                ("kits/Cargo.toml", "dockspace_chrome"): [{"name": "dockspace", "kind": None}],
+            },
+            resolved={
+                "kits/Cargo.toml": {
+                    "fret-dockspace": [self.edge("dockspace"), self.edge("dockspace_chrome")],
+                    "dockspace_chrome": [self.edge("dockspace")],
+                }
+            },
+            package_paths={
+                ("kits/Cargo.toml", "dockspace_chrome"): "third-party/dockspace_chrome/Cargo.toml",
+            },
+        )
+        self.assertEqual(status, 0, stderr)
+
     def test_chrono_is_rejected_in_manifests_and_all_workspace_locks(self):
         status, _, stderr, _ = self.report(
             dependencies={"fret-data": [

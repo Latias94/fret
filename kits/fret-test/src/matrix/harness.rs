@@ -245,6 +245,37 @@ impl<'a> MatrixSession<'a> {
                         .then_some(node)
                 }));
             }
+            Locator::NthPart {
+                owner_key,
+                part,
+                index,
+            } => {
+                let Some(control) = self.control_state(owner_key)? else {
+                    return Ok(None);
+                };
+                return Ok(control
+                    .parts()
+                    .iter()
+                    .filter(|binding| binding.owner.part == PartId(part))
+                    .nth(index)
+                    .map(|binding| binding.node));
+            }
+            Locator::TreeRow { owner_key, row_key } => {
+                let Some(owner) = self.control_owner(owner_key)? else {
+                    return Ok(None);
+                };
+                let Some(control) = self.ui.base.control(owner) else {
+                    return Ok(None);
+                };
+                return Ok(self
+                    .ui
+                    .base
+                    .tree_view(control)
+                    .and_then(|view| view.row_node(row_key)));
+            }
+            Locator::Control(owner_key) => {
+                return self.control_owner(owner_key);
+            }
         };
         self.find_unique(&finder)
     }
@@ -255,12 +286,41 @@ impl<'a> MatrixSession<'a> {
         })
     }
 
+    fn control_owner(&self, owner_key: &str) -> Result<Option<NodeId>, StepError> {
+        if let Some(node) = self.find_unique(&Finder::Key(owner_key))? {
+            return Ok(Some(node));
+        }
+        if let Some(node) = self.find_unique(&Finder::TestId(owner_key))? {
+            return Ok(Some(node));
+        }
+        let matches: Vec<_> = self
+            .ui
+            .tree
+            .node_ids()
+            .filter(|&node| {
+                self.ui
+                    .base
+                    .control(node)
+                    .and_then(|id| self.ui.base.state(id))
+                    .is_some_and(|state| state.spec().tag == owner_key)
+            })
+            .collect();
+        match matches.as_slice() {
+            [] => Ok(None),
+            [node] => Ok(Some(*node)),
+            _ => Err(StepError::contract(format!(
+                "control tag {owner_key:?} matched {} nodes",
+                matches.len()
+            ))),
+        }
+    }
+
     fn control_state(
         &self,
         owner_key: &str,
     ) -> Result<Option<&fret_base::ControlState>, StepError> {
         Ok(self
-            .find_unique(&Finder::Key(owner_key))?
+            .control_owner(owner_key)?
             .and_then(|owner| self.ui.base.control(owner))
             .and_then(|control| self.ui.base.state(control)))
     }

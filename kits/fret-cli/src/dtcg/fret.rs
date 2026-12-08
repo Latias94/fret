@@ -747,7 +747,7 @@ fn decode_path(path: &str) -> Result<String, Error> {
 fn qualified_source_token(blueprint: &UiBlueprint, file_id: u32, raw: &str) -> String {
     let local = raw.strip_prefix('$').unwrap_or(raw);
     let namespace = blueprint.namespace(file_id);
-    if namespace.is_empty() {
+    if namespace.is_empty() || local.starts_with("env.") || local.starts_with("locale.") {
         format!("${local}")
     } else {
         format!("${namespace}::{local}")

@@ -6,8 +6,9 @@
 use std::time::Duration;
 
 use fret_core::{
-    ChangeReason, ChangeSource, FocusMode, InputEvent, Modifiers, NodeId, PseudoState as P, SeatId,
-    UiTree,
+    ChangeReason, ChangeSource, FocusMode, InputEvent, InputResponse, InputRoutingVerdict,
+    Modifiers, NodeId, OccupantId, PseudoState as P, SeatId, UiTree,
+    behaviors::Interaction,
     input::{ControlKeys, GamepadAxis, KeyCode, NavDirection, PointerButton},
     semantics::SemanticsRole as R,
 };
@@ -15,6 +16,7 @@ use fret_data::{
     DataStore, UiValue,
     schema::{PropSpec, PropType},
 };
+use smallvec::SmallVec;
 use smol_str::SmolStr;
 
 use crate::{
@@ -60,6 +62,7 @@ pub(crate) const SPEC: ControlSpec = ControlSpec {
 struct ArmedCapture {
     surface: NodeId,
     seat: SeatId,
+    trigger: OccupantId,
 }
 
 #[derive(Debug)]
@@ -118,6 +121,7 @@ impl InputCapture {
             if capturing {
                 trig_proj.attr("data-capturing", "true");
             }
+            trig_proj.semantics.actions = crate::projector::activatable(true);
             projector.project(tree, &SPEC, trigger, Some(TRIGGER), trig_proj);
             tree.set_control_focus_mode(trigger, Some(FocusMode::All));
             tree.set_control_keys(trigger, ControlKeys::SPACE.union(ControlKeys::ENTER));
@@ -136,75 +140,105 @@ impl InputCapture {
         }
     }
 
-    /// Pre-dispatch intercept: if any `InputCapture` is armed on `(surface, seat)`, capture or cancel
-    /// immediately before menus, back stacks, or focus navigation can observe or leak the input.
-    pub(in crate::runtime) fn intercept_armed(
+    /// Pre-dispatch intercept: resolves an armed `InputCapture` on `(surface, seat)` in O(1)
+    /// BEFORE `UiTree::dispatch` runs, so Core shortcuts, focus changes, and pointer capture
+    /// cannot observe or leak the captured binding.
+    pub(in crate::runtime) fn intercept_pre_dispatch(
         runtime: &mut BaseRuntime,
-        input: &mut RoutedInput<'_>,
-    ) -> bool {
-        let seat = input.event.seat();
-        let surface = input.surface;
-        let armed_id = runtime.controls.iter().find_map(|(id, control)| {
-            let Behavior::InputCapture(capture) = &control.behavior else {
-                return None;
-            };
-            let armed = capture.armed?;
-            let matches_blur = matches!(input.event, InputEvent::WindowFocus(false));
-            (armed.surface == surface && (armed.seat == seat || matches_blur)).then_some(id)
-        });
-        let Some(id) = armed_id else {
-            return false;
-        };
-        let (allow_modifiers, armed) = match &runtime.controls[id].behavior {
-            Behavior::InputCapture(capture) => (capture.allow_modifiers, capture.armed),
-            _ => return false,
-        };
-        let Some(armed) = armed else {
-            return false;
-        };
-        let target = runtime.controls[id]
-            .part(TRIGGER)
-            .unwrap_or(runtime.controls[id].root);
-
-        match input.event {
-            InputEvent::WindowFocus(false) => {
-                Self::disarm_and_cancel(
-                    runtime,
-                    input.tree,
-                    id,
-                    target,
-                    armed,
-                    ChangeSource::Programmatic,
-                );
-                false
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        surface: NodeId,
+        event: &InputEvent,
+    ) -> Option<InputResponse> {
+        if runtime.armed_captures.is_empty() {
+            return None;
+        }
+        if matches!(event, InputEvent::WindowFocus(false)) {
+            let blurred: SmallVec<[((NodeId, SeatId), ControlId); 4]> = runtime
+                .armed_captures
+                .iter()
+                .filter_map(|(&key, &id)| (key.0 == surface).then_some((key, id)))
+                .collect();
+            for (key, id) in blurred {
+                runtime.armed_captures.remove(&key);
+                if let Some((target, armed)) = Self::armed_state(runtime, id) {
+                    Self::disarm_and_cancel(
+                        runtime,
+                        tree,
+                        id,
+                        target,
+                        armed,
+                        ChangeSource::Programmatic,
+                    );
+                }
             }
+            return None;
+        }
+
+        let seat = event.seat();
+        let key = (surface, seat);
+        let id = *runtime.armed_captures.get(&key)?;
+        let Some((allow_modifiers, target, root, writable, armed)) =
+            runtime.controls.get(id).and_then(|control| {
+                let Behavior::InputCapture(capture) = &control.behavior else {
+                    return None;
+                };
+                let armed = capture.armed?;
+                let target = control.part(TRIGGER).unwrap_or(control.root);
+                Some((
+                    capture.allow_modifiers,
+                    target,
+                    control.root,
+                    control.writable(),
+                    armed,
+                ))
+            })
+        else {
+            runtime.armed_captures.remove(&key);
+            return None;
+        };
+
+        let still_focused = armed.trigger.is_live_in(tree)
+            && writable
+            && tree.focused_for_seat(armed.seat).is_some_and(|focused| {
+                focused == armed.trigger.node || crate::runtime::within(tree, focused, root)
+            })
+            && tree.can_interact_for_seat(
+                armed.surface,
+                armed.seat,
+                armed.trigger.node,
+                Interaction::Focus,
+            );
+        if !still_focused {
+            runtime.armed_captures.remove(&key);
+            Self::disarm_and_cancel(runtime, tree, id, target, armed, ChangeSource::Programmatic);
+            return None;
+        }
+
+        let consumed = match event {
             InputEvent::Cancel { device, .. } => {
-                Self::disarm_and_cancel(runtime, input.tree, id, target, armed, device.source());
+                runtime.armed_captures.remove(&key);
+                Self::disarm_and_cancel(runtime, tree, id, target, armed, device.source());
                 true
             }
             InputEvent::KeyDown {
                 stroke,
                 repeat: false,
             } if stroke.key == KeyCode::Escape => {
-                Self::disarm_and_cancel(
-                    runtime,
-                    input.tree,
-                    id,
-                    target,
-                    armed,
-                    ChangeSource::Keyboard,
-                );
+                runtime.armed_captures.remove(&key);
+                Self::disarm_and_cancel(runtime, tree, id, target, armed, ChangeSource::Keyboard);
                 true
             }
             InputEvent::KeyDown {
                 stroke,
                 repeat: false,
             } => {
+                runtime.armed_captures.remove(&key);
                 let chord = format_key_chord(&stroke.key, stroke.modifiers, allow_modifiers);
                 Self::commit_binding(
                     runtime,
-                    input.tree,
-                    input.store,
+                    tree,
+                    store,
                     id,
                     target,
                     armed,
@@ -223,11 +257,12 @@ impl InputCapture {
                 button,
                 ..
             } => {
+                runtime.armed_captures.remove(&key);
                 let label = format_pointer_button(*button);
                 Self::commit_binding(
                     runtime,
-                    input.tree,
-                    input.store,
+                    tree,
+                    store,
                     id,
                     target,
                     armed,
@@ -242,6 +277,7 @@ impl InputCapture {
                 value,
                 ..
             } if *value >= 0.5 => {
+                runtime.armed_captures.remove(&key);
                 let label = SmolStr::new_inline(match axis {
                     GamepadAxis::L2 => "Gamepad(L2)",
                     GamepadAxis::R2 => "Gamepad(R2)",
@@ -249,8 +285,8 @@ impl InputCapture {
                 });
                 Self::commit_binding(
                     runtime,
-                    input.tree,
-                    input.store,
+                    tree,
+                    store,
                     id,
                     target,
                     armed,
@@ -263,11 +299,12 @@ impl InputCapture {
             InputEvent::Navigate {
                 direction, device, ..
             } => {
+                runtime.armed_captures.remove(&key);
                 let label = format_nav_binding(*direction);
                 Self::commit_binding(
                     runtime,
-                    input.tree,
-                    input.store,
+                    tree,
+                    store,
                     id,
                     target,
                     armed,
@@ -278,7 +315,27 @@ impl InputCapture {
                 true
             }
             _ => false,
+        };
+        if !consumed {
+            return None;
         }
+        runtime.settle_logical_focus(tree);
+        Some(InputResponse {
+            consumed: true,
+            target: Some(target),
+            verdict: InputRoutingVerdict::ControlDefault,
+            ..Default::default()
+        })
+    }
+
+    fn armed_state(runtime: &BaseRuntime, id: ControlId) -> Option<(NodeId, ArmedCapture)> {
+        let control = runtime.controls.get(id)?;
+        let Behavior::InputCapture(capture) = &control.behavior else {
+            return None;
+        };
+        let armed = capture.armed?;
+        let target = control.part(TRIGGER).unwrap_or(control.root);
+        Some((target, armed))
     }
 
     fn disarm_and_cancel(
@@ -289,8 +346,18 @@ impl InputCapture {
         armed: ArmedCapture,
         source: ChangeSource,
     ) {
-        if let Behavior::InputCapture(capture) = &mut runtime.controls[id].behavior {
+        if let Some(control) = runtime.controls.get_mut(id)
+            && let Behavior::InputCapture(capture) = &mut control.behavior
+        {
             capture.armed = None;
+        }
+        if runtime
+            .armed_captures
+            .get(&(armed.surface, armed.seat))
+            .copied()
+            == Some(id)
+        {
+            runtime.armed_captures.remove(&(armed.surface, armed.seat));
         }
         let _ = runtime.emit_control_action(
             tree,
@@ -319,8 +386,18 @@ impl InputCapture {
         source: ChangeSource,
         reason: ChangeReason,
     ) {
-        if let Behavior::InputCapture(capture) = &mut runtime.controls[id].behavior {
+        if let Some(control) = runtime.controls.get_mut(id)
+            && let Behavior::InputCapture(capture) = &mut control.behavior
+        {
             capture.armed = None;
+        }
+        if runtime
+            .armed_captures
+            .get(&(armed.surface, armed.seat))
+            .copied()
+            == Some(id)
+        {
+            runtime.armed_captures.remove(&(armed.surface, armed.seat));
         }
         let _ = runtime.handle_with_reason(
             tree,
@@ -335,6 +412,68 @@ impl InputCapture {
             reason,
         );
         runtime.project(tree, id);
+    }
+
+    fn arm(
+        runtime: &mut BaseRuntime,
+        tree: &mut UiTree,
+        id: ControlId,
+        surface: NodeId,
+        seat: SeatId,
+    ) -> bool {
+        let Some((trigger, writable)) = runtime.controls.get(id).map(|control| {
+            (
+                control.part(TRIGGER).unwrap_or(control.root),
+                control.writable(),
+            )
+        }) else {
+            return false;
+        };
+        if !writable {
+            return false;
+        }
+        let Some(trigger_occupant) = tree.occupant_id(trigger) else {
+            return false;
+        };
+        let key = (surface, seat);
+        if let Some(previous) = runtime.armed_captures.remove(&key)
+            && previous != id
+            && let Some((prev_target, prev_armed)) = Self::armed_state(runtime, previous)
+        {
+            Self::disarm_and_cancel(
+                runtime,
+                tree,
+                previous,
+                prev_target,
+                prev_armed,
+                ChangeSource::Programmatic,
+            );
+        }
+        let _ = tree.set_focus_for_seat(surface, seat, trigger);
+        let Some(control) = runtime.controls.get_mut(id) else {
+            return false;
+        };
+        let Behavior::InputCapture(capture) = &mut control.behavior else {
+            return false;
+        };
+        capture.armed = Some(ArmedCapture {
+            surface,
+            seat,
+            trigger: trigger_occupant,
+        });
+        runtime.armed_captures.insert(key, id);
+        runtime.project(tree, id);
+        true
+    }
+
+    pub(in crate::runtime) fn arm_semantic(
+        runtime: &mut BaseRuntime,
+        tree: &mut UiTree,
+        id: ControlId,
+        surface: NodeId,
+        seat: SeatId,
+    ) -> bool {
+        Self::arm(runtime, tree, id, surface, seat)
     }
 
     pub(in crate::runtime) fn route(
@@ -368,15 +507,7 @@ impl InputCapture {
         }
         let seat = input.event.seat();
         let surface = input.surface;
-        let trigger = runtime.controls[id]
-            .part(TRIGGER)
-            .unwrap_or(runtime.controls[id].root);
-        let _ = input.tree.set_focus_for_seat(surface, seat, trigger);
-        if let Behavior::InputCapture(capture) = &mut runtime.controls[id].behavior {
-            capture.armed = Some(ArmedCapture { surface, seat });
-        }
-        runtime.project(input.tree, id);
-        true
+        Self::arm(runtime, input.tree, id, surface, seat)
     }
 
     pub(crate) fn advance(

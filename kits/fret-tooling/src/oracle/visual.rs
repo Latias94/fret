@@ -409,7 +409,12 @@ pub fn inspect_resting_border(
     )
 }
 
-fn background(tree: &UiTree, node: NodeId, include_node: bool, backdrop: Color) -> Option<Color> {
+pub(super) fn background(
+    tree: &UiTree,
+    node: NodeId,
+    include_node: bool,
+    backdrop: Color,
+) -> Option<Color> {
     let mut chain: Vec<_> = ancestors(tree, node)
         .skip(usize::from(!include_node))
         .collect();
