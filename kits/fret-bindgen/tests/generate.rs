@@ -685,9 +685,9 @@ fn provider_resolves_package_imports_and_waits_for_pending_assets() {
                 "root.fret" => ROOT,
                 "@kit/assets/widget.fret" if self.pending => return AssetStatus::Pending,
                 "@kit/assets/widget.fret" => {
-                    "@fret(1)\n\nimport \"parts/common.fret\"\nextern host_ready: Bool = \"host.ready\"\nstate open: Bool = false\naction kit_open() = \"kit.open\"\n"
+                    "@fret(1)\n\nexport import \"parts/common.fret\"\nextern host_ready: Bool = \"host.ready\"\nstate open: Bool = false\naction kit_open() = \"kit.open\"\n"
                 }
-                "@kit/assets/parts/common.fret" => "@fret(1)\n\ntheme dark {\n}\n",
+                "@kit/assets/parts/common.fret" => "@fret(1)\n\nexport theme dark {\n}\n",
                 _ => return AssetStatus::NotFound,
             };
             AssetStatus::Ready {
@@ -722,6 +722,7 @@ fn provider_resolves_package_imports_and_waits_for_pending_assets() {
         .unwrap();
     assert!(output.contains("pub const HOST_READY: &str = \"host.ready\";"));
     assert!(output.contains("pub const WIDGETS_DARK: &str = \"widgets::dark\";"));
+    assert!(output.contains("pub const OTHER_DARK: &str = \"other::dark\";"));
     assert!(output.contains("pub const KIT_OPEN: &str = \"kit.open\";"));
     assert!(
         manifest
