@@ -691,9 +691,7 @@ impl UiTree {
             })
     }
 
-    /// Projects a registration's live state. Ordinary boundaries follow retained ancestry.
-    /// Presentations keep the logical parent and surface recorded at opening.
-    pub fn scope_record(&self, id: ScopeId) -> Option<ScopeRecord> {
+    fn live_scope_record(&self, id: ScopeId) -> Option<ScopeRecord> {
         let mut scope = self.scope_tree.get(id)?;
         if self.occupant_epoch(scope.node) != Some(scope.occupant) {
             return None;
@@ -711,6 +709,24 @@ impl UiTree {
                 && (scope.kind != ScopeKind::KeyContext || self.key_context_scope_live(scope.node));
         } else {
             scope.active &= self.layer_presentation_is_live(scope.node);
+        }
+        Some(scope)
+    }
+
+    /// Projects a registration's live state for [`SeatId::PRIMARY`]. Ordinary boundaries follow
+    /// retained ancestry. Presentations keep the logical parent and surface recorded at opening.
+    pub fn scope_record(&self, id: ScopeId) -> Option<ScopeRecord> {
+        self.scope_record_for_seat(id, SeatId::PRIMARY)
+    }
+
+    /// Projects a registration's live state for `seat`, applying any per-seat `ActiveStack`
+    /// input route policy override set via [`Self::set_active_stack_policy_for_seat`].
+    pub fn scope_record_for_seat(&self, id: ScopeId, seat: SeatId) -> Option<ScopeRecord> {
+        let mut scope = self.live_scope_record(id)?;
+        if scope.kind == ScopeKind::ActiveStack
+            && let Some(policy) = self.scope_tree.seat_active_policy(scope.id, seat)
+        {
+            scope.policy.input_route_policy = policy;
         }
         Some(scope)
     }
@@ -764,7 +780,7 @@ impl UiTree {
         let mut next = self.nearest_scope(target);
         // A retained reparent cannot authorize a cycle through an old presentation edge.
         for _ in 0..self.scope_tree.len() {
-            let Some(scope) = next.and_then(|id| self.scope_record(id)) else {
+            let Some(scope) = next.and_then(|id| self.live_scope_record(id)) else {
                 break;
             };
             if scope.surface_root != Some(surface) {

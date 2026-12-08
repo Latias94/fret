@@ -479,6 +479,21 @@ fn per_seat_activatable_stack_routes_real_core_dispatch_verdicts_independently()
         InputRoutingVerdict::PassToEngine,
         "primary seat UI_ONLY must not override untouched seat inheriting HUD base GAME_ONLY"
     );
+    let scope = tree
+        .scope_tree()
+        .scope_for(hud, fret_core::ScopeKind::ActiveStack)
+        .unwrap();
+    assert_eq!(
+        tree.scope_record(scope).unwrap().policy.input_route_policy,
+        fret_core::InputRoutePolicy::UiOnly
+    );
+    assert_eq!(
+        tree.scope_record_for_seat(scope, p3)
+            .unwrap()
+            .policy
+            .input_route_policy,
+        fret_core::InputRoutePolicy::EngineOnly
+    );
 }
 
 #[test]
