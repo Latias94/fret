@@ -8,17 +8,39 @@ use crate::{ActionHandle, Name, paths::Handles};
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BindingManifest {
     pub engine_schema_digest: Option<String>,
-    /// Source type names mapped to generated nominal Rust types.
+    /// Visible source type names mapped to generated Rust declarations.
     pub types: BTreeMap<String, String>,
     /// Nominal Rust and wire shape signatures, keyed by source type name.
     pub type_signatures: BTreeMap<String, String>,
+    /// Exact enum case spellings and payloads, keyed by the visible enum name.
+    pub enum_payloads: BTreeMap<String, BTreeMap<String, BindingPayload>>,
     pub paths: Vec<BindingPath>,
-    pub actions: BTreeMap<String, Option<String>>,
+    /// Host action names and their exact wire payload shapes.
+    pub actions: BTreeMap<String, BindingPayload>,
     pub templates: BTreeMap<String, TemplateContract>,
     pub slots: Vec<String>,
     pub assets: Vec<String>,
     /// Ordered import projections, including the loaded root.
     pub dependencies: Vec<DependencyPin>,
+}
+
+/// The shape declared by an action or an enum case.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BindingPayload {
+    Unit,
+    Tuple {
+        source_type: String,
+        rust_type: String,
+    },
+    NamedFields(Vec<BindingPayloadField>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BindingPayloadField {
+    /// Exact wire spelling, even when the Rust field needs keyword escaping.
+    pub name: String,
+    pub source_type: String,
+    pub rust_type: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,12 +113,7 @@ impl BindingManifest {
                 .collect(),
             actions: actions
                 .iter()
-                .map(|action| {
-                    (
-                        action.name.source.clone(),
-                        action.payload.as_ref().map(|codec| codec.rust.clone()),
-                    )
-                })
+                .map(|action| (action.name.source.clone(), action.payload.manifest()))
                 .collect(),
             slots: slots.iter().map(|name| name.source.clone()).collect(),
             assets: assets.iter().map(|name| name.source.clone()).collect(),

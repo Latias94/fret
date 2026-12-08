@@ -2754,6 +2754,78 @@ pub(super) fn validate_effect_ownership(
     visit(module, store, roots, themes, &mut SmallVec::new()).map(|_| ())
 }
 
+pub(super) fn validate_live_effect_ownership(
+    module: &CompiledModule,
+    store: &crate::DataStore,
+    tree: &UiTree,
+    root: NodeId,
+    nodes: &slotmap::SparseSecondaryMap<NodeId, MountedNode>,
+) -> Parsed<()> {
+    use super::PropertyValue;
+    use crate::motion::Effect;
+
+    #[derive(Default)]
+    struct Ownership {
+        effects: bool,
+        private: Option<Span>,
+    }
+
+    fn visit(
+        module: &CompiledModule,
+        store: &crate::DataStore,
+        tree: &UiTree,
+        id: NodeId,
+        nodes: &slotmap::SparseSecondaryMap<NodeId, MountedNode>,
+    ) -> Parsed<Ownership> {
+        let mut scope = Ownership::default();
+        for &child in tree.children(id) {
+            let branch = visit(module, store, tree, child, nodes)?;
+            scope.effects |= branch.effects;
+            scope.private = scope.private.or(branch.private);
+        }
+        if let Some(node) = nodes.get(id) {
+            let properties = || node.props.iter().chain(&node.rules.props);
+            let local_effect = store.has_node_handlers(tree.id(), id)
+                || node.focus_request.is_some()
+                || properties().any(|property| {
+                    matches!(
+                        property.1,
+                        PropertyValue::Declaration(_, Effect::Cue(_, Some(_)))
+                    ) || matches!(
+                        &property.1,
+                        PropertyValue::Declaration(_, Effect::Animation(_, Some(timeline)))
+                            if timeline.has_markers()
+                    )
+                });
+            scope.effects |= local_effect;
+            for property in properties() {
+                if let Some(span) = private_geometry_input(module, store, node, property) {
+                    let contained_leaf_text = property.0 == "value"
+                        && !module.selector_attrs.contains("value")
+                        && crate::schema::is_text_tag(&node.tag)
+                        && !matches!(node.tag.as_str(), "button" | "rich_text")
+                        && tree.children(id).is_empty()
+                        && tree.style(id).is_some_and(|style| {
+                            matches!(style.width, fret_core::layout::Length::Px(_))
+                                && matches!(style.height, fret_core::layout::Length::Px(_))
+                        });
+                    if !contained_leaf_text {
+                        scope.private.get_or_insert(span);
+                    }
+                }
+            }
+            if scope.effects
+                && let Some(span) = scope.private
+            {
+                return fail(span, PRIVATE_GEOMETRY);
+            }
+        }
+        Ok(scope)
+    }
+
+    visit(module, store, tree, root, nodes).map(|_| ())
+}
+
 const PRIVATE_GEOMETRY: &str =
     "secret expression controls observable layout, picking or selector state";
 

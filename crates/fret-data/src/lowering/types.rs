@@ -3687,6 +3687,7 @@ fn deprecation_warnings(
         symbols: FxHashMap::default(),
         nominals: FxHashMap::default(),
         actions: FxHashMap::default(),
+        contexts: FxHashMap::default(),
         warnings: Vec::new(),
         seen: FxHashSet::default(),
         anonymous: Arc::new(SourceSnapshot::anonymous("")),
@@ -3720,6 +3721,11 @@ fn deprecation_warnings(
         if node.tag == "action" {
             scan.actions.insert(node.name()?, node);
         }
+        if node.tag == "@context"
+            && let Some(id) = context_id(node)
+        {
+            scan.contexts.insert(id, node);
+        }
     }
     scan.visit(&source.declarations, None, None, &mut Vec::new())?;
     Ok(scan.warnings)
@@ -3732,6 +3738,7 @@ struct DeprecationScan<'a> {
     symbols: FxHashMap<(u32, SmolStr), (&'a Node, bool)>,
     nominals: FxHashMap<TypeId, &'a Node>,
     actions: FxHashMap<&'a str, &'a Node>,
+    contexts: FxHashMap<ContextId, &'a Node>,
     warnings: Vec<Diagnostic>,
     seen: FxHashSet<(SourceSpan, SourceSpan)>,
     anonymous: Arc<SourceSnapshot>,
@@ -3838,6 +3845,13 @@ impl<'a> DeprecationScan<'a> {
                         parameter_name(entry.field()),
                     );
                 }
+            }
+            if matches!(node.tag.as_str(), "provide" | "consume")
+                && let Some(id) = context_id(node)
+                && let Some(target) = self.contexts.get(&id).copied()
+            {
+                let span = node.arg(0).map_or(node.span, |entry| entry.span);
+                self.report(target, span, target.name()?);
             }
             let outer = locals.len();
             if node.tag == "@fn" {

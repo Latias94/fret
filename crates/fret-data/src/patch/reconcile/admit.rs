@@ -326,6 +326,19 @@ impl MountedBlueprint {
                     choreography,
                 }))
             } else {
+                if expansion
+                    .store
+                    .mount_changes(self.token)
+                    .is_some_and(|changes| changes.privacy_dirty)
+                {
+                    crate::patch::validation::validate_live_effect_ownership(
+                        program,
+                        expansion.store,
+                        tree,
+                        self.root,
+                        &self.nodes,
+                    )?;
+                }
                 let total = self.gpu_live.combine(retained, Span::default())?;
                 admission::check_surface(program, total, tree, expansion.store, self.surface)?;
                 expansion.store.stage_gpu_reservation(

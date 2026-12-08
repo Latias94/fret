@@ -2210,3 +2210,32 @@ fn portable_nominal_context_checks_bare_token_types() {
         }
     }
 }
+
+#[test]
+fn deprecated_context_warns_on_provide_and_consume() {
+    let source = r#"@fret(1)
+context old_theme: String = "light" @deprecated(note: "use new_theme", since: "1.1")
+template Leaf {
+    consume old_theme as theme
+    text(theme)
+}
+template Main {
+    provide old_theme: "dark"
+    Leaf()
+}
+"#;
+    let module = parse_blueprint(source).unwrap().compile(&[]).unwrap();
+    let warnings = module.type_graph().warnings();
+    assert_eq!(
+        warnings.len(),
+        2,
+        "expected provide + consume warnings: {warnings:?}"
+    );
+    assert!(
+        warnings.iter().all(|warning| warning
+            .message
+            .contains("`old_theme` is deprecated since 1.1: use new_theme")),
+        "{warnings:?}"
+    );
+    assert_ne!(warnings[0].span, warnings[1].span);
+}

@@ -1,0 +1,9 @@
+@fret(1)
+
+export(package) enum LocalMode { Normal, Compact }
+
+/// The imported model's fields use its package's enum.
+export struct Model<T> @deprecated(note: "Use its replacement.") {
+    mode: LocalMode
+    value: T
+}

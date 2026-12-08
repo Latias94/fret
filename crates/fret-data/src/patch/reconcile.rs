@@ -278,6 +278,7 @@ pub enum SubtreeBindings {
 
 data_records! { [Default] pub(crate) struct MountChanges {
     pub(crate) structural_dirty: bool,
+    pub(crate) privacy_dirty: bool,
     fact_privacy_generation: u64,
     values: FxHashMap<NodeId, ActiveProps>, pending: FxHashMap<NodeId, Change>,
     semantics: FxHashMap<NodeId, SmallVec<[SemanticProperty; 2]>>,

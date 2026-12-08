@@ -231,6 +231,7 @@ impl MountedBlueprint {
                 sources.tokens = tokens;
             }
             let Some(desired) = desired else {
+                store.mount_changes_mut(self.token).privacy_dirty = false;
                 presence_stats.accumulate(self.flush_changes(tree, store, derived));
                 self.gpu_retained = retained;
                 store.publish_gpu_reservation(
@@ -258,6 +259,7 @@ impl MountedBlueprint {
             store.watch_rows(self.token, watched_rows);
             let changes = store.mount_changes_mut(self.token);
             changes.structural_dirty = false;
+            changes.privacy_dirty = false;
             changes.proposed_parts.clear();
             let program = replacement.as_ref().unwrap_or(&self.program);
             changes.selector_attrs = Arc::clone(&program.selector_attrs);
