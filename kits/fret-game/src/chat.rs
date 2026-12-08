@@ -1,6 +1,6 @@
 //! Chat visibility and the HUD stack entry for interactive chat.
 
-use fret_core::{NodeId, OccupantId, PointerFilter, UiTree};
+use fret_core::{NodeId, OccupantId, PointerFilter, SeatId, UiTree};
 
 use crate::seconds;
 use crate::stack::{ActivatableStack, InputRoutePolicy, StackError, set_pointer_filter};
@@ -70,31 +70,48 @@ impl ChatOverlay {
         stack: &mut ActivatableStack,
         open: bool,
     ) -> Result<bool, StackError> {
+        self.set_open_for_seat(tree, stack, SeatId::PRIMARY, open)
+    }
+
+    /// Enables or removes interactive chat for one split-screen seat.
+    pub fn set_open_for_seat(
+        &mut self,
+        tree: &mut UiTree,
+        stack: &mut ActivatableStack,
+        seat: SeatId,
+        open: bool,
+    ) -> Result<bool, StackError> {
         stack.refresh(tree)?;
         let changed = if open {
-            if stack.has_pointer_layer(self.root) {
+            if stack.has_pointer_layer_for_seat(seat, self.root) {
                 return Ok(false);
             }
-            stack.push_layer(
+            stack.push_layer_for_seat(
                 tree,
+                seat,
                 self.root,
                 InputRoutePolicy::UI_ONLY,
                 Some(PointerFilter::Pass),
             )?;
             true
         } else {
-            stack.remove_pointer_layer(tree, self.root)
+            stack.remove_pointer_layer_for_seat(tree, seat, self.root)
         };
-        self.tick(stack, 0.0);
+        self.tick_for_seat(stack, seat, 0.0);
         Ok(changed)
     }
 
     /// Advances the passive hold and fades in seconds. An open chat stays visible while covered.
     pub fn tick(&mut self, stack: &ActivatableStack, dt: f32) {
+        self.tick_for_seat(stack, SeatId::PRIMARY, dt);
+    }
+
+    /// Advances visibility using the selected seat's interactive state.
+    pub fn tick_for_seat(&mut self, stack: &ActivatableStack, seat: SeatId, dt: f32) {
         let dt = f64::from(seconds(dt));
         let held = dt.min(self.hold_remaining);
         self.hold_remaining -= held;
-        if stack.has_pointer_layer(self.root) {
+        if stack.has_pointer_layer_for_seat(seat, self.root) {
             self.fade_in(dt);
         } else {
             if held > 0.0 || self.hold_remaining > 0.0 {
@@ -112,11 +129,16 @@ impl ChatOverlay {
     }
 
     pub fn project(&self, stack: &ActivatableStack) -> ChatProjection {
-        let open = stack.has_pointer_layer(self.root);
+        self.project_for_seat(stack, SeatId::PRIMARY)
+    }
+
+    /// Projects chat participation for one split-screen seat.
+    pub fn project_for_seat(&self, stack: &ActivatableStack, seat: SeatId) -> ChatProjection {
+        let open = stack.has_pointer_layer_for_seat(seat, self.root);
         ChatProjection {
             opacity: self.opacity as f32,
             open,
-            pointer_filter: if open && stack.active_node() == self.root.node {
+            pointer_filter: if open && stack.active_node_for_seat(seat) == self.root.node {
                 PointerFilter::Pass
             } else {
                 PointerFilter::IgnoreTree

@@ -10,7 +10,10 @@
     export hud.muted: Color = #EEEEEE
     export hud.scrim: Color = #000000E6
     export hud.outline: Color = #FFFFFF
+    export hud.accent: Color = #FFFF90
     export hud.halo: Color = #000000
     export hud.outline-width: Number = 2.0
     export hud.halo-blur: Number = 0.0
+    export hud.focus-width: Number = 3.0
+    export hud.disabled-opacity: Number = 1.0
 }

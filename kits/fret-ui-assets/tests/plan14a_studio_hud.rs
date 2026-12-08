@@ -65,6 +65,26 @@ const HUD: &[(&str, &[u8], &[u8])] = &[
         include_bytes!("../../../registries/recipes/hud/cue_profiles.fret"),
         include_bytes!("../assets/fret-ui-hud/cue_profiles.fret"),
     ),
+    (
+        "typewriter_dialog",
+        include_bytes!("../../../registries/recipes/hud/typewriter_dialog.fret"),
+        include_bytes!("../assets/fret-ui-hud/typewriter_dialog.fret"),
+    ),
+    (
+        "inventory_transfer",
+        include_bytes!("../../../registries/recipes/hud/inventory_transfer.fret"),
+        include_bytes!("../assets/fret-ui-hud/inventory_transfer.fret"),
+    ),
+    (
+        "keybind_capture",
+        include_bytes!("../../../registries/recipes/hud/keybind_capture.fret"),
+        include_bytes!("../assets/fret-ui-hud/keybind_capture.fret"),
+    ),
+    (
+        "hold_action",
+        include_bytes!("../../../registries/recipes/hud/hold_action.fret"),
+        include_bytes!("../assets/fret-ui-hud/hold_action.fret"),
+    ),
 ];
 
 fn load(source: &str) -> UiBlueprint {

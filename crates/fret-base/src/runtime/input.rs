@@ -817,8 +817,13 @@ impl BaseRuntime {
             }
             return;
         }
+        let gamepad_axis_for_ui = matches!(event, InputEvent::GamepadAxis { .. })
+            && tree.window_has_focus(surface)
+            && tree.input_route_policy(surface, snapshot.focus.unwrap_or(surface))
+                != InputRoutePolicy::EngineOnly;
         let control_owned = match response.verdict {
             InputRoutingVerdict::ControlDefault | InputRoutingVerdict::ConsumedByUi => true,
+            InputRoutingVerdict::PassToEngine if gamepad_axis_for_ui => true,
             InputRoutingVerdict::Capture => matches!(
                 event,
                 InputEvent::PointerMove { .. } | InputEvent::PointerUp { .. }
@@ -949,7 +954,9 @@ impl BaseRuntime {
             surface,
             event,
             before,
-            target: response.target,
+            target: response
+                .target
+                .or_else(|| gamepad_axis_for_ui.then_some(before).flatten()),
             composing,
             ime_commit,
             confirmed_field_edit,
@@ -962,6 +969,14 @@ impl BaseRuntime {
             pointer_device,
             cleanup_only: false,
         };
+        if super::input_capture::InputCapture::intercept_armed(self, &mut input) {
+            response.consumed = true;
+            if response.verdict == InputRoutingVerdict::PassToEngine {
+                response.verdict = InputRoutingVerdict::ControlDefault;
+            }
+            self.settle_logical_focus(tree);
+            return;
+        }
         let text_edit = self.route_text_field(&mut input, pin_paste);
         input.confirmed_field_edit |= text_edit;
         let collection_first = self.collection_enter_precedes_form(&input);
@@ -983,6 +998,9 @@ impl BaseRuntime {
             | self.route_leaf(&mut input);
         let confirmed_field_edit = input.confirmed_field_edit;
         response.consumed |= routed;
+        if gamepad_axis_for_ui && routed && response.verdict == InputRoutingVerdict::PassToEngine {
+            response.verdict = InputRoutingVerdict::ControlDefault;
+        }
         if !routed && let Some(target) = tree.input_control_key() {
             let key = match event {
                 InputEvent::KeyDown { stroke, .. } => Some(stroke.key.clone()),

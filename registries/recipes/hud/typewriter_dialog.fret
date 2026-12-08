@@ -1,0 +1,75 @@
+@fret(1)
+
+import "@fret-ui/game/tokens.fret"
+
+@layer(components)
+
+style (.hud-typewriter) {
+    min-width: 0px
+    max-width: 560px
+    padding: $(hud.space-md) * $(view.scale)
+    gap: $(hud.space-sm) * $(view.scale)
+    bg: $(hud.panel)
+    border-width: $(hud.outline-width)
+    border-color: $(hud.outline)
+    radius: $(hud.radius)
+}
+style (.hud-typewriter-speaker) {
+    color: $(hud.accent)
+    font-family: $(hud.font)
+    font-size: $(hud.label-size) * $(view.scale)
+    font-weight: 700
+}
+style (.hud-typewriter-text) {
+    color: $(hud.ink)
+    font-family: $(hud.font)
+    font-size: $(hud.title-size) * $(view.scale)
+}
+style (.hud-typewriter-advance) {
+    min-height: 32px * $(view.scale)
+    padding-start: $(hud.space-md) * $(view.scale)
+    padding-end: $(hud.space-md) * $(view.scale)
+    bg: $(hud.band)
+    border-width: $(hud.outline-width)
+    border-color: $(hud.outline)
+    radius: $(hud.radius)
+    color: $(hud.ink)
+    cursor: "pointer"
+}
+style (.hud-typewriter-advance:focus-visible) {
+    ring-width: $(hud.focus-width)
+    ring-color: $(hud.accent)
+}
+
+export template TypewriterDialog {
+    param speaker: String = ""
+    param line: String = ""
+    param speed: Number = 35
+    param paused: Bool = false
+    param advance_label: String = "Continue"
+    event complete()
+    event advance()
+    forward root: Props<Layout, Paint, A11y>
+    typewriter &tw ...root export @part(root) {
+        class: "hud-typewriter"
+        text: line
+        speed: speed
+        paused: paused
+        reduced-motion: $(env.reduced-motion) == true
+        on complete => emit self::complete()
+        on advance => emit self::advance()
+        if (speaker != "") {
+            text(speaker) { class: "hud-typewriter-speaker" }
+        }
+        text(line) @part(text) {
+            key: "tw-text"
+            class: "hud-typewriter-text"
+        }
+        button @part(advance) {
+            key: "tw-advance"
+            class: "hud-typewriter-advance"
+            aria-label: advance_label
+            text(advance_label) { pointer-filter: "ignore-tree" }
+        }
+    }
+}

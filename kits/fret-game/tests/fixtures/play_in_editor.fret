@@ -117,6 +117,10 @@ template PlayInEditor {
             text("18") @part(slot) {
                 key: "damage-number"
                 item-key: "0"
+                width: 64px
+                height: 24px
+                clip-children: true
+                white-space: "nowrap"
                 color: $(game::hud.ink)
             }
         }

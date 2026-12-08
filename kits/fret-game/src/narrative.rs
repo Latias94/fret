@@ -125,10 +125,16 @@ pub enum DialogAdvance {
     AdvanceRequested,
 }
 
-/// Reveals a host-localized line on Unicode scalar boundaries.
+/// Reveals a host-localized line on Unicode scalar boundaries without mid-line layout reflow.
+///
+/// Use [`Self::apply_to_tree`] (or [`Self::full_text`] + [`Self::visible_chars_for_motion`]) so
+/// `fret-core` shapes the complete wrapped paragraph once and reveals glyphs post-shaping via
+/// `TextStyle::visible_chars`.
 #[derive(Debug)]
 pub struct DialogBox {
     line: Arc<str>,
+    total_chars: usize,
+    visible_chars: usize,
     visible_bytes: usize,
     seconds_per_character: f64,
     until_next_character: f64,
@@ -140,9 +146,13 @@ impl DialogBox {
         if !characters_per_second.is_finite() || characters_per_second <= 0.0 {
             return None;
         }
+        let line: Arc<str> = line.into();
+        let total_chars = line.chars().count();
         let delay = f64::from(characters_per_second).recip();
         Some(Self {
-            line: line.into(),
+            line,
+            total_chars,
+            visible_chars: 0,
             visible_bytes: 0,
             seconds_per_character: delay,
             until_next_character: delay,
@@ -153,9 +163,34 @@ impl DialogBox {
     /// Starts the host's next line, including when consecutive lines share the same text.
     pub fn set_line(&mut self, line: impl Into<Arc<str>>) {
         self.line = line.into();
+        self.total_chars = self.line.chars().count();
+        self.visible_chars = 0;
         self.visible_bytes = 0;
         self.until_next_character = self.seconds_per_character;
         self.advance_requested = false;
+    }
+
+    /// Complete text for one-shot shaping so line breaks remain stable during reveal.
+    pub fn full_text(&self) -> &str {
+        &self.line
+    }
+
+    pub fn total_chars(&self) -> usize {
+        self.total_chars
+    }
+
+    /// Number of Unicode scalar characters currently revealed (for `TextStyle::visible_chars`).
+    pub fn visible_chars(&self) -> usize {
+        self.visible_chars
+    }
+
+    /// Returns the full character count immediately when `reduced_motion` is active.
+    pub fn visible_chars_for_motion(&self, reduced_motion: bool) -> usize {
+        if reduced_motion {
+            self.total_chars
+        } else {
+            self.visible_chars
+        }
     }
 
     pub fn visible_text(&self) -> &str {
@@ -164,6 +199,45 @@ impl DialogBox {
 
     pub fn is_complete(&self) -> bool {
         self.visible_bytes == self.line.len()
+    }
+
+    /// Synchronizes a `UiTree` text node using post-shaping `visible_chars` reveal.
+    ///
+    /// Sets the complete line only when the underlying string changes, then updates
+    /// `TextStyle::visible_chars` so wrapped lines never reflow or jump words mid-reveal.
+    pub fn apply_to_tree(
+        &self,
+        tree: &mut fret_core::UiTree,
+        text_node: fret_core::NodeId,
+        reduced_motion: bool,
+    ) -> bool {
+        let already_same = matches!(
+            tree.kind(text_node),
+            Some(fret_core::NodeKind::Text(current)) if current.as_str() == self.line.as_ref()
+        );
+        if !already_same
+            && tree
+                .set_text_authoritative(text_node, self.line.as_ref())
+                .is_err()
+        {
+            return false;
+        }
+        let target_visible = if reduced_motion || self.is_complete() {
+            None
+        } else {
+            Some(u32::try_from(self.visible_chars).unwrap_or(u32::MAX))
+        };
+        if tree.text_style(text_node).and_then(|s| s.visible_chars) != target_visible
+            && let Ok(mut node) = tree.node_mut(text_node)
+        {
+            let value = match target_visible {
+                Some(count) => fret_core::UiValue::I64(i64::from(count)),
+                None => fret_core::UiValue::Null,
+            };
+            let _ = node.apply_property("visible-chars", &value);
+            return true;
+        }
+        !already_same
     }
 
     /// Reveals any characters due this frame, carrying fractional time between ticks.
@@ -177,6 +251,7 @@ impl DialogBox {
             }
             remaining -= self.until_next_character;
             self.visible_bytes += character.len_utf8();
+            self.visible_chars += 1;
             self.until_next_character = self.seconds_per_character * pause_weight(character);
         }
         before != self.visible_bytes
@@ -187,6 +262,7 @@ impl DialogBox {
     pub fn press_advance(&mut self) -> Option<DialogAdvance> {
         if !self.is_complete() {
             self.visible_bytes = self.line.len();
+            self.visible_chars = self.total_chars;
             return Some(DialogAdvance::CompletedLine);
         }
         if self.advance_requested {

@@ -2,7 +2,7 @@
 
 use fret_base::{ControlProjector, MountedParts, Projection};
 use fret_core::{
-    NodeId, OccupantId, PseudoState, UiTree, UiValue,
+    NodeId, NodeKind, OccupantId, PseudoState, UiTree, UiValue,
     semantics::{SemanticsNumeric, SemanticsRole},
 };
 use fret_data::{
@@ -13,11 +13,16 @@ use fret_data::{
 };
 use fret_render::Affine2d;
 use smallvec::SmallVec;
+use smol_str::SmolStr;
 use thiserror::Error;
 
 use crate::{
-    combat::DamageNumberPool, compass::CompassProjection, resource_bar::ResourceBarProjection,
-    telemetry::ThreatRing, unit,
+    combat::{CombatFeed, DamageNumberPool, FeedEntry, FeedLane, format_damage_into},
+    compass::CompassProjection,
+    resource_bar::ResourceBarProjection,
+    spatial::{WorldMarkerPlacement, WorldMarkerProjection},
+    telemetry::ThreatRing,
+    unit,
 };
 
 const FILL_PARTS: [PartId; 4] = [
@@ -48,6 +53,8 @@ const RESOURCE: CustomTagSpec = CustomTagSpec::new("game_resource_bar", &[])
 const COMPASS: CustomTagSpec = slot_tag("game_compass_tape");
 const THREATS: CustomTagSpec = slot_tag("game_threat_ring");
 const DAMAGE: CustomTagSpec = slot_tag("game_damage_numbers");
+const COMBAT_FEED: CustomTagSpec = slot_tag("game_combat_feed");
+const WORLD_MARKERS: CustomTagSpec = slot_tag("game_world_markers");
 
 const fn slot_tag(name: &'static str) -> CustomTagSpec {
     CustomTagSpec::new(name, &[])
@@ -60,7 +67,14 @@ const fn slot_tag(name: &'static str) -> CustomTagSpec {
 }
 
 /// Register these with the host's other custom tags when compiling a HUD skin.
-pub const GAME_TAGS: &[CustomTagSpec] = &[RESOURCE, COMPASS, THREATS, DAMAGE];
+pub const GAME_TAGS: &[CustomTagSpec] = &[
+    RESOURCE,
+    COMPASS,
+    THREATS,
+    DAMAGE,
+    COMBAT_FEED,
+    WORLD_MARKERS,
+];
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum HudMountError {
@@ -76,10 +90,17 @@ pub enum HudMountError {
     DuplicateSlot(usize),
 }
 
+#[derive(Debug, Clone, Copy)]
+struct SlotPart {
+    index: usize,
+    carrier: OccupantId,
+    text: Option<OccupantId>,
+}
+
 #[derive(Debug)]
 enum PaintParts {
     Fills([OccupantId; 4]),
-    Slots(SmallVec<[(usize, OccupantId); 8]>),
+    Slots(Vec<SlotPart>),
 }
 
 impl PaintParts {
@@ -105,7 +126,7 @@ impl PaintParts {
                 resolve(shield)?,
             ]));
         }
-        let mut slots = SmallVec::new();
+        let mut slots = Vec::new();
         for node in parts.nodes(SLOT) {
             let index = match mounted.active_prop(store, node, "item-key") {
                 Some(UiValue::Str(value)) => value.parse::<usize>().ok(),
@@ -114,14 +135,19 @@ impl PaintParts {
                 _ => None,
             }
             .ok_or(HudMountError::InvalidSlot(node))?;
-            let occupant = tree
+            let carrier = tree
                 .occupant_id(node)
                 .ok_or(HudMountError::InvalidSlot(node))?;
-            slots.push((index, occupant));
+            let text = find_slot_text(tree, node).and_then(|text| tree.occupant_id(text));
+            slots.push(SlotPart {
+                index,
+                carrier,
+                text,
+            });
         }
-        slots.sort_unstable_by_key(|&(index, _)| index);
-        if let Some(pair) = slots.windows(2).find(|pair| pair[0].0 == pair[1].0) {
-            return Err(HudMountError::DuplicateSlot(pair[0].0));
+        slots.sort_unstable_by_key(|slot| slot.index);
+        if let Some(pair) = slots.windows(2).find(|pair| pair[0].index == pair[1].index) {
+            return Err(HudMountError::DuplicateSlot(pair[0].index));
         }
         Ok(Self::Slots(slots))
     }
@@ -129,14 +155,14 @@ impl PaintParts {
     fn visit(&self, mut f: impl FnMut(OccupantId)) {
         match self {
             Self::Fills(fills) => fills.iter().copied().for_each(f),
-            Self::Slots(slots) => slots.iter().for_each(|&(_, part)| f(part)),
+            Self::Slots(slots) => slots.iter().for_each(|slot| f(slot.carrier)),
         }
     }
 
     fn contains(&self, occupant: OccupantId) -> bool {
         match self {
             Self::Fills(fills) => fills.contains(&occupant),
-            Self::Slots(slots) => slots.iter().any(|&(_, part)| part == occupant),
+            Self::Slots(slots) => slots.iter().any(|slot| slot.carrier == occupant),
         }
     }
 
@@ -148,6 +174,20 @@ impl PaintParts {
             }
         });
     }
+}
+
+fn find_slot_text(tree: &UiTree, root: NodeId) -> Option<NodeId> {
+    if matches!(tree.kind(root), Some(NodeKind::Text(_))) {
+        return Some(root);
+    }
+    let mut stack: SmallVec<[NodeId; 8]> = tree.children(root).iter().rev().copied().collect();
+    while let Some(node) = stack.pop() {
+        if matches!(tree.kind(node), Some(NodeKind::Text(_))) {
+            return Some(node);
+        }
+        stack.extend(tree.children(node).iter().rev().copied());
+    }
+    None
 }
 
 /// Projection binding for one instance of a tag in [`GAME_TAGS`]. The host owns the controller.
@@ -345,11 +385,206 @@ impl GameHudMount {
         })
     }
 
+    /// Projects pooled damage numbers into fixed-box slots without Taffy relayout or steady allocations.
+    ///
+    /// Updates transform, opacity, `data-critical`, and decorative fixed-box text (`amount` + `!`
+    /// on critical hits) using stack-formatted inline `SmolStr`.
     pub fn project_damage(&self, tree: &mut UiTree, pool: &DamageNumberPool) -> bool {
-        self.project_slots(tree, DAMAGE.tag, |_, index, _| {
-            let sample = pool.project(index)?;
-            Some((Affine2d::translation(sample.offset), sample.alpha))
-        })
+        if DAMAGE.tag != self.spec.tag {
+            return false;
+        }
+        let Some(PaintParts::Slots(slots)) = self.live_parts(tree) else {
+            return false;
+        };
+        let channel = self.projector.channel();
+        for slot in slots {
+            if let Some(sample) = pool.project(slot.index) {
+                paint(
+                    tree,
+                    slot.carrier,
+                    Affine2d::translation(sample.offset),
+                    Some(sample.alpha),
+                );
+                let desired_critical = sample.event.critical.then_some("true");
+                if slot.carrier.is_live_in(tree)
+                    && tree.state_attr(slot.carrier.node, "data-critical") != desired_critical
+                {
+                    let _ = tree.set_state_attr(
+                        slot.carrier.node,
+                        channel,
+                        "data-critical",
+                        desired_critical,
+                    );
+                }
+                if let Some(text) = slot.text
+                    && text.is_live_in(tree)
+                {
+                    let mut buf = [0u8; 23];
+                    let formatted = format_damage_into(&mut buf, sample.event);
+                    let unchanged = matches!(
+                        tree.kind(text.node),
+                        Some(NodeKind::Text(current)) if current.as_str() == formatted
+                    );
+                    if !unchanged {
+                        let _ = tree
+                            .set_text_decorative_fixed(text.node, SmolStr::new_inline(formatted));
+                    }
+                }
+            } else {
+                paint(tree, slot.carrier, Affine2d::IDENTITY, Some(0.0));
+                if slot.carrier.is_live_in(tree)
+                    && tree
+                        .state_attr(slot.carrier.node, "data-critical")
+                        .is_some()
+                {
+                    let _ = tree.set_state_attr(slot.carrier.node, channel, "data-critical", None);
+                }
+            }
+        }
+        true
+    }
+
+    /// Projects a rolling `CombatFeed` lane into pre-pooled fixed-box text rows without relayout.
+    ///
+    /// `format_entry` writes the row text into a caller-supplied stack buffer (returning `&str`)
+    /// so steady-state updates allocate zero bytes on the heap.
+    pub fn project_combat_feed<K, T>(
+        &self,
+        tree: &mut UiTree,
+        feed: &CombatFeed<K, T>,
+        lane: FeedLane,
+        mut format_entry: impl FnMut(&FeedEntry<K, T>, &mut [u8; 64]) -> usize,
+    ) -> bool {
+        if COMBAT_FEED.tag != self.spec.tag {
+            return false;
+        }
+        let Some(PaintParts::Slots(slots)) = self.live_parts(tree) else {
+            return false;
+        };
+        let channel = self.projector.channel();
+        let entries = feed.entries(lane);
+        let entry_count = entries.len();
+        for slot in slots {
+            if let Some(entry) = feed.entries(lane).nth(slot.index) {
+                paint(tree, slot.carrier, Affine2d::IDENTITY, Some(1.0));
+                if slot.carrier.is_live_in(tree)
+                    && tree.state_attr(slot.carrier.node, "data-state") != Some("active")
+                {
+                    let _ = tree.set_state_attr(
+                        slot.carrier.node,
+                        channel,
+                        "data-state",
+                        Some("active"),
+                    );
+                }
+                if let Some(text) = slot.text
+                    && text.is_live_in(tree)
+                {
+                    let mut buf = [0u8; 64];
+                    let len = format_entry(entry, &mut buf).min(buf.len());
+                    if let Ok(formatted) = std::str::from_utf8(&buf[..len]) {
+                        let unchanged = matches!(
+                            tree.kind(text.node),
+                            Some(NodeKind::Text(current)) if current.as_str() == formatted
+                        );
+                        if !unchanged {
+                            let value = if formatted.len() <= 23 {
+                                SmolStr::new_inline(formatted)
+                            } else {
+                                SmolStr::new(formatted)
+                            };
+                            let _ = tree.set_text_decorative_fixed(text.node, value);
+                        }
+                    }
+                }
+            } else {
+                paint(tree, slot.carrier, Affine2d::IDENTITY, Some(0.0));
+                if slot.carrier.is_live_in(tree)
+                    && tree.state_attr(slot.carrier.node, "data-state") != Some("vacant")
+                {
+                    let _ = tree.set_state_attr(
+                        slot.carrier.node,
+                        channel,
+                        "data-state",
+                        Some("vacant"),
+                    );
+                }
+            }
+        }
+        let _ = entry_count;
+        true
+    }
+
+    /// Projects pooled world-space markers with offscreen edge pinning, behind-camera flags,
+    /// and ray-depth occlusion fade without triggering Taffy relayout.
+    pub fn project_world_markers(
+        &self,
+        tree: &mut UiTree,
+        markers: &[Option<WorldMarkerProjection>],
+    ) -> bool {
+        if WORLD_MARKERS.tag != self.spec.tag {
+            return false;
+        }
+        let Some(PaintParts::Slots(slots)) = self.live_parts(tree) else {
+            return false;
+        };
+        let channel = self.projector.channel();
+        for slot in slots {
+            if let Some(marker) = markers.get(slot.index).copied().flatten() {
+                let (transform, offscreen, behind_camera) = match marker.placement {
+                    WorldMarkerPlacement::Onscreen(pos) => {
+                        (Affine2d::translation(pos), false, false)
+                    }
+                    WorldMarkerPlacement::Offscreen(indicator) => {
+                        let (sin, cos) = indicator.angle_rad.sin_cos();
+                        (
+                            Affine2d::from_cols([cos, sin], [-sin, cos], indicator.position),
+                            true,
+                            indicator.behind_camera,
+                        )
+                    }
+                };
+                let opacity = if marker.occluded { 0.35 } else { 1.0 };
+                paint(tree, slot.carrier, transform, Some(opacity));
+                if slot.carrier.is_live_in(tree) {
+                    sync_bool_attr(
+                        tree,
+                        slot.carrier.node,
+                        channel,
+                        "data-offscreen",
+                        offscreen,
+                    );
+                    sync_bool_attr(
+                        tree,
+                        slot.carrier.node,
+                        channel,
+                        "data-behind-camera",
+                        behind_camera,
+                    );
+                    sync_bool_attr(
+                        tree,
+                        slot.carrier.node,
+                        channel,
+                        "data-occluded",
+                        marker.occluded,
+                    );
+                }
+            } else {
+                paint(tree, slot.carrier, Affine2d::IDENTITY, Some(0.0));
+                if slot.carrier.is_live_in(tree) {
+                    sync_bool_attr(tree, slot.carrier.node, channel, "data-offscreen", false);
+                    sync_bool_attr(
+                        tree,
+                        slot.carrier.node,
+                        channel,
+                        "data-behind-camera",
+                        false,
+                    );
+                    sync_bool_attr(tree, slot.carrier.node, channel, "data-occluded", false);
+                }
+            }
+        }
+        true
     }
 
     fn live_parts(&self, tree: &UiTree) -> Option<&PaintParts> {
@@ -370,12 +605,25 @@ impl GameHudMount {
         let Some(PaintParts::Slots(slots)) = self.live_parts(tree) else {
             return false;
         };
-        for &(index, part) in slots {
+        for slot in slots {
             let (transform, opacity) =
-                sample(tree, index, part.node).unwrap_or((Affine2d::IDENTITY, 0.0));
-            paint(tree, part, transform, Some(opacity));
+                sample(tree, slot.index, slot.carrier.node).unwrap_or((Affine2d::IDENTITY, 0.0));
+            paint(tree, slot.carrier, transform, Some(opacity));
         }
         true
+    }
+}
+
+fn sync_bool_attr(
+    tree: &mut UiTree,
+    node: NodeId,
+    channel: fret_core::AttrChannel,
+    key: &str,
+    active: bool,
+) {
+    let desired = active.then_some("true");
+    if tree.state_attr(node, key) != desired {
+        let _ = tree.set_state_attr(node, channel, key, desired);
     }
 }
 
