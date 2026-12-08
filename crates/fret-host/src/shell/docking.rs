@@ -21,6 +21,9 @@ use super::{
     CloseDecision, HostApp, HostError, HostSession, HostWindowId, SurfaceId, input::PhysicalPress,
 };
 
+#[path = "native_dock.rs"]
+pub(super) mod native_dock;
+
 pub(super) const DOCK_SURFACE: DockSurfaceId = DockSurfaceId::new(1);
 pub(super) type DockContact = (InputDeviceId, PointerId);
 
@@ -33,7 +36,7 @@ pub(super) fn dock_metrics() -> StaticMetrics {
 fn policy() -> DockPolicy {
     DockPolicy {
         allow_contained_floating: true,
-        allow_multiview: false,
+        allow_multiview: true,
         close: ClosePolicy::Confirm,
         ..DockPolicy::default()
     }
@@ -78,6 +81,9 @@ pub(super) struct DockContainer {
     pub(super) input_clock: std::time::Instant,
     pub(super) a11y: DockAccessibility,
     pub(super) closing: HashSet<SurfaceId>,
+    pub(super) native: native_dock::NativeDock,
+    #[cfg(feature = "backend-wgpu")]
+    pub(super) slot_placements: Vec<(SurfaceId, u32)>,
 }
 
 pub(super) struct DockPresentation {
@@ -91,7 +97,7 @@ impl DockContainer {
         keys: Option<ItemKeyMap>,
         bindings: HashMap<ItemId, SurfaceId>,
     ) -> Result<Self, HostError> {
-        if dock.surfaces() != [DOCK_SURFACE] {
+        if dock.primary_surface() != DOCK_SURFACE {
             return Err(HostError::Dock);
         }
         let items: HashMap<_, _> = bindings
@@ -130,6 +136,9 @@ impl DockContainer {
             input_clock: std::time::Instant::now(),
             a11y: DockAccessibility::default(),
             closing: HashSet::new(),
+            native: native_dock::NativeDock::default(),
+            #[cfg(feature = "backend-wgpu")]
+            slot_placements: Vec::new(),
         })
     }
 
@@ -139,6 +148,12 @@ impl DockContainer {
 
     pub(super) fn is_item_open(&self, item: ItemId) -> bool {
         self.dock.item_location(item).is_some()
+    }
+
+    pub(super) fn is_primary_item(&self, item: ItemId) -> bool {
+        self.dock
+            .item_location(item)
+            .is_some_and(|location| location.surface == DOCK_SURFACE)
     }
 
     pub(super) fn item(&self, surface: SurfaceId) -> ItemId {
@@ -164,10 +179,11 @@ impl DockContainer {
     }
 
     pub(super) fn placement(&self, surface: SurfaceId) -> Option<PanePlacement> {
-        self.presented
-            .as_ref()?
-            .surface
-            .placement(self.bound_item(surface)?)
+        let item = self.bound_item(surface)?;
+        if !self.is_primary_item(item) {
+            return None;
+        }
+        self.presented.as_ref()?.surface.placement(item)
     }
 
     pub(super) fn mouse_pane_hit(&self, point: [f32; 2]) -> Option<(SurfaceId, [f32; 2])> {
@@ -177,13 +193,15 @@ impl DockContainer {
         }
         let position = LogicalPoint::new(f64::from(point[0]), f64::from(point[1])).ok()?;
         let (pane, local) = frame.surface.pane_hit(position)?;
-        Some((self.surface(pane.item), local))
+        self.is_primary_item(pane.item)
+            .then(|| (self.surface(pane.item), local))
     }
 
     pub(super) fn open_surfaces(&self) -> Vec<SurfaceId> {
         self.dock
             .all_items()
             .into_iter()
+            .filter(|&item| self.is_primary_item(item))
             .map(|item| self.surface(item))
             .collect()
     }
@@ -270,6 +288,16 @@ impl DockContainer {
     pub(super) fn dock_back(&mut self, surface: SurfaceId) -> Result<(), HostError> {
         let item = self.bound_item(surface).ok_or(HostError::Dock)?;
         let loc = self.dock.item_location(item).ok_or(HostError::Dock)?;
+        if loc.surface != DOCK_SURFACE {
+            if let Some(anchor) = self.main_anchor_node(None) {
+                self.dock.dock_back(loc.surface, anchor, DropZone::Center)?;
+            } else {
+                self.dock.recover_surface_to_primary(loc.surface)?;
+            }
+            self.dock.activate_item(item)?;
+            self.pending_focus = Some(item);
+            return Ok(());
+        }
         let layout = self.dock.to_layout();
         let dock_surf = layout
             .surfaces
@@ -313,7 +341,11 @@ impl DockContainer {
 
     pub(super) fn request_close(&mut self, surface: SurfaceId) -> Result<(), HostError> {
         let item = self.bound_item(surface).ok_or(HostError::Dock)?;
-        let outcome = self.dock.request_close(CloseScope::Item(item))?;
+        self.request_close_scope(CloseScope::Item(item))
+    }
+
+    pub(super) fn request_close_scope(&mut self, scope: CloseScope) -> Result<(), HostError> {
+        let outcome = self.dock.request_close(scope)?;
         self.record_close_outcome(outcome);
         Ok(())
     }
@@ -445,9 +477,10 @@ impl HostSession {
     fn install_dock(&mut self, dock: DockContainer) -> Result<(), HostError> {
         if !self.windows.is_empty()
             || dock
-                .open_surfaces()
+                .dock
+                .all_items()
                 .into_iter()
-                .any(|surface| !self.surfaces.contains_key(&surface))
+                .any(|item| !self.surfaces.contains_key(&dock.surface(item)))
         {
             return Err(HostError::Dock);
         }
@@ -468,7 +501,7 @@ impl HostSession {
             dock.placement(surface).is_some()
                 || dock
                     .bound_item(surface)
-                    .is_some_and(|item| dock.is_item_open(item))
+                    .is_some_and(|item| dock.is_primary_item(item))
         }) {
             return Some(HostWindowId::PRIMARY);
         }

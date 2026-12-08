@@ -39,6 +39,95 @@ fn a_native_theme_observation_updates_the_cached_theme_without_an_event() {
 }
 
 #[test]
+fn platform_preference_snapshots_update_mounted_styles_and_motion() {
+    use Theme::{Dark, Light};
+
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mount = parse_blueprint(
+        r##"
+        @fret(1)
+
+        template Main {
+            box {
+                width: $(env.high-contrast) ? 96px : 64px
+                height: 24px
+                bg: $(env.color-scheme) == "dark" ? "#141418" : "#ffffff"
+                opacity: $(env.reduced-motion) ? 1.0 : 0.5
+            }
+        }
+    "##,
+    )
+    .unwrap()
+    .compile(&[])
+    .unwrap()
+    .mount(&mut tree, &mut store, "Main", Default::default())
+    .unwrap();
+    let root = mount.root();
+    let content = tree.children(root)[0];
+    let mut ui = HostedSurface::new(tree, store, Default::default(), root);
+    let mut app = App {
+        mount,
+        breakpoints: Breakpoints::default(),
+    };
+    let mut text = TextLayoutCache::new();
+    let coordinates = SurfaceCoordinates::new([300, 150], 1.25, 1.0);
+    let now = std::time::Instant::now();
+    let mut environment = HostEnvironment::default();
+    let mut input = SurfaceFrameInput::new(root, ViewportMetrics::new([240.0, 120.0]), 1.25, 0.0);
+
+    let snapshots = [
+        (Some(Light), None, (Some(Dark), true, false), Dark),
+        (None, None, (None, false, true), Dark),
+        (None, Some(Light), (Some(Dark), false, true), Light),
+        (Some(Light), None, (None, false, false), Light),
+        (Some(Light), None, (None, false, false), Light),
+    ];
+    for (index, (window_theme, event, (theme, contrast, motion), expected_theme)) in
+        snapshots.into_iter().enumerate()
+    {
+        let observed = HostEnvironment {
+            theme: window_theme,
+            ..Default::default()
+        }
+        .with_native_preferences(event, |preferences| {
+            preferences.theme = theme.or(preferences.theme);
+            preferences.high_contrast = contrast;
+            preferences.reduced_motion = motion;
+        });
+        let changed = index < snapshots.len() - 1;
+        assert_eq!(
+            environment.refresh(observed, None),
+            changed,
+            "snapshot {index}"
+        );
+        assert_eq!(environment.theme, Some(expected_theme), "snapshot {index}");
+        environment.sync(SurfaceId::ROOT, &mut ui, &mut app, &mut input, coordinates);
+        let frame = ui
+            .step_with_app_at(SurfaceId::ROOT, input, now, &mut text, &mut app)
+            .unwrap();
+        assert_eq!(frame.repainted, changed, "snapshot {index}");
+        let style = ui.tree.style(content).unwrap();
+        let background = match expected_theme {
+            Dark => Color::from_srgb8(20, 20, 24, 255),
+            Light => Color::WHITE,
+        };
+        assert_eq!(style.background, background, "snapshot {index}");
+        assert_eq!(
+            style.opacity,
+            if motion { 1.0 } else { 0.5 },
+            "snapshot {index}"
+        );
+        assert_eq!(ui.tree.reduced_motion(), motion, "snapshot {index}");
+        assert_eq!(
+            ui.tree.bounds(content).unwrap().width,
+            if contrast { 96.0 } else { 64.0 },
+            "snapshot {index}"
+        );
+    }
+}
+
+#[test]
 fn environment_changes_restyle_a_mounted_surface_and_preserve_a_wayland_theme_event() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();

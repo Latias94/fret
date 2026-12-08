@@ -10,7 +10,7 @@ readme = "README.md"
 exclude = ["/tests/"]
 
 [dependencies]
-dockspace = { version = "0.3.0", git = "https://github.com/Latias94/dockspace.git", branch = "main", default-features = false }
+dockspace = { version = "0.3.0", git = "https://github.com/Latias94/dockspace.git", branch = "main", default-features = false, features = ["multiview"] }
 dockspace_chrome = { version = "0.3.0", git = "https://github.com/Latias94/dockspace.git", branch = "main", default-features = false }
 fret-base.workspace = true
 fret-core.workspace = true

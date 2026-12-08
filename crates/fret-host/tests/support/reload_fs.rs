@@ -264,7 +264,7 @@ fn retry_deadline_wakes_the_provider_without_another_fs_event() {
     let path = root.join("asset.fret");
     fs::write(&path, b"old").unwrap();
     let (wake_tx, wake) = mpsc::channel();
-    let mut assets = FsAssetProvider::with_wakeup(&root, move || {
+    let mut assets = FsAssetProvider::with_watcher::<notify::NullWatcher>(&root, move || {
         let _ = wake_tx.send(());
     })
     .unwrap();

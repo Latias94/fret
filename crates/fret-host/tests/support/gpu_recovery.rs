@@ -1,4 +1,7 @@
 use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use crate::surface::{GPU_RECOVERY_ATTEMPTS, GPU_RETRY_DELAY, GPU_STABLE_PERIOD, GpuError};
 
 use fret_base::BaseRuntime;
 use fret_core::{NodeKind, NodeStyle, UiTree};
@@ -85,7 +88,7 @@ fn consecutive_losses_back_off_even_when_every_replacement_succeeds() {
     }
     let lost = Arc::new(DeviceErrorState::default());
     assert!(
-        matches!(recovery.begin(lost, now, "fifth loss"), Err(HostError::Gpu(error)) if error.contains("exhausted after 4 attempts") && error.contains("fifth loss"))
+        matches!(recovery.begin(lost, now, "fifth loss"), Err(GpuError(error)) if error.contains("exhausted after 4 attempts") && error.contains("fifth loss"))
     );
     assert!(recovery.deadline().is_none());
 }
@@ -137,8 +140,9 @@ fn host_vello_eviction_removes_the_layer_and_its_texture_registration() {
     };
     let mut host = hosted(config).unwrap();
     host.ensure_gpu(None).unwrap();
-    let gpu = host.gpu.as_mut().unwrap();
+    let gpu = host.rendering.gpu.as_mut().unwrap();
     let layers = host
+        .rendering
         .vectors
         .insert(VelloLayerRenderer::new(&gpu.device, &gpu.queue));
     let scene = vello_gpu::Scene::new(17, 15);
@@ -167,14 +171,20 @@ fn host_vello_eviction_removes_the_layer_and_its_texture_registration() {
     assert!(host.remove_vello_layer(TILE));
     assert!(!host.remove_vello_layer(TILE));
     assert!(
-        host.vectors
+        host.rendering
+            .vectors
             .as_ref()
             .unwrap()
             .external_texture(VelloLayerId(TILE.0))
             .is_none()
     );
     assert_eq!(
-        host.gpu.as_ref().unwrap().renderer.external_texture_count(),
+        host.rendering
+            .gpu
+            .as_ref()
+            .unwrap()
+            .renderer
+            .external_texture_count(),
         0
     );
 }
@@ -183,11 +193,16 @@ fn host_vello_eviction_removes_the_layer_and_its_texture_registration() {
 struct Engine {
     expected_loss: Option<Arc<DeviceErrorState>>,
     replacement: Option<SharedGpuConfig>,
+    purged: u32,
     requested: u32,
     recovered: u32,
 }
 
 impl HostApp for Engine {
+    fn purge_gpu_resources(&mut self) {
+        self.purged += 1;
+    }
+
     fn recover_shared_gpu(&mut self, lost: &DeviceErrorState) -> Option<SharedGpuConfig> {
         assert!(lost.is_lost());
         if let Some(expected) = &self.expected_loss {
@@ -319,7 +334,7 @@ fn shared_device_recovery_rebuilds_premultiplied_sprites_and_renders_pixels() {
     let replacement_errors = Arc::clone(&replacement.errors);
     let mut session = hosted(config).unwrap();
     session.ensure_gpu(None).unwrap();
-    let initial = session.gpu.as_mut().unwrap();
+    let initial = session.rendering.gpu.as_mut().unwrap();
     assert_eq!(initial.device, old);
     assert!(Arc::ptr_eq(&initial.errors, &errors));
     let mut app = Engine {
@@ -354,18 +369,19 @@ fn shared_device_recovery_rebuilds_premultiplied_sprites_and_renders_pixels() {
         let index = initial.queue.submit([commands.finish()]);
         prepass.submitted(&index);
         assert!(vectors.external_texture(VelloLayerId(3)).is_some());
-        session.vectors = Some(vectors);
+        session.rendering.vectors = Some(vectors);
     }
 
     errors.report_loss(wgpu::DeviceLostReason::Unknown, "simulated adapter reset");
     let mut driver = driver(session, app);
     let retry = schedule_loss(&mut driver);
+    assert_eq!(driver.app.purged, 1);
     assert_eq!(driver.app.requested, 0);
     driver.recover_gpu(retry).unwrap();
     assert_eq!(driver.app.requested, 1);
     assert_eq!(driver.app.recovered, 1);
-    assert_eq!(driver.session.instance.as_ref(), Some(&instance));
-    let replacement = driver.session.gpu.as_mut().unwrap();
+    assert_eq!(driver.session.rendering.instance.as_ref(), Some(&instance));
+    let replacement = driver.session.rendering.gpu.as_mut().unwrap();
     assert_eq!(replacement.device, device);
     assert_eq!(replacement.queue, queue);
     assert!(Arc::ptr_eq(&replacement.errors, &replacement_errors));
@@ -375,6 +391,7 @@ fn shared_device_recovery_rebuilds_premultiplied_sprites_and_renders_pixels() {
     assert!(
         driver
             .session
+            .rendering
             .vectors
             .as_ref()
             .unwrap()
@@ -383,6 +400,7 @@ fn shared_device_recovery_rebuilds_premultiplied_sprites_and_renders_pixels() {
     );
     errors.report_loss(wgpu::DeviceLostReason::Unknown, "duplicate adapter reset");
     driver.recover_gpu(Instant::now()).unwrap();
+    assert_eq!(driver.app.purged, 1);
     assert_eq!(driver.app.recovered, 1);
     assert!(driver.gpu_recovery.deadline().is_none());
 }
@@ -399,7 +417,7 @@ fn already_lost_shared_startup_waits_for_the_engines_replacement() {
     );
     let mut session = hosted(config).unwrap();
     session.ensure_gpu(None).unwrap();
-    assert!(session.gpu.is_none());
+    assert!(session.rendering.gpu.is_none());
     assert!(Arc::ptr_eq(session.lost_gpu().unwrap(), &errors));
     let app = Engine {
         expected_loss: Some(errors),
@@ -411,17 +429,18 @@ fn already_lost_shared_startup_waits_for_the_engines_replacement() {
     driver.recover_gpu(first_try).unwrap();
     assert_eq!(driver.app.requested, 1);
     assert_eq!(driver.app.recovered, 0);
-    assert!(driver.session.instance.is_none());
+    assert!(driver.session.rendering.instance.is_none());
     driver.session.ensure_gpu(None).unwrap();
-    assert!(driver.session.gpu.is_none());
+    assert!(driver.session.rendering.gpu.is_none());
 
     let device = replacement.device.clone();
     driver.app.replacement = Some(replacement);
     let next_try = driver.gpu_recovery.deadline().unwrap();
     driver.recover_gpu(next_try).unwrap();
+    assert_eq!(driver.app.purged, 1);
     assert_eq!(driver.app.requested, 2);
     assert_eq!(driver.app.recovered, 1);
-    let gpu = driver.session.gpu.as_mut().unwrap();
+    let gpu = driver.session.rendering.gpu.as_mut().unwrap();
     assert_eq!(gpu.device, device);
     assert_eq!(present_pixel(gpu), INK);
 }
@@ -445,7 +464,7 @@ fn shared_recovery_rejects_reported_loss_and_weaker_device_limits() {
         session.recover_gpu(&mut app, &lost),
         Err(HostError::Gpu(error)) if error.contains("required features and limits")
     ));
-    assert!(session.gpu.is_none());
+    assert!(session.rendering.gpu.is_none());
 
     let Some(replacement) = shared_device() else {
         return;
@@ -458,7 +477,7 @@ fn shared_recovery_rejects_reported_loss_and_weaker_device_limits() {
         session.recover_gpu(&mut app, &lost),
         Err(HostError::Gpu(error)) if error.contains("already lost")
     ));
-    assert!(session.gpu.is_none());
+    assert!(session.rendering.gpu.is_none());
     assert_eq!(app.recovered, 0);
 }
 
@@ -483,13 +502,13 @@ fn shared_recovery_exhausts_the_retry_budget_without_adopting_a_private_gpu() {
     for _ in 1..GPU_RECOVERY_ATTEMPTS - 1 {
         let at = driver.gpu_recovery.deadline().unwrap();
         driver.recover_gpu(at).unwrap();
-        assert!(driver.session.gpu.is_none());
+        assert!(driver.session.rendering.gpu.is_none());
     }
     let at = driver.gpu_recovery.deadline().unwrap();
     assert!(
         matches!(driver.recover_gpu(at), Err(HostError::Gpu(error)) if error.contains("recovery exhausted") && error.contains("unavailable"))
     );
-    assert!(driver.session.gpu.is_none());
+    assert!(driver.session.rendering.gpu.is_none());
     assert!(driver.gpu_recovery.deadline().is_none());
 }
 
@@ -521,7 +540,7 @@ fn loss_during_app_rebuild_cools_down_before_retrying_the_engine() {
     let retry = schedule_loss(&mut driver);
     driver.recover_gpu(retry).unwrap();
     assert_eq!(driver.app.0.recovered, 1);
-    assert!(driver.session.gpu.is_none());
+    assert!(driver.session.rendering.gpu.is_none());
     let next = driver.gpu_recovery.deadline().unwrap();
     driver.recover_gpu(next - Duration::from_millis(1)).unwrap();
     assert_eq!(driver.app.0.requested, 1);
@@ -537,8 +556,8 @@ fn host_owned_recovery_rebuilds_the_instance_and_device() {
         eprintln!("Host GPU recovery requires a GPU adapter: {error}");
         return;
     }
-    let instance = session.instance.clone();
-    let gpu = session.gpu.as_ref().unwrap();
+    let instance = session.rendering.instance.clone();
+    let gpu = session.rendering.gpu.as_ref().unwrap();
     let device = gpu.device.clone();
     let errors = Arc::clone(&gpu.errors);
     errors.report_loss(wgpu::DeviceLostReason::Unknown, "lost host GPU");
@@ -546,12 +565,12 @@ fn host_owned_recovery_rebuilds_the_instance_and_device() {
     let retry = schedule_loss(&mut driver);
     driver.recover_gpu(retry).unwrap();
 
-    assert_ne!(driver.session.instance, instance);
+    assert_ne!(driver.session.rendering.instance, instance);
     assert_eq!(driver.app.requested, 0);
     assert_eq!(driver.app.recovered, 1);
     // WGPU resource IDs can compare equal across different instances.
     device.destroy();
-    let gpu = driver.session.gpu.as_mut().unwrap();
+    let gpu = driver.session.rendering.gpu.as_mut().unwrap();
     assert!(!Arc::ptr_eq(&gpu.errors, &errors));
     assert_eq!(present_pixel(gpu), INK);
 }
@@ -586,9 +605,9 @@ fn live_windows_recreate_surfaces_and_can_open_during_device_loss() {
                     .unwrap();
                 session.windows[&id].window.id()
             });
-            let old_instance = session.instance.clone();
-            let old_device = session.gpu.as_ref().unwrap().device.clone();
-            session.gpu.as_ref().unwrap().errors.report_loss(
+            let old_instance = session.rendering.instance.clone();
+            let old_device = session.rendering.gpu.as_ref().unwrap().device.clone();
+            session.rendering.gpu.as_ref().unwrap().errors.report_loss(
                 wgpu::DeviceLostReason::Unknown,
                 "test reset with live windows",
             );
@@ -604,9 +623,9 @@ fn live_windows_recreate_surfaces_and_can_open_during_device_loss() {
             let retry = schedule_loss(&mut driver);
             driver.recover_gpu(retry).unwrap();
             assert_eq!(driver.app.recovered, 1);
-            assert_ne!(driver.session.instance, old_instance);
+            assert_ne!(driver.session.rendering.instance, old_instance);
             old_device.destroy();
-            let recovered = driver.session.gpu.as_ref().unwrap();
+            let recovered = driver.session.rendering.gpu.as_ref().unwrap();
             recovered.device.poll(wgpu::PollType::Poll).unwrap();
             assert!(recovered.errors.latest().is_none());
             for (id, native) in ids.into_iter().zip(before) {
@@ -636,7 +655,10 @@ fn live_windows_recreate_surfaces_and_can_open_during_device_loss() {
                     .get_configuration()
                     .is_some()
             );
-            assert_eq!(present_pixel(driver.session.gpu.as_mut().unwrap()), INK);
+            assert_eq!(
+                present_pixel(driver.session.rendering.gpu.as_mut().unwrap()),
+                INK
+            );
             event_loop.exit();
         }
 

@@ -10,6 +10,8 @@ mod docking;
 mod driver;
 mod environment;
 mod files;
+mod fonts;
+pub use fonts::FontPolicy;
 #[cfg(feature = "backend-wgpu")]
 mod gpu;
 mod input;
@@ -60,7 +62,7 @@ use fret_core::text::{ResolvedTextStyle, TextLayoutCache};
 use fret_core::{
     ChangeSource, CursorIcon, CursorResolver, EventKind, FrameClockSample, InputEvent,
     InputResponse, NodeId, NodeKind, PointerId, SeatId, ShortcutPlatform, SurfaceOrigin,
-    SurfaceWakeDemand, TransactionId, UiAction, UiCue, UiTree, WakeDemand,
+    SurfaceWakeDemand, UiAction, UiCue, UiTree, WakeDemand,
 };
 use fret_data::frame::{
     PublishedAction, PublishedBatch, SurfaceFrame, SurfaceFrameInput, SurfaceFrameResult,
@@ -74,13 +76,14 @@ use thiserror::Error;
 use winit::event_loop::{EventLoop, EventLoopProxy};
 use winit::window::WindowId;
 
-use self::driver::{Driver, MouseDrag, MouseMotionBatch};
+use self::driver::{Driver, MouseDrag};
 #[cfg(feature = "backend-wgpu")]
 use self::gpu::GpuOwnership;
 #[cfg(feature = "devtools")]
 use self::inspector::HostInspector;
 use self::window::{NativeWindow, Windows, live_window};
 use crate::a11y::{Accessibility, ActionResult};
+use crate::driver_core::{DriverClockSample, EditLeases, HostSessionDriver, SurfaceClock};
 use crate::{HostWindowId, SurfaceId, accessors, records};
 use docking::DockContainer;
 pub use fret_dockspace::{PointerClearance, SolvedSurface};
@@ -106,6 +109,8 @@ records! {
         /// WGPU presentation mode. Unsupported explicit modes fall back to automatic vsync.
         #[cfg(feature = "backend-wgpu")]
         pub present_mode: wgpu::PresentMode,
+        #[cfg(feature = "backend-wgpu")]
+        pub display_color: crate::surface::DisplayColor,
         /// `None` follows the system theme.
         pub theme: Option<winit::window::Theme>,
         /// Enables the F12 inspector shortcut with the `devtools` feature.
@@ -131,6 +136,8 @@ impl HostConfig {
             backend: HostBackend::default(),
             #[cfg(feature = "backend-wgpu")]
             present_mode: wgpu::PresentMode::AutoVsync,
+            #[cfg(feature = "backend-wgpu")]
+            display_color: Default::default(),
             theme: None,
             visual_inspector: false,
             ui_scale_policy: Default::default(),
@@ -154,7 +161,9 @@ records! {
         #[error(transparent)]
         Window(#[from] winit::error::CreateWindowError),
         #[error(transparent)]
-        WindowHandle(#[from] winit::raw_window_handle::HandleError),
+        WindowHandle(#[from] raw_window_handle::HandleError),
+        #[error(transparent)]
+        TextureUpload(#[from] crate::TextureUploadError),
         #[error("GPU: {0}")]
         Gpu(String),
         #[error(transparent)]
@@ -207,6 +216,13 @@ records! {
     }
 }
 
+#[cfg(feature = "backend-wgpu")]
+impl From<crate::surface::GpuError> for HostError {
+    fn from(error: crate::surface::GpuError) -> Self {
+        Self::Gpu(error.0)
+    }
+}
+
 records! {
     /// Logical surface state survives a window move. GPU pass state belongs to the native window.
     #[derive(Debug)]
@@ -219,9 +235,9 @@ records! {
         #[cfg(feature = "devtools")]
         inspector: HostInspector,
         active_touches: Vec<PointerId>,
-        shortcut_epoch: Instant,
+        clock: SurfaceClock,
         published_actions: Vec<PublishedAction>,
-        delivered_edits: HashMap<TransactionId, Vec<PublishedAction>>,
+        delivered_edits: EditLeases,
     }
 }
 
@@ -241,9 +257,9 @@ impl HostedSurface {
                 #[cfg(feature = "devtools")]
                 inspector: HostInspector::default(),
                 active_touches: Vec::new(),
-                shortcut_epoch: Instant::now(),
+                clock: SurfaceClock::new(Instant::now()),
                 published_actions: Vec::new(),
-                delivered_edits: HashMap::new(),
+                delivered_edits: EditLeases::default(),
             }
         };
         /// Routes a native request through the published tree, host, and built-in controls.
@@ -402,10 +418,7 @@ impl HostedSurface {
     }
 
     fn control_clock_ns(&self, now: Instant) -> u64 {
-        let nanos = now
-            .saturating_duration_since(self.shortcut_epoch)
-            .as_nanos();
-        u64::try_from(nanos).unwrap_or(u64::MAX)
+        self.clock.nanoseconds(now)
     }
 
     fn next_native_frame_epoch(&self) -> u64 {
@@ -413,21 +426,21 @@ impl HostedSurface {
     }
 
     fn native_frame_clock(&self, dt_seconds: f32, now: Instant) -> FrameClockSample {
-        FrameClockSample {
-            frame_epoch: self.next_native_frame_epoch(),
-            dt_seconds,
-            monotonic_ns: self.control_clock_ns(now),
-        }
+        self.clock.frame(
+            DriverClockSample {
+                real: now,
+                sim_delta: std::time::Duration::try_from_secs_f32(dt_seconds).unwrap_or_default(),
+            },
+            self.next_native_frame_epoch(),
+        )
     }
 
     fn advance_shortcut_clock(&mut self, now: Instant) -> bool {
-        self.tree
-            .advance_keymap_clock(now.saturating_duration_since(self.shortcut_epoch))
+        self.tree.advance_keymap_clock(self.clock.elapsed(now))
     }
 
     fn shortcut_deadline(&self) -> Option<Instant> {
-        self.shortcut_epoch
-            .checked_add(self.tree.key_chord_deadline()?)
+        self.clock.instant_at(self.tree.key_chord_deadline()?)
     }
 
     /// Samples redraw work using the same monotonic nanosecond domain as the frame clock.
@@ -458,8 +471,8 @@ impl HostedSurface {
     }
 
     fn instant_at_deadline(&self, demand: WakeDemand) -> Option<Instant> {
-        self.shortcut_epoch
-            .checked_add(std::time::Duration::from_nanos(demand.deadline_ns()?))
+        self.clock
+            .instant_at(std::time::Duration::from_nanos(demand.deadline_ns()?))
     }
 
     fn control_timer_deadline(&self, now: Instant) -> Option<Instant> {
@@ -777,22 +790,13 @@ impl HostedSurface {
         app: &mut impl HostApp,
         frame: Option<(SurfaceFrameInput, FrameClockSample)>,
     ) -> Result<(PublishedBatch, Option<BlueprintError>), HostError> {
-        let mut runtime = self.control_frame(text);
-        if let Some((input, clock)) = frame {
-            runtime = runtime.with_clock(clock);
-            runtime.set_frame_metrics(input);
-            runtime.advance(std::time::Duration::ZERO);
-        }
-        runtime.capture_publication();
-        let result = app.flush_surface_mounts(surface, &mut runtime);
-        if let Some(batch) = runtime.take_publication() {
-            runtime.refresh_input_state();
-            return Ok((batch, result.err()));
-        }
-        result?;
-        let batch = runtime.publish(app.frame_mounts(surface), |_, _, _, _| {})?;
-        runtime.refresh_input_state();
-        Ok((batch, None))
+        Ok(crate::driver_core::admit_publication(
+            self.control_frame(text),
+            frame,
+            app,
+            |app, runtime| app.flush_surface_mounts(surface, runtime),
+            |app, runtime| runtime.publish(app.frame_mounts(surface), |_, _, _, _| {}),
+        )?)
     }
 
     fn control_frame<'a>(&'a mut self, text: &'a mut TextLayoutCache) -> UiSurfaceRuntime<'a> {
@@ -850,28 +854,6 @@ impl HostedSurface {
     }
 }
 
-fn native_fonts() -> TextLayoutCache {
-    #[cfg(feature = "bundled-fonts")]
-    {
-        TextLayoutCache::with_bundled_fonts()
-    }
-    #[cfg(all(
-        not(feature = "bundled-fonts"),
-        feature = "system-fonts",
-        not(target_arch = "wasm32")
-    ))]
-    {
-        TextLayoutCache::with_system_fonts()
-    }
-    #[cfg(not(any(
-        feature = "bundled-fonts",
-        all(feature = "system-fonts", not(target_arch = "wasm32"))
-    )))]
-    {
-        TextLayoutCache::new()
-    }
-}
-
 fn frame_input(root: NodeId, surface: UiSurface, dt: f32) -> SurfaceFrameInput {
     SurfaceFrameInput::new(
         root,
@@ -903,6 +885,8 @@ records! {
     pub enum HostCommand {
         OpenWindow { surface: SurfaceId, config: HostConfig },
         FloatPane(SurfaceId),
+        /// Presents a dock pane in its own native window while retaining its logical state.
+        TearOutPane(SurfaceId),
         DockPane(SurfaceId),
         CloseTab(SurfaceId),
         Show(SurfaceId),
@@ -912,6 +896,14 @@ records! {
         /// Delivers the committed workspace to [`HostApp::workspace_snapshot`].
         SnapshotWorkspace,
         Redraw(SurfaceId),
+        /// Exports the bounded presentation history through [`HostApp::blackbox_snapshot`].
+        SnapshotBlackbox,
+        /// Drops host-owned GPU presentation resources while retaining logical surfaces.
+        #[cfg(feature = "backend-wgpu")]
+        SuspendGraphics,
+        /// Rebuilds GPU presentation resources and requests a frame on each visible window.
+        #[cfg(feature = "backend-wgpu")]
+        ResumeGraphics,
         /// Flushes mounted bindings and native semantics for the presenting window.
         FlushSemantics(SurfaceId),
         #[cfg(feature = "vello")]
@@ -1077,6 +1069,10 @@ pub trait HostApp {
     accessors! {
         fn ready(&mut self, _proxy: HostEventProxy) -> () = ();
         #[cfg(feature = "backend-wgpu")]
+        /// Drops application-owned GPU allocations when the device is lost or graphics are suspended.
+        /// Keep the source data needed to rebuild them in `on_gpu_recovered`.
+        fn purge_gpu_resources(&mut self) -> () = ();
+        #[cfg(feature = "backend-wgpu")]
         /// Supplies the engine's replacement GPU after a shared device is lost, including at startup.
         /// Called on the native event loop. The replacement must support every live window.
         /// Install the engine's callbacks with a fresh observer before returning the replacement.
@@ -1104,6 +1100,10 @@ pub trait HostApp {
             &mut self, _id: SurfaceId, _ui: &mut HostedSurface, _cpu: &mut SharedCpuContext,
             _input: SurfaceFrameInput, _text: &mut TextLayoutCache,
         ) -> FrameRequests = FrameRequests::default();
+        /// A visible surface may opt into stepping while running in ContinuousSim gear.
+        fn sim_clock_active(&self, _id: SurfaceId) -> bool = false;
+        /// Receives the current bounded blackbox history on request.
+        fn blackbox_snapshot(&mut self, _frames: &[crate::BlackboxFrame]) -> () = ();
         /// Supplies platform preferences that are managed by the embedding application.
         fn environment(&mut self, _id: SurfaceId, _preferences: &mut HostEnvironment) -> () = ();
         #[cfg(feature = "vello")]
@@ -1139,6 +1139,13 @@ pub trait HostApp {
         #[cfg(feature = "backend-wgpu")]
         fn presented(&mut self, _surface: SurfaceId, _window: HostWindowId, _stats: FrameStats)
             -> Vec<HostCommand> = Vec::new();
+        /// Replaces the window's compositor plane placements in paint order after presentation.
+        /// The application owns plane content, clipping, z-order, and teardown. An empty slice
+        /// clears any previous placements, including on graphics suspension or window retirement.
+        #[cfg(feature = "backend-wgpu")]
+        fn compositor_layers(&mut self, _window: HostWindowId,
+            _target: &dyn raw_window_handle::HasWindowHandle,
+            _placements: &[crate::CompositorLayerPlacement]) -> () = ();
         #[cfg(feature = "backend-cpu")]
         /// Receives a successfully presented software frame and its capability counters.
         fn cpu_presented(&mut self, _surface: SurfaceId, _window: HostWindowId, _stats: fret_cpu::CpuFrameStats)
@@ -1160,11 +1167,13 @@ pub trait HostApp {
     }
 }
 
+impl HostApp for () {}
+
 records! {
     pub struct HostSession {
         config: HostConfig, surfaces: Surfaces, windows: Windows, native: HashMap<WindowId, HostWindowId>,
         text: TextLayoutCache,
-        dock: Option<Box<DockContainer>>, drag: MouseDrag, mouse_motion: MouseMotionBatch,
+        dock: Option<Box<DockContainer>>, drag: MouseDrag, driver: HostSessionDriver,
         modal_lock_window_id: Option<HostWindowId>,
         documents: Vec<ActiveDocumentPane>, next_close: u64,
         deferred_pane_close: HashMap<u64, (ClosePlan, dockspace::ClosePlan)>,
@@ -1172,20 +1181,11 @@ records! {
         clipboard: ClipboardService,
         #[cfg(target_os = "linux")]
         x11: files::X11,
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        cursor_window: Option<HostWindowId>,
-        #[cfg(feature = "backend-wgpu")]
-        instance: Option<wgpu::Instance>,
-        #[cfg(feature = "backend-wgpu")]
-        gpu: Option<SharedGpuContext>,
-        #[cfg(feature = "backend-wgpu")]
-        gpu_ownership: GpuOwnership,
+        rendering: crate::surface::SurfaceRuntime,
+        on_action: Option<crate::app_host::ActionHandler>,
+        texture_wake_revision: u64,
         #[cfg(feature = "backend-cpu")]
-        cpu: Option<SharedCpuContext>,
-        #[cfg(feature = "backend-wgpu")]
-        recovery_observer: Option<Arc<DeviceErrorState>>,
-        #[cfg(feature = "vello")]
-        vectors: Option<fret_wgpu::VelloLayerRenderer>,
+        cpu_display: Option<softbuffer::Context<winit::event_loop::OwnedDisplayHandle>>,
         proxy: Option<HostEventProxy>, events: Option<mpsc::Receiver<HostEvent>>,
         next_window: u64, fatal: Option<HostError>,
         shutdown_deadline: Option<std::time::Instant>, exiting: bool,
@@ -1226,6 +1226,7 @@ impl HostSession {
     fn max_surface_extent(&self) -> Option<u32> {
         #[cfg(feature = "backend-wgpu")]
         return self
+            .rendering
             .gpu
             .as_ref()
             .filter(|gpu| !gpu.errors.is_lost())
@@ -1286,12 +1287,10 @@ impl HostSession {
     }
 
     accessors! {
-        #[cfg(feature = "backend-wgpu")]
         pub fn new(config: HostConfig, primary: impl Into<Box<HostedSurface>>) -> Self =
-            Self::with_ownership(config, primary.into(), GpuOwnership::Owned(Default::default()));
-        #[cfg(not(feature = "backend-wgpu"))]
-        pub fn new(config: HostConfig, primary: impl Into<Box<HostedSurface>>) -> Self =
-            Self::with_instance(config, primary);
+            Self::new_with_fonts(config, primary, FontPolicy::default());
+        pub(crate) fn new_with_fonts(config: HostConfig, primary: impl Into<Box<HostedSurface>>, policy: FontPolicy) -> Self =
+            Self::with_instance(config, primary, policy, #[cfg(feature = "backend-wgpu")] GpuOwnership::default());
         /// Starts the window host on an application-owned GPU. Recovery takes its replacement from
         /// [`HostApp::recover_shared_gpu`] and requires the original device features and limits.
         #[cfg(feature = "backend-wgpu")]
@@ -1299,42 +1298,29 @@ impl HostSession {
             if config.backend == HostBackend::Cpu {
                 return Err(HostError::CpuWithSharedGpu);
             }
-            Ok(Self::with_ownership(config, primary.into(), GpuOwnership::external(gpu)?))
+            Ok(Self::with_instance(config, primary, FontPolicy::default(), GpuOwnership::external(gpu)?))
         };
-        #[cfg(feature = "backend-wgpu")]
-        fn with_ownership(config: HostConfig, primary: Box<HostedSurface>, gpu_ownership: GpuOwnership) -> Self = {
-            let instance = (config.backend != HostBackend::Cpu).then(|| gpu_ownership.initial_instance());
-            Self::with_instance(config, primary, gpu_ownership, instance)
-        };
-        fn with_instance(config: HostConfig, primary: impl Into<Box<HostedSurface>>,
+        fn with_instance(config: HostConfig, primary: impl Into<Box<HostedSurface>>, policy: FontPolicy,
             #[cfg(feature = "backend-wgpu")] gpu_ownership: GpuOwnership,
-            #[cfg(feature = "backend-wgpu")] instance: Option<wgpu::Instance>,
         ) -> Self = Self {
+            #[cfg(feature = "backend-wgpu")]
+            rendering: crate::surface::SurfaceRuntime::with_gpu(config.backend, gpu_ownership),
+            #[cfg(not(feature = "backend-wgpu"))]
+            rendering: Default::default(),
             config, surfaces: HashMap::from([(SurfaceId::ROOT, (primary.into(), KeepLifecycle::Keep))]),
-            text: native_fonts(),
+            text: fonts::text_cache(policy),
+            on_action: None, texture_wake_revision: 0,
             windows: HashMap::new(), native: HashMap::new(), dock: None, modal_lock_window_id: None,
-            drag: MouseDrag::default(), mouse_motion: MouseMotionBatch::default(),
+            drag: MouseDrag::default(), driver: HostSessionDriver::default(),
             documents: Vec::new(), next_close: 0, deferred_pane_close: HashMap::new(),
             pane_close_during_exit: HashMap::new(),
             clipboard: ClipboardService::default(),
             #[cfg(target_os = "linux")]
             x11: files::X11::default(),
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-            cursor_window: None,
-            #[cfg(feature = "backend-wgpu")]
-            instance,
-            #[cfg(feature = "backend-wgpu")]
-            gpu_ownership,
-            #[cfg(feature = "backend-wgpu")]
-            gpu: None,
             proxy: None,
             events: None,
             #[cfg(feature = "backend-cpu")]
-            cpu: None,
-            #[cfg(feature = "backend-wgpu")]
-            recovery_observer: None,
-            #[cfg(feature = "vello")]
-            vectors: None,
+            cpu_display: None,
             next_window: 2, fatal: None, shutdown_deadline: None, exiting: false,
             deferred_close: HashMap::new(), exit_pending: None,
         };
@@ -1350,6 +1336,34 @@ impl HostSession {
             entry.insert((ui.into(), lifecycle));
             true
         };
+    }
+
+    pub(crate) fn install_app_hooks(
+        &mut self,
+        driver: HostSessionDriver,
+        on_action: Option<crate::app_host::ActionHandler>,
+        #[cfg(feature = "backend-wgpu")] slots: crate::RenderSlots,
+    ) {
+        self.driver = driver;
+        self.on_action = on_action;
+        #[cfg(feature = "backend-wgpu")]
+        {
+            self.rendering.slots = slots;
+        }
+    }
+
+    pub fn driver_mut(&mut self) -> &mut HostSessionDriver {
+        &mut self.driver
+    }
+
+    /// Register an upload before starting the event loop. Action handlers can update it later.
+    pub fn textures(&mut self) -> &mut crate::TextureUploads {
+        &mut self.rendering.uploads
+    }
+
+    #[cfg(feature = "backend-wgpu")]
+    pub fn render_slots(&mut self) -> &mut crate::RenderSlots {
+        &mut self.rendering.slots
     }
 
     pub fn run(mut self, mut app: impl HostApp + 'static) -> Result<(), HostError> {

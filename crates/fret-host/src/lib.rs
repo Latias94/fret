@@ -1,5 +1,9 @@
 //! Optional native windowing, accessibility, docking, and file-watched asset reload for Fret.
 
+#![forbid(unsafe_code)]
+
+#[cfg(not(target_arch = "wasm32"))]
+mod app_host;
 #[cfg(all(
     target_arch = "wasm32",
     any(feature = "backend-cpu", feature = "backend-wgpu")
@@ -7,10 +11,19 @@
 mod browser;
 #[cfg(feature = "backend-cpu")]
 mod cpu;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod driver_core;
 pub mod hot_reload;
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "shell/mod.rs"]
 pub mod session;
+#[cfg(not(target_arch = "wasm32"))]
+mod surface;
+#[cfg(all(feature = "backend-wgpu", not(target_arch = "wasm32")))]
+pub use surface::DisplayColor;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use app_host::{ActionContext, AppHost};
 #[cfg(all(
     target_arch = "wasm32",
     any(feature = "backend-cpu", feature = "backend-wgpu")
@@ -18,7 +31,14 @@ pub mod session;
 pub use browser::{BrowserPresentError, BrowserPresenter};
 #[cfg(feature = "backend-cpu")]
 pub use cpu::{CpuPresentError, CpuPresenter};
+#[cfg(not(target_arch = "wasm32"))]
+pub use driver_core::{
+    BlackboxFrame, DriverClockSample, HostSessionDriver, PlatformEffect, PlatformEffects,
+    PresentGear,
+};
 pub use fret_a11y as a11y;
+#[cfg(not(target_arch = "wasm32"))]
+pub use session::FontPolicy;
 #[cfg(all(feature = "backend-cpu", not(target_arch = "wasm32")))]
 pub use session::SharedCpuContext;
 #[cfg(not(target_arch = "wasm32"))]
@@ -31,6 +51,10 @@ pub use session::{
 };
 #[cfg(all(feature = "backend-wgpu", not(target_arch = "wasm32")))]
 pub use session::{DeviceErrorState, SharedGpuConfig, SharedGpuContext};
+#[cfg(all(feature = "backend-wgpu", not(target_arch = "wasm32")))]
+pub use surface::{CompositorLayerPlacement, RenderSlotContext, RenderSlots, render_slot_id};
+#[cfg(not(target_arch = "wasm32"))]
+pub use surface::{TextureUploadError, TextureUploads};
 
 /// A retained application UI surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

@@ -5,19 +5,17 @@ mod drag;
 #[cfg(test)]
 mod hostile;
 mod input;
+mod multiview;
 mod redraw;
 
 pub(super) use drag::MouseDrag;
-pub(super) use input::{DockScroll, MouseMotionBatch};
+pub(super) use input::DockScroll;
 
 use std::time::Instant;
 
 use accesskit_xplat::WindowEvent as AccessEventKind;
 use fret_core::behaviors::KeepLifecycle;
-use fret_core::{
-    ChangeReason, EditMode, EditPhase, FrameClockSample, FrameStage, InputEvent, InputResponse,
-    TransactionId, UiAction, UiCue,
-};
+use fret_core::{FrameClockSample, FrameStage, InputEvent, InputResponse, UiCue};
 use fret_data::frame::{PublishedAction, SurfaceFrameInput};
 use fret_render::DrawList;
 use winit::application::ApplicationHandler;
@@ -105,6 +103,7 @@ impl HostSession {
                     .surface
                     .panes()
                     .iter()
+                    .filter(|pane| dock.is_primary_item(pane.item))
                     .map(|pane| dock.surface(pane.item))
                     .find(|&surface| self.surface_has_modal(surface))
             })
@@ -143,7 +142,8 @@ impl HostSession {
     }
 
     fn modal_blocks_window(&mut self, id: HostWindowId) -> bool {
-        !self.popup_route_is_live(id)
+        !self.window_input_is_live(id)
+            || !self.popup_route_is_live(id)
             || self.modal_input_lock().is_some_and(|lock| {
                 lock.blocks_window(id, |window| self.authorized_popup_owner(window))
             })
@@ -154,10 +154,17 @@ impl HostSession {
         id: HostWindowId,
         surface: Option<SurfaceId>,
     ) -> bool {
-        !self.popup_route_is_live(id)
+        !self.window_input_is_live(id)
+            || !self.popup_route_is_live(id)
             || self
                 .modal_input_lock()
                 .is_some_and(|lock| lock.blocks_target(self, id, surface))
+    }
+
+    fn window_input_is_live(&self, id: HostWindowId) -> bool {
+        self.dock
+            .as_ref()
+            .is_none_or(|dock| dock.native.route_is_live(id))
     }
 }
 
@@ -243,9 +250,59 @@ fn report_publication_error(
     app.on_error(window, &error.to_string());
 }
 
-pub(super) fn drain_actions(
+pub(super) struct ActionServices<'a> {
+    clipboard: &'a mut ClipboardService,
+    hooks: Option<(
+        &'a mut Option<crate::app_host::ActionHandler>,
+        &'a mut crate::TextureUploads,
+    )>,
+}
+
+impl<'a> From<&'a mut ClipboardService> for ActionServices<'a> {
+    fn from(clipboard: &'a mut ClipboardService) -> Self {
+        Self {
+            clipboard,
+            hooks: None,
+        }
+    }
+}
+
+impl<'a>
+    From<(
+        &'a mut ClipboardService,
+        &'a mut Option<crate::app_host::ActionHandler>,
+        &'a mut crate::TextureUploads,
+    )> for ActionServices<'a>
+{
+    fn from(
+        (clipboard, handler, textures): (
+            &'a mut ClipboardService,
+            &'a mut Option<crate::app_host::ActionHandler>,
+            &'a mut crate::TextureUploads,
+        ),
+    ) -> Self {
+        Self {
+            clipboard,
+            hooks: Some((handler, textures)),
+        }
+    }
+}
+
+impl ActionServices<'_> {
+    fn reborrow(&mut self) -> ActionServices<'_> {
+        ActionServices {
+            clipboard: self.clipboard,
+            hooks: self
+                .hooks
+                .as_mut()
+                .map(|(handler, textures)| (&mut **handler, &mut **textures)),
+        }
+    }
+}
+
+pub(super) fn drain_actions<'a>(
     app: &mut impl HostApp,
-    clipboard: &mut ClipboardService,
+    services: impl Into<ActionServices<'a>>,
     (window, surface): (HostWindowId, SurfaceId),
     ui: &mut HostedSurface,
     event: Option<&InputEvent>,
@@ -259,8 +316,16 @@ pub(super) fn drain_actions(
             return Vec::new();
         }
     };
-    let (commands, error) =
-        deliver_host_effects(app, clipboard, surface, ui, event, response, text, effects);
+    let (commands, error) = deliver_host_effects(
+        app,
+        services.into(),
+        surface,
+        ui,
+        event,
+        response,
+        text,
+        effects,
+    );
     if let Some(error) = error {
         report_publication_error(app, window, ui, response, &error);
     }
@@ -274,7 +339,7 @@ pub(super) fn drain_actions(
 #[allow(clippy::too_many_arguments)]
 fn deliver_host_effects(
     app: &mut impl HostApp,
-    clipboard: &mut ClipboardService,
+    services: ActionServices<'_>,
     surface: SurfaceId,
     ui: &mut HostedSurface,
     event: Option<&InputEvent>,
@@ -293,40 +358,26 @@ fn deliver_host_effects(
         .inspector_actions(surface, app, event, response, &mut actions)
         .err()
         .map(Into::into));
-    let mut retired = Vec::new();
-    actions.retain(|item| {
-        if item.is_deliverable_in(&ui.tree) {
-            return true;
-        }
-        if matches!(
-            item.edit_phase(),
-            Some(EditPhase::Commit | EditPhase::Cancel)
-        ) && let Some(tx) = edit_transaction(item)
-            && let Some(begins) = ui.delivered_edits.remove(&tx)
-        {
-            retired.extend(begins.into_iter().map(cancel_delivered_edit));
-        }
-        false
-    });
-    actions.extend(retired);
+    ui.delivered_edits.authorize(&mut actions, &ui.tree);
     ui.published_actions = actions;
-    for item in &ui.published_actions {
-        let Some(tx) = edit_transaction(item) else {
-            continue;
-        };
-        match item.edit_phase() {
-            Some(EditPhase::Begin) => ui.delivered_edits.entry(tx).or_default().push(item.clone()),
-            Some(EditPhase::Commit | EditPhase::Cancel) => {
-                ui.delivered_edits.remove(&tx);
-            }
-            _ => {}
-        }
-    }
     response.suppressed |= error.is_some();
     let revision = ui.store.value_revision();
-    let commands = app.on_actions(surface, ui, event, response, clipboard, text);
-    for item in ui.take_published_actions() {
-        app.unhandled_published_action(surface, item);
+    let mut commands = app.on_actions(surface, ui, event, response, services.clipboard, text);
+    let remaining = ui.take_published_actions();
+    if let Some((Some(handler), textures)) = services.hooks {
+        let mut context = crate::ActionContext {
+            surface,
+            ui,
+            textures,
+            commands: &mut commands,
+        };
+        for item in &remaining {
+            handler(&mut context, item);
+        }
+    } else {
+        for item in remaining {
+            app.unhandled_published_action(surface, item);
+        }
     }
     if !cues.is_empty() {
         #[cfg(feature = "devtools")]
@@ -337,44 +388,42 @@ fn deliver_host_effects(
     (commands, error)
 }
 
-fn edit_transaction(item: &PublishedAction) -> Option<TransactionId> {
-    item.edit
-        .as_ref()
-        .map(|edit| edit.tx)
-        .or(match item.action {
-            UiAction::SetPath { tx, .. } => Some(tx),
-            _ => None,
-        })
-}
-
-fn cancel_delivered_edit(mut item: PublishedAction) -> PublishedAction {
-    let cancel_mode = |mode: &EditMode| match mode {
-        EditMode::Absolute(_) => EditMode::Absolute(fret_core::UiValue::Null),
-        EditMode::RelativeDelta(_) => EditMode::RelativeDelta(0.0),
-        EditMode::ScaleRatio(_) => EditMode::ScaleRatio(1.0),
-    };
-    if let Some(edit) = &mut item.edit {
-        edit.phase = EditPhase::Cancel;
-        edit.reason = ChangeReason::CaptureLost;
-        edit.mode = cancel_mode(&edit.mode);
-    }
-    if let UiAction::SetPath {
-        phase,
-        mode,
-        reason,
-        ..
-    } = &mut item.action
-    {
-        *phase = EditPhase::Cancel;
-        *reason = ChangeReason::CaptureLost;
-        *mode = cancel_mode(mode);
-    }
-    item
-}
-
-pub(super) fn suspend_surface(
+fn preempt_edit_leases(
     app: &mut impl HostApp,
-    clipboard: &mut ClipboardService,
+    mut services: ActionServices<'_>,
+    (window, surface): (HostWindowId, SurfaceId),
+    ui: &mut HostedSurface,
+    response: &mut InputResponse,
+    text: &mut fret_core::text::TextLayoutCache,
+) -> Vec<HostCommand> {
+    ui.delivered_edits
+        .cancel_input(&mut ui.tree, &mut ui.store, &mut ui.controls, ui.root);
+    let mut commands = drain_actions(
+        app,
+        services.reborrow(),
+        (window, surface),
+        ui,
+        None,
+        response,
+        text,
+    );
+    if !ui.delivered_edits.is_empty() {
+        let effects = PostPublishHostEffects {
+            actions: ui.delivered_edits.cancel_all(),
+            cues: Vec::new(),
+            has_settlements: false,
+            error: None,
+        };
+        commands.extend(
+            deliver_host_effects(app, services, surface, ui, None, response, text, effects).0,
+        );
+    }
+    commands
+}
+
+pub(super) fn suspend_surface<'a>(
+    app: &mut impl HostApp,
+    services: impl Into<ActionServices<'a>>,
     surfaces: &mut Surfaces,
     (window, surface): (HostWindowId, SurfaceId),
     text: &mut fret_core::text::TextLayoutCache,
@@ -382,11 +431,12 @@ pub(super) fn suspend_surface(
     let Some((ui, lifecycle)) = surfaces.get_mut(&surface) else {
         return Vec::new();
     };
+    let mut services = services.into();
     let mut commands = Vec::new();
     if ui.tree.has_pending_drag_events() {
         commands.extend(drain_actions(
             app,
-            clipboard,
+            services.reborrow(),
             (window, surface),
             ui,
             None,
@@ -397,7 +447,7 @@ pub(super) fn suspend_surface(
     ui.suspend();
     commands.extend(drain_actions(
         app,
-        clipboard,
+        services.reborrow(),
         (window, surface),
         ui,
         None,
@@ -405,11 +455,7 @@ pub(super) fn suspend_surface(
         text,
     ));
     if *lifecycle == KeepLifecycle::Destroy && !ui.delivered_edits.is_empty() {
-        let actions = std::mem::take(&mut ui.delivered_edits)
-            .into_values()
-            .flatten()
-            .map(cancel_delivered_edit)
-            .collect();
+        let actions = ui.delivered_edits.cancel_all();
         let effects = PostPublishHostEffects {
             actions,
             cues: Vec::new(),
@@ -419,7 +465,7 @@ pub(super) fn suspend_surface(
         commands.extend(
             deliver_host_effects(
                 app,
-                clipboard,
+                services.reborrow(),
                 surface,
                 ui,
                 None,
@@ -461,6 +507,7 @@ impl<A: HostApp> Driver<A> {
             window.pending = Some(SurfaceId::ROOT);
         }
         window.request_redraw();
+        self.restore_dock_windows(event_loop);
         Ok(())
     }
 
@@ -470,6 +517,8 @@ impl<A: HostApp> Driver<A> {
                 self.app.on_error(HostWindowId::PRIMARY, &error.to_string());
             }
         }
+        self.run_dock_effects(event_loop, Vec::new());
+        self.session.wake_texture_consumers();
     }
 
     fn command(
@@ -495,18 +544,26 @@ impl<A: HostApp> Driver<A> {
                 host.dock.as_mut().ok_or(HostError::Dock)?.float(surface)?;
                 self.request_dock_redraw();
             }
+            TearOutPane(surface) => self.tear_out_dock_pane(event_loop, surface)?,
             DockPane(surface) => {
-                host.dock
-                    .as_mut()
-                    .ok_or(HostError::Dock)?
-                    .dock_back(surface)?;
-                self.request_dock_redraw();
+                self.dock_native_pane(event_loop, surface)?;
             }
             Show(surface) => {
                 if let Some(id) = host.prepare_show(&mut self.app, surface)? {
+                    let staged = !host.window_input_is_live(id);
                     let window = live_window(&mut host.windows, id)
                         .ok_or(HostError::WindowUnavailable(id))?;
-                    window.activate();
+                    if staged {
+                        if let Some(binding) = host
+                            .dock
+                            .as_mut()
+                            .and_then(|dock| dock.native.windows.get_mut(&id))
+                        {
+                            binding.activate = true;
+                        }
+                    } else {
+                        window.activate();
+                    }
                     window.request_redraw();
                 } else if host.dock.is_some() {
                     self.request_dock_redraw();
@@ -533,6 +590,33 @@ impl<A: HostApp> Driver<A> {
                 self.sync_environment(id, None, false);
             }
             SnapshotWorkspace => self.app.workspace_snapshot(host.snapshot_workspace()?),
+            SnapshotBlackbox => {
+                let frames: Vec<_> = host.driver.blackbox(Instant::now()).copied().collect();
+                self.app.blackbox_snapshot(&frames);
+            }
+            #[cfg(feature = "backend-wgpu")]
+            SuspendGraphics => {
+                host.suspend_graphics(&mut self.app);
+                for (&id, window) in &mut host.windows {
+                    window.clear_compositor_layers(id, &mut self.app);
+                }
+                let retiring: Vec<_> = host
+                    .windows
+                    .iter()
+                    .filter_map(|(&id, window)| window.retiring.then_some(id))
+                    .collect();
+                for id in retiring {
+                    self.finish_retirement(id);
+                }
+            }
+            #[cfg(feature = "backend-wgpu")]
+            ResumeGraphics
+                if host.rendering.gpu_suspended && self.gpu_recovery.deadline().is_some() =>
+            {
+                host.rendering.gpu_suspended = false;
+            }
+            #[cfg(feature = "backend-wgpu")]
+            ResumeGraphics => host.resume_graphics(&mut self.app)?,
             Redraw(surface) | FlushSemantics(surface) => {
                 let flush = matches!(command, FlushSemantics(_));
                 if let Some(id) = host.window_for_surface(surface)
@@ -653,7 +737,7 @@ impl<A: HostApp> Driver<A> {
                 {
                     return None;
                 }
-                let surfaces = plan
+                let surfaces: Vec<_> = plan
                     .pending_items
                     .iter()
                     .map(|entry| dock.surface(entry.item))
@@ -662,13 +746,24 @@ impl<A: HostApp> Driver<A> {
             })
             .collect();
         for (plan, surfaces) in plans {
-            let host_plan = self.make_close_plan(HostWindowId::PRIMARY, surfaces);
+            let window = surfaces
+                .first()
+                .and_then(|&surface| self.session.window_for_surface(surface))
+                .filter(|&window| {
+                    surfaces
+                        .iter()
+                        .all(|&surface| self.session.window_for_surface(surface) == Some(window))
+                })
+                .unwrap_or(HostWindowId::PRIMARY);
+            let host_plan = self.make_close_plan(window, surfaces);
             let decision = self.app.on_close(&host_plan, CloseReason::Window);
             self.session
                 .deferred_pane_close
                 .insert(host_plan.generation, (host_plan.clone(), plan));
             self.close(event_loop, host_plan, decision);
         }
+        self.run_dock_effects(event_loop, Vec::new());
+        self.request_dock_redraw();
         Ok(())
     }
 
@@ -702,7 +797,10 @@ impl<A: HostApp> Driver<A> {
                 .expect("matched close plan");
             if let Some(dock) = &mut host.dock {
                 match dock.resolve_close(&upstream, decision) {
-                    Ok(()) => self.request_dock_redraw(),
+                    Ok(()) => {
+                        self.run_dock_effects(event_loop, Vec::new());
+                        self.request_dock_redraw();
+                    }
                     Err(error) => self.app.on_error(plan.window, &error.to_string()),
                 }
             }
@@ -764,7 +862,11 @@ impl<A: HostApp> Driver<A> {
             .unwrap_or(HostWindowId::PRIMARY);
         let commands = suspend_surface(
             &mut self.app,
-            &mut host.clipboard,
+            (
+                &mut host.clipboard,
+                &mut host.on_action,
+                &mut host.rendering.uploads,
+            ),
             &mut host.surfaces,
             (id, surface),
             &mut host.text,
@@ -785,6 +887,40 @@ impl<A: HostApp> Driver<A> {
         }
         if id == HostWindowId::PRIMARY {
             self.request_exit(event_loop);
+        } else if let Some(binding) = self
+            .session
+            .dock
+            .as_ref()
+            .and_then(|dock| dock.native.binding(id))
+        {
+            let scope = dockspace::CloseScope::Surface(binding.surface);
+            if self
+                .session
+                .deferred_pane_close
+                .values()
+                .any(|(_, pending)| pending.scope == scope)
+            {
+                return;
+            }
+            if self
+                .session
+                .dock
+                .as_ref()
+                .is_some_and(|dock| dock.native.route_is_live(id))
+            {
+                let result = self
+                    .session
+                    .dock
+                    .as_mut()
+                    .expect("detached dock pane")
+                    .request_close_scope(scope)
+                    .and_then(|()| self.approve_dock_closes(event_loop));
+                if let Err(error) = result {
+                    self.app.on_error(id, &error.to_string());
+                }
+            } else {
+                self.drop_frame(event_loop, id);
+            }
         } else if !self.session.deferred_close.contains_key(&id) {
             let surfaces = self.session.window_surfaces(id);
             let plan = self.make_close_plan(id, surfaces);
@@ -798,6 +934,8 @@ impl<A: HostApp> Driver<A> {
         if self.session.exiting || self.session.exit_pending.is_some() {
             return;
         }
+        self.cancel_dock_pointer(event_loop, HostWindowId::PRIMARY);
+        self.run_dock_effects(event_loop, Vec::new());
         let mut windows: Vec<_> = self
             .session
             .windows
@@ -925,7 +1063,11 @@ impl<A: HostApp> Driver<A> {
                             } else if let Some((ui, _)) = host.surfaces.get_mut(&surface) {
                                 let commands = drain_actions(
                                     &mut self.app,
-                                    &mut host.clipboard,
+                                    (
+                                        &mut host.clipboard,
+                                        &mut host.on_action,
+                                        &mut host.rendering.uploads,
+                                    ),
                                     (id, surface),
                                     ui,
                                     None,
@@ -976,7 +1118,7 @@ impl<A: HostApp> Driver<A> {
                 // Terminal callbacks wake the loop. The recovery path also sees losses reported
                 // before an event-loop proxy was attached, and handles each device once.
                 if !lost
-                    && self.session.gpu.as_ref().is_some_and(|gpu| {
+                    && self.session.rendering.gpu.as_ref().is_some_and(|gpu| {
                         !gpu.errors.is_lost() && std::sync::Arc::ptr_eq(&gpu.errors, &device)
                     })
                 {
@@ -1482,7 +1624,7 @@ template Main {
             emit(&mut ui, EditPhase::Begin, 0.0);
             assert!(!deliver(&mut ui, &mut app));
             let initial = &app.actions[0];
-            let tx = edit_transaction(initial).unwrap();
+            let tx = crate::driver_core::edit_transaction(initial).unwrap();
             let occupant = initial.occupant;
             assert_eq!(initial.edit_phase(), Some(EditPhase::Begin));
             let changes = app.changes;
@@ -1529,7 +1671,10 @@ template Main {
             assert_eq!(app.actions.len(), 2);
             let expected = if destroy { EditPhase::Cancel } else { terminal };
             assert_eq!(app.actions[1].edit_phase(), Some(expected));
-            assert_eq!(edit_transaction(&app.actions[1]), Some(tx));
+            assert_eq!(
+                crate::driver_core::edit_transaction(&app.actions[1]),
+                Some(tx)
+            );
             assert_eq!(app.actions[1].occupant, occupant);
         }
     }
@@ -1715,8 +1860,6 @@ mod workspace_tests {
 
     use super::*;
     use crate::HostConfig;
-    #[cfg(feature = "backend-wgpu")]
-    use crate::session::gpu::GpuOwnership;
 
     fn surface() -> HostedSurface {
         let mut tree = UiTree::new();
@@ -1870,13 +2013,10 @@ mod workspace_tests {
             ui.tree.append_child(ui.root, label).unwrap();
             ui
         };
-        let mut session = HostSession::with_instance(
+        let mut session = HostSession::new_with_fonts(
             HostConfig::default(),
             panel(1),
-            #[cfg(feature = "backend-wgpu")]
-            GpuOwnership::Owned(Default::default()),
-            #[cfg(feature = "backend-wgpu")]
-            None,
+            crate::FontPolicy::BundledOnly,
         );
         *session.text_cache_mut() = fret_core::text::TextLayoutCache::new();
         assert!(

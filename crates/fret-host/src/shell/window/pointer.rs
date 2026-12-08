@@ -2,8 +2,7 @@ use fret_core::PointerButton;
 use winit::dpi::PhysicalPosition;
 use winit::event::{ButtonSource, DeviceId, MouseButton, PointerKind, PointerSource, WindowEvent};
 
-/// Native identity before the session assigns an `InputDeviceId`. Some backends omit it.
-pub(in crate::session) type PlatformDevice = Option<i64>;
+pub(in crate::session) use crate::driver_core::PlatformDevice;
 
 pub(in crate::session) fn platform_device(device: Option<DeviceId>) -> PlatformDevice {
     device.map(DeviceId::into_raw)
@@ -29,7 +28,6 @@ pub(in crate::session) enum ContactPhase {
 pub(in crate::session) enum MouseSample {
     Moved {
         position: PhysicalPosition<f64>,
-        entered: bool,
     },
     Left,
     Button {
@@ -67,7 +65,6 @@ impl PlatformPointer {
                 *device_id,
                 MouseSample::Moved {
                     position: *position,
-                    entered: true,
                 },
             ),
             PointerMoved {
@@ -79,7 +76,6 @@ impl PlatformPointer {
                 *device_id,
                 MouseSample::Moved {
                     position: *position,
-                    entered: false,
                 },
             ),
             PointerLeft {

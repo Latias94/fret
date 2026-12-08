@@ -2,9 +2,11 @@
 
 `fret-host` is Fret's optional desktop host for applications that want a native `winit` event loop. It handles windows, input and rendering integration, native accessibility, clipboard access, and file-watched `.fret` reloading.
 
-1. Create a `HostedSurface` and `HostSession` with your `HostConfig`.
-2. Implement `HostApp` to consume UI actions and update application state. Run the session with `HostSession::run`.
-3. Let the session create its GPU context, or supply one with `HostSession::with_gpu` and implement the shared-GPU recovery hooks.
+Create a `HostedSurface` and start it with `AppHost::new(config, surface).on_action(handler).run(())`.
+`AppHost` defaults to `FontPolicy::SystemFallback` and `PresentGear::ReactiveDemand`. Use
+`FontPolicy::BundledOnly` with the `bundled-fonts` feature for deterministic bundled fonts.
+Implement `HostApp` to provide an application model. Use `HostSession` for a multi-pane
+workspace or `HostSession::with_gpu` to supply an engine-owned device and its recovery hooks.
 
 If you already own the event loop and render passes, use `fret-core`, `fret-base`, and `fret-wgpu` directly. See the [engine integration guide](https://github.com/fret-ui/fret/blob/main/docs/engine-integration.md) for that route.
 
@@ -15,10 +17,15 @@ grids, edge drawers, and contained floating panes in the primary window. Docking
 `dockspace::Dockspace` (v0.3.0) and the hostless `fret-dockspace` kit. Both `fret-host` and
 `fret-dockspace` follow the workspace MSRV (Rust 1.100).
 
-`HostCommand::FloatPane` floats a pane inside that window. `HostCommand::CloseTab` requests a
-close for the app to approve. Escape during a docking drag cancels the drag and consumes its
-matching release. Save the upstream dockspace document with stable external item keys to restore
-the pane layout at startup. Independent application windows and popups use stock `winit` 0.30.
+`HostCommand::FloatPane` floats a pane inside the primary window. `HostCommand::TearOutPane`
+opens a pane in its own `winit` 0.31 window. With desktop pointer coordinates available,
+dragging a pane tab off the workspace also opens a window. `HostCommand::DockPane` brings
+the pane back. Escape cancels a docking drag and consumes its matching release. The app
+approves close requests through `HostApp::on_close`.
+
+Save the upstream dockspace document with stable external item keys to restore the workspace,
+including native pane placement hints, at startup. If a pop-out cannot be opened, or its
+layout contains several panes, the host recovers its contents into the primary workspace.
 
 ## Controls and DevTools
 

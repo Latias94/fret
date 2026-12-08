@@ -3,7 +3,7 @@ use super::{
 };
 use crate::SurfaceId;
 use crate::session::{
-    HostApp, LockOwner, frame_input, native_fonts,
+    HostApp, LockOwner, frame_input,
     window::{ContactPhase, CursorGrab, TouchSample, apply_cursor_lock},
 };
 use fret_base::BaseRuntime;
@@ -71,7 +71,8 @@ fn number_surface() -> (HostedSurface, NodeId, SurfaceCoordinates) {
     let root = mount.root();
     let number = tree.find_by_key(root, "handle").unwrap();
     let mut ui = HostedSurface::new(tree, store, controls, root);
-    let mut text = native_fonts();
+    let mut text = TextLayoutCache::new();
+    text.register_font_bytes(ttf_noto_sans::REGULAR);
     let coordinates = SurfaceCoordinates::new([200, 200], 2.0, 1.0);
     ui.layout(coordinates.surface(), &mut text);
     (ui, number, coordinates)

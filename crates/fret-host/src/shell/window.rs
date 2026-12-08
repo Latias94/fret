@@ -16,7 +16,7 @@ use super::key::input_modifiers;
 use super::popup::{InTreePopups, PopupWindow};
 use super::{HostEnvironment, HostedSurface, SurfacePaintIdentity, Surfaces, frame_input};
 use crate::a11y::{Accessibility, GraftTarget};
-use crate::{HostWindowId, SurfaceId, accessors, records};
+use crate::{HostSessionDriver, HostWindowId, PlatformEffect, SurfaceId, accessors, records};
 
 mod accessibility;
 pub(crate) mod continuous_grab;
@@ -32,7 +32,7 @@ use ime::ImeCache;
 pub(super) use ime::ImeSessionStamp;
 pub(super) use lifecycle::window_attributes;
 use native_drop::FileDrag;
-pub(super) use native_drop::native_drop_target;
+pub(super) use native_drop::{native_drop_target, supports_desktop_hit};
 #[cfg(test)]
 pub(super) use pointer::mouse_button;
 pub(super) use pointer::{
@@ -56,6 +56,8 @@ records! {
         pub(super) window: Arc<dyn Window>, inner_size: PhysicalSize<u32>,
         #[cfg(feature = "backend-wgpu")]
         pub(super) gpu: Option<WindowGpu>,
+        #[cfg(feature = "backend-wgpu")]
+        pub(super) compositor_frame: crate::surface::CompositorFrame,
         #[cfg(feature = "backend-cpu")]
         pub(super) cpu: Option<WindowCpu>,
         #[cfg(feature = "backend-wgpu")]
@@ -67,6 +69,9 @@ records! {
         pub(super) revealed: bool, pub(super) occluded: bool,
         pub(super) a11y: Accessibility, pub(super) modifiers: NativeModifiers,
         pub(super) semantic_flush: bool,
+        pub(super) texture_revision: u64,
+        #[cfg(feature = "backend-cpu")]
+        pub(super) sim_frame_at: Option<Instant>,
         pub(super) cursor: Option<PhysicalPosition<f64>>, pub(super) lock: LockOwner, pub(super) frame: Option<Instant>,
         pub(super) cursor_outside: bool,
         pub(super) trackpad: TrackpadHandoff,
@@ -89,10 +94,6 @@ records! {
         pub(super) in_tree_popups: InTreePopups,
         pub(super) extracted: Option<SurfacePaintIdentity>, pub(super) retiring: bool, pub(super) active: Option<SurfaceId>,
         pub(super) pending: Option<SurfaceId>,
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        pub(super) focused_at: Option<Instant>,
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        pub(super) cursor_entered: bool,
     }
 }
 
@@ -113,11 +114,15 @@ impl NativeWindow {
                 #[cfg(feature = "backend-wgpu")]
                 gpu: None,
                 #[cfg(feature = "backend-wgpu")]
+                compositor_frame: Default::default(),
+                #[cfg(feature = "backend-wgpu")]
                 surface_dirty: false,
                 #[cfg(feature = "backend-cpu")]
                 cpu: None,
                 a11y: Accessibility::default(),
-                semantic_flush: false,
+                semantic_flush: false, texture_revision: 0,
+                #[cfg(feature = "backend-cpu")]
+                sim_frame_at: None,
                 modifiers: NativeModifiers::default(), cursor: None, lock: LockOwner::None,
                 cursor_outside: false, trackpad: TrackpadHandoff::default(),
                 #[cfg(target_os = "windows")]
@@ -135,10 +140,6 @@ impl NativeWindow {
                 popup: None,
                 in_tree_popups: InTreePopups::default(),
                 frame: None, extracted: None, retiring: false, active: None, pending: None,
-                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-                focused_at: None,
-                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-                cursor_entered: false,
             }
         };
     }
@@ -299,6 +300,32 @@ impl NativeWindow {
         true
     }
 
+    pub(super) fn apply_input_effects(
+        &mut self,
+        tree: &fret_core::UiTree,
+        cursor: CursorIcon,
+        changed: bool,
+    ) {
+        for effect in HostSessionDriver::input_effects(tree, self.ui_cursor, cursor, changed) {
+            self.apply_platform_effect(effect);
+        }
+    }
+
+    fn apply_platform_effect(&mut self, effect: PlatformEffect) {
+        match effect {
+            PlatformEffect::SetCursor(cursor) => {
+                self.set_ui_cursor(cursor);
+            }
+            PlatformEffect::SetImeCursorArea(area) => {
+                self.window.ime_update(ime::ImeUpdate::CursorArea(area));
+            }
+            PlatformEffect::ReleasePointerCapture => {
+                self.set_lock(LockOwner::None);
+            }
+            PlatformEffect::RequestRedraw => self.request_redraw(),
+        }
+    }
+
     pub(super) fn set_dock_cursor(&mut self, icon: Option<CursorIcon>) {
         let previous = self.effective_cursor();
         self.dock_cursor = icon;
@@ -326,6 +353,26 @@ impl NativeWindow {
                 self.window.set_visible(true);
             }
         }
+    }
+
+    #[cfg(feature = "backend-wgpu")]
+    pub(super) fn publish_compositor_layers(
+        &mut self,
+        id: HostWindowId,
+        app: &mut impl super::HostApp,
+    ) {
+        self.compositor_frame
+            .publish(|placements| app.compositor_layers(id, &self.window, placements));
+    }
+
+    #[cfg(feature = "backend-wgpu")]
+    pub(super) fn clear_compositor_layers(
+        &mut self,
+        id: HostWindowId,
+        app: &mut impl super::HostApp,
+    ) {
+        self.compositor_frame.placements.clear();
+        self.publish_compositor_layers(id, app);
     }
 
     pub(super) fn pointer_lock(
@@ -362,7 +409,9 @@ impl NativeWindow {
         self.touches.clear();
         let _ = self.trackpad.retire(now);
         self.files.leave();
-        self.set_lock(LockOwner::None);
+        for effect in HostSessionDriver::platform_effects(None, None, false, true) {
+            self.apply_platform_effect(effect);
+        }
         self.invalidate_ime_session();
     }
 

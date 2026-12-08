@@ -12,6 +12,18 @@ use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, AsyncRequestSerial, DndAction};
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use winit::window::Window;
+
+/// Whether the backend can test desktop z-order for a point delivered to this window.
+pub(in crate::session) fn supports_desktop_hit(window: &dyn Window) -> bool {
+    #[cfg(target_os = "linux")]
+    return files::xid(window).is_some();
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = window;
+        cfg!(any(target_os = "macos", target_os = "windows"))
+    }
+}
 
 records! {
     // AppKit can keep delivering the drag to its press window. Ask it which view a new press would hit.
@@ -55,44 +67,31 @@ records! {
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     pub(in crate::session) fn native_drop_target(host: &HostSession, source: HostWindowId) -> Option<(HostWindowId, PhysicalPosition<f64>)> {
         #[cfg(target_os = "linux")]
-        if let Some(((connection, screen), _)) = host.x11.get().as_deref().zip(host.windows.get(&source)
-            .and_then(|window| files::xid(window.window.as_ref()))) {
+        {
             use x11rb::connection::Connection;
+            let source = host.windows.get(&source)?;
+            files::xid(source.window.as_ref())?;
+            let x11 = host.x11.get();
+            let (connection, screen) = x11.as_deref()?;
             let mut native = connection.setup().roots.get(*screen)?.root;
             for _ in 0..32 {
                 let pointer = host.x11.query_pointer(native)?;
-                if let Some((&id, _)) = host.windows.iter().find(|(_, window)|
+                if let Some((&id, window)) = host.windows.iter().find(|(_, window)|
                     !window.retiring && files::xid(window.window.as_ref()) == Some(native)) {
-                    return pointer.same_screen.then(|| (id, PhysicalPosition::new(pointer.win_x.into(), pointer.win_y.into())));
+                    let point = PhysicalPosition::new(pointer.win_x.into(), pointer.win_y.into());
+                    window.point(point)?;
+                    return pointer.same_screen.then_some((id, point));
                 }
                 if pointer.child == 0 || !pointer.same_screen { return None; }
                 native = pointer.child;
             }
             return None;
         }
-        let observed = host.cursor_window?;
-        let window = host.windows.get(&observed).filter(|w| !w.retiring && w.window.is_minimized() != Some(true))?;
-        let cursor = window.cursor?;
-        let observed_hit = (window.cursor_entered && in_client(cursor, window.coordinates.pixels)).then_some((observed, cursor));
-        if observed != source && observed_hit.is_some() {
-            return observed_hit;
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (host, source);
+            None
         }
-        let Some(from) = super::surface_origin(window.window.as_ref()) else { return observed_hit };
-        host.windows.iter().filter_map(|(&id, window)| {
-            if id == source || window.retiring || window.active.is_none() { return None; }
-            let to = super::surface_origin(window.window.as_ref())?;
-            let point = PhysicalPosition::new(
-                cursor.x + f64::from(from.x) - f64::from(to.x),
-                cursor.y + f64::from(from.y) - f64::from(to.y),
-            );
-            let size = window.window.surface_size();
-            (in_client(point, [size.width, size.height]) && window.window.is_minimized() != Some(true))
-                .then_some((id, point, window.focused_at))
-        }).max_by_key(|(id, _, focused_at)| (*focused_at, id.0)).map(|(id, point, _)| (id, point)).or(observed_hit)
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    fn in_client(cursor: PhysicalPosition<f64>, [width, height]: [u32; 2]) -> bool {
-        (0.0..f64::from(width)).contains(&cursor.x) && (0.0..f64::from(height)).contains(&cursor.y)
     }
 }
 
