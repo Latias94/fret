@@ -2,7 +2,7 @@ use std::sync::{Arc, LazyLock};
 
 use fret_core::{SurfaceMapping, layout::ViewportMetrics};
 
-use crate::UiValue;
+use crate::{UiValue, expr::ExprType};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColorScheme {
@@ -162,4 +162,25 @@ impl SurfaceEnvironment {
             ),
         ]
     }
+}
+
+pub(crate) fn system_type(name: &str) -> Option<ExprType> {
+    use crate::ValueKind::*;
+
+    let kind = match name {
+        "$env.vw" | "$env.vh" | "$env.safe-top" | "$env.safe-right" | "$env.safe-bottom"
+        | "$env.safe-left" | "$env.dpi" | "$env.scale" | "$env.font-scale"
+        | "$env.hdr-headroom" => F64,
+        "$env.safe-area" => Vec4,
+        "$env.bp" | "$locale.dir" | "$locale.tag" | "ui.input.device" => Str,
+        "$locale.rev" => I64,
+        "$env.high-contrast" | "$env.reduced-transparency" | "$env.reduced-motion" => Bool,
+        "$env.color-scheme" => return Some(ExprType::new(Str, true)),
+        input => match input.strip_prefix("$input.")?.rsplit('.').next()? {
+            "device" | "glyph-family" => Str,
+            "engaged" => Bool,
+            _ => return None,
+        },
+    };
+    Some(ExprType::new(kind, false))
 }

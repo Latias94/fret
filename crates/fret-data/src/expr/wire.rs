@@ -279,15 +279,10 @@ impl Expression {
         for instruction in instructions {
             let op = match instruction {
                 Instruction::Read(name) => ExprOp::Path(read(symbols, name)?),
-                Instruction::Literal(value)
-                    if portable_literal(value)
-                        && value
-                            .as_str()
-                            .is_none_or(|text| text.len() <= max_string_bytes) =>
-                {
+                Instruction::Literal(value) => {
+                    admit_value(value, remaining, limits.items, limits.bytes, depth)?;
                     ExprOp::Literal(value.clone())
                 }
-                Instruction::Literal(_) => return None,
                 Instruction::Eval(expression) => ExprOp::Nested(
                     expression
                         .decode_inner(symbols, remaining, limits, depth + 1, locals)?
@@ -488,6 +483,38 @@ pub(crate) fn portable_literal(value: &UiValue) -> bool {
             .as_vector()
             .is_some_and(|channels| channels.iter().all(|channel| channel.is_finite())),
     }
+}
+
+pub(crate) fn admit_value(
+    value: &UiValue,
+    remaining: &mut usize,
+    max_items: usize,
+    max_bytes: usize,
+    depth: usize,
+) -> Option<()> {
+    if depth > 32 {
+        return None;
+    }
+    match value {
+        UiValue::List(items) if items.len() <= max_items => {
+            *remaining = remaining.checked_sub(items.len())?;
+            for item in items.iter() {
+                admit_value(item, remaining, max_items, max_bytes, depth + 1)?;
+            }
+        }
+        UiValue::Object(fields) if fields.len() <= max_items => {
+            *remaining = remaining.checked_sub(fields.len())?;
+            for (field, value) in fields.iter() {
+                (field.len() <= max_bytes).then_some(())?;
+                admit_value(value, remaining, max_items, max_bytes, depth + 1)?;
+            }
+        }
+        value => {
+            (portable_literal(value) && value.as_str().is_none_or(|text| text.len() <= max_bytes))
+                .then_some(())?;
+        }
+    }
+    Some(())
 }
 
 fn verify_stack(ops: &[ExprOp]) -> Option<()> {

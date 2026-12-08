@@ -755,7 +755,7 @@ impl MountedBlueprint {
                     previous: id,
                     current,
                     site,
-                    current_site: current.map(|node| self.nodes[node].span),
+                    current_site: current.and_then(|node| self.source_span(node)),
                     evidence,
                     decision,
                     resources: ReloadResources {
@@ -904,7 +904,8 @@ impl MountedBlueprint {
         /// The prefix for this mount's local declarations and design tokens.
         pub fn namespace(&self) -> &MountId = &self.namespace;
         pub(crate) fn sandbox(&self) -> Option<&Sandbox> = self.program.sandbox.as_ref();
-        pub fn source_span(&self, id: NodeId) -> Option<Span> = Some(self.nodes.get(id)?.span);
+        pub fn source_span(&self, id: NodeId) -> Option<Span> =
+            Some(self.program.type_tables.authored_span(self.nodes.get(id)?.span));
         pub fn decorator_attachments(&self) -> &[super::DecoratorAttachment] = &self.decorators;
         /// Provides or clears the host-registered domain hit named by a portal opener.
         pub fn set_portal_domain_hit(&mut self, name: impl Into<SmolStr>, hit: Option<fret_core::behaviors::DomainHit>) -> () = self.portals.set_domain_hit(name.into(), hit);

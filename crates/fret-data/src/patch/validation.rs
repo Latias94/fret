@@ -636,6 +636,42 @@ impl<'a> SourceValidation<'a> {
         Ok(())
     }
 
+    fn visit_block(
+        &mut self,
+        children: impl Iterator<Item = &'a Node> + Clone,
+        locals: &mut Locals<'a>,
+    ) -> Parsed<()> {
+        let outer = locals.len();
+        for child in children.clone().filter(|node| node.tag == "consume") {
+            if let Some(alias) = child.text("as") {
+                let ty = self.module.type_tables.get(child.span).and_then(|ty| {
+                    let (kind, nullable) = ty.storage();
+                    let (name, kind) = if ty.is_row_key() {
+                        ("RowKey", ValueKind::Null)
+                    } else {
+                        (kind_name(kind?), kind?)
+                    };
+                    Some(DeclaredType {
+                        name,
+                        kind,
+                        row: None,
+                        nullable,
+                    })
+                });
+                locals.push((alias, ty));
+            }
+        }
+        for child in children {
+            if child.tag == "let" {
+                self.bind_let(child, locals)?;
+            } else {
+                self.visit(child, locals)?;
+            }
+        }
+        locals.truncate(outer);
+        Ok(())
+    }
+
     fn add_pattern_locals(&self, node: &Node, locals: &mut Locals<'a>) {
         if let Some(pattern) = self.module.type_tables.pattern(node.span) {
             locals.extend(pattern.bindings().iter().map(|binding| {
@@ -917,16 +953,10 @@ impl<'a> SourceValidation<'a> {
                     if let Some(exports) = exports.get(slot) {
                         locals.extend(self.projected_bindings(named.then_some(child), exports)?);
                     }
-                    for child in content
-                        .iter()
-                        .filter(|child| named || !child.slot_input() && !call_instance_child(child))
-                    {
-                        if child.tag == "let" {
-                            self.bind_let(child, locals)?;
-                        } else {
-                            self.visit(child, locals)?;
-                        }
-                    }
+                    let children = content.iter().filter(|child| {
+                        named || !child.slot_input() && !call_instance_child(child)
+                    });
+                    self.visit_block(children, locals)?;
                     locals.truncate(count);
                 }
                 return Ok(());
@@ -1009,13 +1039,7 @@ impl<'a> SourceValidation<'a> {
                 }
             }
         }
-        for child in &node.children {
-            if child.tag == "let" {
-                self.bind_let(child, locals)?;
-            } else {
-                self.visit(child, locals)?;
-            }
-        }
+        self.visit_block(node.children.iter(), locals)?;
         locals.truncate(count);
         Ok(())
     }

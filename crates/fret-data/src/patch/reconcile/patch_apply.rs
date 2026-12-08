@@ -1,4 +1,85 @@
 use super::*;
+use crate::expr::PatternCase;
+
+impl MountedBlueprint {
+    pub(in crate::patch) fn match_branch_key(
+        arm_key: Option<&str>,
+        path: &[(&PatternCase, Option<crate::schema::TypeId>)],
+        graph: &crate::lowering::types::TypeGraph,
+    ) -> SmolStr {
+        use std::fmt::Write as _;
+
+        fn discriminant(
+            out: &mut String,
+            case: &PatternCase,
+            ty: Option<crate::schema::TypeId>,
+            graph: &crate::lowering::types::TypeGraph,
+        ) {
+            if matches!(
+                case,
+                PatternCase::Variant { .. }
+                    | PatternCase::VariantValue { .. }
+                    | PatternCase::VariantFields { .. }
+            ) && let Some(ty) = ty
+            {
+                let _ = write!(out, "t{:?}:", graph.stable_type_name(graph.nonnull(ty)));
+            }
+            match case {
+                PatternCase::Wildcard => out.push('_'),
+                PatternCase::Scalar(value) => match crate::ValueKey::selector_key(value) {
+                    Ok(key) => {
+                        let _ = write!(out, "k{key:?}");
+                    }
+                    Err(_) => {
+                        let _ = write!(out, "s{value:?}");
+                    }
+                },
+                PatternCase::Variant { name, payload } => {
+                    let _ = write!(out, "v{name:?}");
+                    if *payload {
+                        out.push_str("(_)");
+                    }
+                }
+                PatternCase::VariantValue { name, value } => {
+                    let _ = write!(out, "v{name:?}(");
+                    discriminant(
+                        out,
+                        value,
+                        ty.and_then(|ty| graph.case(ty, name).flatten()),
+                        graph,
+                    );
+                    out.push(')');
+                }
+                PatternCase::VariantFields { name, fields } => {
+                    let _ = write!(out, "v{name:?}{{");
+                    for (field, case) in fields.iter() {
+                        let _ = write!(out, "{field:?}=");
+                        let field_ty = ty
+                            .and_then(|ty| graph.case(ty, name).flatten())
+                            .and_then(|payload| graph.member_type(payload, field));
+                        discriminant(out, case, field_ty, graph);
+                        out.push(',');
+                    }
+                    out.push('}');
+                }
+                PatternCase::Product(cases) => {
+                    for case in cases.iter() {
+                        discriminant(out, case, None, graph);
+                        out.push(',');
+                    }
+                }
+            }
+        }
+
+        let mut key = format!("case:{arm_key:?}:[");
+        for &(case, ty) in path {
+            discriminant(&mut key, case, ty, graph);
+            key.push(',');
+        }
+        key.push(']');
+        key.into()
+    }
+}
 
 impl MountedBlueprint {
     pub(super) fn apply(
@@ -358,7 +439,7 @@ impl MountedBlueprint {
                     if (tree.authored_semantics(id).is_some())
                         && let Ok(mut node) = tree.node_mut(id)
                     {
-                        node.set_source_span(span);
+                        node.set_source_span(self.program.type_tables.authored_span(span));
                     }
                 }
                 for property in &mut node.props {

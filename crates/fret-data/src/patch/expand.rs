@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use fret_core::text::TextEditConfig;
-use fret_core::{NodeId, TreeId, WriteBinding};
+use fret_core::{CommitPolicy, NodeId, TreeId, WriteBinding};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use smol_str::{SmolStr, format_smolstr};
@@ -29,6 +29,10 @@ use crate::blueprint::{
 };
 use crate::expr::{
     CompiledExpr as Expr, ExprOptions, ExprType, NodeRefEpoch, PathAccess, PatternCase,
+    VectorChannel,
+};
+use crate::lowering::types::{
+    ContextId, SPECIALIZED_TEMPLATE, TypeId, context_id, template_origin,
 };
 use crate::macros::accessors;
 use crate::motion;
@@ -175,7 +179,9 @@ impl CompiledModule {
             let template = if node.tag == "template" {
                 let authored = node.name()?;
                 let file = node.span.file_id;
-                let name = if node.exported || file == 0 || source.dependencies.is_empty() {
+                let name = if authored.starts_with(SPECIALIZED_TEMPLATE) {
+                    authored.into()
+                } else if node.exported || file == 0 || source.dependencies.is_empty() {
                     SmolStr::from(source.qualified(node)?)
                 } else {
                     format_smolstr!("@{file}::{authored}")
@@ -212,6 +218,9 @@ impl CompiledModule {
     }
 
     pub(super) fn template_name(&self, file: u32, reference: &str) -> SmolStr {
+        if reference.starts_with(SPECIALIZED_TEMPLATE) {
+            return reference.into();
+        }
         let key = (file, SmolStr::new(reference));
         if let Some(name) = self.named_templates.get(&key) {
             return name.clone();
@@ -233,6 +242,9 @@ impl CompiledModule {
     }
 
     pub(super) fn entry_template_name(&self, name: &str) -> Option<&str> {
+        if name.starts_with(SPECIALIZED_TEMPLATE) {
+            return None;
+        }
         let (name, template) = self.templates.get_key_value(name)?;
         let index = template.index()?;
         let node = &self.source.declarations[index];
@@ -269,10 +281,17 @@ impl CompiledModule {
             custom_tags,
             sandbox,
             Self {
-                type_tables,
+                type_tables: Arc::clone(&type_tables),
                 ..Self::default()
             },
         )
+        .map_err(|mut error| {
+            error.span = type_tables.authored_span(error.span);
+            if let crate::sandbox::ValidationKind::ControlAttachment(attachment) = &mut error.kind {
+                attachment.span = type_tables.authored_span(attachment.span);
+            }
+            error
+        })
     }
 
     pub(super) fn lower_linked(
@@ -408,7 +427,7 @@ impl CompiledModule {
                     program.keymaps.extend(super::keymap::parse_keymap(node)?)
                 }
                 "import" | "keyframes" | "@enum" | "@struct" | "@style-facts" | "@alias"
-                | "@const" | "@fn" => {}
+                | "@const" | "@fn" | "@context" => {}
                 _ => return Err(invalid(node.span, "unknown top-level declaration").into()),
             }
         }
@@ -488,7 +507,14 @@ impl CompiledModule {
     ) -> Checked<()> {
         if !matches!(
             node.tag.as_str(),
-            "import" | "@enum" | "@struct" | "@style-facts" | "@alias" | "@const" | "@fn"
+            "import"
+                | "@enum"
+                | "@struct"
+                | "@style-facts"
+                | "@alias"
+                | "@const"
+                | "@fn"
+                | "@context"
         ) {
             let mut body = std::mem::take(&mut self.manifest.bodies[index]);
             if matches!(node.tag.as_str(), "keymap" | "key-context") {
@@ -932,6 +958,16 @@ impl CompiledModule {
         (nodes, depth): (&'a [Node], usize),
         implicit_slot: bool,
     ) -> Checked<()> {
+        let mut context_scope;
+        let scope = if nodes
+            .iter()
+            .any(|node| node.tag == "consume" && context_id(node).is_some())
+        {
+            context_scope = Box::new(scope.clone());
+            &mut *context_scope
+        } else {
+            scope
+        };
         let count = scope.locals.len();
         let capture_count = scope.captures.len();
         let scopes = self.enter_compile_block(source, body, scope, nodes, depth)?;
@@ -969,7 +1005,43 @@ impl CompiledModule {
     ) -> Checked<usize> {
         let lexical = scope.template_depth.is_some();
         let template_root = scope.template_depth == Some(depth);
-        let consumers = lexical && body.enter_consumers(nodes, &mut scope.locals, template_root)?;
+        let aliases = scope.locals.len();
+        if lexical {
+            for node in nodes
+                .iter()
+                .filter(|node| node.tag == "consume" && context_id(node).is_some())
+            {
+                if let Some(entry) = node.prop("default") {
+                    self.compile_entry(entry, scope)?;
+                }
+            }
+        }
+        let consumers = lexical
+            && body.enter_consumers(self, source, nodes, &mut scope.locals, template_root)?;
+        if consumers {
+            for (index, node) in nodes
+                .iter()
+                .filter(|node| node.tag == "consume")
+                .enumerate()
+            {
+                if context_id(node).is_some()
+                    && let (Some(name), Some(ty)) =
+                        (node.text("as"), self.type_tables.get(node.span))
+                {
+                    let (kind, nullable) = ty.storage();
+                    scope.kinds.insert(name, kind.unwrap_or(ValueKind::Null));
+                    scope.loops.retain(|(item, _)| *item != name);
+                    if nullable {
+                        scope.nullable.insert(name);
+                    } else {
+                        scope.nullable.remove(name);
+                    }
+                    if !node.flag("inout") {
+                        scope.captures.push(aliases + index);
+                    }
+                }
+            }
+        }
         if lexical {
             for node in nodes.iter().filter(|node| node.tag == "provide") {
                 if node.flag("writable") {
@@ -1429,6 +1501,7 @@ pub(super) struct Scope<'a> {
     locals: &'a [(&'a str, Expr)],
     outputs: &'a [(&'a str, PathId)],
     context: Option<&'a Context<'a>>,
+    nominal_context: Option<&'a Context<'a>>,
     slot_context: Option<&'a Context<'a>>,
     slot_sites: Option<&'a [Node]>,
     row: Option<RowScope<'a>>,
@@ -1439,7 +1512,7 @@ pub(super) struct Scope<'a> {
     command_context: &'a [Forwarded<'a>],
     bound_parameters: &'a [&'a str],
     parameters: &'a [(&'a str, ParameterSupply)],
-    routes: &'a [ParameterRoute<'a>],
+    routes: &'a [(&'a str, WriteRoute)],
     component: Option<&'a str>,
     component_handle: Option<&'a str>,
     attachment_sites: &'a [AttachmentSite],
@@ -1469,7 +1542,7 @@ struct MatchContinuation<'a> {
     group: SmolStr,
     site: Option<SmolStr>,
     axes: Option<SmolStr>,
-    discriminants: &'a [&'a PatternCase],
+    discriminants: &'a [(&'a PatternCase, Option<TypeId>)],
 }
 
 impl MatchContinuation<'_> {
@@ -1512,7 +1585,7 @@ struct PreparedCall<'a> {
     pack_handlers: Vec<(&'a Node, &'a Scope<'a>)>,
     bound_parameters: Vec<&'a str>,
     parameters: Vec<(&'a str, ParameterSupply)>,
-    routes: Vec<ParameterRoute<'a>>,
+    routes: Vec<(&'a str, WriteRoute)>,
     attachment_sites: SmallVec<[AttachmentSite; 2]>,
     part_forwards: Vec<super::parts::Forward<'a>>,
     instance_styles: Vec<InstanceStyle<'a>>,
@@ -1566,16 +1639,21 @@ enum ParameterSupply {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct ParameterRoute<'a> {
-    name: &'a str,
+struct WriteRoute {
     path: PathAccess<PathId>,
-    policy: Option<fret_core::CommitPolicy>,
+    policy: Option<CommitPolicy>,
+}
+
+impl WriteRoute {
+    fn with_channel(mut self, channel: Option<VectorChannel>) -> Self {
+        self.path.channel = channel.or(self.path.channel);
+        self
+    }
 }
 
 struct ForwardedValue {
     value: Expr,
-    writer: Option<PathAccess<PathId>>,
-    policy: Option<fret_core::CommitPolicy>,
+    writer: Option<WriteRoute>,
     present: bool,
 }
 
@@ -1602,18 +1680,43 @@ pub(super) enum StateDefaults {
 #[derive(Debug, Default)]
 struct Context<'a> {
     outer: Option<&'a Self>,
-    values: &'a [(&'a str, PathId)],
+    values: &'a [ContextValue<'a>],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContextKey<'a> {
+    Nominal(ContextId),
+    // TODO(wave-4-cutover): Remove legacy string context keys.
+    Legacy(&'a str),
+}
+
+impl<'a> ContextKey<'a> {
+    fn for_node(node: &'a Node) -> Result<Self> {
+        Ok(if let Some(id) = context_id(node) {
+            Self::Nominal(id)
+        } else {
+            Self::Legacy(node.name()?)
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ContextValue<'a> {
+    key: ContextKey<'a>,
+    path: PathId,
+    writer: Option<WriteRoute>,
+}
+
+#[derive(Default)]
+struct ContextBindings<'a> {
+    values: SmallVec<[(&'a str, Expr); 2]>,
+    routes: SmallVec<[(&'a str, WriteRoute); 2]>,
 }
 
 impl Context<'_> {
-    fn lookup(&self, name: &str) -> Option<PathId> {
-        std::iter::successors(Some(self), |scope| scope.outer).find_map(|scope| {
-            scope
-                .values
-                .iter()
-                .rfind(|(key, _)| *key == name)
-                .map(|(_, path)| *path)
-        })
+    fn lookup(&self, key: ContextKey<'_>) -> Option<ContextValue<'_>> {
+        std::iter::successors(Some(self), |scope| scope.outer)
+            .find_map(|scope| scope.values.iter().rfind(|value| value.key == key).copied())
     }
 }
 
@@ -1650,34 +1753,33 @@ impl<'a> Scope<'a> {
         let mut scope = Box::new(self.clone());
         scope.outer = Some(self);
         scope.locals = bindings;
+        scope.parameters = &[];
+        scope.routes = &[];
         scope
     }
 
-    fn parameter_slot(&self, name: &str) -> Option<(ParameterSupply, Option<ParameterRoute<'_>>)> {
-        let owner = std::iter::successors(Some(self), |scope| scope.outer).find(|scope| {
+    fn input_route(&self, name: &str) -> (Option<ParameterSupply>, Option<WriteRoute>) {
+        let Some(owner) = std::iter::successors(Some(self), |scope| scope.outer).find(|scope| {
             scope.locals.iter().any(|(key, _)| *key == name)
                 || scope
                     .row
                     .is_some_and(|row| row.item != "_" && row.item == name)
-        })?;
+        }) else {
+            return (None, None);
+        };
         let supply = owner
             .parameters
             .iter()
-            .find_map(|(key, supply)| (*key == name).then_some(*supply))?;
+            .find_map(|(key, supply)| (*key == name).then_some(*supply));
         let route = owner
             .routes
             .iter()
-            .find(|route| route.name == name)
-            .copied();
-        Some((supply, route))
+            .find_map(|(key, route)| (*key == name).then_some(*route));
+        (supply, route)
     }
 
     fn parameter_supply(&self, name: &str) -> Option<ParameterSupply> {
-        self.parameter_slot(name).map(|(supply, _)| supply)
-    }
-
-    fn parameter_route(&self, name: &str) -> Option<ParameterRoute<'_>> {
-        self.parameter_slot(name).and_then(|(_, route)| route)
+        self.input_route(name).0
     }
 
     fn passes_binding(&self, program: &CompiledModule, name: &str, entry: &Entry) -> bool {
@@ -1710,7 +1812,7 @@ impl<'a> Scope<'a> {
             input_role: self.input_role,
             slots: self.slots, positional: self.positional,
             link_scope: self.link_scope, instance: self.instance, local_instance: self.local_instance,
-            rows: self.rows.clone(), context: self.context, slot_context: self.slot_context,
+            rows: self.rows.clone(), context: self.context, nominal_context: self.nominal_context, slot_context: self.slot_context,
             match_site: self.match_site,
             component: self.component, component_handle: self.component_handle, attachment_sites: self.attachment_sites, part_forwards: self.part_forwards, component_file: self.component_file,
             component_invocation: self.component_invocation, instance_styles: self.instance_styles,
@@ -1794,14 +1896,30 @@ impl<'program> Expansion<'program> {
         owner: Option<&str>,
     ) -> Option<InstanceId> {
         let previous = self.previous_instances?;
+        let sites = self.program.sites.as_ref()?;
+        let site = scope.retained_site(sites.key(node)?);
+        let singleton_site = sites
+            .singleton_call(node)
+            .map(|site| scope.retained_site(site));
+        let (site, owner) = if let Some(declaration) =
+            owner.and_then(|name| name.strip_prefix(SPECIALIZED_TEMPLATE))
+        {
+            // Keep physical declaration identity in the key and expose the authored name.
+            (
+                format_smolstr!("template:{declaration:?}:{site}"),
+                declaration.rsplit("::").next(),
+            )
+        } else {
+            (site, owner)
+        };
         let key = InstanceKey {
             parent: scope.instance?,
-            site: scope.retained_site(self.program.sites.as_ref()?.key(node)?),
+            site,
             rows: scope.rows.clone(),
         };
         Some(
             self.instances
-                .preserve(previous, self.staged_instances, key, owner),
+                .preserve(previous, self.staged_instances, key, owner, singleton_site),
         )
     }
 
@@ -1828,6 +1946,7 @@ impl<'program> Expansion<'program> {
             self.staged_instances,
             key,
             None,
+            None,
         )
     }
 
@@ -1847,6 +1966,7 @@ impl<'program> Expansion<'program> {
             let name = node.name()?;
             let entry = node.require_arg(1)?;
             let authored = authored_kind(node);
+            let linked = self.program.type_tables.get(node.span);
             if matches!(node.tag.as_str(), "computed" | "out") {
                 let path = frame
                     .outputs
@@ -1857,8 +1977,7 @@ impl<'program> Expansion<'program> {
                     None => self.scoped_local(instance, "computed", name, node.span)?,
                 };
                 self.store.set_local_kind(path, authored);
-                self.store
-                    .set_local_type(path, self.program.type_tables.get(node.span));
+                self.store.set_local_type(path, linked);
                 self.instances.insert(instance, name.into(), authored, path);
                 locals.values.push((name, Expr::Direct(path)));
                 locals.computed.push((entry, path));
@@ -1877,14 +1996,25 @@ impl<'program> Expansion<'program> {
             // A hard reset has already cleared the values under these same declarations.
             let resetting = self.state_defaults == StateDefaults::Reset;
             let previous = previous.filter(|(old, path)| {
-                self.store.is_local_state(*path)
-                    && if let Some(kind) = authored.filter(|_| !resetting) {
-                        self.store
-                            .get(*path)
-                            .is_some_and(|value| kind.accepts(ValueKind::from(value)))
-                    } else {
-                        *old == kind || node.text("type") == Some("any")
-                    }
+                if !self.store.is_local_state(*path) {
+                    return false;
+                }
+                let previous_type = self.store.local_type(*path);
+                if previous_type != linked.as_ref()
+                    && [previous_type, linked.as_ref()]
+                        .into_iter()
+                        .flatten()
+                        .any(|ty| ty.contains_nominal())
+                {
+                    return false;
+                }
+                if let Some(kind) = authored.filter(|_| !resetting) {
+                    self.store
+                        .get(*path)
+                        .is_some_and(|value| kind.accepts(ValueKind::from(value)))
+                } else {
+                    *old == kind || node.text("type") == Some("any")
+                }
             });
             let path = if let Some((_, path)) = previous {
                 path
@@ -1907,8 +2037,7 @@ impl<'program> Expansion<'program> {
                 locals.defaults.push((entry, path));
             }
             self.store.set_local_kind(path, authored);
-            self.store
-                .set_local_type(path, self.program.type_tables.get(node.span));
+            self.store.set_local_type(path, linked);
             self.instances.insert(instance, name.into(), kind, path);
             locals.values.push((name, Expr::Direct(path)));
         }
@@ -1920,11 +2049,31 @@ impl<'program> Expansion<'program> {
         scope: &Scope<'_>,
         locals: &InstanceLocals<'_>,
     ) -> Checked<()> {
+        let mut computed = SmallVec::<[_; 2]>::new();
+        let mut dependents = FxHashMap::<_, SmallVec<[_; 2]>>::default();
         for &(entry, path) in &locals.computed {
             let expr = self.bind(scope, entry)?;
-            self.queue_scoped_computed(path, expr, entry.span)?;
+            if !locals.defaults.is_empty() {
+                for dependency in expr.dependencies() {
+                    dependents.entry(dependency).or_default().push(path);
+                }
+            }
+            computed.push((path, entry.span, Some(expr)));
         }
-        for &(entry, path) in &locals.defaults {
+        // Visiting defaults in reverse gives each computed its last state dependency.
+        let mut waits_for_state = FxHashMap::default();
+        for (index, &(_, path)) in locals.defaults.iter().enumerate().rev() {
+            let mut work =
+                SmallVec::<[_; 4]>::from_iter(dependents.get(&path).into_iter().flatten().copied());
+            while let Some(path) = work.pop() {
+                if let std::collections::hash_map::Entry::Vacant(site) = waits_for_state.entry(path)
+                {
+                    site.insert(index);
+                    work.extend(dependents.get(&path).into_iter().flatten().copied());
+                }
+            }
+        }
+        for (index, &(entry, path)) in locals.defaults.iter().enumerate() {
             let expr = self.bind(scope, entry)?;
             if self.state_defaults != StateDefaults::Reset
                 && !self.store.needs_state_default(path, &expr)
@@ -1932,10 +2081,31 @@ impl<'program> Expansion<'program> {
                 continue;
             }
             if expr.dependencies().next().is_some() {
+                // Install ready paths for indirect readers such as theme tokens,
+                // plus the paths this default reads from the remaining declarations.
+                let ready = computed.iter().filter_map(|(path, _, expr)| {
+                    (expr.is_some() && waits_for_state.get(path).is_none_or(|&last| last < index))
+                        .then_some(*path)
+                });
+                let mut reads = SmallVec::<[_; 4]>::from_iter(expr.dependencies().chain(ready));
+                while let Some(read) = reads.pop() {
+                    if let Some((_, span, pending)) =
+                        computed.iter_mut().find(|(path, ..)| *path == read)
+                        && let Some(derived) = pending.take()
+                    {
+                        reads.extend(derived.dependencies());
+                        self.queue_scoped_computed(read, derived, *span)?;
+                    }
+                }
                 self.store.settle(None)?;
             }
             let value = self.evaluate(&expr, entry.span)?;
             self.publish_state_default(path, expr, value, entry.span)?;
+        }
+        for (path, span, expr) in computed {
+            if let Some(expr) = expr {
+                self.queue_scoped_computed(path, expr, span)?;
+            }
         }
         Ok(())
     }
@@ -1975,60 +2145,79 @@ impl<'program> Expansion<'program> {
     }
 
     fn consumers<'a>(
-        &self,
+        &mut self,
         scope: &Scope<'_>,
         nodes: &'a [Node],
-    ) -> Result<SmallVec<[(&'a str, Expr); 2]>> {
-        nodes
-            .iter()
-            .filter(|node| node.tag == "consume")
-            .map(|node| {
-                let name = node.name()?;
-                let path = scope
-                    .context
-                    .and_then(|scope| scope.lookup(name))
-                    .ok_or_else(|| {
-                        invalid(node.span, format!("no lexical provider for `{name}`"))
-                    })?;
+    ) -> Checked<ContextBindings<'a>> {
+        let mut bindings = ContextBindings::default();
+        for node in nodes.iter().filter(|node| node.tag == "consume") {
+            let name = node.name()?;
+            let alias = node.text("as").unwrap_or(name);
+            let key = ContextKey::for_node(node)?;
+            let nominal = matches!(key, ContextKey::Nominal(_));
+            let context = if nominal {
+                scope.nominal_context
+            } else {
+                scope.context
+            };
+            let value = if let Some(provider) = context.and_then(|context| context.lookup(key)) {
                 if node.flag("inout-required") {
-                    self.check_write(path, node.span)?;
+                    node.span.ensure(
+                        !nominal || provider.writer.is_some(),
+                        "required context provider is read-only",
+                    )?;
+                    self.check_write(provider.path, node.span)?;
                 }
-                let value = Expr::Direct(path);
-                Ok((
-                    node.text("as").unwrap_or(name),
-                    if node.flag("inout") {
-                        value
-                    } else {
-                        value.read_only()
-                    },
-                ))
-            })
-            .collect()
+                let value = Expr::Direct(provider.path);
+                if node.flag("inout") && (!nominal || provider.writer.is_some()) {
+                    if let Some(writer) = provider.writer {
+                        bindings.routes.push((alias, writer));
+                    }
+                    value
+                } else {
+                    value.read_only()
+                }
+            } else if nominal && let Some(fallback) = node.prop("default") {
+                self.bind(scope, fallback)?.read_only()
+            } else if let ContextKey::Nominal(id) = key
+                && !node.flag("inout-required")
+                && let Some(value) = self.program.type_tables.context_default(id)
+            {
+                Expr::literal(value.clone())
+            } else {
+                return Err(invalid(node.span, format!("no lexical provider for `{name}`")).into());
+            };
+            bindings.values.push((alias, value));
+        }
+        Ok(bindings)
     }
 
     fn providers<'a>(
         &mut self,
         scope: &Scope<'_>,
         nodes: &'a [Node],
-    ) -> Checked<SmallVec<[(&'a str, PathId); 2]>> {
+    ) -> Checked<SmallVec<[ContextValue<'a>; 2]>> {
         let mut values = SmallVec::new();
         for node in nodes.iter().filter(|node| node.tag == "provide") {
             let name = node.name()?;
+            let key = ContextKey::for_node(node)?;
             let entry = node.require_arg(1)?;
-            let path = if node.flag("writable") {
+            let (path, writer) = if node.flag("writable") {
                 let target = writable_provider(node)?;
-                let access = target.need(
-                    self.bind(scope, &target)?.path_access(),
+                let value = self.bind(scope, &target)?;
+                let writer = target.need(
+                    self.write_route(scope, &target, &value),
                     "writable provider requires a mutable path and rejects read-only inputs",
                 )?;
-                self.check_write(access.base, target.span)?;
-                match access.channel {
+                self.check_write(writer.path.base, target.span)?;
+                let path = match writer.path.channel {
                     Some(channel) => target.need(
-                        self.store.project_channel(access.base, channel),
+                        self.store.project_channel(writer.path.base, channel),
                         "unavailable vector binding",
                     )?,
-                    None => access.base,
-                }
+                    None => writer.path.base,
+                };
+                (path, Some(writer))
             } else {
                 let expr = self.bind(scope, entry)?;
                 let instance = self
@@ -2036,9 +2225,9 @@ impl<'program> Expansion<'program> {
                     .expect("compiled provider has an instance");
                 let path = self.scoped_local(instance, "context", name, node.span)?;
                 self.queue_scoped_computed(path, expr, entry.span)?;
-                path
+                (path, None)
             };
-            values.push((name, path));
+            values.push(ContextValue { key, path, writer });
         }
         Ok(values)
     }
@@ -2087,21 +2276,22 @@ impl<'program> Expansion<'program> {
         probe: Option<&str>,
         pool: Option<&mut super::row_pool::InitialRowSeed<'_>>,
     ) -> Checked<()> {
-        let consumers = self.consumers(frame, nodes)?;
-        let mut arguments = frame.boxed_child(frame.group.clone());
-        arguments.locals = &consumers;
-        arguments.outputs = frame.outputs;
-        let output_names = self.block_outputs(&arguments, nodes)?;
+        let output_names = self.block_outputs(frame, nodes)?;
         let mut locals = InstanceLocals::default();
-        self.instance_locals(&arguments, nodes, &mut locals)?;
-        let mut body = arguments.boxed_child(frame.group.clone());
-        body.local_instance = frame.instance.filter(|_| !locals.values.is_empty());
+        self.instance_locals(frame, nodes, &mut locals)?;
+        let local_instance = frame.instance.filter(|_| !locals.values.is_empty());
         locals.values.extend(
             output_names
                 .iter()
                 .map(|(name, path)| (name.as_str(), Expr::Direct(*path))),
         );
-        body.locals = &locals.values;
+        let mut lexical = frame.boxed_child(frame.group.clone());
+        lexical.local_instance = local_instance;
+        lexical.locals = &locals.values;
+        let consumers = self.consumers(&lexical, nodes)?;
+        let mut body = lexical.boxed_child(frame.group.clone());
+        body.locals = &consumers.values;
+        body.routes = &consumers.routes;
         body.slot_sites = Some(nodes);
         body.inherit_root_properties(frame);
         body.theme = self.theme_scope(&body, None, nodes)?;
@@ -2123,8 +2313,13 @@ impl<'program> Expansion<'program> {
             outer: body.context,
             values: &values,
         };
+        let nominal = Context {
+            outer: body.nominal_context,
+            values: &values,
+        };
         if !values.is_empty() {
             body.context = Some(&exported);
+            body.nominal_context = Some(&nominal);
         }
         body.slot_context = body.context;
         if let Some(name) = probe {
@@ -2318,7 +2513,6 @@ impl<'program> Expansion<'program> {
         let (materialize, explicit) = forward_mode(entry).expect("forward binding");
         let mut selected = None;
         let mut writer = None;
-        let mut inherited = None;
         let mut local_alternate = false;
         if let Some(expression) = self.program.expression(entry) {
             for (index, (head, suffix)) in expression.coalesce_spine().enumerate() {
@@ -2329,10 +2523,16 @@ impl<'program> Expansion<'program> {
                     .or_else(|| terminal_alternate.then(|| head.path_access()).flatten());
                 let parameter = access.and_then(|access| {
                     let name = self.program.symbols.resolve(access.base)?;
-                    let (supply, route) = scope.parameter_slot(name)?;
-                    Some((name, supply, route, access.channel))
+                    let (supply, route) = scope.input_route(name);
+                    let supply =
+                        supply.or_else(|| route.map(|_| ParameterSupply::ForwardedBinding))?;
+                    Some((
+                        name,
+                        supply,
+                        route.map(|route| route.with_channel(access.channel)),
+                    ))
                 });
-                if let Some((name, supply, route, channel)) = parameter {
+                if let Some((name, supply, route)) = parameter {
                     if supply == ParameterSupply::Omitted {
                         if suffix.is_some() {
                             continue;
@@ -2341,18 +2541,11 @@ impl<'program> Expansion<'program> {
                             return Ok(ForwardedValue {
                                 value: Expr::literal(Null),
                                 writer: None,
-                                policy: explicit,
                                 present: false,
                             });
                         }
                     }
-                    if let Some(route) = route {
-                        writer = Some(PathAccess {
-                            base: route.path.base,
-                            channel: channel.or(route.path.channel),
-                        });
-                        inherited = route.policy;
-                    }
+                    writer = route;
                     let known_supplied = matches!(scope.lookup(name),
                         Some((Local::Expr(value), "")) if value.constant().is_some_and(|value| value != &Null));
                     let known_route = route.is_some_and(|route| {
@@ -2375,32 +2568,52 @@ impl<'program> Expansion<'program> {
         }
         let value = self.bind_compiled(scope, entry, selected.as_ref())?;
         if local_alternate {
-            writer = value.path_access().filter(|path| {
-                self.store.is_local_state(path.base) && self.store.is_writable(path.base)
-            });
+            writer = value
+                .path_access()
+                .filter(|path| {
+                    self.store.is_local_state(path.base) && self.store.is_writable(path.base)
+                })
+                .map(|path| WriteRoute { path, policy: None });
         }
-        entry.span.ensure(
-            explicit.zip(inherited).is_none_or(|(a, b)| a == b),
-            "conflicting commit policies",
-        )?;
+        if let Some(writer) = &mut writer {
+            writer.policy = inherited_policy(entry.span, explicit, writer.policy)?;
+        }
         Ok(ForwardedValue {
             value,
             writer,
-            policy: explicit.or(inherited),
             present: true,
         })
     }
 
-    fn parameter_route_for<'b>(
+    fn input_route_for(
         &self,
-        scope: &'b Scope<'_>,
+        scope: &Scope<'_>,
         entry: &Entry,
-    ) -> Option<ParameterRoute<'b>> {
-        let path = self.program.expression(entry)?.path_access()?;
-        self.program
+    ) -> (Option<ParameterSupply>, Option<WriteRoute>) {
+        let Some(access) = self.program.expression(entry).and_then(Expr::path_access) else {
+            return (None, None);
+        };
+        let name = self
+            .program
             .symbols
-            .resolve(path.base)
-            .and_then(|name| scope.parameter_route(name))
+            .resolve(access.base)
+            .expect("compiled symbol");
+        let (supply, route) = scope.input_route(name);
+        (
+            supply,
+            route.map(|route| route.with_channel(access.channel)),
+        )
+    }
+
+    fn write_route(&self, scope: &Scope<'_>, entry: &Entry, value: &Expr) -> Option<WriteRoute> {
+        let (supply, route) = self.input_route_for(scope, entry);
+        if supply.is_some() || route.is_some() {
+            return route;
+        }
+        Some(WriteRoute {
+            path: value.path_access()?,
+            policy: None,
+        })
     }
 
     accessors! {
@@ -2554,7 +2767,8 @@ impl<'program> Expansion<'program> {
     ) -> Checked<()> {
         let consumers = self.consumers(scope, nodes)?;
         let local = Box::new(Scope {
-            locals: &consumers,
+            locals: &consumers.values,
+            routes: &consumers.routes,
             ..scope.child(scope.group.clone())
         });
         let values = self.providers(&local, nodes)?;
@@ -2562,8 +2776,13 @@ impl<'program> Expansion<'program> {
             outer: local.context,
             values: &values,
         };
+        let nominal = Context {
+            outer: local.nominal_context,
+            values: &values,
+        };
         let mut lexical = Box::new(Scope {
             context: Some(&context),
+            nominal_context: Some(&nominal),
             skip_named_slots: scope.skip_named_slots,
             row_key: scope.row_key,
             ..*local
@@ -2843,7 +3062,7 @@ impl<'program> Expansion<'program> {
             .and_then(|site| site.continuation.as_ref())
             .filter(|branch| std::ptr::eq(branch.next, node))
             .and_then(|branch| branch.extended_site(node).map(|site| (branch, site)));
-        let mut discriminants = SmallVec::<[&PatternCase; 8]>::new();
+        let mut discriminants = SmallVec::<[(&PatternCase, Option<TypeId>); 8]>::new();
         let (group, site, axes) = if let Some((branch, site)) = continued {
             discriminants.extend_from_slice(branch.discriminants);
             site
@@ -2854,9 +3073,15 @@ impl<'program> Expansion<'program> {
                 node.text("@derived-key").map(SmolStr::new),
             )
         };
-        discriminants.extend(selection.alternative.columns());
+        let graph = &self.program.type_tables;
+        let columns = graph
+            .match_columns(node.span)
+            .iter()
+            .copied()
+            .chain(std::iter::repeat(None));
+        discriminants.extend(selection.alternative.columns().iter().zip(columns));
         let arm_key = arm.text("@site-key");
-        let case = format_smolstr!("case:{arm_key:?}:{discriminants:?}");
+        let case = super::MountedBlueprint::match_branch_key(arm_key, &discriminants, graph);
         child.group = format_smolstr!("{group}/{case}");
         let retained = site.as_ref().map(|site| format_smolstr!("{site}/{case}"));
         // A chain of matches with a single projected child has the same identity as its product.
@@ -3161,6 +3386,12 @@ impl<'program> Expansion<'program> {
             .or_else(|| self.program.template_input_role(&name))
             .or(frame.input_role);
         let prepared = self.prepare_call(caller, call, &frame.theme, &name, template)?;
+        if let Some(instance) = prepared.instance
+            && name.starts_with(SPECIALIZED_TEMPLATE)
+            && call.key().is_none()
+        {
+            frame.group = format_smolstr!("{}/call:{instance:?}", caller.group);
+        }
         let scope = prepared.scope(frame);
         self.template_body(&scope, template, out, depth, probe, None)
     }
@@ -3179,6 +3410,9 @@ impl<'program> Expansion<'program> {
         'program: 'a,
     {
         let owner = self.previous_instances.and_then(|_| {
+            if name.starts_with(SPECIALIZED_TEMPLATE) {
+                return Some(std::borrow::Cow::Borrowed(template_origin(name)));
+            }
             let index = self.program.templates.get(name)?.index()?;
             self.program
                 .source
@@ -3277,42 +3511,39 @@ impl<'program> Expansion<'program> {
         let mut routes = Vec::new();
         for (name, entry, declaring_scope) in arguments {
             let param = params().find(|param| param.name().ok() == Some(name));
-            let (value, writer, policy) = if forward_mode(entry).is_some() {
+            let (value, route) = if forward_mode(entry).is_some() {
                 let selected = self.forward_value(declaring_scope.scope, entry)?;
                 if !selected.present {
                     continue;
                 }
-                (selected.value, selected.writer, selected.policy)
+                (selected.value, selected.writer)
             } else {
                 let value = self.bind(declaring_scope.scope, entry)?;
                 let binding =
                     entry.field().starts_with("bind:") || declaring_scope.inherited_binding;
-                let writer = if binding {
-                    Some(entry.need(value.path_access(), "parameter requires a writable route")?)
+                let route = if binding {
+                    let mut route = entry.need(
+                        self.write_route(declaring_scope.scope, entry, &value),
+                        "parameter requires a writable route",
+                    )?;
+                    let explicit = entry.annotation.as_deref().and_then(commit_policy);
+                    route.policy = inherited_policy(entry.span, explicit, route.policy)?;
+                    Some(route)
                 } else {
                     None
                 };
-                let explicit = entry.annotation.as_deref().and_then(commit_policy);
-                let inherited = binding
-                    .then(|| self.parameter_route_for(declaring_scope.scope, entry))
-                    .flatten()
-                    .and_then(|route| route.policy);
-                entry.span.ensure(
-                    explicit.zip(inherited).is_none_or(|(a, b)| a == b),
-                    "conflicting commit policies",
-                )?;
-                (value, writer, explicit.or(inherited))
+                (value, route)
             };
-            let binding = writer.is_some();
+            let binding = route.is_some();
             if let Some(param) = param {
                 entry.span.ensure(
                     !binding || param.flag("inout"),
                     "parameter does not accept a writable route",
                 )?;
             }
-            if let Some(path) = writer {
-                self.check_write(path.base, entry.span)?;
-                routes.push(ParameterRoute { name, path, policy });
+            if let Some(route) = route {
+                self.check_write(route.path.base, entry.span)?;
+                routes.push((name, route));
             }
             values.push((name, parameter_value(param, value)));
             parameters.push((
@@ -3895,25 +4126,14 @@ impl<'program> Expansion<'program> {
                 || passes_parameters
                     && std::ptr::eq(scope, declaring_scope.scope)
                     && component.passes_binding(self.program, prop, entry);
-            let mut commit = commit;
-            if let Some(policy) = entry.annotation.as_deref().and_then(commit_policy) {
-                commit = policy;
-            }
-            if binding
-                && let Some(inherited) = self
-                    .parameter_route_for(declaring_scope.scope, entry)
-                    .and_then(|route| route.policy)
-            {
-                entry.span.ensure(
-                    entry
-                        .annotation
-                        .as_deref()
-                        .and_then(commit_policy)
-                        .is_none_or(|explicit| explicit == inherited),
-                    "conflicting commit policies",
-                )?;
-                commit = inherited;
-            }
+            let route = if binding {
+                self.input_route_for(declaring_scope.scope, entry).1
+            } else {
+                None
+            };
+            let explicit = entry.annotation.as_deref().and_then(commit_policy);
+            let inherited = route.and_then(|route| route.policy);
+            let mut commit = inherited_policy(entry.span, explicit, inherited)?.unwrap_or(commit);
             if let Some(pack_commit) = entry
                 .annotation
                 .as_deref()
@@ -3922,7 +4142,7 @@ impl<'program> Expansion<'program> {
                 commit = commit_policy(pack_commit).unwrap_or_default();
             }
             let mut override_value = None;
-            let mut writer = None;
+            let mut writer = route;
             if forward_mode(entry).is_some() {
                 let selected = self.forward_value(declaring_scope.scope, entry)?;
                 if !selected.present {
@@ -3931,7 +4151,7 @@ impl<'program> Expansion<'program> {
                 writer = selected.writer;
                 override_value = Some(selected.value);
                 binding = writer.is_some();
-                if let Some(policy) = selected.policy {
+                if let Some(policy) = writer.and_then(|route| route.policy) {
                     commit = policy;
                 }
             }
@@ -3961,9 +4181,9 @@ impl<'program> Expansion<'program> {
                 && !matches!(prop, "id" | "key")
                 && (writer.is_some() || !matches!(value, PropertyValue::Literal(_)))
             {
-                let direct = writer.and_then(|path| match path.channel {
-                    Some(channel) => self.store.project_channel(path.base, channel),
-                    None => Some(path.base),
+                let direct = writer.and_then(|route| match route.path.channel {
+                    Some(channel) => self.store.project_channel(route.path.base, channel),
+                    None => Some(route.path.base),
                 });
                 let path = entry.need(
                     direct.or_else(|| value.path()),
@@ -5087,13 +5307,25 @@ pub(super) fn slot_alias<'a>(slot: Option<&'a Node>, name: &'a str) -> &'a str {
     .unwrap_or(name)
 }
 
-fn forward_mode(entry: &Entry) -> Option<(bool, Option<fret_core::CommitPolicy>)> {
+fn forward_mode(entry: &Entry) -> Option<(bool, Option<CommitPolicy>)> {
     let (omitted, policy) = entry
         .annotation
         .as_deref()?
         .strip_prefix("@forward:")?
         .split_once(':')?;
     Some((omitted == "default", commit_policy(policy)))
+}
+
+fn inherited_policy(
+    span: Span,
+    explicit: Option<CommitPolicy>,
+    inherited: Option<CommitPolicy>,
+) -> Checked<Option<CommitPolicy>> {
+    span.ensure(
+        explicit.zip(inherited).is_none_or(|(a, b)| a == b),
+        "conflicting commit policies",
+    )?;
+    Ok(explicit.or(inherited))
 }
 
 pub(super) fn writable_provider(node: &Node) -> Result<Entry> {
@@ -5281,13 +5513,13 @@ pub(super) fn event_binders(node: &Node) -> impl Iterator<Item = (Option<&str>, 
         .filter(|(_, name)| *name != "_")
 }
 
-fn emit_fields(op: &Node) -> impl Iterator<Item = (&str, &Entry)> {
+pub(super) fn emit_fields(op: &Node) -> impl Iterator<Item = (&str, &Entry)> {
     op.entries
         .iter()
         .filter_map(|entry| Some((entry.field().strip_prefix("@arg:")?, entry)))
 }
 
-fn template_event(target: &Entry) -> Option<&str> {
+pub(super) fn template_event(target: &Entry) -> Option<&str> {
     if target.annotation.as_deref() == Some("@emit-dynamic") {
         return None;
     }

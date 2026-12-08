@@ -31,7 +31,7 @@ pub use compiler::{
 };
 pub(crate) use compiler::{
     LinkContext, decode_string, encode_grid_tracks, leaf_literal, parse_body, query_path,
-    valid_track_text, validate_expression_fragment,
+    requires_concrete_intrinsic_args, valid_track_text, validate_expression_fragment,
 };
 pub use compiler::{PatternBinding, ProductSelection};
 pub(crate) use compiler::{valid_calc_length, valid_track_bound};

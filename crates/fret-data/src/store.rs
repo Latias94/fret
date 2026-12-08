@@ -2384,6 +2384,8 @@ impl DataStore {
             let Some(index) = self.state.interner.index(path) else { return; };
             if self.state.paths[index].local_type != ty { self.touch(path); self.state.paths[index].local_type = ty; }
         };
+        pub(crate) fn local_type(&self, path: PathId) -> Option<&crate::lowering::types::LinkedType> =
+            self.slot(path)?.local_type.as_ref();
         pub(crate) fn can_set_value(&self, path: PathId, value: &UiValue) -> bool =
             value_is_finite(value) && if let Some(codec) = self.extern_codec(path) && *value != Null {
                 codec.decode(value).is_some_and(|decoded| self.accepts_value(path, &decoded))

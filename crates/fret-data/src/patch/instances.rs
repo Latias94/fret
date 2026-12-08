@@ -42,11 +42,21 @@ impl Instances {
         staged: Option<&Self>,
         key: InstanceKey,
         owner: Option<&str>,
+        singleton_site: Option<SmolStr>,
     ) -> InstanceId {
+        let singleton_key = singleton_site.map(|site| InstanceKey {
+            site,
+            ..key.clone()
+        });
         let existing = |instances: &Self| {
             instances
                 .ids
                 .get(&key)
+                .or_else(|| {
+                    singleton_key
+                        .as_ref()
+                        .and_then(|key| instances.ids.get(key))
+                })
                 .copied()
                 .filter(|&instance| instances.owner(instance) == owner)
         };
@@ -54,6 +64,9 @@ impl Instances {
             .or_else(|| staged.and_then(existing))
             .unwrap_or_else(|| InstanceId(next_id()));
         let instance = *self.ids.entry(key).or_insert(instance);
+        if let Some(key) = singleton_key {
+            self.ids.insert(key, instance);
+        }
         if let Some(owner) = owner {
             self.set_owner(instance, owner);
         }
@@ -108,6 +121,7 @@ pub(super) struct AuthoredSites {
     keys: Vec<SmolStr>,
     structural: FxHashSet<usize>,
     ambiguous_matches: FxHashSet<usize>,
+    singleton_calls: FxHashMap<usize, SmolStr>,
 }
 
 impl AuthoredSites {
@@ -124,6 +138,10 @@ impl AuthoredSites {
         !self
             .ambiguous_matches
             .contains(&std::ptr::from_ref(node).addr())
+    }
+
+    pub fn singleton_call(&self, node: &BlueprintNode) -> Option<&SmolStr> {
+        self.singleton_calls.get(&std::ptr::from_ref(node).addr())
     }
 
     fn check_match_sites(&mut self, nodes: &[BlueprintNode]) {
@@ -165,6 +183,8 @@ impl AuthoredSites {
     }
 
     fn visit(&mut self, program: &CompiledModule, nodes: &[BlueprintNode], parent: &str) {
+        use crate::lowering::types::{SPECIALIZED_TEMPLATE, template_origin};
+
         self.check_match_sites(nodes);
         let mut sources = FxHashMap::default();
         for node in nodes
@@ -177,6 +197,20 @@ impl AuthoredSites {
         }
         let mut ordinals = FxHashMap::default();
         let mut derived_keys = FxHashMap::default();
+        let mut specializations = FxHashMap::default();
+        let mut origins = FxHashMap::default();
+        for name in nodes
+            .iter()
+            .filter(|node| node.tag == "use" && node.key().is_none())
+            .filter_map(|node| {
+                node.name()
+                    .ok()
+                    .filter(|name| name.starts_with(SPECIALIZED_TEMPLATE))
+            })
+        {
+            *specializations.entry(name).or_insert(0_usize) += 1;
+            *origins.entry(template_origin(name)).or_insert(0_usize) += 1;
+        }
         for key in nodes.iter().filter_map(|node| node.text("@derived-key")) {
             *derived_keys.entry(key).or_insert(0_usize) += 1;
         }
@@ -184,9 +218,10 @@ impl AuthoredSites {
             .iter()
             .filter(|node| !matches!(node.tag.as_str(), "param" | "state" | "on" | "tokens"))
         {
-            let reference = matches!(node.tag.as_str(), "use" | "slot")
+            let name = matches!(node.tag.as_str(), "use" | "slot")
                 .then(|| node.name().ok())
                 .flatten();
+            let reference = name.map(template_origin);
             let address = std::ptr::from_ref(node).addr();
             let key = if let Some(key) = node.key() {
                 self.structural.insert(address);
@@ -203,6 +238,17 @@ impl AuthoredSites {
                     .filter(|source| sources.get(source) == Some(&1))
             {
                 format_smolstr!("{parent}/for:{path:?}:{field:?}")
+            } else if let Some(name) = name.filter(|name| specializations.contains_key(name)) {
+                let origin = template_origin(name);
+                if origins[origin] == 1 {
+                    self.singleton_calls
+                        .insert(address, format_smolstr!("{parent}/generic:{origin:?}"));
+                }
+                let count = specializations[name];
+                let ordinal = ordinals.entry(("use", Some(name))).or_insert(0_u32);
+                let key = format_smolstr!("{parent}/specialization:{name:?}:{count}:{ordinal}");
+                *ordinal += 1;
+                key
             } else {
                 let ordinal = ordinals
                     .entry((node.tag.as_str(), reference))
@@ -257,7 +303,11 @@ impl AuthoredSites {
         for template in templates() {
             let file = source.dependencies.get(template.span.file_id as usize);
             let module = file.map(|file| (file.uri.as_str(), file.namespace.as_str()));
-            let key = format_smolstr!("{module:?}:{:?}", template.name().ok());
+            let name = template
+                .name()
+                .ok()
+                .map(crate::lowering::types::template_origin);
+            let key = format_smolstr!("{module:?}:{name:?}");
             sites.visit(program, &template.children, &key);
         }
         Some(sites)

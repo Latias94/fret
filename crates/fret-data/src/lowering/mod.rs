@@ -349,6 +349,12 @@ impl Lower {
         self.entry(syntax, name, PropExpr::Literal(value.into()))
     }
 
+    fn type_parameters(&self, node: &SyntaxNode, entries: &mut Vec<Entry>) {
+        if let Some(params) = child(node, K::TypeParams) {
+            entries.push(self.literal(&params, Some("@type-params"), compact(&params)));
+        }
+    }
+
     fn value(&self, node: &SyntaxNode, name: Option<&str>) -> Parsed<Entry> {
         if let Some(value) =
             crate::expr::leaf_literal(node).map_err(|error| self.error(node, error.to_string()))?
@@ -390,7 +396,7 @@ impl Lower {
         }
         self.validate_declaration_attachments(node)?;
         let mut declaration = match node.kind() {
-            K::TypeAlias | K::ConstDecl | K::FnDecl => {
+            K::TypeAlias | K::ConstDecl | K::FnDecl | K::ContextDecl => {
                 let exported = usize::from(
                     tokens(node)
                         .next()
@@ -406,15 +412,18 @@ impl Lower {
                     self.literal(node, None, name),
                     self.literal(&ty, Some("@type"), compact(&ty)),
                 ];
-                if let Some(params) = child(node, K::TypeParams) {
-                    entries.push(self.literal(&params, Some("@type-params"), compact(&params)));
-                }
+                self.type_parameters(node, &mut entries);
                 let tag = match node.kind() {
                     K::TypeAlias => "@alias",
                     K::ConstDecl => "@const",
+                    K::ContextDecl => "@context",
                     _ => "@fn",
                 };
-                if tag != "@alias" {
+                if tag == "@context" {
+                    if let Some(default) = expressions(node).next() {
+                        entries.push(self.value_with_unit(&default, Some("default"))?);
+                    }
+                } else if tag != "@alias" {
                     // Keep pure bodies in CST form until their lexical declarations are linked.
                     let body = child(node, K::PureBlock).or_else(|| expressions(node).next());
                     let body = need(body, self.at(node), "missing pure declaration body")?;
@@ -461,6 +470,7 @@ impl Lower {
             K::Template => {
                 let name = compact(&self.get(node, K::Name)?);
                 let mut entries = vec![self.literal(node, None, name)];
+                self.type_parameters(node, &mut entries);
                 let seat = |item: &SyntaxNode| {
                     matches!(item.kind(), K::DirectiveAttachment | K::StandaloneLeaf)
                         && directive_key(item).as_deref() == Some("input-seat")
@@ -501,6 +511,9 @@ impl Lower {
                 self.node(node, "template", entries, output)
             }
             K::Enum | K::Struct => {
+                let mut entries =
+                    vec![self.literal(node, None, compact(&self.get(node, K::Name)?))];
+                self.type_parameters(node, &mut entries);
                 let mut members = Vec::new();
                 for member in node
                     .children()
@@ -530,7 +543,7 @@ impl Lower {
                     } else {
                         "@struct"
                     },
-                    vec![self.literal(node, None, compact(&self.get(node, K::Name)?))],
+                    entries,
                     members,
                 )
             }
