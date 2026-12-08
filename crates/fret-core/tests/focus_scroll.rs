@@ -68,6 +68,75 @@ fn boxed(tree: &mut UiTree, parent: Option<NodeId>, style: NodeStyle, bounds: Re
 }
 
 #[test]
+fn focus_ring_insets_at_a_rounded_scroll_edge_and_recovers_inside_the_scrollport() {
+    use fret_core::{
+        paint::{PaintCache, extract_draw_list},
+        text::TextLayoutCache,
+    };
+    use fret_render::{Color, Corners, DrawCmd, DrawList, QuadDecoration};
+
+    let mut tree = UiTree::new();
+    let frame = boxed(
+        &mut tree,
+        None,
+        NodeStyle::default(),
+        Rect::new(0.0, 0.0, 160.0, 100.0),
+    );
+    let root = boxed(
+        &mut tree,
+        Some(frame),
+        scroll_style().with(|style| style.corners = Corners::all(12.0)),
+        Rect::new(21.0, 17.0, 80.0, 48.0),
+    );
+    let target = boxed(
+        &mut tree,
+        Some(root),
+        focus_style().with(|style| {
+            style.decoration = Some(QuadDecoration {
+                ring_width: 2.0,
+                ring_offset: 1.0,
+                ring_color: Color::WHITE,
+                ..Default::default()
+            });
+        }),
+        Rect::new(25.0, 65.0, 24.0, 12.0),
+    );
+    boxed(
+        &mut tree,
+        Some(root),
+        NodeStyle::default(),
+        Rect::new(21.0, 180.0, 8.0, 8.0),
+    );
+    assert!(tree.navigate_focus_for_seat(frame, SeatId::PRIMARY, target));
+    let mut text = TextLayoutCache::new();
+    let mut paint = PaintCache::new();
+    let mut list = DrawList::new();
+    let mut ring = |tree: &UiTree| {
+        extract_draw_list(tree, frame, &mut text, &mut paint, 1.0, &mut list);
+        list.commands()
+            .iter()
+            .find_map(|command| match *command {
+                DrawCmd::SdfQuad {
+                    paint: Some(quad), ..
+                } => list.decoration(list.quad_paint(quad)?.decoration?),
+                _ => None,
+            })
+            .map(|ring| (ring.ring_offset, ring.ring_width))
+            .unwrap()
+    };
+
+    assert!(tree.set_scroll_offset(root, [0.0, 48.0]));
+    assert_eq!(tree.visual_bounds(target).unwrap().y, 17.0);
+    let (offset, width) = ring(&tree);
+    assert_eq!(width, 2.0);
+    assert_eq!((offset + width).round(), -2.0);
+
+    assert!(tree.set_scroll_offset(root, [0.0, 24.0]));
+    assert_eq!(tree.visual_bounds(target).unwrap().y, 41.0);
+    assert_eq!(ring(&tree), (1.0, 2.0));
+}
+
+#[test]
 fn programmatic_focus_reveals_through_transformed_scrollers_up_to_the_surface_root() {
     let mut tree = UiTree::new();
     let outside = boxed(

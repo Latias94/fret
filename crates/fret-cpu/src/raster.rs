@@ -7,7 +7,7 @@ use rustc_hash::FxHashMap;
 use crate::blur::Blur;
 use crate::geometry::{PixelRect, contains};
 use crate::pixel::{
-    Pixel, blend, filter, lerp, premultiply, rgba8, saturate, scale, src_over, unit,
+    Pixel, blend, dither_srgb, filter, lerp, premultiply, rgba8, saturate, scale, src_over, unit,
 };
 use crate::quad::{Quad, clip_coverage};
 use crate::scene::{Draw, Layer, Op, Scene, blur_radius};
@@ -128,7 +128,7 @@ impl Frame<'_> {
         let mut cursor = 0;
         while let Some(op) = self.scene.ops.get(cursor) {
             match *op {
-                Op::Draw(ref draw) => self.draw(draw, &mut canvases[depth], blur),
+                Op::Draw(ref draw) => self.draw(draw, &mut canvases[depth], blur, depth == 0),
                 Op::Begin(id) => {
                     let layer = &self.scene.layers[id];
                     let parent = canvases[depth].rect;
@@ -221,10 +221,13 @@ impl Frame<'_> {
                         *coverage += opacity * (1.0 - keep) * (1.0 - *coverage);
                     }
                 } else {
-                    let src = scale(
+                    let mut src = scale(
                         matrix.map_or(src, |matrix| filter(src, matrix, clip)),
                         layer.opacity,
                     );
+                    if underlay.is_none() {
+                        src = dither_srgb(src, x, y);
+                    }
                     parent.pixels[i] = blend(src, dst, layer.mode);
                     if parent.seeded {
                         let coverage = &mut parent.coverage[i];
@@ -235,7 +238,7 @@ impl Frame<'_> {
         }
     }
 
-    fn draw(&self, draw: &Draw, canvas: &mut Canvas, blur: &mut Blur) {
+    fn draw(&self, draw: &Draw, canvas: &mut Canvas, blur: &mut Blur, root: bool) {
         let pixels = draw.bounds.intersection(canvas.rect);
         if pixels.is_empty() {
             return;
@@ -251,7 +254,14 @@ impl Frame<'_> {
                 if let Some(quad) =
                     Quad::new(self.list, command, snap, derivative, |_| draw.ring_visible)
                 {
-                    paint_pixels(canvas, pixels, |x, y| quad.paint(local(x, y), clip(x, y)));
+                    paint_pixels(canvas, pixels, |x, y| {
+                        let color = quad.paint(local(x, y), clip(x, y));
+                        if root {
+                            dither_srgb(color, x, y)
+                        } else {
+                            color
+                        }
+                    });
                 }
             }
             DrawCmd::Sprite {
@@ -294,7 +304,12 @@ impl Frame<'_> {
                         return [0.0; 4];
                     }
                     let coverage = clip(x, y).min(clip_coverage(contour, point, derivative));
-                    scale(sprite.sample(point), coverage)
+                    let color = scale(sprite.sample(point), coverage);
+                    if root && sprite.external {
+                        dither_srgb(color, x, y)
+                    } else {
+                        color
+                    }
                 });
             }
             DrawCmd::GlyphRun {

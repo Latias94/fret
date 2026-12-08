@@ -1,4 +1,3 @@
-const SIMPLE_PRIMITIVE_FLAG: u32 = 1u;
 const OUTSET_AA_FLAG: u32 = 2u;
 const RING_FLAG: u32 = 4u;
 const PROJECTED_AA_FLAG: u32 = 8u;
@@ -250,26 +249,32 @@ fn gradient_fill(base: u32, kind: u32, count: u32, space: u32,
 }
 
 @fragment
+fn fs_simple(input: FretVertex) -> @location(0) vec4<f32> {
+    let word = input.instance;
+    let clip = fret_clip_coverage(input, fret_instances[word + 3u].x);
+    if clip == 0.0 { discard; }
+    let opacity = fret_float_word(word + 2u).z;
+    let fill = fret_premultiply(fret_float_word(word + 1u));
+    return fret_dither_sdr(fret_target_color(fill * (clip * opacity)), input.position.xy);
+}
+
+@fragment
 fn fs_main(input: FretVertex) -> @location(0) vec4<f32> {
     let word = input.instance;
     let bounds = fret_float_word(word);
     let style = fret_float_word(word + 2u);
     let refs = fret_instances[word + 3u];
     let flags = bitcast<u32>(style.y);
-    let simple = (flags & SIMPLE_PRIMITIVE_FLAG) != 0u;
     let size = bounds.zw;
     let half_size = size * 0.5;
     let p = input.point - bounds.xy - half_size;
-    // Derivatives must run before the clip discard or simple-path return.
+    // Derivatives must run before the clip discard.
     // Taking them on the smooth coordinates keeps both sides of a thin quad from cancelling.
     let pixel_to_local = mat2x2<f32>(dpdx(p), dpdy(p));
     let clip = fret_clip_coverage(input, refs.x);
     let has_ring = (flags & RING_FLAG) != 0u;
     if clip == 0.0 && !has_ring { discard; }
     var fill = fret_premultiply(fret_float_word(word + 1u));
-    if simple {
-        return fret_target_color(fill * (clip * style.z));
-    }
     var border = vec4<f32>(0.0);
     var radii = vec4<f32>(0.0);
     var widths = vec4<f32>(0.0);
@@ -385,5 +390,5 @@ fn fs_main(input: FretVertex) -> @location(0) vec4<f32> {
     }
     color += outer * max(1.0 - color.a - ring.a, 0.0);
     // Fade the entire quad after blending its premultiplied paint layers.
-    return fret_target_color((ring + color * clip) * style.z);
+    return fret_dither_sdr(fret_target_color((ring + color * clip) * style.z), input.position.xy);
 }

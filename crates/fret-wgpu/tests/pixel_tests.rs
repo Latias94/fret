@@ -14,6 +14,8 @@ mod glyph_effects;
 mod glyph_weight;
 #[path = "support/layers.rs"]
 mod layers;
+#[path = "support/production_ratchets.rs"]
+mod production_ratchets;
 #[path = "support/projective_clipping.rs"]
 mod projective_clipping;
 #[path = "support/quad_compositing.rs"]

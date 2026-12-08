@@ -106,6 +106,26 @@ pub(crate) fn linear_to_srgb(value: f32) -> f32 {
     }
 }
 
+/// The same framebuffer-space IGN and sRGB step as `fret_dither_sdr` in WGSL.
+#[inline]
+pub(crate) fn dither_srgb([r, g, b, a]: Pixel, x: usize, y: usize) -> Pixel {
+    if a <= 0.0 {
+        return [r, g, b, a];
+    }
+    let noise = (52.982_918_f32
+        * (x as f32)
+            .mul_add(0.067_110_56, y as f32 * 0.005_837_15)
+            .fract())
+    .fract();
+    let scale = a * (0.5 / 255.0);
+    let dither = |channel: f32| {
+        let step = (1.4 * unit(channel / a).sqrt()).max(1.0 / 12.92);
+        let room = channel.min(a - channel).max(0.0);
+        channel + (2.0 * noise - 1.0) * room.min(step * scale)
+    };
+    [dither(r), dither(g), dither(b), a]
+}
+
 pub(crate) fn quantize(value: f32) -> u8 {
     (255.0 * unit(value)).round() as u8
 }
@@ -117,4 +137,26 @@ pub(crate) fn rgba8([r, g, b, a]: Pixel) -> [u8; 4] {
     }
     let encode = |v: f32| quantize(linear_to_srgb(unit(v / a)));
     [encode(r), encode(g), encode(b), alpha]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ign_spans_adjacent_srgb_levels_and_preserves_alpha_and_endpoints() {
+        let mid = srgb_to_linear(40.5 / 255.0);
+        let source = premultiply(Color::from_linear(mid, 1.0, 0.0, 0.5));
+        let mut seen = [false; 2];
+        for x in 0..32 {
+            let actual = dither_srgb(source, x, 5);
+            let [red, green, blue, alpha] = rgba8(actual);
+            assert_eq!([green, blue, alpha], [255, 0, 128]);
+            assert_eq!(actual[3], source[3]);
+            assert!((40..=41).contains(&red));
+            seen[usize::from(red - 40)] = true;
+            assert_eq!(dither_srgb([0.0; 4], x, 5), [0.0; 4]);
+        }
+        assert_eq!(seen, [true; 2]);
+    }
 }

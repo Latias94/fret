@@ -8,8 +8,8 @@ use super::layers::RecordTarget;
 use super::snap::screen_plane;
 use super::uniforms::Globals;
 use super::{
-    BatchKey, BatchResources, Bounds, IDENTITY, Matrix, PassTargetKey, RenderError, UiPassState,
-    WgpuUiRenderer, mul, ortho_projection,
+    BatchKey, BatchResources, Bounds, IDENTITY, Matrix, PassTargetKey, Pipeline, RenderError,
+    UiPassState, WgpuUiRenderer, mul, ortho_projection,
 };
 use crate::atlas::GlyphPins;
 
@@ -443,7 +443,7 @@ impl WgpuUiRenderer {
                 frame.signature.world_space && !target.is_layer,
                 self.gamma.is_tuned(),
                 exact_glyph_grid,
-            ),
+            ) | Globals::dither_flags(target.key.color_format()),
             primitive_aux_start: state.geometry.instances.extra_start(),
             gamma_ratios: self.gamma.gamma_ratios,
             glyph_contrast: self.gamma.contrast,
@@ -576,7 +576,13 @@ impl WgpuUiRenderer {
             if active_pipeline != Some(pipeline) {
                 let pipelines = pipelines.expect("pipelines for a drawable batch");
                 match resources {
-                    BatchResources::Quad => pass.set_pipeline(&pipelines[0]),
+                    BatchResources::Quad => {
+                        pass.set_pipeline(if pipeline == Pipeline::SimpleQuad {
+                            &pipelines.simple_quad
+                        } else {
+                            &pipelines.quad
+                        })
+                    }
                     BatchResources::Sprite(id) | BatchResources::External(id) => {
                         let binding = state.revisions.textures[id]
                             .binding
@@ -587,17 +593,15 @@ impl WgpuUiRenderer {
                             retained.textures.retain(owner);
                         }
                         pass.set_bind_group(1, &binding.group, &[]);
-                        pass.set_pipeline(
-                            &pipelines[if matches!(resources, BatchResources::Sprite(_)) {
-                                1
-                            } else {
-                                3
-                            }],
-                        );
+                        pass.set_pipeline(if matches!(resources, BatchResources::Sprite(_)) {
+                            &pipelines.sprite
+                        } else {
+                            &pipelines.external
+                        });
                     }
                     BatchResources::Glyph(binding) => {
                         retained.glyphs.retain(Arc::clone(&state.glyph_pins));
-                        pass.set_pipeline(&pipelines[2]);
+                        pass.set_pipeline(&pipelines.glyph);
                         pass.set_bind_group(1, binding, &[]);
                     }
                     BatchResources::Backdrop(index) => {
@@ -632,7 +636,7 @@ impl WgpuUiRenderer {
                             pass.set_bind_group(1, &layer.binding, &[]);
                         } else {
                             pass.set_pipeline(
-                                layer_blend.map_or(&pipelines[3], |blend| &blend.first),
+                                layer_blend.map_or(&pipelines.external, |blend| &blend.first),
                             );
                             let binding = if target.coverage_only {
                                 layer

@@ -60,6 +60,66 @@ fn setup() -> (TextLayoutCache, (TreeId, NodeId), TextStyle) {
 }
 
 #[test]
+fn changing_tabular_counters_reuse_proven_pen_advances() {
+    let (mut cache, key, style) = setup();
+    let reference = style.with(|style| style.wrap = false);
+    let numeric = reference.clone().with(|style| style.tabular_nums = true);
+    let strings = ["-12.34 ms", "-90.78 ms", " 7.25 ms", "-19.05 ms"];
+    let scale = 1.5;
+    let glyphs = cache.shape_glyph_runs(key, strings[0], resolved(&numeric), None, scale);
+    assert_eq!(glyphs.len(), strings[0].len());
+
+    let (mut parley, reference_key, _) = setup();
+    cache.track_reshapes(8);
+    for value in [strings[1], strings[3]] {
+        let expected =
+            parley.shape_glyph_runs(reference_key, value, resolved(&reference), None, scale);
+        let actual = cache.shape_glyph_runs(key, value, resolved(&numeric), None, scale);
+        assert_eq!(actual, expected);
+        for available in [AvailableSpace::MinContent, AvailableSpace::Definite(1000.0)] {
+            assert_eq!(
+                cache.measure_intrinsic(key, value, resolved(&numeric), available, scale),
+                parley.measure_intrinsic(
+                    reference_key,
+                    value,
+                    resolved(&reference),
+                    available,
+                    scale
+                )
+            );
+        }
+    }
+    assert_eq!(cache.drain_reshapes().0.count(), 0);
+
+    cache.shape_glyph_runs(key, strings[2], resolved(&numeric), None, scale);
+    assert_eq!(cache.drain_reshapes().0.count(), 1);
+}
+
+#[test]
+fn short_public_labels_share_one_shape_across_roots_and_keep_distinct_widths() {
+    let (mut cache, first, style) = setup();
+    let mut tree = UiTree::new();
+    let second = (tree.id(), tree.spawn(NodeKind::Box, NodeStyle::default()));
+    let style = resolved(&style);
+    cache.track_reshapes(8);
+    let wide = cache
+        .shape_glyph_runs(first, "Auto px", style, Some(128.0), 1.0)
+        .to_vec();
+    let narrow = cache.shape_glyph_runs(second, "Auto px", style, Some(70.0), 1.0);
+    assert_eq!(narrow[0].y, wide[0].y);
+    assert!(narrow.last().unwrap().y > wide.last().unwrap().y);
+    assert_eq!(
+        cache.glyphs(first, "Auto px", style, Some(128.0), 1.0),
+        Some(wide.as_slice())
+    );
+    assert_eq!(cache.drain_reshapes().0.collect::<Vec<_>>(), [first]);
+
+    cache.font_collection_mut();
+    cache.shape_glyph_runs(second, "Auto px", style, Some(128.0), 1.0);
+    assert_eq!(cache.drain_reshapes().0.collect::<Vec<_>>(), [second]);
+}
+
+#[test]
 fn starting_text_editing_keeps_the_initial_selection_dirty_for_a11y() {
     let mut tree = UiTree::new();
     let node = tree.spawn(NodeKind::Text("a🦀".into()), NodeStyle::default());
