@@ -2200,3 +2200,98 @@ template Main {
     let mounted = mount(source, &mut tree, &mut store, &policy);
     assert_eq!(tree.children(mounted.root()).len(), 1);
 }
+
+#[test]
+fn sandbox_mounts_virtual_adapter_loops_while_rejecting_host_slot() {
+    use fret_data::patch::{
+        CustomTagSpec, MountOptions, VirtualAdapterSnapshot, VirtualAdapters, VirtualRowSize,
+    };
+    use fret_data::schema::{AdapterDescriptor, AdapterTopology, TagDescriptor};
+
+    fn trace_descriptor() -> TagDescriptor {
+        let mut descriptor =
+            CustomTagSpec::new("unused", &[]).descriptor("sandbox", 1, "sandbox.virtual");
+        descriptor.key = "trace_viewport".into();
+        descriptor.adapters.push(AdapterDescriptor {
+            id: "rows".into(),
+            viewport: "root".into(),
+            topology: AdapterTopology::Fixed,
+            capacity: 4,
+            dimensions: 1,
+            row_type: Some("String".into()),
+            cell_type: None,
+            writable_fields: Default::default(),
+            reset: "sandbox.reset".into(),
+            lease: "sandbox.lease".into(),
+        });
+        descriptor
+    }
+
+    let tags = [CustomTagSpec::new("trace_viewport", &[])
+        .with_sandbox_tag(SandboxTags::BOX)
+        .with_authoring_descriptor(trace_descriptor)];
+    let source = r#"@fret(1)
+template Main {
+    box &viewport {
+        key: "viewport"
+        for row, idx @virtual(adapter: "rows", capacity: 4, overscan: 1) {
+            text(f"{idx}: {row}")
+        }
+    }
+}"#;
+    let mut adapters = VirtualAdapters::default();
+    adapters
+        .insert(
+            "rows",
+            VirtualAdapterSnapshot::new(
+                1,
+                1,
+                ["A", "B", "C", "D"]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, label)| (fret_data::ValueKey::U64(i as u64), UiValue::from(label)))
+                    .collect(),
+                0..2,
+                VirtualRowSize::Fixed(24.0),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mounted = BlueprintDraft::new(parse_blueprint(source).unwrap())
+        .mount_with_tags(
+            &mut tree,
+            &mut store,
+            "Main",
+            MountOptions {
+                namespace: Some(namespace()),
+                virtual_adapters: Some(adapters),
+                ..Default::default()
+            },
+            &policy(),
+            &tags,
+        )
+        .unwrap();
+    let viewport = tree.find_by_key(mounted.root(), "viewport").unwrap();
+    assert_eq!(tree.children(viewport).len(), 3);
+
+    let forbidden = r#"@fret(1)
+template Main {
+    host_slot { key: "content" }
+}"#;
+    let issues = BlueprintDraft::new(parse_blueprint(forbidden).unwrap())
+        .mount_with_tags(
+            &mut tree,
+            &mut store,
+            "Main",
+            MountOptions {
+                namespace: Some(namespace()),
+                ..Default::default()
+            },
+            &policy(),
+            &tags,
+        )
+        .unwrap_err();
+    assert_eq!(issues[0].kind, ValidationKind::Tag);
+}

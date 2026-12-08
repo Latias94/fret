@@ -343,6 +343,8 @@ data_records! {
         pub presentation_seat: fret_core::SeatId,
         /// Named seat roles supplied by the host for this mount.
         pub input_roles: Vec<(SmolStr, fret_core::SeatId)>,
+        /// Host-injected initial snapshots for active `@virtual` adapters.
+        pub virtual_adapters: Option<VirtualAdapters>,
     }
 }
 

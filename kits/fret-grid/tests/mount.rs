@@ -32,6 +32,7 @@ const TRACK_CHANGES: MountOptions = MountOptions {
     environment: fret_data::patch::EnvironmentScope::Surface,
     presentation_seat: fret_core::SeatId::PRIMARY,
     input_roles: Vec::new(),
+    virtual_adapters: None,
 };
 
 #[test]
