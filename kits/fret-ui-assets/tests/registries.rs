@@ -493,11 +493,12 @@ const APP_FILES: &[&str] = &[
     "date_time_picker",
     "time_picker",
 ];
-const STUDIO_FILES: [&str; 21] = [
+const STUDIO_FILES: [&str; 24] = [
     "inspector_section",
     "property_row",
     "scrub_number",
     "vec3_row",
+    "vec_rows",
     "tree_outliner",
     "asset_grid",
     "log_console",
@@ -515,6 +516,8 @@ const STUDIO_FILES: [&str; 21] = [
     "canvas_editors",
     "command_palette",
     "data_table",
+    "node_graph",
+    "timeline_editor",
 ];
 const STUDIO_WORKBENCH_FILES: [&str; 6] = [
     "devtools",

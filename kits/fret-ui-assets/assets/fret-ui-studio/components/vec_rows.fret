@@ -7,7 +7,7 @@ layer components {
     style (.studio-vector-axes) {
         width: 100%
         min-width: 0px
-        gap: 1px
+        gap: $(space.xs) / 4
         bg: $(border.control)
         border-width: 1
         border-color: $(border.control)
@@ -15,13 +15,14 @@ layer components {
         clip-children: true
         @transition(border-color, 80ms, "ease-out")
     }
-    style (.studio-vector-axes:hover, .studio-vector-axes:active) {
+    style (.studio-vector-axes:hover:not(:focus-within)) {
         border-color: $(border.strong)
     }
-    style (.studio-vector-axes:active) {
+    style (.studio-vector-axes:active:not(:focus-within)) {
+        border-color: $(border.strong)
         @transition(border-color, 0ms, "linear")
     }
-    style (.studio-vector-axes:focus-within, .studio-vector-axes:focus-within:hover, .studio-vector-axes:focus-within:active) {
+    style (.studio-vector-axes:focus-within) {
         border-color: $(border.focus)
     }
     style (.studio-vector-axes:focus-visible-within) {
