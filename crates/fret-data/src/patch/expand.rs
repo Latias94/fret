@@ -30,6 +30,7 @@ use crate::blueprint::{
 use crate::expr::{
     CompiledExpr as Expr, ExprOptions, ExprType, NodeRefEpoch, PathAccess, PatternCase,
 };
+use crate::lowering::types::{ContextId, SPECIALIZED_TEMPLATE, context_id, template_origin};
 use crate::macros::accessors;
 use crate::motion;
 use crate::motion::Effect;
@@ -175,7 +176,9 @@ impl CompiledModule {
             let template = if node.tag == "template" {
                 let authored = node.name()?;
                 let file = node.span.file_id;
-                let name = if node.exported || file == 0 || source.dependencies.is_empty() {
+                let name = if authored.starts_with(SPECIALIZED_TEMPLATE) {
+                    authored.into()
+                } else if node.exported || file == 0 || source.dependencies.is_empty() {
                     SmolStr::from(source.qualified(node)?)
                 } else {
                     format_smolstr!("@{file}::{authored}")
@@ -212,6 +215,9 @@ impl CompiledModule {
     }
 
     pub(super) fn template_name(&self, file: u32, reference: &str) -> SmolStr {
+        if reference.starts_with(SPECIALIZED_TEMPLATE) {
+            return reference.into();
+        }
         let key = (file, SmolStr::new(reference));
         if let Some(name) = self.named_templates.get(&key) {
             return name.clone();
@@ -233,6 +239,9 @@ impl CompiledModule {
     }
 
     pub(super) fn entry_template_name(&self, name: &str) -> Option<&str> {
+        if name.starts_with(SPECIALIZED_TEMPLATE) {
+            return None;
+        }
         let (name, template) = self.templates.get_key_value(name)?;
         let index = template.index()?;
         let node = &self.source.declarations[index];
@@ -408,7 +417,7 @@ impl CompiledModule {
                     program.keymaps.extend(super::keymap::parse_keymap(node)?)
                 }
                 "import" | "keyframes" | "@enum" | "@struct" | "@style-facts" | "@alias"
-                | "@const" | "@fn" => {}
+                | "@const" | "@fn" | "@context" => {}
                 _ => return Err(invalid(node.span, "unknown top-level declaration").into()),
             }
         }
@@ -488,7 +497,14 @@ impl CompiledModule {
     ) -> Checked<()> {
         if !matches!(
             node.tag.as_str(),
-            "import" | "@enum" | "@struct" | "@style-facts" | "@alias" | "@const" | "@fn"
+            "import"
+                | "@enum"
+                | "@struct"
+                | "@style-facts"
+                | "@alias"
+                | "@const"
+                | "@fn"
+                | "@context"
         ) {
             let mut body = std::mem::take(&mut self.manifest.bodies[index]);
             if matches!(node.tag.as_str(), "keymap" | "key-context") {
@@ -932,6 +948,16 @@ impl CompiledModule {
         (nodes, depth): (&'a [Node], usize),
         implicit_slot: bool,
     ) -> Checked<()> {
+        let mut context_scope;
+        let scope = if nodes
+            .iter()
+            .any(|node| node.tag == "consume" && context_id(node).is_some())
+        {
+            context_scope = Box::new(scope.clone());
+            &mut *context_scope
+        } else {
+            scope
+        };
         let count = scope.locals.len();
         let capture_count = scope.captures.len();
         let scopes = self.enter_compile_block(source, body, scope, nodes, depth)?;
@@ -969,7 +995,43 @@ impl CompiledModule {
     ) -> Checked<usize> {
         let lexical = scope.template_depth.is_some();
         let template_root = scope.template_depth == Some(depth);
-        let consumers = lexical && body.enter_consumers(nodes, &mut scope.locals, template_root)?;
+        let aliases = scope.locals.len();
+        if lexical {
+            for node in nodes
+                .iter()
+                .filter(|node| node.tag == "consume" && context_id(node).is_some())
+            {
+                if let Some(entry) = node.prop("default") {
+                    self.compile_entry(entry, scope)?;
+                }
+            }
+        }
+        let consumers = lexical
+            && body.enter_consumers(self, source, nodes, &mut scope.locals, template_root)?;
+        if consumers {
+            for (index, node) in nodes
+                .iter()
+                .filter(|node| node.tag == "consume")
+                .enumerate()
+            {
+                if context_id(node).is_some()
+                    && let (Some(name), Some(ty)) =
+                        (node.text("as"), self.type_tables.get(node.span))
+                {
+                    let (kind, nullable) = ty.storage();
+                    scope.kinds.insert(name, kind.unwrap_or(ValueKind::Null));
+                    scope.loops.retain(|(item, _)| *item != name);
+                    if nullable {
+                        scope.nullable.insert(name);
+                    } else {
+                        scope.nullable.remove(name);
+                    }
+                    if !node.flag("inout") {
+                        scope.captures.push(aliases + index);
+                    }
+                }
+            }
+        }
         if lexical {
             for node in nodes.iter().filter(|node| node.tag == "provide") {
                 if node.flag("writable") {
@@ -1429,6 +1491,7 @@ pub(super) struct Scope<'a> {
     locals: &'a [(&'a str, Expr)],
     outputs: &'a [(&'a str, PathId)],
     context: Option<&'a Context<'a>>,
+    nominal_context: Option<&'a Context<'a>>,
     slot_context: Option<&'a Context<'a>>,
     slot_sites: Option<&'a [Node]>,
     row: Option<RowScope<'a>>,
@@ -1602,18 +1665,37 @@ pub(super) enum StateDefaults {
 #[derive(Debug, Default)]
 struct Context<'a> {
     outer: Option<&'a Self>,
-    values: &'a [(&'a str, PathId)],
+    values: &'a [ContextValue<'a>],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContextKey<'a> {
+    Nominal(ContextId),
+    // TODO(wave-4-cutover): Remove legacy string context keys.
+    Legacy(&'a str),
+}
+
+impl<'a> ContextKey<'a> {
+    fn for_node(node: &'a Node) -> Result<Self> {
+        Ok(if let Some(id) = context_id(node) {
+            Self::Nominal(id)
+        } else {
+            Self::Legacy(node.name()?)
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ContextValue<'a> {
+    key: ContextKey<'a>,
+    path: PathId,
+    writable: bool,
 }
 
 impl Context<'_> {
-    fn lookup(&self, name: &str) -> Option<PathId> {
-        std::iter::successors(Some(self), |scope| scope.outer).find_map(|scope| {
-            scope
-                .values
-                .iter()
-                .rfind(|(key, _)| *key == name)
-                .map(|(_, path)| *path)
-        })
+    fn lookup(&self, key: ContextKey<'_>) -> Option<ContextValue<'_>> {
+        std::iter::successors(Some(self), |scope| scope.outer)
+            .find_map(|scope| scope.values.iter().rfind(|value| value.key == key).copied())
     }
 }
 
@@ -1710,7 +1792,7 @@ impl<'a> Scope<'a> {
             input_role: self.input_role,
             slots: self.slots, positional: self.positional,
             link_scope: self.link_scope, instance: self.instance, local_instance: self.local_instance,
-            rows: self.rows.clone(), context: self.context, slot_context: self.slot_context,
+            rows: self.rows.clone(), context: self.context, nominal_context: self.nominal_context, slot_context: self.slot_context,
             match_site: self.match_site,
             component: self.component, component_handle: self.component_handle, attachment_sites: self.attachment_sites, part_forwards: self.part_forwards, component_file: self.component_file,
             component_invocation: self.component_invocation, instance_styles: self.instance_styles,
@@ -1975,33 +2057,50 @@ impl<'program> Expansion<'program> {
     }
 
     fn consumers<'a>(
-        &self,
+        &mut self,
         scope: &Scope<'_>,
         nodes: &'a [Node],
-    ) -> Result<SmallVec<[(&'a str, Expr); 2]>> {
+    ) -> Checked<SmallVec<[(&'a str, Expr); 2]>> {
         nodes
             .iter()
             .filter(|node| node.tag == "consume")
             .map(|node| {
                 let name = node.name()?;
-                let path = scope
-                    .context
-                    .and_then(|scope| scope.lookup(name))
-                    .ok_or_else(|| {
-                        invalid(node.span, format!("no lexical provider for `{name}`"))
-                    })?;
-                if node.flag("inout-required") {
-                    self.check_write(path, node.span)?;
-                }
-                let value = Expr::Direct(path);
-                Ok((
-                    node.text("as").unwrap_or(name),
-                    if node.flag("inout") {
+                let key = ContextKey::for_node(node)?;
+                let nominal = matches!(key, ContextKey::Nominal(_));
+                let context = if nominal {
+                    scope.nominal_context
+                } else {
+                    scope.context
+                };
+                let value = if let Some(provider) = context.and_then(|context| context.lookup(key))
+                {
+                    if node.flag("inout-required") {
+                        node.span.ensure(
+                            !nominal || provider.writable,
+                            "required context provider is read-only",
+                        )?;
+                        self.check_write(provider.path, node.span)?;
+                    }
+                    let value = Expr::Direct(provider.path);
+                    if node.flag("inout") && (!nominal || provider.writable) {
                         value
                     } else {
                         value.read_only()
-                    },
-                ))
+                    }
+                } else if nominal && let Some(fallback) = node.prop("default") {
+                    self.bind(scope, fallback)?.read_only()
+                } else if let ContextKey::Nominal(id) = key
+                    && !node.flag("inout-required")
+                    && let Some(value) = self.program.type_tables.context_default(id)
+                {
+                    Expr::literal(value.clone())
+                } else {
+                    return Err(
+                        invalid(node.span, format!("no lexical provider for `{name}`")).into(),
+                    );
+                };
+                Ok((node.text("as").unwrap_or(name), value))
             })
             .collect()
     }
@@ -2010,10 +2109,11 @@ impl<'program> Expansion<'program> {
         &mut self,
         scope: &Scope<'_>,
         nodes: &'a [Node],
-    ) -> Checked<SmallVec<[(&'a str, PathId); 2]>> {
+    ) -> Checked<SmallVec<[ContextValue<'a>; 2]>> {
         let mut values = SmallVec::new();
         for node in nodes.iter().filter(|node| node.tag == "provide") {
             let name = node.name()?;
+            let key = ContextKey::for_node(node)?;
             let entry = node.require_arg(1)?;
             let path = if node.flag("writable") {
                 let target = writable_provider(node)?;
@@ -2038,7 +2138,11 @@ impl<'program> Expansion<'program> {
                 self.queue_scoped_computed(path, expr, entry.span)?;
                 path
             };
-            values.push((name, path));
+            values.push(ContextValue {
+                key,
+                path,
+                writable: node.flag("writable"),
+            });
         }
         Ok(values)
     }
@@ -2123,8 +2227,13 @@ impl<'program> Expansion<'program> {
             outer: body.context,
             values: &values,
         };
+        let nominal = Context {
+            outer: body.nominal_context,
+            values: &values,
+        };
         if !values.is_empty() {
             body.context = Some(&exported);
+            body.nominal_context = Some(&nominal);
         }
         body.slot_context = body.context;
         if let Some(name) = probe {
@@ -2562,8 +2671,13 @@ impl<'program> Expansion<'program> {
             outer: local.context,
             values: &values,
         };
+        let nominal = Context {
+            outer: local.nominal_context,
+            values: &values,
+        };
         let mut lexical = Box::new(Scope {
             context: Some(&context),
+            nominal_context: Some(&nominal),
             skip_named_slots: scope.skip_named_slots,
             row_key: scope.row_key,
             ..*local
@@ -2856,7 +2970,7 @@ impl<'program> Expansion<'program> {
         };
         discriminants.extend(selection.alternative.columns());
         let arm_key = arm.text("@site-key");
-        let case = format_smolstr!("case:{arm_key:?}:{discriminants:?}");
+        let case = super::MountedBlueprint::match_branch_key(arm_key, &discriminants);
         child.group = format_smolstr!("{group}/{case}");
         let retained = site.as_ref().map(|site| format_smolstr!("{site}/{case}"));
         // A chain of matches with a single projected child has the same identity as its product.
@@ -3179,6 +3293,9 @@ impl<'program> Expansion<'program> {
         'program: 'a,
     {
         let owner = self.previous_instances.and_then(|_| {
+            if name.starts_with(SPECIALIZED_TEMPLATE) {
+                return Some(std::borrow::Cow::Borrowed(template_origin(name)));
+            }
             let index = self.program.templates.get(name)?.index()?;
             self.program
                 .source
@@ -5281,13 +5398,13 @@ pub(super) fn event_binders(node: &Node) -> impl Iterator<Item = (Option<&str>, 
         .filter(|(_, name)| *name != "_")
 }
 
-fn emit_fields(op: &Node) -> impl Iterator<Item = (&str, &Entry)> {
+pub(super) fn emit_fields(op: &Node) -> impl Iterator<Item = (&str, &Entry)> {
     op.entries
         .iter()
         .filter_map(|entry| Some((entry.field().strip_prefix("@arg:")?, entry)))
 }
 
-fn template_event(target: &Entry) -> Option<&str> {
+pub(super) fn template_event(target: &Entry) -> Option<&str> {
     if target.annotation.as_deref() == Some("@emit-dynamic") {
         return None;
     }

@@ -1194,6 +1194,12 @@ where
         let mut names = Vec::new();
         let mut seen = rustc_hash::FxHashSet::default();
         let mut operands = Ops::new();
+        if let Some(linked) = self.linked {
+            for (field, value) in linked.graph.record_defaults(linked.span, node) {
+                operands.push(Literal(value.clone()));
+                names.push(Some(field.clone()));
+            }
+        }
         for field in node
             .children()
             .filter(|child| child.kind() == K::RecordField)
@@ -1235,7 +1241,7 @@ where
             .filter(|child| child.kind() != K::Name)
             .collect();
         if let Some(linked) = self.linked
-            && let Some(function) = linked.graph.function(linked.span.file_id, &name)
+            && let Some(function) = linked.graph.function(linked.span, node, &name)
         {
             if args.len() != function.keep.len()
                 || args.iter().any(|arg| arg.kind() == K::RecordField)

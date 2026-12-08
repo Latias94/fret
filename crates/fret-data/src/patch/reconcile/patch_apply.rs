@@ -1,4 +1,60 @@
 use super::*;
+use crate::expr::PatternCase;
+
+impl MountedBlueprint {
+    pub(in crate::patch) fn match_branch_key(
+        arm_key: Option<&str>,
+        path: &[&PatternCase],
+    ) -> SmolStr {
+        use std::fmt::Write as _;
+
+        fn discriminant(out: &mut String, case: &PatternCase) {
+            match case {
+                PatternCase::Wildcard => out.push('_'),
+                PatternCase::Scalar(value) => {
+                    // Equal floating-point zeros select the same discriminant.
+                    let zero = matches!(value, UiValue::F64(value) if *value == 0.0);
+                    let value = if zero { &UiValue::F64(0.0) } else { value };
+                    let _ = write!(out, "s{value:?}");
+                }
+                PatternCase::Variant { name, payload } => {
+                    let _ = write!(out, "v{name:?}");
+                    if *payload {
+                        out.push_str("(_)");
+                    }
+                }
+                PatternCase::VariantValue { name, value } => {
+                    let _ = write!(out, "v{name:?}(");
+                    discriminant(out, value);
+                    out.push(')');
+                }
+                PatternCase::VariantFields { name, fields } => {
+                    let _ = write!(out, "v{name:?}{{");
+                    for (field, case) in fields.iter() {
+                        let _ = write!(out, "{field:?}=");
+                        discriminant(out, case);
+                        out.push(',');
+                    }
+                    out.push('}');
+                }
+                PatternCase::Product(cases) => {
+                    for case in cases.iter() {
+                        discriminant(out, case);
+                        out.push(',');
+                    }
+                }
+            }
+        }
+
+        let mut key = format!("case:{arm_key:?}:[");
+        for case in path {
+            discriminant(&mut key, case);
+            key.push(',');
+        }
+        key.push(']');
+        key.into()
+    }
+}
 
 impl MountedBlueprint {
     pub(super) fn apply(

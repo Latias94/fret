@@ -995,8 +995,24 @@ impl Lower {
     }
 
     fn context(&self, node: &SyntaxNode) -> Parsed<Node> {
-        let key = need(strings(node).next(), self.at(node), "missing context key")?;
-        let mut entries = vec![self.literal(node, None, self.string(&key)?)];
+        let nominal = child(node, K::Name);
+        let mut entries = if let Some(name) = &nominal {
+            vec![
+                self.literal(name, None, compact(name)),
+                self.literal(name, Some("@nominal-context"), true),
+            ]
+        } else {
+            // TODO(wave-4-cutover): Remove quoted context keys after migrating the registries.
+            let key = need(strings(node).next(), self.at(node), "missing context key")?;
+            vec![self.literal(node, None, self.string(&key)?)]
+        };
+        let lower_value = |value: &SyntaxNode, field| {
+            if nominal.is_some() {
+                self.value_with_unit(value, field)
+            } else {
+                self.value(value, field)
+            }
+        };
         let tag = if node.kind() == K::Provide {
             if let Some(path) = child(node, K::Writable) {
                 entries.push(self.entry(
@@ -1011,7 +1027,7 @@ impl Lower {
                     self.at(node),
                     "missing provider value",
                 )?;
-                entries.push(self.value(&value, None)?);
+                entries.push(lower_value(&value, None)?);
             }
             "provide"
         } else {
@@ -1026,8 +1042,13 @@ impl Lower {
                         .text(),
                 ),
             );
+            if nominal.is_some()
+                && let Some(ty) = child(node, K::TypeExpr)
+            {
+                entries.push(self.literal(&ty, Some("@type"), compact(&ty)));
+            }
             if let Some(value) = expressions(node).next() {
-                entries.push(self.value(&value, Some("default"))?);
+                entries.push(lower_value(&value, Some("default"))?);
             }
             if tokens(node).any(|token| token.text() == "inout") {
                 entries.push(self.literal(node, Some("inout"), true));

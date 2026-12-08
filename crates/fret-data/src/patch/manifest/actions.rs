@@ -5,8 +5,9 @@ use super::{
     Node, Parsed, PathId, PathSite, PropExpr, Property, SiteEntry, Span, UiBlueprint, ValueSite,
     site, token_path, use_argument,
 };
-use crate::blueprint::{BlueprintManifest, parameter_name, path_head};
+use crate::blueprint::{BlueprintManifest, SpanCheck, parameter_name, path_head};
 use crate::expr::{ActionResult, VectorChannel};
+use crate::lowering::types::{ContextId, context_id};
 use crate::patch::expand::{argument_winners, property_winners, writable_provider};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::{SmallVec, smallvec};
@@ -38,6 +39,7 @@ pub(super) struct Scopes {
 struct Slot {
     name: SmolStr,
     exports: SmallVec<[(SmolStr, ValueSite); 2]>,
+    outlet: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -59,22 +61,29 @@ enum SlotBinding {
 struct Consumer {
     alias: SmolStr,
     name: SmolStr,
+    context: Option<ContextId>,
+    required_write: bool,
+    fallback: Option<ValueSite>,
     span: Span,
 }
 
 #[derive(Debug)]
 struct Provider {
     name: SmolStr,
+    context: Option<ContextId>,
     value: ValueSite,
     writable: bool,
 }
 
 impl Frame {
-    fn provider(&self, name: &str) -> Option<&Provider> {
+    fn provider(&self, consumer: &Consumer) -> Option<&Provider> {
         let SlotBinding::Providers(providers) = &self.binding else {
             return None;
         };
-        providers.iter().rfind(|provider| provider.name == name)
+        providers.iter().rfind(|provider| match consumer.context {
+            Some(id) => provider.context == Some(id),
+            None => provider.context.is_none() && provider.name == consumer.name,
+        })
     }
 }
 
@@ -89,8 +98,22 @@ impl Scopes {
         self.active
     }
 
-    fn export(&self, name: &str) -> Option<&Provider> {
-        self.frames[self.exports?].provider(name)
+    fn export(&self, consumer: &Consumer) -> Option<&Provider> {
+        self.frames[self.exports?].provider(consumer)
+    }
+
+    fn outlet_providers<'a>(
+        &'a self,
+        slot: &'a str,
+        consumer: &'a Consumer,
+    ) -> impl Iterator<Item = Option<&'a Provider>> {
+        self.slots
+            .iter()
+            .filter(move |outlet| outlet.name == slot)
+            .map(|outlet| {
+                self.scopes(outlet.outlet)
+                    .find_map(|frame| frame.provider(consumer))
+            })
     }
 
     fn enter(&mut self, binding: SlotBinding, locals: Range<usize>) {
@@ -135,6 +158,8 @@ impl Scopes {
 impl ManifestBody {
     pub(in crate::patch) fn enter_consumers<'a>(
         &mut self,
+        program: &CompiledModule,
+        source: &UiBlueprint,
         nodes: &'a [Node],
         locals: &mut SmallVec<[&'a str; 4]>,
         template_root: bool,
@@ -144,9 +169,16 @@ impl ManifestBody {
         for node in nodes.iter().filter(|node| node.tag == "consume") {
             let name = node.name()?;
             let alias = node.text("as").unwrap_or(name);
+            let context = context_id(node);
             consumers.push(Consumer {
                 alias: alias.into(),
                 name: name.into(),
+                context,
+                required_write: context.is_some() && node.flag("inout-required"),
+                fallback: context
+                    .and(node.prop("default"))
+                    .map(|entry| self.value(program, source, entry, &locals[..start], true))
+                    .transpose()?,
                 span: node.span,
             });
             locals.push(alias);
@@ -182,6 +214,7 @@ impl ManifestBody {
             };
             providers.push(Provider {
                 name: node.name()?.into(),
+                context: context_id(node),
                 value,
                 writable,
             });
@@ -301,6 +334,7 @@ impl ManifestBody {
         scopes.slots.push(Slot {
             name: node.name()?.into(),
             exports,
+            outlet: scopes.active,
         });
         scopes.enter(SlotBinding::Fallback(index), range);
         Ok(true)
@@ -329,10 +363,11 @@ impl super::ManifestGraph {
                 })
                 .unwrap_or_default();
             if let Some(consumer) = self
-                .requirements(index, &mut requirements)
+                .requirements(index, &mut requirements)?
                 .into_iter()
                 .find(|consumer| {
-                    Some(index) == main || !inputs.iter().any(|input| input.name == consumer.name)
+                    Some(index) == main
+                        || !inputs.iter().any(|input| std::ptr::eq(input, *consumer))
                 })
             {
                 return self.missing(consumer);
@@ -342,7 +377,7 @@ impl super::ManifestGraph {
     }
 
     pub(super) fn check_entry_context(&self, index: usize) -> Parsed<()> {
-        self.requirements(index, &mut FxHashMap::default())
+        self.requirements(index, &mut FxHashMap::default())?
             .first()
             .map_or(Ok(()), |consumer| self.missing(consumer))
     }
@@ -350,7 +385,11 @@ impl super::ManifestGraph {
     fn missing(&self, consumer: &Consumer) -> Parsed<()> {
         crate::blueprint::fail(
             consumer.span,
-            format!("no lexical provider for `{}`", consumer.name),
+            if consumer.required_write {
+                format!("no writable lexical provider for `{}`", consumer.name)
+            } else {
+                format!("no lexical provider for `{}`", consumer.name)
+            },
         )
     }
 
@@ -358,36 +397,70 @@ impl super::ManifestGraph {
         &'a self,
         index: usize,
         cache: &mut FxHashMap<usize, Vec<&'a Consumer>>,
-    ) -> Vec<&'a Consumer> {
+    ) -> Parsed<Vec<&'a Consumer>> {
         if let Some(requirements) = cache.get(&index) {
-            return requirements.clone();
+            return Ok(requirements.clone());
         }
         let body = &self.bodies[index];
         let scopes = &body.action_scopes;
-        let has_provider = |start, name| {
-            scopes.scopes(start).any(|frame| {
-                frame.provider(name).is_some()
-                    || matches!(frame.binding, SlotBinding::Projection { call, .. }
-                    if body.calls[call].callee.is_some_and(|callee| {
-                        self.bodies[callee].action_scopes.export(name).is_some()
-                    }))
-            })
+        let has_provider = |start, consumer: &Consumer| -> Parsed<bool> {
+            let check = |provider: &Provider| {
+                consumer.span.ensure(
+                    !consumer.required_write || provider.writable,
+                    "no writable lexical provider: nearest context provider is read-only",
+                )
+            };
+            for frame in scopes.scopes(start) {
+                if let Some(provider) = frame.provider(consumer) {
+                    check(provider)?;
+                    return Ok(true);
+                }
+                if let SlotBinding::Projection { call, name } = &frame.binding
+                    && let Some(callee) = body.calls[*call].callee
+                {
+                    let callee_scopes = &self.bodies[callee].action_scopes;
+                    if consumer.context.is_none() {
+                        if let Some(provider) = callee_scopes.export(consumer) {
+                            check(provider)?;
+                            return Ok(true);
+                        }
+                    } else {
+                        let mut found = false;
+                        let mut unprovided = false;
+                        for provider in callee_scopes.outlet_providers(name, consumer) {
+                            if let Some(provider) = provider {
+                                check(provider)?;
+                                found = true;
+                            } else {
+                                unprovided = true;
+                            }
+                        }
+                        if found && !unprovided {
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+            Ok(false)
         };
         let mut missing = Vec::new();
         for frame in &scopes.frames {
             if let SlotBinding::Consumers(consumers) = &frame.binding {
-                missing.extend(
-                    consumers
-                        .iter()
-                        .filter(|consumer| !has_provider(frame.outer, &consumer.name)),
-                );
+                for consumer in consumers
+                    .iter()
+                    .filter(|consumer| consumer.required_write || consumer.context.is_none())
+                {
+                    if !has_provider(frame.outer, consumer)? {
+                        missing.push(consumer);
+                    }
+                }
             }
         }
         for call in &body.calls {
             if let Some(callee) = call.callee {
-                for consumer in self.requirements(callee, cache) {
-                    if !has_provider(call.scope, &consumer.name)
-                        && !missing.iter().any(|prior| prior.name == consumer.name)
+                for consumer in self.requirements(callee, cache)? {
+                    if !has_provider(call.scope, consumer)?
+                        && !missing.iter().any(|prior| std::ptr::eq(*prior, consumer))
                     {
                         missing.push(consumer);
                     }
@@ -395,7 +468,7 @@ impl super::ManifestGraph {
             }
         }
         cache.insert(index, missing.clone());
-        missing
+        Ok(missing)
     }
 }
 
@@ -1008,7 +1081,7 @@ impl<'a, 'graph> Trace<'a, 'graph> {
                         self.context_aliases(
                             context,
                             frame.outer,
-                            consumer.name.as_str(),
+                            consumer,
                             (access, channel),
                             &mut aliases,
                         );
@@ -1066,10 +1139,11 @@ impl<'a, 'graph> Trace<'a, 'graph> {
         &mut self,
         context: Context,
         frame: Option<usize>,
-        name: &str,
+        consumer: &'a Consumer,
         (access, channel): (Access, Option<VectorChannel>),
         aliases: &mut Aliases<'a>,
     ) {
+        let origin = context;
         let mut pending: SmallVec<[_; 4]> = smallvec![(context, frame)];
         let mut seen = FxHashSet::default();
         let bodies = &self.program.manifest.bodies;
@@ -1080,24 +1154,36 @@ impl<'a, 'graph> Trace<'a, 'graph> {
             let scopes = &bodies[context.body].action_scopes;
             let mut found = false;
             for frame in scopes.scopes(start) {
-                if let Some(provider) = frame.provider(name) {
+                if let Some(provider) = frame.provider(consumer) {
                     if access == Access::Read || provider.writable {
                         aliases.push((context, &provider.value, channel));
                     }
                     found = true;
                     break;
                 }
-                if let SlotBinding::Projection { call, .. } = frame.binding
-                    && let Some(callee) = bodies[context.body].calls[call].callee
-                    && let Some(provider) = bodies[callee].action_scopes.export(name)
+                if let SlotBinding::Projection { call, name } = &frame.binding
+                    && let Some(callee) = bodies[context.body].calls[*call].callee
                 {
-                    if access == Access::Read || provider.writable {
-                        for projector in self.invoke_all(context, call) {
+                    let scopes = &bodies[callee].action_scopes;
+                    let providers = if consumer.context.is_some() {
+                        scopes
+                            .outlet_providers(name, consumer)
+                            .collect::<SmallVec<[_; 2]>>()
+                    } else {
+                        smallvec![scopes.export(consumer)]
+                    };
+                    found = !providers.is_empty() && providers.iter().all(Option::is_some);
+                    for provider in providers.into_iter().flatten() {
+                        if access != Access::Read && !provider.writable {
+                            continue;
+                        }
+                        for projector in self.invoke_all(context, *call) {
                             aliases.push((projector, &provider.value, channel));
                         }
                     }
-                    found = true;
-                    break;
+                    if found {
+                        break;
+                    }
                 }
             }
             if !found {
@@ -1116,7 +1202,13 @@ impl<'a, 'graph> Trace<'a, 'graph> {
                             },
                         ))
                     }
-                    Arguments::Defaults => {}
+                    Arguments::Defaults => {
+                        if access == Access::Read
+                            && let Some(fallback) = &consumer.fallback
+                        {
+                            aliases.push((origin, fallback, channel));
+                        }
+                    }
                 }
             }
         }

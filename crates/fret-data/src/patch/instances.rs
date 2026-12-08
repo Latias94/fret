@@ -186,7 +186,8 @@ impl AuthoredSites {
         {
             let reference = matches!(node.tag.as_str(), "use" | "slot")
                 .then(|| node.name().ok())
-                .flatten();
+                .flatten()
+                .map(crate::lowering::types::template_origin);
             let address = std::ptr::from_ref(node).addr();
             let key = if let Some(key) = node.key() {
                 self.structural.insert(address);
@@ -257,7 +258,11 @@ impl AuthoredSites {
         for template in templates() {
             let file = source.dependencies.get(template.span.file_id as usize);
             let module = file.map(|file| (file.uri.as_str(), file.namespace.as_str()));
-            let key = format_smolstr!("{module:?}:{:?}", template.name().ok());
+            let name = template
+                .name()
+                .ok()
+                .map(crate::lowering::types::template_origin);
+            let key = format_smolstr!("{module:?}:{name:?}");
             sites.visit(program, &template.children, &key);
         }
         Some(sites)
