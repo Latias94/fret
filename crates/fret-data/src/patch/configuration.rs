@@ -1,13 +1,15 @@
 use std::sync::Weak;
 
 use fret_core::behaviors::{
-    FocusScope, Layer, LayerKind, NavNeighbors, NavTarget, NavTrap, OutsidePressPolicy, Placement,
-    PlacementAlign, PlacementSide, PlacementSize, PlacementTarget,
+    FocusScope, Interaction, Layer, LayerKind, NavNeighbors, NavTarget, NavTrap,
+    OutsidePressPolicy, Placement, PlacementAlign, PlacementSide, PlacementSize, PlacementTarget,
 };
 use fret_core::input::{DragEffect, DragKindId, DragPayload, DragPreview, DropTarget, DropZones};
 use fret_core::layout::Length;
-use fret_core::{ActionId, NodeId, NodeKind, OccupantId, TextureResource, UiTree};
+use fret_core::{ActionId, NodeId, NodeKind, OccupantId, SeatId, TextureResource, UiTree};
 use fret_render::Color;
+use rustc_hash::{FxHashMap, FxHashSet};
+use smallvec::SmallVec;
 use smol_str::SmolStr;
 
 use super::reconcile::ActiveProps;
@@ -287,6 +289,66 @@ pub(super) fn focus_property(name: &str) -> bool {
             name,
             "focus-scope" | "nav-trap" | "trap-pointer" | "@focus-unavailable"
         )
+}
+
+pub(super) fn settle_focus(
+    tree: &mut UiTree,
+    requests: impl IntoIterator<Item = (SeatId, OccupantId)>,
+) -> bool {
+    let mut candidates: SmallVec<[_; 4]> = requests
+        .into_iter()
+        .filter(|(seat, target)| {
+            let id = target.node;
+            target.is_live_in(tree)
+                && tree.focus_mode(id) != fret_core::FocusMode::None
+                && tree.can_interact_for_seat(
+                    tree.interaction_root(id),
+                    *seat,
+                    id,
+                    Interaction::Focus,
+                )
+        })
+        .collect();
+    if candidates.len() > 1 {
+        // Index only the sibling lists on paths to the requesting nodes.
+        let mut ordinals = FxHashMap::default();
+        let mut indexed = FxHashSet::default();
+        candidates.sort_by_cached_key(|(_, target)| {
+            let mut path = SmallVec::<[usize; 8]>::new();
+            let mut child = target.node;
+            while let Some(parent) = tree.parent(child) {
+                if indexed.insert(parent) {
+                    ordinals.extend(tree.children(parent).iter().copied().zip(0..));
+                }
+                path.push(ordinals[&child]);
+                child = parent;
+            }
+            path.reverse();
+            (child, path)
+        });
+    }
+    let mut focused = SmallVec::<[SeatId; 2]>::new();
+    for (seat, target) in candidates.into_iter().rev() {
+        if focused.contains(&seat) {
+            continue;
+        }
+        let surface = tree.interaction_root(target.node);
+        let previous = tree.focused_for_seat(seat);
+        if tree.set_focus_for_seat(surface, seat, target.node) {
+            focused.push(seat);
+            if let Some(id) = tree.focused_for_seat(seat) {
+                if previous == Some(id) {
+                    let _ = tree.scroll_into_view(surface, id);
+                }
+                if let Some(layer) = std::iter::successors(Some(id), |&node| tree.parent(node))
+                    .find(|&node| tree.layer_surface(node).is_some())
+                {
+                    tree.reveal_after_layout(layer, id);
+                }
+            }
+        }
+    }
+    !focused.is_empty()
 }
 
 #[derive(Debug, Default, PartialEq)]

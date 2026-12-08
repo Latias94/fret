@@ -23,8 +23,8 @@ use std::sync::{Arc, OnceLock, Weak};
 use fret_core::behaviors::LayerKind;
 use fret_core::semantics::SemanticsNode;
 use fret_core::{
-    ActionId, ContextSlotValue, ContextTag, EventKind, NodeId, NodeKind, NodeStyle, PseudoState,
-    SeatId, TreeId, UiTree, input::ControlKeys,
+    ActionId, ContextSlotValue, ContextTag, EventKind, NodeId, NodeKind, NodeStyle, OccupantId,
+    PseudoState, SeatId, TreeId, UiTree, input::ControlKeys,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use slotmap::SparseSecondaryMap;
@@ -33,7 +33,7 @@ use smol_str::{SmolStr, format_smolstr};
 
 use super::configuration::{
     DragConfig, FocusConfig, LayerRequest, drag_property, focus_property, layer_property,
-    patch_texture_resource_binding, sync_texture_resource,
+    patch_texture_resource_binding, settle_focus, sync_texture_resource,
 };
 use super::expand::{Expansion, Scope, StateDefaults};
 use super::instances::{InstanceId, Instances};
@@ -104,6 +104,30 @@ fn refresh_node(
     initialize: bool,
     seeds: &mut [Option<UiValue>],
 ) {
+    if !tree.is_exiting_subtree(id) {
+        let previous = if initialize {
+            if let Some(effects) = &node.effects {
+                effects.cancel_restart_animations(tree, id);
+            }
+            None
+        } else {
+            node.effects.as_deref()
+        };
+        let privacy_generation = store.privacy_generation();
+        for Property(_, value, _) in &mut node.rules.props {
+            if let PropertyValue::Declaration(_, effect) = value
+                && let Some(fault) = effect.settle_delay(previous, privacy_generation)
+            {
+                store.record_presentation_fault(fault);
+            }
+        }
+        let seat = store.mount_presentation_seat(mount.0);
+        let changes = store.mount_changes_mut(mount.0);
+        if mount.1.choreography.uses_focus_requests() || changes.focus_observations.contains_key(id)
+        {
+            changes.observe_focus(tree, id, seat, node, initialize);
+        }
+    }
     style::refresh_node(tree, store, id, node, mount, initialize, seeds);
     if !tree.is_exiting_subtree(id) {
         sync_texture_resource(tree, store, id, node, mount.0);
@@ -196,6 +220,9 @@ data_records! { [Default] pub(crate) struct MountChanges {
     parts_changed: FxHashSet<NodeId>, reordered: FxHashSet<NodeId>,
     dirty_parents: FxHashSet<NodeId>,
     sessions_reset: FxHashSet<NodeId>, track_changes: bool, configuration: FxHashMap<NodeId, bool>,
+    focus_observations: SparseSecondaryMap<NodeId, (OccupantId, UiValue)>,
+    focus_requests: FxHashMap<NodeId, (SeatId, OccupantId)>,
+    defer_focus_requests: bool,
     selector_attrs: Arc<FxHashSet<SmolStr>>, rtl_rules: bool, live_binding_parts: Box<[&'static str]>,
     subtree_bindings: FxHashMap<NodeId, SubtreeBindings>,
     presence_changed: SmallVec<[NodeId; 4]>, presence: FxHashMap<NodeId, super::PresenceProperties>,
@@ -288,7 +315,51 @@ impl MountChanges {
         }
         patch_style_binding(tree, id, self.props(id), prop, value)
     }
-    pub(super) fn replace(&mut self, id: NodeId, values: ActiveProps, effects_changed: bool) {
+    fn observe_focus(
+        &mut self,
+        tree: &UiTree,
+        id: NodeId,
+        seat: SeatId,
+        node: &MountedNode,
+        initialize: bool,
+    ) {
+        let next = node
+            .props
+            .iter()
+            .rev()
+            .find_map(|Property(name, value, _)| {
+                if name == crate::motion::FOCUS_REQUEST
+                    && let PropertyValue::Literal(value) = value
+                {
+                    Some(value)
+                } else {
+                    None
+                }
+            });
+        let Some((target, next)) = tree.occupant_id(id).zip(next) else {
+            self.focus_observations.remove(id);
+            self.focus_requests.remove(&id);
+            return;
+        };
+        let previous = self
+            .focus_observations
+            .get(id)
+            .and_then(|(occupant, value)| (!initialize && *occupant == target).then_some(value));
+        if crate::motion::impulse_fired(previous, Some(next)) {
+            self.focus_requests.insert(id, (seat, target));
+        } else if previous.is_none() {
+            self.focus_requests.remove(&id);
+        }
+        if previous != Some(next) {
+            self.focus_observations.insert(id, (target, next.clone()));
+        }
+    }
+
+    pub(super) fn replace(&mut self, id: NodeId, mut values: ActiveProps, effects_changed: bool) {
+        // Focus requests are consumed by reconciliation and never publish command context.
+        if self.focus_observations.contains_key(id) {
+            values.retain(|(name, _)| name != crate::motion::FOCUS_REQUEST);
+        }
         self.changed(id);
         let old = self.props(id);
         if old != values.as_slice() || effects_changed {
@@ -385,6 +456,8 @@ impl MountChanges {
             self.dirty_parents.remove(&id);
             self.semantics.remove(&id);
             self.configuration.remove(&id);
+            self.focus_observations.remove(id);
+            self.focus_requests.remove(&id);
             self.subtree_bindings.remove(&id);
             if self.track_changes {
                 self.sessions_reset.remove(&id);

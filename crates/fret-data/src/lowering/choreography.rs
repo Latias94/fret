@@ -34,21 +34,23 @@ struct Lower<F> {
 
 impl<F: Fn(&SyntaxNode, Option<&str>) -> Parsed<Entry>> Lower<F> {
     fn edge(&self, node: &SyntaxNode) -> Parsed<Node> {
-        let mut names = children(node, K::Name);
-        let from = if tokens(node).any(|token| token.kind() == K::Star) {
-            "*".into()
-        } else {
-            compact(&need(names.next(), self.at(node), "missing edge source")?)
-        };
-        let to = compact(&need(
-            names.next(),
-            self.at(node),
-            "missing edge destination",
-        )?);
-        let mut entries = vec![
-            self.literal(node, Some("from"), from),
-            self.literal(node, Some("to"), to),
-        ];
+        let mut side = "from";
+        let mut entries = Vec::new();
+        for element in node.children_with_tokens() {
+            match element {
+                SyntaxElement::Token(token) if token.kind() == K::ThinArrow => side = "to",
+                SyntaxElement::Token(token) if token.kind() == K::Star => {
+                    entries.push(Entry {
+                        span: self.span(token.range()),
+                        ..self.literal(node, Some(side), "*")
+                    });
+                }
+                SyntaxElement::Node(name) if name.kind() == K::Name => {
+                    entries.push(self.literal(&name, Some(side), compact(&name)));
+                }
+                _ => {}
+            }
+        }
         if let Some(handoff) = children(node, K::Handoff).next() {
             let mode = self.get(&handoff, K::SurfaceKey)?;
             entries.push(self.literal(&mode, Some("handoff"), compact(&mode)));
@@ -75,23 +77,33 @@ impl<F: Fn(&SyntaxNode, Option<&str>) -> Parsed<Entry>> Lower<F> {
 
     fn track(&self, node: &SyntaxNode, handle: &str) -> Parsed<Node> {
         let operation = self.token(node, K::Ident, 0)?;
-        let name = match operation.text() {
+        let reference = match operation.text() {
             "play" => {
-                let token = need(
-                    tokens(node).find(|token| matches!(token.kind(), K::String | K::Raw)),
-                    self.at(node),
-                    "missing keyframes name",
-                )?;
-                crate::expr::decode_string(&token)
-                    .map_err(|error| invalid(self.at(node), error.to_string()))?
+                if let Some(name) = children(node, K::Name).next() {
+                    self.literal(&name, None, compact(&name))
+                } else {
+                    // TODO(wave-4-cutover): Remove quoted keyframes references.
+                    let token = need(
+                        tokens(node).find(|token| matches!(token.kind(), K::String | K::Raw)),
+                        self.at(node),
+                        "missing keyframes name",
+                    )?;
+                    let span = self.span(token.range());
+                    let name = crate::expr::decode_string(&token)
+                        .map_err(|error| invalid(span, error.to_string()))?;
+                    Entry {
+                        span,
+                        ..self.literal(node, None, name)
+                    }
+                }
             }
-            "transition" => compact(&self.get(node, K::SurfaceKey)?),
+            "transition" => {
+                let property = self.get(node, K::SurfaceKey)?;
+                self.literal(&property, None, compact(&property))
+            }
             _ => return Err(invalid(self.at(node), "expected play or transition")),
         };
-        let mut entries = vec![
-            self.literal(node, None, name),
-            self.literal(node, Some("target"), handle),
-        ];
+        let mut entries = vec![reference, self.literal(node, Some("target"), handle)];
         for field in children(node, K::TrackField) {
             let name = self.token(&field, K::Ident, 0)?;
             let expression = self.expr(&field, 0)?;
@@ -133,7 +145,10 @@ impl<F: Fn(&SyntaxNode, Option<&str>) -> Parsed<Entry>> Lower<F> {
     }
 
     fn at(&self, node: &SyntaxNode) -> SourceSpan {
-        let range = node.range();
+        self.span(node.range())
+    }
+
+    fn span(&self, range: fret_syntax::TextRange) -> SourceSpan {
         SourceSpan {
             file_id: self.file_id,
             start: range.start as usize,

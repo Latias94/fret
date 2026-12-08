@@ -213,6 +213,11 @@ impl DataStore {
         );
         store.hold_staged_action_projections(tree, actions.actions.iter().map(|item| &item.action));
         tree.consume_published_input(actions.consumed.0, actions.consumed.1);
+        for mount in &mounts {
+            if store.mount_changes(mount.token).is_some() {
+                store.mount_changes_mut(mount.token).defer_focus_requests = true;
+            }
+        }
         let mut changed_presence = SmallVec::<[_; 4]>::new();
         for (mount, plan) in mounts.iter_mut().zip(prepared) {
             let mut presence = SmallVec::new();
@@ -235,6 +240,21 @@ impl DataStore {
             }
         }
         store.flush(tree);
+        let mut requests = SmallVec::<[_; 4]>::new();
+        for mount in &mounts {
+            if store.mount_changes(mount.token).is_some() {
+                let changes = store.mount_changes_mut(mount.token);
+                changes.defer_focus_requests = false;
+                requests.extend(changes.focus_requests.drain().map(|(_, request)| request));
+            }
+        }
+        if settle_focus(tree, requests) {
+            for mount in &mut mounts {
+                if !mount.retired && store.mount_changes(mount.token).is_some() {
+                    mount.refresh_selectors(tree, &mut store);
+                }
+            }
+        }
         let id = store.finish_publication(tree);
         drop(store);
         self.retire_local_edit_occupants(tree);

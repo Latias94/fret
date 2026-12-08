@@ -278,6 +278,15 @@ impl MountedBlueprint {
             stats.accumulate(catch_up);
             revealed = next;
         }
+        let changes = store.mount_changes_mut(self.token);
+        if !changes.defer_focus_requests
+            && settle_focus(
+                tree,
+                std::mem::take(&mut changes.focus_requests).into_values(),
+            )
+        {
+            self.refresh_selectors(tree, store);
+        }
         stats
     }
 }

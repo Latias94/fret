@@ -235,8 +235,11 @@ impl MountedBlueprint {
                     expansion.previous_instances = Some(&self.instances);
                     expansion.staged_instances = previous_candidate.map(|tree| &tree.instances);
                 }
-                let nodes =
+                let mut nodes =
                     DesiredForest(expansion.root_children(root, template, &self.template, pool)?);
+                if program.choreography.uses_focus_requests() {
+                    prepare_focus_requests(&mut expansion, &mut nodes.0)?;
+                }
                 let roots = &nodes.0;
                 admission::verify_expanded_container_axes(program, sites, roots, next_themes)?;
                 crate::patch::validation::validate_candidate_parts(program, roots)?;
@@ -372,6 +375,41 @@ impl MountedBlueprint {
             }),
         })
     }
+}
+
+fn prepare_focus_requests(expansion: &mut Expansion<'_>, roots: &mut [Desired]) -> Checked<()> {
+    use crate::motion::{FOCUS_REQUEST, validate_impulse};
+
+    let mut pending: SmallVec<[_; 8]> = roots.iter_mut().collect();
+    while let Some(item) = pending.pop() {
+        pending.extend(&mut item.children);
+        let node = &mut item.node;
+        for Property(name, property, span) in &mut node.props {
+            if name != FOCUS_REQUEST {
+                continue;
+            }
+            let span = span.unwrap_or(node.span);
+            if let PropertyValue::Bound(binding) = property {
+                span.ensure(
+                    binding
+                        .dependencies()
+                        .all(|path| !expansion.store.is_diagnostic_redacted(path)),
+                    "secret expression cannot control public topology or effects",
+                )?;
+                expansion.watched.extend(binding.dependencies());
+                let limit = node.max_string_bytes.unwrap_or(usize::MAX);
+                let value = expansion
+                    .store
+                    .evaluate_binding(binding, limit)
+                    .map_err(|error| crate::store::eval_issue(error, limit, span))?;
+                *property = PropertyValue::Literal(value);
+            }
+            if let PropertyValue::Literal(value) = property {
+                validate_impulse(span, value)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 impl MountedBlueprint {
