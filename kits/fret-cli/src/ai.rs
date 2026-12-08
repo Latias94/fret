@@ -38,7 +38,7 @@ pub(super) const CONTEXT_USAGE: &str = "Usage: fret context-pack [<tag|template|
 pub(super) const FIXES_USAGE: &str = "Usage: fret fixes <entry.fret> \
 [--root <dir>] [--package @org/pkg=<dir>]... [--format human|json]";
 pub(super) const STRESS_USAGE: &str = "Usage: fret stress <entry.fret> [--entry <template>] \
-[--size <width>x<height>] [--root <dir>] [--package @org/pkg=<dir>]... [--format human|json]";
+[--size <width>x<height>] [--trace] [--root <dir>] [--package @org/pkg=<dir>]... [--format human|json]";
 
 pub(super) fn context_run(mut args: impl Iterator<Item = OsString>) -> CliResult<bool> {
     let mut targets = Vec::new();
@@ -211,6 +211,7 @@ pub(super) fn stress_run(mut args: impl Iterator<Item = OsString>) -> CliResult<
                 return Ok(true);
             }
             Some("--format") => json_format = json_output(&mut args, &arg)?,
+            Some("--trace") => options.trace = true,
             Some("--entry") => {
                 set_once(&mut options.entry, utf8(next(&mut args, &arg)?)?, "--entry")?
             }

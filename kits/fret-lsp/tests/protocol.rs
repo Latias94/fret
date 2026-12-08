@@ -158,6 +158,122 @@ async fn unsaved_import_revalidates_every_open_dependent() {
 }
 
 #[tokio::test]
+async fn style_fragment_uses_the_importing_entry_and_rechecks_changed_palette_visibility() {
+    let dir = tempfile::tempdir().unwrap();
+    let fragment_path = dir.path().join("_page_styles.fret");
+    let entry_path = dir.path().join("main.fret");
+    fs::create_dir(dir.path().join("themes")).unwrap();
+    let fragment = "@fret(1)\nexport style (.panel) { opacity: $(surface.opacity) }\n";
+    let entry = "@fret(1)\nimport \"_page_styles.fret\"\nimport \"themes/nord_dark.fret\"\ntemplate Main { box { class: \"panel\" } }\n";
+    fs::write(&fragment_path, fragment).unwrap();
+    fs::write(&entry_path, entry).unwrap();
+    fs::write(
+        dir.path().join("themes/nord_dark.fret"),
+        "@fret(1)\n@tokens { export surface.opacity: Number = 0.75 }\n",
+    )
+    .unwrap();
+    let fragment_uri = uri(&fragment_path);
+    let entry_uri = uri(&entry_path);
+    let mut lsp = Session::new(dir.path()).await;
+    lsp.open(&fragment_uri, 1, fragment).await;
+    let clean = lsp.diagnostics(&fragment_uri, Some(1)).await;
+    assert!(
+        !clean.iter().any(|issue| issue["severity"] == 1),
+        "{clean:?}"
+    );
+    lsp.open(&entry_uri, 10, entry).await;
+    lsp.diagnostics(&entry_uri, Some(10)).await;
+    lsp.diagnostics(&fragment_uri, Some(1)).await;
+    let missing_palette = entry.replace("import \"themes/nord_dark.fret\"\n", "");
+    lsp.change(&entry_uri, 11, json!([{"text": missing_palette}]))
+        .await;
+    let errors = lsp.diagnostics(&fragment_uri, Some(1)).await;
+    assert!(
+        errors.iter().any(|issue| issue["severity"] == 1
+            && issue["message"]
+                .as_str()
+                .unwrap()
+                .contains("surface.opacity")),
+        "{errors:?}"
+    );
+    let without_fragment = missing_palette.replace("import \"_page_styles.fret\"\n", "");
+    lsp.change(&entry_uri, 12, json!([{"text": without_fragment}]))
+        .await;
+    let standalone = lsp.diagnostics(&fragment_uri, Some(1)).await;
+    assert!(
+        standalone.iter().any(|issue| issue["severity"] == 1),
+        "{standalone:?}"
+    );
+}
+
+#[tokio::test]
+async fn selector_variant_quickfix_uses_the_authored_value_span() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = uri(&dir.path().join("main.fret"));
+    let source = "@fret(1)\nenum Variant { Solid, Ghost }\n@style-facts { variant: Variant }\nstyle (.panel[variant=solid]) { opacity: 0.7 }\ntemplate Main { box { class: \"panel\"; @fact(variant, Solid) } }\n";
+    let mut lsp = Session::new(dir.path()).await;
+    lsp.open(&path, 2, source).await;
+    let diagnostics = lsp.diagnostics(&path, Some(2)).await;
+    let issue = diagnostics
+        .iter()
+        .find(|issue| issue["code"] == "E032_SELECTOR_VARIANT")
+        .unwrap_or_else(|| panic!("{diagnostics:?}"));
+    let start = source.find("=solid").unwrap() + 1;
+    let range =
+        json!({"start": position(source, start), "end": position(source, start + "solid".len())});
+    assert_eq!(issue["range"], range);
+    let actions = lsp
+        .request(
+            "textDocument/codeAction",
+            json!({
+                "textDocument": {"uri": path}, "range": range, "context": {"diagnostics": [issue]}
+            }),
+        )
+        .await;
+    assert_eq!(
+        actions[0]["edit"]["documentChanges"][0],
+        json!({
+            "textDocument": {"uri": path, "version": 2}, "edits": [{"range": range, "newText": "Solid"}]
+        })
+    );
+}
+
+#[tokio::test]
+async fn open_string_class_offers_a_reviewable_conditional_class_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = uri(&dir.path().join("main.fret"));
+    let source = "@fret(1)\nextern mood: String\ntemplate Main { box { class: mood } }\n";
+    let mut lsp = Session::new(dir.path()).await;
+    lsp.open(&path, 1, source).await;
+    let diagnostics = lsp.diagnostics(&path, Some(1)).await;
+    let issue = diagnostics
+        .iter()
+        .find(|issue| issue["code"] == "E033_DYNAMIC_CLASS")
+        .unwrap_or_else(|| panic!("{diagnostics:?}"));
+    let message = issue["message"].as_str().unwrap();
+    assert!(message.contains("@style-facts") && message.contains("[fact=Variant]"));
+    let actions = lsp
+        .request(
+            "textDocument/codeAction",
+            json!({
+                "textDocument": {"uri": path}, "range": issue["range"],
+                "context": {"diagnostics": [issue]}
+            }),
+        )
+        .await;
+    let start = source.find("class: mood").unwrap();
+    let range = json!({"start": position(source, start), "end": position(source, start + "class: mood".len())});
+    assert_eq!(actions[0]["isPreferred"], false);
+    assert_eq!(
+        actions[0]["edit"]["documentChanges"][0],
+        json!({
+            "textDocument": {"uri": path, "version": 1},
+            "edits": [{"range": range, "newText": "@class(active, (mood) == \"active\")"}]
+        })
+    );
+}
+
+#[tokio::test]
 async fn check_lints_supply_versioned_lsp_quick_fixes() {
     let directory = tempfile::tempdir().unwrap();
     let file = uri(&directory.path().join("fixes.fret"));

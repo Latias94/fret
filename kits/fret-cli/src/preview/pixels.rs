@@ -8,6 +8,7 @@ use fret_cpu::{CpuFrameStats, CpuRenderError, CpuTarget, CpuUiRenderer};
 use fret_render::{DamageRegion, DrawList, UiSurface};
 use serde::Serialize;
 
+use super::metrics::{WorkCounts, WorkStage};
 use super::{CliResult, PIXEL_PHASE, Phase, PreviewBackend, PreviewReport, Status};
 
 #[derive(Debug, Serialize)]
@@ -68,11 +69,12 @@ pub(super) fn capture(
     list: &mut DrawList,
     text: &TextLayoutCache,
     png: bool,
+    settled: bool,
 ) -> Option<Vec<u8>> {
     let size = report.fixture.pixel_size;
     let pixels = match report.backend {
         PreviewBackend::Cpu => rasterize_cpu(report, surface, list, text).map_err(Into::into),
-        PreviewBackend::Gpu => rasterize_gpu(report, surface, list, text),
+        PreviewBackend::Gpu => rasterize_gpu(report, surface, list, text, settled),
     };
     let result = pixels.and_then(|pixels| png.then(|| encode_png(size, &pixels)).transpose());
     match result {
@@ -109,6 +111,15 @@ fn rasterize_cpu(
     for (kind, count) in stats.skipped().into_iter().filter(|&(_, count)| count != 0) {
         report.limit(PIXEL_PHASE, kind, count.to_string(), None);
     }
+    if let Some(metrics) = &mut report.metrics {
+        metrics.push_work(
+            WorkStage::Rasterize,
+            WorkCounts {
+                cpu_draw_commands: Some(stats.commands_drawn),
+                ..WorkCounts::default()
+            },
+        );
+    }
     report.cpu = Some(stats);
     Ok(pixels)
 }
@@ -122,6 +133,7 @@ fn rasterize_gpu(
     _: UiSurface,
     _: &mut DrawList,
     _: &TextLayoutCache,
+    _: bool,
 ) -> CliResult<Vec<u8>> {
     Err("GPU preview requires a build of fret-cli with the gpu feature".into())
 }

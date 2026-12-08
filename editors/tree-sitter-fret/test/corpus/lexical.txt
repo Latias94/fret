@@ -1,0 +1,239 @@
+==================
+Nested comments, raw strings, and interpolation frames
+==================
+
+/* outer /* } f" */ still outer */
+@fret(1) // revision
+let literal = r##"a "# is not the end
+    /* still literal */"##
+let display = f"{{HP}} {ok ? hp : limit:.18 /* } */} {f"{name}"}"
+
+---
+
+(source_file
+  (block_comment)
+  (revision_header)
+  (line_comment)
+  (alias_declaration
+    name: (identifier)
+    value: (raw_string))
+  (alias_declaration
+    name: (identifier)
+    value: (format_string
+      (escape_sequence)
+      (format_text)
+      (escape_sequence)
+      (format_text)
+      (interpolation
+        (conditional_expression
+          condition: (path_expression
+            (identifier))
+          consequence: (path_expression
+            (identifier))
+          alternative: (path_expression
+            (identifier)))
+        (format_precision)
+        (block_comment))
+      (format_text)
+      (interpolation
+        (format_string
+          (interpolation
+            (path_expression
+              (identifier))))))))
+
+==================
+Hard lines, nested generic closers, and bounded token paths
+==================
+
+@fret(1)
+let width = 1_024px /* a newline
+*/ let room = width -
+  16px
+let score = $(palette::k-2.foo) + $(k-1e-2) + $(space["2xs"])
+let fallback = value ?? lower ?? 0 recover 1
+fn ready(rows: List<List<Int>>) -> Bool = len(rows)>=1
+export template Render {
+    param rows: List<List<Int>>=[]
+    let _local = len(rows)-1
+    let ratio = 50%
+    let remainder = 50 % 2
+    let either = ready(rows) || _local == 0
+}
+
+---
+
+(source_file
+  (revision_header)
+  (alias_declaration
+    name: (identifier)
+    value: (dimension)
+    (block_comment))
+  (alias_declaration
+    name: (identifier)
+    value: (binary_expression
+      left: (path_expression
+        (identifier))
+      right: (dimension)))
+  (alias_declaration
+    name: (identifier)
+    value: (binary_expression
+      left: (binary_expression
+        left: (token_query
+          (namespaced_token_path
+            namespace: (identifier)
+            (token_path
+              (key)
+              (key))))
+        right: (token_query
+          (token_path
+            (key))))
+      right: (token_query
+        (token_path
+          (key)
+          (string)))))
+  (alias_declaration
+    name: (identifier)
+    value: (binary_expression
+      left: (binary_expression
+        left: (path_expression
+          (identifier))
+        right: (binary_expression
+          left: (path_expression
+            (identifier))
+          right: (number)))
+      right: (number)))
+  (function_declaration
+    name: (identifier)
+    (function_parameters
+      (function_parameter
+        name: (identifier)
+        type: (type
+          (named_type
+            (type_identifier)
+            (type_arguments
+              (type
+                (named_type
+                  (type_identifier)
+                  (type_arguments
+                    (type
+                      (named_type
+                        (type_identifier)))))))))))
+    type: (type
+      (named_type
+        (type_identifier)))
+    value: (binary_expression
+      left: (call_expression
+        function: (identifier)
+        (arguments
+          (path_expression
+            (identifier))))
+      right: (number)))
+  (template_declaration
+    (visibility)
+    name: (type_identifier)
+    (template_block
+      (param_declaration
+        name: (identifier)
+        type: (type
+          (named_type
+            (type_identifier)
+            (type_arguments
+              (type
+                (named_type
+                  (type_identifier)
+                  (type_arguments
+                    (type
+                      (named_type
+                        (type_identifier)))))))))
+        value: (list_expression))
+      (let_declaration
+        name: (local_identifier)
+        value: (binary_expression
+          left: (call_expression
+            function: (identifier)
+            (arguments
+              (path_expression
+                (identifier))))
+          right: (number)))
+      (let_declaration
+        name: (identifier)
+        value: (dimension))
+      (let_declaration
+        name: (identifier)
+        value: (binary_expression
+          left: (number)
+          right: (number)))
+      (let_declaration
+        name: (identifier)
+        value: (binary_expression
+          left: (call_expression
+            function: (identifier)
+            (arguments
+              (path_expression
+                (identifier))))
+          right: (binary_expression
+            left: (local_identifier)
+            right: (number)))))))
+
+==================
+A leading operator cannot cross a hard line
+:error
+==================
+
+@fret(1)
+let width = 10px
+  - 1px
+
+---
+
+
+
+==================
+A semicolon closes the else tail
+:error
+==================
+
+@fret(1)
+template View {
+    if (ready) {};
+    else {}
+}
+
+---
+
+(source_file)
+
+==================
+Interpolation precision is bounded
+:error
+==================
+
+@fret(1)
+let caption = f"{value:.19}"
+
+---
+
+(source_file)
+
+==================
+Comparisons are nonassociative
+:error
+==================
+
+@fret(1)
+let inside = start <= value < end
+
+---
+
+(source_file)
+
+==================
+The revision header is contiguous
+:error
+==================
+
+@fret/**/(1)
+
+---
+
+(source_file)

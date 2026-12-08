@@ -3,15 +3,18 @@
 mod annotate;
 pub mod baseline;
 mod contrast;
+mod descenders;
 mod geometry;
 mod interactive;
 mod layout;
+mod renderer;
 mod text_scale;
 mod visual;
 mod wake;
 
 pub use annotate::{OverlayMark, append_overlay, overlay_marks};
 pub use contrast::{TextContrastInput, inspect_text_contrast};
+pub use descenders::{DescenderCheck, inspect_glyph_descenders};
 pub use geometry::inspect_geometry;
 pub use interactive::{
     InteractiveOverlayReplay, MixedChannelScrubObservation, PreferenceKind, PreferenceSnapshot,
@@ -23,6 +26,7 @@ pub use layout::{
     LayoutInput, LayoutInspection, LayoutIssue, LayoutIssueKind, LayoutNode, LayoutPolicy,
     LayoutPosition, LayoutSource, inspect_layout, inspect_layout_in_viewport,
 };
+pub use renderer::{RestingQuads, inspect_resting_quads, warmed_upload_finding};
 pub use text_scale::{TextScaleSample, inspect_text_scale};
 pub use visual::{FocusBaseline, inspect_focus, inspect_resting_border};
 pub use wake::{WakeAttribution, WakeObservation, inspect_idle, inspect_wake_pair, wake_finding};
@@ -131,6 +135,21 @@ pub enum Measurements {
         expected_sizes: usize,
         new_overlap: Option<Rect>,
         layout_failures: usize,
+    },
+    QuadFastPath {
+        eligible_quads: usize,
+        total_quads: usize,
+        ratio: f64,
+        min: f64,
+    },
+    GlyphDescender {
+        ink: Rect,
+        own_clip: Rect,
+        baseline: f32,
+    },
+    RendererUpload {
+        instance_bytes: u64,
+        atlas_bytes: u64,
     },
     Constraints {
         guards: Vec<String>,

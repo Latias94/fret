@@ -1,4 +1,49 @@
 use fret_syntax::*;
+
+#[test]
+fn misplaced_module_declarations_keep_the_following_template_items() {
+    for (keyword, item) in [
+        ("import", "import \"other.fret\" as other"),
+        ("theme", "theme night {\n    @theme(palette: \"dark\")\n}"),
+        ("extern", "extern count: Int"),
+        ("action", "action save()"),
+        ("export", "export template Private {}"),
+    ] {
+        let source = format!("@fret(1)\ntemplate Main {{\n{item}\nbox &kept {{}}\n}}\n");
+        let parsed = parse(&source);
+        assert_lossless(&parsed, &source);
+        let [diagnostic] = parsed.diagnostics() else {
+            panic!("{item}: {:?}", parsed.diagnostics());
+        };
+        assert_eq!(
+            diagnostic.message,
+            format!("top-level declaration '{keyword}' cannot appear inside a template body"),
+        );
+        assert!(
+            parsed
+                .root()
+                .descendants()
+                .any(|node| { node.kind() == SyntaxKind::Node && node.text() == "box &kept {}" })
+        );
+    }
+}
+
+#[test]
+fn module_and_style_let_keep_lexical_cst_boundaries() {
+    let source = "@fret(1)\nlet radius_base: Number = 4\nstyle (.button) {\nlet round = radius_base * 2; radius: round\n:hover { let round = radius_base; radius: round }\n}\n";
+    let parsed = parse(source);
+    assert_lossless(&parsed, source);
+    assert!(parsed.is_ok(), "{:?}", parsed.diagnostics());
+    assert_eq!(
+        parsed
+            .root()
+            .descendants()
+            .filter(|node| node.kind() == SyntaxKind::Let)
+            .count(),
+        3,
+    );
+}
+
 fn assert_lossless(p: &Parse, src: &str) {
     assert_eq!(p.root().text(), src);
     assert_eq!(p.lossless_print(), src);

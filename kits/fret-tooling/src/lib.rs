@@ -17,6 +17,7 @@ mod parts;
 pub mod patch;
 mod project_docs;
 pub mod registry_lock;
+pub mod sandbox;
 mod schema;
 pub mod semantic;
 mod source;

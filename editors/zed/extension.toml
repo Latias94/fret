@@ -3,8 +3,13 @@ name = "Fret"
 version = "0.1.0"
 schema_version = 1
 authors = ["Fret contributors"]
-description = "Native Fret UI language configuration and optional language server support."
+description = "Tree-sitter highlighting and optional language server support for Fret UI files."
 repository = "https://github.com/fret-ui/fret"
+
+[grammars.fret]
+repository = "https://github.com/fret-ui/fret"
+rev = "tree-sitter-fret-v0.1.0"
+path = "editors/tree-sitter-fret"
 
 [language_servers.fret-lsp]
 name = "Fret Language Server"

@@ -227,12 +227,15 @@ fn zed_manifest_and_extension_agree_on_the_stdio_launch_contract() {
         fret
     );
     assert_eq!(server["language_ids"]["Fret"].as_str(), Some("fret"));
-    assert!(zed.get("grammars").is_none());
+    assert_eq!(
+        zed["grammars"]["fret"]["path"].as_str(),
+        Some("editors/tree-sitter-fret")
+    );
     let language: toml::Table = fs::read_to_string(zed_dir.join("languages/fret/config.toml"))
         .unwrap()
         .parse()
         .unwrap();
-    assert!(language.get("grammar").is_none());
+    assert_eq!(language["grammar"].as_str(), Some("fret"));
     let launch = fs::read_to_string(zed_dir.join("src/lib.rs")).unwrap();
     for contract in [
         "const SERVER: &str = \"fret-lsp\";",

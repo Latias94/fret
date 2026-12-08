@@ -7,6 +7,7 @@ use fret_data::{
     asset::{AssetRef, AssetUri, PackageRoots},
     schema::DescriptorCatalog,
 };
+use fret_syntax::SyntaxKind as K;
 use fret_tooling::{
     ByteSpan, Diagnostic, Source,
     catalog::TagScope,
@@ -123,6 +124,46 @@ impl Index {
         affected
     }
 
+    pub(crate) fn importing_entries(&self, uri: &AssetUri) -> Vec<AssetUri> {
+        let candidates: BTreeSet<_> = self
+            .affected_by(uri)
+            .into_iter()
+            .filter(|candidate| {
+                candidate != uri
+                    && self.document(candidate).is_some_and(|index| {
+                        index
+                            .symbols()
+                            .iter()
+                            .any(|symbol| symbol.kind == Symbol::Template)
+                    })
+            })
+            .collect();
+        candidates
+            .iter()
+            .filter(|&candidate| {
+                !self
+                    .affected_by(candidate)
+                    .iter()
+                    .any(|higher| higher != candidate && candidates.contains(higher))
+            })
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) fn is_style_fragment(&self, uri: &AssetUri) -> bool {
+        self.document(uri).is_some_and(|index| {
+            !index
+                .symbols()
+                .iter()
+                .any(|symbol| symbol.kind == Symbol::Template)
+                && index
+                    .parse()
+                    .root()
+                    .children()
+                    .any(|node| matches!(node.kind(), K::SharedStyle | K::LayerBlock))
+        })
+    }
+
     pub(crate) fn import_span(&self, from: &AssetUri, target: &AssetUri) -> Option<ByteSpan> {
         let affected = self.affected_by(target);
         self.documents
@@ -133,8 +174,15 @@ impl Index {
     }
 
     pub(crate) fn dependencies(&self, uri: &AssetUri) -> BTreeSet<AssetUri> {
+        self.dependency_closure(std::iter::once(uri))
+    }
+
+    pub(crate) fn dependency_closure<'a>(
+        &self,
+        entries: impl IntoIterator<Item = &'a AssetUri>,
+    ) -> BTreeSet<AssetUri> {
         let mut reachable = BTreeSet::new();
-        let mut pending = vec![uri.clone()];
+        let mut pending: Vec<_> = entries.into_iter().cloned().collect();
         while let Some(target) = pending.pop() {
             if reachable.insert(target.clone()) {
                 pending.extend(self.import_targets(&target).cloned());

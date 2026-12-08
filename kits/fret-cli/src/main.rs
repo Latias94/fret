@@ -37,7 +37,8 @@ const BINDGEN_USAGE: &str = "<source.fret> [-o|--output|--out <bindings.rs>] [--
 [--package @org/pkg=<dir>]... [--builtin] [--entry <template>] [--module <identifier>] \
 [--edition 2015|2018|2021|2024] [--path-type <path=RustType>] [--path-name <path=identifier>] [--action-name <action=identifier>]";
 const CHECK_USAGE: &str = "Usage: fret check <source.fret|dir> [--root <dir>] \
-[--package @org/pkg=<dir>]... [--builtin] [--entry <template>] [--format human|compact|json] [--fix] [--deny-warnings] [--schema-json [out.json]]";
+[--package @org/pkg=<dir>]... [--builtin] [--entry <template>] [--format human|compact|json] [--fix] [--deny-warnings] [--schema-json [out.json]] \
+[--sandbox [--max-nodes <N>] [--max-backdrop-blurs <M>]]";
 const TOKENS_USAGE: &str =
     "Usage: fret tokens dtcg-to-fret <input> [-o|--output|--out <output>] [--theme <name>]
        fret tokens fret-to-dtcg <input> [-o|--output|--out <output>] [--theme <name>] \
@@ -192,6 +193,17 @@ fn source_command(args: impl Iterator<Item = OsString>, check: bool) -> CliResul
             }
             Some("--deny-warnings") if check => check_options.deny_warnings = true,
             Some("--fix") if check => check_options.fix = true,
+            Some("--sandbox") if check => check_options.sandbox = true,
+            Some("--max-nodes") if check => set_once(
+                &mut check_options.max_nodes,
+                utf8(next(&mut args, &arg)?)?.parse()?,
+                "--max-nodes",
+            )?,
+            Some("--max-backdrop-blurs") if check => set_once(
+                &mut check_options.max_backdrop_blurs,
+                utf8(next(&mut args, &arg)?)?.parse()?,
+                "--max-backdrop-blurs",
+            )?,
             Some("--format") if check => {
                 check_options.format = check::Format::parse(&utf8(next(&mut args, &arg)?)?)?
             }
@@ -215,6 +227,11 @@ fn source_command(args: impl Iterator<Item = OsString>, check: bool) -> CliResul
     }
     let input = input.ok_or(usage)?;
     if check {
+        if !check_options.sandbox
+            && (check_options.max_nodes.is_some() || check_options.max_backdrop_blurs.is_some())
+        {
+            return Err("--max-nodes and --max-backdrop-blurs require --sandbox".into());
+        }
         if let Some(output) = output {
             if matches!(check_options.schema_output, Some(Some(_))) {
                 return Err("duplicate schema output".into());
