@@ -378,6 +378,110 @@ fn per_seat_activatable_stack_gates_cancel_on_dismiss_attempt_and_isolates_seats
 }
 
 #[test]
+fn per_seat_activatable_stack_routes_real_core_dispatch_verdicts_independently() {
+    use fret_core::{FocusMode, InputRoutingVerdict, NavDirection};
+
+    let mut tree = UiTree::new();
+    let hud = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let p1_menu = tree
+        .spawn_child(
+            hud,
+            NodeKind::Box,
+            NodeStyle::default().with(|s| s.focus_mode = FocusMode::All),
+        )
+        .unwrap();
+    let p2_menu = tree
+        .spawn_child(
+            hud,
+            NodeKind::Box,
+            NodeStyle::default().with(|s| s.focus_mode = FocusMode::All),
+        )
+        .unwrap();
+
+    let p1 = SeatId::PRIMARY;
+    let p2 = SeatId(1);
+    let p3 = SeatId(2);
+    let mut stack = ActivatableStack::new(&mut tree, hud, InputRoutePolicy::GAME_ONLY).unwrap();
+
+    // Seat 1 stays GAME_ONLY while Seat 2 pushes UI_ONLY on the same HUD.
+    stack
+        .push_for_seat(&mut tree, p2, p2_menu, InputRoutePolicy::UI_ONLY)
+        .unwrap();
+    assert!(tree.set_focus_for_seat(hud, p2, p2_menu));
+
+    let p1_resp = tree.dispatch(
+        hud,
+        InputEvent::Navigate {
+            direction: NavDirection::Down,
+            device: ActiveInputDevice::Gamepad,
+            seat: p1,
+        },
+        Default::default(),
+    );
+    let p2_resp = tree.dispatch(
+        hud,
+        InputEvent::Navigate {
+            direction: NavDirection::Down,
+            device: ActiveInputDevice::Gamepad,
+            seat: p2,
+        },
+        Default::default(),
+    );
+    assert_eq!(p1_resp.verdict, InputRoutingVerdict::PassToEngine);
+    assert_ne!(
+        p2_resp.verdict,
+        InputRoutingVerdict::PassToEngine,
+        "secondary seat with UI_ONLY layer must route to UI in Core dispatch"
+    );
+
+    // Reverse: Seat 1 pushes UI_ONLY while Seat 2 pops back to GAME_ONLY and Seat 3 never touched stack.
+    stack
+        .push_for_seat(&mut tree, p1, p1_menu, InputRoutePolicy::UI_ONLY)
+        .unwrap();
+    assert!(tree.set_focus_for_seat(hud, p1, p1_menu));
+    assert_eq!(stack.pop_for_seat(&mut tree, p2).unwrap(), Some(p2_menu));
+
+    let p1_ui = tree.dispatch(
+        hud,
+        InputEvent::Navigate {
+            direction: NavDirection::Up,
+            device: ActiveInputDevice::Gamepad,
+            seat: p1,
+        },
+        Default::default(),
+    );
+    let p2_game = tree.dispatch(
+        hud,
+        InputEvent::Navigate {
+            direction: NavDirection::Up,
+            device: ActiveInputDevice::Gamepad,
+            seat: p2,
+        },
+        Default::default(),
+    );
+    let p3_game = tree.dispatch(
+        hud,
+        InputEvent::Navigate {
+            direction: NavDirection::Up,
+            device: ActiveInputDevice::Gamepad,
+            seat: p3,
+        },
+        Default::default(),
+    );
+    assert_ne!(p1_ui.verdict, InputRoutingVerdict::PassToEngine);
+    assert_eq!(
+        p2_game.verdict,
+        InputRoutingVerdict::PassToEngine,
+        "primary seat UI_ONLY must not override secondary seat GAME_ONLY"
+    );
+    assert_eq!(
+        p3_game.verdict,
+        InputRoutingVerdict::PassToEngine,
+        "primary seat UI_ONLY must not override untouched seat inheriting HUD base GAME_ONLY"
+    );
+}
+
+#[test]
 fn dialog_box_apply_to_tree_uses_after_shaping_visible_chars_without_relayout() {
     let mut tree = UiTree::new();
     let root = tree.spawn(

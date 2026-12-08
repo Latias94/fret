@@ -148,6 +148,7 @@ struct ScopeColumns {
     opening_seats: Vec<Option<SeatId>>,
     extents: Vec<ScopeExtent>,
     seat_defaults: FxHashMap<SeatId, OccupantId>,
+    seat_active_policies: FxHashMap<(ScopeId, SeatId), InputRoutePolicy>,
     branches: FxHashMap<ScopeId, SmallVec<[FocusScopeBranch; 1]>>,
 }
 
@@ -332,6 +333,9 @@ impl ScopeTree {
         columns.opening_seats.swap_remove(row);
         columns.extents.swap_remove(row);
         columns.branches.remove(&id);
+        columns
+            .seat_active_policies
+            .retain(|&(scope, _), _| scope != id);
         if let Some(&moved) = columns.ids.get(row) {
             columns.rows.insert(moved, row);
         }
@@ -434,9 +438,24 @@ impl ScopeTree {
         self.presentation(root)
     }
 
+    pub(crate) fn seat_active_policy(
+        &self,
+        scope: ScopeId,
+        seat: SeatId,
+    ) -> Option<InputRoutePolicy> {
+        self.columns
+            .as_ref()?
+            .seat_active_policies
+            .get(&(scope, seat))
+            .copied()
+    }
+
     pub(crate) fn forget_seat(&mut self, seat: SeatId) {
         if let Some(columns) = &mut self.columns {
             columns.seat_defaults.remove(&seat);
+            columns
+                .seat_active_policies
+                .retain(|&(_, entry_seat), _| entry_seat != seat);
         }
     }
 }
@@ -588,6 +607,37 @@ impl UiTree {
         scope
     }
 
+    /// Sets or clears a per-seat input route policy override on a registered `ActiveStack` scope.
+    ///
+    /// Seats without an override inherit the scope's base policy from [`Self::set_active_stack_scope`].
+    pub fn set_active_stack_policy_for_seat(
+        &mut self,
+        node: NodeId,
+        seat: SeatId,
+        policy: Option<InputRoutePolicy>,
+    ) -> bool {
+        let Some(scope) = self.live_scope_at(node, ScopeKind::ActiveStack) else {
+            return false;
+        };
+        let columns = self.scope_tree.columns.get_or_insert_with(Box::default);
+        let changed = match policy {
+            Some(policy) => {
+                columns
+                    .seat_active_policies
+                    .insert((scope.id, seat), policy)
+                    != Some(policy)
+            }
+            None => columns
+                .seat_active_policies
+                .remove(&(scope.id, seat))
+                .is_some(),
+        };
+        if changed {
+            self.reconcile_input_route_policy();
+        }
+        true
+    }
+
     pub(crate) fn register_retained_scope(
         &mut self,
         node: NodeId,
@@ -694,6 +744,17 @@ impl UiTree {
     }
 
     pub fn input_route_policy(&self, surface: NodeId, target: NodeId) -> InputRoutePolicy {
+        self.input_route_policy_for_seat(surface, SeatId::PRIMARY, target)
+    }
+
+    /// Resolves the active input route policy for `seat` at `target`, honoring per-seat
+    /// `ActiveStack` overrides set via [`Self::set_active_stack_policy_for_seat`].
+    pub fn input_route_policy_for_seat(
+        &self,
+        surface: NodeId,
+        seat: SeatId,
+        target: NodeId,
+    ) -> InputRoutePolicy {
         if self
             .active_modal_for(surface, target)
             .is_some_and(|modal| self.scope_contains(modal.root, target))
@@ -710,7 +771,10 @@ impl UiTree {
                 break;
             }
             if scope.active && scope.kind == ScopeKind::ActiveStack {
-                return scope.policy.input_route_policy;
+                return self
+                    .scope_tree
+                    .seat_active_policy(scope.id, seat)
+                    .unwrap_or(scope.policy.input_route_policy);
             }
             next = if scope.kind.is_presentation() {
                 // Policy follows the opener's current stack even if that stack was registered
@@ -722,10 +786,14 @@ impl UiTree {
                 scope.logical_parent
             };
         }
-        self.live_scope_at(surface, ScopeKind::ActiveStack)
-            .map_or(InputRoutePolicy::UiThenEngine, |scope| {
-                scope.policy.input_route_policy
-            })
+        self.live_scope_at(surface, ScopeKind::ActiveStack).map_or(
+            InputRoutePolicy::UiThenEngine,
+            |scope| {
+                self.scope_tree
+                    .seat_active_policy(scope.id, seat)
+                    .unwrap_or(scope.policy.input_route_policy)
+            },
+        )
     }
 
     pub(crate) fn focused_input_route_policy(
@@ -737,8 +805,9 @@ impl UiTree {
             self.can_interact_for_seat(surface, seat, node, super::Interaction::Focus)
         });
         let trap = self.focus_trap(surface, seat);
-        self.input_route_policy(
+        self.input_route_policy_for_seat(
             surface,
+            seat,
             target
                 .or(trap)
                 .or_else(|| self.seat_scope_target(surface, seat))

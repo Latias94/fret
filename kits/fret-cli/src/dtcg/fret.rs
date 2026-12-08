@@ -426,6 +426,7 @@ fn read_token(
     let mut properties = metadata.properties.clone();
     let original = metadata.original.as_ref();
     let preview = metadata.preview.as_ref();
+    let namespace = blueprint.namespace(entry.span.file_id);
     let value = if let PropExpr::Token(target) = &entry.value {
         let canonical = qualified_source_token(blueprint, entry.span.file_id, target);
         let symbol = if names.contains(canonical.as_str()) {

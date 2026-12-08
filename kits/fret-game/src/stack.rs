@@ -160,6 +160,7 @@ impl ActivatableStack {
         let scope = tree
             .set_active_stack_scope(hud, Some(policy.into()))
             .ok_or(StackError::HudUnavailable)?;
+        let _ = tree.set_active_stack_policy_for_seat(hud, SeatId::PRIMARY, Some(policy.into()));
         let mut seats = FxHashMap::default();
         seats.insert(SeatId::PRIMARY, SeatStack::new(policy));
         Ok(Self {
@@ -481,16 +482,14 @@ impl ActivatableStack {
                 self.sync_pointer_filter(tree, curr.root);
             }
         }
-        if seat == SeatId::PRIMARY {
-            let _ =
-                tree.set_active_stack_scope(self.hud.node, Some(self.input_route_policy().into()));
-        }
+        let seat_policy = self.input_route_policy_for_seat(seat);
+        let _ =
+            tree.set_active_stack_policy_for_seat(self.hud.node, seat, Some(seat_policy.into()));
         let target_node = top.map_or(self.hud.node, |layer| layer.root.node);
-        let fallback_policy = self.input_route_policy_for_seat(seat);
         let seat_stack = self
             .seats
             .entry(seat)
-            .or_insert_with(|| SeatStack::new(fallback_policy));
+            .or_insert_with(|| SeatStack::new(seat_policy));
         if !seat_stack.owns_default_scope {
             seat_stack.previous_default_scope = tree.scope_tree().seat_default_scope(seat);
             seat_stack.owns_default_scope = true;

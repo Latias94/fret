@@ -741,6 +741,11 @@ impl BaseRuntime {
             return None;
         }
         self.retire_stale_edits(tree);
+        if let Some(response) = super::input_capture::InputCapture::intercept_pre_dispatch(
+            self, tree, store, surface, event,
+        ) {
+            return Some(response);
+        }
         if matches!(
             event,
             InputEvent::TextCommit(_) | InputEvent::ImePreedit { .. }
@@ -856,47 +861,13 @@ impl BaseRuntime {
             }
             return;
         }
-        if self.controls.iter().any(|(_, control)| {
-            matches!(
-                &control.behavior,
-                Behavior::InputCapture(capture) if capture.is_armed()
-            )
-        }) {
-            let mut intercept = RoutedInput {
-                tree,
-                store,
-                surface,
-                event,
-                before: snapshot.focus,
-                target: response.target,
-                composing: snapshot.composing,
-                ime_commit: snapshot.ime_commit,
-                confirmed_field_edit: false,
-                capture_before: snapshot.capture,
-                capture_token_before: snapshot.capture_token,
-                gesture_before: snapshot.gesture,
-                hit_filter: filter,
-                defer_dismissals,
-                physical_pointer: snapshot.physical_pointer,
-                pointer_device: snapshot.pointer_device,
-                cleanup_only: false,
-            };
-            if super::input_capture::InputCapture::intercept_armed(self, &mut intercept) {
-                response.consumed = true;
-                if matches!(
-                    response.verdict,
-                    InputRoutingVerdict::PassToEngine | InputRoutingVerdict::CleanupOnly
-                ) {
-                    response.verdict = InputRoutingVerdict::ControlDefault;
-                }
-                self.settle_logical_focus(tree);
-                return;
-            }
-        }
         let gamepad_axis_for_ui = matches!(event, InputEvent::GamepadAxis { .. })
             && tree.window_has_focus(surface)
-            && tree.input_route_policy(surface, snapshot.focus.unwrap_or(surface))
-                != InputRoutePolicy::EngineOnly;
+            && tree.input_route_policy_for_seat(
+                surface,
+                event.seat(),
+                snapshot.focus.unwrap_or(surface),
+            ) != InputRoutePolicy::EngineOnly;
         let control_owned = match response.verdict {
             InputRoutingVerdict::ControlDefault | InputRoutingVerdict::ConsumedByUi => true,
             InputRoutingVerdict::PassToEngine if gamepad_axis_for_ui => true,
