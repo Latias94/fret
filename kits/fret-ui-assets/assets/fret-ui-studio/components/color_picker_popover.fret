@@ -338,6 +338,7 @@ export template ColorPickerPopover {
         } else {
             button &color_picker_trigger @part(trigger) {
                 key: "color_picker_trigger"
+                class: "studio-palette-command"
                 label: label
                 on click => {
                     if (delegate_open && !open) { emit self::open() }

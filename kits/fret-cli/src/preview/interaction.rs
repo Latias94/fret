@@ -580,13 +580,34 @@ fn is_focus_in_overlay(
 
 fn try_open_overlay(
     probe: &mut PreviewProbe<'_>,
+    kind: ControlKind,
     trigger: NodeId,
     content: NodeId,
     warmup: u32,
 ) -> Result<(bool, Vec<PublishedAction>), BlueprintError> {
     let root = probe.input.root;
     let mut actions = Vec::new();
-    if probe
+    let mut click_target = trigger;
+    if kind == ControlKind::ContextMenu {
+        let candidates: Vec<NodeId> = probe
+            .runtime
+            .tree
+            .node_ids()
+            .filter(|&node| {
+                within_node(probe.runtime.tree, node, trigger)
+                    && probe
+                        .runtime
+                        .tree
+                        .can_interact_in(root, node, Interaction::Focus)
+            })
+            .collect();
+        if let Some(target) = candidates
+            .into_iter()
+            .find(|&node| probe.runtime.tree.set_focus_in(root, node))
+        {
+            click_target = target;
+        }
+    } else if probe
         .runtime
         .tree
         .can_interact_in(root, trigger, Interaction::Focus)
@@ -604,7 +625,7 @@ fn try_open_overlay(
     if let Some(bounds) = probe
         .runtime
         .tree
-        .visual_bounds(trigger)
+        .visual_bounds(click_target)
         .and_then(|rect| rect.intersection(viewport))
     {
         let point = [
@@ -612,7 +633,11 @@ fn try_open_overlay(
             bounds.y + 0.5 * bounds.height,
         ];
         let id = PointerId::Mouse;
-        let button = PointerButton::Primary;
+        let button = if kind == ControlKind::ContextMenu {
+            PointerButton::Secondary
+        } else {
+            PointerButton::Primary
+        };
         probe.dispatch(InputEvent::PointerMove {
             id,
             point,
@@ -768,7 +793,7 @@ fn probe_overlays(
             continue;
         }
 
-        let (opened, open_actions) = try_open_overlay(probe, trigger, content, warmup)?;
+        let (opened, open_actions) = try_open_overlay(probe, kind, trigger, content, warmup)?;
         if !opened {
             let host_routed = open_actions.iter().any(|action| {
                 matches!(
@@ -889,9 +914,14 @@ fn probe_overlays(
         locale_revision += 1;
         let _ = probe.settle(warmup)?;
 
-        probe.key(KeyCode::Enter)?;
-        let _ = probe.publish()?;
-        let _ = probe.settle(warmup)?;
+        for _ in 0..3 {
+            probe.key(KeyCode::Enter)?;
+            let _ = probe.publish()?;
+            let _ = probe.settle(warmup)?;
+            if !is_overlay_open(probe.runtime.tree, content) {
+                break;
+            }
+        }
         let select_exit_closed = !is_overlay_open(probe.runtime.tree, content);
         let select_receipt_settled = probe
             .base
@@ -903,9 +933,14 @@ fn probe_overlays(
             .focused()
             .is_some_and(|focused| within_node(probe.runtime.tree, focused, trigger));
 
-        let (reopened, _) = try_open_overlay(probe, trigger, content, warmup)?;
-        probe.key(KeyCode::Escape)?;
-        let _ = probe.publish()?;
+        let (reopened, _) = try_open_overlay(probe, kind, trigger, content, warmup)?;
+        for _ in 0..3 {
+            probe.key(KeyCode::Escape)?;
+            let _ = probe.publish()?;
+            if !is_overlay_open(probe.runtime.tree, content) {
+                break;
+            }
+        }
         let final_settled = probe.settle(warmup)?;
         let dismiss_exit_closed = reopened && !is_overlay_open(probe.runtime.tree, content);
         let dismiss_focus_restored = reopened

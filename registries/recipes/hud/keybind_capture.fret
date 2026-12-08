@@ -44,6 +44,13 @@ style (.hud-rebind-trigger:focus-visible) {
     ring-color: $(hud.accent)
     ring-offset: 1
 }
+style (.hud-rebind-value) {
+    color: $(hud.accent)
+    font-family: $(hud.font)
+    font-size: $(hud.label-size) * $(view.scale)
+    font-weight: 600
+    pointer-filter: "ignore-tree"
+}
 
 export template KeybindCapture {
     param action_label: String = "Interact"
@@ -65,7 +72,7 @@ export template KeybindCapture {
             key: "rebind-trigger"
             class: "hud-rebind-trigger"
             aria-label: f"{action_label}: {binding}"
-            text(binding) { pointer-filter: "ignore-tree" }
+            text(binding) { class: "hud-rebind-value" }
         }
     }
 }

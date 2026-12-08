@@ -1,4 +1,4 @@
-// fret-story {"schema": 1, "id": "app.workspace", "title": "Project workspace", "symbols": ["Frame", "FramePanel", "Form", "Field", "NumberField", "Select", "Slider", "Fieldset", "Checkbox", "Switch", "Button", "Card", "TextArea", "Separator", "PasswordInput", "ConfirmDialog", "CardFrame", "SearchInput", "EmptyState", "Dialog", "SegmentedControl", "RadioGroup", "Combobox", "Badge"], "viewport": [1220, 860], "fixture": "app.workspace"}
+// fret-story {"schema": 1, "id": "app.workspace", "title": "Project workspace", "symbols": ["Frame", "FramePanel", "Form", "Field", "NumberField", "Select", "Slider", "Fieldset", "Checkbox", "Switch", "Button", "Card", "TextArea", "Separator", "PasswordInput", "ConfirmDialog", "CardFrame", "SearchInput", "EmptyState", "Dialog", "SegmentedControl", "RadioGroup", "Combobox", "Badge"], "viewport": [1220, 990], "fixture": "app.workspace"}
 @fret(1)
 
 @story("app.workspace")
@@ -43,7 +43,12 @@ layer base {
     }
 }
 export template Story {
-    WorkspacePage()
+    col {
+        width: 100%
+        min-height: 100%
+        bg: $(surface.base)
+        WorkspacePage()
+    }
 }
 export template WorkspacePage {
     param inout selected_render_quality: String? = null

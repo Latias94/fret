@@ -57,6 +57,20 @@ style (.app-data-table-viewport) {
     clip-children: true
     overscroll-behavior: "contain"
     bg: $(surface.base)
+    radius-bottom-left: max(0, $(radius.lg) - 1)
+    radius-bottom-right: max(0, $(radius.lg) - 1)
+}
+style (.app-data-table-viewport.top-flush) {
+    radius-top-left: max(0, $(radius.lg) - 1)
+    radius-top-right: max(0, $(radius.lg) - 1)
+}
+style (.app-data-table-viewport[variant=Card]) {
+    radius-bottom-left: $(radius.md)
+    radius-bottom-right: $(radius.md)
+}
+style (.app-data-table-viewport[variant=Card].top-flush) {
+    radius-top-left: $(radius.md)
+    radius-top-right: $(radius.md)
 }
 export style (.app-data-table-row) {
     width: 100%
@@ -196,7 +210,7 @@ export template DataTable {
                 }
             }
         }
-        data_table &data_table_viewport @part(viewport) {
+        data_table &data_table_viewport @part(viewport) @fact(variant, variant) @class(top-flush, !has_slot("header") && !has_slot("columns") && len(columns) == 0) {
             key: "data_table_viewport"
             class: "app-data-table-viewport"
             role: "box"

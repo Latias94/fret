@@ -34,7 +34,7 @@ layer base {
     export style (.app-input-group) {
         width: 100%
         min-width: 0px
-        min-height: $(control.height)
+        min-height: max($(control.height) * 1px, $(font.size-md) * 1.5 + 4px)
         align-items: "center"
         padding-start: $(space.md)
         padding-end: $(space.sm)

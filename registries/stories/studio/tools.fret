@@ -1,4 +1,4 @@
-// fret-story {"schema": 1, "id": "studio.tools", "title": "Studio commands and chrome", "symbols": ["MenuBar", "Breadcrumb", "IconButton", "ToggleButton", "CommandPalette", "ContextMenu", "Submenu", "SplitPanel", "CanvasEditors", "DevTools", "DevToolsElement", "LogRow"], "viewport": [720, 760]}
+// fret-story {"schema": 1, "id": "studio.tools", "title": "Studio commands and chrome", "symbols": ["MenuBar", "Breadcrumb", "IconButton", "ToggleButton", "CommandPalette", "ContextMenu", "Submenu", "SplitPanel", "CanvasEditors", "DevTools", "DevToolsElement", "LogRow"], "viewport": [720, 800]}
 @fret(1)
 
 @story("studio.tools")
@@ -51,6 +51,7 @@ export template Story {
             commands: commands,
         ) {
             on open => set palette_open = true
+            on close => set palette_open = false
             on select(key) => {
                 set selection = key
                 set palette_open = false
@@ -69,7 +70,11 @@ export template Story {
         ContextMenu(label: "View submenu") {
             on select(key) => set selection = key
             slot trigger {
-                text("View")
+                text("View") {
+                    color: $(text.primary)
+                    font-family: $(font.ui)
+                    font-size: $(font.size-sm)
+                }
             }
             slot items {
                 Submenu(item: { id: "view", label: "View", items: [{ id: "zoom", label: "Zoom" }] }) {
@@ -87,7 +92,11 @@ export template Story {
                 CanvasEditors
             }
             slot second {
-                text("Preview")
+                text("Preview") {
+                    color: $(text.primary)
+                    font-family: $(font.ui)
+                    font-size: $(font.size-sm)
+                }
             }
         }
         DevTools

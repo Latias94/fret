@@ -7,5 +7,10 @@ import "_collections_page.fret"
 import "_themes.fret"
 
 export template Story {
-    CollectionsPage()
+    col {
+        width: 100%
+        min-height: 100%
+        bg: $(surface.base)
+        CollectionsPage()
+    }
 }

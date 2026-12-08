@@ -35,7 +35,7 @@ style (.app-time-picker-label) {
     overflow-wrap: "anywhere"
     selectable: false
 }
-style (.app-time-picker-frame) {
+export(package) style (.app-time-picker-frame) {
     flex-wrap: "wrap"
     align-items: "center"
     gap: $(space.xs)
@@ -47,7 +47,7 @@ style (.app-time-picker-frame) {
     box-shadow: $(shadow.control)
     :focus-visible-within { box-shadow: "none" }
 }
-style (.app-time-segment) {
+export(package) style (.app-time-segment) {
     min-width: 2rem
     min-height: $(control.height-xs)
     padding: $(space.xs)
@@ -75,7 +75,7 @@ style (.app-time-segment) {
         ring-color: $(border.focus)
     }
 }
-style (.app-time-separator) {
+export(package) style (.app-time-separator) {
     color: $(text.muted)
     font-family: $(font.ui)
     font-size: $(font.size-md)
