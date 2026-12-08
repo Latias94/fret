@@ -1,0 +1,59 @@
+@fret(1)
+
+import "@fret-ui/game/tokens.fret"
+
+const threat_slots: List<String> = ["0", "1", "2", "3", "4", "5", "6", "7"]
+
+style (.hud-threat-ring) {
+    position: "relative"
+    width: 112px * $(view.scale)
+    height: 112px * $(view.scale)
+    flex-shrink: 0
+    pointer-filter: "ignore-tree"
+}
+style (.hud-threat-guide) {
+    position: "absolute"
+    inset: 12px * $(view.scale)
+    radius: 44px * $(view.scale)
+    border-width: $(hud.outline-width)
+    border-color: $(hud.outline)
+}
+style (.hud-threat-slot) {
+    position: "absolute"
+    inset: 0px
+    width: 100%
+    height: 100%
+    opacity: 0
+}
+style (.hud-threat-chevron) {
+    position: "absolute"
+    inset-left: 50% - 11px * $(view.scale)
+    inset-top: 0px
+    width: 22px * $(view.scale)
+    height: 22px * $(view.scale)
+    color: $(signal.danger)
+    stroke-width: 3
+}
+
+/// Center over the reticle. GameHudMount rotates each full-size carrier around its center.
+export template ThreatRing {
+    param show_guide: Bool = false
+    forward root: Props<Layout, Paint, A11y>
+
+    game_threat_ring &ring ...root export @part(root) {
+        key: "hud-threat-ring"
+        class: "hud-threat-ring"
+        aria-hidden: true
+        if (show_guide) {
+            box { class: "hud-threat-guide" }
+        }
+        for item in (threat_slots) key (item) {
+            box &direction @part(slot) {
+                key: f"hud-threat-{item}"
+                item-key: item
+                class: "hud-threat-slot"
+                icon("M3 16 L12 7 L21 16") { class: "hud-threat-chevron" }
+            }
+        }
+    }
+}

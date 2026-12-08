@@ -996,3 +996,197 @@ template Main { box { when: row_focus } }"#,
         1,
     );
 }
+
+#[test]
+fn w136_runtime_data_selector_variant_flags_unknown_and_wrong_case_data_attrs() {
+    // 1. Runtime closed-domain data-* attributes compile silently -> W136 catches wrong case / typos!
+    let diags = warnings(
+        r#"style (.panel[data-orientation="Vertical"]) { bg: #111111 }
+style (.panel[data-orientation="horizontal"]) { bg: #222222 }
+template Main { box { class: "panel" } }"#,
+        "W136",
+    );
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert!(
+        diags[0]
+            .fix
+            .as_deref()
+            .is_some_and(|fix| fix.contains(r#"[data-orientation="vertical"]"#)),
+        "expected case-insensitive suggestion: {diags:?}"
+    );
+
+    // 2. Unknown data-side / data-drop-zone inside :is(...) -> W136
+    count(
+        r#"style (.tip:is([data-side="above"], [data-side="top"])) { bg: #333333 }
+style (.row[data-drop-zone="inside"]) { bg: #444444 }
+style (.row[data-drop-zone="over"]) { bg: #555555 }
+template Main { box { class: "tip" }; box { class: "row" } }"#,
+        "W136",
+        2,
+    );
+
+    // 3. Valid runtime boolean & placement values -> W136 = 0
+    count(
+        r#"style (.item[data-active="true"][data-side="bottom"][data-align="start"]) { bg: #111111 }
+style (.item[data-disabled="false"][data-instant="group"]) { bg: #222222 }
+template Main { box { class: "item" } }"#,
+        "W136",
+        0,
+    );
+}
+
+#[test]
+fn modal_exit_lints_accept_both_open_change_spellings() {
+    count(
+        r#"action close_modal(Bool) = "modal.close"
+template Main {
+    dialog {
+        open: true
+        on open_change(next) => emit close_modal(next)
+        box @part(content) { text("Body") }
+    }
+}"#,
+        "W125",
+        0,
+    );
+    count(
+        r#"action close_modal(Bool) = "modal.close"
+template Main {
+    dialog {
+        open: true
+        on open_change(next) => emit close_modal(next)
+        box @part(content) { text("Body") }
+    }
+}"#,
+        "W108",
+        0,
+    );
+}
+
+#[test]
+fn w137_virtual_collection_adapter_contract() {
+    // 1. Conditional @virtual(..., when: ...) viewport with unguarded `for ... @virtual` -> W137
+    count(
+        r#"template Main {
+    param virtualized: Bool = false
+    select @virtual(adapter: "select.options", when: virtualized) {
+        button @part(trigger) { label: "Pick" }
+        box @part(content) {
+            for item @virtual(adapter: "select.options", capacity: 16) {
+                box @part(option) { text(item.label) }
+            }
+        }
+    }
+}"#,
+        "W137",
+        1,
+    );
+
+    // 2. Conditional @virtual(..., when: ...) viewport with guarded `if (virtualized) { for ... @virtual }` -> W137 = 0
+    count(
+        r#"template Main {
+    param virtualized: Bool = false
+    select @virtual(adapter: "select.options", when: virtualized) {
+        button @part(trigger) { label: "Pick" }
+        box @part(content) {
+            if (virtualized) {
+                for item @virtual(adapter: "select.options", capacity: 16) {
+                    box @part(option) { text(item.label) }
+                }
+            }
+        }
+    }
+}"#,
+        "W137",
+        0,
+    );
+
+    // 3. Virtual command_palette omitting authored-results -> W137
+    count(
+        r#"template Main {
+    command_palette @virtual(adapter: "command-palette.options") {
+        box @part(content) {
+            text_input @part(input) { aria-label: "Filter" }
+            for item @virtual(adapter: "command-palette.options", capacity: 16) {
+                button @part(option) { label: item.label }
+            }
+        }
+    }
+}"#,
+        "W137",
+        1,
+    );
+
+    // 4. Virtual command_palette with authored-results enabled (literal or expression) -> W137 = 0
+    count(
+        r#"template Main {
+    param virtualized: Bool = false
+    command_palette @virtual(adapter: "command-palette.options", when: virtualized) {
+        authored-results: virtualized
+        box @part(content) {
+            text_input @part(input) { aria-label: "Filter" }
+            if (virtualized) {
+                for item @virtual(adapter: "command-palette.options", capacity: 16) {
+                    button @part(option) { label: item.label }
+                }
+            }
+        }
+    }
+}"#,
+        "W137",
+        0,
+    );
+
+    // 5. Virtual command_palette with literal authored-results: false -> W137 = 1
+    count(
+        r#"template Main {
+    command_palette @virtual(adapter: "command-palette.options") {
+        authored-results: false
+        box @part(content) {
+            text_input @part(input) { aria-label: "Filter" }
+            for item @virtual(adapter: "command-palette.options", capacity: 16) {
+                button @part(option) { label: item.label }
+            }
+        }
+    }
+}"#,
+        "W137",
+        1,
+    );
+}
+
+#[test]
+fn w138_unqualified_enum_case_in_expr_flags_silent_datastore_reads() {
+    // 1. Unqualified enum variant in `==`, reversed `!=`, and non-nullable `??` -> W138
+    let diags = warnings(
+        r#"enum Polarity { Buff, Debuff }
+template Main {
+    param kind: Polarity = Buff
+    let a = kind == Debuff
+    let b = Buff != kind
+    let c = kind ?? Buff
+    text(a || b ? "x" : "y") { key: "out" }
+}"#,
+        "W138",
+    );
+    assert_eq!(diags.len(), 3, "{diags:?}");
+    assert!(diags[0].message.contains("Polarity::Debuff"), "{diags:?}");
+    assert!(diags[1].message.contains("Polarity::Buff"), "{diags:?}");
+    assert!(diags[2].message.contains("Polarity::Buff"), "{diags:?}");
+
+    // 2. Qualified enum cases, nullable `??`, and lowercase locals -> W138 = 0
+    count(
+        r#"enum Polarity { Buff, Debuff }
+template Main {
+    param kind: Polarity = Buff
+    param maybe: Polarity? = null
+    let debuff = Polarity::Debuff
+    let a = kind == Polarity::Debuff
+    let b = kind == debuff
+    let c = maybe ?? Buff
+    text(a || b ? "x" : "y") { key: "out" }
+}"#,
+        "W138",
+        0,
+    );
+}

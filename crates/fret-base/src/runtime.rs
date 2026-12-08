@@ -770,11 +770,18 @@ impl BaseRuntime {
                 .iter()
                 .filter_map(|edge| {
                     let id = self.mount_control(instance, edge.decorator)?;
-                    let primary = self.state(self.mount_control(instance, edge.primary)?)?;
-                    let node = primary
-                        .part(crate::registry::TRIGGER)
-                        .unwrap_or(primary.root);
-                    Some((id, (node, edge.route.clone())))
+                    let node = self
+                        .mount_control(instance, edge.primary)
+                        .and_then(|primary| self.state(primary))
+                        .map(|primary| {
+                            primary
+                                .part(crate::registry::TRIGGER)
+                                .unwrap_or(primary.root)
+                        })
+                        .unwrap_or(edge.primary);
+                    tree.kind(node)
+                        .is_some()
+                        .then_some((id, (node, edge.route.clone())))
                 })
                 .collect::<FxHashMap<_, _>>();
             if let Some(mounted) = self.mount_controls.get_mut(&instance) {

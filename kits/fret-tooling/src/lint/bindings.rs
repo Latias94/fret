@@ -1,10 +1,15 @@
-use fret_data::{BlueprintEntry, BlueprintNode, PropExpr, UiBlueprint, UiValue};
+use fret_data::{
+    BlueprintEntry, BlueprintNode, PropExpr, SourceSpan, UiBlueprint, UiValue,
+    schema::{Members, Type, TypeGraph, TypeId},
+};
 use fret_syntax::{
-    SyntaxKind as K,
+    SyntaxElement, SyntaxKind as K, SyntaxNode, SyntaxToken,
     ast::{AstNode, Expr},
 };
 
-use super::{SkinLint, emit_action, keyed, literal_bool, not_rendered, template_call, text};
+use super::{
+    SkinLint, descendants, emit_action, keyed, literal_bool, not_rendered, template_call, text,
+};
 
 impl<'a> SkinLint<'a> {
     pub(super) fn multiline_enter(&mut self, node: &BlueprintNode) {
@@ -102,6 +107,164 @@ impl<'a> SkinLint<'a> {
                 "the supplied `items` slot replaces the fallback for the `items` argument",
                 "provide either declarative items or custom slot items, not both (slot items shadows the items prop)");
         }
+    }
+
+    pub(super) fn unqualified_enum_reads(&mut self, types: &TypeGraph) {
+        let mut warnings = Vec::new();
+        for node in descendants(&self.blueprint.declarations) {
+            for entry in node.entries.iter() {
+                let PropExpr::Expression(source) = &entry.value else {
+                    continue;
+                };
+                let Some((root, prefix)) =
+                    parse_entry_expr(source, entry.annotation.as_deref() == Some("@pure-block"))
+                else {
+                    continue;
+                };
+                let mut hits = Vec::new();
+                collect_unqualified_enum_reads(&root, entry.span, types, &mut hits);
+                for (range, case_name, enum_name) in hits {
+                    let start_u32 = range.start.saturating_sub(prefix);
+                    let len_u32 = range.end.saturating_sub(range.start);
+                    let span = SourceSpan {
+                        file_id: entry.span.file_id,
+                        start: entry.span.start.saturating_add(start_u32 as usize),
+                        len: len_u32 as usize,
+                    };
+                    warnings.push((span, case_name, enum_name));
+                }
+            }
+        }
+        for (span, case_name, enum_name) in warnings {
+            self.warn(
+                span,
+                "W138_UNQUALIFIED_ENUM_CASE_IN_EXPR",
+                format!(
+                    "`{case_name}` is read as an untyped DataStore path instead of enum case `{enum_name}::{case_name}`"
+                ),
+                &format!("qualify as `{enum_name}::{case_name}` or use `match`"),
+            );
+        }
+    }
+}
+
+fn non_trivia_tokens(node: &SyntaxNode) -> impl Iterator<Item = SyntaxToken> + '_ {
+    node.children_with_tokens()
+        .filter_map(|element| match element {
+            SyntaxElement::Token(token) if !token.kind().is_trivia() => Some(token),
+            _ => None,
+        })
+}
+
+fn is_expr_node(node: &SyntaxNode) -> bool {
+    Expr::cast(node.clone()).is_some()
+}
+
+fn parse_entry_expr(source: &str, block: bool) -> Option<(SyntaxNode, u32)> {
+    if block {
+        const PREFIX: &str = "@fret(1)\ncomputed fragment: Value ";
+        let parsed = fret_syntax::parse(&format!("{PREFIX}{source}\n"));
+        if !parsed.diagnostics().is_empty() {
+            return None;
+        }
+        let computed = parsed
+            .root()
+            .children()
+            .find(|child| child.kind() == K::Computed)?;
+        let body = computed
+            .children()
+            .find(|child| child.kind() == K::PureBlock)?;
+        Some((body, PREFIX.len() as u32))
+    } else if source.contains('\n') {
+        let parsed = fret_syntax::parse_expr(&format!("({source})"));
+        if !parsed.diagnostics().is_empty() {
+            return None;
+        }
+        let outer = parsed.root().children().find(is_expr_node)?;
+        let inner = outer.children().find(is_expr_node)?;
+        Some((inner, 1))
+    } else {
+        let parsed = fret_syntax::parse_expr(source);
+        if !parsed.diagnostics().is_empty() {
+            return None;
+        }
+        let expr = parsed.root().children().find(is_expr_node)?;
+        Some((expr, 0))
+    }
+}
+
+fn peel_nullable(types: &TypeGraph, mut id: TypeId) -> TypeId {
+    while let Some(Type::Nullable(inner)) = types.get_type(id) {
+        id = *inner;
+    }
+    id
+}
+
+fn collect_unqualified_enum_reads(
+    node: &SyntaxNode,
+    entry_span: SourceSpan,
+    types: &TypeGraph,
+    out: &mut Vec<(fret_syntax::TextRange, String, String)>,
+) {
+    if node.kind() == K::BinaryExpr {
+        let is_eq = non_trivia_tokens(node).any(|token| matches!(token.kind(), K::EqEq | K::NotEq));
+        let is_coalesce = non_trivia_tokens(node).any(|token| token.kind() == K::Coalesce);
+        if is_eq || is_coalesce {
+            let mut operands = node.children().filter(is_expr_node);
+            if let (Some(left), Some(right)) = (operands.next(), operands.next()) {
+                check_enum_pair(&left, &right, entry_span, types, out);
+                if is_eq {
+                    check_enum_pair(&right, &left, entry_span, types, out);
+                }
+            }
+        }
+    }
+    for child in node.children() {
+        collect_unqualified_enum_reads(&child, entry_span, types, out);
+    }
+}
+
+fn check_enum_pair(
+    typed_side: &SyntaxNode,
+    candidate: &SyntaxNode,
+    entry_span: SourceSpan,
+    types: &TypeGraph,
+    out: &mut Vec<(fret_syntax::TextRange, String, String)>,
+) {
+    let mut inner = candidate.clone();
+    while inner.kind() == K::ParenExpr {
+        let Some(child) = inner.children().find(is_expr_node) else {
+            return;
+        };
+        inner = child;
+    }
+    if inner.kind() != K::NameExpr {
+        return;
+    }
+    let name = inner.text();
+    let name = name.trim();
+    if name.contains("::")
+        || !name
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_uppercase())
+    {
+        return;
+    }
+    if types.is_enum_constructor(entry_span, inner.range())
+        || types.expr_type_at(entry_span, inner.range()).is_some()
+    {
+        return;
+    }
+    let Some(typed) = types.expr_type_at(entry_span, typed_side.range()) else {
+        return;
+    };
+    let base = peel_nullable(types, typed);
+    let Some((enum_name, Members::Enum(variants))) = types.nominal_type(base) else {
+        return;
+    };
+    if variants.iter().any(|(variant, _)| variant == name) {
+        out.push((inner.range(), name.to_owned(), enum_name.to_owned()));
     }
 }
 

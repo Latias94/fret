@@ -131,6 +131,7 @@ fn tags(inspector: CustomTagSpec) -> Vec<CustomTagSpec> {
             fret_inspector::color::ColorPickerParts::tag("hdr_color_picker"),
         ])
         .chain(fret_devtools::DevToolsParts::TAGS.iter().copied())
+        .chain(fret_game::mount::GAME_TAGS.iter().copied())
         .collect()
 }
 

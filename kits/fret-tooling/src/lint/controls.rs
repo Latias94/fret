@@ -81,6 +81,7 @@ pub(super) fn check_controls<'a>(
             lint.icon_name(control, &local, index);
         }
         lint.overlay(control, &parts, tags, complete);
+        lint.virtual_collection_contract(control, tags);
         let mut row_parts = Vec::new();
         let has_authored_row = text(control.prop("row-template"))
             .and_then(|name| template(blueprint, control, name))
@@ -322,6 +323,116 @@ impl SkinLint<'_> {
             );
         }
     }
+
+    fn virtual_collection_contract(&mut self, control: &BlueprintNode, tags: &[CustomTagSpec]) {
+        if !matches!(
+            control.tag.as_str(),
+            "listbox" | "select" | "combobox" | "autocomplete" | "command_palette"
+        ) {
+            return;
+        }
+        let mut virtual_option_loops = Vec::new();
+        collect_virtual_option_loops(
+            &control.children,
+            tags,
+            control.prop("@virtual-adapter").map(|_| control),
+            false,
+            &mut virtual_option_loops,
+        );
+        for (loop_node, host_node, guarded) in &virtual_option_loops {
+            let Some(host) = host_node else {
+                continue;
+            };
+            if !guarded
+                && let Some(when_entry) = host.prop("@virtual-when")
+                && !literal_bool(Some(when_entry), true)
+            {
+                let span = loop_node
+                    .prop("@virtual-adapter")
+                    .map_or(loop_node.span, |entry| entry.span);
+                let mut item = self.warning(
+                    span,
+                    "W137_VIRTUAL_COLLECTION_ADAPTER",
+                    format!(
+                        "`{}` renders an unconditional `for ... @virtual` option loop under a conditional `@virtual(..., when: ...)` viewport",
+                        control.tag
+                    ),
+                    "wrap the `for ... @virtual` option loop in an `if (...)` matching the viewport's `when` guard",
+                );
+                item.related_spans.push(self.related(
+                    when_entry.span,
+                    "The conditional `@virtual` guard is declared here",
+                ));
+                self.diagnostics.push(item);
+            }
+        }
+        if control.tag == "command_palette"
+            && let Some((_, Some(host), _)) = virtual_option_loops.first()
+            && let Some(host_entry) = host.prop("@virtual-adapter")
+            && control
+                .prop("authored-results")
+                .is_none_or(|entry| literal_bool(Some(entry), false))
+        {
+            self.warn(
+                host_entry.span,
+                "W137_VIRTUAL_COLLECTION_ADAPTER",
+                "virtual `command_palette` with `@part(option)` rows does not enable `authored-results`",
+                "set `authored-results: true` (or `virtualized || ...`) on `command_palette`",
+            );
+        }
+    }
+}
+
+fn collect_virtual_option_loops<'a>(
+    nodes: &'a [BlueprintNode],
+    tags: &[CustomTagSpec],
+    enclosing_host: Option<&'a BlueprintNode>,
+    guarded: bool,
+    out: &mut Vec<(&'a BlueprintNode, Option<&'a BlueprintNode>, bool)>,
+) {
+    for node in nodes {
+        if node.tag == "virtual-for" {
+            if contains_option_part(&node.children, tags) {
+                out.push((node, enclosing_host, guarded));
+            }
+            continue;
+        }
+        if tags.iter().any(|spec| spec.tag == node.tag)
+            && matches!(
+                node.tag.as_str(),
+                "listbox" | "select" | "combobox" | "autocomplete" | "command_palette"
+            )
+        {
+            continue;
+        }
+        let next_host = node
+            .prop("@virtual-adapter")
+            .map(|_| node)
+            .or(enclosing_host);
+        let next_guarded =
+            guarded || matches!(node.tag.as_str(), "if" | "else-if" | "else" | "match");
+        collect_virtual_option_loops(&node.children, tags, next_host, next_guarded, out);
+    }
+}
+
+fn contains_option_part(nodes: &[BlueprintNode], tags: &[CustomTagSpec]) -> bool {
+    for node in nodes {
+        if has_part(node, "option") {
+            return true;
+        }
+        if tags.iter().any(|spec| spec.tag == node.tag)
+            && matches!(
+                node.tag.as_str(),
+                "listbox" | "select" | "combobox" | "autocomplete" | "command_palette"
+            )
+        {
+            continue;
+        }
+        if contains_option_part(&node.children, tags) {
+            return true;
+        }
+    }
+    false
 }
 
 fn resize_axis<'a>(

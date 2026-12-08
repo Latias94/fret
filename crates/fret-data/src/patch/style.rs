@@ -1764,6 +1764,15 @@ pub(super) fn patch_style_binding(
         "box-shadow" | "shadow-offset" | "gradient" => {
             patch_quad_shorthand(tree, id, props, name, value)
         }
+        "radius" => patch_radius_shorthand(tree, id, props, value),
+        "radius-top-left"
+        | "radius-top-right"
+        | "radius-bottom-right"
+        | "radius-bottom-left"
+        | "radius-top-start"
+        | "radius-top-end"
+        | "radius-bottom-end"
+        | "radius-bottom-start" => patch_radius_corner(tree, id, props, name, value),
         "text-effect" => Some(text_effect::patch(tree, id, value)),
         _ => font_width_ratio(name, value).map(|ratio| {
             tree.node_mut(id)
@@ -1977,6 +1986,70 @@ pub(super) fn patch_quad_shorthand(
         };
         if *decoration == Default::default() {
             style.decoration = None;
+        }
+    });
+    Some(result.is_ok() && patched)
+}
+
+fn patch_radius_shorthand(
+    tree: &mut UiTree,
+    id: NodeId,
+    props: &[(SmolStr, UiValue)],
+    value: &UiValue,
+) -> Option<bool> {
+    if !props.iter().any(|(other, _)| other.starts_with("radius-")) {
+        return None;
+    }
+    let mut resolved = NodeStyle::default();
+    if !apply_node_style_property(&mut resolved, "radius", value) {
+        return Some(false);
+    }
+    for (other, other_value) in props {
+        if matches!(
+            other.as_str(),
+            "radius-top-left" | "radius-top-right" | "radius-bottom-right" | "radius-bottom-left"
+        ) {
+            let _ = apply_node_style_property(&mut resolved, other, other_value);
+        }
+    }
+    let Ok(mut node) = tree.node_mut(id) else {
+        return Some(false);
+    };
+    let mut patched = false;
+    let result = node.edit_style(|style| {
+        patched = style.corners != resolved.corners;
+        style.corners = resolved.corners;
+    });
+    Some(result.is_ok() && patched)
+}
+
+fn patch_radius_corner(
+    tree: &mut UiTree,
+    id: NodeId,
+    props: &[(SmolStr, UiValue)],
+    name: &str,
+    value: &UiValue,
+) -> Option<bool> {
+    if !props
+        .iter()
+        .any(|(other, _)| other.starts_with("radius-") && other != name)
+    {
+        return None;
+    }
+    let mut probe = NodeStyle::default();
+    if !apply_node_style_property(&mut probe, name, value) {
+        return Some(false);
+    }
+    let Ok(mut node) = tree.node_mut(id) else {
+        return Some(false);
+    };
+    let mut patched = false;
+    let result = node.edit_style(|style| {
+        let previous = (style.corners, style.logical_corners);
+        let wins = style.corner_physical_wins;
+        if apply_node_style_property(style, name, value) {
+            style.corner_physical_wins = wins;
+            patched = (style.corners, style.logical_corners) != previous;
         }
     });
     Some(result.is_ok() && patched)
@@ -2416,7 +2489,7 @@ pub(super) fn should_defer_animation(
     let popup = value("part") == Some("popup");
     let layer = matches!(
         value("layer"),
-        Some("persistent" | "popover" | "menu" | "modal" | "tooltip")
+        Some("persistent" | "popover" | "hover-card" | "menu" | "modal" | "tooltip")
     );
     if tree.layer_surface(id).is_some() {
         tree.layer_waiting_for_placement(id)

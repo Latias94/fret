@@ -263,7 +263,13 @@ impl ControlSpec {
             tag
         };
         match self.kind {
-            ControlKind::Combobox => tag.with_value_events(&[("create", "String")]),
+            ControlKind::Listbox => tag.with_adapters(listbox_adapters),
+            ControlKind::Select => tag.with_adapters(select_adapters),
+            ControlKind::Combobox => tag
+                .with_adapters(combobox_adapters)
+                .with_value_events(&[("create", "String")]),
+            ControlKind::Autocomplete => tag.with_adapters(autocomplete_adapters),
+            ControlKind::CommandPalette => tag.with_adapters(command_palette_adapters),
             ControlKind::PinInput => tag.with_value_events(&[("complete", "String")]),
             ControlKind::Tabs => tag
                 .with_value_events(&[("close", "TabCloseRequest")])
@@ -299,6 +305,58 @@ impl ControlSpec {
             })
             .copied()
     }
+}
+
+/// Virtual adapter identifier registered on `listbox` for virtualized option lists.
+pub const LISTBOX_OPTIONS_ADAPTER: &str = "listbox.options";
+/// Virtual adapter identifier registered on `select` for virtualized option lists.
+pub const SELECT_OPTIONS_ADAPTER: &str = "select.options";
+/// Virtual adapter identifier registered on `combobox` for virtualized option lists.
+pub const COMBOBOX_OPTIONS_ADAPTER: &str = "combobox.options";
+/// Virtual adapter identifier registered on `autocomplete` for virtualized option lists.
+pub const AUTOCOMPLETE_OPTIONS_ADAPTER: &str = "autocomplete.options";
+/// Virtual adapter identifier registered on `command_palette` for virtualized command lists.
+pub const COMMAND_PALETTE_OPTIONS_ADAPTER: &str = "command-palette.options";
+
+fn collection_option_adapter(id: &str, lease: &str) -> Vec<fret_data::schema::AdapterDescriptor> {
+    vec![fret_data::schema::AdapterDescriptor {
+        id: id.into(),
+        viewport: "root".into(),
+        topology: fret_data::schema::AdapterTopology::Bounded,
+        capacity: 128,
+        dimensions: 1,
+        row_type: Some("Any".into()),
+        cell_type: None,
+        writable_fields: Default::default(),
+        reset: VIRTUAL_ROW_RESET.id.into(),
+        lease: lease.into(),
+    }]
+}
+
+fn listbox_adapters() -> Vec<fret_data::schema::AdapterDescriptor> {
+    collection_option_adapter(LISTBOX_OPTIONS_ADAPTER, "fret-base.listbox.options")
+}
+
+fn select_adapters() -> Vec<fret_data::schema::AdapterDescriptor> {
+    collection_option_adapter(SELECT_OPTIONS_ADAPTER, "fret-base.select.options")
+}
+
+fn combobox_adapters() -> Vec<fret_data::schema::AdapterDescriptor> {
+    collection_option_adapter(COMBOBOX_OPTIONS_ADAPTER, "fret-base.combobox.options")
+}
+
+fn autocomplete_adapters() -> Vec<fret_data::schema::AdapterDescriptor> {
+    collection_option_adapter(
+        AUTOCOMPLETE_OPTIONS_ADAPTER,
+        "fret-base.autocomplete.options",
+    )
+}
+
+fn command_palette_adapters() -> Vec<fret_data::schema::AdapterDescriptor> {
+    collection_option_adapter(
+        COMMAND_PALETTE_OPTIONS_ADAPTER,
+        "fret-base.command_palette.options",
+    )
 }
 
 fn tab_event_types() -> Vec<fret_data::schema::TypeDescriptor> {

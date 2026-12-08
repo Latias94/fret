@@ -1,0 +1,79 @@
+@fret(1)
+
+import "@fret-ui/game/tokens.fret"
+import "primitives.fret"
+
+style (.game-toast-queue) {
+    width: 304px * $(view.scale)
+    max-width: 100%
+    min-width: 0px
+    gap: $(hud.space-xs) * $(view.scale)
+    pointer-filter: "ignore-tree"
+}
+style (.game-toast-entry) {
+    gap: $(hud.space-xs) * $(view.scale)
+    padding: $(hud.space-sm) * $(view.scale)
+    bg: $(env.reduced-transparency) == true ? $(hud.curtain) : $(hud.panel)
+    border-start-width: 3px
+    border-top-width: $(hud.outline-width)
+    border-end-width: $(hud.outline-width)
+    border-bottom-width: $(hud.outline-width)
+    radius: $(hud.radius)
+}
+style (.game-toast-detail) {
+    min-width: 0px
+    color: $(hud.muted)
+    font-family: $(hud.font)
+    font-size: $(hud.label-size) * $(view.scale)
+    overflow-wrap: "anywhere"
+}
+
+export enum GameToastKind { Achievement, Loot, System }
+
+export struct GameToast {
+    id: RowKey
+    kind: GameToastKind = System
+    title: String
+    detail: String = ""
+}
+
+/// Render the host's visible queue in display order. The host owns expiration and dismissal.
+export template ToastQueue {
+    param notifications: List<GameToast> = []
+    param label: String = "Notifications"
+    param achievement_label: String = "Achievement"
+    param loot_label: String = "Loot"
+    param system_label: String = "System"
+    forward root: Props<Layout, Paint, A11y>
+
+    col &queue ...root export @part(root) {
+        class: "game-toast-queue"
+        display: len(notifications) == 0 ? "none" : "flex"
+        role: "list"
+        aria-label: label
+        for notice in (notifications) key (notice.id) {
+            let kind = notice.kind ?? GameToastKind::System
+            let category = match (kind) {
+                Achievement => achievement_label,
+                Loot => loot_label,
+                System => system_label,
+            }
+            let ink = match (kind) {
+                Achievement => $(rarity.legendary),
+                Loot => $(rarity.rare),
+                System => $(hud.accent),
+            }
+            col &notice_card {
+                key: notice.id
+                class: "game-toast-entry"
+                border-color: ink
+                role: "listitem"
+                HudLabel(label: category) { root { color: ink } }
+                HudLabel(label: notice.title) { root { font-weight: 700 } }
+                if ((notice.detail ?? "") != "") {
+                    text(notice.detail ?? "") { class: "game-toast-detail" }
+                }
+            }
+        }
+    }
+}

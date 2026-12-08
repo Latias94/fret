@@ -2508,7 +2508,7 @@ impl BaseRuntime {
         let seat = draft.key.seat;
         let text_blurred = self.number_text_pending(id, seat)
             && (tree.focused_for_seat(seat) != Some(editor) || !tree.window_has_focus(surface));
-        if text_blurred && control.issue().is_some() {
+        if text_blurred && matches!(control.issue(), Some(WriteIssue::Rejected(_))) {
             self.end_blurred_number_edit(tree, id, seat);
         } else if !control.writable()
             || !tree.can_interact_for_seat(surface, seat, editor, Interaction::Edit)

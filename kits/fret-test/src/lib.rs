@@ -288,6 +288,20 @@ impl FretTester {
         Self::mount_compiled(blueprint.compile(tags)?, template, size, store, options)
     }
 
+    /// Mounts with explicit options and virtual window adapters, attaching `BaseRuntime`.
+    pub fn mount_with_virtual_adapters(
+        blueprint: UiBlueprint,
+        template: &str,
+        size: (f32, f32),
+        tags: &[CustomTagSpec],
+        store: DataStore,
+        mut options: MountOptions,
+        adapters: fret_data::patch::VirtualAdapters,
+    ) -> Result<Self, TestError> {
+        options.virtual_adapters = Some(adapters);
+        Self::mount_compiled(blueprint.compile(tags)?, template, size, store, options)
+    }
+
     /// Mounts the admitted executable used by compiled assets and the deterministic tape.
     pub fn mount_compiled(
         module: Arc<CompiledModule>,

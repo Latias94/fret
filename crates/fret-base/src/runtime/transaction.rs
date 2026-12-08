@@ -439,6 +439,8 @@ impl PortTransaction<'_> {
                 current: value.clone(),
                 revision,
             });
+        } else if matches!(control.issue, Some(WriteIssue::Conflict { .. })) {
+            control.issue = None;
         }
         Observation::External { value, revision }
     }
@@ -1383,6 +1385,24 @@ impl BaseRuntime {
             .collect();
         for id in retired {
             self.retire_stale_edit(tree, id);
+        }
+        let numbers: SmallVec<[_; 4]> = self
+            .active_edits
+            .iter()
+            .copied()
+            .filter(|&id| {
+                self.controls.get(id).is_some_and(|control| {
+                    control.spec.kind == ControlKind::DragNumber
+                        && control.draft.as_ref().is_some_and(|draft| {
+                            draft.scrub.is_none()
+                                && draft.text.is_some()
+                                && draft.phase == DraftPhase::Editing
+                        })
+                })
+            })
+            .collect();
+        for id in numbers {
+            self.sync_number_edit(tree, id);
         }
     }
 

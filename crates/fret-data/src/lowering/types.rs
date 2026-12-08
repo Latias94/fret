@@ -396,6 +396,16 @@ impl TypeGraph {
         self.fact(file, name).map(|(_, ty)| ty)
     }
 
+    /// Returns the linked type of a sub-expression recorded during lowering.
+    pub fn expr_type_at(&self, span: SourceSpan, range: TextRange) -> Option<TypeId> {
+        self.expr_types.get(&(span, range)).copied()
+    }
+
+    /// Returns whether a sub-expression resolved to a linked enum case constructor.
+    pub fn is_enum_constructor(&self, span: SourceSpan, range: TextRange) -> bool {
+        self.constructors.contains_key(&(span, range))
+    }
+
     pub(crate) fn accepts_controller_output(
         &self,
         span: SourceSpan,
@@ -4988,15 +4998,7 @@ impl Linker {
             .filter(|(name, _)| name != "_")
             .cloned()
             .collect();
-        let ty = need(
-            self.check_expr(entry.span, &body, signature.result, &locals)?,
-            entry.span,
-            if signature.result.is_some() {
-                "expression type does not match its declaration"
-            } else {
-                "cannot infer pure declaration type; add a type annotation"
-            },
-        )?;
+        let inferred = self.check_expr(entry.span, &body, signature.result, &locals)?;
         node.span
             .ensure(depth <= MAX_WIRE_DEPTH, "pure call depth exceeded")?;
         let expr = CompiledExpr::compile_linked(
@@ -5026,6 +5028,15 @@ impl Linker {
                 .collect(),
         )
         .map_err(|error| invalid(expression_span(entry.span, error.offset), error.to_string()))?;
+        let ty = need(
+            inferred,
+            entry.span,
+            if signature.result.is_some() {
+                "expression type does not match its declaration"
+            } else {
+                "cannot infer pure declaration type; add a type annotation"
+            },
+        )?;
         entry.span.ensure(
             expr.check_expanded_budget(MAX_PURE_EXPRESSION_OPS),
             "pure expression exceeds the expression-step limit",

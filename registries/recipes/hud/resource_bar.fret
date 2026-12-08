@@ -1,0 +1,93 @@
+@fret(1)
+
+import "@fret-ui/game/tokens.fret"
+import { HudLabel } from "@fret-ui/game/components/primitives.fret"
+
+style (.hud-resource) {
+    width: 280px * $(view.scale)
+    min-width: 0px
+    max-width: 100%
+    gap: $(hud.space-xs) * $(view.scale)
+    pointer-filter: "ignore-tree"
+}
+style (.hud-resource-header) {
+    justify-content: "space-between"
+    align-items: "baseline"
+    flex-wrap: "wrap"
+    gap: $(hud.space-xs) * $(view.scale)
+}
+style (.hud-resource-track) {
+    position: "relative"
+    width: 100%
+    height: 14px * $(view.scale)
+    bg: $(hud.track)
+    border-width: $(hud.outline-width)
+    border-color: $(hud.outline)
+    radius: 4px
+    clip-children: true
+}
+style (.hud-resource-fill) {
+    position: "absolute"
+    inset-top: 0px
+    inset-left: 0px
+    width: 100%
+    height: 100%
+}
+
+/// Project through GameHudMount after layout and before presenting the first frame.
+export template ResourceBar {
+    param label: String = "Health"
+    param readout: String = ""
+    param kind: "health" | "mana" | "stamina" | "shield" = "health"
+    forward root: Props<Layout, Paint, A11y>
+
+    let ink = match (kind) {
+        "health" => $(resource.health),
+        "mana" => $(resource.mana),
+        "stamina" => $(resource.stamina),
+        "shield" => $(resource.shield),
+    }
+    col &resource ...root export @part(root) {
+        class: "hud-resource"
+        row {
+            class: "hud-resource-header"
+            HudLabel(label: label) { root { font-weight: 700 } }
+            if (readout != "") {
+                HudLabel(label: readout, budget: 14) {
+                    root { color: $(hud.muted); font-variant-numeric: "tabular" }
+                }
+            }
+        }
+        game_resource_bar &track export @part(track) {
+            key: "hud-resource"
+            class: "hud-resource-track"
+            role: "progressbar"
+            aria-label: label
+            aria-valuetext: readout
+            box &ghost @part(ghost-trail) {
+                key: "hud-resource-ghost"
+                class: "hud-resource-fill"
+                bg: $(signal.warning)
+            }
+            box &current @part(current) {
+                key: "hud-resource-current"
+                class: "hud-resource-fill"
+                bg: ink
+            }
+            box &preview @part(preview) {
+                key: "hud-resource-preview"
+                class: "hud-resource-fill"
+                bg: mix($(hud.accent), $(hud.track), 0.36)
+                border-width: $(hud.outline-width)
+                border-color: $(hud.accent)
+                border-style: "dashed"
+            }
+            box &shield @part(shield) {
+                key: "hud-resource-shield"
+                class: "hud-resource-fill"
+                height: 3px * $(view.scale)
+                bg: $(resource.shield)
+            }
+        }
+    }
+}

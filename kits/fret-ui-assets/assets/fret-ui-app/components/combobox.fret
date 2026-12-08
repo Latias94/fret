@@ -194,7 +194,9 @@ style (.app-tag-input-check) {
     [data-visual-selected] { opacity: 1 }
 }
 export template Combobox {
-    param items: List<ChoiceItem>
+    param items: List<ChoiceItem> = []
+    /// Use the host-supplied combobox.options window and collection model.
+    param virtualized: Bool = false
     param inout value: RowKey?
     param label: String = "Option"
     param placeholder: String = "Choose an option"
@@ -209,7 +211,7 @@ export template Combobox {
         disabled: disabled
         Field &combobox_field(label: label) {
             slot default(label_ref) {
-                combobox &combobox_control {
+                combobox &combobox_control @virtual(adapter: "combobox.options", when: virtualized) {
                     value <=>? value
                     open <=>? open
                     width: 100%
@@ -249,24 +251,50 @@ export template Combobox {
                             scroll-axis: "vertical"
                             overscroll-behavior: "contain"
                             focusable: false
-                            for option in (items) key (option.id) {
-                                box &combobox_option @part(option) {
-                                    key: "combobox_option"
-                                    class: "app-combobox-option"
-                                    item-key: option.id
-                                    aria-label: option.label
-                                    disabled: option.disabled == true
-                                    text &combobox_option_label @part(option-label) {
-                                        class: "app-combobox-caption"
-                                        value: option.label
+                            if (virtualized) {
+                                for item @virtual(adapter: "combobox.options", capacity: 64) {
+                                    box &combobox_option @part(option) {
+                                        key: "combobox_option"
+                                        class: "app-combobox-option"
+                                        item-key: item.id
+                                        aria-label: item.label
+                                        disabled: item.disabled == true
+                                        text &combobox_option_label @part(option-label) {
+                                            class: "app-combobox-caption"
+                                            value: item.label
+                                        }
+                                        if (value == item.id) {
+                                            icons::Icon &combobox_option_check(
+                                                path: $(icons::icon.check),
+                                                color: item.disabled == true ? $(text.disabled) : $(accent.brand),
+                                            ) {
+                                                root {
+                                                    pointer-filter: "ignore-tree"
+                                                }
+                                            }
+                                        }
                                     }
-                                    if (value == option.id) {
-                                        icons::Icon &combobox_option_check(
-                                            path: $(icons::icon.check),
-                                            color: option.disabled == true ? $(text.disabled) : $(accent.brand),
-                                        ) {
-                                            root {
-                                                pointer-filter: "ignore-tree"
+                                }
+                            } else {
+                                for option in (items) key (option.id) {
+                                    box &combobox_option @part(option) {
+                                        key: "combobox_option"
+                                        class: "app-combobox-option"
+                                        item-key: option.id
+                                        aria-label: option.label
+                                        disabled: option.disabled == true
+                                        text &combobox_option_label @part(option-label) {
+                                            class: "app-combobox-caption"
+                                            value: option.label
+                                        }
+                                        if (value == option.id) {
+                                            icons::Icon &combobox_option_check(
+                                                path: $(icons::icon.check),
+                                                color: option.disabled == true ? $(text.disabled) : $(accent.brand),
+                                            ) {
+                                                root {
+                                                    pointer-filter: "ignore-tree"
+                                                }
                                             }
                                         }
                                     }
@@ -379,7 +407,9 @@ export template TagInput {
 }
 // Option ids are committed for selections. Free text is committed verbatim.
 export template Autocomplete {
-    param items: List<ChoiceItem>
+    param items: List<ChoiceItem> = []
+    /// Use the host-supplied autocomplete.options window and collection model.
+    param virtualized: Bool = false
     param inout value: RowKey
     param label: String = "Search"
     param placeholder: String = "Start typing"
@@ -390,7 +420,7 @@ export template Autocomplete {
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
     Field &autocomplete_field(label: label, disabled: disabled) ...root {
         slot default(label_ref, description_ref, invalid) {
-            autocomplete &autocomplete @part(root) {
+            autocomplete &autocomplete @part(root) @virtual(adapter: "autocomplete.options", when: virtualized) {
                 value <=>? value
                 open <=>? open
                 width: 100%
@@ -411,15 +441,30 @@ export template Autocomplete {
                         max-height: results_height
                         scroll-axis: "vertical"
                         focusable: false
-                        for item in (items) key (item.id) {
-                            box &autocomplete_option @part(option) {
-                                class: "app-combobox-option"
-                                item-key: item.id
-                                aria-label: item.label
-                                disabled: item.disabled == true
-                                text &autocomplete_option_label @part(option-label) {
-                                    class: "app-combobox-caption"
-                                    value: item.label
+                        if (virtualized) {
+                            for item @virtual(adapter: "autocomplete.options", capacity: 64) {
+                                box &autocomplete_option @part(option) {
+                                    class: "app-combobox-option"
+                                    item-key: item.id
+                                    aria-label: item.label
+                                    disabled: item.disabled == true
+                                    text &autocomplete_option_label @part(option-label) {
+                                        class: "app-combobox-caption"
+                                        value: item.label
+                                    }
+                                }
+                            }
+                        } else {
+                            for item in (items) key (item.id) {
+                                box &autocomplete_option @part(option) {
+                                    class: "app-combobox-option"
+                                    item-key: item.id
+                                    aria-label: item.label
+                                    disabled: item.disabled == true
+                                    text &autocomplete_option_label @part(option-label) {
+                                        class: "app-combobox-caption"
+                                        value: item.label
+                                    }
                                 }
                             }
                         }

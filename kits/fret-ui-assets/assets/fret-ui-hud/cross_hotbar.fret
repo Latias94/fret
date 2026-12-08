@@ -1,0 +1,145 @@
+@fret(1)
+
+import "@fret-ui/game/tokens.fret"
+import { HudLabel, HudProgress } from "@fret-ui/game/components/primitives.fret"
+
+style (.hud-cross-hotbar) {
+    min-width: 0px
+    max-width: 100%
+    flex-wrap: "wrap"
+    justify-content: "center"
+    gap: $(hud.space-sm) * $(view.scale)
+    pointer-filter: "ignore-self"
+}
+style (.hud-cross-set) {
+    padding: $(hud.space-sm) * $(view.scale)
+    gap: $(hud.space-xs) * $(view.scale)
+    align-items: "center"
+    bg: $(env.reduced-transparency) == true ? $(hud.curtain) : $(hud.panel)
+    border-width: $(hud.outline-width)
+    border-color: $(hud.outline)
+    radius: $(hud.radius)
+    .trigger-active { bg: $(hud.local-row); border-color: $(hud.accent) }
+}
+style (.hud-cross-cell) {
+    min-width: 0px
+    padding: 2px * $(view.scale)
+    gap: 2px * $(view.scale)
+    align-items: "stretch"
+    justify-content: "center"
+    flex-direction: "column"
+    bg: $(hud.band)
+    border-width: $(hud.outline-width)
+    border-color: $(hud.outline)
+    radius: 4px
+    cursor: "pointer"
+    :hover:not(:disabled) { border-color: $(hud.accent) }
+    :active:not(:disabled) { bg: $(hud.local-row) }
+    :focus-visible { ring-width: $(hud.focus-width); ring-color: $(hud.accent) }
+    :disabled { cursor: "auto" }
+}
+
+export enum CrossTrigger { Left, Right }
+
+export struct CrossHotbarAction {
+    id: RowKey
+    label: String
+    /// Remaining cooldown as a fraction of the full cooldown.
+    cooldown: Number = 0
+    disabled: Bool = false
+}
+
+export struct CrossHotbarSet {
+    north: CrossHotbarAction? = null
+    west: CrossHotbarAction? = null
+    east: CrossHotbarAction? = null
+    south: CrossHotbarAction? = null
+}
+
+template FaceAction {
+    param ability: CrossHotbarAction? = null
+    param glyph: String
+    param row_index: Int
+    param column_index: Int
+    param cooldown_label: String
+    param empty_label: String
+    event activate(RowKey)
+
+    let cooldown = clamp(ability.cooldown ?? 0, 0, 1)
+    let label = ability.label ?? empty_label
+    let enabled = ability != null && ability.disabled != true && cooldown == 0
+    button &cell {
+        class: "hud-cross-cell"
+        grid-row: row_index
+        grid-column: column_index
+        aria-label: f"{glyph}, {label}{cooldown > 0 ? f", {cooldown_label}" : ""}"
+        disabled: !enabled
+        on click => {
+            if (enabled) { emit self::activate(ability.id ?? "") }
+        }
+        HudLabel(label: glyph, budget: 4) {
+            root { color: enabled ? $(hud.accent) : $(hud.muted); text-align: "center"; font-weight: 700 }
+        }
+        HudLabel(label: label, budget: 7) { root { text-align: "center" } }
+        if (cooldown > 0) {
+            HudProgress(label: cooldown_label, progress: cooldown, ink: $(signal.warning))
+        }
+    }
+}
+
+/// Displays both trigger banks. The host supplies the active bank and acts on activation intents.
+export template CrossHotbar {
+    param left: CrossHotbarSet? = null
+    param right: CrossHotbarSet? = null
+    param active: CrossTrigger? = null
+    param label: String = "Cross hotbar"
+    param left_label: String = "LT"
+    param right_label: String = "RT"
+    param north_glyph: String = "Y"
+    param west_glyph: String = "X"
+    param east_glyph: String = "B"
+    param south_glyph: String = "A"
+    param cooldown_label: String = "Cooldown"
+    param empty_label: String = "Empty"
+    event activate(trigger: CrossTrigger, ability: RowKey)
+    forward root: Props<Layout, Paint, A11y>
+
+    row &hotbar ...root export @part(root) {
+        class: "hud-cross-hotbar"
+        role: "group"
+        aria-label: label
+        for bank in (["left", "right"]) key (bank) {
+            let lhs = bank == "left"
+            let trigger: CrossTrigger = lhs ? Left : Right
+            let current = trigger == active
+            let actions = lhs ? left : right
+            let name = lhs ? left_label : right_label
+            col &trigger_set @class(trigger-active, current) {
+                class: "hud-cross-set"
+                role: "group"
+                aria-label: name
+                aria-current: current ? "true" : "false"
+                HudLabel(label: name, budget: 4) {
+                    root { font-weight: 700; color: current ? $(hud.accent) : $(hud.muted) }
+                }
+                grid {
+                    columns: [62px * $(view.scale), 62px * $(view.scale), 62px * $(view.scale)]
+                    rows: [54px * $(view.scale), 54px * $(view.scale), 54px * $(view.scale)]
+                    gap: $(hud.space-xs) * $(view.scale)
+                    FaceAction(ability: actions.north, glyph: north_glyph, row_index: 1, column_index: 2, cooldown_label: cooldown_label, empty_label: empty_label) {
+                        on activate(id) => emit self::activate(trigger: trigger, ability: id)
+                    }
+                    FaceAction(ability: actions.west, glyph: west_glyph, row_index: 2, column_index: 1, cooldown_label: cooldown_label, empty_label: empty_label) {
+                        on activate(id) => emit self::activate(trigger: trigger, ability: id)
+                    }
+                    FaceAction(ability: actions.east, glyph: east_glyph, row_index: 2, column_index: 3, cooldown_label: cooldown_label, empty_label: empty_label) {
+                        on activate(id) => emit self::activate(trigger: trigger, ability: id)
+                    }
+                    FaceAction(ability: actions.south, glyph: south_glyph, row_index: 3, column_index: 2, cooldown_label: cooldown_label, empty_label: empty_label) {
+                        on activate(id) => emit self::activate(trigger: trigger, ability: id)
+                    }
+                }
+            }
+        }
+    }
+}

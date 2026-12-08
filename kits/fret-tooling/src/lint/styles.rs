@@ -1,7 +1,14 @@
 use fret_core::NodeStyle;
-use fret_data::{BlueprintEntry, BlueprintNode, PropExpr, SourceSpan, UiBlueprint};
+use fret_data::{
+    BlueprintEntry, BlueprintNode, PropExpr, SourceSpan, UiBlueprint, ValueKind,
+    schema::{Members, Type, TypeGraph},
+};
+use fret_syntax::{SyntaxKind as K, decode_string_literal};
 
-use crate::compiler_diagnostics::{Palettes, palette_for};
+use crate::{
+    compiler_diagnostics::{Palettes, palette_for},
+    semantic::index::{key, trimmed},
+};
 
 use super::{
     SkinLint,
@@ -305,6 +312,166 @@ impl<'a> SkinLint<'a> {
             "reset inset-shadow-offset-x: 0 and inset-shadow-offset-y: 0 in the focus rule so base bevel offsets do not skew the focus ring");
         item.related_spans = related;
         self.diagnostics.push(item);
+    }
+
+    /// W136: Style selector attribute equality predicates (`[attr=val]` / `[attr="val"]`) targeting
+    /// a closed domain — either a `@style-facts` enum/union/bool or a standard closed-domain
+    /// runtime `data-*` attribute (`data-side`, `data-align`, `data-edge`, `data-orientation`,
+    /// `data-drop-zone`, boolean `data-*` flags) — must match a valid value (catching typos and
+    /// wrong-case values that would otherwise compile silently and never match at runtime).
+    pub(super) fn enum_selector_variants(&mut self, types: &TypeGraph) {
+        for style in descendants(&self.blueprint.declarations).filter(|node| node.tag == "style") {
+            let file_id = style.span.file_id;
+            for entry in style.entries.iter().filter(|entry| {
+                entry.name.is_none() || entry.name.as_deref() == Some("@predicates")
+            }) {
+                let Some(fragment) = entry.as_str() else {
+                    continue;
+                };
+                let parse = fret_syntax::parse_selector(fragment);
+                if !parse.is_ok() {
+                    continue;
+                }
+                for attr_node in parse
+                    .root()
+                    .descendants()
+                    .filter(|node| node.kind() == K::Attribute)
+                {
+                    let Some(attr_name) = key(&attr_node).map(|k| trimmed(&k).0.to_owned()) else {
+                        continue;
+                    };
+                    let mut tail = attr_node
+                        .children_with_tokens()
+                        .filter(|item| !item.kind().is_trivia())
+                        .skip_while(|item| item.kind() != K::Eq);
+                    if tail.next().is_none() {
+                        continue;
+                    }
+                    let raw = tail
+                        .take_while(|item| item.kind() != K::RBracket)
+                        .map(|item| item.text().to_owned())
+                        .collect::<String>();
+                    let expected = decode_string_literal(&raw).unwrap_or(raw);
+                    let domain = types
+                        .style_fact_type(file_id, &attr_name)
+                        .and_then(|ty| closed_type_domain(types, ty, &attr_name))
+                        .or_else(|| known_runtime_data_domain(&attr_name));
+                    let Some((type_label, allowed, nullable)) = domain else {
+                        continue;
+                    };
+                    if nullable && expected == "null" {
+                        continue;
+                    }
+                    if allowed.is_empty() || allowed.iter().any(|v| v == &expected) {
+                        continue;
+                    }
+                    let suggestion = allowed
+                        .iter()
+                        .find(|variant| variant.eq_ignore_ascii_case(&expected));
+                    let valid_list = allowed.join(", ");
+                    let fix = match suggestion {
+                        Some(candidate) => format!(
+                            "did you mean `[{attr_name}=\"{candidate}\"]`? Valid values: {valid_list}"
+                        ),
+                        None => format!("use one of the valid values: {valid_list}"),
+                    };
+                    let item = self.warning(
+                        entry.span,
+                        "W136_RUNTIME_DATA_SELECTOR_VARIANT",
+                        format!(
+                            "selector predicate `[{attr_name}={expected}]` does not match any valid value of `{type_label}`"
+                        ),
+                        &fix,
+                    );
+                    self.warn_once(item);
+                }
+            }
+        }
+    }
+}
+
+type ClosedDomain = (String, Vec<String>, bool);
+
+fn known_runtime_data_domain(attr: &str) -> Option<ClosedDomain> {
+    let values: &[&str] = match attr {
+        "data-side" | "data-edge" => &["top", "bottom", "left", "right"],
+        "data-align" => &["start", "center", "end"],
+        "data-orientation" => &["horizontal", "vertical"],
+        "data-drop-zone" => &["inside", "before", "after"],
+        "data-instant" => &["group", "true", "false"],
+        "data-active"
+        | "data-disabled"
+        | "data-open"
+        | "data-selected"
+        | "data-placeholder"
+        | "data-editing"
+        | "data-loading"
+        | "data-readonly"
+        | "data-invalid"
+        | "data-required"
+        | "data-empty"
+        | "data-mixed"
+        | "data-capturing"
+        | "data-transfer-active"
+        | "data-picked"
+        | "data-drop-target"
+        | "data-paused"
+        | "data-dragging"
+        | "data-pinned"
+        | "data-indeterminate"
+        | "data-filled"
+        | "data-urgent"
+        | "data-closable"
+        | "data-dirty"
+        | "data-today"
+        | "data-in-range"
+        | "data-outside"
+        | "data-preview" => &["true", "false"],
+        _ => return None,
+    };
+    Some((
+        attr.to_owned(),
+        values.iter().map(|v| (*v).to_owned()).collect(),
+        false,
+    ))
+}
+
+fn closed_type_domain(
+    types: &TypeGraph,
+    mut ty: fret_data::schema::TypeId,
+    attr_name: &str,
+) -> Option<ClosedDomain> {
+    let mut nullable = false;
+    loop {
+        match types.get_type(ty) {
+            Some(Type::Consensus(inner)) => ty = *inner,
+            Some(Type::Nullable(inner)) => {
+                nullable = true;
+                ty = *inner;
+            }
+            _ => break,
+        }
+    }
+    match types.get_type(ty) {
+        Some(Type::Nominal(_)) => match types.nominal_type(ty) {
+            Some((name, Members::Enum(cases))) => Some((
+                name.to_owned(),
+                cases.iter().map(|(case, _)| case.to_string()).collect(),
+                nullable,
+            )),
+            _ => None,
+        },
+        Some(Type::Union(literals)) => Some((
+            format!("@{attr_name}"),
+            literals.iter().map(|lit| lit.to_string()).collect(),
+            nullable,
+        )),
+        Some(Type::Scalar(_, ValueKind::Bool)) => Some((
+            "Bool".to_owned(),
+            vec!["true".to_owned(), "false".to_owned()],
+            nullable,
+        )),
+        _ => None,
     }
 }
 

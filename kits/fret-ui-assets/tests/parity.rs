@@ -40,6 +40,9 @@ fn tags() -> Vec<CustomTagSpec> {
         "fret-grid",
         "fret-inspector",
         "fret-devtools",
+        "fret-game",
+        "fret-graph",
+        "fret-timeline",
     ]
     .into_iter()
     .flat_map(kit_tags)
@@ -60,6 +63,9 @@ fn kit_tags(kit: &str) -> &'static [CustomTagSpec] {
         "fret-grid" => &[DATA_GRID_TAG],
         "fret-inspector" => &INSPECTOR_TAGS,
         "fret-devtools" => fret_devtools::DevToolsParts::TAGS,
+        "fret-game" => fret_game::mount::GAME_TAGS,
+        "fret-graph" => &[fret_graph::GRAPH_CANVAS_TAG],
+        "fret-timeline" => fret_timeline::TIMELINE_TAGS,
         _ => panic!("unknown kit {kit} in builtin asset manifest"),
     }
 }
@@ -271,7 +277,7 @@ fn manifest_describes_the_static_bytes_and_revisions() {
             &["fret-base", "fret-datetime", "fret-grid", "fret-table"][..],
         ),
         ("@fret-ui/game", &[][..]),
-        ("@fret-ui/hud", &["fret-base"][..]),
+        ("@fret-ui/hud", &["fret-base", "fret-game"][..]),
         ("@fret-ui/icons", &[][..]),
         (
             "@fret-ui/stories",
@@ -279,14 +285,24 @@ fn manifest_describes_the_static_bytes_and_revisions() {
                 "fret-base",
                 "fret-datetime",
                 "fret-devtools",
+                "fret-game",
+                "fret-graph",
                 "fret-grid",
                 "fret-inspector",
                 "fret-table",
+                "fret-timeline",
             ][..],
         ),
         (
             "@fret-ui/studio",
-            &["fret-base", "fret-grid", "fret-inspector"][..],
+            &[
+                "fret-base",
+                "fret-graph",
+                "fret-grid",
+                "fret-inspector",
+                "fret-table",
+                "fret-timeline",
+            ][..],
         ),
     ];
     assert_eq!(
@@ -459,12 +475,16 @@ fn story_sources_are_executable_embedded_documents() {
             "@fret-ui/stories/app/pin_input.fret",
             "@fret-ui/stories/app/surfaces.fret",
             "@fret-ui/stories/app/tag_input.fret",
+            "@fret-ui/stories/app/virtual_collections.fret",
             "@fret-ui/stories/app/workspace.fret",
             "@fret-ui/stories/coexistence.fret",
+            "@fret-ui/stories/game/combat_and_rpg.fret",
+            "@fret-ui/stories/game/hud_kit_suite.fret",
             "@fret-ui/stories/game/pause_menu.fret",
             "@fret-ui/stories/game/tactical_hud.fret",
             "@fret-ui/stories/game/transition_curtain.fret",
             "@fret-ui/stories/hud/mission.fret",
+            "@fret-ui/stories/studio/canvas_workspace.fret",
             "@fret-ui/stories/studio/editors.fret",
             "@fret-ui/stories/studio/inspector_scale.fret",
             "@fret-ui/stories/studio/tools.fret",

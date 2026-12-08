@@ -64,6 +64,9 @@ fn tags() -> Vec<CustomTagSpec> {
             fret_inspector::asset::ASSET_PICKER_TAG,
         ])
         .chain(fret_devtools::DevToolsParts::TAGS.iter().copied())
+        .chain(fret_game::mount::GAME_TAGS.iter().copied())
+        .chain([fret_graph::GRAPH_CANVAS_TAG])
+        .chain(fret_timeline::TIMELINE_TAGS.iter().copied())
         .collect()
 }
 
@@ -490,11 +493,12 @@ const APP_FILES: &[&str] = &[
     "date_time_picker",
     "time_picker",
 ];
-const STUDIO_FILES: [&str; 21] = [
+const STUDIO_FILES: [&str; 24] = [
     "inspector_section",
     "property_row",
     "scrub_number",
     "vec3_row",
+    "vec_rows",
     "tree_outliner",
     "asset_grid",
     "log_console",
@@ -512,6 +516,8 @@ const STUDIO_FILES: [&str; 21] = [
     "canvas_editors",
     "command_palette",
     "data_table",
+    "node_graph",
+    "timeline_editor",
 ];
 const STUDIO_WORKBENCH_FILES: [&str; 6] = [
     "devtools",

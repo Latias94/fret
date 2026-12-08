@@ -1,0 +1,160 @@
+@fret(1)
+
+import "property_row.fret"
+import "scrub_number.fret"
+
+layer components {
+    style (.studio-vector-axes) {
+        width: 100%
+        min-width: 0px
+        gap: $(space.xs) / 4
+        bg: $(border.control)
+        border-width: 1
+        border-color: $(border.control)
+        radius: $(radius.sm)
+        clip-children: true
+        @transition(border-color, 80ms, "ease-out")
+    }
+    style (.studio-vector-axes:hover:not(:focus-within)) {
+        border-color: $(border.strong)
+    }
+    style (.studio-vector-axes:active:not(:focus-within)) {
+        border-color: $(border.strong)
+        @transition(border-color, 0ms, "linear")
+    }
+    style (.studio-vector-axes:focus-within) {
+        border-color: $(border.focus)
+    }
+    style (.studio-vector-axes:focus-visible-within) {
+        ring-width: 2
+        ring-offset: 1
+        ring-color: $(border.focus)
+    }
+}
+
+template VectorRow {
+    param label: String
+    param label_width: Length
+    param label_max_width: Length?
+    param four_axes: Bool = false
+    param inout x: Number? = null
+    param inout y: Number? = null
+    param inout z: Number? = null
+    param inout w: Number? = null
+    param step: Number?
+    param precision: Int
+    param drag_speed: Number
+    param proportional: Bool
+    param wrap_around: Bool
+    param read_only: Bool
+    param disabled: Bool
+    param reason: String
+    forward root: Props<Layout, Paint, A11y>
+
+    PropertyRow(
+        label: label,
+        label_width: label_width,
+        label_max_width: label_max_width,
+        reflow: true,
+        read_only: read_only,
+        disabled: disabled,
+        reason: reason,
+    ) ...root {
+        slot control(reason_ref) {
+            grid @container(axis: inline) export @part(axes) {
+                key: "vector-axes"
+                class: "studio-vector-axes"
+                grid-template-columns: four_axes && $(self.width) >= 224px ? "repeat(4, minmax(0, 1fr))" : "repeat(2, minmax(0, 1fr))"
+                ScrubNumber(
+                    target <=>? x, label: "X", axis: "x", indicator: $(axis.x.base),
+                    accessible_name: f"{label} X", reason_ref: reason_ref,
+                    compact: true, joined: true, feedback: false, scrub_group: "vector",
+                    step: step, precision: precision, drag_speed: drag_speed,
+                    proportional: proportional, wrap_around: wrap_around,
+                    read_only: read_only, disabled: disabled,
+                )
+                ScrubNumber(
+                    target <=>? y, label: "Y", axis: "y", indicator: $(axis.y.base),
+                    accessible_name: f"{label} Y", reason_ref: reason_ref,
+                    compact: true, joined: true, feedback: false, scrub_group: "vector",
+                    step: step, precision: precision, drag_speed: drag_speed,
+                    proportional: proportional, wrap_around: wrap_around,
+                    read_only: read_only, disabled: disabled,
+                )
+                if (four_axes) {
+                    ScrubNumber(
+                        target <=>? z, label: "Z", axis: "z", indicator: $(axis.z.base),
+                        accessible_name: f"{label} Z", reason_ref: reason_ref,
+                        compact: true, joined: true, feedback: false, scrub_group: "vector",
+                        step: step, precision: precision, drag_speed: drag_speed,
+                        proportional: proportional, wrap_around: wrap_around,
+                        read_only: read_only, disabled: disabled,
+                    )
+                    ScrubNumber(
+                        target <=>? w, label: "W", axis: "w", indicator: $(axis.w.base),
+                        accessible_name: f"{label} W", reason_ref: reason_ref,
+                        compact: true, joined: true, feedback: false, scrub_group: "vector",
+                        step: step, precision: precision, drag_speed: drag_speed,
+                        proportional: proportional, wrap_around: wrap_around,
+                        read_only: read_only, disabled: disabled,
+                    )
+                }
+            }
+        }
+    }
+}
+
+export template Vec2Row {
+    param label: String = "Offset"
+    param label_width: Length = 34%
+    param label_max_width: Length? = null
+    param inout value: Vec2? = null
+    param inout x: Number? = null
+    param inout y: Number? = null
+    param step: Number? = null
+    param precision: Int = 2
+    param drag_speed: Number = 0.01
+    param proportional: Bool = false
+    param wrap_around: Bool = false
+    param read_only: Bool = false
+    param disabled: Bool = false
+    param reason: String = ""
+    forward root: Props<Layout, Paint, A11y>
+
+    VectorRow(
+        label: label, label_width: label_width, label_max_width: label_max_width,
+        x <=>? (x ?? value[0]), y <=>? (y ?? value[1]),
+        step: step, precision: precision, drag_speed: drag_speed,
+        proportional: proportional, wrap_around: wrap_around,
+        read_only: read_only, disabled: disabled, reason: reason,
+    ) ...root
+}
+
+export template Vec4Row {
+    param label: String = "Rotation"
+    param label_width: Length = 34%
+    param label_max_width: Length? = null
+    param inout value: Vec4? = null
+    param inout x: Number? = null
+    param inout y: Number? = null
+    param inout z: Number? = null
+    param inout w: Number? = null
+    param step: Number? = null
+    param precision: Int = 2
+    param drag_speed: Number = 0.01
+    param proportional: Bool = false
+    param wrap_around: Bool = false
+    param read_only: Bool = false
+    param disabled: Bool = false
+    param reason: String = ""
+    forward root: Props<Layout, Paint, A11y>
+
+    VectorRow(
+        label: label, label_width: label_width, label_max_width: label_max_width,
+        four_axes: true,
+        x <=>? (x ?? value[0]), y <=>? (y ?? value[1]), z <=>? (z ?? value[2]), w <=>? (w ?? value[3]),
+        step: step, precision: precision, drag_speed: drag_speed,
+        proportional: proportional, wrap_around: wrap_around,
+        read_only: read_only, disabled: disabled, reason: reason,
+    ) ...root
+}

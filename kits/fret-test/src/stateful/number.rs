@@ -173,6 +173,23 @@ impl NumberEditor {
             Some(&WriteIssue::Rejected(rejection())),
             "rejection reason lost"
         );
+        if ui.tree.focused() != Some(node(ui, "editor")) {
+            assert_eq!(
+                visible_text(ui),
+                self.accepted.to_string(),
+                "blurred rejection failed to restore accepted value"
+            );
+            assert_eq!(
+                state(ui).edit_key(),
+                None,
+                "blurred rejection left a live draft transaction"
+            );
+            self.draft = None;
+            self.retired = Some(key);
+            self.issue = Some(Issue::Rejected);
+            observed.rejected_receipts += 1;
+            return;
+        }
         let draft = self.draft.as_mut().unwrap();
         assert_eq!(
             visible_text(ui),
@@ -265,6 +282,37 @@ impl NumberEditor {
 
     pub(super) fn has_pending(&self) -> bool {
         self.pending().is_some()
+    }
+
+    pub(super) fn on_scrub_cancelled(&mut self) {
+        self.issue = None;
+    }
+
+    pub(super) fn on_programmatic_blur(&mut self, ui: &FretTester) {
+        if self.draft.as_ref().is_some_and(|draft| !draft.submitted)
+            && ui.tree.focused() != Some(node(ui, "editor"))
+        {
+            let draft = self.draft.take().unwrap();
+            self.retired = Some(draft.key);
+            if !matches!(self.issue, Some(Issue::Rejected)) {
+                self.issue = None;
+            }
+        }
+    }
+
+    pub(super) fn on_dispatch_blur(&mut self, ui: &FretTester, was_focused: bool) {
+        if was_focused
+            && self.draft.as_ref().is_some_and(|draft| !draft.submitted)
+            && ui.tree.focused() != Some(node(ui, "editor"))
+        {
+            if matches!(self.issue, Some(Issue::Rejected)) {
+                let draft = self.draft.take().unwrap();
+                self.retired = Some(draft.key);
+            } else if let Some(draft) = self.draft.as_mut() {
+                draft.submitted = true;
+                self.issue = None;
+            }
+        }
     }
 
     pub(super) fn ime_external_replace(
