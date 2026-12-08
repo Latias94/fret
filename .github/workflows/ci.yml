@@ -298,10 +298,18 @@ jobs:
       - name: Build workspace and companion archives without compiling them
         run: |
           cargo package --workspace --locked --no-verify --target-dir target/ci-package \
-            --config 'patch.crates-io.fret-dockspace.path="kits/fret-dockspace"'
+            --config 'patch.crates-io.fret-dockspace.path="kits/fret-dockspace"' \
+            --config 'patch.crates-io.dockspace.git="https://github.com/Latias94/dockspace.git"' \
+            --config 'patch.crates-io.dockspace.branch="main"' \
+            --config 'patch.crates-io.dockspace_chrome.git="https://github.com/Latias94/dockspace.git"' \
+            --config 'patch.crates-io.dockspace_chrome.branch="main"'
           # Core crates and sibling kits are unpublished until release; resolve normalized manifests locally.
           cargo package --manifest-path kits/Cargo.toml -p fret-datetime -p fret-dockspace -p fret-game -p fret-graph -p fret-timeline -p fret-ui-assets -p fret-bindgen -p fret-cli -p fret-lsp -p fret-table -p fret-grid -p fret-test -p fret-tooling \
             --locked --no-verify --target-dir target/ci-package-kits \
+            --config 'patch.crates-io.dockspace.git="https://github.com/Latias94/dockspace.git"' \
+            --config 'patch.crates-io.dockspace.branch="main"' \
+            --config 'patch.crates-io.dockspace_chrome.git="https://github.com/Latias94/dockspace.git"' \
+            --config 'patch.crates-io.dockspace_chrome.branch="main"' \
             --config 'patch.crates-io.fret-base.path="crates/fret-base"' \
             --config 'patch.crates-io.fret-a11y.path="crates/fret-a11y"' \
             --config 'patch.crates-io.fret-cpu.path="crates/fret-cpu"' \
