@@ -369,6 +369,7 @@ impl WgpuUiRenderer {
                     stroke_width,
                     tint_color_glyphs,
                 } => {
+                    let raw_source = source;
                     let source = resolve_glyph_run(list, source)?;
                     if hidden || clip.rect.is_empty() || matches!(source, GlyphSource::Text([], _))
                     {
@@ -385,13 +386,14 @@ impl WgpuUiRenderer {
                     };
                     pass.consulted_atlas = true;
                     let private = matches!(source, GlyphSource::Text(_, true));
-                    let color = color.to_array();
+                    let base_color = color.to_array();
                     let clipped_bounds = |geometry: &Geometry, bounds| {
                         geometry.clipped_bounds(Bounds::from_rect(bounds), clip, transform)
                     };
                     let mut emit = |geometry: &mut Geometry,
                                     tile: Option<crate::atlas::Tile>,
-                                    clipped: Option<Bounds>| {
+                                    clipped: Option<Bounds>,
+                                    glyph_color: [f32; 4]| {
                         if let (Some(tile), Some(clipped)) = (tile, clipped) {
                             use fret_render::glyph::{GlyphMaskKind, GlyphMaskMeta};
                             let mask = if tint_color_glyphs
@@ -413,7 +415,7 @@ impl WgpuUiRenderer {
                                 None,
                                 |_, clip| GlyphInstance {
                                     bounds: tile.bounds,
-                                    color,
+                                    color: glyph_color,
                                     meta: [
                                         clip,
                                         tile.texels[0],
@@ -461,7 +463,20 @@ impl WgpuUiRenderer {
                             } else {
                                 public_atlas
                             };
-                            for &glyph in glyphs {
+                            let modulations = list.glyph_modulations(raw_source);
+                            let modulate_fill = stroke_width == 0.0 && !tint_color_glyphs;
+                            for (index, &glyph) in glyphs.iter().enumerate() {
+                                let glyph_color = if let Some(sample) =
+                                    modulations.and_then(|slice| slice.get(index))
+                                {
+                                    let modulated = sample.apply(color, modulate_fill);
+                                    if !modulated.a.is_finite() || modulated.a <= 0.0 {
+                                        continue;
+                                    }
+                                    modulated.to_array()
+                                } else {
+                                    base_color
+                                };
                                 geometry.check_sandbox_flux(pass)?;
                                 let glyph = fret_render::PositionedGlyph {
                                     x: glyph.x + offset[0],
@@ -480,7 +495,7 @@ impl WgpuUiRenderer {
                                         clipped.is_some()
                                     },
                                 )?;
-                                emit(geometry, tile, clipped);
+                                emit(geometry, tile, clipped, glyph_color);
                             }
                         }
                         GlyphSource::Icon(icon, bounds) => {
@@ -500,7 +515,7 @@ impl WgpuUiRenderer {
                                     clipped.is_some()
                                 },
                             )?;
-                            emit(geometry, tile, clipped);
+                            emit(geometry, tile, clipped, base_color);
                         }
                     }
                 }

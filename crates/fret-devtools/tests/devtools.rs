@@ -1104,6 +1104,7 @@ fn store_edits_feed_the_dag_and_private_values_stay_out_of_store_and_events() {
             seat: SeatId::PRIMARY,
             screen_pos: [0.0; 2],
             param: None,
+            subframe_offset_s: 0.0,
         },
     );
     assert!(tap.records(EventFilter::Edit).all(|entry| matches!(

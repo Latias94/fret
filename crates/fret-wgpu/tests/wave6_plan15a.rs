@@ -8,8 +8,8 @@ use std::{
 
 use fret_render::{
     AlphaMode, BlendMode, ClipShape, Color, ColorTransfer, Corners, DamageRegion, DrawCmd,
-    DrawList, FontScope, FontSource, GlyphKey, PositionedGlyph, Rect, SurfaceMapping, TextureId,
-    UiSurface, UvRect, font_resolver, next_font_namespace,
+    DrawList, FontScope, FontSource, GlyphKey, GlyphModulation, PositionedGlyph, Rect,
+    SurfaceMapping, TextureId, UiSurface, UvRect, font_resolver, next_font_namespace,
 };
 use fret_wgpu::{
     BackdropSource, ExternalTextureDesc, FrameStats, GpuAdmissionResource, PassTargetKey,
@@ -922,5 +922,77 @@ fn sandbox_rejects_excessive_fill_and_filter_work_before_encoding() {
     );
     if let Some(pixels) = gpu.submit::<[u8; 4]>(encoder, &output).1 {
         assert_eq!(pixels[0], [255, 0, 0, 255]);
+    }
+}
+
+#[test]
+fn batched_per_glyph_modulation_renders_distinct_colors_in_one_draw_cmd() {
+    let mut gpu = Gpu::new();
+    let mut state = gpu.renderer.create_pass_state();
+    let mut list = DrawList::new();
+    let font_data = font_test_data::AHEM;
+    let fonts = font_resolver(|_| Some(font(font_data)));
+    let id = swash::FontRef::from_index(font_data, 0)
+        .unwrap()
+        .charmap()
+        .map('A');
+    let glyphs = [
+        glyph(0, id, 24, [8.0, 48.0]),
+        glyph(0, id, 24, [48.0, 48.0]),
+        glyph(0, id, 24, [88.0, 48.0]),
+    ];
+    let source = list.append_modulated_glyphs_at(&glyphs, [0.0, 0.0], |index| match index {
+        0 => (
+            [0.0, 0.0],
+            GlyphModulation {
+                color_scale: [1.0, 0.0, 0.0, 1.0],
+            },
+        ),
+        1 => (
+            [0.0, 0.0],
+            GlyphModulation {
+                color_scale: [0.0, 0.0, 1.0, 1.0],
+            },
+        ),
+        _ => (
+            [0.0, 0.0],
+            GlyphModulation {
+                color_scale: [1.0, 1.0, 1.0, 0.0],
+            },
+        ),
+    });
+    list.push(DrawCmd::GlyphRun {
+        source,
+        color: Color::WHITE,
+        offset: [0.0, 0.0],
+        stroke_width: 0.0,
+        tint_color_glyphs: false,
+    });
+    assert_eq!(list.commands().len(), 1);
+    let stats = gpu
+        .renderer
+        .prepare_with_resolver(&mut state, &gpu.queue, &list, TARGET, surface(SIZE), &fonts)
+        .unwrap();
+    assert_eq!(stats.glyph_instances, 2);
+    let output = color_target(&gpu, SIZE, SDR);
+    let mut encoder = gpu.encoder();
+    gpu.record(
+        &mut encoder,
+        &state,
+        &output,
+        wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+        None,
+    );
+    if let Some(pixels) = gpu.submit::<[u8; 4]>(encoder, &output).1 {
+        let sample = |x: u32, y: u32| pixels[(y * SIZE[0] + x) as usize];
+        let red = sample(20, 40);
+        let blue = sample(60, 40);
+        let hidden = sample(100, 40);
+        assert!(red[0] > 200 && red[2] < 10 && red[3] > 200, "red={red:?}");
+        assert!(
+            blue[2] > 200 && blue[0] < 10 && blue[3] > 200,
+            "blue={blue:?}"
+        );
+        assert_eq!(hidden, [0, 0, 0, 0], "hidden={hidden:?}");
     }
 }
