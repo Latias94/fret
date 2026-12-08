@@ -371,6 +371,11 @@ impl FretTester {
         self.scale_factor
     }
 
+    #[cfg(any(feature = "stateful", all(test, feature = "surface-audit")))]
+    pub(crate) fn viewport(&self) -> ViewportMetrics {
+        self.viewport
+    }
+
     /// Presents the next frame as a screen overlay, enabling pixel snapping and screen glass.
     /// The default presents to an offscreen texture.
     pub fn set_screen_overlay(&mut self, enabled: bool) {

@@ -263,6 +263,155 @@ impl NumberEditor {
         state(ui).edit_key()
     }
 
+    pub(super) fn has_pending(&self) -> bool {
+        self.pending().is_some()
+    }
+
+    pub(super) fn ime_external_replace(
+        &mut self,
+        ui: &mut FretTester,
+        value: u8,
+        observed: &mut Observations,
+    ) {
+        if self.pending().is_some() {
+            return;
+        }
+        let editor = node(ui, "editor");
+        if !ui.tree.set_focus_in(ui.root(), editor) {
+            return;
+        }
+        if !ui
+            .dispatch(InputEvent::ImePreedit {
+                text: "测试".into(),
+                selection_utf16: None,
+            })
+            .consumed
+        {
+            return;
+        }
+        assert!(
+            ui.tree.marked_range_utf16(editor).is_some(),
+            "IME preedit failed to mark numeric editor"
+        );
+        // External host replacement while composition is live must not clobber preedit.
+        let mut next = (self.host + 1 + (value % 49)) % 101;
+        if next == self.accepted {
+            next = (next + 1) % 101;
+        }
+        self.write(ui, next);
+        ui.pump(std::time::Duration::from_millis(8)).unwrap();
+        assert!(
+            ui.tree.marked_range_utf16(editor).is_some(),
+            "external host write clobbered active numeric IME preedit"
+        );
+        // AccessKit mutations must be blocked while IME composition is live.
+        if let Some(handled) = ui.dispatch_surface_audit_accesskit_action(
+            editor,
+            fret_a11y::accesskit::Action::Increment,
+            None,
+        ) {
+            assert!(
+                !handled,
+                "AccessKit Increment bypassed active IME preedit guard"
+            );
+        }
+        // Stale retired receipts must remain ignored during active IME composition.
+        self.stale(ui, observed);
+        assert!(
+            ui.dispatch(key(KeyCode::Escape)).consumed,
+            "Escape failed to cancel numeric IME preedit"
+        );
+        assert!(
+            ui.tree.marked_range_utf16(editor).is_none(),
+            "cancelled numeric IME preedit left a marked range"
+        );
+        // Re-project the settled numeric display after IME cancellation.
+        ui.pump(std::time::Duration::from_millis(8)).unwrap();
+        observed.ime_external_replaces += 1;
+    }
+
+    pub(super) fn apply_accesskit_action(
+        &mut self,
+        ui: &mut FretTester,
+        mode: u8,
+        observed: &mut Observations,
+    ) -> bool {
+        if self.pending().is_some() || self.draft.is_some() {
+            return false;
+        }
+        let editor = node(ui, "editor");
+        let (action, data, expected) = match mode % 3 {
+            0 if self.accepted < 100 => (
+                fret_a11y::accesskit::Action::Increment,
+                None,
+                self.accepted + 1,
+            ),
+            1 if self.accepted > 0 => (
+                fret_a11y::accesskit::Action::Decrement,
+                None,
+                self.accepted - 1,
+            ),
+            _ => {
+                let target = if self.accepted == 50 { 42 } else { 50 };
+                (
+                    fret_a11y::accesskit::Action::SetValue,
+                    Some(fret_a11y::accesskit::ActionData::NumericValue(f64::from(
+                        target,
+                    ))),
+                    target,
+                )
+            }
+        };
+        let Some(handled) = ui.dispatch_surface_audit_accesskit_action(editor, action, data) else {
+            return false;
+        };
+        if !handled {
+            return false;
+        }
+        let actions = ui.take_output().actions;
+        let commit = actions.iter().find(|act| {
+            matches!(
+                act,
+                UiAction::SetPath {
+                    phase: EditPhase::Commit,
+                    path,
+                    ..
+                } if *path == self.path
+            )
+        });
+        let Some(commit) = commit else {
+            return false;
+        };
+        let UiAction::SetPath { source_kind, .. } = *commit else {
+            unreachable!()
+        };
+        let edit_key = ui
+            .base
+            .edit_key_for_action(commit)
+            .expect("AccessKit numeric commit receipt key");
+        let revision = ui.store.revision(self.path).unwrap_or_default() + 1;
+        assert!(
+            ui.base.acknowledge_write(
+                &mut ui.tree,
+                &mut ui.store,
+                edit_key,
+                WriteOutcome::Accepted {
+                    canonical: value(expected),
+                    revision,
+                },
+            ),
+            "AccessKit numeric receipt was rejected"
+        );
+        self.retired = Some(edit_key);
+        self.accepted = expected;
+        self.receipt_revision = Some(revision);
+        self.source = source_kind;
+        self.issue = None;
+        self.draft = None;
+        observed.accesskit_actions += 1;
+        true
+    }
+
     fn pending(&self) -> Option<EditKey> {
         self.draft
             .as_ref()

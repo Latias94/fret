@@ -118,6 +118,7 @@ impl InputCapture {
             if capturing {
                 trig_proj.attr("data-capturing", "true");
             }
+            trig_proj.semantics.actions = crate::projector::activatable(true);
             projector.project(tree, &SPEC, trigger, Some(TRIGGER), trig_proj);
             tree.set_control_focus_mode(trigger, Some(FocusMode::All));
             tree.set_control_keys(trigger, ControlKeys::SPACE.union(ControlKeys::ENTER));
@@ -335,6 +336,27 @@ impl InputCapture {
             reason,
         );
         runtime.project(tree, id);
+    }
+
+    pub(in crate::runtime) fn arm_semantic(
+        runtime: &mut BaseRuntime,
+        tree: &mut UiTree,
+        id: ControlId,
+        surface: NodeId,
+        seat: SeatId,
+    ) -> bool {
+        let Some(control) = runtime.controls.get(id) else {
+            return false;
+        };
+        let trigger = control.part(TRIGGER).unwrap_or(control.root);
+        let _ = tree.set_focus_for_seat(surface, seat, trigger);
+        if let Behavior::InputCapture(capture) = &mut runtime.controls[id].behavior {
+            capture.armed = Some(ArmedCapture { surface, seat });
+        } else {
+            return false;
+        }
+        runtime.project(tree, id);
+        true
     }
 
     pub(in crate::runtime) fn route(

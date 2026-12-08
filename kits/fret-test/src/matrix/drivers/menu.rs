@@ -1,6 +1,8 @@
-use fret_core::{ActiveInputDevice, InputEvent, KeyCode};
+use fret_core::{
+    ActiveInputDevice, InputEvent, KeyCode, PointerButton, PointerId, input::PointerPhase,
+};
 
-use super::{activate, choose_item, key};
+use super::{activate, choose_item, key, pointer, release};
 use crate::matrix::{MatrixSession, Modality, StepError};
 
 /// Drives a menu trigger and its roving entries.
@@ -21,7 +23,26 @@ impl MenuDriver<'_> {
     /// Uses the trigger to dismiss pointer and AccessKit menus, and cancel for navigation devices.
     pub fn dismiss(self, session: &mut MatrixSession<'_>) -> Result<(), StepError> {
         match session.modality() {
-            Modality::Mouse | Modality::Touch => activate(session, self.trigger),
+            Modality::Mouse | Modality::Touch => {
+                // While a menu popup is open its dismiss layer occludes the trigger, so resolve
+                // the trigger center without requiring an unobstructed hit on the trigger itself.
+                let target = session.node(self.trigger)?;
+                let pointer = pointer(session.modality()).expect("pointer modality");
+                let point = session
+                    .tester()
+                    .gesture_point_for_node(target, pointer, false)?;
+                if pointer == PointerId::Mouse {
+                    session.dispatch(
+                        &format!("hover {}", self.trigger),
+                        PointerPhase::Move([0.0; 2]).at(pointer, point),
+                    )?;
+                }
+                session.dispatch(
+                    &format!("press {}", self.trigger),
+                    PointerPhase::Down(PointerButton::Primary).at(pointer, point),
+                )?;
+                release(session, self.trigger, pointer, point)
+            }
             Modality::AccessKit => session.accesskit_action(
                 &format!("dismiss {}", self.trigger),
                 session.node(self.trigger)?,

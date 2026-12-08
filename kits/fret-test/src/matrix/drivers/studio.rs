@@ -73,3 +73,26 @@ impl ScrubberDriver<'_> {
         }
     }
 }
+
+/// Drives tree view focus and item selection across pointer, keyboard, gamepad, and AccessKit.
+#[derive(Clone, Copy, Debug)]
+pub struct TreeViewDriver<'a> {
+    pub root: &'a str,
+}
+
+impl TreeViewDriver<'_> {
+    pub fn enter(self, session: &mut MatrixSession<'_>) -> Result<(), StepError> {
+        if matches!(
+            session.modality(),
+            Modality::Mouse | Modality::Touch | Modality::AccessKit
+        ) {
+            Ok(())
+        } else {
+            focus(session, self.root)
+        }
+    }
+
+    pub fn select(self, session: &mut MatrixSession<'_>, row: &str) -> Result<(), StepError> {
+        super::choose_item(session, row)
+    }
+}

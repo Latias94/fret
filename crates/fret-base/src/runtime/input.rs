@@ -850,8 +850,48 @@ impl BaseRuntime {
                 && let Some(id) = self.part_owner(node).map(|owner| owner.control)
             {
                 self.sync_collection_editor_text(tree, id, node);
+                if self.number_input(node).is_some() {
+                    self.project(tree, id);
+                }
             }
             return;
+        }
+        if self.controls.iter().any(|(_, control)| {
+            matches!(
+                &control.behavior,
+                Behavior::InputCapture(capture) if capture.is_armed()
+            )
+        }) {
+            let mut intercept = RoutedInput {
+                tree,
+                store,
+                surface,
+                event,
+                before: snapshot.focus,
+                target: response.target,
+                composing: snapshot.composing,
+                ime_commit: snapshot.ime_commit,
+                confirmed_field_edit: false,
+                capture_before: snapshot.capture,
+                capture_token_before: snapshot.capture_token,
+                gesture_before: snapshot.gesture,
+                hit_filter: filter,
+                defer_dismissals,
+                physical_pointer: snapshot.physical_pointer,
+                pointer_device: snapshot.pointer_device,
+                cleanup_only: false,
+            };
+            if super::input_capture::InputCapture::intercept_armed(self, &mut intercept) {
+                response.consumed = true;
+                if matches!(
+                    response.verdict,
+                    InputRoutingVerdict::PassToEngine | InputRoutingVerdict::CleanupOnly
+                ) {
+                    response.verdict = InputRoutingVerdict::ControlDefault;
+                }
+                self.settle_logical_focus(tree);
+                return;
+            }
         }
         let gamepad_axis_for_ui = matches!(event, InputEvent::GamepadAxis { .. })
             && tree.window_has_focus(surface)
@@ -1005,14 +1045,6 @@ impl BaseRuntime {
             pointer_device,
             cleanup_only: false,
         };
-        if super::input_capture::InputCapture::intercept_armed(self, &mut input) {
-            response.consumed = true;
-            if response.verdict == InputRoutingVerdict::PassToEngine {
-                response.verdict = InputRoutingVerdict::ControlDefault;
-            }
-            self.settle_logical_focus(tree);
-            return;
-        }
         let text_edit = self.route_text_field(&mut input, pin_paste);
         input.confirmed_field_edit |= text_edit;
         let collection_first = self.collection_enter_precedes_form(&input);
@@ -1160,6 +1192,7 @@ impl BaseRuntime {
         };
         self.cleanup_range_drags(&mut input);
         let mut consumed = self.cleanup_choices(&mut input);
+        consumed |= super::slot_transfer::SlotTransfer::cleanup(self, &mut input);
         self.cleanup_tab_presses(&mut input);
         if matches!(
             event,
@@ -1331,6 +1364,36 @@ impl BaseRuntime {
                 };
             }
             match (request.action, self.controls[id].spec.kind) {
+                (SemanticsActions::ACTIVATE, ControlKind::Typewriter) => {
+                    let handled = super::typewriter::Typewriter::activate_semantic(
+                        self, tree, id, surface, target, seat,
+                    );
+                    return SemanticDispatch {
+                        handled,
+                        edit_key: None,
+                        consumed_activate: handled,
+                    };
+                }
+                (SemanticsActions::ACTIVATE, ControlKind::InputCapture) => {
+                    let handled = super::input_capture::InputCapture::arm_semantic(
+                        self, tree, id, surface, seat,
+                    );
+                    return SemanticDispatch {
+                        handled,
+                        edit_key: None,
+                        consumed_activate: handled,
+                    };
+                }
+                (SemanticsActions::ACTIVATE, ControlKind::SlotTransfer) => {
+                    let handled = super::slot_transfer::SlotTransfer::activate_semantic(
+                        self, tree, id, surface, target, seat,
+                    );
+                    return SemanticDispatch {
+                        handled,
+                        edit_key: None,
+                        consumed_activate: handled,
+                    };
+                }
                 (SemanticsActions::ACTIVATE, ControlKind::HoldButton) => {
                     let (handled, edit_key) = self.confirm_hold(
                         tree,

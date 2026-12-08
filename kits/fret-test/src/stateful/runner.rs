@@ -2,13 +2,14 @@ use std::time::Duration;
 
 use fret_base::{ControlEvent, ControlInput, WriteOutcome};
 use fret_core::{
-    ChangeSource, InputEvent, KeyCode, KeyStroke, NodeId, NodeKind, NodeStyle, PointerButton,
-    PointerId, SeatId, UiTree,
+    ActiveInputDevice, ChangeSource, InputEvent, KeyCode, KeyStroke, NavDirection, NodeId,
+    NodeKind, NodeStyle, PointerButton, PointerId, SeatId, UiTree,
     input::{GamepadAxis, PointerPhase},
     layout::{Length, ViewportMetrics},
 };
 use fret_data::{
-    BlueprintDraft, NodeAddress, PatchOp, SandboxPolicy, ValidationKind, parse_blueprint,
+    BlueprintDraft, NodeAddress, PatchOp, SandboxPolicy, SurfaceEnvironment, ValidationKind,
+    i18n::document_direction, parse_blueprint,
 };
 
 use super::{
@@ -105,6 +106,9 @@ struct Oracle {
     outline: VirtualTree,
     overlay: Option<Overlay>,
     drag_handle: NodeId,
+    high_contrast: bool,
+    rtl: bool,
+    reduced_motion: bool,
     observed: Observations,
 }
 
@@ -123,6 +127,9 @@ impl Oracle {
             outline,
             overlay: None,
             drag_handle,
+            high_contrast: false,
+            rtl: false,
+            reduced_motion: false,
             observed: Observations::default(),
         }
     }
@@ -177,10 +184,13 @@ impl Oracle {
                     })
                     .unwrap();
             }
-            ResizeViewport(value) => self.ui.set_viewport(ViewportMetrics::new([
-                186.0 + f32::from(value % 105),
-                200.0 + f32::from(value / 4),
-            ])),
+            ResizeViewport(value) => {
+                self.ui.set_viewport(ViewportMetrics::new([
+                    186.0 + f32::from(value % 105),
+                    200.0 + f32::from(value / 4),
+                ]));
+                self.sync_preferences();
+            }
             ListInsert { at, height } => {
                 self.observed.preserved_list_anchors +=
                     usize::from(self.list.insert(&mut self.ui, at, height))
@@ -265,6 +275,19 @@ impl Oracle {
             }
             RemovalStorm(count) => self.churn(count),
             GestureStorm(mode) => self.gesture_storm(mode),
+            SeatStorm(mode) => self.seat_storm(mode),
+            DragReloadEscape(mode) => self.drag_reload_escape(mode),
+            VirtualFilterCycle(mode) => {
+                self.list
+                    .filter_cycle(&mut self.ui, mode, &mut self.observed)
+            }
+            TogglePreferences(mask) => self.toggle_preferences(mask),
+            ImeExternalReplace(value) if !self.outline.editing() => self
+                .number
+                .ime_external_replace(&mut self.ui, value, &mut self.observed),
+            ImeExternalReplace(_) => {}
+            AccessKitAction(mode) if !self.outline.editing() => self.accesskit_action(mode),
+            AccessKitAction(_) => {}
             WriteCaption(value) => {
                 let path = self.ui.store.path("caption");
                 let text = [
@@ -496,5 +519,276 @@ impl Oracle {
         );
         self.drag_handle = spawn_drag_handle(&mut self.ui);
         self.observed.removal_storm |= count > 4096;
+    }
+
+    fn seat_storm(&mut self, mode: u8) {
+        let root = self.ui.root();
+        let all_seats = [SeatId(0), SeatId(1), SeatId(2), SeatId(3)];
+        let seat = if self.outline.editing() {
+            SeatId(1 + u32::from(mode % 3))
+        } else {
+            all_seats[usize::from(mode % 4)]
+        };
+        let before: [Option<NodeId>; 4] = all_seats.map(|id| self.ui.tree.focused_for_seat(id));
+
+        let candidates = [
+            self.drag_handle,
+            node(&self.ui, "outline"),
+            self.overlay
+                .as_ref()
+                .map_or(self.drag_handle, |layer| layer.anchor),
+            self.overlay
+                .as_ref()
+                .map_or(node(&self.ui, "outline"), |layer| layer.popup),
+        ];
+        let target = candidates[usize::from((mode >> 2) % 4)];
+        if self.ui.tree.kind(target).is_some()
+            && self.ui.tree.eligibility(target).is_focus_eligible()
+        {
+            let _ = self.ui.tree.set_focus_for_seat(root, seat, target);
+        }
+        let direction = match (mode >> 4) % 4 {
+            0 => NavDirection::Down,
+            1 => NavDirection::Up,
+            2 => NavDirection::Right,
+            _ => NavDirection::Left,
+        };
+        let _ = self.ui.dispatch(InputEvent::Navigate {
+            direction,
+            device: ActiveInputDevice::Gamepad,
+            seat,
+        });
+        let _ = self.ui.dispatch(InputEvent::GamepadAxis {
+            seat,
+            axis: GamepadAxis::LeftStickY,
+            value: if mode & 1 == 0 { 0.85 } else { -0.85 },
+        });
+        for (idx, other) in all_seats.into_iter().enumerate() {
+            if other != seat {
+                assert_eq!(
+                    self.ui.tree.focused_for_seat(other),
+                    before[idx],
+                    "seat {seat:?} disturbed independent seat {other:?} focus"
+                );
+            }
+        }
+        if (mode / 4) % 2 == 1 {
+            let pre_disconnect: [Option<NodeId>; 4] =
+                all_seats.map(|id| self.ui.tree.focused_for_seat(id));
+            self.ui.tree.clear_focus_for_seat(seat);
+            assert_eq!(
+                self.ui.tree.focused_for_seat(seat),
+                None,
+                "disconnected seat {seat:?} retained focus"
+            );
+            for (idx, other) in all_seats.into_iter().enumerate() {
+                if other != seat {
+                    assert_eq!(
+                        self.ui.tree.focused_for_seat(other),
+                        pre_disconnect[idx],
+                        "disconnecting {seat:?} disturbed seat {other:?}"
+                    );
+                }
+            }
+            self.observed.seat_disconnects += 1;
+            if (mode / 8) % 2 == 1 {
+                let _ = self.ui.dispatch(InputEvent::Navigate {
+                    direction: NavDirection::Down,
+                    device: ActiveInputDevice::Gamepad,
+                    seat,
+                });
+            }
+        }
+        self.observed.seat_storms += 1;
+    }
+
+    fn drag_reload_escape(&mut self, mode: u8) {
+        if self.outline.editing()
+            || self.number.edit_key(&self.ui).is_some()
+            || self.number.has_pending()
+        {
+            return;
+        }
+        let root = self.ui.root();
+        let grip = node(&self.ui, "grip");
+        let panel = node(&self.ui, "panel");
+        let bounds = self.ui.tree.visual_bounds(grip).unwrap();
+        let down = [
+            bounds.x + bounds.width / 2.0,
+            bounds.y + bounds.height / 2.0,
+        ];
+        if self.ui.tree.hit_test(root, down) != Some(grip) {
+            return;
+        }
+        let pointer = if mode & 1 == 0 {
+            PointerId::Mouse
+        } else {
+            PointerId::Touch(9)
+        };
+        if self.ui.tree.pointer_capture(pointer).is_some() || self.ui.tree.drag_session().is_some()
+        {
+            return;
+        }
+        let slop = self.ui.tree.gesture_slop(pointer);
+        let travel = slop + 14.0;
+        let moved = [down[0] + travel, down[1]];
+
+        let _ = self
+            .ui
+            .dispatch(PointerPhase::Down(PointerButton::Primary).at(pointer, down));
+        self.ui.pump(STORM_STEP).unwrap();
+        let _ = self
+            .ui
+            .dispatch(PointerPhase::Move([travel, 0.0]).at(pointer, moved));
+        let edit = self
+            .number
+            .edit_key(&self.ui)
+            .expect("drag_reload_escape crossed scrub slop");
+        assert!(
+            self.ui.tree.pointer_capture(pointer).is_some(),
+            "active drag lost pointer capture before reload"
+        );
+        self.ui.pump(STORM_STEP).unwrap();
+
+        let width = 44 + mode % 43;
+        let source = FIXTURE.replace("70%", &format!("{width}%"));
+        self.ui.reload(parse_blueprint(&source).unwrap()).unwrap();
+        assert_eq!(
+            node(&self.ui, "panel"),
+            panel,
+            "mid-drag reload changed keyed identity"
+        );
+        assert_eq!(
+            self.number.edit_key(&self.ui),
+            Some(edit),
+            "mid-drag compatible reload dropped active edit lease"
+        );
+        self.ui.pump(STORM_STEP).unwrap();
+
+        if (mode >> 1) & 1 == 0 {
+            let stroke = KeyStroke::logical(KeyCode::Escape, Default::default());
+            let _ = self.ui.dispatch(InputEvent::KeyDown {
+                stroke: stroke.clone(),
+                repeat: false,
+            });
+            let _ = self.ui.dispatch(InputEvent::KeyUp { stroke });
+        } else {
+            let _ = self.ui.dispatch(InputEvent::PointerCancel { id: pointer });
+        }
+        self.ui.pump(STORM_STEP).unwrap();
+        let _ = self
+            .ui
+            .dispatch(PointerPhase::Up(PointerButton::Primary).at(pointer, moved));
+        self.ui.pump(STORM_STEP).unwrap();
+
+        assert!(
+            self.number.edit_key(&self.ui).is_none(),
+            "drag_reload_escape left a live draft after cancel"
+        );
+        assert!(
+            self.ui.tree.pointer_capture(pointer).is_none(),
+            "drag_reload_escape leaked pointer capture after cancel"
+        );
+        self.observed.drag_reload_escapes += 1;
+    }
+
+    fn toggle_preferences(&mut self, mask: u8) {
+        let bits = if mask & 0b111 == 0 {
+            0b111
+        } else {
+            mask & 0b111
+        };
+        if bits & 1 != 0 {
+            self.high_contrast = !self.high_contrast;
+        }
+        if bits & 2 != 0 {
+            self.rtl = !self.rtl;
+        }
+        if bits & 4 != 0 {
+            self.reduced_motion = !self.reduced_motion;
+        }
+        self.sync_preferences();
+        self.ui.pump(STORM_STEP).unwrap();
+        assert_eq!(
+            self.ui.tree.root_direction().is_rtl(),
+            self.rtl,
+            "live RTL preference toggle failed"
+        );
+        assert_eq!(
+            self.ui.tree.reduced_motion(),
+            self.reduced_motion,
+            "live reduced-motion preference toggle failed"
+        );
+        self.observed.preference_toggles += 1;
+        if self
+            .overlay
+            .as_ref()
+            .is_some_and(|layer| self.ui.tree.layers().contains(layer.popup))
+        {
+            self.observed.preference_toggles_with_overlay += 1;
+        }
+    }
+
+    fn sync_preferences(&mut self) {
+        let locale = if self.rtl { Some("ar") } else { Some("en") };
+        self.ui
+            .store
+            .set_system_locale(locale, document_direction(locale));
+        let mut env = SurfaceEnvironment::new(
+            self.ui.viewport(),
+            self.ui.scale_factor(),
+            self.ui.scale_factor(),
+        );
+        env.high_contrast = self.high_contrast;
+        env.reduced_motion = Some(self.reduced_motion);
+        self.ui
+            .store
+            .set_surface_metrics(&self.ui.tree, self.ui.root(), env);
+        self.ui.tree.set_reduced_motion(self.reduced_motion);
+    }
+
+    fn accesskit_action(&mut self, mode: u8) {
+        use fret_a11y::accesskit::Action;
+
+        match mode % 5 {
+            0 => {
+                let target = if mode & 8 == 0 {
+                    node(&self.ui, "editor")
+                } else {
+                    self.drag_handle
+                };
+                if self
+                    .ui
+                    .dispatch_surface_audit_accesskit_action(target, Action::Focus, None)
+                    == Some(true)
+                {
+                    assert_eq!(
+                        self.ui.tree.focused(),
+                        Some(target),
+                        "AccessKit Focus did not focus target"
+                    );
+                    self.observed.accesskit_actions += 1;
+                }
+            }
+            1 => {
+                let target = self
+                    .overlay
+                    .as_ref()
+                    .filter(|layer| self.ui.tree.layers().contains(layer.popup))
+                    .map_or(self.drag_handle, |layer| layer.popup);
+                if self
+                    .ui
+                    .dispatch_surface_audit_accesskit_action(target, Action::Click, None)
+                    == Some(true)
+                {
+                    self.observed.accesskit_actions += 1;
+                }
+            }
+            step => {
+                let _ =
+                    self.number
+                        .apply_accesskit_action(&mut self.ui, step - 2, &mut self.observed);
+            }
+        }
     }
 }
