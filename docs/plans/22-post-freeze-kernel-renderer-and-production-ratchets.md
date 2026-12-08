@@ -95,8 +95,7 @@ Capture zero-syntax, ABI-preserving performance breakthroughs and production fai
 - **Compact tree-shakeable CLDR data pack (`kits/fret-fluent`, `kits/fret-datetime`)**: provide ~3–5 KB/locale formatting tables (decimal/grouping/currency/compact/list/relative-time + automatic `CalendarLocaleLabels`) without pulling multi-MB ICU4X blobs.
 - **Optional backlog crates (demand-driven, strictly outside `crates/`)**:
   - Host-layer signed `.fretb` provenance & crash-safe OTA (`kits/fret-package`: Ed25519 root -> scoped release-key certificates, monotonic revocations, `verify() -> VerifiedFretb` split from `accept_receipt()`, fail-closed critical capability flags; keeping `crates/fret-data` crypto-free).
-  - Dev-only loopback token-authenticated live inspect/preview (`fret dev <entry.fret> --limits ... --attach`) and optional pure-Rust structured document kernel (`kits/fret-rich-editor`).
-  - Minimal C-ABI host FFI wrapper + Android 16 KB ELF page-size alignment (`-Wl,-z,max-page-size=16384`) when opening non-Rust engine embedding.
+  - Dev-only loopback token-authenticated live inspect/preview (`fret dev <entry.fret> --limits ... --attach`) and optional pure-Rust structured document kernel (`kits/fret-rich-editor`). *(Non-`wgpu` C ABI `fret-ffi` and `fret-bevy` bridges are owned by [Plan 19c](19-api-hardening-typed-actions-and-downstream-ecosystem-bridges.md#track-19c--non-wgpu-c-abi-fret-ffi--external-downstream-ecosystem-bridges).)*
 
 ---
 
