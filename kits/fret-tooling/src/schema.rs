@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use fret_data::{
-    BlueprintEntry, BlueprintNode, PropExpr, SourceSpan, UiBlueprint, UiValue,
+    BlueprintEntry, BlueprintNode, PropExpr, SourceSpan, SymbolKind, UiBlueprint, UiValue,
+    VisibleBinding,
+    asset::{AssetUri, Visibility},
     blueprint::BlueprintManifest,
     patch::CustomTagSpec,
     schema::{
@@ -27,6 +29,21 @@ pub struct ProjectSchema {
     templates: BTreeMap<Declaration, Value>,
     #[serde(serialize_with = "map_values")]
     types: BTreeMap<Declaration, Value>,
+    #[serde(
+        serialize_with = "map_values",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    constants: BTreeMap<Declaration, Value>,
+    #[serde(
+        serialize_with = "map_values",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    functions: BTreeMap<Declaration, Value>,
+    #[serde(
+        serialize_with = "map_values",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    contexts: BTreeMap<Declaration, Value>,
     #[serde(serialize_with = "map_values")]
     themes: BTreeMap<Declaration, Value>,
     #[serde(serialize_with = "map_values")]
@@ -190,6 +207,9 @@ impl ProjectSchema {
             externs: BTreeMap::new(),
             templates: BTreeMap::new(),
             types: BTreeMap::new(),
+            constants: BTreeMap::new(),
+            functions: BTreeMap::new(),
+            contexts: BTreeMap::new(),
             themes: BTreeMap::new(),
             keyframes: BTreeMap::new(),
             tokens: BTreeMap::new(),
@@ -202,7 +222,9 @@ impl ProjectSchema {
     /// Adds declarations from an already loaded and compiled document and one of its manifests.
     pub fn add(&mut self, blueprint: &UiBlueprint, manifest: &BlueprintManifest) {
         for node in &blueprint.declarations {
-            self.declaration(blueprint, node, None, None);
+            if !matches!(node.tag.as_str(), "template" | "theme") {
+                self.declaration(blueprint, node, None, None);
+            }
         }
         self.add_exported_helpers(blueprint);
         for node in blueprint.declarations("extern") {
@@ -287,6 +309,9 @@ impl ProjectSchema {
         self.templates
             .values()
             .chain(self.types.values())
+            .chain(self.constants.values())
+            .chain(self.functions.values())
+            .chain(self.contexts.values())
             .chain(self.themes.values())
             .chain(self.keyframes.values())
             .chain(self.styles.values())
@@ -314,14 +339,59 @@ impl ProjectSchema {
     }
 
     fn add_exported_helpers(&mut self, blueprint: &UiBlueprint) {
-        let files = visible_module_files(blueprint);
-        for node in &blueprint.declarations {
+        let package_reexports = blueprint
+            .dependencies
+            .iter()
+            .flat_map(|source| &source.projection.imports)
+            .any(|edge| edge.visibility == Visibility::Package);
+        let nodes: BTreeMap<_, _> = blueprint
+            .declarations
+            .iter()
+            .map(|node| ((node.span.file_id, node.span.start), node))
+            .collect();
+        for binding in blueprint.visible_bindings(0) {
+            let span = binding.declaration;
+            let Some(&node) = nodes.get(&(span.file_id, span.start)) else {
+                continue;
+            };
+            let name = binding.spelling;
             let file = node.span.file_id;
-            if !node.exported || !files.contains(&file) {
+            let declared = node.visibility();
+            let visibility = if package_reexports && file != 0 && declared == Visibility::Public {
+                binding_visibility(blueprint, binding, declared)
+            } else {
+                declared
+            };
+            if binding.kind == SymbolKind::Template {
+                self.templates.insert(
+                    Declaration::key(name, blueprint, span, None, None),
+                    template_entry(
+                        blueprint,
+                        node,
+                        name,
+                        uri(blueprint, span),
+                        blueprint.namespace(file),
+                        visibility,
+                    ),
+                );
+                for child in &node.children {
+                    self.declaration(blueprint, child, None, Some(name));
+                }
+                continue;
+            }
+            if binding.kind == SymbolKind::Theme {
+                for child in &node.children {
+                    self.declaration(blueprint, child, Some(name), None);
+                }
+            }
+            if visibility == Visibility::Private {
                 continue;
             }
             let (group, mut entry) = match node.tag.as_str() {
-                "@enum" | "@struct" => (&mut self.types, type_entry(blueprint, node)),
+                "@enum" | "@struct" | "@alias" => (&mut self.types, type_entry(blueprint, node)),
+                "@const" => (&mut self.constants, type_entry(blueprint, node)),
+                "@fn" => (&mut self.functions, type_entry(blueprint, node)),
+                "@context" => (&mut self.contexts, type_entry(blueprint, node)),
                 "theme" => (
                     &mut self.themes,
                     json!({
@@ -332,16 +402,13 @@ impl ProjectSchema {
                 "keyframes" => (&mut self.keyframes, keyframes_entry(blueprint, node)),
                 _ => continue,
             };
-            let Some(name) = node.arg(0).and_then(BlueprintEntry::as_str) else {
-                continue;
-            };
-            let name = blueprint.canonical_name(file, name);
             entry["name"] = json!(name);
             entry["namespace"] = json!(blueprint.namespace(file));
             entry["source_uri"] = json!(uri(blueprint, node.span));
             entry["exported"] = json!(true);
+            entry["visibility"] = json!(visibility_name(visibility));
             group.insert(
-                Declaration::key(&name, blueprint, node.span, None, None),
+                Declaration::key(name, blueprint, node.span, None, None),
                 entry,
             );
         }
@@ -354,35 +421,7 @@ impl ProjectSchema {
         theme: Option<&str>,
         scope: Option<&str>,
     ) {
-        let source = uri(blueprint, node.span);
-        let namespace = blueprint.namespace(node.span.file_id);
-        let qualified = |node: &BlueprintNode| {
-            node.arg(0).and_then(BlueprintEntry::as_str).map(|name| {
-                blueprint
-                    .canonical_name(node.span.file_id, name)
-                    .into_owned()
-            })
-        };
-        let key = |name| Declaration::key(name, blueprint, node.span, theme, scope);
         match node.tag.as_str() {
-            "template" => {
-                if let Some(name) = qualified(node) {
-                    self.templates.insert(
-                        key(&name),
-                        template_entry(blueprint, node, &name, source, namespace),
-                    );
-                    for child in &node.children {
-                        self.declaration(blueprint, child, theme, Some(&name));
-                    }
-                }
-            }
-            "theme" => {
-                if let Some(name) = qualified(node) {
-                    for child in &node.children {
-                        self.declaration(blueprint, child, Some(&name), None);
-                    }
-                }
-            }
             "tokens" => {
                 for child in &node.children {
                     self.token(blueprint, child, theme, scope);
@@ -471,27 +510,95 @@ impl ProjectSchema {
     }
 }
 
-fn visible_module_files(blueprint: &UiBlueprint) -> BTreeSet<u32> {
-    let mut files = BTreeSet::new();
-    let mut pending = vec![0];
-    // Module scope admits direct imports and their re-exports. Theme imports have their own scope.
-    while let Some(file) = pending.pop() {
-        let dependency = blueprint.dependencies.get(file as usize);
-        if dependency.is_some_and(|dep| dep.projection.activation.is_some()) || !files.insert(file)
-        {
-            continue;
-        }
-        if let Some(dep) = dependency {
-            pending.extend(
-                dep.projection
-                    .imports
-                    .iter()
-                    .filter(|edge| file == 0 || edge.exported)
-                    .map(|edge| edge.target),
-            );
-        }
+fn visibility_name(visibility: Visibility) -> &'static str {
+    match visibility {
+        Visibility::Public => "public",
+        Visibility::Package => "package",
+        Visibility::Private => "private",
     }
-    files
+}
+
+fn binding_visibility(
+    blueprint: &UiBlueprint,
+    binding: VisibleBinding<'_>,
+    declared: Visibility,
+) -> Visibility {
+    // VisibleBinding identifies the linked declaration. The import projections
+    // retain each visibility cap, including those on selective re-exports.
+    let mut projection = BindingVisibility {
+        blueprint,
+        binding,
+        declared,
+        visited: BTreeMap::new(),
+    };
+    projection.resolve(0, binding.spelling).unwrap_or(declared)
+}
+
+struct BindingVisibility<'a> {
+    blueprint: &'a UiBlueprint,
+    binding: VisibleBinding<'a>,
+    declared: Visibility,
+    visited: BTreeMap<(u32, &'a str), Option<Visibility>>,
+}
+
+impl<'a> BindingVisibility<'a> {
+    fn resolve(&mut self, file: u32, name: &'a str) -> Option<Visibility> {
+        if file == self.binding.declaration.file_id && name == self.binding.declaration_name {
+            return Some(self.declared);
+        }
+        if let Some(&visibility) = self.visited.get(&(file, name)) {
+            return visibility;
+        }
+        let source = self.blueprint.dependencies.get(file as usize)?;
+        let mut imported = None;
+        let mut exported = None;
+        for edge in &source.projection.imports {
+            if file != 0 && edge.visibility == Visibility::Private {
+                continue;
+            }
+            let target = &self.blueprint.dependencies[edge.target as usize];
+            if target.projection.activation != source.projection.activation {
+                continue;
+            }
+            let target_name = if let Some(items) = &edge.selection {
+                items
+                    .iter()
+                    .find(|item| item.alias.as_ref().unwrap_or(&item.name) == name)
+                    .map(|item| item.name.as_str())
+            } else if let Some(alias) = &edge.alias {
+                name.strip_prefix(alias.as_str())
+                    .and_then(|name| name.strip_prefix("::"))
+            } else {
+                Some(name)
+            };
+            let Some(visibility) = target_name.and_then(|name| self.resolve(edge.target, name))
+            else {
+                continue;
+            };
+            if visibility == Visibility::Private
+                || visibility == Visibility::Package
+                    && package_scope(&source.uri) != package_scope(&target.uri)
+            {
+                continue;
+            }
+            if edge.visibility == Visibility::Private {
+                imported = imported.max(Some(visibility));
+            } else {
+                exported = exported.max(Some(visibility.min(edge.visibility)));
+            }
+        }
+        let visibility = exported.or(imported);
+        self.visited.insert((file, name), visibility);
+        visibility
+    }
+}
+
+fn package_scope(uri: &AssetUri) -> (Option<&str>, Option<&str>) {
+    (
+        uri.scheme(),
+        uri.package_id()
+            .or_else(|| uri.scheme_path()?.split('/').next()),
+    )
 }
 
 fn literal(entry: &BlueprintEntry) -> Option<&UiValue> {
@@ -506,14 +613,41 @@ fn type_entry(blueprint: &UiBlueprint, node: &BlueprintNode) -> Value {
         .children
         .iter()
         .map(|member| {
-            json!({
+            let mut entry = json!({
                 "name": member.arg(0).and_then(BlueprintEntry::as_str),
                 "type": member.prop("@type").and_then(BlueprintEntry::as_str),
                 "default": member.prop("default").map(|entry| entry_value(blueprint, entry)),
-            })
+            });
+            if node.tag == "@enum" && !member.children.is_empty() {
+                let fields: Vec<_> = member
+                    .children
+                    .iter()
+                    .map(|field| {
+                        json!({
+                            "name": field.arg(0).and_then(BlueprintEntry::as_str),
+                            "type": field.prop("@type").and_then(BlueprintEntry::as_str),
+                        })
+                    })
+                    .collect();
+                entry["fields"] = json!(fields);
+            }
+            entry
         })
         .collect();
-    json!({"kind": node.tag.trim_start_matches('@'), "members": members})
+    let mut entry = json!({"kind": node.tag.trim_start_matches('@'), "members": members});
+    if let Some(ty) = node.prop("@type").and_then(BlueprintEntry::as_str) {
+        entry["type"] = json!(ty);
+    }
+    if let Some(params) = node.prop("@type-params").and_then(BlueprintEntry::as_str) {
+        entry["type_parameters"] = json!(
+            params
+                .trim_matches(['<', '>'])
+                .split(',')
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+        );
+    }
+    entry
 }
 
 fn keyframes_entry(blueprint: &UiBlueprint, node: &BlueprintNode) -> Value {
@@ -574,12 +708,13 @@ pub(crate) fn property_type(kind: PropType) -> (String, &'static [&'static str])
     }
 }
 
-pub(crate) fn template_entry(
+fn template_entry(
     blueprint: &UiBlueprint,
     node: &BlueprintNode,
     name: &str,
     source: Option<&str>,
     namespace: &str,
+    visibility: Visibility,
 ) -> Value {
     let params: Vec<_> = node
         .children
@@ -597,7 +732,7 @@ pub(crate) fn template_entry(
     collect_slots(&node.children, &mut slots);
     json!({
         "name": name, "source_uri": source, "namespace": namespace,
-        "exported": node.exported, "params": params, "slots": slots,
+        "exported": node.exported, "visibility": visibility_name(visibility), "params": params, "slots": slots,
     })
 }
 

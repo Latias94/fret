@@ -12,7 +12,7 @@ use fret_data::{
 use quote::ToTokens;
 
 use crate::{
-    Error, Name, Options, canonical_name, name,
+    Attributes, Error, Name, Options, canonical_name, name,
     types::{Codec, Codecs, scalar_rust},
     validate_overrides,
 };
@@ -131,7 +131,7 @@ impl Handles {
                 let (source, key, alternate, hint) = access_names(base, channel, |candidate| {
                     paths.contains_key(&(candidate, None))
                 });
-                let name = name(
+                let mut name = name(
                     &source,
                     &hint,
                     path_override(&options.path_names, &key, alternate.as_deref())?,
@@ -140,6 +140,9 @@ impl Handles {
                     &mut global_names,
                 )?;
                 let external = externs.get(base).copied();
+                if let Some(node) = external {
+                    name.attributes = Attributes::new(blueprint, node);
+                }
                 let local = named_locals.get(base).copied();
                 let (scope, writable) = if let Some(contract) = external {
                     let read_only = contract.prop("read-only").is_some_and(|entry| {

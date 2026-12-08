@@ -1,19 +1,35 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fmt::Write,
 };
 
 use fret_data::{
-    UiBlueprint, ValueKind,
+    BlueprintNode, UiBlueprint, ValueKind, VisibleBinding,
     schema::{Members, Type, TypeGraph, TypeId},
 };
 
-use crate::{Error, RustEdition, default_identifier, pascal_case, unique};
+use crate::{
+    Attributes, BindingManifest, BindingPayload, Error, RustEdition, default_identifier,
+    type_identifier, unique,
+};
+
+mod declarations;
+pub(crate) mod payload;
+mod source;
+
+use declarations::{DERIVES, MARKER_FIELD, MARKER_VARIANT};
+use payload::{
+    Field, Payload, authored_type, decode_fields, encode_fields, enum_object, field_pattern,
+};
+use source::{Arguments, Definitions, TypeRef, virtual_cell_value};
 
 const VALUE: &str = "::fret_data::UiValue";
 const STRING: &str = "::std::sync::Arc<::core::primitive::str>";
 const KEY: &str = "::fret_data::reflect::SmolStr";
 const OPTION: &str = "::core::option::Option";
+const NULLABLE: &str = "__fret_types::__FretNullable";
+const VIRTUAL_CELL: &str = "::fret_data::patch::VirtualCell";
+const VIRTUAL_REGION: &str = "::fret_data::patch::VirtualRegion";
 
 #[derive(Clone, Debug)]
 pub(super) struct Codec {
@@ -32,21 +48,43 @@ impl Codec {
     }
 }
 
+impl AsRef<str> for Codec {
+    fn as_ref(&self) -> &str {
+        &self.rust
+    }
+}
+
 pub(super) struct Codecs<'a> {
+    blueprint: &'a UiBlueprint,
     graph: &'a TypeGraph,
     edition: RustEdition,
-    names: HashMap<TypeId, (String, String)>,
+    definitions: Definitions<'a>,
+    pending: BTreeSet<usize>,
+    emitted: BTreeSet<usize>,
     used_names: BTreeMap<String, String>,
     manifest_types: BTreeMap<String, String>,
     type_signatures: BTreeMap<String, String>,
+    enum_payloads: BTreeMap<String, BTreeMap<String, BindingPayload>>,
     codecs: HashMap<TypeId, Codec>,
     code: String,
+    hidden: String,
+    nullable_impls: BTreeSet<(String, String)>,
+    nullable_parameter: bool,
+    erased_alias: bool,
+    action_ref: bool,
     dynamic: bool,
     consensus: bool,
+    size: bool,
 }
 
 impl<'a> Codecs<'a> {
-    pub fn new(graph: &'a TypeGraph, edition: RustEdition) -> Self {
+    pub fn new(
+        blueprint: &'a UiBlueprint,
+        graph: &'a TypeGraph,
+        edition: RustEdition,
+        bindings: &[(VisibleBinding<'a>, &'a BlueprintNode)],
+        helper_groups: impl Iterator<Item = &'static str>,
+    ) -> Self {
         let used_names = [
             "Action",
             "ActionRef",
@@ -65,56 +103,37 @@ impl<'a> Codecs<'a> {
             "Schema",
             "SchemaLocalPath",
             "SchemaPath",
+            "Size",
             "Slots",
             "Templates",
             "Themes",
         ]
         .into_iter()
+        .chain(helper_groups)
         .map(|name| (name.to_owned(), format!("generated {name}")))
         .collect();
         Self {
+            blueprint,
             graph,
             edition,
-            names: HashMap::new(),
+            definitions: Definitions::new(blueprint, graph, bindings),
+            pending: BTreeSet::new(),
+            emitted: BTreeSet::new(),
             used_names,
             manifest_types: BTreeMap::new(),
             type_signatures: BTreeMap::new(),
+            enum_payloads: BTreeMap::new(),
             codecs: HashMap::new(),
             code: String::new(),
+            hidden: String::new(),
+            nullable_impls: BTreeSet::new(),
+            nullable_parameter: false,
+            erased_alias: false,
+            action_ref: false,
             dynamic: false,
             consensus: false,
+            size: false,
         }
-    }
-
-    pub fn source_types(&mut self, blueprint: &UiBlueprint) -> Result<(), Error> {
-        let mut published = Vec::new();
-        for node in &blueprint.declarations {
-            if !matches!(node.tag.as_str(), "@enum" | "@struct") {
-                continue;
-            }
-            let name = crate::canonical_name(blueprint, node).ok_or_else(|| {
-                fret_data::BlueprintError::new(node.span, "missing linked type name")
-            })?;
-            let id = self.graph.declaration_type(node.span).ok_or_else(|| {
-                fret_data::BlueprintError::new(node.span, "missing linked type declaration")
-            })?;
-            let mut source = name.into_owned();
-            if !node.exported
-                && node.span.file_id != 0
-                && let Some(dependency) = blueprint.dependencies.get(node.span.file_id as usize)
-            {
-                source = format!("{}#{source}", dependency.uri);
-            }
-            let rust = pascal_case(&source);
-            self.names.insert(id, (source, rust));
-            if node.exported {
-                published.push(id);
-            }
-        }
-        for id in published {
-            self.codec(id)?;
-        }
-        Ok(())
     }
 
     pub fn get(&self, id: TypeId) -> &Type {
@@ -125,9 +144,39 @@ impl<'a> Codecs<'a> {
         if let Some(codec) = self.codecs.get(&id) {
             return Ok(codec.clone());
         }
-        let (rust, encode, decode) = match self.get(id).clone() {
+        let (rust, encode, decode) = self.codec_body(id)?;
+        let signature = self.signature(id, &rust);
+        let codec = self.emit_codec(rust, signature, &encode, &decode);
+        if matches!(self.get(id), Type::Nominal(_))
+            && !codec.rust.starts_with("::")
+            && !codec.rust.contains('<')
+        {
+            let ty = &codec.rust;
+            let encode_name = codec.encode();
+            let decode_name = codec.decode();
+            let _ = writeln!(
+                self.code,
+                "\n#[allow(dead_code)]\nimpl {ty} {{
+    pub fn from_ui_value(value: &{VALUE}) -> {OPTION}<Self> {{
+        {decode_name}(value)
+    }}
+
+    pub fn into_ui_value(self) -> {OPTION}<{VALUE}> {{
+        {encode_name}(self)
+    }}
+}}"
+            );
+        }
+        self.codecs.insert(id, codec.clone());
+        Ok(codec)
+    }
+
+    fn codec_body(&mut self, id: TypeId) -> Result<(String, String, String), Error> {
+        let ty = self.get(id).clone();
+        Ok(match ty {
             Type::Scalar(_, kind) => self.scalar(kind),
-            Type::Auto | Type::Size => self.scalar(ValueKind::Length),
+            Type::Auto => self.scalar(ValueKind::Length),
+            Type::Size => self.size(),
             Type::TrackSize | Type::Record(_) | Type::PayloadFields(_) => {
                 return Err(fret_data::BlueprintError::new(
                     Default::default(), "linked type has no Rust wire codec"
@@ -190,21 +239,9 @@ impl<'a> Codecs<'a> {
                     ),
                 )
             }
-            Type::Nullable(inner) => {
-                let inner = self.codec(inner)?;
-                (
-                    format!("{OPTION}<{}>", inner.rust),
-                    format!(
-                        "match value {{\n    ::core::option::Option::Some(value) => {}(value).filter(|value| value != &{VALUE}::Null),\n    ::core::option::Option::None => ::core::option::Option::Some({VALUE}::Null),\n}}",
-                        inner.encode()
-                    ),
-                    format!(
-                        "match value {{\n    {VALUE}::Null => ::core::option::Option::Some(::core::option::Option::None),\n    value => {}(value).map(::core::option::Option::Some),\n}}",
-                        inner.decode()
-                    ),
-                )
-            }
+            Type::Nullable(inner) => nullable_codec(&self.codec(inner)?),
             Type::Action(payload) => {
+                self.action_ref = true;
                 let ty = payload.map(|id| self.codec(id)).transpose()?;
                 (
                     format!("ActionRef<{}>", ty.as_ref().map_or("()", |ty| ty.rust.as_str())),
@@ -228,9 +265,12 @@ impl<'a> Codecs<'a> {
             }
             Type::Nominal(_) => self.nominal(id)?,
             Type::Consensus(inner) => self.consensus(inner)?,
-        };
+        })
+    }
+
+    fn emit_codec(&mut self, rust: String, signature: String, encode: &str, decode: &str) -> Codec {
         let codec = Codec {
-            signature: self.signature(id, &rust),
+            signature,
             rust,
             index: self.codecs.len(),
         };
@@ -241,34 +281,20 @@ impl<'a> Codecs<'a> {
             self.code,
             "\n#[allow(dead_code)]\nfn {encode_name}(value: {ty}) -> {OPTION}<{VALUE}> {{"
         );
-        indent(&mut self.code, &encode);
+        indent(&mut self.code, encode);
         let _ = writeln!(
             self.code,
             "}}\n\n#[allow(dead_code)]\nfn {decode_name}(value: &{VALUE}) -> {OPTION}<{ty}> {{"
         );
-        indent(&mut self.code, &decode);
+        indent(&mut self.code, decode);
         self.code.push_str("}\n");
-        if matches!(self.get(id), Type::Nominal(_)) {
-            let _ = writeln!(
-                self.code,
-                "\n#[allow(dead_code)]\nimpl {ty} {{
-    pub fn from_ui_value(value: &{VALUE}) -> {OPTION}<Self> {{
-        {decode_name}(value)
-    }}
-
-    pub fn into_ui_value(self) -> {OPTION}<{VALUE}> {{
-        {encode_name}(self)
-    }}
-}}"
-            );
-        }
-        self.codecs.insert(id, codec.clone());
-        Ok(codec)
+        codec
     }
 
     fn signature(&self, id: TypeId, rust: &str) -> String {
         match self.get(id) {
             Type::Scalar(name, _) => format!("{name} ({rust})"),
+            Type::Size => format!("Size ({rust})"),
             Type::List(inner) => format!("List<{}>", self.codecs[inner].signature),
             Type::Map(inner) => format!("Map<{}>", self.codecs[inner].signature),
             Type::Nullable(inner) => format!("{}?", self.codecs[inner].signature),
@@ -276,24 +302,27 @@ impl<'a> Codecs<'a> {
             Type::Action(Some(inner)) => format!("Action<{}>", self.codecs[inner].signature),
             Type::Action(None) => "Action".to_owned(),
             Type::Union(labels) => format!("{labels:?} ({rust})"),
-            Type::Nominal(_) => rust.to_owned(),
+            Type::Nominal(_) if self.definitions.instances.contains_key(&id) => {
+                let (name, _) = self
+                    .graph
+                    .nominal_type(id)
+                    .expect("linked generic instance");
+                format!("{name} ({rust})")
+            }
             _ => rust.to_owned(),
         }
     }
 
-    pub fn manifest_types(&mut self) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
-        (
-            std::mem::take(&mut self.manifest_types),
-            std::mem::take(&mut self.type_signatures),
-        )
+    pub fn manifest_types(&mut self, manifest: &mut BindingManifest) -> Result<(), Error> {
+        self.finish_declarations()?;
+        manifest.types = std::mem::take(&mut self.manifest_types);
+        manifest.type_signatures = std::mem::take(&mut self.type_signatures);
+        manifest.enum_payloads = std::mem::take(&mut self.enum_payloads);
+        Ok(())
     }
 
     pub fn finish(mut self) -> String {
-        if self
-            .codecs
-            .keys()
-            .any(|&id| matches!(self.get(id), Type::Action(_)))
-        {
+        if self.action_ref {
             self.code.push_str(ACTION_REF);
         }
         if self.dynamic {
@@ -302,10 +331,27 @@ impl<'a> Codecs<'a> {
         if self.consensus {
             self.code.push_str(CONSENSUS);
         }
+        if self.size {
+            self.code.push_str(SIZE);
+        }
+        if self.nullable_parameter {
+            self.finish_nullable_impls();
+        }
+        if self.erased_alias {
+            self.hidden.push_str(
+                "\npub trait AliasTarget<Parameters> { type Target; }\nimpl<T, Parameters> AliasTarget<Parameters> for T { type Target = T; }\n",
+            );
+        }
+        if !self.hidden.is_empty() {
+            self.code.push_str("\n#[doc(hidden)]\npub mod __fret_types {\n    #[allow(unused_imports)]\n    use super::*;\n");
+            indent(&mut self.code, &self.hidden);
+            self.code.push_str("}\n");
+        }
         self.code
     }
 
     fn scalar(&mut self, kind: ValueKind) -> (String, String, String) {
+        self.register_nullable_builtin(scalar_rust(kind));
         if matches!(kind, ValueKind::List | ValueKind::Object) {
             self.dynamic = true;
             let (ty, encode, decode) = scalar(kind);
@@ -322,74 +368,191 @@ impl<'a> Codecs<'a> {
         scalar(kind)
     }
 
+    fn size(&mut self) -> (String, String, String) {
+        self.size = true;
+        (
+            "Size".to_owned(),
+            format!(
+                "match value {{
+    Size::Length(length) if !matches!(length, ::fret_core::layout::Length::Calc(_)) => {{
+        let value = {VALUE}::Length(length);
+        value.length().map(|_| value)
+    }}
+    Size::Calc(text) => ::fret_data::ActionWireEnvelope::encode_payload_with_codec(\"length-text\", {VALUE}::Str(text)),
+    Size::Length(_) => {OPTION}::None,
+}}"
+            ),
+            format!(
+                "match ::fret_data::ActionWireEnvelope::decode_payload_with_codec(\"length-text\", value)? {{
+    {VALUE}::Length(length) => {OPTION}::Some(Size::Length(length)),
+    {VALUE}::Str(text) => {OPTION}::Some(Size::Calc(text)),
+    _ => {OPTION}::None,
+}}"
+            ),
+        )
+    }
+
+    fn register_nullable_builtin(&mut self, rust: &str) {
+        if rust.starts_with("::fret_core::") || rust.starts_with("::fret_render::") {
+            self.nullable_impls.insert((String::new(), rust.to_owned()));
+        }
+    }
+
+    fn finish_nullable_impls(&mut self) {
+        const BOUNDS: &str = "::core::fmt::Debug + ::core::clone::Clone + ::core::cmp::PartialEq";
+        let _ = writeln!(
+            self.hidden,
+            "\n#[allow(dead_code)]\npub trait __FretNullable: {BOUNDS} {{
+    type Repr: __FretNullable<Repr = Self::Repr>;
+}}
+
+impl __FretNullable for () {{ type Repr = Self; }}
+impl<T> __FretNullable for {OPTION}<T> where Self: {BOUNDS} {{ type Repr = Self; }}"
+        );
+        for ty in [
+            "::core::primitive::bool",
+            "::core::primitive::i64",
+            "::core::primitive::u64",
+            "::core::primitive::f64",
+            "[::core::primitive::f32; 2]",
+            "[::core::primitive::f32; 3]",
+            "[::core::primitive::f32; 4]",
+            VALUE,
+            "::fret_data::ValueKey",
+            VIRTUAL_REGION,
+        ]
+        .into_iter()
+        .chain(self.size.then_some("Size"))
+        {
+            self.nullable_impls.insert((String::new(), ty.to_owned()));
+        }
+        for (params, ty) in [
+            ("<T: ?Sized>", "::std::sync::Arc<T>".to_owned()),
+            ("<T>", "::std::vec::Vec<T>".to_owned()),
+            ("<T>", format!("::std::collections::BTreeMap<{KEY}, T>")),
+            ("<T>", format!("{VIRTUAL_CELL}<T>")),
+        ]
+        .into_iter()
+        .chain(self.consensus.then(|| ("<T>", "Consensus<T>".to_owned())))
+        .chain(self.action_ref.then(|| ("<T>", "ActionRef<T>".to_owned())))
+        {
+            self.nullable_impls.insert((params.to_owned(), ty));
+        }
+        for (params, ty) in &self.nullable_impls {
+            let _ = writeln!(
+                self.code,
+                "\nimpl{params} {NULLABLE} for {ty} where Self: {BOUNDS} {{
+    type Repr = {OPTION}<Self>;
+}}"
+            );
+        }
+    }
+
     fn nominal(&mut self, id: TypeId) -> Result<(String, String, String), Error> {
         let (name, members) = self
             .graph
             .nominal_type(id)
             .expect("nominal index from this graph");
-        let (source, rust) = self
-            .names
-            .get(&id)
-            .cloned()
-            .unwrap_or_else(|| (name.to_owned(), pascal_case(name)));
-        if rust == "Self" {
-            return Err(Error::InvalidIdentifier {
-                kind: "type",
-                name: source,
-                identifier: rust,
-            });
-        }
-        unique(&mut self.used_names, "type", &source, &rust)?;
-        self.manifest_types.insert(source.clone(), rust.clone());
-        match members.clone() {
+        let instance = self.definitions.instances.get(&id).cloned();
+        let definition = match &instance {
+            Some(TypeRef::Definition(index, _)) => Some(*index),
+            _ => self.definitions.nominals.get(&id).copied(),
+        };
+        let runtime = match name {
+            "VirtualCell" => Some(VIRTUAL_CELL),
+            "VirtualRegion" => Some(VIRTUAL_REGION),
+            _ => None,
+        };
+        let (node, base, ident) = if let Some(index) = definition {
+            let item = &self.definitions.items[index];
+            (Some(item.node), item.rust.clone(), item.ident.clone())
+        } else if let Some(runtime) = runtime {
+            (None, runtime.to_owned(), name.to_owned())
+        } else {
+            let rust = type_identifier(name);
+            unique(&mut self.used_names, "type", name, &rust)?;
+            (None, rust.clone(), rust)
+        };
+        let rust = if let Some(reference) = &instance {
+            self.reference_rust(reference, &Arguments::new())?
+        } else if let Some(value) = virtual_cell_value(self.graph, id) {
+            format!("{base}<{}>", self.codec(value)?.rust)
+        } else {
+            base.clone()
+        };
+        let marker = definition.is_some_and(|index| !self.unused_parameters(index).is_empty());
+        let mut declaration = String::new();
+        let mut manifests = None;
+        let (encode, decode, signature) = match members.clone() {
             Members::Enum(cases) => {
                 let mut used = Default::default();
                 let cases = cases
                     .into_iter()
                     .map(|(name, payload)| {
-                        let variant = pascal_case(&name);
+                        let variant = type_identifier(&name);
                         unique(&mut used, "enum variant", &name, &variant)?;
-                        if variant == "Self" {
-                            return Err(Error::InvalidIdentifier {
-                                kind: "enum variant",
-                                name: name.to_string(),
-                                identifier: variant,
-                            });
-                        }
-                        let payload = payload.map(|id| self.codec(id)).transpose()?;
-                        Ok((name, variant, payload))
+                        let member = child_named(node, &name);
+                        let payload = self.payload(payload, member)?;
+                        Ok((name, variant, payload, member))
                     })
                     .collect::<Result<Vec<_>, Error>>()?;
                 let mut encode = String::from("match value {\n");
                 let mut strings = String::new();
                 let mut objects = String::new();
-                let mut signature = format!("enum {rust}");
-                self.declare("enum", &rust);
-                for (name, variant, payload) in cases {
+                let mut signature = format!("enum {ident}");
+                declare(&mut declaration, "enum", &ident, self.blueprint, node);
+                let mut variants = BTreeMap::new();
+                for (name, variant, payload, member) in cases {
+                    attributes(&mut declaration, self.blueprint, member, "    ");
+                    payload.render_variant(&mut declaration, &variant);
+                    variants.insert(name.to_string(), payload.manifest());
                     let _ = write!(signature, " {name:?}={variant}");
-                    if let Some(payload) = payload {
-                        let _ = write!(signature, "({})", payload.signature);
-                        let _ = writeln!(self.code, "    {variant}({}),", payload.rust);
-                        let _ = writeln!(
-                            encode,
-                            "    {rust}::{variant}(value) => ::core::option::Option::Some({VALUE}::Object(::std::collections::BTreeMap::from([({name:?}.into(), {}(value)?)]).into())),",
-                            payload.encode()
-                        );
-                        let _ = writeln!(
-                            objects,
-                            "            {name:?} => {}(value).map({rust}::{variant}),",
-                            payload.decode()
-                        );
-                    } else {
-                        let _ = writeln!(self.code, "    {variant},");
-                        let _ = writeln!(
-                            encode,
-                            "    {rust}::{variant} => ::core::option::Option::Some({VALUE}::from({name:?})),"
-                        );
-                        let _ = writeln!(
-                            strings,
-                            "        {name:?} => ::core::option::Option::Some({rust}::{variant}),"
-                        );
+                    if let Some(payload) = payload.signature() {
+                        let _ = write!(signature, "({payload})");
+                    }
+                    match payload {
+                        Payload::Tuple { ty: payload, .. } => {
+                            let _ = writeln!(
+                                encode,
+                                "    {base}::{variant}(value) => ::core::option::Option::Some({VALUE}::Object(::std::collections::BTreeMap::from([({name:?}.into(), {}(value)?)]).into())),",
+                                payload.encode()
+                            );
+                            let _ = writeln!(
+                                objects,
+                                "            {name:?} => {}(value).map({base}::{variant}),",
+                                payload.decode()
+                            );
+                        }
+                        Payload::Unit => {
+                            let _ = writeln!(
+                                encode,
+                                "    {base}::{variant} => ::core::option::Option::Some({VALUE}::from({name:?})),"
+                            );
+                            let _ = writeln!(
+                                strings,
+                                "        {name:?} => ::core::option::Option::Some({base}::{variant}),"
+                            );
+                        }
+                        Payload::NamedFields(fields) => {
+                            let case = format!("{base}::{variant}");
+                            let pattern = field_pattern(&fields);
+                            let _ = writeln!(encode, "    {case} {pattern} => {{");
+                            encode_fields(&mut encode, &fields, "        ", "?");
+                            let wrapped = format!(
+                                "{VALUE}::Object(::std::collections::BTreeMap::from([(\"fields\".into(), {VALUE}::Object(fields.into()))]).into())"
+                            );
+                            let _ = writeln!(
+                                encode,
+                                "        {}\n    }},",
+                                enum_object(&name, &wrapped)
+                            );
+                            let _ = writeln!(
+                                objects,
+                                "            {name:?} => {{\n                let value = value.as_object().filter(|wrapper| wrapper.len() == 1)?.get(\"fields\")?;"
+                            );
+                            decode_fields(&mut objects, &fields, &case, "                ");
+                            objects.push_str("            },\n");
+                        }
                     }
                 }
                 let mut decode = String::from("match value {\n");
@@ -405,11 +568,17 @@ impl<'a> Codecs<'a> {
                         "    {VALUE}::Object(fields) if fields.len() == 1 => {{\n        let (name, value) = fields.first_key_value()?;\n        match name.as_str() {{\n{objects}            _ => ::core::option::Option::None,\n        }}\n    }},\n"
                     );
                 }
-                self.code.push_str("}\n");
+                if marker {
+                    let _ = writeln!(
+                        encode,
+                        "    {base}::{MARKER_VARIANT}(never, _) => match never {{}},"
+                    );
+                }
+                declaration.push_str("}\n");
                 encode.push('}');
                 decode.push_str("    _ => ::core::option::Option::None,\n}");
-                self.type_signatures.insert(source, signature);
-                Ok((rust, encode, decode))
+                manifests = Some(variants);
+                (encode, decode, signature)
             }
             Members::Struct(fields) => {
                 let mut used = Default::default();
@@ -418,7 +587,8 @@ impl<'a> Codecs<'a> {
                     .map(|(name, id, required)| {
                         let field = default_identifier(&name, self.edition);
                         unique(&mut used, "record field", &name, &field)?;
-                        Ok((name, field, self.codec(id)?, required))
+                        let codec = self.codec(id)?;
+                        Ok((name, field, codec, required))
                     })
                     .collect::<Result<Vec<_>, Error>>()?;
                 let mut encode = format!(
@@ -441,10 +611,16 @@ impl<'a> Codecs<'a> {
                         "if fields.keys().any(|key| !matches!(key.as_str(), {names})) {{ return ::core::option::Option::None; }}"
                     );
                 }
-                let _ = writeln!(decode, "::core::option::Option::Some({rust} {{");
-                let mut signature = format!("struct {rust}");
-                self.declare("struct", &rust);
+                let _ = writeln!(decode, "::core::option::Option::Some({base} {{");
+                let mut signature = format!("struct {ident}");
+                declare(&mut declaration, "struct", &ident, self.blueprint, node);
                 for (name, field, codec, required) in fields {
+                    attributes(
+                        &mut declaration,
+                        self.blueprint,
+                        child_named(node, &name),
+                        "    ",
+                    );
                     let _ = write!(
                         signature,
                         " {name:?}={field}:{} required={required}",
@@ -453,14 +629,14 @@ impl<'a> Codecs<'a> {
                     let Codec { rust: ty, .. } = &codec;
                     let (encoder, decoder) = (codec.encode(), codec.decode());
                     if required {
-                        let _ = writeln!(self.code, "    pub {field}: {ty},");
+                        let _ = writeln!(declaration, "    pub {field}: {ty},");
                         let _ = writeln!(
                             encode,
                             "fields.insert({name:?}.into(), {encoder}(value.{field})?);"
                         );
                         let _ = writeln!(decode, "    {field}: {decoder}(fields.get({name:?})?)?,");
                     } else {
-                        let _ = writeln!(self.code, "    pub {field}: {OPTION}<{ty}>,");
+                        let _ = writeln!(declaration, "    pub {field}: {OPTION}<{ty}>,");
                         let _ = writeln!(
                             encode,
                             "if let ::core::option::Option::Some(value) = value.{field} {{\n    fields.insert({name:?}.into(), {encoder}(value)?);\n}}"
@@ -471,57 +647,102 @@ impl<'a> Codecs<'a> {
                         );
                     }
                 }
-                self.code.push_str("}\n");
+                if marker {
+                    let _ = writeln!(decode, "    {MARKER_FIELD}: ::core::marker::PhantomData,");
+                }
+                declaration.push_str("}\n");
                 let _ = write!(
                     encode,
                     "::core::option::Option::Some({VALUE}::Object(fields.into()))"
                 );
                 decode.push_str("})");
-                self.type_signatures.insert(source, signature);
-                Ok((rust, encode, decode))
+                (encode, decode, signature)
             }
             Members::Tagged(tag, cases) => {
                 let mut used = Default::default();
                 let mut encode = String::from("match value {\n");
                 let mut decode = format!("match value.as_object()?.get({tag:?})?.as_str()? {{\n");
-                let mut signature = format!("tagged {rust} {tag:?}");
+                let mut signature = format!("tagged {ident} {tag:?}");
                 let cases = cases
                     .into_iter()
                     .map(|(name, id)| {
-                        let variant = pascal_case(&name);
+                        let variant = type_identifier(&name);
                         unique(&mut used, "enum variant", &name, &variant)?;
                         Ok((name, variant, self.codec(id)?))
                     })
                     .collect::<Result<Vec<_>, Error>>()?;
-                self.declare("enum", &rust);
+                declare(&mut declaration, "enum", &ident, self.blueprint, node);
                 for (name, variant, payload) in cases {
-                    let _ = writeln!(self.code, "    {variant}({}),", payload.rust);
+                    let _ = writeln!(declaration, "    {variant}({}),", payload.rust);
                     let _ = write!(signature, " {name:?}={variant}({})", payload.signature);
                     let _ = writeln!(
                         encode,
-                        "    {rust}::{variant}(record) => {}(record).filter(|value| value.as_object().and_then(|fields| fields.get({tag:?})).and_then({VALUE}::as_str) == {OPTION}::Some({name:?})),",
+                        "    {base}::{variant}(record) => {}(record).filter(|value| value.as_object().and_then(|fields| fields.get({tag:?})).and_then({VALUE}::as_str) == {OPTION}::Some({name:?})),",
                         payload.encode()
                     );
                     let _ = writeln!(
                         decode,
-                        "    {name:?} => {}(value).map({rust}::{variant}),",
+                        "    {name:?} => {}(value).map({base}::{variant}),",
                         payload.decode()
                     );
                 }
-                self.code.push_str("}\n");
+                declaration.push_str("}\n");
                 encode.push('}');
                 let _ = write!(decode, "    _ => {OPTION}::None,\n}}");
-                self.type_signatures.insert(source, signature);
-                Ok((rust, encode, decode))
+                (encode, decode, signature)
+            }
+        };
+        if instance.is_none() && runtime.is_none() {
+            if let Some(index) = definition {
+                self.publish_definition(index, &declaration, &signature, manifests);
+            } else {
+                self.code.push_str(&declaration);
+                self.nullable_impls.insert((String::new(), rust.clone()));
+                self.manifest_types.insert(name.to_owned(), rust.clone());
+                self.type_signatures.insert(name.to_owned(), signature);
+                if let Some(manifests) = manifests {
+                    self.enum_payloads.insert(name.to_owned(), manifests);
+                }
             }
         }
+        Ok((rust, encode, decode))
     }
 
-    fn declare(&mut self, kind: &str, rust: &str) {
-        let _ = writeln!(
-            self.code,
-            "\n#[derive(::core::fmt::Debug, ::core::clone::Clone, ::core::cmp::PartialEq)]\npub {kind} {rust} {{"
-        );
+    pub fn payload(
+        &mut self,
+        id: Option<TypeId>,
+        node: Option<&'a BlueprintNode>,
+    ) -> Result<Payload<Codec>, Error> {
+        let Some(id) = id else {
+            return Ok(Payload::Unit);
+        };
+        if let Type::PayloadFields(fields) = self.get(id) {
+            let mut used = BTreeMap::new();
+            let fields = fields
+                .clone()
+                .into_iter()
+                .map(|(name, id)| {
+                    let ident = default_identifier(&name, self.edition);
+                    unique(&mut used, "payload field", &name, &ident)?;
+                    let member = child_named(node, &name);
+                    let codec = self.codec(id)?;
+                    let signature = codec.signature.clone();
+                    Ok(Field::new(
+                        name.to_string(),
+                        ident,
+                        codec,
+                        &signature,
+                        self.blueprint,
+                        member,
+                    ))
+                })
+                .collect::<Result<_, Error>>()?;
+            Ok(Payload::NamedFields(fields))
+        } else {
+            let ty = self.codec(id)?;
+            let source_type = authored_type(node).unwrap_or(&ty.signature).to_owned();
+            Ok(Payload::Tuple { ty, source_type })
+        }
     }
 
     fn consensus(&mut self, inner: TypeId) -> Result<(String, String, String), Error> {
@@ -557,6 +778,50 @@ impl<'a> Codecs<'a> {
 }}", inner.decode()),
         ))
     }
+}
+
+fn nullable_codec(inner: &Codec) -> (String, String, String) {
+    (
+        format!("{OPTION}<{}>", inner.rust),
+        format!(
+            "match value {{\n    ::core::option::Option::Some(value) => {}(value).filter(|value| value != &{VALUE}::Null),\n    ::core::option::Option::None => ::core::option::Option::Some({VALUE}::Null),\n}}",
+            inner.encode()
+        ),
+        format!(
+            "match value {{\n    {VALUE}::Null => ::core::option::Option::Some(::core::option::Option::None),\n    value => {}(value).map(::core::option::Option::Some),\n}}",
+            inner.decode()
+        ),
+    )
+}
+
+fn attributes(
+    out: &mut String,
+    blueprint: &UiBlueprint,
+    node: Option<&BlueprintNode>,
+    indent: &str,
+) {
+    if let Some(node) = node {
+        Attributes::new(blueprint, node).render(out, indent);
+    }
+}
+
+fn declare(
+    out: &mut String,
+    kind: &str,
+    rust: &str,
+    blueprint: &UiBlueprint,
+    node: Option<&BlueprintNode>,
+) {
+    out.push('\n');
+    attributes(out, blueprint, node, "");
+    let _ = writeln!(out, "{DERIVES}pub {kind} {rust} {{");
+}
+
+fn child_named<'a>(node: Option<&'a BlueprintNode>, name: &str) -> Option<&'a BlueprintNode> {
+    node?
+        .children
+        .iter()
+        .find(|child| child.arg(0).and_then(|entry| entry.as_str()) == Some(name))
 }
 
 const ACTION_REF: &str = r#"
@@ -632,7 +897,11 @@ fn scalar(kind: ValueKind) -> (String, String, String) {
 
 fn indent(out: &mut String, source: &str) {
     for line in source.lines() {
-        let _ = writeln!(out, "    {}", line.trim_end());
+        if line.is_empty() {
+            out.push('\n');
+        } else {
+            let _ = writeln!(out, "    {}", line.trim_end());
+        }
     }
 }
 
@@ -656,5 +925,22 @@ pub enum Consensus<T> {
     SameNull,
     Mixed,
     Unavailable(::std::sync::Arc<::core::primitive::str>),
+}
+"#;
+
+const SIZE: &str = r#"
+/// A layout size carried by the runtime wire codec.
+#[allow(dead_code)]
+#[derive(::core::fmt::Debug, ::core::clone::Clone, ::core::cmp::PartialEq)]
+pub enum Size {
+    Length(::fret_core::layout::Length),
+    /// The original text of a checked `calc(...)` expression.
+    Calc(::std::sync::Arc<::core::primitive::str>),
+}
+
+impl ::core::convert::From<::fret_core::layout::Length> for Size {
+    fn from(length: ::fret_core::layout::Length) -> Self {
+        Self::Length(length)
+    }
 }
 "#;

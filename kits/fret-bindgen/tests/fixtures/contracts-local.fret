@@ -1,0 +1,4 @@
+@fret(1)
+
+/// The preferred size shared by this package.
+export(package) type PanelSize = Size

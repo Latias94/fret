@@ -1,5 +1,7 @@
 #![doc = include_str!("../README.md")]
+#![forbid(unsafe_code)]
 
+mod attributes;
 mod manifest;
 mod paths;
 mod render;
@@ -15,15 +17,17 @@ use std::{
 };
 
 use fret_data::{
-    BlueprintError, BlueprintNode, SourceSpan, UiBlueprint,
+    BlueprintError, BlueprintNode, SourceSpan, SymbolKind, UiBlueprint, VisibleBinding,
     asset::{AssetProvider, AssetUri, LoadOutcome, load_blueprint},
     patch::{CompiledModule, CustomTagSpec},
     schema::{DescriptorCatalog, EngineRegistryPins, EngineSchemaManifest},
 };
 use thiserror::Error;
 
+use attributes::Attributes;
 pub use manifest::{
-    BindingManifest, BindingPath, DependencyPin, ParameterContract, ParameterMode, TemplateContract,
+    BindingManifest, BindingPath, BindingPayload, BindingPayloadField, DependencyPin,
+    ParameterContract, ParameterMode, TemplateContract,
 };
 
 /// Configures which handles are emitted and their Rust names and types.
@@ -246,7 +250,7 @@ struct Prepared {
     manifest: BindingManifest,
     paths: paths::Handles,
     actions: Vec<ActionHandle>,
-    catalog: [(&'static str, Vec<Name>); 4],
+    catalog: Vec<(&'static str, Vec<Name>)>,
     codec_code: String,
 }
 
@@ -268,8 +272,30 @@ fn prepare(compiled: &CompiledModule, options: &Options) -> Result<Prepared, Err
         .map(|expected| check_engine_schema(compiled, expected))
         .transpose()?;
     let graph = compiled.type_graph();
-    let mut codecs = types::Codecs::new(graph, options.edition);
-    codecs.source_types(blueprint)?;
+    let bindings = root_bindings(blueprint);
+    let mut helpers = Vec::new();
+    for (group, tag, kind) in [
+        ("Keyframes", "keyframes", "keyframes"),
+        ("Constants", "@const", "constant"),
+        ("Functions", "@fn", "function"),
+        ("Contexts", "@context", "context"),
+    ] {
+        let nodes = visible_declarations(&bindings, tag);
+        if !nodes.is_empty() {
+            helpers.push((
+                group,
+                declaration_names(blueprint, &nodes, kind, options.edition)?,
+            ));
+        }
+    }
+    let mut codecs = types::Codecs::new(
+        blueprint,
+        graph,
+        options.edition,
+        &bindings,
+        helpers.iter().map(|(group, _)| *group),
+    );
+    codecs.source_types()?;
     let manifest = match &options.entry {
         Some(entry) => compiled.manifest(entry)?,
         None => compiled.manifest_all()?,
@@ -297,22 +323,20 @@ fn prepare(compiled: &CompiledModule, options: &Options) -> Result<Prepared, Err
         .iter()
         .map(|entry| paths::span_key(entry.span))
         .collect();
-    let mut templates = BTreeMap::new();
     let mut slots = BTreeSet::new();
     for node in blueprint.declarations("template") {
         if reachable.contains(&paths::span_key(node.span)) {
-            if (node.span.file_id == 0 || node.exported || blueprint.dependencies.is_empty())
-                && let Some(name) = canonical_name(blueprint, node)
-                && compiled.is_entry_template(&name)
-            {
-                templates.insert(name, TemplateContract::from_template(node, graph));
-            }
             collect_slots(&node.children, false, &mut slots);
         }
     }
-    let themes: BTreeSet<_> = blueprint
-        .declarations("theme")
-        .filter_map(|node| canonical_name(blueprint, node))
+    let templates: BTreeMap<_, _> = bindings
+        .iter()
+        .filter(|(binding, node)| {
+            binding.kind == SymbolKind::Template
+                && reachable.contains(&paths::span_key(node.span))
+                && compiled.is_entry_template(binding.spelling)
+        })
+        .map(|(binding, node)| (binding.spelling, *node))
         .collect();
     let slots = names(slots, None, "slot", options.edition)?;
     let assets = names(
@@ -327,22 +351,17 @@ fn prepare(compiled: &CompiledModule, options: &Options) -> Result<Prepared, Err
     )?;
     let mut manifest = BindingManifest::new(blueprint, &paths, &actions, &slots, &assets);
     manifest.engine_schema_digest = engine_digest;
-    (manifest.types, manifest.type_signatures) = codecs.manifest_types();
-    let catalog = [
+    codecs.manifest_types(&mut manifest)?;
+    let mut catalog = vec![
         (
             "Templates",
-            names(
-                templates.keys().map(Cow::as_ref).collect(),
-                None,
-                "template",
-                options.edition,
-            )?,
+            declaration_names(blueprint, &templates, "template", options.edition)?,
         ),
         (
             "Themes",
-            names(
-                themes.iter().map(Cow::as_ref).collect(),
-                None,
+            declaration_names(
+                blueprint,
+                &visible_declarations(&bindings, "theme"),
                 "theme",
                 options.edition,
             )?,
@@ -350,9 +369,15 @@ fn prepare(compiled: &CompiledModule, options: &Options) -> Result<Prepared, Err
         ("Slots", slots),
         ("Assets", assets),
     ];
+    catalog.extend(helpers);
     manifest.templates = templates
         .into_iter()
-        .map(|(name, contract)| (name.into_owned(), contract))
+        .map(|(name, node)| {
+            (
+                name.to_owned(),
+                TemplateContract::from_template(node, graph),
+            )
+        })
         .collect();
     Ok(Prepared {
         manifest,
@@ -406,7 +431,7 @@ impl Prepared {
                     "{} {} {:?} codec={:?}",
                     action.name.ident,
                     action.variant,
-                    action.payload.as_ref().map(|payload| &payload.signature),
+                    action.payload.signature(),
                     action.wire_codec,
                 ),
             );
@@ -437,6 +462,45 @@ pub fn generate_with_provider(
 
 fn canonical_name<'a>(blueprint: &UiBlueprint, node: &'a BlueprintNode) -> Option<Cow<'a, str>> {
     Some(blueprint.canonical_name(node.span.file_id, node.arg(0)?.as_str()?))
+}
+
+fn root_bindings(blueprint: &UiBlueprint) -> Vec<(VisibleBinding<'_>, &BlueprintNode)> {
+    let nodes: BTreeMap<_, _> = blueprint
+        .declarations
+        .iter()
+        .map(|node| (paths::span_key(node.span), node))
+        .collect();
+    blueprint
+        .visible_bindings(0)
+        .into_iter()
+        .filter_map(|binding| Some((binding, *nodes.get(&paths::span_key(binding.declaration))?)))
+        .collect()
+}
+
+fn visible_declarations<'a>(
+    bindings: &[(VisibleBinding<'a>, &'a BlueprintNode)],
+    tag: &str,
+) -> BTreeMap<&'a str, &'a BlueprintNode> {
+    bindings
+        .iter()
+        .filter(|(_, node)| {
+            node.tag == tag && (node.exported || matches!(tag, "theme" | "keyframes"))
+        })
+        .map(|(binding, node)| (binding.spelling, *node))
+        .collect()
+}
+
+fn declaration_names(
+    blueprint: &UiBlueprint,
+    declarations: &BTreeMap<&str, &BlueprintNode>,
+    kind: &'static str,
+    edition: RustEdition,
+) -> Result<Vec<Name>, Error> {
+    let mut names = names(declarations.keys().copied().collect(), None, kind, edition)?;
+    for name in &mut names {
+        name.attributes = Attributes::new(blueprint, declarations[name.source.as_str()]);
+    }
+    Ok(names)
 }
 
 fn collect_slots<'a>(nodes: &'a [BlueprintNode], use_body: bool, slots: &mut BTreeSet<&'a str>) {
@@ -500,19 +564,20 @@ struct Name {
     source: String,
     ident: String,
     constant: String,
+    attributes: Attributes,
 }
 
 struct ActionHandle {
     name: Name,
     variant: String,
-    payload: Option<types::Codec>,
+    payload: types::payload::Payload<types::Codec>,
     wire_codec: Option<String>,
 }
 
-fn actions(
-    blueprint: &UiBlueprint,
+fn actions<'a>(
+    blueprint: &'a UiBlueprint,
     graph: &fret_data::schema::TypeGraph,
-    codecs: &mut types::Codecs<'_>,
+    codecs: &mut types::Codecs<'a>,
     overrides: &BTreeMap<String, String>,
     names: Vec<Name>,
 ) -> Result<Vec<ActionHandle>, Error> {
@@ -523,8 +588,11 @@ fn actions(
     let mut used = BTreeMap::new();
     names
         .into_iter()
-        .map(|name| {
+        .map(|mut name| {
             let declaration = declarations.get(name.source.as_str());
+            if let Some(node) = declaration {
+                name.attributes = Attributes::new(blueprint, node);
+            }
             let alias = declaration
                 .and_then(|node| node.arg(0)?.annotation.as_deref())
                 .filter(|_| !overrides.contains_key(&name.source));
@@ -533,10 +601,10 @@ fn actions(
                 variant.push_str("Action");
             }
             unique(&mut used, "action variant", &name.source, &variant)?;
-            let payload = declaration
-                .and_then(|node| graph.declaration_type(node.span))
-                .map(|id| codecs.codec(id))
-                .transpose()?;
+            let payload = codecs.payload(
+                declaration.and_then(|node| graph.declaration_type(node.span)),
+                declaration.copied(),
+            )?;
             Ok(ActionHandle {
                 name,
                 variant,
@@ -618,7 +686,16 @@ fn name(
         source: source.to_owned(),
         ident,
         constant,
+        attributes: Attributes::default(),
     })
+}
+
+fn type_identifier(name: &str) -> String {
+    let mut ident = pascal_case(name);
+    if ident == "Self" {
+        ident.push('_');
+    }
+    ident
 }
 
 fn unique(

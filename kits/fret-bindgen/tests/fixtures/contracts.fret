@@ -1,0 +1,104 @@
+@fret(1)
+import { PanelSize as ContainerSize } from "contracts-local.fret"
+import { Model as ImportedModel, Model as SecondaryModel, Model as UnusedModel } from "@example/widgets/contracts-external.fret"
+
+/// A typed item.
+/// Its value and optional size are supplied by the host.
+export struct Item<T, U> {
+    /// The selected item, with its size.
+    value: T
+    /// Omit this field to use its authored default.
+    gen: Maybe<U?> = null
+}
+
+/// The possible results.
+export enum Outcome<T> {
+    /// Waiting for a value.
+    Idle,
+    /// A positional payload.
+    Ready(T),
+    /// A record of edits.
+    Update(
+        /// The exact host field is named `gen`.
+        gen: T,
+        width: Size,
+    ),
+    /// Kept for existing callers.
+    Old @deprecated(note: "Use \"Ready\".\nSee the guide."),
+}
+
+/// A collection with an optional preferred size on each item.
+export type Items<T> = List<Item<T, Size?>>
+
+/// Prefer the built-in `Size` type.
+export type LegacySize = Size @deprecated(note: "")
+
+export type Maybe<T> = T?
+export type OptionalSize = Maybe<ContainerSize?>
+
+/// A standalone payload type.
+export enum Notice {
+    Self,
+    Text(String),
+    Move(gen: Int, width: Size),
+}
+
+/// The host updates this collection.
+extern items: Items<Int> = "host.items"
+
+/// A direct size binding.
+extern preferred: ContainerSize = "host.preferred"
+
+/// Reset the results.
+action reset()
+
+/// Set the item result.
+action select(Outcome<Item<Int, Size>>)
+
+/// An imported model using its package-local enum.
+action imported(SecondaryModel<Size>)
+action choose(OptionalSize)
+
+/// Resize the panel.
+action resize_panel(gen: u64, width: Size, caption: String?) @deprecated(note: "Use select.")
+
+export struct Wrapper<T> { value: T }
+action cell_int(Wrapper<VirtualCell<Int>>)
+action cell_string(Wrapper<VirtualCell<String>>)
+action cell_region(VirtualRegion)
+
+export struct Boxed<T> { value: T }
+export struct Outer<T> { inner: Boxed<T?> }
+action boxed(Boxed<Int?>)
+action outer(Outer<Int?>)
+
+action resize(width: Size)
+
+export struct Unused<T> { value: T }
+
+export struct ValueRecord { value: Int }
+export enum ValueCase { Named(value: Int), Positional(ValueRecord) }
+action named(value: Int)
+action positional(ValueRecord)
+action value_case(ValueCase)
+
+/// The preferred fallback size.
+export const fallback: Size = auto
+
+/// Returns its argument.
+export fn identity<T>(value: T) -> T = value
+
+/// Presentation context.
+export context preferred_size: Size = auto
+
+/// The default theme.
+export theme default_theme {}
+
+/// Displays typed results.
+export template Main {
+    param entries: Items<Int> = []
+    button("Resize", width: preferred) {
+        key: "resize"
+        on click => emit resize_panel(gen: 18446744073709551615u64, width: auto, caption: null)
+    }
+}
