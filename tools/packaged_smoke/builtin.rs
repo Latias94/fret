@@ -33,7 +33,7 @@ extern readonly tile_width: Int? = "tile_width"
 action settings_open_action() = "settings.open"
 action settings_close_action() = "settings.close"
 template Root {
-    col @theme(apply: "dark") {
+    col @theme(apply: dark) {
         width: 960
         height: 640
         box &icon_holder {
