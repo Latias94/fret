@@ -29,6 +29,7 @@ struct Marquee {
     pointer: PointerId,
     seat: SeatId,
     start: [f32; 2],
+    start_scroll_y: f32,
     point: [f32; 2],
     toggle: bool,
 }
@@ -271,6 +272,7 @@ impl Browser {
             pointer: id,
             seat: event.seat(),
             start: point,
+            start_scroll_y: tree.scroll_offset(self.viewport)[1],
             point,
             toggle: toggle_modifier(tree.input_modifiers()),
         });
@@ -316,10 +318,10 @@ impl Browser {
         if distance.width.hypot(distance.height) < tree.gesture_slop(drag.pointer) {
             return;
         }
-        let Some(bounds) = self
-            .viewport_bounds(tree)
-            .and_then(|viewport| viewport.intersection(distance))
-        else {
+        let Some(viewport) = self.viewport_bounds(tree) else {
+            return;
+        };
+        let Some(bounds) = viewport.intersection(distance) else {
             return;
         };
         let Some(view) = runtime.tree_view(self.control) else {
@@ -329,13 +331,24 @@ impl Browser {
             order: &self.visible,
             exists: None,
         };
-        for node in mounted_rows(tree, view, self.content) {
-            if tree.can_interact_in(surface, node, Interaction::Pointer)
-                && tree
-                    .visual_bounds(node)
-                    .is_some_and(|row| row.intersection(bounds).is_some())
-                && let Some(id) = view.row_key(node).and_then(|key| AssetId::from_key(key))
-            {
+        let current_scroll_y = tree.scroll_offset(self.viewport)[1];
+        let start_y = f64::from(drag.start[1] - viewport.y) + f64::from(drag.start_scroll_y);
+        let end_y = f64::from(drag.point[1] - viewport.y) + f64::from(current_scroll_y);
+        let keys = view.visible_keys_in_span(start_y, end_y);
+        for key in keys {
+            if let Some(node) = view.row_node(key) {
+                if !tree.can_interact_in(surface, node, Interaction::Pointer) {
+                    continue;
+                }
+                if let Some(row) = tree.visual_bounds(node)
+                    && (row.x + row.width <= bounds.x || row.x >= bounds.x + bounds.width)
+                {
+                    continue;
+                }
+            } else if !view.row(key).is_some_and(|row| !row.disabled) {
+                continue;
+            }
+            if let Some(id) = AssetId::from_key(key) {
                 self.selection.select(
                     drag.seat,
                     &id,

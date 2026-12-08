@@ -181,6 +181,8 @@ export template ScrubNumber {
     param step: Number? = null
     param precision: Int = 2
     param drag_speed: Number = 0.01
+    param proportional: Bool = false
+    param wrap_around: Bool = false
     param scrub_group: String? = null
     param unit: String? = null
     param feedback: Bool = true
@@ -199,6 +201,9 @@ export template ScrubNumber {
         step: step
         precision: precision
         drag-speed: drag_speed
+        scrub-input: true
+        proportional: proportional
+        wrap-around: wrap_around
         scrub-group: scrub_group
         unit: unit
         box &frame @class(joined, joined) @class(standalone, !joined) {

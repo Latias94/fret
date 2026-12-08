@@ -67,15 +67,22 @@ impl TreeView {
             if editing == Some(key) {
                 row.attr("data-editing", "true");
             }
-            if let Some(hover) = rows
+            let drop_zone = rows
                 .drags
                 .iter()
                 .filter_map(|drag| drag.hover)
                 .find(|hover| hover.node == parts.item)
-            {
+                .map(|hover| hover.zone)
+                .or_else(|| {
+                    tree.active_transfer_drags().find_map(|transfer| {
+                        let (node, zone) = transfer.over?;
+                        (node == parts.item).then_some(zone)
+                    })
+                });
+            if let Some(zone) = drop_zone {
                 row.attr(
                     "data-drop-zone",
-                    match hover.zone {
+                    match zone {
                         DropZone::Inside => "inside",
                         DropZone::Before => "before",
                         DropZone::After => "after",
@@ -163,5 +170,6 @@ impl BaseRuntime {
                 }
             }
         }
+        self.sync_tree_spring_loads(tree, id);
     }
 }

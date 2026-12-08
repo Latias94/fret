@@ -643,6 +643,7 @@ mod tests {
                 tree.set_text_input(node, Some(Default::default()));
                 tree.set_focus(Some(node));
                 tree.keymap_mut().bind(KeyBinding {
+                    when: None,
                     args: None,
                     chord: KeyChord::single(KeyStroke::logical(command, modifiers)),
                     context: None,

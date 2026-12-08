@@ -10,7 +10,7 @@ readme = "README.md"
 exclude = ["/tests/"]
 
 [dependencies]
-dockspace = { version = "0.2.1", default-features = false }
+dockspace = { version = "0.2.1", default-features = false, features = ["serde"] }
 fret-base.workspace = true
 fret-core.workspace = true
 fret-data.workspace = true

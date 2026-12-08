@@ -151,6 +151,8 @@ pub(super) struct Rows {
     pub(super) host: RowHost,
     pub(super) canvas: NodeId,
     pub(super) drag_kind: Option<DragKindId>,
+    pub(super) external_drop_kinds: SmallVec<[DragKindId; 2]>,
+    pub(super) spring_targets: FxHashMap<NodeId, SlotToken>,
     slots: FxHashMap<NodeId, RowParts>,
     pub(super) live: FxHashMap<RowKey, RowParts>,
     pub(super) by_node: FxHashMap<NodeId, RowKey>,
@@ -333,6 +335,8 @@ impl Rows {
             host,
             canvas,
             drag_kind: skin.drag_kind,
+            external_drop_kinds: skin.external_drop_kinds.clone(),
+            spring_targets: FxHashMap::default(),
             skin,
             slots: FxHashMap::default(),
             live: FxHashMap::default(),
@@ -1129,6 +1133,10 @@ impl BaseRuntime {
             view.focus_requests.clear();
             view.typeahead.clear();
             if let Some(rows) = view.rows.take() {
+                for node in rows.spring_targets.keys() {
+                    self.spring_loads.remove(node);
+                    tree.set_spring_load(*node, None);
+                }
                 for node in rows.by_node.keys() {
                     self.owners.remove(node);
                 }

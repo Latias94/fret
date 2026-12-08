@@ -69,6 +69,8 @@ pub(crate) const SPEC: ControlSpec = ControlSpec {
         PropSpec::new("allow-empty", PropType::Bool),
         PropSpec::new("scrub-input", PropType::Bool),
         PropSpec::new("scrub-group", PropType::Text),
+        PropSpec::new("proportional", PropType::Bool),
+        PropSpec::new("wrap-around", PropType::Bool),
         PropSpec::new("wheel-adjust", PropType::Bool),
         PropSpec::new("precision", PropType::Value(ValueKind::I64)),
         PropSpec::new("unit", PropType::Text),
@@ -105,6 +107,8 @@ pub(crate) struct DragNumber {
     integer: bool,
     logarithmic: bool,
     relative: bool,
+    proportional: bool,
+    wrap_around: bool,
     pub hide_scrub_cursor: bool,
     pub scrub_input: bool,
     pub scrub_group: SmolStr,
@@ -131,10 +135,14 @@ pub(crate) struct Scrub {
     anchor: f64,
     travel: f64,
     snapped: bool,
+    scale_speed: Option<f64>,
 }
 
 impl Scrub {
     pub fn inherit_travel(&mut self, leader: Self, modifiers: Modifiers) {
+        if self.scale_speed.is_some() {
+            self.scale_speed = leader.scale_speed.or(self.scale_speed);
+        }
         if !leader.snapped || modifiers.ctrl {
             self.travel = leader.travel;
         }
@@ -190,7 +198,10 @@ pub(crate) fn step(
             text,
             phase,
             reason,
-        } => (state.parse(text, view.accepted), phase, reason),
+        } => {
+            output.proposal = state.text_proposal(text, view.accepted, phase, reason);
+            return output;
+        }
         Event::Press(press) => {
             if let Some(baseline) = state.scrub_baseline(view.accepted) {
                 output.changes = Some(Scrub {
@@ -199,6 +210,7 @@ pub(crate) fn step(
                     anchor: baseline,
                     travel: 0.0,
                     snapped: false,
+                    scale_speed: state.proportional.then_some(state.speed),
                 });
                 output.effects.push(EffectOp::Capture(PointerCapture {
                     id: press.pointer,
@@ -208,14 +220,16 @@ pub(crate) fn step(
                     cancel_on_escape: true,
                 }));
                 let value = view.accepted.clone();
-                output.proposal = if state.relative && state.logarithmic && baseline > 0.0 {
+                output.proposal = if state.relative
+                    && (state.proportional || state.logarithmic && baseline > 0.0)
+                {
                     EditProposal::scale_ratio(
                         UiValue::F64(baseline),
                         1.0,
                         EditPhase::Begin,
                         ChangeReason::Drag,
                     )
-                } else if state.relative {
+                } else if state.relative && !state.wrap_around {
                     EditProposal::relative(
                         UiValue::F64(baseline),
                         0.0,
@@ -240,7 +254,8 @@ pub(crate) fn step(
             if !delta.is_finite() {
                 return output;
             }
-            if scrub.snapped
+            if scrub.scale_speed.is_none()
+                && scrub.snapped
                 && !modifiers.ctrl
                 && let Some(displayed) = scalar(view.displayed)
             {
@@ -250,13 +265,31 @@ pub(crate) fn step(
             scrub.travel += delta * step_factor(modifiers);
             let travel = (scrub.travel * state.speed).clamp(-f64::MAX, f64::MAX);
             scrub.snapped = modifiers.ctrl;
+            if let Some(speed) = scrub.scale_speed {
+                // One octave of gain per unit of travel, shared with joined axes.
+                let ratio = (scrub.travel * speed).clamp(-1022.0, 1023.0).exp2();
+                let value = state.gesture_value(scrub.baseline, scrub.anchor * ratio, false);
+                output.proposal = value.and_then(|value| {
+                    if state.relative {
+                        EditProposal::scale_ratio(value, ratio, EditPhase::Live, ChangeReason::Drag)
+                    } else {
+                        Some(EditProposal::absolute(
+                            value,
+                            EditPhase::Live,
+                            ChangeReason::Drag,
+                        ))
+                    }
+                });
+                output.changes = Some(scrub);
+                return output;
+            }
             if let Some(value) =
                 state.scrub_value(scrub.baseline, scrub.anchor, travel, scrub.snapped)
             {
                 output.proposal = if state.relative && state.logarithmic && scrub.baseline > 0.0 {
                     let ratio = scalar(&value).unwrap_or(scrub.baseline) / scrub.baseline;
                     EditProposal::scale_ratio(value, ratio, EditPhase::Live, ChangeReason::Drag)
-                } else if state.relative {
+                } else if state.relative && !state.wrap_around {
                     let delta = scalar(&value).unwrap_or(scrub.baseline) - scrub.baseline;
                     let (value, delta) = if delta.is_finite() {
                         (value, delta)
@@ -296,6 +329,8 @@ impl Default for DragNumber {
             integer: false,
             logarithmic: false,
             relative: true,
+            proportional: false,
+            wrap_around: false,
             hide_scrub_cursor: false,
             scrub_input: false,
             scrub_group: SmolStr::default(),
@@ -323,8 +358,11 @@ impl DragNumber {
     }
 
     pub fn from_props(prop: impl Fn(&str) -> UiValue) -> Self {
-        let min = scalar(&prop("min")).unwrap_or(-f64::MAX);
-        let max = scalar(&prop("max")).unwrap_or(f64::MAX).max(min);
+        let wrap_around = prop("wrap-around") == UiValue::Bool(true);
+        let min = scalar(&prop("min")).unwrap_or(if wrap_around { 0.0 } else { -f64::MAX });
+        let max = scalar(&prop("max"))
+            .unwrap_or(if wrap_around { 360.0 } else { f64::MAX })
+            .max(min);
         let soft_min = scalar(&prop("soft-min")).unwrap_or(min).clamp(min, max);
         let soft_max = scalar(&prop("soft-max"))
             .unwrap_or(max)
@@ -349,6 +387,8 @@ impl DragNumber {
             integer: prop("integer") == UiValue::Bool(true),
             logarithmic: prop("log-scale") == UiValue::Bool(true),
             relative: prop("relative") != UiValue::Bool(false),
+            proportional: prop("proportional") == UiValue::Bool(true),
+            wrap_around,
             hide_scrub_cursor: prop("hide-scrub-cursor") == UiValue::Bool(true),
             scrub_input: prop("scrub-input") == UiValue::Bool(true),
             scrub_group: prop("scrub-group").as_str().unwrap_or_default().into(),
@@ -363,7 +403,19 @@ impl DragNumber {
     }
 
     pub fn value(&self, value: f64) -> UiValue {
-        let value = value.clamp(self.min, self.max);
+        let value = if self.wrap_around && self.valid() && value.is_finite() {
+            let value = if self.integer { value.round() } else { value };
+            let width = self.max - self.min;
+            let offset = (value.rem_euclid(width) - self.min.rem_euclid(width)).rem_euclid(width);
+            let wrapped = self.min + offset;
+            if wrapped < self.max {
+                wrapped
+            } else {
+                self.min
+            }
+        } else {
+            value.clamp(self.min, self.max)
+        };
         if self.integer {
             let [min, max] = self.integer_bounds();
             UiValue::I64(value.round().clamp(min, max.max(min)) as i64)
@@ -383,6 +435,12 @@ impl DragNumber {
         let [min, max] = self.integer_bounds();
         (!self.logarithmic || 0.0 < self.min && self.min < self.max)
             && (!self.integer || min <= max)
+            && (!self.wrap_around
+                || !self.logarithmic
+                    && !self.proportional
+                    && self.min < self.max
+                    && (self.max - self.min).is_finite()
+                    && (!self.integer || self.min.fract() == 0.0 && self.max.fract() == 0.0))
     }
 
     pub fn accepts(&self, value: &UiValue) -> bool {
@@ -395,17 +453,112 @@ impl DragNumber {
             && (!self.logarithmic || (value > 0.0 && (self.min..=self.max).contains(&value)))
     }
 
-    pub fn parse(&self, text: &str, accepted: &UiValue) -> Option<UiValue> {
+    fn text_proposal(
+        &self,
+        text: &str,
+        accepted: &UiValue,
+        phase: EditPhase,
+        reason: ChangeReason,
+    ) -> Option<EditProposal> {
         if !self.valid() {
             return None;
         }
         let text = text.trim();
         if text.is_empty() {
-            return (self.allow_empty || *accepted == UiValue::Null).then_some(UiValue::Null);
+            return (self.allow_empty || *accepted == UiValue::Null)
+                .then(|| EditProposal::absolute(UiValue::Null, phase, reason));
         }
-        let mut arithmetic = Arithmetic(text.strip_suffix(self.unit.as_str()).unwrap_or(text));
-        let value = arithmetic.sum(0)?;
-        (arithmetic.0.trim().is_empty() && self.in_domain(value)).then(|| self.value(value))
+        let text = text.strip_suffix(self.unit.as_str()).unwrap_or(text).trim();
+        let mixed = *accepted == UiValue::Null;
+        let (operator, expression) = if let Some(rest) = text.strip_prefix("+=") {
+            (Some(b'+'), rest)
+        } else if let Some(rest) = text.strip_prefix("-=") {
+            (Some(b'-'), rest)
+        } else if let Some(rest) = text.strip_prefix("*=") {
+            (Some(b'*'), rest)
+        } else if let Some(rest) = text.strip_prefix("/=") {
+            (Some(b'/'), rest)
+        } else if let Some(rest) = text.strip_prefix('=') {
+            (None, rest)
+        } else if let Some(rest) = text.strip_prefix('*') {
+            (Some(b'*'), rest)
+        } else if let Some(rest) = text.strip_prefix('/') {
+            (Some(b'/'), rest)
+        } else if self.relative
+            && mixed
+            && let Some(rest) = text.strip_prefix('+')
+        {
+            (Some(b'+'), rest)
+        } else if self.relative
+            && mixed
+            && let Some(rest) = text.strip_prefix('-')
+        {
+            (Some(b'-'), rest)
+        } else {
+            (None, text)
+        };
+        let mut arithmetic = Arithmetic(expression);
+        let operand = arithmetic.sum(0)?;
+        if !arithmetic.0.trim().is_empty() {
+            return None;
+        }
+        let Some(operator) = operator else {
+            return self
+                .in_domain(operand)
+                .then(|| EditProposal::absolute(self.value(operand), phase, reason));
+        };
+        let baseline = self.scrub_baseline(accepted)?;
+        match operator {
+            b'+' => {
+                let value = baseline + operand;
+                if !self.in_domain(value) {
+                    return None;
+                }
+                if self.relative {
+                    EditProposal::relative(self.value(value), operand, phase, reason)
+                } else {
+                    Some(EditProposal::absolute(self.value(value), phase, reason))
+                }
+            }
+            b'-' => {
+                let value = baseline - operand;
+                if !self.in_domain(value) {
+                    return None;
+                }
+                if self.relative {
+                    EditProposal::relative(self.value(value), -operand, phase, reason)
+                } else {
+                    Some(EditProposal::absolute(self.value(value), phase, reason))
+                }
+            }
+            b'*' => {
+                let value = baseline * operand;
+                if !self.in_domain(value) {
+                    return None;
+                }
+                if self.relative {
+                    EditProposal::scale_ratio(self.value(value), operand, phase, reason)
+                } else {
+                    Some(EditProposal::absolute(self.value(value), phase, reason))
+                }
+            }
+            b'/' => {
+                if operand == 0.0 {
+                    return None;
+                }
+                let ratio = 1.0 / operand;
+                let value = baseline * ratio;
+                if !self.in_domain(value) {
+                    return None;
+                }
+                if self.relative {
+                    EditProposal::scale_ratio(self.value(value), ratio, phase, reason)
+                } else {
+                    Some(EditProposal::absolute(self.value(value), phase, reason))
+                }
+            }
+            _ => None,
+        }
     }
 
     pub fn scrub_baseline(&self, value: &UiValue) -> Option<f64> {
@@ -454,6 +607,15 @@ impl DragNumber {
         if value.is_nan() {
             return None;
         }
+        if self.wrap_around {
+            let snapped = (value / self.snap_step).round() * self.snap_step;
+            let value = if snap && snapped.is_finite() {
+                snapped
+            } else {
+                value
+            };
+            return value.is_finite().then(|| self.value(value));
+        }
         let min = self.soft_min.min(baseline).max(self.min);
         let max = self.soft_max.max(baseline).min(self.max);
         let value = value.clamp(min, max);
@@ -474,7 +636,18 @@ impl DragNumber {
     }
 
     pub fn endpoint(&self, upper: bool) -> Option<UiValue> {
-        let endpoint = if upper { self.max } else { self.min };
+        let endpoint = if upper && self.wrap_around {
+            let step = if self.integer {
+                self.step.max(1.0)
+            } else {
+                self.step
+            };
+            (self.max - step).max(self.min)
+        } else if upper {
+            self.max
+        } else {
+            self.min
+        };
         (self.valid() && endpoint.abs() < f64::MAX).then(|| self.value(endpoint))
     }
 

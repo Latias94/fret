@@ -198,6 +198,7 @@ pub struct TreeViewSkin {
     capacity: Option<usize>,
     overscan: usize,
     drag_kind: Option<DragKindId>,
+    external_drop_kinds: SmallVec<[DragKindId; 2]>,
 }
 
 impl TreeViewSkin {
@@ -212,6 +213,7 @@ impl TreeViewSkin {
             capacity: Some(capacity),
             overscan: 1,
             drag_kind: None,
+            external_drop_kinds: SmallVec::new(),
         }
     }
 
@@ -225,6 +227,17 @@ impl TreeViewSkin {
     pub fn with_drag_kind(mut self, kind: DragKindId) -> Self {
         self.drag_kind =
             (!matches!(kind, DragKindId::DOCK | DragKindId::EXTERNAL_FILES)).then_some(kind);
+        self
+    }
+
+    /// Registers an additional transfer drag kind accepted as an external drop onto enabled rows.
+    #[must_use]
+    pub fn with_external_drop_kind(mut self, kind: DragKindId) -> Self {
+        if !matches!(kind, DragKindId::DOCK | DragKindId::EXTERNAL_FILES)
+            && !self.external_drop_kinds.contains(&kind)
+        {
+            self.external_drop_kinds.push(kind);
+        }
         self
     }
 
@@ -259,6 +272,7 @@ impl TreeViewSkin {
             capacity,
             overscan,
             drag_kind: None,
+            external_drop_kinds: SmallVec::new(),
         })
     }
 
@@ -267,6 +281,7 @@ impl TreeViewSkin {
             && self.shares_pool_layout(other)
             && self.overscan == other.overscan
             && self.drag_kind == other.drag_kind
+            && self.external_drop_kinds == other.external_drop_kinds
     }
 
     fn shares_pool_layout(&self, other: &Self) -> bool {

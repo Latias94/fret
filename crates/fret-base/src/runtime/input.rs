@@ -1458,9 +1458,7 @@ impl BaseRuntime {
                 control.value_state.issue = None;
             }
             if !authored_live {
-                control
-                    .value_state
-                    .set_draft_absolute(proposal.value.clone());
+                control.value_state.set_draft_proposal(proposal);
             }
         } else {
             control.value_state.issue = Some(WriteIssue::Rejected(WriteRejection {
@@ -1559,8 +1557,30 @@ impl BaseRuntime {
                     || control
                         .part(INPUT)
                         .is_some_and(|input| tree.marked_range_utf16(input).is_some())
-                    || number.scrub_baseline(&control.accepted).is_none()
                 {
+                    return false;
+                }
+                if number.scrub_baseline(&control.accepted).is_none() {
+                    let mods = tree.input_modifiers();
+                    if mods.ctrl
+                        && !mods.alt
+                        && !mods.meta
+                        && let Some(input) = control.part(INPUT)
+                        && tree.can_interact_for_seat(
+                            surface,
+                            SeatId::PRIMARY,
+                            input,
+                            Interaction::Edit,
+                        )
+                        && tree.set_focus_for_seat(surface, SeatId::PRIMARY, input)
+                    {
+                        tree.set_text_editing(input, true);
+                        if let Some(edit) = tree.text_edit(input) {
+                            let end = edit.draft().encode_utf16().count();
+                            let _ = tree.set_text_selection_utf16(input, [0, end]);
+                        }
+                        return true;
+                    }
                     return false;
                 }
                 let Some(gesture) = tree

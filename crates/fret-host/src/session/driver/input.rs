@@ -1,6 +1,6 @@
 //! Native event translation, input dispatch, and interaction-side redraw requests.
 
-use std::{collections::HashMap, time::Instant};
+use std::{collections::HashMap, sync::Arc, time::Instant};
 
 use dockspace::geometry::LogicalPoint;
 use dockspace::host::{LogicalPointerEvent, PointerClearance};
@@ -3842,6 +3842,44 @@ impl<A: HostApp> Driver<A> {
         };
         match sample {
             MouseSample::Moved { position, entered } => {
+                if window.lock == LockOwner::FretWidget && window.continuous_grab.is_warp() {
+                    let bounds = window.coordinates.pixels.map(f64::from);
+                    window.continuous_grab.update_bounds(bounds);
+                    let win_ref = Arc::clone(&window.window);
+                    let warp_delta = window
+                        .continuous_grab
+                        .on_cursor_moved([position.x, position.y], |pos| {
+                            win_ref.warp_cursor(PhysicalPosition::new(pos[0], pos[1]))
+                        });
+                    let mapping = window.input_mapping();
+                    let press = self
+                        .session
+                        .drag
+                        .native
+                        .primary_press(device)
+                        .filter(|press| press.window == id)
+                        .map(|press| press.id);
+                    let scrub_mapping = window
+                        .scrub_mapping
+                        .filter(|_| window.scrub_press.is_none_or(|held| Some(held) == press));
+                    let origin = window
+                        .continuous_grab
+                        .origin()
+                        .map(|p| PhysicalPosition::new(p[0], p[1]))
+                        .or(self.session.drag.native.cursor(id, device).position);
+                    if let Some(delta) = warp_delta
+                        && let Some(movement) = locked_motion(
+                            LockOwner::FretWidget,
+                            origin,
+                            mapping,
+                            scrub_mapping,
+                            delta,
+                        )
+                    {
+                        self.dispatch_native_pointer(event_loop, id, movement, device, press);
+                    }
+                    return;
+                }
                 window.cursor_outside = false;
                 if entered {
                     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -4044,6 +4082,16 @@ impl<A: HostApp> Driver<A> {
         let Some((mut id, mut owner)) = self.locked_window() else {
             return;
         };
+        if owner == LockOwner::FretWidget
+            && self
+                .session
+                .windows
+                .get(&id)
+                .is_some_and(|window| !window.continuous_grab.uses_device_motion())
+        {
+            // Warp/Confined degradation derives displacement strictly from window cursor motion.
+            return;
+        }
         if self
             .session
             .mouse_motion

@@ -44,6 +44,9 @@ pub(in crate::session) trait PlatformWindowSeam {
     fn cursor(&self, icon: CursorIcon);
     fn grab(&self, mode: CursorGrab) -> bool;
     fn cursor_visible(&self, visible: bool);
+    fn warp_cursor(&self, _position: PhysicalPosition<f64>) -> bool {
+        false
+    }
     fn supports_surrounding_text(&self) -> bool;
     fn ime_update(&self, update: ImeUpdate) -> bool;
 
@@ -123,6 +126,10 @@ impl PlatformWindowSeam for dyn Window + '_ {
 
     fn cursor_visible(&self, visible: bool) {
         self.set_cursor_visible(visible);
+    }
+
+    fn warp_cursor(&self, position: PhysicalPosition<f64>) -> bool {
+        self.set_cursor_position(position.into()).is_ok()
     }
 
     fn supports_surrounding_text(&self) -> bool {
@@ -262,7 +269,7 @@ pub(in crate::session) enum PointerCaptureFallback {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::session) enum CursorGrab {
+pub enum CursorGrab {
     Release,
     Lock,
     Confine,

@@ -1,5 +1,7 @@
 mod structure;
 
+pub(crate) use structure::kinds_compatible;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use fret_canvas::CanvasGesture;
@@ -376,9 +378,7 @@ impl InspectorController {
         favorites: &HashSet<&str>,
     ) -> Option<FieldView> {
         let field = self.fields.get(path)?;
-        let all = all
-            || field.meta.label.to_lowercase().contains(query)
-            || path.to_lowercase().contains(query);
+        let all = all || fuzzy_matches(&field.meta.label, query) || fuzzy_matches(path, query);
         let children: Vec<_> = field
             .children
             .iter()
@@ -412,9 +412,18 @@ impl InspectorController {
         value: UiValue,
         sink: &mut DocumentEditSink<'_>,
     ) -> Result<EditReceipt, WriteRejection> {
+        self.apply_field_mode(path, channel, EditMode::Absolute(value), sink)
+    }
+
+    pub fn apply_field_mode(
+        &mut self,
+        path: &str,
+        channel: Option<VectorChannel>,
+        mode: EditMode,
+        sink: &mut DocumentEditSink<'_>,
+    ) -> Result<EditReceipt, WriteRejection> {
         let key = (path.into(), channel);
-        self.drafts
-            .insert(key, self.new_draft(path, None, EditMode::Absolute(value)));
+        self.drafts.insert(key, self.new_draft(path, None, mode));
         self.commit_field_draft(path, channel, sink)
     }
 
@@ -756,8 +765,12 @@ impl InspectorController {
                             None if base != current => return Err(edit_conflict()),
                             _ => {}
                         }
-                        mode.apply_to(&back.ok_or_else(invalid_value)?)
-                            .ok_or_else(invalid_value)?
+                        let back = back.ok_or_else(invalid_value)?;
+                        if channel.is_none() && matches!(kind, FieldKind::Color | FieldKind::Rgb) {
+                            apply_color_exposure(mode, &back).ok_or_else(invalid_value)?
+                        } else {
+                            mode.apply_to(&back).ok_or_else(invalid_value)?
+                        }
                     }
                 };
                 let value = match channel {
@@ -1115,6 +1128,48 @@ fn document_edit(field: &FieldSnapshot, changes: Vec<TargetEdit>) -> DocumentEdi
         path: field.meta.path.clone(),
         changes,
     }
+}
+
+/// Subsequence case-insensitive match aligned with `ModelInspector::fuzzy_match_span`.
+fn fuzzy_matches(haystack: &str, query_lower: &str) -> bool {
+    if query_lower.is_empty() {
+        return true;
+    }
+    let lower = haystack.to_lowercase();
+    if lower.contains(query_lower) {
+        return true;
+    }
+    let mut query_chars = query_lower.chars();
+    let Some(mut target) = query_chars.next() else {
+        return true;
+    };
+    for ch in lower.chars() {
+        if ch == target {
+            match query_chars.next() {
+                Some(next) => target = next,
+                None => return true,
+            }
+        }
+    }
+    false
+}
+
+/// Applies relative exposure (`RelativeDelta` in EV stops) or linear scale (`ScaleRatio`)
+/// to a linear RGBA color while preserving alpha.
+fn apply_color_exposure(mode: &EditMode, value: &UiValue) -> Option<UiValue> {
+    let color = value.as_color()?;
+    let gain = match *mode {
+        EditMode::RelativeDelta(ev) if ev.is_finite() => 2.0_f64.powf(ev.clamp(-24.0, 24.0)) as f32,
+        EditMode::ScaleRatio(ratio) if ratio.is_finite() && ratio >= 0.0 => ratio as f32,
+        _ => return None,
+    };
+    let next = fret_render::Color {
+        r: (color.r * gain).max(0.0),
+        g: (color.g * gain).max(0.0),
+        b: (color.b * gain).max(0.0),
+        a: color.a,
+    };
+    (next.r.is_finite() && next.g.is_finite() && next.b.is_finite()).then_some(UiValue::Color(next))
 }
 
 #[cfg(test)]

@@ -488,7 +488,7 @@ const APP_FILES: &[&str] = &[
     "date_picker",
     "time_picker",
 ];
-const STUDIO_FILES: [&str; 20] = [
+const STUDIO_FILES: [&str; 21] = [
     "inspector_section",
     "property_row",
     "scrub_number",
@@ -509,6 +509,7 @@ const STUDIO_FILES: [&str; 20] = [
     "asset_picker_popover",
     "canvas_editors",
     "command_palette",
+    "data_table",
 ];
 const STUDIO_WORKBENCH_FILES: [&str; 6] = [
     "devtools",

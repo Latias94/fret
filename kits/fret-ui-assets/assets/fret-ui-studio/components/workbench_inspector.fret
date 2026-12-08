@@ -206,6 +206,7 @@ layer components {
 template WorkbenchChannel {
     param channel: InspectorChannel
     param field_label: String
+    param scrub_group: String? = null
     param edit_request: Action<InspectorEditRequest>?
     param reason_ref: NodeRef?
 
@@ -217,37 +218,40 @@ template WorkbenchChannel {
         Unavailable(reason) => reason,
     }
     let channel_label: String = channel.label == "" ? field_label : f"{field_label} {channel.label}"
-    row {
-        gap: $(space.sm)
-        align-items: "center"
-        if (channel.editable) {
-            drag_number &scrub {
-                class: "workbench-number"
-                flex-grow: 1
-                width: 0px
-                focusable: false
-                value: match (reading) { Same(n) => n, _ => null }
-                allow-empty: true
-                precision: 2
-                drag-speed: 0.01
-                step: 0.01
-                on change(value) => {
-                    if (value != null) {
-                        emit (edit_request)({ channel: channel.id, value: value })
-                    }
-                }
-                text(channel.label == "" ? "↔" : channel.label) @part(handle) {
-                    class: "workbench-handle"
-                }
-                text_input &input @part(input) {
-                    key: "input"
-                    class: "workbench-number-input"
-                    aria-label: channel_label
-                    described-by: reason_ref
-                    placeholder: caption
+    if (channel.editable) {
+        drag_number &scrub {
+            class: "workbench-number"
+            flex-grow: 1
+            width: 100%
+            focusable: false
+            value: match (reading) { Same(n) => n, _ => null }
+            allow-empty: true
+            scrub-input: true
+            scrub-group: scrub_group
+            hide-scrub-cursor: true
+            precision: 2
+            drag-speed: 0.01
+            step: 0.01
+            on change(value) => {
+                if (value != null) {
+                    emit (edit_request)({ channel: channel.id, value: value })
                 }
             }
-        } else {
+            text(channel.label == "" ? "↔" : channel.label) @part(handle) {
+                class: "workbench-handle"
+            }
+            text_input &input @part(input) {
+                key: "input"
+                class: "workbench-number-input"
+                aria-label: channel_label
+                described-by: reason_ref
+                placeholder: caption
+            }
+        }
+    } else {
+        row {
+            gap: $(space.sm)
+            align-items: "center"
             if (channel.label != "") {
                 text(channel.label) { class: "workbench-channel-label" }
             }
@@ -476,7 +480,7 @@ template WorkbenchInspector {
                                         text("Unavailable") { class: "workbench-channel-reading" }
                                     }
                                     for channel in (row.channels) key (channel.id) @bounded(max: 4) {
-                                        WorkbenchChannel(channel: channel, field_label: row.label, edit_request: edit_request, reason_ref: reason_ref)
+                                        WorkbenchChannel(channel: channel, field_label: row.label, scrub_group: channel_count > 1 ? "channels" : null, edit_request: edit_request, reason_ref: reason_ref)
                                     }
                                 }
                             }
