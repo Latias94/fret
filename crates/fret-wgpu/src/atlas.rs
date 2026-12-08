@@ -18,8 +18,8 @@ use fret_render::{
     FontScope, FontSource, IconId, PositionedGlyph, Rect,
     glyph::{GlyphMaskKind, GlyphMaskMeta},
     raster::{
-        GlyphPlacement, GlyphRasterizer, GlyphVariant, IconRasterizer, MAX_GLYPH_Q4,
-        MAX_MASK_EXTENT, fit_image, premultiply_color_image,
+        GlyphPlacement, GlyphRasterizer, GlyphVariant, IconRasterizer, MAX_MASK_EXTENT, fit_image,
+        premultiply_color_image,
     },
 };
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -49,9 +49,10 @@ impl GlyphDistance {
         match self {
             Self::World => Some(SDF_PPEM * raster.scale.clamp(1.0, 4.0)),
             Self::Transformed => Some(SDF_PPEM),
-            Self::Upright if size_px_q4 >= MAX_GLYPH_Q4 => Some(SDF_PPEM),
+            Self::Upright if size_px_q4 > (MAX_MASK_EXTENT as u16) * 16 => Some(SDF_PPEM),
             Self::Upright
-                if !raster.snap && f32::from(size_px_q4) * raster.zoom > SDF_PPEM * 16.0 =>
+                if (!raster.snap || raster.zoom != 1.0)
+                    && f32::from(size_px_q4) * raster.zoom > SDF_PPEM * 16.0 =>
             {
                 Some(SDF_PPEM)
             }
@@ -468,6 +469,7 @@ impl GlyphAtlas {
             return Ok(None);
         }
         let Some(bitmap) = scaler.render_into(&mut self.scratch) else {
+            self.rasterizations -= 1;
             // A clipped pen can reach rasterization to check for ink overhang.
             // Admit an empty cache entry only when the pen itself reaches the clip.
             if !pen_clipped {
