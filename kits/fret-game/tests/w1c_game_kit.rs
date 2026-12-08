@@ -464,7 +464,7 @@ fn split_screen_tv_overscan_and_material_recipes_satisfy_contracts() {
     );
     assert_eq!(SplitScreenPreset::Horizontal2P.pane(vp, 2), None);
 
-    assert_eq!(GAME_MATERIAL_RECIPES.len(), 3);
+    assert_eq!(GAME_MATERIAL_RECIPES.len(), 4);
     let gauge = SegmentedGaugeParams {
         fill: 0.75,
         segments: 10.0,

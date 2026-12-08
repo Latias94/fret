@@ -16,6 +16,7 @@ pub mod materials;
 pub mod minimap;
 pub mod mount;
 pub mod narrative;
+pub mod particles;
 pub mod resource_bar;
 #[cfg(feature = "graph")]
 pub mod skill_graph;

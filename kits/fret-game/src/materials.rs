@@ -28,16 +28,17 @@ impl MaterialUniforms {
     }
 }
 
-/// Uniform slot descriptor matching `.fret` `material-param.<type>.<offset>` bindings.
+/// Uniform slot descriptor for `.fret` material properties and binary payloads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MaterialUniformSlot {
     pub name: &'static str,
+    /// Empty for binary slots written by the host.
     pub fret_property: &'static str,
     pub byte_offset: u8,
     pub byte_len: u8,
 }
 
-/// Host-registerable custom material recipe with its aligned uniform table and WGSL fragment source.
+/// Host-registerable custom material recipe with its aligned uniform table and WGSL source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GameMaterialRecipe {
     pub id: &'static str,
@@ -353,9 +354,77 @@ fn fret_radial_sweep(uv: vec2<f32>, params: RadialSweep) -> vec4<f32> {
 "#,
 };
 
+/// The 16-byte vertex-pulling payload for [`UI_PARTICLES`].
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct UiParticlesParams {
+    /// Index of the first 64-byte particle in the bound storage buffer.
+    pub base_particle: u32,
+    pub particle_count: u32,
+    /// Optional additional edge fade for soft discs in normalized radius units.
+    pub softness: f32,
+    /// Host time in seconds available to shader extensions. Flipbooks use particle age.
+    pub time: f32,
+}
+
+impl UiParticlesParams {
+    pub fn to_payload(self) -> MaterialUniforms {
+        let mut bytes = [0; 64];
+        bytes[0..4].copy_from_slice(&self.base_particle.to_le_bytes());
+        bytes[4..8].copy_from_slice(&self.particle_count.to_le_bytes());
+        write_f32(&mut bytes, 8, self.softness.clamp(0.0, 1.0));
+        write_f32(&mut bytes, 12, self.time);
+        MaterialUniforms { bytes, len: 16 }
+    }
+}
+
+pub const UI_PARTICLES_PARAMS: &[MaterialUniformSlot] = &[
+    MaterialUniformSlot {
+        name: "base_particle",
+        fret_property: "",
+        byte_offset: 0,
+        byte_len: 4,
+    },
+    MaterialUniformSlot {
+        name: "particle_count",
+        fret_property: "",
+        byte_offset: 4,
+        byte_len: 4,
+    },
+    MaterialUniformSlot {
+        name: "softness",
+        fret_property: "material-param.float.8",
+        byte_offset: 8,
+        byte_len: 4,
+    },
+    MaterialUniformSlot {
+        name: "time",
+        fret_property: "material-param.float.12",
+        byte_offset: 12,
+        byte_len: 4,
+    },
+];
+
+/// Vertex-pulled UI particles with mixed alpha and additive blending.
+///
+/// Prefix `wgsl` with [`fret_render::QUAD_SHADER_PRELUDE`]. Register `vs_main`
+/// and `fs_main` as a shader-clipped, nonbatchable triangle list with premultiplied
+/// alpha blending. Bind the [`crate::particles::ParticleGpuInstance`] stream as
+/// read-only vertex storage at group 1, binding 0. `fs_main` draws flipbooks as
+/// tinted quads. Select `fs_atlas` to sample flipbook frames from a premultiplied
+/// color texture and sampler at group 2, bindings 0 and 1. Use a texture view that
+/// supplies linear RGB, such as an sRGB view for an sRGB atlas.
+///
+/// For a software renderer, use [`crate::particles::UiParticlePool::emit_draw_list`].
+pub const UI_PARTICLES: GameMaterialRecipe = GameMaterialRecipe {
+    id: "fret.game.ui_particles",
+    payload_bytes: 16,
+    uniforms: UI_PARTICLES_PARAMS,
+    wgsl: include_str!("particles/ui_particles.wgsl"),
+};
+
 /// All optional stylized game HUD material recipes.
 pub const GAME_MATERIAL_RECIPES: &[GameMaterialRecipe] =
-    &[SEGMENTED_GAUGE, MASKED_RETICLE, RADIAL_SWEEP];
+    &[SEGMENTED_GAUGE, MASKED_RETICLE, RADIAL_SWEEP, UI_PARTICLES];
 
 fn write_f32(dst: &mut [u8; 64], offset: usize, value: f32) {
     let bits = if value.is_finite() { value } else { 0.0 }.to_le_bytes();
