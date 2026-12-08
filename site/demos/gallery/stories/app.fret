@@ -1,0 +1,40 @@
+@fret(1)
+
+import "@fret-ui/app/components/field.fret"
+import "@fret-ui/app/components/button.fret"
+import "@fret-ui/app/components/toggle.fret"
+import "@fret-ui/app/components/slider.fret"
+import "@fret-ui/app/themes/dark.fret"
+
+theme dark @theme(palette: "dark") { import "@fret-ui/app/themes/dark.fret" }
+theme light @theme(palette: "light") { import "@fret-ui/app/themes/light.fret" }
+theme high_contrast @theme(contrast: true) { import "@fret-ui/app/themes/high_contrast.fret" }
+
+state title: String = "Atlas"
+state guides: Bool = true
+state samples: List<Number> = [25, 75]
+state saves: Int = 0
+
+export template Demo {
+    col &app_story {
+        key: "app-story"
+        height: 100%
+        padding: $(space.xl)
+        gap: $(space.lg)
+        bg: $(surface.base)
+        text("Project settings") { color: $(text.primary); font-family: $(font.ui); font-size: 24px; font-weight: 650 }
+        Input &title_field(label: "Project name", value <=> title)
+        Toggle &guides_switch(checked <=> guides, label: "Show guides")
+        col &range {
+            gap: $(space.sm)
+            text("Sample window") { color: $(text.secondary); font-family: $(font.ui) }
+            RangeSlider &sample_range(value <=> samples)
+        }
+        row &actions {
+            gap: $(space.md)
+            align-items: "center"
+            Button &save_button(label: "Save settings") { on activate => set saves = saves + 1 }
+            text(f"Saved {saves} times") { color: $(text.muted); font-family: $(font.ui) }
+        }
+    }
+}

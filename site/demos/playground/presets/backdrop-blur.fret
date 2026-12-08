@@ -1,0 +1,48 @@
+@fret(1)
+
+state frosted: Bool = true
+
+export template Demo {
+    col &optics {
+        key: "optics"
+        height: 100%
+        padding: 20px
+        gap: 12px
+        bg: #10192c
+        text("Color & glass") { color: #eff5f9; font-size: 24px; font-weight: 700 }
+        box &sample {
+            height: 208px
+            width: 100%
+            position: "relative"
+            bg: oklch(0.36, 0.14, 248deg)
+            radius: 10px
+            box { position: "absolute"; inset-left: 12%; inset-top: 18px; width: 40%; height: 135px; radius: 16px; bg: oklch(0.74, 0.19, 173deg) }
+            box { position: "absolute"; inset-right: 7%; inset-top: 70px; width: 52%; height: 113px; radius: 16px; bg: oklch(0.76, 0.21, 40deg) }
+            col &glass {
+                position: "absolute"
+                inset-left: 18%
+                inset-right: 18%
+                inset-top: 59px
+                padding: 14px
+                gap: 6px
+                radius: 8px
+                bg: #0b182c75
+                border-width: 1
+                border-color: #ffffff70
+                backdrop-blur: frosted ? 12px : 0px
+                text("OPTICAL SAMPLE") { color: #fff; font-family: "JetBrains Mono"; font-size: 12px }
+                text(frosted ? "12 px blur" : "Clear glass") { color: #fff; font-size: 18px }
+            }
+        }
+        base_button &switch {
+            height: 38px
+            padding-left: 12px
+            padding-right: 12px
+            align-items: "center"
+            radius: 5px
+            bg: #294166
+            on press => set frosted = !frosted
+            text("Toggle blur") { color: #f5f7ff }
+        }
+    }
+}

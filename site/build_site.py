@@ -9,22 +9,74 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+SITE = ROOT / "site"
+WASM_TARGET = "wasm32-unknown-unknown"
+
+SANDBOX_ASSETS = (
+    "embedded_3d_sandbox_gamepad.mjs",
+    "sandbox_hud.fret",
+    "hud_glow.wgsl",
+    "hud_particles.wgsl",
+    "NotoSansHebrew.ttf",
+    "NotoSansHebrew-OFL.txt",
+)
+FONT_FILES = (
+    "InterVariable.ttf",
+    "JetBrainsMonoVariable.ttf",
+    "LICENSE-Inter.txt",
+    "LICENSE-JetBrainsMono.txt",
+)
+
+DOC_SECTIONS = (
+    ("Overview", (("Why Fret?", "why-fret.md"),)),
+    ("Authoring", (
+        ("Frozen `@fret(1)` EBNF quick reference", "ebnf-quickref.md"),
+        ("The `.fret` language specification", "fret-language-spec.md"),
+        ("Authoring recipes", "recipes.md"),
+        ("Design system", "design-system.md"),
+        ("Component craft standards", "component-craft-standards.md"),
+        ("Custom controls cookbook", "custom-controls-cookbook.md"),
+    )),
+    ("Runtime and integration", (
+        ("Architecture", "architecture.md"),
+        ("Core contracts and budgets", "contracts.md"),
+        ("Engine integration guide", "engine-integration.md"),
+        ("UI semantics and layer boundaries", "ui-semantics-matrix.md"),
+        ("Architecture decision records", "adr/README.md"),
+    )),
+    ("Verification and roadmap", (
+        ("Testing `.fret` contracts", "testing.md"),
+        ("Implementation plans", "plans/README.md"),
+        ("Official site and live WASM showcase plan", "plans/20-official-site-and-live-wasm-showcase.md"),
+        ("Future roadmap", "roadmap.md"),
+    )),
+)
+DEMOS = (
+    ("Live WASM demos", "demos/"),
+    ("Hot-reload playground", "demos/playground/"),
+    ("App and Studio component gallery", "demos/gallery/"),
+    ("3D embedded sandbox", "demos/sandbox/"),
+)
+
+IGNORE_SITE_FILES = shutil.ignore_patterns(
+    "build_site.py", "verify_site.py", "wasm-demos", "__pycache__", ".DS_Store", "target", "target-*"
+)
 
 
-def copy_tree_filtered(src: Path, dst: Path) -> None:
-    if dst.exists():
-        shutil.rmtree(dst)
-    shutil.copytree(
-        src,
-        dst,
-        ignore=shutil.ignore_patterns("build_site.py", "wasm-demos", "__pycache__", ".DS_Store"),
-    )
+def ignore_site_files(directory: str, names: list[str]) -> set[str]:
+    for name in names:
+        if name == "pkg" or Path(name).suffix.lower() == ".wasm":
+            path = Path(directory, name).relative_to(ROOT)
+            raise ValueError(f"Generated WASM artifact in site source: {path}")
+    return IGNORE_SITE_FILES(directory, names)
 
 
 def copy_file(src: Path, dst: Path) -> None:
@@ -32,39 +84,118 @@ def copy_file(src: Path, dst: Path) -> None:
     shutil.copy2(src, dst)
 
 
-def build_sandbox_wasm(out_dir: Path, target_dir: Path | None) -> None:
-    cmd = [
-        "cargo",
-        "build",
-        "--release",
-        "--target",
-        "wasm32-unknown-unknown",
-        "-p",
-        "fret-wgpu",
-        "--example",
-        "embedded_3d_sandbox",
+def copy_assets(out_dir: Path) -> None:
+    for name in ("LICENSE-MIT", "LICENSE-APACHE"):
+        copy_file(ROOT / name, out_dir / name)
+    copy_file(ROOT / "assets/fret-icon.svg", out_dir / "assets/fret-icon.svg")
+    for source in sorted((ROOT / "docs/media").iterdir()):
+        if source.is_file() and not source.name.startswith("."):
+            copy_file(source, out_dir / "media" / source.name)
+    copy_file(ROOT / "kits/fret-test/tests/goldens/dual-dark.png", out_dir / "media/dual-dark.png")
+
+    fonts = ROOT / "kits/fret-ui-assets/assets/fret-ui-app/fonts"
+    for name in FONT_FILES:
+        copy_file(fonts / name, out_dir / "assets/fonts" / name)
+    for name in SANDBOX_ASSETS:
+        copy_file(ROOT / "examples" / name, out_dir / "demos/sandbox" / name)
+
+
+def build_docs(out_dir: Path) -> None:
+    docs = out_dir / "docs"
+    for source in sorted((ROOT / "docs").rglob("*.md")):
+        copy_file(source, docs / source.relative_to(ROOT / "docs"))
+    references = ROOT / "skills/fret-authoring/references"
+    for name in ("ebnf-quickref.md", "recipes.md"):
+        copy_file(references / name, docs / name)
+
+    index = [
+        "# Fret",
+        "",
+        "> Fret is a retained UI runtime and typed `.fret` language for Rust engines and tools.",
     ]
-    env = None
-    if target_dir is not None:
-        import os
+    full = ["# Fret documentation"]
+    for section, entries in DOC_SECTIONS:
+        index.extend(("", f"## {section}", ""))
+        for title, name in entries:
+            index.append(f"- [{title}](docs/{name})")
+            full.append((docs / name).read_text(encoding="utf-8").rstrip("\n"))
 
-        env = os.environ.copy()
-        env["CARGO_TARGET_DIR"] = str(target_dir)
-    subprocess.run(cmd, cwd=ROOT, env=env, check=True)
+    index.extend(("", "## Live demos", ""))
+    index.extend(f"- [{title}]({link})" for title, link in DEMOS)
+    index.extend(("", "## Optional", "", "- [Documentation in one file](llms-full.txt)"))
+    (out_dir / "llms.txt").write_text("\n".join(index) + "\n", encoding="utf-8")
+    (out_dir / "llms-full.txt").write_text("\n\n---\n\n".join(full) + "\n", encoding="utf-8")
 
-    tdir = target_dir if target_dir is not None else ROOT / "target"
-    wasm_path = tdir / "wasm32-unknown-unknown" / "release" / "examples" / "embedded_3d_sandbox.wasm"
-    pkg_dir = out_dir / "demos" / "sandbox" / "pkg"
-    pkg_dir.mkdir(parents=True, exist_ok=True)
-    subprocess.run(
-        ["wasm-bindgen", "--target", "web", "--out-dir", str(pkg_dir), str(wasm_path)],
-        cwd=ROOT,
-        check=True,
-    )
+
+def build_wasm(out_dir: Path, target_dir: Path) -> None:
+    wasm_bindgen = shutil.which("wasm-bindgen")
+    if wasm_bindgen is None:
+        raise ValueError("Install the wasm-bindgen-cli version pinned in Cargo.lock to build WASM demos")
     wasm_opt = shutil.which("wasm-opt")
-    bg_wasm = pkg_dir / "embedded_3d_sandbox_bg.wasm"
-    if wasm_opt and bg_wasm.exists():
-        subprocess.run([wasm_opt, "-Oz", str(bg_wasm), "-o", str(bg_wasm)], check=True)
+
+    env = os.environ.copy()
+    env["CARGO_TARGET_DIR"] = str(target_dir)
+    env["CARGO_INCREMENTAL"] = "0"
+    release = target_dir / WASM_TARGET / "release"
+    cargo = ["cargo", "build", "--locked", "--release", "--target", WASM_TARGET]
+    bundles = (
+        ("sandbox", "embedded_3d_sandbox", release / "examples", (
+            "-p", "fret-wgpu", "--example", "embedded_3d_sandbox"
+        )),
+        ("playground", "fret_web_player", release, (
+            "--manifest-path", "site/wasm-demos/Cargo.toml", "--lib"
+        )),
+    )
+    for demo, name, artifacts, args in bundles:
+        subprocess.run([*cargo, *args], cwd=ROOT, env=env, check=True)
+        pkg = out_dir / "demos" / demo / "pkg"
+        pkg.mkdir(parents=True)
+        subprocess.run([
+            wasm_bindgen, "--target", "web", "--no-typescript", "--out-dir", str(pkg),
+            str(artifacts / f"{name}.wasm"),
+        ], cwd=ROOT, check=True)
+        bg_wasm = pkg / f"{name}_bg.wasm"
+        if not (pkg / f"{name}.js").is_file() or not bg_wasm.is_file():
+            raise ValueError(f"wasm-bindgen did not produce both files for {name}")
+        if wasm_opt:
+            subprocess.run([
+                wasm_opt,
+                "-Oz",
+                "--enable-bulk-memory",
+                "--enable-nontrapping-float-to-int",
+                "--enable-sign-ext",
+                "--enable-mutable-globals",
+                str(bg_wasm),
+                "-o",
+                str(bg_wasm),
+            ], check=True)
+
+
+def assemble(out_dir: Path, with_wasm: bool, target_dir: Path) -> None:
+    if ROOT.is_relative_to(out_dir) or out_dir.is_relative_to(SITE):
+        raise ValueError("The output directory must be outside the site source and must not contain the checkout")
+    if out_dir.exists() and (
+        not out_dir.is_dir() or (any(out_dir.iterdir()) and not (out_dir / ".nojekyll").is_file())
+    ):
+        raise ValueError(f"Output is not an empty directory or an assembled Pages site: {out_dir}")
+    if with_wasm and (target_dir.is_relative_to(out_dir) or out_dir.is_relative_to(target_dir)):
+        raise ValueError("Cargo's target directory and the site output directory must be separate")
+
+    out_dir.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=f".{out_dir.name}-", dir=out_dir.parent) as staging:
+        dist = Path(staging) / "dist"
+        shutil.copytree(SITE, dist, ignore=ignore_site_files)
+        copy_assets(dist)
+        build_docs(dist)
+        if with_wasm:
+            build_wasm(dist, target_dir)
+
+        state = "true" if with_wasm else "false"
+        (dist / "assets/site-build.js").write_bytes(f"export const hasWasm = {state};\n".encode("ascii"))
+        (dist / ".nojekyll").touch()
+        if out_dir.exists():
+            shutil.rmtree(out_dir)
+        dist.rename(out_dir)
 
 
 def main() -> int:
@@ -74,38 +205,13 @@ def main() -> int:
     parser.add_argument("--target-dir", type=Path, default=None, help="Optional CARGO_TARGET_DIR override")
     args = parser.parse_args()
 
-    out_dir: Path = args.out.resolve()
-    copy_tree_filtered(ROOT / "site", out_dir)
-
-    # Brand icon & media (single source of truth in repo — zero duplicate copies in git)
-    copy_file(ROOT / "assets" / "fret-icon.svg", out_dir / "assets" / "fret-icon.svg")
-    media_src = ROOT / "docs" / "media"
-    if media_src.exists():
-        for f in sorted(media_src.iterdir()):
-            if f.is_file():
-                copy_file(f, out_dir / "media" / f.name)
-    dual_golden = ROOT / "kits" / "fret-test" / "tests" / "goldens" / "dual-dark.png"
-    if dual_golden.exists():
-        copy_file(dual_golden, out_dir / "media" / "dual-dark.png")
-
-    # Assets required by /demos/sandbox/
-    sandbox_dst = out_dir / "demos" / "sandbox"
-    for name in [
-        "embedded_3d_sandbox_gamepad.mjs",
-        "sandbox_hud.fret",
-        "hud_glow.wgsl",
-        "hud_particles.wgsl",
-        "NotoSansHebrew.ttf",
-    ]:
-        src = ROOT / "examples" / name
-        if src.exists():
-            copy_file(src, sandbox_dst / name)
-
-    # Prevent GitHub Pages Jekyll processing so relative ESM/pkg directories stay untouched
-    (out_dir / ".nojekyll").write_text("", encoding="utf-8")
-
-    if args.with_wasm:
-        build_sandbox_wasm(out_dir, args.target_dir)
+    out_dir = args.out.resolve()
+    target_dir = args.target_dir or Path(os.environ.get("CARGO_TARGET_DIR") or ROOT / "target")
+    try:
+        assemble(out_dir, args.with_wasm, target_dir.resolve())
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        print(f"Site build failed: {error}", file=sys.stderr)
+        return 1
 
     print(f"Assembled Fret site at {out_dir}")
     return 0
