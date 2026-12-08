@@ -66,6 +66,7 @@ impl<'a> Codecs<'a> {
         Attributes::new(self.blueprint, node).render(&mut code, "");
         // Standalone generic declarations and aliases need no concrete codec.
         code.push_str("#[allow(dead_code)]\n");
+        let declaration_offset;
         let mut signature = String::new();
         let mut cases = None;
         match node.tag.as_str() {
@@ -78,11 +79,14 @@ impl<'a> Codecs<'a> {
                     ty
                 };
                 let _ = writeln!(signature, "type {ident}{generics} = {ty};");
+                declaration_offset = code.len();
                 let _ = write!(code, "pub {signature}");
             }
             "@struct" => {
                 let _ = writeln!(signature, "struct {ident}{declaration_params}");
-                let _ = writeln!(code, "{DERIVES}pub struct {ident}{declaration_params} {{");
+                code.push_str(DERIVES);
+                declaration_offset = code.len();
+                let _ = writeln!(code, "pub struct {ident}{declaration_params} {{");
                 let mut used = BTreeMap::new();
                 for field in &node.children {
                     let name = field
@@ -116,7 +120,9 @@ impl<'a> Codecs<'a> {
             }
             "@enum" => {
                 let _ = writeln!(signature, "enum {ident}{declaration_params}");
-                let _ = writeln!(code, "{DERIVES}pub enum {ident}{declaration_params} {{");
+                code.push_str(DERIVES);
+                declaration_offset = code.len();
+                let _ = writeln!(code, "pub enum {ident}{declaration_params} {{");
                 let mut used = BTreeMap::new();
                 let mut variants = BTreeMap::new();
                 for case in &node.children {
@@ -149,7 +155,7 @@ impl<'a> Codecs<'a> {
             self.nullable_impls
                 .insert((declaration_params, format!("{rust}{generics}")));
         }
-        self.publish_definition(index, &code, &signature, cases);
+        self.publish_definition(index, &code, declaration_offset, &signature, cases);
         Ok(())
     }
 
@@ -157,6 +163,7 @@ impl<'a> Codecs<'a> {
         &mut self,
         index: usize,
         code: &str,
+        declaration_offset: usize,
         signature: &str,
         cases: Option<BTreeMap<String, BindingPayload>>,
     ) {
@@ -166,9 +173,24 @@ impl<'a> Codecs<'a> {
             self.nullable_impls
                 .insert((String::new(), definition.rust.clone()));
         }
+        let origin = super::Origin::new(definition.node);
         if definition.names.is_empty() {
+            if let Some(origin) = origin {
+                self.hidden_offsets.push((
+                    self.hidden.len() + declaration_offset,
+                    origin,
+                    definition.ident.clone(),
+                ));
+            }
             self.hidden.push_str(code);
             return;
+        }
+        if let Some(origin) = origin {
+            self.offsets.push((
+                self.code.len() + declaration_offset,
+                origin,
+                definition.ident.clone(),
+            ));
         }
         self.code.push_str(code);
         for &name in &definition.names {

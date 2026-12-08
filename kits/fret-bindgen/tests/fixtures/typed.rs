@@ -196,7 +196,7 @@ fn fret_decode_9(value: &::fret_data::UiValue) -> ::core::option::Option<::core:
 }
 
 #[allow(dead_code)]
-pub const ENGINE_SCHEMA_DIGEST: &str = "00a1f7de63e6f8b8ed1bbdf06b6d16c6138c19ac71a57a7d50b87c1e54b5840f";
+pub const ENGINE_SCHEMA_DIGEST: &str = "d2d1bed2b34caaa040c24a98129ff5beef3dbf1d0c7e0639613aca6fef571d85";
 
 
 #[allow(dead_code)]

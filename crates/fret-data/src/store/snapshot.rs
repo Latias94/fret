@@ -52,7 +52,7 @@ impl DataStore {
                     return None;
                 }
                 let origin = self.snapshot_origin(path, slot)?;
-                let value = self.state.values[index].clone();
+                let value = self.state.values.owned(index);
                 Some((name.into(), SnapshotEntry { origin, value }))
             })
             .collect();

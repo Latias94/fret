@@ -99,7 +99,7 @@ impl DataStore {
                 (
                     id,
                     name,
-                    (!self.is_diagnostic_redacted(id)).then_some(&self.state.values[index]),
+                    (!self.is_diagnostic_redacted(id)).then(|| &self.state.values[index]),
                 )
             })
     }

@@ -37,7 +37,7 @@ pub(crate) use crate::schema::is_text_tag;
 pub use analysis::StaticAnalysis;
 pub(crate) use expand::extract_manifest;
 pub use instances::InstanceId;
-pub use portable::{CompiledIr, DebugMap, FretbError};
+pub use portable::{CompiledIr, DebugMap, FretbArchive, FretbError, FretbTemplate};
 pub use reconcile::pool::{RowTemplateCandidate, RowTemplatePart};
 pub use reconcile::{
     CascadeDeclarationTrace, CascadePropertyTrace, ControllerAnchor, ControllerCandidate,
@@ -48,7 +48,7 @@ pub use reconcile::{
 pub(crate) use reconcile::{MountChanges, mount_internal, patch_draft};
 pub use row_pool::{
     GuardedRowAction, GuardedVirtualDrop, PreparedRowPoolMount, PreparedRowPoolReload,
-    PreparedRowWindow, SlotId, SlotToken, VirtualRowPool, VirtualRowPoolError,
+    PreparedRowWindow, RowPoolTemplate, SlotId, SlotToken, VirtualRowPool, VirtualRowPoolError,
 };
 pub use row_pool::{VirtualFieldSource, VirtualWriteScope};
 pub use style::{CascadeTier, Selector};
@@ -67,7 +67,7 @@ pub(crate) fn selector_variants(selector: &str) -> Option<Vec<(String, Option<St
     style::selector_variants(selector)
 }
 
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 use fret_core::text::TextEditConfig;
 use fret_core::{NodeId, NodeKind, OccupantId, PseudoState, WriteBinding};
@@ -220,13 +220,14 @@ data_records! {
         manifest: manifest::ManifestGraph,
         portable_expressions: bool,
         choreography: choreography::Compiled,
+        has_compositing: bool,
     }
     [] enum Template { Source(usize), Checking, Compiled(usize) }
     [Clone, Copy, PartialEq, Eq, Hash] enum ExprMode { Target, Value }
 }
 
 data_records! {
-    [] enum PropertyValue { Literal(UiValue), Bound(BindingExpr), Declaration(Arc<[Entry]>, Effect), }
+    [Clone] enum PropertyValue { Literal(UiValue), Bound(BindingExpr), Declaration(Arc<[Entry]>, Effect), }
     [PartialEq, Eq, Hash, Clone] struct Identity {
         group: SmolStr, key: SmolStr, ordinal: Option<usize>, key_kind: IdentityKeyKind,
     }
@@ -346,6 +347,151 @@ data_records! {
         /// Host-injected initial snapshots for active `@virtual` adapters.
         pub virtual_adapters: Option<VirtualAdapters>,
     }
+}
+
+/// Canonical host path values pinned by a caller for the lifetime of a mount.
+#[derive(Debug, Default)]
+pub struct PinnedConstants(BTreeMap<SmolStr, UiValue>);
+
+impl<S: Into<SmolStr>> FromIterator<(S, UiValue)> for PinnedConstants {
+    fn from_iter<T: IntoIterator<Item = (S, UiValue)>>(values: T) -> Self {
+        Self(
+            values
+                .into_iter()
+                .map(|(path, value)| (path.into(), value))
+                .collect(),
+        )
+    }
+}
+
+/// A host wire contract and compatibility values for its removed read-only paths.
+#[derive(Debug)]
+pub struct SchemaCompatPolicy {
+    host: Arc<CompiledModule>,
+    deprecated: FxHashSet<SmolStr>,
+    defaults: BTreeMap<SmolStr, CompatDefault>,
+}
+
+#[derive(Debug)]
+enum CompatDefault {
+    Value(UiValue),
+    Fault(crate::expr::EvalFault),
+}
+
+impl SchemaCompatPolicy {
+    /// Uses the host's current linked `extern` and `action` declarations.
+    pub fn new(host: Arc<CompiledModule>) -> Self {
+        Self {
+            host,
+            deprecated: FxHashSet::default(),
+            defaults: BTreeMap::new(),
+        }
+    }
+
+    /// Applies the compatibility policy to a read-only path the host still declares.
+    pub fn with_deprecated(mut self, path: impl Into<SmolStr>) -> Self {
+        self.deprecated.insert(path.into());
+        self
+    }
+
+    pub fn with_default(mut self, path: impl Into<SmolStr>, value: UiValue) -> Self {
+        self.defaults
+            .insert(path.into(), CompatDefault::Value(value));
+        self
+    }
+
+    /// Delivers a recoverable fault to an older mount reading a removed scalar.
+    pub fn with_fault(mut self, path: impl Into<SmolStr>, fault: crate::expr::EvalFault) -> Self {
+        self.defaults
+            .insert(path.into(), CompatDefault::Fault(fault));
+        self
+    }
+}
+
+/// Describes the fallback used by this mount for a removed or deprecated path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SchemaCompatWarning {
+    pub path: SmolStr,
+    pub span: Span,
+    pub fallback: SchemaCompatFallback,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SchemaCompatFallback {
+    Null,
+    Value,
+    Fault(crate::expr::EvalFault),
+}
+
+/// Opt-in specialization at mount admission. Existing `MountOptions` literals
+/// can also serve as constants in downstream code.
+#[derive(Debug, Default)]
+pub struct MountAdmissionOptions {
+    pub mount: MountOptions,
+    pub pinned_constants: Option<Arc<PinnedConstants>>,
+    pub schema_compat: Option<Arc<SchemaCompatPolicy>>,
+}
+
+impl MountOptions {
+    pub fn with_pinned_constants(
+        self,
+        pins: impl Into<Arc<PinnedConstants>>,
+    ) -> MountAdmissionOptions {
+        MountAdmissionOptions {
+            mount: self,
+            pinned_constants: Some(pins.into()),
+            schema_compat: None,
+        }
+    }
+
+    pub fn with_schema_compat(
+        self,
+        policy: impl Into<Arc<SchemaCompatPolicy>>,
+    ) -> MountAdmissionOptions {
+        MountAdmissionOptions {
+            mount: self,
+            pinned_constants: None,
+            schema_compat: Some(policy.into()),
+        }
+    }
+}
+
+impl MountAdmissionOptions {
+    pub fn with_pinned_constants(mut self, pins: impl Into<Arc<PinnedConstants>>) -> Self {
+        self.pinned_constants = Some(pins.into());
+        self
+    }
+
+    pub fn with_schema_compat(mut self, policy: impl Into<Arc<SchemaCompatPolicy>>) -> Self {
+        self.schema_compat = Some(policy.into());
+        self
+    }
+
+    /// Mounts a compiled module with this host admission configuration.
+    pub fn mount(
+        self,
+        program: &Arc<CompiledModule>,
+        tree: &mut fret_core::UiTree,
+        store: &mut DataStore,
+        template: &str,
+    ) -> crate::blueprint::Parsed<MountedBlueprint> {
+        program.mount_with_admission(tree, store, template, self)
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum AdmittedRead {
+    Pinned(UiValue),
+    Default(UiValue),
+    Fault(crate::expr::EvalFault, ValueKind),
+}
+
+#[derive(Debug)]
+pub(crate) struct MountSchemaAdmission {
+    pins: Option<Arc<PinnedConstants>>,
+    schema: Option<Arc<SchemaCompatPolicy>>,
+    pub(crate) reads: BTreeMap<SmolStr, AdmittedRead>,
+    warnings: Vec<SchemaCompatWarning>,
 }
 
 impl MountDelta {
@@ -739,7 +885,7 @@ impl TagSpec {
         self
     }
 }
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Property(SmolStr, PropertyValue, Option<Span>);
 impl PartialEq for Property {
     fn eq(&self, other: &Self) -> bool {

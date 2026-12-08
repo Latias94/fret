@@ -4,7 +4,9 @@
 mod attributes;
 mod manifest;
 mod paths;
+mod push_constants;
 mod render;
+mod symbol_index;
 mod types;
 
 use std::{
@@ -29,6 +31,7 @@ pub use manifest::{
     BindingManifest, BindingPath, BindingPayload, BindingPayloadField, DependencyPin,
     ParameterContract, ParameterMode, TemplateContract,
 };
+pub use symbol_index::{SymbolAnchor, write_symbol_index};
 
 /// Configures which handles are emitted and their Rust names and types.
 #[derive(Debug, Clone, Default)]
@@ -74,43 +77,47 @@ impl Generated {
     /// Atomically writes changed bytes to the destination, following output symlinks.
     /// Identical content keeps its modification time.
     pub fn write_if_changed(&self, path: impl AsRef<Path>) -> io::Result<bool> {
-        let target = output_target(path.as_ref())?;
-        let path = target.as_ref();
-        match fs::read(path) {
-            Ok(bytes) if bytes == self.code.as_bytes() => return Ok(false),
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-        let parent = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent)?;
-        static NEXT_DRAFT: AtomicUsize = AtomicUsize::new(0);
-        let (draft, mut file) = loop {
-            let sequence = NEXT_DRAFT.fetch_add(1, Ordering::Relaxed);
-            let name = format!(".fret-bindgen-{}-{sequence}.tmp", std::process::id());
-            if path
-                .file_name()
-                .is_some_and(|target| target.eq_ignore_ascii_case(&name))
-            {
-                continue;
-            }
-            let draft = parent.join(name);
-            match File::create_new(&draft) {
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                result => break (draft, result?),
-            }
-        };
-        let written = file.write_all(self.code.as_bytes());
-        drop(file);
-        let result = written.and_then(|()| fs::rename(&draft, path));
-        if result.is_err() {
-            let _ = fs::remove_file(draft);
-        }
-        result.map(|()| true)
+        write_output(path.as_ref(), self.code.as_bytes())
     }
+}
+
+fn write_output(path: &Path, content: &[u8]) -> io::Result<bool> {
+    let target = output_target(path)?;
+    let path = target.as_ref();
+    match fs::read(path) {
+        Ok(bytes) if bytes == content => return Ok(false),
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    static NEXT_DRAFT: AtomicUsize = AtomicUsize::new(0);
+    let (draft, mut file) = loop {
+        let sequence = NEXT_DRAFT.fetch_add(1, Ordering::Relaxed);
+        let name = format!(".fret-bindgen-{}-{sequence}.tmp", std::process::id());
+        if path
+            .file_name()
+            .is_some_and(|target| target.eq_ignore_ascii_case(&name))
+        {
+            continue;
+        }
+        let draft = parent.join(name);
+        match File::create_new(&draft) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            result => break (draft, result?),
+        }
+    };
+    let written = file.write_all(content);
+    drop(file);
+    let result = written.and_then(|()| fs::rename(&draft, path));
+    if result.is_err() {
+        let _ = fs::remove_file(draft);
+    }
+    result.map(|()| true)
 }
 
 fn output_target(path: &Path) -> io::Result<Cow<'_, Path>> {
@@ -210,15 +217,13 @@ fn generate_with(
         return Err(Error::UnresolvedImports { span: import.span });
     }
     let compiled = compile(blueprint.clone()).map_err(|error| compile_error(blueprint, error))?;
-    let prepared = prepare(&compiled, options)?;
-    let code = render::code(
+    let mut prepared = prepare(&compiled, options)?;
+    let (code, symbols) = render::code(
         options.module.as_deref(),
-        &prepared.paths,
-        &prepared.actions,
-        &prepared.catalog,
-        &prepared.codec_code,
-        prepared.manifest.engine_schema_digest.as_deref(),
+        compiled.documents(),
+        &mut prepared,
     );
+    prepared.manifest.symbols = symbols;
     Ok(Generated {
         code,
         dependencies: prepared
@@ -252,6 +257,7 @@ struct Prepared {
     actions: Vec<ActionHandle>,
     catalog: Vec<(&'static str, Vec<Name>)>,
     codec_code: String,
+    codec_offsets: symbol_index::Offsets,
 }
 
 fn prepare(compiled: &CompiledModule, options: &Options) -> Result<Prepared, Error> {
@@ -379,12 +385,14 @@ fn prepare(compiled: &CompiledModule, options: &Options) -> Result<Prepared, Err
             )
         })
         .collect();
+    let (codec_code, codec_offsets) = codecs.finish();
     Ok(Prepared {
         manifest,
         paths,
         actions,
         catalog,
-        codec_code: codecs.finish(),
+        codec_code,
+        codec_offsets,
     })
 }
 
@@ -412,6 +420,12 @@ impl Prepared {
                     path.wire_codec,
                 ),
             );
+            if let Some(block) = &path.push_constants {
+                signatures.insert(
+                    format!("push-constants:{}", path.base),
+                    block.signature(&path.name.ident),
+                );
+            }
         }
         for path in &self.paths.locals {
             signatures.insert(
@@ -498,7 +512,9 @@ fn declaration_names(
 ) -> Result<Vec<Name>, Error> {
     let mut names = names(declarations.keys().copied().collect(), None, kind, edition)?;
     for name in &mut names {
-        name.attributes = Attributes::new(blueprint, declarations[name.source.as_str()]);
+        let node = declarations[name.source.as_str()];
+        name.attributes = Attributes::new(blueprint, node);
+        name.origins.extend(symbol_index::Origin::new(node));
     }
     Ok(names)
 }
@@ -565,6 +581,7 @@ struct Name {
     ident: String,
     constant: String,
     attributes: Attributes,
+    origins: Vec<symbol_index::Origin>,
 }
 
 struct ActionHandle {
@@ -581,18 +598,23 @@ fn actions<'a>(
     overrides: &BTreeMap<String, String>,
     names: Vec<Name>,
 ) -> Result<Vec<ActionHandle>, Error> {
-    let declarations: BTreeMap<_, _> = blueprint
-        .declarations("action")
-        .filter_map(|node| Some((node.arg(0)?.as_str()?, node)))
-        .collect();
+    let declarations = declarations_by_name(blueprint, "action");
     let mut used = BTreeMap::new();
     names
         .into_iter()
         .map(|mut name| {
-            let declaration = declarations.get(name.source.as_str());
+            let origins = declarations.get(name.source.as_str());
+            let declaration = origins.and_then(|nodes| nodes.last()).copied();
             if let Some(node) = declaration {
                 name.attributes = Attributes::new(blueprint, node);
             }
+            name.origins.extend(
+                origins
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .filter_map(symbol_index::Origin::new),
+            );
             let alias = declaration
                 .and_then(|node| node.arg(0)?.annotation.as_deref())
                 .filter(|_| !overrides.contains_key(&name.source));
@@ -603,7 +625,7 @@ fn actions<'a>(
             unique(&mut used, "action variant", &name.source, &variant)?;
             let payload = codecs.payload(
                 declaration.and_then(|node| graph.declaration_type(node.span)),
-                declaration.copied(),
+                declaration,
             )?;
             Ok(ActionHandle {
                 name,
@@ -631,6 +653,19 @@ fn pascal_case(name: &str) -> String {
         ident.insert_str(0, "Binding");
     }
     ident
+}
+
+fn declarations_by_name<'a>(
+    blueprint: &'a UiBlueprint,
+    tag: &str,
+) -> BTreeMap<&'a str, Vec<&'a BlueprintNode>> {
+    let mut declarations = BTreeMap::<_, Vec<_>>::new();
+    for node in blueprint.declarations(tag) {
+        if let Some(name) = node.arg(0).and_then(|entry| entry.as_str()) {
+            declarations.entry(name).or_default().push(node);
+        }
+    }
+    declarations
 }
 
 fn names(
@@ -687,6 +722,7 @@ fn name(
         ident,
         constant,
         attributes: Attributes::default(),
+        origins: Vec::new(),
     })
 }
 

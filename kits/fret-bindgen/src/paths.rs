@@ -12,7 +12,9 @@ use fret_data::{
 use quote::ToTokens;
 
 use crate::{
-    Attributes, Error, Name, Options, canonical_name, name,
+    Attributes, Error, Name, Options, canonical_name, declarations_by_name, name,
+    push_constants::Block,
+    symbol_index::Origin,
     types::{Codec, Codecs, scalar_rust},
     validate_overrides,
 };
@@ -51,6 +53,7 @@ pub(super) struct PathHandle {
     pub scope: PathScope,
     pub writable: bool,
     pub wire_codec: Option<String>,
+    pub push_constants: Option<Block>,
 }
 
 #[derive(Debug)]
@@ -90,10 +93,7 @@ impl Handles {
             .filter(|node| matches!(node.tag.as_str(), "state" | "computed"))
             .filter_map(|node| Some((canonical_name(blueprint, node)?, node)))
             .collect();
-        let externs: BTreeMap<_, _> = blueprint
-            .declarations("extern")
-            .filter_map(|node| Some((node.arg(0)?.as_str()?, node)))
-            .collect();
+        let externs = declarations_by_name(blueprint, "extern");
         let mut paths = BTreeMap::<_, (bool, Option<String>)>::new();
         let mut local_accesses = BTreeSet::new();
         for (entry, write) in manifest
@@ -139,11 +139,20 @@ impl Handles {
                     options.edition,
                     &mut global_names,
                 )?;
-                let external = externs.get(base).copied();
+                let contract_nodes = externs.get(base);
+                let external = contract_nodes.and_then(|nodes| nodes.last()).copied();
                 if let Some(node) = external {
                     name.attributes = Attributes::new(blueprint, node);
                 }
                 let local = named_locals.get(base).copied();
+                name.origins.extend(
+                    contract_nodes
+                        .into_iter()
+                        .flatten()
+                        .copied()
+                        .chain(local.filter(|_| external.is_none()))
+                        .filter_map(Origin::new),
+                );
                 let (scope, writable) = if let Some(contract) = external {
                     let read_only = contract.prop("read-only").is_some_and(|entry| {
                         matches!(entry.value, PropExpr::Literal(UiValue::Bool(true)))
@@ -195,6 +204,9 @@ impl Handles {
                     wire_codec: external
                         .and_then(|node| node.prop("@codec")?.as_str())
                         .map(str::to_owned),
+                    push_constants: external
+                        .filter(|_| channel.is_none())
+                        .and_then(|node| Block::for_extern(node, graph, options.edition)),
                 })
             })
             .collect::<Result<_, Error>>()?;
@@ -244,7 +256,7 @@ impl Handles {
                     hint.push('.');
                     hint.push_str(axis(channel));
                 }
-                let name = name(
+                let mut name = name(
                     &key,
                     &hint,
                     options.path_names.get(&key),
@@ -252,6 +264,7 @@ impl Handles {
                     options.edition,
                     &mut local_names,
                 )?;
+                name.origins.extend(Origin::new(state));
                 let ty = path_type(
                     options,
                     &key,

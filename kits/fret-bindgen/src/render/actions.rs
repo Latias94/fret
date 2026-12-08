@@ -1,11 +1,11 @@
 use std::fmt::Write;
 
-use super::{ActionHandle, COPY, DEAD_CODE, Name, begin_impl};
+use super::{ActionHandle, COPY, DEAD_CODE, Name, Offsets, begin_impl, record};
 use crate::types::payload::{Payload, decode_fields, encode_fields, field_pattern};
 
 const INVALID: &str = "::fret_data::ActionWireError::InvalidValue";
 
-pub(super) fn render(out: &mut String, actions: &[ActionHandle]) {
+pub(super) fn render(out: &mut String, actions: &[ActionHandle], offsets: &mut Offsets) {
     let derives = if actions
         .iter()
         .any(|action| !matches!(action.payload, Payload::Unit))
@@ -17,6 +17,7 @@ pub(super) fn render(out: &mut String, actions: &[ActionHandle]) {
     let _ = writeln!(out, "\n{DEAD_CODE}{derives}pub enum Action {{");
     for action in actions {
         action.name.attributes.render(out, "    ");
+        record(out, offsets, &action.name.origins, &action.variant);
         action.payload.render_variant(out, &action.variant);
     }
     out.push_str("}\n");
@@ -31,7 +32,12 @@ fn render_interner(out: &mut String, actions: &[ActionHandle]) {
         let _ = writeln!(out, "    pub {}: ::fret_data::ActionId,", action.name.ident);
     }
     out.push_str("}\n");
-    begin_impl(out, "Actions", actions.iter().map(|action| &action.name));
+    begin_impl(
+        out,
+        "Actions",
+        actions.iter().map(|action| &action.name),
+        None,
+    );
     let store = if actions.is_empty() {
         "_store"
     } else {

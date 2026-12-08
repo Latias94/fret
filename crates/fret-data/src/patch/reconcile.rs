@@ -552,6 +552,7 @@ data_records! {
         portals: super::portal::Runtime,
         gpu_live: GpuAdmissionBudget,
         gpu_retained: GpuAdmissionBudget,
+        schema_admission: Option<Arc<super::MountSchemaAdmission>>,
         retired: bool,
         container_sites: FxHashMap<Span, u8>,
     }
@@ -1277,7 +1278,64 @@ impl MountedBlueprint {
     }
 
     pub fn flush(&mut self, tree: &mut UiTree, store: &mut DataStore) -> Result<FlushStats> {
+        store.reap_dropped_mounts();
+        if self.can_flush_layout_directly(tree, store)
+            && store.can_publish_layout_directly(tree, Some(self.token), false)
+        {
+            let mut publication = store.begin_publication();
+            publication.start_atomic_publish([]);
+            let stats = tree.defer_observer_invalidations(|tree| {
+                publication.sync_tree_language(tree);
+                let stats = self.flush_changes(tree, &mut publication, 0);
+                if publication.settle_focus_requests(tree, Some(tree.interaction_root(self.root))) {
+                    self.refresh_selectors(tree, &mut publication);
+                }
+                publication.finish_publication(tree);
+                stats
+            });
+            tree.flush_observer_invalidations();
+            return Ok(stats);
+        }
         self.flush_retained(tree, store, &mut |_, _, _, _| {}, true)
+    }
+
+    fn can_flush_layout_directly(&self, tree: &UiTree, store: &DataStore) -> bool {
+        self.program.sandbox.is_none()
+            && !self.program.has_compositing
+            && self.program.choreography.is_empty()
+            && self.gpu_admission_budget() == GpuAdmissionBudget::default()
+            && self.exiting.is_empty()
+            && self.retiring_layers.is_empty()
+            && self.deferred_presence.is_empty()
+            && !self.virtual_dirty
+            && !self.retired
+            && self.check_owner(tree, store).is_ok()
+            && self.ensure_root(tree).is_ok()
+            && !store.has_staged_structural_changes(self.token)
+            && tree.layers().paint_order().next().is_none()
+            && self
+                .next_theme_stack(
+                    &self.program,
+                    store,
+                    self.theme_overrides.names(&self.program),
+                )
+                .is_none()
+            && store.mount_changes(self.token).is_some_and(|changes| {
+                !changes.structural_dirty
+                    && !changes.privacy_dirty
+                    && changes.configuration.is_empty()
+                    && changes.semantics.is_empty()
+                    && changes.proposed_parts.is_empty()
+                    && changes.motion_dirty.is_empty()
+                    && changes.presence_changed.is_empty()
+            })
+    }
+
+    /// Reports the compatibility fallbacks selected when this mount was admitted.
+    pub fn schema_compat_warnings(&self) -> &[super::SchemaCompatWarning] {
+        self.schema_admission
+            .as_ref()
+            .map_or(&[], |admission| &admission.warnings)
     }
 
     /// Stages an adapter revision for the next reconcile.
@@ -1592,11 +1650,16 @@ accessors! {
         admission::verify_container_axes(&program, &program.source)?;
         if let Some(sandbox) = &program.sandbox { sandbox.validate_module(&program, store, template)?; }
         let virtual_adapters = options.virtual_adapters.take().unwrap_or_default();
-        mount_compiled(tree, store, program, template, options, virtual_adapters)
+        mount_compiled(tree, store, program, template, options, virtual_adapters, None)
     };
     fn mount_compiled(tree: &mut UiTree, store: &mut DataStore, program: Arc<CompiledModule>,
-        template: &str, options: MountOptions, virtual_adapters: VirtualAdapters) -> Checked<MountedBlueprint> = {
+        template: &str, options: MountOptions, virtual_adapters: VirtualAdapters,
+        schema: Option<Arc<super::MountSchemaAdmission>>) -> Checked<MountedBlueprint> = {
         let (mut mounted, initial) = init_compiled_mount(tree, store, Arc::clone(&program), template, options, virtual_adapters)?;
+        if let Some(schema) = schema {
+            store.install_mount_schema(mounted.token, &schema);
+            mounted.schema_admission = Some(schema);
+        }
         if let Err(error) = mounted.apply(tree, store, Some((program, &FxHashSet::default())), None, ApplyMode::Mount(initial), None) {
             store.remove_mount(mounted.token);
             return Err(error);
@@ -1664,6 +1727,7 @@ accessors! {
             portals: super::portal::Runtime::default(),
             gpu_live: GpuAdmissionBudget::default(),
             gpu_retained: GpuAdmissionBudget::default(),
+            schema_admission: None,
             lifetime: Arc::new(()),
             retired: false,
             container_sites: FxHashMap::default(),
@@ -1695,6 +1759,13 @@ impl MountedBlueprint {
         }
         let program =
             CompiledModule::lower(Arc::clone(source), tags, sandbox, Some(&self.template))?;
+        if let Some(current) = &self.schema_admission {
+            let next = program.admit_schema(store, current.pins.clone(), current.schema.clone())?;
+            Span::default().ensure(
+                next.reads == current.reads,
+                "reload changes mount specialization; mount again with the updated host contract",
+            )?;
+        }
         admission::verify_container_axes(&program, &program.source)?;
         program.check_entry_context(&self.template)?;
         if let Some(sandbox) = &program.sandbox {
@@ -1891,8 +1962,144 @@ impl CompiledModule {
         options: MountOptions,
         adapters: VirtualAdapters,
     ) -> Result<MountedBlueprint> {
-        mount_compiled(tree, store, self.clone(), template, options, adapters)
+        mount_compiled(tree, store, self.clone(), template, options, adapters, None)
             .map_err(|error| self.source.attach_error_source(error.into()))
+    }
+
+    /// Mounts with optional read-only constants and patch-day wire negotiation.
+    pub fn mount_with_admission(
+        self: &Arc<Self>,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        template: &str,
+        options: super::MountAdmissionOptions,
+    ) -> Result<MountedBlueprint> {
+        let super::MountAdmissionOptions {
+            mut mount,
+            pinned_constants,
+            schema_compat,
+        } = options;
+        let result = (|| {
+            let schema = if pinned_constants.is_some() || schema_compat.is_some() {
+                Some(Arc::new(self.admit_schema(
+                    store,
+                    pinned_constants,
+                    schema_compat,
+                )?))
+            } else {
+                None
+            };
+            let adapters = mount.virtual_adapters.take().unwrap_or_default();
+            mount_compiled(
+                tree,
+                store,
+                Arc::clone(self),
+                template,
+                mount,
+                adapters,
+                schema,
+            )
+        })();
+        result.map_err(|error| self.source.attach_error_source(error.into()))
+    }
+
+    fn admit_schema(
+        &self,
+        store: &DataStore,
+        pins: Option<Arc<super::PinnedConstants>>,
+        schema: Option<Arc<super::SchemaCompatPolicy>>,
+    ) -> Checked<super::MountSchemaAdmission> {
+        use super::{AdmittedRead, CompatDefault, SchemaCompatFallback, SchemaCompatWarning};
+        use crate::{PathPrivacy, ValueKind, value::value_is_finite};
+        let mut reads = std::collections::BTreeMap::new();
+        let mut warnings = Vec::new();
+        if let Some(policy) = &schema {
+            for declaration in self.source.declarations("action") {
+                let name = declaration.name()?;
+                declaration.span.ensure(
+                    self.action_signatures.get(name) == policy.host.action_signatures.get(name),
+                    "host action is missing or has an incompatible signature",
+                )?;
+            }
+        }
+        let mut externs: Vec<_> = self.externs.iter().collect();
+        externs.sort_unstable_by_key(|(path, _)| *path);
+        for (path, (contract, span)) in externs {
+            let private = || {
+                contract.secret
+                    || store.find_path(path).is_some_and(|id| {
+                        store.privacy(id) == Some(PathPrivacy::Secret)
+                            || store.is_diagnostic_redacted(id)
+                    })
+            };
+            let check_value =
+                |value: &UiValue| value_is_finite(value) && contract.accepts_value(value);
+            if let Some(policy) = &schema {
+                let live = policy.host.externs.get(path);
+                if let Some((live, _)) = live {
+                    span.ensure(live == contract, "incompatible host extern contract")?;
+                }
+                if live.is_none() || policy.deprecated.contains(path) {
+                    span.ensure(
+                        contract.read_only && !private(),
+                        "only public read-only externs can use a compatibility fallback",
+                    )?;
+                    let unboxed = !contract.nullable
+                        && matches!(
+                            contract.kind,
+                            ValueKind::F64 | ValueKind::I64 | ValueKind::Bool | ValueKind::Color
+                        );
+                    let (read, fallback) = match policy.defaults.get(path) {
+                        Some(CompatDefault::Value(value))
+                            if check_value(value)
+                                && (!unboxed || contract.kind == ValueKind::from(value)) =>
+                        {
+                            (
+                                AdmittedRead::Default(value.clone()),
+                                SchemaCompatFallback::Value,
+                            )
+                        }
+                        Some(CompatDefault::Fault(fault)) if unboxed => (
+                            AdmittedRead::Fault(*fault, contract.kind),
+                            SchemaCompatFallback::Fault(*fault),
+                        ),
+                        None if contract.nullable => (
+                            AdmittedRead::Default(UiValue::Null),
+                            SchemaCompatFallback::Null,
+                        ),
+                        _ => {
+                            return Err(invalid(
+                                *span,
+                                format!(
+                                    "missing or incompatible compatibility default for `{path}`"
+                                ),
+                            )
+                            .into());
+                        }
+                    };
+                    reads.insert(path.clone(), read);
+                    warnings.push(SchemaCompatWarning {
+                        path: path.clone(),
+                        span: self.type_tables.authored_span(*span),
+                        fallback,
+                    });
+                    continue;
+                }
+            }
+            if let Some(value) = pins.as_ref().and_then(|pins| pins.0.get(path)) {
+                span.ensure(
+                    contract.read_only && !private() && check_value(value),
+                    "pinned value requires a public read-only extern of the same type",
+                )?;
+                reads.insert(path.clone(), AdmittedRead::Pinned(value.clone()));
+            }
+        }
+        Ok(super::MountSchemaAdmission {
+            pins,
+            schema,
+            reads,
+            warnings,
+        })
     }
 }
 

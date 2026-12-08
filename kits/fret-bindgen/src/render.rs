@@ -1,10 +1,13 @@
 use std::fmt::Write;
 
+use fret_data::UiBlueprint;
+
 mod actions;
 
 use super::{
-    ActionHandle, Name,
-    paths::{Handles, LocalHandle, PathHandle, PathScope, PathType, axis},
+    ActionHandle, Name, Prepared, SymbolAnchor,
+    paths::{LocalHandle, PathHandle, PathScope, PathType, axis},
+    symbol_index::{Offsets, record},
 };
 
 const DEAD_CODE: &str = "#[allow(dead_code)]\n";
@@ -12,24 +15,38 @@ const COPY: &str = "#[derive(::core::fmt::Debug, ::core::clone::Clone, ::core::m
 
 pub(super) fn code(
     module: Option<&str>,
-    handles: &Handles,
-    actions: &[ActionHandle],
-    catalog: &[(&str, Vec<Name>)],
-    codecs: &str,
-    engine_digest: Option<&str>,
-) -> String {
+    blueprint: &UiBlueprint,
+    prepared: &mut Prepared,
+) -> (String, Vec<SymbolAnchor>) {
+    let mut offsets = std::mem::take(&mut prepared.codec_offsets);
     let mut body = String::new();
+    let codecs = &prepared.codec_code;
     if !codecs.is_empty() {
-        body.push_str(codecs.trim_start_matches('\n'));
+        let trimmed = codecs.trim_start_matches('\n');
+        let removed = codecs.len() - trimmed.len();
+        for (offset, ..) in &mut offsets {
+            *offset -= removed;
+        }
+        body.push_str(trimmed);
         body.push('\n');
     }
-    if let Some(digest) = engine_digest {
+    if let Some(digest) = &prepared.manifest.engine_schema_digest {
         let _ = writeln!(
             body,
             "{DEAD_CODE}pub const ENGINE_SCHEMA_DIGEST: &str = {digest:?};\n"
         );
     }
+    let handles = &prepared.paths;
     let paths = &handles.paths;
+    if paths.iter().any(|path| path.push_constants.is_some()) {
+        body.push_str("\n/// Fixed-layout host blocks and their dirty-field setters.\n#[allow(dead_code)]\npub mod push_constants {\n");
+        for path in paths {
+            if let Some(block) = &path.push_constants {
+                block.render(&mut body, &path.name, &mut offsets);
+            }
+        }
+        body.push_str("}\n");
+    }
     for (used, definition) in [
         (
             paths
@@ -69,17 +86,17 @@ pub(super) fn code(
     {
         body.push_str(READ_PATH);
     }
-    render_paths(&mut body, paths);
+    render_paths(&mut body, paths, &mut offsets);
     render_path_writer(&mut body, paths);
     if !handles.locals.is_empty() {
-        render_locals(&mut body, &handles.locals);
+        render_locals(&mut body, &handles.locals, &mut offsets);
     }
-    self::actions::render(&mut body, actions);
+    self::actions::render(&mut body, &prepared.actions, &mut offsets);
     body.push_str(BINDINGS);
-    for (group, names) in catalog {
+    for (group, names) in &prepared.catalog {
         let _ = writeln!(body, "\n{DEAD_CODE}pub struct {group};");
         if !names.is_empty() {
-            begin_impl(&mut body, group, names.iter());
+            begin_impl(&mut body, group, names.iter(), Some(&mut offsets));
             body.push_str("}\n");
         }
     }
@@ -93,7 +110,12 @@ pub(super) fn code(
         .lines()
         .any(|line| line.trim_start().starts_with("#[deprecated"));
     let indent = if module.is_some() { "    " } else { "" };
-    for line in body.lines() {
+    let mut anchors = Vec::with_capacity(offsets.len());
+    let mut offsets = offsets.into_iter().peekable();
+    let mut start = 0;
+    let mut rust_line = 3 + usize::from(module.is_some());
+    for raw_line in body.split_inclusive('\n') {
+        let line = raw_line.lines().next().unwrap_or_default();
         if allow_deprecated
             && [
                 "pub struct ",
@@ -108,19 +130,28 @@ pub(super) fn code(
             .any(|start| line.starts_with(start))
         {
             let _ = writeln!(out, "{indent}#[allow(deprecated)]");
+            rust_line += 1;
+        }
+        while let Some((_, origin, symbol)) = offsets.next_if(|(offset, ..)| *offset == start) {
+            anchors.extend(origin.resolve(blueprint, symbol, rust_line));
         }
         if !line.is_empty() {
             out.push_str(indent);
         }
         let _ = writeln!(out, "{line}");
+        start += raw_line.len();
+        rust_line += 1;
     }
+    debug_assert!(offsets.next().is_none());
     if module.is_some() {
         out.push_str("}\n");
     }
-    out
+    anchors.sort_unstable();
+    anchors.dedup();
+    (out, anchors)
 }
 
-fn render_paths(out: &mut String, paths: &[PathHandle]) {
+fn render_paths(out: &mut String, paths: &[PathHandle], offsets: &mut Offsets) {
     let _ = writeln!(out, "{DEAD_CODE}{COPY}pub struct Paths {{");
     for path in paths {
         let ident = &path.name.ident;
@@ -147,10 +178,11 @@ fn render_paths(out: &mut String, paths: &[PathHandle]) {
             }
         };
         path.name.attributes.render(out, "    ");
+        record(out, offsets, &path.name.origins, ident);
         let _ = writeln!(out, "    pub {ident}: {ty},");
     }
     out.push_str("}\n");
-    begin_impl(out, "Paths", paths.iter().map(|path| &path.name));
+    begin_impl(out, "Paths", paths.iter().map(|path| &path.name), None);
     let store = if paths.iter().any(|path| !path.scope.is_scoped_token()) {
         "store"
     } else {
@@ -371,13 +403,14 @@ fn render_path_init(out: &mut String, path: &PathHandle) {
     }
 }
 
-fn render_locals(out: &mut String, locals: &[LocalHandle]) {
+fn render_locals(out: &mut String, locals: &[LocalHandle], offsets: &mut Offsets) {
     let _ = writeln!(
         out,
         "\n{DEAD_CODE}pub struct Locals;\n\n{DEAD_CODE}impl Locals {{"
     );
     for local in locals {
         let constant = &local.name.constant;
+        record(out, offsets, &local.name.origins, constant);
         let owner = &local.owner;
         let state = &local.state;
         let prefix = "::fret_data::patch";
@@ -411,11 +444,19 @@ fn render_locals(out: &mut String, locals: &[LocalHandle]) {
     out.push_str("}\n");
 }
 
-fn begin_impl<'a>(out: &mut String, group: &str, names: impl ExactSizeIterator<Item = &'a Name>) {
+fn begin_impl<'a>(
+    out: &mut String,
+    group: &str,
+    names: impl ExactSizeIterator<Item = &'a Name>,
+    mut offsets: Option<&mut Offsets>,
+) {
     let _ = writeln!(out, "\n{DEAD_CODE}impl {group} {{");
     let has_constants = names.len() != 0;
     for name in names {
         name.attributes.render(out, "    ");
+        if let Some(offsets) = offsets.as_deref_mut() {
+            record(out, offsets, &name.origins, &name.constant);
+        }
         let _ = writeln!(
             out,
             "    pub const {}: &str = {:?};",

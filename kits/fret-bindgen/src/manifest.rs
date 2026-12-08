@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use fret_data::{BlueprintNode, UiBlueprint, asset::AssetUri, schema::TypeGraph};
 
-use crate::{ActionHandle, Name, paths::Handles};
+use crate::{ActionHandle, Name, SymbolAnchor, paths::Handles};
 
 /// Linked host contracts and source pins for a generated module.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -22,6 +22,8 @@ pub struct BindingManifest {
     pub assets: Vec<String>,
     /// Ordered import projections, including the loaded root.
     pub dependencies: Vec<DependencyPin>,
+    /// Source links for the definitions emitted in the generated Rust file.
+    pub symbols: Vec<SymbolAnchor>,
 }
 
 /// The shape declared by an action or an enum case.

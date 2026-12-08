@@ -1,13 +1,22 @@
 //! Compact storage records gathered in batch order into one GPU instance stream.
 
+use std::ops::Range;
+
 use bytemuck::{Pod, Zeroable, cast_slice};
 use fret_render::{
     Color, ColorMatrix, NineSliceStyle, Rect, SpriteRadialFill, TexturePaint, UvRect,
 };
 
-use crate::batch::{Batch, Pipeline};
+use crate::batch::{Batch, Batcher, Pipeline};
 
 pub(super) type Word = [u32; 4];
+
+const UPLOAD_GAP_WORDS: usize = 1536 / size_of::<Word>();
+const MIN_INCREMENTAL_WORDS: usize = 2048 / size_of::<Word>();
+const GLYPH_CHUNK: usize = 32;
+const GLYPH_SLACK: usize = 4;
+const GLYPH_STRIDE: usize = size_of::<GlyphInstance>() / size_of::<Word>();
+pub(super) const SCROLL_OVERSCAN: f32 = 256.0;
 
 /// These records match the word layouts read by the built-in shaders.
 #[repr(C)]
@@ -16,7 +25,7 @@ pub(crate) struct QuadInstance {
     pub bounds: Rect,
     pub fill: [f32; 4],
     pub effects: [f32; 4],
-    // Clip, contour, and decoration references.
+    // Clip, contour, decoration, and optional scroll group references.
     pub meta: Word,
 }
 
@@ -139,13 +148,76 @@ pub(super) struct Instances {
     offsets: Vec<u32>,
     extra: Vec<Word>,
     batches: Vec<PackedBatch>,
+    glyph_chunks: Vec<GlyphChunk>,
     extra_start: u32,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct PackedBatch {
+    pipeline: Pipeline,
     first: u32,
-    padding: u32,
+    slack: u32,
+    glyph_chunks: Range<usize>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct GlyphChunk {
+    used: usize,
+    capacity: usize,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct UploadCache {
+    pub instances: UploadBuffer,
+    pub clips: UploadBuffer,
+    batches: Vec<PackedBatch>,
+    glyph_chunks: Vec<GlyphChunk>,
+    capacity: fret_render::capacity::CapacityWindow<6>,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct UploadBuffer {
+    pub(super) words: Vec<Word>,
+    pub(super) dirty: Vec<Range<usize>>,
+}
+
+#[derive(Debug)]
+pub(super) struct ScrollGroup {
+    pub command: usize,
+    pub parent: [f32; 2],
+    pub anchor: [f32; 2],
+}
+
+impl ScrollGroup {
+    pub fn offset_word(&self, translation: [f32; 2], scale: f32) -> Option<Word> {
+        let world: [f32; 2] = std::array::from_fn(|axis| self.parent[axis] + translation[axis]);
+        let (high, low) = split_scroll_pixels(world, scale);
+        (translation
+            .into_iter()
+            .zip(self.anchor)
+            .all(|(actual, anchor)| ((actual - anchor) * scale).abs() <= SCROLL_OVERSCAN)
+            && high.into_iter().all(f32::is_finite))
+        .then(|| bytemuck::cast([high[0], high[1], low[0], low[1]]))
+    }
+}
+
+// Keep the fractional remainder of the CPU's f64 pixel conversion. At a half-pixel
+// edge the vertex shader needs it to make the same snap decision as PixelSnap.
+pub(super) fn split_scroll_pixels<const N: usize>(
+    logical: [f32; N],
+    scale: f32,
+) -> ([f32; N], [f32; N]) {
+    let pixels = logical.map(|value| f64::from(value) * f64::from(scale));
+    let high = pixels.map(|value| value as f32);
+    let low = std::array::from_fn(|i| (pixels[i] - f64::from(high[i])) as f32);
+    (high, low)
+}
+
+struct UploadWriter<'a> {
+    buffer: &'a mut UploadBuffer,
+    previous_len: usize,
+    incremental: bool,
+    cursor: usize,
 }
 
 impl Instances {
@@ -154,6 +226,7 @@ impl Instances {
         self.offsets.clear();
         self.extra.clear();
         self.batches.clear();
+        self.glyph_chunks.clear();
     }
 
     pub fn len(&self) -> usize {
@@ -204,72 +277,300 @@ impl Instances {
         self.extra_start
     }
 
+    pub(super) fn reserve_scroll_offsets(&mut self, groups: usize) {
+        self.extra.resize(groups, [0; 4]);
+    }
+
+    pub(super) fn set_scroll_offset(&mut self, group: usize, word: Word) {
+        self.extra[group] = word;
+    }
+
     /// Align each batch so first-instance is an index in its shader's record stride.
+    #[cfg(test)]
     pub fn pack(&mut self, batches: &[Batch]) -> u64 {
+        self.assign_ranges(batches, &[], false, None)
+    }
+
+    pub(super) fn pack_for_upload(
+        &mut self,
+        batcher: &Batcher,
+        previous: Option<&UploadCache>,
+        limit: u64,
+    ) -> u64 {
+        let slack = self.words.len() >= MIN_INCREMENTAL_WORDS;
+        let size = self.assign_ranges(&batcher.batches, &batcher.permutation, slack, previous);
+        if size > limit && slack {
+            self.assign_ranges(&batcher.batches, &batcher.permutation, false, None)
+        } else {
+            size
+        }
+    }
+
+    fn assign_ranges(
+        &mut self,
+        batches: &[Batch],
+        permutation: &[u32],
+        slack: bool,
+        previous: Option<&UploadCache>,
+    ) -> u64 {
+        self.batches.clear();
+        self.glyph_chunks.clear();
         let mut offset = 0_u32;
-        for batch in batches {
+        for (index, batch) in batches.iter().enumerate() {
             let stride = batch.key.pipeline.words();
-            if stride == 0 {
-                self.batches.push(PackedBatch {
-                    first: 0,
-                    padding: 0,
-                });
-                continue;
+            let first = if stride == 0 {
+                0
+            } else {
+                offset.div_ceil(stride)
+            };
+            let start = self.glyph_chunks.len();
+            let count = batch.end - batch.start;
+            if slack
+                && count != 0
+                && matches!(
+                    batch.key.pipeline,
+                    Pipeline::Glyph(_) | Pipeline::PrivateGlyph(_)
+                )
+            {
+                let entries = &permutation[batch.start as usize..batch.end as usize];
+                if !previous.is_some_and(|previous| {
+                    self.keep_glyph_chunks(index, batch.key.pipeline, first, entries, previous)
+                }) {
+                    for chunk in entries.chunks(GLYPH_CHUNK) {
+                        self.glyph_chunks.push(GlyphChunk {
+                            used: chunk.len(),
+                            capacity: chunk.len() + GLYPH_SLACK,
+                        });
+                    }
+                }
             }
-            let first = offset.div_ceil(stride);
-            let padding = first * stride - offset;
-            self.batches.push(PackedBatch { first, padding });
-            offset += padding + (batch.end - batch.start) * stride;
+            let glyph_chunks = start..self.glyph_chunks.len();
+            let slack = self.glyph_chunks[glyph_chunks.clone()]
+                .iter()
+                .map(|chunk| (chunk.capacity - chunk.used) as u32)
+                .sum::<u32>();
+            self.batches.push(PackedBatch {
+                pipeline: batch.key.pipeline,
+                first,
+                slack,
+                glyph_chunks,
+            });
+            if stride != 0 {
+                offset = (first + count + slack) * stride;
+            }
         }
         self.extra_start = offset;
         (u64::from(offset) + self.extra.len() as u64) * size_of::<Word>() as u64
     }
 
-    pub fn range(&self, index: usize, count: u32) -> std::ops::Range<u32> {
-        let first = self.batches[index].first;
-        first..first + count
+    fn keep_glyph_chunks(
+        &mut self,
+        index: usize,
+        pipeline: Pipeline,
+        first: u32,
+        entries: &[u32],
+        previous: &UploadCache,
+    ) -> bool {
+        let Some(batch) = previous
+            .batches
+            .get(index)
+            .filter(|batch| batch.first == first && batch.pipeline == pipeline)
+        else {
+            return false;
+        };
+        let chunks = &previous.glyph_chunks[batch.glyph_chunks.clone()];
+        if chunks.is_empty() {
+            return false;
+        }
+        let old_count = chunks.iter().map(|chunk| chunk.used).sum::<usize>();
+        if entries.len() == old_count {
+            self.glyph_chunks.extend_from_slice(chunks);
+            return true;
+        }
+        let mut pending = entries.iter().rev().copied();
+        let mut old_end = first as usize + old_count + batch.slack as usize;
+        // Pin the equal suffix in place. A length change that straddles chunks
+        // can be absorbed by the first changed chunk that has room for it.
+        for (index, chunk) in chunks.iter().enumerate().rev() {
+            old_end -= chunk.capacity;
+            let first_word = old_end * GLYPH_STRIDE;
+            let last_word = first_word + chunk.used * GLYPH_STRIDE;
+            let old = &previous.instances.words[first_word..last_word];
+            let (records, _) = old.as_chunks::<GLYPH_STRIDE>();
+            let matched = records.iter().rev().all(|record| {
+                pending
+                    .next()
+                    .is_some_and(|entry| self.record(entry, GLYPH_STRIDE) == record)
+            });
+            if !matched || index == 0 {
+                let Some(used) = (chunk.used + entries.len())
+                    .checked_sub(old_count)
+                    .filter(|&used| used <= chunk.capacity)
+                else {
+                    return false;
+                };
+                let start = self.glyph_chunks.len();
+                self.glyph_chunks.extend_from_slice(chunks);
+                self.glyph_chunks[start + index].used = used;
+                return true;
+            }
+        }
+        false
     }
 
-    pub fn write(
-        &self,
-        mut target: wgpu::WriteOnly<'_, [u8]>,
-        batches: &[Batch],
-        permutation: &[u32],
-    ) {
-        for (batch, packed) in batches.iter().zip(&self.batches) {
-            let padding = packed.padding as usize * size_of::<Word>();
-            let stride = batch.key.pipeline.words() as usize * size_of::<Word>();
+    pub fn range(&self, index: usize, count: u32) -> Range<u32> {
+        let batch = &self.batches[index];
+        batch.first..batch.first + count + batch.slack
+    }
+
+    pub(super) fn stage(&self, batcher: &Batcher, cache: &mut UploadCache, incremental: bool) {
+        let mut writer = cache
+            .instances
+            .writer(self.extra_start as usize + self.extra.len(), incremental);
+        for (batch, packed) in batcher.batches.iter().zip(&self.batches) {
+            let stride = batch.key.pipeline.words() as usize;
             if stride == 0 {
                 continue;
             }
-            let entries = &permutation[batch.start as usize..batch.end as usize];
-            let (mut pad, remaining) = target.split_at(padding);
-            pad.copy_from_slice(&[0; 80][..padding]);
-            let (output, remaining) = remaining.split_at(entries.len() * stride);
-            match batch.key.pipeline {
-                Pipeline::Glyph(_) | Pipeline::PrivateGlyph(_) => {
-                    self.write_batch::<{ size_of::<GlyphInstance>() }>(output, entries)
+            writer.pad(packed.first as usize * stride - writer.cursor);
+            let mut entries = &batcher.permutation[batch.start as usize..batch.end as usize];
+            if packed.glyph_chunks.is_empty() {
+                for &entry in entries {
+                    writer.write(self.record(entry, stride));
                 }
-                Pipeline::Custom(_) => {
-                    self.write_batch::<{ size_of::<MaterialInstance>() }>(output, entries)
+            } else {
+                for chunk in &self.glyph_chunks[packed.glyph_chunks.clone()] {
+                    let (used, remaining) = entries.split_at(chunk.used);
+                    for &entry in used {
+                        writer.write(self.record(entry, stride));
+                    }
+                    writer.pad((chunk.capacity - chunk.used) * stride);
+                    entries = remaining;
                 }
-                // Image and quad records have the same stride.
-                _ => self.write_batch::<{ size_of::<QuadInstance>() }>(output, entries),
             }
-            target = remaining;
         }
-        target.copy_from_slice(cast_slice(&self.extra));
+        writer.write(&self.extra);
+        cache.batches.clone_from(&self.batches);
+        cache.glyph_chunks.clone_from(&self.glyph_chunks);
     }
 
-    fn write_batch<const BYTES: usize>(&self, output: wgpu::WriteOnly<'_, [u8]>, entries: &[u32]) {
-        let (records, _) = output.into_chunks::<BYTES>();
-        let data = cast_slice::<_, u8>(&self.words);
-        records.write_iter(entries.iter().map(|&entry| {
-            let start = self.offsets[entry as usize] as usize * size_of::<Word>();
-            data[start..start + BYTES]
-                .try_into()
-                .expect("packed instance stride")
-        }));
+    fn record(&self, entry: u32, stride: usize) -> &[Word] {
+        let start = self.offsets[entry as usize] as usize;
+        &self.words[start..start + stride]
+    }
+}
+
+pub(super) fn incremental_upload(size: u64) -> bool {
+    size >= (MIN_INCREMENTAL_WORDS * size_of::<Word>()) as u64
+}
+
+impl UploadBuffer {
+    fn writer(&mut self, len: usize, incremental: bool) -> UploadWriter<'_> {
+        let previous_len = self.words.len();
+        self.words.resize(len, [0; 4]);
+        self.dirty.clear();
+        if !incremental && len != 0 {
+            self.dirty.push(0..len);
+        }
+        UploadWriter {
+            buffer: self,
+            previous_len,
+            incremental,
+            cursor: 0,
+        }
+    }
+
+    pub(super) fn stage(&mut self, data: &[Word], incremental: bool) {
+        self.writer(data.len(), incremental).write(data);
+    }
+
+    pub(super) fn update_scroll_offsets(
+        &mut self,
+        start: u32,
+        groups: &[ScrollGroup],
+        offsets: &[(usize, [f32; 2])],
+        scale: f32,
+    ) -> Result<(), super::RenderError> {
+        self.dirty.clear();
+        for (index, (group, &(_, offset))) in groups.iter().zip(offsets).enumerate() {
+            let index = start as usize + index;
+            let word = group
+                .offset_word(offset, scale)
+                .ok_or(super::RenderError::InvalidDrawPayload)?;
+            if self.words[index] != word {
+                self.words[index] = word;
+                if let Some(range) = self.dirty.last_mut().filter(|range| range.end == index) {
+                    range.end += 1;
+                } else {
+                    self.dirty.push(index..index + 1);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn writes(&self) -> impl Iterator<Item = (u64, &[u8])> {
+        self.dirty.iter().map(|range| {
+            (
+                (range.start * size_of::<Word>()) as u64,
+                cast_slice(&self.words[range.clone()]),
+            )
+        })
+    }
+}
+
+impl UploadWriter<'_> {
+    fn write(&mut self, data: &[Word]) {
+        let end = self.cursor + data.len();
+        let target = &mut self.buffer.words[self.cursor..end];
+        if self.incremental {
+            let dirty = &mut self.buffer.dirty;
+            for (index, (before, after)) in target.iter().zip(data).enumerate() {
+                let word = self.cursor + index;
+                if word >= self.previous_len || before != after {
+                    if let Some(last) = dirty
+                        .last_mut()
+                        .filter(|last| word - last.end <= UPLOAD_GAP_WORDS)
+                    {
+                        last.end = word + 1;
+                    } else {
+                        dirty.push(word..word + 1);
+                    }
+                }
+            }
+        }
+        target.copy_from_slice(data);
+        self.cursor = end;
+    }
+
+    fn pad(&mut self, words: usize) {
+        // A cleared glyph has zero area and cannot leave ink in the slack slots.
+        const ZERO: [Word; (GLYPH_CHUNK + GLYPH_SLACK) * GLYPH_STRIDE] =
+            [[0; 4]; (GLYPH_CHUNK + GLYPH_SLACK) * GLYPH_STRIDE];
+        self.write(&ZERO[..words]);
+    }
+}
+
+impl UploadCache {
+    pub(super) fn observe(&mut self) {
+        macro_rules! trim {
+            ($($column:expr),+ $(,)?) => {
+                if let Some(peak) = self.capacity.observe([$($column.len()),+]) {
+                    let mut peak = peak.into_iter();
+                    $(if let Some(target) = fret_render::capacity::trim_target($column.capacity(), peak.next().unwrap()) {
+                        $column.shrink_to(target);
+                    })+
+                }
+            };
+        }
+        trim!(
+            self.instances.words,
+            self.clips.words,
+            self.instances.dirty,
+            self.clips.dirty,
+            self.batches,
+            self.glyph_chunks
+        );
     }
 }
 
