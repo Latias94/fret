@@ -88,7 +88,7 @@ export template Stepper {
                         path: "m5 12 4 4L19 6"
                         width: 14px
                         height: 14px
-                        stroke-width: 1.5
+                        stroke-width: 2
                         color: step.disabled == true ? $(text.disabled) : $(text.secondary)
                         pointer-filter: "ignore-tree"
                     }

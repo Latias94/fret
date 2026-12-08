@@ -521,3 +521,198 @@ template Main { dialog { box @part(content) { Editor } } }"#,
         0,
     );
 }
+
+#[test]
+fn linked_modal_requires_an_effective_exit() {
+    for (open, handler, expected) in [
+        ("open: true", "", 1),
+        ("open: visible", "", 1),
+        ("open: false", "", 0),
+        ("open <=> visible", "", 0),
+        ("", "", 0),
+        ("open: true", "on close => emit finish()", 0),
+    ] {
+        count(
+            &format!(
+                r#"action finish() = "modal.close"
+template Panel {{
+    param inout shown: Bool = false
+    event dismiss()
+    dialog {{
+        open <=>? shown
+        box @part(content) {{ on dismiss => emit self::dismiss() }}
+    }}
+}}
+template Wrapper {{
+    param inout open: Bool = false
+    event close()
+    Panel(shown <=>? open) {{ on dismiss => emit self::close() }}
+}}
+template Main {{ state visible: Bool = true; Wrapper({open}) {{ {handler} }} }}"#,
+            ),
+            "W125",
+            expected,
+        );
+    }
+    for tag in ["dialog", "alert_dialog", "sheet", "drawer"] {
+        count(
+            &format!("template Main {{ {tag} {{ open: true; box @part(content) }} }}"),
+            "W125",
+            1,
+        );
+    }
+}
+
+#[test]
+fn linked_float_writes_resolve_to_the_terminal_domain() {
+    for (declaration, binding, property, expected) in [
+        ("state amount: Int = 4", "value <=> amount", "", 1),
+        ("extern amount: Int", "value <=> amount", "", 1),
+        ("state amount: Number = 4", "value <=> amount", "", 0),
+        ("state amount: Int = 4", "value: amount", "", 0),
+        (
+            "state amount: Int = 4",
+            "value <=> amount",
+            "integer: true;",
+            0,
+        ),
+    ] {
+        let source = format!(
+            "@fret(1)\n{declaration}\n\
+template Scrub {{\n\
+    param inout value: Number? = null\n\
+    state fallback: Number = 0\n\
+    drag_number {{ value <=>? value ?? fallback; {property} text_input @part(input) }}\n\
+}}\n\
+template Wrapper {{ param inout value: Number? = null; Scrub(value <=>? value) }}\n\
+template Main {{ Wrapper({binding}) }}"
+        );
+        let blueprint = parse_blueprint(&source).expect("lint fixture parses");
+        let (compiled, diagnostics) = check_blueprint(
+            &blueprint,
+            &mut MemoryAssetProvider::default(),
+            &standard_tags(),
+        );
+        if expected == 0 {
+            assert!(
+                compiled.is_some()
+                    && diagnostics
+                        .iter()
+                        .all(|item| item.severity != Severity::Error),
+                "unexpected compile error: {diagnostics:?}\n{source}"
+            );
+        }
+        let w126: Vec<_> = diagnostics
+            .into_iter()
+            .filter(|item| item.code.starts_with("W126") && item.severity == Severity::Warning)
+            .collect();
+        assert_eq!(w126.len(), expected, "{w126:?}\n{source}");
+    }
+    let slider_source = "@fret(1)\ntemplate Main { state amount: Int = 4; slider { value <=> amount; box @part(track); box @part(thumb) } }";
+    let blueprint = parse_blueprint(slider_source).expect("lint fixture parses");
+    let (_, diagnostics) = check_blueprint(
+        &blueprint,
+        &mut MemoryAssetProvider::default(),
+        &standard_tags(),
+    );
+    let w126: Vec<_> = diagnostics
+        .into_iter()
+        .filter(|item| item.code.starts_with("W126") && item.severity == Severity::Warning)
+        .collect();
+    assert_eq!(w126.len(), 1, "{w126:?}");
+}
+
+#[test]
+fn linked_interactive_constants_require_a_writer_or_request_route() {
+    for (value, props, handler, expected) in [
+        ("checked: true", "", "", 1),
+        ("checked: false", "", "", 1),
+        ("checked <=> enabled", "", "", 0),
+        ("checked: enabled", "", "", 0),
+        ("checked: true", "disabled: true;", "", 0),
+        ("checked: true", "read-only: true;", "", 0),
+        (
+            "checked: true",
+            "",
+            "on request(next) => emit change(next)",
+            0,
+        ),
+    ] {
+        count(
+            &format!(
+                r#"action change(Bool) = "switch.change"
+template Switch {{
+    param inout checked: Bool
+    event request(Bool)
+    switch {{
+        value <=>? checked
+        {props}
+        on change(next) => emit self::request(next)
+        box @part(trigger)
+    }}
+}}
+template Main {{ state enabled: Bool = true; Switch({value}) {{ {handler} }} }}"#,
+            ),
+            "W127",
+            expected,
+        );
+    }
+    count(
+        "template Main { slider { value: 50; box @part(track); box @part(thumb) } }",
+        "W127",
+        1,
+    );
+    count(
+        "template Main { slider { default-value: 50; box @part(track); box @part(thumb) } }",
+        "W127",
+        0,
+    );
+}
+
+#[test]
+fn transient_visual_externs_match_boolean_path_segments() {
+    for state in [
+        "hover",
+        "hovered",
+        "pressed",
+        "focused",
+        "focus_visible",
+        "focus-visible",
+    ] {
+        count(
+            &format!(
+                r#"extern readonly visual: Bool = "inspector.row.{state}"
+template Main {{ box {{ when: visual }} }}"#
+            ),
+            "W128",
+            1,
+        );
+    }
+    count(
+        r#"extern focused_document: Bool = "editor.focused_document"
+extern hover_help: String = "editor.hover"
+template Main { state hovered: Bool = false; box }"#,
+        "W128",
+        0,
+    );
+}
+
+#[test]
+fn small_inline_icon_requires_compensation_for_a_subpixel_stroke() {
+    for (size, stroke, view_box, expected) in [
+        (12, 1.5, "", 1),
+        (16, 1.0, "", 1),
+        (12, 1.5, r#"view-box: "0 0 12 12";"#, 0),
+        (12, 2.0, "", 0),
+        (12, 0.0, "", 0),
+        (17, 1.0, "", 0),
+    ] {
+        count(
+            &format!(
+                r#"template Main {{ icon {{ path: "M2 8 H14"; width: {size}px; height: {size}px; stroke-width: {stroke}; {view_box} }} }}"#,
+            ),
+            "W129",
+            expected,
+        );
+    }
+}

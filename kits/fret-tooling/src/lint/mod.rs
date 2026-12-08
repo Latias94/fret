@@ -4,6 +4,7 @@ mod cascade;
 mod controls;
 mod icons;
 mod keyed;
+mod linked;
 #[cfg(test)]
 mod lint_tests;
 mod naming;
@@ -47,6 +48,7 @@ pub(crate) fn skin_contracts(
     }
     lint.rtl_icons(&blueprint.declarations, &index, None, false);
     lint.inline_scroll_containment(tags);
+    lint.linked_contracts(tags, types);
     diagnostics.extend(lint.diagnostics);
     diagnostics
 }

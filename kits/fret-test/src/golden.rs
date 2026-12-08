@@ -221,6 +221,14 @@ impl RgbaImage {
         Self::decode_png(BufReader::new(File::open(path)?))
     }
 
+    /// Writes this image as an sRGB-tagged RGBA8 PNG to `path`, creating parent directories.
+    pub fn save_png(&self, path: &Path) -> Result<(), GoldenError> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        self.write_png(File::create(path)?)
+    }
+
     fn decode_png(source: impl BufRead + Seek) -> Result<Self, GoldenError> {
         let mut reader = png::Decoder::new(source).read_info()?;
         let info = reader.info();
@@ -493,6 +501,207 @@ impl GoldenRenderer {
 
     pub fn device(&self) -> &wgpu::Device {
         &self.device
+    }
+
+    pub fn queue(&self) -> &wgpu::Queue {
+        &self.queue
+    }
+
+    /// Registers a shader-clipped, nonbatchable triangle-list custom material with premultiplied
+    /// alpha blending and optional extra bind group layouts (groups 1..=3).
+    pub fn register_vertex_pulled_material(
+        &mut self,
+        name: &str,
+        shader: &str,
+        fragment_entry: &str,
+        extra_layouts: [Option<&wgpu::BindGroupLayout>; 3],
+    ) -> MaterialId {
+        let mut layouts: Vec<Option<&wgpu::BindGroupLayout>> =
+            vec![Some(self.renderer.material_layout())];
+        let trailing_non_empty = extra_layouts
+            .iter()
+            .rposition(|layout| layout.is_some())
+            .map_or(0, |index| index + 1);
+        layouts.extend_from_slice(&extra_layouts[..trailing_non_empty]);
+        let layout = self
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(name),
+                bind_group_layouts: &layouts,
+                immediate_size: 0,
+            });
+        let module = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(name),
+                source: wgpu::ShaderSource::Wgsl(format!("{QUAD_SHADER_PRELUDE}\n{shader}").into()),
+            });
+        let pipeline = self
+            .device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(name),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    ..Default::default()
+                },
+                depth_stencil: None,
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some(fragment_entry),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: TARGET.color_format(),
+                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            });
+        self.renderer.register_material(
+            name,
+            MaterialDesc {
+                target: TARGET,
+                pipeline,
+                shader_clipped: true,
+                batchable: false,
+                extra_layouts,
+            },
+        )
+    }
+
+    pub fn set_material_bind_group(
+        &mut self,
+        material: MaterialId,
+        group_index: u32,
+        group: wgpu::BindGroup,
+    ) -> bool {
+        self.renderer
+            .set_material_bind_group(material, TARGET, group_index, group)
+    }
+
+    /// Captures a raw `DrawList` on the offscreen GPU target without mounting a `UiTree`.
+    pub fn capture_draw_list(
+        &mut self,
+        list: &fret_render::DrawList,
+        size: [u32; 2],
+        scale: f32,
+    ) -> Result<Capture, GoldenError> {
+        let [width, height] = size;
+        let limits = self.device.limits();
+        if size
+            .into_iter()
+            .any(|n| n == 0 || n > limits.max_texture_dimension_2d)
+        {
+            return Err(GoldenError::Size(size));
+        }
+        let row_bytes = width * 4;
+        let alignment = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let stride = row_bytes.div_ceil(alignment) * alignment;
+        let buffer_size = u64::from(stride) * u64::from(height);
+        if buffer_size > limits.max_buffer_size {
+            return Err(GoldenError::Size(size));
+        }
+        let extent = wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        };
+        let target = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Fret draw-list golden target"),
+            size: extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: TARGET.color_format(),
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = target.create_view(&Default::default());
+        let surface = fret_render::UiSurface::ScreenOverlay {
+            width: width as f32,
+            height: height as f32,
+            scale_factor: scale,
+        };
+        let stats = self
+            .renderer
+            .prepare(&mut self.state, &self.queue, list, TARGET, surface)?;
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        self.renderer.prepare_layers(
+            &mut self.state,
+            &mut encoder,
+            [width, height],
+            fret_wgpu::BackdropSource::Clear(wgpu::Color::TRANSPARENT),
+        )?;
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            self.renderer.render_screen(
+                &self.state,
+                &mut fret_wgpu::UiRenderPass::new(&mut pass, [width, height]),
+            )?;
+        }
+        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Fret draw-list golden readback"),
+            size: buffer_size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            target.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(stride),
+                    rows_per_image: None,
+                },
+            },
+            extent,
+        );
+        let submission = self.queue.submit([encoder.finish()]);
+        let (send, receive) = mpsc::sync_channel(1);
+        readback.map_async(wgpu::MapMode::Read, .., move |result| {
+            let _ = send.send(result);
+        });
+        let timeout = Duration::from_secs(10);
+        self.device.poll(wgpu::PollType::Wait {
+            submission_index: Some(submission),
+            timeout: Some(timeout),
+        })?;
+        receive.recv_timeout(timeout)??;
+        let mapped = readback.get_mapped_range(..)?;
+        let bytes = mapped
+            .chunks_exact(stride as usize)
+            .flat_map(|row| &row[..row_bytes as usize])
+            .copied()
+            .collect();
+        drop(mapped);
+        readback.unmap();
+        Ok(Capture {
+            image: RgbaImage { size, bytes },
+            stats,
+            logical_size: [width as f32 / scale, height as f32 / scale],
+            adapter: self.adapter.clone(),
+        })
     }
 
     /// Registers a shader-clipped quad with premultiplied alpha for offscreen capture.

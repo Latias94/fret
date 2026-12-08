@@ -4,6 +4,7 @@ mod annotate;
 pub mod baseline;
 mod contrast;
 mod geometry;
+mod interactive;
 mod layout;
 mod text_scale;
 mod visual;
@@ -12,6 +13,12 @@ mod wake;
 pub use annotate::{OverlayMark, append_overlay, overlay_marks};
 pub use contrast::{TextContrastInput, inspect_text_contrast};
 pub use geometry::inspect_geometry;
+pub use interactive::{
+    InteractiveOverlayReplay, MixedChannelScrubObservation, PreferenceKind, PreferenceSnapshot,
+    inspect_drawlist_focus, inspect_interactive_preference_replay,
+    inspect_long_overlay_scrollability, inspect_mixed_channel_scrub,
+    inspect_overlay_tail_reachability,
+};
 pub use layout::{
     LayoutInput, LayoutInspection, LayoutIssue, LayoutIssueKind, LayoutNode, LayoutPolicy,
     LayoutPosition, LayoutSource, inspect_layout, inspect_layout_in_viewport,
