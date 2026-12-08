@@ -4,6 +4,7 @@ import "@fret-ui/game/tokens.fret"
 import { HudLabel, HudProgress } from "@fret-ui/game/components/primitives.fret"
 
 style (.hud-cross-hotbar) {
+    direction: "ltr"
     min-width: 0px
     max-width: 100%
     flex-wrap: "wrap"

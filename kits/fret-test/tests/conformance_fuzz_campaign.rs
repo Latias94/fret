@@ -1,6 +1,6 @@
 //! High-iteration deterministic stateful oracle fuzzing campaign.
 //!
-//! Blasts 512 pseudo-random 64-byte `UiOp` programs (sharded across 16 parallel tests for
+//! Blasts 1,024 pseudo-random 64-byte `UiOp` programs (sharded across 32 parallel tests for
 //! multicore CI speed) through the full stateful surface oracle (live AccessKit consumer tree,
 //! clean-cache Taffy layout equivalence, edit lease / transaction lifecycle, virtual row/tree
 //! anchors, multi-seat storms, IME preedit/replacement, overlays, and hot reload), shrinking any
@@ -142,6 +142,18 @@ fn pinned_seed_270_deleting_active_tree_row_after_rename_repairs_active_descenda
     ]);
 }
 
+/// Pinned ddmin regression from Seed 825 (33 -> 4 ops): typing a new number after a blurred
+/// commit rejection clears the stale `WriteIssue::Rejected` while opening a fresh draft.
+#[test]
+fn pinned_seed_825_typing_new_number_after_blurred_rejection_clears_issue() {
+    let _ = run_ops(&[
+        UiOp::TypeNumber(35),
+        UiOp::Pointer(132),
+        UiOp::RejectNumber { keep_draft: false },
+        UiOp::TypeNumber(203),
+    ]);
+}
+
 #[test]
 fn stateful_fuzz_shard_0() {
     run_shard(0);
@@ -205,4 +217,68 @@ fn stateful_fuzz_shard_14() {
 #[test]
 fn stateful_fuzz_shard_15() {
     run_shard(15);
+}
+#[test]
+fn stateful_fuzz_shard_16() {
+    run_shard(16);
+}
+#[test]
+fn stateful_fuzz_shard_17() {
+    run_shard(17);
+}
+#[test]
+fn stateful_fuzz_shard_18() {
+    run_shard(18);
+}
+#[test]
+fn stateful_fuzz_shard_19() {
+    run_shard(19);
+}
+#[test]
+fn stateful_fuzz_shard_20() {
+    run_shard(20);
+}
+#[test]
+fn stateful_fuzz_shard_21() {
+    run_shard(21);
+}
+#[test]
+fn stateful_fuzz_shard_22() {
+    run_shard(22);
+}
+#[test]
+fn stateful_fuzz_shard_23() {
+    run_shard(23);
+}
+#[test]
+fn stateful_fuzz_shard_24() {
+    run_shard(24);
+}
+#[test]
+fn stateful_fuzz_shard_25() {
+    run_shard(25);
+}
+#[test]
+fn stateful_fuzz_shard_26() {
+    run_shard(26);
+}
+#[test]
+fn stateful_fuzz_shard_27() {
+    run_shard(27);
+}
+#[test]
+fn stateful_fuzz_shard_28() {
+    run_shard(28);
+}
+#[test]
+fn stateful_fuzz_shard_29() {
+    run_shard(29);
+}
+#[test]
+fn stateful_fuzz_shard_30() {
+    run_shard(30);
+}
+#[test]
+fn stateful_fuzz_shard_31() {
+    run_shard(31);
 }
