@@ -126,5 +126,10 @@ fn apply_fixes_skips_edits_that_are_not_machine_applicable() {
         );
     }
     diagnostic.applicability = Some(Applicability::MachineApplicable);
-    assert_eq!(apply_fixes(&source, &[diagnostic]).unwrap().text(), "after");
+    assert_eq!(
+        apply_fixes(&source, &[diagnostic.clone(), diagnostic])
+            .unwrap()
+            .text(),
+        "after"
+    );
 }

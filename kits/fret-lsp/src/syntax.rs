@@ -78,12 +78,12 @@ pub(crate) fn context(index: &DocumentIndex, byte: usize) -> SyntaxNode {
 
 pub(crate) fn declaration_name(node: &SyntaxNode) -> Option<(String, ByteSpan)> {
     let key = match node.kind() {
-        K::Template | K::Enum | K::Struct => K::Name,
+        K::Template | K::Enum | K::Struct | K::TypeAlias => K::Name,
         K::Slot | K::StyleFact | K::ExportPart => K::SurfaceKey,
         K::TokenDefinition | K::TokenExport | K::TokenOverride => K::TokenPath,
         _ => {
             let token = match node.kind() {
-                K::EnumCase | K::Field => identifiers(node).next(),
+                K::EnumCase | K::Field | K::FnParam => identifiers(node).next(),
                 K::Param | K::Extern | K::Consume => identifiers(node)
                     .skip(1)
                     .find(|token| !matches!(token.text(), "inout" | "readonly" | "secret" | "as")),
@@ -152,15 +152,17 @@ fn outline_children(node: &SyntaxNode, source: &Source) -> Vec<DocumentSymbol> {
             let kind = match child.kind() {
                 K::Template => SymbolKind::CLASS,
                 K::Enum => SymbolKind::ENUM,
-                K::Struct => SymbolKind::STRUCT,
+                K::Struct | K::TypeAlias => SymbolKind::STRUCT,
                 K::EnumCase => SymbolKind::ENUM_MEMBER,
                 K::Field | K::Param | K::Out | K::StyleFact => SymbolKind::FIELD,
                 K::State | K::Computed | K::Extern => SymbolKind::VARIABLE,
-                K::TokenDefinition | K::TokenExport | K::TokenOverride => SymbolKind::CONSTANT,
+                K::ConstDecl | K::TokenDefinition | K::TokenExport | K::TokenOverride => {
+                    SymbolKind::CONSTANT
+                }
                 K::Event => SymbolKind::EVENT,
-                K::Action | K::Choreo => SymbolKind::FUNCTION,
+                K::Action | K::Choreo | K::FnDecl => SymbolKind::FUNCTION,
                 K::Slot => SymbolKind::OBJECT,
-                K::Theme | K::Keyframes | K::Keymap => SymbolKind::NAMESPACE,
+                K::ContextDecl | K::Theme | K::Keyframes | K::Keymap => SymbolKind::NAMESPACE,
                 K::Block | K::StandaloneBlock => return outline_children(&child, source),
                 _ => return Vec::new(),
             };

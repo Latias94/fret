@@ -85,6 +85,26 @@ pub(crate) struct AmbiguousTag {
     pub related: Vec<Location>,
 }
 
+pub(super) fn imported_document<'a>(
+    projection: &Projection<'a>,
+    documents: &[Projection<'a>],
+    from: &DocumentIndex,
+    path: &str,
+) -> Option<&'a DocumentIndex> {
+    let origin = if from.uri() == projection.index.uri() {
+        projection
+    } else {
+        documents
+            .iter()
+            .find(|item| item.index.uri() == from.uri())?
+    };
+    let uri = origin.imports.get(path)?;
+    documents
+        .iter()
+        .find(|item| item.index.uri() == uri)
+        .map(|item| item.index)
+}
+
 pub(crate) fn resolve_projected_tag<'a>(
     projection: &Projection<'a>,
     documents: &[Projection<'a>],
@@ -112,34 +132,19 @@ pub(crate) fn resolve_projected_tag<'a>(
     }
     if candidates.is_empty() {
         let mut seen = BTreeSet::new();
-        for import in index
-            .imports()
-            .iter()
-            .filter(|import| covers(import.scope, offset) && import.alias.as_deref() == qualifier)
-        {
-            let Some(uri) = projection.imports.get(&import.path) else {
-                continue;
-            };
-            let mut found = false;
-            for document in documents
-                .iter()
-                .filter(|document| document.index.uri() == uri)
+        for visible in index.imported_symbols(offset, |from, path| {
+            imported_document(projection, documents, from, path)
+        }) {
+            if visible.spelling == name && visible.declaration.symbol().kind == SymbolKind::Template
             {
-                let imported = document.index;
-                for (id, _) in imported
-                    .symbols()
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, symbol)| symbol.exported && matching(symbol))
-                {
-                    found = true;
-                    if seen.insert((imported.uri(), id)) {
-                        candidates.push((imported, id));
-                    }
+                let target = visible.declaration;
+                if seen.insert((target.index.uri(), target.id)) {
+                    candidates.push((target.index, target.id));
                 }
-            }
-            if found {
-                related.push(Location::new(index, import.span));
+                let location = Location::new(index, visible.import_span);
+                if !related.contains(&location) {
+                    related.push(location);
+                }
             }
         }
     }

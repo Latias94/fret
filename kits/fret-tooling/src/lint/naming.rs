@@ -13,6 +13,7 @@ use fret_syntax::{
 use crate::{
     SourceDiagnostic,
     diagnostics::SourceDiagnosticCode as Code,
+    machine_fix::lint_edits::mark_unused,
     semantic::{
         DocumentIndex, Projection, bytes,
         index::{child, name, trimmed},
@@ -59,6 +60,9 @@ pub(crate) fn check(
             BindingForm::Local => {
                 format!("Prefix it with `_` (`_{local}`) or discard with `_` if intentionally unused.")
             }
+            BindingForm::UnresolvedPattern => {
+                format!("If this pattern binds a value, prefix it with `_` (`_{local}`) or discard with `_`.")
+            }
             BindingForm::EventShorthand => {
                 format!("For a named field, write `{local}: _{local}`. For a positional payload, discard with `_`.")
             }
@@ -66,12 +70,22 @@ pub(crate) fn check(
                 format!("Write `{local}: _` to discard the binding and keep matching the field.")
             }
         };
-        SourceDiagnostic::warning(
+        let mut issue = SourceDiagnostic::warning(
             index,
             Code::UnusedBinding,
             binding.range,
             format!("Unused binding `{local}`. {hint}"),
-        )
+        )?;
+        if !matches!(binding.form, BindingForm::UnresolvedPattern) {
+            issue.fixes.extend(mark_unused(
+                index,
+                &root,
+                binding.range,
+                local,
+                !matches!(binding.form, BindingForm::Local),
+            ));
+        }
+        Some(issue)
     }));
     diagnostics
 }
@@ -677,6 +691,7 @@ struct Binding {
 
 enum BindingForm {
     Local,
+    UnresolvedPattern,
     EventShorthand,
     NamedPatternField,
 }
@@ -910,11 +925,7 @@ impl<'a> BindingUses<'a> {
             let Some(token) = binder else {
                 continue;
             };
-            if token.text() == "_"
-                || !field_shorthand
-                    && enum_case(nominal, token.text()).is_some_and(|variant| {
-                        !tokens(&variant).any(|token| token.kind() == K::LParen)
-                    })
+            if token.text() == "_" || !field_shorthand && enum_case(nominal, token.text()).is_some()
             {
                 continue;
             }
@@ -922,6 +933,9 @@ impl<'a> BindingUses<'a> {
             if names.insert(name) {
                 let form = if field_shorthand {
                     BindingForm::NamedPatternField
+                } else if ty.is_none() && child(&case, K::Name).is_some() {
+                    // A bare lowercase name can be an enum case until the scrutinee is typed.
+                    BindingForm::UnresolvedPattern
                 } else {
                     BindingForm::Local
                 };

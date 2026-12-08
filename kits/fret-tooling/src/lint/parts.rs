@@ -46,10 +46,13 @@ pub(super) fn collect_parts<'a>(
     complete
 }
 
-pub(super) fn scoped_descendants<'a>(
+pub(super) fn scoped_descendants<'a, 'walk>(
     nodes: &'a [BlueprintNode],
-    tags: &'a [CustomTagSpec],
-) -> Box<dyn Iterator<Item = &'a BlueprintNode> + 'a> {
+    tags: &'walk [CustomTagSpec],
+) -> Box<dyn Iterator<Item = &'a BlueprintNode> + 'walk>
+where
+    'a: 'walk,
+{
     Box::new(
         nodes
             .iter()

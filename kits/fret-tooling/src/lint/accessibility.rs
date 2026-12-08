@@ -1,8 +1,11 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use fret_data::{
-    BlueprintEntry, BlueprintNode, PropExpr, SourceSpan, UiBlueprint, UiValue, patch::CustomTagSpec,
+    BlueprintEntry, BlueprintNode, PropExpr, SourceSpan, UiBlueprint, UiValue, asset::AssetUri,
+    patch::CustomTagSpec,
 };
+
+use crate::{Diagnostic, machine_fix::lint_edits};
 
 use super::{
     SkinLint,
@@ -28,47 +31,6 @@ impl<'a> SkinLint<'a> {
             "W113_UNNAMED_ICON_BUTTON",
             "this icon-only button has no accessible name",
             "give the button a nonempty aria-label or labelled-by reference",
-        ));
-    }
-
-    pub(super) fn resize_cursor(
-        &mut self,
-        handle: &BlueprintNode,
-        styles: &NodeStyles<'_, '_>,
-        orientation: Option<&str>,
-    ) {
-        let (cursors, hint): (&[&str], _) = match orientation {
-            Some("horizontal") => (
-                &["ew-resize", "col-resize"],
-                "set `cursor: \"ew-resize\"` or `\"col-resize\"` for horizontal resizing",
-            ),
-            Some("vertical") => (
-                &["ns-resize", "row-resize"],
-                "set `cursor: \"ns-resize\"` or `\"row-resize\"` for vertical resizing",
-            ),
-            _ => (
-                &["ew-resize", "col-resize", "ns-resize", "row-resize"],
-                "set a directional resize cursor (ew-resize or ns-resize) on the handle",
-            ),
-        };
-        let fits_axis = |entry: &BlueprintEntry| match &entry.value {
-            PropExpr::Literal(value) => value
-                .as_str()
-                .is_some_and(|cursor| cursors.contains(&cursor)),
-            _ => true,
-        };
-        if not_rendered(handle)
-            || styles
-                .definite_property("cursor")
-                .map_or_else(|| styles.could_supply("cursor", fits_axis), fits_axis)
-        {
-            return;
-        }
-        self.warn_once(self.warning(
-            handle.span,
-            "W114_SPLITTER_MISSING_RESIZE_CURSOR",
-            "this splitter handle lacks a resize cursor that matches its axis",
-            hint,
         ));
     }
 
@@ -198,6 +160,125 @@ impl<'a> SkinLint<'a> {
             format!("custom `{}` {missing}", role.as_str().unwrap_or_default()),
             "use a slider or drag_number controller to project numeric values and adjustable actions",
         );
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum HandleSource<'a> {
+    Uri(&'a AssetUri),
+    Anonymous(usize, u32),
+}
+
+const RESIZE_HINT: &str =
+    "give each projected handle a directional cursor that matches its resize axis";
+
+#[derive(Debug, Default)]
+pub(crate) struct ResizeCursors<'a> {
+    handles: BTreeMap<(HandleSource<'a>, usize, usize), ResizeCursor>,
+    blueprint_number: usize,
+}
+
+#[derive(Debug)]
+struct ResizeCursor {
+    cursor: Option<&'static str>,
+    warning: Option<Diagnostic>,
+}
+
+impl<'a> ResizeCursors<'a> {
+    pub(crate) fn begin_blueprint(&mut self) {
+        self.blueprint_number += 1;
+    }
+
+    pub(super) fn observe(
+        &mut self,
+        lint: &mut SkinLint<'a>,
+        handle: &BlueprintNode,
+        styles: &NodeStyles<'_, '_>,
+        orientation: Option<&str>,
+        fix_axis: Option<&str>,
+    ) {
+        let span = handle.span;
+        let source = lint
+            .blueprint
+            .source_snapshot(span.file_id)
+            .and_then(|source| source.uri())
+            .map_or(
+                HandleSource::Anonymous(self.blueprint_number, span.file_id),
+                HandleSource::Uri,
+            );
+        let cursor = match fix_axis {
+            Some("horizontal") => Some("ew-resize"),
+            Some("vertical") => Some("ns-resize"),
+            _ => None,
+        };
+        let observed = self
+            .handles
+            .entry((source, span.start, span.len))
+            .or_insert(ResizeCursor {
+                cursor,
+                warning: None,
+            });
+        if observed.cursor != cursor {
+            observed.cursor = None;
+        }
+
+        let cursors: &[&str] = match orientation {
+            Some("horizontal") => &["ew-resize", "col-resize"],
+            Some("vertical") => &["ns-resize", "row-resize"],
+            _ => &["ew-resize", "col-resize", "ns-resize", "row-resize"],
+        };
+        let fits_axis = |entry: &BlueprintEntry| match &entry.value {
+            PropExpr::Literal(value) => value
+                .as_str()
+                .is_some_and(|cursor| cursors.contains(&cursor)),
+            _ => true,
+        };
+        if observed.warning.is_some()
+            || not_rendered(handle)
+            || styles
+                .definite_property("cursor")
+                .map_or_else(|| styles.could_supply("cursor", fits_axis), fits_axis)
+        {
+            return;
+        }
+        let hint = match observed.cursor {
+            Some("ew-resize") => {
+                "set `cursor: \"ew-resize\"` or `\"col-resize\"` for horizontal resizing"
+            }
+            Some("ns-resize") => {
+                "set `cursor: \"ns-resize\"` or `\"row-resize\"` for vertical resizing"
+            }
+            _ => RESIZE_HINT,
+        };
+        let mut issue = lint.warning(
+            span,
+            "W114_SPLITTER_MISSING_RESIZE_CURSOR",
+            "this splitter handle lacks a resize cursor that matches its axis",
+            hint,
+        );
+        if let Some(cursor) = observed.cursor
+            && let Some(root) = lint.fixes.root(lint.blueprint, span)
+            && let Some(edit) = lint_edits::resize_cursor(&root, span, cursor)
+        {
+            issue.fix = Some(format!("Set `cursor: \"{cursor}\"` on this handle"));
+            lint_edits::set_edits(&mut issue, vec![edit]);
+        }
+        observed.warning = Some(issue);
+    }
+
+    pub(crate) fn diagnostics(self) -> Vec<Diagnostic> {
+        self.handles
+            .into_values()
+            .filter_map(|observation| {
+                let mut issue = observation.warning?;
+                if observation.cursor.is_none() {
+                    issue.fix = Some(RESIZE_HINT.into());
+                    issue.edits.clear();
+                    issue.applicability = None;
+                }
+                Some(issue)
+            })
+            .collect()
     }
 }
 

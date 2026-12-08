@@ -25,6 +25,93 @@ const HTML: &str = "machine.html-tag";
 const INOUT: &str = "machine.read-only-inout";
 const VISUAL: &str = "machine.datastore-visual-noise";
 
+#[test]
+fn spec_lint_fixes_round_trip_through_the_shared_check() {
+    use fret_tooling::source_diagnostics;
+
+    let inspect = |source: &Source| {
+        let uri = AssetUri::new(source.uri()).unwrap();
+        let mut provider = MemoryAssetProvider::default();
+        provider
+            .insert(
+                uri.as_str(),
+                AssetBytes::Shared(source.text().as_bytes().into()),
+            )
+            .unwrap();
+        let LoadOutcome::Ready(blueprint) = load_blueprint(&mut provider, &uri).unwrap() else {
+            panic!("source did not load");
+        };
+        let mut diagnostics = check_blueprint(&blueprint, &mut provider, &standard_tags()).1;
+        let index = DocumentIndex::new(uri.as_str(), source.text());
+        diagnostics.extend(
+            source_diagnostics(&index, &standard_descriptor_catalog(), &TagScope::default())
+                .into_iter()
+                .map(|item| item.into_diagnostic()),
+        );
+        diagnostics
+    };
+    for (code, body, before, after) in [
+        (
+            "unused_binding",
+            "template Main { let value /* keep */ = 2; box }",
+            "value /* keep */",
+            "_value /* keep */",
+        ),
+        (
+            "W105_FIXED_POPUP_SCROLL_HEIGHT",
+            r#"template Main { select { button @part(trigger) { label: "Choose" }; scroll_view @part(content) { height /* keep */: 120px } } }"#,
+            "height /* keep */",
+            "max-height /* keep */",
+        ),
+        (
+            "W114_SPLITTER_MISSING_RESIZE_CURSOR",
+            "template Main {\n    split_pane {\n        orientation: \"vertical\"\n        box @part(first); box @part(second)\n        box @part(handle) {\n            // keep\n        }\n    }\n}",
+            "            // keep\n        }",
+            "            // keep\n            cursor: \"ns-resize\"\n        }",
+        ),
+        (
+            "W120_DUPLICATE_RTL_ICON_FLIP",
+            r#"template Main { icon { path: "M0 0 H10"; mirror-rtl: true; rotation: $(locale.dir) == "rtl" ? 180deg : 0deg; /* keep */ } }"#,
+            r#"rotation: $(locale.dir) == "rtl" ? 180deg : 0deg;"#,
+            "",
+        ),
+        (
+            "W116_KEYED_PART_VALUE_TYPE_MISMATCH",
+            r#"template Main { state selected: List<String> = []; checkbox_group { value <=> selected; text("One") @part(item) { item-key: /* keep */ 1 } } }"#,
+            "/* keep */ 1",
+            "/* keep */ \"1\"",
+        ),
+    ] {
+        let source = Source::new(URI, format!("@fret(1)\n{body}\n"));
+        let diagnostics = inspect(&source);
+        let [issue] = diagnostics
+            .iter()
+            .filter(|issue| issue.code == code)
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap_or_else(|items: Vec<_>| panic!("{code}: {items:?}"));
+        assert_eq!(
+            issue.applicability,
+            Some(Applicability::MachineApplicable),
+            "{issue:?}"
+        );
+        let fixed = apply_fixes(&source, std::slice::from_ref(issue)).unwrap();
+        assert_eq!(
+            fixed.text(),
+            source.text().replacen(before, after, 1),
+            "{code}"
+        );
+        assert!(fret_syntax::parse(fixed.text()).is_ok(), "{code}");
+        let remaining = inspect(&fixed);
+        assert!(
+            remaining
+                .iter()
+                .all(|item| item.code != code && item.severity != Severity::Error),
+            "{code}: {remaining:?}"
+        );
+    }
+}
+
 fn compiler_errors(source: &str) -> Vec<String> {
     let tags = standard_tags();
     let diagnostics = match parse_blueprint(source) {

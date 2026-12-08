@@ -2,15 +2,19 @@
 
 mod assist;
 pub(crate) mod index;
+mod module_scope;
 mod projection;
 mod rename;
 
+use fret_data::asset::Visibility;
 use fret_syntax::{LineIndex, Parse, SyntaxKind, TextRange};
 
 use crate::source::{ByteSpan, Position, TextEdit, sha256};
 
 pub use assist::{Completion, CompletionKind, Hover, complete, hover, hover_projection};
 pub(crate) use assist::{DescriptorSite, DescriptorSiteKind};
+pub use index::{deprecation, documentation};
+pub use module_scope::{ImportedSymbol, SymbolSite};
 pub(crate) use projection::{ProjectedTag, resolve_projected_tag};
 pub use rename::{Projection, RenameDocument, RenameError, plan_rename, plan_rename_with_catalog};
 
@@ -41,6 +45,7 @@ impl Location {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SymbolKind {
     ImportAlias,
+    SelectiveAlias,
     Template,
     Param,
     State,
@@ -53,6 +58,11 @@ pub enum SymbolKind {
     Enum,
     EnumCase,
     Record,
+    TypeAlias,
+    TypeParameter,
+    Context,
+    Function,
+    Constant,
     Field,
     StyleFact,
     Event,
@@ -76,20 +86,49 @@ pub struct Symbol {
     pub declaration: Span,
     pub scope: ByteSpan,
     pub exported: bool,
+    pub visibility: Visibility,
+    pub documentation: Option<String>,
+    pub deprecation: Option<Deprecation>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Deprecation {
+    pub note: Option<String>,
+    pub since: Option<String>,
+}
+
+impl Deprecation {
+    pub fn markdown(&self) -> String {
+        let mut text = String::from("**Deprecated**");
+        if let Some(since) = &self.since {
+            text.push_str(" since ");
+            text.push_str(since);
+        }
+        if let Some(note) = &self.note {
+            text.push_str("\n\n");
+            text.push_str(note);
+        }
+        text
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReferenceKind {
     ImportAlias,
+    ImportItem,
     Node,
     Selector,
     Value,
+    Constant,
     Write,
     Call,
     Action,
     Handle,
     Token,
     Type,
+    TypeQualifier,
+    Context,
+    EnumCase,
     Theme,
     Keyframes,
     Param,
@@ -113,6 +152,15 @@ pub struct Import {
     pub alias: Option<String>,
     pub scope: ByteSpan,
     pub exported: bool,
+    pub visibility: Visibility,
+    pub selection: Option<Vec<ImportSelection>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportSelection {
+    pub name: String,
+    pub span: Span,
+    pub alias: Option<Span>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

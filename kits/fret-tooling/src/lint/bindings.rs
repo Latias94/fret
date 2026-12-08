@@ -47,6 +47,8 @@ impl<'a> SkinLint<'a> {
     }
 
     pub(super) fn keyed_value(&mut self, hit: keyed::NarrowedBinding<'_>) {
+        use crate::machine_fix::lint_edits;
+
         let kind = hit.kind.trim_end_matches('?');
         let replacement = if kind.starts_with("List<") {
             "List<RowKey>"
@@ -66,6 +68,22 @@ impl<'a> SkinLint<'a> {
         if let Some(key) = hit.key {
             item.related_spans
                 .push(self.related(key, "This item key can be numeric"));
+        }
+        if !hit.literal_keys.is_empty()
+            && let Some(edits) = hit
+                .literal_keys
+                .iter()
+                .map(|(span, value)| {
+                    if span.file_id != hit.declaration.span.file_id {
+                        return None;
+                    }
+                    let root = self.fixes.root(self.blueprint, *span)?;
+                    lint_edits::keyed_literal(&root, *span, value)
+                })
+                .collect::<Option<Vec<_>>>()
+        {
+            item.fix = Some("Use string item keys to match the selection type".into());
+            lint_edits::set_edits(&mut item, edits);
         }
         self.diagnostics.push(item);
     }

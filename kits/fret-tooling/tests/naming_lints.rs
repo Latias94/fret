@@ -1,5 +1,5 @@
 use fret_tooling::{
-    ByteSpan, Diagnostic, DocumentIndex, Severity,
+    Applicability, ByteSpan, Diagnostic, DocumentIndex, Severity,
     catalog::{TagScope, standard_descriptor_catalog},
     projection_diagnostics,
     semantic::Projection,
@@ -31,7 +31,13 @@ fn check(projection: &Projection<'_>, documents: &[Projection<'_>]) -> Vec<Diagn
             assert_eq!(diagnostic.severity, Severity::Warning);
             assert_eq!(diagnostic.uri, index.uri());
             assert_eq!(diagnostic.version.as_deref(), Some(index.revision()));
-            assert!(diagnostic.edits.is_empty());
+            if !diagnostic.edits.is_empty() {
+                assert_eq!(diagnostic.code, "unused_binding");
+                assert_eq!(
+                    diagnostic.applicability,
+                    Some(Applicability::MachineApplicable)
+                );
+            }
         })
         .collect()
 }
@@ -369,6 +375,14 @@ template Main {
         };
         assert!(item.message.contains(&suggested), "{item}");
         assert!(item.message.contains("discard with `_`"));
+        if name == "unused_positional" {
+            assert!(item.edits.is_empty());
+        } else if name == "unused_shorthand" {
+            assert_eq!(
+                item.edits[0].replacement,
+                "unused_shorthand: _unused_shorthand"
+            );
+        }
     }
 }
 

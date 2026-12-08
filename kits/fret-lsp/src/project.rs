@@ -14,7 +14,7 @@ use fret_data::{
     schema::{DescriptorCatalog, EngineRegistryPins, EngineSchemaManifest, TypeId},
 };
 use fret_tooling::{
-    Diagnostic, Source, check_blueprint, check_error,
+    Diagnostic, Severity, Source, check_blueprint, check_error,
     diagnostics::{distinct_compiler_diagnostics, projection_diagnostics},
     registry_lock::FRET_LOCK_FILE,
     semantic::Location,
@@ -183,6 +183,13 @@ impl Project {
             damaged |= !projection.index.parse().is_ok();
         }
         if damaged {
+            // The recovered CST can still resolve uses of annotated declarations.
+            diagnostics.extend(self.index.recovered_deprecations(entry).into_iter().map(
+                |diagnostic| Issue {
+                    diagnostic,
+                    related: Vec::new(),
+                },
+            ));
             return (diagnostics, dependencies);
         }
         let mut provider = Tracking {
@@ -230,7 +237,10 @@ impl Project {
             compiled,
         );
         for mut issue in compiler {
-            issue.edits.clear();
+            if issue.severity == Severity::Error {
+                // Source diagnostics own editor fixes for failed compilation.
+                issue.edits.clear();
+            }
             diagnostics.push(Issue {
                 diagnostic: issue,
                 related: Vec::new(),
