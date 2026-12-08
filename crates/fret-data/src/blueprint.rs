@@ -149,8 +149,10 @@ impl BlueprintEntry {
     }
 }
 accessors! {
+    pub(crate) fn call_root_property(entry: &BlueprintEntry) -> bool =
+        entry.annotation.as_deref() == Some("@call-root");
     pub(crate) fn use_argument(entry: &BlueprintEntry) -> Option<&str> = entry.name.as_deref()
-        .filter(|name| !name.starts_with('@') && !matches!(*name, "id" | "key" | "theme" | "fallback" | "when"));
+        .filter(|name| !call_root_property(entry) && !name.starts_with('@') && !matches!(*name, "id" | "key" | "theme" | "fallback" | "when"));
 }
 
 pub(crate) fn parameter_name(argument: &str) -> &str {

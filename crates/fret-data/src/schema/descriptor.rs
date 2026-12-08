@@ -14,6 +14,7 @@ use super::{
 use super::{canonical_json as json, effective};
 
 pub const DESCRIPTOR_SCHEMA: u32 = 1;
+pub(crate) const MAX_NAMED_PAYLOAD_FIELDS: usize = 1024;
 
 macro_rules! record {
     ($(pub struct $name:ident { $($(#[$attr:meta])* $field:ident: $ty:ty),* $(,)? $(; $private:ident: $private_ty:ty)? })*) => {
@@ -120,6 +121,7 @@ record! {
     pub struct VariantCaseDescriptor {
         name: String,
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")] payload: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")] fields: Option<Vec<NamedPayloadField>>,
     }
     pub struct SlotDescriptor {
         id: String, mode: SlotMode, exports: Vec<SlotExportDescriptor>, required: bool,
@@ -144,6 +146,9 @@ record! {
         #[serde(default, skip_serializing_if = "BTreeSet::is_empty")] #[serde(serialize_with = "serialize_set", deserialize_with = "unique_set")] routes: BTreeSet<String>,
     }
     pub struct EventDescriptor { key: String, owner: String, payload: PayloadDescriptor }
+    pub struct NamedPayloadField {
+        name: String, #[serde(rename = "type")] kind: String, nullable: bool,
+    }
     pub struct OutputDescriptor { key: String, source: String, owner: OutputOwner,
         #[serde(rename = "type")] kind: String, visibility: OutputVisibility, #[serde(rename = "use")] usage: OutputUse }
     pub struct FocusDescriptor { owner: String, parked_input: bool }
@@ -185,6 +190,9 @@ pub enum PayloadDescriptor {
             deserialize_with = "present"
         )]
         codec: Option<String>,
+    },
+    Fields {
+        fields: Vec<NamedPayloadField>,
     },
 }
 
@@ -331,6 +339,8 @@ fn builtin_kind(kind: &str) -> bool {
             | "Scalar"
             | "Color"
             | "Length"
+            | "Size"
+            | "TrackSize"
             | "Duration"
             | "Angle"
             | "Vec2"
@@ -352,6 +362,37 @@ fn builtin_kind(kind: &str) -> bool {
 
 fn valid_separate_nullable(kind: &str, d: &TagDescriptor) -> bool {
     !kind.ends_with('?') && valid_kind(kind, d)
+}
+
+pub(crate) fn is_named_payload_field(name: &str) -> bool {
+    name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        && name.split('_').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+        })
+}
+
+fn validate_named_payload_fields(
+    fields: &[NamedPayloadField],
+    d: &TagDescriptor,
+) -> Result<(), DescriptorError> {
+    require(
+        (1..=MAX_NAMED_PAYLOAD_FIELDS).contains(&fields.len()),
+        "named payload field count is out of bounds",
+    )?;
+    unique(
+        fields.iter().map(|field| field.name.as_str()),
+        "payload field",
+    )?;
+    for field in fields {
+        require(
+            is_named_payload_field(&field.name) && valid_separate_nullable(&field.kind, d),
+            format!("invalid named payload field `{}`", field.name),
+        )?;
+    }
+    Ok(())
 }
 
 fn valid_codec(codec: &str) -> bool {
@@ -421,14 +462,11 @@ fn valid_wire(kind: &str, nullable: bool, value: &WireValue, d: &TagDescriptor) 
         "RowKey" => value.unsigned().is_some() || signed.is_some() || matches!(value, String(_)),
         "Number" | "F64" => matches!(value, Number(_)),
         "Scalar" => matches!(value, Number(_)),
-        "Length" => match value {
-            Number(_) => finite_f32(value),
-            String(text) => {
-                matches!(text.as_str(), "auto" | "min-content" | "max-content")
-                    || matches!(literal_unit(text), Some(crate::UiValue::Length(_)))
-            }
-            _ => false,
-        },
+        "Length" | "Size" => valid_length_wire(value, kind == "Size"),
+        "TrackSize" => {
+            valid_length_wire(value, true)
+                || matches!(value, String(text) if crate::expr::valid_track_text(text))
+        }
         "Duration" => match value {
             Number(number) => number.get() >= 0.0,
             String(text) => {
@@ -493,7 +531,7 @@ fn variant_accepts(variant: &VariantDescriptor, value: &WireValue, d: &TagDescri
         (VariantKind::Enum, WireValue::String(name)) => variant
             .cases
             .iter()
-            .any(|case| &case.name == name && case.payload.is_none()),
+            .any(|case| &case.name == name && case.payload.is_none() && case.fields.is_none()),
         (VariantKind::Enum, WireValue::Object(fields)) if fields.len() == 1 => {
             let Some((name, value)) = fields.first_key_value() else {
                 return false;
@@ -502,8 +540,11 @@ fn variant_accepts(variant: &VariantDescriptor, value: &WireValue, d: &TagDescri
                 .cases
                 .iter()
                 .find(|case| &case.name == name)
-                .and_then(|case| case.payload.as_deref())
-                .is_some_and(|kind| valid_wire(kind, false, value, d))
+                .is_some_and(|case| match (&case.payload, &case.fields) {
+                    (Some(kind), None) => valid_wire(kind, false, value, d),
+                    (None, Some(fields)) => named_variant_accepts(fields, value, d),
+                    _ => false,
+                })
         }
         (VariantKind::Tagged, WireValue::Object(fields)) => {
             let Some(tag) = &variant.tag_field else {
@@ -524,8 +565,38 @@ fn variant_accepts(variant: &VariantDescriptor, value: &WireValue, d: &TagDescri
     }
 }
 
+fn named_variant_accepts(
+    fields: &[NamedPayloadField],
+    value: &WireValue,
+    d: &TagDescriptor,
+) -> bool {
+    let WireValue::Object(wrapper) = value else {
+        return false;
+    };
+    let Some(WireValue::Object(values)) = wrapper.get("fields") else {
+        return false;
+    };
+    wrapper.len() == 1
+        && values.len() == fields.len()
+        && fields.iter().all(|field| {
+            values
+                .get(&field.name)
+                .is_some_and(|value| valid_wire(&field.kind, field.nullable, value, d))
+        })
+}
+
 fn literal_unit(text: &str) -> Option<crate::UiValue> {
     crate::blueprint::literal_string(text).flatten()
+}
+
+fn valid_length_wire(value: &WireValue, auto: bool) -> bool {
+    match value {
+        WireValue::Number(_) => finite_f32(value),
+        WireValue::String(text) => crate::action_wire::WireCodec::LengthText
+            .decode(&crate::UiValue::from(text.as_str()))
+            .is_some_and(|value| crate::value::valid_layout_length(&value, auto)),
+        _ => false,
+    }
 }
 
 fn finite_vector(value: &WireValue, length: usize) -> bool {
@@ -802,14 +873,16 @@ pub fn validate_descriptor(descriptor: &TagDescriptor) -> Result<(), DescriptorE
     }
     for event in &d.events {
         require(part(&event.owner), "dangling event owner")?;
-        if let PayloadDescriptor::Value { kind, codec, .. } = &event.payload {
-            require(
+        match &event.payload {
+            PayloadDescriptor::None {} => {}
+            PayloadDescriptor::Value { kind, codec, .. } => require(
                 valid_separate_nullable(kind, d)
                     && codec
                         .as_deref()
                         .is_none_or(|codec| codec_matches(codec, kind)),
                 "invalid event payload",
-            )?;
+            )?,
+            PayloadDescriptor::Fields { fields } => validate_named_payload_fields(fields, d)?,
         }
     }
     for output in &d.outputs {
@@ -909,15 +982,19 @@ pub fn validate_descriptor(descriptor: &TagDescriptor) -> Result<(), DescriptorE
             "variant case",
         )?;
         match variant.kind {
-            VariantKind::Enum => require(
-                variant.tag_field.is_none()
-                    && variant.cases.iter().all(|case| {
-                        case.payload
-                            .as_deref()
-                            .is_none_or(|kind| valid_kind(kind, d))
-                    }),
-                "invalid enum contract",
-            )?,
+            VariantKind::Enum => {
+                require(variant.tag_field.is_none(), "invalid enum contract")?;
+                for case in &variant.cases {
+                    match (&case.payload, &case.fields) {
+                        (None, None) => {}
+                        (Some(kind), None) => require(valid_kind(kind, d), "invalid enum type")?,
+                        (None, Some(fields)) => validate_named_payload_fields(fields, d)?,
+                        (Some(_), Some(_)) => {
+                            return Err(DescriptorError("enum case has two payload shapes".into()));
+                        }
+                    }
+                }
+            }
             VariantKind::Tagged => {
                 let tag = variant
                     .tag_field
@@ -933,16 +1010,17 @@ pub fn validate_descriptor(descriptor: &TagDescriptor) -> Result<(), DescriptorE
                         .as_deref()
                         .and_then(|kind| d.types.iter().find(|ty| ty.id == kind));
                     require(
-                        record.is_some_and(|record| {
-                            records.insert(&record.id)
-                                && record.fields.iter().any(|field| {
-                                    field.key == tag
-                                        && field.kind == "String"
-                                        && field.required
-                                        && !field.nullable
-                                        && !field.writable
-                                })
-                        }),
+                        case.fields.is_none()
+                            && record.is_some_and(|record| {
+                                records.insert(&record.id)
+                                    && record.fields.iter().any(|field| {
+                                        field.key == tag
+                                            && field.kind == "String"
+                                            && field.required
+                                            && !field.nullable
+                                            && !field.writable
+                                    })
+                            }),
                         "invalid tagged record discriminant or case schema",
                     )?;
                 }
@@ -984,6 +1062,8 @@ pub fn validate_descriptor(descriptor: &TagDescriptor) -> Result<(), DescriptorE
 
 fn shared_definition_matches(d: &TagDescriptor, p: &PropertyDescriptor, common: PropType) -> bool {
     let kind_matches = p.kind == property_kind(common)
+        || matches!(p.kind.as_str(), "Size" | "List<TrackSize>")
+            && effective::lowering_type(&d.key, &p.key) == Some(p.kind.as_str())
         || match (p.key.as_str(), &d.key[..]) {
             ("value", _) if p.port.is_some() => true,
             ("item-key", _) => p.kind == "RowKey",
@@ -1323,6 +1403,11 @@ fn project_property(tag: &str, prop: PropSpec) -> PropertyDescriptor {
         forward: !groups.is_empty(),
         port: None,
         aliases: super::property_aliases(tag, prop.name)
+            .chain(
+                ["columns", "rows"]
+                    .into_iter()
+                    .filter(|alias| effective::grid_track_property(tag, alias) == Some(prop.name)),
+            )
             .map(str::to_owned)
             .collect(),
         codec,

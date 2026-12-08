@@ -41,7 +41,8 @@ fn directive_rule(key: &str) -> Option<(&'static [Owner], &'static [Form])> {
         "material" => (&[Node, Style], &[Attachment, Leaf]),
         "virtual" => (&[Node, VirtualFor], &[Attachment]),
         "bounded" => (&[For], &[Attachment]),
-        "input-seat" => (&[Node, Template], &[Attachment]),
+        "branch" => (&[Arm, For, VirtualFor, Slot], &[Attachment]),
+        "input-seat" => (&[Node, Template], &[Attachment, Leaf]),
         _ => return None,
     })
 }
@@ -375,7 +376,7 @@ impl<'a> Parser<'a> {
     fn payload(&mut self, key: &str, owner: Owner) {
         use Read::*;
         match key {
-            "anchor" | "key" => {
+            "anchor" | "key" | "branch" => {
                 let range = self.peek(0).range;
                 if decode(self.string()).is_empty() {
                     self.error_at(D::InvalidDirective, range, "expected nonempty static ID");

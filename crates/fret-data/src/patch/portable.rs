@@ -16,6 +16,7 @@ use crate::{
         CompiledExpr, ExprType, SelfMetric, VectorChannel,
         wire::{Expression, portable_literal},
     },
+    lowering::types::LinkedType,
     sandbox::Sandbox,
     schema::{EngineRegistryPins, EngineSchemaManifest, resolve_property_effects, sha256},
 };
@@ -26,7 +27,8 @@ const IR_SCHEMA: u32 = 3;
 const HEADER_BYTES: usize = 8 + 4 + 4 + 4 + 64;
 const MAX_PAYLOAD: usize = 8 * 1024 * 1024;
 type Route = (u32, SmolStr, SmolStr, Option<VectorChannel>);
-type ActionTypes<'a> = BTreeMap<&'a str, Option<crate::lowering::types::LinkedType>>;
+type ActionTypes<'a> = BTreeMap<&'a str, Option<LinkedType>>;
+type PathTypes<'a> = BTreeMap<&'a str, LinkedType>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum FretbError {
@@ -315,7 +317,7 @@ impl CompiledIr {
                 .push(verifier.node(node, Context::Document, 1)?);
         }
         verifier.seed.type_tables =
-            crate::lowering::types::portable_link(&blueprint).map_err(invalid)?;
+            crate::lowering::types::portable_link(&blueprint, tags).map_err(invalid)?;
         verifier.validate_dataflow(&blueprint)?;
         super::admission::verify_container_axes(&verifier.seed, &blueprint).map_err(invalid)?;
         Ok((blueprint, verifier.seed, verifier.proof))
@@ -467,6 +469,8 @@ fn invalid(error: impl std::fmt::Display) -> FretbError {
 #[derive(Clone, Copy)]
 enum Context {
     Document,
+    Nominal,
+    PayloadFields,
     Content,
     Handler,
     HandlerArms,
@@ -521,7 +525,11 @@ impl Verifier<'_> {
         } else {
             match (context, node.tag.as_str()) {
                 (Document, "template") => Content,
-                (Document, "extern" | "state" | "computed" | "action") => Leaf,
+                (Document, "@enum" | "@struct") => Nominal,
+                (Nominal, "@member") | (Document, "action") => PayloadFields,
+                (PayloadFields, "@payload-field") | (Document, "extern" | "state" | "computed") => {
+                    Leaf
+                }
                 (Content, "if" | "else-if" | "else") => Content,
                 (Content, "on") => Handler,
                 (Handler, "event-if") => HandlerArms,
@@ -552,7 +560,7 @@ impl Verifier<'_> {
                     return Err(invalid("duplicate IR site field"));
                 }
                 if element {
-                    if !matches!(name.as_str(), "@handle" | "@container-axis") {
+                    if !matches!(name.as_str(), "@handle" | "@container-axis" | "@input-seat") {
                         let property = name.strip_prefix("bind:").unwrap_or(name);
                         if property.starts_with("on-") || matches!(property, "cue" | "haptic") {
                             return Err(FretbError::Unsupported);
@@ -566,6 +574,8 @@ impl Verifier<'_> {
                     "@type" | "@codec" | "@secret" | "@nullable" | "read-only" | "type" | "arg"
                 ) && !(matches!(node.tag.as_str(), "if" | "else-if" | "else")
                     && matches!(name.as_str(), "@site-key" | "@derived-key"))
+                    && !(node.tag == "@member" && name == "default")
+                    && !(node.tag == "template" && name == "@input-seat")
                 {
                     return Err(FretbError::Unsupported);
                 }
@@ -670,6 +680,7 @@ impl Verifier<'_> {
                 &mut self.seed.symbols,
                 limits.max_expr_ops,
                 limits.max_string_bytes,
+                limits.max_for_items,
             )
             .ok_or_else(|| invalid("invalid or over-budget IR expression"))?;
         let linked = bind_geometry_reads(linked, &self.seed.symbols);
@@ -699,9 +710,7 @@ impl Verifier<'_> {
                         .type_tables
                         .get(node.span)
                         .ok_or_else(|| invalid("unlinked IR declaration"))?;
-                    let (kind, nullable) = link.storage();
-                    let kind = kind.ok_or(FretbError::Unsupported)?;
-                    if types.insert(name, ExprType::new(kind, nullable)).is_some() {
+                    if types.insert(name, link).is_some() {
                         return Err(invalid("duplicate IR path"));
                     }
                     if node.prop("@secret").is_some() {
@@ -737,11 +746,7 @@ impl Verifier<'_> {
             {
                 return Err(invalid("undeclared IR definition dependency"));
             }
-            let expected = types[name];
-            if self
-                .kind(entry, &types)
-                .is_none_or(|actual| !type_accepts(expected, actual))
-            {
+            if !self.matches_type(entry, &types, &types[name]) {
                 return Err(invalid("IR definition type mismatch"));
             }
             let mut count = 0;
@@ -815,7 +820,7 @@ impl Verifier<'_> {
         }
     }
 
-    fn kind(&self, entry: &Entry, types: &BTreeMap<&str, ExprType>) -> Option<ExprType> {
+    fn kind(&self, entry: &Entry, types: &PathTypes<'_>) -> Option<ExprType> {
         if let Some(value) = entry.literal() {
             return Some(ExprType::new((&value).into(), false));
         }
@@ -825,10 +830,23 @@ impl Verifier<'_> {
         self.seed.expression(entry)?.infer_type(
             &mut |id| {
                 let name = self.seed.symbols.resolve(id)?;
-                types.get(name).copied().or_else(|| system_type(name))
+                types
+                    .get(name)
+                    .and_then(|ty| ty.graph.expr_type(ty.id))
+                    .or_else(|| system_type(name))
             },
             true,
         )
+    }
+
+    fn matches_type(&self, entry: &Entry, types: &PathTypes<'_>, expected: &LinkedType) -> bool {
+        if let Some(value) = entry.literal() {
+            return expected.accepts(&value);
+        }
+        self.kind(entry, types).is_some_and(|actual| {
+            expected.accepts_kind(actual.kind)
+                && (!actual.nullable || expected.accepts_kind(crate::ValueKind::Null))
+        })
     }
 
     fn check_content(
@@ -869,7 +887,9 @@ impl Verifier<'_> {
                     if !mutation.contains_key(name) {
                         return Err(invalid("IR binding route is read-only"));
                     }
-                    route_type(types[name], access.channel)?;
+                    if access.channel.is_some() {
+                        route_type(&types[name], access.channel)?;
+                    }
                     routes.push((
                         entry.span.start as u32,
                         entry.field().into(),
@@ -900,13 +920,7 @@ impl Verifier<'_> {
                     match (ty, node.prop("arg")) {
                         (None, None) => (),
                         (Some(ty), Some(arg)) => {
-                            let (kind, nullable) = ty.storage();
-                            let expected =
-                                ExprType::new(kind.ok_or(FretbError::Unsupported)?, nullable);
-                            if self
-                                .kind(arg, types)
-                                .is_none_or(|actual| !type_accepts(expected, actual))
-                            {
+                            if !self.matches_type(arg, types, ty) {
                                 return Err(invalid("IR action payload type mismatch"));
                             }
                         }
@@ -934,11 +948,15 @@ impl Verifier<'_> {
                             "IR write route is read-only or uses the wrong operation",
                         ));
                     }
-                    let expected = route_type(types[name], access.channel)?;
-                    if self
-                        .kind(node.require_arg(1).map_err(invalid)?, types)
-                        .is_none_or(|actual| !type_accepts(expected, actual))
-                    {
+                    let entry = node.require_arg(1).map_err(invalid)?;
+                    let valid = if access.channel.is_some() {
+                        let expected = route_type(&types[name], access.channel)?;
+                        self.kind(entry, types)
+                            .is_some_and(|actual| type_accepts(expected, actual))
+                    } else {
+                        self.matches_type(entry, types, &types[name])
+                    };
+                    if !valid {
                         return Err(invalid("IR write value type mismatch"));
                     }
                     routes.push((
@@ -957,25 +975,22 @@ impl Verifier<'_> {
 }
 
 struct Dataflow<'a> {
-    types: &'a BTreeMap<&'a str, ExprType>,
+    types: &'a PathTypes<'a>,
     private: &'a BTreeSet<&'a str>,
     actions: &'a ActionTypes<'a>,
     mutation: &'a BTreeMap<&'a str, &'static str>,
 }
 
-fn route_type(base: ExprType, channel: Option<VectorChannel>) -> Result<ExprType, FretbError> {
+fn route_type(base: &LinkedType, channel: Option<VectorChannel>) -> Result<ExprType, FretbError> {
     use crate::ValueKind::*;
 
-    let Some(channel) = channel else {
-        return Ok(base);
-    };
-    let width = match base.kind {
-        Vec2 => 2,
-        Vec3 => 3,
-        Vec4 => 4,
+    let width = match base.storage().0 {
+        Some(Vec2) => 2,
+        Some(Vec3) => 3,
+        Some(Vec4) => 4,
         _ => 0,
     };
-    if channel.index() >= width {
+    if channel.is_none_or(|channel| channel.index() >= width) {
         return Err(invalid("IR route channel is outside the declared vector"));
     }
     Ok(ExprType::new(F64, false))

@@ -7,8 +7,8 @@ use smol_str::SmolStr;
 use super::{
     CompiledModule, Template,
     expand::{
-        CallProperty, PropertyWinner, call_properties, element_declarations, forwards_rest,
-        projected_content, projected_slot,
+        CallProperty, PropertyWinner, call_properties, call_root_properties, element_declarations,
+        forwards_rest, projected_content, projected_slot,
     },
     is_flow,
     style::Rule,
@@ -17,7 +17,7 @@ use super::{
 };
 use crate::{
     BlueprintEntry as Entry, BlueprintError, BlueprintNode as Node, PropExpr, SourceSpan, UiValue,
-    blueprint::parameter_name,
+    blueprint::{call_root_property, parameter_name},
     value::{is_asset_path, is_system_token},
 };
 
@@ -357,6 +357,14 @@ impl<'a> ProjectAnalysis<'a> {
             }
         }
         caller_classes.extend_from_slice(caller.caller_classes);
+        forwarded.extend(call_root_properties(call, ()));
+        forwarded.extend(
+            caller
+                .forwarded
+                .iter()
+                .copied()
+                .filter(|(_, entry, _)| call_root_property(entry)),
+        );
         let scope = Scope {
             lexical: self.lexical(&caller.lexical, Some(call), &[]),
             caller: Some((call, caller)),
@@ -383,7 +391,8 @@ impl<'a> ProjectAnalysis<'a> {
     }
 
     fn element(&mut self, node: &Node, parent: &Scope<'_>, openers: &Openers<'_>) {
-        let properties = element_declarations(node, (), parent.forwarded, parent.caller_classes);
+        let properties =
+            element_declarations(node, (), parent.forwarded, parent.caller_classes, true);
         let anchor = properties
             .iter()
             .find(|(name, ..)| *name == "anchor")

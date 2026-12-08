@@ -116,6 +116,14 @@ pub fn symbol_docs(tag: &TagDescriptor) -> String {
                         .map_or_else(String::new, |codec| format!(" - codec `{codec}`"));
                     format!("`{kind}{suffix}`{codec}")
                 }
+                PayloadDescriptor::Fields { fields } => fields
+                    .iter()
+                    .map(|field| {
+                        let nullable = if field.nullable { "?" } else { "" };
+                        format!("`{}: {}{nullable}`", field.name, field.kind)
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", "),
             };
             format!("`{}` - owner `{}` - {payload}", event.key, event.owner)
         }),

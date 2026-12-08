@@ -700,6 +700,14 @@ fn event_choices<'a>(
                 PayloadDescriptor::Value { kind, nullable, .. } => {
                     format!("{kind}{}", if *nullable { "?" } else { "" })
                 }
+                PayloadDescriptor::Fields { fields } => fields
+                    .iter()
+                    .map(|field| {
+                        let nullable = if field.nullable { "?" } else { "" };
+                        format!("{}: {}{nullable}", field.name, field.kind)
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", "),
             };
             Candidate::new(&event.key, Item::EVENT, format!("{}({ty})", event.key))
         })
@@ -738,8 +746,16 @@ fn type_label(graph: &TypeGraph, ty: TypeId) -> Option<String> {
         Type::Value => "Value".into(),
         Type::RowKey => "RowKey".into(),
         Type::NodeRef => "NodeRef".into(),
+        Type::Auto => "auto".into(),
+        Type::Size => "Size".into(),
+        Type::TrackSize => "TrackSize".into(),
         Type::List(inner) => format!("List<{}>", type_label(graph, *inner)?),
         Type::Map(inner) => format!("Map<{}>", type_label(graph, *inner)?),
+        Type::Record(fields) | Type::PayloadFields(fields) => fields
+            .iter()
+            .map(|(name, ty)| Some(format!("{name}: {}", type_label(graph, *ty)?)))
+            .collect::<Option<Vec<_>>>()?
+            .join(", "),
         Type::Nullable(inner) => format!("{}?", type_label(graph, *inner)?),
         Type::Action(Some(inner)) => format!("Action<{}>", type_label(graph, *inner)?),
         Type::Action(None) => "Action".into(),

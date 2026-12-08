@@ -35,8 +35,10 @@ macro_rules! instructions {
             NodeRef(usize, Arc<str>), ScopedNodeRef(Arc<[UiValue; 3]>),
             LengthOr(bool), ClassList(usize), Coerce(ValueKind), FormatPrecision(u8),
             JumpIfFalse(usize), JumpIfNotNull(usize), Jump(usize), Try(usize),
-            MatchPayload(usize, super::ExprType),
-            Match(Arc<super::compiler::MatchTable>), RequireBool, IntrinsicCall(super::compiler::Intrinsic),
+            MatchPayload(usize, Option<super::ExprType>),
+            Match(Arc<super::compiler::MatchTable>), Scope(Arc<super::ExpressionScope>, super::ScanCost),
+            ListSpread(Arc<[bool]>), RecordSpread(Arc<[Option<SmolStr>]>), RichSpans,
+            RequireBool, IntrinsicCall(super::compiler::Intrinsic),
             $($($binary,)+)+ $($call,)+ $($unary,)+
         }
         pub(super) static BINARY: &[(&str, ExprOp, usize)] = &[$($(($token, ExprOp::$binary, $power),)+)+];
@@ -64,6 +66,8 @@ macro_rules! instructions {
                     Path(path) => slice::from_ref(path),
                     Nested(expr) => expr.paths(),
                     Match(table) => &table.program.deps,
+                    Scope(scope, _) => &scope.deps,
+                    RichSpans => &[PathId::LOCALE_REV],
                     _ => &[],
                 }
             }
@@ -72,7 +76,16 @@ macro_rules! instructions {
                 match name { $($name => Ok(&Self::$call),)+ _ => Err("unknown function") }
             }
             pub(super) fn arity(&self) -> usize {
-                match self { $(Self::$call => $args,)+ $(Self::$unary => 1,)+ ClassList(count) => *count, Field(_) | Channel(_) | Coerce(_) | RequireBool | Match(_) => 1, IntrinsicCall(call) => call.arity(), _ => 2 }
+                match self {
+                    $(Self::$call => $args,)+ $(Self::$unary => 1,)+
+                    ClassList(count) => *count,
+                    Field(_) | Channel(_) | Coerce(_) | RequireBool | RichSpans => 1,
+                    Match(table) => table.arity,
+                    Scope(scope, _) => scope.keep.len(),
+                    ListSpread(items) => items.len(),
+                    RecordSpread(fields) => fields.len(),
+                    IntrinsicCall(call) => call.arity(), _ => 2
+                }
             }
             pub(super) fn evaluate(&self, args: &[UiValue]) -> UiValue {
                 match (self, args) {
@@ -215,6 +228,8 @@ impl ExprOp {
             (IntrinsicCall(call), _) => call.result_kind(operands),
             (Lower | Trim | ClassList(_), _) => Some(Str),
             (FilterContains, _) => Some(List),
+            (ListSpread(_), _) => Some(List),
+            (RecordSpread(_) | RichSpans, _) => Some(ValueKind::Object),
             (Len, _) => Some(I64),
             (Rgba | Alpha | WithAlpha | Mix | Lighten | Darken, _) => Some(Color),
             (Coerce(kind), _) => Some(*kind),

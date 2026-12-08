@@ -1,4 +1,4 @@
-use std::fmt::Write;
+use std::{fmt::Write, sync::Arc};
 
 use fret_core::layout::{Length, SafeEdge};
 
@@ -7,7 +7,11 @@ use crate::{
     blueprint::{Parsed, invalid},
     lowering::types::{LinkedType, Members, Type, TypeGraph, TypeId},
     patch::CompiledModule,
-    schema::canonical_json::{JsonValue, canonical_u64, parse_json, quote},
+    schema::{
+        MAX_NAMED_PAYLOAD_FIELDS,
+        canonical_json::{JsonValue, canonical_u64, parse_json, quote},
+        is_named_payload_field,
+    },
     value::UiObject,
 };
 
@@ -51,6 +55,7 @@ impl WireCodec {
                 UiValue::I64(i64::from(id))
             }
             Self::LengthText => match value {
+                UiValue::Str(text) if crate::expr::valid_calc_length(text) => value.clone(),
                 UiValue::Str(text) => {
                     if let Some(length) = value.length() {
                         UiValue::Length(length)
@@ -93,8 +98,11 @@ impl WireCodec {
     fn encode_action(self, value: UiValue) -> Option<UiValue> {
         match (self, value) {
             (_, UiValue::Null) => Some(UiValue::Null),
-            (Self::LengthText, value @ UiValue::Length(_)) => {
-                length_text(value.length()?).map(UiValue::from)
+            (Self::LengthText, UiValue::Length(length)) => length_text(length).map(UiValue::from),
+            (Self::LengthText, value @ UiValue::Str(_))
+                if value.as_str().is_some_and(crate::expr::valid_calc_length) =>
+            {
+                Some(value)
             }
             (Self::LogicalPx, UiValue::Length(Length::Px(px))) if px.is_finite() => {
                 Some(UiValue::F64(f64::from(px)))
@@ -111,6 +119,7 @@ impl WireCodec {
 }
 
 fn length_text(length: Length) -> Option<String> {
+    let length = UiValue::Length(length).length()?;
     let (number, unit) = match length {
         Length::Px(number) => (number, "px"),
         Length::Percent(number) => (number, "%"),
@@ -131,17 +140,23 @@ fn length_text(length: Length) -> Option<String> {
                 SafeEdge::InlineStart => "start",
                 SafeEdge::InlineEnd => "end",
             };
-            return Some(format!("safe-{side}{offset:+}"));
+            return Some(format!("safe-{side}{:+}", canonical_zero(offset)));
         }
         Length::Calc(_) => return None,
     };
-    Some(format!("{number}{unit}"))
+    Some(format!("{}{unit}", canonical_zero(number)))
+}
+
+fn canonical_zero(value: f32) -> f32 {
+    if value == 0.0 { 0.0 } else { value }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ActionWirePayload {
     NoPayload,
     Payload(UiValue),
+    /// Named arguments, represented as a plain object in a runtime action.
+    Fields(Arc<UiObject>),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -181,14 +196,29 @@ impl ActionSignature {
             .text("@codec")
             .map(|name| WireCodec::named(name).ok_or_else(|| invalid(node.span, "unknown codec")))
             .transpose()?;
-        if let Some(codec) = codec
-            && !payload
+        if let Some(codec) = codec {
+            let positional = payload
                 .as_ref()
-                .is_some_and(|ty| ty.accepts_kind(codec.kind()))
+                .filter(|ty| !matches!(ty.graph.get_type(ty.id), Some(Type::PayloadFields(_))));
+            let Some(ty) = positional else {
+                return Err(invalid(
+                    node.span,
+                    "Codec requires a single positional payload",
+                ));
+            };
+            if !ty.accepts_kind(codec.kind()) {
+                return Err(invalid(
+                    node.span,
+                    "Codec is incompatible with the declared type",
+                ));
+            }
+        } else if let Some(ty) = &payload
+            && matches!(ty.graph.get_type(ty.id), Some(Type::PayloadFields(_)))
+            && !named_payload_is_wire_representable(ty)
         {
             return Err(invalid(
                 node.span,
-                "Codec is incompatible with the declared type",
+                "named action payload field has no wire representation",
             ));
         }
         Ok(Self { payload, codec })
@@ -196,10 +226,10 @@ impl ActionSignature {
 
     pub(crate) fn accepts(&self, value: Option<&UiValue>) -> bool {
         ActionWireSchema {
-            payload: self.payload.as_ref().map(|ty| ValueSchema {
-                graph: &ty.graph,
-                id: ty.id,
-            }),
+            payload: self
+                .payload
+                .as_ref()
+                .map(|ty| ValueSchema::new(&ty.graph, ty.id)),
             codec: self.codec,
         }
         .accepts(value)
@@ -207,6 +237,17 @@ impl ActionSignature {
 
     pub(crate) fn accepts_arity(&self, supplied: bool) -> bool {
         self.payload.is_some() == supplied
+    }
+
+    pub(crate) fn accepts_call(&self, kind: PayloadKind, dynamic: bool) -> bool {
+        let declared = match &self.payload {
+            None => PayloadKind::Absent,
+            Some(ty) if matches!(ty.graph.get_type(ty.id), Some(Type::PayloadFields(_))) => {
+                PayloadKind::Fields
+            }
+            Some(_) => PayloadKind::Value,
+        };
+        declared == kind && (!dynamic || declared != PayloadKind::Fields)
     }
 
     pub(crate) fn accepts_kind(&self, actual: ValueKind) -> bool {
@@ -229,6 +270,48 @@ impl ActionSignature {
     }
 }
 
+fn named_payload_is_wire_representable(ty: &LinkedType) -> bool {
+    let mut seen = rustc_hash::FxHashSet::default();
+    let mut pending = vec![ty.id];
+    while let Some(id) = pending.pop() {
+        let id = ty.graph.nonnull(id);
+        if !seen.insert(id) {
+            continue;
+        }
+        match ty.graph.get_type(id) {
+            Some(Type::PayloadFields(fields) | Type::Record(fields)) => {
+                pending.extend(fields.iter().map(|(_, ty)| *ty));
+            }
+            Some(Type::List(item) | Type::Map(item) | Type::Consensus(item)) => pending.push(*item),
+            Some(Type::Nominal(_)) => match ty.graph.nominal_type(id).map(|(_, members)| members) {
+                Some(Members::Struct(fields)) => {
+                    pending.extend(fields.iter().map(|(_, ty, _)| *ty))
+                }
+                Some(Members::Enum(cases)) => {
+                    pending.extend(cases.iter().filter_map(|(_, ty)| *ty))
+                }
+                Some(Members::Tagged(_, cases)) => pending.extend(cases.iter().map(|(_, ty)| *ty)),
+                None => return false,
+            },
+            Some(
+                Type::Scalar(
+                    _,
+                    ValueKind::Color
+                    | ValueKind::Vec2
+                    | ValueKind::Vec3
+                    | ValueKind::Vec4
+                    | ValueKind::Texture,
+                )
+                | Type::NodeRef,
+            )
+            | None => return false,
+            Some(Type::Scalar(name, _)) if name == "RichText" => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
 #[derive(Clone, Copy)]
 struct ActionWireSchema<'a> {
     payload: Option<ValueSchema<'a>>,
@@ -246,9 +329,17 @@ impl<'a> ActionWireSchema<'a> {
         Ok(Self {
             payload: graph
                 .declaration_type(declaration.span)
-                .map(|id| ValueSchema { graph, id }),
+                .map(|id| ValueSchema::new(graph, id)),
             codec: declaration.text("@codec").and_then(WireCodec::named),
         })
+    }
+
+    fn payload_kind(self) -> PayloadKind {
+        match self.payload {
+            None => PayloadKind::Absent,
+            Some(schema) if schema.is_named_fields() => PayloadKind::Fields,
+            Some(_) => PayloadKind::Value,
+        }
     }
 
     fn wire_type(self) -> Option<ValueSchema<'a>> {
@@ -278,15 +369,29 @@ impl<'a> ActionWireSchema<'a> {
 struct ValueSchema<'a> {
     graph: &'a TypeGraph,
     id: TypeId,
+    // A named enum case wraps the linked fields in one extra object.
+    fields_wrapper: bool,
 }
 
 impl<'a> ValueSchema<'a> {
+    fn new(graph: &'a TypeGraph, id: TypeId) -> Self {
+        Self {
+            graph,
+            id,
+            fields_wrapper: false,
+        }
+    }
+
     fn ty(self) -> Option<&'a Type> {
         self.graph.get_type(self.graph.nonnull(self.id))
     }
 
     fn accepts(self, value: &UiValue) -> bool {
         self.graph.accepts(self.id, value, 0)
+    }
+
+    fn is_named_fields(self) -> bool {
+        matches!(self.ty(), Some(Type::PayloadFields(_)))
     }
 
     // RowKey includes an unsigned branch. Bare Object and List have dynamic contents.
@@ -320,14 +425,25 @@ impl<'a> ValueSchema<'a> {
     }
 
     fn field(self, key: &str) -> Option<Self> {
+        if self.fields_wrapper {
+            return (key == "fields").then(|| Self::new(self.graph, self.id));
+        }
         let base = self.graph.nonnull(self.id);
         let id = match self.graph.get_type(base)? {
             Type::Map(item) => *item,
+            Type::PayloadFields(fields) => fields
+                .iter()
+                .find_map(|(name, id)| (name == key).then_some(*id))?,
             Type::Nominal(_) => match self.graph.nominal_type(base)?.1 {
                 Members::Struct(fields) => fields
                     .iter()
                     .find_map(|(name, id, _)| (name == key).then_some(*id))?,
-                Members::Enum(_) => self.graph.case(base, key).flatten()?,
+                Members::Enum(_) => {
+                    let id = self.graph.case(base, key).flatten()?;
+                    let mut schema = Self::new(self.graph, id);
+                    schema.fields_wrapper = schema.is_named_fields();
+                    return Some(schema);
+                }
                 Members::Tagged(..) => return None,
             },
             Type::Consensus(_) => self.graph.case(base, key).flatten()?,
@@ -368,6 +484,7 @@ impl ActionWireEnvelope {
         WireCodec::named(codec)?.encode_action(value)
     }
 
+    /// Wraps a runtime action with an absent or positional payload.
     pub fn from_action(
         interner: &ActionInterner,
         action: ActionId,
@@ -383,13 +500,51 @@ impl ActionWireEnvelope {
         })
     }
 
-    /// Decodes an envelope whose payload uses the dynamic `Value` representation.
+    /// Wraps a runtime action using its declared payload shape and wire codec.
+    pub fn from_action_with_schema(
+        interner: &ActionInterner,
+        action: ActionId,
+        payload: Option<UiValue>,
+        module: &CompiledModule,
+    ) -> Result<Self, ActionWireError> {
+        let mut envelope = Self::from_action(interner, action, payload)?;
+        let schema = ActionWireSchema::for_action(module, &envelope.action)?;
+        envelope.payload = match (schema.payload_kind(), envelope.payload) {
+            (PayloadKind::Absent, ActionWirePayload::NoPayload) => ActionWirePayload::NoPayload,
+            (PayloadKind::Fields, ActionWirePayload::Payload(value @ UiValue::Object(_)))
+                if schema.accepts(Some(&value)) =>
+            {
+                let UiValue::Object(fields) = value else {
+                    unreachable!()
+                };
+                ActionWirePayload::Fields(fields)
+            }
+            (PayloadKind::Value, ActionWirePayload::Payload(mut value)) => {
+                if let Some(codec) = schema.codec
+                    && (matches!(value, UiValue::Length(_)) || !schema.accepts(Some(&value)))
+                {
+                    value = codec
+                        .encode_action(value)
+                        .ok_or(ActionWireError::InvalidValue)?;
+                }
+                if !schema.accepts(Some(&value)) {
+                    return Err(ActionWireError::InvalidValue);
+                }
+                ActionWirePayload::Payload(value)
+            }
+            _ => return Err(ActionWireError::InvalidValue),
+        };
+        Ok(envelope)
+    }
+
+    /// Decodes an envelope whose positional payload or named field values use `Value`.
     pub fn from_json(source: &str) -> Result<Self, ActionWireError> {
         Self::decode_json(source, None)
     }
 
     /// Decodes and validates an envelope using the module's declared host action signature.
     /// Codec-backed payloads retain their wire representation in the envelope.
+    /// Named payloads contain the decoded field object.
     pub fn from_json_with_schema(
         source: &str,
         module: &CompiledModule,
@@ -410,35 +565,38 @@ impl ActionWireEnvelope {
         if action.is_empty() || !fields.is_empty() {
             return Err(ActionWireError::InvalidEnvelope);
         }
-        let value = match payload {
-            Some(JsonValue::String(kind)) if kind == "absent" => None,
-            Some(JsonValue::Object(mut fields)) if fields.len() == 1 => Some(
-                fields
-                    .remove("value")
-                    .ok_or(ActionWireError::InvalidEnvelope)?,
-            ),
-            _ => return Err(ActionWireError::InvalidEnvelope),
-        };
+        let (kind, value) = PayloadKind::from_json(payload)?;
         let schema = module
             .map(|module| ActionWireSchema::for_action(module, &action))
             .transpose()?;
+        if schema.is_some_and(|schema| schema.payload_kind() != kind) {
+            return Err(ActionWireError::InvalidValue);
+        }
         let value = value
             .map(|value| decode_value(value, schema.and_then(ActionWireSchema::wire_type)))
             .transpose()?;
         if schema.is_some_and(|schema| !schema.accepts(value.as_ref())) {
             return Err(ActionWireError::InvalidValue);
         }
-        let payload = value.map_or(ActionWirePayload::NoPayload, ActionWirePayload::Payload);
+        let payload = match (kind, value) {
+            (PayloadKind::Absent, None) => ActionWirePayload::NoPayload,
+            (PayloadKind::Value, Some(value)) => ActionWirePayload::Payload(value),
+            (PayloadKind::Fields, Some(UiValue::Object(fields))) if valid_field_object(&fields) => {
+                ActionWirePayload::Fields(fields)
+            }
+            _ => return Err(ActionWireError::InvalidValue),
+        };
         Ok(Self { action, payload })
     }
 
-    /// Encodes an envelope whose payload uses the dynamic `Value` representation.
+    /// Encodes an envelope whose positional payload or named field values use `Value`.
     pub fn to_json(&self) -> Result<String, ActionWireError> {
         self.encode_json(None)
     }
 
     /// Validates and encodes an envelope using the module's declared host action signature.
     /// Supply the wire representation for payloads with a registered codec.
+    /// Named arguments require the [`ActionWirePayload::Fields`] variant.
     pub fn to_json_with_schema(&self, module: &CompiledModule) -> Result<String, ActionWireError> {
         self.encode_json(Some(module))
     }
@@ -450,11 +608,16 @@ impl ActionWireEnvelope {
         let schema = module
             .map(|module| ActionWireSchema::for_action(module, &self.action))
             .transpose()?;
-        let value = match &self.payload {
-            ActionWirePayload::NoPayload => None,
-            ActionWirePayload::Payload(value) => Some(value),
+        let fields_value;
+        let (kind, value) = match &self.payload {
+            ActionWirePayload::NoPayload => (PayloadKind::Absent, None),
+            ActionWirePayload::Payload(value) => (PayloadKind::Value, Some(value)),
+            ActionWirePayload::Fields(fields) => {
+                fields_value = UiValue::Object(Arc::clone(fields));
+                (PayloadKind::Fields, Some(&fields_value))
+            }
         };
-        if schema.is_some_and(|schema| !schema.accepts(value)) {
+        if schema.is_some_and(|schema| schema.payload_kind() != kind || !schema.accepts(value)) {
             return Err(ActionWireError::InvalidValue);
         }
         let mut output = String::from("{\"action\":");
@@ -463,7 +626,11 @@ impl ActionWireEnvelope {
         match value {
             None => output.push_str("\"absent\""),
             Some(value) => {
-                output.push_str("{\"value\":");
+                let named = kind == PayloadKind::Fields;
+                if named && !value.as_object().is_some_and(valid_field_object) {
+                    return Err(ActionWireError::InvalidValue);
+                }
+                output.push_str(if named { "{\"fields\":" } else { "{\"value\":" });
                 encode_value(
                     value,
                     schema.and_then(ActionWireSchema::wire_type),
@@ -478,10 +645,52 @@ impl ActionWireEnvelope {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PayloadKind {
+    Absent,
+    Value,
+    Fields,
+}
+
+impl PayloadKind {
+    fn from_json(value: Option<JsonValue>) -> Result<(Self, Option<JsonValue>), ActionWireError> {
+        match value {
+            Some(JsonValue::String(value)) if value == "absent" => Ok((Self::Absent, None)),
+            Some(JsonValue::Object(mut fields)) if fields.len() == 1 => {
+                if let Some(value) = fields.remove("value") {
+                    Ok((Self::Value, Some(value)))
+                } else if let Some(value) = fields.remove("fields") {
+                    Ok((Self::Fields, Some(value)))
+                } else {
+                    Err(ActionWireError::InvalidEnvelope)
+                }
+            }
+            _ => Err(ActionWireError::InvalidEnvelope),
+        }
+    }
+}
+
+fn valid_field_object(fields: &UiObject) -> bool {
+    (1..=MAX_NAMED_PAYLOAD_FIELDS).contains(&fields.len())
+        && fields.keys().all(|key| is_named_payload_field(key))
+}
+
 fn decode_value(
     value: JsonValue,
     schema: Option<ValueSchema<'_>>,
 ) -> Result<UiValue, ActionWireError> {
+    match schema.and_then(ValueSchema::ty) {
+        Some(Type::Size | Type::Scalar(_, ValueKind::Length)) => return decode_length(value),
+        Some(Type::TrackSize) => {
+            if let JsonValue::String(text) = &value
+                && crate::expr::valid_track_text(text)
+            {
+                return Ok(UiValue::from(text.as_str()));
+            }
+            return decode_length(value);
+        }
+        _ => {}
+    }
     Ok(match value {
         JsonValue::Null => UiValue::Null,
         JsonValue::Bool(value) => UiValue::Bool(value),
@@ -530,6 +739,29 @@ fn decode_value(
     })
 }
 
+fn decode_length(value: JsonValue) -> Result<UiValue, ActionWireError> {
+    let length = match value {
+        JsonValue::Null => return Ok(UiValue::Null),
+        JsonValue::String(text) => {
+            return WireCodec::LengthText
+                .decode_action(&UiValue::from(text.as_str()))
+                .ok_or(ActionWireError::InvalidValue);
+        }
+        JsonValue::Integer(value) => {
+            let px = value as f32;
+            (px as i128 == i128::from(value)).then_some(Length::Px(px))
+        }
+        JsonValue::Number(value) => {
+            let px = value as f32;
+            (px.is_finite() && f64::from(px) == value).then_some(Length::Px(px))
+        }
+        _ => None,
+    };
+    length
+        .map(UiValue::Length)
+        .ok_or(ActionWireError::InvalidValue)
+}
+
 fn encode_value(
     value: &UiValue,
     schema: Option<ValueSchema<'_>>,
@@ -548,6 +780,15 @@ fn encode_value(
             write!(output, "{{\"$u64\":\"{value}\"}}").unwrap();
         }
         UiValue::Str(value) => quote(value, output),
+        UiValue::Length(length)
+            if matches!(
+                schema.and_then(ValueSchema::ty),
+                Some(Type::Size | Type::TrackSize | Type::Scalar(_, ValueKind::Length))
+            ) =>
+        {
+            let text = length_text(*length).ok_or(ActionWireError::InvalidValue)?;
+            quote(&text, output);
+        }
         UiValue::List(values) => {
             let item = schema.and_then(ValueSchema::item);
             output.push('[');

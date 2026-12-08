@@ -1,6 +1,7 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::{K, Node, Parsed, PropExpr, SmolStr, SpanCheck, compact};
+use super::types::TypeGraph;
+use super::{K, Node, Parsed, PropExpr, SmolStr, SpanCheck, types::entry_body};
 use crate::{blueprint::parameter_name, schema::OutputDescriptor};
 
 type Templates = FxHashMap<(u32, SmolStr), usize>;
@@ -10,11 +11,13 @@ pub(super) fn check(
     nodes: &[Node],
     templates: &Templates,
     outputs: &FxHashMap<SmolStr, Vec<OutputDescriptor>>,
+    types: &TypeGraph,
 ) -> Parsed<()> {
     let mut linker = Linker {
         nodes,
         templates,
         outputs,
+        types,
         active: FxHashSet::default(),
         summaries: FxHashMap::default(),
     };
@@ -28,6 +31,7 @@ struct Linker<'a> {
     nodes: &'a [Node],
     templates: &'a Templates,
     outputs: &'a FxHashMap<SmolStr, Vec<OutputDescriptor>>,
+    types: &'a TypeGraph,
     active: FxHashSet<usize>,
     summaries: FxHashMap<usize, Dependencies>,
 }
@@ -69,12 +73,21 @@ impl Linker<'_> {
         params: &FxHashSet<SmolStr>,
     ) -> Parsed<Dependencies> {
         let mut graph = Dependencies::default();
+        let bindings = match_bindings(owner).collect::<Vec<_>>();
         for node in &owner.children {
             if matches!(node.tag.as_str(), "computed" | "out" | "let") {
-                graph.insert(node.name()?.into(), reads(node.arg(1)));
+                graph.insert(
+                    node.name()?.into(),
+                    reads(self.types, node.arg(1), &bindings),
+                );
             }
         }
-        for (call, guards) in output_sites(&owner.children) {
+        for OutputSite {
+            node: call,
+            guards,
+            bindings,
+        } in output_sites(self.types, &owner.children, &bindings)
+        {
             let handle = call.text("@handle").expect("handle was collected");
             if call.tag == "use" {
                 let Some(&callee) = self
@@ -92,14 +105,18 @@ impl Linker<'_> {
                 {
                     let name = parameter.name()?;
                     let mut dependencies = if let Some(entry) = argument(call, name) {
-                        reads(Some(entry))
+                        reads(self.types, Some(entry), &bindings)
                     } else {
-                        reads(parameter.arg(1).or_else(|| parameter.prop("default")))
-                            .into_iter()
-                            .filter_map(|dependency| actuals.get(&dependency))
-                            .flatten()
-                            .cloned()
-                            .collect()
+                        reads(
+                            self.types,
+                            parameter.arg(1).or_else(|| parameter.prop("default")),
+                            &[],
+                        )
+                        .into_iter()
+                        .filter_map(|dependency| actuals.get(&dependency))
+                        .flatten()
+                        .cloned()
+                        .collect()
                     };
                     dependencies.sort_unstable();
                     dependencies.dedup();
@@ -124,7 +141,7 @@ impl Linker<'_> {
                     let dependencies = guards
                         .iter()
                         .cloned()
-                        .chain(reads(argument(call, &output.key)))
+                        .chain(reads(self.types, argument(call, &output.key), &bindings))
                         .collect();
                     graph.insert(format!("&{handle}.{}", output.key).into(), dependencies);
                 }
@@ -156,36 +173,74 @@ impl Linker<'_> {
 }
 
 /// A nullable output depends on the guards that decide whether its owner is present.
-fn output_sites(nodes: &[Node]) -> Vec<(&Node, Vec<SmolStr>)> {
+struct OutputSite<'a> {
+    node: &'a Node,
+    guards: Vec<SmolStr>,
+    bindings: Vec<SmolStr>,
+}
+
+fn match_bindings(node: &Node) -> impl Iterator<Item = SmolStr> + '_ {
+    node.entries.iter().filter_map(|entry| {
+        (entry.field() == "@pattern-binder")
+            .then(|| entry.as_str())
+            .flatten()
+            .map(Into::into)
+    })
+}
+
+fn output_sites<'a>(
+    types: &TypeGraph,
+    nodes: &'a [Node],
+    bindings: &[SmolStr],
+) -> Vec<OutputSite<'a>> {
     fn collect<'a>(
+        types: &TypeGraph,
         nodes: &'a [Node],
         outer: &[SmolStr],
-        sites: &mut Vec<(&'a Node, Vec<SmolStr>)>,
+        bindings: &[SmolStr],
+        sites: &mut Vec<OutputSite<'a>>,
     ) {
         let mut arms = Vec::new();
         for node in nodes {
             if !matches!(node.tag.as_str(), "else-if" | "else") {
                 arms.clear();
             }
-            if matches!(node.tag.as_str(), "if" | "else-if" | "match") {
-                arms.extend(reads(node.arg(0)));
+            if matches!(node.tag.as_str(), "if" | "else-if") {
+                arms.extend(reads(types, node.arg(0), bindings));
+            } else if node.tag == "match" {
+                for entry in node
+                    .entries
+                    .iter()
+                    .filter(|entry| entry.name.is_none() || entry.field() == "test")
+                {
+                    arms.extend(reads(types, Some(entry), bindings));
+                }
             }
+            let bindings: Vec<_> = bindings
+                .iter()
+                .cloned()
+                .chain(match_bindings(node))
+                .collect();
             let mut guards = outer.to_vec();
             guards.extend(arms.iter().cloned());
-            guards.extend(reads(node.prop("when")));
+            guards.extend(reads(types, node.prop("when"), &bindings));
             if node.text("@handle").is_some() {
-                sites.push((node, guards.clone()));
+                sites.push(OutputSite {
+                    node,
+                    guards: guards.clone(),
+                    bindings: bindings.clone(),
+                });
             }
             if matches!(
                 node.tag.as_str(),
                 "if" | "else-if" | "else" | "match" | "match-arm"
             ) {
-                collect(&node.children, &guards, sites);
+                collect(types, &node.children, &guards, &bindings, sites);
             }
         }
     }
     let mut sites = Vec::new();
-    collect(nodes, &[], &mut sites);
+    collect(types, nodes, &[], bindings, &mut sites);
     sites
 }
 
@@ -195,23 +250,31 @@ fn argument<'a>(node: &'a Node, name: &str) -> Option<&'a crate::BlueprintEntry>
         .find(|entry| parameter_name(entry.field()) == name)
 }
 
-fn reads(entry: Option<&crate::BlueprintEntry>) -> Vec<SmolStr> {
+fn reads(
+    types: &TypeGraph,
+    entry: Option<&crate::BlueprintEntry>,
+    bindings: &[SmolStr],
+) -> Vec<SmolStr> {
     let Some(entry) = entry else {
         return Vec::new();
     };
     match &entry.value {
-        PropExpr::Expression(text) => fret_syntax::parse_expr(text)
-            .root()
-            .descendants()
-            .filter_map(|node| {
-                let text = compact(&node);
-                match node.kind() {
-                    K::NameExpr => Some(text.into()),
-                    K::PostfixField if text.starts_with('&') => Some(text.into()),
-                    _ => None,
-                }
-            })
-            .collect(),
+        PropExpr::Expression(_) => {
+            let mut dependencies = Vec::new();
+            if let Ok((body, _)) = entry_body(entry) {
+                types.visit_references(
+                    entry.span,
+                    &body,
+                    &mut bindings.to_vec(),
+                    &mut |node, path| {
+                        if node.kind() != K::CallExpr {
+                            dependencies.push(path.into());
+                        }
+                    },
+                );
+            }
+            dependencies
+        }
         PropExpr::WriteTarget(path) => vec![path.clone()],
         _ => Vec::new(),
     }

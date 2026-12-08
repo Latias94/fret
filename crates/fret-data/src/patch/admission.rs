@@ -331,7 +331,7 @@ impl<'a> ContainerProperties<'a> {
     }
 
     fn source(program: &'a CompiledModule, node: &'a BlueprintNode) -> Self {
-        let inline = super::expand::element_declarations(node, (), &[], &[]);
+        let inline = super::expand::element_declarations(node, (), &[], &[], false);
         let fixed_class = |name: &str| {
             inline
                 .iter()

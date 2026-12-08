@@ -15,6 +15,33 @@ fn action_names(manifest: &BlueprintManifest) -> Vec<&str> {
 }
 
 #[test]
+fn pure_calls_trace_strings_only_from_returned_lexical_slots() {
+    let source = r#"@fret(1)
+extern enabled: Bool
+fn choose(_: String) -> String = "host.save"
+fn select(flag: Bool, selected: String, unused: String) -> String {
+    let _ignored = unused
+    let result = selected
+    match (flag, result) { (true, name) => name, (false, _) => "host.fallback" }
+}
+template Main {
+    button {
+        on click => {
+            emit (choose("caption"))()
+            emit (select(enabled, "host.select", "tooltip"))()
+        }
+    }
+}
+"#;
+    let blueprint = parse_blueprint(source).unwrap();
+    let document = blueprint.extract_manifest().unwrap();
+    let module = blueprint.compile(&[]).unwrap();
+    let expected = ["host.fallback", "host.save", "host.select"];
+    assert_eq!(action_names(&module.manifest("Main").unwrap()), expected);
+    assert_eq!(action_names(&document), expected);
+}
+
+#[test]
 fn traces_arguments_and_default_results_in_hidden_branches() {
     let source = r#"
 @fret(1)

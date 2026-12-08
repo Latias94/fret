@@ -37,12 +37,22 @@ impl Expansion<'_> {
         key: &str,
     ) -> Checked<()> {
         let contains = |node: &Node| projection_in(node, key);
+        if !nodes.iter().any(contains) {
+            return Ok(());
+        }
+        let mut bindings = Vec::new();
         let mut index = 0;
         while let Some(node) = nodes.get(index) {
             if self.measuring_output == Some(true) {
                 break;
             }
             index += 1;
+            if node.tag == "let" {
+                self.bind_let(scope, node, &mut bindings)?;
+                continue;
+            }
+            let lexical = (!bindings.is_empty()).then(|| scope.with_bindings(&bindings));
+            let scope = lexical.as_deref().unwrap_or(scope);
             if node.tag == "if" {
                 let start = index - 1;
                 while nodes
@@ -78,16 +88,14 @@ impl Expansion<'_> {
                         self.expand_body(scope, std::slice::from_ref(node), &mut Vec::new(), 1)?;
                     }
                 }
-                "match" => {
-                    let entry = node.require_arg(0)?;
-                    let selected = self
-                        .read(scope, entry)?
-                        .as_i64()
-                        .and_then(|index| usize::try_from(index).ok());
-                    if let Some(arm) = selected.and_then(|index| node.children.get(index)) {
-                        self.measure_projections(scope, &arm.children, key)?;
-                    }
-                }
+                "match" => self.visit_match(
+                    scope,
+                    scope.boxed_child(scope.group.clone()),
+                    node,
+                    |expansion, branch, arm| {
+                        expansion.measure_projections(branch, &arm.children, key)
+                    },
+                )?,
                 "for" => {
                     let child = scope.child(scope.group.clone());
                     self.visit_rows(&child, node, true, |expansion, row| {

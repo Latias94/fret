@@ -589,9 +589,13 @@ impl<'a> Parser<'a> {
             }
         });
     }
-    fn path_ref(&mut self) {
+    fn path_ref(&mut self, expression: bool) {
         self.node(K::Name, |p| {
-            p.ident(id);
+            let local = expression && p.word().starts_with('_');
+            p.ident(if local { readable_local } else { id });
+            if local {
+                return;
+            }
             let mut has_type_args = false;
             while p.kind() == K::ColonColon {
                 let next = p.peek(1);
@@ -755,6 +759,9 @@ fn bindable(s: &str) -> bool {
 }
 fn local_bind(s: &str) -> bool {
     s == "_" || s.strip_prefix('_').is_some_and(value) || bindable(s)
+}
+fn readable_local(s: &str) -> bool {
+    s.strip_prefix('_').is_some_and(value)
 }
 fn type_name(s: &str) -> bool {
     s.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
