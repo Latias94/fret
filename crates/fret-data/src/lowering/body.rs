@@ -1,6 +1,8 @@
 use super::*;
 use rustc_hash::FxHashSet;
 
+const MAX_THEME_LIST_WORK: usize = 4096;
+
 impl Lower {
     pub(super) fn body(&mut self, items: &[SyntaxNode], call: bool) -> Parsed<Vec<Node>> {
         let mut output = Vec::new();
@@ -523,28 +525,17 @@ impl Lower {
             "theme" => {
                 let field = self.get(&payload, K::DirectiveField)?;
                 let value = need(
-                    expressions(&field).next(),
+                    child(&field, K::Name).or_else(|| expressions(&field).next()),
                     self.at(&field),
                     "missing theme name",
                 )?;
-                let read_name = |node: &SyntaxNode| {
-                    let token = need(
-                        strings(node)
-                            .next()
-                            .filter(|_| node.kind() == K::LiteralExpr),
-                        self.at(node),
-                        "expected a quoted theme name",
-                    )?;
-                    self.string(&token).map(UiValue::from)
-                };
                 let names = if value.kind() == K::ListExpr {
-                    UiValue::List(
-                        expressions(&value)
-                            .map(|item| read_name(&item))
-                            .collect::<Parsed<_>>()?,
-                    )
+                    let mut names = Vec::new();
+                    let mut remaining = MAX_THEME_LIST_WORK;
+                    self.append_theme_list(&value, &mut names, &mut remaining, 0)?;
+                    UiValue::List(names.into())
                 } else {
-                    read_name(&value)?
+                    self.theme_name(&value)?
                 };
                 entries.push(self.literal(&value, Some("theme"), names));
             }
@@ -624,6 +615,78 @@ impl Lower {
                 }
             }
             _ => return Err(self.error(node, format!("unsupported node directive @{key}"))),
+        }
+        Ok(())
+    }
+
+    fn theme_name(&self, node: &SyntaxNode) -> Parsed<UiValue> {
+        if matches!(node.kind(), K::Name | K::NameExpr) {
+            let name = if node.kind() == K::Name {
+                node.clone()
+            } else {
+                self.get(node, K::Name)?
+            };
+            self.at(&name).ensure(
+                child(&name, K::Turbofish).is_none(),
+                "theme names cannot take type arguments",
+            )?;
+            return Ok(UiValue::from(compact(&name)));
+        }
+        // TODO(wave-4-cutover): Require nominal theme names.
+        let token = need(
+            strings(node)
+                .next()
+                .filter(|_| node.kind() == K::LiteralExpr),
+            self.at(node),
+            "expected a theme name",
+        )?;
+        self.string(&token).map(UiValue::from)
+    }
+
+    fn append_theme_list(
+        &self,
+        list: &SyntaxNode,
+        names: &mut Vec<UiValue>,
+        remaining: &mut usize,
+        depth: usize,
+    ) -> Parsed<()> {
+        for item in list.children() {
+            let span = self.at(&item);
+            let spread = item.kind() == K::ListSpread;
+            if depth != 0 || spread {
+                span.ensure(*remaining > 0, "theme list expansion limit exceeded")?;
+                *remaining -= 1;
+            }
+            if !spread {
+                names.push(self.theme_name(&item)?);
+                continue;
+            }
+            let operand = need(
+                expressions(&item).next(),
+                span,
+                "missing theme spread operand",
+            )?;
+            let span = self.at(&operand);
+            span.ensure(
+                depth < ParseLimits::default().max_depth,
+                "theme list nesting limit exceeded",
+            )?;
+            let value = if operand.kind() == K::NameExpr {
+                let name = compact(&self.get(&operand, K::Name)?);
+                self.const_initializers.get(name.as_str()).ok_or_else(|| {
+                    invalid(
+                        span,
+                        format!("theme spread `{name}` must name a local const list"),
+                    )
+                })?
+            } else {
+                &operand
+            };
+            span.ensure(
+                value.kind() == K::ListExpr,
+                "theme spread requires a list literal or a local const with a list literal initializer",
+            )?;
+            self.append_theme_list(value, names, remaining, depth + 1)?;
         }
         Ok(())
     }

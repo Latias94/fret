@@ -605,7 +605,14 @@ impl<'a> ProjectAnalysis<'a> {
             {
                 return;
             }
-            let canonical = module.source.canonical_token(entry.span.file_id, name);
+            let source = &module.source;
+            let linked = source
+                .token_reference_at(entry.span, name)
+                .or_else(|| source.host_palette_token(entry.span, name));
+            let canonical = linked.map_or_else(
+                || source.qualified_token(entry.span.file_id, name),
+                std::borrow::Cow::Borrowed,
+            );
             let contains = |name: &str| {
                 self.available.contains(name)
                     || scope.tokens.contains(name)

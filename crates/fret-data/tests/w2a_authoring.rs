@@ -142,6 +142,7 @@ fn w2a_reactive_values_apply_and_invalid_updates_do_not_replace_them() {
     let source = parse_blueprint(
         r#"
         @fret(1)
+        extern skin: "" | "resized"
 
         style (.resized) {
             width: 80px
@@ -170,6 +171,7 @@ fn w2a_reactive_values_apply_and_invalid_updates_do_not_replace_them() {
     let mut store = DataStore::new();
     let slot = store.key::<i64>("slot");
     let skin = store.key::<SmolStr>("skin");
+    assert!(store.set_typed(skin, "".into()));
     let blend = store.key::<SmolStr>("blend");
     let outline = store.key::<SmolStr>("outline");
     let angle = store.key::<SmolStr>("angle");

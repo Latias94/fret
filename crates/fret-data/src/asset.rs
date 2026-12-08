@@ -12,7 +12,8 @@ pub use package::{PackageRootError, PackageRoots};
 pub use provider::{CompositeAssetProvider, MemoryAssetProvider};
 pub use resource::{ResourceStatus, TextureResolution};
 pub(crate) use resource::{binding_path, binding_uri, texture_id, texture_resolution};
-pub(crate) use visibility::{ModuleNames, visibility};
+pub(crate) use visibility::{ImportDag, ModuleNames, ModuleScope, TokenLinks, visibility};
+pub use visibility::{ImportItem, SymbolKind, Visibility, VisibleBinding};
 
 use crate::SandboxPolicy;
 use crate::blueprint::{
@@ -48,8 +49,12 @@ data_records! {
     [Clone, PartialEq, Eq] pub struct ImportEdge {
         pub directive: SourceSpan,
         pub alias: Option<SmolStr>,
-        /// Whether the declaring module republishes this target's public closure.
+        /// Whether this is a public re-export outside a named theme activation.
         pub exported: bool,
+        /// The visibility of the import declaration in its own scope.
+        pub visibility: Visibility,
+        /// Selected names and aliases. An empty list imports only the shared sheets.
+        pub selection: Option<Arc<[ImportItem]>>,
         /// File ID of the exact target projection in this load.
         pub target: u32,
     }
@@ -437,7 +442,7 @@ fn load(
         error
     })?;
     if load.pending.is_empty() {
-        let blueprint = load.finish(provider.package_roots());
+        let blueprint = load.finish(provider.package_roots())?;
         loader::validate_scopes(&blueprint, config.custom_tags)?;
         Ok(LoadOutcome::Ready(blueprint))
     } else {
@@ -478,7 +483,8 @@ struct Document {
 struct Import {
     target: Result<AssetUri, String>,
     alias: Option<SmolStr>,
-    exported: bool,
+    visibility: Visibility,
+    selection: Option<Arc<[ImportItem]>>,
     span: SourceSpan,
     theme: Option<SourceSpan>,
 }
@@ -535,7 +541,11 @@ impl Document {
                 Ok(Import {
                     target,
                     alias: import.text("as").map(SmolStr::new),
-                    exported: theme.is_none() && import.exported,
+                    visibility: import.visibility(),
+                    selection: import
+                        .flag("@selective-import")
+                        .then(|| import.children.iter().map(ImportItem::lowered).collect())
+                        .transpose()?,
                     span: import.span,
                     theme,
                 })
@@ -665,7 +675,19 @@ impl Load<'_> {
                     .push(ImportEdge {
                         directive: span,
                         alias: import.alias.clone(),
-                        exported: import.exported,
+                        exported: import.theme.is_none() && import.visibility == Visibility::Public,
+                        visibility: import.visibility,
+                        selection: import.selection.as_ref().map(|items| {
+                            items
+                                .iter()
+                                .cloned()
+                                .map(|mut item| {
+                                    item.span.file_id = file_id;
+                                    item.alias_span.file_id = file_id;
+                                    item
+                                })
+                                .collect()
+                        }),
                         target,
                     });
             }
@@ -679,9 +701,12 @@ impl Load<'_> {
         Ok((height, Some(file_id)))
     }
 
-    fn finish(mut self, package_roots: &PackageRoots) -> UiBlueprint {
+    fn finish(mut self, package_roots: &PackageRoots) -> Result<UiBlueprint, BlueprintError> {
         let mut declarations = Vec::new();
         let mut overlays = FxHashMap::<SourceSpan, Vec<BlueprintNode>>::default();
+        let mut scope_declarations =
+            vec![visibility::ScopeDeclarations::default(); self.dependencies.len()];
+        let files: Vec<_> = self.postorder.iter().map(|&(file, _)| file).collect();
         for (file_id, theme) in self.postorder {
             let dependency = &self.dependencies[file_id as usize];
             let snapshot = self
@@ -689,6 +714,9 @@ impl Load<'_> {
                 .get_mut(&dependency.uri)
                 .expect("visited asset is cached");
             let document = snapshot.document.as_mut().expect("all assets are ready");
+            scope_declarations[file_id as usize] =
+                visibility::ScopeDeclarations::collect(&document.declarations, file_id)
+                    .map_err(|error| error.with_source(Arc::clone(&document.source)))?;
             let projection = (dependency.namespace.clone(), theme.map(|theme| theme.block));
             snapshot.projections.remove(&projection);
             if theme.is_some_and(|theme| {
@@ -725,13 +753,28 @@ impl Load<'_> {
                 declarations.extend(nodes);
             }
         }
-        UiBlueprint {
+        let import_dag = ImportDag::build(&self.dependencies);
+        let mut source = UiBlueprint {
             declarations,
             dependencies: self.dependencies,
             source_snapshots: self.source_snapshots,
             package_roots: package_roots.clone(),
             localization: FxHashMap::default(),
+            module_scopes: Arc::default(),
+            import_dag: Arc::new(import_dag),
+            token_links: Arc::default(),
+        };
+        source.module_scopes = visibility::link_scopes(&source, scope_declarations, &files)
+            .map_err(|error| source.attach_error_source(error))?
+            .into();
+        let mut declarations = std::mem::take(&mut source.declarations);
+        for theme in declarations.iter_mut().filter(|node| node.tag == "theme") {
+            visibility::retain_theme_styles(&source, theme);
         }
+        source.declarations = declarations;
+        source.token_links =
+            Arc::new(TokenLinks::link(&source).map_err(|error| source.attach_error_source(error))?);
+        Ok(source)
     }
 }
 

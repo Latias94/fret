@@ -199,6 +199,7 @@ fn popup_rebinds_its_theme_when_an_anchor_parameter_changes() {
 fn sibling_overrides_update_only_the_readers_of_their_own_token() {
     let source = r#"
         @fret(1)
+        extern right_class: "" | "swatch"
 
         @tokens {
             accent: #000000
@@ -224,9 +225,7 @@ fn sibling_overrides_update_only_the_readers_of_their_own_token() {
                 @tokens {
                     accent: right_color
                 }
-                box &right_swatch {
-                    class: right_class
-                }
+                box &right_swatch { class: right_class }
             }
             box &base {
                 class: "swatch"
@@ -237,7 +236,8 @@ fn sibling_overrides_update_only_the_readers_of_their_own_token() {
     let mut store = DataStore::new();
     let left_input = store.path("left_color");
     let right_input = store.path("right_color");
-    let right_class = store.path("right_class");
+    let right_class = store.key::<smol_str::SmolStr>("right_class");
+    assert!(store.set_typed(right_class, "".into()));
     let red = Color::from_srgb8(255, 0, 0, 255);
     let blue = Color::from_srgb8(0, 0, 255, 255);
     let _ = store.set(left_input, UiValue::Color(red));
@@ -263,7 +263,7 @@ fn sibling_overrides_update_only_the_readers_of_their_own_token() {
     assert_eq!(background(&tree, base), Color::BLACK);
 
     // Resolve a style after the first expansion, using the retained lexical scope.
-    assert!(store.set(right_class, "swatch".into()));
+    assert!(store.set_typed(right_class, "swatch".into()));
     mount.flush(&mut tree, &mut store).unwrap();
     assert_eq!(background(&tree, right_swatch), blue);
     mount.take_delta(&mut store);

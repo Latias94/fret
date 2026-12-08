@@ -1,4 +1,4 @@
-use fret_core::{NodeId, UiTree, layout::Length};
+use fret_core::layout::Length;
 use fret_syntax::{SyntaxElement, SyntaxKind as Kind, SyntaxNode, TextRange, ast};
 use smol_str::SmolStr;
 
@@ -494,7 +494,7 @@ pub(super) fn scalar_eq(left: &UiValue, right: &UiValue) -> bool {
     }
 }
 
-pub(super) fn runtime_matches(tree: &UiTree, id: NodeId, name: &str, value: &UiValue) -> bool {
+pub(super) fn runtime_value<'a>(name: &str, value: &'a UiValue) -> Option<&'a str> {
     let visual_bit = matches!(
         name,
         "data-visual-hover"
@@ -506,16 +506,9 @@ pub(super) fn runtime_matches(tree: &UiTree, id: NodeId, name: &str, value: &UiV
             | "data-visual-disabled"
             | "data-visual-active"
     );
-    let expected = match value {
-        UiValue::Bool(flag) if visual_bit => {
-            if *flag {
-                "true"
-            } else {
-                "false"
-            }
-        }
-        UiValue::Str(text) if !visual_bit => text,
-        _ => return false,
-    };
-    tree.state_attr_matches(id, name, Some(expected))
+    match value {
+        UiValue::Bool(flag) if visual_bit => Some(if *flag { "true" } else { "false" }),
+        UiValue::Str(text) if !visual_bit => Some(text),
+        _ => None,
+    }
 }

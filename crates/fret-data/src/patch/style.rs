@@ -1,4 +1,5 @@
 mod gpu;
+mod link;
 mod selector;
 mod text_effect;
 
@@ -21,6 +22,7 @@ use super::{
     CompiledModule, CustomPropSpec, CustomTagSpec, MountedNode, NodeStyleState, Property,
     PropertyValue, canonical_property, is_text_tag,
 };
+use crate::asset::Visibility;
 use crate::blueprint::{
     BlueprintEntry as Entry, BlueprintNode as Node, Parsed as Result, SourceSpan, SpanCheck,
     UiBlueprint, fail, invalid, literal_string,
@@ -429,7 +431,7 @@ impl StyleRules {
 
 data_records! {
     [] pub(super) struct Rule {
-        pub(super) selector: Arc<Selector>, pub(super) file: u32, pub(super) exported: bool, pub(super) layer: usize,
+        pub(super) selector: Arc<Selector>, pub(super) file: u32, pub(super) visibility: Visibility, pub(super) layer: usize,
         pub(super) selector_text: SmolStr, pub(super) layer_name: Option<SmolStr>,
         pub(super) span: SourceSpan,
         pub(super) properties: Vec<(Node, Option<Effect>)>,
@@ -485,13 +487,9 @@ impl Rule {
                 component.into()
             };
             for (property, effect) in &self.properties {
-                program.parts.validate_style(
-                    &program.source,
-                    &owner,
-                    part,
-                    property,
-                    effect.as_ref(),
-                )?;
+                program
+                    .parts
+                    .validate_style(&owner, part, property, effect.as_ref())?;
             }
         }
         Ok(())
@@ -537,7 +535,7 @@ impl Rule {
         self.arm_visible_in(program, file, named_theme, &self.selector)
     }
 
-    fn arm_visible_in(
+    pub(in crate::patch) fn arm_visible_in(
         &self,
         program: &CompiledModule,
         file: u32,
@@ -547,11 +545,42 @@ impl Rule {
         if arm.uses_own_handle() && self.file != file {
             return false;
         }
-        self.file == file
-            || self.exported
-                && (program.visible_from(file, self.file)
-                    || named_theme
-                        && program.source.namespace(file) == program.source.namespace(self.file))
+        if self.file == file {
+            return true;
+        }
+        let source = &program.source;
+        if self.visibility == Visibility::Private
+            || self.visibility == Visibility::Package && !source.same_package(file, self.file)
+        {
+            return false;
+        }
+        source.module_scope(file).map_or_else(
+            || program.visible_from(file, self.file),
+            |scope| scope.sheet_visible(self.file, self.visibility),
+        ) || named_theme && source.namespace(file) == source.namespace(self.file)
+    }
+
+    fn visible_at(
+        &self,
+        program: &CompiledModule,
+        file: u32,
+        named_theme: bool,
+        arm: &Selector,
+        state: &NodeStyleState,
+    ) -> bool {
+        self.arm_visible_in(program, file, named_theme, arm)
+            || arm.endpoint().is_some_and(|(component, name)| {
+                state
+                    .endpoints
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|endpoint| {
+                        endpoint.component == component
+                            && endpoint.name == name
+                            && self.arm_visible_in(program, endpoint.scope_file, named_theme, arm)
+                    })
+            })
     }
 }
 
@@ -603,7 +632,7 @@ impl AttachedStyles {
                 let mut rule = Rule {
                     selector: Arc::new(selector),
                     file: block.span.file_id,
-                    exported: false,
+                    visibility: Visibility::Private,
                     layer,
                     selector_text,
                     layer_name: layer_name.map(SmolStr::new),
@@ -865,6 +894,14 @@ impl StyleSheet {
     }
 
     pub(super) fn bind_endpoints(&mut self, program: &CompiledModule) -> Checked<()> {
+        let source = &program.source;
+        self.rules.sort_by_key(|rule| {
+            (
+                source.import_dag.order(rule.file),
+                rule.span.start,
+                source.namespace(rule.file),
+            )
+        });
         for (index, rule) in self.rules.iter_mut().enumerate() {
             rule.bind_endpoints(program, None, "")?;
             self.index.push(index, rule, |count| {
@@ -906,21 +943,7 @@ impl CompiledModule {
                     .arms()
                     .any(|arm| {
                         arm.admits_visual(&node.tag, state, dynamic_classes)
-                            && (rule.arm_visible_in(self, node.span.file_id, named, arm)
-                                || arm.endpoint().is_some_and(|(component, name)| {
-                                    state.endpoints.as_deref().unwrap_or_default().iter().any(
-                                        |endpoint| {
-                                            endpoint.component == component
-                                                && endpoint.name == name
-                                                && rule.arm_visible_in(
-                                                    self,
-                                                    endpoint.scope_file,
-                                                    named,
-                                                    arm,
-                                                )
-                                        },
-                                    )
-                                }))
+                            && rule.visible_at(self, node.span.file_id, named, arm, state)
                     })
                     .then_some(rule)
             })
@@ -948,21 +971,7 @@ impl CompiledModule {
                 state,
                 |rule| {
                     Selector::select_arms(&rule.selector, |arm| {
-                        rule.arm_visible_in(self, file, named, arm)
-                            || arm.endpoint().is_some_and(|(component, name)| {
-                                state.endpoints.as_deref().unwrap_or_default().iter().any(
-                                    |endpoint| {
-                                        endpoint.component == component
-                                            && endpoint.name == name
-                                            && rule.arm_visible_in(
-                                                self,
-                                                endpoint.scope_file,
-                                                named,
-                                                arm,
-                                            )
-                                    },
-                                )
-                            })
+                        rule.visible_at(self, file, named, arm, state)
                     })
                 },
                 source_order,
@@ -1042,7 +1051,7 @@ impl Theme {
         self.sheet.push(Rule {
             selector: Arc::new(selector),
             file: node.span.file_id,
-            exported: node.exported,
+            visibility: node.visibility(),
             layer,
             selector_text,
             layer_name: layer_name.map(SmolStr::new),
@@ -1072,8 +1081,21 @@ impl Theme {
         let name = format_smolstr!("${tag}");
         node.span
             .ensure(!is_system_token(&name), "system tokens are read-only")?;
-        let name = source.canonical_token(node.span.file_id, &name);
-        self.tokens.insert(name.into(), entry.clone());
+        if source.token_is_shadowed(node.span) {
+            return Ok(());
+        }
+        let name = if node.flag("@token-override") {
+            source.token_override(node.span, &name)?
+        } else {
+            source.token_declaration_at(node.span, &name)
+        };
+        if !self
+            .tokens
+            .get(name.as_ref())
+            .is_some_and(|previous| source.token_override_shadows(previous.span, entry.span))
+        {
+            self.tokens.insert(name.into(), entry.clone());
+        }
         Ok(())
     }
     accessors! {
@@ -1101,10 +1123,11 @@ fn rule_properties(
         if node.tag == "tokens" {
             continue;
         }
-        let names = if node.tag == "padding-inline" {
-            &["padding-start", "padding-end"][..]
-        } else {
-            &[node.tag.as_str()][..]
+        let names = match node.tag.as_str() {
+            "padding-inline" => &["padding-start", "padding-end"][..],
+            "padding-inline-start" => &["padding-start"],
+            "padding-inline-end" => &["padding-end"],
+            tag => &[tag],
         };
         for authored in names {
             let name = canonical_property(tag, authored);
@@ -1132,7 +1155,7 @@ fn rule_properties(
                 node.require_arg(0)?;
             }
             let mut property = node.clone();
-            if names.len() > 1 {
+            if *authored != node.tag {
                 property.tag = name.into();
             }
             properties.push((property, effect));
@@ -1698,6 +1721,17 @@ fn quad_shorthand_overrides(name: &str, previous: &str) -> bool {
 pub(super) fn shorthand_overrides(name: &str, previous: &str) -> bool {
     quad_shorthand_overrides(name, previous)
         || name == "gap" && matches!(previous, "row-gap" | "column-gap")
+        || name == "transform-origin" && matches!(previous, "origin-x" | "origin-y")
+}
+
+pub(super) fn rule_property<'a>(
+    tag: &str,
+    spec: Option<CustomTagSpec>,
+    name: &'a str,
+) -> (&'a str, &'a str) {
+    let canonical = canonical_property(tag, name);
+    let runtime = spec.map_or(canonical, |spec| spec.runtime_property(canonical));
+    (canonical, runtime)
 }
 
 fn overlapping_quad_property(name: &str) -> bool {
@@ -1872,16 +1906,14 @@ fn apply_transform_origin<'a>(
     let mut watched = old_pair.is_some() || explicit;
     let mut changed = false;
     for (axis, name) in ["origin-x", "origin-y"].into_iter().enumerate() {
-        let old_axis = previous(name).filter(|value| **value != Null);
-        let new_axis = current(name).filter(|value| **value != Null);
-        explicit |= new_axis.is_some();
-        watched |= old_axis.is_some() || new_axis.is_some();
-        let old = old_axis
+        let old = previous(name)
             .cloned()
             .or_else(|| old_pair.map(|pair| UiValue::F64(pair[axis].into())));
-        let new = new_axis
+        let new = current(name)
             .cloned()
             .or_else(|| new_pair.map(|pair| UiValue::F64(pair[axis].into())));
+        explicit |= new.as_ref().is_some_and(|value| *value != Null);
+        watched |= old.is_some() || new.is_some();
         if old != new {
             changed |= tree
                 .node_mut(id)
@@ -2087,6 +2119,10 @@ fn refresh_node_with_origin(
             ordinary.retain(|(key, _, _)| *key != name && !shorthand_overrides(name, key));
             ordinary.push((name, prop, seed));
         }
+    }
+    let owns_axis = |axis| ordinary.iter().any(|(name, _, _)| *name == axis);
+    if owns_axis("origin-x") && owns_axis("origin-y") {
+        ordinary.retain(|(name, _, _)| *name != "transform-origin");
     }
     let mut bindings = SmallVec::<[_; 2]>::new();
     bindings.extend(fact_bindings);

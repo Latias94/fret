@@ -199,8 +199,11 @@ impl ManifestGraph {
                 let body = &self.bodies[body];
                 pending.extend(body.calls.iter().filter_map(|call| call.callee));
                 pending.extend(body.template_references.iter().filter_map(|(file, name)| {
-                    let template = program.scoped_entry_template_name(*file, name)?;
-                    program.templates.get(template)?.index()
+                    let index = program.scoped_template_index(*file, name)?;
+                    program
+                        .entry_template_spellings
+                        .contains_key(&index)
+                        .then_some(index)
                 }));
             }
         }

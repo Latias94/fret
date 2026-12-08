@@ -201,6 +201,7 @@ data_records! {
         source: Arc<UiBlueprint>, authored_source: Option<Arc<UiBlueprint>>, sandbox: Option<Sandbox>, symbols: PathInterner,
         templates: FxHashMap<SmolStr, Template>, base: Theme, themes: FxHashMap<SmolStr, Theme>,
         visible: Arc<[FxHashSet<u32>]>, named_templates: FxHashMap<(u32, SmolStr), SmolStr>,
+        entry_template_spellings: FxHashMap<usize, SmolStr>,
         theme_declarations: FxHashMap<Span, SmolStr>, theme_references: FxHashMap<Span, Arc<[SmolStr]>>,
         sites: Option<instances::AuthoredSites>,
         keymaps: Vec<keymap::AuthoredKeyBinding>,

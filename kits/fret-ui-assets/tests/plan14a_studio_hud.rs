@@ -1504,10 +1504,10 @@ fn hud_cue_profiles_keep_haptics_and_seat_on_activation() {
     let profile = format!(
         r#"
         @fret(1)
-        export style (.fixture-cue-click) {{
+        export style (.hud-cue-click) {{
             @cue(click, "{CUE}", haptic: "light")
         }}
-        export style (.fixture-cue-radial) {{
+        export style (.hud-cue-radial) {{
             @cue(value-change, "{CUE}", haptic: "light")
         }}
         "#
@@ -1530,8 +1530,8 @@ fn hud_cue_profiles_keep_haptics_and_seat_on_activation() {
             for gamepad in [false, true] {
                 let radial = label == "Action wheel";
                 let config = match (configured, radial) {
-                    (true, true) => ", cue: \"fixture-cue-radial\"",
-                    (true, false) => ", cue: \"fixture-cue-click\"",
+                    (true, true) => ", cue: \"hud-cue-radial\"",
+                    (true, false) => ", cue: \"hud-cue-click\"",
                     _ => "",
                 };
                 let mut ui = mount_with_cues(

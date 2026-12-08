@@ -75,7 +75,7 @@ export template RadialWheel {
     param drag_through: Bool = false
     param confirm_radius: Number? = null
     param show_cancel: Bool = false
-    param cue: String? = null
+    param cue: "hud-cue-radial"? = null
     event select(String)
     event cancel()
     forward root: Props<Layout, Paint, A11y>

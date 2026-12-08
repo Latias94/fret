@@ -10,7 +10,10 @@ pub use diagnostics::{BlueprintError, Diagnostic};
 pub use source::{SourceSnapshot, SourceStore};
 
 use crate::{
-    asset::{AssetDependency, AssetRef, AssetUri, PackageRoots},
+    asset::{
+        AssetDependency, AssetRef, AssetUri, ImportDag, ModuleScope, PackageRoots, TokenLinks,
+        Visibility,
+    },
     expr::{
         CompiledExpr as Expr, ExprOptions, ExprType, LocalizationProfile, PathAccess,
         PathAccessError, VectorChannel,
@@ -59,6 +62,9 @@ data_records! {
         pub package_roots: PackageRoots,
         /// Host-supplied localization profiles indexed by the declaring file's projection ID.
         pub localization: FxHashMap<u32, Arc<LocalizationProfile>>,
+        pub(crate) module_scopes: Arc<[ModuleScope]>,
+        pub(crate) import_dag: Arc<ImportDag>,
+        pub(crate) token_links: Arc<TokenLinks>,
     }
     [Clone, PartialEq, Eq] pub struct ManifestEntry {
         pub name: SmolStr, pub span: SourceSpan,
@@ -163,6 +169,14 @@ pub(crate) fn parameter_name(argument: &str) -> &str {
 
 impl BlueprintNode {
     accessors! {
+        /// Source declaration visibility, including the package cap on a re-export.
+        pub fn visibility(&self) -> Visibility = if !self.exported {
+            Visibility::Private
+        } else if self.flag("@export-package") {
+            Visibility::Package
+        } else {
+            Visibility::Public
+        };
         pub fn prop(&self, name: &str) -> Option<&BlueprintEntry> =
             self.entries.iter().rfind(|entry| entry.name.as_deref() == Some(name));
         pub fn arg(&self, index: usize) -> Option<&BlueprintEntry> = self.args().nth(index);
@@ -223,8 +237,11 @@ impl UiBlueprint {
         /// Qualifies a declaration or a reference in its source namespace.
         pub fn canonical_name<'a>(&self, file_id: u32, name: &'a str) -> Cow<'a, str> =
             qualify(self.namespace(file_id), "", name, name);
-        /// Resolves a source token reference to its canonical `DataStore` path.
-        pub fn canonical_token<'a>(&self, file_id: u32, token: &'a str) -> Cow<'a, str> = token
+        /// Returns the canonical `DataStore` path for a linked token, or the qualified spelling.
+        pub fn canonical_token<'a>(&self, file_id: u32, token: &'a str) -> Cow<'a, str> =
+            self.token_reference(file_id, token).map(|path| Cow::Owned(path.into_owned()))
+                .unwrap_or_else(|| self.qualified_token(file_id, token));
+        pub(crate) fn qualified_token<'a>(&self, file_id: u32, token: &'a str) -> Cow<'a, str> = token
             .strip_prefix('$').filter(|_| !is_system_token(token))
             .map_or(Cow::Borrowed(token), |name| qualify(self.namespace(file_id), "$", name, token));
         pub(crate) fn path_name<'a>(

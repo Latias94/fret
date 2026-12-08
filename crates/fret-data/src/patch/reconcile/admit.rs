@@ -136,9 +136,9 @@ impl MountedBlueprint {
                 }
             }
             stage_projections(program, tree, store, self.token, self.surface);
-            let initial_themes = initial
-                .as_ref()
-                .and_then(|_| self.next_theme_stack(program, store, &self.theme_overrides));
+            let initial_themes = initial.as_ref().and_then(|_| {
+                self.next_theme_stack(program, store, self.theme_overrides.names(program))
+            });
             let next_themes = initial_themes.as_deref().unwrap_or(next_themes);
             store.sync_mount_input(tree);
             store.sync_localizer();

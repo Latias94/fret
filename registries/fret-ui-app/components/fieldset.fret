@@ -17,7 +17,7 @@ style (.app-fieldset-label:disabled) {
 export template Fieldset {
     param label: String = ""
     param disabled: Bool = false
-    param appearance: String = ""
+    param appearance: "" = ""
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
     fieldset &fieldset @part(root) ...root {
         key: "fieldset"
