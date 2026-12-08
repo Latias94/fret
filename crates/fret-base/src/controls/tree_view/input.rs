@@ -593,6 +593,9 @@ impl BaseRuntime {
     }
 
     fn select_all_tree(&mut self, input: &mut RoutedInput<'_>, id: ControlId) -> bool {
+        if !self.controls[id].writable() {
+            return false;
+        }
         let control = &mut self.controls[id];
         let Behavior::TreeView(view) = &mut control.behavior else {
             return false;
@@ -637,8 +640,8 @@ impl BaseRuntime {
             },
             value,
             cursor,
-        );
-        true
+        )
+        .is_some()
     }
 
     fn expand_tree_siblings(&mut self, input: &mut RoutedInput<'_>, id: ControlId) -> bool {
@@ -753,7 +756,14 @@ impl BaseRuntime {
             if stroke.modifiers.shift);
         let extend = view.multiple
             && shift
-            && matches!(key, KeyCode::Arrow(NavDirection::Up | NavDirection::Down))
+            && matches!(
+                key,
+                KeyCode::Arrow(NavDirection::Up | NavDirection::Down)
+                    | KeyCode::PageUp
+                    | KeyCode::PageDown
+                    | KeyCode::Home
+                    | KeyCode::End
+            )
             && matches!(input.event, InputEvent::KeyDown { stroke, .. }
                 if !stroke.modifiers.shortcut());
         let range = extend.then(|| VirtualRange {

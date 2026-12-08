@@ -679,7 +679,9 @@ template TreeLine {
                 .is_some_and(|editor| editor.id == self.keys[index])
         {
             let removed = self.keys.remove(index);
-            self.active_key = self.active_key.filter(|&active| active != removed);
+            if self.active_key == Some(removed) {
+                self.active_key = Some(self.keys[index.saturating_sub(1)]);
+            }
         } else {
             return;
         }

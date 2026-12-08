@@ -35,7 +35,7 @@ impl Collection {
     pub(super) fn navigation_keys(&self) -> ControlKeys {
         let mut keys =
             ControlKeys::VERTICAL | ControlKeys::EDGES | ControlKeys::PAGE | Typeahead::KEYS;
-        if self.range_selection() {
+        if self.range_selection() && (!self.popup() || self.open.presented) {
             keys |= ControlKeys::SELECT_ALL;
         }
         keys
@@ -908,9 +908,20 @@ impl BaseRuntime {
                 }
             }
             KeyCode::Character(_)
-                if modifiers.shortcut()
+                if (!popup || open)
+                    && matches!(
+                        input.event,
+                        InputEvent::KeyDown { stroke, .. }
+                            if stroke.primary_letter_for(input.tree.shortcut_platform(), b'a')
+                    )
                     && self.collection(id).is_some_and(Collection::range_selection) =>
             {
+                let writable = self.collection(id).is_some_and(|collection| {
+                    collection.selection_writable(input.tree, &self.controls[id])
+                });
+                if !writable {
+                    return false;
+                }
                 let control = &mut self.controls[id];
                 let Behavior::Collection(collection) = &mut control.behavior else {
                     return false;
@@ -924,19 +935,21 @@ impl BaseRuntime {
                 collection.selection = selection;
                 collection.selection_delta = delta;
                 collection.sync_selection(&control.value_state.accepted);
-                self.submit_collection_value(
-                    input.tree,
-                    input.store,
-                    id,
-                    EditOrigin {
-                        target,
-                        surface: input.surface,
-                        seat,
-                        source,
-                    },
-                    value,
-                    None,
-                );
+                return self
+                    .submit_collection_value(
+                        input.tree,
+                        input.store,
+                        id,
+                        EditOrigin {
+                            target,
+                            surface: input.surface,
+                            seat,
+                            source,
+                        },
+                        value,
+                        None,
+                    )
+                    .is_some();
             }
             _ => return false,
         }
