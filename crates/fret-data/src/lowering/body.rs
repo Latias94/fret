@@ -1050,9 +1050,16 @@ impl Lower {
             if let Some(value) = expressions(node).next() {
                 entries.push(lower_value(&value, Some("default"))?);
             }
-            if tokens(node).any(|token| token.text() == "inout") {
+            let mut modifiers = tokens(node).skip(1);
+            if modifiers
+                .next()
+                .is_some_and(|token| token.text() == "inout")
+            {
                 entries.push(self.literal(node, Some("inout"), true));
-                if has_token(node, K::Bang) {
+                if modifiers
+                    .next()
+                    .is_some_and(|token| token.kind() == K::Bang)
+                {
                     self.at(node).ensure(
                         expressions(node).next().is_none(),
                         "required write route cannot have a default",

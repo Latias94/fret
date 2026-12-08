@@ -65,7 +65,7 @@ impl MountedBlueprint {
                     (
                         id,
                         (
-                            node.span,
+                            self.program.type_tables.authored_span(node.span),
                             crate::patch::ReloadEvidence {
                                 key: tree.key(id).map(SmolStr::new),
                                 handle: node.style.selector_id.clone(),
@@ -348,7 +348,13 @@ impl MountedBlueprint {
         let (
             (desired, derived, keymap, initial_themes, retained, definitions, tokens),
             notifications,
-        ) = prepared?;
+        ) = prepared.map_err(|mut error| {
+            error.span = program.type_tables.authored_span(error.span);
+            if let crate::sandbox::ValidationKind::ControlAttachment(attachment) = &mut error.kind {
+                attachment.span = program.type_tables.authored_span(attachment.span);
+            }
+            error
+        })?;
         Ok(PreparedApply {
             replacement: replacement.map(|(program, _)| program),
             container_sites,

@@ -10,8 +10,9 @@ use smol_str::SmolStr;
 
 use super::{CompiledModule, CustomTagSpec, Entry, ExprMode};
 use crate::{
-    BlueprintNode, MountId, SandboxPolicy, SourceSpan, UiBlueprint, UiValue,
+    BlueprintNode, MountId, SandboxPolicy, SourceSpan, UiBlueprint, UiValue, ValueKind,
     blueprint::{PropExpr, source_span},
+    environment::system_type,
     expr::{
         CompiledExpr, ExprType, SelfMetric, VectorChannel,
         wire::{Expression, admit_value, portable_literal},
@@ -29,6 +30,8 @@ const MAX_PAYLOAD: usize = 8 * 1024 * 1024;
 type Route = (u32, SmolStr, SmolStr, Option<VectorChannel>);
 type ActionTypes<'a> = BTreeMap<&'a str, Option<LinkedType>>;
 type PathTypes<'a> = BTreeMap<&'a str, LinkedType>;
+type SlotExports<'a> = BTreeMap<&'a str, Option<LinkedType>>;
+type SlotSignature<'a> = BTreeMap<&'a str, SlotExports<'a>>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum FretbError {
@@ -700,7 +703,7 @@ impl Verifier<'_> {
                 (Content, "on") => Handler,
                 (Handler, "event-if") => HandlerArms,
                 (HandlerArms, "event-arm") => Handler,
-                (Handler, "emit" | "set" | "write-intent") => Leaf,
+                (Handler, "let" | "emit" | "set" | "write-intent") => Leaf,
                 _ => return Err(FretbError::Unsupported),
             }
         };
@@ -1044,18 +1047,30 @@ impl Verifier<'_> {
                 return Err(invalid("duplicate IR template"));
             }
         }
-        for template in blueprint.declarations("template") {
+        let mut slot_signatures = BTreeMap::new();
+        for template in template_order(&templates)? {
             let dataflow = Dataflow {
                 types: &types,
                 private: &private,
                 actions: &actions,
                 mutation: &mutation,
                 templates: &templates,
+                slot_signatures: &slot_signatures,
                 owner: template,
                 callee: None,
             };
-            self.check_content(&template.children, &dataflow, &mut Vec::new(), &mut routes)?;
+            let mut template_proof = TemplateProof::default();
+            self.check_content(
+                template.children.iter(),
+                &dataflow,
+                &mut Vec::new(),
+                &mut template_proof,
+            )?;
+            slot_signatures.insert(template.span.start, template_proof.slots);
+            routes.extend(template_proof.routes);
         }
+        // Preserve wire order when a callee is verified before its caller.
+        routes.sort_unstable_by_key(|route| route.0);
         self.proof.routes = routes;
         if self.proof.binding_records > self.policy.limits.max_bindings {
             return Err(invalid("IR binding admission limit exceeded"));
@@ -1131,12 +1146,56 @@ impl Verifier<'_> {
         path_type(types, self.seed.symbols.resolve(access.base)?)
     }
 
+    fn inferred_type(&self, entry: &Entry, types: &PathTypes<'_>) -> Option<LinkedType> {
+        if let Some(access) = self
+            .seed
+            .expression(entry)
+            .and_then(CompiledExpr::path_access)
+            && let Some(base) = path_type(types, self.seed.symbols.resolve(access.base)?)
+        {
+            return self.linked_route_type(&base, access.channel).ok();
+        }
+        let ty = self.kind(entry, types)?;
+        let name = match ty.kind {
+            ValueKind::Null => "Null",
+            ValueKind::Bool => "Bool",
+            ValueKind::I64 => "Int",
+            ValueKind::U64 => "u64",
+            ValueKind::F64 => "Number",
+            ValueKind::Str => "String",
+            ValueKind::Length => "Length",
+            ValueKind::Color => "Color",
+            ValueKind::Vec2 => "Vec2",
+            ValueKind::Vec3 => "Vec3",
+            ValueKind::Vec4 => "Vec4",
+            ValueKind::Texture => "Texture",
+            ValueKind::List | ValueKind::Object => return None,
+        };
+        self.seed.type_tables.portable_builtin(name, ty.nullable)
+    }
+
+    fn linked_route_type(
+        &self,
+        base: &LinkedType,
+        channel: Option<VectorChannel>,
+    ) -> Result<LinkedType, FretbError> {
+        if channel.is_none() {
+            return Ok(base.clone());
+        }
+        route_type(base, channel)?;
+        // A channel shares the nullability of its backing vector.
+        self.seed
+            .type_tables
+            .portable_builtin("Number", base.storage().1)
+            .ok_or(FretbError::Unsupported)
+    }
+
     fn check_content<'a>(
         &self,
-        nodes: &'a [BlueprintNode],
+        nodes: impl Iterator<Item = &'a BlueprintNode> + Clone,
         dataflow: &Dataflow<'_, 'a>,
         locals: &mut Vec<&'a str>,
-        routes: &mut Vec<Route>,
+        proof: &mut TemplateProof<'a>,
     ) -> Result<(), FretbError> {
         let Dataflow {
             types,
@@ -1148,7 +1207,7 @@ impl Verifier<'_> {
         let mut scoped_types = types.clone();
         let mut scoped_mutation = mutation.clone();
         let block = locals.len();
-        for node in nodes.iter().filter(|node| {
+        for node in nodes.clone().filter(|node| {
             matches!(
                 node.tag.as_str(),
                 "param" | "state" | "computed" | "out" | "consume"
@@ -1210,10 +1269,16 @@ impl Verifier<'_> {
                     if !mutation.contains_key(name) {
                         return Err(invalid("IR binding route is read-only"));
                     }
-                    if access.channel.is_some() {
+                    if provider_binding {
+                        let actual = self.linked_route_type(&types[name], access.channel)?;
+                        let expected = self.seed.type_tables.get(node.span);
+                        if expected.as_ref() != Some(&actual) {
+                            return Err(invalid("IR writable context provider type mismatch"));
+                        }
+                    } else if access.channel.is_some() {
                         route_type(&types[name], access.channel)?;
                     }
-                    routes.push((
+                    proof.routes.push((
                         entry.span.start as u32,
                         if provider_binding {
                             "provide".into()
@@ -1238,13 +1303,20 @@ impl Verifier<'_> {
                     } else {
                         node.prop("default")
                     };
-                    if let Some(entry) = entry
-                        && !self.matches_type(entry, types, &ty)
-                    {
-                        return Err(invalid("IR context value type mismatch"));
+                    if let Some(entry) = entry {
+                        let valid = match &entry.value {
+                            PropExpr::WriteTarget(_) => true,
+                            PropExpr::Token(_) => self
+                                .inferred_type(entry, types)
+                                .is_some_and(|actual| actual.assignable_to(&ty)),
+                            _ => self.matches_type(entry, types, &ty),
+                        };
+                        if !valid {
+                            return Err(invalid("IR context value type mismatch"));
+                        }
                     }
                 }
-                "on" => routes.push((
+                "on" => proof.routes.push((
                     node.span.start as u32,
                     "event".into(),
                     node.name().map_err(invalid)?.into(),
@@ -1275,7 +1347,9 @@ impl Verifier<'_> {
                             ("emit", name, ty.clone())
                         };
                     self.check_payload(node, types, ty.as_ref())?;
-                    routes.push((node.span.start as u32, route.into(), name.into(), None));
+                    proof
+                        .routes
+                        .push((node.span.start as u32, route.into(), name.into(), None));
                 }
                 "set" | "write-intent" => {
                     let target = super::events::target(node).map_err(invalid)?;
@@ -1311,7 +1385,7 @@ impl Verifier<'_> {
                     if !valid {
                         return Err(invalid("IR write value type mismatch"));
                     }
-                    routes.push((
+                    proof.routes.push((
                         node.span.start as u32,
                         node.tag.clone(),
                         name.into(),
@@ -1328,15 +1402,26 @@ impl Verifier<'_> {
                     ..*dataflow
                 },
                 locals,
-                routes,
+                proof,
             )?;
             if node.tag == "let" {
                 let name = node.name().map_err(invalid)?;
                 if name != "_" {
+                    let value = node.require_arg(1).map_err(invalid)?;
+                    let inferred = self.inferred_type(value, types);
+                    let declared = self.seed.type_tables.get(node.span);
+                    if let Some(expected) = &declared
+                        && inferred.is_some()
+                        && !self.matches_type(value, types, expected)
+                    {
+                        return Err(invalid("IR let initializer type mismatch"));
+                    }
                     locals.push(name);
                     scoped_mutation.remove(name);
-                    if let Some(ty) = self.seed.type_tables.get(node.span) {
+                    if let Some(ty) = declared.or(inferred) {
                         scoped_types.insert(name, ty);
+                    } else {
+                        scoped_types.remove(name);
                     }
                 }
             }
@@ -1381,11 +1466,32 @@ impl Verifier<'_> {
         node: &'a BlueprintNode,
         flow: &Dataflow<'_, 'a>,
         locals: &mut Vec<&'a str>,
-        routes: &mut Vec<Route>,
+        proof: &mut TemplateProof<'a>,
     ) -> Result<(), FretbError> {
-        if node.children.is_empty() {
+        if node.children.is_empty() && !matches!(node.tag.as_str(), "slot" | "for") {
             return Ok(());
         }
+        let instance_child = |child: &&BlueprintNode| {
+            child.slot_input() || super::expand::call_instance_child(child)
+        };
+        let default_exports = if node.tag == "use" {
+            let callee = *flow
+                .templates
+                .get(node.name().map_err(invalid)?)
+                .ok_or_else(|| invalid("unknown IR template call"))?;
+            self.check_content(
+                node.children.iter().filter(instance_child),
+                &Dataflow {
+                    callee: Some(callee),
+                    ..*flow
+                },
+                locals,
+                proof,
+            )?;
+            flow.slot_signatures[&callee.span.start].get("default")
+        } else {
+            None
+        };
         let enclosing = locals.len();
         let mut types = flow.types.clone();
         let mut mutation = flow.mutation.clone();
@@ -1397,46 +1503,86 @@ impl Verifier<'_> {
             }
             locals.push(name);
         };
+        if let Some(exports) = default_exports {
+            for (&name, ty) in exports {
+                bind(name, ty.clone());
+            }
+        }
         match node.tag.as_str() {
             "for" => {
                 let (list, item, key) = node.loop_inputs().map_err(invalid)?;
-                let ty = self
-                    .direct_type(list, flow.types)
-                    .and_then(|ty| ty.list_item());
+                let ty = self.direct_type(list, flow.types).and_then(|ty| {
+                    LinkedType {
+                        id: ty.graph.nonnull(ty.id),
+                        ..ty
+                    }
+                    .list_item()
+                });
                 if let Some(ty) = &ty {
+                    let row_key = self
+                        .seed
+                        .type_tables
+                        .portable_builtin("RowKey", false)
+                        .ok_or(FretbError::Unsupported)?;
                     let mut key_ty = Some(ty.clone());
                     for field in key.split('.').filter(|field| !field.is_empty()) {
                         key_ty = key_ty.and_then(|ty| ty.member(field));
                     }
-                    if key_ty.is_none_or(|ty| !ty.is_row_key() || ty.storage().1) {
+                    if key_ty.is_none_or(|ty| !ty.assignable_to(&row_key)) {
                         return Err(invalid("IR loop requires a non-null RowKey"));
                     }
                 }
                 bind(item, ty);
-                if let Some(index) = node.text("@index") {
-                    bind(index, None);
-                }
             }
             "virtual-for" => {
-                for name in node.text("item").into_iter().chain(node.text("@index")) {
+                if let Some(name) = node.text("item") {
                     bind(name, None);
                 }
             }
             "slot" => {
-                if flow.callee.is_some() {
-                    for entry in node
-                        .entries
-                        .iter()
-                        .filter(|entry| entry.field().starts_with("@slot-import:"))
-                    {
-                        bind(entry.as_str().expect("verified slot alias"), None);
-                    }
-                } else {
-                    for entry in super::expand::slot_arguments(node) {
-                        if let Some(name) = crate::blueprint::use_argument(entry) {
-                            bind(name, self.direct_type(entry, flow.types));
+                let slot = node.name().map_err(invalid)?;
+                if let Some(callee) = flow.callee.filter(|_| node.slot_input()) {
+                    let exports = flow.slot_signatures[&callee.span.start].get(slot);
+                    for entry in &*node.entries {
+                        if let Some(name) = entry.field().strip_prefix("@slot-import:")
+                            && exports.is_none_or(|exports| !exports.contains_key(name))
+                        {
+                            return Err(invalid("unknown IR slot export"));
                         }
                     }
+                    if let Some(exports) = exports {
+                        let mut aliases = BTreeSet::new();
+                        for (&name, ty) in exports {
+                            let alias = super::expand::slot_alias(Some(node), name);
+                            if !aliases.insert(alias) {
+                                return Err(invalid("duplicate IR slot binding"));
+                            }
+                            bind(alias, ty.clone());
+                        }
+                    }
+                } else {
+                    let mut exports = SlotExports::default();
+                    for entry in super::expand::slot_arguments(node) {
+                        if let Some(name) = crate::blueprint::use_argument(entry) {
+                            let ty = self.inferred_type(entry, flow.types);
+                            exports.insert(name, ty.clone());
+                            bind(name, ty);
+                        }
+                    }
+                    proof
+                        .slots
+                        .entry(slot)
+                        .and_modify(|previous| {
+                            for (name, ty) in previous.iter_mut() {
+                                if exports.get(name) != Some(ty) {
+                                    *ty = None;
+                                }
+                            }
+                            for &name in exports.keys() {
+                                previous.entry(name).or_insert(None);
+                            }
+                        })
+                        .or_insert(exports);
                 }
             }
             "on" => {
@@ -1462,30 +1608,40 @@ impl Verifier<'_> {
             }
             _ => {}
         }
-        let callee = if node.tag == "use" {
-            Some(
-                *flow
-                    .templates
-                    .get(node.name().map_err(invalid)?)
-                    .ok_or_else(|| invalid("unknown IR template call"))?,
-            )
-        } else {
-            None
-        };
-        self.check_content(
-            &node.children,
-            &Dataflow {
-                types: &types,
-                mutation: &mutation,
-                callee,
-                ..*flow
-            },
-            locals,
-            routes,
-        )?;
+        if matches!(node.tag.as_str(), "for" | "virtual-for")
+            && let Some(index) = node.text("@index")
+        {
+            let int = self
+                .seed
+                .type_tables
+                .portable_builtin("Int", false)
+                .ok_or(FretbError::Unsupported)?;
+            bind(index, Some(int));
+        }
+        if !node.children.is_empty() {
+            self.check_content(
+                node.children
+                    .iter()
+                    .filter(|child| node.tag != "use" || !instance_child(child)),
+                &Dataflow {
+                    types: &types,
+                    mutation: &mutation,
+                    callee: None,
+                    ..*flow
+                },
+                locals,
+                proof,
+            )?;
+        }
         locals.truncate(enclosing);
         Ok(())
     }
+}
+
+#[derive(Default)]
+struct TemplateProof<'a> {
+    slots: SlotSignature<'a>,
+    routes: Vec<Route>,
 }
 
 struct Dataflow<'scope, 'source> {
@@ -1494,8 +1650,48 @@ struct Dataflow<'scope, 'source> {
     actions: &'scope ActionTypes<'source>,
     mutation: &'scope BTreeMap<&'source str, &'static str>,
     templates: &'scope BTreeMap<&'source str, &'source BlueprintNode>,
+    slot_signatures: &'scope BTreeMap<usize, SlotSignature<'source>>,
     owner: &'source BlueprintNode,
     callee: Option<&'source BlueprintNode>,
+}
+
+fn template_order<'a>(
+    templates: &BTreeMap<&'a str, &'a BlueprintNode>,
+) -> Result<Vec<&'a BlueprintNode>, FretbError> {
+    let mut ordered = Vec::with_capacity(templates.len());
+    let mut active = BTreeSet::new();
+    let mut checked = BTreeSet::new();
+    for &template in templates.values() {
+        let mut pending = vec![(template, false)];
+        while let Some((template, visited)) = pending.pop() {
+            let site = template.span.start;
+            if visited {
+                active.remove(&site);
+                checked.insert(site);
+                ordered.push(template);
+            } else if !checked.contains(&site) {
+                if !active.insert(site) {
+                    return Err(invalid("IR template call cycle"));
+                }
+                pending.push((template, true));
+                let mut blocks = vec![template.children.as_slice()];
+                while let Some(nodes) = blocks.pop() {
+                    for node in nodes {
+                        if node.tag == "use" {
+                            let callee = templates
+                                .get(node.name().map_err(invalid)?)
+                                .ok_or_else(|| invalid("unknown IR template call"))?;
+                            pending.push((*callee, false));
+                        }
+                        if !node.children.is_empty() {
+                            blocks.push(&node.children);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(ordered)
 }
 
 fn path_type(types: &PathTypes<'_>, name: &str) -> Option<LinkedType> {
@@ -1535,27 +1731,6 @@ fn route_type(base: &LinkedType, channel: Option<VectorChannel>) -> Result<ExprT
         return Err(invalid("IR route channel is outside the declared vector"));
     }
     Ok(ExprType::new(F64, false))
-}
-
-fn system_type(name: &str) -> Option<ExprType> {
-    use crate::ValueKind::*;
-
-    let kind = match name {
-        "$env.vw" | "$env.vh" | "$env.safe-top" | "$env.safe-right" | "$env.safe-bottom"
-        | "$env.safe-left" | "$env.dpi" | "$env.scale" | "$env.font-scale"
-        | "$env.hdr-headroom" => F64,
-        "$env.safe-area" => Vec4,
-        "$env.bp" | "$locale.dir" | "$locale.tag" | "ui.input.device" => Str,
-        "$locale.rev" => I64,
-        "$env.high-contrast" | "$env.reduced-transparency" | "$env.reduced-motion" => Bool,
-        "$env.color-scheme" => return Some(ExprType::new(Str, true)),
-        input => match input.strip_prefix("$input.")?.rsplit('.').next()? {
-            "device" | "glyph-family" => Str,
-            "engaged" => Bool,
-            _ => return None,
-        },
-    };
-    Some(ExprType::new(kind, false))
 }
 
 fn type_accepts(expected: ExprType, actual: ExprType) -> bool {

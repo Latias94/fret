@@ -30,6 +30,11 @@ use super::ExpressionScope;
 use crate::{SourceSpan, lowering::types::TypeGraph};
 pub(super) use intrinsic::{ColorSpace, Intrinsic};
 
+pub(crate) fn requires_concrete_intrinsic_args(name: &str, arity: usize) -> bool {
+    matches!(name, "safe_div" | "input_prompt" | "t")
+        || Intrinsic::named(name, arity, ExprOptions::default()).is_ok()
+}
+
 const MAX_DEPTH: usize = 128;
 const MAX_MATCH_ARMS: usize = 1024;
 pub(super) const MAX_COLLECTION_ITEMS: usize = 1024;

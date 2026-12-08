@@ -4,19 +4,36 @@ use crate::expr::PatternCase;
 impl MountedBlueprint {
     pub(in crate::patch) fn match_branch_key(
         arm_key: Option<&str>,
-        path: &[&PatternCase],
+        path: &[(&PatternCase, Option<crate::schema::TypeId>)],
+        graph: &crate::lowering::types::TypeGraph,
     ) -> SmolStr {
         use std::fmt::Write as _;
 
-        fn discriminant(out: &mut String, case: &PatternCase) {
+        fn discriminant(
+            out: &mut String,
+            case: &PatternCase,
+            ty: Option<crate::schema::TypeId>,
+            graph: &crate::lowering::types::TypeGraph,
+        ) {
+            if matches!(
+                case,
+                PatternCase::Variant { .. }
+                    | PatternCase::VariantValue { .. }
+                    | PatternCase::VariantFields { .. }
+            ) && let Some(ty) = ty
+            {
+                let _ = write!(out, "t{:?}:", graph.stable_type_name(graph.nonnull(ty)));
+            }
             match case {
                 PatternCase::Wildcard => out.push('_'),
-                PatternCase::Scalar(value) => {
-                    // Equal floating-point zeros select the same discriminant.
-                    let zero = matches!(value, UiValue::F64(value) if *value == 0.0);
-                    let value = if zero { &UiValue::F64(0.0) } else { value };
-                    let _ = write!(out, "s{value:?}");
-                }
+                PatternCase::Scalar(value) => match crate::ValueKey::selector_key(value) {
+                    Ok(key) => {
+                        let _ = write!(out, "k{key:?}");
+                    }
+                    Err(_) => {
+                        let _ = write!(out, "s{value:?}");
+                    }
+                },
                 PatternCase::Variant { name, payload } => {
                     let _ = write!(out, "v{name:?}");
                     if *payload {
@@ -25,21 +42,29 @@ impl MountedBlueprint {
                 }
                 PatternCase::VariantValue { name, value } => {
                     let _ = write!(out, "v{name:?}(");
-                    discriminant(out, value);
+                    discriminant(
+                        out,
+                        value,
+                        ty.and_then(|ty| graph.case(ty, name).flatten()),
+                        graph,
+                    );
                     out.push(')');
                 }
                 PatternCase::VariantFields { name, fields } => {
                     let _ = write!(out, "v{name:?}{{");
                     for (field, case) in fields.iter() {
                         let _ = write!(out, "{field:?}=");
-                        discriminant(out, case);
+                        let field_ty = ty
+                            .and_then(|ty| graph.case(ty, name).flatten())
+                            .and_then(|payload| graph.member_type(payload, field));
+                        discriminant(out, case, field_ty, graph);
                         out.push(',');
                     }
                     out.push('}');
                 }
                 PatternCase::Product(cases) => {
                     for case in cases.iter() {
-                        discriminant(out, case);
+                        discriminant(out, case, None, graph);
                         out.push(',');
                     }
                 }
@@ -47,8 +72,8 @@ impl MountedBlueprint {
         }
 
         let mut key = format!("case:{arm_key:?}:[");
-        for case in path {
-            discriminant(&mut key, case);
+        for &(case, ty) in path {
+            discriminant(&mut key, case, ty, graph);
             key.push(',');
         }
         key.push(']');
@@ -414,7 +439,7 @@ impl MountedBlueprint {
                     if (tree.authored_semantics(id).is_some())
                         && let Ok(mut node) = tree.node_mut(id)
                     {
-                        node.set_source_span(span);
+                        node.set_source_span(self.program.type_tables.authored_span(span));
                     }
                 }
                 for property in &mut node.props {
