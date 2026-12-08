@@ -17,7 +17,7 @@ Give external teams a clear, example-backed path to build custom brand skins and
 
 ### Track `21a` — 3-Tier Component Extension Cookbook & Brand Token Customization
 Extend [docs/custom-controls-cookbook.md](../custom-controls-cookbook.md) (staying concise and pointing directly to CI-compiled test/example files rather than hand-maintained prose) across the three progressive extension tiers external teams actually use:
-1. **Tier 1 (Zero Rust — Pure `.fret` Composition & Theme Overrides)**: Customizing `@fret-ui/app` or `@fret-ui/studio` via `@tokens`, `forward root`, `export @part`, and slots without forking official skins; add an OKLCH semantic token derivation helper + `fret tokens check` WCAG contrast gate and W3C DTCG JSON ↔ `.fret @tokens` sync.
+1. **Tier 1 (Zero Rust — Pure `.fret` Composition & Theme Overrides)**: Customizing `@fret-ui/app` or `@fret-ui/studio` via `@tokens`, `forward root`, `export @part`, and slots without forking official skins; add an OKLCH semantic token derivation helper, `fret tokens check` WCAG contrast gate, `fret tokens import --from shadcn <theme.json>` (converting `shadcn/ui` & `tweakcn` `cssVars` JSON incl. OKLCH/HSL/hex into `@fret(1)` `@tokens`/`@theme`), and W3C DTCG JSON ↔ `.fret @tokens` sync.
 2. **Tier 2 (Zero Rust Controller — Headless `fret-base` Primitives + Custom Skin)**: Pairing existing headless primitives (`base_button`, `slider`, `combobox`, `dialog`, `tree_view`, `radial_menu`, `hold_button`) with a custom game or brand skin, backed by a minimal L1 dual-skin test example.
 3. **Tier 3 (Custom Rust Controller)**: Keep the existing `CustomTagSpec` + `PaintOverlay` + `MountDelta` + `Begin/Live/Commit/Cancel` Undo recipe (`crates/fret-canvas/tests/custom_control_cookbook.rs`) current and cross-linked from Tiers 1–2.
 
@@ -31,7 +31,9 @@ Prevent documentation from silently drifting or growing unbounded as Fret evolve
 1. **Single Source of Truth (SSOT)**: Every rule has exactly one owner doc (`contracts.md` = runtime invariants/budgets, `fret-language-spec.md` = syntax/semantics, `architecture.md` = topology, `engine-integration.md` = embedding, `custom-controls-cookbook.md` = Tiers 1–3 extension, `component-craft-standards.md` = living App/Studio/Game craft & audit ledger). Other docs link instead of copying.
 2. **Edit-in-Place, Never Append-Only**: Rewrite the owning paragraph in place and delete superseded prose when behavior changes; enforce soft line ceilings (`README.md <= 200 lines`, each cookbook/guide `<= 180 lines`).
 3. **Defer Broad Tutorials Until Post-Plan-19 API Freeze**: Pre-freeze, maintain only canonical specs + compiled minimal examples; author the thin Day-0 quickstart guides only after Plan 19 locks public Rust APIs.
-4. **Mechanical CI Drift Check (`tools/check_docs.py`)**: Verify zero dead relative links across `README.md` and `docs/`, and parse-check fenced ` ```fret ` code blocks in key user-facing docs (`README.md`, `docs/custom-controls-cookbook.md`, `skills/fret-authoring/SKILL.md`) against `fret-syntax` in CI.
+4. **Mechanical CI Drift Check (`tools/check_docs.py`) & Self-Contained Agent Skills (`skills/`)**:
+   - Verify zero dead relative links across `README.md` and `docs/`, and parse-check fenced ` ```fret ` code blocks in key user-facing docs (`README.md`, `docs/custom-controls-cookbook.md`, `skills/fret-authoring/SKILL.md`) against `fret-syntax` in CI.
+   - Make `skills/fret-authoring/` and `skills/fret-component-craft/` strictly self-contained standalone Agent Skill packages (`references/` with single-page `@fret(1)` EBNF quickref, section map, and CI-tested App/Studio/HUD `.fret` recipes verified by `fret check` + `fret preview --check`; zero escaping `../../` links and verbatim doc↔skill parity enforced in `tools/check_boundaries.py`).
 
 ---
 
