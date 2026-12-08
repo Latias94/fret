@@ -2690,10 +2690,15 @@ pub(super) fn validate_effect_ownership(
             let mut branch = visit(module, store, &item.children, themes, ancestors)?;
             ancestors.pop();
             let local_effect = item.handlers.is_some()
+                || node.focus_request.is_some()
                 || properties().any(|property| {
                     matches!(
                         property.1,
                         PropertyValue::Declaration(_, Effect::Cue(_, Some(_)))
+                    ) || matches!(
+                        &property.1,
+                        PropertyValue::Declaration(_, Effect::Animation(_, Some(timeline)))
+                            if timeline.has_markers()
                     )
                 });
             if local_effect && let Some(span) = branch.contained {

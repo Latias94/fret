@@ -2256,18 +2256,46 @@ impl DataStore {
             _ => return false,
         }
         self.privacy_generation = self.privacy_generation.wrapping_add(1);
-        let channels = self.state.channel_readers.get(&path);
-        let paths =
-            std::iter::once(path).chain(channels.into_iter().flat_map(|ids| ids.values().copied()));
-        for path in paths {
-            for tree in self.trees.values() {
-                if let Some(readers) = tree.subs.paths.get(&path) {
-                    for &(id, _) in &readers.direct {
-                        let binding = &tree.subs.bindings[id];
-                        if binding.expr.direct_path() == Some(path)
-                            && let Some(mount) = self.mounts.get_mut(&binding.owner)
-                        {
-                            mount.changes.changed(binding.node);
+        let mut affected: FxHashSet<PathId> = FxHashSet::default();
+        affected.insert(path);
+        affected.extend(self.path_dependents(path));
+        let channel_paths: SmallVec<[PathId; 4]> = affected
+            .iter()
+            .filter_map(|path| self.state.channel_readers.get(path))
+            .flat_map(|ids| ids.values().copied())
+            .collect();
+        affected.extend(channel_paths);
+        for affected_path in affected {
+            for tree in self.trees.values_mut() {
+                let ids: SmallVec<[BindingId; 4]> = tree
+                    .subs
+                    .paths
+                    .get(&affected_path)
+                    .map(|readers| {
+                        readers
+                            .direct
+                            .iter()
+                            .chain(readers.selectors.values().flatten())
+                            .map(|&(id, _)| id)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for id in ids {
+                    let Some(binding) = tree.subs.bindings.get_mut(id) else {
+                        continue;
+                    };
+                    if let Some(mount) = self.mounts.get_mut(&binding.owner) {
+                        mount.changes.changed(binding.node);
+                        if privacy == PathPrivacy::Secret {
+                            mount.changes.structural_dirty = true;
+                        }
+                    }
+                    if privacy == PathPrivacy::Secret {
+                        if binding.is_focus_request() {
+                            tree.subs.focus_requests.remove(&binding.node);
+                        }
+                        if binding.effect.is_some() {
+                            binding.enqueue(id, &mut tree.subs.work, Forced);
                         }
                     }
                 }
@@ -4138,6 +4166,30 @@ impl DataStore {
                                 }
                             }
                             binding.previous = Some(value);
+                        } else if binding.expr.dependencies().any(|path| self.state.is_redacted(path)) {
+                            match binding.effect.as_deref() {
+                                Some(BindingEffect::Focus(_)) => {
+                                    subs.focus_requests.remove(&binding.node);
+                                }
+                                Some(BindingEffect::Restart) => {
+                                    let track = binding
+                                        .prop
+                                        .strip_prefix("@motion:restart:")
+                                        .filter(|track| !track.is_empty());
+                                    let (source, seat) = tree.motion_origin();
+                                    tree.set_animation_track_for_seat(
+                                        binding.node,
+                                        track,
+                                        None,
+                                        source,
+                                        seat,
+                                    );
+                                    if let Some(mount) = self.mounts.get_mut(&binding.owner) {
+                                        mount.changes.queue_motion(binding.node, layout_feedback);
+                                    }
+                                }
+                                _ => {}
+                            }
                         }
                         return false;
                     }
