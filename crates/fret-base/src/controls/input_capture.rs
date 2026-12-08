@@ -26,7 +26,7 @@ use crate::{
     controls::Behavior,
     projector::Projection,
     registry::{TRIGGER, action_port, project, schema_parts, value_ports},
-    runtime::RoutedInput,
+    runtime::{RoutedInput, within},
 };
 
 const LABEL: PartId = PartId("label");
@@ -248,8 +248,8 @@ impl InputCapture {
                 );
                 true
             }
-            InputEvent::KeyUp { .. } => {
-                // Swallow key-up from the activation key while armed.
+            InputEvent::KeyDown { repeat: true, .. } | InputEvent::KeyUp { .. } => {
+                // Swallow auto-repeats and key-up from the activation key while armed so they never leak.
                 true
             }
             InputEvent::PointerDown {
@@ -429,7 +429,7 @@ impl InputCapture {
         }) else {
             return false;
         };
-        if !writable {
+        if !writable || !tree.can_interact_for_seat(surface, seat, trigger, Interaction::Activate) {
             return false;
         }
         let Some(trigger_occupant) = tree.occupant_id(trigger) else {
@@ -481,6 +481,9 @@ impl InputCapture {
         id: ControlId,
         input: &mut RoutedInput<'_>,
     ) -> bool {
+        if input.cleanup_only {
+            return false;
+        }
         let arm_trigger = match input.event {
             InputEvent::Confirm { .. } => true,
             InputEvent::KeyDown {
@@ -495,9 +498,11 @@ impl InputCapture {
                 button: PointerButton::Primary,
                 ..
             } => {
-                let trigger = runtime.controls[id].part(TRIGGER);
+                let control = &runtime.controls[id];
+                let trigger = control.part(TRIGGER);
                 input.target.is_some_and(|target| {
-                    trigger == Some(target) || target == runtime.controls[id].root
+                    trigger.is_some_and(|node| within(input.tree, target, node))
+                        || target == control.root
                 })
             }
             _ => false,

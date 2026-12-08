@@ -1382,3 +1382,72 @@ fn w140_unexported_imported_class_flags_private_and_cross_package_styles() {
     );
     assert!(diags.is_empty(), "{diags:?}");
 }
+
+#[test]
+fn w141_sluggish_active_transition_flags_missing_zero_ms_press_reset() {
+    let count = |body: &str, expected: usize| {
+        let source = format!("@fret(1)\n{body}\n");
+        let blueprint = parse_blueprint(&source).unwrap();
+        let mut provider = MemoryAssetProvider::default();
+        let (compiled, diagnostics) = check_blueprint(&blueprint, &mut provider, &standard_tags());
+        assert!(compiled.is_some(), "{diagnostics:?}");
+        let hits: Vec<_> = diagnostics
+            .into_iter()
+            .filter(|d| {
+                d.code == "W141_SLUGGISH_ACTIVE_TRANSITION" && d.severity == Severity::Warning
+            })
+            .collect();
+        assert_eq!(hits.len(), expected, "{hits:?}\nsource:\n{source}");
+    };
+
+    // 1. Base non-zero bg/border-color transition inherited by `:active` without 0ms reset -> W141 = 1.
+    count(
+        r#"style (.btn) {
+    bg: #222222
+    border-color: #444444
+    @transition(bg, 80ms, "ease-out")
+    @transition(border-color, 80ms, "ease-out")
+}
+style (.btn:active) {
+    bg: #111111
+    border-color: #333333
+}
+template Main { button { class: "btn"; label: "Go" } }"#,
+        1,
+    );
+
+    // 2. Base `:active` resets to 0ms -> both base and variant `:active` inherit 0ms -> W141 = 0.
+    count(
+        r#"style (.btn) {
+    bg: #222222
+    border-color: #444444
+    @transition(bg, 80ms, "ease-out")
+    @transition(border-color, 80ms, "ease-out")
+}
+style (.btn:active:not(:disabled)) {
+    bg: #111111
+    border-color: #333333
+    @transition(bg, 0ms, "linear")
+    @transition(border-color, 0ms, "linear")
+}
+style (.btn.outline:active:not(:disabled)) {
+    bg: #0a0a0a
+    border-color: #555555
+}
+template Main { button { class: "btn outline"; label: "Go" } }"#,
+        0,
+    );
+
+    // 3. `:active` only changes non-animated property (`opacity`) while `bg` has transition -> W141 = 0.
+    count(
+        r#"style (.btn) {
+    bg: #222222
+    @transition(bg, 80ms, "ease-out")
+}
+style (.btn:active) {
+    opacity: 0.9
+}
+template Main { button { class: "btn"; label: "Go" } }"#,
+        0,
+    );
+}

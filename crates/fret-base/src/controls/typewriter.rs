@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use fret_core::{
     ChangeSource, InputEvent, NodeKind, PseudoState as P, SeatId, UiTree, WakeReason,
+    behaviors::Interaction,
     input::{KeyCode, PointerButton},
     semantics::{LiveRegion, SemanticsRole as R},
 };
@@ -22,7 +23,7 @@ use crate::{
     controls::{Behavior, drag_number::scalar},
     projector::Projection,
     registry::{action_port, project, schema_parts},
-    runtime::RoutedInput,
+    runtime::{RoutedInput, within},
 };
 
 const TEXT: PartId = PartId("text");
@@ -156,6 +157,10 @@ impl Typewriter {
         self.visible_chars >= self.total_chars
     }
 
+    fn effective_reduced_motion(&self, tree: &UiTree) -> bool {
+        self.reduced_motion || tree.reduced_motion()
+    }
+
     fn reveal_all(&mut self) {
         self.visible_chars = self.total_chars;
         self.visible_bytes = self.text.len();
@@ -196,7 +201,7 @@ impl Typewriter {
                 let _ = tree.set_text_authoritative(text_node, self.text.clone());
             }
         }
-        let target_visible = if self.reduced_motion || self.is_complete() {
+        let target_visible = if self.effective_reduced_motion(tree) || self.is_complete() {
             None
         } else {
             Some(u32::try_from(self.visible_chars).unwrap_or(u32::MAX))
@@ -219,12 +224,9 @@ impl Typewriter {
         control: &ControlState,
     ) {
         self.sync_text_node(tree, control);
-        let state = if self.is_complete() {
-            "complete"
-        } else {
-            "revealing"
-        };
-        let progress = if self.total_chars == 0 {
+        let complete = self.effective_reduced_motion(tree) || self.is_complete();
+        let state = if complete { "complete" } else { "revealing" };
+        let progress = if complete || self.total_chars == 0 {
             1.0
         } else {
             self.visible_chars as f32 / self.total_chars as f32
@@ -246,11 +248,13 @@ impl Typewriter {
             projector.project(tree, &SPEC, text_node, Some(TEXT), text_proj);
         }
         if let Some(advance) = control.part(ADVANCE) {
+            let surface = tree.interaction_root(control.root);
+            let interactive = tree.can_interact_in(surface, advance, Interaction::Activate);
             let mut adv_proj = Projection {
                 state: Some(state),
                 ..Projection::default()
             };
-            adv_proj.semantics.actions = crate::projector::activatable(true);
+            adv_proj.semantics.actions = crate::projector::activatable(interactive);
             projector.project(tree, &SPEC, advance, Some(ADVANCE), adv_proj);
         }
     }
@@ -263,6 +267,10 @@ impl Typewriter {
         target: fret_core::NodeId,
         seat: SeatId,
     ) -> bool {
+        if !tree.can_interact_for_seat(surface, seat, target, Interaction::Activate) {
+            return false;
+        }
+        let reduced = tree.reduced_motion();
         let (completed_now, emit_advance) = {
             let Some(control) = runtime.controls.get_mut(id) else {
                 return false;
@@ -270,6 +278,10 @@ impl Typewriter {
             let Behavior::Typewriter(tw) = &mut control.behavior else {
                 return false;
             };
+            if reduced && !tw.is_complete() {
+                tw.reveal_all();
+                tw.completed_emitted = true;
+            }
             if !tw.is_complete() {
                 tw.reveal_all();
                 let first_complete = !tw.completed_emitted;
@@ -311,10 +323,13 @@ impl Typewriter {
             let Behavior::Typewriter(tw) = &control.behavior else {
                 return false;
             };
-            tw.needs_schedule
+            tw.needs_schedule && !tw.effective_reduced_motion(input.tree)
         };
         if should_schedule {
             Self::schedule_next(runtime, input.tree, id);
+        }
+        if input.cleanup_only {
+            return false;
         }
 
         let trigger_advance = match input.event {
@@ -331,9 +346,13 @@ impl Typewriter {
                 button: PointerButton::Primary,
                 ..
             } => {
-                let advance = runtime.controls[id].part(ADVANCE);
+                let control = &runtime.controls[id];
+                let advance = control.part(ADVANCE);
+                let text = control.part(TEXT);
                 input.target.is_some_and(|target| {
-                    advance == Some(target) || target == runtime.controls[id].root
+                    target == control.root
+                        || advance.is_some_and(|node| within(input.tree, target, node))
+                        || text.is_some_and(|node| within(input.tree, target, node))
                 })
             }
             _ => false,
@@ -347,12 +366,26 @@ impl Typewriter {
             InputEvent::PointerUp { id, .. } => id.source(),
             _ => ChangeSource::Keyboard,
         };
-        let target = input.target.unwrap_or(runtime.controls[id].root);
+        let control = &runtime.controls[id];
+        let target = input
+            .target
+            .unwrap_or_else(|| control.part(ADVANCE).unwrap_or(control.root));
         let surface = input.surface;
+        if !input
+            .tree
+            .can_interact_for_seat(surface, seat, target, Interaction::Activate)
+        {
+            return false;
+        }
+        let reduced = input.tree.reduced_motion();
         let (completed_now, emit_advance) = {
             let Behavior::Typewriter(tw) = &mut runtime.controls[id].behavior else {
                 return false;
             };
+            if reduced && !tw.is_complete() {
+                tw.reveal_all();
+                tw.completed_emitted = true;
+            }
             if !tw.is_complete() {
                 tw.reveal_all();
                 let first_complete = !tw.completed_emitted;
@@ -383,12 +416,39 @@ impl Typewriter {
     }
 
     pub(crate) fn sync_timer(runtime: &mut BaseRuntime, tree: &UiTree, id: ControlId) {
-        let should_run = match runtime.controls.get(id).map(|c| &c.behavior) {
-            Some(Behavior::Typewriter(tw)) => !tw.paused && !tw.reduced_motion && !tw.is_complete(),
-            _ => false,
+        let (should_run, pending_reduced_flush) = match runtime.controls.get(id) {
+            Some(control) => match &control.behavior {
+                Behavior::Typewriter(tw) => {
+                    let reduced = tw.effective_reduced_motion(tree);
+                    let hidden_glyphs = control
+                        .part(TEXT)
+                        .and_then(|node| tree.text_style(node))
+                        .and_then(|style| style.visible_chars)
+                        .is_some();
+                    (
+                        !tw.paused && !reduced && !tw.is_complete(),
+                        !tw.paused && reduced && !tw.is_complete() && hidden_glyphs,
+                    )
+                }
+                _ => (false, false),
+            },
+            None => (false, false),
         };
-        if !should_run {
+        if !should_run && !pending_reduced_flush {
             runtime.timed.remove(&id);
+            if let Some(control) = runtime.controls.get_mut(id)
+                && let Behavior::Typewriter(tw) = &mut control.behavior
+            {
+                tw.needs_schedule = false;
+            }
+            return;
+        }
+        if pending_reduced_flush {
+            let now = runtime.timed.now(tree);
+            let root = runtime.controls[id].root;
+            let _ = runtime
+                .timed
+                .schedule_deadline(tree, id, root, WakeReason::Controller, now);
             if let Some(control) = runtime.controls.get_mut(id)
                 && let Behavior::Typewriter(tw) = &mut control.behavior
             {
@@ -417,7 +477,7 @@ impl Typewriter {
         let Behavior::Typewriter(tw) = &control.behavior else {
             return;
         };
-        if tw.paused || tw.reduced_motion || tw.is_complete() {
+        if tw.paused || tw.effective_reduced_motion(tree) || tw.is_complete() {
             runtime.timed.remove(&id);
             return;
         }
@@ -445,6 +505,7 @@ impl Typewriter {
         };
         let root = control.root;
         let surface = tree.interaction_root(root);
+        let reduced = tree.reduced_motion();
         let (changed, completed_now, still_active) = {
             let Behavior::Typewriter(tw) = &mut runtime.controls[id].behavior else {
                 return;
@@ -452,6 +513,11 @@ impl Typewriter {
             if tw.paused || tw.is_complete() {
                 tw.needs_schedule = false;
                 (false, false, false)
+            } else if tw.reduced_motion || reduced {
+                tw.reveal_all();
+                let first_complete = !tw.completed_emitted;
+                tw.completed_emitted = true;
+                (true, first_complete, false)
             } else {
                 let mut remaining = elapsed;
                 let before = tw.visible_chars;

@@ -957,3 +957,470 @@ fn carousel_hiding_secondary_seat_slide_restores_only_that_seat_and_preserves_pr
         "seat 2 focus inside hidden slide must restore to active dot"
     );
 }
+
+#[test]
+fn slot_transfer_skips_disabled_slots_honors_rtl_isolates_seats_and_cancels_prior_pick() {
+    let source = r#"@fret(1)
+    action moved(Object)
+    action picked(RowKey)
+    action cancelled(RowKey)
+    template Main {
+        col {
+            slot_transfer {
+                key: "inv_ltr"
+                on transfer(p) => emit moved(p)
+                on pickup(k) => emit picked(k)
+                on cancel(k) => emit cancelled(k)
+                row {
+                    box @part(slot) { key: "s0"; item-key: "sword"; width: 50px; height: 50px }
+                    box @part(slot) { key: "s1"; item-key: "locked"; disabled: true; width: 50px; height: 50px }
+                    box @part(slot) { key: "s2"; item-key: "shield"; width: 50px; height: 50px }
+                }
+            }
+            slot_transfer {
+                key: "inv_rtl"
+                direction: "rtl"
+                on transfer(p) => emit moved(p)
+                row {
+                    box @part(slot) { key: "r0"; item-key: "a"; width: 50px; height: 50px }
+                    box @part(slot) { key: "r1"; item-key: "b"; disabled: true; width: 50px; height: 50px }
+                    box @part(slot) { key: "r2"; item-key: "c"; width: 50px; height: 50px }
+                }
+            }
+        }
+    }
+    "#;
+    let (mut tree, mut store, mut mounted, mut runtime) = mount_base(source);
+    let root = mounted.root();
+    let inv_ltr = control_id(&tree, &runtime, root, "inv_ltr");
+    let s0 = tree.find_by_key(root, "s0").unwrap();
+    let s1 = tree.find_by_key(root, "s1").unwrap();
+    let s2 = tree.find_by_key(root, "s2").unwrap();
+    let r0 = tree.find_by_key(root, "r0").unwrap();
+    let r2 = tree.find_by_key(root, "r2").unwrap();
+    let p2 = SeatId(1);
+
+    // 1. Disabled slot s1 is skipped by keyboard/gamepad focus step, and P2 cannot hijack P1's pick.
+    assert!(tree.set_focus_for_seat(root, SeatId::PRIMARY, s0));
+    assert!(tree.set_focus_for_seat(root, p2, s2));
+    send(
+        &mut runtime,
+        &mut tree,
+        &mut store,
+        root,
+        InputEvent::Confirm {
+            device: ActiveInputDevice::Gamepad,
+            seat: SeatId::PRIMARY,
+        },
+    );
+    assert_eq!(runtime.slot_transfer_picked_key(inv_ltr), Some("sword"));
+    let _ = store.publish_frame(&mut tree, [&mut mounted]).unwrap();
+
+    // P2 pressing Confirm must NOT steal P1's active pick or commit a transfer.
+    send(
+        &mut runtime,
+        &mut tree,
+        &mut store,
+        root,
+        InputEvent::Confirm {
+            device: ActiveInputDevice::Gamepad,
+            seat: p2,
+        },
+    );
+    assert_eq!(runtime.slot_transfer_picked_key(inv_ltr), Some("sword"));
+
+    // P1 navigates Right from s0 -> skips disabled s1 -> lands on s2.
+    send(
+        &mut runtime,
+        &mut tree,
+        &mut store,
+        root,
+        InputEvent::Navigate {
+            direction: NavDirection::Right,
+            device: ActiveInputDevice::Gamepad,
+            seat: SeatId::PRIMARY,
+        },
+    );
+    assert_eq!(tree.focused_for_seat(SeatId::PRIMARY), Some(s2));
+
+    // Same-seat pointer press on s2 cancels prior keyboard/gamepad pick on s0 before picking s2.
+    let b1 = tree.bounds(s1).unwrap();
+    let b2 = tree.bounds(s2).unwrap();
+    let p1_pt = [b1.x + b1.width * 0.5, b1.y + b1.height * 0.5];
+    let p2_pt = [b2.x + b2.width * 0.5, b2.y + b2.height * 0.5];
+    send(
+        &mut runtime,
+        &mut tree,
+        &mut store,
+        root,
+        InputEvent::PointerDown {
+            id: PointerId::Mouse,
+            point: p2_pt,
+            button: PointerButton::Primary,
+        },
+    );
+    let actions = store
+        .publish_frame(&mut tree, [&mut mounted])
+        .unwrap()
+        .actions;
+    assert!(
+        actions.iter().any(|action| matches!(
+            &action.action,
+            UiAction::Trigger { payload: Some(UiValue::Str(s)), .. } if s.as_ref() == "sword"
+        )),
+        "starting a pointer drag while a keyboard pick is active must cancel the prior pick: {actions:?}"
+    );
+    assert_eq!(runtime.slot_transfer_picked_key(inv_ltr), Some("shield"));
+
+    // Dragging over disabled slot s1 must NOT mark it as drop target, and dropping on s1 must cancel.
+    send(
+        &mut runtime,
+        &mut tree,
+        &mut store,
+        root,
+        InputEvent::PointerMove {
+            id: PointerId::Mouse,
+            point: p1_pt,
+            delta: [p1_pt[0] - p2_pt[0], p1_pt[1] - p2_pt[1]],
+        },
+    );
+    assert_ne!(tree.state_attr(s1, "data-drop-target"), Some("true"));
+    send(
+        &mut runtime,
+        &mut tree,
+        &mut store,
+        root,
+        InputEvent::PointerUp {
+            id: PointerId::Mouse,
+            point: p1_pt,
+            button: PointerButton::Primary,
+        },
+    );
+    let actions = store
+        .publish_frame(&mut tree, [&mut mounted])
+        .unwrap()
+        .actions;
+    assert!(
+        !actions.iter().any(|action| matches!(
+            &action.action,
+            UiAction::Trigger {
+                payload: Some(UiValue::Object(_)),
+                ..
+            }
+        )),
+        "dropping onto a disabled slot must NOT commit a transfer: {actions:?}"
+    );
+
+    // 2. RTL slot_transfer advances forward on Left and skips disabled middle slot r1.
+    assert!(tree.set_focus_for_seat(root, SeatId::PRIMARY, r0));
+    send(
+        &mut runtime,
+        &mut tree,
+        &mut store,
+        root,
+        InputEvent::Navigate {
+            direction: NavDirection::Left,
+            device: ActiveInputDevice::Gamepad,
+            seat: SeatId::PRIMARY,
+        },
+    );
+    assert_eq!(
+        tree.focused_for_seat(SeatId::PRIMARY),
+        Some(r2),
+        "RTL Left navigation should advance forward and skip disabled slot r1"
+    );
+}
+
+#[test]
+fn input_capture_swallows_key_repeats_arms_from_trigger_child_and_blocks_disabled() {
+    let source = r#"@fret(1)
+    extern bind_key: String = "settings.bind"
+    extern disabled_key: String = "settings.disabled"
+    action save() = "editor.save"
+    keymap {
+        @shortcut("Ctrl+S", save)
+    }
+    template Main {
+        col {
+            input_capture {
+                key: "cap"
+                value <=> bind_key
+                button @part(trigger) {
+                    key: "trig"
+                    width: 120px
+                    height: 32px
+                    text("Bind") { key: "trig_label"; width: 60px; height: 20px }
+                }
+            }
+            input_capture {
+                key: "cap_disabled"
+                value <=> disabled_key
+                disabled: true
+                button @part(trigger) {
+                    key: "trig_disabled"
+                    width: 120px
+                    height: 32px
+                }
+            }
+        }
+    }
+    "#;
+    let (mut tree, mut store, mut mounted, mut runtime) = mount_base(source);
+    let root = mounted.root();
+    let cap = control_id(&tree, &runtime, root, "cap");
+    let cap_disabled = control_id(&tree, &runtime, root, "cap_disabled");
+    let trig_label = tree.find_by_key(root, "trig_label").unwrap();
+    let trig_disabled = tree.find_by_key(root, "trig_disabled").unwrap();
+
+    // 1. Clicking a child node inside `@part(trigger)` arms capture cleanly.
+    let label_bounds = tree.bounds(trig_label).unwrap();
+    let pt = [
+        label_bounds.x + label_bounds.width * 0.5,
+        label_bounds.y + label_bounds.height * 0.5,
+    ];
+    send(
+        &mut runtime,
+        &mut tree,
+        &mut store,
+        root,
+        InputEvent::PointerDown {
+            id: PointerId::Mouse,
+            point: pt,
+            button: PointerButton::Primary,
+        },
+    );
+    send(
+        &mut runtime,
+        &mut tree,
+        &mut store,
+        root,
+        InputEvent::PointerUp {
+            id: PointerId::Mouse,
+            point: pt,
+            button: PointerButton::Primary,
+        },
+    );
+    assert!(
+        runtime.input_capture_is_armed(cap),
+        "clicking child text inside @part(trigger) must arm input_capture"
+    );
+
+    // 2. KeyDown auto-repeat (`repeat: true`) while armed must be swallowed without leaking shortcuts or disarming.
+    let repeat_resp = send(
+        &mut runtime,
+        &mut tree,
+        &mut store,
+        root,
+        InputEvent::KeyDown {
+            stroke: KeyStroke {
+                key: KeyCode::Character("s".into()),
+                modifiers: Modifiers {
+                    ctrl: true,
+                    ..Modifiers::default()
+                },
+                physical_key: None,
+            },
+            repeat: true,
+        },
+    );
+    assert!(
+        repeat_resp.consumed,
+        "key repeat while armed must be swallowed"
+    );
+    assert!(
+        runtime.input_capture_is_armed(cap),
+        "key repeat while armed must not prematurely disarm capture"
+    );
+    let actions = store
+        .publish_frame(&mut tree, [&mut mounted])
+        .unwrap()
+        .actions;
+    assert!(
+        actions.is_empty(),
+        "key repeat while armed must never leak into keymap shortcuts: {actions:?}"
+    );
+
+    // Cancel active capture, then verify disabled `input_capture` cannot be armed.
+    send(
+        &mut runtime,
+        &mut tree,
+        &mut store,
+        root,
+        InputEvent::Cancel {
+            device: ActiveInputDevice::Keyboard,
+            seat: SeatId::PRIMARY,
+        },
+    );
+    assert!(!runtime.input_capture_is_armed(cap));
+
+    let _ = tree.set_focus_for_seat(root, SeatId::PRIMARY, trig_disabled);
+    send(
+        &mut runtime,
+        &mut tree,
+        &mut store,
+        root,
+        InputEvent::Confirm {
+            device: ActiveInputDevice::Gamepad,
+            seat: SeatId::PRIMARY,
+        },
+    );
+    assert!(
+        !runtime.input_capture_is_armed(cap_disabled),
+        "disabled input_capture must refuse to arm"
+    );
+}
+
+#[test]
+fn typewriter_honors_tree_reduced_motion_clicks_part_children_and_respects_disabled() {
+    let source = r#"@fret(1)
+    action done()
+    action next_line()
+    action disabled_next()
+    template Main {
+        col {
+            typewriter {
+                key: "tw"
+                text: "Hello world!"
+                speed: 10
+                on complete => emit done()
+                on advance => emit next_line()
+                text("Hello world!") @part(text) { key: "tw_text"; width: 160px; height: 24px }
+                button @part(advance) {
+                    key: "tw_btn"
+                    width: 80px
+                    height: 24px
+                    text("Next") { key: "tw_btn_label"; width: 40px; height: 16px }
+                }
+            }
+            typewriter {
+                key: "tw_disabled"
+                text: "Locked line"
+                speed: 10
+                disabled: true
+                on advance => emit disabled_next()
+                text("Locked line") @part(text) { key: "tw_dis_text"; width: 160px; height: 24px }
+                button @part(advance) { key: "tw_dis_btn"; width: 80px; height: 24px }
+            }
+        }
+    }
+    "#;
+    let (mut tree, mut store, mut mounted, mut runtime) = mount_base(source);
+    let root = mounted.root();
+    let tw_id = control_id(&tree, &runtime, root, "tw");
+    let tw_text = tree.find_by_key(root, "tw_text").unwrap();
+    let tw_btn_label = tree.find_by_key(root, "tw_btn_label").unwrap();
+    let tw_dis_btn = tree.find_by_key(root, "tw_dis_btn").unwrap();
+
+    // 1. Clicking child `<text>` inside `@part(advance)` reveals the full line cleanly.
+    runtime.arm_typewriter(&tree, tw_id);
+    assert_eq!(
+        tree.text_style(tw_text).and_then(|s| s.visible_chars),
+        Some(0)
+    );
+    let btn_label_bounds = tree.bounds(tw_btn_label).unwrap();
+    let click_pt = [
+        btn_label_bounds.x + btn_label_bounds.width * 0.5,
+        btn_label_bounds.y + btn_label_bounds.height * 0.5,
+    ];
+    send(
+        &mut runtime,
+        &mut tree,
+        &mut store,
+        root,
+        InputEvent::PointerDown {
+            id: PointerId::Mouse,
+            point: click_pt,
+            button: PointerButton::Primary,
+        },
+    );
+    send(
+        &mut runtime,
+        &mut tree,
+        &mut store,
+        root,
+        InputEvent::PointerUp {
+            id: PointerId::Mouse,
+            point: click_pt,
+            button: PointerButton::Primary,
+        },
+    );
+    assert_eq!(
+        tree.text_style(tw_text).and_then(|s| s.visible_chars),
+        None,
+        "clicking child text inside @part(advance) must reveal the complete line"
+    );
+    let _ = store.publish_frame(&mut tree, [&mut mounted]).unwrap();
+
+    // 2. Disabled typewriter must NOT emit advance/complete on pointer click or Confirm.
+    let dis_bounds = tree.bounds(tw_dis_btn).unwrap();
+    let dis_pt = [
+        dis_bounds.x + dis_bounds.width * 0.5,
+        dis_bounds.y + dis_bounds.height * 0.5,
+    ];
+    send(
+        &mut runtime,
+        &mut tree,
+        &mut store,
+        root,
+        InputEvent::PointerDown {
+            id: PointerId::Mouse,
+            point: dis_pt,
+            button: PointerButton::Primary,
+        },
+    );
+    send(
+        &mut runtime,
+        &mut tree,
+        &mut store,
+        root,
+        InputEvent::PointerUp {
+            id: PointerId::Mouse,
+            point: dis_pt,
+            button: PointerButton::Primary,
+        },
+    );
+    let actions = store
+        .publish_frame(&mut tree, [&mut mounted])
+        .unwrap()
+        .actions;
+    assert!(
+        actions.is_empty(),
+        "disabled typewriter must not emit complete or advance: {actions:?}"
+    );
+
+    // 3. System `tree.set_reduced_motion(true)` reveals instantaneously even without the `reduced-motion` prop.
+    let (mut tree, mut store, mut mounted, mut runtime) = mount_base(source);
+    let root = mounted.root();
+    tree.set_reduced_motion(true);
+    let tw_id = control_id(&tree, &runtime, root, "tw");
+    let tw_text = tree.find_by_key(root, "tw_text").unwrap();
+    let tw_btn = tree.find_by_key(root, "tw_btn").unwrap();
+    runtime.arm_typewriter(&tree, tw_id);
+    runtime.advance(&mut tree, &mut store, 1, Duration::from_millis(16));
+    assert_eq!(
+        tree.text_style(tw_text).and_then(|s| s.visible_chars),
+        None,
+        "host tree.reduced_motion() must immediately reveal typewriter text"
+    );
+    let _ = store.publish_frame(&mut tree, [&mut mounted]).unwrap();
+    assert!(tree.set_focus_for_seat(root, SeatId::PRIMARY, tw_btn));
+    send(
+        &mut runtime,
+        &mut tree,
+        &mut store,
+        root,
+        InputEvent::Confirm {
+            device: ActiveInputDevice::Gamepad,
+            seat: SeatId::PRIMARY,
+        },
+    );
+    let actions = store
+        .publish_frame(&mut tree, [&mut mounted])
+        .unwrap()
+        .actions;
+    assert_eq!(
+        actions.len(),
+        1,
+        "first Confirm under tree.reduced_motion() should advance directly: {actions:?}"
+    );
+}

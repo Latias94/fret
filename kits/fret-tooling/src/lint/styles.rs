@@ -19,6 +19,15 @@ use super::{
 };
 
 const SCROLL_PROPS: &[&str] = &["overscroll-behavior", "scroll-axis"];
+const ACTIVE_TACTILE_PROPS: &[(&str, &str)] = &[
+    ("background", "bg"),
+    ("border-color", "border-color"),
+    ("scale", "scale"),
+    ("scale-x", "scale-x"),
+    ("scale-y", "scale-y"),
+    ("translate-x", "translate-x"),
+    ("translate-y", "translate-y"),
+];
 const MOTION_PROPS: &[&str] = &[
     "opacity",
     "transform",
@@ -487,6 +496,72 @@ impl<'a> SkinLint<'a> {
                         format!("Non-exported style targeting `.{class_name}` is declared here"),
                     ));
                     self.warn_once(item);
+                }
+            }
+        }
+    }
+
+    /// W141: An interactive `:active` style rule that changes tactile paint or transform
+    /// properties (`bg`, `border-color`, `scale*`, `translate*`) while still inheriting a non-zero
+    /// `@transition` produces sluggish press feedback instead of responding on frame 0.
+    pub(super) fn sluggish_active_transitions(&mut self, index: &StyleIndex<'a>) {
+        for template in self.blueprint.declarations("template") {
+            for node in descendants(&template.children) {
+                if matches!(
+                    node.tag.as_str(),
+                    "style"
+                        | "on"
+                        | "if"
+                        | "else-if"
+                        | "else"
+                        | "for"
+                        | "match"
+                        | "match-arm"
+                        | "slot"
+                        | "@root"
+                        | "state"
+                        | "computed"
+                        | "tokens"
+                        | "theme"
+                ) {
+                    continue;
+                }
+                let styles = index.for_node(node);
+                for (rule, selector) in styles.matching_rules() {
+                    if !selector.targets_node(node) {
+                        continue;
+                    }
+                    for pose in selector.active_poses() {
+                        if !pose.could_match_on(node) {
+                            continue;
+                        }
+                        let sluggish: Vec<&str> = ACTIVE_TACTILE_PROPS
+                            .iter()
+                            .filter_map(|&(canonical, display)| {
+                                (rule.property(canonical).is_some()
+                                    && !styles.has_fixed_property(canonical)
+                                    && styles.has_transition_in_pose(canonical, &pose))
+                                .then_some(display)
+                            })
+                            .collect();
+                        if !sluggish.is_empty() {
+                            let props = sluggish.join("`, `");
+                            let resets = sluggish
+                                .iter()
+                                .map(|prop| format!("@transition({prop}, 0ms, \"linear\")"))
+                                .collect::<Vec<_>>()
+                                .join("; ");
+                            let item = self.warning(
+                                rule.node.span,
+                                "W141_SLUGGISH_ACTIVE_TRANSITION",
+                                format!(
+                                    "`:active` updates `{props}` while inheriting a non-zero `@transition`; press feedback will lag instead of responding immediately"
+                                ),
+                                &format!("reset press timing on `:active` with `{resets}`"),
+                            );
+                            self.warn_once(item);
+                        }
+                    }
                 }
             }
         }

@@ -518,7 +518,7 @@ impl BaseRuntime {
             && (unit[0] * old_dir[0] + unit[1] * old_dir[1]) < STICK_SNAP_OPPOSITE_DOT
         {
             // Ignore opposite-hemisphere recoil spike during snap-back lockout window.
-            return prev.and_then(|entry| entry.node);
+            return menu.radial_target(tree, control, surface, seat);
         }
 
         let active = menu

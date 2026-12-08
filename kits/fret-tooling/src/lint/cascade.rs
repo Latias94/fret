@@ -221,6 +221,23 @@ impl Selector {
         self.poses_for(Atom::is_presence)
     }
 
+    pub(super) fn active_poses(&self) -> impl Iterator<Item = Self> + '_ {
+        self.poses_for(|atom| matches!(atom, Atom::State(state) if state == "active"))
+            .filter(|pose| pose.state("active") && !pose.state("disabled"))
+    }
+
+    pub(super) fn targets_node(&self, node: &BlueprintNode) -> bool {
+        if let Some((_, name)) = &self.endpoint
+            && node.prop(&format!("@export-part:{name}")).is_none()
+        {
+            return false;
+        }
+        self.positive
+            .iter()
+            .filter(|atom| matches!(atom, Atom::Tag(_) | Atom::Handle(_) | Atom::Class(_)))
+            .all(|atom| atom.matches(node) == Match::Certain)
+    }
+
     fn poses_for(&self, predicate: fn(&Atom) -> bool) -> impl Iterator<Item = Self> + '_ {
         std::iter::once(self.clone()).chain(self.any_of.iter().enumerate().flat_map(
             move |(group, arms)| {
