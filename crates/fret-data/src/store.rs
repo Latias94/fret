@@ -2287,7 +2287,7 @@ impl DataStore {
                     if let Some(mount) = self.mounts.get_mut(&binding.owner) {
                         mount.changes.changed(binding.node);
                         if privacy == PathPrivacy::Secret {
-                            mount.changes.structural_dirty = true;
+                            mount.changes.privacy_dirty = true;
                         }
                     }
                     if privacy == PathPrivacy::Secret {

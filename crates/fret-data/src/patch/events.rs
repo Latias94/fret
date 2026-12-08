@@ -945,6 +945,12 @@ impl DataStore {
         }
     }
 
+    pub(super) fn has_node_handlers(&self, tree: fret_core::TreeId, node: NodeId) -> bool {
+        self.events
+            .get(&(tree, node))
+            .is_some_and(|routes| !routes.handlers.is_empty())
+    }
+
     /// Whether a mounted event has a deliverable operation after template forwarding.
     pub fn has_deliverable_event(&self, tree: &UiTree, node: NodeId, event: &EventKind) -> bool {
         tree.authored_handler(node, event)
