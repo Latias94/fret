@@ -1,0 +1,131 @@
+@fret(1)
+
+import "@fret-ui/game/tokens.fret"
+import { HudLabel } from "@fret-ui/game/components/primitives.fret"
+
+style (.hud-minimap) {
+    width: 254px * $(view.scale)
+    max-width: 100%
+    min-width: 0px
+    padding: $(hud.space-sm) * $(view.scale)
+    gap: $(hud.space-xs) * $(view.scale)
+    bg: $(env.reduced-transparency) == true ? $(hud.curtain) : $(hud.panel)
+    border-width: $(hud.outline-width)
+    border-color: $(hud.outline)
+    radius: $(hud.radius)
+}
+style (.hud-minimap-viewport) {
+    position: "relative"
+    width: 100%
+    aspect-ratio: 1.5
+    bg: $(hud.band)
+    clip-children: true
+}
+style (.hud-minimap-north) {
+    position: "absolute"
+    inset-top: $(hud.space-xs) * $(view.scale)
+    inset-start: $(hud.space-xs) * $(view.scale)
+    padding-x: $(hud.space-xs) * $(view.scale)
+    align-items: "center"
+    bg: $(hud.curtain)
+    pointer-filter: "ignore-tree"
+}
+style (.hud-minimap-footer) {
+    flex-wrap: "wrap"
+    justify-content: "space-between"
+    align-items: "center"
+    gap: $(hud.space-xs) * $(view.scale)
+}
+style (.hud-minimap-zoom) {
+    width: 44px * $(view.scale)
+    height: 44px * $(view.scale)
+    flex-shrink: 0
+    align-items: "center"
+    justify-content: "center"
+    bg: $(hud.band)
+    border-width: $(hud.outline-width)
+    border-color: $(hud.outline)
+    color: $(hud.ink)
+    font-family: $(hud.font)
+    font-size: $(hud.title-size) * $(view.scale)
+    cursor: "pointer"
+    :hover:not(:disabled) { border-color: $(hud.accent) }
+    :active:not(:disabled) { bg: $(hud.local-row) }
+    :focus-visible { ring-width: $(hud.focus-width); ring-color: $(hud.accent) }
+    :disabled { color: $(hud.muted); opacity: $(hud.disabled-opacity); cursor: "auto" }
+}
+
+/// Set render_id to a host render slot or supply authored map content to the viewport.
+export template MinimapFrame {
+    param label: String = "Minimap"
+    param coordinates: String = ""
+    param north_label: String = "N"
+    param north_bearing: Angle = 0deg
+    param render_id: Int? = null
+    param zoom_in_label: String = "Zoom in"
+    param zoom_out_label: String = "Zoom out"
+    param can_zoom_in: Bool = true
+    param can_zoom_out: Bool = true
+    event zoom_in()
+    event zoom_out()
+    forward root: Props<Layout, Paint, A11y>
+
+    col &minimap ...root export @part(root) {
+        class: "hud-minimap"
+        role: "group"
+        aria-label: label
+        pointer-filter: "ignore-self"
+        box &viewport export @part(viewport) {
+            class: "hud-minimap-viewport"
+            pointer-filter: "ignore-tree"
+            slot map {
+                if (render_id != null) {
+                    render_slot &map_render {
+                        key: "hud-minimap-render"
+                        id: render_id ?? 0
+                        width: 100%
+                        height: 100%
+                    }
+                }
+            }
+            col &north {
+                class: "hud-minimap-north"
+                icon("M5 17 L12 5 L19 17") {
+                    width: 18px * $(view.scale)
+                    height: 18px * $(view.scale)
+                    color: $(hud.accent)
+                    stroke-width: 2
+                    rotation: north_bearing
+                }
+                HudLabel(label: north_label, budget: 3) { root { color: $(hud.accent) } }
+            }
+        }
+        row {
+            class: "hud-minimap-footer"
+            if (coordinates != "") {
+                HudLabel(label: coordinates) {
+                    root { font-variant-numeric: "tabular"; color: $(hud.muted) }
+                }
+            }
+            row {
+                gap: $(hud.space-xs) * $(view.scale)
+                button &zoom_out {
+                    key: "hud-minimap-zoom-out"
+                    class: "hud-minimap-zoom"
+                    label: "−"
+                    aria-label: zoom_out_label
+                    disabled: !can_zoom_out
+                    on click => emit self::zoom_out()
+                }
+                button &zoom_in {
+                    key: "hud-minimap-zoom-in"
+                    class: "hud-minimap-zoom"
+                    label: "+"
+                    aria-label: zoom_in_label
+                    disabled: !can_zoom_in
+                    on click => emit self::zoom_in()
+                }
+            }
+        }
+    }
+}

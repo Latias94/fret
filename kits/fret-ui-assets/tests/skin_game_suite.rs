@@ -1,0 +1,217 @@
+use std::time::Duration;
+
+use fret_base::CONTROL_TAGS;
+use fret_core::{layout::ViewportMetrics, InputEvent, KeyCode, KeyStroke};
+use fret_data::{
+    asset::{load_blueprint, AssetUri, LoadOutcome},
+    DataStore, SurfaceEnvironment,
+};
+use fret_test::{check_a11y_invariants, Finder, FretTester};
+use fret_tooling::{
+    catalog::TagScope, source_diagnostics, standard_descriptor_catalog, standard_tags,
+    DocumentIndex,
+};
+use fret_ui_assets::BuiltinAssetProvider;
+
+fn load_story(uri: &str) -> fret_data::UiBlueprint {
+    let LoadOutcome::Ready(blueprint) = load_blueprint(
+        &mut BuiltinAssetProvider::new(),
+        &AssetUri::new(uri).unwrap(),
+    )
+    .unwrap() else {
+        panic!("embedded story {uri} must load synchronously");
+    };
+    blueprint
+}
+
+#[test]
+fn game_and_hud_sources_have_no_diagnostics_and_no_hardcoded_hex() {
+    let catalog = standard_descriptor_catalog();
+    let files: &[(&str, &str)] = &[
+        (
+            "fret-ui-game/index.fret",
+            include_str!("../../../registries/fret-ui-game/index.fret"),
+        ),
+        (
+            "fret-ui-game/components/aura_strip.fret",
+            include_str!("../../../registries/fret-ui-game/components/aura_strip.fret"),
+        ),
+        (
+            "fret-ui-game/components/cast_bar.fret",
+            include_str!("../../../registries/fret-ui-game/components/cast_bar.fret"),
+        ),
+        (
+            "fret-ui-game/components/party_frame.fret",
+            include_str!("../../../registries/fret-ui-game/components/party_frame.fret"),
+        ),
+        (
+            "fret-ui-game/components/perf_overlay.fret",
+            include_str!("../../../registries/fret-ui-game/components/perf_overlay.fret"),
+        ),
+        (
+            "fret-ui-game/components/prompt_legend.fret",
+            include_str!("../../../registries/fret-ui-game/components/prompt_legend.fret"),
+        ),
+        (
+            "fret-ui-game/components/stat_diff_card.fret",
+            include_str!("../../../registries/fret-ui-game/components/stat_diff_card.fret"),
+        ),
+        (
+            "fret-ui-game/components/subtitle_overlay.fret",
+            include_str!("../../../registries/fret-ui-game/components/subtitle_overlay.fret"),
+        ),
+        (
+            "fret-ui-game/components/toast_queue.fret",
+            include_str!("../../../registries/fret-ui-game/components/toast_queue.fret"),
+        ),
+        (
+            "fret-ui-game/components/turn_timeline.fret",
+            include_str!("../../../registries/fret-ui-game/components/turn_timeline.fret"),
+        ),
+        (
+            "recipes/hud/index.fret",
+            include_str!("../../../registries/recipes/hud/index.fret"),
+        ),
+        (
+            "recipes/hud/quest_tracker.fret",
+            include_str!("../../../registries/recipes/hud/quest_tracker.fret"),
+        ),
+        (
+            "recipes/hud/resource_bar.fret",
+            include_str!("../../../registries/recipes/hud/resource_bar.fret"),
+        ),
+        (
+            "recipes/hud/compass_bar.fret",
+            include_str!("../../../registries/recipes/hud/compass_bar.fret"),
+        ),
+        (
+            "recipes/hud/threat_ring.fret",
+            include_str!("../../../registries/recipes/hud/threat_ring.fret"),
+        ),
+        (
+            "recipes/hud/damage_numbers.fret",
+            include_str!("../../../registries/recipes/hud/damage_numbers.fret"),
+        ),
+        (
+            "recipes/hud/combat_feed.fret",
+            include_str!("../../../registries/recipes/hud/combat_feed.fret"),
+        ),
+        (
+            "recipes/hud/world_markers.fret",
+            include_str!("../../../registries/recipes/hud/world_markers.fret"),
+        ),
+        (
+            "recipes/hud/minimap_frame.fret",
+            include_str!("../../../registries/recipes/hud/minimap_frame.fret"),
+        ),
+        (
+            "recipes/hud/nameplate_pool.fret",
+            include_str!("../../../registries/recipes/hud/nameplate_pool.fret"),
+        ),
+        (
+            "recipes/hud/cross_hotbar.fret",
+            include_str!("../../../registries/recipes/hud/cross_hotbar.fret"),
+        ),
+        (
+            "recipes/hud/chat_overlay.fret",
+            include_str!("../../../registries/recipes/hud/chat_overlay.fret"),
+        ),
+        (
+            "recipes/hud/seat_modal_host.fret",
+            include_str!("../../../registries/recipes/hud/seat_modal_host.fret"),
+        ),
+        (
+            "recipes/hud/touch_controls.fret",
+            include_str!("../../../registries/recipes/hud/touch_controls.fret"),
+        ),
+        (
+            "stories/game/combat_and_rpg.fret",
+            include_str!("../../../registries/stories/game/combat_and_rpg.fret"),
+        ),
+        (
+            "stories/game/hud_kit_suite.fret",
+            include_str!("../../../registries/stories/game/hud_kit_suite.fret"),
+        ),
+    ];
+
+    for (name, source) in files {
+        let diagnostics = source_diagnostics(
+            &DocumentIndex::new(*name, source),
+            &catalog,
+            &TagScope::default(),
+        );
+        assert!(diagnostics.is_empty(), "{name}: {diagnostics:#?}");
+    }
+
+    let quest = include_str!("../../../registries/recipes/hud/quest_tracker.fret");
+    assert!(
+        !quest.contains("#ade8d9"),
+        "quest_tracker.fret must use game HUD semantic tokens instead of hardcoded #ade8d9"
+    );
+}
+
+#[test]
+fn combat_and_rpg_story_mounts_without_optional_kits_and_passes_a11y() {
+    let blueprint = load_story("@fret-ui/stories/game/combat_and_rpg.fret");
+    let mut ui = FretTester::mount_with_store(
+        blueprint,
+        "Story",
+        (912.0, 810.0),
+        CONTROL_TAGS,
+        DataStore::new(),
+    )
+    .expect("@fret-ui/game story must mount with CONTROL_TAGS alone (zero kits)");
+    ui.pump(Duration::from_millis(16)).unwrap();
+    check_a11y_invariants(&ui.snapshot()).unwrap();
+
+    // Verify reduced-motion & high-contrast toggles keep clean topology and layout.
+    let mut env = SurfaceEnvironment::new(ViewportMetrics::new([912.0, 810.0]), 1.0, 1.0);
+    env.high_contrast = true;
+    env.reduced_motion = Some(true);
+    ui.store.set_surface_metrics(&ui.tree, ui.root(), env);
+    ui.tree.set_reduced_motion(true);
+    ui.pump(Duration::from_millis(16)).unwrap();
+    check_a11y_invariants(&ui.snapshot()).unwrap();
+}
+
+#[test]
+fn hud_kit_suite_mounts_interacts_and_sends_chat_message() {
+    let blueprint = load_story("@fret-ui/stories/game/hud_kit_suite.fret");
+    let mut ui = FretTester::mount_with_store(
+        blueprint,
+        "Story",
+        (1024.0, 816.0),
+        &standard_tags(),
+        DataStore::new(),
+    )
+    .expect("@fret-ui/hud kit suite story must mount with standard_tags()");
+    ui.pump(Duration::from_millis(16)).unwrap();
+    check_a11y_invariants(&ui.snapshot()).unwrap();
+
+    // Send a chat message through ChatOverlay's text_input -> Enter submission.
+    let composer = ui
+        .tree
+        .find_by_key(ui.root(), "hud-chat-input")
+        .expect("hud-chat-input");
+    assert!(ui.tree.set_focus_in(ui.root(), composer));
+    assert!(
+        ui.dispatch(InputEvent::TextCommit("Ready for boss phase".into()))
+            .consumed
+    );
+    ui.pump(Duration::from_millis(16)).unwrap();
+    let enter = KeyStroke::logical(KeyCode::Enter, Default::default());
+    let _ = ui.dispatch(InputEvent::KeyDown {
+        stroke: enter.clone(),
+        repeat: false,
+    });
+    let _ = ui.dispatch(InputEvent::KeyUp { stroke: enter });
+    ui.pump(Duration::from_millis(16)).unwrap();
+    check_a11y_invariants(&ui.snapshot()).unwrap();
+
+    // Verify the new message rendered inside the chat log.
+    let labels = Finder::Label("Ready for boss phase").find(&ui.snapshot());
+    assert!(
+        !labels.is_empty(),
+        "submitted chat message must appear in ChatOverlay log"
+    );
+}

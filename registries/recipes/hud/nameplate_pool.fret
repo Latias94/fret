@@ -1,0 +1,83 @@
+@fret(1)
+
+import "@fret-ui/game/tokens.fret"
+import { HudLabel } from "@fret-ui/game/components/primitives.fret"
+import { VitalBar } from "@fret-ui/game/components/combat_vitals.fret"
+
+style (.hud-nameplate-pool) {
+    position: "absolute"
+    inset: 0px
+    width: 100%
+    height: 100%
+    clip-children: true
+    pointer-filter: "ignore-tree"
+}
+style (.hud-nameplate) {
+    position: "absolute"
+    inset-top: 0px
+    inset-left: 0px
+    width: 176px * $(view.scale)
+    padding: $(hud.space-xs) * $(view.scale)
+    gap: $(hud.space-xs) * $(view.scale)
+    bg: $(env.reduced-transparency) == true ? $(hud.curtain) : $(hud.panel)
+    border-width: $(hud.outline-width)
+    radius: $(hud.radius)
+}
+style (.hud-nameplate-header) {
+    flex-wrap: "wrap"
+    align-items: "baseline"
+    gap: $(hud.space-xs) * $(view.scale)
+}
+
+/// The host supplies the top-center anchor in pane-local logical pixels and culls hidden plates.
+export struct Nameplate {
+    id: RowKey
+    name: String
+    x: Number
+    y: Number
+    health: Number = 1
+    shield: Number = 0
+    hostile: Bool = false
+    elite: Bool = false
+}
+
+export template NameplatePool {
+    param plates: List<Nameplate> = []
+    param label: String = "Nearby units"
+    param ally_label: String = "Ally"
+    param hostile_label: String = "Enemy"
+    param elite_label: String = "Elite"
+    param health_label: String = "Health"
+    forward root: Props<Layout, Paint, A11y>
+
+    box &pool ...root export @part(root) {
+        class: "hud-nameplate-pool"
+        role: "list"
+        aria-label: label
+        for plate in (plates) key (plate.id) {
+            let elite = plate.elite ?? false
+            let hostile = plate.hostile ?? false
+            let health = plate.health ?? 1
+            let ink = hostile ? $(faction.enemy) : $(faction.friendly)
+            let side = hostile ? hostile_label : ally_label
+            col &plate_card {
+                key: plate.id
+                class: "hud-nameplate"
+                translate-x: plate.x - 88 * $(view.scale)
+                translate-y: plate.y
+                border-color: elite ? $(rarity.legendary) : ink
+                role: "listitem"
+                aria-label: plate.name
+                HudLabel(label: plate.name) { root { font-weight: 700 } }
+                row {
+                    class: "hud-nameplate-header"
+                    HudLabel(label: side) { root { color: ink } }
+                    if (elite) {
+                        HudLabel(label: elite_label) { root { color: $(rarity.legendary) } }
+                    }
+                }
+                VitalBar(label: health_label, current: health, ghost: health, shield: plate.shield ?? 0)
+            }
+        }
+    }
+}

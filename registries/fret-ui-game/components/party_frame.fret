@@ -1,0 +1,94 @@
+@fret(1)
+
+import "@fret-ui/game/tokens.fret"
+import "primitives.fret"
+import "combat_vitals.fret"
+
+style (.game-party) {
+    width: 272px * $(view.scale)
+    bg: $(env.reduced-transparency) == true ? $(hud.curtain) : $(hud.panel)
+    pointer-filter: "ignore-tree"
+}
+style (.game-party-member) {
+    padding: $(hud.space-sm) * $(view.scale)
+    gap: $(hud.space-xs) * $(view.scale)
+    bg: $(hud.band)
+    border-start-width: 2px
+    border-color: $(faction.friendly)
+    .party-downed { border-color: $(signal.danger) }
+}
+style (.game-party-badges) {
+    flex-wrap: "wrap"
+    gap: $(hud.space-xs) * $(view.scale)
+}
+style (.game-party-badge) {
+    padding-x: $(hud.space-xs) * $(view.scale)
+    bg: $(hud.curtain)
+    radius: 3px
+    font-family: $(hud.font)
+    font-size: $(hud.label-size) * $(view.scale)
+}
+
+template PartyBadge {
+    param label: String
+    param ink: Color
+    text(label) {
+        class: "game-party-badge"
+        color: ink
+        overflow-wrap: "anywhere"
+    }
+}
+
+export struct PartyMember {
+    id: RowKey
+    name: String
+    role_label: String
+    status: String = ""
+    health: Number = 1
+    shield: Number = 0
+    leader: Bool = false
+    downed: Bool = false
+}
+
+export template PartyFrame {
+    param label: String = "Party"
+    param members: List<PartyMember> = []
+    param leader_label: String = "Leader"
+    param downed_label: String = "Downed"
+    param health_label: String = "Health"
+    forward root: Props<Layout, Paint, A11y>
+
+    col &party ...root export @part(root) {
+        class: "game-panel game-party"
+        role: "list"
+        aria-label: label
+        HudLabel(label: label, heading: true) { root { role: "heading" } }
+        for member in (members) key (member.id) {
+            let downed = member.downed ?? false
+            let health = downed ? 0 : clamp(member.health ?? 1, 0, 1)
+            let shield = downed ? 0 : member.shield ?? 0
+            let status = downed ? downed_label : member.status ?? ""
+            col &member_card @class(party-downed, downed) {
+                key: member.id
+                class: "game-party-member"
+                role: "listitem"
+                aria-label: member.name
+                HudLabel(label: member.name) { root { font-weight: 700 } }
+                row {
+                    class: "game-party-badges"
+                    PartyBadge(label: member.role_label, ink: $(hud.muted))
+                    if (member.leader == true) {
+                        PartyBadge(label: leader_label, ink: $(faction.squad))
+                    }
+                    if (status != "") {
+                        PartyBadge(label: status, ink: downed ? $(signal.danger) : $(hud.accent))
+                    }
+                }
+                VitalBar(
+                    label: health_label, current: health, ghost: health, shield: shield,
+                    readout: f"{health * 100:.0}%",
+                )
+            }
+        }
+    }
+}

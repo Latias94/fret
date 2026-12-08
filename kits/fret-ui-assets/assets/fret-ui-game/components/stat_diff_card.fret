@@ -1,0 +1,93 @@
+@fret(1)
+
+import "@fret-ui/game/tokens.fret"
+import "primitives.fret"
+
+style (.game-stat-card) {
+    width: 368px * $(view.scale)
+    bg: $(env.reduced-transparency) == true ? $(hud.curtain) : $(hud.panel)
+    pointer-filter: "ignore-tree"
+}
+style (.game-stat-row) {
+    align-items: "baseline"
+    gap: $(hud.space-xs) * $(view.scale)
+    padding-y: $(hud.space-xs) * $(view.scale)
+    border-top-width: $(hud.outline-width)
+    border-color: $(hud.track)
+}
+style (.game-stat-name) {
+    flex-basis: 0px
+    flex-grow: 1
+}
+style (.game-stat-value) {
+    width: 76px * $(view.scale)
+    max-width: 24%
+    min-width: 0px
+    text-align: "end"
+    white-space: "nowrap"
+    text-overflow: "ellipsis"
+    font-family: $(hud.font)
+    font-size: $(hud.label-size) * $(view.scale)
+    font-variant-numeric: "tabular"
+}
+
+template StatNumber {
+    param readout: String
+    param header: Bool = false
+    param ink: Color = $(hud.ink)
+    param strong: Bool = false
+    text(readout) {
+        class: "game-stat-value"
+        color: ink
+        role: header ? "columnheader" : "cell"
+        font-weight: strong ? 700 : 500
+    }
+}
+
+export struct StatDiff {
+    id: RowKey
+    label: String
+    equipped: Number
+    candidate: Number
+    unit: String = ""
+    lower_is_better: Bool = false
+}
+
+export template StatDiffCard {
+    param label: String = "Equipment comparison"
+    param stats: List<StatDiff> = []
+    param equipped_label: String = "Equipped"
+    param candidate_label: String = "New"
+    param delta_label: String = "Change"
+    forward root: Props<Layout, Paint, A11y>
+
+    col &comparison ...root export @part(root) {
+        class: "game-panel game-stat-card"
+        role: "table"
+        aria-label: label
+        HudLabel(label: label, heading: true) { root { role: "heading" } }
+        row {
+            class: "game-stat-row"
+            role: "row"
+            spacer { class: "game-stat-name" }
+            StatNumber(readout: equipped_label, header: true, ink: $(hud.muted))
+            StatNumber(readout: candidate_label, header: true, ink: $(hud.muted))
+            StatNumber(readout: delta_label, header: true, ink: $(hud.muted))
+        }
+        for stat in (stats) key (stat.id) {
+            let delta = (stat.candidate - stat.equipped) recover 0
+            let improvement = stat.lower_is_better == true ? -delta : delta
+            let ink = improvement == 0 ? $(hud.muted) : improvement > 0 ? $(resource.health) : $(signal.danger)
+            let unit = stat.unit ?? ""
+            row {
+                key: stat.id
+                class: "game-stat-row"
+                role: "row"
+                HudLabel(label: stat.label) { root { flex-basis: 0px; flex-grow: 1; role: "cell" } }
+                StatNumber(readout: f"{stat.equipped}{unit}")
+                StatNumber(readout: f"{stat.candidate}{unit}")
+                StatNumber(readout: f"{delta > 0 ? "+" : ""}{delta}{unit}", ink: ink, strong: true)
+            }
+        }
+    }
+}

@@ -10,6 +10,15 @@ export import "components/hud_safe_frame.fret"
 export import "components/combat_vitals.fret"
 export import "components/inventory_grid.fret"
 export import "components/world_marker_pin.fret"
+export import "components/cast_bar.fret"
+export import "components/aura_strip.fret"
+export import "components/prompt_legend.fret"
+export import "components/stat_diff_card.fret"
+export import "components/turn_timeline.fret"
+export import "components/party_frame.fret"
+export import "components/subtitle_overlay.fret"
+export import "components/perf_overlay.fret"
+export import "components/toast_queue.fret"
 
 // Apply a viewing-distance layer by name, e.g. @theme(apply: game::tv)
 // after importing this index as game. Game defaults to desktop sizing.

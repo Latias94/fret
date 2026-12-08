@@ -1,0 +1,75 @@
+@fret(1)
+
+import "@fret-ui/game/tokens.fret"
+import "primitives.fret"
+import { Faction } from "scoreboard.fret"
+
+style (.game-turn-timeline) {
+    min-width: 0px
+    max-width: 100%
+    flex-wrap: "wrap"
+    gap: $(hud.space-xs) * $(view.scale)
+    pointer-filter: "ignore-tree"
+}
+style (.game-turn-unit) {
+    min-width: 106px * $(view.scale)
+    max-width: 100%
+    padding: $(hud.space-sm) * $(view.scale)
+    gap: 2px * $(view.scale)
+    bg: $(env.reduced-transparency) == true ? $(hud.curtain) : $(hud.panel)
+    border-width: $(hud.outline-width)
+    radius: $(hud.radius)
+    .current-turn { bg: $(hud.local-row) }
+}
+style (.game-turn-meta) {
+    align-items: "baseline"
+    gap: $(hud.space-xs) * $(view.scale)
+}
+
+export struct TurnUnit {
+    id: RowKey
+    label: String
+    faction: Faction = Neutral
+}
+
+export template TurnTimeline {
+    param units: List<TurnUnit> = []
+    param active: RowKey? = null
+    param label: String = "Turn order"
+    param current_label: String = "Now"
+    param ally_label: String = "Ally"
+    param enemy_label: String = "Enemy"
+    param neutral_label: String = "Neutral"
+    forward root: Props<Layout, Paint, A11y>
+
+    row &timeline ...root export @part(root) {
+        class: "game-turn-timeline"
+        role: "list"
+        aria-label: label
+        for unit, index in (units) key (unit.id) {
+            let current = unit.id == active
+            let enemy = unit.faction == Enemy
+            let ally = unit.faction == Friendly || unit.faction == Squad
+            let side = enemy ? enemy_label : ally ? ally_label : neutral_label
+            let ink = enemy ? $(faction.enemy) : ally ? $(faction.friendly) : $(faction.neutral)
+            col &turn @class(current-turn, current) {
+                key: unit.id
+                class: "game-turn-unit"
+                role: "listitem"
+                aria-current: current ? "true" : "false"
+                border-color: current ? $(hud.accent) : ink
+                row {
+                    class: "game-turn-meta"
+                    HudLabel(label: f"{index + 1}", budget: 3) {
+                        root { color: $(hud.muted); font-variant-numeric: "tabular" }
+                    }
+                    HudLabel(label: side) { root { color: ink } }
+                }
+                HudLabel(label: unit.label) { root { font-weight: 700 } }
+                if (current) {
+                    HudLabel(label: current_label) { root { color: $(hud.accent) } }
+                }
+            }
+        }
+    }
+}

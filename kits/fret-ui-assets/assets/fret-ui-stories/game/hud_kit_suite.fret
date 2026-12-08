@@ -1,0 +1,167 @@
+// fret-story {"schema": 1, "id": "game.hud-kit-suite", "title": "Controller-backed HUD", "symbols": ["hud::ResourceBar", "hud::CompassBar", "hud::ThreatRing", "hud::DamageNumberPool", "hud::CombatFeed", "hud::WorldMarkerPool", "hud::MinimapFrame", "hud::NameplatePool", "hud::CrossHotbar", "hud::ChatOverlay", "hud::SeatModalHost", "hud::TouchControls"], "viewport": [1024, 816]}
+@fret(1)
+
+@story("game.hud-kit-suite")
+
+import "@fret-ui/game/tokens.fret" as game
+import "@fret-ui/game/components/primitives.fret"
+import "@fret-ui/hud/index.fret" as hud
+
+state zoom: Int = 1
+state paused: Bool = false
+state draft: String = ""
+state message_seq: Int = 2
+state messages: List<hud::ChatMessage> = [
+    { id: "msg-0", author: "Iris", body: "Holding the north gate." },
+    { id: "msg-1", author: "Moss", body: "On my way." },
+]
+action activate_ability(trigger: hud::CrossTrigger, ability: RowKey) = "hud.demo.ability"
+action activate_touch(RowKey) = "hud.demo.touch"
+
+style (.hud-story-column) {
+    gap: 12px
+    min-width: 0px
+    flex-grow: 1
+}
+style (.hud-story-button) {
+    min-height: 36px
+    padding-x: 10px
+    align-items: "center"
+    justify-content: "center"
+    bg: $(game::hud.panel)
+    color: $(game::hud.ink)
+    border-width: $(game::hud.outline-width)
+    border-color: $(game::hud.outline)
+    :hover { border-color: $(game::hud.accent) }
+    :focus-visible { ring-width: $(game::hud.focus-width); ring-color: $(game::hud.accent) }
+}
+
+export template Story {
+    col {
+        width: 100vw
+        min-height: 100vh
+        padding: 20px
+        gap: 14px
+        bg: $(game::hud.curtain)
+        HudLabel(label: "Relay outpost", heading: true) { root { role: "heading" } }
+        box &field {
+            key: "hud-story-field"
+            position: "relative"
+            height: 316px
+            bg: $(game::hud.band)
+            border-width: $(game::hud.outline-width)
+            border-color: $(game::hud.outline)
+            clip-children: true
+            col {
+                position: "absolute"
+                inset-top: 12px
+                width: 100%
+                align-items: "center"
+                hud::CompassBar(heading: "NE 042°", labels: ["Relay", "Gate"])
+            }
+            hud::ThreatRing(show_guide: true) {
+                root { position: "absolute"; inset-left: 50% - 56px; inset-top: 102px }
+            }
+            hud::NameplatePool(plates: [
+                { id: "iris-plate", name: "Iris", x: 168, y: 94, health: 0.76, shield: 0.24 },
+                { id: "warden-plate", name: "Gate Warden", x: 705, y: 75, health: 0.52, shield: 0.1, hostile: true, elite: true },
+            ])
+            hud::WorldMarkerPool
+            hud::DamageNumberPool
+            hud::ResourceBar(label: "Health") {
+                root { position: "absolute"; inset-start: 16px; inset-bottom: 16px }
+            }
+            hud::CombatFeed { root { position: "absolute"; inset-end: 16px; inset-top: 124px } }
+        }
+        row {
+            gap: 12px
+            align-items: "start"
+            flex-wrap: "wrap"
+            col {
+                class: "hud-story-column"
+                flex-basis: 244px
+                hud::MinimapFrame(coordinates: f"E 128 · N 064 · {zoom}×", can_zoom_out: zoom > 1, can_zoom_in: zoom < 3) {
+                    on zoom_in => set zoom = min(3, zoom + 1)
+                    on zoom_out => set zoom = max(1, zoom - 1)
+                    slot map {
+                        box {
+                            position: "absolute"
+                            inset: 0px
+                            bg: $(game::hud.local-row)
+                            box {
+                                position: "absolute"
+                                inset-left: 18%
+                                inset-top: 20%
+                                width: 64%
+                                height: 62%
+                                border-width: 1px
+                                border-color: $(game::hud.outline)
+                                radius: 4px
+                            }
+                            box {
+                                position: "absolute"
+                                inset-left: 44%
+                                inset-top: 40%
+                                width: 12px * zoom
+                                height: 12px * zoom
+                                radius: 6 * zoom
+                                bg: $(game::hud.accent)
+                            }
+                        }
+                    }
+                }
+                hud::TouchControls(
+                    actions: [{ id: "dash", label: "Dash" }, { id: "ping", label: "Ping" }], stick_x: 0.38, stick_y: -0.46,
+                ) { on activate(id) => emit activate_touch(id) }
+            }
+            col {
+                class: "hud-story-column"
+                flex-basis: 332px
+                hud::CrossHotbar(
+                    active: Right,
+                    left: { north: { id: "heal", label: "Heal" }, west: { id: "ward", label: "Ward" },
+                        east: { id: "roll", label: "Roll" }, south: { id: "ping", label: "Ping" } },
+                    right: { north: { id: "arc", label: "Arc", cooldown: 0.65 }, west: { id: "bolt", label: "Bolt" },
+                        east: { id: "snare", label: "Snare", cooldown: 0.35 }, south: { id: "strike", label: "Strike" } },
+                ) { on activate(trigger, ability) => emit activate_ability(trigger: trigger, ability: ability) }
+                hud::ChatOverlay(messages: messages, draft <=> draft, open: true) {
+                    on send(message) => {
+                        let next: hud::ChatMessage = { id: f"msg-{message_seq}", author: "You", body: message }
+                        set messages = [...messages, next]
+                        set message_seq = message_seq + 1
+                        set draft = ""
+                    }
+                }
+            }
+            box {
+                flex-basis: 268px
+                flex-grow: 1
+                height: 220px
+                bg: $(game::hud.band)
+                hud::SeatModalHost(open: paused, title: "Player 2 paused") {
+                    slot content {
+                        col {
+                            padding: 12px
+                            gap: 8px
+                            HudLabel(label: "Player 2", heading: true)
+                            button {
+                                key: "hud-story-pause"
+                                class: "hud-story-button"
+                                label: "Pause pane"
+                                on click => set paused = true
+                            }
+                        }
+                    }
+                    slot modal {
+                        button {
+                            key: "hud-story-resume"
+                            class: "hud-story-button"
+                            label: "Resume"
+                            on click => set paused = false
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
