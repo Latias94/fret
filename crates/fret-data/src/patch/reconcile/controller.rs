@@ -230,7 +230,13 @@ pub(super) fn resolve_row_template<'a>(
         .rfind(|(_, Property(property, ..))| property == "row-template")
         .and_then(|(_, Property(_, _, span))| *span)
         .unwrap_or(node.span);
-    program.scoped_entry_template_name(span.file_id, name)
+    program
+        .scoped_entry_template_name(span.file_id, name)
+        .or_else(|| {
+            (span.file_id != 0 && name.contains("::"))
+                .then(|| program.scoped_entry_template_name(0, name))
+                .flatten()
+        })
 }
 
 #[doc(hidden)]

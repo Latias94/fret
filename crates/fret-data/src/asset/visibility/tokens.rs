@@ -69,18 +69,36 @@ impl TokenLinks {
             .collect::<Vec<_>>();
 
         let mut links = Self::default();
+        let entry_tokens: FxHashSet<_> = source
+            .module_scope(0)
+            .into_iter()
+            .flat_map(|scope| {
+                scope
+                    .bindings(SymbolKind::Token)
+                    .map(|(_, symbol)| symbol.span)
+            })
+            .collect();
         let mut canonical_count = FxHashMap::default();
+        let mut entry_canonical_count = FxHashMap::default();
         for token in tokens.iter().filter(|token| token.is_module_definition()) {
-            let name = source.qualified_token(token.node.span.file_id, &token.node.tag);
-            *canonical_count.entry(SmolStr::from(name)).or_insert(0usize) += 1;
+            let name =
+                SmolStr::from(source.qualified_token(token.node.span.file_id, &token.node.tag));
+            *canonical_count.entry(name.clone()).or_insert(0usize) += 1;
+            if entry_tokens.contains(&token.node.span) {
+                *entry_canonical_count.entry(name).or_insert(0usize) += 1;
+            }
         }
-        let mut base_by_package = FxHashMap::default();
+        let mut base_by_package: FxHashMap<(SmolStr, SmolStr), PaletteChoice> =
+            FxHashMap::default();
         let companion_imports = companion_imports(source);
         for token in tokens.iter().filter(|token| token.is_module_definition()) {
             let node = token.node;
             let file = node.span.file_id;
             let canonical = SmolStr::from(source.qualified_token(file, &node.tag));
-            let path = if canonical_count[&canonical] == 1 {
+            let is_entry = entry_tokens.contains(&node.span);
+            let path = if canonical_count[&canonical] == 1
+                || (is_entry && entry_canonical_count.get(&canonical).copied() == Some(1))
+            {
                 canonical.clone()
             } else {
                 token.internal_path(source)
@@ -91,10 +109,22 @@ impl TokenLinks {
                     links.host_defaults.insert(node.tag.clone(), path.clone());
                 }
                 if node.exported {
-                    insert_unique(
+                    let priority = if is_entry
+                        || companion_imports
+                            .get(&file)
+                            .is_some_and(|&(_, selected)| selected)
+                    {
+                        PalettePriority::Entry
+                    } else {
+                        PalettePriority::Module
+                    };
+                    PaletteChoice {
+                        priority,
+                        path: Some(path.clone()),
+                    }
+                    .insert(
                         &mut base_by_package,
                         palette_key(source, file, canonical.clone()),
-                        path.clone(),
                     );
                 }
                 if node.visibility() == Visibility::Public
@@ -103,6 +133,57 @@ impl TokenLinks {
                     links
                         .companions
                         .bind(root, canonical, &node.tag, path, selected_by_entry);
+                }
+            }
+        }
+
+        let mut entry_companions: FxHashMap<(SmolStr, SmolStr), Option<SmolStr>> =
+            FxHashMap::default();
+        for token in tokens
+            .iter()
+            .filter(|token| token.is_module_definition() && token.theme.is_none())
+        {
+            let node = token.node;
+            let file = node.span.file_id;
+            if node.visibility() == Visibility::Public
+                && let Some(&(root, true)) = companion_imports.get(&file)
+                && let Some(path) = links.paths.get(&node.span)
+            {
+                let canonical = SmolStr::from(source.qualified_token(file, &node.tag));
+                insert_unique(
+                    &mut entry_companions,
+                    (root.into(), canonical),
+                    path.clone(),
+                );
+            }
+        }
+        for token in tokens
+            .iter()
+            .filter(|token| token.is_module_definition() && token.theme.is_none())
+        {
+            let node = token.node;
+            let file = node.span.file_id;
+            if node.visibility() == Visibility::Public
+                && let Some(&(root, false)) = companion_imports.get(&file)
+            {
+                let canonical = SmolStr::from(source.qualified_token(file, &node.tag));
+                let winner = entry_companions
+                    .get(&(root.into(), canonical.clone()))
+                    .or_else(|| {
+                        (!root.is_empty()).then(|| {
+                            entry_companions.get(&(SmolStr::default(), canonical.clone()))
+                        })?
+                    })
+                    .and_then(Option::as_ref);
+                if let Some(winner) = winner {
+                    links.paths.insert(node.span, winner.clone());
+                    links.shadowed.insert(node.span);
+                    let key = palette_key(source, file, canonical);
+                    PaletteChoice {
+                        priority: PalettePriority::Entry,
+                        path: Some(winner.clone()),
+                    }
+                    .insert(&mut base_by_package, key);
                 }
             }
         }
@@ -183,7 +264,18 @@ impl TokenLinks {
                     .module_scope(file)
                     .and_then(|scope| scope.resolve(SymbolKind::Token, &node.tag))
                     .and_then(|symbol| links.paths.get(&symbol.span));
-                base.cloned().unwrap_or_else(|| {
+                base.or_else(|| {
+                    theme
+                        .exported
+                        .then(|| {
+                            base_by_package
+                                .get(&key)
+                                .and_then(|choice| choice.path.as_ref())
+                        })
+                        .flatten()
+                })
+                .cloned()
+                .unwrap_or_else(|| {
                     format_smolstr!(
                         "$@palette:{:?}:{:?}::{}",
                         source.dependencies[file as usize].uri.as_str(),
@@ -194,7 +286,7 @@ impl TokenLinks {
             } else if approved {
                 base_by_package
                     .get(&key)
-                    .and_then(Option::as_ref)
+                    .and_then(|choice| choice.path.as_ref())
                     .cloned()
                     .or_else(|| {
                         let root = companion_root(&dependency.uri)?;
@@ -396,13 +488,22 @@ impl CompanionPalettes {
                 (projection, default) => projection.or(default),
             }
         };
+        let pick = |root: &str| {
+            let primary = lookup(root);
+            let entry_relative =
+                lookup("").filter(|choice| choice.priority == PalettePriority::Entry);
+            match (primary, entry_relative) {
+                (Some(primary), Some(entry)) if entry.priority > primary.priority => Some(entry),
+                (primary, entry) => primary.or(entry),
+            }
+        };
         let choice = match uri.package_id() {
             Some("@fret-ui/stories") => match uri.rel_path().split('/').next()? {
-                "app" => lookup("@fret-ui/app"),
-                "studio" => lookup("@fret-ui/studio"),
+                "app" => pick("@fret-ui/app"),
+                "studio" => pick("@fret-ui/studio"),
                 _ => None,
             },
-            Some(package) => lookup(package),
+            Some(package) => pick(package),
             None if uri.scheme().is_none() => std::iter::successors(Some(uri.as_str()), |path| {
                 (!path.is_empty()).then(|| path.rsplit_once('/').map_or("", |(dir, _)| dir))
             })
