@@ -681,7 +681,7 @@ impl Scan<'_> {
             (File | Theme, "layer") => Layer,
             (File, "keyframes") => Timeline,
             (File, "template") => Template,
-            (File | Theme | Layer, "style") => {
+            (File | Theme | Layer | Template, "style") => {
                 self.styles += 1;
                 self.limits
                     .check(SandboxLimit::StyleRules, self.styles, span)?;

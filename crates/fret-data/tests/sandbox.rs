@@ -2182,3 +2182,21 @@ template Main { box &sender }"#,
         );
     }
 }
+
+#[test]
+fn sandbox_allows_template_node_cue_and_transition_directives() {
+    let source = r#"@fret(1)
+template Main {
+    box {
+        @cue(click, "ui/click", haptic: "light")
+        @transition(bg, 120ms, "ease-out")
+        text("Ready")
+    }
+}"#;
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut policy = policy();
+    policy.allow_asset("ui/click");
+    let mounted = mount(source, &mut tree, &mut store, &policy);
+    assert_eq!(tree.children(mounted.root()).len(), 1);
+}
