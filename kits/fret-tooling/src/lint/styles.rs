@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use fret_core::NodeStyle;
+use fret_core::{NodeStyle, layout::Length};
 use fret_data::{
     BlueprintEntry, BlueprintNode, PropExpr, SourceSpan, UiBlueprint, UiValue, ValueKind,
     schema::{Members, Type, TypeGraph},
@@ -567,6 +567,69 @@ impl<'a> SkinLint<'a> {
         }
     }
 
+    /// W143: A fixed pixel `line-height` paired with a scalable `rem` `font-size` causes
+    /// overlapping lines under WCAG 2x text scaling (`--text-scale 2`).
+    pub(super) fn fixed_line_height_with_scalable_font(
+        &mut self,
+        index: &StyleIndex<'a>,
+        palettes: &Palettes,
+    ) {
+        let emit = |this: &mut Self, lh: &BlueprintEntry, font: &BlueprintEntry| {
+            let mut item = this.warning(
+                lh.span,
+                "W143_FIXED_LINE_HEIGHT_WITH_SCALABLE_FONT",
+                "fixed pixel `line-height` with a scalable `rem` `font-size` causes overlapping lines at 2x text scale",
+                "use a relative multiplier such as `\"1.4x\"` or `\"normal\"` so line height scales with text",
+            );
+            item.related_spans.push(this.related(
+                font.span,
+                "This scalable `rem` `font-size` grows with root text scale",
+            ));
+            this.warn_once(item);
+        };
+        for style in descendants(&self.blueprint.declarations).filter(|node| node.tag == "style") {
+            if let Some(lh) = style_prop(style, "line-height").filter(|e| is_fixed_px_length(e))
+                && let Some(font) = style_prop(style, "font-size")
+                    .filter(|e| entry_is_rem_length(self.blueprint, palettes, e, 0))
+            {
+                emit(self, lh, font);
+            }
+        }
+        for template in self.blueprint.declarations("template") {
+            for node in descendants(&template.children) {
+                if matches!(
+                    node.tag.as_str(),
+                    "style"
+                        | "on"
+                        | "if"
+                        | "else-if"
+                        | "else"
+                        | "for"
+                        | "match"
+                        | "match-arm"
+                        | "slot"
+                        | "@root"
+                        | "state"
+                        | "computed"
+                        | "tokens"
+                        | "theme"
+                ) {
+                    continue;
+                }
+                let styles = index.for_node(node);
+                if let Some(lh) = styles
+                    .definite_property("line-height")
+                    .filter(|e| is_fixed_px_length(e))
+                    && let Some(font) = styles
+                        .definite_property("font-size")
+                        .filter(|e| entry_is_rem_length(self.blueprint, palettes, e, 0))
+                {
+                    emit(self, lh, font);
+                }
+            }
+        }
+    }
+
     pub(super) fn enum_selector_variants(&mut self, types: &TypeGraph) {
         for style in descendants(&self.blueprint.declarations).filter(|node| node.tag == "style") {
             let file_id = style.span.file_id;
@@ -985,5 +1048,56 @@ fn inset_offset_axes(
             (x, y)
         }
         _ => (false, false),
+    }
+}
+
+fn is_fixed_px_length(entry: &BlueprintEntry) -> bool {
+    matches!(
+        entry.value,
+        PropExpr::Literal(UiValue::Length(Length::Px(px))) if px.is_finite() && px > 0.0
+    )
+}
+
+fn entry_is_rem_length(
+    blueprint: &UiBlueprint,
+    palettes: &Palettes,
+    entry: &BlueprintEntry,
+    depth: usize,
+) -> bool {
+    match &entry.value {
+        PropExpr::Literal(UiValue::Length(Length::Rem(rem))) => rem.is_finite() && *rem > 0.0,
+        PropExpr::Token(name) if depth < 16 => {
+            let canonical = blueprint.canonical_token(entry.span.file_id, name);
+            let local: Vec<_> = blueprint
+                .declarations("tokens")
+                .flat_map(|block| &block.children)
+                .filter(|token| {
+                    blueprint.canonical_token(token.span.file_id, &token.tag) == canonical
+                        && (token.exported || token.span.file_id == entry.span.file_id)
+                })
+                .filter_map(|token| token.arg(0))
+                .collect();
+            if !local.is_empty() {
+                return local
+                    .into_iter()
+                    .any(|value| entry_is_rem_length(blueprint, palettes, value, depth + 1));
+            }
+            let Some(variants) = blueprint
+                .dependencies
+                .get(entry.span.file_id as usize)
+                .and_then(|dep| palette_for(&dep.uri, |scope| palettes.get(scope)))
+            else {
+                return false;
+            };
+            variants.iter().any(|palette| {
+                palette
+                    .declarations("tokens")
+                    .flat_map(|block| &block.children)
+                    .find(|token| token.tag == *name)
+                    .and_then(|token| token.arg(0))
+                    .is_some_and(|value| entry_is_rem_length(palette, palettes, value, depth + 1))
+            })
+        }
+        _ => false,
     }
 }

@@ -21,7 +21,7 @@ style (.app-kbd-label) {
     font-features: "liga=0, calt=0"
     font-size: $(font.size-sm)
     font-variant-numeric: "tabular"
-    line-height: 18px
+    line-height: "1.3846154x"
     text-align: "center"
     text-direction: "ltr"
     wrap: false

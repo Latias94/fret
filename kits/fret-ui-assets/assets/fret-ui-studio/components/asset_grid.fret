@@ -84,7 +84,7 @@ style (.studio-asset-type) {
     bg: $(surface.elevated)
     font-family: $(font.ui)
     font-size: $(font.size-sm)
-    line-height: 16px
+    line-height: "1.4545455x"
     color: $(text.secondary)
     wrap: false
     text-overflow: "ellipsis"
@@ -98,7 +98,7 @@ style (.studio-asset-caption) {
     font-family: $(font.ui)
     font-size: $(font.size-sm)
     font-weight: 500
-    line-height: 18px
+    line-height: "1.6363636x"
     vertical-align: "center"
     color: $(text.primary)
     wrap: false

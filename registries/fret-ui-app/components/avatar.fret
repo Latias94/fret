@@ -31,8 +31,8 @@ export template Avatar {
         class: "app-avatar"
         role: "img"
         aria-label: label
-        width: size
-        height: size
+        width: max(size * 1px, 2rem)
+        height: max(size * 1px, 2rem)
         text &avatar_initials @part(initials) {
             key: "avatar_initials"
             class: "app-avatar-initials"

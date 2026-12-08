@@ -355,7 +355,7 @@ layer components {
         font-size: $(font.size-sm)
         text-box-trim: "cap-alphabetic"
         font-weight: 600
-        line-height: 18px
+        line-height: "1.6363636x"
         text-align: "center"
         vertical-align: "center"
         wrap: false
@@ -372,7 +372,7 @@ layer components {
         font-size: $(font.size-sm)
         text-box-trim: "cap-alphabetic"
         font-variant-numeric: "tabular"
-        line-height: 18px
+        line-height: "1.6363636x"
         text-direction: "ltr"
         text-align: "end"
         vertical-align: "center"

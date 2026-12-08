@@ -65,7 +65,7 @@ style (.studio-gallery) {
     bg: $(surface.base)
 }
 style (.studio-gallery-masthead) {
-    height: 44px
+    min-height: 44px
     flex-shrink: 0
     align-items: "center"
     gap: $(space.lg)
@@ -79,21 +79,21 @@ style (.studio-gallery-title) {
     font-family: $(font.ui)
     font-size: $(font.size-lg)
     font-weight: 600
-    line-height: 20px
+    line-height: "1.25x"
     color: $(text.primary)
     wrap: false
 }
 style (.studio-gallery-kicker) {
     font-family: $(font.mono)
     font-size: $(font.size-sm)
-    line-height: 18px
+    line-height: "1.6363636x"
     color: $(text.secondary)
     wrap: false
 }
 style (.studio-gallery-value) {
     font-family: $(font.mono)
     font-size: $(font.size-sm)
-    line-height: 18px
+    line-height: "1.6363636x"
     color: $(text.primary)
     wrap: false
 }

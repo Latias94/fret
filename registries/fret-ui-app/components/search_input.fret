@@ -43,7 +43,7 @@ style (.app-search-count) {
     font-family: $(font.ui)
     font-size: $(font.size-sm)
     font-variant-numeric: "tabular"
-    line-height: 20px
+    line-height: "1.53846154x"
     wrap: false
 }
 style (.app-search-clear) {

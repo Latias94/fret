@@ -79,7 +79,7 @@ style (.studio-dock-label) {
     min-width: 0px
     font-family: $(font.ui)
     font-size: $(font.size-md)
-    line-height: 20px
+    line-height: "1.6666667x"
     font-weight: 500
     color: $(text.primary)
     wrap: false
