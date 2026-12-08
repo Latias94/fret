@@ -464,10 +464,19 @@ impl CompanionPalettes {
             },
             path: Some(path),
         };
+        let unaliased = projected == role.as_str();
         choice.insert(&mut self.projections, (root.into(), projected));
         choice.insert(&mut self.roles, (root.into(), role.clone()));
         if root.starts_with("@fret-ui/") {
-            choice.insert(&mut self.relative_roles, role.clone());
+            let relative_choice = if unaliased {
+                choice
+            } else {
+                PaletteChoice {
+                    priority: PalettePriority::Module,
+                    path: choice.path,
+                }
+            };
+            relative_choice.insert(&mut self.relative_roles, role.clone());
         }
     }
 
@@ -494,12 +503,7 @@ impl CompanionPalettes {
                 (primary, entry) => primary.or(entry),
             }
         };
-        let choice = match uri.package_id() {
-            Some("@fret-ui/stories") => match uri.rel_path().split('/').next()? {
-                "app" => pick("@fret-ui/app"),
-                "studio" => pick("@fret-ui/studio"),
-                _ => None,
-            },
+        let choice = match companion_package(uri) {
             Some(package) => pick(package),
             None if uri.scheme().is_none() => std::iter::successors(Some(uri.as_str()), |path| {
                 (!path.is_empty()).then(|| path.rsplit_once('/').map_or("", |(dir, _)| dir))
@@ -567,10 +571,22 @@ fn insert_unique<K: Eq + std::hash::Hash>(
         .or_insert(Some(path));
 }
 
+fn companion_package(uri: &AssetUri) -> Option<&str> {
+    match uri.package_id() {
+        Some("@fret-ui/stories") => match uri.rel_path().split('/').next()? {
+            "app" => Some("@fret-ui/app"),
+            "studio" => Some("@fret-ui/studio"),
+            _ => None,
+        },
+        other => other,
+    }
+}
+
 fn palette_key(source: &UiBlueprint, file: u32, name: SmolStr) -> (SmolStr, SmolStr) {
     let uri = &source.dependencies[file as usize].uri;
     (
         companion_root(uri)
+            .or_else(|| companion_package(uri))
             .unwrap_or_else(|| uri.package_scope())
             .into(),
         name,

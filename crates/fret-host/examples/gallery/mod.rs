@@ -1402,7 +1402,13 @@ fn mount_story_catalog(
     let mut commands = Vec::new();
     for (index, story) in catalog.iter().enumerate() {
         let id = SurfaceId(4 + u64::try_from(index)?);
-        let (ui, mount) = mount_story(id, story)?;
+        let (ui, mount) = mount_story(id, story).map_err(|error| {
+            format!(
+                "story `{}` ({}): {error}",
+                story.header.id,
+                story.uri.as_str()
+            )
+        })?;
         let action = format!("{OPEN_STORY}{}", story.header.id);
         let label = format!("Open story: {}", story.header.title);
         commands.push((action.clone(), label));

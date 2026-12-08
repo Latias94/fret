@@ -339,7 +339,7 @@ export template Status {
 "#,
                 9,
                 1,
-                "duplicate template `labels::Status`",
+                "duplicate template `Status`",
             ),
             (
                 r#"

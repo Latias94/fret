@@ -299,9 +299,9 @@ template InspectorNumber {
                 }
             }
         } else {
-            text &handle @part(handle) {
+            text &handle @part(handle) @class(x, lower(handle) == "x") @class(y, lower(handle) == "y") @class(z, lower(handle) == "z") @class(w, lower(handle) == "w") {
                 key: "handle"
-                class: f"workbench-handle {lower(handle)}"
+                class: "workbench-handle"
                 value: handle
             }
         }
