@@ -807,6 +807,18 @@ impl DragNumber {
         }
         if let Some(input) = control.part(INPUT) {
             self.ensure_editor(tree, input);
+            if !control.waiting_for_receipt()
+                && !pseudo.contains(PseudoState::READ_ONLY)
+                && tree.pseudo_state(input).contains(PseudoState::READ_ONLY)
+            {
+                projector.project(
+                    tree,
+                    control.spec,
+                    input,
+                    Some(INPUT),
+                    number_projection(pseudo, state, scrubbing),
+                );
+            }
             let editable = control.writable()
                 && tree.can_interact_in(
                     tree.interaction_root(input),

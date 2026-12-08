@@ -223,17 +223,57 @@ impl Typewriter {
             projector.project(tree, &SPEC, text_node, Some(TEXT), text_proj);
         }
         if let Some(advance) = control.part(ADVANCE) {
-            projector.project(
-                tree,
-                &SPEC,
-                advance,
-                Some(ADVANCE),
-                Projection {
-                    state: Some(state),
-                    ..Projection::default()
-                },
-            );
+            let mut adv_proj = Projection {
+                state: Some(state),
+                ..Projection::default()
+            };
+            adv_proj.semantics.actions = crate::projector::activatable(true);
+            projector.project(tree, &SPEC, advance, Some(ADVANCE), adv_proj);
         }
+    }
+
+    pub(in crate::runtime) fn activate_semantic(
+        runtime: &mut BaseRuntime,
+        tree: &mut UiTree,
+        id: ControlId,
+        surface: fret_core::NodeId,
+        target: fret_core::NodeId,
+        seat: SeatId,
+    ) -> bool {
+        let (completed_now, emit_advance) = {
+            let Some(control) = runtime.controls.get_mut(id) else {
+                return false;
+            };
+            let Behavior::Typewriter(tw) = &mut control.behavior else {
+                return false;
+            };
+            if !tw.is_complete() {
+                tw.reveal_all();
+                let first_complete = !tw.completed_emitted;
+                tw.completed_emitted = true;
+                (first_complete, false)
+            } else if !tw.advance_requested {
+                tw.advance_requested = true;
+                (false, true)
+            } else {
+                (false, false)
+            }
+        };
+        runtime.timed.remove(&id);
+        let origin = EditOrigin {
+            target,
+            surface,
+            seat,
+            source: ChangeSource::Programmatic,
+        };
+        if completed_now {
+            let _ = runtime.emit_control_action(tree, id, origin, "complete", None);
+        }
+        if emit_advance {
+            let _ = runtime.emit_control_action(tree, id, origin, "advance", None);
+        }
+        runtime.project(tree, id);
+        completed_now || emit_advance
     }
 
     pub(in crate::runtime) fn route(

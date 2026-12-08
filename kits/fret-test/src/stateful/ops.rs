@@ -63,6 +63,12 @@ pub enum UiOp {
     OpenMatchedLayer,
     ResizeAnchor(u8),
     GestureStorm(u8),
+    SeatStorm(u8),
+    DragReloadEscape(u8),
+    VirtualFilterCycle(u8),
+    TogglePreferences(u8),
+    ImeExternalReplace(u8),
+    AccessKitAction(u8),
 }
 
 impl<'a> Arbitrary<'a> for UiOp {
@@ -76,6 +82,12 @@ impl<'a> Arbitrary<'a> for UiOp {
             35 => return Ok(OpenMatchedLayer),
             36 => return Ok(ResizeAnchor(byte(input)?)),
             37 => return Ok(GestureStorm(byte(input)?)),
+            38 => return Ok(SeatStorm(byte(input)?)),
+            39 => return Ok(DragReloadEscape(byte(input)?)),
+            40 => return Ok(VirtualFilterCycle(byte(input)?)),
+            41 => return Ok(TogglePreferences(byte(input)?)),
+            42 => return Ok(ImeExternalReplace(byte(input)?)),
+            43 => return Ok(AccessKitAction(byte(input)?)),
             _ => {}
         }
         Ok(match opcode % 35 {

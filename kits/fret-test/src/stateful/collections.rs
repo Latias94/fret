@@ -150,6 +150,176 @@ template ListRow {
         self.sync(ui, &frame);
     }
 
+    pub(super) fn filter_cycle(
+        &mut self,
+        ui: &mut FretTester,
+        mode: u8,
+        observed: &mut Observations,
+    ) {
+        if self.model.is_empty() {
+            let restored: Vec<Row> = (0..12)
+                .map(|i| {
+                    let id = self.next;
+                    self.next += 1;
+                    Row {
+                        id,
+                        size: 12.0 + f64::from(i % 5),
+                    }
+                })
+                .collect();
+            let sizes: Vec<f64> = restored.iter().map(|row| row.size).collect();
+            let mut frame = self.axis.begin_frame(0.0, LIST_HEIGHT, ScrollAnchor::Start);
+            self.axis
+                .splice(0..0, BandInsert::Variable(&sizes), &mut frame)
+                .unwrap();
+            self.model = restored;
+            self.offset = 0.0;
+            self.sync(ui, &frame);
+        }
+        if self.pin.is_none() && self.model.len() >= 8 {
+            // Pin an offscreen row when possible so persisted pins survive filter cycles.
+            let visible = self.visible();
+            self.pin = self
+                .model
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(idx, _)| !visible.contains(idx))
+                .map(|(_, row)| row.id)
+                .or_else(|| self.model.last().map(|row| row.id));
+        }
+
+        if mode.is_multiple_of(2) {
+            // Full A -> empty -> subset B -> full A cycle verifying anchor and pin stability.
+            let saved_model = self.model.clone();
+            let saved_offset = self.offset;
+            let saved_pin = self.pin;
+            let saved_visible = self.visible();
+
+            let mut empty_frame =
+                self.axis
+                    .begin_frame(self.offset, LIST_HEIGHT, ScrollAnchor::Start);
+            self.axis
+                .splice(
+                    0..self.model.len(),
+                    BandInsert::Variable(&[]),
+                    &mut empty_frame,
+                )
+                .unwrap();
+            self.model.clear();
+            self.offset = 0.0;
+            self.pin = None;
+            self.sync(ui, &empty_frame);
+            assert_eq!(
+                self.axis.total_size(),
+                0.0,
+                "empty filtered list kept non-zero extent"
+            );
+            assert_eq!(
+                self.pool.slots().filter(|(k, _)| k.is_some()).count(),
+                0,
+                "empty filtered list kept bound slots"
+            );
+            ui.pump(std::time::Duration::from_millis(8)).unwrap();
+            ui.assert_surface_invariants();
+
+            let subset: Vec<Row> = saved_model
+                .iter()
+                .enumerate()
+                .filter(|(idx, row)| idx % 2 == 0 || Some(row.id) == saved_pin)
+                .map(|(_, row)| *row)
+                .collect();
+            let subset_sizes: Vec<f64> = subset.iter().map(|row| row.size).collect();
+            let mut b_frame = self.axis.begin_frame(0.0, LIST_HEIGHT, ScrollAnchor::Start);
+            self.axis
+                .splice(0..0, BandInsert::Variable(&subset_sizes), &mut b_frame)
+                .unwrap();
+            self.model = subset;
+            self.offset = 0.0;
+            self.pin = saved_pin.filter(|id| self.model.iter().any(|row| row.id == *id));
+            self.sync(ui, &b_frame);
+            ui.pump(std::time::Duration::from_millis(8)).unwrap();
+            ui.assert_surface_invariants();
+
+            let full_sizes: Vec<f64> = saved_model.iter().map(|row| row.size).collect();
+            let mut a_frame = self.axis.begin_frame(0.0, LIST_HEIGHT, ScrollAnchor::Start);
+            self.axis
+                .splice(
+                    0..self.model.len(),
+                    BandInsert::Variable(&full_sizes),
+                    &mut a_frame,
+                )
+                .unwrap();
+            self.model = saved_model;
+            self.pin = saved_pin;
+            self.offset = saved_offset.min(self.limit());
+            let restore_frame =
+                self.axis
+                    .begin_frame(self.offset, LIST_HEIGHT, ScrollAnchor::Start);
+            self.sync(ui, &restore_frame);
+            assert_eq!(
+                self.visible(),
+                saved_visible,
+                "A -> empty -> B -> A filter cycle drifted visible anchor rows"
+            );
+        } else if self.model.len() >= 8 {
+            // Incremental filter keeping pinned row and restoring scroll anchor.
+            let anchor = self.anchor();
+            let filtered: Vec<Row> = self
+                .model
+                .iter()
+                .enumerate()
+                .filter(|(idx, row)| idx % 3 != 1 || Some(row.id) == self.pin)
+                .map(|(_, row)| *row)
+                .collect();
+            let sizes: Vec<f64> = filtered.iter().map(|row| row.size).collect();
+            let mut frame = self
+                .axis
+                .begin_frame(self.offset, LIST_HEIGHT, ScrollAnchor::Start);
+            self.axis
+                .splice(
+                    0..self.model.len(),
+                    BandInsert::Variable(&sizes),
+                    &mut frame,
+                )
+                .unwrap();
+            self.model = filtered;
+            let _ = self.restore(anchor, 0);
+            let settled_frame =
+                self.axis
+                    .begin_frame(self.offset, LIST_HEIGHT, ScrollAnchor::Start);
+            self.sync(ui, &settled_frame);
+        } else {
+            let add_count = 12 - self.model.len();
+            let added: Vec<Row> = (0..add_count)
+                .map(|i| {
+                    let id = self.next;
+                    self.next += 1;
+                    Row {
+                        id,
+                        size: 12.0 + ((i as u32) % 5) as f64,
+                    }
+                })
+                .collect();
+            let sizes: Vec<f64> = added.iter().map(|row| row.size).collect();
+            let anchor = self.anchor();
+            let mut frame = self
+                .axis
+                .begin_frame(self.offset, LIST_HEIGHT, ScrollAnchor::Start);
+            let end = self.model.len();
+            self.axis
+                .splice(end..end, BandInsert::Variable(&sizes), &mut frame)
+                .unwrap();
+            self.model.extend(added);
+            let _ = self.restore(anchor, end);
+            let settled_frame =
+                self.axis
+                    .begin_frame(self.offset, LIST_HEIGHT, ScrollAnchor::Start);
+            self.sync(ui, &settled_frame);
+        }
+        observed.virtual_filter_cycles += 1;
+    }
+
     fn anchor(&self) -> Option<(u32, f64)> {
         let first = *self.visible().first()?;
         Some((self.model[first].id, self.offset - self.prefix(first)))

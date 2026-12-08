@@ -129,6 +129,34 @@ impl FretTester {
         audit.replay(tree, self.root, &mut self.text, self.scale_factor);
     }
 
+    #[cfg(any(feature = "stateful", all(test, feature = "surface-audit")))]
+    pub(crate) fn dispatch_surface_audit_accesskit_action(
+        &mut self,
+        target: NodeId,
+        action: fret_a11y::accesskit::Action,
+        data: Option<fret_a11y::accesskit::ActionData>,
+    ) -> Option<bool> {
+        let audit = self.surface_audit.as_ref()?;
+        let target_node = audit.bridge.published_id(target)?;
+        let consumer = audit.consumer.as_ref()?;
+        consumer.state().node_by_tree_local_id(target_node, GRAFT)?;
+        let result = audit.bridge.action(
+            &mut self.tree,
+            fret_a11y::accesskit::ActionRequest {
+                action,
+                target_tree: GRAFT,
+                target_node,
+                data,
+            },
+        );
+        let handled = match result {
+            fret_a11y::ActionResult::Widget(request) => self.run_semantic_action(request),
+            fret_a11y::ActionResult::Handled | fret_a11y::ActionResult::TextEdited(_) => true,
+            _ => false,
+        };
+        Some(handled)
+    }
+
     /// Compares local border boxes on the tested surface against a full Taffy solve
     /// with empty layout and text caches. Open layers with unavailable sizing anchors
     /// can retain a previous fit and are excluded from this comparison.

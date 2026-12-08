@@ -135,6 +135,19 @@ pub enum Locator<'a> {
         part: &'static str,
         item_key: &'a str,
     },
+    /// A repeated part selected by zero-based mount order on a Base controller.
+    NthPart {
+        owner_key: &'a str,
+        part: &'static str,
+        index: usize,
+    },
+    /// A mounted virtual row on a `tree_view` controller identified by its logical row key.
+    TreeRow {
+        owner_key: &'a str,
+        row_key: &'a str,
+    },
+    /// A unique mounted Base controller matched by key, test-id, or canonical control tag.
+    Control(&'a str),
 }
 
 /// Sources and runtime descriptors for one skin. Logical endpoint names are shared by suites.

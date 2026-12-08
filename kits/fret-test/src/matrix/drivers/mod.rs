@@ -7,12 +7,12 @@ mod menu;
 mod overlay;
 mod studio;
 
-pub use collection::CollectionDriver;
+pub use collection::{CarouselDriver, CollectionDriver, TabsDriver};
 pub use form::FormDriver;
-pub use game::MultiSeatDriver;
+pub use game::{InputCaptureDriver, MultiSeatDriver, SlotTransferDriver, TypewriterDriver};
 pub use menu::MenuDriver;
 pub use overlay::OverlayDriver;
-pub use studio::ScrubberDriver;
+pub use studio::{ScrubberDriver, TreeViewDriver};
 
 use std::collections::HashSet;
 

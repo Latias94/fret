@@ -43,4 +43,12 @@ pub struct Observations {
     pub edit_commits: usize,
     pub edit_cancels: usize,
     pub retired_edit_occupants: usize,
+    pub seat_storms: usize,
+    pub seat_disconnects: usize,
+    pub drag_reload_escapes: usize,
+    pub virtual_filter_cycles: usize,
+    pub preference_toggles: usize,
+    pub preference_toggles_with_overlay: usize,
+    pub ime_external_replaces: usize,
+    pub accesskit_actions: usize,
 }
