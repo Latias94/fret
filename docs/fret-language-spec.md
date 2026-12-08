@@ -2,7 +2,7 @@
 
 ## 1. Lexical envelope and EBNF
 
-This document defines the source grammar selected by `@fret(1)`, its observable behavior, and the data contracts required to check, edit, distribute and mount a document. “Must” is a conformance requirement. A grammar revision selects syntax. A descriptor schema ID selects a wire shape. Neither identifies a package build.
+This document defines the frozen `@fret(1)` source grammar, its observable behavior, and the data contracts required to check, edit, distribute and mount a document. “Must” is a conformance requirement. A grammar revision selects syntax. A descriptor schema ID selects a wire shape. Package builds have their own identities.
 
 | Owner | Contract |
 |---|---|
@@ -12,9 +12,7 @@ This document defines the source grammar selected by `@fret(1)`, its observable 
 | `fret-core` and renderers | Settle input, Presence, incremental layout, text and semantics on one retained SoA `UiTree`. Extract one `DrawList` ABI for CPU and GPU. The caller owns the pass, resources, platform services, model, accepted edits and Undo. |
 | `fret-tooling`, `fret-lsp`, `fret-bindgen` | Consume the same linked graph, effective property tables and diagnostics as mount. A tag's capitalization, a selector, a preview or generated Rust cannot introduce an authoring permission. |
 
-Time, preferences, seats, assets, authorization and receipts are injected. A document cannot acquire ambient clocks, files, windows or native adapters. The permanent exclusions are tree combinators and `:has()`, embedded script VMs, closures, arbitrary loops or imperative callbacks, authored controller logic, deep private-node patches, implicit truthiness or evaluating strings as code, per-frame rebuild identity or arbitrary bidirectional graphs, and custom backends or executable shader code in source. The extension seams are data-only tag descriptors, host-registered materials, `host_slot` and `render_slot`. The budgets and runtime ownership model also apply to extensions. [Architecture](architecture.md) and [Core contracts](contracts.md)
-
-Non-normative scope note. `stagger`, `@stop(track)`, static integer range guards in `match`, and same-name field shorthand are deferred pending corpus evidence for additive syntax.
+Time, preferences, seats, assets, authorization and receipts are injected. A document cannot acquire ambient clocks, files, windows or native adapters. The permanent exclusions are tree combinators and `:has()`, embedded script VMs, closures, mutable globals, recursion, arbitrary loops or imperative callbacks, authored controller logic, deep private-node patches, implicit truthiness or evaluating strings as code, per-frame rebuild identity or arbitrary bidirectional graphs, and custom backends or executable shader code in source. The extension seams are data-only tag descriptors, host-registered materials, `host_slot` and `render_slot`. The budgets and runtime ownership model also apply to extensions. [Architecture](architecture.md) | [Core contracts](contracts.md)
 
 ### 1.1 Revision envelope
 
@@ -28,8 +26,8 @@ Use maximal munch in the active lexer mode. Every leaf holds its original half-o
 
 | Class | Recognition |
 |---|---|
-| `IDENT` | `[A-Za-z_][A-Za-z0-9_]*`. Keywords are spelling tests in context. `V` is a value identifier `[a-z][a-z0-9]*(?:_[a-z0-9]+)*`, `T` a type identifier `[A-Z][A-Za-z0-9]*`, `Id` either. `_` alone is a discard pattern. |
-| Numeric candidate | From a digit take the maximal `[A-Za-z0-9_.%]` run, also consuming a contiguous sign just after a valid decimal mantissa and exponent marker. A leading sign is separate. Emit raw `NUM_CANDIDATE(span)` without numeric validation. Only a value reader classifies the entire candidate as `NUM`, `UNIT` or a numeric error. `UINT` is a `[0-9]+` spelling predicate on `NUM`. `NUM` is `[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?`. A unit candidate is `NUM` immediately followed by `px rem vw vh vmin vmax % fr ms s deg rad turn x u64` (one suffix). `50%` is a percentage, `50 % 2` is remainder, `50%2` is invalid. |
+| `IDENT` | `[A-Za-z_][A-Za-z0-9_]*`. Keywords are spelling tests in context. `V` is a snake_case value identifier `[a-z][a-z0-9]*(?:_[a-z0-9]+)*`, `T` a PascalCase type identifier `[A-Z][A-Za-z0-9]*`, `Id` either. |
+| Numeric candidate | From a digit take the maximal `[A-Za-z0-9_.%]` run, also consuming a contiguous sign just after a valid decimal mantissa and exponent marker. A leading sign is separate. Emit raw `NUM_CANDIDATE(span)` without numeric validation. The value reader classifies the entire candidate as `NUM`, `UNIT` or a numeric error. `UINT` is `Digits`. `NUM` is `Digits` with an optional `.` plus `Digits` and an optional `e`/`E`, optional sign and `Digits`. `Digits` is `[0-9](?:_?[0-9])*`. `UNIT` appends exactly one of `px rem vw vh vmin vmax % fr ms s deg rad turn x u64` directly to `NUM`. `50%` is a percentage, `50 % 2` is remainder, `50%2` is invalid. |
 | `COLOR` | `#` and exactly 3, 4, 6 or 8 ASCII hex digits, with a name boundary. Reject the whole malformed candidate. RGB(A) is sRGB with linear alpha. |
 | `S` | Cooked double-quoted string or raw string. Cooked escapes are `\"`, `\\`, `\n`, `\r`, `\t`, `\u{H}` (one to six hex digits, Unicode scalar). No literal newline. Raw opener is `r` plus zero to sixteen `#` then `"`, closed by `"` and the same hash count. Raw text may span lines and has no escapes. |
 | Format mode | `f"` opens. Emit separate text, escape, interpolation-open, interpolation-close, precision-colon, precision and close tokens. Cooked escapes apply. `{{` and `}}` emit literal braces. A lone `}` is invalid. Inside interpolation resume ordinary tokenization with a delimiter stack. |
@@ -43,9 +41,23 @@ Reject unescaped bidi controls U+061C, U+200E..U+200F, U+202A..U+202E and U+2066
 
 The frozen TokenTree retains the entire `NUM_CANDIDATE` span. The grammatical CST may partition that span into smaller leaves when `Key` consumes a prefix. An incremental `LexerCheckpoint` records a frozen token boundary and its index. It must never point inside the original candidate, including at a boundary introduced by the CST. An edit within such a candidate restarts lexing from a preceding checkpoint and repeats `Key` slicing during parsing.
 
+Value readers accept one underscore strictly between adjacent ASCII digits, including in fractions and exponents. For example, `1_000_000`, `16_384px`, `18_446_744_073_709_551_615u64` and `0.000_5` are valid. Reject consecutive, leading and trailing separators and separators adjacent to the decimal point, exponent marker, sign or unit, as in `1__0`, `1_.0`, `1e_2` and `100_px`. This validation preserves the frozen candidate boundaries. The existing `...` token also serves as record/list spread and pattern rest. `auto`, `const`, `context`, `fn`, `from`, `package` and `type` use contextual `IDENT` tests.
+
 ### 1.3 Lines and formatting precision
 
-Physical LF advances source coordinates everywhere. At item-list depth only LF or CRLF in trivia, including inside a block comment, signals a hard newline. A multiline raw string owns its internal line breaks. Preserve the original comment span when exposing newline events to a list reader, including a typed directive reader. A leaf ends at `;`, a hard newline, or immediately before the enclosing `}` or EOF. Hard newlines terminate an incomplete expression with an error. Delimited arguments, selectors, types in angle brackets, expressions in parentheses, records, lists, value-match arms, queries and interpolation use soft newlines. In a structural `match`, read each `NodeArm` pattern through `=>` with soft newlines, including before or after `|`. Restore hard lines for the arm's attachments and body. Entering an item-list block restores hard lines. The opening brace belongs on the block head's logical line. A block can end at `}` followed by an optional same-line `;`. Only a just-closed `if` may consume a subsequent `else` across hard newlines. A semicolon closes that opportunity.
+Physical LF advances source coordinates everywhere. LF or CRLF in trivia, including inside a block comment, produces `HardNL` at item-list depth. A multiline raw string owns its internal line breaks. Preserve the original comment span when exposing newline events, including to a typed directive reader. A leaf ends at `;`, `HardNL`, or just before the enclosing `}` or EOF.
+
+While expecting the right-hand operand or continuation immediately after consuming one of the following tokens, the reader skips `HardNL`, including block-comment newlines:
+
+| Position | Continuation tokens |
+|---|---|
+| Binary and ternary expressions | `*`, `/`, `%`, `+`, `-`, `<`, `<=`, `>`, `>=`, `==`, `!=`, `&&`, `\|\|`, `??`, `recover`, `?`, and the ternary `:`. |
+| Declarations and bindings | `:` before the right-hand type or value (including properties, fields, `provide`, `consume` and value declarations), `<=>`, `<=>?`, and `=` before the right-hand side (including defaults, `set`, `type` and `fn`). |
+| Structural, pattern and signature syntax | `\|` in OR patterns, string unions and edge state sets, `=>` before a handler or match arm body, and `->` before a function result type or choreography destination. |
+
+After a complete item the newline ends it, so `let x = a /*` followed by a newline and `*/ let y = b` contains two statements. A leading operator on the next hard line cannot continue a completed expression. An incomplete expression at a remaining hard newline is an error.
+
+Delimited imports, arguments, selectors, type parameters and arguments, parenthesized expressions and match scrutinees, tuple patterns, records, lists, value-match arms, queries and interpolation use soft newlines. A structural `NodeArm` reads its pattern up to `=>` with soft newlines, including before or after `|`. After the arrow's continuation, restore hard lines for attachments and the body. Entering a braced item list restores hard lines. The opening brace belongs on the block head's logical line. A block can end at `}` followed by an optional same-line `;`. Only a just-closed `if` may consume a subsequent `else` across hard newlines. A semicolon closes that opportunity.
 
 Each interpolation frame owns its delimiter stack and pending ternary count. Only at its depth zero does bare `?` increment the count or `:` discharge a pending ternary. `??`, `::`, comments, literals and nested format frames leave it unchanged. After a complete expression, a depth-zero colon with count zero emits `FMT_COLON`. Scan exactly `Trivia* "." DIGIT DIGIT? Trivia* INTERP_CLOSE` in that frame. Use frozen comment lexing even around precision, so `f"{x:.2 /* } */}"` closes after the comment. Emit the dot and ASCII digits as one `FMT_PRECISION` of value 0 through 18, preserving surrounding trivia as separate leaves. Without a precision colon, close immediately after the expression and its trivia. Without precision interpolate a `String` verbatim, or a finite number in locale-independent shortest round-trip decimal (`Int` in exact decimal). With precision format a finite number in fixed-point decimal with exactly that many places, ties to even, independent of locale. `f"{{HP}} {a ? hp : limit:.2}"` is valid. `f"{hp:.19}"` and `f"{hp:{digits}}"` are errors.
 
@@ -73,12 +85,14 @@ IDENT          = ? frozen identifier ? ;
 V              = IDENT ;
 T              = IDENT ;
 BindableV      = V ;
+LocalBind      = "_" | "_" V | BindableV ;
 Id             = V | T ;
 Name           = Id {"::" Id} ;
 Ref            = "&" BindableV ;
 Key            = ? bounded adjacent key reader in Section 1.2 ? ;
 Path           = Key {"." Key | "[" S "]"} ;
-EventKey       = Key | V ;
+EventKey       = V ;
+DocComment     = ? line trivia beginning with "///" ? ;
 NUM_CANDIDATE  = ? frozen digit-led span in Section 1.2 ? ;
 NUM            = NUM_CANDIDATE ;
 UNIT           = NUM_CANDIDATE ;
@@ -98,36 +112,53 @@ Leaf           = ? ungrouped non-format token ? ;
 FormatTree     = ? balanced format token tree ? ;
 ```
 
-`V`, `T`, `NUM`, `UNIT` and `UINT` apply their distinct spelling predicates from Section 1.2. `BindableV` additionally excludes `true`, `false`, `null` and `match` at every value binder, including loop indices, slot renames and event or pattern payloads. A node handle declares the same `BindableV` that a `Ref` reads.
+`V`, `T`, `NUM`, `UNIT` and `UINT` apply the spelling predicates from Section 1.2. `BindableV` excludes `true`, `false`, `null`, `match`, `auto` and `let`. Read `LocalBind` as one `IDENT`. `_` discards a value and `_name` declares a readable local that opts out of unused-binding warnings. A bare `_` cannot be read. Public binders and handles use `BindableV`, and field-name positions can use `V` even for `auto:` and `let:`. Consecutive `DocComment` lines attach as metadata under Section 4.4.
 
 ### 1.5 Declarations, composition and motion
 
 ```ebnf
 Module       = Header NL { Top NL } EOF ;
-Top          = Import | ExportDecl | Decl | Layer | Extern | Action | State | Computed | Keymap | Directive ;
-ExportDecl   = "export" (Decl | Import) ;
-Decl         = Enum | Struct | Template | Theme | Sheet | Keyframes ;
-Import       = "import" S ["as" BindableV] End ;
-Enum         = "enum" T "{" L(EnumCase) "}" Done ;
-EnumCase     = Id ["(" Type ")"] ;
-Struct       = "struct" T B(Field) Done ;
-Field        = V ":" Type ["=" Expr] FieldEnd ;
-Type         = (Name ["<" L(Type) ">"] | S {"|" S}) ["?"] ;
-Template     = "template" T {Suffix} B(TemplateItem) Done ;
+Top          = Import | ExportDecl | Decl | Layer | Extern | Action | State | Computed
+             | ConstDecl | ContextDecl | FnDecl | Keymap | Directive ;
+Visibility   = "export" ["(" "package" ")"] ;
+ExportDecl   = Visibility (Decl | Import | ConstDecl | ContextDecl | FnDecl) ;
+Decl         = Enum | Struct | TypeAlias | Template | Theme | Sheet | Keyframes ;
+Import       = "import" (S ["as" BindableV] | ImportList "from" S) End ;
+ImportList   = "{" L(ImportItem) "}" ;
+ImportItem   = T ["as" T] | BindableV ["as" BindableV] ;
+TypeParams   = "<" L(T) ">" ;
+TypeArgs     = "<" L(Type) ">" ;
+Turbofish    = "::" TypeArgs ;
+PathRef      = Id {"::" Id | Turbofish} ;
+Enum         = "enum" T [TypeParams] {DeclSuffix} "{" L(EnumCase) "}" Done ;
+EnumCase     = T ["(" PayloadDecl ")"] {DeclSuffix} ;
+PayloadDecl  = L(V ":" Type) | Type ;
+Struct       = "struct" T [TypeParams] {DeclSuffix} B(Field) Done ;
+Field        = V ":" Type ["=" Expr] {DeclSuffix} FieldEnd ;
+Type         = (Name [TypeArgs] | S {"|" S}) ["?"] ;
+TypeAlias    = "type" T [TypeParams] "=" Type {DeclSuffix} End ;
+ConstDecl    = "const" BindableV ":" Type "=" Expr {DeclSuffix} End ;
+ContextDecl  = "context" BindableV ":" Type ["=" Expr] {DeclSuffix} End ;
+FnDecl       = "fn" BindableV [TypeParams] FnParams "->" Type {DeclSuffix} ValueBody ;
+FnParams     = "(" [L(FnParam)] ")" ;
+FnParam      = LocalBind ":" Type ;
+ValueBody    = "=" Expr End | PureBlock Done ;
+PureBlock    = "{" NL {Let NL} Expr NL "}" ;
+Template     = "template" T [TypeParams] {DeclSuffix} B(TemplateItem) Done ;
 TemplateItem = Param | Event | Forward | Out | State | Computed | Choreo | BodyItem ;
-Param        = "param" Mode BindableV ":" Type ["=" Expr] End ;
+Param        = "param" Mode BindableV ":" Type ["=" Expr] {DeclSuffix} End ;
 Mode         = ["inout" ["!"]] ;
-Event        = "event" BindableV "(" [Type] ")" End ;
+Event        = "event" BindableV "(" [PayloadDecl] ")" {DeclSuffix} End ;
 Forward      = "forward" "root" ":" "Props" "<" L(T) ">" End ;
-Out          = "out" BindableV ":" Type "=" Expr End ;
+Out          = "out" BindableV ":" Type ValueBody ;
 Extern       = "extern" ["readonly"] ["secret"] BindableV ":" Type ["=" S] {Suffix} End ;
-Action       = "action" BindableV "(" [Type] ")" ["=" S] {Suffix} End ;
+Action       = "action" BindableV "(" [PayloadDecl] ")" ["=" S] {DeclSuffix} End ;
 State        = "state" BindableV ":" Type "=" Expr {Suffix} End ;
-Computed     = "computed" BindableV ":" Type "=" Expr End ;
-Let          = "let" BindableV [":" Type] "=" Expr End ;
-Theme        = "theme" V {Suffix} B(ThemeItem) Done ;
-ThemeItem    = Import | SheetItem | Layer | Directive ;
-SheetItem    = ["export"] Sheet ;
+Computed     = "computed" BindableV ":" Type ValueBody ;
+Let          = "let" LocalBind [":" Type] "=" Expr End ;
+Theme        = "theme" V {DeclSuffix} B(ThemeItem) Done ;
+ThemeItem    = [Visibility] Import | SheetItem | Layer | Directive ;
+SheetItem    = [Visibility] Sheet ;
 Layer        = "layer" LayerName B(SheetItem) Done ;
 LayerName    = "reset" | "base" | "components" | "overrides" ;
 Sheet        = "style" ["layer" LayerName] "(" L(Selector) ")" {Suffix} StyleBlock Done ;
@@ -135,21 +166,24 @@ Inline       = "style" ["layer" LayerName] ["(" L(Selector) ")"] {Suffix} StyleB
 StyleBlock   = B(StyleItem) ;
 StyleItem    = Property | Directive | PredRun StyleBlock Done ;
 Keymap       = "keymap" [T] {Suffix} B(Directive) Done ;
-Keyframes    = "keyframes" V {Suffix} B(Frame) Done ;
+Keyframes    = "keyframes" V {DeclSuffix} B(Frame) Done ;
 Frame        = ("from" | "to" | UNIT) B(FrameItem) Done ;
 FrameItem    = Property | Emit End | Directive ;
 Choreo       = "choreography" V "(" Expr ")" B(Edge) Done ;
-Edge         = "from" (Name | "*") "->" Name B(MotionItem) Done ;
+Edge         = "from" EdgeStates "->" EdgeStates B(MotionItem) Done ;
+EdgeStates   = "*" | Name {"|" Name} ;
 MotionItem   = "handoff" ":" Key ["(" Expr ")"] End | "cue" Args "at" Expr End | Ref B(Track) Done ;
-Track        = ("play" S | "transition" Key) {TrackField} ["at" Expr] End ;
+Track        = ("play" Name | "transition" Key) {TrackField} ["at" Expr] End ;
 TrackField   = ("duration" | "curve") ":" Expr | "phase" ":" ("enter" | "exit") ;
 
 BodyItem     = Node | Property | Let | IfNode | MatchNode | ForNode | Slot | Provide | Consume | Inline | On | Directive ;
 NodeBody     = B(NodeItem) ;
-NodeItem     = BodyItem | RootBlock | Context ;
+NodeItem     = BodyItem | RootBlock | CommandContext | NodeSelfMod ;
+NodeSelfMod  = ExportPart End | "..." "root" End ;
 RootBlock    = "root" B(Property) Done ;
-Node         = Name [Ref] [Actuals] {Attachment} (NodeBody Done | End) ;
-Attachment   = Suffix | "export" "@" "part" PartArgs | "..." "root" ;
+Node         = PathRef [Ref] [Actuals] {Attachment} (NodeBody Done | End) ;
+Attachment   = Suffix | ExportPart | "..." "root" ;
+ExportPart   = "export" "@" "part" PartArgs [Deprecated] ;
 PartArgs     = "(" Key ["=" Key] ["," ["styles" ":" "[" L(Key) "]" [","]]] ")" ;
 Actuals      = "(" [L(Actual)] ")" ;
 Actual       = V Binding | Expr ;
@@ -160,37 +194,54 @@ Writable     = V {"." V | "[" UINT "]"} ;
 IfNode       = "if" "(" Expr ")" {Suffix} B(BodyItem) NodeElse ;
 NodeElse     = ElseTail(IfNode, ElseBody) ;
 ElseBody     = {Suffix} B(BodyItem) Done ;
-MatchNode    = "match" "(" Expr ")" {Suffix} B(NodeArm) Done ;
-NodeArm      = Pattern "=>" {Suffix} B(BodyItem) Done ;
-ForNode      = "for" BindableV ["," BindableV] ["in" "(" Expr ")" "key" "(" Expr ")"] {Suffix} B(BodyItem) Done ;
-Slot         = "slot" Key ["(" [L(SlotArg)] ")"] {Suffix} Finish(BodyItem) ;
+MatchNode    = "match" Scrutinees {Suffix} B(NodeArm) Done ;
+NodeArm      = ArmPattern "=>" {Suffix} B(BodyItem) Done ;
+ForNode      = "for" LocalBind ["," LocalBind] ["in" "(" Expr ")" "key" "(" Expr ")"] {Suffix} B(BodyItem) Done ;
+Slot         = "slot" Key ["(" [L(SlotArg)] ")"] {DeclSuffix} Finish(BodyItem) ;
 SlotArg      = BindableV [":" Expr] ;
-Provide      = "provide" S (":" Expr | "<=>" Writable) End ;
-Consume      = "consume" Mode S "as" BindableV ":" Type ["=" Expr] End ;
-Context      = "command-context" B(ContextItem) Done ;
+Provide      = "provide" Name (":" Expr | "<=>" Writable) End ;
+Consume      = "consume" Mode Name "as" BindableV [":" Type] ["=" Expr] End ;
+CommandContext = "command-context" B(ContextItem) Done ;
 ContextItem  = Key ":" Expr End | "mask" Key End ;
-On           = "on" EventKey ["(" BindableV ")"] "=>" (B(HandlerItem) Done | Operation End) ;
-HandlerItem  = Let | Operation End | IfHandler ;
+On           = "on" EventKey ["(" L(BindField) ")"] "=>" HandlerBody ;
+BindField    = "_" | V ":" LocalBind | BindableV ;
+HandlerBody  = B(HandlerItem) Done | Operation End ;
+HandlerItem  = Let | Operation End | IfHandler | MatchHandler ;
 IfHandler    = "if" "(" Expr ")" B(HandlerItem) ElseTail(IfHandler, HandlerElse) ;
 HandlerElse  = B(HandlerItem) Done ;
+MatchHandler = "match" Scrutinees B(HandlerArm) Done ;
+HandlerArm   = ArmPattern "=>" HandlerBody ;
 Operation    = Emit | "set" Writable "=" Expr ;
-Emit         = "emit" ("write_intent" "(" Writable "," Expr ")" | (Name | "(" Expr ")") "(" [Expr [","]] ")") ;
+Emit         = "emit" ("write_intent" "(" Writable "," Expr ")" | (Name | "(" Expr ")") Args) ;
 ```
 
-`Header` consumes the envelope in Section 1.1 for revision `1` and its trailing horizontal trivia and comments, leaving the line boundary or EOF. Enum lists have soft newlines. `FieldEnd` consumes a comma or `End`. `EventKey` consumes one `IDENT`. On adjacent `-` continue as a bounded `Key`, otherwise accept an entire `V`. Link template events to their declared `V` and native events to a descriptor event key. `ElseTail(I,E)` consumes an immediate `;` and returns, otherwise consumes hard newlines, then on bare `else` (except a property or qualified node head) consumes it and chooses `I` on `if`, `E` otherwise. Each track requires `duration` and `curve` exactly once and accepts `phase` once, in any order. `phase` reads the exact bare spelling `enter` (default) or `exit`. Lexical declarations such as `let enter = "exit"` have no effect on that spelling test. Only `at Expr` starts an offset, default zero. After `handoff:` read one bounded `Key`. `overlap` requires `"(" Expr ")" End` with a nonnegative duration, `wait-exit` requires `End`, and every other key fails. An edge admits at most one handoff. Durations and offsets are bounded, static and nonnegative. Curves resolve in the pinned registry. An edge `cue(asset, haptic: name, param: expr) at offset` requires one admitted cue asset and accepts the optional registered haptic and numeric parameter once each.
+`Header` consumes the envelope in Section 1.1 for revision `1` and its trailing horizontal trivia and comments, leaving the line boundary or EOF. Enum lists and payload signatures have soft newlines. `FieldEnd` consumes a comma or `End`. `EventKey` consumes one `V` for both template and native events. `PathRef` admits at most one `Turbofish`, attached to the immediately preceding `Id`, as in `app::Select::<User>` or `app::AsyncState::<User>::Idle`. A `Name` admits no explicit type arguments. `ElseTail(I,E)` consumes an immediate `;` and returns, otherwise consumes hard newlines, then on bare `else` (except a property or qualified node head) consumes it and chooses `I` on `if`, `E` otherwise.
+
+The block-head declaration zone in `NodeBody` and structural blocks admits owner-specific directives before child structures. `NodeSelfMod` is available only in `NodeBody` and only in that zone. Section 3.2 defines the zone, its ownership and slot supply. The `for` header's `in` clause selects eager iteration. A header without it requires an adapter-owned `@virtual` loop.
+
+Each track requires `duration` and `curve` exactly once and accepts `phase` once, in any order. `phase` reads the exact bare spelling `enter` (default) or `exit`. Only `at Expr` starts an offset, default zero. After `handoff:` read one bounded `Key`. `overlap` requires `"(" Expr ")" End` with a nonnegative duration and `wait-exit` requires `End`. Reject other keys. An edge admits at most one handoff. Choreography durations and offsets are bounded, static and nonnegative. Curves resolve in the pinned registry. An edge `cue(asset, haptic: name, param: expr) at offset` requires one admitted cue asset and accepts the optional registered haptic and numeric parameter once each.
 
 ### 1.6 Expressions, patterns, selectors and directive shells
 
 ```ebnf
 Expr         = Pratt ;
-Primary      = Scalar | Fmt | Query | Ref | MatchValue | Name [Args] | "(" Expr ")" | "[" [L(Expr)] "]" | Record ;
-Scalar       = NUM | UNIT | COLOR | S | "true" | "false" | "null" ;
+Primary      = Scalar | Fmt | Query | Ref | MatchValue | PathRef [Args] | LocalRef | "(" Expr ")" | ListLit | Record ;
+Scalar       = NUM | UNIT | COLOR | S | "true" | "false" | "null" | "auto" ;
+LocalRef     = "_" V ;
 Args         = "(" [L(Arg)] ")" ;
 Arg          = V ":" Expr | Expr ;
-Record       = "{" [L(V ":" Expr)] "}" ;
-MatchValue   = "match" "(" Expr ")" "{" L(Pattern "=>" Expr) "}" ;
+ListLit      = "[" [L(ListItem)] "]" ;
+ListItem     = "..." Expr | Expr ;
+Record       = "{" [L(RecordField)] "}" ;
+RecordField  = "..." Expr | V ":" Expr | BindableV ;
+Scrutinees   = "(" L(Expr) ")" ;
+MatchValue   = "match" Scrutinees "{" L(ArmPattern "=>" Expr) "}" ;
+ArmPattern   = Pattern | TuplePattern {"|" TuplePattern} ;
+TuplePattern = "(" L(Pattern) ")" ;
 Pattern      = Case {"|" Case} ;
-Case         = "_" | Scalar | "-" (NUM | UNIT) | Name ["(" (BindableV | "_") ")"] ;
+Case         = LocalBind | Scalar | "-" (NUM | UNIT) | VariantName ["(" L(PatArg) ")"] ;
+VariantName  = {Id "::"} T ;
+PatArg       = "..." | V ":" Pattern | Pattern ;
 Query        = "$(" {V "::"} Path ")" ;
 Fmt          = FMT_OPEN {FMT_TEXT | FMT_ESCAPE | INTERP_OPEN Expr [FMT_COLON FMT_PRECISION] INTERP_CLOSE} FMT_CLOSE ;
 Selector     = Id SelTail | Ref [Endpoint] {Predicate} | Endpoint {Predicate} | PredRun ;
@@ -205,13 +256,19 @@ FlatAtom     = "." Key | Attr | ":" Key ;
 Attr         = "[" Key ["=" TestValue] "]" ;
 TestValue    = Scalar | "-" (NUM | UNIT) | Id ;
 Suffix       = "@" Key [Parens] ;
+DeclSuffix   = Deprecated | Suffix ;
+Deprecated   = "@" "deprecated" "(" L(DeprecatedField) ")" ;
+DeprecatedField = ("note" | "since") ":" S ;
+AnimationFrames = Name ;
+ThemeApplication = Name | "[" [L(ThemeEntry)] "]" ;
+ThemeEntry   = Name | "..." Expr ;
 Directive    = "@" Key [Parens] (Brace Done | End) ;
 Parens       = "(" Trees ")" ;
 Brace        = "{" Trees "}" ;
 Trees        = {Leaf | Parens | Brace | "[" Trees "]" | "$(" Trees ")" | FormatTree} ;
 ```
 
-`Leaf` is any non-EOF token outside group and format token kinds. `FormatTree` consumes one lexically balanced format string, including nested token trees in interpolation, without interpreting embedded expressions. The shell captures trivia losslessly. A suffix's next `{` always belongs to its owner. Only a standalone directive owns a block. Strict typed views consume exactly the captured payload, including all fields and closing delimiters. Empty parentheses on a directive are an error. A registered flag has no parentheses.
+`Leaf` is any non-EOF token outside group and format token kinds. `FormatTree` consumes one lexically balanced format string, including nested token trees in interpolation, without interpreting embedded expressions. The shell captures trivia losslessly. A suffix's next `{` belongs to its owner. Only a standalone directive owns a block. Strict typed views consume exactly the captured payload, including all fields and closing delimiters. Reject empty directive parentheses. A registered flag has no parentheses. The `Deprecated` reader requires `note` and admits `since` once, in either order. The `frames` field of `@animation` uses `AnimationFrames`, and the `apply` field of `@theme` uses `ThemeApplication`.
 
 Pratt consumes one prefix or primary then loops on the following operators, tightest first. At equal precedence fold left unless indicated. A token outside the table returns to the caller, which must accept that token as its next terminal. Thus `|` cannot silently terminate an ordinary expression in a valid value position.
 
@@ -227,6 +284,8 @@ Pratt consumes one prefix or primary then loops on the following operators, tigh
 
 A unary `-` whose operand is directly an unsuffixed decimal `UINT` literal folds with that literal before signed range checking. The same signed conversion applies to `- UINT` in a `Case` pattern. Grouping the resulting negative literal is allowed. Grouping only the positive magnitude makes that group an operand that must first fit its own type.
 
+Use `??`, `recover` or `match` for optional and fallible values. `!` is a prefix Boolean operator. `+` is numeric or dimensional, and text interpolation uses `f"..."`. Collections compose through pure calls and declarative `for`. A match scrutinee tuple groups patterns by arity. Host data and wire signatures use nominal records for aggregates.
+
 ## 2. LL(2) predictive dispatch and error recovery
 
 ### 2.1 Two-token dispatch certificate
@@ -235,17 +294,31 @@ Apply rows for the current production in order. An unavailable production is an 
 
 | Production and prefix | Decision and disjoint continuation |
 |---|---|
-| `Top`, `ThemeItem`, `SheetItem` | Consume `export` once. At top the next word must be `import`, `enum`, `struct`, `template`, `theme`, `style` or `keyframes`. At a sheet site it must be `style`. All other declarations have distinct first heads. `export @` is invalid here. |
-| `Node` head and suffix loop | Read an optional `Ref` immediately after `Name`, then optional `Actuals`. An `&` immediately after `Actuals` is a recovery site with the diagnostic “node handle `&name` must appear before `(...)`, e.g. `Tag &name(...)`”. Retain the misplaced handle in the error tree and continue with the node's remaining suffix or body. `@` reads `Suffix`, `...` requires `root`, `export` requires `@` then `part`. `export @part(...)` belongs to the preceding same-line node only. `{` starts `NodeBody`, `End` closes a leaf. All decisions are independent of whether `Name` denotes a template or tag. |
-| `NodeItem`, `BodyItem`, `TemplateItem`, `FrameItem` starting with `IDENT` | If token two is `:`, `<=>` or `<=>?`, consume a property. If token two is adjacent `-`, consume the bounded key once, then dispatch on a binding operator or exact `command-context` followed by `{` in `NodeBody`. Otherwise error on that hyphenated head. This admits `if:` and `root:` as properties. |
-| `NodeItem` after property test | **`root` + `{` selects `RootBlock`** in every syntactic `NodeBody`. Link requires a template call with a unique root grant. A native body with that head fails check. A qualified child such as `ui::root {}` still parses as a node. |
-| Body after property and root tests | First, `Id ::` selects a qualified node, including `style::Button` under `as style`. At body-item head `export @` is a parser error: “`export @part` must attach on the preceding node's logical line”. Then bare `if match for slot provide consume style on let` select their respective productions. Reserve `else` for the preceding if. In `TemplateItem` also reserve `param event forward out state computed choreography`. In particular `choreography` consumes `V ( Expr ) {`, each edge starts `from`, and after its source requires `->`. All other `Id` heads start a node. A malformed reserved construct is an error. |
+| `Top`, `ThemeItem`, `SheetItem` | Consume `export`. If `(` follows, require `package` then `)`. After visibility, `Top` requires `import`, `enum`, `struct`, `type`, `template`, `theme`, `style`, `keyframes`, `const`, `context` or `fn`. A sheet site requires `style`. A theme item also admits `import`. Reject `export @` at these sites. |
+| `Import` after `import` | `S` selects file import with an optional namespace. `{` selects a nonempty selective list followed by `from S`. |
+| `ImportItem` | An uppercase `T` selects `T ["as" T]`. A `BindableV` selects `BindableV ["as" BindableV]`. Reject cross-case renames and reserved aliases. |
+| `PathRef` after `Id` | `::` followed by `<` selects `Turbofish`, and `::` followed by `Id` selects another name segment. Otherwise the path is complete. The explicit `::` prefix distinguishes a turbofish from a comparison. |
+| `PayloadDecl` inside `(...)` | `V` followed by `:` selects named fields. Otherwise read a single `Type`. Empty signatures are available only where `PayloadDecl` is optional. |
+| `FnDecl`, `Computed`, `Out` after the type and any admitted suffixes | `=` selects one expression. `{` selects `PureBlock`. A record result in the expression form starts after `=`. |
+| `PureBlock` inside `{ ... }` | Repeated `let` selects `Let`. Any other token starts the one mandatory tail `Expr` followed by `NL` and `}`. Reject a second expression or statement after the tail. |
+| `Node` head and suffix loop | Read an optional `Ref` immediately after `PathRef`, then optional `Actuals`. For a trailing `&`, report “node handle `&name` must appear before `(...)`, e.g. `Tag &name(...)`”. Retain the misplaced handle in the error tree and resume at the suffix or body. `@` reads `Suffix`, `...` requires `root`, and `export` requires `@` then `part`. `{` starts `NodeBody` and `End` closes a leaf. All decisions apply equally to template and tag paths. |
+| `NodeItem`, `BodyItem`, `TemplateItem`, `FrameItem` starting with `IDENT` | If token two is `:`, `<=>` or `<=>?`, consume a property. If token two is adjacent `-`, read the bounded key once, then dispatch on a binding operator or on `command-context` followed by `{` in `NodeBody`. Reject other hyphenated heads. This admits `if:`, `root:`, `auto:` and `let:` as property keys. |
+| `NodeItem` after property test | `root` followed by `{` selects `RootBlock`. Linking requires a template call with a unique root grant. `export` followed by `@` or `...` followed by `root` selects `NodeSelfMod` inside `NodeBody` only. Reject either self-modifier and any owning directive after the first child structure. |
+| Body after property and owner-specific tests | `Id ::` selects a qualified node, including `style::Button` or `ui::root {}`. Bare `if`, `match`, `for`, `slot`, `provide`, `consume`, `style`, `on` and `let` select their productions. Reserve `else` for the preceding `if`. In `TemplateItem` reserve `param`, `event`, `forward`, `out`, `state`, `computed` and `choreography` as well. Other `Id` heads start nodes. Reject a malformed reserved construct. |
 | `StyleItem` | `.`, `:` or `[` starts a same-node nested `PredRun`. `IDENT` reads a bounded property key then a binding operator (strict style validation permits only `:`). `@` starts a standalone directive. No child-node production exists here. |
-| `MotionItem`, `Track`, `ContextItem`, `FrameItem` | Motion uses `handoff`, `cue`, `&`. Track starts with `play` or `transition`. After the subject, only `duration`, `curve`, `phase` start fields. None continues Pratt. In infix position `recover` always continues an expression and `at` starts the offset. Context `mask` followed by a key masks it, `mask:` and `mask-...:` are value entries. A frame accepts a directive on `@` and an emission on `emit` after the property test. |
-| `Type`, `Case`, `Primary`, `TestValue` | String in type position consumes literal alternatives separated by `K::Pipe`, then optional `?`. A named type instead consumes optional generics then `?`. In a pattern, repeat cases only on `K::Pipe`. `"a" \| "b" =>` and `FieldKind::Vec2 \| FieldKind::Vec3 =>` each form one arm. `K::Or` is exclusively a Pratt operator. A value reader classifies the complete raw numeric candidate. Reserve `true false null` for scalars, `_` for a pattern, `match` for value-match in a primary. Other names consume their common qualified prefix before testing `(`. In `Case`, after `(` select discard on `_`, otherwise require `BindableV`. |
-| `Actual`, `Arg`, `Query` | `V` followed by a binding operator selects a named actual. In pure calls only `V :` selects a named argument. Otherwise start Pratt at the current token. In a query consume successive `V ::` namespace segments, then read the path. `env`, `input`, `self` are intrinsic unqualified query roots with a following path segment. |
+| `MotionItem`, `Track`, `ContextItem`, `FrameItem` | Motion uses `handoff`, `cue`, `&`. After `play` read a `Name` through `::`-separated segments. After `transition` read a `Key`. Only `duration`, `curve` and `phase` start track fields, and `at` starts the offset. In infix position `recover` continues the expression. Context `mask` followed by a key masks it, while `mask:` and `mask-...:` read value entries. A frame accepts a directive on `@` and an emission on `emit` after the property test. |
+| `EdgeStates` | `*` selects the entire wildcard set and ends it. A `Name` starts a name set continued by `K::Pipe`. The edge requires `->` between sets. |
+| `Type`, `Case`, `Primary`, `TestValue` | String in type position consumes literal alternatives on `K::Pipe`, then optional `?`. A named type consumes optional generics then `?`. `K::Or` is exclusively a Pratt operator. A value reader classifies the complete numeric candidate. `true`, `false`, `null` and `auto` select scalars. `match` selects value-match in a primary. In `Case`, `_` discards and an unqualified `LocalBind` binds. Read the common name prefix before testing for variant arguments. |
+| `ArmPattern` in any `match` | `(` starts `TuplePattern` and optional tuple alternatives. Any other head starts `Pattern`. Repeat alternatives on `K::Pipe`. Use the already-read scrutinee count to require one pattern for a single scrutinee or a tuple of the same arity for several, with `_` as the multi-scrutinee fallback. |
+| `PatArg` | `...` selects final rest-ignore. `V` followed by `:` selects a named-field pattern. Otherwise read `Pattern`. |
+| `Actual`, `Arg`, `Query` | `V` followed by a binding operator selects a named actual. `V :` selects a named argument in `Args`. Otherwise start Pratt at the current token. In a query consume successive `V ::` namespace segments, then read the path. `env`, `input`, `self` are intrinsic unqualified query roots with a following path segment. |
+| `RecordField` | `...` selects spread. `V` followed by `:` selects an explicit field, including `auto:` and `let:`. Otherwise require `BindableV` shorthand. |
+| `ListItem` | `...` selects spread. Otherwise read `Expr`. |
+| `BindField` | `_` selects discard. `V` followed by `:` selects a rename or discard with `LocalBind`. Otherwise require `BindableV` shorthand. |
+| `HandlerItem` | Dispatch on `let`, `if`, `match`, `set` or `emit`. In `HandlerBody`, `{` selects a block and `set` or `emit` selects one operation. |
 | `SelTail`, `Pseudo` | Consume `::` first, then `part` + `(` selects the endpoint, otherwise read one name segment and repeat. After `& V` or at a leading `::`, only `::part(Key)` can follow as an endpoint. After `:`, `is`/`not` + `(` selects a predicate function, otherwise read a state key. Flat arguments exclude functions. Atom runs have no intervening trivia. A list comma starts another selector, never a nested-rule expansion. |
-| `Emit` | After `emit`, unqualified `write_intent` followed by `(` selects the fixed target/value form. Every other target takes zero or one payload. Multi-field payloads use a named `export struct`. |
+| `Emit` | Unqualified `write_intent` followed by `(` selects the fixed target/value form. `(` starts a computed action target. Other heads read a `Name` followed by `Args` under the same `V :` test as other calls. Link checks the target's payload shape. |
+| `DeclSuffix` | `@` followed by `deprecated` reads the declaration metadata payload. Other directive names use the suffix shell. |
 | Optional words and list exits | In modifier positions greedily consume the reserved `readonly`, `secret` or `inout` in grammar order, and reject a repeated modifier anywhere on that declaration. Reserve all applicable modifier words as names there, even after a consumed modifier. `SlotArg` consumes its common `BindableV` first. `End` consumes `;` or a newline, or returns without consuming a close/EOF. `Done` sees `;` or returns. Braced if-arms remove dangling-else ambiguity. `ElseTail` consumes intervening newlines once, and leaves `else` followed by `::`, a binding operator or a byte-adjacent `-` untouched for the containing list (`else-mode: 1`). |
 
 For the remaining alternatives, literal heads or token kinds are pairwise disjoint (`Ref` begins with `&`, `Query` with `$(`, `Record` with `{`, etc.). Every repetition consumes a nonempty item on its FIRST set and exits on its closer, terminator or required next head. Optional names, groups, fields, annotations, `using`, `as`, `in`, ternary tails and list commas test their first token after the shared prefix. Pratt consumes an operator before recursion and never rewinds. `B`, `L`, `Finish` and the lexical mode stack decide only on the current delimiter. These local decisions, composed by induction on the production stack, bound predictive lookahead by two tokens, including for a previously unseen qualified tag. Strict semantic rejection after a successful parse cannot change its CST interpretation.
@@ -256,24 +329,25 @@ On a failed guard, report the offending span at the committed site. Retain skipp
 
 Each registered payload specifies its positional arguments (a channel list for `@visual-from`) and a closed set of named fields. Consume the prefix, then read comma-separated `Key : value` fields in **any order**, once each. Fields use kebab-case. Check requiredness and types after collection. Parenthesized directive arguments permit a trailing comma. In the table a symbolic option is a spelling test and `expr` is a typed expression. For the two `@part` forms, `name` followed by `:` selects the named form. A custom payload definition must specify a predictive reader using the same envelope and lookahead bound, with a pinned declarative schema available to every consumer. Strict compilation rejects unknown directives, wrong owners and unused fields.
 
-**Quoting follows the field's declared reader.** Bare symbolic options use exact keyword spellings, including `@focus { unavailable: block }`, and choreography `phase: exit` and `handoff: wait-exit`. A `Key` is also bare, even when a descriptor supplies the allowed names, as in `@attach-to(&target, route: context)` or `transition opacity`. String fields require a cooked or raw `S`. This applies both to open names such as `play "ui::fade"`, `@animation(frames: "ui::fade", track: "entry", curve: "linear", ...)` and to closed choices such as `@animation(phase: "exit", fill: "both", ...)`, `@shortcut(route: "focus", ...)` and `@focus { scope: "remember" }`. The readers test these tokens in the field's own context. They never resolve a bare directive keyword through a lexical value declaration or select a parse based on imported symbols.
+**Quoting follows the field's declared reader.** `Name` reads bare linked symbols in `play ui::fade`, `@animation(frames: ui::fade, ...)` and `@theme(apply: ui::night)`. Bare symbolic options use exact keyword spellings, as in `@focus { unavailable: block }`, choreography `phase: exit` and `handoff: wait-exit`. `Key` is bare, as in `@attach-to(&target, route: context)` or `transition opacity`. String fields require a cooked or raw `S`. These include `@animation(track: "entry", curve: "linear", phase: "exit", fill: "both", ...)`, `@shortcut(route: "focus", ...)` and `@focus { scope: "remember" }`. Read each field in its declared context and resolve symbols after parsing.
 
 | Form | Owner, fields and constraints |
 |---|---|
 | `@anchor("id")`, `@key("id")` | Source-addressable declaration/site and structural site respectively. Each requires a nonempty static ID unique in its domain. `@key` disambiguates sibling flow/projection sites. |
-| `@codec("length-text")` | Extern or action payload. Resolve the pinned codec with matching logical and wire types. `extern readonly hp: Length = "hud.hp" @codec("length-text")` and `action strike() = "phantom.strike"` are complete declarations. |
-| `@layer(components)`, `@theme(palette: "dark")`, `@theme(contrast: true)`, `@theme(apply: "ui::night")` | One module layer default. On a theme, classify palette or contrast. On a node, link a string literal theme name or apply an ordered list of literal names such as `["night", "ui::high_contrast"]`. |
+| `@codec("length-text")` | Extern or single-positional action payload. Resolve the pinned codec with matching logical and wire types. `extern readonly hp: Length = "hud.hp" @codec("length-text")` and `action strike(Length) = "phantom.strike" @codec("length-text")` are complete declarations. |
+| `@deprecated(note: "Use Caption", since: "2")` | Declaration metadata suffix as in Section 4.4. Require one static string `note` and allow one static string `since`. |
+| `@layer(components)`, `@theme(palette: "dark")`, `@theme(contrast: true)`, `@theme(apply: ui::night)` | One module layer default. On a theme, classify palette or contrast. On a node, apply one linked theme or an ordered list of linked names, with static spread such as `[...[ui::night], ui::high_contrast]`. |
 | `@tokens { ... }` | Module, theme or lexical scope including a style. Dispatch on the entry head: `export Path : Type = Expr End` declares a typed export, `override V :: {V ::} Path : Expr End` shadows an exported token in the locked alias projection, and `Path : Expr End` defines an inferred private token. Reserve `export` and `override` here. Check type, privacy, cycles and scope. Exports require a module or exported theme scope. |
 | `@style-facts { ... }`, `@fact(name, expr)` | At module scope read unique `Key : Type End` declarations. On a node read exactly one declared fact key and one expression of that type. Section 3.4 defines projection and selector lookup. |
 | `@part(trigger)`, `@part(name: expr)` | Private control attachment. Link placement and cardinality against the controlling descriptor. A dynamic part must have a statically finite admitted domain. |
-| `export @part(footer)`, `export @part(footer = inner-footer, styles: [paint])` | Same-line node attachment, including on calls. Publish or forward one named public endpoint with `one` or `optional` cardinality. Section 3.2 defines inference and grants. |
+| `export @part(footer)`, `export @part(footer = inner-footer, styles: [paint])` | Node attachment or node block-head self-modifier, including on calls. Publish or forward one named public endpoint with `one` or `optional` cardinality. Section 3.2 defines inference and grants. |
 | `@attach-to(&target, route: context)` | Decorator attachment. Optional `route` selects a declared route key. The target is lexical, unique and generation checked. |
 | `@anchor-to(expr)`, `@portal-host(space: local, clip: panel, modal: local)`, `@portal(to: &host)` | Typed opener, local presentation destination and presentation edge. Local host fields are required. `clip` selects the host panel's clip (`panel`) or surface clip (`surface`), `space` is `local`, `modal` is `local` or `surface` subject to authority. |
 | `@visual-from(&control, hover, open)`, `@class(active, expr)` | Same-occupant subscriptions to a nonempty positional list of named visual channels, or Boolean class contribution. |
-| `@focus { up: &a; down: block; left: auto; unavailable: block; scope: "remember" }` | Retained node. Entries are unique `Key : value End`. `up/down/left/right` accept an authorized `NodeRef`, `auto` or `block`. `unavailable` selects `auto` (default spatial search) or `block` for an ineligible neighbor. `scope` selects a descriptor-declared focus policy. Missing directions use `auto`. Resolve within the live seat, surface and modal scope after layout. |
+| `@focus { up: &a; down: block; left: auto; unavailable: block; scope: "remember"; request: revision }` | Retained node. Entries are unique `Key : value End`. `up/down/left/right` accept an authorized `NodeRef`, `auto` or `block`. `unavailable` selects `auto` (default spatial search) or `block` for an ineligible neighbor. `scope` selects a descriptor-declared focus policy. Missing directions use `auto`. Optional `request` is a discrete impulse expression. Resolve within the live seat, surface and modal scope after layout (Section 3.6). |
 | `@shortcut("Ctrl+S", save, route: "focus", allow-in-text-input: false)` | Keymap. Chord and typed action reference are positional. Optional route policy and Boolean editor grant respect IME ownership. |
 | `@transition(opacity, 120ms, "ease-out")`, `@cue(click, "ui/ok", haptic: "light", param: expr)` | Style, node or permitted frame marker. Resolve an animatable canonical slot and registered curve, or a registered event/marker and admitted cue asset. Optional haptic and numeric parameter belong to the cue. |
-| `@animation(frames: "pulse", duration: 180ms, curve: "linear", track: "glow")` | Node or style. Required `track`, `frames`, `duration`, `curve`. Optional `delay` (zero), `iterations` (positive integer or `"infinite"`, default one), `direction` (`"normal"`, `"reverse"`, `"alternate"`, `"alternate-reverse"`), `fill` (`"none"`, `"backwards"`, `"forwards"`, `"both"`), `phase` (`"paint"`, `"layout"`, `"exit"`). First option in each latter set is default. Times are nonnegative. Infinite iteration is paint-only. |
+| `@animation(frames: pulse, duration: 180ms, curve: "linear", track: "glow")` | Node or style. Required `track`, nominal `frames`, `duration` and `curve`. Optional `delay` (a `Duration` expression, default zero), `restart` (a discrete impulse), `iterations` (positive integer or `"infinite"`, default one), `direction` (`"normal"`, `"reverse"`, `"alternate"`, `"alternate-reverse"`), `fill` (`"none"`, `"backwards"`, `"forwards"`, `"both"`) and `phase` (`"paint"`, `"layout"`, `"exit"`). First option in each latter set is default. Times are nonnegative. Infinite iteration is paint-only. Sections 3.4 and 3.6 define evaluation and interruption. |
 | `@virtual(adapter: "rows", when: expr)` | Viewport opts into a declared adapter. A two-dimensional viewport also accepts static nonnegative integer `frozen-rows` and `frozen-cols`, each default zero. Guard is Boolean and defaults to true. A false guard acquires no adapter. |
 | `@virtual(adapter: "rows", capacity: 32, overscan: 4)`, `@virtual(adapter: "cells", rows: 8, cols: 12)` | On a `for` without `in`, exactly one adapter owns the window. In one dimension require positive capacity. In two dimensions require positive bounded row and column window capacities. Their checked product is the slot ceiling. Optional nonnegative overscan defaults to zero and fits **inside** capacity on each axis. A viewport/loop pair resolves the same adapter ID. |
 | `@bounded(max: 32)` | Eager inner loop under an ordinary keyed row or in a bounded pool. `max` is a static unsigned limit verified against each staged list before expansion. |
@@ -285,25 +359,53 @@ Each registered payload specifies its positional arguments (a channel list for `
 
 ### 3.1 Symbols, types and values
 
-Resolve imports through injected `AssetProvider` and `PackageRoots`, relative to the declaring physical asset. Normalize before root and scheme checks. Reject traversal, overlapping roots, cycles and ambiguous imports. Pin bytes, physical IDs, aliases and order. Deduplicate equal physical/projection pairs at first encounter. An alias creates a distinct projection of exported symbols, tokens and sheets. An ordinary import introduces local visibility only. A top-level `export import "..."` also republishes the imported public closure, including tokens and sheets. With `as alias`, publish that closure under the alias namespace. Preserve definition identity, projection, visibility, import order and effective layer through every hop. Reject conflicting public names or aliases after identical projections are deduplicated. Private names and style facts stay local. Resolve `alias::Scrubber` as a tag or template only after parsing. For tags, resolve in the pinned package for a qualified name, otherwise check declaring package, unique unaliased import, then built-ins. Reject duplicate registrations, ambiguity within a tier and visible tag/template collisions. Bound template expansion and reject call cycles.
+Resolve imports through injected `AssetProvider` and `PackageRoots`, relative to the declaring physical asset. Normalize before root and scheme checks. Reject traversal, overlapping roots, cycles and ambiguous imports. Pin bytes, physical IDs and import projections. Deduplicate equal physical/projection pairs. Preserve definition identity, effective layer and visibility through every hop. A module-private declaration is visible in its own scope. `export` makes a declaration public. `export(package)` exposes it only within its defining `PackageRoot`. A public barrel cannot republish a package-only declaration. `export(package) import` caps the whole re-export at the current package boundary.
 
-`play S` and `@animation(frames: S, ...)` reference `keyframes`. Each literal in `@theme(apply: ...)` references a `theme`. Decode the cooked or raw string and link its name from the physical module and import projection of the reference. A bare name first selects a declaration of that kind in the same module, including a private declaration. Otherwise it must name a unique visible unaliased export. A qualified name such as `"ui::motion::fade"` follows the named import projections and can reach only a visible export. Follow only public re-export edges after the direct import. Reject unknown, private, ambiguous or wrong-kind targets during linking. Resolution produces symbol references for navigation and rename. The grammar reads each quoted operand without consulting the symbol graph.
+An ordinary import introduces local visibility. `as alias` creates a distinct namespace projection of exported symbols, tokens and sheets. A file-form `export import "..."` republishes the visible closure within the visibility cap, including exported tokens and sheets, optionally under an alias. `import { A, B as C } from "..."` brings only those declarations into symbol scope. Its export form republishes only the selected declarations, with no implicit token re-export. Every import form adds a physical dependency edge and activates the imported module's visible shared sheets under the cascade rules of Section 3.4. Reject conflicting public names and aliases after deduplication. Private style facts stay local.
 
-One immutable linked type graph covers `extern`, locals, params, outputs, events, actions, slots, records, variants, selector facts, adapters and generated bindings. Preserve nominal type, nullability, codec, write authority and privacy through checking. Erase to compact `UiValue` and SoA storage only after proof. Types include `Bool`, `String`, `Int` (signed 64-bit), `u64`, finite `Number`, `Color`, `Length`, `Duration`, `Angle`, vectors, tracks, filters, `RichText`, `NodeRef`, `RowKey`, `Texture`, `Material`, `Action<T>`, `List<T>`, `Map<T>`, `Consensus<T>`, nullable `T?`, finite enums, literal string unions, records and registered tagged record unions. Bare `Action` uses the host's checked dynamic interner. A `RowKey` preserves string, signed or unsigned integer kind. Capabilities such as `NodeRef` cannot travel as arbitrary JSON.
+Nominal `Name` references in `play ui::fade` and `@animation(frames: ui::fade, ...)` resolve to `keyframes`, and each name in `@theme(apply: ...)` resolves to a `theme`. Resolution starts in the physical module and projection of the reference. An unqualified name selects a local declaration of that kind or a unique visible unaliased export. Qualified names follow visible import and re-export edges. Apply the same visibility, navigation, rename and unused-import accounting as for other declarations. Reject wrong-kind, inaccessible, unknown and ambiguous targets. Resolve a path such as `alias::Scrubber` as a tag or template after parsing. A qualified tag uses its pinned package. An unqualified tag checks the declaring package, unique unaliased import and built-ins in order. Reject duplicate registrations, ambiguity within a tier and visible tag/template collisions.
 
-`export enum` defines unique case names with zero or one declared payload type. Construct a unit case by name and a payload case with one positional value of its declared type, for example `Status::Failed(reason)`. `export struct` defines closed typed fields, unique names and checked defaults. At link time add a dependency from each enum payload or struct field to every nominal value type it contains, including through nullable and collection arguments and imports. Reject all direct or indirect cycles in that graph. `"horizontal" | "vertical"` accepts exactly the listed distinct literals. A qualified `Size::sm` identifies a case. An unqualified label such as `sm` is valid when the expected enum determines it uniquely. A lexical value takes precedence in expression position. Selector equality values and patterns use the declared fact or scrutinee type. Unknown types, fields, labels and generic arities are errors. `List<Int>` rejects string members. `Value` (also valid on an extern) admits only checked dynamic wire values. Narrow or decode before a typed use. Dynamic values still have bounds, provenance and privacy.
+One immutable linked type graph covers `extern`, locals, params, outputs, events, actions, slots, records, variants, selector facts, adapters and generated bindings. Preserve nominal type, nullability, codec, write authority and privacy through checking. Erase to compact `UiValue` and SoA storage only after proof. Types include `Bool`, `String`, `Int` (signed 64-bit), `u64`, finite `Number`, `Color`, `Length`, `Size`, `TrackSize`, `Duration`, `Angle`, vectors, filters, `RichText`, `NodeRef`, `RowKey`, `Texture`, `Material`, `Action<T>`, `List<T>`, `Map<T>`, `Consensus<T>`, nullable `T?`, finite enums, literal string unions, records and registered tagged record unions. Bare `Action` uses the host's checked dynamic interner. A `RowKey` preserves string, signed or unsigned integer kind. Capabilities such as `NodeRef` cannot travel as arbitrary JSON.
 
-`state` initializes once per owner. `computed` and `out name: Type = Expr` are read-only DAG vertices. For example, `out valid: Bool = len(draft) > 0` exposes `&form.valid` to the parent of `Form &form`. In the scope owning the ref and its authorized lexical descendants, `&ref.field` reads a template `out` or native output with `use: "value"` from the candidate snapshot. Both are read-only, retain effective taint and subscribe by instance and generation. Conditional absence yields `T?`. A missing required output on a live instance fails preflight. `let name[: Type] = Expr` binds from its declaration to the end of that block, including nested blocks or the rest of a handler. A let cannot be written, retained, exported as a route, or used as identity. A handler let captures its value at that step in the staged invocation. Diagnose duplicate bindings in one scope, invalid captures and cycles across outputs, local dependencies, token aliases, providers, defaults, theme inputs and component boundaries. Out and let propagate data and control privacy.
+An enum defines unique PascalCase cases. A case has no payload, one positional type, or named typed fields under the common payload rules in Section 3.5. `Status::Ready` constructs a unit case, `Status::Failed(reason)` supplies a positional value, and `Drag::Drop(src: a, dst: b)` supplies named fields. An unqualified case such as `Ready` uses the expected enum type. A lexical value takes precedence in expression position. Selector equality values and patterns use the declared fact or scrutinee type. A struct has closed typed fields, unique names and checked defaults. Reject direct and indirect cycles through enum payloads and struct fields, including through nullable types, collection arguments and imports. Reject unknown types, fields, labels and generic arities. A literal union such as `"horizontal" | "vertical"` accepts exactly its listed distinct strings. `Value` admits checked dynamic wire values with bounds, provenance and privacy. Narrow or decode a dynamic value before typed use.
+
+`type` aliases expand transparently at link time, including `type Placement = "top" | "bottom"` and `type OptionList<T> = List<SelectOption<T>>`. Reject direct and indirect alias cycles. Alias spelling has no effect on type identity or portable IR. A `const` has a ground type and a compile-time initializer following the purity and acyclicity rules in Section 3.3. Fold it before emission without a `DataStore` slot. Constants can supply static inputs such as `@bounded(max: max_channels)`, virtual capacities, choreography durations and offsets, and static lists and palettes.
+
+#### Link-time generics
+
+`struct`, `enum`, `template`, `fn` and `type` can declare unique uppercase type parameters `<T, U>`. Reject shadowed parameters, trait bounds, defaults, higher-kinded types, operator overloading and recursive generic data types. An unconstrained `T` is opaque inside the generic body. It can flow through type positions, including ports, events, slot exports, `List<T>`, `Map<T>`, `Consensus<T>` and `T?`. Reject field access, arithmetic, indexing and destructuring on an unconstrained parameter. Check `==` and `!=` after monomorphization and require value-comparable arguments. Capability types such as `NodeRef`, `Texture`, `Material` and `Action` are ineligible.
+
+For generic collections, use a nominal envelope such as `export struct SelectOption<T> { id: RowKey; label: String; value: T; disabled: Bool = false }`. A `Select<T>` can accept `List<SelectOption<T>>`, key `for opt in (options) key (opt.id)`, publish `slot item(opt)` and declare `event select(option: SelectOption<T>)`. The stable `RowKey` supplies selection and iteration identity while the payload remains opaque to the collection.
+
+Infer concrete arguments at template and function calls and enum constructors by single-pass structural unification of actual and expected types. An unresolved parameter requires a constraining annotation or a turbofish, as in `Select::<User>(options: [])` or `AsyncState::<User>::Idle`. Monomorphize reachable calls and nominal types before `CompiledIr` emission. The linker rejects template call cycles and tracks active symbol and instantiated argument depth during expansion. Reject direct or indirect polymorphic recursion with growing type arguments, such as calling `A::<List<T>>()` inside `A<T>`, and enforce `max_monomorphized_instances` and `max_generic_nesting_depth`. Compiled IR and `.fretb` carry concrete types and no runtime generic dispatch.
+
+`extern`, `action`, top-level `state`, `context` and mounted roots require closed ground types. Exported generic value declarations can cross module boundaries and generate Rust generics. Check every concrete host signature for wire-representable arguments. A changed type argument keeps the caller's structural site and resets incompatible typed local state and drafts under Section 3.8.
+
+#### Binding and layout values
+
+`state` initializes once per owner. `computed` and `out` are read-only DAG vertices. For example, `out valid: Bool = len(draft) > 0` exposes `&form.valid` to the parent of `Form &form`. In the scope owning the ref and its authorized lexical descendants, `&ref.field` reads a template `out` or native output with `use: "value"` from the candidate snapshot. Both retain effective taint and subscribe by instance and generation. Conditional absence yields `T?`. A missing required output on a live instance fails preflight. `let name[: Type] = Expr` binds read-only from its declaration to the end of the block, including nested blocks. A handler let captures at its step in the staged invocation. Lets supply neither retained state nor identity or write routes. Diagnose duplicate bindings, invalid captures and cycles across outputs, locals, token aliases, providers, defaults, theme inputs and component boundaries. `out` and `let` propagate data and control taint.
 
 Static conversion is contextual and exact. For a negative integer literal, apply the sign to the decimal magnitude before checking the `Int` range. `-9223372036854775808` is valid both as a value and as a `Case`. Its positive magnitude and `-(9223372036854775808)` exceed `Int`. Numeric logical pixels require a length-accepting schema. Percentages need a basis, viewport units use the presenting surface, `rem` the root metric, `fr` a track, `x` a ratio. `ms`/`s` produce durations, `deg`/`rad`/`turn` angles. No dimension-changing addition or implicit numeric Boolean. Mixed lengths such as `100% - 24px` and `min(100% - 16px, 420px)` lower to typed `Length::Calc` operations, preserving coefficients and the property basis until layout. Reject static dimension errors and unresolved dimensions at ports requiring an absolute value.
+
+`Size` is the closed layout type `Length` or the scalar `auto`. Both widen implicitly to `Size`. For example, `param width: Size = auto` can feed `width: width`. Match `auto` explicitly when testing an automatic size. Reject arithmetic on `Size` or `auto`. `Auto` is an ordinary PascalCase enum case. `TrackSize` is the closed grid track domain of `Length`, fractional `fr` units, `auto` and `minmax(min, max)`. Grid properties take `List<TrackSize>` such as `[1fr, 2fr, minmax(120px, auto)]`. Stroke dash arrays, filter chains and transform lists likewise use typed lists and constructors. Directional focus uses the same `auto` scalar.
 
 `$(self.width)` and `$(self.height)` sample the settled outer extent, initially zero. `$(self.available-width)` and `$(self.available-height)` sample the placement constraint and yield `Null` when it is absent. Ordinary reads use the previous settled metrics. On an admitted `@container`, a response affecting layout or selector matching must read a proved independent axis and avoid feeding back into it, as specified in Section 3.9. Paint-only reads do not need an independent axis. A proved container participates in the same-frame correction described in Section 3.9.
 
 A `u64` suffix requires a `UINT` magnitude in range. Thus `18446744073709551615u64` is valid and `18446744073709551616u64`, `2.5u64` and `-1u64` are errors. Writable channel indices use `UINT` and must fit the actual vector width. Projection through a qualified token query never converts a string into an expression.
 
-`match` evaluates once, covers every finite case, rejects overlapping alternatives including within an OR arm, and requires a final `_` for open domains. Resolve a pattern in the scrutinee case namespace. Unit cases take no parentheses. A payload case requires `Case(v)` to bind the typed value in that arm or `Case(_)` to discard it. Matching and retained site identity depend on the case discriminant. Nullable scrutinees require coverage of null. OR alternatives in one arm must bind identical names and types. A value match unifies its result types. A structural match owns one site per normalized alternative.
+#### Match and collection values
+
+Each `match (e1, ..., ek)` evaluates its one to eight scrutinees once, in source order. With one scrutinee, each arm takes a `Pattern` and a one-element tuple is invalid. With several, use tuple alternatives of exactly `k` patterns or a bare `_` fallback equivalent to a tuple of `k` discards. Resolve an uppercase variant name in the scrutinee's nominal case namespace. An unqualified `LocalBind` binds independently of that namespace. Unit cases take no parentheses. Positional payloads admit any nested pattern, as in `Reply::Ok(Phase::Active(value))` or `Reply::Ok(_)`.
+
+Named variants match by field name in any order. `Drop(dst, src)` is shorthand for `Drop(dst: dst, src: src)`. Renames and nested tests use explicit field patterns. `Drop(src, ...)` ignores remaining fields and `Drop(_)` ignores the whole payload. Reject positional literals or constructors on a named payload, duplicate fields, omitted fields without rest or whole-payload discard, and nonfinal `...`.
+
+Check exhaustiveness and usefulness by specialization over the product domain, including `null` for a nullable scrutinee. Cover every finite case and give open domains a final fallback. Reject overlaps between explicit alternatives, including inside one OR arm, and reject unreachable arms. OR alternatives in an arm must bind the same names and types. Evaluate a value match to one linked result type. Structural branch identity uses the discriminant-path rule in Section 3.8. A handler match uses the staged snapshot in Section 3.5. Boolean conditions belong inside an arm body.
+
+List literals evaluate entries from left to right. A spread in `[...xs, item]` takes a `List<T>` whose elements unify with the target list's element type. Typed directives apply their own static value readers to lists (Section 2.2).
 
 Postfix `value[key]` is a read. `Map<T>` uses `String` keys. Lookup returns `T?` and yields `Null` for an absent key. A `List<T>` takes an `Int` or `u64` index and returns `T?`. A `Vec2`, `Vec3` or `Vec4` takes an `Int` or `u64` index and returns `Number?` in channel order starting at zero. A negative index or an index at or above the length or channel count yields `Null`. An absent key, an out-of-range index or a null receiver never produces an indexing `Fault`. Reject statically known invalid key kinds. A dynamic `Value` or `RowKey` is dispatched by its runtime kind. A nullable field read propagates null, `len(null)` is zero and a nullable loop list contributes no rows. No other implicit conversion between null, false, zero, empty text and empty collections is permitted.
+
+Record literals evaluate contributors left to right. In `{ ...base, x, y: 1 }`, `x` is shorthand for `x: x`. Duplicate explicit names fail link. The last explicit field or spread covering a field supplies its value and field taint. A secret control guard still taints the selected result. A spread into nominal `S` must have the exact same nominal type `S`. Each field without a declared default requires an explicit or spread contributor. An anonymous record accepts anonymous spreads of compatible shape, for example in `t(..., args: { ...defaults, count })`.
 
 ### 3.2 Component boundaries and control ports
 
@@ -317,9 +419,24 @@ An input has a supply bit and one of `Omitted`, `Provided(expr)`, `ForwardedBind
 
 A strict receiver rejects any possibly missing writer. Choose explicit `using`, otherwise preserve the selected route’s policy, otherwise the port default. Conflicting explicit policies or unsupported policies fail before publication.
 
-`forward root: Props<Layout, Paint, A11y>` declares a unique root grant. The template marks its receiving node with `...root`. Prove one live receiver on every reachable branch and intersect group, property, authority and type grants through each forwarding hop. The caller's single optional `root { width: "auto"; flex-grow: 1 }` is the only call-body block that supplies fixed root overrides. Restrict it to one-way presentation declarations allowed by every receiver. Check semantic references in the caller's authorized scope. A body property outside this block is invalid on a template call. A new input cannot capture a root override. Preserve classes by stable union, reject duplicate canonical inputs and forbid overriding identity, structural ownership, events and render-slot IDs. A native node uses its effective property table directly.
+`forward root: Props<Layout, Paint, A11y>` declares a unique root grant. The template marks its receiving node with `...root`. Prove one live receiver on every reachable branch and intersect group, property, authority and type grants through each forwarding hop. The caller's single optional `root { width: auto; flex-grow: 1 }` is the only call-body block that supplies fixed root overrides. Restrict it to one-way presentation declarations allowed by every receiver. Check semantic references in the caller's authorized scope. A body property outside this block is invalid on a template call. A new input cannot capture a root override. Preserve classes by stable union, reject duplicate canonical inputs and forbid overriding identity, structural ownership, events and render-slot IDs. A native node uses its effective property table directly.
 
-Slots are named projection sites. `slot name { ... }` declares default content under callee scope or supplies content inside a call. Omission selects the default. An explicit empty supplied fragment projects zero nodes. `has_slot` tests supply, `slot_has_output` tests staged topology and cannot feed its own topology. Free children of a call require a declared default fragment slot. Projected content retains caller lexical values and theme, plus declared exports and template providers. Slot identity includes the projection site. `provide`/`consume` match typed lexical keys. A present null shadows an outer provider. Write capability crosses only an explicit writable provider and an inout consumer. `consume inout!` forbids a default and requires the nearest matching provider to supply a live, type-compatible writer.
+#### Block-head declarations and slot supply
+
+In a `NodeBody` or structural block (`ForNode`, `IfNode`, `ElseBody`, `MatchNode`, `NodeArm`, `Slot`), put every directive belonging to that owner before the first child `Node`, `IfNode`, `MatchNode`, `ForNode` or `Slot`. The same rule applies to `NodeSelfMod` (`export @part(...)` and `...root`) in `NodeBody`. A structural block cannot own a `NodeSelfMod`. Each directive still requires its declared owner. `@bounded` belongs to an eager `for`, loop-form `@virtual` belongs to an adapter-owned `for`, and viewport-form `@virtual` belongs to the viewport node. Eligible loop directives may appear on the header or in its block-head zone. Link rejects duplicate single-cardinality modifiers across both placements.
+
+A late modifier fails with a diagnostic that it must appear before child nodes. To attach it to the preceding leaf child, put it on that child's head or give the child a body and place it there. The order check includes custom directives and applies before symbol resolution.
+
+On a template call, self-modifiers, permitted call-instance directives, `root { ... }`, `on ...` and instance `style` apply to the call. Each is usable without a default slot. Free structural children supply the default fragment slot, which the callee must declare. Named slots supply their own fragments. The default supply cases are:
+
+| Call | Fragment supply |
+|---|---|
+| `Card()` | Omitted, renders the callee's defaults. |
+| `Card() { @key("k") }` | Omitted, with an instance modifier. The same rule applies to any nonempty body made entirely of call-instance items. |
+| `Card() {}` | Explicit empty default fragment, projects zero nodes and suppresses the fallback. |
+| `Card() { @key("k"); slot body {} }` | Explicit empty `body` slot, preserving the instance modifier. |
+
+`fret fmt` must preserve these cases, including the omission on a bare call. `slot name { ... }` declares default content under callee scope or supplies content inside a call. `has_slot` tests supply and `slot_has_output` tests staged topology. A slot's output test cannot feed its own topology. Projected content retains caller lexical values and theme plus declared exports and template providers. Slot identity includes the projection site.
 
 Link `SlotArg` once its declaration or call site is known. Apply the reserved rows first. Reject duplicate keys, reserved export names, invalid combinations and options in the wrong position.
 
@@ -329,6 +446,18 @@ Link `SlotArg` once its declaration or call site is known. Apply the reserved ro
 | `anchor: true` | At a slot declaration, create one anchor wrapper without a tab stop or activator. Ordinary typed exports may accompany it. |
 | `handle: h`, `part: trigger` | Only with `anchor: true`. `handle` binds one bare `BindableV`. `part` names one static private part (a bare identifier or string with `Key` spelling), subject to its descriptor. |
 | Any remaining `BindableV` | At a declaration `row: expr` exports its value (`row` alone reads the local `row`). At a call `row` imports the declared export under its name and `row: item` renames it to one bare `BindableV`. Other caller expressions fail. |
+
+#### Nominal context
+
+`context name: Type [= Expr]` declares a nominal, ground-typed symbol. Its optional default follows the purity rules in Section 3.3. Context names are available to imports, exports, `provide` and `consume`. Expression reads and `set` on the context symbol itself fail link. A `provide Name: expr` or `provide Name <=> writable` must resolve a visible `context` and assign a value of its type. The latter can grant write authority. A `consume Name as local` inherits the context type, and an optional local type annotation must equal it exactly.
+
+Resolve a consumer in this order:
+
+1. Use the nearest matching lexical or slot-ancestor provider. A provided `null` shadows outer providers and both defaults.
+2. If no ancestor supplies the context, evaluate the local `consume ... = fallback` lazily when present.
+3. Otherwise use the declaration's default.
+
+Ordinary and `inout` consumers require a local fallback if the declaration has no default. `consume inout!` forbids a local fallback and requires a live nearest writable provider with compatible type and authority at admission. Only an inout consumer of a writable provider receives the writer. Both provider forms carry `Secret` data and control taint to descendants. Link each declaration to a dense `ContextId` and use that ID for runtime resolution.
 
 One primary owns each interactive target's role, focus, activation and geometry. `@attach-to(&target [, route: Key])` binds a descriptor-approved decorator to that primary in the same instance and occupant. For a template handle resolve the unique descriptor-approved primary exposed for attachment by that instance and key chain, with its live generation and permitted routes. A presentation grant supplies no interaction authority. Observers borrow only settled geometry and eligible input/focus facts. Routing decorators can claim a declared exclusive secondary route. Check one primary and at most one writer per exclusive route (including two context openers) across all co-live attachments, statically when provable and again at candidate admission. Reject cycles, unauthorized targets and excess attachments. Revoke the sparse attachment on target retirement.
 
@@ -340,6 +469,8 @@ The built-in layout tags `row`, `col`, `grid` and `spacer` lower to the same ret
 
 ### 3.3 Evaluation, localization and rendering values
 
+`PureBlock` supplies one typed tail value after zero or more scoped, read-only `let` declarations. `fn`, `computed` and `out` can each use a block or `= Expr`. Reject duplicate locals, invalid captures and multiple tail expressions. Each let carries the value's data and control taint. A module-level `fn` is referentially transparent. Its inputs are parameters, local lets, constants and pure calls. Pass state, environment and paint inputs as parameters. Reject access to `state`, `extern`, `$(...)` and `&ref`, captures from a template, `provide`/`consume`, and all writes and emits. These purity rules also apply to `const` initializers and context defaults. Link proves the `fn` call graph and combined constant/function dependencies acyclic. Lower pure calls to checked expressions under the ordinary value, null, fault, taint and step-budget rules.
+
 Every evaluation returns `Value(v) | Null | Fault(code, site)`. Values are finite and typed. Domain faults include division or remainder by zero, arithmetic overflow, a nonfinite intermediate, or inverted `clamp` bounds. `0 / 0` has precisely this semantics, including under constant folding. A static type error is never recoverable. Operands evaluate left to right. Ordinary strict arithmetic propagates faults and requires nonnullable operands. Boolean operators and conditional branches evaluate only the selected operands.
 
 | Left result | `x ?? y` | `x recover y` |
@@ -350,34 +481,51 @@ Every evaluation returns `Value(v) | Null | Fault(code, site)`. Values are finit
 
 `(hp / hp_max) recover 0` and `safe_div(hp, hp_max, 0)` use the same typed, lazy recovery around checked division. Join result types at link. Unhandled presentational faults retain that binding's last-good value for the same identity and privacy generation, else its schema default. Increment a privacy-safe DevTools fault counter and continue unrelated Phase A work in that frame. No NaN or infinity reaches layout, paint or Taffy. Arithmetic never reports `StringBytes`. For structural `if`, `match`, keys, adapter ownership and Presence, reject the affected candidate transaction atomically. For permissions deny the request, and for a handler discard its complete batch. A value-recovery operator cannot intercept a capability denial, privacy violation or resource limit.
 
+In one `DataStore` settlement transaction, visit dirty derived vertices in ascending static topological rank, at most once, after their dirty upstream inputs settle. `computed` and `out` see one generation even in a diamond. Settle structural `if` conditions and `match` scrutinees and deactivate outgoing branches before evaluating their descendant bindings. For example, changing `hp_max` to zero deactivates a branch guarded by `hp_max > 0` before its `hp / hp_max` binding can fault.
+
+Each `computed` and `out` acts as an equality latch. When the value is unchanged and the evaluation clears no previous fault, halt downstream dirty propagation to readers, style buckets, class contributions and text formatters. Slot equality uses deterministic bit representation for finite floats, so `-0.0` and `0.0` can dirty a slot independently of their equality under expression `==`. Exact cutoff applies to scalars and fixed-size scalar composites, including `Color`, `Length`, `Duration`, `Angle`, `Size` and vectors. `List<T>` and `Map<T>` use a conservative O(1) identity or revision cutoff. Equal contents in distinct collection revisions may cause reevaluation. The hot path requires no deep comparison.
+
 The pure intrinsic registry is closed and typed. Examples include `min`, `max`, `clamp`, `abs`, `round`, `floor`, `ceil`, `lerp`, `len`, `contains`, `lower`, `trim`, `filter_contains`, `repeat`, `minmax`, `polygon`, gradient constructors and text effects. `filter_contains` preserves source order, returns null for null input and returns the original list for a trimmed empty query. `oklab(L,a,b[,alpha])`, `oklch(L,C,hue[,alpha])`, `display_p3(r,g,b[,alpha])` and `linear_rgba(r,g,b,alpha)` produce straight linear RGBA. Hue is an angle, unsuffixed hue denotes degrees, alpha defaults to one and must be in `[0,1]`. Convert OKLab/OKLCH through D65 and Display P3 through its transfer function and D65 primaries into the engine's linear sRGB working space. Preserve finite out-of-gamut components and HDR values above one through gradient stops and the draw stream. Apply output mapping at presentation. `alpha` multiplies alpha, `with_alpha` replaces it and `mix` interpolates premultiplied OKLab. Require finite ordered gradient positions, up to eight stops. `$(env.hdr-headroom)` is a finite positive surface capability, one for an SDR target.
 
 `clip-path: polygon([0%, 0%], [100%, 0%], [50%, 100%])` defines a convex clip. Supply three to eight strictly convex vertices in perimeter order with either winding. The coordinates are pixels or percentages measured from the untransformed top-left corner. A resolved polygon must remain convex and nondegenerate at the current size.
 
 `t(S, domain: S, attr: S, args: Record, inline: Record, fallback: S)` reserves a static Fluent message key and allows each named field once in any order. Omitted domain comes from the module, omitted attribute selects the message value. Require a verified base message, an acyclic pinned locale chain, supported resolver functions, and an exact match of names, kinds and bounds against the catalog signature. The last-resort literal cannot satisfy a missing required base message. Fluent owns selection, plurals and ordering. A resolver failure rolls back the whole partial output, including an opening isolate, before trying the next allowed message. Preserve paired FSI/PDI under truncation, respect paragraph direction independently of resolved locale and invalidate only message subscribers on locale/catalog revision.
 
-`rich_text` consumes typed spans and named inline objects. Scalar `args` supply Fluent values. An `input_prompt(action, seat: role)` supplied in `inline`, or as an inline-typed entry of `args`, occupies exactly one named inline slot of the message signature. Its first argument is an action reference. Its `seat` field resolves an injected seat-role name under the same snapshot as an input query. Names across both message records must be unique. Require an accessible localized `alt` from the prompt descriptor or explicit `alt: expr`. Lower translator-ordered placements to text runs and `parley::InlineBox` geometry. Expose the alt in reading order to semantics and text export. Never expose an object replacement character or reconstruct placements by regex. A rich result needs a rich consumer. Extract message key, domain, attribute, scalar and inline signatures, comments and source sites from HIR.
+`rich_text` consumes typed spans and inline objects. Fluent scalar `args` supply values. An `input_prompt(action, seat: role)` supplied in `inline`, or as an inline-typed entry of `args`, occupies exactly one named inline slot of the message signature. Its first argument is an action reference. Its `seat` field resolves an injected seat-role name under the same snapshot as an input query. Names across both message records must be unique. Require an accessible localized `alt` from the prompt descriptor or explicit `alt: expr`.
+
+For nonlocalized content, `rich_spans([span("Hold "), input_prompt(ultimate, seat: hud)])` builds ordered spans and inline objects with typed constructors. `span` accepts text and admitted style fields. The localized and structured forms lower through the same text-run and `parley::InlineBox` pipeline, preserving the declared or translated reading order in geometry, semantics and text export. A rich result needs a rich consumer. Extract Fluent keys, domain, attribute, scalar and inline signatures, comments and source sites from HIR.
 
 ### 3.4 Cascade, tokens and motion
 
 A module-private `@style-facts` declaration assigns each key a type and an ID scoped to its skin module projection. A node’s `@fact(name, expr)` contributes one typed, one-way value before matching. Reject unknown keys, duplicate contributions and ambiguous names with descriptor facts on that node. A selector authored in that module can test its own facts. Imports and barrel exports retain the defining scope of rules. Other skins can independently declare the same spelling. Propagate taint, check effect and dependency cycles, charge `max_attribute_owners` and index by local fact ID. No fact becomes a controller property, writer or exported field.
 
-Match one node's settled tag, lexical handle, classes, declared attributes, state bits and prebound public endpoint memberships. `[attr]` means present, including present false or null. `[attr=val]` compares typed values. For nominal enums `[attr=variant]` resolves the case against the attribute type and compares only its discriminant for both unit and payload cases. Payload fields cannot be selected. A skin may explicitly project an approved derived fact with `@fact`. A predicate cannot declare a property or set a controller-owned fact. Compile each nested rule as the conjunction of its enclosing predicate and its own same-node predicate run, sharing predicate subexpressions. `:is(...)` tests any flat argument, `:not(...)` negates that disjunction. Never distribute these across each other or across selector lists. Emit one rule record per authored declaration run in depth-first source order. No axis product, tree walk, selector combinator or nesting of predicate functions. Every shared selector needs a positive indexable head. Matching is O(1) in tree size and depth with bounded local buckets and facts. Re-evaluate only affected buckets and subscribers.
+Match one node's settled tag, lexical handle, classes, declared attributes, state bits and prebound public endpoint memberships. `[attr]` means present, including present false or null. `[attr=val]` compares typed values. For nominal enums `[attr=Variant]` resolves the case against the attribute type and compares only its discriminant for both unit and payload cases. Payload fields cannot be selected. A skin may explicitly project an approved derived fact with `@fact`. A predicate cannot declare a property or set a controller-owned fact. Compile each nested rule as the conjunction of its enclosing predicate and its own same-node predicate run, sharing predicate subexpressions. `:is(...)` tests any flat argument, `:not(...)` negates that disjunction. Never distribute these across each other or across selector lists. Emit one rule record per authored declaration run in depth-first source order. No axis product, tree walk, selector combinator or nesting of predicate functions. Every shared selector needs a positive indexable head. Matching is O(1) in tree size and depth with bounded local buckets and facts. Re-evaluate only affected buckets and subscribers.
+
+`class:` requires a string literal or a statically proved finite set of literal string values, such as a value of type `"primary" | "ghost"` or a match returning only specified literals. Open `String` sources fail link. Use `@class(key, bool_expr)` for conditional membership. The linker combines these finite possibilities with class union and class contributions. Component styles should be module-private so their rules apply to the component's own authored nodes.
 
 Canonicalize aliases (including `bg`/`background`, `color`/`text-color`, `color-matrix`/`filter`), expand shorthands and map logical edges using settled direction before comparing candidates. Recompute affected edge winners on direction change. Filter by file projection, theme and grant first. For each canonical slot compare, low to high:
 
 1. Style declarations, fixed node declarations, then explicitly granted fixed caller overrides. Class contributions use stable union.
 2. Within styles, exactly four layers `reset < base < components < overrides`. A rule inherits its explicit enclosing layer or module `@layer(...)`, otherwise `components`. Reject conflicting explicit and enclosing layers. Packages with `role = "library"` cannot export rules whose effective layer is `overrides`, including via a theme or module default.
 3. Within one layer compare shared sheet, node-local style, then explicit instance style. Within each class a sole positive target is base, any added predicate is refined. More predicates confer no further rank. A matching selector list contributes its highest matching tier once.
-4. Break ties by stable source order. Traverse imports in declared order, dependencies before importers. Apply theme sheets by palette, contrast and explicit application order. Nested declarations keep their position relative to surrounding declarations.
+4. Within a physical module break ties by authored source order, including nested declarations. Apply named theme layers by palette, contrast and explicit application order. An ordered `@theme(apply: [...])` list retains its authored priority. Across physical modules use the import DAG rule below.
+
+Define `M1 ≺ M2` when physical module `M2` transitively imports `M1`. For competing shared exported rules in the same layer and specificity tier, the importing module outranks its dependency. For incomparable modules, the linker checks each expanded node site for potentially co-matching rule pairs over its tag, finite class sets, `@class` keys, fact values, endpoints and pseudo-states. Expand aliases, shorthands and logical properties into physical slots in **both LTR and RTL**. Reject incomparable rules that can match the same site and write the same slot in either direction. For example, `.foo` and `.bar` can co-match `class: "foo bar"`, and a `padding-inline-start` declaration can collide with `padding-left` in LTR or `padding-right` in RTL. Report both rule sites, the node site, direction and conflicting physical slot. Permuting top-level imports preserves semantics, pixels and the canonical `CompiledIr`.
 
 A winner owns its value, dependencies, write route, commit policy and provenance together. Replacing it revokes any obsolete writer before publication. Descriptor effects prohibit selectors that can modify their own hit, layout or match inputs. An `@visual-from` projection edge stays in one instance and keyed occupant. Its source is a declared settled core/controller output, never another projection. A missing source clears the projection. Projected hover/focus bits disappear when false. Consumers may affect only approved paint/compositing effects, including motion proved independent of picking. Eligibility is a controller decision.
 
-`@tokens { export accent.primary: Color = #346ada }` publishes a typed token. `@tokens { override app::accent.primary: #e86a33 }` shadows the locked `app` projection in the enclosing scope. Reject unknown, private or ambiguously imported targets and conflicting declarations in one scope. `$(app::accent.primary)` resolves only in that namespace. Lookup order is nearest lexical declaration, inner-to-outer named subtree layers, active mount layers and package defaults. Token expressions keep the declaring namespace. An override reads dependencies in its own lexical environment. Palette, contrast and density are independent. Slot content retains the caller theme. App and Studio share the semantic `surface`, `text`, `accent`, `border`, `status`, `space`, `radius` and `font` vocabularies.
+`@tokens { export accent.primary: Color = #346ada }` publishes a typed token. `@tokens { override app::accent.primary: #e86a33 }` shadows the locked `app` projection in the enclosing scope. Reject unknown, private or ambiguously imported targets and conflicting declarations in one scope. `$(app::accent.primary)` resolves only in that namespace. Lookup order is nearest lexical declaration, inner-to-outer named subtree layers, active mount layers and package defaults. Token expressions keep the declaring namespace. An override reads dependencies in its own lexical environment. Palette, contrast and density are independent. Slot content retains the caller theme. App and Studio share the semantic `surface`, `text`, `accent`, `border`, `status`, `space`, `radius` and `font` vocabularies. A theme application list expands its static spreads in place, using an inline list or a local constant list initializer. Check the expansion budget and resolve each entry as a theme name.
 
 Keyframes normalize `from`, `to` and percentage stops to offsets in `[0,1]`, rejecting duplicate offsets. Values must be static or theme-dependent, animatable and finite. Decorative markers use `@cue(...)`. A business `emit` may occur only at `to` or a percentage of exactly `100%`. Require a static action with no payload declared by the keyframes' defining module. Importing or exporting keyframes never confers permission to dispatch that action. Check the resolved host ID against the mount's grants and apply its publication and confirmation rules. Zero-duration finite timelines snap.
 
-A `choreography` observes one finite unit-only enum expression per instance. Link its `(previous, next)` edges into an indexed transition table. An exact edge wins over `from *` for the same destination. Duplicate equal-priority edges or simultaneous writers of one target track fail. Initial observation establishes the previous state without firing. Equal state does nothing. Missing edge snaps to the new resting state. Resolve `&handle` targets in this instance, including their enclosing compiler-keyed Presence sites. Optional absent targets skip their tracks. Unproved, recurring or foreign targets fail link.
+A `choreography` observes one finite unit-only enum expression per instance. Validate each source and destination against that enum. Reject duplicate names in a set and `from * -> *`. Expand into an indexed table on `(previous, next)` using two ranks:
+
+| Rank | Coverage and conflict rule |
+|---|---|
+| 2, exact | `from A \| B -> B \| C` covers the Cartesian product of the two sets, skipping self-pairs. An empty expansion such as `from A -> A` fails. Duplicate exact coverage of any pair fails. |
+| 1, single wildcard | `from S -> *` covers exits from the named source set and `from * -> D` covers entries to the named destination set, skipping self-pairs. Duplicate rank 1 coverage on the same side fails. |
+
+For each non-self pair, take rank 2 if present. Otherwise take the unique applicable rank 1 edge. If both exit and entry wildcards apply, require an explicit rank 2 edge to resolve the ambiguity. With no edge, snap to the new resting state. Reject simultaneous writers of one target track. Initial observation records the previous state silently. Equal state produces no edge. Resolve `&handle` targets in this instance, including their enclosing compiler-keyed Presence sites. Optional absent targets skip their tracks. Unproved, recurring or foreign targets fail link.
 
 Use one injected monotonic clock. On a committed edge let `t0` be its commit time. Link even forward target references to unique sites. Enter tracks bind the new candidate’s live generation. Exit tracks bind only retiring old generations and animate frozen paint samples. Skip absent targets. Exit offsets start at `t0`. Compute `exit_end` as the latest actual participating finite exit completion, including offsets and delays, capped by the profile exit limit (`t0` for an empty set).
 
@@ -389,13 +537,25 @@ Use one injected monotonic clock. On a committed edge let `t0` be its commit tim
 
 Handoffs affect visual clocks only. Destination layout, routes, focus and retirement settle at commit. Hold a delayed enter at its initial pose. On interruption sample the current pose at the new commit time, cancel the prior epoch’s tracks, pending cues and completions, and blend from that sample. A failed candidate leaves the existing epoch and clock origin intact. Deliver crossed markers once per `(transition_epoch, marker_id)` in time then source order, including time zero at start. Edge cues have static site IDs and carry their origin and seat.
 
+On an admitted `@animation(restart: expr)` impulse, cancel the old epoch of that track, sample its current pose and restart from `t = 0` including any `0%` cues, subject to reduced motion. Restart requires finite iterations and an animation phase other than `"exit"`. A dynamic `delay` evaluates to a nonnegative `Duration` within the profile motion and exit ceilings. For example, `delay: min(idx * 30ms, 300ms)` offsets keyed rows by their current order. Negative evaluated durations fault and use the presentational fallback in Section 3.3. `Secret` taint in the restart or delay propagates to dependent timing, cue, emission and layout effects. Section 3.6 defines when an impulse fires.
+
 Reduced motion settles the destination immediately, releases choreography barriers and skips decorative cues. Deliver pending terminal business emissions in source order with their original seat and valid generation. For a finite animation that snaps, deliver the last pending terminal crossing once, without replaying skipped iterations or a crossing already delivered. Rewinding or reopening never synthesizes a terminal crossing. Defer excess emissions under the ordinary bounded marker budget and issue the animation completion after delivery. Infinite `@animation` never participates in a handoff barrier.
 
 ### 3.5 Events and host settlement
 
-`on event[(payload)] => ...` is the sole handler syntax for tags, templates and controller requests. A template declares `event activate()` or `event close(Request)` and raises it with `emit self::activate()` or `emit self::close(request)`. `emit action(expr)` invokes a declared host action. A forwarded template event keeps the originating transaction and stops at its bound caller route. Reject event-forwarding cycles and bound chain length. A linked route table supplies both request availability and dispatch to `BaseRuntime`, `UiTree`, store and tools. Each row describes source, owner, payload kind, handler, effective write policy, eligibility and generation. At most one writer owns each request. On every delivery recheck the same row and generation used to arm the controller.
+Events, actions and enum cases use three closed payload forms:
 
-Capture one immutable `AuthoredEvent` with payload, origin, owner, seat, surface and transaction. `on close(request) => emit save(request.key)` binds `request` only in the handler. A payload binder requires a value-bearing event. Omitting a binder explicitly ignores its payload. Check the emitted action's exact arity, type, codec and nullability. A sole emission through a nullable action reference is unavailable while null.
+| Shape | Declaration | Call or construction |
+|---|---|---|
+| Absent | `event activate()`, `action pause()`, `enum Phase { Idle }` | `emit self::activate()`, `emit pause()`, `Phase::Idle`. |
+| Single positional | `event close(Request)`, `action cast(u64)`, `enum Notice { Message(String) }` | `emit self::close(request)`, `emit cast(id)`, `Notice::Message(text)`. |
+| Named fields | `event drop(src: RowKey, dst: RowKey)`, `action resize_col(col: RowKey, width: Length)`, `enum Drag { Drop(src: RowKey, dst: RowKey) }` | Use named arguments in any order, covering each declared field exactly once. A one-field declaration such as `action update(value: Int)` uses this shape. |
+
+Named fields use unique `V` names and the profile bounds their count. Check payload arity, shape, type, nullability and codec before dispatch or construction. Only a single positional payload can use `@codec`. A named-field action may be referenced directly by name in `emit`, `input_prompt` or `@shortcut`. To pass a first-class `Action<T>` with several data fields, use a closed struct `T` as the action's single positional payload. Named-field actions cannot be converted to `Action<T>`.
+
+`on event[(bindings)] => ...` is the sole handler syntax for tags, templates and controller requests. A forwarded template event keeps the originating transaction and stops at its bound caller route. Reject event-forwarding cycles and bound chain length. A linked route table supplies both request availability and dispatch to `BaseRuntime`, `UiTree`, store and tools. Each row describes source, owner, payload kind, handler, effective write policy, eligibility and generation. At most one writer owns each request. On every delivery recheck the same row and generation used to arm the controller.
+
+Capture one immutable `AuthoredEvent` with payload, origin, owner, seat, surface and transaction. A single positional event uses `on close(request)` to bind a local or `on close(_)` to discard it. Named-field bindings match by name, as in `on resize_col(col: key, width)` or `on resize_col(width: _width)`. `field: _` or omission ignores a field, and `auto: a` can bind a field named `auto`. Reject duplicate field bindings and binders on events without payload. Binders live only in their handler. A sole emission through a nullable action reference is unavailable while null. `MatchHandler` evaluates scrutinees once from the current staged snapshot, admits a block or one operation per arm, and applies the exhaustiveness, overlap and `Secret` control-taint checks used by other conditionals and matches.
 
 1. Snapshot accepted state and live routes. Evaluate operations in source order, reading earlier staged UI-local writes. `set` requires a local writable target. `emit write_intent(target, value)` requires a host write route and produces a proposal. Disallow reading a base host path after proposing a write to it in this invocation, including via aliases.
 2. Check all budgets, privacy, authorizations, confirmations, types and generations before any effect. Unhandled fault or stale route discards all staged effects.
@@ -422,6 +582,10 @@ Validate both opener and presentation host with their generation stamps. A missi
 
 1. **Phase A, preflight.** Snapshot store, tree, seats, adapters, host resources and grants. Stage pure DAG updates, Presence inputs by descriptor phase, structure, business keys, winners, route changes, endpoint maps, controller preparations and resource reservations. Resolve affected candidate physical layout and placement, or prove conservative physical-pixel bounds including DPI, clips, effects, retained exits and concurrent surfaces. Reserve all CPU/GPU resources against the current quotas before Phase B may retire any owner. Under a conservative bound, final placement must be infallible within that reservation. Preparations operate on snapshots and return infallible commit plans. Apply the local presentation-fault policy before validating the candidate. A stale snapshot, invalid key, missing permission or failed controller preparation discards the entire transaction. No live mutation, store notification, action, capture release or host callback can escape.
 2. **Phase B, single commit point.** Under one publication guard, park/retire old owners, freeze the previous display and leases subject to privacy revocation, revoke input, capture, commands, semantics, modal and active-descendant eligibility. Apply staged values and controller plans, install the admitted layout and placement within reserved bounds, settle focus, then publish tree, store, routes and epoch together. Deliver notifications and effects only after publication. A close and payload clear in one revision paints the previous content during finite exit. `display: "none"` does not issue a Presence request. Reopening samples the current pose and invalidates old transition/restore receipts. Forced retirement frees all logical descendant leases.
+
+**Retained impulses.** `@animation(restart: expr)` and `@focus { request: expr }` observe the settled value of a comparable discrete expression (`Bool`, `Int`, `u64`, `RowKey`, `String` or a value-comparable unit or payload enum, optionally nullable). Reject `Number` and capabilities. Initial observation is silent. On later observations, fire once when the value differs from the previous value and the new value is non-null. Remember null observations so a return to a prior non-null value can fire again. A hot-reload `Preserve` keeps the last observation. The trigger sites are terminal sinks with no reactive output or write path into `DataStore`. Authored data-change handlers that write state would break the acyclic settlement graph and are excluded.
+
+A focus impulse requests its retained node in Phase B `settle_focus` after layout, including scroll-into-view as needed. Enforce the active seat, surface, modal, focus eligibility and `Secret` rules. Ignore an ineligible request without discarding unrelated updates. If several eligible requests fire for one seat in the same revision, the last in document order wins.
 
 `Secret` taints both data and logical ownership. Propagate through reads, lets, outputs, fields, length, format/interpolation, conditions and selected branches, controller projections, token aliases, row channels, slot and Portal ownership, layout, text measurement, hit geometry and cues. A public validity bit, `data-filled` or shape derived from a secret draft is Secret. No source declassification. A trusted host can explicitly authorize a separately declared public projection. A visually masked field still requires path privacy. Before publishing a transaction, check both data and control taint at every public effect: whether an action occurs, its target and payload, the occurrence, destination and value of public state writes, and cue or haptic selection, timing and delivery. A secret guard on an empty public action leaks its occurrence and fails admission. Apply the same rule to indirect routes, eligibility and style facts.
 
@@ -451,7 +615,9 @@ Fixed pools require fixed topology. Bounded pools admit inner `@bounded` loops a
 
 `&handle` is a lexical `NodeRef`, output/style target and potential correspondence witness. `key:` is a public lookup key and explicit retained identity. They can coexist and never overwrite each other. `@anchor` is solely a physical source-edit coordinate. It confers no retained identity or write access. Scope handle uniqueness to simultaneously live sites within one template instance and business-key chain. Reject duplicate public keys in their lookup domain. Bind automation to scoped test ID, epoch, tree, seat/surface where relevant and occupant. A reused `NodeId`, display index or source byte offset proves nothing.
 
-Derive branch/site keys from normalized structural facts under the nearest proved owner. Use `slot:<name>` and projection occurrence, `if` site plus `then`/`else` side, `match` site plus typed pattern value (the enum discriminant for payload cases, including the matched member of an OR arm), and `for` site plus source/adapter identity and complete typed row/cell key chain. Reordering match arms preserves corresponding values. Match sites by kind and unique normalized scrutinee/source or peer context under that owner, independent of byte offsets and unrelated sibling ordinals. Use an explicit `@key("id")` for genuinely ambiguous same-owner sites that require stable continuity. Reject duplicate explicit site IDs. When ambiguity remains, report loss of proof, never guess from equal pixels or equal source hashes.
+Derive branch/site keys from normalized structural facts under the nearest proved owner. Use `slot:<name>` and projection occurrence, `if` site plus `then`/`else` side, and `for` site plus source/adapter identity and complete typed row/cell key chain. For `MatchNode`, key the branch under the site by the normalized tuple of typed discriminants or values along the full destructuring path, including the chosen OR alternative. Include nested variant discriminants and canonical named-field coordinates. `_`, `...` and bare binders contribute `Any` at the corresponding path. Reordering arms or refactoring nested matches into one multi-scrutinee match preserves eligible focus, drafts and IME when the normalized discriminant paths and owner correspondence agree. A monomorphized call still takes its identity from the caller's site.
+
+Match sites by kind and unique normalized scrutinee/source or peer context under that owner, independent of byte offsets and unrelated sibling ordinals. Use an explicit `@key("id")` for genuinely ambiguous same-owner sites that require stable continuity. Reject duplicate explicit site IDs. When ambiguity remains, report loss of proof, never guess from equal pixels or equal source hashes.
 
 Build a partial one-to-one correspondence from the mount through call, projection, branch, owner and keyed-row boundaries. Within a proved container, match unique explicit keys first, then scoped handles and structural keys, then unambiguous unchanged anonymous positions. An explicit key change or contradictory evidence prevents a match. A `ContainerShift` from an unnamed sibling insertion invalidates only unproved anonymous positions. Independently identifiable descendants with the same proved logical owner survive even across shifts in anonymous grouping positions. An `OwnerBoundaryReset` (different template instance, projection owner, adapter owner, business-key chain, primary control or unproved ownership hop) cuts correspondence for everything under it. A named descendant cannot claim a session from another owner. A style-only edit uses `apply_styles` in place. Recheck changed effective routes without reconstructing the subtree.
 
@@ -503,6 +669,8 @@ Check static maxima during linking and dynamic reservations in Phase A, includin
 
 The tables specify **all** JSON members. `?` after a member name permits omission, `A[]` means JSON array, `A|null` explicitly admits JSON null, quoted words are exact strings. `str` is a nonempty Unicode scalar string, `id` a case-sensitive registry identifier, `type` a canonical linked type spelling, `u32` an integral JSON number in `[0,4294967295]`, `bool` a JSON Boolean, `digest` a lowercase 64-hex-character SHA-256 digest. `wire` is a checked Section 4.2 value. Keys in these JSON objects use the spellings shown (including underscores). Empty required arrays are explicit. A missing optional flag is false, an omitted optional set is empty, an omitted optional reference is absent. No additional members in any record. Wherever `nullable: bool` is present, `type` omits the outer `?` (reject redundant spellings). Nested nullability such as `List<Int?>` remains explicit.
 
+Canonical monomorphized type names use `<defining_pkg>::<TypeName><Arg1,Arg2>` with the defining module's canonical qualifier and recursively canonical arguments, for example `app::AsyncState<List<domain::User>>`. Built-in containers use their canonical heads, as in `List<Int?>`. Expand aliases, preserve exact nullability and omit separator whitespace. The spelling is byte-identical across processes and consumers of the linked graph, including CLI, LSP, bindgen, JCS manifests and `.fretb`. Local import aliases have no effect on the spelling.
+
 | Envelope record | Members |
 |---|---|
 | `TagDescriptor` identity | `schema: 1`, `package: id`, `key: id`, `contract: u32`, `behavior: id`, `capabilities: id[]` |
@@ -511,13 +679,16 @@ The tables specify **all** JSON members. `?` after a member name permits omissio
 
 | Record | Members and closed alternatives |
 |---|---|
-| `Property` | `key: id`, `type: type`, `nullable: bool`, `modes: Mode[]`, `effects: Effect[]`, `forward: bool`, `port?: id`, `aliases?: id[]`, `codec?: id`, `required?: bool`, `default?: wire`. Mode is `fixed`, `read` or `write`. Effect is `layout`, `paint`, `hit`, `a11y`, `control`, `identity`, `match` or `privacy`. |
+| `Property` | `key: id`, `type: type`, `nullable: bool`, `modes: Mode[]`, `effects: Effect[]`, `forward: bool`, `port?: id`, `aliases?: id[]`, `codec?: id`, `required?: bool`, `default?: wire`. Mode is `fixed`, `read` or `write`. Effect is `layout`, `paint`, `hit`, `a11y`, `control`, `identity`, `match` or `privacy`. Native layout types include `"Size"` and `"TrackSize"` directly, including `"List<TrackSize>"` for grid track lists. |
 | `Group` | `id: id`, `properties: id[]`. Lists canonical effective property IDs. The shared manifest maps style groups such as `paint`, `typography` and `motion` to canonical slots and allowed effect sets. `typography` and `motion` name groups only. `Property.effects` lists the actual effects (e.g. layout and paint for font size, paint for opacity). Every group grant checks those effects. Source `Props<...>` uses the registered type spelling, e.g. `Layout`, `Paint`, `A11y`. |
-| `Variant` | `id: id`, `kind: "enum" or "tagged"`, `cases: VariantCase[]`, `tag_field?: id`. `VariantCase` has `name: id`, `payload?: type`. Enum cases have zero or one payload and forbid `tag_field`. They share the source enum wire contract in Section 4.2. Registered tagged records require a discriminant field and disjoint case schemas. |
+| `Variant` | `id: id`, `kind: "enum" or "tagged"`, `cases: VariantCase[]`, `tag_field?: id`. An enum forbids `tag_field` and shares the source enum wire contract in Section 4.2. Registered tagged records require a discriminant field and disjoint case schemas. |
+| `VariantCase` | For enums, exactly `{"name":id}`, `{"name":id,"payload":type}` or `{"name":id,"fields":NamedPayloadField[]}`. `name` is `T`. For a tagged record case use `name: id` and `payload: type` naming its record type. |
 | `Slot` | `id: id`, `mode: "fragment" or "anchor" or "relay"`, `exports: SlotExport[]`, `required: bool`, `part?: id`. `SlotExport` has `name: id`, `type: type`, `nullable: bool`. Scoped means a slot has typed exports. |
 | `Port` | `id: id`, `property: id`, `default?: id`, `request?: id`, `phase: "presence" or "payload"`, `commit: Commit[]`. `Commit` is `change`, `blur` or `enter`. Order defines default first. A writable port requires a nonempty unique commit list and a matching request. |
 | `Part` | `id: id`, `role: "primary" or "decorator"`, `placement: "root" or "child" or "descendant" or "descendant-of" or "child-or-child-of"`, `parent?: id`, `required_when?: id`, `min: u32`, `max?: u32`, `key?: id`, `pair?: id`, `routes?: id[]`. Omitted maximum is bounded by the profile. For a decorator, empty routes means observe only. |
-| `Event` | `key: id`, `owner: id`, `payload: PayloadSpec`. `PayloadSpec` is exactly `{kind:"none"}` or `{kind:"value",type:type,nullable:bool,codec?:id}`. |
+| `Event` | `key: V`, `owner: id`, `payload: PayloadSpec`. Native event keys use the same snake_case spelling as template events and `on` keys. |
+| `PayloadSpec` | Exactly `{"kind":"none"}`, `{"kind":"value","type":type,"nullable":bool,"codec"?:id}` or `{"kind":"fields","fields":NamedPayloadField[]}`. |
+| `NamedPayloadField` | `name: V`, `type: type`, `nullable: bool`. The list is nonempty and bounded by profile. Names are unique and authored order is preserved. |
 | `Output` | `key: id`, `source: id`, `owner: "controller" or "core"`, `type: type`, `visibility: "public" or "secret"`, `use: "value" or "paint" or "presence-bit" or "attribute" or "semantics" or "input" or "layout"`. Effective taint can exceed declared visibility. |
 | `Focus` | `owner: id`, `parked_input: bool`. A keepalive cannot grant interaction eligibility to a retired occupant. |
 | `PublicPart` | `key: id`, `part: id`, `cardinality: "one" or "optional"`, `style_groups: id[]`. Public style membership and private control attachment are separate. |
@@ -541,7 +712,7 @@ Preserve input member presence, array order and original numeric lexemes through
 
 ### 4.2 Action and value wire representation
 
-`ActionWirePayload` distinguishes `NoPayload` from `Payload(Null)` and `Payload(value)`. The closed JSON outer object contains exactly `action` (the exact host ID) and `payload`. These are distinct valid envelopes under their respective declarations:
+The closed JSON action envelope contains exactly `action` (the exact host ID) and `payload`. `ActionWirePayload` has three disjoint shapes. Absence uses `"absent"`, a single positional value uses `{"value":...}` including explicit null, and named fields use `{"fields":{...}}`:
 
 ```json
 {"action":"hud.pause","payload":"absent"}
@@ -555,11 +726,25 @@ Preserve input member presence, array order and original numeric lexemes through
 {"action":"hud.cast","payload":{"value":{"$u64":"18446744073709551615"}}}
 ```
 
-An absent payload member, bare `payload:null`, unknown or duplicate member, extra argument or conflicting alias signature fails before delivery. Resolve the host action ID to its payload schema, then decode each collection item, record field or variant payload under its own declared type. An untyped envelope uses the dynamic `Value` rules. A pinned codec supplies any other boundary representation.
+```json
+{"action":"table.resize_col","payload":{"fields":{"col":"name","width":"180px"}}}
+```
+
+`action update(value: Int)` uses `{"fields":{"value":42}}`, while `action update(Int)` uses `{"value":42}`. Reject a missing payload member, bare `payload:null`, or a shape inconsistent with the signature. Reject unknown, missing or duplicate fields, extra arguments and conflicting alias signatures before delivery. Resolve the action ID to its schema, then decode each collection item, record field or variant payload under that declared type. An untyped envelope uses dynamic `Value` rules. A pinned codec supplies alternate boundary representation for a single positional value.
 
 A `u64` position accepts exactly the single-member object `{"$u64":"D"}` where D is `0` or `[1-9][0-9]*` in the unsigned 64-bit range. Reject JSON numbers, signs, padding, leading zeroes, exponents and overflow. Decode that wrapper at a `u64` position, at the unsigned alternative of a `RowKey`, or at a dynamic `Value` position. At a dynamic position any object with a `$u64` member must match the wrapper exactly, including when nested inside a dynamic list or object. Keep unsigned values unsigned in keys, storage, reflection, generated Rust and dispatch.
 
-`Map<T>` is a JSON object with unique string keys. Validate each member value recursively against `T`, including its nullability and wire bounds. The map's own `$u64` member is an ordinary key. For `Map<String>`, `{"$u64":"18446744073709551615"}` is a one-entry map. For `Map<Int>`, `{"$u64":7}` is a one-entry map. For `Map<Value>`, `{"$u64":{"$u64":"7"}}` is a one-entry map whose value is an unsigned integer. Reject duplicate keys after decoding their spellings. Lists require arrays and records require objects obeying their declared shape. For a declared enum, a unit variant is exactly the JSON string `"Variant"`. A single-payload variant is exactly the one-member object `{"Variant": value}` with the declared case spelling and recursively validated payload. Reject unknown cases, wrong shapes and extra or duplicate members. Defaults, JCS and generated bindings use the same schema-directed representation under their respective bounds.
+`Map<T>` is a JSON object with unique string keys. Validate each member value recursively against `T`, including its nullability and wire bounds. The map's own `$u64` member is an ordinary key. For `Map<String>`, `{"$u64":"18446744073709551615"}` is a one-entry map. For `Map<Int>`, `{"$u64":7}` is a one-entry map. For `Map<Value>`, `{"$u64":{"$u64":"7"}}` is a one-entry map whose value is an unsigned integer. Reject duplicate keys after decoding their spellings. Lists require arrays and records require objects obeying their declared shape.
+
+An enum uses its exact case spelling in one of three encodings:
+
+| Case | JSON |
+|---|---|
+| Unit | `"Idle"` |
+| Single positional | `{"Message":"Hello"}` |
+| Named fields | `{"Drop":{"fields":{"src":"a","dst":"b"}}}` |
+
+Decode by the declared type and case signature. Reject unknown cases, wrong shapes and extra or duplicate members. A `Size` encodes as the string `"auto"` or a canonical `Length` wire value such as `"180px"`. Defaults, JCS and generated bindings use the same schema-directed representation under their respective bounds.
 
 Other wire primitives are JSON null, Boolean, string or schema-checked finite number. `Int` requires an integral decimal JSON lexeme and decodes exactly against the signed 64-bit bounds without a floating intermediate.
 
@@ -574,6 +759,8 @@ Other wire primitives are JSON null, Boolean, string or schema-checked finite nu
 | `CompiledIr` | Span-free, grammar-revision-erased data with explicit IR schema ID, typed indices, checked DAGs, route and budget tables. Optional separate `DebugMap` maps IR sites to physical source revisions. | Unknown IR schema, invalid indices, cyclic graphs or failed limits reject before use. Debug data grants no runtime authority. |
 | `.fretb` | Offline container identifies container format, IR schema, section bounds, content digest, engine manifest and required descriptor digests. A shipping loader validates bounds, lengths, disjoint sections, digests, capabilities, resource budgets and active behavior registrations. Independently verify or recompute types, routes, authority, data/control taint, effects and budget bounds from executable IR under host-pinned descriptors and current grants. Reject any mismatch with supplied side tables. A digest alone cannot establish these proofs. Mount the validated IR with zero source parsing and zero `fret-syntax` dependency. | Unsupported format or stale/corrupt/inadmissible data rejects the candidate subject to independent host revocation. Never select source syntax from binary or engine ID. |
 
+The same surface contract admits future optimizations in loaders and offline `.fretb` compilers. A host-supplied constant table for `extern readonly` can be pinned at mount admission for constant folding and dead-branch elimination. An optimizer may bake static subtrees into structure-of-arrays read-only archetypes. These transforms must preserve effects, identity, privacy, admission checks and settlement observables. A zero-copy `#[repr(C)]` push-constant path applies only to closed `extern readonly` structs whose fields are fixed-size scalars or vectors with the natural 4-, 8- or 16-byte alignment of Section 4.1. It requires a `u64` dirty-field mask and excludes nullable fields and `Secret` data or control taint. These are binary and bindgen implementation seams under existing syntax.
+
 ### 4.4 Source and edit contracts
 
 `fret-syntax` reconstructs `lossless_print()` from ordered CST leaves, including malformed ranges and BOM. Synthetic tokens print no bytes. Recovery consumes input or exits a delimiter frame, bounded by the profile. An unclosed interpolation, raw string or comment may own the suffix to EOF. Incremental lexing restarts at a known mode/stack checkpoint, reuses only a suffix with equal tokens and exit state, and widens to a full parse if needed. Cold and incremental CST, diagnostics, exports and HIR must agree. Runtime retains neither CST nor old source revisions.
@@ -582,7 +769,20 @@ Other wire primitives are JSON null, Boolean, string or schema-checked finite nu
 
 `PatchOp` addresses physical URI, declaration, lexical site and syntactic role, optionally a unique `@anchor`. Pin exact baseline bytes, ordered projections, lock entries and the requested operations. Require old-value/absence expectations. Reject overlapping or ambiguous edits, shared-definition/call-site confusion and stale baselines. Recompile all affected projections and report effective winner, wire, privacy and session changes. Recheck baseline and writable targets before a journaled atomic publication. Roll back only staged bytes still equal to the journal's after-image. Preview cannot publish. Three-way package updates require original projected base bytes.
 
-`fret-bindgen` emits nominal Rust enums, structs, typed paths, `Option<T>`, lossless `u64`, schema-proved codecs and payload-bearing action variants (`Pause`, `CastSkill(u64)`, `SetNote(Option<Arc<str>>)` for the corresponding declarations). Validate Rust edition names and normalized collisions, host aliases and vector-channel vs flat-key identity. Emit manifest entries for types, paths, template contracts, slots, public parts, assets and locked dependencies. A dynamic host decoder checks the same envelope as generated bindings. Presentation-only changes with identical generated bytes preserve the generated file.
+`@deprecated(note: S [, since: S])` is a compile-time suffix on `template`, `struct`, `enum`, an enum case, `type`, `const`, `fn`, `context`, `param`, `event`, `action`, `slot`, `export @part`, a struct field, `theme` or `keyframes`. A reference issues a nonfatal deprecation warning and LSP marks the symbol deprecated. Leading contiguous `///` lines attach to the immediately following declaration, field, case, parameter, slot or exported part. LSP exposes this metadata in hover and completion. For emitted Rust items, bindgen forwards docs as `///` and deprecation as `#[deprecated(note = ..., since = ...)]`, omitting `since` when absent. Docs and deprecation metadata erase before runtime IR and `.fretb`.
+
+Hard naming rules are defined by Section 1 and the descriptor schema. Use `T` (PascalCase) for type-like declarations, enum cases and type parameters, `V` (snake_case) for contract fields, events, handles and value symbols, and `Key` (kebab-case) for presentation names such as properties, parts, slots, classes and token segments. `LocalBind` is available only at the local binding sites in the grammar. The compiler and LSP also report the following lints. They warn by default and are denied by `--deny-warnings` and publication:
+
+| Lint | Rule |
+|---|---|
+| `non_standard_acronym` | Apply Rust RFC 430 acronym casing, as in `HudPhase`, `HdrHeadroom`, `SrgbColor` and `RowId`. |
+| `unused_binding` | Diagnose unused lets, loop binders, function parameters, handler binders and pattern variables. `_` and `_name` explicitly opt out. |
+| `non_snake_module_filename` | Use `snake_case.fret` filenames. Package names use kebab-case, host wire IDs dotted snake_case, and asset and cue paths lowercase slash-separated segments. |
+| `rust_keyword_collision` | Warn when an exported name or field would require a Rust raw identifier such as `r#type`. |
+
+`fret-bindgen` emits nominal Rust enums, structs, typed paths, `Option<T>`, lossless `u64` and schema-proved codecs. It preserves type parameters on public generic value declarations such as `pub struct SelectOption<T>` and checks each concrete host use. Payload shapes map to Rust unit, tuple and struct variants. For example, the corresponding actions produce `Action::Pause`, `Action::Cast(u64)` and `Action::ResizeCol { col: RowKey, width: Length }`. Source enum cases produce equivalents such as `Idle`, `Message(Arc<str>)` and `Drop { src: RowKey, dst: RowKey }`. Generated `Size::Length` wraps `fret_core::layout::Length`, including `Length::Auto`. `Size::Calc` carries calculation text checked by the runtime wire codec during encoding.
+
+Validate Rust edition names and normalized collisions, host aliases and vector-channel vs flat-key identity. Emit manifest entries for types, paths, template contracts, slots, public parts, assets and locked dependencies. A dynamic host decoder checks the same envelope as generated bindings. Presentation-only changes with identical generated bytes preserve the generated file.
 
 ## 5. Normative examples
 
@@ -594,8 +794,11 @@ The Button skin owns `variant`, `size` and the public caption endpoint. `base_bu
 
 ```fret
 @fret(1)
-export enum ButtonVariant { solid, secondary, ghost }
-export enum ButtonSize { sm, md, lg }
+export enum ButtonVariant { Solid, Secondary, Ghost }
+export enum ButtonSize { Sm, Md, Lg }
+
+/// Text color for a hovered button in the nearest panel.
+export context button_accent: Color = #fff
 
 @style-facts {
     variant: ButtonVariant
@@ -604,61 +807,94 @@ export enum ButtonSize { sm, md, lg }
 
 style (.app-button) {
     padding-inline: 12px
-    [size=sm] { padding-inline: 6px }
-    [size=sm][variant=secondary] { bg: #394553 }
-    :hover:not(:disabled) { color: #fff }
+    [size=Sm] {
+        padding-inline: 6px
+    }
+    [size=Sm][variant=Secondary] {
+        bg: #394553
+    }
 }
 
 export template Button {
     param label: String = "Apply"
-    param variant: ButtonVariant = solid
-    param size: ButtonSize = md
+    param variant: ButtonVariant = Solid
+    param size: ButtonSize = Md
     event activate()
     forward root: Props<Layout, Paint, A11y>
+    consume button_accent as accent
 
-    base_button &control @fact(variant, variant) @fact(size, size) ...root {
+    base_button &control {
+        @fact(variant, variant)
+        @fact(size, size)
+        ...root
         class: "app-button"
+        style {
+            :hover:not(:disabled) {
+                color: accent
+            }
+        }
         on press => emit self::activate()
-        text(label) export @part(caption)
+        text(label) {
+            export @part(caption)
+        }
     }
 }
 ```
 
-The following entry imports that module as `app`. The pinned overlay package exports two observers, `Tooltip` and `HoverCard`, and a `Popover` with an inout `open` port and an exclusive `context` route.
+The following entry imports that module as `app`. The pinned overlay module exports two observers, `Tooltip` and `HoverCard`, and a `Popover` with an inout `open` port, an `open_change(Bool)` event and an exclusive `context` route.
 
 ```fret
 @fret(1)
 import "button.fret" as app
-import "overlays.fret" as overlay
+import { HoverCard, Popover, Tooltip } from "overlays.fret"
 action save() = "editor.save"
+action report_options(open: Bool) = "editor.options_open"
 
 export template SaveTools {
     state options_open: Bool = false
     box {
         display: "contents"
-        app::Button &save_button(label: "Save", variant: secondary, size: sm) {
-            root { width: "auto"; flex-grow: 1 }
+        provide app::button_accent: #d6e8ff
+        app::Button &save_button(label: "Save", variant: Secondary, size: Sm) {
+            root {
+                width: auto;
+                flex-grow: 1
+            }
             on activate => emit save()
-            style (::part(caption)) { color: #fff }
+            style (::part(caption)) {
+                color: #fff
+            }
         }
-        overlay::Tooltip(message: "Save changes") @attach-to(&save_button)
-        overlay::HoverCard(title: "Pending edits") @attach-to(&save_button)
-        overlay::Popover(title: "Options", open <=> options_open) @attach-to(&save_button, route: context)
+        Tooltip(message: "Save changes") @attach-to(&save_button)
+        HoverCard(title: "Pending edits") @attach-to(&save_button)
+        Popover(title: "Options", open <=> options_open) @attach-to(&save_button, route: context) {
+            on open_change(open) => emit report_options(open: open)
+        }
     }
 }
 ```
 
-The fixture grants paint and typography on `caption`, and `box` admits static `display: "contents"`. The overlay contracts take `message: String` for Tooltip and `title: String` for HoverCard and Popover. Popover also takes `inout open: Bool`. The two observers can share the Button primary, while the Popover claims its context route. A press yields one `editor.save` action without a payload. Opening the context popover cannot trigger a second save. Adding another context opener on the same target must fail.
+The fixture grants paint and typography on `caption`, and `box` admits static `display: "contents"`. Tooltip takes `message: String` and HoverCard and Popover take `title: String`. The two observers share the Button primary while Popover claims its context route. A press yields one `editor.save` action without a payload. An open change emits `editor.options_open` with its named Boolean field. A second context opener on the same target fails link.
 
-The Dialog skin below publishes the footer row and forwards its paint grant through one template call. `open` controls the presence of this nonmodal presentation.
+The Dialog skin publishes the footer row and forwards its paint grant through one template call. Its package-only surface passes a typed dismissal value to the caller's footer slot. `open` controls the presence of this nonmodal presentation.
 
 ```fret
 @fret(1)
-template DialogSurface {
+export(package) struct DialogAction<T> {
+    label: String
+    value: T
+}
+
+export(package) template DialogSurface<T> {
     param title: String
+    param dismiss: DialogAction<T>
     col {
         text(title)
-        row export @part(inner-footer) { slot actions }
+        row export @part(inner-footer) {
+            slot actions(dismiss) {
+                text(dismiss.label)
+            }
+        }
     }
 }
 
@@ -666,8 +902,14 @@ export template Dialog {
     param title: String
     param open: Bool = false
     if (open) {
-        DialogSurface(title: title) export @part(footer = inner-footer, styles: [paint]) {
-            slot actions { text("Close") }
+        let dismiss: DialogAction<String> = { label: "Close", value: "Dismiss dialog" }
+        DialogSurface(title: title, dismiss: dismiss) {
+            export @part(footer = inner-footer, styles: [paint])
+            slot actions(dismiss: button) {
+                text(button.label) {
+                    aria-label: button.value
+                }
+            }
         }
     }
 }
@@ -682,9 +924,20 @@ The pinned Studio fixture barrel uses `export import` for its components and exp
 ```fret
 @fret(1)
 import "@fret-ui/studio/index.fret" as studio
+const max_channels: Int = 4
 extern readonly menus: List<studio::MenuItem> = "editor.menus"
 extern readonly selection: InspectorModel = "editor.selection"
-action choose(RowKey) = "editor.choose"
+action choose(item: RowKey) = "editor.choose"
+
+fn format_reading(reading: Consensus<Number>) -> String {
+    let label = match (reading) {
+        Same(n) => f"{n:.2}",
+        SameNull => "Unset",
+        Mixed => "Mixed",
+        Unavailable(reason) => reason,
+    }
+    label
+}
 
 export template WorkbenchInspector {
     param model: InspectorModel
@@ -694,16 +947,11 @@ export template WorkbenchInspector {
             for row in (&inspector.rows) key (row.id) {
                 box {
                     text(row.label)
-                    for channel, idx in (row.channels) key (channel.id) @bounded(max: 4) {
+                    for channel, idx in (row.channels) key (channel.id) {
+                        @bounded(max: max_channels)
                         box {
-                            let reading: Consensus<Number> = channel.value
                             text(f"{idx}: {channel.label}")
-                            text(match (reading) {
-                                Same(n) => f"{n:.2}",
-                                SameNull => "Unset",
-                                Mixed => "Mixed",
-                                Unavailable(reason) => reason,
-                            })
+                            text(format_reading(channel.value))
                         }
                     }
                 }
@@ -716,11 +964,15 @@ export template Workbench {
     state split: Number = 0.35
     box {
         studio::MenuBar(menus: menus) {
-            on select(item) => emit choose(item)
+            on select(item) => emit choose(item: item)
         }
         studio::SplitPanel(ratio <=> split) {
-            slot first { text("Scene") }
-            slot second { WorkbenchInspector(model: selection) }
+            slot first {
+                text("Scene")
+            }
+            slot second {
+                WorkbenchInspector(model: selection)
+            }
         }
     }
 }
@@ -740,46 +992,99 @@ extern readonly notice: HudNotice = "hud.notice"
 extern readonly phase: HudPhase = "hud.phase"
 action ultimate() = "phantom.ultimate"
 
+export theme hud_plate {
+    @tokens {
+        export accent.signal: Color = oklch(0.8, 0.15, 55deg)
+    }
+}
+
 keyframes plate_in {
-    from { opacity: 0 }
-    to { opacity: 1 }
+    from {
+        opacity: 0
+    }
+    to {
+        opacity: 1
+    }
 }
 
 keyframes plate_out {
-    from { opacity: 1 }
-    to { opacity: 0 }
+    from {
+        opacity: 1
+    }
+    to {
+        opacity: 0
+    }
+}
+
+keyframes charge_pulse {
+    from {
+        opacity: 1
+    }
+    50% {
+        opacity: 0.65
+    }
+    to {
+        opacity: 1
+    }
 }
 
 export template PhantomHud {
+    state charge_seq: Int = 0
     choreography hud_flow(phase) {
         from Hidden -> Intro {
-            &status { play "plate_in" duration: 220ms curve: "ease-out" phase: enter at 0ms }
+            &status {
+                play plate_in duration: 220ms curve: "ease-out" phase: enter at 0ms
+            }
         }
         from CutIn -> Hidden {
             handoff: wait-exit
-            &cutin { play "plate_out" duration: 80ms curve: "linear" phase: exit }
+            &cutin {
+                play plate_out duration: 80ms curve: "linear" phase: exit
+            }
         }
-        from * -> CutIn {
+        from Hidden | Intro -> CutIn {
             handoff: overlap(40ms)
             cue("phantom/cutin", haptic: "heavy") at 0ms
-            &cutin { play "plate_in" duration: 160ms curve: "ease-out" phase: enter at 40ms }
+            &cutin {
+                play plate_in duration: 160ms curve: "ease-out" phase: enter at 40ms
+            }
         }
     }
 
-    col &panel @input-seat(hud) @portal-host(space: local, clip: panel, modal: local) {
-        row {
+    col &panel {
+        @input-seat(hud)
+        @portal-host(space: local, clip: panel, modal: local)
+        @theme(apply: hud_plate)
+        grid {
+            columns: [minmax(120px, auto), 1fr]
             text &status(match (notice) { Ready => "Ready", Message(msg) => msg }) {
-                color: oklch(0.8, 0.15, 55deg)
+                color: $(accent.signal)
             }
-        }
-        hold_button &charge {
-            hold-duration: 700ms
-            on press => emit ultimate()
-            box @part(trigger) {
-                rich_text(t("hud.hold",
-                    args: { ability: "Rift" },
-                    inline: { key: input_prompt(ultimate, seat: hud) },
-                ))
+            hold_button &charge {
+                hold-duration: 700ms
+                on press => {
+                    set charge_seq = charge_seq + 1
+                    emit ultimate()
+                }
+                box @part(trigger) {
+                    @focus {
+                        left: auto
+                    }
+                    @animation(
+                        frames: charge_pulse,
+                        duration: 180ms,
+                        curve: "linear",
+                        track: "charge",
+                        restart: charge_seq
+                    )
+                    rich_text(
+                        t(
+                            "hud.hold",
+                            args: { ability: "Rift" },
+                            inline: { key: input_prompt(ultimate, seat: hud) },
+                        ),
+                    )
+                }
             }
         }
         if (phase == HudPhase::CutIn) {
@@ -792,7 +1097,7 @@ export template PhantomHud {
 }
 ```
 
-Holding through the threshold emits one no-payload action. The prompt follows this seat's glyph family, accessible text follows translation order and the admitted cut-in edge cue fires once on entry in normal motion. An initial `CutIn` observation fires no cue. On `CutIn` to `Hidden` only the retiring generation paints its finite exit. In reduced motion the cut-in reaches its destination without replaying intermediate cues.
+Holding through the threshold emits one no-payload action and restarts the charge pulse on the retained trigger. The prompt follows this seat's glyph family and its accessible text follows translation order. The admitted cut-in edge cue fires once on entry in normal motion. An initial `CutIn` observation is silent. On `CutIn` to `Hidden` only the retiring generation paints its finite exit. In reduced motion the cut-in settles without replaying intermediate cues.
 
 ## 6. Conformance and implementation gates
 
@@ -801,13 +1106,25 @@ Use physical `registries/`, `registries/stories/` and `examples/` sources as the
 | Gate | Required discriminating cases |
 |---|---|
 | Syntax and recovery | BOM, CRLF, illegal controls in every mode, large unknown revision, `Pipe` vs `Or`, nested generics, string unions, exponent units, bounded kebab keys, ternary precision 0/18/19, unclosed groups and repeated headers. Parse, lower and format a multi-line structural OR arm. Check `$(k-2.foo)`, `$(k-1e-2)`, a generic closer adjacent to `=`, multi-line raw text and a precision comment containing `}`. Rebuild bytes from CST leaves. Compare cold and incremental edits including sliced `NUM_CANDIDATE` spans, emoji and invalid UTF-16 edit boundaries. |
-| Predictive dispatch | Exercise every decision in Section 2.1 with a distinct successful successor and malformed successor. Include `root:`, `root {}`, `ui::root {}`, a native node with a root block, each export context, `:not(` vs a state, named binding vs positional expression, keyword properties, every edge/track head and a qualified tag unknown to the parser. Check CST ownership and first error span for a detached `export @part`, a handle after `Actuals`, `else-mode:`, unknown track fields, duplicate modifiers and `style::Button`. Require identical trees with empty and populated registries. |
-| Linking and schema | Reject unknown types, heterogeneous `List<Int>`, `Empty(typo: 9)`, undeclared attrs/haptics, alias collisions and private endpoints. Check every built-in's effective groups, actual position, and custom `timeline::Scrubber` resolution. Permute named directive fields. Test local and re-exported keyframe and theme references with link, navigation and rename, and reject private imports. Check enum wire arity, enum/struct cycles, relative parts and nested lossy `i64` defaults. Verify nullable indexing and negative or missing lookups, the `Int` minimum in expressions and patterns, JCS digests, rejection of forged IR side tables and generated Rust compilation. |
-| Composition and cascade | Compare nested predicate winners against flat equivalents and assert linear storage in authored predicates. Exercise all four layers, bare/default layer, library export prohibition, closed root grants, optional/forwarded parts under all three selector heads, explicit empty slot, scoped relay, decorator conflicts, static contents and deletion of a style without changing property validity. |
+| Predictive dispatch | Exercise every decision in Section 2.1 with a distinct successful successor and malformed successor. Include `root:`, `root {}`, `ui::root {}`, a native node with a root block, each export context, `:not(` vs a state, named binding vs positional expression, keyword properties, every edge/track head and a qualified tag unknown to the parser. Verify that `else-mode:` remains an ordinary property and `style::Button` parses as a qualified node. Check CST ownership and the diagnostic span for a misplaced `export @part`, a handle after `Actuals`, unknown track fields and duplicate modifiers. Require identical trees with empty and populated registries. |
+| Linking and schema | Reject unknown types, heterogeneous `List<Int>`, `Empty(typo: 9)`, undeclared attrs/haptics, alias collisions and private endpoints. Check every built-in's effective groups, actual position, and custom `timeline::Scrubber` resolution. Permute named directive fields. Check nominal type cycles, relative parts and nested lossy `i64` defaults. Verify the `Int` minimum in expressions and patterns, JCS digests, rejection of forged IR side tables and generated Rust compilation. |
+| Composition and cascade | Compare nested predicate winners against flat equivalents and assert linear storage in authored predicates. Exercise all four layers, bare/default layer, library export prohibition, closed root grants, optional/forwarded parts under all three selector heads, scoped relay, decorator conflicts, static contents and deletion of a style without changing property validity. |
 | Settlement | Distinguish omitted, provided null and connected null through a forwarding chain with two optional parameters and a local writer. Replay `hold_button` arming, payload binder scope, strict routes, one-way control and modal close+clear+reverse. Compare no payload, explicit null, full unsigned range, typed `$u64` map keys, malformed dynamic wrappers and invalid envelopes. Race late receipts with route replacement. |
 | Fault isolation and privacy | Pair dynamic zero division on a meter with unrelated valid modal open and confirm the modal commits while the meter retains its value. Pair close with duplicate keys and confirm the entire candidate is discarded. Test inverted clamp, overflow, skipped operands, rejected event batch and denied permission. Race privacy changes with capture, draft replacement and one-shot submit replay. Check exact sibling layout and hit bounds around a contained masked editor, and reject the equivalent public route next to an uncontained private field. Check secret-derived validity, action occurrence/target, public writes, haptics and text exports. Race failed reload with grant revocation. Reject physical extent overflow before retirement. |
 | Ownership and survival | Insert an unnamed sibling before a focused named editor during IME and compare report with actual retained session. Move the same editor to a different owner and require reset. Reorder match arms, rename a handle with stable `key:`, change only `@anchor`, restyle in place, recycle `A -> B -> A`, transfer a Portal and rebind one seat in two trees sharing a store. |
 | Windows and presentation | Double off-window rows at fixed W and verify no additional row reads/hashes or mounts. Exercise 2D swaps, clipped capacity, reset-contracted editors, `row.channels`, mixed consensus and held-lease revocation. Verify local Portal geometry, HDR gradients, pending/ready reflected material, accessible prompt alt and locale rollback. Verify terminal-only keyframe emissions, reduced-motion delivery and permission checks for imported animations. |
 | Cost and parity | Record candidate visits, subscribers, allocations, retained bytes, uploads and GPU reservations. Test each ceiling at and above its limit. Reserve first-frame layer and blur demand activated by a corrected container metric, and check the corrected draw commands. Warmed no-op and incremental flushes including controller sync allocate zero. Warmed unchanged frames upload zero instance/atlas bytes. Measure isolated layers on a real adapter, compare CPU/GPU extraction, inspect rendered output and verify bounded WASM loading. |
+
+### Frozen language cases
+
+1. **Block heads, slot supply and hard lines.** Parse, link and format a node with block-head `@key`, `@fact`, `@visual-from`, `export @part` and `...root`, and an eager loop with in-body `@bounded(max: 4)`. Check idempotence and the late-modifier diagnostic for `export @part`, `@fact` and `@cue` after a child. `Card()` and `Card() { @key("k") }` keep `has_slot` false. `Card() {}` supplies an empty default fragment. A modifier plus `slot body {}` supplies only the named empty slot and retains the modifier. Exercise LF, CRLF and a multiline block comment after `??`, `|`, `=>` and `->`. Check that a completed `let` followed by a multiline comment ends before the next `let`, and that a leading `??` on a new hard line fails.
+2. **Generics.** Link `Select<T>` over the `SelectOption<T>` envelope with a typed `slot item(opt)`. Exercise inference and `Select::<User>(options: [])`. Reject field access on opaque `T`, increasing type-argument depth in a recursion cycle and free parameters at extern, action and root admission. Compare canonical instantiated type spellings across processes.
+3. **Pure expressions, handler matching and payloads.** Exercise `PureBlock` in `fn`, `computed` and `out`. Reject a second tail, recursive `fn`, a query and a ref in a pure function. Match `(src, dst)` inside `on drop(dst, src)` and bind a reserved field via `on resize(auto: a)`. Round-trip `action update(value: Int)` with `{"fields":{"value":1}}` and reject its conversion to `Action<T>`. Decode each enum case shape. Check `{ ...base, x }` against its exact nominal type and reject `{ true }`, `{ auto }` and cross-type spreads.
+4. **Nominal context.** Test nearest provider, local fallback and declaration default in order, including explicit null shadowing. Reject a missing required fallback, mismatched annotation, absent or unauthorized `inout!` writer and direct expression reads or writes to a context symbol. Check provider taint and cross-module rename.
+5. **Imports and cascade.** Exercise selective aliases and reject `Button as btn` and `foo as auto`. Check that package-only exports link from the same `PackageRoot`, remain inaccessible outside it and cannot escape through a public barrel. Selective re-exports preserve only listed symbols and keep unlisted tokens private. Reject an open `String` class value. Check dependency-before-importer winners under import permutations with bit-identical `CompiledIr`. Reject equal-tier incomparable `.foo` and `.bar` rules co-matching `"foo bar"` and logical/physical conflicts under each of LTR and RTL.
+6. **Match correspondence and edge ranks.** Check exhaustiveness and unreachable arms over `(phase, role)` with a bare `_` fallback. Reject `(P)` on one scrutinee and every other bare pattern on several. Check `Drop(dst, src)` by name, `Drop(src, ...)` for rest-ignore and rejection of positional literals on a named case. Reorder arms and refactor a nested match while verifying eligible focus, draft and IME preservation by normalized discriminant path. Check that `from A | B -> B | C` skips `B -> B`, a self-edge alone fails, and `from A -> *` and `from * -> B` require an explicit resolving edge `from A -> B`.
+7. **Layout values, naming and rich text.** Pass `param width: Size = auto` to a box, link `[1fr, minmax(120px, auto)]` as tracks and use `@focus { left: auto }`. Reject arithmetic with `auto`, lowercase enum cases and hyphenated descriptor event keys. Accept `Sm` and `Auto`. Check unused opt-outs with `_` and `_name` in local binders and reject them in public parameter, output and field positions. Check acronym, filename and Rust keyword diagnostics. Verify ordered `rich_spans` and inline prompt geometry and accessibility reading order.
+8. **Linked symbols and expression closure.** Link and rename nominal `play`, animation frames and theme application lists with spread through direct, selective and re-exported imports. Respect package visibility and reject private and unknown targets. Expand literal-union and generic aliases and reject cycles. Check `const` in loop bounds, virtual capacities and choreography times without allocating store paths. Accept numeric separators in `1_000_000`, `16_384px` and `18_446_744_073_709_551_615u64` and reject `100_px`, `1__0` and `1_.0`. Check deprecation warnings, attached doc hover, Rust attributes and docs, and metadata erasure. Check list spread element types and nullable indexing on missing, negative, out-of-range and null receivers. Reject invalid key types.
+9. **Impulses and synchronous settlement.** Check silent initial observation and a single restart on each non-null change, with track interruption and pose sampling, bounded row-index delay, type/phase/iteration rejection and unchanged observation on hot-reload `Preserve`. Check focus request eligibility, same-seat ordering, `Secret` taint and post-layout focus with reveal, with no focus steal at mount or reload. In a diamond with `clamp` and shared upstream changes, evaluate it exactly once after both bounds settle with zero transient faults. Deactivate a branch guarded by `hp_max > 0` before evaluating its division when `hp_max` becomes zero. An unchanged boolean threshold cuts off downstream `value_revision` and binding patches. Signed zero compares equal in expressions and can dirty a slot through its bits.
 
 For 10,000 authored nodes the 64-bit retained tree ceilings are 8,350,000 bytes before layout and 8,600,000 after layout. Apply the same ceilings after compiling, mounting and dropping all editor handles. Report retained IR/source separately and check the reactive 24-row mounted heap fixture. Preserve `DrawCmd <= 64 B`, `GpuClip == 112 B`, `QuadInstance <= 64 B`, `GlyphInstance <= 48 B`. Run independent-skin controller checks, incremental accessibility projection and shrinkable stateful replays. Keep real-adapter, host-only and compiler-only coverage distinguishable in results.
