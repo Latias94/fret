@@ -141,6 +141,9 @@ fn skin_contracts<'a>(
         fixes: FixSites::default(),
     };
     lint.shared_styles(palettes);
+    if let Some(types) = types {
+        lint.enum_selector_variants(types);
+    }
     for collision in index.collisions() {
         lint.state_override(collision);
     }

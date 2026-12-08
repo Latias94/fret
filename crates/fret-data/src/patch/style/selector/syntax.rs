@@ -6,9 +6,59 @@ use super::{
     AttributeValue, CascadeTier, Compound, IndexKey, Selector, class_bit, pseudo, runtime_attr,
 };
 use crate::blueprint::{BlueprintError, SourceSpan};
+use crate::lowering::types::{Members, Type, TypeGraph, TypeId};
 use crate::patch::{CompiledModule, canonical_property};
 use crate::schema::property_kind;
-use crate::value::UiValue;
+use crate::value::{UiValue, ValueKind};
+
+fn fact_selector_mismatch_message(
+    types: &TypeGraph,
+    name: &str,
+    mut ty: TypeId,
+    expected: Option<&AttributeValue>,
+) -> String {
+    let mut nullable = false;
+    loop {
+        match types.get_type(ty) {
+            Some(Type::Consensus(inner)) => ty = *inner,
+            Some(Type::Nullable(inner)) => {
+                nullable = true;
+                ty = *inner;
+            }
+            _ => break,
+        }
+    }
+    let mut allowed: Vec<&str> = match types.get_type(ty) {
+        Some(Type::Nominal(_)) => match types.nominal_type(ty) {
+            Some((_, Members::Enum(cases))) => cases.iter().map(|(c, _)| c.as_str()).collect(),
+            _ => Vec::new(),
+        },
+        Some(Type::Union(literals)) => literals.iter().map(|lit| lit.as_str()).collect(),
+        Some(Type::Scalar(_, ValueKind::Bool)) => vec!["true", "false"],
+        _ => Vec::new(),
+    };
+    if nullable && !allowed.is_empty() {
+        allowed.push("null");
+    }
+    let attempted = match expected {
+        Some(AttributeValue::Value(UiValue::Str(s))) => Some(s.as_ref()),
+        Some(AttributeValue::Label(s)) => Some(s.as_str()),
+        _ => None,
+    };
+    let mut message = format!("selector value does not match style fact `{name}`");
+    if !allowed.is_empty() {
+        if let Some(candidate) = attempted.and_then(|val| {
+            allowed
+                .iter()
+                .copied()
+                .find(|v| v.eq_ignore_ascii_case(val))
+        }) {
+            message.push_str(&format!("; did you mean `[{name}={candidate}]`?"));
+        }
+        message.push_str(&format!(" (valid variants: {})", allowed.join(", ")));
+    }
+    message
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Matcher {
@@ -177,7 +227,12 @@ impl Selector {
                     if !valid {
                         return Err(BlueprintError::new(
                             span,
-                            format!("selector value does not match style fact `{name}`"),
+                            fact_selector_mismatch_message(
+                                &program.type_tables,
+                                &name,
+                                ty,
+                                expected.as_ref(),
+                            ),
                         ));
                     }
                     compound.facts.push((id, expected));

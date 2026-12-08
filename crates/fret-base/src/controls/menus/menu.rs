@@ -403,7 +403,9 @@ impl BaseRuntime {
                 };
                 projection.pseudo.set(P::SELECTED, selected && is_radial);
                 projection.semantics.focus_when_disabled = !is_radial;
-                if !tree.pseudo_state(node).contains(P::DISABLED) {
+                if !tree.pseudo_state(node).contains(P::DISABLED)
+                    && !tree.semantic_flags(node).contains(F::DISABLED)
+                {
                     projection.semantics.actions = A::ACTIVATE;
                 }
                 let focus = if is_radial {

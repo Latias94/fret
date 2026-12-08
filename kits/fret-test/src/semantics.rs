@@ -105,7 +105,12 @@ pub fn check_a11y_invariants(snapshot: &UiSnapshot) -> Result<(), Vec<String>> {
         if sem.flags.intersects(excluded) {
             issue("is excluded from public semantics");
         }
-        if sem.flags.contains(F::DISABLED) && !sem.actions.is_empty() {
+        let allowed_disabled = if sem.flags.contains(F::FOCUSABLE) {
+            A::FOCUS
+        } else {
+            A::empty()
+        };
+        if sem.flags.contains(F::DISABLED) && !sem.actions.difference(allowed_disabled).is_empty() {
             issue("is disabled and exposes actions");
         }
         if secret
@@ -147,9 +152,11 @@ pub fn check_a11y_invariants(snapshot: &UiSnapshot) -> Result<(), Vec<String>> {
                 "has invalid SemanticsNumeric (expected finite values, min <= value <= max, and step >= 0)",
             );
         }
-        let focused = snapshot.focused == Some(node.id);
-        if focused != node.state.contains(PseudoState::FOCUSED)
-            || (focused && (!sem.flags.contains(F::FOCUSABLE) || !sem.actions.contains(A::FOCUS)))
+        let primary_focused = snapshot.focused == Some(node.id);
+        let any_focused = node.state.contains(PseudoState::FOCUSED);
+        if (primary_focused && !any_focused)
+            || ((primary_focused || any_focused)
+                && (!sem.flags.contains(F::FOCUSABLE) || !sem.actions.contains(A::FOCUS)))
         {
             issue("has inconsistent focus semantics");
         }

@@ -2386,7 +2386,7 @@ pub(super) fn should_defer_animation(
     let popup = value("part") == Some("popup");
     let layer = matches!(
         value("layer"),
-        Some("persistent" | "popover" | "menu" | "modal" | "tooltip")
+        Some("persistent" | "popover" | "hover-card" | "menu" | "modal" | "tooltip")
     );
     if tree.layer_surface(id).is_some() {
         tree.layer_waiting_for_placement(id)

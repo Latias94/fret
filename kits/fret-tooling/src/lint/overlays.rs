@@ -111,6 +111,7 @@ impl<'a> SkinLint<'a> {
                 && control.prop("bind:open").is_none()
                 && !handles("dismiss")
                 && !handles("open_change")
+                && !handles("open-change")
             {
                 self.warn(open.span, "W108_OVERLAY_LIFECYCLE_TRAP", format!("`{tag}` uses read-only `open: true` without a dismissal handler"),
                     "bind open with <=> or handle on dismiss / on open_change so the modal can be dismissed");
@@ -203,7 +204,8 @@ impl<'a> SkinLint<'a> {
                 PropExpr::Literal(UiValue::Bool(false) | UiValue::Null)
             )
         }) && control.prop("bind:open").is_none()
-            && !has_handler(control, "open_change");
+            && !has_handler(control, "open_change")
+            && !has_handler(control, "open-change");
         if !delegates && !read_only_open {
             return;
         }
