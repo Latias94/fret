@@ -263,6 +263,21 @@ fn edges(coverage: &mut Coverage) {
             "{name}"
         );
     }
+    for (name, expected) in [
+        ("radius-top-start", [Some(7.0), None, None, None]),
+        ("radius-top-end", [None, Some(7.0), None, None]),
+        ("radius-bottom-end", [None, None, Some(7.0), None]),
+        ("radius-bottom-start", [None, None, None, Some(7.0)]),
+        ("radius-start", [Some(7.0), None, None, Some(7.0)]),
+        ("radius-end", [None, Some(7.0), Some(7.0), None]),
+    ] {
+        let sample = styled(coverage, "box", "")(name, "7");
+        assert_eq!(
+            sample.tree.style(sample.node()).unwrap().logical_corners,
+            expected,
+            "{name}"
+        );
+    }
 }
 
 fn decorations(coverage: &mut Coverage) {

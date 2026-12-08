@@ -298,8 +298,9 @@ impl CompiledIr {
             return Err(FretbError::Proof);
         }
         let sandbox = Sandbox::new(policy, namespace).map_err(invalid)?;
-        let program = CompiledModule::lower_linked(Arc::new(blueprint), None, tags, sandbox, seed)
-            .map_err(invalid)?;
+        let program =
+            CompiledModule::lower_linked(Arc::new(blueprint), None, tags, sandbox, None, seed)
+                .map_err(invalid)?;
         if let Some(error) = super::validation::validate_properties(&program)
             .into_iter()
             .next()

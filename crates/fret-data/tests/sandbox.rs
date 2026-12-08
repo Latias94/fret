@@ -2295,3 +2295,123 @@ template Main {
         .unwrap_err();
     assert_eq!(issues[0].kind, ValidationKind::Tag);
 }
+
+#[test]
+fn tokens_and_unreachable_imported_templates_do_not_consume_node_budget() {
+    use fret_data::asset::{
+        AssetBytes, AssetUri, LoadOutcome, MemoryAssetProvider, load_blueprint_with_policy,
+    };
+
+    let mut token_lines = String::from("@fret(1)\n@tokens {\n");
+    for i in 0..120 {
+        token_lines.push_str(&format!("    export palette.c{i}: Color = #112233\n"));
+    }
+    token_lines.push_str("}\n");
+
+    let mut huge_boxes = String::new();
+    for i in 0..80 {
+        huge_boxes.push_str(&format!(
+            "        box &b{i} {{ width: 4px; height: 4px }}\n"
+        ));
+    }
+    let lib_source = format!(
+        r#"@fret(1)
+export template Small {{
+    box {{ width: 12px; height: 12px }}
+}}
+export template HugeUnused {{
+    col {{
+{huge_boxes}        host_slot {{ id: "forbidden" }}
+    }}
+}}
+"#
+    );
+
+    let main_ok = r#"@fret(1)
+import { Small } from "lib.fret"
+import "tokens.fret" as tok
+
+template Main {
+    col {
+        bg: $(tok::palette.c0)
+        Small
+    }
+}
+"#;
+
+    let main_calls_huge = r#"@fret(1)
+import { HugeUnused } from "lib.fret"
+import "tokens.fret" as tok
+
+template Main {
+    col {
+        bg: $(tok::palette.c0)
+        HugeUnused
+    }
+}
+"#;
+
+    let mut policy = policy();
+    policy.limits.max_nodes = 40;
+    policy.allow_asset("main.fret");
+    policy.allow_asset("lib.fret");
+    policy.allow_asset("tokens.fret");
+
+    let load = |main_code: &str| {
+        let mut provider = MemoryAssetProvider::default();
+        provider
+            .insert("main.fret", AssetBytes::Shared(main_code.as_bytes().into()))
+            .unwrap();
+        provider
+            .insert("lib.fret", AssetBytes::Shared(lib_source.as_bytes().into()))
+            .unwrap();
+        provider
+            .insert(
+                "tokens.fret",
+                AssetBytes::Shared(token_lines.as_bytes().into()),
+            )
+            .unwrap();
+        let uri = AssetUri::new("main.fret").unwrap();
+        match load_blueprint_with_policy(&mut provider, &uri, &policy).unwrap() {
+            LoadOutcome::Ready(bp) => bp,
+            _ => panic!("expected synchronous load"),
+        }
+    };
+
+    // Mounting Main with 120 tokens + 80-node unreachable imported HugeUnused succeeds within max_nodes = 40.
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mounted = BlueprintDraft::new(load(main_ok))
+        .mount(&mut tree, &mut store, "Main", Some(namespace()), &policy)
+        .expect("tokens and unreachable imported templates must not consume node budget");
+    assert_eq!(tree.children(mounted.root()).len(), 1);
+
+    // Calling HugeUnused makes it reachable, so sandbox rejects it immediately.
+    let mut tree2 = UiTree::new();
+    let mut store2 = DataStore::new();
+    let issues = BlueprintDraft::new(load(main_calls_huge))
+        .mount(&mut tree2, &mut store2, "Main", Some(namespace()), &policy)
+        .unwrap_err();
+    assert!(
+        matches!(
+            issues[0].kind,
+            ValidationKind::Limit(SandboxLimit::Nodes) | ValidationKind::Tag
+        ),
+        "unexpected issue: {:?}",
+        issues[0]
+    );
+
+    // Unused template authored in the entry file itself (file_id == 0) is still strictly bounded.
+    let main_local_unused = format!(
+        "@fret(1)\ntemplate Main {{ box }}\ntemplate LocalUnused {{ col {{\n{huge_boxes}    }} }}\n"
+    );
+    let mut tree3 = UiTree::new();
+    let mut store3 = DataStore::new();
+    let local_issues = BlueprintDraft::new(parse_blueprint(&main_local_unused).unwrap())
+        .mount(&mut tree3, &mut store3, "Main", Some(namespace()), &policy)
+        .unwrap_err();
+    assert_eq!(
+        local_issues[0].kind,
+        ValidationKind::Limit(SandboxLimit::Nodes)
+    );
+}

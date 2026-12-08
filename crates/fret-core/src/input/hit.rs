@@ -442,7 +442,7 @@ impl UiTree {
             return inside.then_some(Hit::Body);
         }
         let size = [bounds.width, bounds.height];
-        let corners = self.styles.visual[id].corners;
+        let corners = self.styles.resolved_corners(id, self.layout.direction(id));
         let body = inside && rounded_hit(corners, size, local);
         let hit = if let Some(&edges) = self.styles.hit_slops.get(id) {
             let slop = self.resolve_hit_slop(id, edges, bounds);

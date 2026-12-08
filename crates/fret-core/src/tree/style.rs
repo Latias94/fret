@@ -215,12 +215,44 @@ macro_rules! style_columns {
                         let overflow = read_overflow($value)?;
                         (self.overflow_x, self.overflow_y) = (overflow, overflow);
                     }
+                    "radius" => {
+                        self.corners = Corners::all(optional_pixels($value)?.unwrap_or_default());
+                        self.logical_corners = [None; 4];
+                        self.corner_physical_wins = [0; 2];
+                    }
+                    "radius-start" => {
+                        let radius = optional_pixels($value)?;
+                        self.logical_corners[0] = radius;
+                        self.logical_corners[3] = radius;
+                        if radius.is_some() {
+                            self.corner_physical_wins[0] &= !((1 << 0) | (1 << 1));
+                            self.corner_physical_wins[1] &= !((1 << 0) | (1 << 1));
+                        }
+                    }
+                    "radius-end" => {
+                        let radius = optional_pixels($value)?;
+                        self.logical_corners[1] = radius;
+                        self.logical_corners[2] = radius;
+                        if radius.is_some() {
+                            self.corner_physical_wins[0] &= !((1 << 2) | (1 << 3));
+                            self.corner_physical_wins[1] &= !((1 << 2) | (1 << 3));
+                        }
+                    }
                     _ => if let Some(side) = border_width_side(name) {
                         self.border_width_overrides[side] = optional_pixels($value)?;
                     } else if let Some(side) = border_inline_side(name) {
                         self.border_inline_widths[side] = optional_pixels($value)?;
-                    } else if let Some(corner) = corner_field(name) {
+                    } else if let Some((corner, row, phys_mask)) = physical_corner_spec(name) {
                         *corner(&mut self.corners) = optional_pixels($value)?.unwrap_or_default();
+                        if has_logical_corner_row(self.logical_corners, row) {
+                            self.corner_physical_wins[row] |= phys_mask;
+                        }
+                    } else if let Some((slot, row, clear_mask)) = logical_corner_spec(name) {
+                        let radius = optional_pixels($value)?;
+                        self.logical_corners[slot] = radius;
+                        if radius.is_some() {
+                            self.corner_physical_wins[row] &= !clear_mask;
+                        }
                     } else if let Some(edit) = DecorationEdit::parse(name, $value) {
                         edit_decoration(&mut self.decoration, |decoration| edit.apply(decoration))?;
                     } else {
@@ -389,6 +421,47 @@ macro_rules! style_columns {
                         let row = &mut self.flags[id];
                         (update(&mut row.overflow_x, overflow) | update(&mut row.overflow_y, overflow), Dirty::ALL)
                     }
+                    "radius" => {
+                        let mut changed = update(
+                            &mut self.visual[id].corners,
+                            Corners::all(optional_pixels($value)?.unwrap_or_default()),
+                        );
+                        changed |= store_cold!(self, id, logical_corners, None);
+                        changed |= store_cold!(self, id, corner_physical_wins, None);
+                        (changed, PAINT_HIT)
+                    }
+                    "radius-start" => {
+                        let radius = optional_pixels($value)?;
+                        let mut next = self.logical_corners(id).copied().unwrap_or_default();
+                        next[0] = radius;
+                        next[3] = radius;
+                        let mut changed =
+                            store_cold!(self, id, logical_corners, (next != [None; 4]).then_some(next));
+                        if radius.is_some()
+                            && let Some(&mut mut wins) = self.corner_physical_wins(id).copied().as_mut()
+                        {
+                            wins[0] &= !((1 << 0) | (1 << 1));
+                            wins[1] &= !((1 << 0) | (1 << 1));
+                            changed |= store_cold!(self, id, corner_physical_wins, (wins != [0; 2]).then_some(wins));
+                        }
+                        (changed, PAINT_HIT)
+                    }
+                    "radius-end" => {
+                        let radius = optional_pixels($value)?;
+                        let mut next = self.logical_corners(id).copied().unwrap_or_default();
+                        next[1] = radius;
+                        next[2] = radius;
+                        let mut changed =
+                            store_cold!(self, id, logical_corners, (next != [None; 4]).then_some(next));
+                        if radius.is_some()
+                            && let Some(&mut mut wins) = self.corner_physical_wins(id).copied().as_mut()
+                        {
+                            wins[0] &= !((1 << 2) | (1 << 3));
+                            wins[1] &= !((1 << 2) | (1 << 3));
+                            changed |= store_cold!(self, id, corner_physical_wins, (wins != [0; 2]).then_some(wins));
+                        }
+                        (changed, PAINT_HIT)
+                    }
                     _ => if let Some(side) = border_width_side(name) {
                         let mut next = self.border_width_overrides(id).copied().unwrap_or_default();
                         next[side] = optional_pixels($value)?;
@@ -397,8 +470,29 @@ macro_rules! style_columns {
                         let mut next = self.border_inline_widths(id).copied().unwrap_or_default();
                         next[side] = optional_pixels($value)?;
                         (store_cold!(self, id, border_inline_widths, (next != [None; 2]).then_some(next)), STYLE_LAYOUT)
-                    } else if let Some(corner) = corner_field(name) {
-                        (update(corner(&mut self.visual[id].corners), optional_pixels($value)?.unwrap_or_default()), PAINT_HIT)
+                    } else if let Some((corner, row, phys_mask)) = physical_corner_spec(name) {
+                        let mut changed = update(corner(&mut self.visual[id].corners), optional_pixels($value)?.unwrap_or_default());
+                        if let Some(&logical) = self.logical_corners(id)
+                            && has_logical_corner_row(logical, row)
+                        {
+                            let mut wins = self.corner_physical_wins(id).copied().unwrap_or_default();
+                            wins[row] |= phys_mask;
+                            changed |= store_cold!(self, id, corner_physical_wins, (wins != [0; 2]).then_some(wins));
+                        }
+                        (changed, PAINT_HIT)
+                    } else if let Some((slot, row, clear_mask)) = logical_corner_spec(name) {
+                        let radius = optional_pixels($value)?;
+                        let mut next = self.logical_corners(id).copied().unwrap_or_default();
+                        next[slot] = radius;
+                        let mut changed =
+                            store_cold!(self, id, logical_corners, (next != [None; 4]).then_some(next));
+                        if radius.is_some()
+                            && let Some(&mut mut wins) = self.corner_physical_wins(id).copied().as_mut()
+                        {
+                            wins[row] &= !clear_mask;
+                            changed |= store_cold!(self, id, corner_physical_wins, (wins != [0; 2]).then_some(wins));
+                        }
+                        (changed, PAINT_HIT)
                     } else if let Some(edit) = DecorationEdit::parse(name, $value) {
                         (self.edit_decoration(id, |decoration| edit.apply(decoration))?, Dirty::PAINT)
                     } else {
@@ -547,7 +641,7 @@ style_columns! {
         min_height: Length [STYLE_LAYOUT] = Length::Auto => "min-height" => read_length()?,
         max_width: Length [STYLE_LAYOUT] = Length::Auto => "max-width" => read_length()?,
         max_height: Length [STYLE_LAYOUT] = Length::Auto => "max-height" => read_length()?,
-        direction: LayoutDirection [STYLE_LAYOUT] = LayoutDirection::Inherit => "direction" =>
+        direction: LayoutDirection [STYLE_LAYOUT | PAINT_HIT] = LayoutDirection::Inherit => "direction" =>
             parse_enum!(v, LayoutDirection, "ltr" => Ltr, "rtl" => Rtl, "inherit" => Inherit),
         flex_direction: FlexDirection [STYLE_LAYOUT] = FlexDirection::default() => "flex-direction" =>
             parse_enum!(v, FlexDirection, "row" => Row, "column" => Column,
@@ -573,7 +667,7 @@ style_columns! {
         border_color: Color [Dirty::PAINT] = Color::TRANSPARENT => "border-color" => typed_value!(v, Color)?,
         text_color: Color [Dirty::PAINT] = Color::BLACK => "color" | "text-color" => typed_value!(v, Color)?,
         tint: Color [Dirty::PAINT] = Color::WHITE => "tint" => typed_value!(v, Color)?,
-        corners: Corners [PAINT_HIT] = Corners::default() => "radius" => Corners::all(optional_pixels(v)?.unwrap_or_default()),
+        corners: Corners [PAINT_HIT] = Corners::default(),
         border_width: f32 [STYLE_LAYOUT] = 0.0 => "border-width" => optional_pixels(v)?.unwrap_or_default(),
       }
     }
@@ -592,6 +686,10 @@ style_columns! {
         border_width_overrides in border_widths: [Option<f32>; 4] [STYLE_LAYOUT] = [None; 4],
         /// Logical border widths, in start and end order.
         border_inline_widths in border_inline_widths: [Option<f32>; 2] [STYLE_LAYOUT] = [None; 2],
+        /// Logical corner radii, in top-start, top-end, bottom-end, bottom-start order.
+        logical_corners in logical_corners: [Option<f32>; 4] [PAINT_HIT] = [None; 4],
+        /// Cascade precedence mask (per top/bottom row) where physical corner radii beat logical ones.
+        corner_physical_wins in corner_physical_wins: [u8; 2] [PAINT_HIT] = [0; 2],
         inset in inset: EdgeInsets [STYLE_LAYOUT] = EdgeInsets::default(),
         padding in padding: EdgeInsets [STYLE_LAYOUT] = EdgeInsets::ZERO,
         margin in margin: EdgeInsets [STYLE_LAYOUT] = EdgeInsets::ZERO,
@@ -844,7 +942,7 @@ impl StyleColumns {
             order: (flags.display, flags.z_index, self.clip_axes(id)),
             hit: (
                 flags.pointer_filter,
-                self.visual[id].corners,
+                self.resolved_corners(id, direction),
                 self.painted_border(id, direction),
                 self.hit_slop(id).copied().unwrap_or(EdgeInsets::ZERO),
                 self.authored_cursor(id),
@@ -897,6 +995,22 @@ impl StyleColumns {
         self.paint_border(id)
             .copied()
             .unwrap_or_else(|| self.layout_border(id, direction))
+    }
+
+    pub(crate) fn resolved_corners(&self, id: NodeId, direction: Direction) -> Corners {
+        let corners = self.visual[id].corners;
+        let Some(&logical) = self.logical_corners(id) else {
+            return corners;
+        };
+        let wins = self.corner_physical_wins(id).copied().unwrap_or_default();
+        resolve_logical_corners(corners, logical, wins, direction)
+    }
+
+    pub(crate) fn set_corners(&mut self, id: NodeId, corners: Corners) -> bool {
+        let mut changed = update(&mut self.visual[id].corners, corners);
+        changed |= store_cold!(self, id, logical_corners, None);
+        changed |= store_cold!(self, id, corner_physical_wins, None);
+        changed
     }
 
     fn edit_grid(
@@ -1080,14 +1194,72 @@ fn border_inline_side(name: &str) -> Option<usize> {
 
 type CornerField = fn(&mut Corners) -> &mut f32;
 
-fn corner_field(name: &str) -> Option<CornerField> {
+fn physical_corner_spec(name: &str) -> Option<(CornerField, usize, u8)> {
     Some(match name {
-        "radius-top-left" => |corners| &mut corners.top_left,
-        "radius-top-right" => |corners| &mut corners.top_right,
-        "radius-bottom-right" => |corners| &mut corners.bottom_right,
-        "radius-bottom-left" => |corners| &mut corners.bottom_left,
+        "radius-top-left" => (|corners| &mut corners.top_left, 0, (1 << 0) | (1 << 2)),
+        "radius-top-right" => (|corners| &mut corners.top_right, 0, (1 << 1) | (1 << 3)),
+        "radius-bottom-right" => (|corners| &mut corners.bottom_right, 1, (1 << 1) | (1 << 3)),
+        "radius-bottom-left" => (|corners| &mut corners.bottom_left, 1, (1 << 0) | (1 << 2)),
         _ => return None,
     })
+}
+
+fn logical_corner_spec(name: &str) -> Option<(usize, usize, u8)> {
+    Some(match name {
+        "radius-top-start" => (0, 0, (1 << 0) | (1 << 1)),
+        "radius-top-end" => (1, 0, (1 << 2) | (1 << 3)),
+        "radius-bottom-end" => (2, 1, (1 << 2) | (1 << 3)),
+        "radius-bottom-start" => (3, 1, (1 << 0) | (1 << 1)),
+        _ => return None,
+    })
+}
+
+fn has_logical_corner_row(logical: [Option<f32>; 4], row: usize) -> bool {
+    if row == 0 {
+        logical[0].is_some() || logical[1].is_some()
+    } else {
+        logical[2].is_some() || logical[3].is_some()
+    }
+}
+
+fn resolve_logical_corners(
+    mut corners: Corners,
+    [top_start, top_end, bottom_end, bottom_start]: [Option<f32>; 4],
+    [top_wins, bottom_wins]: [u8; 2],
+    direction: Direction,
+) -> Corners {
+    let rtl = direction.is_rtl();
+    let ([tl, tr], [tl_bit, tr_bit]) = if rtl {
+        ([top_end, top_start], [2, 1])
+    } else {
+        ([top_start, top_end], [0, 3])
+    };
+    if let Some(radius) = tl
+        && top_wins & (1 << tl_bit) == 0
+    {
+        corners.top_left = radius;
+    }
+    if let Some(radius) = tr
+        && top_wins & (1 << tr_bit) == 0
+    {
+        corners.top_right = radius;
+    }
+    let ([bl, br], [bl_bit, br_bit]) = if rtl {
+        ([bottom_end, bottom_start], [2, 1])
+    } else {
+        ([bottom_start, bottom_end], [0, 3])
+    };
+    if let Some(radius) = bl
+        && bottom_wins & (1 << bl_bit) == 0
+    {
+        corners.bottom_left = radius;
+    }
+    if let Some(radius) = br
+        && bottom_wins & (1 << br_bit) == 0
+    {
+        corners.bottom_right = radius;
+    }
+    corners
 }
 
 fn scroll_overflow(value: &UiValue) -> Option<(Overflow, Overflow)> {

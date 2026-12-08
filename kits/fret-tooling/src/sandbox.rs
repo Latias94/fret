@@ -27,7 +27,16 @@ pub fn preflight(
         templates: BTreeMap::new(),
         diagnostics: Vec::new(),
     };
-    scan.nodes(&blueprint.declarations, Scope::Module);
+    let reachable = reachable_template_indices(blueprint);
+    for (index, node) in blueprint.declarations.iter().enumerate() {
+        if node.tag == "template"
+            && node.span.file_id != 0
+            && reachable.as_ref().is_some_and(|set| !set.contains(&index))
+        {
+            continue;
+        }
+        scan.node(node, Scope::Module);
+    }
     scan.quota(0, "E070_SANDBOX_NODES", "node", policy.limits.max_nodes);
     scan.quota(
         1,
@@ -100,10 +109,28 @@ impl<'a> Scan<'a> {
     }
 
     fn nodes(&mut self, nodes: &[BlueprintNode], scope: Scope) {
-        use Scope::*;
         for node in nodes {
-            let span = node.span;
-            let module = self.module(span);
+            self.node(node, scope);
+        }
+    }
+
+    fn node(&mut self, node: &BlueprintNode, scope: Scope) {
+        use Scope::*;
+        let span = node.span;
+        let module = self.module(span);
+        let tag = node.tag.as_str();
+        let zero_ui = matches!(
+            (scope, tag),
+            (Rule | Other, _)
+                | (
+                    Module,
+                    "theme" | "layer" | "keyframes" | "tokens" | "style" | "import"
+                )
+                | (Theme, "layer" | "tokens" | "style" | "import")
+                | (Layer, "tokens" | "style")
+                | (Body, "tokens" | "style")
+        );
+        if !zero_ui {
             let authored_count = node.entries.iter().fold(1usize, |sum, entry| {
                 sum.saturating_add(1).saturating_add(match &entry.value {
                     PropExpr::Literal(value) => value_members(value),
@@ -111,58 +138,57 @@ impl<'a> Scan<'a> {
                 })
             });
             self.modules.entry(module).or_default()[0].add(authored_count, span);
-            let tag = node.tag.as_str();
-            let children = match (scope, tag) {
-                (Module, "template") => Body,
-                (Module, "theme") => Theme,
-                (Module | Theme, "layer") => Layer,
-                (Module | Theme | Layer | Body, "style") => {
-                    self.modules.entry(module).or_default()[1].add(1, span);
-                    Rule
-                }
-                (
-                    Body,
-                    "if" | "else-if" | "else" | "for" | "virtual-for" | "match" | "match-arm"
-                    | "slot" | "use",
-                ) => Body,
-                (
-                    Body,
-                    "on" | "tokens" | "state" | "param" | "computed" | "out" | "let" | "event"
-                    | "provide" | "consume" | "@root" | "@choreography" | "@style-let",
-                ) => Other,
-                (Body, _) => {
-                    self.check_tag(node);
-                    Body
-                }
-                _ => Other,
-            };
-            let is_element = matches!(scope, Body) && matches!(children, Body);
-            let is_style_property = matches!(scope, Rule);
-            if is_element || is_style_property {
-                let property = |key| {
-                    if is_style_property && tag == key {
-                        node.arg(0)
-                    } else {
-                        node.prop(key)
-                    }
-                };
-                if let Some(entry) = property("material")
-                    && !self.allows(SandboxTags::CUSTOM)
-                {
-                    self.diagnostics.push(self.error(
-                        entry.span,
-                        "E073_SANDBOX_CAPABILITY",
-                        "material capability is not allowed".into(),
-                    ));
-                }
-                if let Some(entry) = property("backdrop-blur")
-                    && may_blur(&entry.value)
-                {
-                    self.modules.entry(module).or_default()[2].add(1, entry.span);
-                }
-            }
-            self.nodes(&node.children, children);
         }
+        let children = match (scope, tag) {
+            (Module, "template") => Body,
+            (Module, "theme") => Theme,
+            (Module | Theme, "layer") => Layer,
+            (Module | Theme | Layer | Body, "style") => {
+                self.modules.entry(module).or_default()[1].add(1, span);
+                Rule
+            }
+            (
+                Body,
+                "if" | "else-if" | "else" | "for" | "virtual-for" | "match" | "match-arm" | "slot"
+                | "use",
+            ) => Body,
+            (
+                Body,
+                "on" | "tokens" | "state" | "param" | "computed" | "out" | "let" | "event"
+                | "provide" | "consume" | "@root" | "@choreography" | "@style-let",
+            ) => Other,
+            (Body, _) => {
+                self.check_tag(node);
+                Body
+            }
+            _ => Other,
+        };
+        let is_element = matches!(scope, Body) && matches!(children, Body);
+        let is_style_property = matches!(scope, Rule);
+        if is_element || is_style_property {
+            let property = |key| {
+                if is_style_property && tag == key {
+                    node.arg(0)
+                } else {
+                    node.prop(key)
+                }
+            };
+            if let Some(entry) = property("material")
+                && !self.allows(SandboxTags::CUSTOM)
+            {
+                self.diagnostics.push(self.error(
+                    entry.span,
+                    "E073_SANDBOX_CAPABILITY",
+                    "material capability is not allowed".into(),
+                ));
+            }
+            if let Some(entry) = property("backdrop-blur")
+                && may_blur(&entry.value)
+            {
+                self.modules.entry(module).or_default()[2].add(1, entry.span);
+            }
+        }
+        self.nodes(&node.children, children);
     }
 
     fn check_tag(&mut self, node: &BlueprintNode) {
@@ -234,6 +260,106 @@ impl<'a> Scan<'a> {
             }));
         self.diagnostics.push(issue);
     }
+}
+
+fn reachable_template_indices(blueprint: &UiBlueprint) -> Option<BTreeSet<usize>> {
+    let mut by_span = BTreeMap::new();
+    let mut by_raw_name: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut queue = Vec::new();
+    let mut reachable = BTreeSet::new();
+    for (index, node) in blueprint.declarations.iter().enumerate() {
+        if node.tag != "template" {
+            continue;
+        }
+        by_span.insert((node.span.file_id, node.span.start, node.span.len), index);
+        if let Some(name) = node.arg(0).and_then(|entry| entry.as_str()) {
+            by_raw_name.entry(name.to_owned()).or_default().push(index);
+        }
+        if node.span.file_id == 0 && reachable.insert(index) {
+            queue.push(index);
+        }
+    }
+    if queue.is_empty() {
+        return None;
+    }
+    let mut visible_cache: BTreeMap<u32, BTreeMap<String, (u32, usize, usize)>> = BTreeMap::new();
+    let mut resolve_visible = |file_id: u32, spelling: &str| -> Option<usize> {
+        let map = visible_cache.entry(file_id).or_insert_with(|| {
+            blueprint
+                .visible_bindings(file_id)
+                .into_iter()
+                .filter(|binding| binding.kind == SymbolKind::Template)
+                .map(|binding| {
+                    (
+                        binding.spelling.to_owned(),
+                        (
+                            binding.declaration.file_id,
+                            binding.declaration.start,
+                            binding.declaration.len,
+                        ),
+                    )
+                })
+                .collect()
+        });
+        map.get(spelling).and_then(|key| by_span.get(key).copied())
+    };
+    while let Some(index) = queue.pop() {
+        let mut stack: Vec<&BlueprintNode> =
+            blueprint.declarations[index].children.iter().collect();
+        while let Some(node) = stack.pop() {
+            let tag = node.tag.as_str();
+            if matches!(
+                tag,
+                "tokens"
+                    | "style"
+                    | "on"
+                    | "state"
+                    | "param"
+                    | "computed"
+                    | "out"
+                    | "let"
+                    | "event"
+                    | "provide"
+                    | "consume"
+                    | "@root"
+                    | "@choreography"
+                    | "@style-let"
+            ) {
+                continue;
+            }
+            if tag == "use" {
+                if let Some(target) = node.arg(0).and_then(|entry| entry.as_str()) {
+                    let base = target.split("::<").next().unwrap_or(target);
+                    if let Some(callee) = resolve_visible(node.span.file_id, base)
+                        && reachable.insert(callee)
+                    {
+                        queue.push(callee);
+                    }
+                }
+            } else if !matches!(
+                tag,
+                "if" | "else-if" | "else" | "for" | "virtual-for" | "match" | "match-arm" | "slot"
+            ) {
+                let base = tag.split("::<").next().unwrap_or(tag);
+                if let Some(callee) = resolve_visible(node.span.file_id, base)
+                    && reachable.insert(callee)
+                {
+                    queue.push(callee);
+                }
+                if let Some(indices) = by_raw_name.get(tag) {
+                    for &callee in indices {
+                        if blueprint.declarations[callee].span.file_id == node.span.file_id
+                            && reachable.insert(callee)
+                        {
+                            queue.push(callee);
+                        }
+                    }
+                }
+            }
+            stack.extend(node.children.iter());
+        }
+    }
+    Some(reachable)
 }
 
 fn value_members(value: &UiValue) -> usize {

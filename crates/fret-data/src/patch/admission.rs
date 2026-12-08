@@ -1375,6 +1375,12 @@ impl VisualDemand {
                 self.quad |= might_enable(value, "none");
             }
             "radius"
+            | "radius-start"
+            | "radius-end"
+            | "radius-top-start"
+            | "radius-top-end"
+            | "radius-bottom-end"
+            | "radius-bottom-start"
             | "radius-top-left"
             | "radius-top-right"
             | "radius-bottom-right"

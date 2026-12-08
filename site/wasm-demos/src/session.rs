@@ -213,7 +213,6 @@ impl Session {
             let mut policy =
                 SandboxPolicy::for_mount(MountId(NAMESPACE.into())).with_parse_limits(PARSE_LIMITS);
             policy.allowed_tags = policy.allowed_tags | SandboxTags::VIEWPORT | SandboxTags::CUSTOM;
-            policy.limits.max_nodes = 16_384;
             policy.gpu_surface = Some(GpuSurfaceBounds {
                 attachment_extent: [MAX_PHYSICAL_EDGE; 2],
                 max_scale: MAX_SCALE,

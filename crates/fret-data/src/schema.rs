@@ -501,8 +501,10 @@ general_properties! {
         "border-right-width", "border-start-width", "border-top-width", "border-width", "flex-grow",
         "flex-shrink", "font-weight", "font-width", "gradient-angle", "inset-shadow-blur", "inset-shadow-offset-x",
         "inset-shadow-offset-y", "inset-shadow-spread", "layout-transition", "max-lines", "opacity", "origin-x", "origin-y",
-        "perspective", "radius", "radius-bottom-left", "radius-bottom-right", "radius-top-left", "reveal-height", "reveal-width",
-        "radius-top-right", "ring-offset", "ring-width", "rotate-x", "rotate-y", "rotation", "scale-x", "scale-y", "shadow-blur",
+        "perspective", "radius", "radius-bottom-end", "radius-bottom-left", "radius-bottom-right",
+        "radius-bottom-start", "radius-end", "radius-start", "radius-top-end", "radius-top-left",
+        "radius-top-right", "radius-top-start", "reveal-height", "reveal-width",
+        "ring-offset", "ring-width", "rotate-x", "rotate-y", "rotation", "scale-x", "scale-y", "shadow-blur",
         "shadow-offset-x", "shadow-offset-y", "shadow-spread", "skew-x", "skew-y", "tab-index", "text-decoration-thickness",
         "text-shadow-offset-x", "text-shadow-offset-y", "text-stroke-width", "text-underline-offset",
         "translate-x", "translate-y", "translate-z", "visible-ratio", "z-index",
@@ -811,6 +813,10 @@ pub(crate) fn replacement_for(name: &str) -> Option<&'static str> {
         "border-top-right-radius" => Some("radius-top-right"),
         "border-bottom-right-radius" => Some("radius-bottom-right"),
         "border-bottom-left-radius" => Some("radius-bottom-left"),
+        "border-start-start-radius" => Some("radius-top-start"),
+        "border-start-end-radius" => Some("radius-top-end"),
+        "border-end-end-radius" => Some("radius-bottom-end"),
+        "border-end-start-radius" => Some("radius-bottom-start"),
         _ => None,
     }
 }
@@ -871,6 +877,10 @@ fn scalar_edges(name: &str) -> Option<(&'static str, &'static [&'static str])> {
         "radius" => (
             "radius",
             &[
+                "radius-top-start",
+                "radius-top-end",
+                "radius-bottom-end",
+                "radius-bottom-start",
                 "radius-top-left",
                 "radius-top-right",
                 "radius-bottom-right",
@@ -879,7 +889,10 @@ fn scalar_edges(name: &str) -> Option<(&'static str, &'static [&'static str])> {
         ),
         _ => return None,
     };
-    (name == group || sides.contains(&name)).then_some((group, sides))
+    (name == group
+        || (group == "radius" && matches!(name, "radius-start" | "radius-end"))
+        || sides.contains(&name))
+    .then_some((group, sides))
 }
 
 /// Expands a canonical property to its longhands, with their group index and physical-clear flag.
@@ -892,6 +905,13 @@ pub(crate) fn edge_targets(
     };
     let axis = edge_axis(name);
     let targets = sides.iter().enumerate().filter_map(move |(index, &side)| {
+        if group == "radius" {
+            let matches = name == group
+                || name == side
+                || (name == "radius-start" && matches!(index, 0 | 3))
+                || (name == "radius-end" && matches!(index, 1 | 2));
+            return matches.then_some((index, side, false));
+        }
         let horizontal = !matches!(index, 2 | 3);
         let shorthand = name == group || axis == Some(horizontal);
         (shorthand || name == side).then_some((index, side, shorthand && index >= 4))

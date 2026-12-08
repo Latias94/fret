@@ -173,7 +173,10 @@ impl MountedBlueprint {
                 token_dependencies: binding.map_or_else(Vec::new, |expr| tokens.dependencies(expr)),
             };
             let edges = edge_targets(name);
-            let takes_edge = if edges.is_none() || name == "border-width" || !matches {
+            let takes_edge = if edges.is_none()
+                || matches!(name.as_str(), "border-width" | "radius")
+                || !matches
+            {
                 Some(true)
             } else {
                 match value {

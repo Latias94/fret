@@ -2186,6 +2186,30 @@ fn physical_slots(name: &str, rtl: bool) -> SmallVec<[SmolStr; 4]> {
                     let side = if rtl == (index == 0) { "right" } else { "left" };
                     format_smolstr!("{group}-{side}")
                 }
+                ("radius", 0) => if rtl {
+                    "radius-top-right"
+                } else {
+                    "radius-top-left"
+                }
+                .into(),
+                ("radius", 1) => if rtl {
+                    "radius-top-left"
+                } else {
+                    "radius-top-right"
+                }
+                .into(),
+                ("radius", 2) => if rtl {
+                    "radius-bottom-left"
+                } else {
+                    "radius-bottom-right"
+                }
+                .into(),
+                ("radius", 3) => if rtl {
+                    "radius-bottom-right"
+                } else {
+                    "radius-bottom-left"
+                }
+                .into(),
                 _ => side.into(),
             })
             .collect();

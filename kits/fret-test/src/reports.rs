@@ -77,7 +77,7 @@ impl FretTester {
         if self.step_phase.0 != dt {
             self.step_phase = (dt, 0);
         }
-        let mut step = || {
+        let mut step = || -> Result<FrameSteps, TestError> {
             let mut work = WorkCounts {
                 text_shapes: Some(0),
                 ..WorkCounts::default()

@@ -4,8 +4,8 @@ use std::{cmp::Reverse, ops::Range};
 
 use fret_render::DrawCmd::{PopClip, PopLayer, PopTransform, PushClip, PushLayer};
 use fret_render::{
-    Affine2d, BlendMode, BorderWidths, BoxShadow, ClipBox, ClipShape, Color, DamageRegion, DrawCmd,
-    DrawList, Icon, Isolation, PixelSnap, QuadDecoration, QuadPaint, Rect, TexturePaint,
+    Affine2d, BlendMode, BorderWidths, BoxShadow, ClipBox, ClipShape, Color, Corners, DamageRegion,
+    DrawCmd, DrawList, Icon, Isolation, PixelSnap, QuadDecoration, QuadPaint, Rect, TexturePaint,
 };
 use rustc_hash::FxHashMap;
 use smallvec::{SmallVec, smallvec};
@@ -478,6 +478,7 @@ fn extract<const PUBLIC: bool>(
     let has_color_matrices = !tree.color_matrices.is_empty();
     let has_quad_details = !(styles.border_widths.is_empty()
         && styles.border_inline_widths.is_empty()
+        && styles.logical_corners.is_empty()
         && styles.paint_borders.is_empty()
         && styles.decorations.is_empty()
         && styles.backdrop_blurs.is_empty());
@@ -665,6 +666,7 @@ fn extract<const PUBLIC: bool>(
                     && (!has_quad_details
                         || !(styles.border_width_overrides(id).is_some()
                             || styles.border_inline_widths(id).is_some()
+                            || styles.logical_corners(id).is_some()
                             || styles.paint_border(id).is_some()
                             || styles.decoration(id).is_some()
                             || styles.backdrop_blur(id).is_some()))
@@ -1139,6 +1141,7 @@ fn paint_opacity(opacity: f32) -> f32 {
 
 struct PaintStyle<'a> {
     visual: &'a VisualStyle,
+    corners: Corners,
     border: BorderWidths,
     decoration: Option<&'a QuadDecoration>,
     ring_offset: Option<f32>,
@@ -1148,9 +1151,11 @@ struct PaintStyle<'a> {
 impl<'a> PaintStyle<'a> {
     fn new(tree: &'a UiTree, id: NodeId) -> Self {
         let styles = &tree.styles;
+        let direction = tree.layout.direction(id);
         Self {
             visual: &styles.visual[id],
-            border: styles.painted_border(id, tree.layout.direction(id)),
+            corners: styles.resolved_corners(id, direction),
+            border: styles.painted_border(id, direction),
             decoration: styles.decoration(id),
             ring_offset: None,
             backdrop_blur: styles.backdrop_blur(id).copied().unwrap_or_default(),
@@ -1253,7 +1258,7 @@ fn paint_node(
     if visible && paints_backdrop(tree, id, style.backdrop_blur) {
         out.push(DrawCmd::BackdropBlur {
             bounds,
-            corners: style.visual.corners,
+            corners: style.corners,
             radius: style.backdrop_blur,
             opacity,
             saturation: tree.backdrop_saturation(id),
@@ -1276,7 +1281,7 @@ fn paint_node(
             opacity,
             QuadPaint {
                 border_color: style.visual.border_color,
-                corners: style.visual.corners,
+                corners: style.corners,
                 decoration,
             },
         );
@@ -1295,7 +1300,7 @@ fn paint_node(
                 BorderWidths::default(),
                 opacity,
                 QuadPaint {
-                    corners: style.visual.corners,
+                    corners: style.corners,
                     ..Default::default()
                 },
             );
@@ -1345,7 +1350,7 @@ fn paint_node(
             let mirrored = mirror_rtl(tree, id);
             let fit = tree.sprite_fit(id);
             let mut paint = TexturePaint {
-                corners: style.visual.corners,
+                corners: style.corners,
                 nine_slice,
                 nine_slice_style: tree.nine_slice_style(id),
                 radial_fill: tree.sprite_radial_fill(id),
@@ -1370,7 +1375,7 @@ fn paint_node(
         NodeKind::Viewport { texture, uv, .. } => {
             if let Some(texture) = tree.texture_for_paint(id, texture) {
                 if let Some((visible, uv)) = tree.viewport_paint_geometry(id, bounds, uv) {
-                    out.push_external_texture(visible, texture, uv, tint(), style.visual.corners);
+                    out.push_external_texture(visible, texture, uv, tint(), style.corners);
                 }
             } else {
                 paint_fallback(out);

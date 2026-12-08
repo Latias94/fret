@@ -290,6 +290,7 @@ impl CompiledModule {
         mut source: Arc<UiBlueprint>,
         custom_tags: &[CustomTagSpec],
         sandbox: Option<Sandbox>,
+        entry_template: Option<&str>,
     ) -> Checked<Self> {
         super::validation::validate_control_descriptors(custom_tags)?;
         let authored_source = Some(source.clone());
@@ -299,6 +300,7 @@ impl CompiledModule {
             authored_source,
             custom_tags,
             sandbox,
+            entry_template,
             Self {
                 type_tables: Arc::clone(&type_tables),
                 ..Self::default()
@@ -318,6 +320,7 @@ impl CompiledModule {
         authored_source: Option<Arc<UiBlueprint>>,
         custom_tags: &[CustomTagSpec],
         sandbox: Option<Sandbox>,
+        entry_template: Option<&str>,
         seed: Self,
     ) -> Checked<Self> {
         let layers = layer_order(&source)?;
@@ -337,6 +340,7 @@ impl CompiledModule {
                 sandbox.validate_source(
                     &source,
                     custom_tags,
+                    entry_template,
                     Some(&|node| {
                         let name = program.template_name(node.span.file_id, &node.tag);
                         program.templates.contains_key(&name)
@@ -4961,7 +4965,7 @@ impl<'program> Expansion<'program> {
             for Property(name, value, span) in props {
                 let PropertyValue::Bound(expr) = value else { continue; };
                 let span = span.unwrap_or_default();
-                if name == "border-width" { continue; }
+                if matches!(name.as_str(), "border-width" | "radius") { continue; }
                 let Some((_, targets)) = edge_targets(name) else { continue; };
                 let ops = match expr { BindingExpr::Direct(_) => 1, BindingExpr::Expr(expr) => expr.op_count(&mut |_| 1) } + 1;
                 for (i, (_, side, _)) in targets.enumerate() {
