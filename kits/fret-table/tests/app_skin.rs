@@ -24,7 +24,7 @@ const HIGH_CONTRAST: &[u8] =
 fn mount(theme: &'static [u8], body: &str) -> (FretTester, Tables) {
     let source = format!(
         r#"@fret(1)
-import "theme.fret"
+import "themes/light.fret"
 import "data_table.fret"
 template Main {{
     {body}
@@ -33,7 +33,7 @@ template Main {{
     );
     let mut assets = MemoryAssetProvider::default();
     assets
-        .insert("theme.fret", AssetBytes::Static(theme))
+        .insert("themes/light.fret", AssetBytes::Static(theme))
         .unwrap();
     assets
         .insert("data_table.fret", AssetBytes::Static(SKIN))

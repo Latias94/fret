@@ -235,10 +235,14 @@ fn only_root_scene_readers_allocate_a_full_attachment() {
         GRAY,
         &[[0, 0], [32, 24]],
     );
-    assert_eq!(
-        read_samples(&renderer.device, queue.submit([encoder.finish()]), &buffer),
-        [[128, 128, 128, 255], [64, 64, 64, 255]]
+    let samples = read_samples(&renderer.device, queue.submit([encoder.finish()]), &buffer);
+    // 0.5 * 255 = 127.5 rounds to 128 on Metal and 127 on NVIDIA DX12/Vulkan UNORM8 ROPs.
+    assert!(
+        samples[0][..3].iter().all(|&c| c.abs_diff(128) <= 1) && samples[0][3] == 255,
+        "unexpected half-gray sample: {:?}",
+        samples[0]
     );
+    assert_eq!(samples[1], [64, 64, 64, 255]);
 }
 
 #[test]

@@ -461,13 +461,13 @@ fn story_palettes_follow_the_host_environment_without_remounting() {
             @fret(1)
 
             import "{uri}"
-            theme light @theme(palette: "light") {{
+            theme shell_light @theme(palette: "light") {{
                 import "@fret-ui/{package}/themes/light.fret"
             }}
-            theme dark @theme(palette: "dark") {{
+            theme shell_dark @theme(palette: "dark") {{
                 import "@fret-ui/{package}/themes/dark.fret"
             }}
-            theme high_contrast @theme(contrast: true) {{
+            theme shell_high_contrast @theme(contrast: true) {{
                 import "@fret-ui/{package}/themes/high-contrast.fret"
             }}
             template Shell {{

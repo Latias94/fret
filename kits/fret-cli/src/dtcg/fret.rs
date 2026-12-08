@@ -394,10 +394,7 @@ impl<'a> Layer<'a> {
     }
 
     fn token(&mut self, blueprint: &UiBlueprint, node: &'a BlueprintNode) -> Result<(), Error> {
-        let name = node.tag.strip_prefix('$').unwrap_or(&node.tag);
-        let name = blueprint
-            .canonical_token(node.span.file_id, &format!("${name}"))
-            .into_owned();
+        let name = qualified_source_token(blueprint, node.span.file_id, &node.tag);
         let path = decode_symbol(&name)?;
         if let Some((previous, _)) = self.tokens.insert(path.clone(), (name.clone(), node)) {
             check_collision(&path, &previous, &name)?;
@@ -431,9 +428,9 @@ fn read_token(
     let preview = metadata.preview.as_ref();
     let namespace = blueprint.namespace(entry.span.file_id);
     let value = if let PropExpr::Token(target) = &entry.value {
-        let canonical = blueprint.canonical_token(entry.span.file_id, target);
-        let symbol = if names.contains(canonical.as_ref()) {
-            canonical.as_ref()
+        let canonical = qualified_source_token(blueprint, entry.span.file_id, target);
+        let symbol = if names.contains(canonical.as_str()) {
+            canonical.as_str()
         } else if names.contains(target.as_str()) {
             target.as_str()
         } else {
@@ -745,6 +742,16 @@ fn decode_path(path: &str) -> Result<String, Error> {
     }
     validate_path(&output, false)?;
     Ok(output)
+}
+
+fn qualified_source_token(blueprint: &UiBlueprint, file_id: u32, raw: &str) -> String {
+    let local = raw.strip_prefix('$').unwrap_or(raw);
+    let namespace = blueprint.namespace(file_id);
+    if namespace.is_empty() {
+        format!("${local}")
+    } else {
+        format!("${namespace}::{local}")
+    }
 }
 
 fn decode_symbol(symbol: &str) -> Result<String, Error> {

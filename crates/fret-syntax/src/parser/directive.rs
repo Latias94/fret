@@ -179,9 +179,10 @@ impl<'a> Parser<'a> {
     }
 
     fn token_entry(&mut self) {
-        let kind = if self.at("export") {
+        let is_keyword = |next| !matches!(next, K::Dot | K::LBracket | K::Colon);
+        let kind = if self.at("export") && is_keyword(self.next()) {
             K::TokenExport
-        } else if self.at("override") {
+        } else if self.at("override") && is_keyword(self.next()) {
             K::TokenOverride
         } else {
             K::TokenDefinition

@@ -1,4 +1,4 @@
-// fret-story {"schema": 1, "id": "app.datetime", "title": "Schedule a visit", "symbols": ["Calendar", "CalendarBody", "DateField", "DateSegments", "DatePicker", "DateTimePicker", "TimePicker", "TimeSegments"], "viewport": [768, 560]}
+// fret-story {"schema": 1, "id": "app.datetime", "title": "Schedule a visit", "symbols": ["Calendar", "CalendarBody", "DateField", "DateSegments", "DatePicker", "DateTimePicker", "TimePicker", "TimeSegments"], "viewport": [768, 640]}
 @fret(1)
 
 @story("app.datetime")

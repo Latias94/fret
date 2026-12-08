@@ -505,11 +505,16 @@ impl CompanionPalettes {
         };
         let choice = match companion_package(uri) {
             Some(package) => pick(package),
-            None if uri.scheme().is_none() => std::iter::successors(Some(uri.as_str()), |path| {
-                (!path.is_empty()).then(|| path.rsplit_once('/').map_or("", |(dir, _)| dir))
-            })
-            .find_map(lookup)
-            .or_else(|| self.relative_roles.get(role)),
+            None if uri.scheme().is_none() => copied_package_root(uri.as_str())
+                .as_deref()
+                .and_then(pick)
+                .or_else(|| {
+                    std::iter::successors(Some(uri.as_str()), |path| {
+                        (!path.is_empty()).then(|| path.rsplit_once('/').map_or("", |(dir, _)| dir))
+                    })
+                    .find_map(lookup)
+                })
+                .or_else(|| self.relative_roles.get(role)),
             None => None,
         }?;
         choice.path.as_deref()
@@ -582,15 +587,37 @@ fn companion_package(uri: &AssetUri) -> Option<&str> {
     }
 }
 
+fn copied_package_root(path: &str) -> Option<SmolStr> {
+    if let Some((prefix, _)) = path.split_once("/stories/app/") {
+        Some(format_smolstr!("{prefix}/app"))
+    } else if let Some((prefix, _)) = path.split_once("/stories/studio/") {
+        Some(format_smolstr!("{prefix}/studio"))
+    } else if path.starts_with("stories/app/") {
+        Some(SmolStr::new_static("app"))
+    } else if path.starts_with("stories/studio/") {
+        Some(SmolStr::new_static("studio"))
+    } else if let Some((prefix, _)) = path.split_once("/components/") {
+        Some(SmolStr::from(prefix))
+    } else if let Some((prefix, _)) = path.split_once("/stories/") {
+        Some(SmolStr::from(prefix))
+    } else {
+        None
+    }
+}
+
 fn palette_key(source: &UiBlueprint, file: u32, name: SmolStr) -> (SmolStr, SmolStr) {
     let uri = &source.dependencies[file as usize].uri;
-    (
-        companion_root(uri)
-            .or_else(|| companion_package(uri))
-            .unwrap_or_else(|| uri.package_scope())
-            .into(),
-        name,
-    )
+    let scope = companion_root(uri)
+        .or_else(|| companion_package(uri))
+        .map(SmolStr::from)
+        .or_else(|| {
+            uri.scheme()
+                .is_none()
+                .then(|| copied_package_root(uri.as_str()))
+                .flatten()
+        })
+        .unwrap_or_else(|| uri.package_scope().into());
+    (scope, name)
 }
 
 fn local_palette_name(source: &UiBlueprint, owner: u32, file: u32, name: &str) -> SmolStr {

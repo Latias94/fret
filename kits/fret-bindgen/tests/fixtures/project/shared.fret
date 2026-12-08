@@ -1,4 +1,4 @@
 @fret(1)
 
-theme project {
+export theme project {
 }
