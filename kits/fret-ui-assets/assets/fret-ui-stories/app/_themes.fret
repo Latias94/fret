@@ -3,12 +3,12 @@
 // Supply default tokens before the catalog selects a palette.
 import "@fret-ui/app/themes/light.fret"
 
-theme light {
+export theme light {
     import "@fret-ui/app/themes/light.fret"
 }
-theme dark {
+export theme dark {
     import "@fret-ui/app/themes/dark.fret"
 }
-theme high_contrast {
+export theme high_contrast {
     import "@fret-ui/app/themes/high-contrast.fret"
 }
