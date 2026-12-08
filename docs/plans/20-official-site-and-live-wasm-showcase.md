@@ -8,7 +8,7 @@
 ## Goal
 
 Ship a fast, zero-bloat GitHub Pages site (`https://<org>.github.io/fret/`) with two clean route tiers:
-1. **Level 1 (`/`) — Official Engineering Landing Page**: 10-second niche pitch (*NoesisGUI / Unity UI Toolkit / Unreal Slate in pure Rust*), crisp visual showcases with one-click demo launches, enforced runtime budgets (`docs/contracts.md`), interactive `.fret` + Rust Host loop preview, candid `When NOT to Use Fret`, crate topology, and L1/L2/L3 verification matrix.
+1. **Level 1 (`/`) — Official Engineering Landing Page**: 10-second niche pitch (*NoesisGUI / Unity UI Toolkit / Unreal Slate in pure Rust*), hero link to the live WebGPU Safe Game UI Mod Playground + 15-line Rust host snippet, explicit **MIT OR Apache-2.0 commercial reassurance** (zero-VM/zero-JIT `.fretb` safe for closed-source consoles, iOS OTA & VST3) and **Tier 1 (Frozen) vs Tier 2 (`0.x`) stability promise**, enforced runtime budgets (`docs/contracts.md`), candid `When NOT to Use Fret`, crate topology, and L1/L2/L3 verification matrix.
 2. **Level 2 (`/demos/`) — Interactive WASM Showcase Hub**: Clickable demo cards with explicit backend capability badges (`Canvas2D` universal fallback via `fret-cpu` vs `WebGPU` 3D pipeline via `fret-wgpu`) and lazy per-demo `.wasm` loading under `/demos/<slug>/`.
 
 ## Architectural Guardrails
@@ -47,16 +47,17 @@ Ship a fast, zero-bloat GitHub Pages site (`https://<org>.github.io/fret/`) with
 - **`/demos/three-kingdoms/` (`Canvas2D` / `WebGPU`)**: Thin browser wrapper around `three_kingdoms_menu` with lazy-fetched compressed sprites and CJK subset font.
 - **`/demos/studio/` (`WebGPU`)**: Thin browser wrapper around `editor` (3D Studio Workbench + `dockspace` + virtualized outliner + reflected inspector).
 
-### Phase 3: `tree-sitter-fret` Grammar & Multi-Editor Highlighting (Post-`14f` Frozen `@fret(1)`)
-- Author a clean `tree-sitter-fret` grammar (`editors/tree-sitter-fret/`, publishable as standalone `tree-sitter-fret` repo for Zed/Neovim/Helix/GitHub Linguist) directly derived from the post-`14f` finalized `@fret(1)` spec:
+### Phase 3 (Pre-Launch Priority — Wave 5B/6): `tree-sitter-fret` Grammar & Zero-Config Multi-Editor Highlighting
+- Ship ahead of public announcement (now unblocked by frozen `@fret(1)`!) so GitHub snippets, Zed, Neovim, Helix, and VS Code highlight `.fret` cleanly out of the box with zero manual LSP JSON setup:
+  - Author a clean `tree-sitter-fret` grammar (`editors/tree-sitter-fret/`, publishable as standalone `tree-sitter-fret` repo for Zed/Neovim/Helix/GitHub Linguist) directly derived from the post-`14f` finalized `@fret(1)` spec:
   - `grammar.js` + minimal `src/scanner.c` for nested `/* ... */` block comments, raw strings `r#"..."#`, and `f"..."` format interpolation frames.
   - Full query suite: `queries/highlights.scm`, `queries/indents.scm`, `queries/folds.scm`, `queries/brackets.scm`, and `queries/outline.scm`.
   - Corpus verification gate parsing 100% of `registries/fret-ui-{app,studio,icons}/**/*.fret` and `examples/*.fret` with zero `ERROR` nodes.
-  - Wire `[grammars.fret]` and `editors/zed/languages/fret/highlights.scm` into the Zed extension (`editors/zed/extension.toml`), plus Neovim (`nvim-treesitter`) and Helix setup guides.
+  - Wire `[grammars.fret]` and `editors/zed/languages/fret/highlights.scm` into the Zed extension (`editors/zed/extension.toml`), publish zero-config VS Code Marketplace extension (bundled highlighting + auto-launched prebuilt `fret-lsp` + sidebar `fret-cpu` live preview), plus Neovim (`nvim-treesitter`) and Helix setup guides.
 
 ## Acceptance Gates
 
-1. Hard built-site CI verification (`python3 site/verify_site.py --dist <out> --require-wasm`) validates every relative `<a href>`, `#anchor`, `<img src>`, `/llms.txt`, `/llms-full.txt`, and built `.wasm`/`.fret` asset in `.github/workflows/pages.yml`, and local static preview renders cleanly at desktop (`1440px`) and mobile (`390px`) widths with zero console errors.
+1. Hard built-site CI verification (`python3 site/verify_site.py --dist <out> --require-wasm`) validates every relative `<a href>`, `#anchor`, `<img src>`, `/llms.txt`, `/llms-full.txt`, built `.wasm`/`.fret` assets, and **WASM payload size budgets** (keeping fonts/`.fret` assets externally fetched; enforcing `<= 1.5 MB` compressed for the pure `.fretb` production runtime profile and a tracked ceiling for the full compiler+dual-backend Playground bundle) in `.github/workflows/pages.yml`, and local static preview renders cleanly at desktop (`1440px`) and mobile (`390px`) widths with zero console errors.
 2. `cargo build --target wasm32-unknown-unknown --release` succeeds for `embedded_3d_sandbox` and `site/wasm-demos` with pinned `wasm-bindgen-cli` version matching `Cargo.lock`.
 3. Every Phase 1 demo (`/demos/sandbox/`, `/demos/playground/`, `/demos/gallery/`) passes interactive browser smoke verification (live canvas render, pointer/keyboard input, zero uncaught exceptions).
 4. `python3 tools/check_boundaries.py` and workspace CI checks stay 100% green with zero `.wasm` artifacts tracked in Git.

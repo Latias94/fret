@@ -89,7 +89,8 @@ flowchart TD
 2. **Shader & safety discipline**: Built-in `.wgsl` modules in `crates/fret-wgpu` are modularized cleanly by responsibility (no arbitrary shader-count cap; build-time `.wesl` compiling to standard WGSL supported) and registered in `BUILTIN_WGSL_MANIFEST` (`tools/check_boundaries.py`, ADR-0002 / ADR-0022: lazy optional pipelines, universal primitives only); `unsafe_code = "forbid"` workspace-wide, zero UI/RSX proc-macros in runtime crates.
 3. **Binary, memory & steady-frame budgets**: `size_of::<DrawCmd>() <= 64`, `size_of::<NodeKind>() <= 48`, `GpuClip == 112 B`, `QuadInstance <= 64 B`, `GlyphInstance <= 48 B`, `authored_tree_heap <= 8.35 MB` pre-layout / `<= 8.60 MB` post-layout, warmed `B1` (`0` allocs, `<= 2` draws), warmed `B3` (`0` allocs).
 4. **Deterministic clocks & WASM readiness**: Zero `Instant::now()`, `SystemTime::now()`, or `std::fs` in hostless or GPU crates; all hostless + `fret-wgpu` crates compile for `wasm32-unknown-unknown`.
-5. **Mandatory verification before committing locally on `main`**:
+5. **Lean dependencies & Data-In / Data-Out discipline**: Prefer ultra-lean zero-bloat first-party headless crates (`dockspace`, `fonttide`, `jellyflow`) or small attributed pure-math kernels (~200 LOC) over pulling heavy transitive trees (`lyon`, `kurbo`, `syn` in runtime/bindgen, `rust-analyzer`, `insta` in core test harness); keep every subsystem boundary a pure callback-free data pipeline (`UiTree -> DrawList`, `fret-driver -> PlatformEffect[]`, `fret-canvas -> CurveInstance[]`, `fret-bindgen -> dirty_words`, `fret-ffi -> C99 POD slices`).
+6. **Mandatory verification before committing locally on `main`**:
    - `cargo fmt --all -- --check`
    - `cargo test --workspace` (plus host GPU `pixel_tests`, `headless`, `kits`, and `registry-goldens` where touched)
    - `cargo clippy --workspace --all-targets -- -D warnings`
