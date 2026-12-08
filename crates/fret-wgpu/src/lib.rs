@@ -14,9 +14,10 @@ pub use batch::BatchBreak;
 pub use fret_render::{AlphaMode, BatchBreakCounts, BatchBreakReason, ColorTransfer};
 pub use renderer::{
     BackdropCapabilities, BackdropSource, ExternalTextureDesc, FrameStats, GammaParams,
-    GpuAdmissionLimits, GpuAdmissionResource, MaterialDesc, PassTargetKey, RenderError,
-    RenderSlotCall, RendererCapabilities, StagingUploadToken, TextureLease, TextureSamplerDesc,
-    TextureTransaction, UiPassState, UiRenderPass, WgpuUiRenderer, ortho_projection,
+    GpuAdmissionLimits, GpuAdmissionResource, LayerPrepass, MaterialDesc, PassTargetKey,
+    RenderError, RenderSlotCall, RendererCapabilities, SandboxRenderQuota, StagingUploadToken,
+    TextureLease, TextureSamplerDesc, TextureTransaction, UiPassState, UiRenderPass,
+    WgpuUiRenderer, ortho_projection,
 };
 pub use sprite::{SpriteUploadError, upload_srgb_sprite};
 #[cfg(feature = "vello")]

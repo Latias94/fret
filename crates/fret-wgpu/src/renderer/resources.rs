@@ -304,6 +304,13 @@ mod retained_capacity_tests {
 }
 
 pub(super) fn texture_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    sampled_texture_layout(device, wgpu::TextureViewDimension::D2)
+}
+
+pub(super) fn sampled_texture_layout(
+    device: &wgpu::Device,
+    dimension: wgpu::TextureViewDimension,
+) -> wgpu::BindGroupLayout {
     device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("Fret texture layout"),
         entries: &[
@@ -312,7 +319,7 @@ pub(super) fn texture_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
                 visibility: wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Texture {
                     sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D2,
+                    view_dimension: dimension,
                     multisampled: false,
                 },
                 count: None,

@@ -283,6 +283,10 @@ impl RendererCapabilities {
             enabled: device.features(),
             downlevel: adapter.get_downlevel_capabilities().flags,
             max_dimension: limits.max_texture_dimension_2d,
+            guaranteed_formats: adapter.get_info().backend == wgpu::Backend::Noop
+                && !device
+                    .features()
+                    .contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES),
         };
         let storage_buffers = limits.max_storage_buffers_per_shader_stage >= 2
             && attachments
@@ -322,10 +326,14 @@ struct AttachmentSupport {
     enabled: wgpu::Features,
     downlevel: DownlevelFlags,
     max_dimension: u32,
+    guaranteed_formats: bool,
 }
 
 impl AttachmentSupport {
     fn format_features(&self, format: TextureFormat) -> TextureFormatFeatures {
+        if self.guaranteed_formats {
+            return format.guaranteed_format_features(self.enabled);
+        }
         restrict_format_features(
             format,
             self.adapter.get_texture_format_features(format),

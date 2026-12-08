@@ -11,6 +11,16 @@ use super::{
 };
 use crate::{NodeId, SurfaceMapping, UiTree};
 
+/// Sets the overlay boundary of a presenting root.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum OverlayHostScope {
+    /// Ordinary screen or offscreen presentation.
+    #[default]
+    Surface,
+    /// Keep overlays and their input shields within the world panel's logical viewport.
+    WorldSpace3D,
+}
+
 /// A world ray. The direction need not be normalized, provided scene hits use the same ray.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Ray3 {
@@ -147,11 +157,49 @@ pub struct WorldUiPanel<S> {
     pub cull: Option<WorldUiFace>,
 }
 
+impl<S> WorldUiPanel<S> {
+    fn depth_hit(&self, ray: Ray3, scene_distance: Option<f32>) -> Option<(WorldUiHit, bool)> {
+        let hit = self.quad.pick(ray, self.cull)?;
+        let occluded = scene_distance.is_some_and(|depth| depth >= 0.0 && hit.distance >= depth);
+        Some((hit, occluded))
+    }
+
+    /// Projects `[data-occluded="true"]` onto this panel's UI root using the host's ray
+    /// sample. A miss, culled hit, or visible hit clears this projection.
+    /// Express `scene_distance` as a parameter along the same ray. Returns whether the
+    /// projection changed. Routing and capture still use their own ray sample.
+    pub fn project_occlusion(
+        &self,
+        tree: &mut UiTree,
+        root: NodeId,
+        ray: Ray3,
+        scene_distance: Option<f32>,
+    ) -> bool {
+        let occluded = self
+            .depth_hit(ray, scene_distance)
+            .is_some_and(|(_, occluded)| occluded);
+        let channel = tree.intern_state_attr_channel("fret.world-panel-occlusion");
+        tree.set_state_attr(root, channel, "data-occluded", occluded.then_some("true"))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorldPointerTarget<S> {
     Hud,
     Panel(S),
     Scene,
+}
+
+/// UI ownership for motion of a physical pointer after world-surface arbitration.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PointerVerdict {
+    /// The scene owns pointer motion, or there is no current UI route.
+    #[default]
+    PassThrough,
+    /// Fret is receiving hover without an active press.
+    HoverPassive,
+    /// The first held button routes pointer motion to Fret until it ends.
+    CapturedInteractive,
 }
 
 impl UiTree {
@@ -343,6 +391,22 @@ impl<S: Copy + Eq> WorldPointerRouter<S> {
     }
     pub fn owner(&self) -> Option<WorldPointerTarget<S>> {
         self.buttons.first().map(|press| press.owner)
+    }
+
+    /// Reads the first held button's motion owner, or the current unpressed hover route.
+    /// This query is O(1) and performs no additional picking or dispatch.
+    pub fn pointer_verdict(&self) -> PointerVerdict {
+        use WorldPointerTarget::Scene;
+        match self.owner() {
+            Some(Scene) => PointerVerdict::PassThrough,
+            Some(_) => PointerVerdict::CapturedInteractive,
+            None if !matches!(self.pointer, PointerId::Touch(_))
+                && self.last.is_some_and(|(target, _)| target != Scene) =>
+            {
+                PointerVerdict::HoverPassive
+            }
+            None => PointerVerdict::PassThrough,
+        }
     }
 
     fn id(&self, target: WorldPointerTarget<S>) -> PointerId {
@@ -932,11 +996,8 @@ fn visible_panel_hits<S: Copy>(
     panels: &[WorldUiPanel<S>],
 ) -> SmallVec<[(S, WorldUiHit); 4]> {
     let mut hits = SmallVec::<[(S, WorldUiHit); 4]>::new();
-    let occluder = scene_distance.filter(|t| *t >= 0.0);
     for panel in panels {
-        if let Some(hit) = panel.quad.pick(ray, panel.cull)
-            && occluder.is_none_or(|t| hit.distance < t)
-        {
+        if let Some((hit, false)) = panel.depth_hit(ray, scene_distance) {
             hits.push((panel.id, hit));
         }
     }
@@ -947,7 +1008,183 @@ fn visible_panel_hits<S: Copy>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{InputDeviceId, PhysicalSequenceId};
+    use crate::{
+        ActionId, InputDeviceId, NodeKind, NodeStyle, PhysicalSequenceId, PointerFilter,
+        PseudoState,
+    };
+    use fret_render::Rect;
+
+    #[test]
+    fn panel_occlusion_projection_agrees_with_fresh_pick_and_preserves_capture() {
+        use WorldPointerTarget::{Panel, Scene};
+
+        let mut tree = UiTree::new();
+        let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+        tree.set_bounds(root, Rect::new(0.0, 0.0, 100.0, 80.0));
+        let panel = WorldUiPanel {
+            id: (),
+            quad: WorldUiQuad {
+                origin: [0.0; 3],
+                right: [1.0, 0.0, 0.0],
+                down: [0.0, -1.0, 0.0],
+                width_px: 100.0,
+                height_px: 80.0,
+                pixels_per_unit: 100.0,
+            },
+            cull: Some(WorldUiFace::Back),
+        };
+        let ray = Ray3 {
+            origin: [0.0, 0.0, 4.0],
+            dir: [0.0, 0.0, -2.0],
+        };
+        let mut router = WorldPointerRouter::new(PointerId::Mouse, 3);
+        let route = |tree: &mut UiTree, router: &mut WorldPointerRouter<()>, phase, ray, depth| {
+            router.route(phase, [0.0; 2], ray, depth, &[panel], |target, event| {
+                target == Panel(())
+                    && tree
+                        .dispatch_surface_pointer(root, event, Default::default())
+                        .consumed
+            })
+        };
+        let down = PointerPhase::Down(PointerButton::Primary);
+        let up = PointerPhase::Up(PointerButton::Primary);
+        assert!(panel.project_occlusion(&mut tree, root, ray, Some(2.0)));
+        assert_eq!(tree.state_attr(root, "data-occluded"), Some("true"));
+        assert!(!panel.project_occlusion(&mut tree, root, ray, Some(1.0)));
+        assert_eq!(
+            route(&mut tree, &mut router, down, ray, Some(2.0)),
+            Some(Scene)
+        );
+        assert_eq!(
+            route(&mut tree, &mut router, up, ray, Some(2.0)),
+            Some(Scene)
+        );
+        assert!(panel.project_occlusion(&mut tree, root, ray, Some(f32::NAN)));
+        assert_eq!(tree.state_attr(root, "data-occluded"), None);
+        assert_eq!(
+            route(&mut tree, &mut router, down, ray, Some(3.0)),
+            Some(Panel(()))
+        );
+
+        assert!(panel.project_occlusion(&mut tree, root, ray, Some(1.0)));
+        assert_eq!(
+            route(&mut tree, &mut router, up, ray, Some(1.0)),
+            Some(Panel(()))
+        );
+        assert!(tree.pointer_capture(PointerId::Ray(3)).is_none());
+        let miss = Ray3 {
+            origin: [1.0, 0.0, 4.0],
+            ..ray
+        };
+        assert!(panel.project_occlusion(&mut tree, root, miss, Some(1.0)));
+        assert_eq!(tree.state_attr(root, "data-occluded"), None);
+        assert_eq!(
+            route(&mut tree, &mut router, down, miss, Some(1.0)),
+            Some(Scene)
+        );
+    }
+
+    #[test]
+    fn pointer_verdict_uses_press_owner_through_a_scene_orbit() {
+        use WorldPointerTarget::{Hud, Scene};
+
+        let mut tree = UiTree::new();
+        let root = tree.spawn(
+            NodeKind::Box,
+            NodeStyle {
+                pointer_filter: PointerFilter::IgnoreSelf,
+                ..Default::default()
+            },
+        );
+        let hud = tree
+            .spawn_child(root, NodeKind::Box, NodeStyle::default())
+            .unwrap();
+        tree.set_bounds(root, Rect::new(0.0, 0.0, 100.0, 80.0));
+        tree.set_bounds(hud, Rect::new(0.0, 0.0, 50.0, 80.0));
+        tree.set_click_action(hud, Some(ActionId(1)));
+        let ray = Ray3 {
+            origin: [0.0; 3],
+            dir: [0.0, 0.0, -1.0],
+        };
+        let mut router = WorldPointerRouter::<()>::new(PointerId::Mouse, 3);
+        let attempted_hud_events = std::cell::Cell::new(0);
+        let route = |tree: &mut UiTree, router: &mut WorldPointerRouter<()>, phase, x| {
+            router.route(phase, [x, 30.0], ray, None, &[], |target, event| {
+                target == Hud && {
+                    if !matches!(event, InputEvent::PointerLeave { .. }) {
+                        attempted_hud_events.set(attempted_hud_events.get() + 1);
+                    }
+                    tree.dispatch_surface_pointer(root, event, Default::default())
+                        .consumed
+                }
+            })
+        };
+        let motion = PointerPhase::Move([0.0; 2]);
+        assert_eq!(router.pointer_verdict(), PointerVerdict::PassThrough);
+        assert_eq!(route(&mut tree, &mut router, motion, 25.0), Some(Hud));
+        assert_eq!(router.pointer_verdict(), PointerVerdict::HoverPassive);
+        assert!(tree.pseudo_state(hud).contains(PseudoState::HOVERED));
+        assert_eq!(
+            route(
+                &mut tree,
+                &mut router,
+                PointerPhase::Down(PointerButton::Secondary),
+                75.0
+            ),
+            Some(Scene)
+        );
+        assert_eq!(router.pointer_verdict(), PointerVerdict::PassThrough);
+        let fresh_hud_events = attempted_hud_events.get();
+        assert_eq!(route(&mut tree, &mut router, motion, 25.0), Some(Scene));
+        assert!(
+            !tree
+                .pseudo_state(hud)
+                .intersects(PseudoState::HOVERED | PseudoState::ACTIVE)
+        );
+        assert_eq!(
+            route(
+                &mut tree,
+                &mut router,
+                PointerPhase::Up(PointerButton::Secondary),
+                25.0
+            ),
+            Some(Scene)
+        );
+        assert_eq!(attempted_hud_events.get(), fresh_hud_events);
+        assert!(tree.drain_actions().next().is_none());
+        assert_eq!(router.pointer_verdict(), PointerVerdict::PassThrough);
+        assert_eq!(
+            route(
+                &mut tree,
+                &mut router,
+                PointerPhase::Down(PointerButton::Primary),
+                25.0
+            ),
+            Some(Hud)
+        );
+        assert_eq!(
+            router.pointer_verdict(),
+            PointerVerdict::CapturedInteractive
+        );
+        assert_eq!(route(&mut tree, &mut router, motion, 75.0), Some(Hud));
+        assert_eq!(
+            router.pointer_verdict(),
+            PointerVerdict::CapturedInteractive
+        );
+        assert_eq!(
+            route(
+                &mut tree,
+                &mut router,
+                PointerPhase::Up(PointerButton::Primary),
+                75.0
+            ),
+            Some(Hud)
+        );
+        assert_ne!(
+            router.pointer_verdict(),
+            PointerVerdict::CapturedInteractive
+        );
+    }
 
     #[test]
     fn physical_scroll_ends_on_each_visited_panel_without_ending_another_device() {

@@ -244,8 +244,39 @@ impl UiTree {
         self.open_layer_inner(surface, layer, context, Some(portal), Some(seat))
     }
 
+    /// The effective clip host for a portal or a layer on a world-space surface.
     pub fn portal_host(&self, root: NodeId) -> Option<PortalHost> {
-        Some(self.layers.portals.get(&root)?.host)
+        self.layers
+            .portals
+            .get(&root)
+            .map(|portal| portal.host)
+            .or_else(|| {
+                let surface = self.occupant_id(self.world_overlay_surface(root)?)?;
+                let mount = self
+                    .layer_mount(root)
+                    .and_then(|mount| self.occupant_id(mount));
+                Some(PortalHost {
+                    surface,
+                    panel: mount.unwrap_or(surface),
+                    clip: PortalClip::Surface,
+                    modal: if mount.is_some() {
+                        PortalModal::Local
+                    } else {
+                        PortalModal::Surface
+                    },
+                })
+            })
+    }
+
+    fn world_overlay_surface(&self, root: NodeId) -> Option<NodeId> {
+        if self.layers.world_overlay_hosts.is_empty() {
+            return None;
+        }
+        let surface = self.layer_surface(root)?;
+        self.layers
+            .world_overlay_hosts
+            .contains(&surface)
+            .then_some(surface)
     }
 
     pub(crate) fn portal_domain_hit(&self, root: NodeId) -> Option<&DomainHit> {
@@ -253,7 +284,7 @@ impl UiTree {
     }
 
     pub(crate) fn portal_parent(&self, root: NodeId) -> Option<NodeId> {
-        Some(self.portal_host(root)?.panel())
+        Some(self.layers.portals.get(&root)?.host.panel())
     }
 
     pub(crate) fn portal_modal_area(
@@ -301,7 +332,10 @@ impl UiTree {
     }
 
     pub(crate) fn portal_space(&self, root: NodeId) -> Option<(TransformSpace, Option<ClipBox>)> {
-        let host = self.portal_host(root)?;
+        let Some(host) = self.layers.portals.get(&root).map(|portal| portal.host) else {
+            self.world_overlay_surface(root)?;
+            return Some((TransformSpace::IDENTITY, None));
+        };
         let (world, clip) = self.portal_panel_space(host.panel())?;
         Some((world, (host.clip == PortalClip::Panel).then_some(clip)))
     }
@@ -336,7 +370,22 @@ impl UiTree {
         &self,
         root: NodeId,
     ) -> Option<(Rect, Option<(Rect, bool)>)> {
-        let portal = self.layers.portals.get(&root)?;
+        let Some(portal) = self.layers.portals.get(&root) else {
+            let surface = self.world_overlay_surface(root)?;
+            let mut viewport = self.placement_viewport(surface)?;
+            if let Some(mount) = self.layer_mount(root) {
+                viewport = viewport.intersection(self.mount_interaction_bounds(mount)?)?;
+            }
+            let layer = self.layers.layer(root)?;
+            let anchor = match layer.position()?.0 {
+                PlacementTarget::Anchor(anchor) => Some((
+                    self.visual_bounds(anchor)?,
+                    self.layout.direction(anchor).is_rtl(),
+                )),
+                _ => None,
+            };
+            return Some((viewport, anchor));
+        };
         let panel = portal.host.panel();
         let bounds = self.local_bounds(panel)?;
         let viewport = Rect::new(0.0, 0.0, bounds.width, bounds.height);
@@ -366,7 +415,180 @@ fn tree_layer_source(tree: &UiTree, root: NodeId) -> Option<NodeId> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{NodeKind, NodeStyle, ScopeKind};
+    use crate::{
+        NodeKind, NodeStyle, OverlayHostScope, PointerButton, PointerId, ScopeKind,
+        behaviors::{Placement, PlacementAdjustments},
+        input::PointerPhase,
+        layout::{LayoutPass, Length, RootSizing, ViewportMetrics},
+        paint::{PaintCache, extract_draw_list},
+        text::TextLayoutCache,
+    };
+    use fret_render::{ClipShape, Color, DrawCmd, DrawList};
+
+    #[test]
+    fn world_scope_contains_parked_branches_and_reconciles_reparenting() {
+        let mut tree = UiTree::new();
+        let screen = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let world = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let parked = tree
+            .spawn_child(world, NodeKind::Box, NodeStyle::default())
+            .unwrap();
+        let nested = tree
+            .spawn_child(parked, NodeKind::Box, NodeStyle::default())
+            .unwrap();
+        let tooltip = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let opener = tree
+            .spawn_child(screen, NodeKind::Box, NodeStyle::default())
+            .unwrap();
+
+        tree.set_overlay_host_scope(world, OverlayHostScope::WorldSpace3D)
+            .unwrap();
+        tree.park_layer(parked).unwrap();
+        assert_eq!(
+            tree.open_layer(screen, Layer::new(nested, LayerKind::Tooltip)),
+            Err(TreeError::InvalidLayer),
+        );
+        assert_eq!(
+            tree.open_layer(parked, Layer::new(tooltip, LayerKind::Tooltip)),
+            Err(TreeError::InvalidLayer),
+        );
+        let detached = tree.spawn(NodeKind::Box, NodeStyle::default());
+        tree.open_layer(screen, Layer::new(detached, LayerKind::Tooltip))
+            .unwrap();
+        tree.append_child(world, detached).unwrap();
+        assert!(
+            tree.surface_layers(screen)
+                .all(|layer| layer.root != detached)
+        );
+        tree.layout(
+            LayoutPass::new(ViewportMetrics::new([100.0; 2])).for_root(screen, RootSizing::Surface),
+        );
+        assert_eq!(tree.layer_surface(detached), None);
+
+        let context = tree
+            .capture_command_context(world, SeatId::PRIMARY, Some(world))
+            .unwrap();
+        assert!(tree.set_next_layer_command_context(tooltip, Arc::new(context)));
+        assert_eq!(
+            tree.open_layer(screen, Layer::new(tooltip, LayerKind::Tooltip)),
+            Err(TreeError::InvalidLayer),
+        );
+        tree.open_layer(world, Layer::new(tooltip, LayerKind::Tooltip))
+            .unwrap();
+        assert!(tree.close_layer(tooltip));
+
+        let anchored =
+            Layer::new(tooltip, LayerKind::Tooltip).with(|layer| layer.anchor = Some(opener));
+        tree.open_layer(screen, anchored).unwrap();
+        tree.append_child(world, opener).unwrap();
+        assert_eq!(tree.layer_surface(tooltip), None);
+        tree.open_layer(world, anchored).unwrap();
+
+        tree.append_child(screen, world).unwrap();
+        assert_eq!(tree.layer_surface(tooltip), None);
+        assert_eq!(tree.overlay_host_scope(world), OverlayHostScope::Surface);
+        assert_eq!(
+            tree.set_overlay_host_scope(world, OverlayHostScope::WorldSpace3D),
+            Err(TreeError::InvalidLayer),
+        );
+    }
+
+    #[test]
+    fn world_menu_clips_paint_and_input_to_its_own_viewport() {
+        let mut tree = UiTree::new();
+        let screen = tree.spawn(
+            NodeKind::Box,
+            NodeStyle {
+                width: Length::Percent(100.0),
+                height: Length::Percent(100.0),
+                ..Default::default()
+            },
+        );
+        let panel = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let menu = tree
+            .spawn_child(
+                panel,
+                NodeKind::Box,
+                NodeStyle {
+                    width: Length::Px(40.0),
+                    height: Length::Px(12.0),
+                    background: Color::WHITE,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        tree.park_layer(menu).unwrap();
+        tree.set_overlay_host_scope(panel, OverlayHostScope::WorldSpace3D)
+            .unwrap();
+        assert_eq!(tree.park_layer(panel), Err(TreeError::InvalidLayer));
+        assert_eq!(
+            tree.set_overlay_host_scope(menu, OverlayHostScope::WorldSpace3D),
+            Err(TreeError::InvalidLayer),
+        );
+
+        let layer = Layer::new(menu, LayerKind::Menu).with(|layer| {
+            layer.dismiss_on_backdrop = true;
+            layer.placement_target = Some(PlacementTarget::Point([80.0, 20.0]));
+            layer.placement = Some(Placement {
+                adjustments: PlacementAdjustments::empty(),
+                ..Default::default()
+            });
+        });
+        assert_eq!(tree.open_layer(screen, layer), Err(TreeError::InvalidLayer));
+        tree.open_layer(panel, layer).unwrap();
+        tree.layout(
+            LayoutPass::new(ViewportMetrics::new([300.0, 200.0]))
+                .for_root(screen, RootSizing::Surface),
+        );
+
+        let mut text = TextLayoutCache::new();
+        let mut paint = PaintCache::default();
+        let mut draw = DrawList::default();
+        for width in [100.0, 90.0] {
+            tree.layout(
+                LayoutPass::new(ViewportMetrics::new([width, 80.0]))
+                    .for_root(panel, RootSizing::Surface),
+            );
+            assert_eq!(
+                tree.layer_placement(menu).unwrap().bounds,
+                Rect::new(80.0, 20.0, 40.0, 12.0)
+            );
+            assert_eq!(tree.hit_test(panel, [85.0, 25.0]), Some(menu));
+            let outside = [width + 1.0, 25.0];
+            assert_eq!(tree.inspect_hit_test(panel, outside), None);
+            let outside_press =
+                PointerPhase::Down(PointerButton::Primary).at(PointerId::Mouse, outside);
+            assert!(
+                !tree
+                    .dispatch_surface_pointer(panel, outside_press, Default::default())
+                    .consumed
+            );
+            assert_eq!(tree.hit_test(screen, outside), Some(screen));
+
+            extract_draw_list(&tree, panel, &mut text, &mut paint, 1.0, &mut draw);
+            let viewport = ClipShape::rect(Rect::new(0.0, 0.0, width, 80.0));
+            let mut clips = Vec::new();
+            let mut menu_painted = false;
+            for command in draw.commands() {
+                match *command {
+                    DrawCmd::PushClip(clip) => clips.push(clip),
+                    DrawCmd::PopClip => {
+                        clips.pop().unwrap();
+                    }
+                    DrawCmd::SdfQuad { fill, .. } if fill == Color::WHITE => {
+                        assert!(clips.contains(&viewport));
+                        menu_painted = true;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(menu_painted && clips.is_empty());
+        }
+        extract_draw_list(&tree, screen, &mut text, &mut paint, 1.0, &mut draw);
+        assert!(!draw.commands().iter().any(
+            |command| matches!(command, DrawCmd::SdfQuad { fill, .. } if *fill == Color::WHITE)
+        ));
+    }
 
     #[test]
     fn an_anchorless_portal_preserves_panel_placement_inside_a_popup() {

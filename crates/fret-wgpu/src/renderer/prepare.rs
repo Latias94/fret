@@ -226,21 +226,26 @@ impl WgpuUiRenderer {
         if !Arc::ptr_eq(&state.renderer_id, &self.id) {
             return Err(RenderError::ForeignPassState);
         }
-        self.atlas.collect_retired_pages();
-        if let Some(atlas) = self.private_atlas.as_mut() {
-            atlas.collect_retired_pages();
-        }
+        let atlas_revision = if let Some(sandbox) = &state.sandbox {
+            sandbox.public.revision()
+        } else {
+            self.atlas.collect_retired_pages();
+            if let Some(private) = &mut self.private_atlas {
+                private.collect_retired_pages();
+            }
+            self.atlas.revision()
+        };
         let signature = PrepareSignature {
             draw_list: list.cache_key(),
             logical_size: surface.logical_size(),
             scale: surface.scale_factor(),
             world_space: matches!(surface, UiSurface::WorldSpace3D { .. }),
             admission: self.admission_limits,
+            sandbox: state.sandbox.as_ref().map(|sandbox| sandbox.quota),
             target,
         };
         let (width, height) = signature.logical_size;
         let viewport_size = [width * signature.scale, height * signature.scale];
-        let atlas_revision = self.atlas.revision();
         let world_scale = match surface {
             UiSurface::WorldSpace3D {
                 pixels_per_unit, ..
@@ -261,12 +266,13 @@ impl WgpuUiRenderer {
             state.glyph_pins = Arc::default();
             return Err(RenderError::InvalidSurface);
         }
-        if signature.world_space && !offsets.is_empty() {
+        if (signature.world_space || signature.sandbox.is_some()) && !offsets.is_empty() {
             return Err(RenderError::UnsupportedDrawCommand);
         }
         if state.prepared.as_ref().is_some_and(|frame| {
             !frame.awaiting_staging_submission
                 && !frame.unresolved_font
+                && !frame.deferred_glyphs
                 && frame.queue == *queue
                 && frame.signature == signature
                 && (!frame.consulted_atlas || frame.atlas_revision == atlas_revision)
@@ -291,7 +297,9 @@ impl WgpuUiRenderer {
                     return Err(error);
                 }
             };
-            state.prepared.as_mut().expect("reusable frame").surface = surface;
+            let frame = state.prepared.as_mut().expect("reusable frame");
+            frame.surface = surface;
+            frame.whole_prepare_hit = offsets.is_empty();
             if self.refresh_texture_bindings(&mut state.revisions) {
                 if let Some(layers) = &mut state.layers {
                     layers.ready = false;
@@ -303,6 +311,9 @@ impl WgpuUiRenderer {
             state.last_stats.instance_upload_bytes = uploaded;
             state.last_stats.atlas_rasterizations = 0;
             state.last_stats.atlas_upload_bytes = 0;
+            state.last_stats.glyph_evictions = 0;
+            state.last_stats.deferred_glyph_rasters = 0;
+            state.last_stats.reset_prepasses();
             state.frame_buffers.observe_reuse();
             state.observe_retained_capacity(&self.device);
             return Ok(state.last_stats);
@@ -314,7 +325,9 @@ impl WgpuUiRenderer {
             atlas_revision,
             consulted_atlas: false,
             awaiting_staging_submission: false,
+            whole_prepare_hit: false,
             unresolved_font: false,
+            deferred_glyphs: false,
             viewport_size,
             pixel_extent: viewport_size.map(|size| size.ceil() as u32),
             max_texture_dimension: self
@@ -337,10 +350,38 @@ impl WgpuUiRenderer {
                 && (!frame.consulted_atlas || frame.atlas_revision == atlas_revision)
                 && self.resources_current(&state.revisions)
         });
+        let unresolved_font = Cell::new(false);
+        let resolve = |id| {
+            let source = fonts.resolve_font(id);
+            if source.is_none() {
+                unresolved_font.set(true);
+            }
+            source
+        };
+        let mut admission_pins = Vec::new();
+        if let Some(sandbox) = &mut state.sandbox {
+            self.validate_attachment_size(pass.pixel_extent)?;
+            self.validate_target(target)?;
+            sandbox.public.begin_frame();
+            if let Some(private) = &mut sandbox.private {
+                private.begin_frame();
+            }
+            admission_pins = std::mem::take(&mut self.admission_glyph_pins);
+        }
         let admitted = if offsets.is_empty() {
-            self.preflight_compositing(state, list, &mut pass)?
+            self.preflight_compositing(state, list, &mut pass, &resolve, &mut admission_pins)
         } else {
-            None
+            Ok(None)
+        };
+        let admitted = match admitted {
+            Ok(admitted) => admitted,
+            Err(error) => {
+                if signature.sandbox.is_some() {
+                    admission_pins.clear();
+                    self.admission_glyph_pins = admission_pins;
+                }
+                return Err(error);
+            }
         };
         state.prepared = None;
         state.last_stats = FrameStats::default();
@@ -357,9 +398,11 @@ impl WgpuUiRenderer {
             state.glyph_pins = Arc::default();
             return Err(error);
         }
-        self.atlas.begin_frame();
-        if let Some(atlas) = self.private_atlas.as_mut() {
-            atlas.begin_frame();
+        if signature.sandbox.is_none() {
+            self.atlas.begin_frame();
+            if let Some(private) = &mut self.private_atlas {
+                private.begin_frame();
+            }
         }
         // Recorded passes keep the old pin set until their GPU work completes.
         if Arc::get_mut(&mut state.glyph_pins).is_none() {
@@ -370,14 +413,10 @@ impl WgpuUiRenderer {
             .expect("unique frame glyph pins")
             .pages;
         pins.clear();
-        let unresolved_font = Cell::new(false);
-        let resolve = |id| {
-            let source = fonts.resolve_font(id);
-            if source.is_none() {
-                unresolved_font.set(true);
-            }
-            source
-        };
+        if signature.sandbox.is_some() {
+            std::mem::swap(pins, &mut admission_pins);
+            self.admission_glyph_pins = admission_pins;
+        }
         let geometry = &mut state.geometry;
         let groups = &mut state.frame_buffers.scroll_groups;
         groups.clear();
@@ -392,7 +431,7 @@ impl WgpuUiRenderer {
                 (&mut pass, state.layers.as_deref()),
                 &mut state.revisions,
                 &resolve,
-                Some(pins),
+                Some((pins, state.sandbox.as_deref_mut())),
             ),
         }
         .inspect_err(|_| {
@@ -454,10 +493,15 @@ impl WgpuUiRenderer {
         stats.instance_upload_bytes =
             upload_ranges(buffers, &mut upload).inspect_err(|_| pins.clear())?;
         pass.unresolved_font = unresolved_font.get();
-        stats.atlas_rasterizations = self.atlas.rasterizations;
-        stats.atlas_upload_bytes = self.atlas.flush(queue);
-        if let Some(atlas) = self.private_atlas.as_mut() {
-            atlas.flush(queue);
+        let (atlas, private) = self.frame_atlases(state.sandbox.as_deref_mut());
+        stats.atlas_rasterizations = atlas.rasterizations;
+        stats.atlas_upload_bytes = atlas.flush(queue);
+        stats.glyph_evictions = atlas.evictions;
+        stats.deferred_glyph_rasters = atlas.deferred;
+        pass.deferred_glyphs = atlas.deferred != 0;
+        if let Some(private) = private {
+            private.flush(queue);
+            pass.deferred_glyphs |= private.deferred != 0;
         }
         self.pipelines
             .entry(target)
@@ -485,14 +529,24 @@ impl WgpuUiRenderer {
             };
             let resources = match batch.key.pipeline {
                 Pipeline::SimpleQuad | Pipeline::Quad => BatchResources::Quad,
-                Pipeline::Glyph(page) => BatchResources::Glyph(self.atlas.binding(page).clone()),
-                Pipeline::PrivateGlyph(page) => BatchResources::Glyph(
-                    self.private_atlas
+                Pipeline::Glyph(page) | Pipeline::PrivateGlyph(page) => {
+                    let (public, private) = state
+                        .sandbox
                         .as_ref()
-                        .expect("prepared private glyph atlas")
-                        .binding(page)
-                        .clone(),
-                ),
+                        .map_or((&self.atlas, self.private_atlas.as_deref()), |sandbox| {
+                            (&sandbox.public, sandbox.private.as_deref())
+                        });
+                    let atlas = if matches!(batch.key.pipeline, Pipeline::PrivateGlyph(_)) {
+                        private.expect("prepared private glyph atlas")
+                    } else {
+                        public
+                    };
+                    let (binding, distance) = atlas.binding(page);
+                    BatchResources::Glyph {
+                        binding: binding.clone(),
+                        distance,
+                    }
+                }
                 Pipeline::Sprite(id) | Pipeline::External(id) => {
                     let id = TextureId(id);
                     state
@@ -586,7 +640,16 @@ impl WgpuUiRenderer {
             state.layers = None;
         } else {
             let layers = state.layers.get_or_insert_with(Box::default);
-            layers.resize(geometry.layers.count());
+            let cacheable = !signature.world_space
+                && target.depth_format().is_none()
+                && backdrop_ct == 0
+                && matches!(geometry.layers.draws.as_slice(), [layer]
+                    if layer.parent == 0 && layer.pixels.is_some()
+                        && layer.blend_mode == fret_render::BlendMode::SrcOver && !layer.is_filtered())
+                && state.resources.iter().all(|resource| {
+                    matches!(resource, BatchResources::Quad | BatchResources::Layer(0))
+                });
+            layers.resize(geometry.layers.count(), cacheable);
             layers.retire_replaced(&geometry.layers.draws);
         }
         state.pipeline_pins = [Some(target), layer_target]
@@ -597,39 +660,64 @@ impl WgpuUiRenderer {
         Ok(stats)
     }
 
-    fn preflight_compositing(
+    fn preflight_compositing<'a>(
         &mut self,
         state: &mut UiPassState,
         list: &DrawList,
         pass: &mut PreparedPass,
+        fonts: &impl Fn(u32) -> Option<fret_render::FontSource<'a>>,
+        pins: &mut Vec<crate::atlas::GlyphPagePin>,
     ) -> Result<Option<FrameStats>, RenderError> {
-        if !super::admission::needs_compositing_preflight(
-            list,
-            pass,
-            state.layers.as_deref(),
-            state.backdrop.is_some(),
-        ) {
+        if pass.signature.sandbox.is_none()
+            && !super::admission::needs_compositing_preflight(
+                list,
+                pass,
+                state.layers.as_deref(),
+                state.backdrop.is_some(),
+            )
+        {
             return Ok(None);
         }
         let mut geometry = std::mem::take(&mut self.admission_geometry);
         let mut revisions = std::mem::take(&mut self.admission_revisions);
         revisions.textures.clear();
         revisions.materials.clear();
+        let glyphs = state
+            .sandbox
+            .as_deref_mut()
+            .map(|sandbox| (pins, Some(sandbox)));
         let checked = self
             .collect(
                 &mut geometry,
                 list,
                 (pass, state.layers.as_deref()),
                 &mut revisions,
-                &|_| None,
-                None,
+                fonts,
+                glyphs,
             )
             .and_then(|stats| {
                 super::admission::admit_attachments(&geometry, pass, state.backdrop.as_deref())?;
+                if let Some(quota) = pass.signature.sandbox {
+                    super::admission::admit_sandbox(
+                        &geometry,
+                        pass,
+                        quota,
+                        state.backdrop.as_deref(),
+                    )?;
+                    if !self.capabilities.backdrop && !geometry.backdrops.is_empty() {
+                        return Err(RenderError::UnsupportedBackdropTarget);
+                    }
+                    if self.isolated_layer_target().is_none() && geometry.layers.active_count > 0 {
+                        return Err(RenderError::UnsupportedLayerTarget);
+                    }
+                }
                 Ok(stats)
             });
         let result = match checked {
-            Ok(stats) if list.glyphs().is_empty() && list.icons().is_empty() => {
+            Ok(stats)
+                if pass.signature.sandbox.is_some()
+                    || (list.glyphs().is_empty() && list.icons().is_empty()) =>
+            {
                 std::mem::swap(&mut geometry, &mut state.geometry);
                 std::mem::swap(&mut revisions, &mut state.revisions);
                 Ok(Some(stats))
@@ -645,6 +733,10 @@ impl WgpuUiRenderer {
                 geometry.batcher.invalidate();
                 Err(error)
             }
+            Err(error) if pass.signature.sandbox.is_some() => {
+                geometry.batcher.invalidate();
+                Err(error)
+            }
             Err(_) => {
                 // Let the normal collection path preserve its error ordering and invalidation.
                 geometry.batcher.invalidate();
@@ -655,6 +747,19 @@ impl WgpuUiRenderer {
         self.admission_geometry = geometry;
         self.admission_revisions = revisions;
         result
+    }
+
+    fn frame_atlases<'a>(
+        &'a mut self,
+        sandbox: Option<&'a mut super::admission::SandboxPass>,
+    ) -> (
+        &'a mut crate::atlas::GlyphAtlas,
+        &'a mut Option<Box<crate::atlas::GlyphAtlas>>,
+    ) {
+        match sandbox {
+            Some(sandbox) => (&mut sandbox.public, &mut sandbox.private),
+            None => (&mut self.atlas, &mut self.private_atlas),
+        }
     }
 
     fn resources_current(&self, revisions: &ResourceRevisions) -> bool {

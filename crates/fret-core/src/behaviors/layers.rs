@@ -16,7 +16,7 @@ use super::scope::{ScopeExtent, ScopeKind};
 use super::{FocusCause, Interaction, PlacedLayer, Placement, PlacementSize, PlacementTarget};
 use crate::{
     AttrChannel, ChangeSource, CommandContext, CueTrigger, DirtyFlags, EditMode, EditPhase, NodeId,
-    PseudoState, SeatId, TreeError, UiTree, UiValue, ValueEdit,
+    OverlayHostScope, PseudoState, SeatId, TreeError, UiTree, UiValue, ValueEdit,
     layout::Display,
     lifecycle::{LayerClose, Transition},
     observe::InvalidationCause,
@@ -78,6 +78,7 @@ records! {
         pub(super) roots: FxHashMap<NodeId, Option<NodeId>>,
         by_surface: FxHashMap<NodeId, SmallVec<[NodeId; 2]>>,
         portals: FxHashMap<NodeId, portal::Presentation>,
+        world_overlay_hosts: FxHashSet<NodeId>,
         links: FxHashMap<NodeId, LayerLinks>,
         pub(super) outside_exempt: FxHashSet<NodeId>,
         dismiss_attempts: Vec<DismissAttempt>,
@@ -283,6 +284,97 @@ impl LayerStack {
 }
 
 impl UiTree {
+    /// Selects the overlay boundary of an independently presented root. Lay out a world root
+    /// with the logical extent used to render and ray-pick its `WorldSpace3D` quad.
+    /// Returns `InvalidLayer` if the root is nested, is itself a layer, or has overlays presented
+    /// on a different root. Reparenting the root clears its world scope.
+    pub fn set_overlay_host_scope(
+        &mut self,
+        surface: NodeId,
+        scope: OverlayHostScope,
+    ) -> Result<(), TreeError> {
+        self.kind(surface).ok_or(TreeError::MissingNode)?;
+        if self.overlay_host_scope(surface) == scope {
+            return Ok(());
+        }
+        match scope {
+            OverlayHostScope::Surface => {
+                self.layers.world_overlay_hosts.remove(&surface);
+            }
+            OverlayHostScope::WorldSpace3D => {
+                if self.parent(surface).is_some() || self.layers.is_layer_root(surface) {
+                    return Err(TreeError::InvalidLayer);
+                }
+                self.layers.world_overlay_hosts.insert(surface);
+                if self
+                    .layers
+                    .open
+                    .iter()
+                    .any(|entry| !self.open_layer_stays_in_overlay_host(entry.surface, entry.layer))
+                {
+                    self.layers.world_overlay_hosts.remove(&surface);
+                    return Err(TreeError::InvalidLayer);
+                }
+            }
+        }
+        self.layers_changed(surface);
+        self.mark_dirty(surface, DirtyFlags::LAYOUT);
+        Ok(())
+    }
+
+    pub fn overlay_host_scope(&self, surface: NodeId) -> OverlayHostScope {
+        if self.layers.world_overlay_hosts.contains(&surface) {
+            OverlayHostScope::WorldSpace3D
+        } else {
+            OverlayHostScope::Surface
+        }
+    }
+
+    pub(crate) fn overlay_host_contains(&self, surface: NodeId, point: [f32; 2]) -> bool {
+        self.overlay_host_scope(surface) != OverlayHostScope::WorldSpace3D
+            || self
+                .placement_viewport(surface)
+                .is_some_and(|viewport| viewport.contains(point[0], point[1]))
+    }
+
+    fn layer_stays_in_overlay_host(
+        &self,
+        surface: NodeId,
+        layer: Layer,
+        opener: Option<NodeId>,
+    ) -> bool {
+        if self.layers.world_overlay_hosts.is_empty() {
+            return true;
+        }
+        [
+            Some(surface),
+            Some(layer.root),
+            layer.anchor,
+            layer.placement_anchor(),
+            layer.parent_layer,
+            opener,
+        ]
+        .into_iter()
+        .flatten()
+        .all(|node| {
+            self.surface_ancestors(node)
+                .chain(successors(self.parent(node), |&id| self.parent(id)))
+                .all(|ancestor| {
+                    ancestor == surface || !self.layers.world_overlay_hosts.contains(&ancestor)
+                })
+        })
+    }
+
+    fn open_layer_stays_in_overlay_host(&self, surface: NodeId, layer: Layer) -> bool {
+        self.layers.world_overlay_hosts.is_empty()
+            || self.layer_stays_in_overlay_host(
+                surface,
+                layer,
+                self.stored_layer_opener(layer.root)
+                    .map(|opener| opener.node),
+            )
+    }
+
     /// Marks a routed region as exempt from dismissal by outside press or wheel.
     pub fn set_outside_dismiss_exempt(&mut self, id: NodeId, exempt: bool) {
         if exempt && self.kind(id).is_some() {
@@ -359,11 +451,14 @@ impl UiTree {
         /// Layers presented on an available surface, in paint order.
         pub fn surface_layers(&self, surface: NodeId) -> impl DoubleEndedIterator<Item = Layer> + '_ = {
             let available = !self.has_presentation_flag(surface, F::HIDDEN | F::DISABLED);
-            self.layers.paint_order_in(surface).filter(move |_| available)
+            self.layers.paint_order_in(surface).filter(move |layer| {
+                available && self.open_layer_stays_in_overlay_host(surface, *layer)
+            })
         };
         pub(crate) fn interactive_layers(&self, surface: NodeId) -> impl DoubleEndedIterator<Item = Layer> + '_ = {
             let available = self.is_available(surface);
             self.layers.paint_order_in(surface).filter(move |layer| available && !layer.is_passive_menu() && self.eligibility(layer.root).is_interaction_branch()
+                && self.open_layer_stays_in_overlay_host(surface, *layer)
                 && self.layer_presentation_is_live(layer.root))
         };
         pub(crate) fn top_interactive_overlay_for(&self, surface: NodeId, target: Option<NodeId>) -> Option<Layer> =
@@ -372,7 +467,7 @@ impl UiTree {
         pub(crate) fn dismissal_layers(&self, surface: NodeId) -> impl DoubleEndedIterator<Item = Layer> + '_ = {
             let available = self.is_available(surface);
             self.layers.paint_order_in(surface).filter(move |layer| {
-                available && self.layer_can_dismiss(*layer)
+                available && self.open_layer_stays_in_overlay_host(surface, *layer) && self.layer_can_dismiss(*layer)
             })
         };
     }
@@ -523,10 +618,27 @@ impl UiTree {
         }
         let command_opener = opener
             .as_deref()
-            .or_else(|| self.layers.next_command_openers.get(&id).map(Arc::as_ref))
-            .filter(|context| opener_allowed(self, context));
-        let (layer, logical_opener) =
-            self.resolve_layer_opening(surface, layer, command_opener, portal.is_some())?;
+            .or_else(|| self.layers.next_command_openers.get(&id).map(Arc::as_ref));
+        if command_opener.is_some_and(|context| {
+            context.surface() != surface
+                && self.layers.world_overlay_hosts.contains(&context.surface())
+                && context.is_valid_in(self)
+        }) {
+            return Err(TreeError::InvalidLayer);
+        }
+        let (layer, logical_opener) = self.resolve_layer_opening(
+            surface,
+            layer,
+            command_opener.filter(|context| opener_allowed(self, context)),
+            portal.is_some(),
+        )?;
+        if !self.layer_stays_in_overlay_host(
+            surface,
+            layer,
+            logical_opener.map(|opener| opener.node),
+        ) {
+            return Err(TreeError::InvalidLayer);
+        }
         let reopening =
             self.layers.contains(id) && self.pseudo_state(id).contains(PseudoState::EXITING);
         if self.layers.contains(id) && !reopening {
@@ -847,6 +959,9 @@ impl UiTree {
         if old == layer {
             return Ok(true);
         }
+        if !self.layer_stays_in_overlay_host(surface, layer, None) {
+            return Err(TreeError::InvalidLayer);
+        }
         self.validate_layer(surface, layer)?;
         let previous = old.position();
         let position = layer.position();
@@ -891,6 +1006,9 @@ impl UiTree {
     /// Registers an initially closed layer without presenting it or moving focus.
     pub fn park_layer(&mut self, root: NodeId) -> Result<(), TreeError> {
         self.kind(root).ok_or(TreeError::MissingNode)?;
+        if self.layers.world_overlay_hosts.contains(&root) {
+            return Err(TreeError::InvalidLayer);
+        }
         if self.close_layer(root) || self.layers.is_closed(root) {
             return Ok(());
         }
@@ -1166,6 +1284,7 @@ impl UiTree {
     }
 
     pub(crate) fn close_reparented_layers(&mut self, root: NodeId) {
+        self.layers.world_overlay_hosts.remove(&root);
         let inside = |tree: &Self, id| authored_within(tree, id, root);
         let moved: SmallVec<[_; 4]> = self
             .layers
@@ -1262,11 +1381,12 @@ impl UiTree {
         point: [f32; 2],
         wheel: bool,
     ) -> Option<Layer> {
-        if !self.layers.outside_exempt.is_empty()
-            && hit.is_some_and(|hit| {
-                self.surface_ancestors(hit)
-                    .any(|id| self.layers.outside_exempt.contains(&id))
-            })
+        if !self.overlay_host_contains(surface, point)
+            || (!self.layers.outside_exempt.is_empty()
+                && hit.is_some_and(|hit| {
+                    self.surface_ancestors(hit)
+                        .any(|id| self.layers.outside_exempt.contains(&id))
+                }))
         {
             return None;
         }
@@ -1674,17 +1794,21 @@ impl UiTree {
     }
 
     pub(crate) fn retire_detached_layers(&mut self, changed_subtree: Option<NodeId>) {
+        let check_world_host = !self.layers.world_overlay_hosts.is_empty();
         let detached: SmallVec<[_; 4]> = self
             .layers
             .open
             .iter()
             .filter(|entry| {
-                entry.layer.hide_when_detached
+                check_world_host
+                    || entry.layer.hide_when_detached
                     || self.layers.portals.contains_key(&entry.layer.root)
             })
             .filter(|entry| changed_subtree.is_some() || !self.layer_is_retiring(entry.layer.root))
             .filter_map(|entry| {
-                if !self.portal_is_live(entry.layer.root) {
+                if !self.open_layer_stays_in_overlay_host(entry.surface, entry.layer)
+                    || !self.portal_is_live(entry.layer.root)
+                {
                     return Some(entry.layer.root);
                 }
                 if !entry.layer.hide_when_detached {

@@ -30,6 +30,19 @@ pub(crate) fn texture_resolution(value: Option<&UiValue>) -> TextureResolution {
 }
 
 impl DataStore {
+    /// Publishes the current result of an `rt://` or `scene://` producer through
+    /// the normal texture binding flush. The host registers and owns the target view.
+    /// Returns `None` for other schemes and `Some(false)` for an unchanged result.
+    #[must_use]
+    pub fn set_render_target_resolution(
+        &mut self,
+        uri: &AssetUri,
+        resolution: TextureResolution,
+    ) -> Option<bool> {
+        matches!(uri.scheme(), Some("rt" | "scene"))
+            .then(|| self.set_texture_resolution(uri, resolution))
+    }
+
     /// Publishes a caller-resolved texture to the mounts using this asset in this store.
     ///
     /// Apply the change with [`DataStore::flush`] for the tree or

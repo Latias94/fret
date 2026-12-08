@@ -1,15 +1,35 @@
 use std::sync::Arc;
 
-use etagere::{BucketedAtlasAllocator, size2};
+use etagere::{Allocation, BucketedAtlasAllocator, Size, size2};
 use swash::scale::image::Image;
 
 use super::PADDING;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PageKind {
+    Coverage,
+    Color,
+    Distance,
+}
+
+impl PageKind {
+    pub fn layers(self, device: &wgpu::Device) -> u32 {
+        match self {
+            Self::Distance => 4.min(device.limits().max_texture_array_layers),
+            _ => 1,
+        }
+    }
+
+    pub fn bytes_per_texel(self) -> u32 {
+        if self == Self::Color { 4 } else { 1 }
+    }
+}
+
 pub(super) struct Page {
-    pub allocator: BucketedAtlasAllocator,
+    allocators: Vec<BucketedAtlasAllocator>,
     pub binding: wgpu::BindGroup,
     pub extent: u32,
-    pub color: bool,
+    pub kind: PageKind,
     pub pin: Arc<()>,
     pub used: u64,
     texture: wgpu::Texture,
@@ -35,19 +55,20 @@ impl Page {
         layout: &wgpu::BindGroupLayout,
         sampler: &wgpu::Sampler,
         extent: u32,
-        color: bool,
+        kind: PageKind,
     ) -> Self {
+        let layers = kind.layers(device);
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Fret glyph atlas page"),
             size: wgpu::Extent3d {
                 width: extent,
                 height: extent,
-                depth_or_array_layers: 1,
+                depth_or_array_layers: layers,
             },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: if color {
+            format: if kind == PageKind::Color {
                 wgpu::TextureFormat::Rgba8UnormSrgb
             } else {
                 wgpu::TextureFormat::R8Unorm
@@ -59,14 +80,23 @@ impl Page {
             device,
             layout,
             sampler,
-            &texture.create_view(&Default::default()),
+            &texture.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(if kind == PageKind::Distance {
+                    wgpu::TextureViewDimension::D2Array
+                } else {
+                    wgpu::TextureViewDimension::D2
+                }),
+                ..Default::default()
+            }),
         );
         Self {
-            allocator: BucketedAtlasAllocator::new(size2(extent as i32, extent as i32)),
+            allocators: (0..layers)
+                .map(|_| BucketedAtlasAllocator::new(size2(extent as i32, extent as i32)))
+                .collect(),
             texture,
             binding,
             extent,
-            color,
+            kind,
             uploads: Uploads::default(),
             pin: Arc::new(()),
             used: 0,
@@ -82,23 +112,35 @@ impl Page {
     }
 
     pub fn byte_len(&self) -> u64 {
-        u64::from(self.extent).pow(2) * u64::from(bytes_per_texel(self.color))
+        u64::from(self.extent).pow(2)
+            * u64::from(self.kind.bytes_per_texel() * self.texture.depth_or_array_layers())
+    }
+
+    pub fn allocate(&mut self, size: Size) -> Option<(u32, Allocation)> {
+        self.allocators
+            .iter_mut()
+            .enumerate()
+            .find_map(|(layer, allocator)| {
+                allocator.allocate(size).map(|rect| (layer as u32, rect))
+            })
     }
 
     pub fn reset(&mut self) {
-        self.allocator.clear();
+        self.allocators
+            .iter_mut()
+            .for_each(BucketedAtlasAllocator::clear);
         self.uploads.bytes.clear();
         self.uploads.regions.clear();
     }
 
-    pub fn write(&mut self, (x, y): (u32, u32), image: &Image) -> [u32; 2] {
+    pub fn write(&mut self, [x, y, z]: [u32; 3], image: &Image) -> [u32; 2] {
         let (width, height) = (image.placement.width, image.placement.height);
         let size = wgpu::Extent3d {
             width: width + 2 * PADDING,
             height: height + 2 * PADDING,
             depth_or_array_layers: 1,
         };
-        let bpp = bytes_per_texel(self.color) as usize;
+        let bpp = self.kind.bytes_per_texel() as usize;
         let stride = size.width as usize * bpp;
         let row_bytes = width as usize * bpp;
         let pad_bytes = PADDING as usize * bpp;
@@ -117,7 +159,7 @@ impl Page {
             dst[pad_bytes..pad_bytes + row_bytes].copy_from_slice(src);
         }
         self.uploads.regions.push(Region {
-            origin: wgpu::Origin3d { x, y, z: 0 },
+            origin: wgpu::Origin3d { x, y, z },
             size,
             offset,
         });
@@ -131,15 +173,22 @@ impl Page {
             regions,
             merged,
         } = &mut self.uploads;
-        let bpp = bytes_per_texel(self.color);
-        regions
-            .sort_unstable_by_key(|region| (region.origin.y, region.size.height, region.origin.x));
+        let bpp = self.kind.bytes_per_texel();
+        regions.sort_unstable_by_key(|region| {
+            (
+                region.origin.z,
+                region.origin.y,
+                region.size.height,
+                region.origin.x,
+            )
+        });
         let mut remaining = &regions[..];
         while let Some((first, tail)) = remaining.split_first() {
             let mut size = first.size;
             let mut count = 1;
             for next in tail {
-                if next.origin.y != first.origin.y
+                if next.origin.z != first.origin.z
+                    || next.origin.y != first.origin.y
                     || next.size.height != size.height
                     || next.origin.x != first.origin.x + size.width
                 {
@@ -190,8 +239,4 @@ impl Page {
         merged.clear();
         count
     }
-}
-
-pub(super) fn bytes_per_texel(color: bool) -> u32 {
-    if color { 4 } else { 1 }
 }

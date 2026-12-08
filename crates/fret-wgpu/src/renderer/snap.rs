@@ -2,7 +2,7 @@
 
 use fret_render::{Affine2d, Homography2d, PixelSnap, Rect};
 
-use crate::atlas::GlyphRaster;
+use crate::atlas::{GlyphDistance, GlyphRaster};
 
 use super::{Bounds, IDENTITY, Matrix};
 
@@ -139,6 +139,23 @@ pub(super) fn glyph_raster(scale: f32, transform: Matrix, world_space: bool) -> 
         raster.snap = true;
     }
     raster
+}
+
+pub(super) fn glyph_distance(transform: Matrix, world_space: bool) -> GlyphDistance {
+    if world_space {
+        return GlyphDistance::World;
+    }
+    let [x_axis, y_axis, ..] = transform;
+    if affine_xy(transform)
+        && x_axis[0] > 0.0
+        && x_axis[0] == y_axis[1]
+        && x_axis[1] == 0.0
+        && y_axis[0] == 0.0
+    {
+        GlyphDistance::Upright
+    } else {
+        GlyphDistance::Transformed
+    }
 }
 
 pub(super) fn icon_raster_bounds(
@@ -315,7 +332,7 @@ fn only_one_to_one_screen_text_gets_exact_texels() {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[test]
-fn glyph_scale_animation_keeps_all_buckets_on_one_atlas_page() {
+fn glyph_scale_animation_reuses_one_distance_field_per_glyph() {
     use fret_render::{FontScope, FontSource, GlyphKey, PositionedGlyph};
 
     use super::{TextureSamplerDesc, texture_layout};
@@ -330,7 +347,7 @@ fn glyph_scale_animation_keeps_all_buckets_on_one_atlas_page() {
             key: GlyphKey {
                 font_id: 0,
                 glyph_id: charmap.map(ch),
-                size_px_q4: 40 * 16,
+                size_px_q4: 48 * 16,
             },
             x,
             y: 40.0,
@@ -345,10 +362,12 @@ fn glyph_scale_animation_keeps_all_buckets_on_one_atlas_page() {
     let (_, device, queue) = super::noop_device();
     let layout = texture_layout(&device);
     let sampler = TextureSamplerDesc::LINEAR.create(&device);
-    let mut atlas = GlyphAtlas::new(&layout, &sampler);
+    let sdf_layout =
+        super::resources::sampled_texture_layout(&device, wgpu::TextureViewDimension::D2Array);
+    let mut atlas = GlyphAtlas::new(&layout, &sdf_layout, &sampler);
     atlas.set_budget(GlyphAtlasBudget {
-        max_pages: 1,
-        max_bytes: 256 * 256,
+        max_pages: 2,
+        max_bytes: 2 * 1024 * 1024,
     });
     let revision = atlas.revision();
     let scope = FontScope::new(1, 0);
@@ -366,7 +385,7 @@ fn glyph_scale_animation_keeps_all_buckets_on_one_atlas_page() {
                 .tile(
                     &device,
                     (scope, glyph, 0.0),
-                    raster,
+                    (raster, glyph_distance(transform, false)),
                     &|_| source,
                     &mut pins,
                     |_| true,
@@ -374,20 +393,21 @@ fn glyph_scale_animation_keeps_all_buckets_on_one_atlas_page() {
                 .unwrap_or_else(|err| panic!("animation frame {frame}: {err}"));
             assert!(tile.is_some(), "missing glyph in frame {frame}");
         }
-        assert_eq!(atlas.page_count(), 1, "frame {frame}");
         assert_eq!(atlas.revision(), revision, "frame {frame}");
         atlas.flush(&queue)
     };
-    let mut rasterizations = 0;
-    let mut upload_frames = 0;
-    for frame in 0..FRAMES {
+    assert_ne!(prepare_frame(&mut atlas, 0, Some(source)), 0);
+    assert_eq!(atlas.page_count(), 1);
+    let mut rasterizations = atlas.rasterizations;
+    let mut upload_frames = 1;
+    for frame in 1..FRAMES {
         upload_frames += u32::from(prepare_frame(&mut atlas, frame, Some(source)) != 0);
         rasterizations += atlas.rasterizations;
     }
-    assert_eq!(rasterizations, 3 * glyphs.len() as u32);
-    assert_eq!(upload_frames, 3);
+    assert_eq!(atlas.page_count(), 2);
+    assert_eq!(rasterizations, 2 * glyphs.len() as u32);
+    assert_eq!(upload_frames, 2);
 
-    // Revisit each bucket with no font data to detect page recycling.
     for frame in [0, FRAMES / 2, FRAMES - 1] {
         assert_eq!(prepare_frame(&mut atlas, frame, None), 0, "frame {frame}");
         assert_eq!(atlas.rasterizations, 0, "frame {frame}");

@@ -175,6 +175,49 @@ pub struct ActiveTransferDrag<'a> {
     pub session: &'a DragSession,
 }
 
+/// A detached transfer awaiting the host's drop decision for a scene target.
+/// Dropping the handoff cancels the transfer and releases its origin lease.
+#[derive(Debug)]
+#[must_use]
+pub struct ExternalDropHandoff(DragSession);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum ExternalDropOutcome {
+    Commit,
+    Cancel,
+}
+
+impl ExternalDropHandoff {
+    pub fn transfer(&self) -> TransferDragHandoff {
+        self.0.handoff()
+    }
+
+    pub fn payload(&self) -> &DragPayload {
+        self.0.payload()
+    }
+
+    pub fn is_live(&self) -> bool {
+        self.0.is_live()
+    }
+
+    /// Settles the transfer after the host tests the release ray and validates its target.
+    /// Apply the scene drop only when this returns `Commit`. The source's `drag_end` handler
+    /// is notified on drain if the opening source still exists. The host receives the successful
+    /// result here since scene destinations have no Fret node or `DropDestination`.
+    pub fn finish(mut self, outcome: ExternalDropOutcome) -> ExternalDropOutcome {
+        let accepted = self.0.queue_origin_terminal(|_| match outcome {
+            ExternalDropOutcome::Commit => DragTerminal::External,
+            ExternalDropOutcome::Cancel => DragTerminal::Cancel,
+        });
+        if accepted {
+            ExternalDropOutcome::Commit
+        } else {
+            ExternalDropOutcome::Cancel
+        }
+    }
+}
+
 /// Opens a drop target or hover target after a transfer dwells over it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpringLoad {
@@ -305,11 +348,23 @@ pub(super) struct ActiveTransfer {
 
 #[derive(Debug)]
 struct CompletedDrag {
-    action: UiAction,
+    terminal: DragTerminal,
+    payload: DragPayload,
     seat: SeatId,
     source: OccupantId,
+    source_kind: crate::ChangeSource,
+    surface: SurfaceOrigin,
     registration: u64,
-    target_lifetime: Option<Weak<()>>,
+}
+
+#[derive(Debug)]
+enum DragTerminal {
+    Dropped {
+        destination: DropDestination,
+        lifetime: Option<Weak<()>>,
+    },
+    External,
+    Cancel,
 }
 
 /// A captured destination for a drop handled by the host.
@@ -466,37 +521,16 @@ impl DragSession {
         }
     }
 
-    fn completion(
-        &mut self,
-        destination: Option<DropDestination>,
-        target_lifetime: Option<Weak<()>>,
-    ) -> CompletedDrag {
-        let surface = self.origin;
-        let source = self.source();
-        let source_kind = self.pointer().source();
+    fn completion(&mut self, terminal: DragTerminal) -> CompletedDrag {
         let kind = self.payload.kind;
-        let payload = std::mem::replace(&mut self.payload, DragPayload::with_handles(kind, []));
-        let action = match destination {
-            Some(destination) => UiAction::DragEnd {
-                source,
-                payload,
-                destination,
-                source_kind,
-                surface,
-            },
-            None => UiAction::DragCancel {
-                source,
-                payload,
-                source_kind,
-                surface,
-            },
-        };
         CompletedDrag {
-            action,
+            terminal,
+            payload: std::mem::replace(&mut self.payload, DragPayload::with_handles(kind, [])),
             seat: self.seat,
             source: self.source,
+            source_kind: self.pointer().source(),
+            surface: self.origin,
             registration: self.lifetime.registration,
-            target_lifetime,
         }
     }
 
@@ -505,25 +539,43 @@ impl DragSession {
         self.notify_origin(Some(destination));
     }
 
+    /// Hands a detached session to the host for a drop on a raycast scene target.
+    pub fn into_external_drop(self) -> ExternalDropHandoff {
+        ExternalDropHandoff(self)
+    }
+
     fn notify_origin(&mut self, destination: Option<DropReceipt>) {
-        if !std::mem::replace(&mut self.finished, true)
-            && let Some(inbox) = self.lifetime.inbox.upgrade()
-        {
-            inbox.with_state(|state| {
-                let (destination, target_lifetime) = destination
-                    .filter(|receipt| {
-                        self.lifetime.is_current(state)
-                            && receipt
-                                .transfer
-                                .is_none_or(|transfer| transfer == self.identity())
-                    })
-                    .map(|receipt| (receipt.destination, receipt.lifetime))
-                    .unzip();
-                state
-                    .completed
-                    .push_back(self.completion(destination, target_lifetime));
-            });
+        self.queue_origin_terminal(|drag| {
+            destination
+                .filter(|receipt| {
+                    receipt
+                        .transfer
+                        .is_none_or(|transfer| transfer == drag.identity())
+                })
+                .map_or(DragTerminal::Cancel, |receipt| DragTerminal::Dropped {
+                    destination: receipt.destination,
+                    lifetime: Some(receipt.lifetime),
+                })
+        });
+    }
+
+    fn queue_origin_terminal(&mut self, settle: impl FnOnce(&Self) -> DragTerminal) -> bool {
+        if std::mem::replace(&mut self.finished, true) {
+            return false;
         }
+        let Some(inbox) = self.lifetime.inbox.upgrade() else {
+            return false;
+        };
+        inbox.with_state(|state| {
+            let terminal = if self.lifetime.is_current(state) {
+                settle(self)
+            } else {
+                DragTerminal::Cancel
+            };
+            let accepted = !matches!(terminal, DragTerminal::Cancel);
+            state.completed.push_back(self.completion(terminal));
+            accepted
+        })
     }
 
     /// Whether the origin still owns this drag and can accept a successful completion.
@@ -1448,7 +1500,14 @@ impl UiTree {
     fn finish_drag(&mut self, mut drag: DragSession, destination: Option<DropDestination>) {
         if drag.origin.tree == self.id() {
             drag.finished = true;
-            let completed = drag.completion(destination.filter(|_| drag.is_live()), None);
+            let terminal = destination.filter(|_| drag.is_live()).map_or(
+                DragTerminal::Cancel,
+                |destination| DragTerminal::Dropped {
+                    destination,
+                    lifetime: None,
+                },
+            );
+            let completed = drag.completion(terminal);
             drop(drag);
             self.publish_drag_completion(completed);
         } else {
@@ -1530,7 +1589,7 @@ impl UiTree {
         self.input.pending_drop_targets.remove(&node);
     }
 
-    /// Whether another tree completed a transferred drag since the last drain.
+    /// Whether a detached or transferred drag completed since the last drain.
     pub fn has_pending_drag_events(&self) -> bool {
         self.input
             .drag_completions
@@ -1538,7 +1597,7 @@ impl UiTree {
             .is_some_and(|inbox| inbox.with_state(|state| !state.completed.is_empty()))
     }
 
-    /// Delivers terminal events from transferred drags before resolving authored actions.
+    /// Delivers terminal events from detached or transferred drags before resolving authored actions.
     pub fn flush_drag_events(&mut self) {
         let Some(inbox) = self.input.drag_completions.as_ref().map(Arc::clone) else {
             return;
@@ -1553,51 +1612,52 @@ impl UiTree {
     }
 
     fn publish_drag_completion(&mut self, completed: CompletedDrag) {
-        let source_live = completed.source.is_live_in(self);
-        let target_revoked = completed
-            .target_lifetime
-            .is_some_and(|lifetime| lifetime.strong_count() == 0);
-        let action = match completed.action {
-            UiAction::DragEnd {
-                source,
-                payload,
+        let CompletedDrag {
+            terminal,
+            payload,
+            seat,
+            source: occupant,
+            source_kind,
+            surface,
+            registration,
+        } = completed;
+        let source = occupant.node;
+        let source_live = occupant.is_live_in(self);
+        let route = match terminal {
+            DragTerminal::External => EventKind::DragEnd,
+            DragTerminal::Dropped {
                 destination,
-                source_kind,
-                surface,
-            } if !source_live
-                || target_revoked
-                || destination.surface.tree == self.id() && !destination.is_valid_in(self) =>
+                lifetime,
+            } if source_live
+                && lifetime
+                    .as_ref()
+                    .is_none_or(|lifetime| lifetime.strong_count() != 0)
+                && (destination.surface.tree != self.id() || destination.is_valid_in(self)) =>
             {
-                UiAction::DragCancel {
+                self.emit_action(UiAction::DragEnd {
+                    source,
+                    payload,
+                    destination,
+                    source_kind,
+                    surface,
+                });
+                EventKind::DragEnd
+            }
+            DragTerminal::Dropped { .. } | DragTerminal::Cancel => {
+                self.emit_action(UiAction::DragCancel {
                     source,
                     payload,
                     source_kind,
                     surface,
-                }
+                });
+                EventKind::DragCancel
             }
-            action => action,
-        };
-        let (source, source_kind, surface, route) = match &action {
-            UiAction::DragEnd {
-                source,
-                source_kind,
-                surface,
-                ..
-            } => (*source, *source_kind, *surface, EventKind::DragEnd),
-            UiAction::DragCancel {
-                source,
-                source_kind,
-                surface,
-                ..
-            } => (*source, *source_kind, *surface, EventKind::DragCancel),
-            _ => unreachable!("drag completion contains a terminal action"),
         };
         let registered = self.input.drag_sources.get(&source).is_some_and(|source| {
-            source.registration == completed.registration && route_is_live(&source.owner)
+            source.registration == registration && route_is_live(&source.owner)
         });
-        self.emit_action(action);
         if registered && source_live {
-            self.with_input_origin(surface.root, completed.seat, |tree| {
+            self.with_input_origin(surface.root, seat, |tree| {
                 let _ = tree.trigger(source, &route, source_kind);
             });
         }
@@ -2256,6 +2316,65 @@ mod tests {
             super::super::arena::GestureDelivery::Begin { .. }
         )));
         assert!(tree.transfer_drag(key).is_some());
+    }
+
+    #[test]
+    fn external_drop_settles_the_origin_once_and_frees_its_slot() {
+        use crate::ActionId;
+
+        let (mut tree, source) = transfer_tree();
+        let payload = DragPayload::with_handles(TRANSFER_KIND, HANDLES);
+        tree.set_drag_source(source, Some(payload.clone()));
+        tree.set_event_actions(source, &[(EventKind::DragEnd, ActionId(1))]);
+
+        for serial in 0..=(GestureArena::MAX_SEQUENCES as u64) {
+            let key = physical_key(1, serial);
+            start_transfer(&mut tree, source, key);
+            let (transfer, drag) = tree.take_transfer_drag(key).unwrap();
+            let scene = drag.into_external_drop();
+            assert_eq!(scene.transfer(), transfer);
+            assert_eq!(scene.payload().handles.as_slice(), HANDLES);
+            assert!(scene.is_live());
+            assert!(tree.transfer_drag(key).is_none());
+            assert_eq!(
+                scene.finish(ExternalDropOutcome::Commit),
+                ExternalDropOutcome::Commit
+            );
+            let mut actions = tree.drain_actions();
+            assert!(
+                matches!(actions.next(), Some(UiAction::Trigger { source: node, action: ActionId(1), .. }) if node == source)
+            );
+            assert!(actions.next().is_none());
+        }
+
+        for case in 0..3 {
+            let key = physical_key(2, case);
+            start_transfer(&mut tree, source, key);
+            let (_, drag) = tree.take_transfer_drag(key).unwrap();
+            let scene = drag.into_external_drop();
+            match case {
+                0 => drop(scene),
+                1 => assert_eq!(
+                    scene.finish(ExternalDropOutcome::Cancel),
+                    ExternalDropOutcome::Cancel
+                ),
+                _ => {
+                    tree.set_drag_source(source, Some(payload.clone()));
+                    assert!(!scene.is_live());
+                    assert_eq!(
+                        scene.finish(ExternalDropOutcome::Commit),
+                        ExternalDropOutcome::Cancel
+                    );
+                }
+            }
+            let mut actions = tree.drain_actions();
+            let action = actions.next().unwrap();
+            assert!(
+                matches!(&action, UiAction::DragCancel { payload, .. } if payload.handles.as_slice() == HANDLES)
+            );
+            assert_eq!(action.transfer_identity().unwrap().key, key);
+            assert!(actions.next().is_none());
+        }
     }
 
     #[test]

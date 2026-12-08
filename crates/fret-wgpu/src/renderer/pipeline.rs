@@ -3,6 +3,7 @@
 use super::{PassTargetKey, WgpuUiRenderer, primitive_shader::PRIMITIVE_SHADER_PRELUDE};
 use fret_render::glyph::{GLYPH_MATH_WGSL, glyph_mask_wgsl};
 use fret_render::{BlendMode, FRAME_SHADER_PRELUDE};
+use std::sync::OnceLock;
 
 #[derive(Debug)]
 pub(super) struct PipelineSet {
@@ -10,6 +11,7 @@ pub(super) struct PipelineSet {
     pub(super) quad: wgpu::RenderPipeline,
     pub(super) sprite: wgpu::RenderPipeline,
     pub(super) glyph: wgpu::RenderPipeline,
+    pub(super) distance_glyph: OnceLock<wgpu::RenderPipeline>,
     pub(super) external: wgpu::RenderPipeline,
 }
 
@@ -24,6 +26,7 @@ pub(super) struct LayerBlendPipelines {
 #[derive(Debug)]
 pub(super) struct BuiltinShaders {
     shaders: [(wgpu::ShaderModule, wgpu::PipelineLayout); 4],
+    distance_layout: wgpu::PipelineLayout,
 }
 
 impl BuiltinShaders {
@@ -51,6 +54,7 @@ impl BuiltinShaders {
         device: &wgpu::Device,
         frame: &wgpu::BindGroupLayout,
         textures: &wgpu::BindGroupLayout,
+        distance: &wgpu::BindGroupLayout,
     ) -> Self {
         let layouts = [Some(frame), Some(textures)];
         let shaders = std::array::from_fn(|index| {
@@ -66,7 +70,15 @@ impl BuiltinShaders {
             });
             (module, layout)
         });
-        Self { shaders }
+        let distance_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Fret distance glyph layout"),
+            bind_group_layouts: &[Some(frame), Some(distance)],
+            immediate_size: 0,
+        });
+        Self {
+            shaders,
+            distance_layout,
+        }
     }
 
     pub(super) fn pipelines(&self, device: &wgpu::Device, target: PassTargetKey) -> PipelineSet {
@@ -93,8 +105,29 @@ impl BuiltinShaders {
             quad,
             sprite,
             glyph,
+            distance_glyph: OnceLock::new(),
             external,
         }
+    }
+
+    pub(super) fn distance_glyph_pipeline(
+        &self,
+        device: &wgpu::Device,
+        target: PassTargetKey,
+    ) -> wgpu::RenderPipeline {
+        pipeline(
+            device,
+            &self.distance_layout,
+            &self.shaders[2].0,
+            "Fret distance glyph",
+            target,
+            "vs_main",
+            (
+                "fs_distance",
+                Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                false,
+            ),
+        )
     }
 
     pub(super) fn external_shader(&self) -> &wgpu::ShaderModule {

@@ -12,7 +12,7 @@ use fret_host::{
     HostWindowId, SurfaceId,
     session::{HostApp, HostCommand, HostedSurface},
 };
-use fret_render::UiSurface;
+use fret_render::{DrawCmd, Isolation, Rect, UiSurface};
 use fret_wgpu::{FrameStats, PassTargetKey, UiPassState, WgpuUiRenderer};
 
 use super::scene::{COLOR_FORMAT, texture};
@@ -235,6 +235,7 @@ struct Gpu {
     pass: UiPassState,
     output: wgpu::Texture,
     view: wgpu::TextureView,
+    reads_pixels: bool,
 }
 
 impl Gpu {
@@ -252,6 +253,7 @@ impl Gpu {
             pass,
             output,
             view,
+            reads_pixels: adapter.get_info().backend != wgpu::Backend::Noop,
         }))
     }
 
@@ -265,6 +267,35 @@ impl Gpu {
         )
     }
 
+    fn step_editor(
+        &mut self,
+        editor: &mut HeadlessEditor,
+        id: SurfaceId,
+        ui: &mut HostedSurface,
+        input: SurfaceFrameInput,
+        encoder: &mut wgpu::CommandEncoder,
+    ) -> Result<()> {
+        let HeadlessEditor { app, text } = editor;
+        match id {
+            SCENE => {
+                app.workspace.sync_preview_history(ui)?;
+                app.prepare_scene(ui, input, text)?;
+                app.workspace.draw_scene(
+                    ui,
+                    &self.device,
+                    &self.queue,
+                    &mut self.renderer,
+                    encoder,
+                );
+            }
+            CONSOLE => app.prepare_console(ui)?,
+            PREVIEW => app.prepare_preview(ui)?,
+            _ => {}
+        }
+        ui.step_with_app(id, input, text, app.as_mut())?;
+        Ok(())
+    }
+
     fn frame(
         &mut self,
         editor: &mut HeadlessEditor,
@@ -276,47 +307,26 @@ impl Gpu {
             self.output = Self::output_texture(&self.device, size);
             self.view = self.output.create_view(&Default::default());
         }
-        let HeadlessEditor { app, text } = editor;
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        let surface = UiSurface::Offscreen {
-            width: size[0] as f32,
-            height: size[1] as f32,
-            scale_factor: 1.0,
-        };
-        let input = frame_input(ui.root, size).for_surface(surface);
-        match id {
-            SCENE => {
-                app.workspace.sync_preview_history(ui)?;
-                app.prepare_scene(ui, input, text)?;
-                app.workspace.draw_scene(
-                    ui,
-                    &self.device,
-                    &self.queue,
-                    &mut self.renderer,
-                    &mut encoder,
-                );
-            }
-            CONSOLE => app.prepare_console(ui)?,
-            PREVIEW => app.prepare_preview(ui)?,
-            _ => {}
-        }
-        ui.step_with_app(id, input, text, app.as_mut())?;
+        let input = offscreen_input(ui.root, size);
+        self.step_editor(editor, id, ui, input, &mut encoder)?;
         let renderer = &mut self.renderer;
-        let stats = renderer.prepare_with_resolver(
+        renderer.prepare_with_resolver(
             &mut self.pass,
             &self.queue,
             ui.draw_list(),
             TARGET,
-            surface,
-            text,
+            input.render_surface(),
+            &editor.text,
         )?;
-        ui.frame_stats = stats;
         renderer.prepare_layers(
             &mut self.pass,
             &mut encoder,
             size,
             fret_wgpu::BackdropSource::Clear(wgpu::Color::BLACK),
         )?;
+        let stats = self.pass.last_stats();
+        ui.frame_stats = stats;
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -407,6 +417,176 @@ impl Gpu {
         writer.write_image_data(&rgba)?;
         Ok(())
     }
+}
+
+fn offscreen_input(root: NodeId, [width, height]: [u32; 2]) -> SurfaceFrameInput {
+    frame_input(root, [width, height]).for_surface(UiSurface::Offscreen {
+        width: width as f32,
+        height: height as f32,
+        scale_factor: 1.0,
+    })
+}
+
+fn scene_bounds(ui: &HostedSurface) -> Result<Rect> {
+    ui.draw_list()
+        .commands()
+        .iter()
+        .find_map(|command| match command {
+            DrawCmd::ExternalTexture {
+                bounds, texture, ..
+            } if *texture == super::scene::TEXTURE => Some(*bounds),
+            _ => None,
+        })
+        .ok_or_else(|| "Editor draw list does not sample the 3D scene".into())
+}
+
+fn viewport_extent(editor: &HeadlessEditor, ui: &HostedSurface) -> Result<[f32; 2]> {
+    let bounds = ui
+        .tree
+        .bounds(editor.app.workspace.viewport)
+        .ok_or("Missing editor viewport layout")?;
+    Ok([bounds.width, bounds.height])
+}
+
+fn scene_pixels(gpu: &Gpu, bounds: Rect) -> Result<Vec<[u8; 4]>> {
+    let width = gpu.output.width();
+    let height = gpu.output.height();
+    let bounds = bounds
+        .intersection(Rect::new(0.0, 0.0, width as f32, height as f32))
+        .ok_or("Editor scene is outside the offscreen attachment")?;
+    let left = bounds.x.ceil() as usize;
+    let right = (bounds.x + bounds.width).floor() as usize;
+    let top = bounds.y.ceil() as usize;
+    let bottom = (bounds.y + bounds.height).floor() as usize;
+    if left >= right || top >= bottom {
+        return Err("Editor scene has no interior pixels".into());
+    }
+    let rgba = gpu.pixels()?;
+    let stride = width as usize * 4;
+    let pixels: Vec<_> = rgba
+        .chunks_exact(stride)
+        .skip(top)
+        .take(bottom - top)
+        .flat_map(|row| row[left * 4..right * 4].as_chunks::<4>().0.iter().copied())
+        .collect();
+    let first = pixels.first().ok_or("Editor scene readback is empty")?;
+    if pixels.iter().all(|pixel| pixel[..3] == first[..3]) {
+        return Err("Editor scene readback is a flat color".into());
+    }
+    Ok(pixels)
+}
+
+fn check_scene_update(
+    editor: &mut HeadlessEditor,
+    ui: &mut HostedSurface,
+    gpu: &mut Gpu,
+    size: [u32; 2],
+    phase: &str,
+    replace_view: bool,
+) -> Result<FrameStats> {
+    let mut warm = false;
+    for _ in 0..16 {
+        let before = ui.draw_list().cache_key();
+        let (stats, submission) = gpu.frame(editor, SCENE, ui, size)?;
+        gpu.wait(submission)?;
+        if ui.draw_list().cache_key() == before
+            && stats.external_textures == SCENE_TEXTURES
+            && stats.glyph_instances != 0
+            && stats.instance_upload_bytes == 0
+            && stats.atlas_upload_bytes == 0
+            && stats.deferred_glyph_rasters == 0
+        {
+            warm = true;
+            break;
+        }
+    }
+    if !warm {
+        return Err(format!(
+            "{phase} did not settle with a retained draw list: {:?}",
+            ui.frame_stats
+        )
+        .into());
+    }
+
+    let key = ui.draw_list().cache_key();
+    let bounds = scene_bounds(ui)?;
+    let before = gpu
+        .reads_pixels
+        .then(|| scene_pixels(gpu, bounds))
+        .transpose()?;
+    let workspace = &mut editor.app.workspace;
+    let _old_scene = if replace_view {
+        workspace.gpu.take()
+    } else {
+        None
+    };
+    workspace.camera.orbit(58.0, 21.0);
+    workspace.scene_dirty = true;
+    let (stats, submission) = gpu.frame(editor, SCENE, ui, size)?;
+    if ui.draw_list().cache_key() != key {
+        return Err(format!("{phase} re-extracted the editor UI").into());
+    }
+    if stats.instance_upload_bytes != 0
+        || stats.atlas_upload_bytes != 0
+        || stats.external_textures != SCENE_TEXTURES
+    {
+        return Err(format!("{phase} did not reuse the prepared editor UI: {stats:?}").into());
+    }
+    gpu.wait(submission)?;
+    let pixel_result = if let Some(before) = before {
+        let changed = before
+            .iter()
+            .zip(scene_pixels(gpu, bounds)?)
+            .filter(|(old, new)| {
+                old[..3]
+                    .iter()
+                    .zip(&new[..3])
+                    .any(|(old, new)| old.abs_diff(*new) >= 8)
+            })
+            .count();
+        if changed < 64 {
+            return Err(format!("{phase} changed only {changed} scene pixels").into());
+        }
+        format!("{changed} changed scene pixels")
+    } else {
+        "NOOP command validation".into()
+    };
+    println!(
+        "editor {phase}: {pixel_result}, ui_extractions=0, instance_upload_bytes={}, atlas_upload_bytes={}, layer_pass_count={}, filter_pass_count={}, backdrop_copy_bytes={}, peak_offscreen_attachment_bytes={}",
+        stats.instance_upload_bytes,
+        stats.atlas_upload_bytes,
+        stats.layer_pass_count,
+        stats.filter_pass_count,
+        stats.backdrop_copy_bytes,
+        stats.peak_offscreen_attachment_bytes,
+    );
+    Ok(stats)
+}
+
+fn check_scene_redraws(
+    editor: &mut HeadlessEditor,
+    ui: &mut HostedSurface,
+    gpu: &mut Gpu,
+) -> Result<()> {
+    check_scene_update(editor, ui, gpu, SIZE, "scene orbit", false)?;
+    let before = viewport_extent(editor, ui)?;
+    check_scene_update(editor, ui, gpu, NARROW_SIZE, "resized scene orbit", false)?;
+    if viewport_extent(editor, ui)? == before {
+        return Err("Resizing the editor did not resize the 3D viewport".into());
+    }
+
+    let viewport = editor.app.workspace.viewport;
+    let isolate = gpu.renderer.isolated_layer_target().is_some();
+    if isolate {
+        ui.tree
+            .node_mut(viewport)?
+            .edit_style(|style| style.isolation = Isolation::Isolate)?;
+    }
+    let stats = check_scene_update(editor, ui, gpu, NARROW_SIZE, "scene view replacement", true)?;
+    if isolate && (stats.layer_pass_count == 0 || stats.peak_offscreen_attachment_bytes == 0) {
+        return Err("The isolated editor viewport did not record its layer prepass".into());
+    }
+    Ok(())
 }
 
 fn benchmark(
@@ -627,6 +807,7 @@ pub(super) fn run(enforce_budget: bool, dump_dir: Option<std::path::PathBuf>) ->
     let enforce = enforce_budget || !cfg!(debug_assertions);
     benchmark(&mut editor, &mut scene, &mut gpu, SCENE, enforce)?;
     benchmark(&mut editor, &mut logs, &mut gpu, CONSOLE, false)?;
+    check_scene_redraws(&mut editor, &mut scene, &mut gpu)?;
     println!(
         "{}",
         if enforce {
@@ -661,6 +842,54 @@ mod tests {
     use fret_inspector::TargetId;
 
     use super::super::with_workbench_stack;
+
+    #[test]
+    fn editor_scene_redraws_reuse_prepared_ui() -> Result<()> {
+        with_workbench_stack(|| {
+            let backends = wgpu::Instance::enabled_backend_features();
+            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+                backends: backends - wgpu::Backends::NOOP,
+                ..wgpu::InstanceDescriptor::new_without_display_handle()
+            });
+            let adapter = match pollster::block_on(instance.request_adapter(&Default::default())) {
+                Ok(adapter) => Some(adapter),
+                Err(_) if backends.contains(wgpu::Backends::NOOP) => {
+                    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+                    descriptor.backends = wgpu::Backends::NOOP;
+                    descriptor.backend_options.noop = wgpu::NoopBackendOptions::enabled();
+                    let noop = wgpu::Instance::new(descriptor);
+                    Some(pollster::block_on(
+                        noop.request_adapter(&Default::default()),
+                    )?)
+                }
+                Err(error) => {
+                    eprintln!("Editor redraw gate is exercising retained UI only: {error}");
+                    None
+                }
+            };
+            let (mut editor, mut ui, _, _) = HeadlessEditor::new()?;
+            if let Some(adapter) = adapter {
+                let mut gpu = Gpu::new(&adapter)?;
+                return check_scene_redraws(&mut editor, &mut ui, &mut gpu);
+            }
+            let mut extent = None;
+            for size in [SIZE, NARROW_SIZE] {
+                for _ in 0..4 {
+                    editor.frame(SCENE, &mut ui, size, Duration::ZERO)?;
+                }
+                scene_bounds(&ui)?;
+                let resized = Some(viewport_extent(&editor, &ui)?);
+                assert_ne!(extent, resized);
+                extent = resized;
+                let key = ui.draw_list().cache_key();
+                editor.app.workspace.camera.orbit(58.0, 21.0);
+                editor.app.workspace.scene_dirty = true;
+                editor.frame(SCENE, &mut ui, size, Duration::ZERO)?;
+                assert_eq!(ui.draw_list().cache_key(), key);
+            }
+            Ok(())
+        })
+    }
 
     fn primary() -> Modifiers {
         Modifiers {

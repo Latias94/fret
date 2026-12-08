@@ -37,11 +37,11 @@ pub use commands::{
 pub use control::ControlKeys;
 pub use drag::{
     ActiveTransferDrag, DragHandles, DragPreview, DragPreviewContent, DragSession, DropReceipt,
-    SpringLoad, SpringLoadEvent, TransferDropValidator,
+    ExternalDropHandoff, ExternalDropOutcome, SpringLoad, SpringLoadEvent, TransferDropValidator,
 };
 pub use gamepad::{AxisSettings, GamepadAxis, GamepadRepeatSettings};
 pub use gestures::GestureCollector;
-pub use hit::HitFilter;
+pub use hit::{AlphaHitMask, AlphaMaskHitFilter, HitFilter};
 pub use hover::CursorResolver;
 pub use keymap::{
     KeyBinding, KeyChord, KeyRoutePolicy, Keymap, PendingKeyChord, ShortcutStroke,
@@ -56,8 +56,8 @@ pub use trace::{
     RoutingTraceSubscription, ScrollCandidate, ScrollDecision, SkippedHit,
 };
 pub use world::{
-    Ray3, WorldPointerRouter, WorldPointerTarget, WorldUiFace, WorldUiHit, WorldUiPanel,
-    WorldUiQuad,
+    OverlayHostScope, PointerVerdict, Ray3, WorldPointerRouter, WorldPointerTarget, WorldUiFace,
+    WorldUiHit, WorldUiPanel, WorldUiQuad,
 };
 
 use std::{iter::successors, path::PathBuf, sync::Arc};

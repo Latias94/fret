@@ -47,6 +47,10 @@ impl Globals {
             _ => 0,
         }
     }
+
+    pub fn headroom_flags(headroom: Option<f32>) -> u32 {
+        headroom.map_or(0, |value| value.to_bits() & 0xffff_ff00)
+    }
 }
 
 #[derive(Debug, Default)]

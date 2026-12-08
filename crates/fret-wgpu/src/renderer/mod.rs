@@ -30,11 +30,13 @@ use thiserror::Error;
 use crate::atlas::{GlyphAtlas, GlyphAtlasBudget, GlyphPins};
 use crate::batch::{BatchKey, Batcher, Bounds, Pipeline};
 
-pub use admission::{GpuAdmissionLimits, GpuAdmissionResource};
+use admission::SandboxPass;
+pub use admission::{GpuAdmissionLimits, GpuAdmissionResource, SandboxRenderQuota};
 pub use backdrop::BackdropSource;
 use backdrop::{BackdropDraw, BackdropPipelines, BackdropState};
 use clip::ClipState;
 pub use fret_render::{QUAD_SHADER_PRELUDE, glyph::GammaParams};
+pub use layers::LayerPrepass;
 pub(crate) use layers::bucket_extent;
 use layers::{LayerGeometry, LayerState};
 use pipeline::{BuiltinShaders, LayerBlendPipelines, PipelineSet};
@@ -200,6 +202,12 @@ pub enum RenderError {
     ProjectionRequired,
     #[error("render slots are only supported in the root render pass")]
     RenderSlotInIsolatedLayer,
+    #[error(
+        "a sandbox pass requires its prepared attachment extent and, for screen UI, its normal projection"
+    )]
+    SandboxProjection,
+    #[error("sandbox passes cannot invoke host render slots or custom GPU pipelines")]
+    SandboxHostDraw,
 }
 
 /// Statistics for a successfully prepared frame.
@@ -221,12 +229,37 @@ pub struct FrameStats {
     pub atlas_rasterizations: u32,
     /// Texels uploaded to the shared public atlas.
     pub atlas_upload_bytes: u64,
+    /// Compositing render passes encoded by `prepare_layers`, excluding filter kernels.
+    pub layer_pass_count: u32,
+    /// Backdrop reduction and separable filtering passes encoded by `prepare_layers`.
+    pub filter_pass_count: u32,
+    /// Bytes copied by backdrop capture commands, counting each source region once.
+    pub backdrop_copy_bytes: u64,
+    /// Peak texture bytes owned by this pass state's layer and backdrop prepasses.
+    pub peak_offscreen_attachment_bytes: u64,
+    /// Atlas page evictions or recycles in the active public glyph cache.
+    pub glyph_evictions: u32,
+    /// Glyph raster requests deferred to the next preparation.
+    pub deferred_glyph_rasters: u32,
 }
 
 impl FrameStats {
     pub fn with(mut self, edit: impl FnOnce(&mut Self)) -> Self {
         edit(&mut self);
         self
+    }
+
+    fn reset_prepasses(&mut self) {
+        self.layer_pass_count = 0;
+        self.filter_pass_count = 0;
+        self.backdrop_copy_bytes = 0;
+        self.peak_offscreen_attachment_bytes = 0;
+    }
+
+    fn backdrop_copy(&mut self, texture: &wgpu::Texture, [width, height]: [u32; 2]) {
+        self.backdrop_copy_bytes += u64::from(width)
+            * u64::from(height)
+            * u64::from(texture.format().block_copy_size(None).unwrap_or(0));
     }
 }
 
@@ -244,7 +277,10 @@ struct Material {
 enum BatchResources {
     Quad,
     Sprite(TextureId),
-    Glyph(wgpu::BindGroup),
+    Glyph {
+        binding: wgpu::BindGroup,
+        distance: bool,
+    },
     External(TextureId),
     Backdrop(usize),
     Layer(usize),
@@ -282,6 +318,10 @@ struct Geometry {
     batcher: Batcher,
     instances: instances::Instances,
     gpu_clips: Vec<clip::GpuClip>,
+    sandbox_flux: Option<u64>,
+    sandbox_scale: f32,
+    sandbox_samples: u32,
+    sandbox_world_bounds: Option<Bounds>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -291,6 +331,7 @@ struct PrepareSignature {
     scale: f32,
     world_space: bool,
     admission: GpuAdmissionLimits,
+    sandbox: Option<SandboxRenderQuota>,
     target: PassTargetKey,
 }
 
@@ -300,7 +341,9 @@ struct PreparedPass {
     signature: PrepareSignature,
     surface: UiSurface,
     awaiting_staging_submission: bool,
+    whole_prepare_hit: bool,
     unresolved_font: bool,
+    deferred_glyphs: bool,
     atlas_revision: u64,
     consulted_atlas: bool,
     viewport_size: [f32; 2],
@@ -343,11 +386,13 @@ pub struct UiPassState {
     revisions: ResourceRevisions,
     pipeline_pins: [Option<Arc<()>>; 2],
     glyph_pins: Arc<GlyphPins>,
+    sandbox: Option<Box<SandboxPass>>,
     backdrop: Option<Box<BackdropState>>,
     layers: Option<Box<LayerState>>,
     prepared: Option<PreparedPass>,
     last_stats: FrameStats,
     hdr_white_scale: f32,
+    hdr_headroom: Option<f32>,
     target_encoding: ColorTransfer,
     glyph_display_transfer: ColorTransfer,
 }
@@ -370,6 +415,12 @@ impl UiPassState {
         self.pipeline_pins = [None, None];
         self.glyph_pins.retire();
         self.glyph_pins = Arc::default();
+        if let Some(sandbox) = &mut self.sandbox {
+            sandbox.public.clear();
+            if let Some(private) = &mut sandbox.private {
+                private.clear();
+            }
+        }
         self.last_stats = FrameStats::default();
     }
 
@@ -399,6 +450,13 @@ impl UiPassState {
         }
     }
 
+    /// Applies the host's paper white and peak calibration to subsequent recording.
+    /// This changes color uniforms without invalidating instances or glyphs.
+    pub fn set_surface_calibration(&mut self, mapping: fret_render::SurfaceMapping) {
+        self.hdr_white_scale = mapping.sdr_white_scale();
+        self.hdr_headroom = Some(mapping.hdr_headroom());
+    }
+
     /// Sets the output transfer for attachments without hardware sRGB encoding.
     /// Defaults to linear. With `Srgb`, the shader encodes before blending in sRGB space.
     pub fn set_target_encoding(&mut self, encoding: ColorTransfer) {
@@ -423,6 +481,7 @@ pub struct WgpuUiRenderer {
     id: Arc<()>,
     frame_layout: wgpu::BindGroupLayout,
     textures_layout: wgpu::BindGroupLayout,
+    sdf_layout: wgpu::BindGroupLayout,
     samplers: FxHashMap<TextureSamplerDesc, wgpu::Sampler>,
     shaders: BuiltinShaders,
     pipelines: FxHashMap<PassTargetKey, PipelineSet>,
@@ -431,6 +490,7 @@ pub struct WgpuUiRenderer {
     admission_limits: GpuAdmissionLimits,
     admission_geometry: Geometry,
     admission_revisions: ResourceRevisions,
+    admission_glyph_pins: Vec<crate::atlas::GlyphPagePin>,
     textures: FxHashMap<TextureId, Arc<TextureSlot>>,
     material_names: FxHashMap<Box<str>, MaterialId>,
     materials: FxHashMap<(MaterialId, PassTargetKey), Arc<Material>>,
@@ -457,9 +517,11 @@ impl WgpuUiRenderer {
         }
         let frame_layout = frame_layout(device);
         let textures_layout = texture_layout(device);
+        let sdf_layout =
+            resources::sampled_texture_layout(device, wgpu::TextureViewDimension::D2Array);
         let linear = TextureSamplerDesc::LINEAR.create(device);
-        let shaders = BuiltinShaders::new(device, &frame_layout, &textures_layout);
-        let atlas = GlyphAtlas::new(&textures_layout, &linear);
+        let shaders = BuiltinShaders::new(device, &frame_layout, &textures_layout, &sdf_layout);
+        let atlas = GlyphAtlas::new(&textures_layout, &sdf_layout, &linear);
         let mut samplers = FxHashMap::default();
         samplers.insert(TextureSamplerDesc::LINEAR, linear);
         Ok(Self {
@@ -468,6 +530,7 @@ impl WgpuUiRenderer {
             id: Arc::new(()),
             frame_layout,
             textures_layout,
+            sdf_layout,
             samplers,
             shaders,
             pipelines: FxHashMap::default(),
@@ -476,6 +539,7 @@ impl WgpuUiRenderer {
             admission_limits: GpuAdmissionLimits::default(),
             admission_geometry: Geometry::default(),
             admission_revisions: ResourceRevisions::default(),
+            admission_glyph_pins: Vec::new(),
             textures: FxHashMap::default(),
             material_names: FxHashMap::default(),
             materials: FxHashMap::default(),
@@ -504,14 +568,32 @@ impl WgpuUiRenderer {
             revisions: ResourceRevisions::default(),
             pipeline_pins: [None, None],
             glyph_pins: Arc::default(),
+            sandbox: None,
             backdrop: None,
             layers: None,
             prepared: None,
             last_stats: FrameStats::default(),
             hdr_white_scale: 1.0,
+            hdr_headroom: None,
             target_encoding: ColorTransfer::Linear,
             glyph_display_transfer: DEFAULT_GLYPH_DISPLAY_TRANSFER,
         }
+    }
+
+    /// Creates independent budgets and texture residency for a restricted mount.
+    /// Extract that mount into its own draw list and reuse the state for its presentation.
+    pub fn create_sandbox_pass_state(&self, quota: SandboxRenderQuota) -> UiPassState {
+        let mut state = self.create_pass_state();
+        state.sandbox = Some(Box::new(SandboxPass::new(self, quota)));
+        state
+    }
+
+    fn empty_glyph_atlas(&self) -> GlyphAtlas {
+        GlyphAtlas::new(
+            &self.textures_layout,
+            &self.sdf_layout,
+            &self.samplers[&TextureSamplerDesc::LINEAR],
+        )
     }
 
     /// Tunes monochrome glyph coverage without reuploading glyphs or instances.
@@ -526,6 +608,46 @@ impl WgpuUiRenderer {
     /// Secret text has a separate budget of four pages and 4 MiB of texels.
     pub fn set_glyph_atlas_budget(&mut self, budget: GlyphAtlasBudget) {
         self.atlas.set_budget(budget);
+    }
+
+    /// Controls new public glyph and icon rasters per preparation. Cached tiles still draw.
+    pub fn set_max_new_glyphs_per_frame(&mut self, maximum: std::num::NonZeroU32) {
+        self.atlas.max_new_glyphs = maximum.get();
+    }
+
+    /// Fills the shared atlas for the supplied pens during loading, bypassing the raster quota.
+    /// Use the draw list's font scope, target surface and active local transform.
+    pub fn prewarm_glyphs(
+        &mut self,
+        queue: &wgpu::Queue,
+        scope: fret_render::FontScope,
+        (surface, transform): (UiSurface, Matrix),
+        glyphs: impl IntoIterator<Item = fret_render::PositionedGlyph>,
+        fonts: &impl fret_render::FontResolver,
+    ) -> Result<u32, RenderError> {
+        let world = matches!(surface, UiSurface::WorldSpace3D { .. });
+        let raster = snap::glyph_raster(surface.scale_factor(), transform, world);
+        let distance = snap::glyph_distance(transform, world);
+        let atlas = &mut self.atlas;
+        atlas.collect_retired_pages();
+        atlas.begin_frame();
+        let saved = std::mem::replace(&mut atlas.max_new_glyphs, u32::MAX);
+        let mut pins = Vec::new();
+        let result = glyphs.into_iter().try_for_each(|glyph| {
+            atlas
+                .tile(
+                    &self.device,
+                    (scope, glyph, 0.0),
+                    (raster, distance),
+                    &|id| fonts.resolve_font(id),
+                    &mut pins,
+                    |_| true,
+                )
+                .map(|_| ())
+        });
+        atlas.max_new_glyphs = saved;
+        atlas.flush(queue);
+        result.map(|()| atlas.rasterizations)
     }
 
     /// Clears cached glyphs and invalidates prepare signatures.

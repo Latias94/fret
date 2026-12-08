@@ -525,6 +525,7 @@ impl Workspace {
                 self.active,
                 &self.selected,
             );
+            renderer.mark_texture_updated(scene::TEXTURE);
             self.scene_dirty = false;
         }
     }

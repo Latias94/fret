@@ -362,6 +362,14 @@ impl WgpuUiRenderer {
             None if frame.signature.world_space => return Err(RenderError::ProjectionRequired),
             None => screen,
         };
+        if frame.signature.sandbox.is_some()
+            && (attachment_size != frame.pixel_extent
+                || pass.viewport != full_viewport(attachment_size)
+                || (!frame.signature.world_space
+                    && screen_plane(projection) != screen_plane(screen)))
+        {
+            return Err(RenderError::SandboxProjection);
+        }
         if state.resources.is_empty() {
             return Ok(());
         }
@@ -443,7 +451,8 @@ impl WgpuUiRenderer {
                 frame.signature.world_space && !target.is_layer,
                 self.gamma.is_tuned(),
                 exact_glyph_grid,
-            ) | Globals::dither_flags(target.key.color_format()),
+            ) | Globals::dither_flags(target.key.color_format())
+                | Globals::headroom_flags(target.headroom()),
             primitive_aux_start: state.geometry.instances.extra_start(),
             gamma_ratios: self.gamma.gamma_ratios,
             glyph_contrast: self.gamma.contrast,
@@ -599,9 +608,17 @@ impl WgpuUiRenderer {
                             &pipelines.external
                         });
                     }
-                    BatchResources::Glyph(binding) => {
+                    BatchResources::Glyph { binding, distance } => {
                         retained.glyphs.retain(Arc::clone(&state.glyph_pins));
-                        pass.set_pipeline(&pipelines.glyph);
+                        let pipeline = if *distance {
+                            pipelines.distance_glyph.get_or_init(|| {
+                                self.shaders
+                                    .distance_glyph_pipeline(&self.device, target.key)
+                            })
+                        } else {
+                            &pipelines.glyph
+                        };
+                        pass.set_pipeline(pipeline);
                         pass.set_bind_group(1, binding, &[]);
                     }
                     BatchResources::Backdrop(index) => {

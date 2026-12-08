@@ -16,7 +16,7 @@ fn fret_aux_record(handle: u32) -> u32 {
     return fret_globals.primitive_aux_start + handle - 1u;
 }
 
-fn fret_sampled_color(texel: vec4<f32>, tint: vec4<f32>, flags: u32) -> vec4<f32> {
+fn fret_sampled_linear(texel: vec4<f32>, tint: vec4<f32>, flags: u32) -> vec4<f32> {
     let associated = (flags & 1u) != 0u;
     var rgb = texel.rgb;
     if (flags & 2u) != 0u {
@@ -31,7 +31,11 @@ fn fret_sampled_color(texel: vec4<f32>, tint: vec4<f32>, flags: u32) -> vec4<f32
         }
     }
     let weight = tint.a * select(texel.a, 1.0, associated);
-    return fret_target_color(vec4<f32>(rgb * tint.rgb * weight, texel.a * tint.a));
+    return vec4<f32>(rgb * tint.rgb * weight, texel.a * tint.a);
+}
+
+fn fret_sampled_color(texel: vec4<f32>, tint: vec4<f32>, flags: u32) -> vec4<f32> {
+    return fret_target_color(fret_sampled_linear(texel, tint, flags));
 }
 
 fn fret_sample_raster_tile(tex: texture_2d<f32>, samp: sampler, texel: vec2<f32>,
