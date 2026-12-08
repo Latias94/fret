@@ -540,7 +540,10 @@ impl Oracle {
     fn seat_storm(&mut self, mode: u8) {
         let root = self.ui.root();
         let all_seats = [SeatId(0), SeatId(1), SeatId(2), SeatId(3)];
-        let seat = if self.outline.editing() {
+        let seat = if self.outline.editing()
+            || self.number.edit_key(&self.ui).is_some()
+            || self.number.has_pending()
+        {
             SeatId(1 + u32::from(mode % 3))
         } else {
             all_seats[usize::from(mode % 4)]
@@ -558,6 +561,13 @@ impl Oracle {
                 .map_or(node(&self.ui, "outline"), |layer| layer.popup),
         ];
         let target = candidates[usize::from((mode >> 2) % 4)];
+        let target = if self.ui.tree.kind(target).is_some()
+            && self.ui.tree.eligibility(target).is_focus_eligible()
+        {
+            target
+        } else {
+            self.drag_handle
+        };
         if self.ui.tree.kind(target).is_some()
             && self.ui.tree.eligibility(target).is_focus_eligible()
         {
@@ -577,11 +587,13 @@ impl Oracle {
             seat,
         });
         self.number.on_dispatch_blur(&self.ui, was_focused);
+        let was_focused = self.ui.tree.focused() == Some(node(&self.ui, "editor"));
         let _ = self.ui.dispatch(InputEvent::GamepadAxis {
             seat,
             axis: GamepadAxis::LeftStickY,
             value: if mode & 1 == 0 { 0.85 } else { -0.85 },
         });
+        self.number.on_dispatch_blur(&self.ui, was_focused);
         for (idx, other) in all_seats.into_iter().enumerate() {
             if other != seat {
                 assert_eq!(
@@ -620,7 +632,9 @@ impl Oracle {
             }
         }
         if seat == SeatId::PRIMARY {
+            let was_focused = self.ui.tree.focused() == Some(node(&self.ui, "editor"));
             self.ui.pump(STORM_STEP).unwrap();
+            self.number.on_dispatch_blur(&self.ui, was_focused);
             self.outline.sync_primary_focus(&self.ui);
         }
         self.observed.seat_storms += 1;
