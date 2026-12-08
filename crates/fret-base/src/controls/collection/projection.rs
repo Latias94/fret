@@ -37,7 +37,10 @@ impl Collection {
             }
         }
         if let Some(empty) = self.parts.empty {
-            tree.set_control_hidden(empty, self.len() != 0);
+            tree.set_control_hidden(empty, self.loading || self.len() != 0);
+        }
+        if let Some(loading) = control.part(LOADING) {
+            tree.set_control_hidden(loading, !self.loading);
         }
         for part in control
             .parts
@@ -49,7 +52,20 @@ impl Collection {
                 GROUP | CONTENT | RESULTS => {
                     projection.semantics.multiselectable =
                         part.owner.part == CONTENT && self.multiple;
-                    self.project_status(&mut projection);
+                    self.project_status(tree, &mut projection);
+                    if part.owner.part == GROUP {
+                        projection.semantics.labelled_by = control.parts.iter().find_map(|label| {
+                            (label.owner.part == GROUP_LABEL
+                                && successors(tree.parent(label.node), |&node| tree.parent(node))
+                                    .find(|&node| {
+                                        control.parts.iter().any(|binding| {
+                                            binding.node == node && binding.owner.part == GROUP
+                                        })
+                                    })
+                                    == Some(part.node))
+                            .then_some(label.node)
+                        });
+                    }
                 }
                 CHIP_REMOVE => {
                     let enabled = self.multi_combobox()
@@ -113,7 +129,7 @@ impl Collection {
         }
     }
 
-    fn project_status(&self, projection: &mut Projection) {
+    fn project_status(&self, tree: &UiTree, projection: &mut Projection) {
         projection.pseudo.set(P::OPEN, self.open.presented);
         projection.state = Some(if self.open.presented {
             "open"
@@ -126,7 +142,23 @@ impl Collection {
             "data-open",
             if self.open.presented { "true" } else { "false" },
         );
-        projection.attr("data-empty", if self.len() == 0 { "true" } else { "false" });
+        projection.attr(
+            "data-empty",
+            if !self.loading && self.len() == 0 {
+                "true"
+            } else {
+                "false"
+            },
+        );
+        if self.loading {
+            projection.attr("data-loading", "true");
+            let mut properties = fret_core::semantics::SemanticsProperties::default();
+            properties.busy = Some(true);
+            projection.semantics.properties = Some(Arc::new(properties));
+        }
+        if self.composing(tree) {
+            projection.attr("data-composing", "true");
+        }
         projection.attr("data-count", self.len().to_string());
         projection.attr("data-query", self.filter_query.clone());
     }
@@ -142,7 +174,7 @@ impl Collection {
             pseudo: control.projected_state(),
             ..Default::default()
         };
-        self.project_status(&mut root);
+        self.project_status(tree, &mut root);
         root.pseudo
             .set(P::READ_ONLY, !self.editable() && !control.writable());
         if let Some(value) = control.accepted.as_str() {
@@ -255,7 +287,7 @@ impl Collection {
             pseudo: control.projected_state(),
             ..Default::default()
         };
-        self.project_status(&mut projection);
+        self.project_status(tree, &mut projection);
         projection.pseudo.set(
             P::READ_ONLY,
             part != INPUT && !self.palette() && !control.writable(),

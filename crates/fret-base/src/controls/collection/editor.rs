@@ -38,7 +38,7 @@ impl Collection {
 
     pub(super) fn filter_options(&mut self) {
         self.positions.clear();
-        self.visible = (!self.filter_query.is_empty()).then(|| {
+        self.visible = (self.filter_locally && !self.filter_query.is_empty()).then(|| {
             self.items
                 .iter()
                 .enumerate()
@@ -91,7 +91,8 @@ impl Collection {
     }
 
     pub(super) fn sync_bound_query(&mut self, tree: &UiTree) {
-        if std::mem::take(&mut self.query_read_pending)
+        if !self.composing(tree)
+            && std::mem::take(&mut self.query_read_pending)
             && let Some(query) = self.bound_query.clone()
         {
             self.inline_input_value = query.clone();

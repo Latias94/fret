@@ -485,7 +485,9 @@ const APP_FILES: &[&str] = &[
     "file_dropzone",
     "stepper",
     "calendar",
+    "date_field",
     "date_picker",
+    "date_time_picker",
     "time_picker",
 ];
 const STUDIO_FILES: [&str; 20] = [

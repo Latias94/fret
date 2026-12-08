@@ -157,7 +157,12 @@ impl BaseRuntime {
         if !tree.can_interact_for_seat(surface, seat, target, Interaction::Activate) {
             return None;
         }
-        let open = match self.owners.get(&target)?.part {
+        let part = if control.decorator_anchor == Some(target) {
+            TRIGGER
+        } else {
+            self.owners.get(&target)?.part
+        };
+        let open = match part {
             TRIGGER => {
                 if layers.kind == ControlKind::Tooltip
                     || layers.delegate_open && !layers.requested_open

@@ -50,6 +50,8 @@ use virtual_window::Row;
 
 pub(crate) const OPTION: PartId = PartId("option");
 pub(crate) const GROUP: PartId = PartId("group");
+const GROUP_LABEL: PartId = PartId("group-label");
+const LOADING: PartId = PartId("loading");
 const OPTION_LABEL: PartId = PartId("option-label");
 const VALUE_LABEL: PartId = PartId("value-label");
 const RESULTS: PartId = PartId("results");
@@ -69,6 +71,8 @@ const STATUS: &[&str] = &[
     "data-query",
     "data-count",
     "data-empty",
+    "data-loading",
+    "data-composing",
     "data-open",
 ];
 const ROW_STATUS: &[&str] = &[
@@ -133,7 +137,7 @@ const EDITOR_PARTS: [ControlPartSpec; 8] = [
     ControlPartSpec::new(VALUE_LABEL.0, Count::ZeroOrOne),
     EMPTY_PART,
 ];
-const COMBOBOX_PARTS: [ControlPartSpec; 10] = {
+const COMBOBOX_PARTS: [ControlPartSpec; 12] = {
     let [
         input,
         content,
@@ -155,6 +159,8 @@ const COMBOBOX_PARTS: [ControlPartSpec; 10] = {
         empty,
         ControlPartSpec::new(CHIP.0, Count::ZeroOrMore),
         ControlPartSpec::new(CHIP_REMOVE.0, Count::ZeroOrMore),
+        ControlPartSpec::new(GROUP_LABEL.0, Count::ZeroOrMore),
+        ControlPartSpec::new(LOADING.0, Count::ZeroOrOne),
     ]
 };
 const EDITOR_PROPERTIES: [PropSpec; 4] = [
@@ -270,6 +276,8 @@ pub(crate) const COMBOBOX: ControlSpec = ControlSpec {
         EDITOR_PROPERTIES[3],
         SELECTION_PROPERTIES[2],
         PropSpec::new("close-on-select", PropType::Bool),
+        PropSpec::new("loading", PropType::Bool),
+        PropSpec::new("local-filter", PropType::Bool),
     ],
     keyed_parts: &[OPTION, CHIP, CHIP_REMOVE],
     projections: &{
@@ -379,6 +387,8 @@ pub struct Collection {
     pub(super) field_feedback: Option<super::form::FieldFeedback>,
     parts: CollectionParts,
     multiple: bool,
+    loading: bool,
+    filter_locally: bool,
     close_on_select: bool,
     chip_removals: FxHashMap<NodeId, RowKey>,
     external: bool,
@@ -449,6 +459,8 @@ impl Collection {
             field_feedback: None,
             parts: CollectionParts::default(),
             multiple: false,
+            loading: false,
+            filter_locally: true,
             close_on_select: false,
             chip_removals: FxHashMap::default(),
             external: false,
@@ -510,6 +522,12 @@ impl Collection {
     }
 
     pub(crate) fn configure(&mut self, prop: impl Fn(&str) -> UiValue) {
+        let filter_locally = prop("local-filter").as_bool().unwrap_or(true);
+        if self.filter_locally != filter_locally {
+            self.filter_locally = filter_locally;
+            self.filter_options();
+        }
+        self.loading = prop("loading").as_bool().unwrap_or(false);
         self.multiple = matches!(
             self.kind,
             ControlKind::Listbox | ControlKind::Select | ControlKind::Combobox

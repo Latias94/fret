@@ -105,11 +105,7 @@ impl Behavior {
 
     pub fn configure(&mut self, prop: impl Fn(&str) -> UiValue) {
         match self {
-            Self::Toggle
-            | Self::Carousel(_)
-            | Self::Typewriter(_)
-            | Self::SlotTransfer(_)
-            | Self::InputCapture(_) => {}
+            Self::Toggle | Self::Typewriter(_) | Self::SlotTransfer(_) | Self::InputCapture(_) => {}
             Self::Tabs(tabs) => tabs.configure(prop),
             Self::DragNumber(number) => number.configure(prop),
             Self::Choices(choices) => choices.configure(prop),
@@ -121,16 +117,15 @@ impl Behavior {
             Self::Layers(layers) => layers.configure(prop),
             Self::Feedback(feedback) => feedback.configure(prop),
             Self::TreeView(tree) => tree.configure(prop),
+            Self::Carousel(carousel) => carousel.configure(prop),
         }
     }
 
     pub fn default_value(&self) -> UiValue {
         match self {
             Self::Toggle => UiValue::Bool(false),
-            Self::Carousel(_)
-            | Self::Typewriter(_)
-            | Self::SlotTransfer(_)
-            | Self::InputCapture(_) => UiValue::Null,
+            Self::Carousel(carousel) => carousel.default_value(),
+            Self::Typewriter(_) | Self::SlotTransfer(_) | Self::InputCapture(_) => UiValue::Null,
             Self::Tabs(tabs) => tabs
                 .tabs
                 .first()
@@ -159,10 +154,10 @@ impl Behavior {
     pub fn accepts(&self, value: &UiValue) -> bool {
         match self {
             Self::Toggle => matches!(value, UiValue::Bool(_) | UiValue::Null),
-            Self::Carousel(_)
-            | Self::Typewriter(_)
-            | Self::SlotTransfer(_)
-            | Self::InputCapture(_) => matches!(value, UiValue::Null),
+            Self::Carousel(carousel) => carousel.accepts(value),
+            Self::Typewriter(_) | Self::SlotTransfer(_) | Self::InputCapture(_) => {
+                matches!(value, UiValue::Null)
+            }
             Self::Tabs(_) => matches!(
                 value,
                 UiValue::Null | UiValue::Str(_) | UiValue::I64(_) | UiValue::U64(_)

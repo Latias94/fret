@@ -258,6 +258,7 @@ pub struct BaseRuntime {
     timed: timers::TimedControls,
     spring_loads: FxHashMap<NodeId, ControlId>,
     paused_toasts: FxHashSet<ControlId>,
+    autoplay_carousels: FxHashSet<ControlId>,
     indicators: FxHashSet<ControlId>,
     anchored_overlays: FxHashSet<ControlId>,
     tabs_count: usize,
@@ -795,6 +796,13 @@ impl BaseRuntime {
                     control.decorator_anchor = anchor;
                     control.decorator_route = route.cloned();
                     affected.push(id);
+                    if let Some(old) = old
+                        && let Some(owner) = self.owners.get(&old)
+                    {
+                        affected.push(owner.control);
+                    } else if let Some(old) = old {
+                        tree.set_control_semantics(old, None);
+                    }
                 }
             }
         }
@@ -997,6 +1005,7 @@ impl BaseRuntime {
         }
         self.retire_button_space(tree, id);
         self.timed.remove(&id);
+        self.autoplay_carousels.remove(&id);
         self.ranges.remove(&id);
         self.indicators.remove(&id);
         self.tabs_lifecycle.remove(&id);
@@ -1027,6 +1036,18 @@ impl BaseRuntime {
             decorators.retain(|decorator| *decorator != id);
             if decorators.is_empty() {
                 self.decorators.remove(&node);
+            }
+        }
+        if let Some(anchor) = control.decorator_anchor {
+            if let Some(owner) = self
+                .part_owner(anchor)
+                .map(|owner| owner.control)
+                .or_else(|| self.control(anchor))
+            {
+                self.project(tree, owner);
+            } else {
+                tree.set_control_semantics(anchor, None);
+                self.project_decorator_anchor(tree, anchor);
             }
         }
         if let Some(projector) = &self.projector {
@@ -1137,6 +1158,14 @@ impl BaseRuntime {
                 Behavior::Layers(_) => self.sync_layers(tree, id),
                 Behavior::Feedback(_) => self.sync_feedback(tree, id),
                 Behavior::TreeView(_) => self.sync_tree_view(tree, id),
+                Behavior::Carousel(ref carousel) => {
+                    if carousel.autoplay() {
+                        self.autoplay_carousels.insert(id);
+                    } else {
+                        self.autoplay_carousels.remove(&id);
+                    }
+                    carousel::Carousel::sync_timer(self, tree, id);
+                }
                 _ => {}
             }
         }
@@ -1145,6 +1174,18 @@ impl BaseRuntime {
         }
         self.schedule_collection_reveal(tree, id);
         self.sync_form(tree, id);
+        let Some(control) = self.controls.get(id) else {
+            return;
+        };
+        if let Some(anchor) = control.decorator_anchor {
+            self.project_decorator_anchor(tree, anchor);
+            self.sync_sibling_tooltips(tree, id);
+        } else {
+            self.project_decorator_anchor(tree, control.root);
+            for part in &control.parts {
+                self.project_decorator_anchor(tree, part.node);
+            }
+        }
     }
 
     /// The most recent frame advanced by the runtime.
@@ -1193,6 +1234,7 @@ impl BaseRuntime {
         self.tick(tree, frame);
         self.advance_menu_corridors(tree);
         self.reconcile_pending_layer_hover(tree);
+        carousel::Carousel::refresh_timers(self, tree);
         let mut active: SmallVec<[_; 8]> = self.timed.iter().copied().collect();
         active.sort_unstable();
         for id in active {
