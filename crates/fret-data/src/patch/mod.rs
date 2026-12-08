@@ -11,6 +11,7 @@ mod attachments;
 pub(crate) mod choreography;
 mod configuration;
 pub use attachments::DecoratorAttachment;
+pub(crate) use configuration::{FocusRequest, settle_focus};
 pub(crate) mod events;
 pub use events::EventRoute;
 mod expand;
@@ -315,6 +316,7 @@ data_records! {
     [] struct MountedNode {
         identity: Identity, owner: Option<InstanceId>, tag: SmolStr, span: Span, props: Vec<Property>, rules: StyleRules,
         input_role: Option<SmolStr>,
+        focus_request: Option<Box<crate::store::EffectRead>>,
         style: NodeStyleState, forced: Option<Box<(fret_core::OccupantId, PseudoState)>>,
         active: Vec<Property>, effects: Option<Box<Effects>>,
         text_edit: Option<TextEditConfig>, text_selectable: bool, max_string_bytes: Option<usize>, writes: WriteBindings, host_container: bool,

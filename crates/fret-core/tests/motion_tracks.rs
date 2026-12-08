@@ -21,6 +21,13 @@ fn timeline(property: MotionProperty, from: f64, to: f64) -> Animation {
     }
 }
 
+fn emit_at(offset: f32, action: ActionId) -> AnimationMarker {
+    AnimationMarker {
+        offset,
+        event: MarkerEvent::Emit(action),
+    }
+}
+
 fn opacity(tree: &UiTree, id: NodeId) -> f32 {
     tree.style(id).unwrap().opacity
 }
@@ -435,6 +442,92 @@ fn named_tracks_compose_by_registration_order_and_restore_the_latest_base() {
 }
 
 #[test]
+fn restarting_a_track_keeps_its_priority_below_a_later_track() {
+    let mut tree = UiTree::new();
+    let node = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let (start, end) = (ActionId(1), ActionId(2));
+    let lower = Animation {
+        markers: vec![emit_at(0.0, start), emit_at(1.0, end)],
+        ..timeline(MotionProperty::Opacity, 0.0, 1.0)
+    };
+    let restart = |tree: &mut UiTree| {
+        tree.restart_animation_track(
+            node,
+            Some("lower"),
+            lower.clone(),
+            ChangeSource::Programmatic,
+            SeatId::PRIMARY,
+            false,
+        );
+        let mut actions = tree.drain_actions();
+        assert!(
+            matches!(actions.next(), Some(UiAction::Trigger { action, .. }) if action == start)
+        );
+        assert!(actions.next().is_none());
+    };
+    restart(&mut tree);
+    set_track(
+        &mut tree,
+        node,
+        "upper",
+        Some(Animation {
+            duration: 4.0,
+            ..timeline(MotionProperty::Opacity, 0.75, 0.75)
+        }),
+    );
+    let _ = tree.tick_animations(0.75);
+
+    restart(&mut tree);
+    let _ = tree.tick_animations(0.25);
+    assert_eq!(opacity(&tree, node), 0.75);
+    assert!(tree.pending_actions().is_empty());
+    let _ = tree.tick_animations(0.75);
+    let mut actions = tree.drain_actions();
+    assert!(matches!(actions.next(), Some(UiAction::Trigger { action, .. }) if action == end));
+    assert!(actions.next().is_none());
+    drop(actions);
+
+    restart(&mut tree);
+    assert_eq!(opacity(&tree, node), 0.75);
+    set_track(&mut tree, node, "upper", None);
+    assert_eq!(opacity(&tree, node), 0.0);
+}
+
+#[test]
+fn an_essential_restart_blends_only_its_first_iteration_under_reduced_motion() {
+    let mut tree = UiTree::new();
+    let node = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.set_reduced_motion(true);
+    let animation = Animation {
+        essential: true,
+        delay: 0.25,
+        iterations: AnimationIterations::Count(NonZeroU32::new(2).unwrap()),
+        ..timeline(MotionProperty::Opacity, 0.25, 0.75)
+    };
+    let restart = |tree: &mut UiTree| {
+        tree.restart_animation_track(
+            node,
+            None,
+            animation.clone(),
+            ChangeSource::Programmatic,
+            SeatId::PRIMARY,
+            false,
+        );
+    };
+
+    restart(&mut tree);
+    assert_eq!(opacity(&tree, node), 1.0);
+    let _ = tree.tick_animations(0.75);
+    assert_eq!(opacity(&tree, node), 0.5);
+
+    restart(&mut tree);
+    for (step, sample) in [(0.125, 0.5), (0.125, 0.5), (0.5, 0.625), (0.5, 0.25)] {
+        let _ = tree.tick_animations(step);
+        assert_eq!(opacity(&tree, node), sample);
+    }
+}
+
+#[test]
 fn a_completed_forward_fill_survives_until_the_next_underlying_edit() {
     let mut tree = UiTree::new();
     let node = tree.spawn(NodeKind::Box, NodeStyle::default());
@@ -659,6 +752,175 @@ fn placed_reverse_entrance_holds_its_initial_pose_until_its_delay_elapses() {
     ));
     let _ = tree.tick_animations(0.75);
     assert_eq!(opacity(&tree, popup), 0.25);
+}
+
+#[test]
+fn placement_keeps_the_restart_origin_and_rearms_the_entrance_on_reopen() {
+    use fret_core::{
+        CueId, HapticKind,
+        behaviors::PlacementTarget,
+        input::CueSpec,
+        layout::{LayoutPass, ViewportMetrics},
+    };
+
+    let mut tree = UiTree::new();
+    let surface = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let popup = tree
+        .spawn_child(surface, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    let layer = Layer::new(popup, LayerKind::Popover).with(|layer| {
+        layer.placement_target = Some(PlacementTarget::ViewportCenter);
+    });
+    let (entrance, end) = (ActionId(1), ActionId(2));
+    let (opener_seat, restart_seat) = (SeatId(1), SeatId(2));
+    tree.park_layer(popup).unwrap();
+    tree.set_cue_capacity(4);
+    tree.defer_animation_track(
+        popup,
+        Some("entrance"),
+        Animation {
+            markers: vec![emit_at(0.0, entrance)],
+            ..Animation::default()
+        },
+        ChangeSource::Programmatic,
+        SeatId::PRIMARY,
+    );
+    tree.restart_animation_track(
+        popup,
+        Some("pulse"),
+        Animation {
+            markers: vec![
+                AnimationMarker {
+                    offset: 0.0,
+                    event: MarkerEvent::Cue(CueSpec {
+                        cue: CueId("pulse".into()),
+                        haptic: HapticKind::Light,
+                        param: None,
+                    }),
+                },
+                emit_at(1.0, end),
+            ],
+            ..Animation::default()
+        },
+        ChangeSource::Gamepad,
+        restart_seat,
+        true,
+    );
+
+    let viewport = ViewportMetrics::new([200.0, 200.0]);
+    let assert_action = |tree: &mut UiTree, expected| {
+        let mut actions = tree.drain_actions();
+        assert!(
+            matches!(actions.next(), Some(UiAction::Trigger { action, seat, .. }) if (action, seat) == expected)
+        );
+        assert!(actions.next().is_none());
+    };
+    for first_open in [true, false] {
+        tree.set_deferred_animation_origin(popup, ChangeSource::Gamepad, opener_seat);
+        tree.open_layer(surface, layer).unwrap();
+        assert!(!tree.animation_running(popup));
+        let _ = tree.tick_animations(0.25);
+        assert!(tree.pending_actions().is_empty());
+        assert_eq!(tree.drain_cues().len(), 0);
+        tree.layout(LayoutPass::new(viewport));
+        assert_action(&mut tree, (entrance, opener_seat));
+        if first_open {
+            let [cue] = tree.drain_cues().collect::<Vec<_>>().try_into().unwrap();
+            assert_eq!((cue.seat, cue.haptic), (restart_seat, HapticKind::Light));
+        }
+        let _ = tree.tick_animations(1.0);
+        if first_open {
+            assert_action(&mut tree, (end, restart_seat));
+        }
+        assert!(tree.pending_actions().is_empty());
+        assert_eq!(tree.drain_cues().len(), 0);
+        assert!(tree.close_layer(popup));
+    }
+}
+
+#[test]
+fn a_restart_drops_pending_output_when_its_seat_generation_retires() {
+    use fret_core::{
+        CueId, EventKind, HapticKind, behaviors::ControllerGlyphFamily, input::CueSpec,
+    };
+
+    for (deferred, delay) in [(false, 0.5), (true, 0.0)] {
+        let mut tree = UiTree::new();
+        let node = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let seat = SeatId(2);
+        let (start, end) = (ActionId(1), ActionId(2));
+        let cue = MarkerEvent::Cue(CueSpec {
+            cue: CueId("pulse".into()),
+            haptic: HapticKind::Light,
+            param: None,
+        });
+        let animation = Animation {
+            delay,
+            markers: vec![
+                AnimationMarker {
+                    offset: 0.0,
+                    event: cue.clone(),
+                },
+                AnimationMarker {
+                    offset: 1.0,
+                    event: cue,
+                },
+                emit_at(1.0, ActionId(3)),
+            ],
+            ..Animation::default()
+        };
+        tree.set_event_actions(
+            node,
+            &[
+                (EventKind::AnimationStart, start),
+                (EventKind::AnimationEnd, end),
+            ],
+        );
+        tree.set_cue_capacity(1);
+        let restart = |tree: &mut UiTree| {
+            tree.restart_animation_track(
+                node,
+                None,
+                animation.clone(),
+                ChangeSource::Gamepad,
+                seat,
+                deferred,
+            );
+        };
+        let reconnect = |tree: &mut UiTree| {
+            tree.set_controller_glyph_family_for_seat(seat, ControllerGlyphFamily::Xbox);
+        };
+        reconnect(&mut tree);
+        restart(&mut tree);
+        tree.disconnect_gamepad_seat(seat);
+        reconnect(&mut tree);
+        tree.start_deferred_animation(node);
+        let _ = tree.tick_animations(1.5);
+        assert!(tree.pending_actions().is_empty());
+        assert_eq!(tree.drain_cues().len(), 0);
+        assert!(!tree.animation_running(node));
+
+        restart(&mut tree);
+        tree.start_deferred_animation(node);
+        let _ = tree.tick_animations(1.5);
+        assert!(
+            matches!(tree.drain_actions().collect::<Vec<_>>().as_slice(),
+            [UiAction::Trigger { action, seat: origin, .. }] if *action == start && *origin == seat)
+        );
+        let [cue] = tree.drain_cues().collect::<Vec<_>>().try_into().unwrap();
+        assert_eq!((cue.seat, cue.haptic), (seat, HapticKind::Light));
+        assert!(tree.animation_running(node));
+
+        tree.disconnect_gamepad_seat(seat);
+        if deferred {
+            tree.set_reduced_motion(true);
+        } else {
+            let _ = tree.tick_animations(0.0);
+        }
+        assert!(tree.pending_actions().is_empty());
+        assert_eq!(tree.drain_cues().len(), 0);
+        assert!(!tree.animation_running(node));
+    }
 }
 
 #[test]

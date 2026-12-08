@@ -94,6 +94,7 @@ pub struct EvaluationFaultCounts {
     pub integer_overflow: u64,
     pub non_finite: u64,
     pub inverted_clamp: u64,
+    pub animation_delay_out_of_range: u64,
 }
 
 impl EvaluationFaultCounts {
@@ -106,6 +107,10 @@ impl EvaluationFaultCounts {
             InvertedClamp => &mut self.inverted_clamp,
         };
         *count = count.saturating_add(1);
+    }
+
+    fn record_delay_domain(&mut self) {
+        self.animation_delay_out_of_range = self.animation_delay_out_of_range.saturating_add(1);
     }
 }
 
@@ -214,6 +219,7 @@ data_records! {
         // Reverse indices in the same order as the expression's static dependencies.
         readers: SmallVec<[usize; 2]>,
         previous: Option<UiValue>, privacy_generation: u64, pending: Option<Refresh>, owner: MountToken, is_presence: bool,
+        effect: Option<Box<BindingEffect>>,
     }
     [Default] struct BindingReaders { direct: Readers, selectors: FxHashMap<ValueKey, Readers> }
     [] struct TreeSubscriptions {
@@ -223,6 +229,8 @@ data_records! {
         paths: FxHashMap<PathId, BindingReaders>, bindings: SlotMap<BindingId, Binding>, work: FxHashMap<MountToken, Vec<BindingId>>,
         selected_before: FxHashMap<PathId, Option<ValueKey>>,
         layout: FxHashMap<MountToken, SparseSecondaryMap<NodeId, LayoutSample>>,
+        focus_metrics: usize,
+        focus_requests: FxHashMap<NodeId, crate::patch::FocusRequest>,
     }
     [Default] struct LayoutSample {
         settled_revision: u64, feedback_revision: u64, metrics: NodeMetrics, mask: u8,
@@ -389,8 +397,29 @@ struct MountPublication {
 }
 new_key_type! { struct BindingId; }
 use Refresh::{Forced, Layout, Toggle, Unchanged};
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BindingPhase {
+    Values,
+    Presence,
+    LayoutFocus(Option<NodeId>),
+}
+
 type BindingInput<E = BindingExpr> = (SmolStr, E, Option<UiValue>);
 type Readers = SmallVec<[(BindingId, usize); 2]>;
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum BindingEffect {
+    Focus(Option<SmolStr>),
+    Restart,
+    Delay(f64),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct EffectRead {
+    pub name: SmolStr,
+    pub expr: BindingExpr,
+    pub effect: BindingEffect,
+}
 
 /// A read binding's interned source or shared compiled expression.
 #[derive(Debug, Clone, PartialEq)]
@@ -455,6 +484,7 @@ struct MountInput {
     surface: NodeId,
     surface_generation: Arc<AtomicU64>,
     seat: SeatId,
+    seat_generation: u64,
     profile: InputProfilePaths,
     motion: PathId,
     roles: Vec<MountInputRole>,
@@ -465,6 +495,25 @@ struct MountInputRole {
     binding: Arc<InputRoleBinding>,
     profile: InputProfilePaths,
     seat_generation: u64,
+}
+
+impl MountRuntime {
+    fn effect_seat(&self, tree: &UiTree, role: Option<&str>) -> Option<SeatId> {
+        let (seat, generation) = if let Some(role) = role {
+            let role = self
+                .input
+                .as_ref()?
+                .roles
+                .iter()
+                .find(|entry| entry.name == role)?;
+            (role.binding.seat(), role.seat_generation)
+        } else {
+            self.input.as_ref().map_or((SeatId::PRIMARY, 0), |input| {
+                (input.seat, input.seat_generation)
+            })
+        };
+        (tree.input_seat_generation(seat) == generation).then_some(seat)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -573,6 +622,48 @@ impl BindingReaders {
     }
 }
 impl Binding {
+    fn is_focus_request(&self) -> bool {
+        matches!(self.effect.as_deref(), Some(BindingEffect::Focus(_)))
+    }
+
+    fn layout_focus(&self) -> bool {
+        self.is_focus_request() && self.expr.self_metrics() != 0
+    }
+
+    fn read_effect(
+        &mut self,
+        state: &StoreState,
+        scratch: &mut EvalScratch,
+        faults: &mut EvaluationFaultCounts,
+        privacy_generation: u64,
+        inputs: (usize, NodeMetrics),
+    ) -> Option<UiValue> {
+        if self.privacy_generation != privacy_generation {
+            self.privacy_generation = privacy_generation;
+            self.previous = None;
+        }
+        if self.expr.dependencies().any(|path| state.is_redacted(path)) {
+            self.previous = None;
+            return None;
+        }
+        match state.eval_binding(&self.expr, scratch, self.previous.as_ref(), inputs) {
+            Ok(value) => {
+                if let Some(BindingEffect::Delay(limit)) = self.effect.as_deref()
+                    && !matches!(&value, UiValue::F64(ms) if (0.0..=*limit).contains(ms))
+                {
+                    faults.record_delay_domain();
+                    return None;
+                }
+                Some(value)
+            }
+            Err(EvalError::Arithmetic(fault)) => {
+                faults.record(fault);
+                None
+            }
+            Err(_) => None,
+        }
+    }
+
     accessors! {
         fn sources(&self) -> impl Iterator<Item = (PathId, Option<ValueKey>)> + '_ = self.expr.dependencies().map(|path| {
             let key = self.selector.as_ref().filter(|(id, _)| *id == path);
@@ -704,7 +795,7 @@ impl Subscriptions {
                 binding.privacy_generation = privacy_generation;
             } else if binding.previous.is_none() { binding.enqueue(id, &mut self.work, Forced); }
         };
-        fn insert(&mut self, node: NodeId, owner: MountToken, (prop, expr, seed): BindingInput, values: ValueSlots<'_>, (is_presence, privacy_generation): (bool, u64)) -> Option<BindingId> = {
+        fn insert(&mut self, node: NodeId, owner: MountToken, (prop, expr, seed): BindingInput, values: ValueSlots<'_>, (is_presence, privacy_generation, effect): (bool, u64, Option<BindingEffect>)) -> Option<BindingId> = {
             expr.dependencies().all(|path| values.get(path).is_some()).then_some(())?;
             let id = self.bindings.insert(Binding {
                 node,
@@ -717,6 +808,7 @@ impl Subscriptions {
                 pending: None,
                 owner,
                 is_presence,
+                effect: effect.map(Box::new),
             });
             let binding = &mut self.bindings[id];
             binding.readers = binding
@@ -729,6 +821,7 @@ impl Subscriptions {
                 })
                 .collect();
             self.seed(id, seed, privacy_generation);
+            if self.bindings[id].layout_focus() { self.focus_metrics += 1; }
             Some(id)
         };
     }
@@ -792,7 +885,9 @@ impl Subscriptions {
                         let binding = &mut self.bindings[id];
                         let unread = sample.unread(binding, feedback_revision, changed);
                         if unread != 0 {
-                            sample.deliver(&binding.prop, unread);
+                            if !binding.is_focus_request() {
+                                sample.deliver(&binding.prop, unread);
+                            }
                             binding.enqueue(id, &mut self.work, Layout);
                         }
                     }
@@ -803,12 +898,19 @@ impl Subscriptions {
 
     fn remove_node_bindings(&mut self, node: NodeId, links: NodeSubscriptions) {
         self.remove_layout(node, links.owner);
+        self.focus_requests.remove(&node);
         for id in links.bindings {
             self.remove_binding(id);
         }
     }
     fn remove_binding(&mut self, id: BindingId) {
         let binding = self.bindings.remove(id).expect("registered binding");
+        if binding.layout_focus() {
+            self.focus_metrics -= 1;
+        }
+        if binding.is_focus_request() {
+            self.focus_requests.remove(&binding.node);
+        }
         for ((path, key), &index) in binding.sources().zip(&binding.readers) {
             let groups = self.paths.get_mut(&path).expect("indexed path");
             let readers = groups.bucket(key.clone());
@@ -1408,6 +1510,79 @@ impl DataStore {
         self.evaluation_faults.record(fault);
     }
 
+    pub(crate) fn record_animation_delay_faults(&mut self, count: u64) {
+        let faults = &mut self.evaluation_faults.animation_delay_out_of_range;
+        *faults = faults.saturating_add(count);
+    }
+
+    pub(crate) fn motion_binding_value(
+        &mut self,
+        tree: &UiTree,
+        node: NodeId,
+        read: &EffectRead,
+        max_bytes: usize,
+    ) -> Option<&UiValue> {
+        let TreeSubscriptions { nodes, subs, .. } = self.trees.get_mut(&tree.id())?;
+        let &id = nodes
+            .get(node)?
+            .bindings
+            .iter()
+            .find(|&&id| subs.bindings[id].prop == read.name)?;
+        let binding = &mut subs.bindings[id];
+        if binding
+            .pending
+            .take()
+            .is_some_and(|pending| pending != Unchanged)
+            || binding.privacy_generation != self.privacy_generation
+        {
+            let metrics = subs
+                .layout
+                .get(&binding.owner)
+                .and_then(|samples| samples.get(node))
+                .map_or_else(NodeMetrics::default, |sample| sample.read(tree, node));
+            if let Some(value) = binding.read_effect(
+                &self.state,
+                &mut self.scratch,
+                &mut self.evaluation_faults,
+                self.privacy_generation,
+                (max_bytes, metrics),
+            ) {
+                binding.previous = Some(value);
+            }
+        }
+        binding.previous.as_ref()
+    }
+
+    pub(crate) fn settle_focus_requests(
+        &mut self,
+        tree: &mut UiTree,
+        surface: Option<NodeId>,
+    ) -> bool {
+        let Some(bindings) = self.trees.get(&tree.id()) else {
+            return false;
+        };
+        if bindings.subs.focus_metrics != 0 {
+            self.flush_binding_phase(tree, 0, None, BindingPhase::LayoutFocus(surface));
+        }
+        let mut ready = SmallVec::<[_; 4]>::new();
+        if let Some(bindings) = self.trees.get_mut(&tree.id()) {
+            bindings.subs.focus_requests.retain(|_, request| {
+                if !request.is_live(tree) {
+                    return false;
+                }
+                if surface.is_none_or(|surface| surface == request.surface.node)
+                    && tree.has_settled_surface_layout(request.surface.node)
+                {
+                    ready.push(*request);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        crate::patch::settle_focus(tree, ready)
+    }
+
     /// Reports whether a settled layout can refresh a binding on the given surface.
     pub fn has_pending_layout_feedback(&self, tree: &UiTree, surface: NodeId) -> bool {
         self.pending_layout_feedback(tree, surface, false)
@@ -1531,6 +1706,7 @@ impl DataStore {
             surface,
             surface_generation: Arc::default(),
             seat,
+            seat_generation: tree.input_seat_generation(seat),
             profile: primary,
             motion,
             roles,
@@ -1618,6 +1794,7 @@ impl DataStore {
         {
             let changed = input.seat != seat;
             input.seat = seat;
+            input.seat_generation = tree.input_seat_generation(seat);
             let path = input.profile;
             let surface = input.surface;
             self.update_input_binding(tree, surface, seat, path, changed);
@@ -1629,6 +1806,15 @@ impl DataStore {
             .get(&token)
             .and_then(|mount| mount.input.as_ref())
             .map_or(SeatId::PRIMARY, |input| input.seat)
+    }
+
+    pub(crate) fn effect_seat(
+        &self,
+        tree: &UiTree,
+        token: MountToken,
+        role: Option<&str>,
+    ) -> Option<SeatId> {
+        self.mounts.get(&token)?.effect_seat(tree, role)
     }
 
     pub(crate) fn reads_mount_input(&self, expr: &Expr) -> bool {
@@ -3117,7 +3303,7 @@ impl DataStore {
                 if links.bindings.iter().any(|&id| subs.bindings[id].prop == property) { continue; }
                 let expr = expr.into();
                 subs.settle_binding(&expr, values);
-                links.bindings.extend(subs.insert(node, links.owner, (property, expr, seed), values, (false, self.privacy_generation)));
+                links.bindings.extend(subs.insert(node, links.owner, (property, expr, seed), values, (false, self.privacy_generation, None)));
             }
             subs.track_layout(node, links);
         };
@@ -3635,17 +3821,89 @@ impl DataStore {
         owner: Option<(MountToken, Option<usize>)>,
         frozen: bool,
     ) {
+        self.replace_node_bindings(
+            tree,
+            node,
+            bindings
+                .into_iter()
+                .map(|(prop, expr, seed)| (prop, expr, seed, None)),
+            owner,
+            (false, frozen, false),
+        );
+    }
+
+    pub(crate) fn replace_effect_bindings(
+        &mut self,
+        tree: &UiTree,
+        node: NodeId,
+        inputs: impl IntoIterator<Item = EffectRead>,
+        owner: (MountToken, Option<usize>),
+        rebase: bool,
+    ) {
+        self.replace_node_bindings(
+            tree,
+            node,
+            inputs
+                .into_iter()
+                .map(|read| (read.name, read.expr, None, Some(read.effect))),
+            Some(owner),
+            (true, false, rebase),
+        );
+    }
+
+    /// Schedules fresh effect observations for a recycled node. Returns whether motion needs refresh.
+    pub(crate) fn rebase_effect_bindings(&mut self, tree: TreeId, node: NodeId) -> bool {
+        let Some(TreeSubscriptions { nodes, subs, .. }) = self.trees.get_mut(&tree) else {
+            return false;
+        };
+        subs.focus_requests.remove(&node);
+        let mut motion = false;
+        let Some(links) = nodes.get(node) else {
+            return false;
+        };
+        for &id in &links.bindings {
+            let binding = &mut subs.bindings[id];
+            if binding.effect.is_some() {
+                binding.previous = None;
+                binding.enqueue(id, &mut subs.work, Forced);
+                motion |= !binding.is_focus_request();
+            }
+        }
+        motion
+    }
+
+    fn replace_node_bindings<E: Into<BindingExpr>>(
+        &mut self,
+        tree: &UiTree,
+        node: NodeId,
+        bindings: impl IntoIterator<Item = (SmolStr, E, Option<UiValue>, Option<BindingEffect>)>,
+        owner: Option<(MountToken, Option<usize>)>,
+        (effects, frozen, rebase): (bool, bool, bool),
+    ) {
         if tree.kind(node).is_none() {
             return;
         }
         let mut incoming = SmallVec::<[_; 2]>::from_iter(bindings.into_iter().enumerate());
+        if effects
+            && incoming.is_empty()
+            && self.trees.get(&tree.id()).is_none_or(|tree| {
+                tree.nodes.get(node).is_none_or(|links| {
+                    links
+                        .bindings
+                        .iter()
+                        .all(|&id| tree.subs.bindings[id].effect.is_none())
+                })
+            })
+        {
+            return;
+        }
         if incoming.is_empty()
             && owner.is_none_or(|(_, limit)| limit.is_none())
             && self
                 .trees
                 .get(&tree.id())
                 .and_then(|tree| tree.nodes.get(node))
-                .is_none_or(|node| node.max_string_bytes.is_none())
+                .is_none_or(|node| node.max_string_bytes.is_none() && node.bindings.is_empty())
         {
             self.unsubscribe_node(tree.id(), node);
             return;
@@ -3677,8 +3935,20 @@ impl DataStore {
         links.bindings.sort_unstable_by(|&left, &right| {
             subs.bindings[left].prop.cmp(&subs.bindings[right].prop)
         });
-        let mut previous = mem::take(&mut links.bindings).into_iter().peekable();
-        for (_, (property, expr, seed)) in incoming {
+        let mut replaced = SmallVec::<[_; 2]>::new();
+        links.bindings.retain(|&mut id| {
+            if subs.bindings[id].effect.is_some() == effects {
+                replaced.push(id);
+                false
+            } else {
+                true
+            }
+        });
+        if rebase {
+            subs.focus_requests.remove(&node);
+        }
+        let mut previous = replaced.into_iter().peekable();
+        for (_, (property, expr, seed, effect)) in incoming {
             let expr = expr.into();
             let is_presence = presence == Some(property.as_str());
             subs.settle_binding(&expr, values);
@@ -3694,9 +3964,15 @@ impl DataStore {
                 binding.owner == links.owner
                     && binding.expr == expr
                     && binding.is_presence == is_presence
+                    && binding.effect.as_deref() == effect.as_ref()
             });
             let id = if let Some(id) = retained {
-                subs.seed(id, seed, self.privacy_generation);
+                if rebase {
+                    subs.bindings[id].previous = None;
+                }
+                if !effects || rebase {
+                    subs.seed(id, seed, self.privacy_generation);
+                }
                 Some(id)
             } else {
                 if let Some(id) = old {
@@ -3707,7 +3983,7 @@ impl DataStore {
                     links.owner,
                     (property, expr, seed),
                     values,
-                    (is_presence, self.privacy_generation),
+                    (is_presence, self.privacy_generation, effect),
                 )
             };
             if let Some(id) = id {
@@ -3771,12 +4047,13 @@ impl DataStore {
             Ok(count)
         };
         pub(crate) fn flush_bindings(&mut self, tree: &mut UiTree, derived_evaluated: usize, owner: Option<MountToken>) -> (FlushStats, bool) = {
-            self.flush_binding_phase(tree, derived_evaluated, owner, false)
+            self.flush_binding_phase(tree, derived_evaluated, owner, BindingPhase::Values)
         };
         pub(crate) fn flush_presence_bindings(&mut self, tree: &mut UiTree, owner: MountToken) -> FlushStats = {
-            self.flush_binding_phase(tree, 0, Some(owner), true).0
+            self.flush_binding_phase(tree, 0, Some(owner), BindingPhase::Presence).0
         };
-        fn flush_binding_phase(&mut self, tree: &mut UiTree, derived_evaluated: usize, owner: Option<MountToken>, presence_only: bool) -> (FlushStats, bool) = {
+        fn flush_binding_phase(&mut self, tree: &mut UiTree, derived_evaluated: usize, owner: Option<MountToken>, phase: BindingPhase) -> (FlushStats, bool) = {
+            let presence_only = phase == BindingPhase::Presence;
             let mut stats = FlushStats { derived_evaluated, ..FlushStats::default() };
             let closing = self.batch.as_ref().map_or(&[][..], |batch| &batch.closing_layers);
             let Some(bindings) = self.trees.get_mut(&tree.id()) else { return (stats, false) };
@@ -3785,7 +4062,7 @@ impl DataStore {
             let TreeSubscriptions { nodes, subs, .. } = bindings;
             subs.settle_selection(self.state.value_slots());
             subs.poll_layout(tree, nodes, owner);
-            if !presence_only {
+            if phase == BindingPhase::Values {
                 let finished: SmallVec<[_; 8]> = tree.drain_finished_text_edits(|id| owner.is_none_or(|m| nodes.get(*id).is_some_and(|links| links.owner == m))).collect();
                 for &id in finished
                 .into_iter()
@@ -3809,6 +4086,16 @@ impl DataStore {
                 work.retain(|&id| {
                     let Some(binding) = subs.bindings.get_mut(id) else { return false };
                     if presence_only != binding.is_presence { return true; }
+                    match phase {
+                        BindingPhase::LayoutFocus(surface) => {
+                            if !binding.layout_focus() { return true; }
+                            let root = tree.interaction_root(binding.node);
+                            if surface.is_some_and(|surface| surface != root)
+                                || !tree.has_settled_surface_layout(root) { return true; }
+                        }
+                        _ if binding.layout_focus() => return true,
+                        _ => {}
+                    }
                     if matches!(binding.pending, None | Some(Unchanged)) {
                         binding.pending = None;
                         return false;
@@ -3827,6 +4114,31 @@ impl DataStore {
                         subs.layout.get(&binding.owner).and_then(|samples| samples.get(binding.node))
                             .map_or_else(NodeMetrics::default, |sample| sample.metrics)
                     } else { NodeMetrics::default() };
+                    if binding.effect.is_some() {
+                        if let Some(value) = binding.read_effect(
+                            &self.state, &mut self.scratch, &mut self.evaluation_faults,
+                            self.privacy_generation, (max_bytes, metrics),
+                        ) {
+                            if let Some(mount) = self.mounts.get_mut(&binding.owner) {
+                                match binding.effect.as_deref() {
+                                    Some(BindingEffect::Focus(role)) => {
+                                        if crate::motion::impulse_fired(binding.previous.as_ref(), Some(&value))
+                                            && let Some(seat) = mount.effect_seat(tree, role.as_deref())
+                                            && let Some(request) = crate::patch::FocusRequest::capture(tree, binding.node, seat)
+                                        {
+                                            subs.focus_requests.insert(binding.node, request);
+                                        }
+                                    }
+                                    _ if binding.previous.as_ref() != Some(&value) => {
+                                        mount.changes.queue_motion(binding.node, layout_feedback);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            binding.previous = Some(value);
+                        }
+                        return false;
+                    }
                     let previous = (binding.privacy_generation == self.privacy_generation)
                         .then_some(binding.previous.as_ref()).flatten();
                     let mut value = match self.state.eval_binding(&binding.expr, &mut self.scratch, previous, (max_bytes, metrics)) {

@@ -6,7 +6,7 @@ use fret_data::{
     DataStore,
     frame::{SurfaceFrame, SurfaceFrameInput, SurfaceFrameResult},
     parse_blueprint,
-    patch::{MountOptions, MountedBlueprint},
+    patch::{MountOptions, MountedBlueprint, patch_blueprint},
 };
 use fret_render::DrawList;
 
@@ -87,6 +87,16 @@ impl Harness {
             .find_path(&self.mount.namespace().qualify("mode"))
             .unwrap();
         assert!(self.store.set(path, mode.into()));
+    }
+
+    fn reload(&mut self, source: &str) {
+        patch_blueprint(
+            &mut self.tree,
+            &mut self.store,
+            &mut self.mount,
+            parse_blueprint(source).unwrap(),
+        )
+        .unwrap();
     }
 
     fn frame(&mut self, epoch: u64, dt: f32) -> SurfaceFrameResult {
@@ -305,6 +315,151 @@ fn failed_structure_preserves_the_running_epoch_and_its_pending_cue() {
 }
 
 #[test]
+fn unrelated_reload_preserves_the_running_handoff_and_its_pending_markers() {
+    let source = SOURCE
+        .replace(
+            "keyframes outgoing { from { opacity: 1 } to { opacity: 0 } }",
+            r#"keyframes outgoing { from { opacity: 1; @cue(marker, "motion/start") } to { opacity: 0 } }"#,
+        )
+        .replace(
+            "keyframes incoming { from { opacity: 0 } to { opacity: 1 } }",
+            r#"keyframes incoming { from { opacity: 0 } to { opacity: 1; @cue(marker, "motion/finish") } }"#,
+        );
+    let mut ui = Harness::new(&source);
+    ui.frame(1, 0.0);
+    let old = ui.node("old");
+    let old_bounds = ui.tree.local_bounds(old).unwrap();
+    ui.mode("Second");
+    let origin = (ChangeSource::Gamepad, SeatId(3));
+    ui.tree
+        .with_cue_origin(origin, |tree| ui.mount.flush(tree, &mut ui.store))
+        .unwrap();
+    let start: Vec<_> = ui.tree.drain_cues().collect();
+    assert_eq!(start.len(), 1);
+    assert_eq!(start[0].cue.0, "motion/start");
+    assert_eq!(start[0].source, old);
+    ui.frame(2, 0.125);
+    let new = ui.node("new");
+    let exit_sample = ui.opacity(old);
+    assert!((0.35..0.4).contains(&exit_sample));
+    assert!(ui.tree.drain_cues().next().is_none());
+
+    let revised = source.replace(
+        "from First -> Second {",
+        r#"from Third -> First {
+            &steady { transition opacity duration: 80ms curve: "linear" }
+            cue("motion/unrelated") at 0ms
+        }
+        from First -> Second {"#,
+    );
+    ui.reload(&revised);
+    assert_eq!(ui.node("new"), new);
+    assert_eq!(ui.tree.local_bounds(old), Some(old_bounds));
+    assert!(!ui.mount.is_live_node(old));
+    assert_eq!(ui.opacity(old), exit_sample);
+    assert_eq!(ui.opacity(new), 0.0);
+    assert!(ui.tree.drain_cues().next().is_none());
+
+    ui.frame(3, 0.1);
+    assert!(ui.tree.kind(old).is_none());
+    assert!((0.06..0.07).contains(&ui.opacity(new)));
+    let arrival: Vec<_> = ui.tree.drain_cues().collect();
+    assert_eq!(arrival.len(), 1);
+    assert_eq!(arrival[0].cue.0, "motion/arrival");
+    assert_eq!((arrival[0].source_kind, arrival[0].seat), origin);
+
+    ui.frame(4, 0.4);
+    assert_eq!(ui.opacity(new), 0.25);
+    let cues: Vec<_> = ui.tree.drain_cues().collect();
+    assert_eq!(cues.len(), 2);
+    assert_eq!(cues[0].cue.0, "motion/late");
+    assert_eq!(cues[1].cue.0, "motion/finish");
+    assert_eq!(cues[1].source, new);
+    assert!(cues.iter().all(|cue| (cue.source_kind, cue.seat) == origin));
+    ui.frame(5, 0.2);
+    assert!(ui.tree.drain_cues().next().is_none());
+}
+
+#[test]
+fn reload_retires_changed_choreography_declarations_and_edges() {
+    for (before, after) in [
+        ("choreography flow(mode)", "choreography renamed(mode)"),
+        (
+            "flow(mode)",
+            r#"flow((mode == "Third") ? Mode::Third : Mode::Second)"#,
+        ),
+        ("from First -> Second", "from Third -> Second"),
+        ("handoff: wait-exit", "handoff: overlap(100ms)"),
+        ("cue(\"motion/late\") at 350ms", ""),
+        (
+            "keyframes incoming { from { opacity: 0 } to { opacity: 1 } }",
+            "keyframes incoming { from { opacity: 0 } to { opacity: 0.75 } }",
+        ),
+    ] {
+        let mut ui = Harness::new(SOURCE);
+        ui.frame(1, 0.0);
+        let old = ui.node("old");
+        ui.mode("Second");
+        ui.frame(2, 0.125);
+        let new = ui.node("new");
+        assert!(ui.tree.kind(old).is_some());
+        assert_eq!(ui.opacity(new), 0.0);
+
+        ui.reload(&SOURCE.replace(before, after));
+        assert_eq!(ui.node("new"), new);
+        assert!(ui.tree.kind(old).is_none(), "edit to {before}");
+        assert_eq!(ui.opacity(new), 0.25, "edit to {before}");
+        ui.frame(3, 0.6);
+        assert!(ui.tree.drain_cues().next().is_none(), "edit to {before}");
+
+        ui.mode("Third");
+        ui.mount.flush(&mut ui.tree, &mut ui.store).unwrap();
+        let cues: Vec<_> = ui.tree.drain_cues().map(|cue| cue.cue.0).collect();
+        assert_eq!(cues, ["motion/interruption"], "edit to {before}");
+    }
+}
+
+#[test]
+fn reload_retires_playback_when_the_linked_site_gets_a_new_occupant() {
+    let source = SOURCE.replace("button &new {", "button &new @key(\"incoming-site\") {");
+    let mut ui = Harness::new(&source);
+    ui.frame(1, 0.0);
+    let old = ui.node("old");
+    ui.mode("Second");
+    ui.frame(2, 0.125);
+    let new = ui.node("new");
+    assert!(ui.tree.kind(old).is_some());
+
+    ui.reload(&source.replace("key: \"new\"", "key: \"replacement\""));
+    assert_ne!(ui.node("replacement"), new);
+    assert!(ui.tree.kind(new).is_none());
+    assert!(ui.tree.kind(old).is_none());
+    ui.frame(3, 0.6);
+    assert!(ui.tree.drain_cues().next().is_none());
+}
+
+#[test]
+fn reload_retires_playback_for_a_replaced_template_instance() {
+    let source = SOURCE.replace(
+        "template Main {",
+        "template Main { Panel &panel() }\ntemplate Panel {",
+    );
+    let mut ui = Harness::new(&source);
+    ui.frame(1, 0.0);
+    let old = ui.node("old");
+    ui.mode("Second");
+    ui.frame(2, 0.125);
+    let new = ui.node("new");
+    assert!(ui.tree.kind(old).is_some());
+
+    ui.reload(&source.replace("Panel &panel()", "Panel &replacement()"));
+    assert_ne!(ui.node("new"), new);
+    assert!(ui.tree.kind(old).is_none());
+    ui.frame(3, 0.6);
+    assert!(ui.tree.drain_cues().next().is_none());
+}
+
+#[test]
 fn a_reopened_site_seeds_its_new_generation_from_the_retiring_pose() {
     let source = SOURCE
         .replace("from Second -> Third", "from Second -> First")
@@ -350,5 +505,40 @@ fn a_saturated_cue_queue_retries_the_crossing_once() {
     assert!(cues.next().is_none());
     drop(cues);
     ui.frame(3, 0.5);
+    assert!(ui.tree.drain_cues().next().is_none());
+}
+
+#[test]
+fn unrelated_reload_preserves_a_queued_crossing_after_the_exit_lease_ends() {
+    let source = SOURCE.replace(
+        "keyframes outgoing { from { opacity: 1 } to { opacity: 0 } }",
+        r#"keyframes outgoing {
+            from { opacity: 1; @cue(marker, "motion/start") }
+            to { opacity: 0; @cue(marker, "motion/exit") }
+        }"#,
+    );
+    let mut ui = Harness::new(&source);
+    ui.tree.set_cue_capacity(1);
+    ui.frame(1, 0.0);
+    let old = ui.node("old");
+    ui.mode("Second");
+    ui.frame(2, 0.21);
+    assert!(ui.tree.kind(old).is_none());
+
+    ui.reload(&source.replace("width: 30px", "width: 32px"));
+    let start: Vec<_> = ui.tree.drain_cues().map(|cue| cue.cue.0).collect();
+    assert_eq!(start, ["motion/start"]);
+    ui.frame(2, 0.0);
+    let retried: Vec<_> = ui.tree.drain_cues().collect();
+    assert_eq!(retried.len(), 1);
+    assert_eq!(retried[0].cue.0, "motion/exit");
+    assert_eq!(retried[0].source, old);
+    ui.frame(2, 0.0);
+    let arrival: Vec<_> = ui.tree.drain_cues().map(|cue| cue.cue.0).collect();
+    assert_eq!(arrival, ["motion/arrival"]);
+    ui.frame(3, 0.5);
+    let late: Vec<_> = ui.tree.drain_cues().map(|cue| cue.cue.0).collect();
+    assert_eq!(late, ["motion/late"]);
+    ui.frame(4, 0.1);
     assert!(ui.tree.drain_cues().next().is_none());
 }

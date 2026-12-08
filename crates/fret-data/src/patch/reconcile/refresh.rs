@@ -173,22 +173,34 @@ impl MountedBlueprint {
                     changes.proposed_parts.insert(id, value);
                 }
             }
+            let changes = store.mount_changes_mut(self.token);
+            let refresh_motion = changes.motion_dirty.remove(&id)
+                || node.effects.as_deref().is_some_and(|effects| {
+                    !effects.stagger_matches(changes.prop(id, "animation-delay"))
+                });
+            if refresh_motion && !tree.is_exiting_subtree(id) {
+                let refresh = |tree: &mut UiTree| {
+                    refresh_node(
+                        tree,
+                        store,
+                        id,
+                        node,
+                        (self.token, &self.program),
+                        false,
+                        &mut [],
+                    );
+                };
+                if layout_feedback {
+                    tree.with_layout_feedback(refresh);
+                } else {
+                    let mut refresh = refresh;
+                    refresh(tree);
+                }
+            }
             let changes = store.mount_changes(self.token).expect("live mount");
             let _ =
                 tree.set_tooltip_text(id, changes.prop(id, "tooltip").and_then(UiValue::as_str));
             let values = changes.props(id);
-            if !tree.pseudo_state(id).contains(PseudoState::EXITING)
-                && let Some(effects) = &mut node.effects
-                && effects.set_stagger(find_prop(values, "animation-delay"))
-            {
-                effects.play_animations(
-                    tree,
-                    id,
-                    None,
-                    style::should_defer_animation(tree, id, values),
-                    (fret_core::ChangeSource::Programmatic, SeatId::PRIMARY),
-                );
-            }
             if values.iter().any(|(name, _)| drag_property(name)) {
                 let next = DragConfig::read(tree, id, values, self.links.as_deref());
                 let previous = self.drag_rules.entry(id).or_default();
@@ -377,13 +389,13 @@ impl MountedBlueprint {
                     {
                         tree.mark_starting(id);
                         if node.sync_selector_states(tree, id, tree.pseudo_state(id)) {
-                            refresh_node(
+                            refresh_node_with_effects(
                                 tree,
                                 store,
                                 id,
                                 node,
                                 (self.token, &self.program),
-                                true,
+                                (true, false, None),
                                 &mut [],
                             );
                         }
@@ -464,17 +476,15 @@ impl MountedBlueprint {
             for change in transitions {
                 if self.nodes[id].sync_selector_states(tree, id, change.state) {
                     tree.with_cue_origin(change.origin, |tree| {
-                        style::refresh_node_for_input(
+                        refresh_node_with_effects(
                             tree,
                             store,
                             id,
                             &mut self.nodes[id],
                             (self.token, &self.program),
-                            change.origin,
+                            (false, false, Some(change.origin)),
+                            &mut [],
                         );
-                        if !tree.is_exiting_subtree(id) {
-                            sync_texture_resource(tree, store, id, &self.nodes[id], self.token);
-                        }
                         let changes = store.mount_changes_mut(self.token);
                         if let Some(fields) = changes.semantics.remove(&id) {
                             self.apply_semantics(tree, id, &fields, changes);

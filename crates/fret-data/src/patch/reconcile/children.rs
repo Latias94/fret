@@ -552,12 +552,14 @@ impl MountedBlueprint {
                 store.mount_changes_mut(self.token).changed(id);
             }
             reset
+                || was_exiting
                 || retagged
                 || old.host_container != node.host_container
                 || replaced_owner
                 || old.button_container != node.button_container
                 || old.presence != node.presence
                 || old.text_selectable != node.text_selectable
+                || old.focus_request != node.focus_request
                 || old.props != node.props
                 || old.rules != node.rules
                 || old.style.pseudo != node.style.pseudo
@@ -568,13 +570,14 @@ impl MountedBlueprint {
         }
         if changed {
             let seeds = &mut item.seeds;
-            refresh_node(
+            let initialize = spawned || reset && !was_exiting;
+            refresh_node_with_effects(
                 tree,
                 store,
                 id,
                 node,
                 (self.token, program),
-                spawned || reset && !was_exiting,
+                (initialize, initialize || was_exiting, None),
                 seeds,
             );
         }

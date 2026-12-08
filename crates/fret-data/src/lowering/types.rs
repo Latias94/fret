@@ -3369,6 +3369,17 @@ impl Linker {
         let mut contributed = FxHashSet::default();
         for entry in &mut entries {
             self.fold_constant_site(&node_tag, entry)?;
+            match (node_tag.as_str(), entry.field()) {
+                (_, crate::motion::FOCUS_REQUEST) | ("animation", "restart") => {
+                    self.check_motion_input(entry, scope, false)?;
+                    continue;
+                }
+                ("animation" | "exit", "delay") => {
+                    self.check_motion_input(entry, scope, true)?;
+                    continue;
+                }
+                _ => {}
+            }
             let packed = entry
                 .annotation
                 .as_deref()
@@ -4010,6 +4021,34 @@ impl Linker {
                 let mut args = expressions(expr);
                 let left = self.infer_expr(span, &args.next()?, scope)?;
                 let right = self.infer_expr(span, &args.next()?, scope)?;
+                let duration = self.scalar_type("Duration")?;
+                if left == duration || right == duration {
+                    let unitless = |ty: TypeId| match &self.graph.types[ty.0] {
+                        Type::Scalar(_, ValueKind::I64 | ValueKind::U64) => true,
+                        Type::Scalar(name, ValueKind::F64) => {
+                            matches!(name.as_str(), "Number" | "F64")
+                        }
+                        _ => false,
+                    };
+                    return match op.kind() {
+                        K::Plus | K::Minus | K::Percent
+                            if left == duration && right == duration =>
+                        {
+                            Some(duration)
+                        }
+                        K::Star
+                            if (left == duration && unitless(right))
+                                || (right == duration && unitless(left)) =>
+                        {
+                            Some(duration)
+                        }
+                        K::Slash if left == duration && right == duration => {
+                            self.scalar_type("Number")
+                        }
+                        K::Slash if left == duration && unitless(right) => Some(duration),
+                        _ => None,
+                    };
+                }
                 if matches!(op.kind(), K::Star | K::Slash) {
                     let is_length = |ty: TypeId| {
                         matches!(self.graph.types[ty.0], Type::Scalar(_, ValueKind::Length))
@@ -4251,6 +4290,46 @@ impl Linker {
             self.check_expr(entry.span, &expr, Some(expected), scope)?;
         }
         Ok(())
+    }
+
+    fn check_motion_input(&mut self, entry: &Entry, scope: &Locals, delay: bool) -> Parsed<()> {
+        let span = entry.span;
+        let message = if delay {
+            "expected an animation delay of type Duration"
+        } else {
+            "expected a discrete impulse value"
+        };
+        let ty = if matches!(entry.value, PropExpr::Expression(_)) {
+            let (body, _) = entry_body(entry)?;
+            let ty = self.check_expr(span, &body, None, scope)?;
+            if !delay {
+                // The ordinary expression compiler represents action references as strings.
+                let mut pending = vec![body];
+                while let Some(expr) = pending.pop() {
+                    span.ensure(self.graph.action_value(span, &expr).is_none(), message)?;
+                    pending.extend(expr.children());
+                }
+            }
+            ty
+        } else {
+            self.infer_entry(entry, scope)
+        };
+        let ty = need(ty, span, message)?;
+        let allowed = if delay {
+            Some(ty) == self.scalar_type("Duration")
+        } else {
+            let base = self.graph.nonnull(ty);
+            match &self.graph.types[base.0] {
+                Type::Scalar(name, _) => matches!(
+                    name.as_str(),
+                    "Int" | "I64" | "u64" | "U64" | "Bool" | "String" | "Null"
+                ),
+                Type::RowKey | Type::Union(_) => true,
+                Type::Nominal(index) => matches!(self.graph.nominal[*index].1, Members::Enum(_)),
+                _ => false,
+            }
+        };
+        span.ensure(allowed, message)
     }
 
     fn check_grid_entry(&mut self, entry: &Entry, scope: &Locals) -> Parsed<()> {
@@ -4641,6 +4720,18 @@ impl Linker {
     }
 
     fn common_type(&mut self, previous: TypeId, next: TypeId) -> Option<TypeId> {
+        let previous_base = self.graph.nonnull(previous);
+        let next_base = self.graph.nonnull(next);
+        if previous_base != next_base
+            && matches!(
+                (&self.graph.types[previous_base.0], &self.graph.types[next_base.0]),
+                (Type::Scalar(name, ValueKind::F64), Type::Scalar(_, ValueKind::I64))
+                    | (Type::Scalar(_, ValueKind::I64), Type::Scalar(name, ValueKind::F64))
+                    if name == "Duration"
+            )
+        {
+            return None;
+        }
         if self.graph.assignable(next, previous) {
             Some(previous)
         } else if self.graph.assignable(previous, next) {

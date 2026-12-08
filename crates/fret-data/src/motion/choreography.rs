@@ -432,25 +432,26 @@ impl Program {
         let mut states = SmallVec::new();
         let mut seen = FxHashSet::default();
         for entry in std::iter::once(first).chain(entries) {
-            let label = entry.require_text("expected enum case")?;
-            let label = if let Some((qualifier, label)) = label.rsplit_once("::") {
-                entry.span.ensure(
-                    qualifier == enum_name
-                        || source.canonical_name(entry.span.file_id, qualifier) == enum_name,
-                    "edge case belongs to a different enum",
+            for label in entry.require_text("expected enum case")?.split('|') {
+                let label = if let Some((qualifier, label)) = label.rsplit_once("::") {
+                    entry.span.ensure(
+                        qualifier == enum_name
+                            || source.canonical_name(entry.span.file_id, qualifier) == enum_name,
+                        "edge case belongs to a different enum",
+                    )?;
+                    label
+                } else {
+                    label
+                };
+                let index = entry.need(
+                    self.cases.get(label).copied(),
+                    "unknown choreography enum case",
                 )?;
-                label
-            } else {
-                label
-            };
-            let index = entry.need(
-                self.cases.get(label).copied(),
-                "unknown choreography enum case",
-            )?;
-            entry
-                .span
-                .ensure(seen.insert(index), "duplicate state in choreography edge")?;
-            states.push(index);
+                entry
+                    .span
+                    .ensure(seen.insert(index), "duplicate state in choreography edge")?;
+                states.push(index);
+            }
         }
         Ok(Some(states))
     }

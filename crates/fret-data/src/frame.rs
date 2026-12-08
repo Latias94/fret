@@ -426,14 +426,16 @@ impl SurfaceFrame<'_> {
         }
     }
 
-    /// Settles proved layout dependencies against the current layout. Frame presentation
-    /// runs this bounded correction before hover reconciliation and draw extraction.
+    /// Settles proved layout dependencies, then delivers focus requests against the final geometry.
+    /// Frame presentation does this before hover reconciliation and draw extraction.
     pub fn settle_container_metrics(
         &mut self,
         input: SurfaceFrameInput,
         layout: impl FnMut(SurfaceFrameInput, &mut UiTree, &mut TextLayoutCache),
     ) {
         settle_container_metrics(self.tree, self.store, self.text, input, layout);
+        self.store
+            .settle_focus_requests(self.tree, Some(input.root));
     }
 }
 

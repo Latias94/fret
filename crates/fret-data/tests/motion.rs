@@ -784,6 +784,104 @@ fn a_store_flush_starts_a_transition_after_an_idle_tick() {
 }
 
 #[test]
+fn animation_accepts_local_keyframes_name() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mounted = mount(
+        r#"@fret(1)
+        keyframes pulse { from { opacity: 0 } to { opacity: 1 } }
+        template Main {
+            box @animation(frames: pulse, track: "pulse", duration: 1s, curve: "linear")
+        }
+        "#,
+        &mut tree,
+        &mut store,
+    );
+    let node = tree.children(mounted.root())[0];
+    assert!(tree.tick_animations(0.5));
+    assert_eq!(tree.style(node).unwrap().opacity, 0.5);
+}
+
+#[test]
+fn animation_accepts_qualified_keyframes_name() {
+    use fret_data::asset::{
+        AssetBytes, AssetUri, LoadOutcome, MemoryAssetProvider, load_blueprint,
+    };
+
+    let mut provider = MemoryAssetProvider::default();
+    for (path, source) in [
+        (
+            "root.fret",
+            r#"@fret(1)
+            import "motion.fret" as motion
+            style (.pulse) {
+                @animation(frames: motion::pulse, track: "pulse", duration: 1s, curve: "linear")
+            }
+            template Main { box { class: "pulse" } }
+            "#,
+        ),
+        (
+            "motion.fret",
+            r#"@fret(1)
+            export keyframes pulse { from { opacity: 0 } to { opacity: 1 } }
+            "#,
+        ),
+    ] {
+        provider
+            .insert(path, AssetBytes::Static(source.as_bytes()))
+            .unwrap();
+    }
+    let LoadOutcome::Ready(blueprint) =
+        load_blueprint(&mut provider, &AssetUri::new("root.fret").unwrap()).unwrap()
+    else {
+        panic!("expected resident motion modules");
+    };
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mounted = mount_blueprint(&mut tree, &mut store, blueprint, "Main", None).unwrap();
+    let node = tree.children(mounted.root())[0];
+    assert!(tree.tick_animations(0.5));
+    assert_eq!(tree.style(node).unwrap().opacity, 0.5);
+}
+
+#[test]
+fn choreography_edge_sides_lower_to_unique_fields() {
+    let blueprint = parse_blueprint(
+        r#"@fret(1)
+        enum Mode { A, B, C, D }
+        state mode: Mode = A
+        template Main {
+            choreography flow(mode) {
+                from Mode::A | B -> C | Mode::D {}
+                from * -> A {}
+            }
+            box
+        }
+        "#,
+    )
+    .unwrap();
+    let template = blueprint.declarations("template").next().unwrap();
+    let choreography = template
+        .children
+        .iter()
+        .find(|node| node.tag == "@choreography")
+        .unwrap();
+    let [grouped, wildcard] = choreography.children.as_slice() else {
+        panic!("expected a grouped edge and a wildcard edge");
+    };
+    for (edge, from, to) in [(grouped, "Mode::A|B", "C|Mode::D"), (wildcard, "*", "A")] {
+        assert_eq!(
+            edge.entries
+                .iter()
+                .map(|entry| (entry.name.as_deref(), entry.as_str()))
+                .collect::<Vec<_>>(),
+            [(Some("from"), Some(from)), (Some("to"), Some(to))],
+        );
+    }
+    blueprint.compile(&[]).unwrap();
+}
+
+#[test]
 fn keyframes_animate_outer_and_inset_shadows_in_the_same_stack() {
     let source = r#"
         @fret(1)

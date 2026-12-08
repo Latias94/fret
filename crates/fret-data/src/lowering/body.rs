@@ -271,11 +271,6 @@ impl Lower {
                                 self.at(&field),
                                 "missing focus request expression",
                             )?;
-                            self.at(&value).ensure(
-                                value.kind() != K::NameExpr
-                                    || !self.actions.contains_key(compact(&value).as_str()),
-                                "expected a discrete impulse value",
-                            )?;
                             entries.push(self.value(&value, Some(crate::motion::FOCUS_REQUEST))?);
                             continue;
                         }

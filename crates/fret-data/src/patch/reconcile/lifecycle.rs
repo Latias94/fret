@@ -23,6 +23,9 @@ impl MountedBlueprint {
         let themes = self.next_theme_stack(&self.program, store, &self.theme_overrides);
         let stats = self.apply(tree, store, None, themes, ApplyMode::Update, Some(settle))?;
         self.reap_frame_exits(tree, store, true);
+        if store.settle_focus_requests(tree, Some(tree.interaction_root(self.root))) {
+            self.refresh_selectors(tree, store);
+        }
         Ok(stats)
     }
 
@@ -277,15 +280,6 @@ impl MountedBlueprint {
             let (catch_up, next) = store.flush_bindings(tree, evaluated, Some(self.token));
             stats.accumulate(catch_up);
             revealed = next;
-        }
-        let changes = store.mount_changes_mut(self.token);
-        if !changes.defer_focus_requests
-            && settle_focus(
-                tree,
-                std::mem::take(&mut changes.focus_requests).into_values(),
-            )
-        {
-            self.refresh_selectors(tree, store);
         }
         stats
     }
