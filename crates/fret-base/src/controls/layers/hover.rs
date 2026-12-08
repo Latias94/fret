@@ -491,6 +491,10 @@ impl BaseRuntime {
         let Behavior::Layers(layers) = &control.behavior else {
             return;
         };
+        let sibling_blocked = control.spec.kind == ControlKind::Tooltip
+            && control
+                .decorator_anchor
+                .is_some_and(|anchor| self.anchor_has_open_popover(tree, anchor));
         let focus = layers.hover.focus.filter(|&seat| {
             layers.kind != ControlKind::Tooltip
                 || tree
@@ -526,6 +530,7 @@ impl BaseRuntime {
         let request_open = interested
             && ready
             && permitted
+            && !sibling_blocked
             && !layers.hover.suppressed
             && !layers.hover.automatic
             && !layers.requested_open;
@@ -708,7 +713,6 @@ pub(super) fn hover_focus(
     trigger: NodeId,
     content: NodeId,
     interactive: bool,
-    tooltip: bool,
     suppressed_focus: Option<(SeatId, u64)>,
 ) -> Option<SeatId> {
     if !tree.window_has_focus(surface) {
@@ -717,10 +721,8 @@ pub(super) fn hover_focus(
     tree.focused_seats().find_map(|(seat, node)| {
         (tree.focus_visible_for_seat(seat)
             && within(tree, node, trigger)
-            && (!tooltip
-                || tree.focus_cause_for_seat(seat)
-                    != Some(fret_core::behaviors::FocusCause::Restored)
-                    && suppressed_focus != Some((seat, tree.focus_revision_for_seat(seat))))
+            && tree.focus_cause_for_seat(seat) != Some(fret_core::behaviors::FocusCause::Restored)
+            && suppressed_focus != Some((seat, tree.focus_revision_for_seat(seat)))
             || interactive && within(tree, node, content))
         .then_some(seat)
         .filter(|&seat| tree.can_interact_for_seat(surface, seat, node, Interaction::Focus))

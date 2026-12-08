@@ -286,12 +286,16 @@ impl Collection {
         if self.popup() && !self.open.presented || !self.eligibility(tree, index).is_selectable() {
             return false;
         }
-        if self.multi_combobox() {
-            return self.bound_node(tree, index).is_some_and(|node| {
-                tree.can_interact_for_seat(surface, seat, node, Interaction::Edit)
+        if let Some(node) = self.bound_node(tree, index) {
+            return !self.multi_combobox()
+                || tree.can_interact_for_seat(surface, seat, node, Interaction::Edit);
+        }
+        if self.editable() && !self.authored_palette {
+            return self.parts.input.is_some_and(|editor| {
+                tree.can_interact_for_seat(surface, seat, editor, Interaction::Edit)
             });
         }
-        !self.external || self.bound_node(tree, index).is_some()
+        !self.external && !self.authored_palette
     }
 
     pub(super) fn eligibility(&self, tree: &UiTree, index: usize) -> ItemEligibility {

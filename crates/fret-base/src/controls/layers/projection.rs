@@ -107,3 +107,63 @@ impl Layers {
         }
     }
 }
+
+impl BaseRuntime {
+    pub(in crate::runtime) fn project_decorator_anchor(&self, tree: &mut UiTree, anchor: NodeId) {
+        let candidates = self.part_decorators(anchor);
+        let Some((_, content, open)) = candidates
+            .iter()
+            .filter_map(|&id| {
+                let control = &self.controls[id];
+                let Behavior::Layers(overlay) = &control.behavior else {
+                    return None;
+                };
+                let content = control.part(CONTENT)?;
+                let priority = match overlay.kind {
+                    ControlKind::Popover => 2,
+                    ControlKind::HoverCard => 1,
+                    _ => return None,
+                };
+                let open = overlay.presented(tree);
+                Some(((open, priority), content, open))
+            })
+            .max_by_key(|&(priority, _, _)| priority)
+        else {
+            return;
+        };
+        let Some(primary) = tree.semantic_node(anchor) else {
+            return;
+        };
+        let mut controls = primary.controls;
+        controls.retain(|node| {
+            !candidates
+                .iter()
+                .any(|&id| self.controls[id].part(CONTENT) == Some(*node))
+        });
+        controls.push(content);
+        let owned = P::OPEN | P::SELECTED | P::CHECKED | P::INVALID;
+        let mut state = (tree.pseudo_state(anchor) & owned) - P::OPEN;
+        state.set(P::OPEN, open);
+        let next = fret_core::semantics::ControlSemantics {
+            role: primary.role,
+            actions: primary.actions,
+            numeric: primary.numeric,
+            pressed: primary.pressed,
+            orientation: primary.orientation,
+            active_descendant: primary.active_descendant,
+            live: primary.live,
+            level: primary.level,
+            position_in_set: primary.position_in_set,
+            size_of_set: primary.size_of_set,
+            multiselectable: primary.multiselectable,
+            properties: primary.properties,
+            controls,
+            has_popup: Some(HasPopup::Dialog),
+            aria_disabled: primary.flags.contains(Flags::DISABLED),
+            owned,
+            state,
+            ..Default::default()
+        };
+        tree.set_control_semantics(anchor, Some(next));
+    }
+}

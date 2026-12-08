@@ -1,3 +1,5 @@
+use crate::EditKey;
+
 use super::*;
 
 impl BaseRuntime {
@@ -201,7 +203,7 @@ impl BaseRuntime {
                     );
                 }
                 let tooltip = layers.kind == ControlKind::Tooltip;
-                if tooltip && matches!(input.event, InputEvent::WindowFocus(true)) {
+                if matches!(input.event, InputEvent::WindowFocus(true)) {
                     hover.suppressed_focus = input
                         .tree
                         .focused_for_seat(seat)
@@ -217,16 +219,19 @@ impl BaseRuntime {
                         trigger,
                         content,
                         layers.interactive && presented,
-                        tooltip,
                         hover.suppressed_focus,
                     );
                 }
                 if !input.cleanup_only
                     && tooltip
-                    && input
+                    && (input
                         .tree
                         .input_activation()
                         .is_some_and(|target| within(input.tree, target, trigger))
+                        || matches!(input.event, InputEvent::PointerDown { .. })
+                            && input
+                                .target
+                                .is_some_and(|target| within(input.tree, target, trigger)))
                 {
                     hover.dwell = None;
                     hover.suppressed = true;
@@ -245,6 +250,7 @@ impl BaseRuntime {
                     ) {
                         self.request_layer_close(input.tree, input.store, id, trigger, intent);
                     }
+                    self.project(input.tree, id);
                     continue;
                 }
                 if !input.cleanup_only {
@@ -289,6 +295,31 @@ impl BaseRuntime {
             self.drive_hover(input.tree, input.store, id, input.surface);
         }
         consumed
+    }
+
+    pub(in crate::runtime) fn activate_attached_popover(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        origin: EditOrigin,
+    ) -> Option<EditKey> {
+        let (anchor, id) = std::iter::successors(Some(origin.target), |&node| tree.parent(node))
+            .find_map(|anchor| {
+                self.part_decorators(anchor).iter().copied().find_map(|id| {
+                    let control = &self.controls[id];
+                    (control.spec.kind == ControlKind::Popover && control.decorator_route.is_none())
+                        .then_some((anchor, id))
+                })
+            })?;
+        self.activate_layers(
+            tree,
+            store,
+            origin.surface,
+            id,
+            anchor,
+            origin.seat,
+            origin.source,
+        )
     }
 
     fn route_attached_context(&mut self, input: &mut RoutedInput<'_>, seat: SeatId) -> bool {

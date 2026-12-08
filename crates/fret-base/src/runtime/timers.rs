@@ -136,10 +136,6 @@ impl TimedControls {
         self.slots.remove(id);
     }
 
-    pub(super) fn retain(&mut self, mut keep: impl FnMut(&ControlId) -> bool) {
-        self.slots.retain(|id, _| keep(id));
-    }
-
     pub(super) fn iter(&self) -> impl Iterator<Item = &ControlId> {
         self.slots.keys()
     }
@@ -231,6 +227,14 @@ impl BaseRuntime {
             self.timed.clock.injected = true;
             self.rebase_toast_deadlines(tree, old, time);
             self.rebase_layer_deadlines(tree, old, time);
+            self.rebase_menu_deadlines(tree, old, time);
+            for &id in &self.autoplay_carousels {
+                if let crate::controls::Behavior::Carousel(carousel) =
+                    &mut self.controls[id].behavior
+                {
+                    carousel.rebase(old, time);
+                }
+            }
         }
     }
 

@@ -105,7 +105,7 @@ impl Behavior {
 
     pub fn configure(&mut self, prop: impl Fn(&str) -> UiValue) {
         match self {
-            Self::Toggle | Self::Carousel(_) => {}
+            Self::Toggle => {}
             Self::Typewriter(tw) => tw.configure(prop),
             Self::SlotTransfer(st) => st.configure(prop),
             Self::InputCapture(cap) => cap.configure(prop),
@@ -120,13 +120,14 @@ impl Behavior {
             Self::Layers(layers) => layers.configure(prop),
             Self::Feedback(feedback) => feedback.configure(prop),
             Self::TreeView(tree) => tree.configure(prop),
+            Self::Carousel(carousel) => carousel.configure(prop),
         }
     }
 
     pub fn default_value(&self) -> UiValue {
         match self {
             Self::Toggle => UiValue::Bool(false),
-            Self::Carousel(_) => UiValue::Null,
+            Self::Carousel(carousel) => carousel.default_value(),
             Self::Typewriter(tw) => tw.default_value(),
             Self::SlotTransfer(st) => st.default_value(),
             Self::InputCapture(cap) => cap.default_value(),
@@ -158,7 +159,7 @@ impl Behavior {
     pub fn accepts(&self, value: &UiValue) -> bool {
         match self {
             Self::Toggle => matches!(value, UiValue::Bool(_) | UiValue::Null),
-            Self::Carousel(_) => matches!(value, UiValue::Null),
+            Self::Carousel(carousel) => carousel.accepts(value),
             Self::Typewriter(tw) => tw.accepts(value),
             Self::SlotTransfer(st) => st.accepts(value),
             Self::InputCapture(cap) => cap.accepts(value),

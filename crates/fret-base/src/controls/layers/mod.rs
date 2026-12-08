@@ -461,7 +461,6 @@ impl BaseRuntime {
                     trigger,
                     content,
                     layers.interactive && presented,
-                    layers.kind == ControlKind::Tooltip,
                     hover.suppressed_focus,
                 );
             }

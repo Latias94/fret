@@ -389,10 +389,27 @@ impl BaseRuntime {
         if !self.owns(tree, store) {
             return None;
         }
-        let (id, target) = self
+        let attached = if matches!(input.event, ControlEvent::Activate) {
+            self.activate_attached_popover(
+                tree,
+                store,
+                EditOrigin {
+                    target: input.target,
+                    surface,
+                    seat: input.seat,
+                    source: input.source,
+                },
+            )
+        } else {
+            None
+        };
+        let Some((id, target)) = self
             .text_field_at(tree, input.target)
             .map(|id| (id, input.target))
-            .or_else(|| self.target(tree, input.target))?;
+            .or_else(|| self.target(tree, input.target))
+        else {
+            return attached;
+        };
         let control = &self.controls[id];
         if matches!(input.event, ControlEvent::Cancel) {
             let key = control.edit_key().filter(|key| key.seat == input.seat)?;
@@ -446,7 +463,9 @@ impl BaseRuntime {
                     );
                 }
                 Behavior::Choices(_) => {
-                    return self.activate_choices(tree, store, surface, id, target, seat, source);
+                    return self
+                        .activate_choices(tree, store, surface, id, target, seat, source)
+                        .or(attached);
                 }
                 Behavior::Form(_) => {
                     return self.activate_form(tree, store, surface, id, target, seat, source);
@@ -470,11 +489,28 @@ impl BaseRuntime {
                 Behavior::Feedback(_) => {
                     return self.activate_feedback(tree, store, surface, id, target, seat, source);
                 }
+                Behavior::Carousel(_) => {
+                    return super::carousel::Carousel::activate(
+                        self,
+                        tree,
+                        store,
+                        id,
+                        EditOrigin {
+                            target,
+                            surface,
+                            seat,
+                            source,
+                        },
+                    );
+                }
                 Behavior::TreeView(_) => {
                     return self.activate_tree_view(tree, store, surface, id, target, seat, source);
                 }
                 _ => {}
             }
+        }
+        if attached.is_some() {
+            return attached;
         }
         control.spec.value_port()?;
         if !control.writable()
@@ -1067,6 +1103,7 @@ impl BaseRuntime {
             response.consumed |= self.resolve_routed_dismissals(tree, store, surface, None);
         }
         self.settle_logical_focus(tree);
+        super::carousel::Carousel::refresh_timers(self, tree);
         if let Some(lock) = tree.take_pointer_lock_request() {
             response.pointer_lock = Some(lock);
         }
@@ -1182,7 +1219,14 @@ impl BaseRuntime {
                 Some(DismissReason::Blur),
             );
         }
+        if let Some(capture) = input.capture_before
+            && let Some((id, _)) = self.target(input.tree, capture.target)
+            && matches!(self.controls[id].behavior, Behavior::Carousel(_))
+        {
+            consumed |= super::carousel::Carousel::route(self, id, &mut input);
+        }
         self.settle_logical_focus(input.tree);
+        super::carousel::Carousel::refresh_timers(self, input.tree);
         self.project_focused_pin_slots(input.tree, event.seat(), snapshot.focus);
         consumed
     }

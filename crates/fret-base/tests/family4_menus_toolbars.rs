@@ -300,7 +300,6 @@ impl Ui {
         let elapsed = Duration::from_millis(millis);
         self.frame += 1;
         let _ = self.tree.tick_animations(elapsed.as_secs_f32());
-        let _ = self.tree.tick_caret(elapsed.as_secs_f32());
         let _ = self.tree.advance_keymap_clock(elapsed);
         self.base
             .advance(&mut self.tree, &mut self.store, self.frame, elapsed);

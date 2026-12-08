@@ -224,6 +224,8 @@ impl BaseRuntime {
             menu.presentation = menu.presentation.wrapping_add(1);
             menu.typeahead.clear();
             menu.hover = None;
+            menu.hover_leave = None;
+            menu.context_hold = None;
             self.timed.remove(&id);
         }
         if let Some(content) = content {
@@ -247,7 +249,10 @@ impl BaseRuntime {
                 menu.typeahead.clear();
                 menu.hover = None;
                 menu.hover_leave = None;
-                self.timed.remove(&id);
+                if menu.context_hold.is_none() || was_open {
+                    menu.context_hold = None;
+                    self.timed.remove(&id);
+                }
             } else if !was_open {
                 menu.open.set_requested_open(true);
                 menu.open.retire();
@@ -278,7 +283,9 @@ impl BaseRuntime {
                             && trigger == layer.anchor;
                         layer.prefer_anchor_focus_on_close = parent.is_some();
                         layer.managed_dismissal = true;
-                        layer.safe_corridor = parent.is_some();
+                        // Root menu-bar dropdowns need the same anchor-to-panel bridge as
+                        // nested submenus. There is no parent layer for these roots.
+                        layer.safe_corridor = parent.is_some() || from_bar;
                         layer.hide_when_detached = anchor.is_some();
                         layer.dismiss_on_escape = occlude;
                         layer.dismiss_on_backdrop = occlude;
@@ -329,6 +336,7 @@ impl BaseRuntime {
                                 .then_some(layer.placement.unwrap_or_default());
                         }
                         layer.occlude = occlude;
+                        layer.safe_corridor = parent.is_some() || from_bar;
                         layer.dismiss_on_escape = occlude;
                         layer.dismiss_on_backdrop = occlude;
                         layer.dismiss_on_blur = occlude;

@@ -191,10 +191,17 @@ impl BaseRuntime {
         }
         let mut pins = SmallVec::<[_; 4]>::new();
         if let Some(owner) = collection.editor_owner(control) {
-            for (seat, focus) in tree.focused_seats() {
-                if focus != owner {
+            let seats = tree
+                .focused_seats()
+                .filter_map(|(seat, focus)| (focus == owner).then_some(seat));
+            let presented =
+                (collection.editable() && collection.open.presented).then_some(SeatId::PRIMARY);
+            let mut seen = SmallVec::<[SeatId; 4]>::new();
+            for seat in seats.chain(presented) {
+                if seen.contains(&seat) {
                     continue;
                 }
+                seen.push(seat);
                 let index = collection
                     .focus
                     .cursor(seat)
@@ -203,7 +210,9 @@ impl BaseRuntime {
                         (collection.focus_seat.unwrap_or(SeatId::PRIMARY) == seat)
                             .then_some(collection.active)
                             .flatten()
-                    });
+                    })
+                    .or_else(|| collection.cursor_index(tree, control.accepted_value(), seat));
+
                 let Some(row) = index.and_then(|index| collection.eligible_bound_node(tree, index))
                 else {
                     continue;

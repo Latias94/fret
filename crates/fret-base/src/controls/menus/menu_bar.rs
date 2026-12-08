@@ -105,7 +105,10 @@ impl BaseRuntime {
                 button: PointerButton::Primary,
                 point,
                 ..
-            } if input.tree.pointer_hover_eligible(pointer) => {
+            } if input
+                .tree
+                .pointer_hover_eligible_for_device(device, pointer) =>
+            {
                 let (id, trigger) = self.target(input.tree, input.target?)?;
                 let bar = self.enclosing_menu(input.tree, self.controls[id].root);
                 if self.controls[id].spec.kind != ControlKind::Menu

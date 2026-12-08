@@ -1,6 +1,5 @@
 @fret(1)
 
-import "pagination.fret"
 export struct CarouselSlide {
     id: RowKey
     label: String
@@ -11,53 +10,103 @@ style (.app-carousel) {
     flex-direction: "column"
     gap: $(space.sm)
 }
+style (.app-carousel-slides) {
+    gap: $(space.sm)
+    min-width: 0px
+}
 style (.app-carousel-slide) {
+    flex-basis: 0px
+    flex-grow: 1
     min-width: 0px
     flex-direction: "column"
 }
-style (.app-carousel-caption) {
+style (.app-carousel-caption, .app-carousel-reading) {
     color: $(text.primary)
     font-family: $(font.ui)
     font-size: $(font.size-md)
 }
+style (.app-carousel-controls) {
+    gap: $(space.xs)
+    align-items: "center"
+    flex-wrap: "wrap"
+}
+style (.app-carousel-dot) {
+    min-width: $(control.height-xs)
+    min-height: $(control.height-xs)
+    text-align: "center"
+    vertical-align: "center"
+    color: $(text.secondary)
+    radius: $(radius.sm)
+    selectable: false
+    cursor: "pointer"
+    :hover:not(:disabled) { bg: $(surface.hover) }
+    :active:not(:disabled) { bg: $(surface.pressed) }
+    [data-active] { bg: $(accent.subtle); color: $(text.primary) }
+    :focus-visible { ring-width: 2; ring-color: $(border.focus) }
+}
+
 export template Carousel {
     param slides: List<CarouselSlide> = []
     param inout! page: Int
     param label: String = "Carousel"
-    param previous_label: String = "Previous slide"
-    param next_label: String = "Next slide"
+    param previous_label: String = "Previous page"
+    param next_label: String = "Next page"
     param disabled: Bool = false
+    param vertical: Bool = false
+    param loop: Bool = false
+    param slides_per_page: Int = 1
+    param autoplay: Number = 0
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
-    computed page_count: Int = len(slides) ?? 0
-    computed current_page: Int = page_count > 0 ? clamp(round(page ?? 1), 1, page_count) : 0
-    box &carousel export @part(root) ...root {
+    computed per_page: Int = max(1, slides_per_page)
+    computed page_count: Number = -floor(-len(slides) / per_page)
+    computed current_page: Number = page_count > 0 ? clamp(round(page ?? 1), 1, page_count) : 0
+    carousel &carousel export @part(root) ...root {
         class: "app-carousel"
-        role: "group"
         aria-label: label
-        for slide, index in (slides) key (slide.id) {
-            if (index + 1 == current_page) {
-                box &slide @part(slide) {
+        disabled: disabled
+        page <=> page
+        orientation: vertical ? "vertical" : "horizontal"
+        loop: loop
+        slides-per-page: per_page
+        autoplay: autoplay
+        box {
+            class: "app-carousel-slides"
+            flex-direction: vertical ? "column" : "row"
+            for slide in (slides) key (slide.id) {
+                box @part(slide) {
                     key: "slide"
                     class: "app-carousel-slide"
-                    role: "group"
                     aria-label: slide.label
                     slot content(slide: slide) {
-                        text &slide_label {
-                            class: "app-carousel-caption"
-                            value: slide.label
-                        }
+                        text(slide.label) { class: "app-carousel-caption" }
                     }
                 }
             }
         }
-        Pagination &carousel_pagination(
-            page <=> page,
-            normalized_page: current_page,
-            page_count: page_count,
-            label: label,
-            previous_label: previous_label,
-            next_label: next_label,
-            disabled: disabled,
-        )
+        row {
+            class: "app-carousel-controls"
+            button @part(previous) {
+                class: "app-button app-button-text app-button-variant-outline app-button-size-sm"
+                key: "carousel_previous"
+                label: previous_label
+            }
+            text(f"{current_page:.0} / {page_count:.0}") {
+                key: "pagination_page"
+                class: "app-carousel-reading"
+            }
+            button @part(next) {
+                class: "app-button app-button-text app-button-variant-outline app-button-size-sm"
+                key: "carousel_next"
+                label: next_label
+            }
+            for slide, index in (slides) key (slide.id) {
+                if (index % per_page == 0) {
+                    text(f"{floor(index / per_page) + 1:.0}") @part(dot) {
+                        class: "app-carousel-dot"
+                        aria-label: f"Page {floor(index / per_page) + 1:.0}"
+                    }
+                }
+            }
+        }
     }
 }

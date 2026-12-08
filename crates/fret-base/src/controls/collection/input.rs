@@ -412,6 +412,7 @@ impl BaseRuntime {
                                     && collection.explicit_highlight
                                     || collection.kind == ControlKind::Combobox)
                                 || collection.multi_combobox()
+                                    && !collection.loading
                                     && !collection.filter_query.is_empty()
                                     && self.control_action_route(id, target, CREATE).is_some())
                     })
@@ -589,6 +590,7 @@ impl BaseRuntime {
             && collection.open.presented
             && matches!(input.key(), Some(KeyCode::Escape))
             && !input.composing
+            && !collection.composing(input.tree)
         {
             self.close_collection(input.tree, id, input.source());
             return true;
@@ -723,10 +725,10 @@ impl BaseRuntime {
             let index =
                 collection.current_index(input.tree, self.controls[id].accepted_value(), seat);
             if collection.multi_combobox()
+                && !collection.loading
                 && !collection.filter_query.is_empty()
-                && !index.is_some_and(|index| {
-                    collection.can_choose_option(input.tree, input.surface, seat, index)
-                })
+                && !index
+                    .is_some_and(|index| collection.eligibility(input.tree, index).is_selectable())
                 && self.control_action_route(id, target, CREATE).is_some()
                 && input
                     .tree
