@@ -38,5 +38,17 @@ ttf-noto-sans.workspace = true
 wgpu = { workspace = true, optional = true }
 
 [dev-dependencies]
+allocation-counter.workspace = true
 arbitrary.workspace = true
+fret-canvas.workspace = true
+fret-dockspace = { path = "../fret-dockspace" }
+fret-game = { path = "../fret-game" }
+fret-graph = { path = "../fret-graph" }
+fret-table.workspace = true
+fret-ui-assets.workspace = true
 tempfile.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+fret-wgpu.workspace = true
+pollster.workspace = true
+wgpu = { workspace = true, features = ["noop"] }

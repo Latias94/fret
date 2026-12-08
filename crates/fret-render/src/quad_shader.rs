@@ -1,3 +1,11 @@
+#![forbid(unsafe_code)]
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    ops::Range,
+};
+
 // Keep the frame layout shared by the public ABI and the backend's private primitive shaders.
 macro_rules! frame_prelude {
     ($trailing_globals:literal) => { concat!(
@@ -378,3 +386,654 @@ fn fret_material_payload_vec4(item: FretMaterialInstance, i: u32) -> vec4<f32> {
 }
 "
 );
+
+const PRELUDE_MODULE: &str = "fret::prelude";
+const FRAME_MODULE: &str = "fret::frame";
+
+fn is_prelude(path: &str) -> bool {
+    matches!(path, PRELUDE_MODULE | FRAME_MODULE)
+}
+
+/// An injected shader module. Paths use `package::module` notation.
+#[derive(Debug, Clone, Copy)]
+pub struct ShaderModuleSource<'a> {
+    pub path: &'a str,
+    pub source: &'a str,
+}
+
+impl<'a> ShaderModuleSource<'a> {
+    pub const fn new(path: &'a str, source: &'a str) -> Self {
+        Self { path, source }
+    }
+}
+
+/// Enabled compile-time features. Any unlisted feature evaluates to false.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ShaderFeatureFlags<'a> {
+    enabled: &'a [&'a str],
+}
+
+impl<'a> ShaderFeatureFlags<'a> {
+    pub const fn new(enabled: &'a [&'a str]) -> Self {
+        Self { enabled }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShaderComposeError {
+    MissingModule {
+        module: String,
+    },
+    DuplicateModule {
+        module: String,
+    },
+    ImportCycle {
+        chain: Vec<String>,
+    },
+    MissingSymbol {
+        module: String,
+        symbol: String,
+    },
+    DuplicateSymbol {
+        symbol: String,
+        first: String,
+        second: String,
+    },
+    Syntax {
+        module: String,
+        offset: usize,
+        expected: &'static str,
+    },
+}
+
+impl fmt::Display for ShaderComposeError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingModule { module } => write!(formatter, "missing shader module {module}"),
+            Self::DuplicateModule { module } => {
+                write!(formatter, "duplicate shader module {module}")
+            }
+            Self::ImportCycle { chain } => {
+                write!(formatter, "shader import cycle: {}", chain.join(" -> "))
+            }
+            Self::MissingSymbol { module, symbol } => write!(
+                formatter,
+                "shader module {module} does not declare {symbol}"
+            ),
+            Self::DuplicateSymbol {
+                symbol,
+                first,
+                second,
+            } => write!(
+                formatter,
+                "shader symbol {symbol} is declared in {first} and {second}"
+            ),
+            Self::Syntax {
+                module,
+                offset,
+                expected,
+            } => write!(
+                formatter,
+                "shader module {module} at byte {offset}: expected {expected}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ShaderComposeError {}
+
+/// Links selected declarations into a single WGSL global namespace at build or registration time.
+/// Supports named imports, the `fret::prelude` material ABI, the `fret::frame` built-in ABI,
+/// and module-scope `@if` guards on items and blocks.
+/// A downstream WGSL implementation validates types, bindings, and entry points.
+#[derive(Debug, Clone, Copy)]
+pub struct ShaderComposer<'a> {
+    modules: &'a [ShaderModuleSource<'a>],
+}
+
+impl<'a> ShaderComposer<'a> {
+    pub const fn new(modules: &'a [ShaderModuleSource<'a>]) -> Self {
+        Self { modules }
+    }
+
+    pub fn compose(
+        &self,
+        entry: &str,
+        features: ShaderFeatureFlags<'_>,
+    ) -> Result<String, ShaderComposeError> {
+        let mut sources = BTreeMap::from([
+            (PRELUDE_MODULE, QUAD_SHADER_PRELUDE),
+            (FRAME_MODULE, FRAME_SHADER_PRELUDE),
+        ]);
+        for module in self.modules {
+            if sources.insert(module.path, module.source).is_some() {
+                return Err(ShaderComposeError::DuplicateModule {
+                    module: module.path.into(),
+                });
+            }
+        }
+        let mut linker = ShaderLinker {
+            sources,
+            features,
+            ..ShaderLinker::default()
+        };
+        let entry = linker.load(entry)?;
+        linker.emit(entry)
+    }
+}
+
+#[derive(Debug, Default)]
+struct ShaderLinker<'a, 'features> {
+    sources: BTreeMap<&'a str, &'a str>,
+    features: ShaderFeatureFlags<'features>,
+    visiting: Vec<&'a str>,
+    order: Vec<&'a str>,
+    modules: BTreeMap<&'a str, ParsedShader<'a>>,
+    requested: BTreeMap<&'a str, BTreeSet<usize>>,
+}
+
+impl<'a> ShaderLinker<'a, '_> {
+    fn load(&mut self, path: &str) -> Result<&'a str, ShaderComposeError> {
+        let Some((&path, &source)) = self.sources.get_key_value(path) else {
+            return Err(ShaderComposeError::MissingModule {
+                module: path.into(),
+            });
+        };
+        if self.modules.contains_key(path) {
+            return Ok(path);
+        }
+        if let Some(start) = self.visiting.iter().position(|&active| active == path) {
+            return Err(ShaderComposeError::ImportCycle {
+                chain: self.visiting[start..]
+                    .iter()
+                    .copied()
+                    .chain([path])
+                    .map(str::to_owned)
+                    .collect(),
+            });
+        }
+        self.visiting.push(path);
+        let module = ShaderParser::new(path, source)?.parse(self.features)?;
+        for import in &module.imports {
+            let dependency = self.load(&import.path)?;
+            let requested = self.requested.entry(dependency).or_default();
+            for &symbol in &import.symbols {
+                let Some(&index) = self.modules[dependency].symbols.get(symbol) else {
+                    return Err(ShaderComposeError::MissingSymbol {
+                        module: dependency.into(),
+                        symbol: symbol.into(),
+                    });
+                };
+                requested.insert(index);
+            }
+        }
+        self.visiting.pop();
+        self.order.push(path);
+        self.modules.insert(path, module);
+        Ok(path)
+    }
+
+    fn emit(mut self, entry: &str) -> Result<String, ShaderComposeError> {
+        let mut output = String::new();
+        let mut body = String::new();
+        let mut seen_directives = BTreeSet::new();
+        let mut seen_symbols = BTreeMap::new();
+        for path in self.order {
+            let module = &self.modules[path];
+            let selected = if path == entry || is_prelude(path) {
+                (0..module.items.len()).collect()
+            } else {
+                module.dependencies(self.requested.remove(path).unwrap_or_default())
+            };
+            for index in selected {
+                let item = &module.items[index];
+                if let Some(symbol) = item.symbol
+                    && let Some(first) = seen_symbols.insert(symbol, path)
+                {
+                    return Err(ShaderComposeError::DuplicateSymbol {
+                        symbol: symbol.into(),
+                        first: first.into(),
+                        second: path.into(),
+                    });
+                }
+                let tokens = &module.tokens[item.tokens.clone()];
+                let source =
+                    &module.source[tokens[0].offset..tokens.last().expect("nonempty item").end()];
+                if item.directive {
+                    if seen_directives
+                        .insert(tokens.iter().map(|token| token.text).collect::<Vec<_>>())
+                    {
+                        output.push_str(source);
+                        output.push('\n');
+                    }
+                } else {
+                    body.push_str(source);
+                    body.push('\n');
+                }
+            }
+        }
+        output.push_str(&body);
+        Ok(output)
+    }
+}
+
+#[derive(Debug)]
+struct ShaderImport<'a> {
+    path: String,
+    symbols: Vec<&'a str>,
+}
+
+#[derive(Debug)]
+struct ShaderItem<'a> {
+    symbol: Option<&'a str>,
+    directive: bool,
+    tokens: Range<usize>,
+}
+
+#[derive(Debug)]
+struct ParsedShader<'a> {
+    source: &'a str,
+    tokens: Vec<ShaderToken<'a>>,
+    imports: Vec<ShaderImport<'a>>,
+    items: Vec<ShaderItem<'a>>,
+    symbols: BTreeMap<&'a str, usize>,
+}
+
+impl ParsedShader<'_> {
+    fn dependencies(&self, mut selected: BTreeSet<usize>) -> BTreeSet<usize> {
+        selected.extend(
+            self.items
+                .iter()
+                .enumerate()
+                .filter_map(|(index, item)| item.symbol.is_none().then_some(index)),
+        );
+        let mut pending: Vec<_> = selected.iter().copied().collect();
+        while let Some(index) = pending.pop() {
+            for token in &self.tokens[self.items[index].tokens.clone()] {
+                if let Some(&referenced) = self.symbols.get(token.text)
+                    && selected.insert(referenced)
+                {
+                    pending.push(referenced);
+                }
+            }
+        }
+        selected
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ShaderToken<'a> {
+    text: &'a str,
+    offset: usize,
+}
+
+impl ShaderToken<'_> {
+    fn end(self) -> usize {
+        self.offset + self.text.len()
+    }
+}
+
+struct ShaderParser<'a> {
+    path: &'a str,
+    source: &'a str,
+    tokens: Vec<ShaderToken<'a>>,
+    cursor: usize,
+}
+
+impl<'a> ShaderParser<'a> {
+    fn new(path: &'a str, source: &'a str) -> Result<Self, ShaderComposeError> {
+        let mut tokens = Vec::new();
+        let mut rest = source;
+        while !rest.is_empty() {
+            rest = rest.trim_start();
+            let offset = source.len() - rest.len();
+            let Some(first) = rest.chars().next() else {
+                break;
+            };
+            if rest.starts_with("//") {
+                rest = rest.find('\n').map_or("", |end| &rest[end..]);
+                continue;
+            }
+            if let Some(tail) = rest.strip_prefix("/*") {
+                let mut depth = 1_usize;
+                rest = tail;
+                while depth > 0 {
+                    let opener = rest.find("/*");
+                    let closer = rest.find("*/");
+                    match (opener, closer) {
+                        (Some(open), Some(close)) if open < close => {
+                            rest = &rest[open + 2..];
+                            depth += 1;
+                        }
+                        (_, Some(close)) => {
+                            rest = &rest[close + 2..];
+                            depth -= 1;
+                        }
+                        _ => {
+                            return Err(ShaderComposeError::Syntax {
+                                module: path.into(),
+                                offset,
+                                expected: "closing block comment",
+                            });
+                        }
+                    }
+                }
+                continue;
+            }
+            let len = if rest.starts_with("::") {
+                2
+            } else if shader_identifier_start(first) || first.is_ascii_digit() {
+                rest.find(|ch: char| !shader_identifier_start(ch) && !ch.is_ascii_digit())
+                    .unwrap_or(rest.len())
+            } else {
+                first.len_utf8()
+            };
+            let (text, tail) = rest.split_at(len);
+            tokens.push(ShaderToken { text, offset });
+            rest = tail;
+        }
+        Ok(Self {
+            path,
+            source,
+            tokens,
+            cursor: 0,
+        })
+    }
+
+    fn parse(
+        mut self,
+        features: ShaderFeatureFlags<'_>,
+    ) -> Result<ParsedShader<'a>, ShaderComposeError> {
+        let mut imports = Vec::new();
+        let mut items = Vec::new();
+        let mut symbols = BTreeMap::new();
+        let mut scopes = Vec::new();
+        let mut enabled = true;
+        while self.peek().is_some() {
+            if self.take("}") {
+                enabled = scopes
+                    .pop()
+                    .ok_or_else(|| self.error("module declaration"))?;
+                continue;
+            }
+            let mut include = enabled;
+            let mut guarded = false;
+            while self.peek() == Some("@")
+                && self
+                    .tokens
+                    .get(self.cursor + 1)
+                    .is_some_and(|token| token.text == "if")
+            {
+                self.cursor += 2;
+                self.expect("(")?;
+                let negate = self.take("!");
+                let feature = self.identifier()?;
+                self.expect(")")?;
+                include &= features.enabled.contains(&feature) != negate;
+                guarded = true;
+            }
+            if guarded && self.take("{") {
+                scopes.push(enabled);
+                enabled = include;
+                continue;
+            }
+            if self.take("import") {
+                let import = self.import()?;
+                if include {
+                    imports.push(import);
+                }
+            } else if !self.take(";") {
+                let item = self.item()?;
+                if include {
+                    if let Some(symbol) = item.symbol
+                        && symbols.insert(symbol, items.len()).is_some()
+                    {
+                        return Err(ShaderComposeError::DuplicateSymbol {
+                            symbol: symbol.into(),
+                            first: self.path.into(),
+                            second: self.path.into(),
+                        });
+                    }
+                    items.push(item);
+                }
+            }
+        }
+        if !scopes.is_empty() {
+            return Err(self.error("}"));
+        }
+        Ok(ParsedShader {
+            source: self.source,
+            tokens: self.tokens,
+            imports,
+            items,
+            symbols,
+        })
+    }
+
+    fn import(&mut self) -> Result<ShaderImport<'a>, ShaderComposeError> {
+        let mut path = self.identifier()?.to_owned();
+        let mut symbols = Vec::new();
+        while self.take("::") {
+            if self.take("{") {
+                loop {
+                    symbols.push(self.identifier()?);
+                    if self.take("}") {
+                        break;
+                    }
+                    self.expect(",")?;
+                    if self.take("}") {
+                        break;
+                    }
+                }
+                break;
+            }
+            path.push_str("::");
+            path.push_str(self.identifier()?);
+        }
+        if symbols.is_empty() && !is_prelude(&path) {
+            return Err(self.error("::{symbol, ...}"));
+        }
+        self.expect(";")?;
+        Ok(ShaderImport { path, symbols })
+    }
+
+    fn item(&mut self) -> Result<ShaderItem<'a>, ShaderComposeError> {
+        let start = self.cursor;
+        while self.take("@") {
+            self.identifier()?;
+            if self.take("(") {
+                self.close_group("(", ")")?;
+            }
+        }
+        let kind = self.identifier()?;
+        let directive = matches!(kind, "enable" | "requires" | "diagnostic");
+        let symbol = match kind {
+            "var" => {
+                if self.take("<") {
+                    self.close_group("<", ">")?;
+                }
+                Some(self.identifier()?)
+            }
+            "fn" | "struct" | "const" | "override" | "alias" => Some(self.identifier()?),
+            "const_assert" | "enable" | "requires" | "diagnostic" => None,
+            _ => return Err(self.error("WGSL module declaration")),
+        };
+        if matches!(kind, "fn" | "struct") {
+            self.until("{")?;
+            self.close_group("{", "}")?;
+        } else {
+            self.until(";")?;
+        }
+        Ok(ShaderItem {
+            symbol,
+            directive,
+            tokens: start..self.cursor,
+        })
+    }
+
+    fn close_group(&mut self, open: &str, close: &'static str) -> Result<(), ShaderComposeError> {
+        let mut depth = 1_usize;
+        while depth > 0 {
+            match self.peek() {
+                Some(token) if token == open => depth += 1,
+                Some(token) if token == close => depth -= 1,
+                Some(_) => {}
+                None => return Err(self.error(close)),
+            }
+            self.cursor += 1;
+        }
+        Ok(())
+    }
+
+    fn until(&mut self, end: &'static str) -> Result<(), ShaderComposeError> {
+        while !self.take(end) {
+            if matches!(self.peek(), None | Some("}")) {
+                return Err(self.error(end));
+            }
+            self.cursor += 1;
+        }
+        Ok(())
+    }
+
+    fn identifier(&mut self) -> Result<&'a str, ShaderComposeError> {
+        let name = self
+            .peek()
+            .filter(|token| token.starts_with(shader_identifier_start))
+            .ok_or_else(|| self.error("identifier"))?;
+        self.cursor += 1;
+        Ok(name)
+    }
+
+    fn expect(&mut self, text: &'static str) -> Result<(), ShaderComposeError> {
+        self.take(text)
+            .then_some(())
+            .ok_or_else(|| self.error(text))
+    }
+
+    fn peek(&self) -> Option<&'a str> {
+        self.tokens.get(self.cursor).map(|token| token.text)
+    }
+
+    fn take(&mut self, text: &str) -> bool {
+        if self.peek() == Some(text) {
+            self.cursor += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn error(&self, expected: &'static str) -> ShaderComposeError {
+        ShaderComposeError::Syntax {
+            module: self.path.into(),
+            offset: self
+                .tokens
+                .get(self.cursor)
+                .map_or(self.source.len(), |token| token.offset),
+            expected,
+        }
+    }
+}
+
+fn shader_identifier_start(ch: char) -> bool {
+    ch == '_' || ch.is_ascii_alphabetic() || !ch.is_ascii() && !ch.is_whitespace()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn compose(modules: &[ShaderModuleSource<'_>]) -> Result<String, ShaderComposeError> {
+        ShaderComposer::new(modules).compose("hud::main", ShaderFeatureFlags::default())
+    }
+
+    #[test]
+    fn includes_private_dependencies_once_across_named_imports_and_guards() {
+        let source = [
+            ShaderModuleSource::new(
+                "hud::main",
+                r"
+                /* ignore /* a nested comment */ import hud::missing; */
+                import hud::left::{left};
+                import hud::right::{right};
+                @if(!unknown) { @if(unknown) import hud::missing::{none}; }
+                fn entry() -> f32 { return left() + right(); }
+            ",
+            ),
+            ShaderModuleSource::new(
+                "hud::left",
+                r"
+                import fret::prelude;
+                import hud::shared::{shared};
+                fn left() -> f32 { return shared(); }
+            ",
+            ),
+            ShaderModuleSource::new(
+                "hud::right",
+                r"
+                import fret::prelude;
+                import hud::shared::{shared};
+                fn right() -> f32 { return shared(); }
+            ",
+            ),
+            ShaderModuleSource::new(
+                "hud::shared",
+                r"
+                const SHARED_GAIN: f32 = 0.6;
+                fn shared() -> f32 { return SHARED_GAIN; }
+                fn unused() -> f32 { return 0.0; }
+            ",
+            ),
+        ];
+        let output = compose(&source).unwrap();
+        assert_eq!(output.matches("@group(0) @binding(1)").count(), 1);
+        assert_eq!(output.matches("fn shared(").count(), 1);
+        assert_eq!(output.matches("const SHARED_GAIN").count(), 1);
+        assert!(!output.contains("fn unused("));
+        assert!(!output.contains("hud::missing"));
+        assert_eq!(
+            output,
+            compose(&source.into_iter().rev().collect::<Vec<_>>()).unwrap()
+        );
+    }
+
+    #[test]
+    fn reports_missing_modules_symbols_cycles_and_abi_collisions() {
+        let main = ShaderModuleSource::new("hud::main", "import hud::dep::{gain};");
+        assert_eq!(
+            compose(&[main]),
+            Err(ShaderComposeError::MissingModule {
+                module: "hud::dep".into()
+            })
+        );
+        let empty = ShaderModuleSource::new("hud::dep", "fn other() {}");
+        assert_eq!(
+            compose(&[main, empty]),
+            Err(ShaderComposeError::MissingSymbol {
+                module: "hud::dep".into(),
+                symbol: "gain".into()
+            })
+        );
+        let cyclic = ShaderModuleSource::new("hud::dep", "import hud::main::{entry}; fn gain() {}");
+        assert_eq!(
+            compose(&[main, cyclic]),
+            Err(ShaderComposeError::ImportCycle {
+                chain: ["hud::main", "hud::dep", "hud::main"]
+                    .map(str::to_owned)
+                    .to_vec()
+            })
+        );
+        let colliding = ShaderModuleSource::new(
+            "hud::main",
+            "import fret::prelude; fn fret_quad_vertex() {}",
+        );
+        assert_eq!(
+            compose(&[colliding]),
+            Err(ShaderComposeError::DuplicateSymbol {
+                symbol: "fret_quad_vertex".into(),
+                first: "fret::prelude".into(),
+                second: "hud::main".into()
+            })
+        );
+    }
+}

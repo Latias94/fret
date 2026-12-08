@@ -1,0 +1,21 @@
+[package]
+name = "fret-egui-coexistence"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[workspace]
+
+[dependencies]
+anyhow = "1"
+egui = { version = "0.37.0", features = ["default_fonts"] }
+egui-wgpu = { version = "0.37.0", default-features = false }
+fret-core = { path = "../../crates/fret-core", features = ["bundled-fonts"] }
+fret-render = { path = "../../crates/fret-render" }
+fret-wgpu = { path = "../../crates/fret-wgpu" }
+pollster = "1"
+wgpu = "30.0.2"
+
+[lints.rust]
+unsafe_code = "forbid"

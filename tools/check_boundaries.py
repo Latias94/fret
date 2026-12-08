@@ -120,6 +120,7 @@ ALLOWED_EXTERNAL_DEPS = {
     "fret-cpu": {"rustc-hash", "smallvec", "swash"},
     "fret-dockspace": {"dockspace", "dockspace_chrome"},
     "fret-driver": {"pollster", "raw-window-handle", "thiserror", "web-time", "wgpu"},
+    "fret-graph": {"jellyflow", "rustc-hash", "smallvec", "smol_str", "thiserror"},
     "fret-lsp": {"dunce", "serde_json", "tempfile", "tokio", "tower-lsp-server"},
     "fret-tooling": {"serde", "serde_json", "sha2", "thiserror"},
     "fret-wgpu": {"bytemuck", "etagere", "rustc-hash", "swash", "thiserror", "vello_gpu", "wgpu"},
@@ -465,6 +466,11 @@ def check_workspace(manifest: str, allowed: dict[str, set[str]], errors: list[st
             errors.append(
                 f"{name}: forbidden external dependencies {sorted(disallowed_external)}"
             )
+        if name == "fret-graph" and any(
+            dep["name"] == "jellyflow" and (dep.get("uses_default_features", True) or dep.get("features"))
+            for dep in pkg["dependencies"] if dep.get("kind") != "dev"
+        ):
+            errors.append("fret-graph: jellyflow must use its feature-free headless build")
         if name == "fret-driver":
             chain = resolved_dependency_chain(
                 meta, name, set(), DRIVER_FORBIDDEN_FAMILIES, include_root_dev=True,
@@ -692,24 +698,27 @@ def main() -> int:
 
     # Enforce explicit allowlisted built-in WGSL manifest in fret-wgpu (ADR-0002 / ADR-0022)
     wgpu_root = ROOT / "crates" / "fret-wgpu"
+    extensions = (".wgsl", ".wesl")
     actual_wgsl = {
         path.relative_to(wgpu_root).as_posix()
-        for path in wgpu_root.rglob("*.wgsl")
+        for extension in extensions
+        for path in wgpu_root.rglob(f"*{extension}")
     }
     unregistered_wgsl = sorted(actual_wgsl - BUILTIN_WGSL_MANIFEST)
     missing_wgsl = sorted(BUILTIN_WGSL_MANIFEST - actual_wgsl)
     wgsl_status = "OK" if not unregistered_wgsl and not missing_wgsl else "FAILED"
     print(f"  {'WGSL manifest':16s}  {len(actual_wgsl):2d} files [{wgsl_status}]")
-    if unregistered_wgsl:
-        errors.append(
-            f"fret-wgpu has unregistered .wgsl files {unregistered_wgsl}; "
-            "register universal primitives in BUILTIN_WGSL_MANIFEST and ADR-0022, "
-            "or use CustomMaterial / RenderSlot for stylized effects"
-        )
-    if missing_wgsl:
-        errors.append(
-            f"BUILTIN_WGSL_MANIFEST lists missing .wgsl files {missing_wgsl}"
-        )
+    for extension in extensions:
+        unregistered = [path for path in unregistered_wgsl if path.endswith(extension)]
+        missing = [path for path in missing_wgsl if path.endswith(extension)]
+        if unregistered:
+            errors.append(
+                f"fret-wgpu has unregistered {extension} files {unregistered}; "
+                "register universal primitives in BUILTIN_WGSL_MANIFEST and ADR-0022, "
+                "or use CustomMaterial / RenderSlot for stylized effects"
+            )
+        if missing:
+            errors.append(f"BUILTIN_WGSL_MANIFEST lists missing {extension} files {missing}")
 
     if errors:
         print("\nBoundary checks FAILED:", file=sys.stderr)

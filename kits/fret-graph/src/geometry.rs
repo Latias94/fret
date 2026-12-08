@@ -11,8 +11,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 use crate::{
-    EdgeId, GraphLodTier, GraphNodeId, GraphPoint, GraphSelectId, GraphSnapshot, GroupId, PortRef,
-    PortSide, PortSlot, PortSpec, ResizeHandle, ResizeTarget,
+    EdgeId, GraphEdge, GraphLodTier, GraphNodeId, GraphPoint, GraphSelectId, GraphSnapshot,
+    GroupId, PortRef, PortSide, PortSlot, PortSpec, ResizeHandle, ResizeTarget,
+    bridge::{SpatialLayer, canvas_bounds, canvas_rect, query_bounds, screen_distance},
     model::{GraphGroup, GraphNode, finite, node_bounds, padded},
 };
 
@@ -84,19 +85,31 @@ impl GraphHit {
     }
 }
 
-/// Caches world-space cubics by edge key. Node and group rectangles derive from the snapshot.
+/// Caches world-space cubics and spatial candidates for the displayed snapshot.
 #[derive(Debug, Default)]
 pub struct GraphGeometry {
     wires: BTreeMap<EdgeId, WireGeometry>,
     incident: FxHashMap<GraphNodeId, SmallVec<[EdgeId; 4]>>,
     directions: FxHashMap<(GraphNodeId, GraphNodeId), usize>,
     dirty: FxHashSet<EdgeId>,
+    node_index: SpatialLayer<GraphNodeId>,
+    group_index: SpatialLayer<GroupId>,
+    port_index: SpatialLayer<(GraphNodeId, usize)>,
+    wire_index: SpatialLayer<EdgeId>,
+    max_wire_half_width: f32,
 }
 
 impl GraphGeometry {
     pub fn new(snapshot: &GraphSnapshot) -> Self {
         let mut geometry = Self::default();
+        for node in snapshot.nodes() {
+            geometry.index_node(snapshot, node);
+        }
+        for group in snapshot.groups() {
+            geometry.refresh_group(group);
+        }
         for edge in snapshot.edges() {
+            geometry.max_wire_half_width = geometry.max_wire_half_width.max(edge.style.width * 0.5);
             *geometry
                 .directions
                 .entry((edge.from_node, edge.to_node))
@@ -115,9 +128,7 @@ impl GraphGeometry {
             }
         }
         for edge in snapshot.edges() {
-            if let Some(wire) = geometry.connection(snapshot, edge.from(), edge.to(), None) {
-                geometry.wires.insert(edge.id, wire);
-            }
+            geometry.refresh_wire(snapshot, edge);
         }
         geometry
     }
@@ -151,21 +162,54 @@ impl GraphGeometry {
         ids: impl IntoIterator<Item = GraphNodeId>,
     ) {
         for id in ids {
+            if let Some(node) = snapshot.node(id) {
+                self.index_node(snapshot, node);
+            }
             if let Some(edges) = self.incident.get(&id) {
                 self.dirty.extend(edges);
             }
         }
         let mut dirty = std::mem::take(&mut self.dirty);
         for id in dirty.drain() {
-            if let Some(edge) = snapshot.edge(id)
-                && let Some(wire) = self.connection(snapshot, edge.from(), edge.to(), None)
-            {
-                self.wires.insert(id, wire);
+            if let Some(edge) = snapshot.edge(id) {
+                self.refresh_wire(snapshot, edge);
             } else {
                 self.wires.remove(&id);
+                self.wire_index.remove(id);
             }
         }
         self.dirty = dirty;
+    }
+
+    pub(crate) fn refresh_group(&mut self, group: &GraphGroup) {
+        self.group_index
+            .upsert(group.id, canvas_rect(group_rect(group)));
+    }
+
+    fn index_node(&mut self, snapshot: &GraphSnapshot, node: &GraphNode) {
+        if !node_visible(snapshot, node) {
+            return;
+        }
+        self.node_index
+            .upsert(node.id, canvas_rect(node_rect(node)));
+        if !node.collapsed {
+            for (index, port) in node.ports.iter().enumerate() {
+                let point = port_anchor(node, port).point.map(f64::from);
+                self.port_index
+                    .upsert((node.id, index), canvas_bounds(point, point));
+            }
+        }
+    }
+
+    fn refresh_wire(&mut self, snapshot: &GraphSnapshot, edge: &GraphEdge) {
+        if let Some(wire) = self.connection(snapshot, edge.from(), edge.to(), None) {
+            let [min, max] = cubic_bounds(wire.cubic).map(|point| point.map(f64::from));
+            self.wire_index.upsert(edge.id, canvas_bounds(min, max));
+            self.wires.insert(edge.id, wire);
+        } else {
+            self.wires.remove(&edge.id);
+            self.wire_index.remove(edge.id);
+        }
     }
 
     pub(crate) fn connection(
@@ -204,63 +248,12 @@ impl GraphGeometry {
             bounds: Rect::new(min_x, min_y, max_x - min_x, max_y - min_y),
         })
     }
-
-    pub(crate) fn hit_test(
-        &self,
-        snapshot: &GraphSnapshot,
-        pane: PaneGeometry<'_>,
-        screen: GraphPoint,
-        wire_radius: f32,
-    ) -> GraphHit {
-        if !pane.contains(screen) {
-            return GraphHit::Canvas;
-        }
-        if let Some((port, _)) = pane
-            .nearby_ports(snapshot, screen, pane.port_radius)
-            .min_by(|left, right| left.1.total_cmp(&right.1))
-        {
-            return GraphHit::Port(port);
-        }
-        let [x, y] = screen;
-        for node in snapshot.nodes().rev() {
-            if let Some(card) = pane.node(snapshot, node)
-                && card.clipped.contains(x, y)
-            {
-                return if pane.header(node_rect(node)).contains(x, y) {
-                    GraphHit::NodeHeader(node.id)
-                } else {
-                    GraphHit::NodeBody(node.id)
-                };
-            }
-        }
-        // Pick the closest curve. Reverse paint order breaks ties at crossings.
-        let edge = self
-            .wires()
-            .rev()
-            .filter_map(|(id, wire)| {
-                let radius = wire_radius.max(snapshot.edge(id)?.style.width * 0.5);
-                pane.wire(wire.cubic)
-                    .nearest(screen, radius)
-                    .map(|(_, distance)| (id, distance))
-            })
-            .min_by(|left, right| left.1.total_cmp(&right.1));
-        if let Some((id, _)) = edge {
-            return GraphHit::Edge(id);
-        }
-        snapshot
-            .groups()
-            .rev()
-            .find(|group| {
-                pane.rect(group_rect(group))
-                    .is_some_and(|rect| rect.clipped.contains(x, y))
-            })
-            .map_or(GraphHit::Canvas, |group| GraphHit::Group(group.id))
-    }
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct PaneGeometry<'a> {
     pub(crate) view: &'a ViewPanner,
+    pub(crate) geometry: &'a GraphGeometry,
     pub(crate) viewport: Rect,
     pub(crate) tier: GraphLodTier,
     pub(crate) port_radius: f32,
@@ -293,32 +286,103 @@ impl<'a> PaneGeometry<'a> {
         screen_rect(self.view, header_rect(world))
     }
 
+    pub(crate) fn nodes(
+        self,
+        snapshot: &'a GraphSnapshot,
+        region: Rect,
+    ) -> impl DoubleEndedIterator<Item = (&'a GraphNode, PaneRect)> + 'a {
+        self.geometry
+            .node_index
+            .candidates(
+                query_bounds(self.view, region, 0.0),
+                snapshot.nodes().map(|node| node.id),
+            )
+            .filter_map(move |id| {
+                let node = snapshot.node(id)?;
+                Some((node, self.node(snapshot, node)?))
+            })
+    }
+
+    pub(crate) fn groups(
+        self,
+        snapshot: &'a GraphSnapshot,
+        region: Rect,
+    ) -> impl DoubleEndedIterator<Item = (&'a GraphGroup, PaneRect)> + 'a {
+        self.geometry
+            .group_index
+            .candidates(
+                query_bounds(self.view, region, 0.0),
+                snapshot.groups().map(|group| group.id),
+            )
+            .filter_map(move |id| {
+                let group = snapshot.group(id)?;
+                Some((group, self.rect(group_rect(group))?))
+            })
+    }
+
+    pub(crate) fn wires(
+        self,
+        snapshot: &'a GraphSnapshot,
+        region: Rect,
+        padding_px: f32,
+    ) -> impl DoubleEndedIterator<Item = (&'a GraphEdge, &'a WireGeometry)> + 'a {
+        let padding = f64::from(padding_px.max(0.0));
+        let bounds = query_bounds(
+            self.view,
+            region,
+            padding + f64::from(self.geometry.max_wire_half_width),
+        );
+        self.geometry
+            .wire_index
+            .candidates(bounds, self.geometry.wires.keys().copied())
+            .filter_map(move |id| {
+                let edge = snapshot.edge(id)?;
+                let wire = self.geometry.wire(id)?;
+                let hull = cubic_bounds(wire.cubic).map(|point| world_to_screen(self.view, point));
+                hull_overlaps(hull, region, padding + f64::from(edge.style.width * 0.5))
+                    .then_some((edge, wire))
+            })
+    }
+
     pub(crate) fn ports(
         self,
         snapshot: &'a GraphSnapshot,
     ) -> impl DoubleEndedIterator<Item = (&'a GraphNode, &'a PortSpec, PortAnchor)> + 'a {
+        self.ports_in(snapshot, self.viewport, self.port_radius)
+    }
+
+    fn ports_in(
+        self,
+        snapshot: &'a GraphSnapshot,
+        region: Rect,
+        padding: f32,
+    ) -> impl DoubleEndedIterator<Item = (&'a GraphNode, &'a PortSpec, PortAnchor)> + 'a {
         self.tier
             .shows_ports()
-            .then_some(snapshot)
+            .then(|| {
+                let all = snapshot
+                    .nodes()
+                    .flat_map(|node| (0..node.ports.len()).map(move |index| (node.id, index)));
+                self.geometry
+                    .port_index
+                    .candidates(query_bounds(self.view, region, f64::from(padding)), all)
+            })
             .into_iter()
-            .flat_map(GraphSnapshot::nodes)
-            .filter(move |node| !node.collapsed && node_visible(snapshot, node))
-            .flat_map(move |node| {
-                node.ports.iter().filter_map(move |port| {
-                    let anchor = port_anchor(node, port);
-                    let point = world_to_screen(self.view, anchor.point);
-                    let [x, y] = point;
-                    let dx = x - x.clamp(self.viewport.x, self.viewport.x + self.viewport.width);
-                    let dy = y - y.clamp(self.viewport.y, self.viewport.y + self.viewport.height);
-                    (dx.powi(2) + dy.powi(2) < self.port_radius.powi(2)).then_some((
-                        node,
-                        port,
-                        PortAnchor {
-                            point,
-                            normal: anchor.normal,
-                        },
-                    ))
-                })
+            .flatten()
+            .filter_map(move |(id, index)| {
+                let node = snapshot
+                    .node(id)
+                    .filter(|node| !node.collapsed && node_visible(snapshot, node))?;
+                let port = node.ports.get(index)?;
+                let mut anchor = port_anchor(node, port);
+                anchor.point = world_to_screen(self.view, anchor.point);
+                let [screen_x, screen_y] = anchor.point;
+                let closest = [
+                    screen_x.clamp(self.viewport.x, self.viewport.x + self.viewport.width),
+                    screen_y.clamp(self.viewport.y, self.viewport.y + self.viewport.height),
+                ];
+                (screen_distance(closest, anchor.point) < self.port_radius)
+                    .then_some((node, port, anchor))
             })
     }
 
@@ -328,14 +392,60 @@ impl<'a> PaneGeometry<'a> {
         screen: GraphPoint,
         radius: f32,
     ) -> impl Iterator<Item = (PortRef, f32)> + 'a {
-        let max_distance = radius * radius;
-        self.ports(snapshot)
+        let point = Rect::new(screen[0], screen[1], 0.0, 0.0);
+        self.ports_in(snapshot, point, radius)
             .rev()
             .filter_map(move |(node, port, anchor)| {
-                let [x, y] = anchor.point;
-                let distance = (x - screen[0]).powi(2) + (y - screen[1]).powi(2);
-                (distance <= max_distance).then_some((PortRef::new(node.id, port.key), distance))
+                let distance = screen_distance(anchor.point, screen);
+                (distance <= radius).then_some((PortRef::new(node.id, port.key), distance))
             })
+    }
+
+    pub(crate) fn hit_test(
+        self,
+        snapshot: &'a GraphSnapshot,
+        screen: GraphPoint,
+        wire_radius: f32,
+    ) -> GraphHit {
+        if !self.contains(screen) {
+            return GraphHit::Canvas;
+        }
+        if let Some((port, _)) = self
+            .nearby_ports(snapshot, screen, self.port_radius)
+            .min_by(|left, right| left.1.total_cmp(&right.1))
+        {
+            return GraphHit::Port(port);
+        }
+        let [screen_x, screen_y] = screen;
+        let region = Rect::new(screen_x, screen_y, 0.0, 0.0);
+        if let Some((node, _)) = self
+            .nodes(snapshot, region)
+            .rev()
+            .find(|(_, card)| card.clipped.contains(screen_x, screen_y))
+        {
+            return if self.header(node_rect(node)).contains(screen_x, screen_y) {
+                GraphHit::NodeHeader(node.id)
+            } else {
+                GraphHit::NodeBody(node.id)
+            };
+        }
+        let edge = self
+            .wires(snapshot, region, wire_radius)
+            .rev()
+            .filter_map(|(edge, wire)| {
+                let radius = wire_radius.max(edge.style.width * 0.5);
+                self.wire(wire.cubic)
+                    .nearest(screen, radius)
+                    .map(|(_, distance)| (edge.id, distance))
+            })
+            .min_by(|left, right| left.1.total_cmp(&right.1));
+        if let Some((id, _)) = edge {
+            return GraphHit::Edge(id);
+        }
+        self.groups(snapshot, region)
+            .rev()
+            .find(|(_, rect)| rect.clipped.contains(screen_x, screen_y))
+            .map_or(GraphHit::Canvas, |(group, _)| GraphHit::Group(group.id))
     }
 
     pub(crate) fn wire(self, cubic: [GraphPoint; 4]) -> PaneWire {
@@ -355,6 +465,15 @@ pub(crate) struct PaneWire {
     clip: Rect,
     min: GraphPoint,
     max: GraphPoint,
+}
+
+fn hull_overlaps([min, max]: [GraphPoint; 2], region: Rect, padding: f64) -> bool {
+    let [left, top, width, height] =
+        [region.x, region.y, region.width, region.height].map(f64::from);
+    f64::from(max[0]) >= left - padding
+        && f64::from(max[1]) >= top - padding
+        && f64::from(min[0]) <= left + width + padding
+        && f64::from(min[1]) <= top + height + padding
 }
 
 impl PaneWire {
